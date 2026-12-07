@@ -2863,13 +2863,13 @@ test("V5.0.2 Fix #3, directives dirty tracking, 1M budget ceiling, and V5.3.3 pr
   );
   assert.equal(mergedApi.brainContextTokenBudget, 800_000);
 
-  // Fix #6: Verify standalone NDE-V5.0.8.json integrity & version header
-  const standalonePath = path.resolve(process.cwd(), "NDE-V5.0.8.json");
-  assert.ok(fs.existsSync(standalonePath), "NDE-V5.0.8.json must exist");
+  // Fix #6: Verify standalone NDE-V5.0.9.json integrity & version header
+  const standalonePath = path.resolve(process.cwd(), "NDE-V5.0.9.json");
+  assert.ok(fs.existsSync(standalonePath), "NDE-V5.0.9.json must exist");
   const standalone = JSON.parse(fs.readFileSync(standalonePath, "utf8"));
   assert.equal(standalone.id, "nde_v5_story_ecology_engine");
-  assert.ok(String(standalone.info).includes("NDE V5.0.8"), "Standalone info must declare NDE V5.0.8");
-  assert.ok(String(standalone.content).startsWith("/* NDE V5.0.8"), "Standalone bundle must declare NDE V5.0.8 banner");
+  assert.ok(String(standalone.info).includes("NDE V5.0.9"), "Standalone info must declare NDE V5.0.9");
+  assert.ok(String(standalone.content).startsWith("/* NDE V5.0.9"), "Standalone bundle must declare NDE V5.0.9 banner");
 });
 
 test("Anti-resurrection blocks [续写:已核销ID] case-insensitively, iOS UA helper scopes accurately, and Writers Room retract/regenerate works", async () => {
@@ -4499,12 +4499,348 @@ test("V5.0.8 Refinements: pendingRejectedReplan with prior vault, frontSparks de
   assert.equal(orchBranch.state.micro.lastSyncedFloor, 2);
 });
 
+test("V5.0.9 Worldbook Plot Guidance: plot-controller survival, regex + 1-pass recursion, catalog previews, prompt weaving, and brain_tick WB refresh", async () => {
+  // 1) Noise filter preserves legitimate plot-guidance titles while still blocking style/ACU/MVU noise
+  const wb = selectActiveWorldbookLore(
+    [
+      {
+        name: "主线剧情控制器",
+        content: "第一阶段：主角抵达雾港码头，可先从旧船厂异响或账房失窃两条弱引导线索切入，提及黑鸦商会。",
+        constant: true,
+        __ndeBookSource: "char",
+      },
+      {
+        name: "核心指导·雾港阶段推进",
+        content: "若主角接触码头工人，引出夜雾禁航传闻。",
+        constant: true,
+        __ndeBookSource: "char",
+      },
+      {
+        name: "内容指导控制器",
+        content: "文风硬指令应当继续被拦截",
+        constant: true,
+        __ndeBookSource: "char",
+      },
+      {
+        name: "正则触发·旧钟楼案",
+        content: "旧钟楼顶层藏着当年大火的账簿。",
+        keys: ["/钟楼|敲钟人/i"],
+        __ndeBookSource: "char",
+      },
+      {
+        name: "递归联动·黑鸦商会",
+        content: "黑鸦商会暗中垄断雾港走私航线，幕后掌柜是沈三爷。",
+        keys: ["黑鸦商会"],
+        __ndeBookSource: "char",
+      },
+      {
+        name: "未触发·黑市拍卖",
+        content: "每月十五子时在沉船酒馆暗舱举行，流拍的铜钥匙能打开灯塔密室。",
+        keys: ["沉船酒馆", "拍卖"],
+        __ndeBookSource: "char",
+      },
+      {
+        name: "全局常驻设定书",
+        content: "全局书不应自动展开，目录也应保持精简不附正文预览。",
+        constant: true,
+        __ndeBookSource: "global",
+      },
+    ],
+    "雨夜里远处传来低沉的敲钟人脚步声。",
+    24_000,
+    200,
+    4_000
+  );
 
+  // Plot controllers preserved; style controller blocked
+  assert.ok(wb.keys.includes("主线剧情控制器"), "剧情控制器 must no longer be misclassified as noise");
+  assert.ok(wb.keys.includes("核心指导·雾港阶段推进"), "核心指导 must no longer be misclassified as noise");
+  assert.ok(!wb.keys.includes("内容指导控制器"), "内容指导控制器 must still be filtered");
+  // Regex key matched "敲钟人"
+  assert.ok(wb.keys.includes("正则触发·旧钟楼案"), "Regex key /钟楼|敲钟人/i must activate entry");
+  // 1-pass recursion: Pass-1 constant entry mentions "黑鸦商会", triggering Pass-2 entry
+  assert.ok(wb.keys.includes("递归联动·黑鸦商会"), "1-pass recursion must activate entry referenced by Pass-1 content");
+  // Global constant remains unactivated
+  assert.ok(!wb.keys.includes("全局常驻设定书"), "Global constant entry must remain blocked from auto-injection");
+  // Unmatched char entry gets concise preview in catalog; global entry stays title-only
+  assert.ok(
+    wb.catalogText.includes("未触发·黑市拍卖") && wb.catalogText.includes("沉船酒馆暗舱"),
+    "Unmatched char/chat catalog entry must include concise preview"
+  );
+  assert.ok(
+    wb.catalogText.includes("全局常驻设定书") && !wb.catalogText.includes("目录也应保持精简"),
+    "Global catalog entry must stay compact without content preview"
+  );
 
+  // 2) Brain Init & Tick prompts distinguish static background vs worldbook plot guidance
+  const hCtx = harvestContext({
+    chatId: "v509_plot_wb",
+    charName: "顾雪鸢",
+    userName: "韩九野",
+    chat: [
+      { is_user: false, mes: "开场白：雾港码头雨夜初遇。" },
+      { is_user: true, mes: "我打量四周，听见敲钟人的脚步。" },
+      { is_user: false, mes: "雾色更浓了。" },
+    ],
+    worldbookEntries: [
+      {
+        name: "主线剧情控制器",
+        content: "阶段一弱引导：引导主角留意旧船厂异响。",
+        constant: true,
+        __ndeBookSource: "char",
+      },
+      {
+        name: "未触发·黑市拍卖",
+        content: "每月十五在沉船酒馆暗舱举行，流拍的铜钥匙能打开灯塔密室。",
+        keys: ["拍卖"],
+        __ndeBookSource: "char",
+      },
+    ],
+  });
+  const st = createDefaultState("v509_plot_wb::1");
+  const initP = buildBrainInitPrompt(hCtx, st);
+  const tickP = buildBrainTickPrompt(hCtx, st, "周期刷新");
+  assert.ok(initP.systemPrompt.includes("分清静态设定与剧情引导"), "Init prompt must weave worldbook plot guidance");
+  assert.ok(tickP.systemPrompt.includes("顺势编织剧情引导"), "Tick prompt must weave worldbook plot guidance");
+  assert.ok(initP.userPrompt.includes("沉船酒馆暗舱"), "Init prompt must include catalog preview");
+  assert.ok(tickP.userPrompt.includes("沉船酒馆暗舱"), "Tick prompt must include catalog preview");
 
+  // 3) Orchestrator brain_tick force-refreshes worldbook cache so mid-chat additions take effect immediately
+  let wbVersion = 1;
+  let capturedBrainPrompt = "";
+  const orch = new NdeV5Orchestrator({
+    topWindow: {} as unknown as Window & Record<string, any>,
+    getSTContext: () => ({
+      chatId: "v509_refresh_chat",
+      name1: "玩家",
+      name2: "顾雪鸢",
+      chat: [
+        { is_user: false, mes: "F0 开场白", swipe_id: 0 },
+        { is_user: true, mes: "F1 玩家" },
+        { is_user: false, mes: "F2 正文提到了新线索。", swipe_id: 0 },
+      ],
+      chatMetadata: {},
+    }),
+    getCharWorldbookNames: () => ({ primary: "雾港剧本", additional: [] }),
+    getWorldbook: async () =>
+      wbVersion === 1
+        ? [{ name: "初始词条", content: "第一版设定。", constant: true }]
+        : [
+            { name: "初始词条", content: "第一版设定。", constant: true },
+            { name: "中途新增剧情钩子", content: "第二幕：灯塔密室入口现世。", constant: true },
+          ],
+    fetchImpl: (async (_url: string, init?: RequestInit) => {
+      const body = JSON.parse(String(init?.body || "{}"));
+      capturedBrainPrompt = JSON.stringify(body.messages || body);
+      return new Response(
+        JSON.stringify({
+          choices: [
+            {
+              message: {
+                content: [
+                  "===【导演便签】===",
+                  "卷名：雾港暗潮",
+                  "潮汐：涨潮发酵",
+                  "当前主调：旧船厂与灯塔暗线渐显",
+                  "===【后台底牌与后手】===",
+                  "灯塔密室留待下一拍揭晓。",
+                  "===【当期台前风向与引子】===",
+                  "场域气压：雨夜微澜",
+                  "1. 码头老更夫低声提起灯塔近来夜里常有异光｜适用时机：对话空档｜角色当下态度：故作随口一提观察玩家反应",
+                ].join("\n"),
+              },
+            },
+          ],
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } }
+      );
+    }) as typeof fetch,
+  });
+  orch.apiSettings.brain.provider = "openai";
+  orch.apiSettings.brain.baseUrl = "https://mock.local/v1";
+  orch.apiSettings.brain.apiKey = "sk-test";
+  orch.apiSettings.brain.model = "test-model";
+  orch.apiSettings.brain.antiRefusalMode = "off";
 
+  // Warm cache with version 1
+  await orch.loadWorldbookEntries(true);
+  assert.equal(orch.state.macro.initialized, false);
+  // Simulate user adding a new worldbook entry mid-chat, then running brain_tick
+  wbVersion = 2;
+  orch.state.macro.initialized = true;
+  const ok = await orch.runBrain("brain_tick", true, "测试中途世界书刷新");
+  assert.equal(ok, true);
+  assert.ok(
+    capturedBrainPrompt.includes("中途新增剧情钩子") && capturedBrainPrompt.includes("灯塔密室入口现世"),
+    "brain_tick must force-refresh worldbook cache and see mid-chat newly added entries"
+  );
+});
 
+test("V5.0.9 Hardening: recursion priority & guards, pre-sort 48K scan, 120-entry non-starving catalog, XML strip, and Writers Room parity", () => {
+  // 1) Recursive char entry MUST NEVER evict direct chat/global hits under tight budget
+  const tightWb = selectActiveWorldbookLore(
+    [
+      {
+        name: "角色常驻总览",
+        content: "雾港势力总览提到深海商会与黑帆船队。",
+        constant: true,
+        __ndeBookSource: "char",
+      },
+      {
+        name: "角色递归长条",
+        content: "深海商会详情。".repeat(80),
+        keys: ["深海商会"],
+        __ndeBookSource: "char",
+      },
+      {
+        name: "聊天书直接命中",
+        content: "玩家刚刚问起的老船长密信就在码头仓房。",
+        keys: ["老船长密信"],
+        __ndeBookSource: "chat",
+      },
+      {
+        name: "全局书直接命中",
+        content: "海事法规定夜航必须挂红灯。",
+        keys: ["海事法"],
+        __ndeBookSource: "global",
+      },
+    ],
+    "我查到了老船长密信和海事法的线索。",
+    220
+  );
+  assert.ok(tightWb.keys.includes("聊天书直接命中"), "Chat direct hit must outrank char 1-hop recursion");
+  assert.ok(tightWb.keys.includes("全局书直接命中"), "Global direct hit must outrank char 1-hop recursion");
+  assert.ok(!tightWb.keys.includes("角色递归长条"), "Recursive char entry must not evict direct hits");
 
+  // 2) Direct hit sorted BEFORE 48K constant blob so its outgoing recursion still fires;
+  //    prevent_outgoing, prevent_incoming, 1-char key, and global target are all blocked
+  const guardWb = selectActiveWorldbookLore(
+    [
+      {
+        name: "超长常驻背景",
+        content: "甲".repeat(50_000),
+        constant: true,
+        __ndeBookSource: "char",
+      },
+      {
+        name: "禁止出向总览",
+        content: "这里提到了禁出目标词条。",
+        constant: true,
+        recursion: { prevent_outgoing: true },
+        __ndeBookSource: "char",
+      },
+      {
+        name: "正文直接命中源",
+        content: "线索指向冰封灯塔、单字雾、入向禁令目标以及全局秘闻。",
+        keys: ["古铜钥匙"],
+        __ndeBookSource: "char",
+      },
+      {
+        name: "应被递归拉出·冰封灯塔",
+        content: "冰封灯塔地窖藏有航海日志。",
+        keys: ["冰封灯塔"],
+        __ndeBookSource: "char",
+      },
+      {
+        name: "应被阻止·禁出目标",
+        content: "不应由 prevent_outgoing 源触发。",
+        keys: ["禁出目标词条"],
+        __ndeBookSource: "char",
+      },
+      {
+        name: "应被阻止·禁入目标",
+        content: "标记了 excludeRecursion 不应被递归拉入。",
+        keys: ["入向禁令目标"],
+        excludeRecursion: true,
+        __ndeBookSource: "char",
+      },
+      {
+        name: "应被阻止·单字触发词",
+        content: "单字键不应在递归阶段触发。",
+        keys: ["雾"],
+        __ndeBookSource: "char",
+      },
+      {
+        name: "应被阻止·全局递归目标",
+        content: "全局书不应在递归阶段被顺带拉入。",
+        keys: ["全局秘闻"],
+        __ndeBookSource: "global",
+      },
+    ],
+    "我拾起了古铜钥匙。",
+    80_000
+  );
+  assert.ok(guardWb.keys.includes("应被递归拉出·冰封灯塔"), "Direct hit must be sorted ahead of 50K constant before 48K slice");
+  assert.ok(!guardWb.keys.includes("应被阻止·禁出目标"), "prevent_outgoing must block outgoing recursion");
+  assert.ok(!guardWb.keys.includes("应被阻止·禁入目标"), "excludeRecursion / prevent_incoming must block incoming recursion");
+  assert.ok(!guardWb.keys.includes("应被阻止·单字触发词"), "1-char key must not trigger during recursion");
+  assert.ok(!guardWb.keys.includes("应被阻止·全局递归目标"), "Global entries must not trigger during recursion");
 
+  // 3) 120-entry large worldbook under 6000-char catalog budget MUST NOT starve tail entries,
+  //    and XML/HTML tags in preview must be cleanly stripped
+  const largeEntries = Array.from({ length: 120 }, (_, i) => ({
+    name: `事件词条_${String(i + 1).padStart(3, "0")}`,
+    content:
+      i === 0
+        ? `<lore_entry name="第三幕"><condition>好感>60</condition>真正的弱引导情节：夜半钟声敲响后前往旧码头。</lore_entry>`
+        : `第${i + 1}条世界书情节设定，包含详尽的背景与人物伏笔内容用于测试预算分配与目录防饿死。`.repeat(3),
+    keys: [`触发词_${i + 1}`],
+    __ndeBookSource: "char" as const,
+  }));
+  const largeWb = selectActiveWorldbookLore(largeEntries, "毫无匹配的普通对话", 24_000, 200, 6_000);
+  assert.ok(largeWb.catalogText.includes("事件词条_001"), "First entry must be in catalog");
+  assert.ok(largeWb.catalogText.includes("事件词条_120"), "120th tail entry must NOT be starved out of catalog");
+  assert.ok(!largeWb.catalogText.includes("…另有"), "All 120 titles must fit without omission");
+  assert.ok(largeWb.catalogText.length <= 6_000, `Catalog must stay within 6000 chars (got ${largeWb.catalogText.length})`);
+  assert.ok(
+    largeWb.catalogText.includes("真正的弱引导情节") &&
+      !largeWb.catalogText.includes("<lore_entry") &&
+      !largeWb.catalogText.includes("</condition>"),
+    "XML/HTML tags must be stripped cleanly from catalog preview"
+  );
 
+  // 4) Writers' Room funnel aligns with Brain: safe 1-pass recursion + char/chat catalog previews
+  const wrFunnel = selectWritersRoomWorldbookFunnel(
+    [
+      {
+        name: "雾港码头",
+        content: "雾港码头暗地里由黑鸦商会把持。",
+        keys: ["雾港码头"],
+        __ndeBookSource: "char",
+      },
+      {
+        name: "黑鸦商会",
+        content: "黑鸦商会幕后首领是沈三爷。",
+        keys: ["黑鸦商会"],
+        __ndeBookSource: "char",
+      },
+      {
+        name: "沉船拍卖线",
+        content: "每月十五子时在暗舱拍卖灯塔铜钥匙。",
+        keys: ["拍卖"],
+        __ndeBookSource: "char",
+      },
+      {
+        name: "全局设定杂项",
+        content: "全局杂项不应附预览。",
+        constant: true,
+        __ndeBookSource: "global",
+      },
+    ],
+    {
+      currentQueryText: "我们来聊聊雾港码头后面怎么写",
+      recentScanText: "普通日常对话",
+    }
+  );
+  assert.ok(wrFunnel.queryKeys.includes("雾港码头"), "Tier 1 query hit");
+  assert.ok(wrFunnel.storyKeys.includes("黑鸦商会"), "Writers' Room must support safe 1-pass recursion from Tier 1");
+  assert.ok(
+    wrFunnel.catalogText.includes("沉船拍卖线") && wrFunnel.catalogText.includes("拍卖灯塔铜钥匙"),
+    "Writers' Room catalog must include char/chat previews"
+  );
+  assert.ok(
+    wrFunnel.catalogText.includes("全局设定杂项") && !wrFunnel.catalogText.includes("全局杂项不应附预览"),
+    "Writers' Room global catalog entries must stay compact"
+  );
+});
 

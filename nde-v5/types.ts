@@ -300,6 +300,9 @@ export interface WorldbookEntryLike {
   keys?: string[];
   key?: string[];
   constant?: boolean;
+  recursion?: { prevent_incoming?: boolean; prevent_outgoing?: boolean };
+  excludeRecursion?: boolean;
+  preventRecursion?: boolean;
   __ndeBookSource?: "char" | "chat" | "global";
 }
 

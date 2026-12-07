@@ -996,7 +996,7 @@ export class NdeV5Orchestrator {
     }
 
     const startBindingKey = this.state.chatBindingKey;
-    const hCtx = await this.harvestCurrentContext(kind === "brain_init");
+    const hCtx = await this.harvestCurrentContext(true);
     if (hCtx.isBypassMode && !manual) {
       this.statusBanner = "闲聊/体检模式，后台引擎已自动静默旁路";
       this.emit();

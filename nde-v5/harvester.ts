@@ -210,7 +210,7 @@ export function detectExplicitDirectorNote(userText: string): boolean {
 }
 
 const WORLDBOOK_NOISE_TITLE_RE =
-  /(?:^\[mvu_update\]|^TavernDB-ACU-|^ACU[-_]|变量更新规则|变量输出格式|变量列表|-(?:开始|结束|表头|索引)$|Wrapper(?:Start|End)$|包裹-(?:上|下)$|内容指导控制器|癖好指导控制器|剧情控制器|核心指导|NPC生成规则|NSFW元数据|自动(?:剧情)?总结|第三方总结)/i;
+  /(?:^\[mvu_update\]|^TavernDB-ACU-|^ACU[-_]|变量更新规则|变量输出格式|变量列表|-(?:开始|结束|表头|索引)$|Wrapper(?:Start|End)$|包裹-(?:上|下)$|内容指导控制器|癖好指导控制器|NPC生成规则|NSFW元数据|自动(?:剧情)?总结|第三方总结)/i;
 
 const WORLDBOOK_ACU_CONTENT_RE =
   /(?:TavernDB-ACU-|ACU-CustomExport|<!--\s*ACU|【重要角色表】[\s\S]{0,80}\|.*\||自动剧情总结生成)/i;
@@ -228,6 +228,147 @@ interface NormalizedWorldbookEntry {
   keys: string[];
   /** 0 = char, 1 = chat, 2 = global */
   sourceRank: number;
+  preventIncoming: boolean;
+  preventOutgoing: boolean;
+}
+
+const WORLDBOOK_REGEX_KEY_RE = /^\/(.+)\/([gimsuy]*)$/;
+
+function matchesWorldbookKey(
+  rawKey: string,
+  scanText: string,
+  scanLower: string,
+  minKeyLen: number
+): boolean {
+  const trimmed = String(rawKey || "").trim();
+  if (!trimmed) return false;
+  const regexMatch = trimmed.match(WORLDBOOK_REGEX_KEY_RE);
+  if (regexMatch) {
+    const pattern = regexMatch[1];
+    if (!pattern || pattern.length > 240) return false;
+    const rawFlags = regexMatch[2] || "";
+    // Strip stateful g/y flags and deduplicate remaining flags
+    const safeFlags = Array.from(new Set(rawFlags.replace(/[gy]/g, "").split(""))).join("");
+    try {
+      const re = new RegExp(pattern, safeFlags);
+      return re.test(scanText);
+    } catch {
+      // Fall through to plain substring match if regex syntax is invalid
+    }
+  }
+  const kw = trimmed.toLowerCase();
+  return kw.length >= minKeyLen && scanLower.includes(kw);
+}
+
+function buildCatalogPreview(content: string, title: string, maxLen = 90): string {
+  if (maxLen < 8) return "";
+  const compact = String(content || "")
+    .replace(/```[\s\S]*?```/g, " ")
+    .replace(/<[^>]+>/g, " ")
+    .replace(/[#*_`>|]+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (!compact || compact.toLowerCase() === String(title || "").trim().toLowerCase()) {
+    return "";
+  }
+  return compact.length > maxLen ? compact.slice(0, maxLen - 1).trimEnd() + "…" : compact;
+}
+
+/**
+ * 1-pass safe recursive worldbook activation:
+ * - Source entries must already be priority-sorted (e.g. direct hits before constants) and respect `preventOutgoing`.
+ * - Candidate entries skip `preventIncoming` and `global` (`sourceRank === 2`) books.
+ * - Requires `minKeyLen = 2` to prevent single-character false-positive avalanches across 48K lore text.
+ */
+function collectRecursiveWorldbookMatches(
+  sortedSourceEntries: NormalizedWorldbookEntry[],
+  candidates: NormalizedWorldbookEntry[]
+): { recursiveMatched: NormalizedWorldbookEntry[]; stillUnmatched: NormalizedWorldbookEntry[] } {
+  const outgoingSources = sortedSourceEntries.filter((e) => !e.preventOutgoing);
+  if (outgoingSources.length === 0 || candidates.length === 0) {
+    return { recursiveMatched: [], stillUnmatched: candidates };
+  }
+  const recursiveRaw = outgoingSources
+    .map((e) => `${e.title}\n${e.content}`)
+    .join("\n\n")
+    .slice(0, 48_000);
+  if (!recursiveRaw) {
+    return { recursiveMatched: [], stillUnmatched: candidates };
+  }
+  const recursiveLower = recursiveRaw.toLowerCase();
+  const recursiveMatched: NormalizedWorldbookEntry[] = [];
+  const stillUnmatched: NormalizedWorldbookEntry[] = [];
+
+  for (const item of candidates) {
+    if (item.sourceRank >= 2 || item.preventIncoming || item.keys.length === 0) {
+      stillUnmatched.push(item);
+      continue;
+    }
+    const hit = item.keys.some((k) => matchesWorldbookKey(k, recursiveRaw, recursiveLower, 2));
+    if (hit) recursiveMatched.push(item);
+    else stillUnmatched.push(item);
+  }
+  return { recursiveMatched, stillUnmatched };
+}
+
+/**
+ * Zero-starvation worldbook catalog formatter:
+ * 1. Reserves title+key baseline lines for as many entries (up to `maxCatalogItems`) as fit in `maxCatalogChars`,
+ *    guaranteeing catalog title coverage never regresses on large 100+ entry worldbooks.
+ * 2. Spends only the remaining surplus budget on 1-line previews (up to 90 chars) for char/chat entries (`sourceRank < 2`).
+ */
+function formatWorldbookCatalog(
+  catalogPool: NormalizedWorldbookEntry[],
+  maxCatalogItems: number,
+  maxCatalogChars: number
+): string {
+  const fitted: Array<{ item: NormalizedWorldbookEntry; baseLine: string }> = [];
+  let baseChars = 0;
+  for (const item of catalogPool) {
+    if (fitted.length >= maxCatalogItems) break;
+    const shownKeys = item.keys
+      .filter((k) => k.toLowerCase() !== item.title.toLowerCase())
+      .slice(0, 4);
+    const keyPart =
+      shownKeys.length > 0
+        ? `（触发词：${shownKeys.join("、")}）`
+        : item.isConstant
+          ? "（常驻）"
+          : "";
+    const baseLine = `- ${item.title}${keyPart}`;
+    if (baseChars + baseLine.length + 1 > maxCatalogChars) break;
+    fitted.push({ item, baseLine });
+    baseChars += baseLine.length + 1;
+  }
+
+  let previewBudget = Math.max(0, maxCatalogChars - baseChars);
+  let remainingEligible = fitted.filter((x) => x.item.sourceRank < 2).length;
+  const catalogLines: string[] = [];
+
+  for (const { item, baseLine } of fitted) {
+    let line = baseLine;
+    if (item.sourceRank < 2 && previewBudget >= 22 && remainingEligible > 0) {
+      // Spread surplus evenly across all eligible char/chat entries when >= 24 chars each;
+      // on very dense books, grant useful ~44-char previews to top-ranked entries until surplus runs out.
+      const fairShare = Math.floor(previewBudget / remainingEligible) - 1;
+      const targetLen = fairShare >= 24 ? Math.min(90, fairShare) : Math.min(44, previewBudget - 1);
+      const preview = buildCatalogPreview(item.content, item.title, targetLen);
+      if (preview && preview.length + 1 <= previewBudget) {
+        line = `${baseLine}：${preview}`;
+        previewBudget -= preview.length + 1;
+      }
+      remainingEligible -= 1;
+    } else if (item.sourceRank < 2 && remainingEligible > 0) {
+      remainingEligible -= 1;
+    }
+    catalogLines.push(line);
+  }
+
+  const omitted = catalogPool.length - catalogLines.length;
+  if (omitted > 0) {
+    catalogLines.push(`…另有 ${omitted} 条未展开词条`);
+  }
+  return catalogLines.join("\n");
 }
 
 function normalizeWorldbookEntries(entries: WorldbookEntryLike[]): NormalizedWorldbookEntry[] {
@@ -268,7 +409,9 @@ function normalizeWorldbookEntries(entries: WorldbookEntryLike[]): NormalizedWor
           : [];
     const keys = rawKeys.map((k) => String(k || "").trim()).filter(Boolean);
     const sourceRank = e.__ndeBookSource === "global" ? 2 : e.__ndeBookSource === "chat" ? 1 : 0;
-    out.push({ title, content, isConstant, keys, sourceRank });
+    const preventIncoming = Boolean(e.recursion?.prevent_incoming || e.excludeRecursion);
+    const preventOutgoing = Boolean(e.recursion?.prevent_outgoing || e.preventRecursion);
+    out.push({ title, content, isConstant, keys, sourceRank, preventIncoming, preventOutgoing });
   }
   return out;
 }
@@ -278,8 +421,11 @@ function normalizeWorldbookEntries(entries: WorldbookEntryLike[]): NormalizedWor
  * - Includes character & chat constant entries (excluding noise/MVU/ACU auto-summaries).
  * - Global worldbooks (`sourceRank === 2`) NEVER auto-inject via `constant: true` to avoid flooding
  *   Brain prompts with unrelated global style guides / utility books; global entries only activate
- *   when a real >=2-char keyword matches harvested story text.
- * - Prioritizes char > chat > global, and keyword-triggered before constant entries.
+ *   when a real >=2-char keyword or regex matches harvested story text.
+ * - Supports SillyTavern regex keys (`/pattern/flags`) and 1-pass safe recursive activation
+ *   (honors prevent_incoming/prevent_outgoing, skips global books, enforces >=2-char keys, and
+ *   always ranks recursive matches below all direct & constant hits).
+ * - Formats unmatched catalog with title-reserved zero-starvation previews for char/chat entries.
  */
 export function selectActiveWorldbookLore(
   entries: WorldbookEntryLike[],
@@ -292,25 +438,48 @@ export function selectActiveWorldbookLore(
   if (cleanEntries.length === 0) {
     return { text: "", keys: [], catalogText: "", catalogCount: 0 };
   }
-  const scanLower = String(recentScanText || "").toLowerCase();
-  const matched: NormalizedWorldbookEntry[] = [];
-  const unmatched: NormalizedWorldbookEntry[] = [];
+  const scanRaw = String(recentScanText || "");
+  const scanLower = scanRaw.toLowerCase();
+  const matched: Array<{ item: NormalizedWorldbookEntry; matchTier: number }> = [];
+  let unmatched: NormalizedWorldbookEntry[] = [];
 
+  // Pass 1: Direct keyword / regex match against recent prose + constant char/chat entries
   for (const item of cleanEntries) {
-    // Only auto-include constant entries from character/chat lorebooks (never global utility/style books)
-    let hit = item.isConstant && item.sourceRank < 2;
-    if (!hit && item.keys.length > 0 && scanLower) {
-      const minKeyLen = item.sourceRank === 2 ? 2 : 1;
-      hit = item.keys.some((k) => {
-        const kw = k.toLowerCase();
-        return kw.length >= minKeyLen && scanLower.includes(kw);
-      });
+    const minKeyLen = item.sourceRank === 2 ? 2 : 1;
+    const directKeywordHit =
+      item.keys.length > 0 &&
+      Boolean(scanRaw) &&
+      item.keys.some((k) => matchesWorldbookKey(k, scanRaw, scanLower, minKeyLen));
+    const constantHit = item.isConstant && item.sourceRank < 2;
+    if (directKeywordHit) {
+      matched.push({ item, matchTier: 0 });
+    } else if (constantHit) {
+      matched.push({ item, matchTier: 1 });
+    } else {
+      unmatched.push(item);
     }
-    if (hit) matched.push(item);
-    else unmatched.push(item);
   }
 
-  matched.sort((a, b) => a.sourceRank - b.sourceRank || Number(a.isConstant) - Number(b.isConstant));
+  // Pass 2 (1-pass safe recursion): Sort direct hits ahead of constants before slicing 48K scan text
+  if (matched.length > 0 && unmatched.length > 0) {
+    const recursionSources = [...matched]
+      .sort((a, b) => a.matchTier - b.matchTier || a.item.sourceRank - b.item.sourceRank)
+      .map((m) => m.item);
+    const rec = collectRecursiveWorldbookMatches(recursionSources, unmatched);
+    for (const item of rec.recursiveMatched) {
+      matched.push({ item, matchTier: 2 });
+    }
+    unmatched = rec.stillUnmatched;
+  }
+
+  // All non-recursive hits (direct & constant) strictly outrank 1-hop recursive hits;
+  // within each group, preserve char > chat > global and direct > constant ordering.
+  matched.sort(
+    (a, b) =>
+      Number(a.matchTier === 2) - Number(b.matchTier === 2) ||
+      a.item.sourceRank - b.item.sourceRank ||
+      a.matchTier - b.matchTier
+  );
   unmatched.sort((a, b) => a.sourceRank - b.sourceRank);
 
   const chunks: string[] = [];
@@ -318,7 +487,7 @@ export function selectActiveWorldbookLore(
   const overflowToCatalog: NormalizedWorldbookEntry[] = [];
   let usedChars = 0;
 
-  for (const item of matched) {
+  for (const { item } of matched) {
     const block = `【${item.title}】\n${item.content}`;
     if (usedChars + block.length > maxChars) {
       const remain = maxChars - usedChars;
@@ -337,33 +506,12 @@ export function selectActiveWorldbookLore(
   }
 
   const catalogPool = [...overflowToCatalog, ...unmatched];
-  const catalogLines: string[] = [];
-  let catalogChars = 0;
-  for (const item of catalogPool) {
-    if (catalogLines.length >= maxCatalogItems) break;
-    const shownKeys = item.keys
-      .filter((k) => k.toLowerCase() !== item.title.toLowerCase())
-      .slice(0, 4);
-    const keyPart =
-      shownKeys.length > 0
-        ? `（触发词：${shownKeys.join("、")}）`
-        : item.isConstant
-          ? "（常驻）"
-          : "";
-    const line = `- ${item.title}${keyPart}`;
-    if (catalogChars + line.length + 1 > maxCatalogChars) break;
-    catalogLines.push(line);
-    catalogChars += line.length + 1;
-  }
-  const omitted = catalogPool.length - catalogLines.length;
-  if (omitted > 0) {
-    catalogLines.push(`…另有 ${omitted} 条未展开词条`);
-  }
+  const catalogText = formatWorldbookCatalog(catalogPool, maxCatalogItems, maxCatalogChars);
 
   return {
     text: chunks.join("\n\n"),
     keys: usedKeys,
-    catalogText: catalogLines.join("\n"),
+    catalogText,
     catalogCount: catalogPool.length,
   };
 }
@@ -391,7 +539,11 @@ export interface WritersRoomWorldbookFunnelResult {
   totalValidEntries: number;
 }
 
-function matchesWorldbookQuery(item: NormalizedWorldbookEntry, queryLower: string): boolean {
+function matchesWorldbookQuery(
+  item: NormalizedWorldbookEntry,
+  queryRaw: string,
+  queryLower: string
+): boolean {
   if (!queryLower) return false;
   const titleLow = item.title.toLowerCase();
   const coreTitle = titleLow
@@ -409,10 +561,7 @@ function matchesWorldbookQuery(item: NormalizedWorldbookEntry, queryLower: strin
   }
   if (item.keys.length > 0) {
     // Enforce >= 2 chars on trigger keys to prevent single-character false positives in chatty Writers' Room messages
-    return item.keys.some((k) => {
-      const kw = k.toLowerCase();
-      return kw.length >= 2 && queryLower.includes(kw);
-    });
+    return item.keys.some((k) => matchesWorldbookKey(k, queryRaw, queryLower, 2));
   }
   return false;
 }
@@ -422,7 +571,8 @@ function matchesWorldbookQuery(item: NormalizedWorldbookEntry, queryLower: strin
  * - Tier 1a: Matches current player question (highest priority)
  * - Tier 1b: Matches recent prior Writers' Room user turns (follow-up continuity without overriding topic shifts)
  * - Tier 2: Active story entries (char/chat constant or matched in recent prose; global constant stays in catalog)
- * - Tier 3: Compact catalog (title + trigger keys) for all remaining/overflow entries so Brain never hallucinates conflicts
+ *   + safe 1-pass recursive links (strictly lower priority than Tier 1 & direct Tier 2 hits)
+ * - Tier 3: Title-reserved catalog with concise previews for char/chat entries so Writers' Room aligns with Brain
  */
 export function selectWritersRoomWorldbookFunnel(
   entries: WorldbookEntryLike[],
@@ -441,9 +591,12 @@ export function selectWritersRoomWorldbookFunnel(
     };
   }
 
-  const currentLower = String(opts.currentQueryText ?? opts.queryScanText ?? "").toLowerCase();
-  const historyLower = String(opts.historyQueryText ?? "").toLowerCase();
-  const recentLower = String(opts.recentScanText || "").toLowerCase();
+  const currentRaw = String(opts.currentQueryText ?? opts.queryScanText ?? "");
+  const currentLower = currentRaw.toLowerCase();
+  const historyRaw = String(opts.historyQueryText ?? "");
+  const historyLower = historyRaw.toLowerCase();
+  const recentRaw = String(opts.recentScanText || "");
+  const recentLower = recentRaw.toLowerCase();
   const maxFullChars = Math.max(3_200, Math.round(opts.maxFullChars || 52_000));
   const maxCatalogItems = Math.max(20, Math.round(opts.maxCatalogItems || 200));
   const maxCatalogChars = Math.max(1_200, Math.round(opts.maxCatalogChars || 6_000));
@@ -451,25 +604,22 @@ export function selectWritersRoomWorldbookFunnel(
   const tier1Current: NormalizedWorldbookEntry[] = [];
   const tier1History: NormalizedWorldbookEntry[] = [];
   const tier2: NormalizedWorldbookEntry[] = [];
-  const tier3: NormalizedWorldbookEntry[] = [];
+  let tier3: NormalizedWorldbookEntry[] = [];
 
   for (const item of cleanEntries) {
-    if (matchesWorldbookQuery(item, currentLower)) {
+    if (matchesWorldbookQuery(item, currentRaw, currentLower)) {
       tier1Current.push(item);
       continue;
     }
-    if (historyLower && matchesWorldbookQuery(item, historyLower)) {
+    if (historyLower && matchesWorldbookQuery(item, historyRaw, historyLower)) {
       tier1History.push(item);
       continue;
     }
     // Global constant books stay in Tier 3 catalog unless explicitly triggered by story text or user query
     let hitStory = item.isConstant && item.sourceRank < 2;
-    if (!hitStory && recentLower && item.keys.length > 0) {
+    if (!hitStory && recentRaw && item.keys.length > 0) {
       const minKeyLen = item.sourceRank === 2 ? 2 : 1;
-      hitStory = item.keys.some((k) => {
-        const kw = k.toLowerCase();
-        return kw.length >= minKeyLen && recentLower.includes(kw);
-      });
+      hitStory = item.keys.some((k) => matchesWorldbookKey(k, recentRaw, recentLower, minKeyLen));
     }
     if (hitStory) {
       tier2.push(item);
@@ -483,9 +633,13 @@ export function selectWritersRoomWorldbookFunnel(
   tier1Current.sort(sortByPriority);
   tier1History.sort(sortByPriority);
   tier2.sort(sortByPriority);
-  tier3.sort((a, b) => a.sourceRank - b.sourceRank);
 
+  // Safe 1-pass recursion aligned with Brain (query hits prioritized ahead of story entries; never displaces Tier 1/2)
   const tier1 = [...tier1Current, ...tier1History];
+  const rec = collectRecursiveWorldbookMatches([...tier1, ...tier2], tier3);
+  const tier2Recursive = rec.recursiveMatched.sort((a, b) => a.sourceRank - b.sourceRank);
+  tier3 = rec.stillUnmatched.sort((a, b) => a.sourceRank - b.sourceRank);
+
   const queryChunks: string[] = [];
   const queryKeys: string[] = [];
   const storyChunks: string[] = [];
@@ -533,35 +687,19 @@ export function selectWritersRoomWorldbookFunnel(
       overflowToCatalog.push(item);
     }
   }
+  for (const item of tier2Recursive) {
+    if (!appendBlock(item, storyChunks, storyKeys, maxFullChars)) {
+      overflowToCatalog.push(item);
+    }
+  }
 
   const catalogPool = [...overflowToCatalog, ...tier3];
-  const catalogLines: string[] = [];
-  let catalogChars = 0;
-  for (const item of catalogPool) {
-    if (catalogLines.length >= maxCatalogItems) break;
-    const shownKeys = item.keys
-      .filter((k) => k.toLowerCase() !== item.title.toLowerCase())
-      .slice(0, 4);
-    const keyPart =
-      shownKeys.length > 0
-        ? `（触发词：${shownKeys.join("、")}）`
-        : item.isConstant
-          ? "（常驻）"
-          : "";
-    const line = `- ${item.title}${keyPart}`;
-    if (catalogChars + line.length + 1 > maxCatalogChars) break;
-    catalogLines.push(line);
-    catalogChars += line.length + 1;
-  }
-  const omitted = catalogPool.length - catalogLines.length;
-  if (omitted > 0) {
-    catalogLines.push(`…另有 ${omitted} 条未展开词条`);
-  }
+  const catalogText = formatWorldbookCatalog(catalogPool, maxCatalogItems, maxCatalogChars);
 
   return {
     queryLoreText: queryChunks.join("\n\n"),
     storyLoreText: storyChunks.join("\n\n"),
-    catalogText: catalogLines.join("\n"),
+    catalogText,
     queryKeys,
     storyKeys,
     catalogCount: catalogPool.length,
