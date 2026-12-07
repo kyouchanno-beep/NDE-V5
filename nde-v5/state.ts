@@ -173,6 +173,9 @@ export function createDefaultMicroLedger(): MicroLedger {
     nextD0Action: "auto",
     nextD0PickId: "",
     nextD0Reason: "",
+    lastControllerRenderSig: "",
+    lastControllerTitles: [],
+    lastControllerSkeleton: "",
   };
 }
 
@@ -1190,6 +1193,10 @@ export interface BrainWakeupDecision {
 export interface BrainWakeupOptions {
   isBlankOrMinimalCard?: boolean;
   assistantTurnCount?: number;
+  /** True when read-only EJS worldbook controllers switched rendered stage/route entries. */
+  controllerChanged?: boolean;
+  /** Human-readable diff describing the dynamic worldbook switch. */
+  controllerChangeReason?: string;
 }
 
 /**
@@ -1197,7 +1204,8 @@ export interface BrainWakeupOptions {
  * - Protects Turn 0 (never auto-fires on greeting card).
  * - Gives blank/minimal cards 1~2 turns of organic breathing room before auto-init.
  * - Enforces fermentation cooldown lock (default 5 turns) against anxious routine wakeups,
- *   while allowing urgent upheaval or empty-ammo replenishment (>= min(3, cooldown) turns) to wake.
+ *   while allowing urgent upheaval, dynamic worldbook stage/route switches, or empty-ammo replenishment
+ *   (>= min(3, cooldown) turns) to wake.
  * - Uses prose-loop stagnation (NEVER player message brevity!) to detect true stalls.
  */
 export function evaluateBrainWakeup(
@@ -1234,7 +1242,14 @@ export function evaluateBrainWakeup(
     return { shouldWake: true, kind: "brain_init", reason: "开局实况已落定，执行宏观开卷编排" };
   }
 
-  // 1) Urgent / upheaval signals ALWAYS pierce the cooldown lock
+  // 1) Urgent upheaval & dynamic worldbook stage/route switches ALWAYS pierce the cooldown lock
+  if (options.controllerChanged) {
+    return {
+      shouldWake: true,
+      kind: "brain_tick",
+      reason: options.controllerChangeReason || "动态世界书阶段/路线词条切换，立即唤醒总编剧同步重编",
+    };
+  }
   if (state.micro.pendingTopologyChange) {
     return {
       shouldWake: true,
@@ -1391,13 +1406,16 @@ export function buildDiagnosticReportMarkdown(params: {
       : "（暂无）";
 
   const lines: string[] = [
-    `# ❄️ NDE V5.0.9 动态故事生态引擎 · 全量诊断挑刺包`,
+    `# ❄️ NDE V5.1.0 动态故事生态引擎 · 全量诊断挑刺包`,
     ``,
     `## 一、基本信息与运行态（已自动剥离 API Key 与自定义请求头）`,
     `- **导出时间**: ${stamp}`,
     `- **角色 / 玩家**: ${charName || "未知角色"} / ${userName || "Player"}`,
     `- **聊天绑定键 / 会话后缀**: \`${state.chatBindingKey}\` / \`-${state.chatSessionId}\``,
     `- **引擎总开关**: ${state.enabled ? "已开启" : "已暂停"} | **已开卷**: ${m.initialized ? `是 (F${m.initializedAtFloor})` : "否"}`,
+    ...(micro.lastControllerTitles && micro.lastControllerTitles.length > 0
+      ? [`- **当前动态生效世界书词条**: ${micro.lastControllerTitles.join("、")}`]
+      : []),
     `- **大脑模型**: \`${apiSettings.brain.provider}\` / \`${apiSettings.brain.model || "未填"}\` (proxy=${apiSettings.brain.proxyMode || "auto"}, armor=${apiSettings.brain.antiRefusalMode || "tool_armor"}, max_tokens=${apiSettings.brain.maxTokens}, 上下文预算=${apiSettings.brainContextTokenBudget || 100000} tok)`,
     `- **核销模型**: \`${apiSettings.sync.provider}\` / \`${apiSettings.sync.model || "未填"}\` (proxy=${apiSettings.sync.proxyMode || "auto"}, armor=${apiSettings.sync.antiRefusalMode || "off"}, max_tokens=${apiSettings.sync.maxTokens})`,
     `- **调用统计**: 大脑 ${state.usage.brainCalls} 次 · 核销 ${state.usage.syncCalls} 次 · 编剧圆桌 ${state.usage.writersRoomCalls} 次（累计估算入 ~${state.usage.estimatedPromptTokens} / 出 ~${state.usage.estimatedCompletionTokens} tok）`,

@@ -60,6 +60,11 @@ import {
   stripSillyTavernComments,
 } from "./harvester";
 import { buildBrainInitPrompt, buildBrainTickPrompt, buildSyncPrompt, buildWritersRoomPrompt } from "./prompts";
+import {
+  computeTextBigramSimilarity,
+  readVarByPath,
+  resolveWorldbookControllers,
+} from "./ejs-controller";
 import { EXTENSION_SETTINGS_KEY, METADATA_STATE_KEY, NdeV5Orchestrator } from "./orchestrator";
 import { isIOSUserAgent } from "./ui";
 
@@ -2863,13 +2868,13 @@ test("V5.0.2 Fix #3, directives dirty tracking, 1M budget ceiling, and V5.3.3 pr
   );
   assert.equal(mergedApi.brainContextTokenBudget, 800_000);
 
-  // Fix #6: Verify standalone NDE-V5.0.9.json integrity & version header
-  const standalonePath = path.resolve(process.cwd(), "NDE-V5.0.9.json");
-  assert.ok(fs.existsSync(standalonePath), "NDE-V5.0.9.json must exist");
+  // Fix #6: Verify standalone NDE-V5.1.0.json integrity & version header
+  const standalonePath = path.resolve(process.cwd(), "NDE-V5.1.0.json");
+  assert.ok(fs.existsSync(standalonePath), "NDE-V5.1.0.json must exist");
   const standalone = JSON.parse(fs.readFileSync(standalonePath, "utf8"));
   assert.equal(standalone.id, "nde_v5_story_ecology_engine");
-  assert.ok(String(standalone.info).includes("NDE V5.0.9"), "Standalone info must declare NDE V5.0.9");
-  assert.ok(String(standalone.content).startsWith("/* NDE V5.0.9"), "Standalone bundle must declare NDE V5.0.9 banner");
+  assert.ok(String(standalone.info).includes("NDE V5.1.0"), "Standalone info must declare NDE V5.1.0");
+  assert.ok(String(standalone.content).startsWith("/* NDE V5.1.0"), "Standalone bundle must declare NDE V5.1.0 banner");
 });
 
 test("Anti-resurrection blocks [续写:已核销ID] case-insensitively, iOS UA helper scopes accurately, and Writers Room retract/regenerate works", async () => {
@@ -4600,8 +4605,8 @@ test("V5.0.9 Worldbook Plot Guidance: plot-controller survival, regex + 1-pass r
   const st = createDefaultState("v509_plot_wb::1");
   const initP = buildBrainInitPrompt(hCtx, st);
   const tickP = buildBrainTickPrompt(hCtx, st, "周期刷新");
-  assert.ok(initP.systemPrompt.includes("分清静态设定与剧情引导"), "Init prompt must weave worldbook plot guidance");
-  assert.ok(tickP.systemPrompt.includes("顺势编织剧情引导"), "Tick prompt must weave worldbook plot guidance");
+  assert.ok(initP.systemPrompt.includes("路线契约与剧情引导"), "Init prompt must weave worldbook route contracts and plot guidance");
+  assert.ok(tickP.systemPrompt.includes("严守路线契约并顺势编织阶段引导"), "Tick prompt must weave worldbook route contracts and stage guidance");
   assert.ok(initP.userPrompt.includes("沉船酒馆暗舱"), "Init prompt must include catalog preview");
   assert.ok(tickP.userPrompt.includes("沉船酒馆暗舱"), "Tick prompt must include catalog preview");
 
@@ -4843,4 +4848,622 @@ test("V5.0.9 Hardening: recursion priority & guards, pre-sort 48K scan, 120-entr
     "Writers' Room global catalog entries must stay compact"
   );
 });
+
+test("V5.1.0: Read-only EJS controller evaluation, dynamic priority protection, anti-jitter render-hash wakeup, and structure-aware MVU trimming", async () => {
+  // 1) Structure-aware formatMvuSnapshot: ALWAYS valid JSON, keeps top scalars & mentioned NPCs, collapses unmentioned
+  const hugeMvu = {
+    stat_data: {
+      chapter: 2,
+      route: "pure_love",
+      time: "深秋子夜",
+      npc_roster: Object.fromEntries(
+        Array.from({ length: 28 }, (_, i) => [
+          i === 7 ? "沈三爷" : `路人甲_${i}`,
+          {
+            境界: "金丹后期",
+            好感: 20 + i,
+            秘密档案: "很长的一段角色背景描述与随身物品清单".repeat(12),
+            物品栏: ["玉佩", "密信", "灵石", "旧账簿", "药瓶", "断剑", "令牌"],
+          },
+        ])
+      ),
+    },
+  };
+  const compactMvuStr = formatMvuSnapshot(hugeMvu, 1200, "今晚沈三爷派人送来了一封密信。");
+  assert.ok(compactMvuStr.length > 0 && compactMvuStr.length <= 1200, `Expected <=1200 chars, got ${compactMvuStr.length}`);
+  const parsedMvu = JSON.parse(compactMvuStr); // MUST be valid complete JSON (never mid-sliced!)
+  assert.equal(parsedMvu.stat_data.chapter, 2);
+  assert.equal(parsedMvu.stat_data.route, "pure_love");
+  assert.ok(parsedMvu.stat_data.npc_roster["沈三爷"], "Recent-prose mentioned NPC must be preserved");
+  assert.ok(
+    !compactMvuStr.includes("很长的一段角色背景描述与随身物品清单".repeat(6)),
+    "Unmentioned NPC long fields must be collapsed"
+  );
+
+  // 2) Read-only EJS controller fallback pulls `disable: true` entries via getvar + getwi,
+  //    never leaks raw <% ... %> code, and blocks non-EJS 内容指导控制器 while allowing EJS route controllers
+  const ejsWorldbook = [
+    {
+      name: "剧情控制器",
+      constant: true,
+      enabled: true,
+      __ndeBookSource: "char" as const,
+      content: `<%_ const stage = getvar('stat_data.progress.stage', { defaults: 1 }); _%>
+<%_ if (stage === 1) { _%><%- getwi(null, '阶段01_暗流初现') %><%_ } else if (stage === 2) { _%><%- getwi(null, '阶段02_决战雾港') %><%_ } _%>`,
+    },
+    {
+      name: "内容指导控制器",
+      constant: true,
+      enabled: true,
+      __ndeBookSource: "char" as const,
+      content: `<%_ const route = getvar('stat_data.route'); const aff = getvar('stat_data.affection', { defaults: 0 }); _%>
+<%_ if (route === 'pure_love') { _%><%- getwi(null, '路线_纯爱契约') %><%_ } _%>
+<%_ if (aff >= 60) { _%><%- getwi(null, '好感解锁_真心相托') %><%_ } _%>`,
+    },
+    {
+      name: "阶段01_暗流初现",
+      disable: true,
+      enabled: false,
+      __ndeBookSource: "char" as const,
+      content: "当前阶段目标：调查码头失窃案并留意沈三爷的动向。",
+    },
+    {
+      name: "阶段02_决战雾港",
+      disable: true,
+      enabled: false,
+      __ndeBookSource: "char" as const,
+      content: "当前阶段目标：潜入灯塔地窖揭露黑鸦商会真凶。",
+    },
+    {
+      name: "路线_纯爱契约",
+      disable: true,
+      enabled: false,
+      __ndeBookSource: "char" as const,
+      content: "【路线硬禁忌】严格慢热纯爱，严禁出现强制胁迫或背叛桥段。",
+    },
+    {
+      name: "好感解锁_真心相托",
+      disable: true,
+      enabled: false,
+      __ndeBookSource: "char" as const,
+      content: "好感达标解锁：角色开始向玩家透露家族旧密。",
+    },
+    {
+      name: "巨型地理百科",
+      constant: true,
+      enabled: true,
+      __ndeBookSource: "char" as const,
+      content: "雾港地理志。".repeat(300),
+    },
+  ];
+
+  // Stage 1, affection 12 -> pulls 阶段01 + 路线_纯爱契约
+  const resStage1A = await resolveWorldbookControllers(ejsWorldbook, {
+    stat_data: { progress: { stage: 1 }, route: "pure_love", affection: 12 },
+  });
+  assert.equal(resStage1A.hasControllers, true);
+  assert.deepEqual(resStage1A.activeTitles, ["路线_纯爱契约", "阶段01_暗流初现"]);
+
+  // Stage 1, affection 13 (scalar jitter below threshold 60!) -> IDENTICAL renderSig! Zero false wakeups!
+  const resStage1B = await resolveWorldbookControllers(ejsWorldbook, {
+    stat_data: { progress: { stage: 1 }, route: "pure_love", affection: 13 },
+  });
+  assert.equal(
+    resStage1B.renderSig,
+    resStage1A.renderSig,
+    "Unrelated MVU scalar jitter (affection 12 -> 13) must NOT alter controllerRenderSig"
+  );
+
+  // Stage 2 -> renderSig changes and pulls 阶段02_决战雾港
+  const resStage2 = await resolveWorldbookControllers(ejsWorldbook, {
+    stat_data: { progress: { stage: 2 }, route: "pure_love", affection: 13 },
+  });
+  assert.notEqual(resStage2.renderSig, resStage1A.renderSig, "Stage switch must change controllerRenderSig");
+  assert.deepEqual(resStage2.activeTitles, ["路线_纯爱契约", "阶段02_决战雾港"]);
+
+  // Dynamic controller entries strictly outrank huge static encyclopedia under tight maxChars budget
+  const tightDynamicWb = selectActiveWorldbookLore(resStage1A.entries, "普通开场白", 420);
+  assert.ok(tightDynamicWb.text.includes("调查码头失窃案"), "Dynamic stage blueprint must be protected under tight budget");
+  assert.ok(tightDynamicWb.text.includes("严禁出现强制胁迫"), "Dynamic route contract must be protected under tight budget");
+  assert.ok(!tightDynamicWb.text.includes("<%_"), "Raw EJS syntax must never leak into active worldbook lore");
+
+  // 3) Host EjsTemplate delegation enforces strict read-only no-op setvar (zero mutation of live vars)
+  let hostEvalCalled = false;
+  const liveVars = { stat_data: { progress: { stage: 1 }, route: "pure_love" } };
+  const hostRes = await resolveWorldbookControllers(ejsWorldbook, liveVars, {
+    prepareContext: async () => ({ existingHelper: true }),
+    evalTemplate: async (code, ctx) => {
+      hostEvalCalled = true;
+      // Attempt mutating via setvar (must be no-op) and read via getwi
+      (ctx as any).setvar("stat_data.progress.stage", 999);
+      if (code.includes("阶段01_暗流初现")) {
+        return String((ctx as any).getwi(null, "阶段01_暗流初现"));
+      }
+      return "";
+    },
+  });
+  assert.equal(hostEvalCalled, true, "Must delegate to host EjsTemplate when installed");
+  assert.equal(liveVars.stat_data.progress.stage, 1, "Live MVU variables must NEVER be mutated");
+  assert.deepEqual(hostRes.activeTitles, ["阶段01_暗流初现"]);
+
+  // 4) End-to-end Orchestrator: affection 12->13 stays inside cooldown; stage 1->2 pierces cooldown with exact diff!
+  let currentMvu = { stat_data: { progress: { stage: 1 }, route: "pure_love", affection: 12 } };
+  let brainWakeReasons: string[] = [];
+  let chatMsgs: Array<Record<string, any>> = [
+    { is_user: false, mes: "F0 开场白", swipe_id: 0 },
+    { is_user: true, mes: "F1 玩家行动" },
+    { is_user: false, mes: "F2 正文推进。", swipe_id: 0, variables: [currentMvu] },
+  ];
+
+  const orch = new NdeV5Orchestrator({
+    topWindow: {} as unknown as Window & Record<string, any>,
+    getSTContext: () => ({
+      chatId: "v510_ejs_chat",
+      name1: "玩家",
+      name2: "顾雪鸢",
+      chat: chatMsgs,
+      chatMetadata: {},
+    }),
+    getCharWorldbookNames: () => ({ primary: "雾港强剧情", additional: [] }),
+    getWorldbook: async () => ejsWorldbook,
+    fetchImpl: (async (_url: string, init?: RequestInit) => {
+      const bodyStr = String(init?.body || "");
+      const isSyncCall = bodyStr.includes("consumed_spark_ids");
+      if (isSyncCall) {
+        return new Response(
+          JSON.stringify({
+            choices: [
+              {
+                message: {
+                  content: JSON.stringify({
+                    consumed_spark_ids: [],
+                    engaged_spark_ids: [],
+                    cold_spark_ids: [],
+                    intensity: "calm",
+                    fact_line: "常规交互推进",
+                    prose_looping: false,
+                    player_shifted_topic: false,
+                    wake_brain: "no",
+                    wake_reason: "",
+                    d0_action: "auto",
+                    d0_pick_id: "",
+                    d0_reason: "",
+                  }),
+                },
+              },
+            ],
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } }
+        );
+      }
+      brainWakeReasons.push(bodyStr);
+      return new Response(
+        JSON.stringify({
+          choices: [
+            {
+              message: {
+                content: [
+                  "===【导演便签】===",
+                  "卷名：雾港暗潮",
+                  "潮汐：蓄水铺垫",
+                  "当前主调：顺着阶段蓝图展开调查",
+                  "===【后台底牌与后手】===",
+                  "黑鸦商会真凶留待后续揭晓。",
+                  "===【当期台前风向与引子】===",
+                  "场域气压：雨夜渐沉",
+                  "1. 码头老账房门口掉出一张带油墨印的货单｜适用时机：对话空档｜角色当下态度：故作镇定转移话题",
+                ].join("\n"),
+              },
+            },
+          ],
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } }
+      );
+    }) as typeof fetch,
+  });
+  orch.apiSettings.brainTriggerMode = "auto";
+  orch.apiSettings.brainCooldownTurns = 5;
+  orch.apiSettings.brain.provider = "openai";
+  orch.apiSettings.brain.baseUrl = "https://mock.local/v1";
+  orch.apiSettings.brain.apiKey = "sk-test";
+  orch.apiSettings.brain.model = "brain-model";
+  orch.apiSettings.brain.antiRefusalMode = "off";
+  orch.apiSettings.sync.provider = "openai";
+  orch.apiSettings.sync.baseUrl = "https://mock.local/v1";
+  orch.apiSettings.sync.apiKey = "sk-test";
+  orch.apiSettings.sync.model = "sync-model";
+
+  // Initial Brain run on Stage 1 (stamps Stage 1 renderSig)
+  const initOk = await orch.runBrain("brain_init", true);
+  assert.equal(initOk, true);
+  assert.equal(brainWakeReasons.length, 1);
+  assert.ok(brainWakeReasons[0].includes("阶段01_暗流初现"), "Brain init must see dynamically pulled Stage 1");
+  assert.ok(brainWakeReasons[0].includes("严禁出现强制胁迫"), "Brain init must see dynamically pulled route contract");
+
+  // Turn F4: affection 12 -> 13 (no threshold crossed!) -> Sync runs, stays inside cooldown (NO brain wakeup!)
+  currentMvu = { stat_data: { progress: { stage: 1 }, route: "pure_love", affection: 13 } };
+  chatMsgs.push(
+    { is_user: true, mes: "F3 玩家聊天" },
+    { is_user: false, mes: "F4 正常对话。", swipe_id: 0, variables: [currentMvu] }
+  );
+  await orch.runMicroSync(false);
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(brainWakeReasons.length, 1, "Scalar jitter without rendered change must NOT pierce cooldown");
+
+  // Turn F6: stage 1 -> 2 (still inside 5-turn cooldown!) -> MUST pierce cooldown immediately with exact diff!
+  currentMvu = { stat_data: { progress: { stage: 2 }, route: "pure_love", affection: 13 } };
+  chatMsgs.push(
+    { is_user: true, mes: "F5 玩家推动主线进入第二阶段" },
+    { is_user: false, mes: "F6 码头失窃案告一段落，新线索指向灯塔。", swipe_id: 0, variables: [currentMvu] }
+  );
+  await orch.runMicroSync(false);
+  await new Promise((r) => setTimeout(r, 40));
+  assert.equal(brainWakeReasons.length, 2, "Stage switch must pierce 5-turn cooldown and wake Brain immediately");
+  assert.ok(
+    brainWakeReasons[1].includes("阶段01_暗流初现 → 阶段02_决战雾港") &&
+      brainWakeReasons[1].includes("潜入灯塔地窖揭露黑鸦商会真凶"),
+    "Brain tick must receive exact stage switch diff and newly pulled Stage 2 blueprint"
+  );
+});
+
+test("V5.1.0 Hardening (10 Fixes): MVU top-level containers, numeric/inline anti-jitter, keyword EJS isolation, primitive getvar defaults, 1-arg host getwi, dedup, clean attempt sets, drift guard, stat_data optional chaining & ternary precedence", async () => {
+  // 1) MVU stat_data top-level containers (`世界/主角/人物/任务`) NEVER misclassified as entity dictionary,
+  //    even under tight budgets that trigger packObjectWithinBudget
+  const bigNpcs: Record<string, unknown> = {
+    林雪: { 好感: 85, 位置: "雾港旧码头的钟楼二层", 秘辛: "手握血月教内应名册与密室铜钥匙" },
+  };
+  for (let i = 1; i <= 18; i++) {
+    bigNpcs[`门派路人_${i}`] = {
+      好感: i,
+      状态: "闲置",
+      长背景: "一段很长很长的无关背景设定文本".repeat(6),
+    };
+  }
+  const realCardMvu = {
+    stat_data: {
+      世界: { 时间: "秋夜子时", 天气: "浓雾", 局势: "城防戒严" },
+      主角: { 境界: "筑基后期", 灵力: 88, 伤势: "轻伤" },
+      人物: bigNpcs,
+      任务: {
+        血月教调查: { 进度: "第二环", 目标: "查明钟楼接头人" },
+        杂项委托A: { 进度: "未接", 说明: "无关杂项".repeat(12) },
+        杂项委托B: { 进度: "未接", 说明: "无关杂项".repeat(12) },
+        杂项委托C: { 进度: "未接", 说明: "无关杂项".repeat(12) },
+      },
+    },
+  };
+  const snapMod = formatMvuSnapshot(realCardMvu, 1200, "主角在钟楼与林雪接头，继续追查血月教调查的真相。");
+  assert.ok(snapMod.length <= 1200 && snapMod.length > 0);
+  const parsedMod = JSON.parse(snapMod) as { stat_data: Record<string, any> };
+  assert.ok(parsedMod.stat_data.人物?.林雪, "Top-level `人物` container must NOT collapse into {…: N项}; mentioned 林雪 must survive");
+  assert.equal(parsedMod.stat_data.人物.林雪.好感, 85);
+  assert.ok(parsedMod.stat_data.任务?.血月教调查, "Top-level `任务` container must preserve mentioned 血月教调查");
+  assert.equal(parsedMod.stat_data.世界?.时间, "秋夜子时");
+
+  // Tight budget forcing packObjectWithinBudget fallback on `人物` must still keep mentioned 林雪
+  const snapTight = formatMvuSnapshot(realCardMvu, 380, "林雪在雾港钟楼等候。");
+  assert.ok(snapTight.length <= 380 && snapTight.length > 0);
+  const parsedTight = JSON.parse(snapTight) as { stat_data: Record<string, any> };
+  assert.ok(parsedTight.stat_data.世界, "Tight MVU pack must retain top-level 世界");
+  if (parsedTight.stat_data.人物) {
+    assert.ok(
+      parsedTight.stat_data.人物.林雪 || !parsedTight.stat_data.人物["…"],
+      "Tight MVU pack must prefer mentioned sub-entity 林雪 over opaque {…: N项}"
+    );
+  }
+
+  // 2) Primitive second argument to readVarByPath never throws TypeError
+  assert.equal(readVarByPath({ stat_data: {} }, "stat_data.stage", "init"), "init");
+  assert.equal(readVarByPath({ stat_data: {} }, "level", 1), 1);
+  assert.equal(readVarByPath({ stat_data: { level: 5 } }, "level", 1), 5);
+  assert.equal(readVarByPath(null, "stage", "fallback_val"), "fallback_val");
+
+  // 3) Keyword-triggered EJS entry stays keyword-only (NOT constant, NOT __ndeDynamicController, NOT in activeTitles)
+  //    + enabled: true target pulled by active constant controller is deduplicated (appears once)
+  //    + direct stat_data?.xxx optional chaining & ternary operator precedence (`a ? b || c : d`) work!
+  const sharedEntries = [
+    {
+      name: "常驻主控",
+      constant: true,
+      enabled: true,
+      __ndeBookSource: "char" as const,
+      content: [
+        "<% const st = getvar('stat_data.stage', 'act1'); %>",
+        "当前好感：<%= getvar('stat_data.affection', 10) %> · 第<%= getvar('stat_data.day', 1) %>天",
+        "<% const picked = (st === 'act1') ? (getvar('stat_data.missing') || '第一幕规则') : '第二幕规则'; %>",
+        "<%- getwi(null, picked) %>",
+      ].join("\n"),
+    },
+    {
+      name: "第一幕规则",
+      constant: false,
+      enabled: true, // enabled: true target! Must be deduplicated when pulled by active constant controller
+      keys: ["规则", "第一幕"],
+      __ndeBookSource: "char" as const,
+      content: "第一幕核心规则：在旧码头暗访账房，不可打草惊蛇。",
+    },
+    {
+      name: "路人甲档案",
+      constant: false, // Keyword-triggered EJS entry!
+      enabled: true,
+      keys: ["路人甲"],
+      __ndeBookSource: "char" as const,
+      content: "<% if (stat_data?.affection >= 50) { %>路人甲对主角死心塌地。<% } else { %>路人甲只是冷漠的码头搬运工。<% } %>",
+    },
+    {
+      name: "条件空输出控制器",
+      constant: true,
+      enabled: true,
+      __ndeBookSource: "char" as const,
+      content: "<% const ghost = getwi(null, '幽灵词条'); %><% if (false) { %><%= ghost %><% } %>",
+    },
+    {
+      name: "幽灵词条",
+      constant: false,
+      enabled: false,
+      disable: true,
+      __ndeBookSource: "char" as const,
+      content: "不应进入 activeTitles 的隐藏内容",
+    },
+  ];
+
+  const rA = await resolveWorldbookControllers(sharedEntries, {
+    stat_data: { stage: "act1", affection: 10, day: 1 },
+  });
+  const rB = await resolveWorldbookControllers(sharedEntries, {
+    stat_data: { stage: "act1", affection: 11, day: 2 },
+  });
+  // Numeric interpolation (affection 10->11, day 1->2) yields IDENTICAL renderSig!
+  assert.equal(rA.renderSig, rB.renderSig, "Numeric/time interpolation in constant controller must produce identical renderSig");
+  // Ghost title from empty-output controller must NOT leak into activeTitles
+  assert.deepEqual(rA.activeTitles, ["第一幕规则"], "Only active non-empty constant controller titles may enter activeTitles");
+  // Keyword EJS entry rendered its else-branch cleanly, kept constant: false, NOT promoted to dynamic controller
+  const kwEntry = rA.entries.find((e) => e.name === "路人甲档案");
+  assert.ok(kwEntry, "Keyword EJS entry must remain in entries");
+  assert.equal(kwEntry.constant, false, "Keyword EJS entry must remain constant: false");
+  assert.notEqual(kwEntry.__ndeDynamicController, true, "Keyword EJS entry must NOT become __ndeDynamicController");
+  assert.ok(kwEntry.content?.includes("冷漠的码头搬运工") && !kwEntry.content?.includes("死心塌地"), "Direct stat_data?.affection must evaluate cleanly");
+  // Selecting active lore without mentioning 路人甲: must NOT inject 路人甲, and 第一幕规则 must appear ONCE (not duplicated!)
+  const loreRes = selectActiveWorldbookLore(rA.entries, "主角独自走在雾港雨夜里，回想第一幕规则。", 4000, 50, 1000);
+  assert.ok(!loreRes.text.includes("路人甲"), "Unmentioned keyword EJS entry must NOT leak into active lore");
+  const ruleMatches = loreRes.text.match(/在旧码头暗访账房/g) || [];
+  assert.equal(ruleMatches.length, 1, "Enabled target pulled by constant controller must NOT be injected twice");
+  assert.ok(!loreRes.catalogText.includes("第一幕规则"), "Absorbed target must NOT leak into unmatched catalog");
+
+  // 4) Host EjsTemplate single-arg getwi('单参目标') + throwing hostEjs does NOT dirty activeTitles!
+  const hostEntries = [
+    {
+      name: "单参控制器",
+      constant: true,
+      enabled: true,
+      __ndeBookSource: "char" as const,
+      content: "<%- getwi('单参目标') %>",
+    },
+    {
+      name: "单参目标",
+      constant: false,
+      enabled: false,
+      disable: true,
+      __ndeBookSource: "char" as const,
+      content: "单参 getwi 正常命中！",
+    },
+    {
+      name: "半路抛错控制器",
+      constant: true,
+      enabled: true,
+      __ndeBookSource: "char" as const,
+      content: "<%- getwi(null, '正常回退目标') %>",
+    },
+    {
+      name: "正常回退目标",
+      constant: false,
+      enabled: false,
+      disable: true,
+      __ndeBookSource: "char" as const,
+      content: "回退求值成功",
+    },
+    {
+      name: "脏标题目标",
+      constant: false,
+      enabled: false,
+      disable: true,
+      __ndeBookSource: "char" as const,
+      content: "绝不该残留的脏标题",
+    },
+  ];
+  const rHost = await resolveWorldbookControllers(hostEntries, { stat_data: {} }, {
+    prepareContext: () => ({}),
+    evalTemplate: (code, env) => {
+      const getwi = env?.getwi as (a: unknown, b?: unknown) => string;
+      if (code.includes("单参目标")) {
+        return getwi("单参目标"); // 1-arg call!
+      }
+      // Call getwi on a phantom title then throw halfway -> must NOT dirty activeTitles before fallback runs!
+      getwi(null, "脏标题目标");
+      throw new Error("simulated mid-render crash");
+    },
+  });
+  assert.ok(rHost.activeTitles.includes("单参目标"), "Host EjsTemplate 1-arg getwi('title') must succeed");
+  assert.ok(rHost.activeTitles.includes("正常回退目标"), "Fallback after host throw must succeed");
+  assert.ok(!rHost.activeTitles.includes("脏标题目标"), "Mid-render host throw must NOT dirty activeTitles");
+
+  // 5) Bigram similarity helper differentiates small inline label tweak vs genuine inline branch switch
+  const baseCtrl =
+    "本阶段核心任务是在雾港旧码头调查黑鸦商会的私货去向，注意不要暴露主角身份，同时留意钟楼守夜人的巡逻规律与港口潮汐变化，当前天气：晴。";
+  const minorTweak =
+    "本阶段核心任务是在雾港旧码头调查黑鸦商会的私货去向，注意不要暴露主角身份，同时留意钟楼守夜人的巡逻规律与港口潮汐变化，当前天气：雨。";
+  const majorSwitch =
+    "第二幕终局阶段开启：黑鸦商会总舵已全面戒严，立即潜入灯塔地下密室销毁契约账簿并营救被扣押的证人！";
+  assert.ok(computeTextBigramSimilarity(baseCtrl, minorTweak) >= 0.75, "Minor inline word tweak must stay >= 0.75");
+  assert.ok(computeTextBigramSimilarity(baseCtrl, majorSwitch) < 0.75, "Real inline branch switch must drop < 0.75");
+
+  // 6) Orchestrator end-to-end:
+  //    - numeric interpolation & minor inline tweak do NOT pierce cooldown
+  //    - baseline drift rejection during runBrain does NOT overwrite lastControllerRenderSig (so next Sync retries!)
+  let driftMvu: Record<string, unknown> = {
+    stat_data: { stage: 1, affection: 10, weather: "晴" },
+  };
+  const driftChat: Array<{ is_user: boolean; mes: string; swipe_id?: number; variables?: unknown }> = [
+    { is_user: false, mes: "F0 开场白", swipe_id: 0, variables: [driftMvu] },
+    { is_user: true, mes: "F1 玩家行动" },
+    { is_user: false, mes: "F2 正文推进。", swipe_id: 0, variables: [driftMvu] },
+  ];
+  let brainCount = 0;
+  let simulateDriftOnNextBrain = false;
+  let orchRef!: NdeV5Orchestrator;
+  orchRef = new NdeV5Orchestrator({
+    topWindow: {} as unknown as Window & Record<string, any>,
+    getSTContext: () => ({
+      chatId: "v510_hardening_chat",
+      name1: "玩家",
+      name2: "林雪",
+      chat: driftChat,
+      chatMetadata: {},
+    }),
+    getCharWorldbookNames: () => ({ primary: "重型测试书", additional: [] }),
+    getWorldbook: async () => [
+      {
+        name: "内联状态主控",
+        constant: true,
+        enabled: true,
+        content: [
+          "<% const st = getvar('stat_data.stage', 1); %>",
+          "<% if (st === 1) { %>",
+          "第一幕核心任务是在雾港旧码头调查黑鸦商会的私货去向，注意隐匿行迹并观察钟楼巡逻规律。好感：<%= getvar('stat_data.affection', 10) %>｜天气：<%= getvar('stat_data.weather', '晴') %>",
+          "<% } else { %>",
+          "第二幕终局阶段开启：黑鸦商会总舵已全面戒严，立即潜入灯塔地下密室销毁契约账簿并营救被扣押的证人！",
+          "<% } %>",
+        ].join("\n"),
+      },
+    ],
+    fetchImpl: (async (_url: string, init?: RequestInit) => {
+      const bodyStr = String(init?.body || "");
+      const isSync = bodyStr.includes("sync-model");
+      if (isSync) {
+        return new Response(
+          JSON.stringify({
+            choices: [
+              {
+                message: {
+                  content: JSON.stringify({
+                    consumed_spark_ids: [],
+                    engaged_spark_ids: [],
+                    cold_spark_ids: [],
+                    planted_seed_ids: [],
+                    echoed_seed_ids: [],
+                    anchored_seed_ids: [],
+                    clock_ticks: [],
+                    intensity: "calm",
+                    fact_line: "平缓推进",
+                    brief_for_brain: "",
+                    prose_stagnant: false,
+                    player_shift_active: false,
+                    wake_brain: "no",
+                    wake_reason: "",
+                    d0_action: "auto",
+                    d0_pick_id: "",
+                    d0_reason: "",
+                  }),
+                },
+              },
+            ],
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } }
+        );
+      }
+      brainCount += 1;
+      if (simulateDriftOnNextBrain) {
+        simulateDriftOnNextBrain = false;
+        // Simulate a real concurrent turn + topology shift at a newer floor (F8 > baseFloor F6) while Brain was running
+        driftChat.push(
+          { is_user: true, mes: "F7 玩家在后台推演期间继续互动" },
+          { is_user: false, mes: "F8 期间发生突发场景转移。", swipe_id: 0, variables: [driftMvu] }
+        );
+        orchRef.state.micro.pendingTopologyChange = true;
+        orchRef.state.micro.topologyChangeReason = "并发场景突变";
+        orchRef.state.micro.lastSyncedFloor = 8;
+      }
+      return new Response(
+        JSON.stringify({
+          choices: [
+            {
+              message: {
+                content: [
+                  "===【导演便签】===",
+                  "卷名：雾港暗潮",
+                  "潮汐：蓄水铺垫",
+                  "当前主调：稳步调查",
+                  "===【后台底牌与后手】===",
+                  "幕后线索留待发酵。",
+                  "===【当期台前风向与引子】===",
+                  "场域气压：雾气渐浓",
+                  "1. 账房窗缝透出半盏未熄的油灯｜适用时机：夜巡空档｜角色当下态度：试探守夜人口风",
+                ].join("\n"),
+              },
+            },
+          ],
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } }
+      );
+    }) as typeof fetch,
+  });
+  orchRef.apiSettings.brainTriggerMode = "auto";
+  orchRef.apiSettings.brainCooldownTurns = 5;
+  orchRef.apiSettings.brain.provider = "openai";
+  orchRef.apiSettings.brain.baseUrl = "https://mock.local/v1";
+  orchRef.apiSettings.brain.apiKey = "sk-test";
+  orchRef.apiSettings.brain.model = "brain-model";
+  orchRef.apiSettings.brain.antiRefusalMode = "off";
+  orchRef.apiSettings.sync.provider = "openai";
+  orchRef.apiSettings.sync.baseUrl = "https://mock.local/v1";
+  orchRef.apiSettings.sync.apiKey = "sk-test";
+  orchRef.apiSettings.sync.model = "sync-model";
+
+  await orchRef.runBrain("brain_init", true);
+  assert.equal(brainCount, 1);
+  const stage1Sig = orchRef.state.micro.lastControllerRenderSig;
+  assert.ok(stage1Sig, "Brain init should record Stage 1 controllerRenderSig");
+
+  // Affection 10 -> 11 AND weather 晴 -> 雨 (high similarity >= 0.75): must NOT pierce cooldown!
+  driftMvu = { stat_data: { stage: 1, affection: 11, weather: "雨" } };
+  driftChat.push(
+    { is_user: true, mes: "F3 玩家观察码头" },
+    { is_user: false, mes: "F4 下起了小雨。", swipe_id: 0, variables: [driftMvu] }
+  );
+  await orchRef.runMicroSync(false);
+  await new Promise((r) => setTimeout(r, 25));
+  assert.equal(brainCount, 1, "Numeric interpolation + minor weather tweak must NOT pierce cooldown");
+
+  // Stage 1 -> 2 inline branch switch (similarity < 0.75), with simulated baseline drift rejection on runBrain:
+  // lastControllerRenderSig MUST remain at stage1Sig (NOT overwritten by rejected run!)
+  driftMvu = { stat_data: { stage: 2, affection: 11, weather: "雨" } };
+  driftChat.push(
+    { is_user: true, mes: "F5 进入第二幕" },
+    { is_user: false, mes: "F6 商会戒严。", swipe_id: 0, variables: [driftMvu] }
+  );
+  simulateDriftOnNextBrain = true;
+  const accepted = await orchRef.runBrain("brain_tick", true, "测试漂移拦截");
+  assert.equal(accepted, false, "Drift-guarded Brain run must return false");
+  assert.equal(
+    orchRef.state.micro.lastControllerRenderSig,
+    stage1Sig,
+    "Rejected Brain run must NOT overwrite lastControllerRenderSig"
+  );
+  // Clear simulated drift flag and push next turn F10: verify Sync STILL detects the unapplied Stage 2 switch and wakes Brain!
+  orchRef.state.micro.pendingTopologyChange = false;
+  driftChat.push(
+    { is_user: true, mes: "F9 玩家潜入灯塔" },
+    { is_user: false, mes: "F10 灯塔密室门缝微开。", swipe_id: 0, variables: [driftMvu] }
+  );
+  await orchRef.runMicroSync(false);
+  await new Promise((r) => setTimeout(r, 35));
+  assert.equal(brainCount, 3, "Next Sync must still detect unapplied inline Stage 2 branch switch and pierce cooldown");
+  assert.notEqual(
+    orchRef.state.micro.lastControllerRenderSig,
+    stage1Sig,
+    "Accepted Brain run must update lastControllerRenderSig to Stage 2"
+  );
+});
+
+
 

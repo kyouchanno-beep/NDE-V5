@@ -219,6 +219,12 @@ export interface MicroLedger {
   nextD0Action: D0ActionMode;
   nextD0PickId: string;
   nextD0Reason: string;
+  /** Deterministic render signature of active EJS worldbook controllers (pierces cooldown on stage/route switch). */
+  lastControllerRenderSig?: string;
+  /** Sorted active dynamic worldbook titles from the latest controller evaluation. */
+  lastControllerTitles?: string[];
+  /** Compact digit-normalized skeleton of rendered dynamic controllers for inline branch similarity checks. */
+  lastControllerSkeleton?: string;
 }
 
 export interface FloorCheckpoint {
@@ -304,6 +310,7 @@ export interface WorldbookEntryLike {
   excludeRecursion?: boolean;
   preventRecursion?: boolean;
   __ndeBookSource?: "char" | "chat" | "global";
+  __ndeDynamicController?: boolean;
 }
 
 export interface HarvestBudgetAllocation {
@@ -335,6 +342,12 @@ export interface HarvestedContext {
   /** Compact catalog (title + trigger keys) of remaining valid unactivated worldbook entries. */
   worldbookCatalogText?: string;
   worldbookCatalogCount?: number;
+  /** Active titles dynamically pulled/rendered by read-only EJS worldbook controllers. */
+  controllerActiveTitles?: string[];
+  /** Deterministic render signature of active EJS worldbook controllers (empty when no EJS controllers exist). */
+  controllerRenderSig?: string;
+  /** Compact digit-normalized skeleton of active dynamic controller output (for anti-jitter inline branch detection). */
+  controllerRenderSkeleton?: string;
   rawWorldbookEntries?: WorldbookEntryLike[];
   recentScanText?: string;
   budgets?: HarvestBudgetAllocation;

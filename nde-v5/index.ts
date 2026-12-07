@@ -99,6 +99,7 @@ export function bootstrapNdeV5(customHost?: Partial<RuntimeHost>): {
     eventOff: typeof eventOff === "function" ? eventOff : topW.eventOff,
     tavernEvents: typeof tavern_events !== "undefined" ? tavern_events : topW.tavern_events,
     getButtonEvent: typeof getButtonEvent === "function" ? getButtonEvent : topW.getButtonEvent,
+    ejsTemplate: topW.EjsTemplate,
     ...customHost,
   };
 

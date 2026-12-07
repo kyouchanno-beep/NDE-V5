@@ -1,5 +1,10 @@
 import { compileAdvisoryCompass, createScopedBridgePayload } from "./firewall";
 import {
+  computeTextBigramSimilarity,
+  resolveWorldbookControllers,
+  type HostEjsTemplateLike,
+} from "./ejs-controller";
+import {
   harvestContext,
   parseTagList,
   sanitizeMvuVariables,
@@ -76,6 +81,7 @@ export interface RuntimeHost {
   eventOff?: (event: string, fn: (...args: any[]) => void) => void;
   tavernEvents?: Record<string, string>;
   getButtonEvent?: (label: string) => string;
+  ejsTemplate?: HostEjsTemplateLike;
   fetchImpl?: typeof fetch;
 }
 
@@ -527,6 +533,12 @@ export class NdeV5Orchestrator {
       sanitizeMvuVariables(ctx.chatMetadata?.variables) ||
       null;
 
+    const resolvedWb = await resolveWorldbookControllers(
+      wbEntries,
+      mvuVariables,
+      this.host.ejsTemplate
+    );
+
     return harvestContext({
       chatId: identity.chatId,
       charName: String(ctx.name2 || charObj?.name || "UnknownChar"),
@@ -535,7 +547,10 @@ export class NdeV5Orchestrator {
       charPersonality: charObj?.personality || "",
       charScenario: charObj?.scenario || "",
       chat,
-      worldbookEntries: wbEntries,
+      worldbookEntries: resolvedWb.entries,
+      controllerActiveTitles: resolvedWb.activeTitles,
+      controllerRenderSig: resolvedWb.renderSig,
+      controllerRenderSkeleton: resolvedWb.renderSkeleton,
       mvuVariables,
       mvuSourceFloor,
       isChatMode,
@@ -1092,6 +1107,11 @@ export class NdeV5Orchestrator {
     this.state.micro.activatedWorldbookKeys = hCtx.activeWorldbookKeys;
     this.state.micro.mvuSnapshot = hCtx.mvuSnapshot;
     if (outcome.accepted) {
+      if (hCtx.controllerRenderSig) {
+        this.state.micro.lastControllerRenderSig = hCtx.controllerRenderSig;
+        this.state.micro.lastControllerTitles = hCtx.controllerActiveTitles || [];
+        this.state.micro.lastControllerSkeleton = hCtx.controllerRenderSkeleton || "";
+      }
       this.state = saveFloorCheckpoint(
         this.state,
         Math.max(0, hCtx.lastFloor),
@@ -1179,9 +1199,49 @@ export class NdeV5Orchestrator {
     this.state.micro.activatedWorldbookKeys = hCtx.activeWorldbookKeys;
     this.state.micro.mvuSnapshot = hCtx.mvuSnapshot;
 
+    const nextCtrlSig = hCtx.controllerRenderSig || "";
+    const nextCtrlTitles = hCtx.controllerActiveTitles || [];
+    const nextCtrlSkeleton = hCtx.controllerRenderSkeleton || "";
+    const prevCtrlSig = this.state.micro.lastControllerRenderSig || "";
+    const prevCtrlTitles = this.state.micro.lastControllerTitles || [];
+    const prevCtrlSkeleton = this.state.micro.lastControllerSkeleton || "";
+    let controllerChanged = false;
+    let controllerChangeReason = "";
+    if (nextCtrlSig && !prevCtrlSig) {
+      this.state.micro.lastControllerRenderSig = nextCtrlSig;
+      this.state.micro.lastControllerTitles = nextCtrlTitles;
+      this.state.micro.lastControllerSkeleton = nextCtrlSkeleton;
+    } else if (prevCtrlSig && nextCtrlSig && nextCtrlSig !== prevCtrlSig) {
+      const removed = prevCtrlTitles.filter((t) => !nextCtrlTitles.includes(t));
+      const added = nextCtrlTitles.filter((t) => !prevCtrlTitles.includes(t));
+      if (removed.length > 0 && added.length > 0) {
+        controllerChanged = true;
+        controllerChangeReason = `动态世界书阶段/路线切换：${removed.slice(0, 3).join("、")} → ${added.slice(0, 3).join("、")}`;
+      } else if (added.length > 0) {
+        controllerChanged = true;
+        controllerChangeReason = `动态世界书新增生效词条：${added.slice(0, 3).join("、")}`;
+      } else if (removed.length > 0) {
+        controllerChanged = true;
+        controllerChangeReason = `动态世界书移出生效词条：${removed.slice(0, 3).join("、")}`;
+      } else {
+        // Titles unchanged: only pierce cooldown when normalized skeleton similarity drops below 0.75
+        // (true inline if/else branch switch), ignoring minor inline label/status tweaks.
+        const sim =
+          prevCtrlSkeleton && nextCtrlSkeleton
+            ? computeTextBigramSimilarity(prevCtrlSkeleton, nextCtrlSkeleton)
+            : 0;
+        if (sim < 0.75) {
+          controllerChanged = true;
+          controllerChangeReason = "动态世界书控制器生效分支发生切换，唤醒总编剧同步重编";
+        }
+      }
+    }
+
     const wakeupOpts = {
       isBlankOrMinimalCard: hCtx.isBlankOrMinimalCard,
       assistantTurnCount: hCtx.assistantTurnCount,
+      controllerChanged,
+      controllerChangeReason,
     };
 
     const cb = checkCircuitBreaker(this.state, this.apiSettings.maxCallsPerMinute);

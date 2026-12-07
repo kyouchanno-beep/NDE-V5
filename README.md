@@ -20,7 +20,7 @@
 
 ### 安装脚本（可搭配任意预设）
 1. 确保酒馆已安装 **酒馆助手（Tavern Helper / JS-Slash-Runner）**。
-2. 下载根目录的 **`NDE-V5.0.9.json`**。
+2. 下载根目录的 **`NDE-V5.1.0.json`**。
 3. 在酒馆助手的「脚本库」中导入该 JSON 并启用，界面侧边/工具栏将出现 **NDE** 悬浮入口。
 
 ### 初次配置（双模型）
@@ -36,10 +36,10 @@
 # 安装依赖
 npm install
 
-# 运行完整单元测试（51 项引擎、防火墙、世界书、预算池与时光机测试）
+# 运行完整单元测试（53 项引擎、防火墙、世界书、EJS 控制器、MVU 与时光机测试）
 npx tsx --test nde-v5/engine.test.ts
 
-# 构建 NDE-V5.0.9.json
+# 构建 NDE-V5.1.0.json
 node nde-v5/build.mjs
 ```
 

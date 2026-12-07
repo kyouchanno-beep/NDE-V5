@@ -4,6 +4,7 @@ import type {
   HarvestedTurn,
   WorldbookEntryLike,
 } from "./types";
+import { stripResidualEjsTags } from "./ejs-controller";
 
 export type { HarvestBudgetAllocation, WorldbookEntryLike };
 
@@ -24,6 +25,12 @@ export interface HarvestInput {
   charScenario?: string;
   chat: RawChatMessage[];
   worldbookEntries?: WorldbookEntryLike[];
+  /** Optional titles dynamically pulled/rendered by read-only EJS worldbook controllers. */
+  controllerActiveTitles?: string[];
+  /** Optional deterministic render signature of active EJS worldbook controllers. */
+  controllerRenderSig?: string;
+  /** Optional compact digit-normalized skeleton of active dynamic controllers. */
+  controllerRenderSkeleton?: string;
   mvuVariables?: unknown;
   /** Optional floor index where mvuVariables originated (for staleness awareness). */
   mvuSourceFloor?: number | null;
@@ -230,6 +237,7 @@ interface NormalizedWorldbookEntry {
   sourceRank: number;
   preventIncoming: boolean;
   preventOutgoing: boolean;
+  isDynamicController: boolean;
 }
 
 const WORLDBOOK_REGEX_KEY_RE = /^\/(.+)\/([gimsuy]*)$/;
@@ -378,10 +386,11 @@ function normalizeWorldbookEntries(entries: WorldbookEntryLike[]): NormalizedWor
 
   for (const e of entries) {
     if (!e || e.enabled === false || e.disable === true) continue;
-    const content = stripSillyTavernComments(String(e.content || ""));
+    const isDynamicController = Boolean(e.__ndeDynamicController);
+    const content = stripResidualEjsTags(stripSillyTavernComments(String(e.content || "")));
     if (!content) continue;
     const title = String(e.name || e.comment || "未命名词条").trim();
-    if (WORLDBOOK_NOISE_TITLE_RE.test(title)) continue;
+    if (!isDynamicController && WORLDBOOK_NOISE_TITLE_RE.test(title)) continue;
     if (WORLDBOOK_ACU_CONTENT_RE.test(content)) continue;
     if (e.__ndeBookSource === "global") {
       if (
@@ -411,7 +420,16 @@ function normalizeWorldbookEntries(entries: WorldbookEntryLike[]): NormalizedWor
     const sourceRank = e.__ndeBookSource === "global" ? 2 : e.__ndeBookSource === "chat" ? 1 : 0;
     const preventIncoming = Boolean(e.recursion?.prevent_incoming || e.excludeRecursion);
     const preventOutgoing = Boolean(e.recursion?.prevent_outgoing || e.preventRecursion);
-    out.push({ title, content, isConstant, keys, sourceRank, preventIncoming, preventOutgoing });
+    out.push({
+      title,
+      content,
+      isConstant,
+      keys,
+      sourceRank,
+      preventIncoming,
+      preventOutgoing,
+      isDynamicController,
+    });
   }
   return out;
 }
@@ -419,12 +437,13 @@ function normalizeWorldbookEntries(entries: WorldbookEntryLike[]): NormalizedWor
 /**
  * Incremental & Budgeted Worldbook Harvester:
  * - Includes character & chat constant entries (excluding noise/MVU/ACU auto-summaries).
+ * - Dynamically resolved EJS controller entries (`matchTier: -1`) receive top budget protection.
  * - Global worldbooks (`sourceRank === 2`) NEVER auto-inject via `constant: true` to avoid flooding
  *   Brain prompts with unrelated global style guides / utility books; global entries only activate
  *   when a real >=2-char keyword or regex matches harvested story text.
  * - Supports SillyTavern regex keys (`/pattern/flags`) and 1-pass safe recursive activation
  *   (honors prevent_incoming/prevent_outgoing, skips global books, enforces >=2-char keys, and
- *   always ranks recursive matches below all direct & constant hits).
+ *   always ranks recursive matches below all dynamic, direct & constant hits).
  * - Formats unmatched catalog with title-reserved zero-starvation previews for char/chat entries.
  */
 export function selectActiveWorldbookLore(
@@ -443,8 +462,12 @@ export function selectActiveWorldbookLore(
   const matched: Array<{ item: NormalizedWorldbookEntry; matchTier: number }> = [];
   let unmatched: NormalizedWorldbookEntry[] = [];
 
-  // Pass 1: Direct keyword / regex match against recent prose + constant char/chat entries
+  // Pass 1: Dynamic controller entries (-1) + direct keyword/regex (0) + constant char/chat (1)
   for (const item of cleanEntries) {
+    if (item.isDynamicController) {
+      matched.push({ item, matchTier: -1 });
+      continue;
+    }
     const minKeyLen = item.sourceRank === 2 ? 2 : 1;
     const directKeywordHit =
       item.keys.length > 0 &&
@@ -460,7 +483,7 @@ export function selectActiveWorldbookLore(
     }
   }
 
-  // Pass 2 (1-pass safe recursion): Sort direct hits ahead of constants before slicing 48K scan text
+  // Pass 2 (1-pass safe recursion): Sort dynamic & direct hits ahead of constants before slicing 48K scan text
   if (matched.length > 0 && unmatched.length > 0) {
     const recursionSources = [...matched]
       .sort((a, b) => a.matchTier - b.matchTier || a.item.sourceRank - b.item.sourceRank)
@@ -472,10 +495,11 @@ export function selectActiveWorldbookLore(
     unmatched = rec.stillUnmatched;
   }
 
-  // All non-recursive hits (direct & constant) strictly outrank 1-hop recursive hits;
-  // within each group, preserve char > chat > global and direct > constant ordering.
+  // Dynamic controller entries (-1) ALWAYS come first; all non-recursive hits strictly outrank
+  // 1-hop recursive hits (2); within each group, preserve char > chat > global and direct > constant.
   matched.sort(
     (a, b) =>
+      Number(b.matchTier === -1) - Number(a.matchTier === -1) ||
       Number(a.matchTier === 2) - Number(b.matchTier === 2) ||
       a.item.sourceRank - b.item.sourceRank ||
       a.matchTier - b.matchTier
@@ -629,7 +653,9 @@ export function selectWritersRoomWorldbookFunnel(
   }
 
   const sortByPriority = (a: NormalizedWorldbookEntry, b: NormalizedWorldbookEntry) =>
-    a.sourceRank - b.sourceRank || Number(a.isConstant) - Number(b.isConstant);
+    Number(b.isDynamicController) - Number(a.isDynamicController) ||
+    a.sourceRank - b.sourceRank ||
+    Number(a.isConstant) - Number(b.isConstant);
   tier1Current.sort(sortByPriority);
   tier1History.sort(sortByPriority);
   tier2.sort(sortByPriority);
@@ -788,13 +814,268 @@ function stripPollutedEntries(
   return Object.keys(out).length > 0 ? out : null;
 }
 
-export function formatMvuSnapshot(mvuVariables: unknown, maxChars = 4_000): string {
+function isPlainObject(v: unknown): v is Record<string, unknown> {
+  return Boolean(v) && typeof v === "object" && !Array.isArray(v);
+}
+
+function hasDirectScalar(obj: Record<string, unknown>): boolean {
+  for (const v of Object.values(obj)) {
+    if (typeof v === "string" || typeof v === "number" || typeof v === "boolean") {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Identifies an entity dictionary (e.g. `人物: { 林雪: {好感: 60}, 柳青: {好感: 20}, ... }`)
+ * while refusing to misclassify top-level containers of nested dictionaries (e.g. `stat_data: { 世界, 主角, 人物, 任务 }`).
+ */
+function isEntityDictionary(obj: Record<string, unknown>): boolean {
+  const entries = Object.entries(obj);
+  if (entries.length < 3) return false;
+  let objCount = 0;
+  let scalarBearingCount = 0;
+  for (const [, v] of entries) {
+    if (isPlainObject(v)) {
+      objCount += 1;
+      if (hasDirectScalar(v)) scalarBearingCount += 1;
+    }
+  }
+  return (
+    objCount >= 3 &&
+    objCount / entries.length >= 0.6 &&
+    scalarBearingCount >= Math.ceil(objCount * 0.5)
+  );
+}
+
+function trimStringLeaf(v: string, maxLen: number): string {
+  return v.length > maxLen ? v.slice(0, maxLen - 1) + "…" : v;
+}
+
+function summarizeRecordScalars(obj: Record<string, unknown>, maxFields = 4, strCap = 60): Record<string, unknown> {
+  const summary: Record<string, unknown> = {};
+  let count = 0;
+  for (const [k, v] of Object.entries(obj)) {
+    if (count >= maxFields) break;
+    if (typeof v === "number" || typeof v === "boolean") {
+      summary[k] = v;
+      count += 1;
+    } else if (typeof v === "string") {
+      summary[k] = trimStringLeaf(v, strCap);
+      count += 1;
+    }
+  }
+  if (count === 0) {
+    summary["…"] = `${Object.keys(obj).length}项`;
+  }
+  return summary;
+}
+
+/**
+ * Nested-aware compaction fallback: if `obj` contains nested entity objects (like `人物` or `任务`),
+ * preserves prose-mentioned sub-entries (or top sub-entries) summarized to scalars instead of collapsing
+ * the entire container into an opaque `{"…":"N项"}`.
+ */
+function compactFallbackObject(
+  obj: Record<string, unknown>,
+  recentLower: string,
+  maxFields = 4,
+  strCap = 50,
+  maxNestedKept = 4
+): Record<string, unknown> {
+  const entries = Object.entries(obj);
+  const plainSubEntries = entries.filter(([, v]) => isPlainObject(v)) as Array<[string, Record<string, unknown>]>;
+
+  if (plainSubEntries.length > 0 && (!hasDirectScalar(obj) || isEntityDictionary(obj))) {
+    const mentioned: Array<[string, Record<string, unknown>]> = [];
+    const unmentioned: Array<[string, Record<string, unknown>]> = [];
+    for (const pair of plainSubEntries) {
+      const kLow = pair[0].toLowerCase();
+      if (kLow.length >= 2 && recentLower && recentLower.includes(kLow)) {
+        mentioned.push(pair);
+      } else {
+        unmentioned.push(pair);
+      }
+    }
+    const out: Record<string, unknown> = {};
+    // Preserve any direct scalars on the container first (up to 2)
+    let scalarAdded = 0;
+    for (const [k, v] of entries) {
+      if (scalarAdded >= 2) break;
+      if (typeof v === "number" || typeof v === "boolean") {
+        out[k] = v;
+        scalarAdded += 1;
+      } else if (typeof v === "string") {
+        out[k] = trimStringLeaf(v, strCap);
+        scalarAdded += 1;
+      }
+    }
+    const chosen = [
+      ...mentioned.slice(0, maxNestedKept),
+      ...unmentioned.slice(0, Math.max(0, maxNestedKept - mentioned.length)),
+    ];
+    for (const [k, v] of chosen) {
+      out[k] = summarizeRecordScalars(v, Math.max(2, maxFields - 1), strCap);
+    }
+    const omitted = plainSubEntries.length - chosen.length;
+    if (omitted > 0) {
+      out["…其余"] = `${omitted}项`;
+    }
+    if (Object.keys(out).length > 0) return out;
+  }
+
+  return summarizeRecordScalars(obj, maxFields, strCap);
+}
+
+function compactMvuTree(
+  val: unknown,
+  recentLower: string,
+  depth: number,
+  aggressive: boolean
+): unknown {
+  if (typeof val === "string") {
+    return trimStringLeaf(val, aggressive ? 80 : 160);
+  }
+  if (val === null || val === undefined || typeof val !== "object") {
+    return val;
+  }
+  if (Array.isArray(val)) {
+    const cap = aggressive ? 5 : 12;
+    const sliced = val
+      .slice(0, cap)
+      .map((item) => compactMvuTree(item, recentLower, depth + 1, aggressive));
+    if (val.length > cap) sliced.push(`…(+${val.length - cap})`);
+    return sliced;
+  }
+  const obj = val as Record<string, unknown>;
+  if (depth >= (aggressive ? 2 : 3)) {
+    return compactFallbackObject(obj, recentLower, aggressive ? 3 : 5, aggressive ? 40 : 80, aggressive ? 3 : 6);
+  }
+
+  // Only treat depth >= 1 objects as entity dictionaries so top-level `stat_data` containers
+  // (`世界 / 主角 / 人物 / 任务`) are NEVER misclassified and collapsed before recursing into them!
+  if (depth >= 1 && isEntityDictionary(obj)) {
+    const out: Record<string, unknown> = {};
+    const mentioned: Array<[string, unknown]> = [];
+    const unmentioned: Array<[string, unknown]> = [];
+    for (const pair of Object.entries(obj)) {
+      const kLow = pair[0].toLowerCase();
+      if (kLow.length >= 2 && recentLower && recentLower.includes(kLow)) {
+        mentioned.push(pair);
+      } else {
+        unmentioned.push(pair);
+      }
+    }
+    for (const [k, v] of mentioned) {
+      out[k] = compactMvuTree(v, recentLower, depth + 1, aggressive);
+    }
+    const maxCollapsed = aggressive ? 6 : 16;
+    for (const [k, v] of unmentioned.slice(0, maxCollapsed)) {
+      out[k] = isPlainObject(v)
+        ? compactFallbackObject(v, recentLower, aggressive ? 2 : 4, aggressive ? 36 : 60, aggressive ? 2 : 4)
+        : compactMvuTree(v, recentLower, depth + 1, true);
+    }
+    if (unmentioned.length > maxCollapsed) {
+      out["…其余未出场"] = `${unmentioned.length - maxCollapsed}项`;
+    }
+    return out;
+  }
+
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(obj)) {
+    out[k] = compactMvuTree(v, recentLower, depth + 1, aggressive);
+  }
+  return out;
+}
+
+function packObjectWithinBudget(
+  obj: Record<string, unknown>,
+  maxChars: number,
+  recentLower: string,
+  wrapKey?: string
+): string {
+  const serialize = (data: Record<string, unknown>) =>
+    JSON.stringify(wrapKey ? { [wrapKey]: data } : data);
+
+  // Order keys: top-level primitives first, then small/mentioned objects, then large dictionaries
+  const entries = Object.entries(obj).sort(([ka, va], [kb, vb]) => {
+    const score = (k: string, v: unknown) => {
+      if (!isPlainObject(v) && !Array.isArray(v)) return 0;
+      const mentioned = k.length >= 2 && recentLower && recentLower.includes(k.toLowerCase());
+      if (isPlainObject(v) && !isEntityDictionary(v)) return mentioned ? 1 : 2;
+      return mentioned ? 3 : 4;
+    };
+    return score(ka, va) - score(kb, vb);
+  });
+
+  const packed: Record<string, unknown> = {};
+  let omitted = 0;
+  for (const [k, v] of entries) {
+    packed[k] = v;
+    if (serialize(packed).length <= maxChars) continue;
+    // Try nested-aware compaction (preserves prose-mentioned sub-entities inside dictionaries like `人物`/`任务`)
+    if (isPlainObject(v)) {
+      packed[k] = compactFallbackObject(v, recentLower, 3, 40, 4);
+      if (serialize(packed).length <= maxChars) continue;
+      packed[k] = compactFallbackObject(v, recentLower, 2, 28, 2);
+      if (serialize(packed).length <= maxChars) continue;
+    }
+    delete packed[k];
+    omitted += 1;
+  }
+  if (omitted > 0) {
+    packed["…省略字段"] = omitted;
+    while (serialize(packed).length > maxChars) {
+      const keys = Object.keys(packed).filter((k) => k !== "…省略字段");
+      if (keys.length === 0) {
+        delete packed["…省略字段"];
+        break;
+      }
+      delete packed[keys[keys.length - 1]];
+      packed["…省略字段"] = Number(packed["…省略字段"] || 0) + 1;
+    }
+  }
+  const finalStr = serialize(packed);
+  return finalStr.length <= maxChars ? finalStr : "";
+}
+
+/**
+ * Structure-aware MVU snapshot serializer:
+ * - Fast-path returns full sanitized JSON unchanged when within `maxChars`.
+ * - When over budget, preserves top-level scalars/stage/route objects & recent-prose-mentioned entities,
+ *   collapsing unmentioned large dictionaries so the output is ALWAYS valid, complete JSON (never mid-sliced).
+ */
+export function formatMvuSnapshot(
+  mvuVariables: unknown,
+  maxChars = 4_000,
+  recentScanText = ""
+): string {
   const cleaned = sanitizeMvuVariables(mvuVariables);
   if (!cleaned) return "";
   try {
     const raw = JSON.stringify(cleaned);
     if (!raw || raw === "{}" || raw === "[]") return "";
-    return raw.length > maxChars ? raw.slice(0, maxChars) + "…" : raw;
+    if (raw.length <= maxChars) return raw;
+
+    const recentLower = String(recentScanText || "").toLowerCase();
+    const isStatWrapped =
+      Object.keys(cleaned).length === 1 && isPlainObject(cleaned.stat_data);
+    const rootObj = (isStatWrapped ? cleaned.stat_data : cleaned) as Record<string, unknown>;
+    const wrapKey = isStatWrapped ? "stat_data" : undefined;
+
+    // Pass 1: Moderate structure-aware compaction (keep mentioned entities intact, collapse unmentioned)
+    const pass1 = compactMvuTree(rootObj, recentLower, 0, false) as Record<string, unknown>;
+    const s1 = JSON.stringify(wrapKey ? { [wrapKey]: pass1 } : pass1);
+    if (s1.length <= maxChars) return s1;
+
+    // Pass 2: Aggressive compaction
+    const pass2 = compactMvuTree(rootObj, recentLower, 0, true) as Record<string, unknown>;
+    const s2 = JSON.stringify(wrapKey ? { [wrapKey]: pass2 } : pass2);
+    if (s2.length <= maxChars) return s2;
+
+    // Pass 3: Greedy top-level packing guaranteeing valid complete JSON within maxChars
+    return packObjectWithinBudget(pass2, maxChars, recentLower, wrapKey);
   } catch {
     return "";
   }
@@ -912,7 +1193,6 @@ export function harvestContext(input: HarvestInput): HarvestedContext {
     cleanScen ? `【开局情境】\n${cleanScen}` : "",
   ].filter(Boolean);
   const charCardBio = bioParts.join("\n\n").slice(0, budgets.charBioChars);
-  const mvuSnapshot = formatMvuSnapshot(input.mvuVariables, budgets.mvuChars);
 
   let historicalSummaries = extractHistoricalSummaries(
     chat,
@@ -921,12 +1201,13 @@ export function harvestContext(input: HarvestInput): HarvestedContext {
     proseOpts
   );
 
-  // Scan ALL candidate recent turns + historical summaries so worldbook triggers stay 100% accurate
+  // Scan ALL candidate recent turns + historical summaries so worldbook triggers & MVU entity selection stay accurate
   const scanParts = [
     ...historicalSummaries.slice(-12).map((h) => h.summary),
     ...candidateRecentTurns.map((t) => `${t.summary}\n${t.proseExcerpt}`),
   ];
   const recentScanText = scanParts.join("\n");
+  const mvuSnapshot = formatMvuSnapshot(input.mvuVariables, budgets.mvuChars, recentScanText);
 
   const unusedBioChars = Math.max(0, budgets.charBioChars - charCardBio.length);
   const wbCatalogBudget = Math.max(3_000, Math.round(budgets.totalChars * 0.06));
@@ -1047,6 +1328,9 @@ export function harvestContext(input: HarvestInput): HarvestedContext {
     activeWorldbookKeys: wb.keys,
     worldbookCatalogText: wb.catalogText,
     worldbookCatalogCount: wb.catalogCount,
+    controllerActiveTitles: Array.isArray(input.controllerActiveTitles) ? input.controllerActiveTitles : [],
+    controllerRenderSig: String(input.controllerRenderSig || ""),
+    controllerRenderSkeleton: String(input.controllerRenderSkeleton || ""),
     rawWorldbookEntries: Array.isArray(input.worldbookEntries) ? input.worldbookEntries : [],
     recentScanText,
     budgets,
