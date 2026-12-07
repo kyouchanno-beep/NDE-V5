@@ -31,6 +31,12 @@ export interface HarvestInput {
   controllerRenderSig?: string;
   /** Optional compact digit-normalized skeleton of active dynamic controllers. */
   controllerRenderSkeleton?: string;
+  /** Optional read-only external memory bridge payload (Brain & Writers' Room only). */
+  externalMemorySources?: string[];
+  externalMemoryChronicle?: string;
+  externalMemoryLedger?: string;
+  externalMemoryReplacesSummaries?: boolean;
+  externalMemoryBeforeFloor?: number;
   mvuVariables?: unknown;
   /** Optional floor index where mvuVariables originated (for staleness awareness). */
   mvuSourceFloor?: number | null;
@@ -1194,12 +1200,30 @@ export function harvestContext(input: HarvestInput): HarvestedContext {
   ].filter(Boolean);
   const charCardBio = bioParts.join("\n\n").slice(0, budgets.charBioChars);
 
-  let historicalSummaries = extractHistoricalSummaries(
-    chat,
-    startIdx,
-    budgets.historicalSummariesChars,
-    proseOpts
+  const externalMemorySources = Array.isArray(input.externalMemorySources)
+    ? input.externalMemorySources.filter(Boolean)
+    : [];
+  const externalMemoryChronicle = String(input.externalMemoryChronicle || "").trim();
+  const externalMemoryLedger = String(input.externalMemoryLedger || "").trim();
+  const externalMemoryReplacesSummaries = Boolean(
+    input.externalMemoryReplacesSummaries && externalMemoryChronicle
   );
+  const externalMemoryBeforeFloor = externalMemoryChronicle
+    ? typeof input.externalMemoryBeforeFloor === "number"
+      ? input.externalMemoryBeforeFloor
+      : startIdx
+    : undefined;
+
+  // When an external multi-layer chronicle (e.g. ST-BaiBai-Book) reliably covers earlier floors,
+  // skip duplicating raw per-floor `<summary>` lines to save Brain tokens and avoid double-feeding.
+  let historicalSummaries = externalMemoryReplacesSummaries
+    ? []
+    : extractHistoricalSummaries(
+        chat,
+        startIdx,
+        budgets.historicalSummariesChars,
+        proseOpts
+      );
 
   // Scan ALL candidate recent turns + historical summaries so worldbook triggers & MVU entity selection stay accurate
   const scanParts = [
@@ -1231,7 +1255,9 @@ export function harvestContext(input: HarvestInput): HarvestedContext {
     charCardBio.length +
     wb.text.length +
     (wb.catalogText ? wb.catalogText.length : 0) +
-    mvuSnapshot.length;
+    mvuSnapshot.length +
+    externalMemoryChronicle.length +
+    externalMemoryLedger.length;
   const remainingForStory = Math.max(0, budgets.totalChars - usedStaticChars);
 
   const measureTurnChars = (t: HarvestedTurn) => t.proseExcerpt.length + t.summary.length + 24;
@@ -1271,13 +1297,16 @@ export function harvestContext(input: HarvestInput): HarvestedContext {
         budgets.historicalSummariesChars,
         Math.max(3_000, remainingForStory - usedRecent)
       );
-      historicalSummaries = extractHistoricalSummaries(
+      const demoted = extractHistoricalSummaries(
         chat,
         newRecentStartFloor,
         historyBudgetAfterProse,
         proseOpts,
         startIdx
       );
+      historicalSummaries = externalMemoryReplacesSummaries
+        ? demoted.filter((h) => h.floor >= startIdx)
+        : demoted;
     } else if (earlyHistoryChars > Math.max(3_000, remainingForStory - rawRecentTotalChars)) {
       // Recent turns already fit, only trim historical chronicle to stay inside total budget
       const historyBudgetAfterProse = Math.min(
@@ -1331,6 +1360,11 @@ export function harvestContext(input: HarvestInput): HarvestedContext {
     controllerActiveTitles: Array.isArray(input.controllerActiveTitles) ? input.controllerActiveTitles : [],
     controllerRenderSig: String(input.controllerRenderSig || ""),
     controllerRenderSkeleton: String(input.controllerRenderSkeleton || ""),
+    externalMemorySources,
+    externalMemoryChronicle,
+    externalMemoryLedger,
+    externalMemoryReplacesSummaries,
+    externalMemoryBeforeFloor,
     rawWorldbookEntries: Array.isArray(input.worldbookEntries) ? input.worldbookEntries : [],
     recentScanText,
     budgets,

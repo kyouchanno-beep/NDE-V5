@@ -4779,6 +4779,17 @@ export class NdeV5PanelUI {
               <button type="button" class="nde5-seg-opt ${cfg.injectRole === "user" ? "nde5-seg-opt-active" : ""}" data-pick-role="user">user</button>
             </div>
           </div>
+
+          <div class="nde5-pref-row">
+            <div class="nde5-pref-meta">
+              <div class="nde5-pref-title">外部记忆只读桥接</div>
+              <div class="nde5-pref-desc">自动只读探测柏宝书、龙血玄黄(ACU)或酒馆内置摘要，仅喂给总编剧与圆桌防长程失忆（不喂场记，零写副作用）</div>
+            </div>
+            <div class="nde5-seg-track">
+              <button type="button" class="nde5-seg-opt ${cfg.externalMemoryBridge !== false ? "nde5-seg-opt-active" : ""}" data-pick-extmem="on">自动探测</button>
+              <button type="button" class="nde5-seg-opt ${cfg.externalMemoryBridge === false ? "nde5-seg-opt-active" : ""}" data-pick-extmem="off">关闭</button>
+            </div>
+          </div>
         </section>
 
         <div class="nde5-grid-2">
@@ -5102,6 +5113,14 @@ export class NdeV5PanelUI {
         const role = btn.getAttribute("data-pick-role") === "user" ? "user" : "system";
         this.readApiForm(panel);
         this.orch.updateApiSettings({ ...this.orch.apiSettings, injectRole: role });
+      });
+    });
+
+    panel.querySelectorAll<HTMLButtonElement>("[data-pick-extmem]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const enabled = btn.getAttribute("data-pick-extmem") !== "off";
+        this.readApiForm(panel);
+        this.orch.updateApiSettings({ ...this.orch.apiSettings, externalMemoryBridge: enabled });
       });
     });
 

@@ -66,6 +66,7 @@ import {
   resolveWorldbookControllers,
 } from "./ejs-controller";
 import { EXTENSION_SETTINGS_KEY, METADATA_STATE_KEY, NdeV5Orchestrator } from "./orchestrator";
+import { harvestExternalMemory } from "./external-memory";
 import { isIOSUserAgent } from "./ui";
 
 test("Firewall physically isolates secret_truth and caps sparks to max 2", () => {
@@ -2868,13 +2869,13 @@ test("V5.0.2 Fix #3, directives dirty tracking, 1M budget ceiling, and V5.3.3 pr
   );
   assert.equal(mergedApi.brainContextTokenBudget, 800_000);
 
-  // Fix #6: Verify standalone NDE-V5.1.0.json integrity & version header
-  const standalonePath = path.resolve(process.cwd(), "NDE-V5.1.0.json");
-  assert.ok(fs.existsSync(standalonePath), "NDE-V5.1.0.json must exist");
+  // Fix #6: Verify standalone NDE-V5.1.1.json integrity & version header
+  const standalonePath = path.resolve(process.cwd(), "NDE-V5.1.1.json");
+  assert.ok(fs.existsSync(standalonePath), "NDE-V5.1.1.json must exist");
   const standalone = JSON.parse(fs.readFileSync(standalonePath, "utf8"));
   assert.equal(standalone.id, "nde_v5_story_ecology_engine");
-  assert.ok(String(standalone.info).includes("NDE V5.1.0"), "Standalone info must declare NDE V5.1.0");
-  assert.ok(String(standalone.content).startsWith("/* NDE V5.1.0"), "Standalone bundle must declare NDE V5.1.0 banner");
+  assert.ok(String(standalone.info).includes("NDE V5.1.1"), "Standalone info must declare NDE V5.1.1");
+  assert.ok(String(standalone.content).startsWith("/* NDE V5.1.1"), "Standalone bundle must declare NDE V5.1.1 banner");
 });
 
 test("Anti-resurrection blocks [续写:已核销ID] case-insensitively, iOS UA helper scopes accurately, and Writers Room retract/regenerate works", async () => {
@@ -5464,6 +5465,715 @@ test("V5.1.0 Hardening (10 Fixes): MVU top-level containers, numeric/inline anti
     "Accepted Brain run must update lastControllerRenderSig to Stage 2"
   );
 });
+
+test("V5.1.1 External Memory Bridge: reads ST-BaiBai-Book, ACU, and native Summarize into Brain/WritersRoom only while keeping Sync and @D0 physically isolated", async () => {
+  // 1) ST-BaiBai-Book: getHistory({ before }) + getSnapshot() with NPC awareness/deception, active plans, and prose-mentioned priority
+  let capturedBefore: number | null = null;
+  const mockBaiBaiWindow = {
+    STBaiBaiBook: {
+      getHistory: (opts?: { before?: number }) => {
+        capturedBefore = typeof opts?.before === "number" ? opts.before : null;
+        return {
+          text: "[第1-40楼合卷] 主角在雾港与林雪立下灯塔密约，并瞒着她收起了半枚残印。\n[第41-80楼合卷] 商船封港后两人借宿旧药铺。",
+          coverage: { covered: 80, missing: 0 },
+        };
+      },
+      getSnapshot: () => ({
+        timeline: { currentTime: "冬月初九 子时", location: "雾港旧药铺二楼" },
+        plans: [
+          { title: "查清雾港灯塔暗账", status: "active", detail: "约定满月前潜入灯塔顶层" },
+          { title: "旧码头交接货单", status: "completed", detail: "已完结旧账" },
+        ],
+        npcs: {
+          "路人甲": { relation: "点头之交", knows: ["城南粮价上涨"] },
+          "路人乙": { relation: "陌生人", knows: ["昨天刚下雪"] },
+          "林雪": {
+            relation: "半信半疑的同行者",
+            knows: ["主角曾去过旧码头"],
+            deceptions: ["误以为残印已被海盗抢走"],
+          },
+        },
+        items: [{ name: "半枚青铜残印", note: "藏在暗袋中" }],
+      }),
+    },
+  };
+
+  const bbSnap = await harvestExternalMemory({
+    topWindow: mockBaiBaiWindow,
+    stContext: {},
+    beforeFloor: 84,
+    recentScanText: "林雪把灯芯挑亮，低声询问旧码头的货单。",
+    maxChronicleChars: 2400,
+    maxLedgerChars: 2400,
+    enabled: true,
+  });
+
+  assert.equal(capturedBefore, 84, "getHistory must receive exact beforeFloor boundary");
+  assert.deepEqual(bbSnap.sources, ["柏宝书"]);
+  assert.equal(bbSnap.replacesEarlySummaries, true);
+  assert.ok(bbSnap.chronicleText.includes("灯塔密约"));
+  assert.ok(bbSnap.ledgerText.includes("冬月初九"));
+  assert.ok(bbSnap.ledgerText.includes("查清雾港灯塔暗账"));
+  assert.equal(bbSnap.ledgerText.includes("旧码头交接货单"), false, "Completed plans must be filtered out");
+  assert.ok(bbSnap.ledgerText.includes("林雪"), "Prose-mentioned NPC must be retained");
+  assert.ok(bbSnap.ledgerText.includes("误以为残印已被海盗抢走"), "NPC deception/awareness blindspot must be preserved");
+  assert.ok(
+    bbSnap.ledgerText.indexOf("林雪") < bbSnap.ledgerText.indexOf("路人甲"),
+    "Prose-mentioned NPC must sort ahead of unmentioned background NPCs"
+  );
+
+  // Verify harvester skips redundant early <summary> tags when externalMemoryReplacesSummaries is true
+  const longChat = Array.from({ length: 18 }, (_, idx) => ({
+    is_user: idx % 2 === 0,
+    mes:
+      idx % 2 === 0
+        ? `玩家行动 #${idx}`
+        : `<summary>早年重复摘要_${idx}</summary>这是第 ${idx} 楼的正文内容，林雪在灯下整理药草。`,
+  }));
+  const harvestedWithExt = harvestContext({
+    chatId: "ext_mem_harvest_test",
+    charName: "林雪",
+    userName: "玩家",
+    chat: longChat,
+    contextTokenBudget: 64_000,
+    externalMemorySources: bbSnap.sources,
+    externalMemoryChronicle: bbSnap.chronicleText,
+    externalMemoryLedger: bbSnap.ledgerText,
+    externalMemoryReplacesSummaries: bbSnap.replacesEarlySummaries,
+  });
+  assert.equal(
+    harvestedWithExt.historicalSummaries.some((h) => h.summary.includes("早年重复摘要_1")),
+    false,
+    "Early <summary> covered by external multi-layer chronicle must not be duplicated"
+  );
+  assert.equal(harvestedWithExt.externalMemoryReplacesSummaries, true);
+
+  // 2) AlbusKen/shujuku ACU: exportTableAsJson() JSON string with sheet_* tables
+  const acuJson = JSON.stringify({
+    sheet_0: {
+      name: "剧情推进与格林推演规则",
+      content: [
+        ["规则名", "正文"],
+        ["抢方向盘提示词", "SHOULD_BE_SKIPPED_NOISE_999"],
+      ],
+    },
+    sheet_1: {
+      name: "纪要表",
+      content: [
+        ["阶段", "事件经过", "结果"],
+        ["第一夜", "潜入盐仓查账", "拿到密信"],
+        ["第二夜", "城门突围", "与顾沉暂别"],
+      ],
+    },
+    sheet_2: {
+      name: "重要角色表",
+      content: [
+        ["姓名", "关系", "当前认知"],
+        ["无名船夫", "中立", "只知道雾很大"],
+        ["顾沉", "同盟", "尚不知密信已被调包"],
+      ],
+    },
+    sheet_3: {
+      name: "任务事件表",
+      content: [
+        ["任务", "状态", "进展"],
+        ["破解盐仓账本", "进行中", "缺最后一页密钥"],
+        ["买草药", "已完成", "无"],
+      ],
+    },
+  });
+
+  const acuSnap = await harvestExternalMemory({
+    topWindow: {
+      AutoCardUpdaterAPI: {
+        exportTableAsJson: () => acuJson,
+      },
+    },
+    stContext: {},
+    beforeFloor: 60,
+    recentScanText: "顾沉站在屋檐下盯着盐仓方向。",
+    maxChronicleChars: 2400,
+    maxLedgerChars: 2400,
+    enabled: true,
+  });
+
+  assert.deepEqual(acuSnap.sources, ["龙血玄黄(ACU)"]);
+  assert.equal(acuSnap.replacesEarlySummaries, false, "ACU chronicle complements without assuming full floor coverage");
+  assert.ok(acuSnap.chronicleText.includes("潜入盐仓查账"));
+  assert.equal(acuSnap.chronicleText.includes("SHOULD_BE_SKIPPED_NOISE_999"), false, "Prompt/rule tables must be skipped");
+  assert.equal(acuSnap.ledgerText.includes("SHOULD_BE_SKIPPED_NOISE_999"), false, "Prompt/rule tables must never leak into ledger");
+  assert.ok(acuSnap.ledgerText.includes("顾沉"));
+  assert.ok(acuSnap.ledgerText.includes("尚不知密信已被调包"));
+  assert.ok(acuSnap.ledgerText.includes("破解盐仓账本"));
+  assert.equal(acuSnap.ledgerText.includes("买草药"), false, "Done ACU rows should be skipped");
+  assert.ok(
+    acuSnap.ledgerText.indexOf("顾沉") < acuSnap.ledgerText.indexOf("无名船夫"),
+    "Prose-mentioned ACU character row must sort first"
+  );
+
+  // When BOTH STBaiBaiBook and ACU are installed, BaiBai-Book owns chronicle while ACU supplements ledger without duplicating chronicle
+  const dualSnap = await harvestExternalMemory({
+    topWindow: {
+      STBaiBaiBook: mockBaiBaiWindow.STBaiBaiBook,
+      AutoCardUpdaterAPI: { exportTableAsJson: () => acuJson },
+    },
+    stContext: {},
+    beforeFloor: 84,
+    recentScanText: "林雪与顾沉在旧药铺碰头。",
+    maxChronicleChars: 2400,
+    maxLedgerChars: 3000,
+    enabled: true,
+  });
+  assert.deepEqual(dualSnap.sources, ["柏宝书", "龙血玄黄(ACU)"]);
+  assert.ok(dualSnap.chronicleText.includes("灯塔密约"));
+  assert.equal(dualSnap.chronicleText.includes("潜入盐仓查账"), false, "ACU chronicle must not duplicate BaiBai-Book chronicle");
+  assert.ok(dualSnap.ledgerText.includes("角色档案与态度状态"));
+  assert.ok(dualSnap.ledgerText.includes("重要角色表"));
+
+  // 3) SillyTavern native Summarize fallback when neither plugin is installed
+  const nativeSnap = await harvestExternalMemory({
+    topWindow: {},
+    stContext: {
+      chatMetadata: {
+        extensions: {
+          summarize: {
+            memory: "前三十楼回顾：主角与林雪在渡口达成协议，共同追查失踪的药师。",
+          },
+        },
+      },
+    },
+    beforeFloor: 30,
+    enabled: true,
+  });
+  assert.deepEqual(nativeSnap.sources, ["酒馆内置摘要"]);
+  assert.equal(nativeSnap.replacesEarlySummaries, false);
+  assert.ok(nativeSnap.chronicleText.includes("共同追查失踪的药师"));
+
+  // 4) Defensive resilience: throwing external APIs never crash harvest, and enabled=false returns empty immediately
+  let brokenCalled = false;
+  const brokenSnap = await harvestExternalMemory({
+    topWindow: {
+      STBaiBaiBook: {
+        getHistory: () => {
+          brokenCalled = true;
+          throw new Error("corrupt plugin store");
+        },
+        getSnapshot: () => {
+          throw new Error("corrupt snapshot");
+        },
+      },
+      AutoCardUpdaterAPI: {
+        exportTableAsJson: () => "{not valid json",
+      },
+    },
+    stContext: {},
+    beforeFloor: 20,
+    enabled: true,
+  });
+  assert.equal(brokenCalled, true);
+  assert.deepEqual(brokenSnap.sources, []);
+  assert.equal(brokenSnap.chronicleText, "");
+  assert.equal(brokenSnap.ledgerText, "");
+
+  let disabledCalled = false;
+  const disabledSnap = await harvestExternalMemory({
+    topWindow: {
+      STBaiBaiBook: {
+        getHistory: () => {
+          disabledCalled = true;
+          return "should not run";
+        },
+      },
+    },
+    stContext: {},
+    beforeFloor: 20,
+    enabled: false,
+  });
+  assert.equal(disabledCalled, false, "Disabled bridge must never touch external APIs");
+  assert.deepEqual(disabledSnap.sources, []);
+
+  // 5) Prompt & Orchestrator E2E: Brain + Writers' Room + Diagnostics receive external memory, Sync & @D0 NEVER touch it
+  let extHistoryCalls = 0;
+  let extSnapshotCalls = 0;
+  let extAcuCalls = 0;
+  const brainBodies: string[] = [];
+  const syncBodies: string[] = [];
+  const writersRoomBodies: string[] = [];
+
+  // 18 messages so chat.length > recentTurnLimit (beforeFloor > 0) and getHistory({ before }) actually executes
+  const e2eChat = Array.from({ length: 18 }, (_, i) => ({
+    is_user: i % 2 === 0,
+    mes:
+      i % 2 === 0
+        ? `F${i} 我推开旧药铺木门查看药柜。`
+        : `F${i} 林雪听见动静抬头看你，手边还放着那张药方。`,
+  }));
+  const e2eMeta: Record<string, unknown> = {};
+
+  const e2eTopWin = {
+    STBaiBaiBook: {
+      getHistory: () => {
+        extHistoryCalls += 1;
+        return {
+          text: "[第1-20楼编年史] EXTERNM_SECRET_CHRONICLE_TOKEN 两人曾在渡口避雨。",
+          coverage: { covered: 20, missing: 0 },
+        };
+      },
+      getSnapshot: () => {
+        extSnapshotCalls += 1;
+        return {
+          npcs: {
+            "林雪": {
+              knows: ["主角懂辨认药草"],
+              deceptions: ["EXTERNM_DECEPTION_TOKEN_林雪误以为密信已毁"],
+            },
+          },
+        };
+      },
+    },
+    AutoCardUpdaterAPI: {
+      exportTableAsJson: () => {
+        extAcuCalls += 1;
+        return JSON.stringify({
+          sheet_1: {
+            name: "任务事件表",
+            content: [
+              ["任务", "状态"],
+              ["EXTERNM_ACU_QUEST_TOKEN_查明药方来源", "进行中"],
+            ],
+          },
+        });
+      },
+    },
+  };
+
+  const e2eOrch = new NdeV5Orchestrator({
+    topWindow: e2eTopWin as unknown as Window,
+    getSTContext: () => ({
+      chatId: "ext_mem_e2e_chat",
+      name1: "玩家",
+      name2: "林雪",
+      chat: e2eChat,
+      chatMetadata: e2eMeta,
+    }),
+    fetchImpl: (async (_url: RequestInfo | URL, init?: RequestInit) => {
+      const bodyStr = String(init?.body || "");
+      const parsed = JSON.parse(bodyStr);
+      const model = String(parsed.model || "");
+      const allPromptText = JSON.stringify(parsed.messages || []);
+      if (model === "sync-model") {
+        syncBodies.push(allPromptText);
+        return new Response(
+          JSON.stringify({
+            choices: [
+              {
+                message: {
+                  content: JSON.stringify({
+                    intensity: "calm",
+                    consumed_spark_ids: [],
+                    engaged_spark_ids: [],
+                    cold_spark_ids: [],
+                    fact_line: "二人在药铺碰面",
+                    d0_action: "auto",
+                  }),
+                },
+              },
+            ],
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } }
+        );
+      }
+      if (allPromptText.includes("编剧圆桌") || allPromptText.includes("接下来怎么衔接渡口伏笔")) {
+        writersRoomBodies.push(allPromptText);
+        return new Response(
+          JSON.stringify({
+            choices: [{ message: { content: "建议先顺着药方牵出渡口伏笔，暂不拆穿密信真相。" } }],
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } }
+        );
+      }
+      brainBodies.push(allPromptText);
+      return new Response(
+        JSON.stringify({
+          choices: [
+            {
+              message: {
+                content: [
+                  "===【导演便签】===",
+                  "卷名：旧铺余温",
+                  "潮汐：蓄水铺垫",
+                  "当前主调：克制试探",
+                  "===【后台底牌与后手】===",
+                  "林雪并不知道密信仍完好。",
+                  "===【当期台前风向与引子】===",
+                  "场域气压：药香微苦",
+                  "1. 桌角那张药方背面留着半截潮湿墨印｜适用时机：递茶间隙｜角色当下态度：试探对方是否识得笔迹",
+                ].join("\n"),
+              },
+            },
+          ],
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } }
+      );
+    }) as typeof fetch,
+  });
+
+  e2eOrch.updateApiSettings({
+    ...createDefaultApiSettings(),
+    externalMemoryBridge: true,
+    brainContextTokenBudget: 64_000,
+    brainTriggerMode: "manual",
+    brain: {
+      ...createDefaultApiSettings().brain,
+      provider: "openai",
+      baseUrl: "https://mock.local/v1",
+      apiKey: "sk-test",
+      model: "brain-model",
+      proxyMode: "direct",
+      antiRefusalMode: "off",
+    },
+    sync: {
+      ...createDefaultApiSettings().sync,
+      provider: "openai",
+      baseUrl: "https://mock.local/v1",
+      apiKey: "sk-test",
+      model: "sync-model",
+      proxyMode: "direct",
+    },
+  });
+
+  // 5a) Brain init must receive external chronicle + NPC awareness + ACU quest ledger and record sources
+  await e2eOrch.runBrain("brain_init", true);
+  assert.equal(brainBodies.length, 1);
+  assert.ok(brainBodies[0].includes("EXTERNM_SECRET_CHRONICLE_TOKEN"), "Brain prompt must receive external chronicle");
+  assert.ok(brainBodies[0].includes("EXTERNM_DECEPTION_TOKEN"), "Brain prompt must receive NPC awareness/deception ledger");
+  assert.ok(brainBodies[0].includes("EXTERNM_ACU_QUEST_TOKEN"), "Brain prompt must receive ACU quest ledger");
+  assert.deepEqual(e2eOrch.state.micro.externalMemorySources, ["柏宝书", "龙血玄黄(ACU)"]);
+
+  // Diagnostic report must surface V5.1.1 header and active external memory bridge sources
+  const diagMd = buildDiagnosticReportMarkdown({
+    state: e2eOrch.state,
+    apiSettings: e2eOrch.apiSettings,
+    lastD0Text: "",
+    charName: "林雪",
+    userName: "玩家",
+  });
+  assert.ok(diagMd.includes("NDE V5.1.1"), "Diagnostic report must report NDE V5.1.1");
+  assert.ok(diagMd.includes("外部记忆只读桥接"), "Diagnostic report must include external memory bridge status");
+  assert.ok(diagMd.includes("柏宝书"));
+
+  // 5b) Writers' Room must also see external memory context
+  await e2eOrch.sendWritersRoomMessage("接下来怎么衔接渡口伏笔？");
+  assert.equal(writersRoomBodies.length, 1);
+  assert.ok(writersRoomBodies[0].includes("EXTERNM_SECRET_CHRONICLE_TOKEN"), "Writers' Room must receive external chronicle");
+  assert.ok(writersRoomBodies[0].includes("EXTERNM_DECEPTION_TOKEN"), "Writers' Room must receive external NPC ledger");
+
+  // 5c) runMicroSync MUST NOT probe external memory APIs AND Sync prompt + @D0 MUST NOT contain external memory tokens
+  const callsBeforeSync = extHistoryCalls + extSnapshotCalls + extAcuCalls;
+  e2eChat.push(
+    { is_user: true, mes: "我接过茶杯。" },
+    { is_user: false, mes: "林雪轻轻咳嗽了一声。" }
+  );
+  await e2eOrch.runMicroSync(false);
+  const callsAfterSync = extHistoryCalls + extSnapshotCalls + extAcuCalls;
+  assert.equal(callsAfterSync, callsBeforeSync, "runMicroSync must skip external memory probing for zero per-turn overhead");
+  assert.equal(syncBodies.length, 1);
+  assert.equal(syncBodies[0].includes("EXTERNM_SECRET_CHRONICLE_TOKEN"), false, "Sync prompt must never receive external chronicle");
+  assert.equal(syncBodies[0].includes("EXTERNM_DECEPTION_TOKEN"), false, "Sync prompt must never receive external NPC deception ledger");
+  assert.equal(syncBodies[0].includes("EXTERNM_ACU_QUEST_TOKEN"), false, "Sync prompt must never receive external ACU ledger");
+
+  // Direct buildSyncPrompt isolation sanity check even if HarvestedContext carries external fields
+  const directSyncPrompt = buildSyncPrompt(harvestedWithExt, e2eOrch.state);
+  assert.equal(directSyncPrompt.userPrompt.includes("灯塔密约"), false);
+  assert.equal(directSyncPrompt.userPrompt.includes("误以为残印已被海盗抢走"), false);
+
+  // @D0 compass isolation sanity check
+  const d0Block = compileAdvisoryCompass(e2eOrch.state).d0Text;
+  assert.equal(d0Block.includes("EXTERNM_SECRET_CHRONICLE_TOKEN"), false);
+  assert.equal(d0Block.includes("EXTERNM_DECEPTION_TOKEN"), false);
+  assert.equal(d0Block.includes("EXTERNM_ACU_QUEST_TOKEN"), false);
+
+  // Also check buildBrainTickPrompt receives external memory sections cleanly
+  const tickPrompt = buildBrainTickPrompt(harvestedWithExt, e2eOrch.state, "常规刷新");
+  assert.ok(tickPrompt.userPrompt.includes("外部事实台账与角色认知档案"));
+  assert.ok(tickPrompt.userPrompt.includes("外部长程编年史"));
+  assert.ok(tickPrompt.userPrompt.includes("误以为残印已被海盗抢走"));
+
+  // Check mergeApiSettings preserves externalMemoryBridge toggle (default true, explicit false respected)
+  assert.equal(mergeApiSettings({}, createDefaultApiSettings()).externalMemoryBridge, true);
+  assert.equal(mergeApiSettings({ externalMemoryBridge: false }, createDefaultApiSettings()).externalMemoryBridge, false);
+});
+
+test("V5.1.1 Audit Hardening: ST-BaiBai-Book v1 real schema (state/sceneFocus/coverage/knowledge/MemNpc/MemItem/MemPlan/relativeText), default-off harvestCurrentContext, ACU 当前进度 & long chronicle, WR floor bridge, and Tick recentFacts dedup", async () => {
+  // 1) ST-BaiBai-Book v1 exact PublicHistory & PublicSnapshot schema
+  const bbsV1Incomplete = {
+    STBaiBaiBook: {
+      getHistory: () => ({
+        text: "[1988/09/25] 绝对时间旧文本",
+        relativeText: "[三天前 1988/09/25] 相对时间锚点文本：主角在盐仓外与周捕头交锋。",
+        coverage: { complete: false, missingAiFloors: [38, 41] },
+      }),
+      getSnapshot: () => ({
+        apiVersion: 1,
+        coverage: { complete: false, missingAiFloors: [38, 41] },
+        state: {
+          time: "1988/09/28 戌时",
+          location: "归雁客栈二楼",
+          locationPath: ["王都", "城西区", "归雁客栈", "二楼雅间"],
+          sceneFocus: {
+            situation: "雨夜对峙，账册就压在茶盘底下",
+            participants: ["主角", "周捕头", "林雪"],
+            tension: "双方各怀鬼胎，随时可能翻脸",
+            pendingBeat: "戌时三刻城门落锁前必须决定是否交出暗账",
+          },
+        },
+        protagonist: {
+          identity: "落魄查案人",
+          condition: "左臂轻伤",
+          outfit: "沾雨青布长衫",
+        },
+        plans: [
+          {
+            id: "plan:1#0",
+            kind: "suspense",
+            content: "查清盐铁暗账背后的幕后签押人",
+            status: "open",
+            targetTime: "三日后子时",
+          },
+          {
+            id: "plan:2#0",
+            kind: "plan",
+            content: "已撤回的旧计划",
+            status: "resolved",
+            outcome: "cancelled",
+          },
+        ],
+        npcs: [
+          {
+            id: "npc:周捕头",
+            name: "周捕头",
+            gender: "男",
+            age: "38",
+            title: "城防司捕头",
+            condition: "右肩旧伤未愈",
+            affinityInner: -1,
+            affinityOuter: 1,
+            affinityNote: "表面客气，实则怀疑主角藏匿账册",
+          },
+          {
+            id: "npc:纯档案路人",
+            name: "纯档案路人",
+            gender: "女",
+            age: "22",
+            desc: "茶铺掌柜，话少眼尖",
+          },
+        ],
+        knowledge: [
+          { who: "周捕头", text: "只知道主角昨晚去过城西，不知道暗账藏在茶盘下" },
+          { who: "林雪", text: "知道主角左臂受伤" },
+        ],
+        items: [
+          {
+            id: "item:盐铁暗账",
+            name: "盐铁暗账",
+            desc: "夹着半枚火漆印的私账",
+            qty: 2,
+            carried: false,
+            location: "归雁客栈二楼茶盘底",
+          },
+        ],
+      }),
+    },
+  };
+
+  const v1Snap = await harvestExternalMemory({
+    topWindow: bbsV1Incomplete,
+    stContext: {},
+    beforeFloor: 42,
+    recentScanText: "周捕头推门进来，目光扫过二楼茶盘和盐铁暗账。",
+    maxChronicleChars: 3000,
+    maxLedgerChars: 3200,
+    enabled: true,
+  });
+
+  // 1a) relativeText preferred over text, and complete:false / missingAiFloors disables replacesEarlySummaries!
+  assert.ok(v1Snap.chronicleText.includes("三天前"), "Must prefer relativeText over absolute text");
+  assert.equal(v1Snap.replacesEarlySummaries, false, "coverage.complete=false / missingAiFloors must NOT clear NDE <summary> fallback");
+
+  // 1b) state.time / state.locationPath / state.sceneFocus / protagonist extracted cleanly
+  assert.ok(v1Snap.ledgerText.includes("1988/09/28 戌时"), "Must read snap.state.time");
+  assert.ok(v1Snap.ledgerText.includes("王都 / 城西区 / 归雁客栈 / 二楼雅间"), "Must read snap.state.locationPath");
+  assert.ok(v1Snap.ledgerText.includes("账册就压在茶盘底下"), "Must read snap.state.sceneFocus.situation");
+  assert.ok(v1Snap.ledgerText.includes("戌时三刻城门落锁"), "Must read snap.state.sceneFocus.pendingBeat");
+  assert.ok(v1Snap.ledgerText.includes("左臂轻伤"), "Must read protagonist.condition");
+
+  // 1c) plans carry [悬念] + targetTime without redundant ：[open], and resolved plans filtered
+  assert.ok(v1Snap.ledgerText.includes("[悬念]"), "MemPlan kind=suspense must render [悬念] tag");
+  assert.ok(v1Snap.ledgerText.includes("目标时间=三日后子时"), "MemPlan targetTime must be preserved");
+  assert.equal(v1Snap.ledgerText.includes("[open]"), false, "Default open status must NOT append redundant [open]");
+  assert.equal(v1Snap.ledgerText.includes("已撤回的旧计划"), false, "Resolved plan must be skipped");
+
+  // 1d) MemNpc title / condition / affinityInner & Outer & Note extracted; fallback NEVER leaks id/gender
+  assert.ok(v1Snap.ledgerText.includes("身份=城防司捕头"));
+  assert.ok(v1Snap.ledgerText.includes("即时状态=右肩旧伤未愈"));
+  assert.ok(v1Snap.ledgerText.includes("内心不喜欢(-1)"));
+  assert.ok(v1Snap.ledgerText.includes("外在友善亲近(+1)"));
+  assert.ok(v1Snap.ledgerText.includes("表面客气，实则怀疑主角藏匿账册"));
+  assert.equal(v1Snap.ledgerText.includes("id:npc:"), false, "Fallback must NEVER dump raw internal id:npc:");
+  assert.equal(v1Snap.ledgerText.includes("gender:"), false, "Fallback must NEVER dump raw internal gender:");
+  assert.ok(v1Snap.ledgerText.includes("茶铺掌柜，话少眼尖"), "Safe fallback should still keep descriptive desc");
+
+  // 1e) snap.knowledge ledger extracted
+  assert.ok(v1Snap.ledgerText.includes("角色对主角的了解清单"));
+  assert.ok(v1Snap.ledgerText.includes("不知道暗账藏在茶盘下"));
+
+  // 1f) MemItem desc / qty / carried=false / location all preserved
+  assert.ok(v1Snap.ledgerText.includes("盐铁暗账×2"), "MemItem qty must be preserved");
+  assert.ok(v1Snap.ledgerText.includes("夹着半枚火漆印的私账"), "MemItem desc must be preserved");
+  assert.ok(v1Snap.ledgerText.includes("存放:归雁客栈二楼茶盘底"), "MemItem carried=false + location must be preserved");
+
+  // Complete coverage (complete: true, missingAiFloors: []) DOES enable replacesEarlySummaries
+  const v1Complete = await harvestExternalMemory({
+    topWindow: {
+      STBaiBaiBook: {
+        getHistory: () => ({
+          relativeText: "[昨天] 完整无缺口的编年史。",
+          coverage: { complete: true, missingAiFloors: [] },
+        }),
+      },
+    },
+    stContext: {},
+    beforeFloor: 42,
+    enabled: true,
+  });
+  assert.equal(v1Complete.replacesEarlySummaries, true);
+
+  // 2) harvestCurrentContext defaults includeExternalMemory = false (no wasted calls on normal events)
+  let probeCalls = 0;
+  const probeOrch = new NdeV5Orchestrator({
+    topWindow: {
+      STBaiBaiBook: {
+        getHistory: () => {
+          probeCalls += 1;
+          return { relativeText: "编年史", coverage: { complete: true, missingAiFloors: [] } };
+        },
+        getSnapshot: () => {
+          probeCalls += 1;
+          return { state: { time: "子时" } };
+        },
+      },
+    } as unknown as Window,
+    getSTContext: () => ({
+      chatId: "default_off_ext_chat",
+      name1: "玩家",
+      name2: "林雪",
+      chat: Array.from({ length: 20 }, (_, i) => ({ is_user: i % 2 === 0, mes: `F${i} 正文` })),
+      chatMetadata: {},
+    }),
+  });
+  await probeOrch.harvestCurrentContext(false);
+  assert.equal(probeCalls, 0, "harvestCurrentContext(false) default MUST NOT probe external memory APIs");
+  await probeOrch.harvestCurrentContext(false, true);
+  assert.equal(probeCalls, 2, "harvestCurrentContext(false, true) MUST probe external memory APIs when explicitly requested");
+
+  // 3) ACU: 《任务与事件表》 with `当前进度` header filters `已完成`, and 《纪要表》 preserves >160-char chronicle prose
+  const longChronicleTail = "末尾伏笔_TOKEN_320CHARS_青铜钥匙其实在掌柜袖中";
+  const longChronicleBody = "这是一段超过三百字的纪要正文，记录了第一幕到第三幕在城西盐仓与渡口之间发生的完整博弈、证词矛盾、账本移交以及各方势力的暗中调动细节，确保不会在160字处被腰斩。".repeat(4) + longChronicleTail;
+  assert.ok(longChronicleBody.length > 320);
+  const acuRealJson = JSON.stringify({
+    sheet_1: {
+      name: "任务与事件表",
+      content: [
+        ["任务名称", "发布者", "当前进度", "详细描述"],
+        ["旧码头巡查", "周捕头", "已完成", "早已结案的旧任务"],
+        ["查验货单", "掌柜", "已完成（昨夜交割）", "带括号说明的已完结任务"],
+        ["追查火漆印来源", "林雪", "进行中", "刚发现半枚印记"],
+      ],
+    },
+    sheet_2: {
+      name: "纪要表",
+      content: [
+        ["时间", "纪要正文"],
+        ["冬月初八", longChronicleBody],
+      ],
+    },
+  });
+  const acuRealSnap = await harvestExternalMemory({
+    topWindow: { AutoCardUpdaterAPI: { exportTableAsJson: () => acuRealJson } },
+    stContext: {},
+    beforeFloor: 40,
+    recentScanText: "林雪正在查验火漆印。",
+    maxChronicleChars: 3000,
+    maxLedgerChars: 3000,
+    enabled: true,
+  });
+  assert.equal(acuRealSnap.ledgerText.includes("旧码头巡查"), false, "ACU `当前进度=已完成` row must be filtered out");
+  assert.equal(acuRealSnap.ledgerText.includes("查验货单"), false, "ACU `当前进度=已完成（...）` row must be filtered out");
+  assert.ok(acuRealSnap.ledgerText.includes("追查火漆印来源"), "Active ACU task must be retained");
+  assert.ok(
+    acuRealSnap.chronicleText.includes(longChronicleTail),
+    "ACU chronicle table cell > 160 chars must NOT be truncated at 160 chars"
+  );
+
+  // 4) Writers' Room intermediate floor bridge (F34..F39 between external beforeFloor=34 and slice(-10) F40..F49)
+  const chat50 = Array.from({ length: 50 }, (_, i) => ({
+    is_user: i % 2 === 0,
+    mes: i % 2 === 0 ? `F${i} 玩家提问_${i}` : `F${i} 正文关键线索_FLOOR_${i}_桥接验证。`,
+  }));
+  const h50 = harvestContext({
+    chatId: "wr_gap_chat",
+    charName: "林雪",
+    userName: "玩家",
+    chat: chat50,
+    contextTokenBudget: 100_000, // recentTurnLimit = 16 -> recentTurns covers F34..F49
+    externalMemorySources: ["柏宝书"],
+    externalMemoryChronicle: "[F0-F33 外部编年史] 早年事件。",
+    externalMemoryReplacesSummaries: true,
+    externalMemoryBeforeFloor: 34,
+  });
+  assert.equal(h50.recentTurns[0].floor, 34);
+  assert.equal(h50.externalMemoryBeforeFloor, 34);
+
+  const wrState = createDefaultState("wr_gap_chat::1");
+  wrState.macro.initialized = true;
+  const wrPrompt = buildWritersRoomPrompt(h50, wrState, "刚才35楼的线索怎么接？");
+  assert.ok(wrPrompt.userPrompt.includes("FLOOR_35_桥接验证"), "Writers Room must bridge F34..F39 omitted by slice(-10)");
+  assert.ok(wrPrompt.userPrompt.includes("FLOOR_49_桥接验证"), "Writers Room must include latest full prose F40..F49");
+
+  // 5) buildBrainTickPrompt must NOT duplicate recentFacts < externalMemoryBeforeFloor (F10/F20) into chronicle,
+  //    while still keeping intermediate recentFacts >= externalMemoryBeforeFloor when recentTurns starts later!
+  wrState.micro.recentFacts = [
+    { floor: 10, fact: "EARLY_DUPLICATE_FACT_F10" },
+    { floor: 20, fact: "EARLY_DUPLICATE_FACT_F20" },
+    { floor: 35, fact: "INTERMEDIATE_DEMOTED_FACT_F35" },
+    { floor: 41, fact: "本阶段进展 F41" },
+    { floor: 42, fact: "本阶段进展 F42" },
+    { floor: 43, fact: "本阶段进展 F43" },
+    { floor: 44, fact: "本阶段进展 F44" },
+    { floor: 45, fact: "本阶段进展 F45" },
+    { floor: 46, fact: "本阶段进展 F46" },
+  ];
+  const h50Demoted = {
+    ...h50,
+    recentTurns: h50.recentTurns.slice(-10), // simulate budget demotion so earliestRecentFloor = 40 > externalMemoryBeforeFloor = 34
+  };
+  const tickDedup = buildBrainTickPrompt(h50Demoted, wrState, "测试去重");
+  assert.equal(
+    tickDedup.userPrompt.includes("EARLY_DUPLICATE_FACT_F10"),
+    false,
+    "Early recentFacts (< externalMemoryBeforeFloor) must NOT duplicate external chronicle"
+  );
+  assert.equal(
+    tickDedup.userPrompt.includes("[F20 场记归档]"),
+    false,
+    "Early recentFacts (< externalMemoryBeforeFloor) must NOT enter chronicle archive"
+  );
+  assert.ok(
+    tickDedup.userPrompt.includes("[F35 场记归档] INTERMEDIATE_DEMOTED_FACT_F35"),
+    "Intermediate recentFacts (>= externalMemoryBeforeFloor && < earliestRecentFloor) must still bridge demoted floors"
+  );
+});
+
 
 
 

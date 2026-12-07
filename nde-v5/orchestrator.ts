@@ -4,7 +4,9 @@ import {
   resolveWorldbookControllers,
   type HostEjsTemplateLike,
 } from "./ejs-controller";
+import { harvestExternalMemory } from "./external-memory";
 import {
+  computeHarvestBudgets,
   harvestContext,
   parseTagList,
   sanitizeMvuVariables,
@@ -491,7 +493,10 @@ export class NdeV5Orchestrator {
     return collected;
   }
 
-  public async harvestCurrentContext(forceWb = false): Promise<HarvestedContext> {
+  public async harvestCurrentContext(
+    forceWb = false,
+    includeExternalMemory = false
+  ): Promise<HarvestedContext> {
     const ctx = this.host.getSTContext() || {};
     const identity = this.resolveLiveChatIdentity();
     const chat: RawChatMessage[] = Array.isArray(ctx.chat) ? ctx.chat : [];
@@ -539,6 +544,38 @@ export class NdeV5Orchestrator {
       this.host.ejsTemplate
     );
 
+    const contextBudget = this.apiSettings.brainContextTokenBudget || 100_000;
+    const budgets = computeHarvestBudgets(contextBudget);
+    const recentStartFloor = Math.max(0, chat.length - budgets.recentTurnLimit);
+    const extMemoryEnabled =
+      includeExternalMemory && this.apiSettings.externalMemoryBridge !== false;
+
+    let extMem = {
+      sources: [] as string[],
+      chronicleText: "",
+      ledgerText: "",
+      replacesEarlySummaries: false,
+    };
+    if (extMemoryEnabled) {
+      const quickRecentScan = chat
+        .slice(recentStartFloor)
+        .map((m) => String(m?.mes || ""))
+        .join("\n")
+        .slice(-24_000);
+      extMem = await harvestExternalMemory({
+        topWindow: this.host.topWindow,
+        stContext: ctx,
+        beforeFloor: recentStartFloor,
+        recentScanText: quickRecentScan,
+        maxChronicleChars: Math.min(
+          budgets.historicalSummariesChars,
+          Math.max(2_400, Math.round(budgets.totalChars * 0.16))
+        ),
+        maxLedgerChars: Math.max(1_600, Math.min(12_000, Math.round(budgets.totalChars * 0.08))),
+        enabled: true,
+      });
+    }
+
     return harvestContext({
       chatId: identity.chatId,
       charName: String(ctx.name2 || charObj?.name || "UnknownChar"),
@@ -551,11 +588,16 @@ export class NdeV5Orchestrator {
       controllerActiveTitles: resolvedWb.activeTitles,
       controllerRenderSig: resolvedWb.renderSig,
       controllerRenderSkeleton: resolvedWb.renderSkeleton,
+      externalMemorySources: extMem.sources,
+      externalMemoryChronicle: extMem.chronicleText,
+      externalMemoryLedger: extMem.ledgerText,
+      externalMemoryReplacesSummaries: extMem.replacesEarlySummaries,
+      externalMemoryBeforeFloor: extMem.chronicleText ? recentStartFloor : undefined,
       mvuVariables,
       mvuSourceFloor,
       isChatMode,
       isOffStageMode,
-      contextTokenBudget: this.apiSettings.brainContextTokenBudget || 100_000,
+      contextTokenBudget: contextBudget,
       customProseTags: parseTagList(this.apiSettings.customProseTags),
       customStripTags: parseTagList(this.apiSettings.customStripTags),
     });
@@ -1011,7 +1053,7 @@ export class NdeV5Orchestrator {
     }
 
     const startBindingKey = this.state.chatBindingKey;
-    const hCtx = await this.harvestCurrentContext(true);
+    const hCtx = await this.harvestCurrentContext(true, true);
     if (hCtx.isBypassMode && !manual) {
       this.statusBanner = "闲聊/体检模式，后台引擎已自动静默旁路";
       this.emit();
@@ -1106,6 +1148,7 @@ export class NdeV5Orchestrator {
     this.state = outcome.state;
     this.state.micro.activatedWorldbookKeys = hCtx.activeWorldbookKeys;
     this.state.micro.mvuSnapshot = hCtx.mvuSnapshot;
+    this.state.micro.externalMemorySources = hCtx.externalMemorySources || [];
     if (outcome.accepted) {
       if (hCtx.controllerRenderSig) {
         this.state.micro.lastControllerRenderSig = hCtx.controllerRenderSig;
@@ -1179,7 +1222,8 @@ export class NdeV5Orchestrator {
     }
 
     const startBindingKey = this.state.chatBindingKey;
-    const hCtx = await this.harvestCurrentContext(false);
+    // Sync only inspects recent prose + onstage sparks; skip external memory bridge for zero per-turn overhead
+    const hCtx = await this.harvestCurrentContext(false, false);
     if (hCtx.isBypassMode && !manual) return false;
     const latest = hCtx.latestAssistantTurn;
     if (!latest) return false;
@@ -1348,7 +1392,7 @@ export class NdeV5Orchestrator {
     this.statusBanner = "💬 编剧圆桌思考中…";
     this.emit();
 
-    const hCtx = await this.harvestCurrentContext(true);
+    const hCtx = await this.harvestCurrentContext(true, true);
     const { systemPrompt, userPrompt } = buildWritersRoomPrompt(hCtx, this.state, clean);
     const profile = this.apiSettings.brain;
 

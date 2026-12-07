@@ -104,6 +104,10 @@ export function mergeApiSettings(raw: unknown, fallback: ApiSettings): ApiSettin
     injectRole: mergedRole,
     customProseTags: typeof parsed.customProseTags === "string" ? parsed.customProseTags : (fallback.customProseTags || ""),
     customStripTags: typeof parsed.customStripTags === "string" ? parsed.customStripTags : (fallback.customStripTags || ""),
+    externalMemoryBridge:
+      typeof parsed.externalMemoryBridge === "boolean"
+        ? parsed.externalMemoryBridge
+        : fallback.externalMemoryBridge !== false,
     updatedAt:
       typeof parsed.updatedAt === "number" && Number.isFinite(parsed.updatedAt)
         ? parsed.updatedAt

@@ -22,6 +22,22 @@ function formatMvuPromptSection(ctx: HarvestedContext): string {
   return `\n【MVU 硬状态变量】\n${ctx.mvuSnapshot}`;
 }
 
+function formatExternalMemoryLedgerSection(ctx: HarvestedContext): string {
+  if (!ctx.externalMemoryLedger) return "";
+  const srcTag = ctx.externalMemorySources?.length
+    ? `来源：${ctx.externalMemorySources.join("、")}；`
+    : "";
+  return `\n【外部事实台账与角色认知档案（${srcTag}仅供把握既定事实与角色已知/未知信息边界，严禁让不知情角色全知穿帮）】\n${ctx.externalMemoryLedger}`;
+}
+
+function formatExternalMemoryChronicleSection(ctx: HarvestedContext): string {
+  if (!ctx.externalMemoryChronicle) return "";
+  const srcTag = ctx.externalMemorySources?.length
+    ? `（来源：${ctx.externalMemorySources.join("、")}）`
+    : "";
+  return `\n【外部长程编年史${srcTag}】\n${ctx.externalMemoryChronicle}`;
+}
+
 export function buildBrainInitPrompt(ctx: HarvestedContext, state: NdeV5State): {
   systemPrompt: string;
   userPrompt: string;
@@ -90,8 +106,10 @@ export function buildBrainInitPrompt(ctx: HarvestedContext, state: NdeV5State): 
       ? `\n【世界书其余未展开词条目录（含角色/聊天书简短预览，共 ${ctx.worldbookCatalogCount || 0} 条，供识别潜在线索与宏观排布远线参考，勿凭空自造冲突设定）】\n${ctx.worldbookCatalogText}`
       : "",
     formatMvuPromptSection(ctx),
+    formatExternalMemoryLedgerSection(ctx),
     directivesText ? `\n【⚡ 玩家场外愿望/禁令钉板】\n${directivesText}` : "",
     rejectedText ? `\n【⚠️ 废案禁区（玩家已打回，严禁换汤不换药复刻）】\n${rejectedText}` : "",
+    formatExternalMemoryChronicleSection(ctx),
     historyText ? `\n【早年剧情编年史（历史摘要）】\n${historyText}` : "",
     `\n【近轮真实正文（最高事实基准）】\n${recentText || "（尚无正文）"}`,
     `\n请先写《幕后编剧手记》推演，再按三段自然分隔符精炼落盘：`,
@@ -193,6 +211,11 @@ export function buildBrainTickPrompt(
 
   const earliestRecentFloor =
     ctx.recentTurns.length > 0 ? ctx.recentTurns[0].floor : Number.POSITIVE_INFINITY;
+  const extCoveredBefore = ctx.externalMemoryReplacesSummaries
+    ? typeof ctx.externalMemoryBeforeFloor === "number"
+      ? ctx.externalMemoryBeforeFloor
+      : earliestRecentFloor
+    : 0;
   const summaryFloorSet = new Set((ctx.historicalSummaries || []).map((h) => h.floor));
   const chronicleItems: Array<{ floor: number; text: string }> = [
     ...(ctx.historicalSummaries || []).map((h) => ({
@@ -200,7 +223,12 @@ export function buildBrainTickPrompt(
       text: `[F${h.floor} 摘要] ${h.summary}`,
     })),
     ...(state.micro.recentFacts || [])
-      .filter((f) => f.floor < earliestRecentFloor && !summaryFloorSet.has(f.floor))
+      .filter(
+        (f) =>
+          f.floor >= extCoveredBefore &&
+          f.floor < earliestRecentFloor &&
+          !summaryFloorSet.has(f.floor)
+      )
       .map((f) => ({
         floor: f.floor,
         text: `[F${f.floor} 场记归档] ${f.fact}`,
@@ -272,6 +300,7 @@ export function buildBrainTickPrompt(
     rejectedText ? `\n【⚠️ 废案禁区（玩家已打回，严禁复刻）】\n${rejectedText}` : "",
     directivesText ? `\n【⚡ 玩家场外愿望/禁令钉板（最高优先）】\n${directivesText}` : "",
     formatMvuPromptSection(ctx),
+    formatExternalMemoryLedgerSection(ctx),
     ctx.charCardBio ? `\n${ctx.charCardBio}` : "",
     ctx.activeWorldbookLore
       ? `\n【当前激活世界书${ctx.controllerActiveTitles?.length ? `（含动态生效：${ctx.controllerActiveTitles.join("、")}）` : "（已过滤第三方总结）"}】\n${ctx.activeWorldbookLore}`
@@ -283,6 +312,7 @@ export function buildBrainTickPrompt(
     state.macro.coldMilestones.length
       ? `\n【冷层永久锚点碑】\n${state.macro.coldMilestones.map((m) => `[V${m.volume}·F${m.floor}] ${m.inscription}`).join("\n")}`
       : "",
+    formatExternalMemoryChronicleSection(ctx),
     historyText ? `\n【早年剧情编年史（历史摘要）】\n${historyText}` : "",
     `\n【近轮真实正文（最高事实基准）】\n${recentText}`,
     `\n请先写《幕后编剧手记》推演，再按三段自然分隔符精炼落盘：`,
@@ -421,6 +451,8 @@ export function buildWritersRoomPrompt(
     .join("\n");
 
   const recentProseTurns = ctx.recentTurns.slice(-10);
+  const omittedRecentTurns =
+    ctx.recentTurns.length > 10 ? ctx.recentTurns.slice(0, -10) : [];
   const recentBrief = recentProseTurns
     .map(
       (t) =>
@@ -430,10 +462,16 @@ export function buildWritersRoomPrompt(
 
   const earliestWrFloor =
     recentProseTurns.length > 0 ? recentProseTurns[0].floor : Number.POSITIVE_INFINITY;
-  const wrChronicle = (ctx.historicalSummaries || [])
+  const wrChronicleParts: string[] = (ctx.historicalSummaries || [])
     .filter((h) => h.floor < earliestWrFloor)
-    .map((h) => `[F${h.floor} 摘要] ${h.summary}`)
-    .join("\n");
+    .map((h) => `[F${h.floor} 摘要] ${h.summary}`);
+  for (const t of omittedRecentTurns) {
+    const brief = (t.summary || t.proseExcerpt || "").replace(/\s+/g, " ").trim().slice(0, 200);
+    if (brief) {
+      wrChronicleParts.push(`[F${t.floor} ${t.role === "user" ? "玩家" : "正文"}简摘] ${brief}`);
+    }
+  }
+  const wrChronicle = wrChronicleParts.join("\n");
 
   const activeSparksText = state.macro.sparks
     .filter((s) => s.status === "available" && !s.blockedLeak)
@@ -466,10 +504,12 @@ export function buildWritersRoomPrompt(
     state.macro.onstageDirection ? `【当期场域气压】${state.macro.onstageDirection}` : "",
     activeSparksText ? `【当前台前引子】\n${activeSparksText}` : "",
     state.macro.backstageVault ? `【后台底牌与后手】\n${state.macro.backstageVault.slice(0, 6000)}` : "",
+    formatExternalMemoryLedgerSection(ctx),
     milestonesText ? `【永久锚点碑】\n${milestonesText}` : "",
     state.micro.partnerFieldNote ? `【搭档最新场记】${state.micro.partnerFieldNote}` : "",
     improvText ? `【近期即兴苗头】\n${improvText}` : "",
     `【近期真实事实】\n${state.micro.recentFacts.slice(-8).map((f) => `F${f.floor}: ${f.fact}`).join("\n") || "暂无"}`,
+    formatExternalMemoryChronicleSection(ctx),
     wrChronicle ? `\n【早年剧情编年史（历史摘要）】\n${wrChronicle}` : "",
     recentBrief ? `\n【近轮完整正文实况】\n${recentBrief}` : "",
     history ? `\n【圆桌近期对话】\n${history}` : "",

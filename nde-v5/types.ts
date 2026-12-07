@@ -51,6 +51,8 @@ export interface ApiSettings {
   customProseTags?: string;
   /** Optional comma-separated extra tag names to strip from prose (e.g. "statusbar, mem"). */
   customStripTags?: string;
+  /** Auto-probe read-only external memory bridges (ST-BaiBai-Book / ACU / native Summarize) for Brain & Writers' Room (default true). */
+  externalMemoryBridge?: boolean;
   /** Last modified epoch ms for newest-wins cross-device sync between localStorage and server settings.json. */
   updatedAt?: number;
 }
@@ -225,6 +227,8 @@ export interface MicroLedger {
   lastControllerTitles?: string[];
   /** Compact digit-normalized skeleton of rendered dynamic controllers for inline branch similarity checks. */
   lastControllerSkeleton?: string;
+  /** Names of external memory bridges detected on the latest Brain harvest (for diagnostics). */
+  externalMemorySources?: string[];
 }
 
 export interface FloorCheckpoint {
@@ -348,6 +352,16 @@ export interface HarvestedContext {
   controllerRenderSig?: string;
   /** Compact digit-normalized skeleton of active dynamic controller output (for anti-jitter inline branch detection). */
   controllerRenderSkeleton?: string;
+  /** Read-only external memory providers detected for Brain & Writers' Room (e.g. 柏宝书, 龙血玄黄(ACU)). */
+  externalMemorySources?: string[];
+  /** Multi-layer earlier chronicle pulled from external memory bridge (strictly prior to recent prose window). */
+  externalMemoryChronicle?: string;
+  /** Compact structured factual ledger & NPC awareness snapshot from external memory bridge. */
+  externalMemoryLedger?: string;
+  /** True when externalMemoryChronicle reliably covers early floors so redundant `<summary>` lines are skipped. */
+  externalMemoryReplacesSummaries?: boolean;
+  /** Exclusive upper floor boundary covered by externalMemoryChronicle (floors `< externalMemoryBeforeFloor`). */
+  externalMemoryBeforeFloor?: number;
   rawWorldbookEntries?: WorldbookEntryLike[];
   recentScanText?: string;
   budgets?: HarvestBudgetAllocation;
