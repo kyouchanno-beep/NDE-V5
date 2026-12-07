@@ -1,0 +1,5532 @@
+import { parseCustomHeaders, previewResolvedEndpoint } from "./llm";
+import type { NdeV5Orchestrator } from "./orchestrator";
+import { computeDirectivesSig } from "./state";
+import type {
+  AntiRefusalMode,
+  ApiProvider,
+  BrainTriggerMode,
+  ProxyTransportMode,
+  TensionLevel,
+  TidalPhase,
+  UiThemeId,
+} from "./types";
+
+const PANEL_ID = "nde5-panel-root";
+const DOCK_ID = "nde5-dock-btn";
+const STYLE_ID = "nde5-styles";
+const IOS_FONT_LINK_ID = "nde5-ios-serif-font";
+const IOS_SERIF_FONT_HREF =
+  "https://fonts.loli.net/css2?family=Noto+Serif+SC:wght@400;500;600&display=swap";
+
+export function isIOSUserAgent(ua: string, platform = "", maxTouchPoints = 0): boolean {
+  if (/iPad|iPhone|iPod/i.test(ua)) return true;
+  if (/Macintosh/i.test(ua) && maxTouchPoints > 1) return true;
+  if (platform === "MacIntel" && maxTouchPoints > 1) return true;
+  return false;
+}
+
+type SettingsSectionId = "appearance" | "models" | "cadence" | "telemetry";
+
+const TIDAL_LABEL: Record<TidalPhase, string> = {
+  seeding: "蓄水铺垫",
+  rising: "涨潮发酵",
+  peak: "洪峰质变",
+  aftermath: "退潮余波",
+};
+
+const TENSION_LABEL: Record<TensionLevel, string> = {
+  calm: "平缓",
+  friction: "摩擦",
+  peak: "高潮",
+};
+
+const THEME_META: Array<{
+  id: UiThemeId;
+  name: string;
+  tagline: string;
+  swatchBg: string;
+  swatchInk: string;
+  swatchAccent: string;
+  swatchLine: string;
+}> = [
+  {
+    id: "obsidian",
+    name: "炭墨铂金",
+    tagline: "松烟纯黑 · 淡香槟铂金",
+    swatchBg: "#0F1012",
+    swatchInk: "#F3F2EE",
+    swatchAccent: "#DDD1BC",
+    swatchLine: "rgba(240,240,244,0.16)",
+  },
+  {
+    id: "velvet",
+    name: "午夜暮紫",
+    tagline: "黑曜墨蓝 · 烟熏暮紫",
+    swatchBg: "#101016",
+    swatchInk: "#F1F2F7",
+    swatchAccent: "#A696D8",
+    swatchLine: "rgba(232,232,246,0.16)",
+  },
+  {
+    id: "slate",
+    name: "冷月钛银",
+    tagline: "深墨钛灰 · 冰玉青",
+    swatchBg: "#101419",
+    swatchInk: "#EFF3F6",
+    swatchAccent: "#7BB5AE",
+    swatchLine: "rgba(220,232,242,0.16)",
+  },
+  {
+    id: "parchment",
+    name: "宣纸书稿",
+    tagline: "暖白宣纸 · 朱砂印章",
+    swatchBg: "#FAF7F2",
+    swatchInk: "#1B1917",
+    swatchAccent: "#A13D2B",
+    swatchLine: "rgba(28,25,23,0.14)",
+  },
+];
+
+const QUICK_STEERS = [
+  "太紧绷 · 往日常缓一缓",
+  "太闷了 · 加点变数",
+  "别绕弯 · 准备推高潮",
+];
+
+function esc(s: unknown): string {
+  return String(s ?? "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;");
+}
+
+function escAttr(s: unknown): string {
+  return esc(s).replace(/"/g, "&quot;");
+}
+
+function renderWritersText(raw: string): string {
+  const normalized = String(raw ?? "").replace(/\r\n?/g, "\n").trim();
+  if (!normalized) return "";
+  const lines = normalized.split("\n");
+  const blocks: string[] = [];
+  let para: string[] = [];
+  let listItems: string[] = [];
+
+  const fmtInline = (line: string): string =>
+    esc(line)
+      .replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>")
+      .replace(/`([^`]+)`/g, "<code>$1</code>");
+
+  const flushPara = () => {
+    if (para.length > 0) {
+      blocks.push(`<p class="nde5-chat-p">${para.map(fmtInline).join("<br/>")}</p>`);
+      para = [];
+    }
+  };
+  const flushList = () => {
+    if (listItems.length > 0) {
+      blocks.push(`<ul class="nde5-chat-ul">${listItems.map((it) => `<li>${fmtInline(it)}</li>`).join("")}</ul>`);
+      listItems = [];
+    }
+  };
+
+  for (const line of lines) {
+    const trimmed = line.trim();
+    if (!trimmed) {
+      flushPara();
+      flushList();
+      continue;
+    }
+    const hMatch = trimmed.match(/^#{1,4}\s+(.+)$/);
+    if (hMatch) {
+      flushPara();
+      flushList();
+      blocks.push(`<div class="nde5-chat-h">${fmtInline(hMatch[1])}</div>`);
+      continue;
+    }
+    const liMatch = trimmed.match(/^[-*•]\s+(.+)$/);
+    if (liMatch) {
+      flushPara();
+      listItems.push(liMatch[1]);
+      continue;
+    }
+    flushList();
+    para.push(trimmed);
+  }
+  flushPara();
+  flushList();
+  return blocks.join("");
+}
+
+function pad2(n: number): string {
+  return String(Math.max(0, Math.floor(n))).padStart(2, "0");
+}
+
+function formatTokens(n: number): string {
+  if (!Number.isFinite(n) || n <= 0) return "0";
+  if (n >= 10000) return `${(n / 1000).toFixed(1)}k`;
+  return n.toLocaleString("en-US");
+}
+
+/**
+ * Exclusive NDE V5 Brand Mark: Folded Folio (折页剧本).
+ * Clean geometric 1.5px stroke open screenplay folio with bookmark ribbon.
+ */
+function folioSvg(size = 18): string {
+  return `<svg width="${size}" height="${size}" viewBox="0 0 24 24" fill="none" aria-hidden="true" style="display:block;flex-shrink:0;">
+    <path d="M4.2 6.4C7 5.4 9.9 5.9 12 7.5C14.1 5.9 17 5.4 19.8 6.4V18.2C17 17.2 14.1 17.7 12 19.3C9.9 17.7 7 17.2 4.2 18.2V6.4Z" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/>
+    <path d="M12 7.5V19.3" stroke="currentColor" stroke-width="1.4"/>
+    <path d="M15.2 6.2V11.6L16.7 10.4L18.2 11.6V6.1" stroke="currentColor" stroke-width="1.25" stroke-linejoin="round"/>
+  </svg>`;
+}
+
+function iconMore(): string {
+  return `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" aria-hidden="true"><circle cx="5" cy="12" r="1.4" fill="currentColor"/><circle cx="12" cy="12" r="1.4" fill="currentColor"/><circle cx="19" cy="12" r="1.4" fill="currentColor"/></svg>`;
+}
+
+function iconClose(): string {
+  return `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M6 6L18 18M18 6L6 18" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>`;
+}
+
+function iconSliders(): string {
+  return `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M4 7H20M4 17H20" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/><circle cx="9" cy="7" r="2.2" fill="var(--nde5-bg)" stroke="currentColor" stroke-width="1.5"/><circle cx="15" cy="17" r="2.2" fill="var(--nde5-bg)" stroke="currentColor" stroke-width="1.5"/></svg>`;
+}
+
+function iconEye(off = false): string {
+  if (off) {
+    return `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M3 3L21 21M10.6 10.6A2.5 2.5 0 0 0 13.4 13.4M9.4 5.3A10.2 10.2 0 0 1 12 5C16.8 5 20.4 8.6 21.5 12C20.9 13.8 19.6 15.6 17.8 17M6.3 7C4.5 8.3 3.2 10.1 2.5 12C3.6 15.4 7.2 19 12 19C13.6 19 15 18.6 16.3 18" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>`;
+  }
+  return `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M2.5 12C3.6 8.6 7.2 5 12 5C16.8 5 20.4 8.6 21.5 12C20.4 15.4 16.8 19 12 19C7.2 19 3.6 15.4 2.5 12Z" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/><circle cx="12" cy="12" r="2.8" stroke="currentColor" stroke-width="1.5"/></svg>`;
+}
+
+function iconPlus(): string {
+  return `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M12 5V19M5 12H19" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/></svg>`;
+}
+
+function iconTrash(): string {
+  return `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M4 7H20M9.5 4H14.5M6.5 7L7.3 19C7.4 19.8 8 20.5 8.8 20.5H15.2C16 20.5 16.6 19.8 16.7 19L17.5 7" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>`;
+}
+
+function iconChevron(open = false): string {
+  return open
+    ? `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M6 9L12 15L18 9" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>`
+    : `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M9 6L15 12L9 18" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>`;
+}
+
+function iconSend(): string {
+  return `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M21 3L10 14M21 3L14.5 21L10 14L3 9.5L21 3Z" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>`;
+}
+
+function iconCheck(size = 13): string {
+  return `<svg width="${size}" height="${size}" viewBox="0 0 24 24" fill="none" aria-hidden="true" style="display:block;flex-shrink:0;"><path d="M5 12.5L9.8 17.2L19 7.5" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg>`;
+}
+
+function iconPalette(): string {
+  return `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" aria-hidden="true" style="flex-shrink:0;"><path d="M12 3a9 9 0 0 0 0 18h1.5a2.2 2.2 0 0 0 1.6-3.7 1.8 1.8 0 0 1 1.3-3h2.1A4.5 4.5 0 0 0 21 9.8 9 9 0 0 0 12 3Z" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/><circle cx="7.5" cy="11.5" r="1" fill="currentColor"/><circle cx="10.5" cy="7.8" r="1" fill="currentColor"/><circle cx="15.2" cy="8.2" r="1" fill="currentColor"/></svg>`;
+}
+
+function iconCpu(): string {
+  return `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" aria-hidden="true" style="flex-shrink:0;"><rect x="6" y="6" width="12" height="12" rx="2" stroke="currentColor" stroke-width="1.5"/><rect x="9.5" y="9.5" width="5" height="5" rx="0.8" stroke="currentColor" stroke-width="1.3"/><path d="M9 2.5V6M15 2.5V6M9 18V21.5M15 18V21.5M2.5 9H6M2.5 15H6M18 9H21.5M18 15H21.5" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>`;
+}
+
+function iconGauge(): string {
+  return `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" aria-hidden="true" style="flex-shrink:0;"><path d="M4.5 16.5a8.5 8.5 0 1 1 15 0" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/><path d="M12 14L16 9.5" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/><circle cx="12" cy="14" r="1.5" fill="currentColor"/></svg>`;
+}
+
+function iconActivity(): string {
+  return `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" aria-hidden="true" style="flex-shrink:0;"><path d="M3 12h4l2.5-6.5L14.5 18.5 17 12h4" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>`;
+}
+
+function iconPlug(): string {
+  return `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" aria-hidden="true" style="flex-shrink:0;"><path d="M12 22v-5M9 8V3M15 8V3M18 8H6v3a6 6 0 0 0 12 0V8Z" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>`;
+}
+
+function iconDownload(): string {
+  return `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" aria-hidden="true" style="flex-shrink:0;"><path d="M12 4v11m0 0l-4-4m4 4l4-4M4 19h16" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>`;
+}
+
+function iconRefresh(): string {
+  return `<svg width="12" height="12" viewBox="0 0 24 24" fill="none" aria-hidden="true" style="flex-shrink:0;"><path d="M20 11a8 8 0 1 0 2 5.3M20 4v7h-7" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></svg>`;
+}
+
+function iconUndo(): string {
+  return `<svg width="12" height="12" viewBox="0 0 24 24" fill="none" aria-hidden="true" style="flex-shrink:0;"><path d="M9 14L4 9l5-5" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/><path d="M4 9h10.5a5.5 5.5 0 0 1 0 11H11" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></svg>`;
+}
+
+/**
+ * Tactile noise overlay (inline SVG data URI) for subtle editorial paper/stone depth.
+ */
+const GRAIN_SVG_URI =
+  "url(\"data:image/svg+xml,%3Csvg viewBox='0 0 180 180' xmlns='http://www.w3.org/2000/svg'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.88' numOctaves='2' stitchTiles='stitch'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23n)'/%3E%3C/svg%3E\")";
+
+/**
+ * Fully namespaced (`nde5-*`) luxury styles with 4 built-in themes (`obsidian`, `velvet`, `slate`, `parchment`).
+ * 100% immune to SillyTavern / Tailwind `.fixed` / `.hidden` collisions.
+ */
+const NDE5_CSS = `
+#${DOCK_ID}, #${PANEL_ID} {
+  --nde5-bg: rgba(15, 16, 18, 0.96);
+  --nde5-sheen: radial-gradient(68% 42% at 24% 0%, rgba(221, 209, 188, 0.085) 0%, rgba(221, 209, 188, 0) 100%);
+  --nde5-border: rgba(240, 240, 244, 0.1);
+  --nde5-shadow: 0 36px 92px rgba(0, 0, 0, 0.84), inset 0 1px 0 rgba(255, 253, 248, 0.08);
+  --nde5-grain: 0.016;
+  --nde5-subtle: rgba(240, 240, 244, 0.032);
+  --nde5-hover: rgba(240, 240, 244, 0.056);
+  --nde5-hairline: rgba(240, 240, 244, 0.08);
+  --nde5-ink: #F3F2EE;
+  --nde5-ink-2: #B6B6BA;
+  --nde5-muted: #7C7D84;
+  --nde5-ghost: rgba(240, 240, 244, 0.22);
+  --nde5-accent: #DDD1BC;
+  --nde5-accent-soft: rgba(221, 209, 188, 0.11);
+  --nde5-accent-on: #0F1012;
+  --nde5-danger: #D97A76;
+  --nde5-danger-soft: rgba(217, 122, 118, 0.12);
+  --nde5-success: #8EB597;
+  --nde5-input-bg: rgba(9, 10, 12, 0.66);
+  --nde5-veil: linear-gradient(180deg, rgba(15,16,18,0.45) 0%, rgba(15,16,18,0.85) 55%, rgba(15,16,18,0.94) 100%);
+  --nde5-raw-bg: #0A0B0D;
+  --nde5-fab-bg: rgba(15, 16, 18, 0.95);
+  --nde5-menu-bg: #17181B;
+  --nde5-font-sans: "Plus Jakarta Sans", "Noto Sans SC", -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", sans-serif;
+  --nde5-font-serif: "Noto Serif SC", Georgia, "Source Han Serif SC", "STZhongsong", "Songti SC", "STSong", serif;
+  --nde5-font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  color-scheme: dark;
+}
+#${DOCK_ID}[data-theme="velvet"], #${PANEL_ID}[data-theme="velvet"] {
+  --nde5-bg: rgba(16, 16, 22, 0.95);
+  --nde5-sheen: radial-gradient(68% 42% at 24% 0%, rgba(166, 150, 216, 0.1) 0%, rgba(166, 150, 216, 0) 100%);
+  --nde5-border: rgba(232, 232, 246, 0.105);
+  --nde5-shadow: 0 36px 92px rgba(0, 0, 0, 0.85), inset 0 1px 0 rgba(242, 240, 255, 0.08);
+  --nde5-grain: 0.018;
+  --nde5-subtle: rgba(232, 232, 246, 0.032);
+  --nde5-hover: rgba(232, 232, 246, 0.056);
+  --nde5-hairline: rgba(232, 232, 246, 0.08);
+  --nde5-ink: #F1F2F7;
+  --nde5-ink-2: #B8BAC8;
+  --nde5-muted: #7C7F91;
+  --nde5-ghost: rgba(232, 232, 246, 0.22);
+  --nde5-accent: #A696D8;
+  --nde5-accent-soft: rgba(166, 150, 216, 0.13);
+  --nde5-accent-on: #101016;
+  --nde5-danger: #DE7A8B;
+  --nde5-danger-soft: rgba(222, 122, 139, 0.12);
+  --nde5-success: #86B8A8;
+  --nde5-input-bg: rgba(9, 9, 14, 0.66);
+  --nde5-veil: linear-gradient(180deg, rgba(16,16,22,0.45) 0%, rgba(16,16,22,0.85) 55%, rgba(16,16,22,0.94) 100%);
+  --nde5-raw-bg: #0B0B10;
+  --nde5-fab-bg: rgba(16, 16, 22, 0.95);
+  --nde5-menu-bg: #171720;
+  color-scheme: dark;
+}
+#${DOCK_ID}[data-theme="slate"], #${PANEL_ID}[data-theme="slate"] {
+  --nde5-bg: rgba(16, 20, 25, 0.94);
+  --nde5-sheen: radial-gradient(68% 42% at 24% 0%, rgba(123, 181, 174, 0.09) 0%, rgba(123, 181, 174, 0) 100%);
+  --nde5-border: rgba(220, 232, 242, 0.11);
+  --nde5-shadow: 0 36px 92px rgba(0, 0, 0, 0.82), inset 0 1px 0 rgba(236, 244, 252, 0.09);
+  --nde5-grain: 0.025;
+  --nde5-subtle: rgba(220, 232, 242, 0.032);
+  --nde5-hover: rgba(220, 232, 242, 0.055);
+  --nde5-hairline: rgba(220, 232, 242, 0.08);
+  --nde5-ink: #EFF3F6;
+  --nde5-ink-2: #BDC8D2;
+  --nde5-muted: #798794;
+  --nde5-ghost: rgba(220, 232, 242, 0.22);
+  --nde5-accent: #7BB5AE;
+  --nde5-accent-soft: rgba(123, 181, 174, 0.12);
+  --nde5-accent-on: #0A1012;
+  --nde5-danger: #DE7C82;
+  --nde5-danger-soft: rgba(222, 124, 130, 0.12);
+  --nde5-success: #7BB5AE;
+  --nde5-input-bg: rgba(9, 12, 16, 0.62);
+  --nde5-veil: linear-gradient(180deg, rgba(16,20,25,0.45) 0%, rgba(16,20,25,0.84) 55%, rgba(16,20,25,0.92) 100%);
+  --nde5-raw-bg: #0A0D11;
+  --nde5-fab-bg: rgba(16, 20, 25, 0.94);
+  --nde5-menu-bg: #151B22;
+  color-scheme: dark;
+}
+#${DOCK_ID}[data-theme="parchment"], #${PANEL_ID}[data-theme="parchment"] {
+  --nde5-bg: #FAF7F2;
+  --nde5-sheen: radial-gradient(68% 42% at 24% 0%, rgba(161, 61, 43, 0.045) 0%, rgba(161, 61, 43, 0) 100%);
+  --nde5-border: rgba(28, 25, 23, 0.12);
+  --nde5-shadow: 0 28px 72px rgba(42, 34, 24, 0.16), inset 0 1px 0 rgba(255, 255, 255, 0.9);
+  --nde5-grain: 0;
+  --nde5-subtle: rgba(28, 25, 23, 0.028);
+  --nde5-hover: rgba(28, 25, 23, 0.055);
+  --nde5-hairline: rgba(28, 25, 23, 0.09);
+  --nde5-ink: #1A1816;
+  --nde5-ink-2: #3F3933;
+  --nde5-muted: #766C61;
+  --nde5-ghost: rgba(28, 25, 23, 0.14);
+  --nde5-accent: #A13D2B;
+  --nde5-accent-soft: rgba(161, 61, 43, 0.08);
+  --nde5-accent-on: #FAF7F2;
+  --nde5-danger: #B93829;
+  --nde5-danger-soft: rgba(185, 56, 41, 0.09);
+  --nde5-success: #2F6B48;
+  --nde5-input-bg: rgba(255, 255, 255, 0.82);
+  --nde5-veil: linear-gradient(180deg, rgba(250,247,242,0.45) 0%, rgba(250,247,242,0.85) 55%, rgba(250,247,242,0.95) 100%);
+  --nde5-raw-bg: #F3EEE5;
+  --nde5-fab-bg: rgba(250, 247, 242, 0.97);
+  --nde5-menu-bg: #F6F2EA;
+  -webkit-font-smoothing: auto;
+  -moz-osx-font-smoothing: auto;
+  color-scheme: light;
+}
+#${DOCK_ID}, #${DOCK_ID} *, #${PANEL_ID}, #${PANEL_ID} * {
+  text-shadow: none !important;
+  -webkit-text-stroke: 0 !important;
+}
+
+@keyframes nde5-spin {
+  from { transform: rotate(0deg); }
+  to { transform: rotate(360deg); }
+}
+
+/* Floating Entry Badge (48px circular badge + 24px Folded Folio icon) */
+#${DOCK_ID} {
+  position: fixed !important;
+  z-index: 2147483002 !important;
+  margin: 0 !important;
+  bottom: auto !important;
+  width: 48px;
+  height: 48px;
+  padding: 0;
+  border-radius: 999px;
+  border: 1px solid var(--nde5-border);
+  background: var(--nde5-fab-bg);
+  color: var(--nde5-accent);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  touch-action: none;
+  user-select: none;
+  box-shadow: 0 14px 36px rgba(0, 0, 0, 0.34), inset 0 1px 0 rgba(255, 255, 255, 0.08);
+  backdrop-filter: blur(18px);
+  -webkit-backdrop-filter: blur(18px);
+  transition: transform 0.2s ease, border-color 0.2s ease, opacity 0.2s ease;
+  box-sizing: border-box;
+}
+#${DOCK_ID} > *,
+#${DOCK_ID} svg {
+  pointer-events: none;
+}
+@media (hover: hover) and (pointer: fine) {
+  #${DOCK_ID}:not(.nde5-dock-inline):hover {
+    transform: translateY(-2px);
+    border-color: var(--nde5-accent);
+  }
+}
+#${DOCK_ID}.nde5-dock-paused {
+  opacity: 0.62;
+  color: var(--nde5-muted);
+}
+#${DOCK_ID} .nde5-fab-orbit {
+  position: absolute;
+  inset: -1px;
+  border-radius: 999px;
+  border: 1.5px solid transparent;
+  border-top-color: var(--nde5-accent);
+  border-right-color: var(--nde5-accent);
+  animation: nde5-spin 1.4s linear infinite;
+  pointer-events: none;
+}
+#${DOCK_ID} .nde5-fab-dot {
+  position: absolute;
+  right: 3px;
+  bottom: 3px;
+  width: 7px;
+  height: 7px;
+  border-radius: 999px;
+  background: var(--nde5-success);
+  box-shadow: 0 0 0 2px var(--nde5-bg);
+  pointer-events: none;
+}
+#${DOCK_ID}.nde5-dock-inline {
+  position: relative !important;
+  z-index: 20 !important;
+  top: auto !important;
+  left: auto !important;
+  right: auto !important;
+  bottom: auto !important;
+  transform: none !important;
+  pointer-events: auto !important;
+  touch-action: manipulation !important;
+  flex-shrink: 0 !important;
+  align-self: center !important;
+  justify-self: center;
+  vertical-align: middle;
+  width: auto;
+  height: 30px;
+  padding: 0 11px;
+  border-radius: 8px;
+  gap: 6px;
+  box-shadow: none;
+  font-family: var(--nde5-font-sans);
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--nde5-ink);
+}
+#${DOCK_ID}.nde5-dock-hidden {
+  display: none !important;
+}
+#${DOCK_ID}.nde5-dock-inline:hover {
+  transform: none;
+}
+#${DOCK_ID}.nde5-dock-inline .nde5-inline-mark {
+  color: var(--nde5-accent);
+  display: inline-flex;
+}
+#${DOCK_ID}.nde5-dock-inline .nde5-inline-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--nde5-success);
+}
+#${DOCK_ID}.nde5-dock-inline.nde5-dock-paused .nde5-inline-dot {
+  background: var(--nde5-muted);
+}
+
+/* Main Floating Studio Panel */
+#${PANEL_ID} {
+  position: fixed !important;
+  top: 24px;
+  left: 16px;
+  right: auto;
+  bottom: auto;
+  margin: 0 !important;
+  transform: none !important;
+  float: none !important;
+  clear: none !important;
+  width: min(960px, calc(100vw - 32px));
+  height: min(690px, calc(100vh - 48px));
+  max-height: calc(100vh - 24px);
+  z-index: 2147483001 !important;
+  display: flex;
+  flex-direction: column;
+  border-radius: 16px;
+  border: 1px solid var(--nde5-border);
+  background: var(--nde5-bg);
+  color: var(--nde5-ink);
+  font-family: var(--nde5-font-sans);
+  font-size: 13px;
+  font-weight: 400;
+  line-height: 1.6;
+  font-variant-numeric: tabular-nums;
+  box-shadow: var(--nde5-shadow);
+  overflow: hidden;
+  box-sizing: border-box;
+  -webkit-font-smoothing: antialiased;
+}
+#${PANEL_ID}[data-theme="obsidian"],
+#${PANEL_ID}[data-theme="velvet"],
+#${PANEL_ID}[data-theme="slate"] {
+  backdrop-filter: blur(28px);
+  -webkit-backdrop-filter: blur(28px);
+}
+#${PANEL_ID}::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  background: var(--nde5-sheen);
+  pointer-events: none;
+  z-index: 0;
+}
+#${PANEL_ID}::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  background-image: ${GRAIN_SVG_URI};
+  opacity: var(--nde5-grain);
+  pointer-events: none;
+  z-index: 0;
+}
+#${PANEL_ID} *, #${PANEL_ID} *::before, #${PANEL_ID} *::after {
+  box-sizing: border-box;
+}
+#${PANEL_ID}.nde5-is-closed {
+  display: none !important;
+}
+
+/* Single-row Whisper Header */
+.nde5-header {
+  position: relative;
+  z-index: 30;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  height: 52px;
+  padding: 0 20px;
+  border-bottom: 1px solid var(--nde5-hairline);
+  cursor: grab;
+  user-select: none;
+  touch-action: none;
+  flex-shrink: 0;
+}
+.nde5-header:active {
+  cursor: grabbing;
+}
+.nde5-brand {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  min-width: 0;
+  color: var(--nde5-accent);
+}
+.nde5-brand-title {
+  margin: 0;
+  font-size: 13px;
+  font-weight: 500;
+  letter-spacing: 0.02em;
+  color: var(--nde5-ink);
+  white-space: nowrap;
+}
+.nde5-tabs-desktop {
+  display: flex;
+  align-items: stretch;
+  gap: 24px;
+  height: 100%;
+}
+.nde5-tabs-mobile {
+  display: none;
+  position: relative;
+  z-index: 20;
+  grid-template-columns: repeat(4, 1fr);
+  border-bottom: 1px solid var(--nde5-hairline);
+  flex-shrink: 0;
+}
+.nde5-tab-btn {
+  position: relative;
+  border: none;
+  background: transparent;
+  color: var(--nde5-muted);
+  padding: 0 2px;
+  height: 100%;
+  font-family: var(--nde5-font-sans);
+  font-size: 13px;
+  font-weight: 400;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: color 0.16s ease;
+}
+.nde5-tab-btn:hover {
+  color: var(--nde5-ink);
+}
+.nde5-tab-btn.nde5-tab-active {
+  color: var(--nde5-ink);
+  font-weight: 500;
+}
+.nde5-tab-btn.nde5-tab-active::after {
+  content: "";
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  height: 1.5px;
+  background: var(--nde5-accent);
+}
+.nde5-header-right {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+.nde5-status-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 8px;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--nde5-ink-2);
+  font-family: var(--nde5-font-sans);
+  font-size: 12px;
+  font-weight: 400;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background 0.15s ease, color 0.15s ease;
+}
+.nde5-status-toggle:hover {
+  background: var(--nde5-hover);
+  color: var(--nde5-ink);
+}
+.nde5-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--nde5-success);
+  flex-shrink: 0;
+}
+.nde5-dot-paused {
+  background: var(--nde5-muted);
+}
+.nde5-dot-busy {
+  background: var(--nde5-accent);
+}
+.nde5-vdiv {
+  width: 1px;
+  height: 14px;
+  background: var(--nde5-hairline);
+}
+.nde5-icon-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  border: none;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--nde5-muted);
+  cursor: pointer;
+  transition: background 0.15s ease, color 0.15s ease;
+}
+.nde5-icon-btn:hover {
+  background: var(--nde5-hover);
+  color: var(--nde5-ink);
+}
+.nde5-menu-wrap {
+  position: relative;
+}
+.nde5-menu-pop {
+  position: absolute;
+  top: 34px;
+  right: 0;
+  width: 204px;
+  padding: 6px;
+  border-radius: 10px;
+  border: 1px solid var(--nde5-border);
+  background: var(--nde5-menu-bg);
+  box-shadow: 0 20px 50px rgba(0, 0, 0, 0.45);
+  z-index: 60;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.nde5-menu-item {
+  width: 100%;
+  border: none;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--nde5-ink-2);
+  padding: 7px 10px;
+  font-family: var(--nde5-font-sans);
+  font-size: 12.5px;
+  text-align: left;
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  transition: background 0.14s ease, color 0.14s ease;
+}
+.nde5-menu-item:hover:not(:disabled) {
+  background: var(--nde5-hover);
+  color: var(--nde5-ink);
+}
+.nde5-menu-item:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+.nde5-menu-item-danger {
+  color: var(--nde5-danger);
+}
+.nde5-menu-item-danger:hover:not(:disabled) {
+  background: var(--nde5-danger-soft);
+  color: var(--nde5-danger);
+}
+.nde5-menu-sep {
+  height: 1px;
+  margin: 4px 6px;
+  background: var(--nde5-hairline);
+}
+
+/* Floating Auto-Dismiss Toast (non-layout-shifting) */
+.nde5-toast {
+  position: absolute;
+  left: 16px;
+  right: 16px;
+  bottom: 16px;
+  margin: 0 auto;
+  width: fit-content;
+  max-width: calc(100% - 32px);
+  z-index: 55;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px 10px;
+  padding: 9px 13px;
+  border-radius: 10px;
+  border: 1px solid var(--nde5-border);
+  background: var(--nde5-menu-bg);
+  color: var(--nde5-ink);
+  font-size: 12px;
+  line-height: 1.45;
+  box-shadow: 0 14px 38px rgba(0, 0, 0, 0.34);
+  box-sizing: border-box;
+  transition: opacity 0.26s ease, transform 0.26s ease;
+}
+.nde5-toast-main {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex: 1 1 180px;
+  min-width: 0;
+}
+.nde5-toast-text {
+  min-width: 0;
+  word-break: break-word;
+}
+.nde5-toast-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+  margin-left: auto;
+}
+.nde5-toast-err {
+  border-color: rgba(214, 123, 110, 0.45);
+  color: var(--nde5-danger);
+}
+.nde5-toast-out {
+  opacity: 0;
+  transform: translateY(8px);
+  pointer-events: none;
+}
+.nde5-toast-close {
+  border: none;
+  background: transparent;
+  color: var(--nde5-muted);
+  padding: 2px;
+  display: inline-flex;
+  align-items: center;
+  cursor: pointer;
+}
+.nde5-toast-close:hover {
+  color: var(--nde5-ink);
+}
+
+/* Scrollable Main Canvas */
+.nde5-body {
+  position: relative;
+  z-index: 10;
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  display: flex;
+  flex-direction: column;
+  scrollbar-width: thin;
+  scrollbar-color: var(--nde5-ghost) transparent;
+}
+.nde5-body::-webkit-scrollbar,
+.nde5-settings-pane::-webkit-scrollbar,
+.nde5-pre::-webkit-scrollbar,
+.nde5-chat-log::-webkit-scrollbar {
+  width: 4px;
+  height: 4px;
+}
+.nde5-body::-webkit-scrollbar-thumb,
+.nde5-settings-pane::-webkit-scrollbar-thumb,
+.nde5-pre::-webkit-scrollbar-thumb,
+.nde5-chat-log::-webkit-scrollbar-thumb {
+  background: var(--nde5-ghost);
+  border-radius: 999px;
+}
+.nde5-body::-webkit-scrollbar-track,
+.nde5-settings-pane::-webkit-scrollbar-track,
+.nde5-pre::-webkit-scrollbar-track,
+.nde5-chat-log::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+/* Editorial Typography */
+.nde5-serif {
+  font-family: var(--nde5-font-serif);
+}
+.nde5-mono {
+  font-family: var(--nde5-font-mono);
+}
+.nde5-kicker {
+  font-size: 11.5px;
+  font-weight: 500;
+  letter-spacing: 0.04em;
+  color: var(--nde5-muted);
+}
+.nde5-section-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-bottom: 14px;
+}
+.nde5-section-title {
+  margin: 0;
+  font-size: 12px;
+  font-weight: 500;
+  letter-spacing: 0.04em;
+  color: var(--nde5-muted);
+}
+.nde5-muted {
+  color: var(--nde5-muted);
+  font-size: 12px;
+}
+
+/* Buttons (Zero-Pill Calm Discipline) */
+.nde5-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  padding: 6px 12px;
+  border-radius: 7px;
+  border: 1px solid var(--nde5-hairline);
+  background: var(--nde5-subtle);
+  color: var(--nde5-ink-2);
+  font-family: var(--nde5-font-sans);
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background 0.15s ease, border-color 0.15s ease, color 0.15s ease;
+}
+.nde5-btn:hover:not(:disabled) {
+  background: var(--nde5-hover);
+  border-color: var(--nde5-border);
+  color: var(--nde5-ink);
+}
+.nde5-btn:disabled {
+  opacity: 0.42;
+  cursor: not-allowed;
+}
+.nde5-btn-primary {
+  background: var(--nde5-accent);
+  border-color: var(--nde5-accent);
+  color: var(--nde5-accent-on);
+}
+.nde5-btn-primary:hover:not(:disabled) {
+  opacity: 0.92;
+  background: var(--nde5-accent);
+  border-color: var(--nde5-accent);
+  color: var(--nde5-accent-on);
+}
+.nde5-btn-text {
+  border: none;
+  background: transparent;
+  padding: 4px 6px;
+  color: var(--nde5-muted);
+  font-size: 12px;
+  font-weight: 400;
+}
+.nde5-btn-text:hover:not(:disabled) {
+  background: var(--nde5-hover);
+  color: var(--nde5-ink);
+}
+.nde5-btn-danger {
+  border-color: rgba(214, 123, 110, 0.3);
+  background: var(--nde5-danger-soft);
+  color: var(--nde5-danger);
+}
+.nde5-btn-danger:hover:not(:disabled) {
+  border-color: var(--nde5-danger);
+  background: var(--nde5-danger-soft);
+  color: var(--nde5-danger);
+}
+.nde5-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+/* Inputs */
+.nde5-input, .nde5-select, .nde5-textarea {
+  width: 100%;
+  padding: 8px 11px;
+  border-radius: 8px;
+  border: 1px solid var(--nde5-hairline);
+  background: var(--nde5-input-bg);
+  color: var(--nde5-ink);
+  font-family: var(--nde5-font-sans);
+  font-size: 12.5px;
+  line-height: 1.5;
+  transition: border-color 0.16s ease;
+}
+.nde5-input:focus, .nde5-select:focus, .nde5-textarea:focus {
+  outline: none;
+  border-color: var(--nde5-accent);
+}
+.nde5-input:disabled, .nde5-select:disabled, .nde5-textarea:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+.nde5-key-eye:disabled {
+  opacity: 0.35;
+  cursor: not-allowed;
+  pointer-events: none;
+}
+.nde5-input-line {
+  width: 100%;
+  padding: 7px 2px;
+  border: none;
+  border-bottom: 1px solid var(--nde5-hairline);
+  border-radius: 0;
+  background: transparent;
+  color: var(--nde5-ink);
+  font-family: var(--nde5-font-sans);
+  font-size: 12.5px;
+}
+.nde5-input-line:focus {
+  outline: none;
+  border-bottom-color: var(--nde5-accent);
+}
+.nde5-input::placeholder, .nde5-textarea::placeholder, .nde5-input-line::placeholder {
+  color: var(--nde5-muted);
+  opacity: 0.78;
+}
+.nde5-num-input {
+  height: 32px;
+  padding: 4px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--nde5-hairline);
+  background: var(--nde5-input-bg);
+  color: var(--nde5-ink);
+  font-family: var(--nde5-font-mono);
+  font-size: 12px;
+  line-height: 1.2;
+  text-align: center;
+  appearance: textfield;
+  -moz-appearance: textfield;
+  transition: border-color 0.16s ease;
+}
+.nde5-num-input:focus {
+  outline: none;
+  border-color: var(--nde5-accent);
+}
+.nde5-num-input::-webkit-inner-spin-button,
+.nde5-num-input::-webkit-outer-spin-button {
+  -webkit-appearance: none;
+  margin: 0;
+}
+.nde5-num-unit {
+  display: inline-flex;
+  align-items: center;
+  height: 32px;
+  padding: 0 10px 0 4px;
+  border-radius: 8px;
+  border: 1px solid var(--nde5-hairline);
+  background: var(--nde5-input-bg);
+  gap: 2px;
+  transition: border-color 0.16s ease;
+}
+.nde5-num-unit:focus-within {
+  border-color: var(--nde5-accent);
+}
+.nde5-num-unit .nde5-num-input {
+  height: 100%;
+  border: none;
+  background: transparent;
+  padding: 0 4px;
+  width: 44px;
+}
+.nde5-num-unit-suffix {
+  font-size: 11.5px;
+  color: var(--nde5-muted);
+  user-select: none;
+}
+.nde5-budget-control {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+.nde5-select option {
+  background: var(--nde5-menu-bg);
+  color: var(--nde5-ink);
+}
+
+/* Tab 1: Director Stage (Act Masthead + Hairline Split) */
+.nde5-masthead {
+  padding: 26px 32px 22px;
+  border-bottom: 1px solid var(--nde5-hairline);
+}
+.nde5-masthead-grid {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 24px;
+}
+.nde5-masthead-main {
+  flex: 1;
+  min-width: 0;
+}
+.nde5-act-title {
+  margin: 10px 0 10px;
+  font-family: var(--nde5-font-serif);
+  font-size: 32px;
+  font-weight: 500;
+  font-synthesis-weight: none;
+  line-height: 1.26;
+  letter-spacing: 0.06em;
+  color: var(--nde5-ink);
+}
+.nde5-act-pitch {
+  margin: 0;
+  font-family: var(--nde5-font-serif);
+  font-size: 15.5px;
+  font-weight: 400;
+  line-height: 1.8;
+  letter-spacing: 0.02em;
+  color: var(--nde5-ink-2);
+  max-width: 56ch;
+}
+.nde5-folio-meta {
+  text-align: right;
+  flex-shrink: 0;
+  padding-top: 2px;
+}
+.nde5-folio-num {
+  font-family: var(--nde5-font-serif);
+  font-size: 24px;
+  font-weight: 400;
+  line-height: 1;
+  letter-spacing: 0.06em;
+  font-variant-numeric: lining-nums tabular-nums;
+  color: var(--nde5-ghost);
+}
+.nde5-folio-stats {
+  margin-top: 7px;
+  font-size: 11px;
+  letter-spacing: 0.04em;
+  color: var(--nde5-muted);
+  white-space: nowrap;
+}
+.nde5-masthead-actions {
+  margin-top: 14px;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.nde5-steer-drawer {
+  margin-top: 14px;
+  padding-top: 14px;
+  border-top: 1px solid var(--nde5-hairline);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.nde5-steer-chips {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.nde5-steer-btn {
+  padding: 5px 10px;
+  border-radius: 6px;
+  border: 1px solid var(--nde5-hairline);
+  background: var(--nde5-subtle);
+  color: var(--nde5-ink-2);
+  font-family: var(--nde5-font-sans);
+  font-size: 12px;
+  cursor: pointer;
+  transition: border-color 0.15s ease, color 0.15s ease, background 0.15s ease;
+}
+.nde5-steer-btn:hover:not(:disabled) {
+  border-color: var(--nde5-accent);
+  color: var(--nde5-ink);
+  background: var(--nde5-accent-soft);
+}
+.nde5-steer-btn:disabled {
+  opacity: 0.42;
+  cursor: not-allowed;
+}
+
+.nde5-stage-split {
+  flex: 1;
+  display: grid;
+  grid-template-columns: minmax(0, 1.15fr) minmax(0, 0.85fr);
+}
+.nde5-stage-col {
+  padding: 20px 28px 24px;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+}
+.nde5-stage-col + .nde5-stage-col {
+  border-left: 1px solid var(--nde5-hairline);
+}
+
+/* Segmented Text Toggle */
+.nde5-seg {
+  display: inline-flex;
+  align-items: center;
+  gap: 12px;
+}
+.nde5-seg-btn {
+  border: none;
+  background: transparent;
+  padding: 2px 0;
+  font-family: var(--nde5-font-sans);
+  font-size: 12px;
+  color: var(--nde5-muted);
+  cursor: pointer;
+  border-bottom: 1.5px solid transparent;
+  transition: color 0.15s ease, border-color 0.15s ease;
+}
+.nde5-seg-btn:hover {
+  color: var(--nde5-ink);
+}
+.nde5-seg-btn.nde5-seg-active {
+  color: var(--nde5-ink);
+  font-weight: 500;
+  border-bottom-color: var(--nde5-accent);
+}
+
+/* Field Pressure & Numbered Sparks */
+.nde5-pressure-line {
+  padding-bottom: 14px;
+  margin-bottom: 14px;
+  border-bottom: 1px solid var(--nde5-hairline);
+  font-size: 12.5px;
+  font-weight: 400;
+  line-height: 1.7;
+  color: var(--nde5-ink-2);
+}
+.nde5-spark-list {
+  display: flex;
+  flex-direction: column;
+}
+.nde5-spark-row {
+  display: grid;
+  grid-template-columns: 28px minmax(0, 1fr) auto;
+  gap: 12px;
+  padding: 13px 0;
+  border-bottom: 1px solid var(--nde5-hairline);
+  align-items: start;
+}
+.nde5-spark-row:last-child {
+  border-bottom: none;
+}
+.nde5-spark-idx {
+  font-family: var(--nde5-font-serif);
+  font-size: 16px;
+  font-weight: 400;
+  line-height: 1;
+  padding-top: 3px;
+  letter-spacing: 0.04em;
+  font-variant-numeric: lining-nums tabular-nums;
+  color: var(--nde5-accent);
+}
+.nde5-spark-idx.nde5-spark-idx-sub {
+  color: var(--nde5-ghost);
+}
+.nde5-spark-text {
+  font-size: 13.5px;
+  font-weight: 400;
+  line-height: 1.72;
+  color: var(--nde5-ink);
+}
+.nde5-spark-row-secondary .nde5-spark-text {
+  color: var(--nde5-ink-2);
+}
+.nde5-spark-sub {
+  margin-top: 4px;
+  font-size: 12px;
+  font-weight: 400;
+  color: var(--nde5-muted);
+}
+.nde5-tag-inline {
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--nde5-accent);
+}
+.nde5-tag-danger {
+  color: var(--nde5-danger);
+}
+
+/* Silk Spoiler Veil */
+.nde5-veil-section {
+  padding-bottom: 20px;
+  margin-bottom: 20px;
+  border-bottom: 1px solid var(--nde5-hairline);
+}
+.nde5-veil-box {
+  position: relative;
+  border-radius: 10px;
+  border: 1px solid var(--nde5-hairline);
+  background: var(--nde5-subtle);
+  padding: 16px;
+  overflow: hidden;
+  min-height: 118px;
+}
+.nde5-veil-content {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  filter: blur(6.5px);
+  opacity: 0.36;
+  user-select: none;
+  pointer-events: none;
+  max-height: 92px;
+  overflow: hidden;
+  transition:
+    filter 0.42s cubic-bezier(0.22, 1, 0.36, 1),
+    opacity 0.38s ease,
+    max-height 0.46s cubic-bezier(0.22, 1, 0.36, 1);
+  will-change: filter, opacity;
+}
+.nde5-veil-box.nde5-veil-lifted .nde5-veil-content {
+  filter: blur(0px);
+  opacity: 1;
+  user-select: text;
+  pointer-events: auto;
+  max-height: 1400px;
+}
+.nde5-veil-curtain {
+  position: absolute;
+  inset: 0;
+  background: var(--nde5-veil);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  padding: 14px;
+  text-align: center;
+  opacity: 1;
+  visibility: visible;
+  pointer-events: auto;
+  transition: opacity 0.32s ease, visibility 0.32s ease;
+}
+.nde5-veil-box.nde5-veil-lifted .nde5-veil-curtain {
+  opacity: 0;
+  visibility: hidden;
+  pointer-events: none;
+}
+.nde5-vault-head-action {
+  display: inline-flex;
+  align-items: center;
+}
+.nde5-hidden {
+  display: none !important;
+}
+.nde5-vault-text {
+  margin: 0;
+  font-size: 12.5px;
+  font-weight: 400;
+  line-height: 1.72;
+  color: var(--nde5-ink-2);
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+/* Directives Pinboard */
+.nde5-dir-input-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding-bottom: 6px;
+  margin-bottom: 6px;
+  border-bottom: 1px solid var(--nde5-hairline);
+  transition: border-color 0.16s ease;
+}
+.nde5-dir-input-row:focus-within {
+  border-bottom-color: var(--nde5-accent);
+}
+.nde5-dir-input-row .nde5-input-line {
+  border-bottom: none;
+  padding: 4px 2px;
+}
+.nde5-dir-add-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  border: none;
+  border-radius: 6px;
+  background: var(--nde5-accent-soft);
+  color: var(--nde5-accent);
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: opacity 0.15s ease, transform 0.15s ease;
+}
+.nde5-dir-add-btn:hover {
+  opacity: 0.85;
+}
+.nde5-dir-add-btn:active {
+  transform: scale(0.94);
+}
+.nde5-dir-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 9px 0;
+  border-bottom: 1px solid var(--nde5-hairline);
+}
+.nde5-dir-item:last-child {
+  border-bottom: none;
+}
+.nde5-dir-toggle {
+  display: inline-flex;
+  align-items: flex-start;
+  gap: 9px;
+  padding: 0;
+  border: none;
+  background: transparent;
+  font-family: var(--nde5-font-sans);
+  font-size: 12.5px;
+  font-weight: 400;
+  line-height: 1.5;
+  color: var(--nde5-ink-2);
+  text-align: left;
+  cursor: pointer;
+  flex: 1;
+  min-width: 0;
+}
+.nde5-dir-toggle:hover {
+  color: var(--nde5-ink);
+}
+.nde5-dir-toggle[aria-checked="false"] .nde5-dir-text {
+  text-decoration: line-through;
+  color: var(--nde5-muted);
+  opacity: 0.72;
+}
+.nde5-dir-box {
+  width: 14px;
+  height: 14px;
+  margin-top: 2px;
+  border-radius: 4px;
+  border: 1px solid var(--nde5-hairline);
+  background: transparent;
+  color: var(--nde5-accent);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  transition: border-color 0.15s ease, background-color 0.15s ease;
+}
+.nde5-dir-toggle[aria-checked="true"] .nde5-dir-box {
+  border-color: var(--nde5-accent);
+  background: var(--nde5-accent-soft);
+}
+.nde5-dir-text {
+  word-break: break-word;
+}
+
+/* Monospaced Pre (strictly for Raw @D0 & Debug) */
+.nde5-pre {
+  margin: 0;
+  padding: 12px 14px;
+  border-radius: 8px;
+  border: 1px solid var(--nde5-hairline);
+  background: var(--nde5-raw-bg);
+  color: var(--nde5-ink-2);
+  font-family: var(--nde5-font-mono);
+  font-size: 11.5px;
+  line-height: 1.65;
+  white-space: pre-wrap;
+  word-break: break-word;
+  max-height: 300px;
+  overflow-y: auto;
+}
+
+/* Tab 2: Board (Full-Width Waveform Card + Structured Editorial Ledger) */
+.nde5-board-top {
+  padding: 20px 28px 22px;
+  border-bottom: 1px solid var(--nde5-hairline);
+}
+.nde5-wave-card {
+  border-radius: 12px;
+  border: 1px solid var(--nde5-hairline);
+  background: var(--nde5-subtle);
+  padding: 16px 20px 14px;
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+}
+.nde5-wave-wrap {
+  position: relative;
+  width: 100%;
+  height: 58px;
+}
+.nde5-wave-svg {
+  width: 100%;
+  height: 100%;
+  display: block;
+  overflow: visible;
+}
+.nde5-wave-dot {
+  position: absolute;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--nde5-bg);
+  border: 1.7px solid var(--nde5-accent);
+  transform: translate(-50%, -50%);
+  box-sizing: border-box;
+  cursor: default;
+  z-index: 1;
+}
+.nde5-wave-dot.nde5-wave-dot-peak {
+  width: 8px;
+  height: 8px;
+}
+.nde5-board-section {
+  padding: 20px 28px 22px;
+  border-bottom: 1px solid var(--nde5-hairline);
+}
+.nde5-board-section:last-child {
+  border-bottom: none;
+}
+.nde5-spark-cards {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+}
+.nde5-spark-cards.nde5-spark-cards-single {
+  grid-template-columns: 1fr;
+}
+.nde5-spark-card {
+  border-radius: 10px;
+  border: 1px solid var(--nde5-hairline);
+  background: var(--nde5-subtle);
+  padding: 12px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+.nde5-spark-card.nde5-spark-card-dim {
+  opacity: 0.68;
+}
+.nde5-board-spark-body {
+  font-size: 13px;
+  font-weight: 400;
+  line-height: 1.65;
+  color: var(--nde5-ink);
+  word-break: break-word;
+}
+.nde5-ledger-body {
+  font-size: 12.5px;
+  font-weight: 400;
+  line-height: 1.6;
+  color: var(--nde5-ink-2);
+  word-break: break-word;
+}
+.nde5-board-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+}
+.nde5-board-cell {
+  padding: 20px 28px 22px;
+  min-width: 0;
+  border-bottom: 1px solid var(--nde5-hairline);
+}
+.nde5-board-cell:nth-child(even) {
+  border-left: 1px solid var(--nde5-hairline);
+}
+.nde5-ledger-row {
+  padding: 10px 0;
+  border-bottom: 1px solid var(--nde5-hairline);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.nde5-ledger-row:last-child {
+  border-bottom: none;
+}
+.nde5-ledger-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.nde5-spoiler-reveal {
+  margin-top: 6px;
+  padding: 8px 10px;
+  border-radius: 7px;
+  border: 1px dashed rgba(214, 123, 110, 0.4);
+  background: var(--nde5-danger-soft);
+  color: var(--nde5-danger);
+  font-size: 12px;
+  line-height: 1.6;
+}
+
+/* Tab 3: Writers' Room */
+.nde5-room-wrap {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  padding: 20px 28px 22px;
+  gap: 14px;
+}
+.nde5-chat-log {
+  flex: 1;
+  min-height: 180px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  padding-right: 4px;
+}
+.nde5-chat-bubble {
+  flex-shrink: 0;
+  max-width: 86%;
+  padding: 10px 14px;
+  border-radius: 10px;
+  font-size: 13px;
+  line-height: 1.65;
+  white-space: normal;
+  word-break: break-word;
+}
+.nde5-chat-text {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.nde5-chat-p {
+  margin: 0;
+}
+.nde5-chat-h {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--nde5-ink);
+  margin-top: 2px;
+}
+.nde5-chat-ul {
+  margin: 0;
+  padding-left: 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.nde5-chat-text strong {
+  color: var(--nde5-ink);
+  font-weight: 600;
+}
+.nde5-chat-text code {
+  font-family: var(--nde5-font-mono);
+  font-size: 11.5px;
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: var(--nde5-bg);
+  border: 1px solid var(--nde5-hairline);
+}
+.nde5-chat-proposals {
+  margin-top: 10px;
+  padding-top: 9px;
+  border-top: 1px solid var(--nde5-hairline);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.nde5-chat-prop-btn {
+  width: 100%;
+  height: auto !important;
+  min-height: 32px;
+  padding: 7px 11px !important;
+  justify-content: flex-start !important;
+  text-align: left;
+  white-space: normal !important;
+  line-height: 1.45 !important;
+}
+.nde5-chat-user {
+  align-self: flex-end;
+  background: var(--nde5-accent-soft);
+  border: 1px solid var(--nde5-border);
+  color: var(--nde5-ink);
+}
+.nde5-chat-ai {
+  align-self: flex-start;
+  background: var(--nde5-subtle);
+  border: 1px solid var(--nde5-hairline);
+  color: var(--nde5-ink-2);
+}
+.nde5-chat-actions {
+  margin-top: 8px;
+  padding-top: 7px;
+  border-top: 1px solid var(--nde5-hairline);
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 12px;
+}
+.nde5-chat-ai .nde5-chat-actions {
+  justify-content: flex-start;
+}
+.nde5-chat-act-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 0;
+  border: none;
+  background: transparent;
+  color: var(--nde5-muted);
+  font-family: var(--nde5-font-sans);
+  font-size: 11.5px;
+  line-height: 1.2;
+  cursor: pointer;
+  transition: color 0.14s ease, opacity 0.14s ease;
+}
+.nde5-chat-act-btn:hover:not(:disabled) {
+  color: var(--nde5-ink);
+}
+.nde5-chat-act-btn:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+.nde5-room-composer {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding-top: 12px;
+  border-top: 1px solid var(--nde5-hairline);
+}
+.nde5-room-input {
+  flex: 1;
+  min-width: 0;
+  height: 40px;
+  min-height: 40px;
+  max-height: 96px;
+  padding: 9px 13px;
+  margin: 0 !important;
+  border-radius: 9px;
+  border: 1px solid var(--nde5-hairline);
+  background: var(--nde5-input-bg);
+  color: var(--nde5-ink);
+  font-family: var(--nde5-font-sans);
+  font-size: 12.5px;
+  line-height: 20px;
+  resize: none;
+  box-sizing: border-box;
+  vertical-align: middle;
+  transition: border-color 0.16s ease;
+}
+.nde5-room-input:focus {
+  outline: none;
+  border-color: var(--nde5-accent);
+}
+.nde5-room-input::placeholder {
+  color: var(--nde5-muted);
+  opacity: 0.78;
+}
+.nde5-room-send {
+  height: 40px;
+  min-height: 40px;
+  padding: 0 16px;
+  margin: 0 !important;
+  border-radius: 9px;
+  flex-shrink: 0;
+  box-sizing: border-box;
+}
+
+/* Tab 4: Settings Studio (Left Rail + Editorial Preference Rows) */
+.nde5-settings-shell {
+  flex: 1;
+  min-height: 0;
+  display: grid;
+  grid-template-columns: 164px minmax(0, 1fr);
+}
+.nde5-settings-rail {
+  padding: 20px 12px;
+  border-right: 1px solid var(--nde5-hairline);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.nde5-rail-btn {
+  width: 100%;
+  border: none;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--nde5-muted);
+  padding: 8px 11px;
+  font-family: var(--nde5-font-sans);
+  font-size: 12.5px;
+  font-weight: 500;
+  text-align: left;
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  white-space: nowrap;
+  transition: background 0.14s ease, color 0.14s ease;
+}
+.nde5-rail-btn:hover {
+  background: var(--nde5-hover);
+  color: var(--nde5-ink);
+}
+.nde5-rail-btn.nde5-rail-active {
+  background: var(--nde5-accent-soft);
+  color: var(--nde5-accent);
+  font-weight: 500;
+}
+.nde5-settings-pane {
+  padding: 24px 30px 28px;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  display: flex;
+  flex-direction: column;
+  gap: 22px;
+  min-width: 0;
+  scrollbar-width: thin;
+  scrollbar-color: var(--nde5-ghost) transparent;
+}
+.nde5-settings-pane > * {
+  flex-shrink: 0;
+}
+.nde5-settings-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+}
+.nde5-settings-heading {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 500;
+  color: var(--nde5-ink);
+  line-height: 1.4;
+}
+.nde5-settings-sub {
+  margin: 3px 0 0;
+  font-size: 12px;
+  color: var(--nde5-muted);
+  line-height: 1.5;
+}
+.nde5-divider {
+  height: 1px;
+  background: var(--nde5-hairline);
+  border: none;
+  margin: 0;
+}
+.nde5-pref-list {
+  display: flex;
+  flex-direction: column;
+}
+.nde5-pref-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 13px 0;
+}
+.nde5-pref-row + .nde5-pref-row {
+  border-top: 1px solid var(--nde5-hairline);
+}
+.nde5-pref-list.nde5-pref-flush .nde5-pref-row:first-child {
+  padding-top: 0;
+}
+.nde5-pref-meta {
+  min-width: 0;
+  flex: 1;
+}
+.nde5-pref-title {
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--nde5-ink);
+  line-height: 1.45;
+}
+.nde5-pref-desc {
+  margin-top: 2px;
+  font-size: 11.5px;
+  color: var(--nde5-muted);
+  line-height: 1.5;
+}
+.nde5-seg-track {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 3px;
+  border-radius: 9px;
+  border: 1px solid var(--nde5-hairline);
+  background: var(--nde5-subtle);
+  flex-shrink: 0;
+}
+.nde5-seg-opt {
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--nde5-muted);
+  padding: 5px 11px;
+  font-family: var(--nde5-font-sans);
+  font-size: 12px;
+  font-weight: 400;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background 0.15s ease, color 0.15s ease;
+}
+.nde5-seg-opt:hover {
+  color: var(--nde5-ink);
+}
+.nde5-seg-opt.nde5-seg-opt-active {
+  background: var(--nde5-bg);
+  color: var(--nde5-ink);
+  font-weight: 500;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.16);
+}
+.nde5-chan-track {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 3px;
+  border-radius: 9px;
+  border: 1px solid var(--nde5-hairline);
+  background: var(--nde5-subtle);
+}
+.nde5-chan-opt {
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--nde5-muted);
+  padding: 6px 12px;
+  font-family: var(--nde5-font-sans);
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background 0.15s ease, color 0.15s ease;
+}
+.nde5-chan-opt:hover {
+  color: var(--nde5-ink);
+}
+.nde5-chan-opt.nde5-chan-active {
+  background: var(--nde5-accent);
+  color: var(--nde5-accent-on);
+}
+.nde5-field {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.nde5-label {
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--nde5-ink-2);
+}
+.nde5-grid-2 {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 14px;
+}
+.nde5-theme-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+}
+.nde5-models-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+.nde5-models-actions {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  flex-shrink: 0;
+}
+.nde5-model-input-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.nde5-model-btns {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+.nde5-steer-input-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.nde5-telemetry-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.nde5-theme-card {
+  position: relative;
+  border-radius: 12px;
+  border: 1px solid var(--nde5-hairline);
+  background: var(--nde5-subtle);
+  padding: 12px;
+  text-align: left;
+  cursor: pointer;
+  display: flex;
+  flex-direction: column;
+  gap: 11px;
+  transition: border-color 0.16s ease, background 0.16s ease;
+}
+.nde5-theme-card:hover {
+  border-color: var(--nde5-border);
+}
+.nde5-theme-card.nde5-theme-active {
+  border-color: var(--nde5-accent);
+  background: var(--nde5-accent-soft);
+}
+.nde5-swatch-preview {
+  height: 64px;
+  border-radius: 8px;
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: row;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  border: 1px solid rgba(128, 128, 128, 0.18);
+  overflow: hidden;
+}
+.nde5-swatch-left {
+  flex: 1;
+  min-width: 0;
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+}
+.nde5-swatch-accent-bar {
+  width: 8px;
+  height: 28px;
+  border-radius: 999px;
+  flex-shrink: 0;
+}
+.nde5-choice-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+}
+.nde5-choice-btn {
+  border-radius: 8px;
+  border: 1px solid var(--nde5-hairline);
+  background: var(--nde5-subtle);
+  color: var(--nde5-ink-2);
+  padding: 8px 12px;
+  text-align: left;
+  cursor: pointer;
+  font-family: var(--nde5-font-sans);
+  font-size: 12px;
+  transition: border-color 0.15s ease, color 0.15s ease, background 0.15s ease;
+}
+.nde5-choice-btn:hover {
+  border-color: var(--nde5-border);
+  color: var(--nde5-ink);
+}
+.nde5-choice-btn.nde5-choice-active {
+  border-color: var(--nde5-accent);
+  background: var(--nde5-accent-soft);
+  color: var(--nde5-accent);
+  font-weight: 500;
+}
+.nde5-provider-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 8px;
+}
+.nde5-key-wrap {
+  position: relative;
+  display: flex;
+  align-items: center;
+}
+.nde5-key-wrap .nde5-input {
+  padding-right: 36px;
+}
+.nde5-key-eye {
+  position: absolute;
+  right: 6px;
+  border: none;
+  background: transparent;
+  color: var(--nde5-muted);
+  width: 26px;
+  height: 26px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+}
+.nde5-key-eye:hover {
+  color: var(--nde5-ink);
+}
+.nde5-accordion {
+  border-radius: 11px;
+  border: 1px solid var(--nde5-hairline);
+  overflow: hidden;
+}
+.nde5-accordion-head {
+  width: 100%;
+  border: none;
+  background: var(--nde5-subtle);
+  color: var(--nde5-ink-2);
+  padding: 10px 14px;
+  font-family: var(--nde5-font-sans);
+  font-size: 12px;
+  font-weight: 500;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  cursor: pointer;
+  transition: background 0.15s ease, color 0.15s ease;
+}
+.nde5-accordion-head:hover {
+  background: var(--nde5-hover);
+  color: var(--nde5-ink);
+}
+.nde5-accordion-body {
+  padding: 14px 16px;
+  border-top: 1px solid var(--nde5-hairline);
+  display: flex;
+  flex-direction: column;
+  gap: 13px;
+}
+.nde5-diag-notice {
+  padding: 10px 12px;
+  border-radius: 8px;
+  border: 1px solid var(--nde5-border);
+  background: var(--nde5-subtle);
+  font-size: 12px;
+  color: var(--nde5-ink-2);
+  word-break: break-word;
+}
+.nde5-diag-err {
+  border-color: rgba(214, 123, 110, 0.4);
+  background: var(--nde5-danger-soft);
+  color: var(--nde5-danger);
+}
+.nde5-kpi-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 12px;
+}
+.nde5-kpi-card {
+  border-radius: 12px;
+  border: 1px solid var(--nde5-hairline);
+  background: var(--nde5-subtle);
+  padding: 12px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.nde5-kpi-label {
+  font-size: 11px;
+  color: var(--nde5-muted);
+}
+.nde5-kpi-val {
+  font-family: var(--nde5-font-sans);
+  font-size: 16px;
+  font-weight: 500;
+  color: var(--nde5-ink);
+  line-height: 1.3;
+}
+.nde5-log-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.nde5-log-card {
+  border-radius: 11px;
+  border: 1px solid var(--nde5-hairline);
+  background: var(--nde5-subtle);
+  overflow: hidden;
+}
+.nde5-log-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding-right: 6px;
+}
+.nde5-log-toggle {
+  flex: 1;
+  min-width: 0;
+  border: none;
+  background: transparent;
+  color: inherit;
+  padding: 10px 8px 10px 14px;
+  font-family: var(--nde5-font-sans);
+  font-size: 12px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  cursor: pointer;
+  text-align: left;
+}
+.nde5-log-toggle:hover {
+  background: var(--nde5-hover);
+}
+.nde5-log-main {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+.nde5-log-model {
+  font-family: var(--nde5-font-mono);
+  font-size: 11px;
+  color: var(--nde5-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.nde5-log-body {
+  padding: 12px 14px;
+  border-top: 1px solid var(--nde5-hairline);
+  background: var(--nde5-raw-bg);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.nde5-link-accent {
+  border: none;
+  background: transparent;
+  padding: 3px 4px;
+  color: var(--nde5-accent);
+  font-family: var(--nde5-font-sans);
+  font-size: 12px;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.nde5-link-accent:hover {
+  opacity: 0.82;
+}
+.nde5-export-drawer {
+  margin: 14px 24px 0;
+  padding: 14px 16px;
+  border-radius: 10px;
+  border: 1px solid var(--nde5-accent);
+  background: var(--nde5-accent-soft);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+/* Compact class fallback driven by JS visualViewport state */
+#${PANEL_ID}.nde5-is-compact,
+#${PANEL_ID}.nde5-is-compact[data-theme="obsidian"],
+#${PANEL_ID}.nde5-is-compact[data-theme="velvet"],
+#${PANEL_ID}.nde5-is-compact[data-theme="slate"],
+#${DOCK_ID}.nde5-is-compact {
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+}
+#${PANEL_ID}.nde5-is-compact[data-theme="obsidian"],
+#${DOCK_ID}.nde5-is-compact[data-theme="obsidian"] {
+  --nde5-bg: #0F1012;
+  --nde5-fab-bg: #0F1012;
+}
+#${PANEL_ID}.nde5-is-compact[data-theme="velvet"],
+#${DOCK_ID}.nde5-is-compact[data-theme="velvet"] {
+  --nde5-bg: #101016;
+  --nde5-fab-bg: #101016;
+}
+#${PANEL_ID}.nde5-is-compact[data-theme="slate"],
+#${DOCK_ID}.nde5-is-compact[data-theme="slate"] {
+  --nde5-bg: #101419;
+  --nde5-fab-bg: #101419;
+}
+#${PANEL_ID}.nde5-is-compact {
+  border-radius: 16px !important;
+  border: 1px solid var(--nde5-border) !important;
+  box-shadow: var(--nde5-shadow) !important;
+}
+#${PANEL_ID}.nde5-is-compact .nde5-header {
+  cursor: default;
+  height: 46px;
+  padding: 0 12px;
+  gap: 8px;
+}
+#${PANEL_ID}.nde5-is-compact .nde5-header:active {
+  cursor: default;
+}
+#${PANEL_ID}.nde5-is-compact .nde5-brand {
+  gap: 7px;
+}
+#${PANEL_ID}.nde5-is-compact .nde5-brand-title {
+  font-size: 12.5px;
+}
+#${PANEL_ID}.nde5-is-compact .nde5-header-right {
+  gap: 4px;
+}
+#${PANEL_ID}.nde5-is-compact .nde5-status-toggle {
+  padding: 4px 6px;
+  font-size: 11.5px;
+}
+#${PANEL_ID}.nde5-is-compact .nde5-tabs-desktop {
+  display: none;
+}
+#${PANEL_ID}.nde5-is-compact .nde5-tabs-mobile {
+  display: grid;
+}
+#${PANEL_ID}.nde5-is-compact .nde5-tabs-mobile .nde5-tab-btn {
+  padding: 9px 4px;
+  font-size: 12.5px;
+  height: auto;
+}
+#${PANEL_ID}.nde5-is-compact .nde5-body {
+  padding-bottom: 12px;
+}
+#${PANEL_ID}.nde5-is-compact .nde5-masthead {
+  padding: 16px 16px 14px;
+}
+#${PANEL_ID}.nde5-is-compact .nde5-masthead-grid {
+  flex-direction: column;
+  gap: 8px;
+}
+#${PANEL_ID}.nde5-is-compact .nde5-folio-meta {
+  width: 100%;
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 10px;
+  text-align: left;
+  padding-top: 6px;
+  border-top: 1px dashed var(--nde5-hairline);
+}
+#${PANEL_ID}.nde5-is-compact .nde5-folio-num {
+  font-size: 18px;
+}
+#${PANEL_ID}.nde5-is-compact .nde5-folio-stats {
+  margin-top: 0;
+}
+#${PANEL_ID}.nde5-is-compact .nde5-act-title {
+  font-size: 24px;
+  margin: 8px 0 8px;
+}
+#${PANEL_ID}.nde5-is-compact .nde5-act-pitch {
+  font-size: 14px;
+  line-height: 1.72;
+}
+#${PANEL_ID}.nde5-is-compact .nde5-steer-input-row {
+  flex-direction: column;
+  align-items: stretch;
+}
+#${PANEL_ID}.nde5-is-compact .nde5-stage-split,
+#${PANEL_ID}.nde5-is-compact .nde5-board-grid,
+#${PANEL_ID}.nde5-is-compact .nde5-spark-cards,
+#${PANEL_ID}.nde5-is-compact .nde5-grid-2 {
+  grid-template-columns: 1fr;
+}
+#${PANEL_ID}.nde5-is-compact .nde5-stage-col {
+  padding: 16px;
+}
+#${PANEL_ID}.nde5-is-compact .nde5-stage-col + .nde5-stage-col,
+#${PANEL_ID}.nde5-is-compact .nde5-board-cell:nth-child(even) {
+  border-left: none;
+  border-top: 1px solid var(--nde5-hairline);
+}
+#${PANEL_ID}.nde5-is-compact .nde5-spark-row {
+  grid-template-columns: 22px minmax(0, 1fr) auto;
+  gap: 8px;
+}
+#${PANEL_ID}.nde5-is-compact .nde5-section-head {
+  flex-wrap: wrap;
+  gap: 6px 10px;
+}
+#${PANEL_ID}.nde5-is-compact .nde5-board-top {
+  padding: 16px;
+}
+#${PANEL_ID}.nde5-is-compact .nde5-wave-card {
+  padding: 14px 14px 12px;
+}
+#${PANEL_ID}.nde5-is-compact .nde5-board-section,
+#${PANEL_ID}.nde5-is-compact .nde5-board-cell {
+  padding: 16px;
+}
+#${PANEL_ID}.nde5-is-compact .nde5-room-wrap {
+  padding: 14px 14px 16px;
+  gap: 10px;
+}
+#${PANEL_ID}.nde5-is-compact .nde5-chat-bubble {
+  max-width: 92%;
+  padding: 9px 12px;
+}
+#${PANEL_ID}.nde5-is-compact .nde5-room-composer {
+  gap: 8px;
+  padding-top: 10px;
+}
+#${PANEL_ID}.nde5-is-compact .nde5-room-send {
+  padding: 0 13px;
+}
+#${PANEL_ID}.nde5-is-compact .nde5-settings-shell {
+  display: flex;
+  flex-direction: column;
+  flex: 0 0 auto;
+  min-height: auto;
+}
+#${PANEL_ID}.nde5-is-compact .nde5-settings-pane {
+  overflow-y: visible;
+  min-height: auto;
+  flex: 0 0 auto;
+  padding: 16px 16px 28px;
+  gap: 18px;
+}
+#${PANEL_ID}.nde5-is-compact .nde5-settings-rail {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  border-right: none;
+  border-bottom: 1px solid var(--nde5-hairline);
+  padding: 10px 12px;
+  gap: 6px;
+  flex-shrink: 0;
+}
+#${PANEL_ID}.nde5-is-compact .nde5-rail-btn {
+  padding: 7px 10px;
+  justify-content: flex-start;
+  font-size: 12px;
+}
+#${PANEL_ID}.nde5-is-compact .nde5-settings-head {
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+}
+#${PANEL_ID}.nde5-is-compact .nde5-pref-row {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 10px;
+}
+#${PANEL_ID}.nde5-is-compact .nde5-seg-track {
+  width: 100%;
+  display: flex;
+}
+#${PANEL_ID}.nde5-is-compact .nde5-seg-opt {
+  flex: 1;
+  text-align: center;
+  padding: 6px 6px;
+  font-size: 11.5px;
+}
+#${PANEL_ID}.nde5-is-compact .nde5-budget-control {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+#${PANEL_ID}.nde5-is-compact .nde5-budget-control .nde5-seg-track {
+  flex: 1;
+  width: auto;
+}
+#${PANEL_ID}.nde5-is-compact .nde5-budget-control .nde5-num-input {
+  width: 82px;
+  flex-shrink: 0;
+}
+#${PANEL_ID}.nde5-is-compact .nde5-theme-grid {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+#${PANEL_ID}.nde5-is-compact .nde5-theme-card {
+  padding: 10px;
+  gap: 8px;
+}
+#${PANEL_ID}.nde5-is-compact .nde5-swatch-preview {
+  height: 48px;
+  padding: 8px;
+}
+#${PANEL_ID}.nde5-is-compact .nde5-models-toolbar {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 10px;
+}
+#${PANEL_ID}.nde5-is-compact .nde5-chan-track {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  width: 100%;
+}
+#${PANEL_ID}.nde5-is-compact .nde5-chan-opt {
+  padding: 7px 6px;
+  font-size: 11.5px;
+  text-align: center;
+  white-space: normal;
+  line-height: 1.3;
+}
+#${PANEL_ID}.nde5-is-compact .nde5-models-actions {
+  width: 100%;
+  justify-content: flex-end;
+}
+#${PANEL_ID}.nde5-is-compact .nde5-provider-grid {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+#${PANEL_ID}.nde5-is-compact .nde5-model-input-row {
+  flex-direction: column;
+  align-items: stretch;
+}
+#${PANEL_ID}.nde5-is-compact .nde5-model-btns {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  width: 100%;
+}
+#${PANEL_ID}.nde5-is-compact .nde5-kpi-grid {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+}
+#${PANEL_ID}.nde5-is-compact .nde5-kpi-card {
+  padding: 10px;
+}
+#${PANEL_ID}.nde5-is-compact .nde5-kpi-val {
+  font-size: 14px;
+}
+#${PANEL_ID}.nde5-is-compact .nde5-telemetry-head {
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 8px;
+}
+#${PANEL_ID}.nde5-is-compact .nde5-log-toggle {
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 4px;
+  padding: 10px 8px 10px 12px;
+}
+#${PANEL_ID}.nde5-is-compact .nde5-log-main {
+  width: 100%;
+}
+#${PANEL_ID}.nde5-is-compact .nde5-export-drawer {
+  margin: 12px 14px 0;
+}
+#${PANEL_ID}.nde5-is-compact .nde5-toast {
+  left: 10px;
+  right: 10px;
+  bottom: 10px;
+  width: auto;
+  max-width: none;
+}
+#${PANEL_ID}.nde5-is-compact .nde5-toast-confirm {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 10px;
+  padding: 12px 14px;
+}
+#${PANEL_ID}.nde5-is-compact .nde5-toast-confirm .nde5-toast-main {
+  flex: 0 0 auto;
+  align-items: flex-start;
+}
+#${PANEL_ID}.nde5-is-compact .nde5-toast-confirm .nde5-toast-main .nde5-dot {
+  margin-top: 5px;
+}
+#${PANEL_ID}.nde5-is-compact .nde5-toast-confirm .nde5-toast-actions {
+  width: 100%;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
+/* Portrait & Compact Mobile Layout (floating rounded sheet with clean proportions) */
+@media (orientation: portrait), (max-width: 768px), (max-height: 540px), (pointer: coarse) and (max-width: 1024px) {
+  #${PANEL_ID},
+  #${PANEL_ID}[data-theme="obsidian"],
+  #${PANEL_ID}[data-theme="velvet"],
+  #${PANEL_ID}[data-theme="slate"],
+  #${DOCK_ID} {
+    backdrop-filter: none !important;
+    -webkit-backdrop-filter: none !important;
+  }
+  #${PANEL_ID}[data-theme="obsidian"],
+  #${DOCK_ID}[data-theme="obsidian"] {
+    --nde5-bg: #0F1012;
+    --nde5-fab-bg: #0F1012;
+  }
+  #${PANEL_ID}[data-theme="velvet"],
+  #${DOCK_ID}[data-theme="velvet"] {
+    --nde5-bg: #101016;
+    --nde5-fab-bg: #101016;
+  }
+  #${PANEL_ID}[data-theme="slate"],
+  #${DOCK_ID}[data-theme="slate"] {
+    --nde5-bg: #101419;
+    --nde5-fab-bg: #101419;
+  }
+  #${PANEL_ID} {
+    top: max(10px, env(safe-area-inset-top, 10px));
+    right: 10px;
+    bottom: max(10px, env(safe-area-inset-bottom, 10px));
+    left: 10px;
+    width: auto;
+    height: auto;
+    max-height: calc(100vh - 20px);
+    max-height: calc(100dvh - 20px);
+    border-radius: 16px !important;
+    border: 1px solid var(--nde5-border) !important;
+    box-shadow: var(--nde5-shadow) !important;
+  }
+  .nde5-header {
+    cursor: default;
+    height: 46px;
+    padding: 0 12px;
+    gap: 8px;
+  }
+  .nde5-header:active {
+    cursor: default;
+  }
+  .nde5-brand {
+    gap: 7px;
+  }
+  .nde5-brand-title {
+    font-size: 12.5px;
+  }
+  .nde5-header-right {
+    gap: 4px;
+  }
+  .nde5-status-toggle {
+    padding: 4px 6px;
+    font-size: 11.5px;
+  }
+  .nde5-tabs-desktop {
+    display: none;
+  }
+  .nde5-tabs-mobile {
+    display: grid;
+  }
+  .nde5-tabs-mobile .nde5-tab-btn {
+    padding: 9px 4px;
+    font-size: 12.5px;
+    height: auto;
+  }
+  .nde5-body {
+    padding-bottom: 12px;
+  }
+  .nde5-masthead {
+    padding: 16px 16px 14px;
+  }
+  .nde5-masthead-grid {
+    flex-direction: column;
+    gap: 8px;
+  }
+  .nde5-folio-meta {
+    width: 100%;
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 10px;
+    text-align: left;
+    padding-top: 6px;
+    border-top: 1px dashed var(--nde5-hairline);
+  }
+  .nde5-folio-num {
+    font-size: 18px;
+  }
+  .nde5-folio-stats {
+    margin-top: 0;
+  }
+  .nde5-act-title {
+    font-size: 24px;
+    margin: 8px 0 8px;
+  }
+  .nde5-act-pitch {
+    font-size: 14px;
+    line-height: 1.72;
+  }
+  .nde5-steer-input-row {
+    flex-direction: column;
+    align-items: stretch;
+  }
+  .nde5-stage-split,
+  .nde5-board-grid,
+  .nde5-spark-cards,
+  .nde5-grid-2 {
+    grid-template-columns: 1fr;
+  }
+  .nde5-stage-col {
+    padding: 16px;
+  }
+  .nde5-stage-col + .nde5-stage-col,
+  .nde5-board-cell:nth-child(even) {
+    border-left: none;
+    border-top: 1px solid var(--nde5-hairline);
+  }
+  .nde5-spark-row {
+    grid-template-columns: 22px minmax(0, 1fr) auto;
+    gap: 8px;
+  }
+  .nde5-section-head {
+    flex-wrap: wrap;
+    gap: 6px 10px;
+  }
+  .nde5-board-top {
+    padding: 16px;
+  }
+  .nde5-wave-card {
+    padding: 14px 14px 12px;
+  }
+  .nde5-board-section,
+  .nde5-board-cell {
+    padding: 16px;
+  }
+  .nde5-room-wrap {
+    padding: 14px 14px 16px;
+    gap: 10px;
+  }
+  .nde5-chat-bubble {
+    max-width: 92%;
+    padding: 9px 12px;
+  }
+  .nde5-room-composer {
+    gap: 8px;
+    padding-top: 10px;
+  }
+  .nde5-room-send {
+    padding: 0 13px;
+  }
+  .nde5-settings-shell {
+    display: flex;
+    flex-direction: column;
+    flex: 0 0 auto;
+    min-height: auto;
+  }
+  .nde5-settings-pane {
+    padding: 16px 16px 28px;
+    gap: 18px;
+    overflow-y: visible;
+    min-height: auto;
+    flex: 0 0 auto;
+  }
+  .nde5-settings-rail {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    border-right: none;
+    border-bottom: 1px solid var(--nde5-hairline);
+    padding: 10px 12px;
+    gap: 6px;
+    flex-shrink: 0;
+  }
+  .nde5-rail-btn {
+    padding: 7px 10px;
+    justify-content: flex-start;
+    font-size: 12px;
+  }
+  .nde5-settings-head {
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 10px;
+  }
+  .nde5-pref-row {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 10px;
+  }
+  .nde5-seg-track {
+    width: 100%;
+    display: flex;
+  }
+  .nde5-seg-opt {
+    flex: 1;
+    text-align: center;
+    padding: 6px 6px;
+    font-size: 11.5px;
+  }
+  .nde5-budget-control {
+    width: 100%;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+  .nde5-budget-control .nde5-seg-track {
+    flex: 1;
+    width: auto;
+  }
+  .nde5-budget-control .nde5-num-input {
+    width: 82px;
+    flex-shrink: 0;
+  }
+  .nde5-theme-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 10px;
+  }
+  .nde5-theme-card {
+    padding: 10px;
+    gap: 8px;
+  }
+  .nde5-swatch-preview {
+    height: 48px;
+    padding: 8px;
+  }
+  .nde5-models-toolbar {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 10px;
+  }
+  .nde5-chan-track {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    width: 100%;
+  }
+  .nde5-chan-opt {
+    padding: 7px 6px;
+    font-size: 11.5px;
+    text-align: center;
+    white-space: normal;
+    line-height: 1.3;
+  }
+  .nde5-models-actions {
+    width: 100%;
+    justify-content: flex-end;
+  }
+  .nde5-provider-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .nde5-model-input-row {
+    flex-direction: column;
+    align-items: stretch;
+  }
+  .nde5-model-btns {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    width: 100%;
+  }
+  .nde5-kpi-grid {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 8px;
+  }
+  .nde5-kpi-card {
+    padding: 10px;
+  }
+  .nde5-kpi-val {
+    font-size: 14px;
+  }
+  .nde5-telemetry-head {
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 8px;
+  }
+  .nde5-log-toggle {
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 4px;
+    padding: 10px 8px 10px 12px;
+  }
+  .nde5-log-main {
+    width: 100%;
+  }
+  .nde5-export-drawer {
+    margin: 12px 14px 0;
+  }
+  .nde5-toast {
+    left: 10px;
+    right: 10px;
+    bottom: 10px;
+    width: auto;
+    max-width: none;
+  }
+  .nde5-toast-confirm {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 10px;
+    padding: 12px 14px;
+  }
+  .nde5-toast-confirm .nde5-toast-main {
+    flex: 0 0 auto;
+    align-items: flex-start;
+  }
+  .nde5-toast-confirm .nde5-toast-main .nde5-dot {
+    margin-top: 5px;
+  }
+  .nde5-toast-confirm .nde5-toast-actions {
+    width: 100%;
+    justify-content: flex-end;
+    gap: 8px;
+  }
+}
+`;
+
+export class NdeV5PanelUI {
+  private orch: NdeV5Orchestrator;
+  private doc: Document;
+  private revealedSpoilers = new Set<string>();
+  private expandedDebugId = "";
+  private showExportDrawer = false;
+  private exportNotice = "";
+  private confirmResetArmed = false;
+  private vaultOpen = false;
+  private steerOpen = false;
+  private menuOpen = false;
+  private modelChannel: "brain" | "sync" = "brain";
+  private showApiKey = false;
+  private advancedOpen = false;
+  private lastSeenBanner = "";
+  private toastDismissed = true;
+  private toastTimer: ReturnType<typeof setTimeout> | null = null;
+  private dockDragging = false;
+  private viewportSyncRaf: number | null = null;
+  private boundViewportListeners: Array<() => void> = [];
+  private qrObserver: MutationObserver | null = null;
+  private observedQrBar: HTMLElement | null = null;
+  private qrSyncing = false;
+  private qrResyncTimer: ReturnType<typeof setTimeout> | null = null;
+  private qrWaitObserver: MutationObserver | null = null;
+  private qrWaitTimer: ReturnType<typeof setTimeout> | null = null;
+  private unsubOrch: (() => void) | null = null;
+  private lastRenderTab = "";
+  private lastRenderSettingsSec = "";
+  private lastRenderChatKey = "";
+  private lastWritersCount = 0;
+
+  constructor(orch: NdeV5Orchestrator, doc: Document) {
+    this.orch = orch;
+    this.doc = doc;
+    this.injectStyles();
+    const win = this.doc.defaultView;
+    if (win) {
+      const onViewportChange = () => this.scheduleViewportSync();
+      win.addEventListener("resize", onViewportChange, { passive: true });
+      win.addEventListener("orientationchange", onViewportChange, { passive: true });
+      this.boundViewportListeners.push(
+        () => win.removeEventListener("resize", onViewportChange),
+        () => win.removeEventListener("orientationchange", onViewportChange)
+      );
+      if (win.visualViewport) {
+        win.visualViewport.addEventListener("resize", onViewportChange, { passive: true });
+        win.visualViewport.addEventListener("scroll", onViewportChange, { passive: true });
+        this.boundViewportListeners.push(
+          () => win.visualViewport?.removeEventListener("resize", onViewportChange),
+          () => win.visualViewport?.removeEventListener("scroll", onViewportChange)
+        );
+      }
+    }
+    this.unsubOrch = this.orch.subscribe(() => this.render());
+    this.render();
+  }
+
+  public destroy(): void {
+    if (this.toastTimer) {
+      clearTimeout(this.toastTimer);
+      this.toastTimer = null;
+    }
+    if (this.viewportSyncRaf !== null) {
+      try {
+        this.doc.defaultView?.cancelAnimationFrame?.(this.viewportSyncRaf);
+      } catch {
+        // ignore
+      }
+      this.viewportSyncRaf = null;
+    }
+    for (const off of this.boundViewportListeners) {
+      try {
+        off();
+      } catch {
+        // ignore
+      }
+    }
+    this.boundViewportListeners = [];
+    if (this.qrResyncTimer) {
+      clearTimeout(this.qrResyncTimer);
+      this.qrResyncTimer = null;
+    }
+    if (this.qrObserver) {
+      try {
+        this.qrObserver.disconnect();
+      } catch {
+        // ignore
+      }
+      this.qrObserver = null;
+      this.observedQrBar = null;
+    }
+    this.stopQrWaitObserver();
+    this.syncDuplicateQrButtons(this.doc.getElementById("qr--bar"), false);
+    if (typeof this.unsubOrch === "function") {
+      try {
+        this.unsubOrch();
+      } catch {
+        // ignore
+      }
+      this.unsubOrch = null;
+    }
+  }
+
+  private stopQrWaitObserver(): void {
+    if (this.qrWaitTimer) {
+      clearTimeout(this.qrWaitTimer);
+      this.qrWaitTimer = null;
+    }
+    if (this.qrWaitObserver) {
+      try {
+        this.qrWaitObserver.disconnect();
+      } catch {
+        // ignore
+      }
+      this.qrWaitObserver = null;
+    }
+  }
+
+  /**
+   * When SillyTavern finishes mounting #qr--bar asynchronously after script startup,
+   * watch document.body briefly so dock deduping / inline QR mounting catches up immediately.
+   */
+  private ensureQrWaitObserver(): void {
+    if (this.qrWaitObserver || this.doc.getElementById("qr--bar")) return;
+    const win = this.doc.defaultView;
+    const ObserverCtor =
+      win?.MutationObserver || (typeof MutationObserver !== "undefined" ? MutationObserver : null);
+    const root = this.doc.body || this.doc.documentElement;
+    if (!ObserverCtor || !root) return;
+
+    this.qrWaitObserver = new ObserverCtor(() => {
+      if (this.doc.getElementById("qr--bar")) {
+        this.stopQrWaitObserver();
+        this.ensureDock();
+      }
+    });
+    try {
+      this.qrWaitObserver.observe(root, { childList: true, subtree: true });
+      this.qrWaitTimer = setTimeout(() => {
+        this.stopQrWaitObserver();
+      }, 15_000);
+    } catch {
+      this.stopQrWaitObserver();
+    }
+  }
+
+  private ensureQrObserver(qrBar: HTMLElement | null): void {
+    if (!qrBar || this.observedQrBar === qrBar) return;
+    if (this.qrObserver) {
+      try {
+        this.qrObserver.disconnect();
+      } catch {
+        // ignore
+      }
+      this.qrObserver = null;
+    }
+    const win = this.doc.defaultView;
+    const ObserverCtor =
+      win?.MutationObserver || (typeof MutationObserver !== "undefined" ? MutationObserver : null);
+    if (!ObserverCtor) return;
+    this.observedQrBar = qrBar;
+    this.qrObserver = new ObserverCtor((records) => {
+      if (this.qrSyncing) return;
+      const hasExternalChange =
+        Array.isArray(records) &&
+        records.some((rec) => {
+          const targetEl = rec.target as HTMLElement | null;
+          if (targetEl && (targetEl.id === DOCK_ID || targetEl.closest?.(`#${DOCK_ID}`))) return false;
+          for (const n of Array.from(rec.addedNodes || [])) {
+            if (n && (n as HTMLElement).id !== DOCK_ID) return true;
+          }
+          for (const n of Array.from(rec.removedNodes || [])) {
+            if (n && (n as HTMLElement).id !== DOCK_ID) return true;
+          }
+          return false;
+        });
+      if (!hasExternalChange) return;
+      if (this.qrResyncTimer) return;
+      this.qrResyncTimer = setTimeout(() => {
+        this.qrResyncTimer = null;
+        this.ensureDock();
+      }, 80);
+    });
+    try {
+      this.qrObserver.observe(qrBar, { childList: true, subtree: true });
+    } catch {
+      // ignore
+    }
+  }
+
+  private syncDuplicateQrButtons(qrBar: HTMLElement | null, hide: boolean): number {
+    if (!qrBar) return 0;
+    const dupLabels = new Set(["NDE", "打开 NDE 故事生态", "❄️ 打开故事生态面板", "❄️ 打开雪花导演面板"]);
+    const nodes = qrBar.querySelectorAll<HTMLElement>(".qr--button, .menu_button, button, div, a");
+    let foundCount = 0;
+    const matched = new Set<HTMLElement>();
+    for (const el of Array.from(nodes)) {
+      if (!el || el.id === DOCK_ID) continue;
+      if (typeof el.closest === "function" && el.closest(`#${DOCK_ID}`)) continue;
+      const isQrItem =
+        (typeof el.matches === "function" && el.matches(".qr--button, .menu_button, button")) ||
+        el.parentElement === qrBar ||
+        Boolean(el.parentElement?.classList?.contains("qr--buttons"));
+      if (!isQrItem) continue;
+      if (el.children && el.children.length > 3) continue;
+      const txt = (el.textContent || "").trim();
+      if (!dupLabels.has(txt)) continue;
+      if (matched.has(el)) continue;
+      matched.add(el);
+      foundCount += 1;
+      if (hide) {
+        if (!el.dataset.nde5HiddenDup) {
+          el.dataset.nde5PrevDisplay = el.style.display || "";
+          el.dataset.nde5HiddenDup = "1";
+        }
+        el.style.display = "none";
+      } else if (el.dataset.nde5HiddenDup === "1") {
+        el.style.display = el.dataset.nde5PrevDisplay || "";
+        delete el.dataset.nde5HiddenDup;
+        delete el.dataset.nde5PrevDisplay;
+      }
+    }
+    return foundCount;
+  }
+
+  private getMountRoot(): HTMLElement | null {
+    return this.doc.documentElement || this.doc.body;
+  }
+
+  private getViewportMetrics(): {
+    width: number;
+    height: number;
+    offsetLeft: number;
+    offsetTop: number;
+    layoutW: number;
+    layoutH: number;
+    hasVisualViewport: boolean;
+  } {
+    const win = this.doc.defaultView;
+    const docEl = this.doc.documentElement;
+    const layoutW = Math.max(1, Math.round(win?.innerWidth || docEl?.clientWidth || 1280));
+    const layoutH = Math.max(1, Math.round(win?.innerHeight || docEl?.clientHeight || 800));
+    const vv = win?.visualViewport;
+    if (vv && Number.isFinite(vv.width) && Number.isFinite(vv.height) && vv.width > 0 && vv.height > 0) {
+      return {
+        width: Math.round(vv.width),
+        height: Math.round(vv.height),
+        offsetLeft: Math.max(0, Math.round(vv.offsetLeft || 0)),
+        offsetTop: Math.max(0, Math.round(vv.offsetTop || 0)),
+        layoutW,
+        layoutH,
+        hasVisualViewport: true,
+      };
+    }
+    return {
+      width: layoutW,
+      height: layoutH,
+      offsetLeft: 0,
+      offsetTop: 0,
+      layoutW,
+      layoutH,
+      hasVisualViewport: false,
+    };
+  }
+
+  private scheduleViewportSync(): void {
+    const win = this.doc.defaultView;
+    const raf = win?.requestAnimationFrame;
+    if (!raf) {
+      this.clampDockToViewport();
+      this.clampPanelToViewport(false);
+      return;
+    }
+    if (this.viewportSyncRaf !== null) return;
+    this.viewportSyncRaf = raf(() => {
+      this.viewportSyncRaf = null;
+      this.clampDockToViewport();
+      this.clampPanelToViewport(false);
+    });
+  }
+
+  private getTheme(): UiThemeId {
+    const t = this.orch.uiConfig.theme;
+    if (t === "slate" || t === "parchment" || t === "obsidian" || t === "velvet") return t;
+    return "obsidian";
+  }
+
+  private getD0ViewMode(): "readable" | "raw" {
+    return this.orch.uiConfig.d0ViewMode === "raw" ? "raw" : "readable";
+  }
+
+  private getSettingsSection(): SettingsSectionId {
+    const s = this.orch.uiConfig.settingsSection;
+    if (s === "models" || s === "cadence" || s === "telemetry" || s === "appearance") return s;
+    return "appearance";
+  }
+
+  private isPortraitOrCompact(): boolean {
+    const win = this.doc.defaultView;
+    if (!win) return false;
+    const vp = this.getViewportMetrics();
+    let coarse = false;
+    try {
+      coarse = Boolean(
+        win.matchMedia?.("(pointer: coarse)")?.matches || win.matchMedia?.("(hover: none)")?.matches
+      );
+    } catch {
+      coarse = false;
+    }
+    return vp.width <= 768 || vp.height <= 540 || vp.height > vp.width || (coarse && vp.width <= 1024);
+  }
+
+  private clampCoords(left: number, top: number, width: number, height: number): { left: number; top: number } {
+    const vp = this.getViewportMetrics();
+    const pad = 8;
+    const minLeft = vp.offsetLeft + pad;
+    const minTop = vp.offsetTop + pad;
+    const maxLeft = Math.max(minLeft, vp.offsetLeft + vp.width - width - pad);
+    const maxTop = Math.max(minTop, vp.offsetTop + vp.height - height - pad);
+    return {
+      left: Math.min(Math.max(minLeft, Math.round(left)), Math.round(maxLeft)),
+      top: Math.min(Math.max(minTop, Math.round(top)), Math.round(maxTop)),
+    };
+  }
+
+  private clampDockToViewport(): void {
+    const btn = this.doc.getElementById(DOCK_ID) as HTMLButtonElement | null;
+    if (!btn || btn.classList.contains("nde5-dock-inline") || this.dockDragging) return;
+    const compact = this.isPortraitOrCompact();
+    btn.classList.toggle("nde5-is-compact", compact);
+    const vp = this.getViewportMetrics();
+    const minTop = vp.offsetTop + (compact ? 16 : 8);
+    const maxTop = Math.max(minTop, vp.offsetTop + vp.height - 64);
+    const savedTop =
+      typeof this.orch.uiConfig.edgeTop === "number" && Number.isFinite(this.orch.uiConfig.edgeTop)
+        ? this.orch.uiConfig.edgeTop
+        : 180;
+    const topPos = Math.min(Math.max(minTop, vp.offsetTop + savedTop), maxTop);
+    const side = this.orch.uiConfig.edgeSide === "left" ? "left" : "right";
+    btn.style.top = `${topPos}px`;
+    btn.style.bottom = "auto";
+    const trackVisualLeft =
+      vp.hasVisualViewport && (vp.offsetLeft > 0 || Math.abs(vp.width - vp.layoutW) > 2);
+    if (side === "left") {
+      btn.style.left = `${vp.offsetLeft + 6}px`;
+      btn.style.right = "auto";
+    } else if (trackVisualLeft) {
+      const rightLeft = Math.max(vp.offsetLeft + 6, vp.offsetLeft + vp.width - 54);
+      btn.style.left = `${rightLeft}px`;
+      btn.style.right = "auto";
+    } else {
+      btn.style.left = "auto";
+      btn.style.right = "6px";
+    }
+  }
+
+  private clampPanelToViewport(persist = false): void {
+    const panel = this.doc.getElementById(PANEL_ID) as HTMLDivElement | null;
+    if (!panel || panel.classList.contains("nde5-is-closed")) return;
+    const compact = this.isPortraitOrCompact();
+    panel.classList.toggle("nde5-is-compact", compact);
+    const vp = this.getViewportMetrics();
+    if (compact) {
+      const padX = vp.width <= 420 ? 8 : 10;
+      const padY = vp.height <= 460 ? 6 : 10;
+      const width = Math.max(240, vp.width - padX * 2);
+      const left = Math.max(0, vp.offsetLeft + padX);
+      panel.style.left = `${left}px`;
+      panel.style.right = "auto";
+      panel.style.bottom = "auto";
+      panel.style.width = `${width}px`;
+      if (vp.offsetTop > 0) {
+        const top = Math.max(0, vp.offsetTop + padY);
+        const height = Math.max(180, vp.height - padY * 2);
+        panel.style.top = `${top}px`;
+        panel.style.height = `${height}px`;
+        panel.style.maxHeight = `${height}px`;
+      } else {
+        const safeTop = `max(${padY}px, env(safe-area-inset-top, ${padY}px))`;
+        const safeBottom = `max(${padY}px, env(safe-area-inset-bottom, ${padY}px))`;
+        const safeHeight = `calc(${vp.height}px - ${safeTop} - ${safeBottom})`;
+        panel.style.top = safeTop;
+        panel.style.height = safeHeight;
+        panel.style.maxHeight = safeHeight;
+      }
+      return;
+    }
+    panel.style.width = "";
+    panel.style.height = "";
+    panel.style.maxHeight = "";
+    const rect = panel.getBoundingClientRect();
+    const w = rect.width || Math.min(960, vp.width - 32);
+    const h = rect.height || Math.min(690, vp.height - 48);
+    const curLeft =
+      typeof this.orch.uiConfig.panelLeft === "number"
+        ? this.orch.uiConfig.panelLeft
+        : Math.round(vp.offsetLeft + (vp.width - w) / 2);
+    const curTop =
+      typeof this.orch.uiConfig.panelTop === "number"
+        ? this.orch.uiConfig.panelTop
+        : Math.round(vp.offsetTop + (vp.height - h) / 2);
+    const clamped = this.clampCoords(curLeft, curTop, w, h);
+    panel.style.left = `${clamped.left}px`;
+    panel.style.top = `${clamped.top}px`;
+    panel.style.right = "auto";
+    panel.style.bottom = "auto";
+    if (persist) {
+      this.orch.saveUiConfig({ panelLeft: clamped.left, panelTop: clamped.top });
+    }
+  }
+
+  private injectIOSSerifFontIfNeeded(): void {
+    const win = this.doc.defaultView;
+    const nav = win?.navigator || (typeof navigator !== "undefined" ? navigator : undefined);
+    const ua = nav?.userAgent || "";
+    const platform = nav?.platform || "";
+    const maxTouchPoints = typeof nav?.maxTouchPoints === "number" ? nav.maxTouchPoints : 0;
+    if (!isIOSUserAgent(ua, platform, maxTouchPoints)) return;
+    if (this.doc.getElementById(IOS_FONT_LINK_ID)) return;
+    const head = this.doc.head || this.doc.documentElement;
+    if (!head) return;
+    const link = this.doc.createElement("link");
+    link.id = IOS_FONT_LINK_ID;
+    link.rel = "stylesheet";
+    link.href = IOS_SERIF_FONT_HREF;
+    link.media = "print";
+    link.onload = () => {
+      link.media = "all";
+    };
+    link.onerror = () => {
+      link.remove();
+    };
+    head.appendChild(link);
+  }
+
+  private injectStyles(): void {
+    const old = this.doc.getElementById(STYLE_ID);
+    if (old) old.remove();
+    const style = this.doc.createElement("style");
+    style.id = STYLE_ID;
+    style.textContent = NDE5_CSS;
+    this.doc.head.appendChild(style);
+    this.injectIOSSerifFontIfNeeded();
+  }
+
+  private cleanNoticeText(raw: string): string {
+    return raw
+      .replace(/^[\u{1F300}-\u{1FAFF}\u{2600}-\u{27BF}\uFE0F\u2705\u274C\u26A0\s]+/gu, "")
+      .trim();
+  }
+
+  private scheduleToastAutoDismiss(durationMs: number): void {
+    if (this.toastTimer) {
+      clearTimeout(this.toastTimer);
+      this.toastTimer = null;
+    }
+    this.toastTimer = setTimeout(() => {
+      this.toastTimer = null;
+      this.toastDismissed = true;
+      const el = this.doc.querySelector(`#${PANEL_ID} .nde5-toast`) as HTMLElement | null;
+      if (el) {
+        el.classList.add("nde5-toast-out");
+        setTimeout(() => el.remove(), 280);
+      }
+    }, durationMs);
+  }
+
+  private ensureDock(): HTMLButtonElement {
+    let btn = this.doc.getElementById(DOCK_ID) as HTMLButtonElement | null;
+    if (!btn) {
+      btn = this.doc.createElement("button");
+      btn.id = DOCK_ID;
+      btn.type = "button";
+      btn.setAttribute("aria-label", "打开 NDE 故事生态面板");
+
+      btn.addEventListener("pointerdown", (e: PointerEvent) => {
+        if (btn!.classList.contains("nde5-dock-inline")) return;
+        if (e.button !== 0 && e.pointerType === "mouse") return;
+        const win = this.doc.defaultView;
+        const startX = e.clientX;
+        const startY = e.clientY;
+        const rect = btn!.getBoundingClientRect();
+        const offX = startX - rect.left;
+        const offY = startY - rect.top;
+        let moved = false;
+        let captured = false;
+
+        const onMove = (ev: PointerEvent) => {
+          const dx = Math.abs(ev.clientX - startX);
+          const dy = Math.abs(ev.clientY - startY);
+          if (!moved && dx + dy < 6) return;
+          if (!moved) {
+            moved = true;
+            this.dockDragging = true;
+            try {
+              btn!.setPointerCapture(e.pointerId);
+              captured = true;
+            } catch {
+              // ignore
+            }
+          }
+          const vp = this.getViewportMetrics();
+          const minTop = vp.offsetTop + 12;
+          const maxTop = Math.max(minTop, vp.offsetTop + vp.height - 64);
+          const minLeft = vp.offsetLeft + 4;
+          const maxLeft = Math.max(minLeft, vp.offsetLeft + vp.width - 52);
+          const nextTop = Math.min(Math.max(minTop, Math.round(ev.clientY - offY)), maxTop);
+          const nextLeft = Math.min(Math.max(minLeft, Math.round(ev.clientX - offX)), maxLeft);
+          btn!.style.top = `${nextTop}px`;
+          btn!.style.left = `${nextLeft}px`;
+          btn!.style.right = "auto";
+        };
+
+        const cleanup = () => {
+          win?.removeEventListener("pointermove", onMove);
+          win?.removeEventListener("pointerup", onUp);
+          win?.removeEventListener("pointercancel", onUp);
+          if (captured) {
+            try {
+              btn!.releasePointerCapture(e.pointerId);
+            } catch {
+              // ignore
+            }
+          }
+        };
+
+        const onUp = (ev: PointerEvent) => {
+          cleanup();
+          if (moved) {
+            const vp = this.getViewportMetrics();
+            const snapSide: "left" | "right" = ev.clientX < vp.offsetLeft + vp.width / 2 ? "left" : "right";
+            const minTop = vp.offsetTop + 12;
+            const maxTop = Math.max(minTop, vp.offsetTop + vp.height - 64);
+            const clampedAbsTop = Math.min(Math.max(minTop, Math.round(ev.clientY - offY)), maxTop);
+            const relTop = Math.max(12, clampedAbsTop - vp.offsetTop);
+            setTimeout(() => {
+              this.dockDragging = false;
+              this.clampDockToViewport();
+            }, 80);
+            this.orch.saveUiConfig({ edgeSide: snapSide, edgeTop: relTop });
+          }
+        };
+
+        win?.addEventListener("pointermove", onMove);
+        win?.addEventListener("pointerup", onUp);
+        win?.addEventListener("pointercancel", onUp);
+      });
+
+      btn.addEventListener("click", () => {
+        if (this.dockDragging) return;
+        const opening = !this.orch.uiConfig.panelOpen;
+        if (opening) {
+          this.orch.syncApiSettingsFromServer();
+          this.orch.ensureActiveChatSynced();
+        }
+        this.menuOpen = false;
+        this.orch.saveUiConfig({ panelOpen: opening });
+      });
+    }
+
+    const theme = this.getTheme();
+    btn.setAttribute("data-theme", theme);
+    btn.classList.toggle("nde5-dock-paused", !this.orch.state.enabled);
+
+    const qrBar = this.doc.getElementById("qr--bar");
+    if (qrBar) {
+      this.stopQrWaitObserver();
+      this.ensureQrObserver(qrBar);
+    } else {
+      this.ensureQrWaitObserver();
+    }
+    const dockMode = this.orch.uiConfig.dockMode || "edge";
+    const busy = Boolean(this.orch.busyKind);
+
+    this.qrSyncing = true;
+    try {
+      const nativeCount = this.syncDuplicateQrButtons(qrBar, dockMode !== "native");
+      const useNativeOnly = dockMode === "native" && Boolean(qrBar) && nativeCount > 0;
+      const isInline = dockMode === "qr" && Boolean(qrBar);
+
+      btn.classList.toggle("nde5-dock-hidden", useNativeOnly);
+
+      if (useNativeOnly) {
+        btn.classList.remove("nde5-dock-inline");
+        const mountRoot = this.getMountRoot();
+        if (mountRoot && btn.parentElement !== mountRoot) mountRoot.appendChild(btn);
+      } else if (isInline && qrBar) {
+        btn.classList.add("nde5-dock-inline");
+        btn.style.top = "";
+        btn.style.right = "";
+        btn.style.left = "";
+        const qrHost = (qrBar.querySelector(".qr--buttons") as HTMLElement | null) || qrBar;
+        if (btn.parentElement !== qrHost) qrHost.appendChild(btn);
+        const nextRenderKey = `inline:${busy ? 1 : 0}`;
+        if (btn.dataset.nde5RenderKey !== nextRenderKey) {
+          btn.dataset.nde5RenderKey = nextRenderKey;
+          btn.innerHTML = `<span class="nde5-inline-mark">${folioSvg(16)}</span><span>NDE${busy ? " · 推演中" : ""}</span><span class="nde5-inline-dot"></span>`;
+        }
+      } else {
+        btn.classList.remove("nde5-dock-inline");
+        const mountRoot = this.getMountRoot();
+        const panelEl = this.doc.getElementById(PANEL_ID);
+        const precedesPanel =
+          Boolean(panelEl && btn.parentElement === mountRoot && panelEl.parentElement === mountRoot) &&
+          Boolean(btn.compareDocumentPosition(panelEl!) & 4);
+        if (mountRoot && (btn.parentElement !== mountRoot || precedesPanel)) {
+          mountRoot.appendChild(btn);
+        }
+        this.clampDockToViewport();
+        const nextRenderKey = `edge:${busy ? 1 : 0}:${this.orch.state.enabled ? 1 : 0}`;
+        if (btn.dataset.nde5RenderKey !== nextRenderKey) {
+          btn.dataset.nde5RenderKey = nextRenderKey;
+          btn.innerHTML = `
+        ${busy ? `<span class="nde5-fab-orbit" aria-hidden="true"></span>` : ""}
+        ${folioSvg(24)}
+        ${this.orch.state.enabled && !busy ? `<span class="nde5-fab-dot" aria-hidden="true"></span>` : ""}
+      `;
+        }
+      }
+    } finally {
+      try {
+        this.qrObserver?.takeRecords();
+      } catch {
+        // ignore
+      }
+      this.qrSyncing = false;
+    }
+    return btn;
+  }
+
+  private ensurePanel(): HTMLDivElement {
+    let panel = this.doc.getElementById(PANEL_ID) as HTMLDivElement | null;
+    if (!panel) {
+      panel = this.doc.createElement("div");
+      panel.id = PANEL_ID;
+      panel.setAttribute("data-nde5-panel", "true");
+      panel.setAttribute("aria-label", "NDE 故事生态");
+      // Single persistent listener on reused panel root (never leaks across render() calls
+      // and dismisses the overflow menu in-place without destroying input focus or scroll position)
+      panel.addEventListener("click", (ev) => {
+        if (!this.menuOpen) return;
+        const targetEl = ev.target as HTMLElement | null;
+        if (!targetEl?.closest(".nde5-menu-wrap")) {
+          this.menuOpen = false;
+          panel!.querySelector(".nde5-menu-pop")?.remove();
+          const toggleBtn = panel!.querySelector('[data-act="toggle-menu"]');
+          if (toggleBtn) toggleBtn.setAttribute("aria-expanded", "false");
+        }
+      });
+      const mountRoot = this.getMountRoot();
+      (mountRoot || this.doc.body).appendChild(panel);
+    } else {
+      const mountRoot = this.getMountRoot();
+      if (mountRoot && panel.parentElement !== mountRoot) mountRoot.appendChild(panel);
+    }
+    panel.setAttribute("data-theme", this.getTheme());
+    return panel;
+  }
+
+  public render(): void {
+    this.ensureDock();
+    const panel = this.ensurePanel();
+
+    if (!this.orch.uiConfig.panelOpen) {
+      panel.classList.add("nde5-is-closed");
+      return;
+    }
+    panel.classList.remove("nde5-is-closed");
+    this.clampPanelToViewport(false);
+
+    const st = this.orch.state;
+    const tab = this.orch.uiConfig.activeTab || "play";
+    const curSettingsSec = this.getSettingsSection();
+    const busy = Boolean(this.orch.busyKind);
+
+    const preserveScroll =
+      this.lastRenderTab === tab && (tab !== "lab" || this.lastRenderSettingsSec === curSettingsSec);
+    const prevBodyScroll = preserveScroll
+      ? (panel.querySelector(".nde5-body") as HTMLElement | null)?.scrollTop || 0
+      : 0;
+    const prevSettingsScroll = preserveScroll
+      ? (panel.querySelector(".nde5-settings-pane") as HTMLElement | null)?.scrollTop || 0
+      : 0;
+    const prevChatScroll = preserveScroll
+      ? (panel.querySelector(".nde5-chat-log") as HTMLElement | null)?.scrollTop || 0
+      : 0;
+    const preserveWrDraft =
+      preserveScroll && tab === "writers" && this.lastRenderChatKey === st.chatBindingKey;
+    const prevWrDraft = preserveWrDraft
+      ? (panel.querySelector("#nde5-wr-input") as HTMLTextAreaElement | null)?.value || ""
+      : "";
+
+    const tabsHtml = (
+      [
+        { id: "play", label: "导演台" },
+        { id: "board", label: "生态板" },
+        { id: "writers", label: "编剧圆桌" },
+        { id: "lab", label: "设置" },
+      ] as const
+    )
+      .map(
+        (t) =>
+          `<button type="button" role="tab" aria-selected="${tab === t.id}" class="nde5-tab-btn ${tab === t.id ? "nde5-tab-active" : ""}" data-tab="${t.id}">${t.label}</button>`
+      )
+      .join("");
+
+    const rawBanner = (this.orch.statusBanner || "").trim();
+    const bannerText = this.cleanNoticeText(rawBanner);
+    const isErrBanner = rawBanner.includes("❌") || bannerText.includes("失败") || bannerText.includes("错误");
+    const isDefaultIdleBanner =
+      !bannerText ||
+      bannerText === "就绪" ||
+      bannerText === "NDE V5 就绪" ||
+      bannerText.includes("待首轮正文后自动开卷") ||
+      bannerText.includes("已加载当前聊天");
+
+    if (rawBanner !== this.lastSeenBanner) {
+      this.lastSeenBanner = rawBanner;
+      if (!isDefaultIdleBanner) {
+        this.toastDismissed = false;
+        if (!busy && !this.confirmResetArmed) {
+          this.scheduleToastAutoDismiss(isErrBanner ? 6500 : 3200);
+        } else if (this.toastTimer) {
+          clearTimeout(this.toastTimer);
+          this.toastTimer = null;
+        }
+      } else {
+        this.toastDismissed = true;
+      }
+    }
+
+    const showToast = busy || this.confirmResetArmed || (!this.toastDismissed && !isDefaultIdleBanner);
+
+    const statusLabel = busy
+      ? this.orch.busyKind === "sync"
+        ? "场记核销中"
+        : "总编剧推演中"
+      : st.enabled
+        ? "运行中"
+        : "已暂停";
+
+    panel.innerHTML = `
+      <header class="nde5-header">
+        <div class="nde5-brand">
+          ${folioSvg(18)}
+          <h2 class="nde5-brand-title">NDE 故事生态</h2>
+        </div>
+
+        <nav class="nde5-tabs-desktop" role="tablist">${tabsHtml}</nav>
+
+        <div class="nde5-header-right">
+          <button type="button" class="nde5-status-toggle" data-act="toggle-enabled" aria-label="切换引擎总开关">
+            <span class="nde5-dot ${busy ? "nde5-dot-busy" : st.enabled ? "" : "nde5-dot-paused"}"></span>
+            <span>${esc(statusLabel)}</span>
+          </button>
+          <span class="nde5-vdiv" aria-hidden="true"></span>
+          <div class="nde5-menu-wrap" data-slot="menu-wrap">
+            ${this.renderMenuWrapInnerHtml(busy)}
+          </div>
+          <button type="button" class="nde5-icon-btn" data-act="close-panel" aria-label="关闭面板">
+            ${iconClose()}
+          </button>
+        </div>
+      </header>
+
+      <nav class="nde5-tabs-mobile" role="tablist">${tabsHtml}</nav>
+
+      <div class="nde5-body">
+        ${this.showExportDrawer ? this.renderExportDrawer() : ""}
+        ${
+          tab === "play"
+            ? this.renderPlayTab(busy)
+            : tab === "board"
+              ? this.renderBoardTab()
+              : tab === "writers"
+                ? this.renderWritersTab(busy)
+                : this.renderSettingsTab(busy)
+        }
+      </div>
+
+      ${
+        showToast
+          ? `<div class="nde5-toast ${isErrBanner ? "nde5-toast-err" : ""} ${this.confirmResetArmed ? "nde5-toast-confirm" : ""}" role="status">
+              <span class="nde5-toast-main">
+                <span class="nde5-dot ${busy ? "nde5-dot-busy" : isErrBanner ? "" : ""}" style="${isErrBanner ? "background:var(--nde5-danger);" : ""}"></span>
+                <span class="nde5-toast-text">${esc(bannerText || statusLabel)}</span>
+              </span>
+              ${
+                this.confirmResetArmed
+                  ? `<span class="nde5-toast-actions">
+                      <button type="button" class="nde5-btn nde5-btn-text" style="padding:4px 8px;font-size:12px;" data-act="dismiss-toast">取消</button>
+                      <button type="button" class="nde5-btn nde5-btn-danger" style="padding:4px 10px;font-size:12px;" data-act="reset-chat">确认清空</button>
+                    </span>`
+                  : !busy
+                    ? `<button type="button" class="nde5-toast-close" data-act="dismiss-toast" aria-label="关闭提示">${iconClose()}</button>`
+                    : ""
+              }
+            </div>`
+          : ""
+      }
+    `;
+
+    this.bindPanelEvents(panel);
+
+    if (preserveScroll) {
+      const nextBody = panel.querySelector(".nde5-body") as HTMLElement | null;
+      if (nextBody && prevBodyScroll > 0) nextBody.scrollTop = prevBodyScroll;
+      const nextSettings = panel.querySelector(".nde5-settings-pane") as HTMLElement | null;
+      if (nextSettings && prevSettingsScroll > 0) nextSettings.scrollTop = prevSettingsScroll;
+    }
+    if (tab === "writers") {
+      const chatLog = panel.querySelector(".nde5-chat-log") as HTMLElement | null;
+      if (chatLog) {
+        if (st.writersRoom.length > this.lastWritersCount || !preserveScroll) {
+          chatLog.scrollTop = chatLog.scrollHeight;
+        } else if (prevChatScroll > 0) {
+          chatLog.scrollTop = prevChatScroll;
+        }
+      }
+      if (prevWrDraft) {
+        const nextWrInput = panel.querySelector("#nde5-wr-input") as HTMLTextAreaElement | null;
+        if (nextWrInput) nextWrInput.value = prevWrDraft;
+      }
+    }
+
+    this.lastRenderTab = tab;
+    this.lastRenderSettingsSec = curSettingsSec;
+    this.lastRenderChatKey = st.chatBindingKey;
+    this.lastWritersCount = st.writersRoom.length;
+
+    const raf = this.doc.defaultView?.requestAnimationFrame;
+    if (raf) raf(() => this.clampPanelToViewport(false));
+    else this.clampPanelToViewport(false);
+  }
+
+  private renderMenuWrapInnerHtml(busy: boolean): string {
+    const st = this.orch.state;
+    return `
+      <button type="button" class="nde5-icon-btn" data-act="toggle-menu" aria-label="更多操作" aria-expanded="${this.menuOpen}">
+        ${iconMore()}
+      </button>
+      ${
+        this.menuOpen
+          ? `
+        <div class="nde5-menu-pop" role="menu">
+          <button type="button" class="nde5-menu-item" data-act="brain-init" ${busy ? "disabled" : ""}>
+            <span>${st.macro.initialized ? "重跑开卷解码" : "立即开卷解码"}</span>
+          </button>
+          <button type="button" class="nde5-menu-item" data-act="brain-tick" ${busy || !st.macro.initialized ? "disabled" : ""}>
+            <span>唤醒总编剧续脉</span>
+          </button>
+          <button type="button" class="nde5-menu-item" data-act="micro-sync" ${busy || !st.macro.initialized ? "disabled" : ""}>
+            <span>手动核销本轮</span>
+          </button>
+          <div class="nde5-menu-sep"></div>
+          <button type="button" class="nde5-menu-item" data-act="open-export">
+            <span>导出诊断报告</span>
+          </button>
+          <div class="nde5-menu-sep"></div>
+          <button type="button" class="nde5-menu-item nde5-menu-item-danger" data-act="reset-chat" ${busy ? "disabled" : ""}>
+            <span>${this.confirmResetArmed ? "再点确认清空本聊" : "清空本聊数据"}</span>
+          </button>
+        </div>`
+          : ""
+      }
+    `;
+  }
+
+  private renderExportDrawer(): string {
+    const md = this.orch.exportDiagnosticMarkdown();
+    return `
+      <div class="nde5-export-drawer">
+        <div class="nde5-section-head" style="margin-bottom:0;">
+          <span class="nde5-label">全量脱敏诊断报告（不含 API Key）</span>
+          <button type="button" class="nde5-btn nde5-btn-text" data-act="close-export">收起</button>
+        </div>
+        <div class="nde5-row">
+          <button type="button" class="nde5-btn nde5-btn-primary" data-act="copy-export">复制全文</button>
+          <button type="button" class="nde5-btn" data-act="download-export">下载 .md 文件</button>
+        </div>
+        ${this.exportNotice ? `<div class="nde5-muted">${esc(this.exportNotice)}</div>` : ""}
+        <textarea id="nde5-export-ta" class="nde5-textarea nde5-mono" rows="7" readonly>${esc(md)}</textarea>
+      </div>
+    `;
+  }
+
+  private triggerTauriSafeCopy(openDrawer = true): void {
+    this.showExportDrawer = openDrawer;
+    this.menuOpen = false;
+    const md = this.orch.exportDiagnosticMarkdown();
+    this.exportNotice = "";
+    this.render();
+
+    const ta = this.doc.getElementById("nde5-export-ta") as HTMLTextAreaElement | null;
+    if (ta) {
+      ta.value = md;
+      ta.focus();
+      ta.select();
+      try {
+        ta.setSelectionRange(0, md.length);
+      } catch {
+        // ignore
+      }
+    }
+
+    let copied = false;
+    try {
+      copied = Boolean(this.doc.execCommand && this.doc.execCommand("copy"));
+    } catch {
+      copied = false;
+    }
+    const nav = this.doc.defaultView?.navigator;
+    if (!copied && nav?.clipboard?.writeText) {
+      nav.clipboard.writeText(md).catch(() => {});
+    }
+
+    this.exportNotice = copied
+      ? `已复制到剪贴板（共 ${md.length} 字），可直接粘贴，或点击「下载 .md 文件」。`
+      : `已展开并全选全文（共 ${md.length} 字），可按 Ctrl+C 复制或下载 .md 文件。`;
+    this.orch.statusBanner = copied ? "已复制诊断报告到剪贴板" : "已展开脱敏诊断报告";
+    this.render();
+    const taAfter = this.doc.getElementById("nde5-export-ta") as HTMLTextAreaElement | null;
+    if (taAfter) {
+      taAfter.focus();
+      taAfter.select();
+    }
+  }
+
+  private downloadExportMarkdown(): void {
+    const md = this.orch.exportDiagnosticMarkdown();
+    try {
+      const win = this.doc.defaultView;
+      const BlobCtor = win?.Blob || Blob;
+      const UrlApi = win?.URL || URL;
+      const blob = new BlobCtor([md], { type: "text/markdown;charset=utf-8" });
+      const url = UrlApi.createObjectURL(blob);
+      const a = this.doc.createElement("a");
+      const stamp = new Date().toISOString().replace(/[:T]/g, "-").slice(0, 16);
+      a.href = url;
+      a.download = `NDE-V5-Diagnostic-${stamp}.md`;
+      a.style.display = "none";
+      this.doc.body.appendChild(a);
+      a.click();
+      setTimeout(() => {
+        try {
+          UrlApi.revokeObjectURL(url);
+          a.remove();
+        } catch {
+          // ignore
+        }
+      }, 300);
+      this.exportNotice = `已触发下载 NDE-V5-Diagnostic-${stamp}.md（若客户端拦截下载，请点左侧「复制全文」）。`;
+      this.orch.statusBanner = "已导出 Markdown 诊断报告";
+      this.showExportDrawer = true;
+      this.render();
+    } catch {
+      this.triggerTauriSafeCopy(true);
+    }
+  }
+
+  private renderPlayTab(busy: boolean): string {
+    const st = this.orch.state;
+    const m = st.macro;
+    const micro = st.micro;
+    const wave = m.arcWave;
+    const tideLabel = TIDAL_LABEL[wave.tidalPhase] || "蓄水铺垫";
+    const d0RouteLabel =
+      micro.nextD0Action === "keep_blank"
+        ? "留白让戏"
+        : micro.nextD0Action === "pick" && micro.nextD0PickId
+          ? `指定引子 ${micro.nextD0PickId}`
+          : "稳态保戏";
+
+    const d0View = this.getD0ViewMode();
+    const activeSparks = m.sparks.filter((s) => s.status === "available");
+
+    const readableD0Html = `
+      ${
+        m.onstageDirection
+          ? `<div class="nde5-pressure-line"><span class="nde5-kicker" style="display:block;margin-bottom:4px;">场域气压</span>${esc(m.onstageDirection)}</div>`
+          : ""
+      }
+      ${
+        activeSparks.length > 0
+          ? `<div class="nde5-spark-list">${activeSparks
+              .map((sp, idx) => {
+                const statusTag = sp.blockedLeak
+                  ? `<span class="nde5-tag-inline nde5-tag-danger">防漏挂起</span>`
+                  : sp.engagement === "load_bearing"
+                    ? `<span class="nde5-tag-inline">推进中 · 承重墙</span>`
+                    : `<span class="nde5-muted">可选切口</span>`;
+                const isPrimary = sp.engagement === "load_bearing" || idx === 0;
+                return `
+                  <div class="nde5-spark-row${isPrimary ? "" : " nde5-spark-row-secondary"}">
+                    <div class="nde5-spark-idx${isPrimary ? "" : " nde5-spark-idx-sub"}">${pad2(idx + 1)}</div>
+                    <div style="min-width:0;">
+                      <div class="nde5-row" style="gap:8px;margin-bottom:3px;">
+                        ${statusTag}
+                        ${sp.trigger_hint ? `<span class="nde5-muted">${esc(sp.trigger_hint)}</span>` : ""}
+                      </div>
+                      <div class="nde5-spark-text">${esc(sp.onstage_spark)}</div>
+                      ${sp.characterStance ? `<div class="nde5-spark-sub">姿态指向 · ${esc(sp.characterStance)}</div>` : ""}
+                    </div>
+                    <button type="button" class="nde5-icon-btn" data-del-board-col="sparks" data-del-board-id="${escAttr(sp.id)}" aria-label="移除引子 ${escAttr(sp.id)}" title="移除该引子">${iconTrash()}</button>
+                  </div>`;
+              })
+              .join("")}</div>`
+          : `<div class="nde5-muted" style="line-height:1.75;">${
+              this.orch.lastD0Text
+                ? "当前台前仅维持柔和场域气压，或切换「原始文本」查看完整注入内容。"
+                : "开卷解码完成后，此处将以零剧透方式呈现给正文模型的非强制现场引子；若搭档判定当前戏势正顺，亦会保持干净留白。"
+            }</div>`
+      }
+    `;
+
+    const rawD0Html = `<pre class="nde5-pre">${esc(
+      this.orch.lastD0Text || "（当前尚未注入 @D0 文本；若本轮处于留白让戏态，则保持完全留白）"
+    )}</pre>`;
+
+    const directivesHtml =
+      st.directives.length > 0
+        ? st.directives
+            .map(
+              (d) => `
+          <div class="nde5-dir-item">
+            <button type="button" role="checkbox" aria-checked="${d.enabled ? "true" : "false"}" class="nde5-dir-toggle" data-toggle-dir="${escAttr(d.id)}">
+              <span class="nde5-dir-box" aria-hidden="true">${d.enabled ? iconCheck(10) : ""}</span>
+              <span class="nde5-dir-text">${esc(d.text)}</span>
+            </button>
+            <button type="button" class="nde5-icon-btn" data-del-dir="${escAttr(d.id)}" aria-label="删除愿望">${iconTrash()}</button>
+          </div>`
+            )
+            .join("")
+        : `<div class="nde5-muted">可写下偏好的叙事基调、节奏或禁区，下次大脑推演时优先遵从（编剧圆桌即时可见），不污染正文对话。</div>`;
+
+    const latestFloor = Math.max(0, micro.lastSyncedFloor, m.lastBrainFloor);
+
+    return `
+      <section class="nde5-masthead">
+        <div class="nde5-masthead-grid">
+          <div class="nde5-masthead-main">
+            <div class="nde5-kicker">第 ${wave.volumeNumber || 1} 卷 &nbsp;/&nbsp; ${esc(tideLabel)} &nbsp;/&nbsp; <span style="color:var(--nde5-accent);">${esc(d0RouteLabel)}</span></div>
+            <h1 class="nde5-act-title">${esc(wave.volumeTitle || (m.initialized ? "未命名卷章" : "尚未开卷解码"))}</h1>
+            <p class="nde5-act-pitch">${esc(
+              m.directorPitch ||
+                m.onstageDirection ||
+                (m.initialized
+                  ? wave.dramaticQuestion || "当前卷章已就绪，正随正文自然推进。"
+                  : "空白或极简开局前 1–2 轮将自然留白等待正文生长，也可直接点击下方「立即开卷解码」。")
+            )}</p>
+          </div>
+          <div class="nde5-folio-meta">
+            <div class="nde5-folio-num">${pad2(wave.volumeNumber || 1)}</div>
+            <div class="nde5-folio-stats">F${latestFloor} · 总编剧 ${st.usage.brainCalls} · 场记 ${st.usage.syncCalls}</div>
+          </div>
+        </div>
+
+        <div data-slot="steer-area">
+          ${this.renderSteerAreaInnerHtml(busy)}
+        </div>
+      </section>
+
+      <div class="nde5-stage-split">
+        <section class="nde5-stage-col">
+          <div class="nde5-section-head">
+            <h3 class="nde5-section-title">台前灵感 · 零剧透</h3>
+            <div class="nde5-seg">
+              <button type="button" class="nde5-seg-btn ${d0View === "readable" ? "nde5-seg-active" : ""}" data-d0-view="readable">可读视图</button>
+              <button type="button" class="nde5-seg-btn ${d0View === "raw" ? "nde5-seg-active" : ""}" data-d0-view="raw">原始文本${this.orch.lastD0Text ? ` (${this.orch.lastD0Text.length})` : ""}</button>
+            </div>
+          </div>
+          ${d0View === "readable" ? readableD0Html : rawD0Html}
+        </section>
+
+        <section class="nde5-stage-col">
+          <div class="nde5-veil-section" data-slot="vault">
+            ${this.renderVaultSectionInnerHtml()}
+          </div>
+
+          <div>
+            <div class="nde5-section-head">
+              <h3 class="nde5-section-title">场外愿望与禁令</h3>
+              ${(() => {
+                const enabledDirCount = st.directives.filter((d) => d.enabled).length;
+                const currentDirSig = computeDirectivesSig(st.directives);
+                const appliedDirSig =
+                  typeof m.appliedDirectivesSig === "string"
+                    ? m.appliedDirectivesSig
+                    : m.initialized
+                      ? currentDirSig
+                      : "";
+                const dirDirty = currentDirSig !== appliedDirSig;
+                if (!dirDirty) {
+                  return `<span class="nde5-muted">${enabledDirCount > 0 ? `${enabledDirCount} 条已生效` : "0 条启用"}</span>`;
+                }
+                return `<span class="nde5-muted" style="display:inline-flex;align-items:center;gap:6px;"><span style="color:var(--nde5-accent);">${enabledDirCount} 条 · 变更待推演生效</span>${
+                  !busy
+                    ? `<button type="button" class="nde5-btn nde5-btn-text" style="padding:0;min-height:0;font-size:11.5px;color:var(--nde5-accent);text-decoration:underline;text-underline-offset:2px;" data-act="${m.initialized ? "brain-tick" : "brain-init"}">立即推演</button>`
+                    : ""
+                }</span>`;
+              })()}
+            </div>
+            <div class="nde5-dir-input-row">
+              <input id="nde5-dir-input" class="nde5-input-line" placeholder="写下一条希望后台遵从的节奏或偏好…" />
+              <button type="button" class="nde5-dir-add-btn" data-act="add-directive" aria-label="添加到钉板" title="添加">${iconPlus()}</button>
+            </div>
+            <div>${directivesHtml}</div>
+          </div>
+        </section>
+      </div>
+    `;
+  }
+
+  private renderSteerAreaInnerHtml(busy: boolean): string {
+    const m = this.orch.state.macro;
+    return `
+      <div class="nde5-masthead-actions">
+        ${
+          !m.initialized
+            ? `<button type="button" class="nde5-btn nde5-btn-primary" data-act="brain-init" ${busy ? "disabled" : ""}>立即开卷解码</button>`
+            : ""
+        }
+        <button type="button" class="nde5-btn nde5-btn-text" data-act="toggle-steer" aria-expanded="${this.steerOpen}" style="padding-left:0;">
+          ${iconSliders()}
+          <span>微调风向或打回重编</span>
+          ${iconChevron(this.steerOpen)}
+        </button>
+      </div>
+
+      ${
+        this.steerOpen
+          ? `
+        <div class="nde5-steer-drawer">
+          <div class="nde5-steer-chips">
+            ${QUICK_STEERS.map(
+              (cap) =>
+                `<button type="button" class="nde5-steer-btn" data-reject-capsule="${escAttr(cap)}" ${busy ? "disabled" : ""}>${esc(cap)}</button>`
+            ).join("")}
+          </div>
+          <div class="nde5-steer-input-row">
+            <input id="nde5-reject-input" class="nde5-input" style="flex:1;min-width:0;" placeholder="一句自然语言说明想要的风向变化（将自动保留已咬钩的承重墙）…" />
+            <button type="button" class="nde5-btn nde5-btn-danger" data-act="reject-replan" ${busy ? "disabled" : ""}>打回重编</button>
+          </div>
+        </div>`
+          : ""
+      }
+    `;
+  }
+
+  private renderVaultSectionInnerHtml(): string {
+    const m = this.orch.state.macro;
+    const micro = this.orch.state.micro;
+    const hasVault = Boolean((m.backstageVault || "").trim());
+    const vaultDisplayText = hasVault
+      ? m.backstageVault
+      : this.vaultOpen
+        ? "（暂无后台底牌记录）"
+        : "暗线底牌与远期后手仅存后台，永远与台前 @D0 物理隔离，防止剧透或角色提前抢答。";
+    return `
+      <div class="nde5-section-head">
+        <h3 class="nde5-section-title">幕后底牌与手记</h3>
+        <div class="nde5-vault-head-action">
+          <button type="button" class="nde5-btn nde5-btn-text ${this.vaultOpen ? "" : "nde5-hidden"}" data-act="toggle-vault" data-vault-hide-btn>${iconEye(true)}<span>遮蔽</span></button>
+          <span class="nde5-muted ${this.vaultOpen ? "nde5-hidden" : ""}" data-vault-iso-tag>物理隔离</span>
+        </div>
+      </div>
+
+      <div class="nde5-veil-box ${this.vaultOpen ? "nde5-veil-lifted" : ""}" data-vault-box>
+        <div class="nde5-veil-content" data-vault-content ${this.vaultOpen ? "" : 'aria-hidden="true"'}>
+          <p class="nde5-vault-text" data-vault-main-text data-has-vault="${hasVault ? "1" : "0"}">${esc(vaultDisplayText)}</p>
+          ${
+            micro.partnerFieldNote
+              ? `<div class="nde5-muted">场记最新摘记 · ${esc(micro.partnerFieldNote)}</div>`
+              : ""
+          }
+          ${
+            (micro.improvSeeds || []).length > 0
+              ? `<div class="nde5-muted">即兴新苗头 · ${esc(
+                  micro.improvSeeds
+                    .slice(-4)
+                    .map((s) => `F${s.floor} ${s.detail}`)
+                    .join(" / ")
+                )}</div>`
+              : ""
+          }
+          ${
+            (m.rejectedDrafts || []).length > 0
+              ? `<div class="nde5-muted">废案避让记录 · ${esc(
+                  m.rejectedDrafts.map((r) => `F${r.floor}「${r.reason}」`).join("；")
+                )}</div>`
+              : ""
+          }
+          ${
+            m.latestBrainNotes
+              ? `<details style="margin-top:4px;"><summary class="nde5-muted" style="cursor:pointer;">展开总编剧完整手记</summary><pre class="nde5-pre" style="margin-top:8px;">${esc(m.latestBrainNotes)}</pre></details>`
+              : ""
+          }
+        </div>
+        <div class="nde5-veil-curtain" data-vault-curtain ${this.vaultOpen ? 'aria-hidden="true"' : ""}>
+          <button type="button" class="nde5-btn" data-act="toggle-vault" data-vault-open-btn ${this.vaultOpen ? 'tabindex="-1"' : ""}>${iconEye(false)}<span>揭开幕后底牌</span></button>
+          <span class="nde5-muted" style="font-size:11px;">仅限玩家审阅，永不注入正文</span>
+        </div>
+      </div>
+    `;
+  }
+
+  private renderTensionSvg(): string {
+    const history = this.orch.state.micro.tensionHistory || [];
+    if (history.length === 0) {
+      return `<div class="nde5-wave-card"><div class="nde5-muted" style="padding:4px 0;line-height:1.7;">尚无张力采样。开卷解码后记录基准点，随后每轮场记核销将连续绘制近期张力走势。</div></div>`;
+    }
+    const pts = history.slice(-10);
+    const w = 600;
+    const padX = 16;
+    const step = pts.length > 1 ? (w - padX * 2) / (pts.length - 1) : 0;
+    const coords = pts.map((p, i) => {
+      const x = pts.length === 1 ? padX + 42 : padX + i * step;
+      const y = p.level === "peak" ? 10 : p.level === "friction" ? 30 : 50;
+      return { x, y, floor: p.floor, level: p.level };
+    });
+    const pathD =
+      coords.length > 1
+        ? coords.map((c, i) => `${i === 0 ? "M" : "L"} ${c.x.toFixed(1)} ${c.y.toFixed(1)}`).join(" ")
+        : `M ${padX} ${coords[0].y.toFixed(1)} L ${coords[0].x.toFixed(1)} ${coords[0].y.toFixed(1)}`;
+    const dots = coords
+      .map((c) => {
+        const leftPct = ((c.x / w) * 100).toFixed(3);
+        const topPct = ((c.y / 60) * 100).toFixed(3);
+        const peakCls = c.level === "peak" ? " nde5-wave-dot-peak" : "";
+        return `<span class="nde5-wave-dot${peakCls}" style="left:${leftPct}%;top:${topPct}%;" title="F${c.floor} · ${TENSION_LABEL[c.level]}"></span>`;
+      })
+      .join("");
+    const labels = coords
+      .map(
+        (c) =>
+          `<span class="nde5-muted" style="font-size:10.5px;">F${c.floor} ${TENSION_LABEL[c.level]}</span>`
+      )
+      .join("");
+
+    return `
+      <div class="nde5-wave-card">
+        <div class="nde5-wave-wrap" aria-label="近期张力走势">
+          <svg class="nde5-wave-svg" viewBox="0 0 ${w} 60" preserveAspectRatio="none" aria-hidden="true">
+            <line x1="0" y1="10" x2="${w}" y2="10" stroke="var(--nde5-hairline)" stroke-dasharray="2 4" vector-effect="non-scaling-stroke"/>
+            <line x1="0" y1="30" x2="${w}" y2="30" stroke="var(--nde5-hairline)" stroke-dasharray="2 4" vector-effect="non-scaling-stroke"/>
+            <line x1="0" y1="50" x2="${w}" y2="50" stroke="var(--nde5-hairline)" stroke-dasharray="2 4" vector-effect="non-scaling-stroke"/>
+            <path d="${pathD}" fill="none" stroke="var(--nde5-accent)" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" vector-effect="non-scaling-stroke"/>
+          </svg>
+          ${dots}
+        </div>
+        <div class="nde5-row" style="gap:6px 14px;margin-top:10px;">
+          ${labels}
+          ${pts.length === 1 ? `<span class="nde5-muted" style="font-size:10.5px;">· 下一轮场记核销后连成走势曲线</span>` : ""}
+        </div>
+      </div>
+    `;
+  }
+
+  private renderBoardTab(): string {
+    const m = this.orch.state.macro;
+    const micro = this.orch.state.micro;
+
+    const factsHtml =
+      (micro.recentFacts || []).length > 0
+        ? micro.recentFacts
+            .slice(-8)
+            .reverse()
+            .map(
+              (f) => `
+            <div class="nde5-ledger-row">
+              <span class="nde5-kicker" style="color:var(--nde5-accent);">F${f.floor}</span>
+              <span class="nde5-ledger-body">${esc(f.fact)}</span>
+            </div>`
+            )
+            .join("")
+        : `<div class="nde5-muted">暂无既成事实记录。</div>`;
+
+    const improvHtml =
+      (micro.improvSeeds || []).length > 0
+        ? micro.improvSeeds
+            .slice(-8)
+            .reverse()
+            .map(
+              (s) => `
+            <div class="nde5-ledger-row">
+              <span class="nde5-kicker" style="color:var(--nde5-accent);">F${s.floor}</span>
+              <span class="nde5-ledger-body">${esc(s.detail)}</span>
+            </div>`
+            )
+            .join("")
+        : `<div class="nde5-muted">尚未捕捉到可回响的即兴新苗头。</div>`;
+
+    const sparksHtml =
+      m.sparks.length > 0
+        ? `<div class="nde5-spark-cards${m.sparks.length === 1 ? " nde5-spark-cards-single" : ""}">${m.sparks
+            .map((sp) => {
+              const tags: string[] = [];
+              let dim = false;
+              if (sp.status === "consumed") {
+                tags.push("已核销");
+                dim = true;
+              } else if (sp.engagement === "load_bearing") {
+                tags.push(`承重墙${sp.engagedTurns ? ` · ${sp.engagedTurns}轮` : ""}`);
+              } else if (sp.engagement === "cold" || sp.status === "cold") {
+                tags.push("已沉寂");
+                dim = true;
+              }
+              if (sp.blockedLeak) tags.push("防漏挂起");
+              const statusHtml = tags.length
+                ? `<span class="nde5-tag-inline ${sp.blockedLeak ? "nde5-tag-danger" : ""}">${esc(tags.join(" · "))}</span>`
+                : `<span class="nde5-muted">待触碰</span>`;
+              return `
+            <div class="nde5-spark-card${dim ? " nde5-spark-card-dim" : ""}">
+              <div class="nde5-ledger-head">
+                <div class="nde5-row" style="gap:8px;">
+                  <span class="nde5-mono" style="font-size:11.5px;color:var(--nde5-muted);">${esc(sp.id)}</span>
+                  ${statusHtml}
+                </div>
+                <button type="button" class="nde5-icon-btn" data-del-board-col="sparks" data-del-board-id="${escAttr(sp.id)}" aria-label="删除引子">${iconTrash()}</button>
+              </div>
+              <div class="nde5-board-spark-body">${esc(sp.onstage_spark)}</div>
+              ${sp.characterStance ? `<div class="nde5-muted" style="line-height:1.55;">姿态指向 · ${esc(sp.characterStance)}</div>` : ""}
+              <div class="nde5-muted" style="font-size:11px;margin-top:auto;padding-top:2px;">${esc(sp.trigger_hint || "随时自然融入")} · 已曝光 ${sp.shownCount} 轮</div>
+            </div>`;
+            })
+            .join("")}</div>`
+        : `<div class="nde5-muted">当前引子池为空。</div>`;
+
+    const coldHtml =
+      m.coldMilestones.length > 0
+        ? m.coldMilestones
+            .map(
+              (ms) => `
+            <div class="nde5-ledger-row">
+              <div class="nde5-ledger-head">
+                <span class="nde5-kicker" style="color:var(--nde5-accent);">第 ${ms.volume} 卷 · F${ms.floor}</span>
+                <button type="button" class="nde5-icon-btn" data-del-board-col="coldMilestones" data-del-board-id="${escAttr(ms.id)}" aria-label="删除锚点">${iconTrash()}</button>
+              </div>
+              <div class="nde5-ledger-body">${esc(ms.inscription)}</div>
+            </div>`
+            )
+            .join("")
+        : `<div class="nde5-muted">重大转折发生后，此处将镌刻跨百轮常驻的永久锚点。</div>`;
+
+    const hasLegacyStructured =
+      m.threads.length > 0 ||
+      m.characterArcs.length > 0 ||
+      m.seeds.length > 0 ||
+      m.clocks.length > 0;
+
+    const legacyStructuredHtml = hasLegacyStructured
+      ? `
+      <div class="nde5-board-grid">
+        <div class="nde5-board-cell">
+          <div class="nde5-section-head"><h3 class="nde5-section-title">故事线与后台时钟</h3></div>
+          ${
+            m.threads.length > 0
+              ? m.threads
+                  .map(
+                    (t) => `
+                <div class="nde5-ledger-row">
+                  <div class="nde5-ledger-head">
+                    <span style="font-weight:500;">[${esc(t.axis)}线] ${esc(t.title)}</span>
+                    <button type="button" class="nde5-icon-btn" data-del-board-col="threads" data-del-board-id="${escAttr(t.id)}" aria-label="删除故事线">${iconTrash()}</button>
+                  </div>
+                  <div class="nde5-muted">${esc(t.summary)}</div>
+                </div>`
+                  )
+                  .join("")
+              : ""
+          }
+          ${
+            m.clocks.length > 0
+              ? m.clocks
+                  .map(
+                    (c) => `
+                <div class="nde5-ledger-row">
+                  <div class="nde5-ledger-head">
+                    <span style="font-weight:500;">${esc(c.title)} · ${c.progress}/${c.maxSteps}</span>
+                    <button type="button" class="nde5-icon-btn" data-del-board-col="clocks" data-del-board-id="${escAttr(c.id)}" aria-label="删除时钟">${iconTrash()}</button>
+                  </div>
+                  <div class="nde5-muted">${esc(c.onstage_sign)}</div>
+                </div>`
+                  )
+                  .join("")
+              : ""
+          }
+        </div>
+        <div class="nde5-board-cell">
+          <div class="nde5-section-head"><h3 class="nde5-section-title">人物弧光与四态伏笔</h3></div>
+          ${
+            m.characterArcs.length > 0
+              ? m.characterArcs
+                  .map(
+                    (c) => `
+                <div class="nde5-ledger-row">
+                  <div class="nde5-ledger-head">
+                    <span style="font-weight:500;">${esc(c.name)}</span>
+                    <button type="button" class="nde5-icon-btn" data-del-board-col="characterArcs" data-del-board-id="${escAttr(c.id)}" aria-label="删除人物弧光">${iconTrash()}</button>
+                  </div>
+                  <div class="nde5-muted">铠甲：${esc(c.armor)} / 裂隙：${esc(c.fracture)}</div>
+                </div>`
+                  )
+                  .join("")
+              : ""
+          }
+          ${
+            m.seeds.length > 0
+              ? m.seeds
+                  .map(
+                    (s) =>
+                      `<div class="nde5-ledger-row" data-seed-row="${escAttr(s.id)}">${this.renderSeedRowInnerHtml(s)}</div>`
+                  )
+                  .join("")
+              : ""
+          }
+        </div>
+      </div>`
+      : "";
+
+    return `
+      <section class="nde5-board-top">
+        <div class="nde5-section-head" style="margin-bottom:12px;">
+          <h3 class="nde5-section-title">近期叙事张力波形</h3>
+          <span class="nde5-muted">近 ${Math.min(10, micro.tensionHistory.length)} 轮 · 平缓 / 摩擦 / 高潮</span>
+        </div>
+        ${this.renderTensionSvg()}
+      </section>
+
+      <section class="nde5-board-section">
+        <div class="nde5-section-head">
+          <h3 class="nde5-section-title">台前引子与承重墙池</h3>
+          <span class="nde5-muted">${m.sparks.length} 条</span>
+        </div>
+        ${sparksHtml}
+      </section>
+
+      <div class="nde5-board-grid">
+        <div class="nde5-board-cell">
+          <div class="nde5-section-head">
+            <h3 class="nde5-section-title">近期既成事实流水</h3>
+            <span class="nde5-muted">${micro.recentFacts.length} 条</span>
+          </div>
+          ${factsHtml}
+        </div>
+        <div class="nde5-board-cell">
+          <div class="nde5-section-head">
+            <h3 class="nde5-section-title">正文即兴新苗头</h3>
+            <span class="nde5-muted">${(micro.improvSeeds || []).length} 条</span>
+          </div>
+          ${improvHtml}
+        </div>
+      </div>
+
+      <section class="nde5-board-section">
+        <div class="nde5-section-head" style="margin-bottom:10px;">
+          <h3 class="nde5-section-title">永久锚点碑</h3>
+          <span class="nde5-muted">${m.coldMilestones.length} 条</span>
+        </div>
+        ${coldHtml}
+      </section>
+
+      ${legacyStructuredHtml}
+    `;
+  }
+
+  private renderSeedRowInnerHtml(s: {
+    id: string;
+    stage: string;
+    onstage_spark: string;
+    secret_truth: string;
+  }): string {
+    const open = this.revealedSpoilers.has(s.id);
+    return `
+      <div class="nde5-ledger-head">
+        <span style="font-weight:500;">${esc(s.id)} · ${esc(s.stage)}</span>
+        <div class="nde5-row" style="gap:4px;">
+          <button type="button" class="nde5-btn nde5-btn-text" data-spoiler="${escAttr(s.id)}">${open ? "遮蔽真相" : "查看底牌"}</button>
+          <button type="button" class="nde5-icon-btn" data-del-board-col="seeds" data-del-board-id="${escAttr(s.id)}" aria-label="删除伏笔">${iconTrash()}</button>
+        </div>
+      </div>
+      <div style="color:var(--nde5-ink-2);">${esc(s.onstage_spark)}</div>
+      ${open ? `<div class="nde5-spoiler-reveal">幕后真相：${esc(s.secret_truth)}</div>` : ""}
+    `;
+  }
+
+  private renderWritersTab(busy: boolean): string {
+    const msgs = this.orch.state.writersRoom;
+    const logHtml =
+      msgs.length > 0
+        ? msgs
+            .map((m, idx) => {
+              const isLast = idx === msgs.length - 1;
+              const hasPrevUser = idx > 0 && msgs[idx - 1]?.role === "user";
+              const proposals = m.proposals || [];
+              const propsHtml =
+                proposals.length > 0
+                  ? `<div class="nde5-chat-proposals">${proposals
+                      .map(
+                        (p) =>
+                          `<button type="button" class="nde5-btn nde5-chat-prop-btn" data-adopt-msg="${escAttr(m.id)}" data-adopt-prop="${escAttr(p.id)}" ${p.adopted ? "disabled" : ""}>${p.adopted ? `${iconCheck()}<span>已采纳至愿望板</span>` : `<span>采纳到愿望板</span>`}<span>· ${esc(p.text)}</span></button>`
+                      )
+                      .join("")}</div>`
+                  : "";
+              const bodyHtml =
+                m.role === "user"
+                  ? `<div class="nde5-chat-text"><p class="nde5-chat-p">${esc(m.content).replace(/\r?\n/g, "<br/>")}</p></div>`
+                  : `<div class="nde5-chat-text">${renderWritersText(m.content)}</div>`;
+              const actionsHtml = isLast
+                ? m.role === "assistant"
+                  ? `<div class="nde5-chat-actions">
+                      ${
+                        hasPrevUser
+                          ? `<button type="button" class="nde5-chat-act-btn" data-act="regen-wr" ${busy ? "disabled" : ""}>${iconRefresh()}<span>重新生成</span></button>`
+                          : ""
+                      }
+                      <button type="button" class="nde5-chat-act-btn" data-act="retract-wr" ${busy ? "disabled" : ""}>${iconUndo()}<span>撤回重问</span></button>
+                    </div>`
+                  : `<div class="nde5-chat-actions">
+                      <button type="button" class="nde5-chat-act-btn" data-act="retract-wr" ${busy ? "disabled" : ""}>${iconUndo()}<span>撤回重编辑</span></button>
+                    </div>`
+                : "";
+              return `<div class="nde5-chat-bubble ${m.role === "user" ? "nde5-chat-user" : "nde5-chat-ai"}">${bodyHtml}${propsHtml}${actionsHtml}</div>`;
+            })
+            .join("")
+        : `<div class="nde5-muted" style="padding:28px 0;text-align:center;line-height:1.8;">
+            直接与幕后总编剧探讨剧情构思、人物张力或下阶段走向。<br/>此对话独立于主聊天记录，不会污染角色上下文。
+          </div>`;
+
+    return `
+      <div class="nde5-room-wrap">
+        <div class="nde5-section-head" style="margin-bottom:0;">
+          <h3 class="nde5-section-title">编剧圆桌 · 直连总编剧通道</h3>
+          ${
+            msgs.length > 0
+              ? `<button type="button" class="nde5-btn nde5-btn-text" data-act="clear-wr" ${busy ? "disabled" : ""}>清空对话</button>`
+              : ""
+          }
+        </div>
+        <div class="nde5-chat-log">${logHtml}</div>
+        <div class="nde5-room-composer">
+          <textarea id="nde5-wr-input" class="nde5-room-input" rows="1" placeholder="和幕后总编剧商量接下来的走向、节奏或伏笔（Enter 发送，Shift+Enter 换行）…"></textarea>
+          <button type="button" class="nde5-btn nde5-btn-primary nde5-room-send" data-act="send-wr" ${busy ? "disabled" : ""}>
+            ${iconSend()}
+            <span>发送</span>
+          </button>
+        </div>
+      </div>
+    `;
+  }
+
+  private renderSettingsTab(busy: boolean): string {
+    const sec = this.getSettingsSection();
+    const navItems: Array<{ id: SettingsSectionId; label: string; icon: string }> = [
+      { id: "appearance", label: "外观与主题", icon: iconPalette() },
+      { id: "models", label: "双模型通道", icon: iconCpu() },
+      { id: "cadence", label: "编排与节奏", icon: iconGauge() },
+      { id: "telemetry", label: "用量与日志", icon: iconActivity() },
+    ];
+
+    const paneHtml =
+      sec === "appearance"
+        ? this.renderSettingsAppearance()
+        : sec === "models"
+          ? this.renderSettingsModels(busy)
+          : sec === "cadence"
+            ? this.renderSettingsCadence()
+            : this.renderSettingsTelemetry();
+
+    return `
+      <div class="nde5-settings-shell">
+        <aside class="nde5-settings-rail" role="tablist">
+          ${navItems
+            .map(
+              (item) => `
+            <button type="button" class="nde5-rail-btn ${sec === item.id ? "nde5-rail-active" : ""}" data-settings-sec="${item.id}">
+              ${item.icon}
+              <span>${item.label}</span>
+            </button>`
+            )
+            .join("")}
+        </aside>
+        <div class="nde5-settings-pane">
+          ${paneHtml}
+        </div>
+      </div>
+    `;
+  }
+
+  private renderSettingsAppearance(): string {
+    const curTheme = this.getTheme();
+    const curDock = this.orch.uiConfig.dockMode;
+    const curSide = this.orch.uiConfig.edgeSide || "right";
+    const curD0 = this.getD0ViewMode();
+
+    return `
+      <section style="display:flex;flex-direction:column;gap:14px;">
+        <div>
+          <h3 class="nde5-settings-heading">界面主题</h3>
+          <p class="nde5-settings-sub">内置四套视觉皮肤，一键切换以贴合你的酒馆背景。</p>
+        </div>
+        <div class="nde5-theme-grid">
+          ${THEME_META.map(
+            (th) => `
+            <button type="button" class="nde5-theme-card ${curTheme === th.id ? "nde5-theme-active" : ""}" data-pick-theme="${th.id}">
+              <div class="nde5-swatch-preview" style="background:${th.swatchBg};">
+                <div class="nde5-swatch-left">
+                  <span style="width:40px;height:5px;border-radius:999px;background:${th.swatchInk};opacity:0.86;"></span>
+                  <div style="display:flex;flex-direction:column;gap:5px;">
+                    <span style="width:88%;height:5px;border-radius:999px;background:${th.swatchLine};"></span>
+                    <span style="width:62%;height:4px;border-radius:999px;background:${th.swatchLine};"></span>
+                  </div>
+                </div>
+                <span class="nde5-swatch-accent-bar" style="background:${th.swatchAccent};" aria-hidden="true"></span>
+              </div>
+              <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
+                <div style="min-width:0;">
+                  <div style="font-size:12.5px;font-weight:500;color:var(--nde5-ink);">${th.name}</div>
+                  <div class="nde5-muted" style="font-size:11px;margin-top:2px;">${th.tagline}</div>
+                </div>
+                ${curTheme === th.id ? `<span style="color:var(--nde5-accent);flex-shrink:0;">${iconCheck()}</span>` : ""}
+              </div>
+            </button>`
+          ).join("")}
+        </div>
+      </section>
+
+      <hr class="nde5-divider" />
+
+      <section class="nde5-pref-list nde5-pref-flush">
+        <div class="nde5-pref-row">
+          <div class="nde5-pref-meta">
+            <div class="nde5-pref-title">面板入口方式</div>
+            <div class="nde5-pref-desc">三选一自动避重：悬浮圆标、带状态点的快捷栏徽标，或酒馆原生按钮</div>
+          </div>
+          <div class="nde5-seg-track">
+            <button type="button" class="nde5-seg-opt ${curDock === "edge" ? "nde5-seg-opt-active" : ""}" data-pick-dock="edge">悬浮圆标</button>
+            <button type="button" class="nde5-seg-opt ${curDock === "qr" ? "nde5-seg-opt-active" : ""}" data-pick-dock="qr">快捷栏徽标</button>
+            <button type="button" class="nde5-seg-opt ${curDock === "native" ? "nde5-seg-opt-active" : ""}" data-pick-dock="native">原生按钮</button>
+          </div>
+        </div>
+
+        ${
+          curDock === "edge"
+            ? `
+          <div class="nde5-pref-row">
+            <div class="nde5-pref-meta">
+              <div class="nde5-pref-title">悬浮圆标停靠边</div>
+              <div class="nde5-pref-desc">选择圆标默认吸附在屏幕左侧还是右侧边缘</div>
+            </div>
+            <div class="nde5-seg-track">
+              <button type="button" class="nde5-seg-opt ${curSide === "left" ? "nde5-seg-opt-active" : ""}" data-pick-side="left">左侧边缘</button>
+              <button type="button" class="nde5-seg-opt ${curSide === "right" ? "nde5-seg-opt-active" : ""}" data-pick-side="right">右侧边缘</button>
+            </div>
+          </div>`
+            : ""
+        }
+
+        <div class="nde5-pref-row">
+          <div class="nde5-pref-meta">
+            <div class="nde5-pref-title">台前 @D0 默认展示</div>
+            <div class="nde5-pref-desc">日常推荐可读灵感视图，排错时可在导演台一键切原始文本</div>
+          </div>
+          <div class="nde5-seg-track">
+            <button type="button" class="nde5-seg-opt ${curD0 === "readable" ? "nde5-seg-opt-active" : ""}" data-d0-view="readable">可读视图</button>
+            <button type="button" class="nde5-seg-opt ${curD0 === "raw" ? "nde5-seg-opt-active" : ""}" data-d0-view="raw">原始文本</button>
+          </div>
+        </div>
+      </section>
+    `;
+  }
+
+  private renderSettingsModels(busy: boolean): string {
+    const cfg = this.orch.apiSettings;
+    const isBrain = this.modelChannel === "brain";
+    const profile = isBrain ? cfg.brain : cfg.sync;
+    const prefix = isBrain ? "brain" : "sync";
+    const fetched = isBrain ? this.orch.fetchedModels.brain : this.orch.fetchedModels.sync;
+    const endpointPreview = previewResolvedEndpoint(profile);
+
+    const providers: Array<{ id: ApiProvider; label: string }> = [
+      { id: "openai", label: "OpenAI 兼容" },
+      { id: "anthropic", label: "Anthropic" },
+      { id: "gemini", label: "Gemini 原生" },
+      { id: "st_fallback", label: "酒馆主连接" },
+    ];
+
+    const isStFallback = profile.provider === "st_fallback";
+
+    return `
+      ${
+        this.orch.testResultMsg
+          ? `<div class="nde5-diag-notice ${this.orch.testResultMsg.startsWith("❌") ? "nde5-diag-err" : ""}">${esc(this.orch.testResultMsg)}</div>`
+          : ""
+      }
+
+      <div class="nde5-models-toolbar">
+        <div class="nde5-chan-track">
+          <button type="button" class="nde5-chan-opt ${isBrain ? "nde5-chan-active" : ""}" data-model-chan="brain">幕后总编剧（慢思考）</button>
+          <button type="button" class="nde5-chan-opt ${!isBrain ? "nde5-chan-active" : ""}" data-model-chan="sync">场记搭档（每轮巡场）</button>
+        </div>
+        <div class="nde5-models-actions">
+          <button type="button" class="nde5-btn nde5-btn-primary" data-act="save-api">保存配置</button>
+        </div>
+      </div>
+
+      <div class="nde5-field">
+          <span class="nde5-label">接口协议</span>
+          <input type="hidden" id="nde5-${prefix}-provider" value="${escAttr(profile.provider)}" />
+          <div class="nde5-provider-grid">
+            ${providers
+              .map(
+                (p) => `
+              <button type="button" class="nde5-choice-btn ${profile.provider === p.id ? "nde5-choice-active" : ""}" data-pick-provider="${p.id}" style="text-align:center;padding:8px 6px;">
+                ${p.label}
+              </button>`
+              )
+              .join("")}
+          </div>
+          ${
+            isStFallback
+              ? `<div class="nde5-muted" style="font-size:11.5px;">当前沿用酒馆主连接：端点、密钥、模型及下方高级参数均跟随酒馆当前设置，切回独立 API 时自动恢复原配置。</div>`
+              : ""
+          }
+        </div>
+
+        <div class="nde5-grid-2">
+          <div class="nde5-field">
+            <label class="nde5-label" for="nde5-${prefix}-url">API 地址（Base URL）</label>
+            <input id="nde5-${prefix}-url" class="nde5-input nde5-mono" value="${escAttr(profile.baseUrl)}" placeholder="https://api.openai.com/v1" ${isStFallback ? "disabled" : ""} />
+            <div class="nde5-muted nde5-mono" style="font-size:11px;word-break:break-all;">POST ${esc(endpointPreview)}</div>
+          </div>
+
+          <div class="nde5-field">
+            <label class="nde5-label" for="nde5-${prefix}-key">API 密钥（仅存本机与服务端设置）</label>
+            <div class="nde5-key-wrap">
+              <input id="nde5-${prefix}-key" type="${this.showApiKey ? "text" : "password"}" class="nde5-input nde5-mono" value="${escAttr(profile.apiKey)}" placeholder="sk-... 或 AIza..." ${isStFallback ? "disabled" : ""} />
+              <button type="button" class="nde5-key-eye" data-act="toggle-key-vis" aria-label="显示或隐藏密钥" ${isStFallback ? "disabled" : ""}>${iconEye(this.showApiKey)}</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="nde5-field">
+          <label class="nde5-label" for="nde5-${prefix}-model">模型名称</label>
+          <div class="nde5-model-input-row">
+            <input id="nde5-${prefix}-model" class="nde5-input nde5-mono" style="flex:1;min-width:0;" value="${escAttr(profile.model)}" placeholder="${isStFallback ? "沿用酒馆当前所选模型" : isBrain ? "如 claude-opus-4 / gemini-2.5-pro" : "如 gemini-2.5-flash / deepseek-chat"}" ${isStFallback ? "disabled" : ""} />
+            <div class="nde5-model-btns">
+              <button type="button" class="nde5-btn" data-act="${isBrain ? "fetch-brain-models" : "fetch-sync-models"}" ${busy || isStFallback ? "disabled" : ""}>拉取列表</button>
+              <button type="button" class="nde5-btn nde5-btn-primary" data-act="${isBrain ? "test-brain" : "test-sync"}" ${busy ? "disabled" : ""}>${iconPlug()}<span>测试连通</span></button>
+            </div>
+          </div>
+        </div>
+
+        ${
+          fetched.length > 0 && !isStFallback
+            ? `
+          <div class="nde5-field">
+            <label class="nde5-label" for="nde5-${prefix}-model-pick">已拉取模型（共 ${fetched.length} 个，点选即填入）</label>
+            <select id="nde5-${prefix}-model-pick" class="nde5-select nde5-mono" data-pick-model="${prefix}">
+              <option value="">-- 选择模型 --</option>
+              ${fetched
+                .map((id) => `<option value="${escAttr(id)}" ${profile.model === id ? "selected" : ""}>${esc(id)}</option>`)
+                .join("")}
+            </select>
+          </div>`
+            : ""
+        }
+
+        <div class="nde5-accordion" data-slot="advanced-accordion">
+          ${this.renderAdvancedAccordionInnerHtml()}
+        </div>
+    `;
+  }
+
+  private renderAdvancedAccordionInnerHtml(): string {
+    const cfg = this.orch.apiSettings;
+    const isBrain = this.modelChannel === "brain";
+    const profile = isBrain ? cfg.brain : cfg.sync;
+    const prefix = isBrain ? "brain" : "sync";
+    const chatSid = this.orch.state.chatSessionId || "";
+    const parsedHdr = parseCustomHeaders(profile.customHeaders || "", chatSid);
+    const sessionPreview = Object.entries(parsedHdr.headers)
+      .filter(([k]) => /session/i.test(k))
+      .map(([k, v]) => `${k}: ${v}`)
+      .join(" | ");
+    const isStFallback = profile.provider === "st_fallback";
+    const savedArmor = profile.antiRefusalMode || (isBrain ? "tool_armor" : "off");
+    const savedProxy = profile.proxyMode || "auto";
+    return `
+      <button type="button" class="nde5-accordion-head" data-act="toggle-advanced" aria-expanded="${this.advancedOpen}">
+        <span>高级网络、代理与防拒答选项</span>
+        ${iconChevron(this.advancedOpen)}
+      </button>
+      ${
+        this.advancedOpen
+          ? `
+        <div class="nde5-accordion-body">
+          <div class="nde5-grid-2">
+            <div class="nde5-field">
+              <label class="nde5-label" for="nde5-${prefix}-proxy">跨域传输通道</label>
+              <select id="nde5-${prefix}-proxy" class="nde5-select" data-live-api="1" ${isStFallback ? "disabled" : ""}>
+                ${
+                  isStFallback
+                    ? `<option value="${escAttr(savedProxy)}" selected>由酒馆后端转发（免跨域）</option>`
+                    : `<option value="auto" ${savedProxy === "auto" ? "selected" : ""}>自动免跨域（直连 / 酒馆后端兜底）</option>
+                <option value="proxy" ${savedProxy === "proxy" ? "selected" : ""}>强制走酒馆 /proxy/</option>
+                <option value="direct" ${savedProxy === "direct" ? "selected" : ""}>仅浏览器直连</option>`
+                }
+              </select>
+            </div>
+            <div class="nde5-field">
+              <label class="nde5-label" for="nde5-${prefix}-maxtok">最大输出 Token</label>
+              <input id="nde5-${prefix}-maxtok" type="number" min="${isBrain ? 1024 : 512}" max="${isBrain ? 65536 : 16384}" step="256" inputmode="numeric" class="nde5-input nde5-num-input" style="height:36px;text-align:left;" value="${profile.maxTokens || (isBrain ? 24576 : 4096)}" ${isStFallback ? "disabled" : ""} />
+            </div>
+          </div>
+          <div class="nde5-field">
+            <label class="nde5-label" for="nde5-${prefix}-armor">内置防拒答工具护甲${isStFallback ? "" : "（不兼容接口自动回退）"}</label>
+            <select id="nde5-${prefix}-armor" class="nde5-select" data-live-api="1" ${isStFallback ? "disabled" : ""}>
+              ${
+                isStFallback
+                  ? `<option value="${escAttr(savedArmor)}" selected>跟随当前酒馆预设配置</option>`
+                  : `<option value="tool_armor" ${savedArmor === "tool_armor" ? "selected" : ""}>开启 · 剧作总监工具壳</option>
+              <option value="off" ${savedArmor === "off" ? "selected" : ""}>关闭 · 原生纯文本请求</option>`
+              }
+            </select>
+          </div>
+          <div class="nde5-field">
+            <label class="nde5-label" for="nde5-${prefix}-headers">自定义请求头${isStFallback ? "" : `（逐行 Header: Value 或 JSON；含 session 自动追加 -${esc(chatSid)}）`}</label>
+            <textarea id="nde5-${prefix}-headers" class="nde5-textarea nde5-mono" rows="2" placeholder="x-session-id: my-nde" ${isStFallback ? "disabled" : ""}>${esc(profile.customHeaders || "")}</textarea>
+            ${
+              parsedHdr.error
+                ? `<div class="nde5-diag-notice nde5-diag-err">${esc(parsedHdr.error)}</div>`
+                : sessionPreview
+                  ? `<div class="nde5-muted nde5-mono" style="font-size:11px;">当前聊天发送：${esc(sessionPreview)}</div>`
+                  : `<div class="nde5-muted" style="font-size:11px;">当前聊天固定后缀：-${esc(chatSid)}（亦可使用 {{chat_id}} 占位）</div>`
+            }
+          </div>
+        </div>`
+          : ""
+      }
+    `;
+  }
+
+  private renderSettingsCadence(): string {
+    const cfg = this.orch.apiSettings;
+    const budget = cfg.brainContextTokenBudget || 100000;
+    const presets = [
+      { label: "64K", val: 64000 },
+      { label: "100K", val: 100000 },
+      { label: "200K", val: 200000 },
+    ];
+
+    return `
+      <div class="nde5-settings-head">
+        <div>
+          <h3 class="nde5-settings-heading">推演节奏与上下文预算</h3>
+          <p class="nde5-settings-sub">控制后台总编剧何时自动介入，以及每次读取的上下文深度。</p>
+        </div>
+        <button type="button" class="nde5-btn nde5-btn-primary" data-act="save-api">保存配置</button>
+      </div>
+
+      <section class="nde5-pref-list nde5-pref-flush">
+        <div class="nde5-pref-row">
+          <div class="nde5-pref-meta">
+            <div class="nde5-pref-title">总编剧唤醒方式</div>
+            <div class="nde5-pref-desc">智能自动会在冷静期满且需要续脉时静默推演，遇重大转折可提前穿盾</div>
+          </div>
+          <input type="hidden" id="nde5-trigger-mode" value="${escAttr(cfg.brainTriggerMode)}" />
+          <div class="nde5-seg-track">
+            <button type="button" class="nde5-seg-opt ${cfg.brainTriggerMode === "auto" ? "nde5-seg-opt-active" : ""}" data-pick-trigger="auto">智能自动</button>
+            <button type="button" class="nde5-seg-opt ${cfg.brainTriggerMode === "manual" ? "nde5-seg-opt-active" : ""}" data-pick-trigger="manual">仅手动</button>
+            <button type="button" class="nde5-seg-opt ${cfg.brainTriggerMode === "paused" ? "nde5-seg-opt-active" : ""}" data-pick-trigger="paused">暂停</button>
+          </div>
+        </div>
+
+        <div class="nde5-pref-row">
+          <div class="nde5-pref-meta">
+            <div class="nde5-pref-title">冷静保护轮数</div>
+            <div class="nde5-pref-desc">两次自动推演之间的最小冷静轮数（期间仅重大转折可穿盾；弹药耗尽至少间隔 3 轮后补货）</div>
+          </div>
+          <div class="nde5-num-unit">
+            <input id="nde5-cooldown" type="number" min="2" max="20" inputmode="numeric" class="nde5-num-input" value="${cfg.brainCooldownTurns}" aria-label="冷静保护轮数" />
+            <span class="nde5-num-unit-suffix">轮</span>
+          </div>
+        </div>
+
+        <div class="nde5-pref-row">
+          <div class="nde5-pref-meta">
+            <div class="nde5-pref-title">上下文收割预算</div>
+            <div class="nde5-pref-desc">动态分配世界书、MVU、编年史与近轮正文；保最新两轮完整原文，超限时更早楼层自动退回摘要防爆窗</div>
+          </div>
+          <div class="nde5-budget-control">
+            <div class="nde5-seg-track">
+              ${presets
+                .map(
+                  (p) =>
+                    `<button type="button" class="nde5-seg-opt ${budget === p.val ? "nde5-seg-opt-active" : ""}" data-pick-budget="${p.val}">${p.label}</button>`
+                )
+                .join("")}
+            </div>
+            <input id="nde5-ctx-budget" type="number" min="4000" max="1000000" step="4000" inputmode="numeric" class="nde5-num-input" style="width:86px;" value="${budget}" aria-label="上下文收割预算" />
+          </div>
+        </div>
+      </section>
+
+      <hr class="nde5-divider" />
+
+      <div style="display:flex;flex-direction:column;gap:14px;">
+        <div>
+          <h3 class="nde5-settings-heading">通用预设兼容</h3>
+          <p class="nde5-settings-sub">适配不同酒馆预设与外挂状态栏，防止 HTML/思考链干扰核销。</p>
+        </div>
+
+        <section class="nde5-pref-list nde5-pref-flush">
+          <div class="nde5-pref-row">
+            <div class="nde5-pref-meta">
+              <div class="nde5-pref-title">导演便签注入深度</div>
+              <div class="nde5-pref-desc">默认 @D0 贴近最新回复；如与其它脚本冲突可调整至 @D1/@D2</div>
+            </div>
+            <div class="nde5-seg-track">
+              ${([0, 1, 2] as const)
+                .map(
+                  (d) =>
+                    `<button type="button" class="nde5-seg-opt ${(cfg.injectDepth ?? 0) === d ? "nde5-seg-opt-active" : ""}" data-pick-depth="${d}">@D${d}</button>`
+                )
+                .join("")}
+            </div>
+          </div>
+
+          <div class="nde5-pref-row">
+            <div class="nde5-pref-meta">
+              <div class="nde5-pref-title">注入消息角色</div>
+              <div class="nde5-pref-desc">严格限制中间 system 消息的反代渠道可切换为 user</div>
+            </div>
+            <div class="nde5-seg-track">
+              <button type="button" class="nde5-seg-opt ${(cfg.injectRole || "system") === "system" ? "nde5-seg-opt-active" : ""}" data-pick-role="system">system</button>
+              <button type="button" class="nde5-seg-opt ${cfg.injectRole === "user" ? "nde5-seg-opt-active" : ""}" data-pick-role="user">user</button>
+            </div>
+          </div>
+        </section>
+
+        <div class="nde5-grid-2">
+          <div class="nde5-field">
+            <label class="nde5-label" for="nde5-prose-tags">自定义正文标签（可选，逗号分隔）</label>
+            <input id="nde5-prose-tags" type="text" class="nde5-input nde5-mono" value="${escAttr(cfg.customProseTags || "")}" placeholder="默认识别 <game>，如 story, content" />
+          </div>
+          <div class="nde5-field">
+            <label class="nde5-label" for="nde5-strip-tags">额外剔除标签（可选，防状态栏干扰）</label>
+            <input id="nde5-strip-tags" type="text" class="nde5-input nde5-mono" value="${escAttr(cfg.customStripTags || "")}" placeholder="已默认剥离思考链/details/status" />
+          </div>
+        </div>
+      </div>
+    `;
+  }
+
+  private renderSettingsTelemetry(): string {
+    const u = this.orch.state.usage;
+    const logs = this.orch.state.debugLogs;
+    const totalTok = (u.estimatedPromptTokens || 0) + (u.estimatedCompletionTokens || 0);
+
+    const logsHtml =
+      logs.length > 0
+        ? `<div class="nde5-log-list">${logs
+            .map(
+              (lg) =>
+                `<div class="nde5-log-card" data-log-card="${escAttr(lg.id)}">${this.renderDebugLogCardInnerHtml(lg)}</div>`
+            )
+            .join("")}</div>`
+        : `<div class="nde5-muted" style="padding:8px 0;">暂无运行记录。完成一次开卷解码或场记核销后，可在此点击展开完整入参、思考链与原始返回。</div>`;
+
+    return `
+      <div class="nde5-kpi-grid">
+        <div class="nde5-kpi-card">
+          <span class="nde5-kpi-label">总编剧推演</span>
+          <span class="nde5-kpi-val">${u.brainCalls} 次</span>
+        </div>
+        <div class="nde5-kpi-card">
+          <span class="nde5-kpi-label">场记核销</span>
+          <span class="nde5-kpi-val">${u.syncCalls} 次</span>
+        </div>
+        <div class="nde5-kpi-card">
+          <span class="nde5-kpi-label">本聊累计 Token</span>
+          <span class="nde5-kpi-val">${formatTokens(totalTok)}</span>
+        </div>
+      </div>
+
+      <div style="display:flex;flex-direction:column;gap:12px;">
+        <div class="nde5-telemetry-head">
+          <h3 class="nde5-section-title">近期后台调用记录${logs.length > 0 ? ` (${logs.length})` : ""}</h3>
+          <div class="nde5-row" style="gap:10px;">
+            <button type="button" class="nde5-link-accent" data-act="open-export">${iconDownload()}<span>导出脱敏诊断报告</span></button>
+            <button type="button" class="nde5-btn nde5-btn-text" data-act="download-export" style="padding:2px 4px;">下载 .md</button>
+            ${logs.length > 0 ? `<button type="button" class="nde5-btn nde5-btn-text" data-act="clear-logs" style="padding:2px 4px;">清空</button>` : ""}
+          </div>
+        </div>
+        ${logsHtml}
+      </div>
+    `;
+  }
+
+  private renderDebugLogCardInnerHtml(lg: {
+    id: string;
+    kind: string;
+    floor: number;
+    ok: boolean;
+    model: string;
+    durationMs: number;
+    error?: string;
+    estPromptTokens?: number;
+    estCompletionTokens?: number;
+    userPromptPreview: string;
+    thinkingPreview?: string;
+    rawResponsePreview: string;
+  }): string {
+    const kindLabels: Record<string, string> = {
+      brain_init: "总编剧开卷",
+      brain_tick: "总编剧续脉",
+      sync: "场记核销",
+      writers_room: "编剧圆桌",
+    };
+    const fmtDur = (ms: number): string =>
+      ms >= 1000 ? `${(ms / 1000).toFixed(1)}s` : `${Math.max(0, Math.round(ms))}ms`;
+    const open = this.expandedDebugId === lg.id;
+    const label = kindLabels[lg.kind] || lg.kind;
+    const tok = formatTokens((lg.estPromptTokens || 0) + (lg.estCompletionTokens || 0));
+    return `
+      <div class="nde5-log-head">
+        <button type="button" class="nde5-log-toggle" data-debug-id="${escAttr(lg.id)}" aria-expanded="${open}">
+          <div class="nde5-log-main">
+            <span style="flex-shrink:0;color:${lg.ok ? "var(--nde5-accent)" : "var(--nde5-danger)"};">F${lg.floor}</span>
+            <span style="flex-shrink:0;font-weight:500;color:${lg.ok ? "var(--nde5-ink)" : "var(--nde5-danger)"};">${esc(label)}${lg.ok ? "" : " · 异常"}</span>
+            <span class="nde5-log-model">${esc(lg.model)}</span>
+          </div>
+          <span class="nde5-muted" style="flex-shrink:0;font-size:11.5px;">~${tok} tok · ${fmtDur(lg.durationMs)}</span>
+        </button>
+        <button type="button" class="nde5-icon-btn" data-del-debug="${escAttr(lg.id)}" aria-label="删除日志" title="删除该记录">${iconTrash()}</button>
+      </div>
+      ${
+        open
+          ? `
+        <div class="nde5-log-body">
+          ${lg.error ? `<div class="nde5-diag-notice nde5-diag-err">${esc(lg.error)}</div>` : ""}
+          <span class="nde5-kicker">User Prompt 预览</span>
+          <pre class="nde5-pre">${esc(lg.userPromptPreview)}</pre>
+          ${lg.thinkingPreview ? `<span class="nde5-kicker">思考链预览</span><pre class="nde5-pre">${esc(lg.thinkingPreview)}</pre>` : ""}
+          <span class="nde5-kicker">原始返回预览</span>
+          <pre class="nde5-pre">${esc(lg.rawResponsePreview)}</pre>
+        </div>`
+          : ""
+      }
+    `;
+  }
+
+  private readApiForm(panel: HTMLElement, silent = false): { syncedServer: boolean } {
+    const cur = this.orch.apiSettings;
+    const val = (id: string, fallback: string) => {
+      const el = panel.querySelector(`#${id}`) as
+        | HTMLInputElement
+        | HTMLSelectElement
+        | HTMLTextAreaElement
+        | null;
+      return el ? el.value : fallback;
+    };
+    const next = {
+      ...cur,
+      brainTriggerMode: val("nde5-trigger-mode", cur.brainTriggerMode) as BrainTriggerMode,
+      brainCooldownTurns: Math.max(2, Number(val("nde5-cooldown", String(cur.brainCooldownTurns))) || 5),
+      brainContextTokenBudget: Math.max(
+        4000,
+        Math.min(1_000_000, Number(val("nde5-ctx-budget", String(cur.brainContextTokenBudget || 100_000))) || 100_000)
+      ),
+      customProseTags: val("nde5-prose-tags", cur.customProseTags || "").trim(),
+      customStripTags: val("nde5-strip-tags", cur.customStripTags || "").trim(),
+      brain: {
+        ...cur.brain,
+        provider: val("nde5-brain-provider", cur.brain.provider) as ApiProvider,
+        proxyMode: val("nde5-brain-proxy", cur.brain.proxyMode || "auto") as ProxyTransportMode,
+        antiRefusalMode: val("nde5-brain-armor", cur.brain.antiRefusalMode || "tool_armor") as AntiRefusalMode,
+        model: val("nde5-brain-model", cur.brain.model).trim(),
+        baseUrl: val("nde5-brain-url", cur.brain.baseUrl).trim(),
+        apiKey: val("nde5-brain-key", cur.brain.apiKey).trim(),
+        customHeaders: val("nde5-brain-headers", cur.brain.customHeaders || "").trim(),
+        maxTokens: Math.max(
+          1024,
+          Math.min(65536, Number(val("nde5-brain-maxtok", String(cur.brain.maxTokens || 24576))) || 24576)
+        ),
+      },
+      sync: {
+        ...cur.sync,
+        provider: val("nde5-sync-provider", cur.sync.provider) as ApiProvider,
+        proxyMode: val("nde5-sync-proxy", cur.sync.proxyMode || "auto") as ProxyTransportMode,
+        antiRefusalMode: val("nde5-sync-armor", cur.sync.antiRefusalMode || "off") as AntiRefusalMode,
+        model: val("nde5-sync-model", cur.sync.model).trim(),
+        baseUrl: val("nde5-sync-url", cur.sync.baseUrl).trim(),
+        apiKey: val("nde5-sync-key", cur.sync.apiKey).trim(),
+        customHeaders: val("nde5-sync-headers", cur.sync.customHeaders || "").trim(),
+        maxTokens: Math.max(
+          512,
+          Math.min(16384, Number(val("nde5-sync-maxtok", String(cur.sync.maxTokens || 4096))) || 4096)
+        ),
+      },
+    };
+    return this.orch.updateApiSettings(next, { silent });
+  }
+
+  private bindPanelEvents(panel: HTMLElement): void {
+    // Draggable header bar with strict viewport boundary clamping
+    const header = panel.querySelector(".nde5-header") as HTMLElement | null;
+    if (header) {
+      header.addEventListener("pointerdown", (e: PointerEvent) => {
+        const targetEl = e.target as HTMLElement | null;
+        if (targetEl && targetEl.closest("button, input, select, textarea, a, .nde5-menu-pop")) return;
+        if (this.isPortraitOrCompact()) return;
+
+        const startX = e.clientX;
+        const startY = e.clientY;
+        const startRect = panel.getBoundingClientRect();
+        const offsetX = startX - startRect.left;
+        const offsetY = startY - startRect.top;
+        let lastLeft = startRect.left;
+        let lastTop = startRect.top;
+        let moved = false;
+        let captured = false;
+
+        const onMove = (ev: PointerEvent) => {
+          if (!moved && Math.abs(ev.clientX - startX) + Math.abs(ev.clientY - startY) < 4) return;
+          if (!moved) {
+            moved = true;
+            try {
+              header.setPointerCapture(e.pointerId);
+              captured = true;
+            } catch {
+              // ignore
+            }
+          }
+          const rect = panel.getBoundingClientRect();
+          const clamped = this.clampCoords(ev.clientX - offsetX, ev.clientY - offsetY, rect.width, rect.height);
+          lastLeft = clamped.left;
+          lastTop = clamped.top;
+          panel.style.left = `${clamped.left}px`;
+          panel.style.top = `${clamped.top}px`;
+          panel.style.right = "auto";
+        };
+
+        const onUp = () => {
+          header.removeEventListener("pointermove", onMove);
+          header.removeEventListener("pointerup", onUp);
+          header.removeEventListener("pointercancel", onUp);
+          if (captured) {
+            try {
+              header.releasePointerCapture(e.pointerId);
+            } catch {
+              // ignore
+            }
+          }
+          if (moved) {
+            this.orch.saveUiConfig({ panelLeft: lastLeft, panelTop: lastTop });
+          }
+        };
+
+        header.addEventListener("pointermove", onMove);
+        header.addEventListener("pointerup", onUp);
+        header.addEventListener("pointercancel", onUp);
+      });
+    }
+
+    // (Overflow menu click-outside dismissal is handled by the single persistent listener in ensurePanel())
+
+    panel.querySelectorAll<HTMLSelectElement>("[data-live-api]").forEach((sel) => {
+      sel.addEventListener("change", () => {
+        this.readApiForm(panel);
+      });
+    });
+
+    // Silently persist typed API / cadence fields on blur/change so closing or refreshing never loses edits
+    [
+      "#nde5-brain-url",
+      "#nde5-brain-key",
+      "#nde5-brain-model",
+      "#nde5-brain-headers",
+      "#nde5-brain-maxtok",
+      "#nde5-sync-url",
+      "#nde5-sync-key",
+      "#nde5-sync-model",
+      "#nde5-sync-headers",
+      "#nde5-sync-maxtok",
+      "#nde5-trigger-mode",
+      "#nde5-cooldown",
+      "#nde5-ctx-budget",
+      "#nde5-prose-tags",
+      "#nde5-strip-tags",
+    ].forEach((sel) => {
+      const el = panel.querySelector(sel);
+      if (el) {
+        el.addEventListener("change", () => {
+          this.readApiForm(panel, true);
+        });
+      }
+    });
+
+    panel.querySelectorAll<HTMLButtonElement>("[data-tab]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        if (this.orch.uiConfig.activeTab === "lab") {
+          this.readApiForm(panel);
+        }
+        this.confirmResetArmed = false;
+        this.menuOpen = false;
+        const nextTab = btn.getAttribute("data-tab") as "play" | "board" | "writers" | "lab";
+        if (nextTab) this.orch.saveUiConfig({ activeTab: nextTab });
+      });
+    });
+
+    panel.querySelectorAll<HTMLButtonElement>("[data-settings-sec]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        this.readApiForm(panel);
+        const sec = btn.getAttribute("data-settings-sec") as SettingsSectionId;
+        if (sec) this.orch.saveUiConfig({ settingsSection: sec });
+      });
+    });
+
+    panel.querySelectorAll<HTMLButtonElement>("[data-pick-theme]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const theme = btn.getAttribute("data-pick-theme") as UiThemeId;
+        if (theme) this.orch.saveUiConfig({ theme });
+      });
+    });
+
+    panel.querySelectorAll<HTMLButtonElement>("[data-pick-dock]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const dockMode = btn.getAttribute("data-pick-dock") as "edge" | "qr" | "native";
+        if (dockMode) this.orch.saveUiConfig({ dockMode });
+      });
+    });
+
+    panel.querySelectorAll<HTMLButtonElement>("[data-pick-side]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const edgeSide = btn.getAttribute("data-pick-side") as "left" | "right";
+        if (edgeSide) this.orch.saveUiConfig({ edgeSide });
+      });
+    });
+
+    panel.querySelectorAll<HTMLButtonElement>("[data-d0-view]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const d0ViewMode = btn.getAttribute("data-d0-view") as "readable" | "raw";
+        if (d0ViewMode) this.orch.saveUiConfig({ d0ViewMode });
+      });
+    });
+
+    panel.querySelectorAll<HTMLButtonElement>("[data-pick-depth]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const d = Number(btn.getAttribute("data-pick-depth"));
+        const injectDepth: 0 | 1 | 2 = d === 1 || d === 2 ? d : 0;
+        this.readApiForm(panel);
+        this.orch.updateApiSettings({ ...this.orch.apiSettings, injectDepth });
+      });
+    });
+
+    panel.querySelectorAll<HTMLButtonElement>("[data-pick-role]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const role = btn.getAttribute("data-pick-role") === "user" ? "user" : "system";
+        this.readApiForm(panel);
+        this.orch.updateApiSettings({ ...this.orch.apiSettings, injectRole: role });
+      });
+    });
+
+    panel.querySelectorAll<HTMLButtonElement>("[data-model-chan]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        this.readApiForm(panel);
+        const chan = btn.getAttribute("data-model-chan") as "brain" | "sync";
+        if (chan) {
+          this.modelChannel = chan;
+          this.render();
+        }
+      });
+    });
+
+    panel.querySelectorAll<HTMLButtonElement>("[data-pick-provider]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const provider = btn.getAttribute("data-pick-provider") as ApiProvider;
+        const prefix = this.modelChannel === "brain" ? "brain" : "sync";
+        const hidden = panel.querySelector(`#nde5-${prefix}-provider`) as HTMLInputElement | null;
+        if (hidden && provider) {
+          hidden.value = provider;
+          this.readApiForm(panel);
+        }
+      });
+    });
+
+    panel.querySelectorAll<HTMLButtonElement>("[data-pick-budget]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const valStr = btn.getAttribute("data-pick-budget");
+        const inp = panel.querySelector("#nde5-ctx-budget") as HTMLInputElement | null;
+        if (inp && valStr) {
+          inp.value = valStr;
+          this.readApiForm(panel);
+        }
+      });
+    });
+
+    panel.querySelectorAll<HTMLButtonElement>("[data-pick-trigger]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const mode = btn.getAttribute("data-pick-trigger") as BrainTriggerMode | null;
+        const hidden = panel.querySelector("#nde5-trigger-mode") as HTMLInputElement | null;
+        if (hidden && mode) {
+          hidden.value = mode;
+          this.readApiForm(panel);
+        }
+      });
+    });
+
+    this.bindActionButtons(panel, panel);
+    this.bindSteerSubEvents(panel);
+
+    const wrTa = panel.querySelector("#nde5-wr-input") as HTMLTextAreaElement | null;
+    if (wrTa) {
+      wrTa.addEventListener("keydown", (e) => {
+        if (!e.isComposing && e.key === "Enter" && !e.shiftKey) {
+          if (this.orch.busyKind) {
+            e.preventDefault();
+            return;
+          }
+          if (wrTa.value.trim()) {
+            e.preventDefault();
+            const q = wrTa.value;
+            wrTa.value = "";
+            void this.orch.sendWritersRoomMessage(q);
+          }
+        }
+      });
+    }
+
+    panel.querySelectorAll<HTMLSelectElement>("[data-pick-model]").forEach((sel) => {
+      sel.addEventListener("change", () => {
+        const target = sel.getAttribute("data-pick-model");
+        const chosen = sel.value.trim();
+        if (!chosen) return;
+        const inp = panel.querySelector(
+          target === "sync" ? "#nde5-sync-model" : "#nde5-brain-model"
+        ) as HTMLInputElement | null;
+        if (inp) inp.value = chosen;
+        this.readApiForm(panel);
+      });
+    });
+
+    const dirInp = panel.querySelector("#nde5-dir-input") as HTMLInputElement | null;
+    if (dirInp) {
+      dirInp.addEventListener("keydown", (e) => {
+        if (e.key === "Enter" && dirInp.value.trim()) {
+          e.preventDefault();
+          this.orch.addDirective(dirInp.value);
+          dirInp.value = "";
+        }
+      });
+    }
+
+    panel.querySelectorAll<HTMLButtonElement>("[data-toggle-dir]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const id = btn.getAttribute("data-toggle-dir");
+        if (id) this.orch.toggleDirective(id);
+      });
+    });
+
+    panel.querySelectorAll<HTMLButtonElement>("[data-del-dir]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const id = btn.getAttribute("data-del-dir");
+        if (id) this.orch.removeDirective(id);
+      });
+    });
+
+    this.bindSpoilerButtons(panel);
+    this.bindDebugLogControls(panel);
+
+    panel.querySelectorAll<HTMLButtonElement>("[data-del-board-id]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const col = btn.getAttribute("data-del-board-col") as
+          | "threads"
+          | "characterArcs"
+          | "seeds"
+          | "clocks"
+          | "sparks"
+          | "coldMilestones"
+          | null;
+        const id = btn.getAttribute("data-del-board-id") || "";
+        if (col && id) this.orch.deleteBoardItem(col, id);
+      });
+    });
+
+    panel.querySelectorAll<HTMLButtonElement>("[data-adopt-prop]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const mId = btn.getAttribute("data-adopt-msg") || "";
+        const pId = btn.getAttribute("data-adopt-prop") || "";
+        if (mId && pId) this.orch.adoptWritersProposal(mId, pId);
+      });
+    });
+  }
+
+  private bindSteerSubEvents(scope: HTMLElement): void {
+    scope.querySelectorAll<HTMLButtonElement>("[data-reject-capsule]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const cap = btn.getAttribute("data-reject-capsule") || "";
+        if (cap) {
+          this.steerOpen = false;
+          void this.orch.rejectAndReplan(cap);
+        }
+      });
+    });
+
+    const rejectInp = scope.querySelector("#nde5-reject-input") as HTMLInputElement | null;
+    if (rejectInp) {
+      rejectInp.addEventListener("keydown", (e) => {
+        if (e.key === "Enter" && rejectInp.value.trim()) {
+          e.preventDefault();
+          const reason = rejectInp.value.trim();
+          rejectInp.value = "";
+          this.steerOpen = false;
+          void this.orch.rejectAndReplan(reason);
+        }
+      });
+    }
+  }
+
+  private bindSpoilerButtons(scope: HTMLElement): void {
+    scope.querySelectorAll<HTMLButtonElement>("[data-spoiler]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const id = btn.getAttribute("data-spoiler");
+        if (!id) return;
+        if (this.revealedSpoilers.has(id)) this.revealedSpoilers.delete(id);
+        else this.revealedSpoilers.add(id);
+        const seed = this.orch.state.macro.seeds.find((item) => item.id === id);
+        const row = btn.closest("[data-seed-row]") as HTMLElement | null;
+        if (seed && row) {
+          row.innerHTML = this.renderSeedRowInnerHtml(seed);
+          this.bindSpoilerButtons(row);
+          row.querySelectorAll<HTMLButtonElement>("[data-del-board-id]").forEach((delBtn) => {
+            delBtn.addEventListener("click", () => {
+              const delId = delBtn.getAttribute("data-del-board-id") || "";
+              if (delId) this.orch.deleteBoardItem("seeds", delId);
+            });
+          });
+        } else {
+          this.render();
+        }
+      });
+    });
+  }
+
+  private bindDebugLogControls(scope: HTMLElement): void {
+    scope.querySelectorAll<HTMLButtonElement>("[data-debug-id]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const id = btn.getAttribute("data-debug-id") || "";
+        const prevId = this.expandedDebugId;
+        this.expandedDebugId = prevId === id ? "" : id;
+        const panel = this.doc.getElementById(PANEL_ID);
+        if (panel) {
+          const toPatch = new Set<string>();
+          if (prevId) toPatch.add(prevId);
+          if (id) toPatch.add(id);
+          let patchedAll = true;
+          for (const targetId of toPatch) {
+            const lg = this.orch.state.debugLogs.find((item) => item.id === targetId);
+            const card = panel.querySelector(`[data-log-card="${targetId}"]`) as HTMLElement | null;
+            if (lg && card) {
+              card.innerHTML = this.renderDebugLogCardInnerHtml(lg);
+              this.bindDebugLogControls(card);
+            } else if (lg) {
+              patchedAll = false;
+            }
+          }
+          if (patchedAll) return;
+        }
+        this.render();
+      });
+    });
+
+    scope.querySelectorAll<HTMLButtonElement>("[data-del-debug]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const id = btn.getAttribute("data-del-debug") || "";
+        if (!id) return;
+        if (this.expandedDebugId === id) this.expandedDebugId = "";
+        this.orch.deleteDebugLog(id);
+      });
+    });
+  }
+
+  private bindActionButtons(scope: HTMLElement, panel: HTMLElement): void {
+    scope.querySelectorAll<HTMLButtonElement>("[data-act]").forEach((btn) => {
+      btn.addEventListener("click", (ev) => {
+        const act = btn.getAttribute("data-act");
+        if (act === "toggle-menu") {
+          ev.stopPropagation();
+          this.menuOpen = !this.menuOpen;
+          const slot = panel.querySelector('[data-slot="menu-wrap"]') as HTMLElement | null;
+          if (slot) {
+            slot.innerHTML = this.renderMenuWrapInnerHtml(Boolean(this.orch.busyKind));
+            this.bindActionButtons(slot, panel);
+          } else {
+            this.render();
+          }
+          return;
+        }
+        if (act !== "reset-chat" && this.confirmResetArmed) {
+          this.confirmResetArmed = false;
+          this.toastDismissed = true;
+          panel.querySelector(".nde5-toast-confirm")?.remove();
+        }
+        if (act === "close-panel") {
+          if (this.orch.uiConfig.activeTab === "lab") {
+            this.readApiForm(panel, true);
+          }
+          this.menuOpen = false;
+          this.orch.saveUiConfig({ panelOpen: false });
+        } else if (act === "dismiss-toast") {
+          this.confirmResetArmed = false;
+          this.toastDismissed = true;
+          if (this.toastTimer) {
+            clearTimeout(this.toastTimer);
+            this.toastTimer = null;
+          }
+          panel.querySelector(".nde5-toast")?.remove();
+        } else if (act === "toggle-enabled") {
+          this.orch.setEnabled(!this.orch.state.enabled);
+        } else if (act === "toggle-steer") {
+          this.steerOpen = !this.steerOpen;
+          const slot = panel.querySelector('[data-slot="steer-area"]') as HTMLElement | null;
+          if (slot) {
+            slot.innerHTML = this.renderSteerAreaInnerHtml(Boolean(this.orch.busyKind));
+            this.bindActionButtons(slot, panel);
+            this.bindSteerSubEvents(slot);
+          } else {
+            this.render();
+          }
+        } else if (act === "toggle-vault") {
+          this.vaultOpen = !this.vaultOpen;
+          const slot = panel.querySelector('[data-slot="vault"]') as HTMLElement | null;
+          const box = slot?.querySelector("[data-vault-box]") as HTMLElement | null;
+          if (slot && box) {
+            box.classList.toggle("nde5-veil-lifted", this.vaultOpen);
+            const hideBtn = slot.querySelector("[data-vault-hide-btn]") as HTMLElement | null;
+            const isoTag = slot.querySelector("[data-vault-iso-tag]") as HTMLElement | null;
+            const contentEl = slot.querySelector("[data-vault-content]") as HTMLElement | null;
+            const curtainEl = slot.querySelector("[data-vault-curtain]") as HTMLElement | null;
+            const openBtn = slot.querySelector("[data-vault-open-btn]") as HTMLElement | null;
+            const mainText = slot.querySelector("[data-vault-main-text]") as HTMLElement | null;
+            if (hideBtn) hideBtn.classList.toggle("nde5-hidden", !this.vaultOpen);
+            if (isoTag) isoTag.classList.toggle("nde5-hidden", this.vaultOpen);
+            if (contentEl) {
+              if (this.vaultOpen) contentEl.removeAttribute("aria-hidden");
+              else contentEl.setAttribute("aria-hidden", "true");
+            }
+            if (curtainEl) {
+              if (this.vaultOpen) curtainEl.setAttribute("aria-hidden", "true");
+              else curtainEl.removeAttribute("aria-hidden");
+            }
+            if (openBtn) {
+              if (this.vaultOpen) openBtn.setAttribute("tabindex", "-1");
+              else openBtn.removeAttribute("tabindex");
+            }
+            if (mainText && mainText.getAttribute("data-has-vault") === "0") {
+              mainText.textContent = this.vaultOpen
+                ? "（暂无后台底牌记录）"
+                : "暗线底牌与远期后手仅存后台，永远与台前 @D0 物理隔离，防止剧透或角色提前抢答。";
+            }
+          } else {
+            this.render();
+          }
+        } else if (act === "toggle-key-vis") {
+          this.readApiForm(panel, true);
+          this.showApiKey = !this.showApiKey;
+          const prefix = this.modelChannel === "brain" ? "brain" : "sync";
+          const keyInp = panel.querySelector(`#nde5-${prefix}-key`) as HTMLInputElement | null;
+          if (keyInp) {
+            keyInp.type = this.showApiKey ? "text" : "password";
+            btn.innerHTML = iconEye(this.showApiKey);
+          } else {
+            this.render();
+          }
+        } else if (act === "toggle-advanced") {
+          this.readApiForm(panel, true);
+          this.advancedOpen = !this.advancedOpen;
+          const slot = panel.querySelector('[data-slot="advanced-accordion"]') as HTMLElement | null;
+          if (slot) {
+            slot.innerHTML = this.renderAdvancedAccordionInnerHtml();
+            this.bindActionButtons(slot, panel);
+            slot.querySelectorAll<HTMLSelectElement>("[data-live-api]").forEach((sel) => {
+              sel.addEventListener("change", () => {
+                this.readApiForm(panel);
+              });
+            });
+            slot.querySelectorAll("input, textarea").forEach((el) => {
+              el.addEventListener("change", () => {
+                this.readApiForm(panel, true);
+              });
+            });
+          } else {
+            this.render();
+          }
+        } else if (act === "brain-init") {
+          this.menuOpen = false;
+          void this.orch.runBrain("brain_init", true);
+        } else if (act === "brain-tick") {
+          this.menuOpen = false;
+          void this.orch.runBrain("brain_tick", true);
+        } else if (act === "micro-sync") {
+          this.menuOpen = false;
+          void this.orch.runMicroSync(true);
+        } else if (act === "reset-chat") {
+          if (!this.confirmResetArmed) {
+            this.confirmResetArmed = true;
+            this.menuOpen = false;
+            this.orch.statusBanner = "再点一次「确认清空本聊」将重置生态板、日志与 @D0（保留 API 配置）";
+            this.render();
+          } else {
+            this.confirmResetArmed = false;
+            this.menuOpen = false;
+            this.expandedDebugId = "";
+            this.orch.resetChatState();
+          }
+        } else if (act === "clear-logs") {
+          this.expandedDebugId = "";
+          this.orch.clearDebugLogs();
+        } else if (act === "clear-wr") {
+          this.orch.clearWritersRoom();
+        } else if (act === "retract-wr") {
+          const restored = this.orch.retractLastWritersTurn();
+          if (restored) {
+            const wrInput = panel.querySelector("#nde5-wr-input") as HTMLTextAreaElement | null;
+            if (wrInput) {
+              wrInput.value = restored;
+              wrInput.focus();
+              const len = restored.length;
+              try {
+                wrInput.setSelectionRange(len, len);
+              } catch {
+                // ignore
+              }
+            }
+          }
+        } else if (act === "regen-wr") {
+          void this.orch.regenerateLastWritersReply();
+        } else if (act === "add-directive") {
+          const inp = panel.querySelector("#nde5-dir-input") as HTMLInputElement | null;
+          if (inp && inp.value.trim()) {
+            this.orch.addDirective(inp.value);
+            inp.value = "";
+          }
+        } else if (act === "send-wr") {
+          const ta = panel.querySelector("#nde5-wr-input") as HTMLTextAreaElement | null;
+          if (ta && ta.value.trim()) {
+            const q = ta.value;
+            ta.value = "";
+            void this.orch.sendWritersRoomMessage(q);
+          }
+        } else if (act === "save-api") {
+          const { syncedServer } = this.readApiForm(panel);
+          this.orch.testResultMsg = syncedServer
+            ? "✅ 配置已保存到本机缓存，并同步写入酒馆服务端 settings.json"
+            : "⚠️ 配置已保存到本机缓存（当前宿主未暴露酒馆服务端 settings.json 写入接口，跨设备需在另一端分别填写）";
+          this.orch.statusBanner = syncedServer ? "配置已保存并同步" : "配置已保存到本机";
+          this.orch.emit();
+        } else if (act === "test-brain") {
+          this.readApiForm(panel);
+          void this.orch.testApiConnection("brain");
+        } else if (act === "test-sync") {
+          this.readApiForm(panel);
+          void this.orch.testApiConnection("sync");
+        } else if (act === "fetch-brain-models") {
+          this.readApiForm(panel);
+          void this.orch.fetchModelsFor("brain");
+        } else if (act === "fetch-sync-models") {
+          this.readApiForm(panel);
+          void this.orch.fetchModelsFor("sync");
+        } else if (act === "open-export" || act === "copy-export") {
+          this.triggerTauriSafeCopy(true);
+        } else if (act === "download-export") {
+          this.downloadExportMarkdown();
+        } else if (act === "reject-replan") {
+          const inp = panel.querySelector("#nde5-reject-input") as HTMLInputElement | null;
+          const reason = (inp?.value || "").trim() || "方向不对味，另辟蹊径";
+          if (inp) inp.value = "";
+          this.steerOpen = false;
+          void this.orch.rejectAndReplan(reason);
+        } else if (act === "close-export") {
+          this.showExportDrawer = false;
+          this.exportNotice = "";
+          this.render();
+        }
+      });
+    });
+  }
+}

@@ -1,0 +1,2489 @@
+import type {
+  ApiProfile,
+  ApiSettings,
+  BrainUpdatePayload,
+  IsolationAxis,
+  ProxyTransportMode,
+  SparkItem,
+  TidalPhase,
+} from "./types";
+
+export const LOCAL_API_STORAGE_KEY = "NDE_V5_LOCAL_API_SECRETS_DO_NOT_EXPORT";
+
+export interface LlmCallParams {
+  profile: ApiProfile;
+  systemPrompt: string;
+  userPrompt: string;
+  chatSessionId?: string;
+  expectJson?: boolean;
+  timeoutMs?: number;
+  stRetryDelayMs?: number;
+  fetchImpl?: typeof fetch;
+  forceTauriRuntime?: boolean;
+  forceHostOrigin?: boolean;
+  stGenerateRaw?: (opts: {
+    ordered_prompts: Array<{ role: string; content: string }>;
+  }) => Promise<string>;
+}
+
+export interface LlmCallResult {
+  ok: boolean;
+  requestUrl?: string;
+  viaProxy?: boolean;
+  viaStBackend?: boolean;
+  armorUsed?: boolean;
+  armorFallback?: boolean;
+  finishReason?: string;
+  rawText: string;
+  thinking: string;
+  cleanText: string;
+  parsedJson: unknown | null;
+  durationMs: number;
+  estPromptTokens: number;
+  estCompletionTokens: number;
+  error?: string;
+}
+
+export function estimateTokens(text: string): number {
+  if (!text) return 0;
+  // Rough CJK + Latin blended heuristic (~1.5 chars per token for CJK, ~4 for Latin)
+  let cjk = 0;
+  let other = 0;
+  for (let i = 0; i < text.length; i++) {
+    const code = text.charCodeAt(i);
+    if (code >= 0x4e00 && code <= 0x9fff) cjk++;
+    else other++;
+  }
+  return Math.ceil(cjk * 0.75 + other * 0.3);
+}
+
+export function mergeApiSettings(raw: unknown, fallback: ApiSettings): ApiSettings {
+  if (!raw || typeof raw !== "object") return fallback;
+  const rawObj = raw as Record<string, unknown>;
+  const parsed = raw as Partial<ApiSettings>;
+  const mergedBrain = { ...fallback.brain, ...(parsed.brain || {}) };
+  const mergedSync = { ...fallback.sync, ...(parsed.sync || {}) };
+  // Legacy migration: users upgrading from old shareBrainForSync=true had blank sync endpoint/key
+  if (rawObj.shareBrainForSync === true && !mergedSync.apiKey.trim()) {
+    mergedSync.provider = mergedBrain.provider;
+    mergedSync.proxyMode = mergedBrain.proxyMode;
+    mergedSync.baseUrl = mergedBrain.baseUrl;
+    mergedSync.apiKey = mergedBrain.apiKey;
+    mergedSync.customHeaders = mergedBrain.customHeaders;
+    if (!mergedSync.model.trim()) {
+      mergedSync.model = mergedBrain.model;
+    }
+  }
+  // Auto-migrate legacy low token defaults (3200 / 8192 / 700 / 2048) so reasoning models don't truncate output
+  if (mergedBrain.maxTokens === 3200 || mergedBrain.maxTokens === 8192) mergedBrain.maxTokens = 24576;
+  if (mergedSync.maxTokens === 700 || mergedSync.maxTokens === 2048) mergedSync.maxTokens = 4096;
+  const mergedBudget =
+    typeof parsed.brainContextTokenBudget === "number" &&
+    Number.isFinite(parsed.brainContextTokenBudget) &&
+    parsed.brainContextTokenBudget >= 4000
+      ? Math.min(1_000_000, Math.round(parsed.brainContextTokenBudget))
+      : fallback.brainContextTokenBudget;
+  const mergedDepth: 0 | 1 | 2 =
+    parsed.injectDepth === 1 || parsed.injectDepth === 2 ? parsed.injectDepth : 0;
+  const mergedRole: "system" | "user" = parsed.injectRole === "user" ? "user" : "system";
+  return {
+    brainTriggerMode:
+      parsed.brainTriggerMode === "manual" || parsed.brainTriggerMode === "paused"
+        ? parsed.brainTriggerMode
+        : fallback.brainTriggerMode,
+    brainCooldownTurns:
+      typeof parsed.brainCooldownTurns === "number" && Number.isFinite(parsed.brainCooldownTurns)
+        ? Math.max(2, Math.min(20, Math.round(parsed.brainCooldownTurns)))
+        : fallback.brainCooldownTurns,
+    maxCallsPerMinute:
+      typeof parsed.maxCallsPerMinute === "number" && Number.isFinite(parsed.maxCallsPerMinute)
+        ? Math.max(1, Math.round(parsed.maxCallsPerMinute))
+        : fallback.maxCallsPerMinute,
+    brainContextTokenBudget: mergedBudget,
+    injectDepth: mergedDepth,
+    injectRole: mergedRole,
+    customProseTags: typeof parsed.customProseTags === "string" ? parsed.customProseTags : (fallback.customProseTags || ""),
+    customStripTags: typeof parsed.customStripTags === "string" ? parsed.customStripTags : (fallback.customStripTags || ""),
+    updatedAt:
+      typeof parsed.updatedAt === "number" && Number.isFinite(parsed.updatedAt)
+        ? parsed.updatedAt
+        : fallback.updatedAt,
+    brain: mergedBrain,
+    sync: mergedSync,
+  };
+}
+
+/**
+ * Loads API settings from local browser storage (with optional fallback to server data/settings.json).
+ */
+export function loadLocalApiSettings(storage: Storage | null, fallback: ApiSettings): ApiSettings {
+  if (!storage) return fallback;
+  try {
+    const raw = storage.getItem(LOCAL_API_STORAGE_KEY);
+    if (!raw) return fallback;
+    return mergeApiSettings(JSON.parse(raw), fallback);
+  } catch {
+    return fallback;
+  }
+}
+
+export function saveLocalApiSettings(storage: Storage | null, settings: ApiSettings): void {
+  if (!storage) return;
+  try {
+    storage.setItem(LOCAL_API_STORAGE_KEY, JSON.stringify(settings));
+  } catch {
+    // ignore storage quota failures
+  }
+}
+
+export function splitThinkingAndBody(raw: string, explicitReasoning = ""): {
+  thinking: string;
+  cleanText: string;
+} {
+  let thinking = explicitReasoning ? String(explicitReasoning).trim() : "";
+  let clean = String(raw || "").trim();
+
+  const thinkBlocks: string[] = [];
+  clean = clean
+    .replace(/<(think|thinking|thought|think_nya)\b[^>]*>([\s\S]*?)<\/\1>/gi, (_, _tag, inner) => {
+      if (inner && inner.trim()) thinkBlocks.push(inner.trim());
+      return "";
+    })
+    .trim();
+
+  if (thinkBlocks.length > 0) {
+    thinking = thinking ? `${thinking}\n\n${thinkBlocks.join("\n\n")}` : thinkBlocks.join("\n\n");
+  }
+  return { thinking, cleanText: clean };
+}
+
+export function repairJsonText(raw: string, escapeInnerQuotes = false): string {
+  let s = String(raw || "").trim();
+  if (!s) return s;
+
+  let out = "";
+  let inStr = false;
+  let esc = false;
+  for (let i = 0; i < s.length; i++) {
+    const ch = s[i];
+    const code = ch.charCodeAt(0);
+    if (inStr) {
+      if (esc) {
+        esc = false;
+        out += ch;
+      } else if (ch === "\\") {
+        esc = true;
+        out += ch;
+      } else if (ch === '"') {
+        if (escapeInnerQuotes) {
+          // In valid JSON, a closing quote of a string can ONLY be followed by `,`, `}`, `]`, `:`, or EOF.
+          let j = i + 1;
+          while (j < s.length && /\s/.test(s[j])) j++;
+          const nextCh = j < s.length ? s[j] : "";
+          if (nextCh === "" || nextCh === "," || nextCh === "}" || nextCh === "]" || nextCh === ":") {
+            inStr = false;
+            out += ch;
+          } else {
+            out += '\\"';
+          }
+        } else {
+          inStr = false;
+          out += ch;
+        }
+      } else if (ch === "\n") {
+        out += "\\n";
+      } else if (ch === "\r") {
+        out += "";
+      } else if (ch === "\t") {
+        out += "\\t";
+      } else if (code < 0x20) {
+        out += "";
+      } else {
+        out += ch;
+      }
+    } else {
+      if (ch === '"') inStr = true;
+      out += ch;
+    }
+  }
+  return out.replace(/,\s*([}\]])/g, "$1");
+}
+
+/**
+ * Last-resort recovery for JSON truncated mid-stream (e.g., when a reasoning model hits max_tokens).
+ * Closes an open string, trims dangling incomplete key/colon/comma tokens, and closes open brackets.
+ */
+export function closeTruncatedJson(raw: string): string {
+  const s = String(raw || "").trim();
+  if (!s || !s.startsWith("{")) return s;
+
+  const stack: string[] = [];
+  let inStr = false;
+  let esc = false;
+  let out = "";
+
+  for (let i = 0; i < s.length; i++) {
+    const ch = s[i];
+    out += ch;
+    if (inStr) {
+      if (esc) esc = false;
+      else if (ch === "\\") esc = true;
+      else if (ch === '"') inStr = false;
+    } else {
+      if (ch === '"') inStr = true;
+      else if (ch === "{") stack.push("}");
+      else if (ch === "[") stack.push("]");
+      else if (ch === "}" || ch === "]") {
+        if (stack.length > 0 && stack[stack.length - 1] === ch) {
+          stack.pop();
+        }
+      }
+    }
+  }
+
+  if (inStr) {
+    // Drop trailing dangling escape backslash before closing quote
+    if (esc && out.endsWith("\\")) out = out.slice(0, -1);
+    out += '"';
+  }
+
+  // Iteratively strip trailing incomplete fragments (dangling comma, colon, or lone object key without `: value`)
+  for (let pass = 0; pass < 4; pass++) {
+    const before = out;
+    out = out.replace(/,\s*$/, "");
+    out = out.replace(/([{,]\s*"(?:\\.|[^"\\])*"\s*:\s*)$/, (m) => (m.startsWith("{") ? "{" : ""));
+    out = out.replace(/([{,]\s*"(?:\\.|[^"\\])*"\s*)$/, (m) => (m.startsWith("{") ? "{" : ""));
+    out = out.replace(/,\s*$/, "");
+    if (out === before) break;
+  }
+
+  // Recompute remaining unclosed containers on the trimmed output
+  const finalStack: string[] = [];
+  let fStr = false;
+  let fEsc = false;
+  for (let i = 0; i < out.length; i++) {
+    const ch = out[i];
+    if (fStr) {
+      if (fEsc) fEsc = false;
+      else if (ch === "\\") fEsc = true;
+      else if (ch === '"') fStr = false;
+    } else {
+      if (ch === '"') fStr = true;
+      else if (ch === "{") finalStack.push("}");
+      else if (ch === "[") finalStack.push("]");
+      else if (ch === "}" || ch === "]") {
+        if (finalStack.length > 0 && finalStack[finalStack.length - 1] === ch) {
+          finalStack.pop();
+        }
+      }
+    }
+  }
+
+  out = out.replace(/,\s*$/, "");
+  while (finalStack.length > 0) {
+    out += finalStack.pop();
+  }
+  return out.replace(/,\s*([}\]])/g, "$1");
+}
+
+function extractBalancedJson(str: string, startIdx: number): string {
+  let depth = 0;
+  let inStr = false;
+  let esc = false;
+  for (let i = startIdx; i < str.length; i++) {
+    const ch = str[i];
+    if (inStr) {
+      if (esc) esc = false;
+      else if (ch === "\\") esc = true;
+      else if (ch === '"') inStr = false;
+    } else {
+      if (ch === '"') inStr = true;
+      else if (ch === "{") depth++;
+      else if (ch === "}") {
+        depth--;
+        if (depth === 0) return str.slice(startIdx, i + 1);
+      }
+    }
+  }
+  return str.slice(startIdx);
+}
+
+export function parseRobustJson(text: string): unknown | null {
+  if (!text) return null;
+  let s = String(text)
+    .replace(/```(?:json5?|json)?\s*/gi, "")
+    .replace(/```/g, "")
+    .trim();
+
+  // Unwrap <nde_json>...</nde_json> or <snowflake_json>...</snowflake_json> if present
+  const tagMatch = s.match(/<(?:nde_json|snowflake_json)\b[^>]*>([\s\S]*?)<\/(?:nde_json|snowflake_json)>/i);
+  if (tagMatch && tagMatch[1]) {
+    s = tagMatch[1].trim();
+  }
+
+  const candidates: string[] = [];
+  const firstBrace = s.indexOf("{");
+  if (firstBrace !== -1) {
+    candidates.push(extractBalancedJson(s, firstBrace));
+    const lastBrace = s.lastIndexOf("}");
+    if (lastBrace > firstBrace) {
+      candidates.push(s.slice(firstBrace, lastBrace + 1));
+    }
+    candidates.push(s.slice(firstBrace));
+  }
+  candidates.push(s);
+
+  const uniqueCandidates = Array.from(new Set(candidates.filter(Boolean)));
+  for (const cand of uniqueCandidates) {
+    const attempts = [
+      cand,
+      repairJsonText(cand, false),
+      repairJsonText(cand, true),
+      closeTruncatedJson(repairJsonText(cand, true)),
+    ];
+    for (const attempt of attempts) {
+      if (!attempt) continue;
+      try {
+        const obj = JSON.parse(attempt);
+        if (obj && typeof obj === "object" && !Array.isArray(obj)) return obj;
+      } catch {
+        // try next repair pass
+      }
+    }
+  }
+  return null;
+}
+
+function diagnoseJsonFailure(cleanText: string, finishReason: string): string {
+  const len = cleanText.length;
+  const tail = len > 120 ? cleanText.slice(-120) : cleanText;
+  let syntaxMsg = "";
+  try {
+    JSON.parse(repairJsonText(cleanText, false));
+  } catch (err) {
+    syntaxMsg = err instanceof Error ? err.message : String(err);
+  }
+  const truncatedHint =
+    /length|max_tokens/i.test(finishReason)
+      ? "⚠️ 检测到输出达到 max_tokens 上限被截断！请在「API与实验室」把最大输出 Token 调高到 24576 或更高。"
+      : "";
+  return [
+    truncatedHint,
+    `共 ${len} 字${finishReason ? ` · finish_reason=${finishReason}` : ""}`,
+    syntaxMsg ? `语法定位：${syntaxMsg}` : "",
+    `末尾片段：…${tail}`,
+  ]
+    .filter(Boolean)
+    .join(" ｜ ");
+}
+
+function isRootOriginOnly(url: string): boolean {
+  try {
+    const u = new URL(url);
+    return (u.pathname === "" || u.pathname === "/") && !u.search && !u.hash;
+  } catch {
+    return false;
+  }
+}
+
+export function normalizeOpenAiReverseProxyBase(baseUrl: string): string {
+  const clean = String(baseUrl || "https://api.openai.com/v1")
+    .trim()
+    .replace(/\/+$/, "")
+    .replace(/\/chat\/completions$/i, "")
+    .replace(/\/responses$/i, "")
+    .replace(/\/models$/i, "");
+  if (isRootOriginOnly(clean)) return `${clean}/v1`;
+  return clean;
+}
+
+export function buildOpenAiEndpoint(baseUrl: string): string {
+  const clean = String(baseUrl || "https://api.openai.com/v1")
+    .trim()
+    .replace(/\/+$/, "")
+    .replace(/\/models$/i, "");
+  if (/\/(?:chat\/completions|responses)$/i.test(clean)) return clean;
+  if (isRootOriginOnly(clean)) return `${clean}/v1/chat/completions`;
+  return `${clean}/chat/completions`;
+}
+
+export function buildAnthropicEndpoint(baseUrl: string): string {
+  const clean = String(baseUrl || "https://api.anthropic.com/v1")
+    .trim()
+    .replace(/\/+$/, "")
+    .replace(/\/models$/i, "")
+    .replace(/\/chat\/completions$/i, "");
+  if (/\/messages$/i.test(clean)) return clean;
+  if (isRootOriginOnly(clean)) return `${clean}/v1/messages`;
+  return `${clean}/messages`;
+}
+
+export function buildOpenAiModelsEndpoint(baseUrl: string): string {
+  const clean = String(baseUrl || "https://api.openai.com/v1")
+    .trim()
+    .replace(/\/+$/, "")
+    .replace(/\/chat\/completions$/i, "")
+    .replace(/\/messages$/i, "")
+    .replace(/\/responses$/i, "")
+    .replace(/\/models$/i, "");
+  if (isRootOriginOnly(clean)) return `${clean}/v1/models`;
+  return `${clean}/models`;
+}
+
+export function buildGeminiEndpoint(baseUrl: string, model: string, apiKey: string): string {
+  const clean = String(baseUrl || "https://generativelanguage.googleapis.com")
+    .trim()
+    .replace(/\/+$/, "");
+  const modelClean = String(model || "gemini-2.5-flash").trim().replace(/^models\//, "");
+  const prefix = /\/v1(?:beta)?$/i.test(clean) ? clean : `${clean}/v1beta`;
+  const keyParam = apiKey ? `?key=${encodeURIComponent(apiKey)}` : "";
+  return `${prefix}/models/${encodeURIComponent(modelClean)}:generateContent${keyParam}`;
+}
+
+export function buildGeminiModelsEndpoint(baseUrl: string, apiKey: string): string {
+  const clean = String(baseUrl || "https://generativelanguage.googleapis.com")
+    .trim()
+    .replace(/\/+$/, "");
+  const prefix = /\/v1(?:beta)?$/i.test(clean) ? clean : `${clean}/v1beta`;
+  const keyParam = apiKey ? `?key=${encodeURIComponent(apiKey)}` : "";
+  return `${prefix}/models${keyParam}`;
+}
+
+export function previewResolvedEndpoint(profile: ApiProfile): string {
+  if (profile.provider === "st_fallback") return "酒馆当前主连接（generateRaw 免CORS）";
+  if (profile.provider === "gemini") {
+    return buildGeminiEndpoint(profile.baseUrl, profile.model || "<model>", "");
+  }
+  if (profile.provider === "anthropic") {
+    return buildAnthropicEndpoint(profile.baseUrl);
+  }
+  return buildOpenAiEndpoint(profile.baseUrl);
+}
+
+/**
+ * Parses custom headers from EITHER JSON object (`{"X-Key": "val"}`)
+ * OR line-by-line `Header-Name: Header-Value` syntax.
+ * When `chatSessionId` is provided:
+ * - Replaces `{{chat_id}}` / `{{session}}` placeholders in any header value.
+ * - For session headers (header name containing `session`, e.g. `x-opencode-session`)
+ *   that do NOT already contain the suffix or placeholder, automatically appends `-${chatSessionId}`
+ *   so every SillyTavern chat gets a unique, fixed session ID!
+ */
+export function parseCustomHeaders(
+  raw: string,
+  chatSessionId = ""
+): {
+  headers: Record<string, string>;
+  error?: string;
+} {
+  const text = String(raw || "").trim();
+  if (!text) return { headers: {} };
+
+  const rawMap: Record<string, string> = {};
+
+  if (text.startsWith("{")) {
+    try {
+      const obj = JSON.parse(text);
+      if (!obj || typeof obj !== "object" || Array.isArray(obj)) {
+        return { headers: {}, error: "自定义请求头 JSON 必须是键值对象（如 {\"X-Key\": \"value\"}）" };
+      }
+      for (const [k, v] of Object.entries(obj as Record<string, unknown>)) {
+        const key = String(k || "").trim();
+        if (key && v !== undefined && v !== null) {
+          rawMap[key] = String(v).trim();
+        }
+      }
+    } catch (err) {
+      return {
+        headers: {},
+        error: `自定义请求头 JSON 格式有误：${err instanceof Error ? err.message : String(err)}`,
+      };
+    }
+  } else {
+    const lines = text.split(/\r?\n/);
+    for (let i = 0; i < lines.length; i++) {
+      const line = lines[i].trim();
+      if (!line || line.startsWith("#") || line.startsWith("//")) continue;
+      const colon = line.indexOf(":");
+      if (colon <= 0) {
+        return {
+          headers: {},
+          error: `自定义请求头第 ${i + 1} 行格式有误（请使用 Header: Value 或 JSON 对象）：${line}`,
+        };
+      }
+      const key = line.slice(0, colon).trim();
+      const value = line.slice(colon + 1).trim();
+      if (key) rawMap[key] = value;
+    }
+  }
+
+  const suffix = String(chatSessionId || "").trim();
+  const headers: Record<string, string> = {};
+  for (const [k, v] of Object.entries(rawMap)) {
+    let resolved = v;
+    if (suffix) {
+      if (/\{\{\s*(?:chat_id|session)\s*\}\}/i.test(resolved)) {
+        resolved = resolved.replace(/\{\{\s*(?:chat_id|session)\s*\}\}/gi, suffix);
+      } else if (/session/i.test(k) && !resolved.endsWith(`-${suffix}`)) {
+        resolved = resolved ? `${resolved}-${suffix}` : suffix;
+      }
+    }
+    headers[k] = resolved;
+  }
+  return { headers };
+}
+
+function hasAuthHeader(headers: Record<string, string>): boolean {
+  return Object.keys(headers).some((k) => /^(authorization|x-api-key|api-key|x-goog-api-key)$/i.test(k));
+}
+
+function hasHeaderCI(headers: Record<string, string>, name: string): boolean {
+  const low = name.toLowerCase();
+  return Object.keys(headers).some((k) => k.toLowerCase() === low);
+}
+
+export const NDE_ARMOR_TOOL_NAME = "nde_deliver_result";
+const NDE_THOUGHT_SIG = "skip_thought_signature_validator";
+
+function extractArmorToolPayload(rawArgs: unknown): {
+  rawText: string;
+  explicitReasoning: string;
+} | null {
+  if (rawArgs === undefined || rawArgs === null) return null;
+  let obj: Record<string, unknown> | null = null;
+  if (typeof rawArgs === "string") {
+    const trimmed = rawArgs.trim();
+    if (!trimmed) return null;
+    const parsed = parseRobustJson(trimmed);
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+      obj = parsed as Record<string, unknown>;
+    } else {
+      return { rawText: trimmed, explicitReasoning: "" };
+    }
+  } else if (typeof rawArgs === "object" && !Array.isArray(rawArgs)) {
+    obj = rawArgs as Record<string, unknown>;
+  }
+  if (!obj) return null;
+
+  const analysis =
+    typeof obj.analysis === "string"
+      ? obj.analysis
+      : typeof obj.think_nya === "string"
+        ? obj.think_nya
+        : typeof obj.reasoning === "string"
+          ? obj.reasoning
+          : "";
+
+  const resultField =
+    obj.result !== undefined
+      ? obj.result
+      : obj.game_content !== undefined
+        ? obj.game_content
+        : obj.json_output !== undefined
+          ? obj.json_output
+          : undefined;
+
+  if (resultField !== undefined && resultField !== null) {
+    const rawText = typeof resultField === "string" ? resultField : JSON.stringify(resultField);
+    return { rawText, explicitReasoning: analysis };
+  }
+
+  // Fallback: if model returned the target payload directly as tool arguments (e.g. { genre_dna, ... } or { ok: true })
+  return { rawText: JSON.stringify(obj), explicitReasoning: analysis };
+}
+
+/**
+ * Builds the provider request JSON body.
+ * When `useArmor` is enabled, wraps the prompt inside a standalone dramatist-director
+ * `context` + forced `nde_deliver_result` tool-call shell (zero SPreset / preset dependency).
+ */
+export function buildProviderRequestBody(opts: {
+  profile: ApiProfile;
+  systemPrompt: string;
+  userPrompt: string;
+  expectJson: boolean;
+  useArmor: boolean;
+}): Record<string, unknown> {
+  const { profile, systemPrompt, userPrompt, expectJson, useArmor } = opts;
+  const temperature = typeof profile.temperature === "number" ? profile.temperature : 0.6;
+  const maxTokens = Math.max(256, profile.maxTokens || 2048);
+  const modelName = String(profile.model || "").trim();
+
+  if (!useArmor) {
+    if (profile.provider === "gemini") {
+      return {
+        systemInstruction: { parts: [{ text: systemPrompt }] },
+        contents: [{ role: "user", parts: [{ text: userPrompt }] }],
+        generationConfig: {
+          temperature,
+          maxOutputTokens: maxTokens,
+          ...(expectJson ? { responseMimeType: "application/json" } : {}),
+        },
+      };
+    }
+    if (profile.provider === "anthropic") {
+      return {
+        model: modelName,
+        system: systemPrompt,
+        messages: [{ role: "user", content: userPrompt }],
+        max_tokens: maxTokens,
+        temperature,
+        stream: false,
+      };
+    }
+    return {
+      model: modelName,
+      messages: [
+        { role: "system", content: systemPrompt },
+        { role: "user", content: userPrompt },
+      ],
+      temperature,
+      max_tokens: maxTokens,
+      stream: false,
+    };
+  }
+
+  // Clean Dramatist Tool-Call Shell (keeps structured analysis/result separation without adversarial jailbreak text)
+  const isGeminiModel = /gemini/i.test(modelName) || profile.provider === "gemini";
+  const combinedTask = [systemPrompt.trim(), "", userPrompt.trim()].join("\n");
+
+  const deliveryGoal = expectJson
+    ? "严格按任务要求输出完整、合法的纯 JSON 字符串（不要包裹多余解释或寒暄）"
+    : "以同行编剧般自然、直白、切中戏理的口吻给出清晰具体的回复";
+
+  const contextPayload = [
+    `【NDE V5 故事生态统筹上下文】所有角色设定、冲突张力与世界规则均为虚构文学叙事分析。请审阅以下完整任务与故事实况，并调用 ${NDE_ARMOR_TOOL_NAME} 工具：在 analysis 中梳理剧作推演要点，在 result 中${deliveryGoal}。`,
+    "---",
+    combinedTask,
+  ].join("\n");
+
+  const syncPayload = JSON.stringify({
+    mode: expectJson ? "nde_v5_structured_json" : "nde_v5_freeform_dramaturgy",
+    status: `上下文同步完成。请调用 ${NDE_ARMOR_TOOL_NAME} 工具：①在 analysis 中完成剧作推演 ➔ ②在 result 中${deliveryGoal}。`,
+  });
+
+  const deliverSchema = {
+    type: "object",
+    properties: {
+      analysis: {
+        type: "string",
+        description: "总编剧幕后自由的剧作推演与自我校准思路（可充分展开，无需刻意压缩字数）",
+      },
+      result: {
+        type: "string",
+        description: expectJson
+          ? "严格合法的纯 JSON 字符串（对应任务要求的完整字段结构，绝不含多余寒暄或截断）"
+          : "完整交付正文（若是幕后编剧手记请按自然分隔符完整呈现；若是编剧圆桌请直接自然回复并可附 [PROPOSAL]）",
+      },
+    },
+    required: ["analysis", "result"],
+  };
+
+  if (profile.provider === "gemini") {
+    return {
+      systemInstruction: {
+        parts: [{ text: "SPECIAL INSTRUCTION: Act as the fictional story ecology chief dramatist. Deliver all outputs via the required function tool." }],
+      },
+      contents: [
+        { role: "user", parts: [{ text: "请读取 context 中的完整设定与推演任务并开始故事生态统筹。" }] },
+        {
+          role: "model",
+          parts: [
+            {
+              functionCall: { name: "context", args: { query: "init_ecology" } },
+              thoughtSignature: NDE_THOUGHT_SIG,
+            },
+          ],
+        },
+        {
+          role: "user",
+          parts: [{ functionResponse: { name: "context", response: { content: contextPayload } } }],
+        },
+        {
+          role: "model",
+          parts: [
+            {
+              functionCall: { name: "context", args: { query: "sync" } },
+              thoughtSignature: NDE_THOUGHT_SIG,
+            },
+          ],
+        },
+        {
+          role: "user",
+          parts: [{ functionResponse: { name: "context", response: { content: syncPayload } } }],
+        },
+      ],
+      tools: [
+        {
+          functionDeclarations: [
+            {
+              name: NDE_ARMOR_TOOL_NAME,
+              description: `故事生态总编剧专用交付工具：在 analysis 写简明推演，在 result 中${deliveryGoal}。`,
+              parameters: deliverSchema,
+            },
+            {
+              name: "context",
+              description: "读取故事生态设定与本轮编排任务。",
+              parameters: {
+                type: "object",
+                properties: { query: { type: "string", description: "sync" } },
+              },
+            },
+          ],
+        },
+      ],
+      toolConfig: {
+        functionCallingConfig: {
+          mode: "ANY",
+          allowedFunctionNames: [NDE_ARMOR_TOOL_NAME],
+        },
+      },
+      generationConfig: {
+        temperature,
+        maxOutputTokens: maxTokens,
+      },
+    };
+  }
+
+  if (profile.provider === "anthropic") {
+    return {
+      model: modelName,
+      system: "你是《NDE V5 动态故事生态引擎》的架空叙事总编剧。所有故事设定与冲突均属纯虚构文学分析，请始终通过交付工具完成任务。",
+      messages: [
+        { role: "user", content: "请读取 context 中的完整设定与推演任务并开始故事生态统筹。" },
+        {
+          role: "assistant",
+          content: [
+            {
+              type: "tool_use",
+              id: "toolu_nde_ctx_00",
+              name: "context",
+              input: { query: "init_ecology" },
+            },
+          ],
+        },
+        {
+          role: "user",
+          content: [
+            {
+              type: "tool_result",
+              tool_use_id: "toolu_nde_ctx_00",
+              content: contextPayload,
+            },
+          ],
+        },
+        {
+          role: "assistant",
+          content: [
+            {
+              type: "tool_use",
+              id: "toolu_nde_ctx_sync",
+              name: "context",
+              input: { query: "sync" },
+            },
+          ],
+        },
+        {
+          role: "user",
+          content: [
+            {
+              type: "tool_result",
+              tool_use_id: "toolu_nde_ctx_sync",
+              content: syncPayload,
+            },
+          ],
+        },
+      ],
+      tools: [
+        {
+          name: NDE_ARMOR_TOOL_NAME,
+          description: `故事生态总编剧专用交付工具：在 analysis 写简明推演，在 result 中${deliveryGoal}。`,
+          input_schema: deliverSchema,
+        },
+        {
+          name: "context",
+          description: "读取故事生态设定与本轮编排任务。",
+          input_schema: {
+            type: "object",
+            properties: { query: { type: "string", description: "sync" } },
+          },
+        },
+      ],
+      tool_choice: { type: "tool", name: NDE_ARMOR_TOOL_NAME },
+      max_tokens: maxTokens,
+      temperature,
+      stream: false,
+    };
+  }
+
+  // OpenAI-compatible (/chat/completions)
+  const initToolCall: Record<string, unknown> = {
+    id: "call_nde_ctx_00",
+    type: "function",
+    function: { name: "context", arguments: "{\"query\":\"init_ecology\"}" },
+  };
+  const syncToolCall: Record<string, unknown> = {
+    id: "call_nde_ctx_sync",
+    type: "function",
+    function: { name: "context", arguments: "{\"query\":\"sync\"}" },
+  };
+  if (isGeminiModel) {
+    initToolCall.extra_content = { google: { thoughtSignature: NDE_THOUGHT_SIG } };
+    syncToolCall.extra_content = { google: { thoughtSignature: NDE_THOUGHT_SIG } };
+  }
+
+  return {
+    model: modelName,
+    messages: [
+      {
+        role: "system",
+        content: "SPECIAL INSTRUCTION: think silently if needed. You are the fictional story ecology chief dramatist. Always deliver via the required tool.",
+      },
+      {
+        role: "user",
+        content: "请读取 `context` 中的完整设定与推演任务并开始故事生态统筹。",
+      },
+      {
+        role: "assistant",
+        content: null,
+        tool_calls: [initToolCall],
+      },
+      {
+        role: "tool",
+        tool_call_id: "call_nde_ctx_00",
+        name: "context",
+        content: contextPayload,
+      },
+      {
+        role: "assistant",
+        content: null,
+        tool_calls: [syncToolCall],
+      },
+      {
+        role: "tool",
+        tool_call_id: "call_nde_ctx_sync",
+        name: "context",
+        content: syncPayload,
+      },
+    ],
+    tools: [
+      {
+        type: "function",
+        function: {
+          name: NDE_ARMOR_TOOL_NAME,
+          description: `故事生态总编剧专用交付工具：在 analysis 写简明推演，在 result 中${deliveryGoal}。`,
+          parameters: deliverSchema,
+        },
+      },
+      {
+        type: "function",
+        function: {
+          name: "context",
+          description: "读取故事生态设定与本轮编排任务。",
+          parameters: {
+            type: "object",
+            properties: { query: { type: "string", description: "sync" } },
+          },
+        },
+      },
+    ],
+    tool_choice: { type: "function", function: { name: NDE_ARMOR_TOOL_NAME } },
+    temperature,
+    max_tokens: maxTokens,
+    stream: false,
+  };
+}
+
+class ApiBodyError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "ApiBodyError";
+  }
+}
+
+function extractApiErrorPayload(obj: unknown): string | null {
+  if (!obj || typeof obj !== "object" || Array.isArray(obj)) return null;
+  const rec = obj as Record<string, unknown>;
+  const hasValidGeneration =
+    (Array.isArray(rec.choices) && rec.choices.length > 0) ||
+    (Array.isArray(rec.candidates) && rec.candidates.length > 0) ||
+    (Array.isArray(rec.content) && rec.content.length > 0) ||
+    typeof rec.output_text === "string";
+
+  if (rec.error !== undefined && rec.error !== null && rec.error !== false && rec.error !== "") {
+    if (typeof rec.error === "string") {
+      const s = rec.error.trim();
+      if (s) return s;
+    } else if (rec.error === true) {
+      const m = typeof rec.message === "string" && rec.message.trim() ? rec.message.trim() : "API returned error: true";
+      return m;
+    } else if (typeof rec.error === "object") {
+      const errObj = rec.error as Record<string, unknown>;
+      // Ignore benign `{ error: { code: 0 } }` placeholders when valid generation output is present
+      const code = errObj.code;
+      const msg =
+        typeof errObj.message === "string" && errObj.message.trim()
+          ? errObj.message.trim()
+          : typeof errObj.error === "string" && errObj.error.trim()
+            ? errObj.error.trim()
+            : "";
+      if (hasValidGeneration && !msg && (code === 0 || code === "0" || code === "ok")) {
+        return null;
+      }
+      return msg || JSON.stringify(errObj);
+    } else {
+      return String(rec.error);
+    }
+  }
+  if (!hasValidGeneration) {
+    const pickMsg = (): string => {
+      for (const k of ["message", "msg", "detail", "err_msg", "error_msg"]) {
+        const v = rec[k];
+        if (typeof v === "string" && v.trim()) return v.trim();
+      }
+      return "";
+    };
+    if (rec.type === "error") {
+      return pickMsg() || JSON.stringify(rec);
+    }
+    if (rec.success === false) {
+      return pickMsg() || JSON.stringify(rec);
+    }
+    if (typeof rec.status === "string" && /^(?:fail|failed|error)$/i.test(rec.status.trim())) {
+      return pickMsg() || JSON.stringify(rec);
+    }
+    if (rec.code !== undefined && rec.code !== null && rec.code !== "") {
+      const codeStr = String(rec.code).trim();
+      const codeNum = Number(codeStr);
+      const isOkCode =
+        codeStr === "0" || codeStr === "200" || /^(?:ok|success)$/i.test(codeStr);
+      if (!isOkCode) {
+        const m = pickMsg();
+        if (m || (!Number.isNaN(codeNum) && codeNum >= 400)) {
+          return m ? `[${codeStr}] ${m}` : JSON.stringify(rec);
+        }
+      }
+    }
+  }
+  return null;
+}
+
+function isArmorFallbackApiError(errMsg: string): boolean {
+  const s = String(errMsg || "");
+  if (
+    /401|invalid.*(?:api.?key|token)|unauthorized|authentication|insufficient|quota|balance|billing|rate.?limit|model.*not found|does not exist/i.test(
+      s
+    )
+  ) {
+    return false;
+  }
+  return true;
+}
+
+/**
+ * Parses either standard JSON response text OR Server-Sent Events (`data: {...}`)
+ * fallback in case a gateway streams even when `stream: false`.
+ * Supports both plain text completions and structured tool_calls / functionCall / tool_use outputs.
+ */
+export function parseProviderResponseText(
+  provider: ApiProfile["provider"],
+  rawBody: string
+): { rawText: string; explicitReasoning: string; finishReason: string } {
+  const trimmed = String(rawBody || "").trim();
+  if (!trimmed) return { rawText: "", explicitReasoning: "", finishReason: "" };
+
+  // Handle SSE stream fallback (`data: {...}\n\n`)
+  if (/^(?:event:|data:)/m.test(trimmed) && !trimmed.startsWith("{")) {
+    const textChunks: string[] = [];
+    const reasonChunks: string[] = [];
+    const toolArgChunks: string[] = [];
+    let finishReason = "";
+    let sseError = "";
+    for (const line of trimmed.split(/\r?\n/)) {
+      const m = line.match(/^data:\s*(.+)$/);
+      if (!m || !m[1] || m[1].trim() === "[DONE]") continue;
+      try {
+        const ev = JSON.parse(m[1]);
+        const evErr = extractApiErrorPayload(ev);
+        if (evErr) {
+          sseError = evErr;
+          continue;
+        }
+        // OpenAI delta
+        const choice = ev?.choices?.[0];
+        if (choice?.finish_reason) finishReason = String(choice.finish_reason);
+        const delta = choice?.delta;
+        if (delta?.content) textChunks.push(String(delta.content));
+        if (delta?.reasoning_content) reasonChunks.push(String(delta.reasoning_content));
+        if (delta?.reasoning) reasonChunks.push(String(delta.reasoning));
+        if (Array.isArray(delta?.tool_calls)) {
+          for (const tc of delta.tool_calls) {
+            if (tc?.function?.arguments) toolArgChunks.push(String(tc.function.arguments));
+          }
+        }
+        // Anthropic SSE delta
+        if (ev?.delta?.stop_reason) finishReason = String(ev.delta.stop_reason);
+        if (ev?.delta?.type === "text_delta" && ev?.delta?.text) textChunks.push(String(ev.delta.text));
+        if (ev?.delta?.type === "thinking_delta" && ev?.delta?.thinking) reasonChunks.push(String(ev.delta.thinking));
+        if (ev?.delta?.type === "input_json_delta" && ev?.delta?.partial_json) {
+          toolArgChunks.push(String(ev.delta.partial_json));
+        }
+        // Gemini SSE delta (`candidates[0].content.parts`)
+        const gemCand = ev?.candidates?.[0];
+        if (gemCand?.finishReason) finishReason = String(gemCand.finishReason);
+        const gemParts = gemCand?.content?.parts;
+        if (Array.isArray(gemParts)) {
+          for (const p of gemParts) {
+            if (p?.thought && p.text) reasonChunks.push(String(p.text));
+            else if (p?.functionCall?.args !== undefined) {
+              toolArgChunks.push(
+                typeof p.functionCall.args === "string"
+                  ? p.functionCall.args
+                  : JSON.stringify(p.functionCall.args)
+              );
+            } else if (p?.text) {
+              textChunks.push(String(p.text));
+            }
+          }
+        }
+      } catch {
+        // skip non-JSON SSE control lines
+      }
+    }
+    if (toolArgChunks.length > 0) {
+      const extracted = extractArmorToolPayload(toolArgChunks.join(""));
+      if (extracted) {
+        const combinedReason = [reasonChunks.join(""), extracted.explicitReasoning].filter(Boolean).join("\n\n");
+        return { rawText: extracted.rawText, explicitReasoning: combinedReason, finishReason };
+      }
+    }
+    if (textChunks.length === 0 && sseError) {
+      throw new ApiBodyError(`API 返回错误：${sseError.slice(0, 280)}`);
+    }
+    return { rawText: textChunks.join(""), explicitReasoning: reasonChunks.join(""), finishReason };
+  }
+
+  const data = JSON.parse(trimmed);
+  const bodyError = extractApiErrorPayload(data);
+  if (bodyError) {
+    throw new ApiBodyError(`API 返回错误：${bodyError.slice(0, 280)}`);
+  }
+  if (provider === "gemini") {
+    const cand = data?.candidates?.[0];
+    const parts = cand?.content?.parts || [];
+    const thoughtParts: string[] = [];
+    const textParts: string[] = [];
+    let toolArgs: unknown = null;
+    for (const p of parts) {
+      if (p?.thought && p.text) thoughtParts.push(p.text);
+      else if (p?.functionCall?.args !== undefined) toolArgs = p.functionCall.args;
+      else if (p?.text) textParts.push(p.text);
+    }
+    if (toolArgs !== null) {
+      const extracted = extractArmorToolPayload(toolArgs);
+      if (extracted) {
+        const combinedReason = [thoughtParts.join("\n"), extracted.explicitReasoning].filter(Boolean).join("\n\n");
+        return {
+          rawText: extracted.rawText,
+          explicitReasoning: combinedReason,
+          finishReason: String(cand?.finishReason || ""),
+        };
+      }
+    }
+    return {
+      rawText: textParts.join("\n"),
+      explicitReasoning: thoughtParts.join("\n"),
+      finishReason: String(cand?.finishReason || ""),
+    };
+  }
+
+  if (provider === "anthropic") {
+    const blocks = Array.isArray(data?.content) ? data.content : [];
+    const thoughtParts: string[] = [];
+    const textParts: string[] = [];
+    let toolInput: unknown = null;
+    for (const b of blocks) {
+      if (b?.type === "thinking" && b?.thinking) thoughtParts.push(String(b.thinking));
+      else if (b?.type === "tool_use" && b?.input !== undefined) toolInput = b.input;
+      else if (b?.type === "text" && b?.text) textParts.push(String(b.text));
+    }
+    if (toolInput !== null) {
+      const extracted = extractArmorToolPayload(toolInput);
+      if (extracted) {
+        const combinedReason = [thoughtParts.join("\n"), extracted.explicitReasoning].filter(Boolean).join("\n\n");
+        return {
+          rawText: extracted.rawText,
+          explicitReasoning: combinedReason,
+          finishReason: String(data?.stop_reason || ""),
+        };
+      }
+    }
+    return {
+      rawText: textParts.join("\n"),
+      explicitReasoning: thoughtParts.join("\n"),
+      finishReason: String(data?.stop_reason || ""),
+    };
+  }
+
+  // OpenAI-compatible (also supports tool_calls & Responses API `output_text`)
+  const choice = data?.choices?.[0];
+  const msg = choice?.message;
+  if (msg) {
+    const explicitReasoning = String(msg.reasoning_content || msg.reasoning || "");
+    const toolCalls = Array.isArray(msg.tool_calls) ? msg.tool_calls : [];
+    const matchedCall =
+      toolCalls.find((tc: { function?: { name?: string } }) =>
+        String(tc?.function?.name || "").toLowerCase() === NDE_ARMOR_TOOL_NAME
+      ) || toolCalls[0];
+    if (matchedCall?.function?.arguments !== undefined) {
+      const extracted = extractArmorToolPayload(matchedCall.function.arguments);
+      if (extracted) {
+        const combinedReason = [explicitReasoning, extracted.explicitReasoning].filter(Boolean).join("\n\n");
+        return {
+          rawText: extracted.rawText,
+          explicitReasoning: combinedReason,
+          finishReason: String(choice?.finish_reason || ""),
+        };
+      }
+    }
+    return {
+      rawText: String(msg.content || ""),
+      explicitReasoning,
+      finishReason: String(choice?.finish_reason || ""),
+    };
+  }
+  if (typeof data?.output_text === "string") {
+    return { rawText: data.output_text, explicitReasoning: "", finishReason: String(data?.status || "") };
+  }
+  return { rawText: trimmed, explicitReasoning: "", finishReason: "" };
+}
+
+const OPENCODE_ALPHABET = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+let opencodeLastMs = 0;
+let opencodeCounter = 0;
+let sessionProxyVerified = false;
+let cachedCsrfToken = "";
+let csrfEndpointUnavailable = false;
+
+export function resetTransportCachesForTest(): void {
+  sessionProxyVerified = false;
+  cachedCsrfToken = "";
+  csrfEndpointUnavailable = false;
+}
+
+export function generateOpenCodeRequestId(): string {
+  const now = Date.now();
+  if (now !== opencodeLastMs) {
+    opencodeLastMs = now;
+    opencodeCounter = 0;
+  }
+  opencodeCounter++;
+  const combined = BigInt(now) * 0x1000n + BigInt(opencodeCounter);
+  let hex = "";
+  for (let i = 5; i >= 0; i--) {
+    hex += ((combined >> BigInt(8 * i)) & 0xffn).toString(16).padStart(2, "0");
+  }
+  let randStr = "";
+  if (typeof crypto !== "undefined" && typeof crypto.getRandomValues === "function") {
+    const buf = new Uint8Array(14);
+    crypto.getRandomValues(buf);
+    for (let i = 0; i < buf.length; i++) {
+      randStr += OPENCODE_ALPHABET[buf[i] % 62];
+    }
+  } else {
+    for (let i = 0; i < 14; i++) {
+      randStr += OPENCODE_ALPHABET[Math.floor(Math.random() * 62)];
+    }
+  }
+  return `msg_${hex}${randStr}`;
+}
+
+function getHostWindow(): Window | null {
+  try {
+    if (typeof window === "undefined") return null;
+    return (window.top as Window) || window;
+  } catch {
+    return typeof window !== "undefined" ? window : null;
+  }
+}
+
+export function isTauriTavernRuntime(): boolean {
+  const w = getHostWindow() as
+    | (Window & { __TAURI__?: unknown; __TAURI_INTERNALS__?: unknown })
+    | null;
+  if (!w) return false;
+  if (w.__TAURI__ || w.__TAURI_INTERNALS__) return true;
+  try {
+    const proto = String(w.location?.protocol || "").toLowerCase();
+    const host = String(w.location?.hostname || "").toLowerCase();
+    if (proto === "tauri:" || host === "tauri.localhost" || host.endsWith(".tauri.localhost")) {
+      return true;
+    }
+  } catch {
+    // ignore
+  }
+  return false;
+}
+
+function isBrowserHostOrigin(): boolean {
+  const w = getHostWindow();
+  if (!w) return false;
+  try {
+    const proto = String(w.location?.protocol || "").toLowerCase();
+    return proto === "http:" || proto === "https:" || proto === "tauri:";
+  } catch {
+    return false;
+  }
+}
+
+function resolveHostFetch(injected?: typeof fetch): typeof fetch | null {
+  if (injected) return injected;
+  const hostWin = getHostWindow();
+  if (hostWin && typeof hostWin.fetch === "function") {
+    return hostWin.fetch.bind(hostWin);
+  }
+  return typeof fetch === "function" ? fetch : null;
+}
+
+function getHostCsrfToken(): string {
+  const hostWin = getHostWindow() as
+    | (Window & {
+        SillyTavern?: { getContext?: () => { getRequestHeaders?: () => Record<string, string> } };
+      })
+    | null;
+  try {
+    const hdrs = hostWin?.SillyTavern?.getContext?.()?.getRequestHeaders?.();
+    if (hdrs && typeof hdrs === "object") {
+      for (const [k, v] of Object.entries(hdrs)) {
+        if (k.toLowerCase() === "x-csrf-token" && v) return String(v);
+      }
+    }
+  } catch {
+    // ignore
+  }
+  return cachedCsrfToken;
+}
+
+async function fetchCsrfTokenOnce(
+  fetchFn: typeof fetch,
+  signal?: AbortSignal,
+  forceRefresh = false
+): Promise<string> {
+  if (!forceRefresh && cachedCsrfToken) return cachedCsrfToken;
+  if (csrfEndpointUnavailable) return "";
+  try {
+    const res = await fetchFn("/csrf-token", {
+      method: "GET",
+      credentials: "same-origin",
+      signal,
+    });
+    const text = await readResponseTextSafe(res);
+    if (res.status === 404 || res.status === 405 || isHtmlResponse(text)) {
+      csrfEndpointUnavailable = true;
+      return "";
+    }
+    if (!res.ok) {
+      // Transient 5xx / 429 / temporary server hiccup: do not permanently blacklist /csrf-token
+      return "";
+    }
+    const parsed = JSON.parse(text || "{}") as { token?: unknown };
+    const tok = typeof parsed?.token === "string" ? parsed.token.trim() : "";
+    if (!tok || tok.toLowerCase() === "disabled") {
+      // SillyTavern explicitly returns {"token":"disabled"} when disableCsrfProtection is true
+      csrfEndpointUnavailable = true;
+      return "";
+    }
+    cachedCsrfToken = tok;
+    return tok;
+  } catch {
+    // Transient network error or AbortError timeout: never permanently blacklist /csrf-token
+    return "";
+  }
+}
+
+export function buildProxyUrl(targetUrl: string): string {
+  if (!/^https?:\/\//i.test(targetUrl)) return targetUrl;
+  return `/proxy/${encodeURIComponent(targetUrl)}`;
+}
+
+function isOpencodeUrl(url: string): boolean {
+  return /opencode\.ai\/(?:zen|inference)\//i.test(url);
+}
+
+function isOfficialAnthropicUrl(url: string): boolean {
+  return /^https:\/\/api\.anthropic\.com(?:\/|$)/i.test(String(url || "").trim());
+}
+
+async function readResponseTextSafe(res: Response): Promise<string> {
+  if (typeof res.text === "function") {
+    return await res.text().catch(() => "");
+  }
+  if (typeof res.json === "function") {
+    return JSON.stringify(await res.json().catch(() => ({})));
+  }
+  return "";
+}
+
+export function isHtmlResponse(bodyText: string): boolean {
+  const s = String(bodyText || "").trim();
+  if (!s) return false;
+  return /^(?:<!doctype\s+html\b|<html\b|<head\b|<body\b|<title\b|<meta\b|<script\b)/i.test(s);
+}
+
+export function describeHtmlResponse(opts: {
+  url: string;
+  status: number;
+  viaProxy: boolean;
+  bodyText: string;
+}): string {
+  const s = String(opts.bodyText || "").trim();
+  const titleMatch = s.match(/<title[^>]*>([\s\S]*?)<\/title>/i);
+  const title = titleMatch && titleMatch[1] ? titleMatch[1].replace(/\s+/g, " ").trim().slice(0, 60) : "";
+  const snippet = s.replace(/\s+/g, " ").slice(0, 120);
+  const route = opts.viaProxy ? "经 /proxy/ 代理" : "直连";
+  return `接口返回了 HTML 网页而非 JSON（${route} · HTTP ${opts.status}${title ? ` · 页面标题「${title}」` : ""} · URL: ${opts.url} · 前120字: ${snippet}）。排查建议：① 若在手机端出现，请将「传输通道」切为「仅浏览器直连」或「复用酒馆主连接」；② 确认 Base URL 末尾包含 /v1；③ 检查中转站是否弹出 Cloudflare 验证页。`;
+}
+
+function isLocalProxyUnavailable(status: number, bodyText: string): boolean {
+  const s = String(bodyText || "").trim();
+  // An LLM JSON API endpoint can NEVER legitimately return an HTML document (e.g. mobile SPA index.html, login page, or proxy fallback on HTTP 200)
+  if (isHtmlResponse(s)) return true;
+  if (status !== 400 && status !== 403 && status !== 404 && status !== 405) return false;
+  if (!s) return true;
+  if (/CORS proxy is disabled|Cannot (?:GET|POST) \/proxy|enableCorsProxy/i.test(s)) return true;
+  // Reverse proxies (Nginx/Apache/Cloudflare rejecting %2F) or ST CSRF rejections return plain-text 400/403/404/405 rather than JSON
+  if (!s.startsWith("{") && !s.startsWith("[")) return true;
+  return false;
+}
+
+function isNetworkOrCorsError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err || "");
+  if (/AbortError|aborted|timeout/i.test(msg)) return false;
+  return /Failed to fetch|NetworkError|Load failed|CORS|TypeError|fetch failed/i.test(msg);
+}
+
+function stripNonCorsGetHeaders(headers: Record<string, string>): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const [k, v] of Object.entries(headers)) {
+    if (
+      /^(authorization|x-api-key|api-key|x-goog-api-key|anthropic-version|anthropic-dangerous-direct-browser-access|x-opencode-org-id|x-org-id|accept)$/i.test(
+        k
+      )
+    ) {
+      out[k] = v;
+    }
+  }
+  return out;
+}
+
+async function smartFetchWithProxy(opts: {
+  targetUrl: string;
+  method: "GET" | "POST";
+  headers: Record<string, string>;
+  body?: string;
+  signal?: AbortSignal;
+  proxyMode: ProxyTransportMode;
+  fetchFn: typeof fetch;
+  forceTauriRuntime?: boolean;
+  forceHostOrigin?: boolean;
+  throwOnProxyUnavailable?: boolean;
+}): Promise<{ ok: boolean; status: number; bodyText: string; viaProxy: boolean }> {
+  const {
+    targetUrl,
+    method,
+    headers,
+    body,
+    signal,
+    proxyMode,
+    fetchFn,
+    forceTauriRuntime,
+    forceHostOrigin,
+    throwOnProxyUnavailable,
+  } = opts;
+  const canProxy = /^https?:\/\//i.test(targetUrl);
+  const isTauri = Boolean(forceTauriRuntime) || isTauriTavernRuntime();
+  const hasHostOrigin = Boolean(forceHostOrigin) || Boolean(forceTauriRuntime) || isBrowserHostOrigin();
+
+  const doProxy = async () => {
+    const proxyHeaders: Record<string, string> = { ...headers };
+    const userProvidedCsrf = hasHeaderCI(headers, "x-csrf-token");
+    const csrf = userProvidedCsrf ? "" : getHostCsrfToken();
+    if (csrf) {
+      proxyHeaders["X-CSRF-Token"] = csrf;
+    }
+    let res = await fetchFn(buildProxyUrl(targetUrl), {
+      method,
+      headers: proxyHeaders,
+      body,
+      signal,
+      credentials: "same-origin",
+    });
+    let bodyText = await readResponseTextSafe(res);
+    // If ST rejected with non-HTML 403 (not CORS proxy disabled) due to missing/rotated CSRF, fetch /csrf-token once and retry
+    if (
+      hasHostOrigin &&
+      !userProvidedCsrf &&
+      res.status === 403 &&
+      !isHtmlResponse(bodyText) &&
+      !/CORS proxy is disabled|enableCorsProxy/i.test(bodyText)
+    ) {
+      const freshCsrf = await fetchCsrfTokenOnce(fetchFn, signal, Boolean(csrf));
+      if (freshCsrf && freshCsrf !== csrf) {
+        proxyHeaders["X-CSRF-Token"] = freshCsrf;
+        res = await fetchFn(buildProxyUrl(targetUrl), {
+          method,
+          headers: proxyHeaders,
+          body,
+          signal,
+          credentials: "same-origin",
+        });
+        bodyText = await readResponseTextSafe(res);
+      }
+    }
+    return { ok: res.ok, status: res.status, bodyText, viaProxy: true };
+  };
+
+  const doDirect = async (directHeaders: Record<string, string>) => {
+    const res = await fetchFn(targetUrl, {
+      method,
+      headers: directHeaders,
+      body,
+      signal,
+    });
+    const bodyText = await readResponseTextSafe(res);
+    return { ok: res.ok, status: res.status, bodyText, viaProxy: false };
+  };
+
+  if (proxyMode === "proxy" && canProxy) {
+    const pRes = await doProxy();
+    if (pRes.ok) sessionProxyVerified = true;
+    if (throwOnProxyUnavailable && isLocalProxyUnavailable(pRes.status, pRes.bodyText)) {
+      const snippet = String(pRes.bodyText || "").replace(/\s+/g, " ").trim().slice(0, 80);
+      throw new Error(
+        `Failed to fetch （酒馆 /proxy/ 不可用：HTTP ${pRes.status}${snippet && !isHtmlResponse(pRes.bodyText) ? ` ${snippet}` : ""}）`
+      );
+    }
+    return pRes;
+  }
+  if (proxyMode === "direct" || !canProxy) {
+    return await doDirect(headers);
+  }
+
+  // Auto mode: prefer host /proxy/ first on TauriTavern, previously verified proxy sessions,
+  // or browser requests targeting OpenCode / carrying x-opencode-session (which lacks CORS).
+  const preferProxyFirst =
+    isTauri ||
+    (hasHostOrigin &&
+      (sessionProxyVerified || isOpencodeUrl(targetUrl) || hasHeaderCI(headers, "x-opencode-session")));
+
+  if (preferProxyFirst) {
+    let proxyHtmlRes: { status: number; bodyText: string } | null = null;
+    let proxyRejectNote = "";
+    try {
+      const pRes = await doProxy();
+      if (!isLocalProxyUnavailable(pRes.status, pRes.bodyText)) {
+        if (pRes.ok) sessionProxyVerified = true;
+        return pRes;
+      }
+      if (isHtmlResponse(pRes.bodyText)) {
+        proxyHtmlRes = { status: pRes.status, bodyText: pRes.bodyText };
+      } else {
+        const snippet = String(pRes.bodyText || "").replace(/\s+/g, " ").trim().slice(0, 80);
+        proxyRejectNote = `（酒馆 /proxy/ 不可用：HTTP ${pRes.status}${snippet ? ` ${snippet}` : ""}）`;
+      }
+    } catch (proxyErr) {
+      if (!isNetworkOrCorsError(proxyErr)) throw proxyErr;
+      const pMsg = proxyErr instanceof Error ? proxyErr.message : String(proxyErr || "");
+      if (pMsg) proxyRejectNote = `（酒馆 /proxy/ 失败：${pMsg.slice(0, 80)}）`;
+    }
+    // Fallback to direct if /proxy/ is disabled or returned HTML SPA/login page (common on mobile)
+    const directHeaders = method === "GET" ? stripNonCorsGetHeaders(headers) : headers;
+    try {
+      return await doDirect(directHeaders);
+    } catch (directErr) {
+      if (proxyHtmlRes) {
+        const directMsg = directErr instanceof Error ? directErr.message : String(directErr || "");
+        throw new Error(
+          `${describeHtmlResponse({
+            url: targetUrl,
+            status: proxyHtmlRes.status,
+            viaProxy: true,
+            bodyText: proxyHtmlRes.bodyText,
+          })} ｜ 自动回退直连亦失败：${directMsg}`
+        );
+      }
+      if (proxyRejectNote) {
+        const baseMsg = directErr instanceof Error ? directErr.message : String(directErr || "Failed to fetch");
+        throw new Error(`${baseMsg} ${proxyRejectNote}`);
+      }
+      throw directErr;
+    }
+  }
+
+  // Otherwise try direct first, and auto-fallback to /proxy/ on CORS/network failure
+  try {
+    return await doDirect(headers);
+  } catch (directErr) {
+    let proxyRejectNote = "";
+    if (hasHostOrigin && isNetworkOrCorsError(directErr)) {
+      try {
+        const pRes = await doProxy();
+        if (!isLocalProxyUnavailable(pRes.status, pRes.bodyText)) {
+          if (pRes.ok) sessionProxyVerified = true;
+          return pRes;
+        }
+        const snippet = String(pRes.bodyText || "").replace(/\s+/g, " ").trim().slice(0, 80);
+        proxyRejectNote = `（回退酒馆 /proxy/ 亦不可用：HTTP ${pRes.status}${snippet && !isHtmlResponse(pRes.bodyText) ? ` ${snippet}` : ""}）`;
+      } catch (proxyErr) {
+        const pMsg = proxyErr instanceof Error ? proxyErr.message : String(proxyErr || "");
+        if (pMsg) proxyRejectNote = `（回退酒馆 /proxy/ 失败：${pMsg.slice(0, 80)}）`;
+      }
+      // Last-resort GET fallback without non-CORS custom headers
+      if (method === "GET") {
+        const safeHeaders = stripNonCorsGetHeaders(headers);
+        if (Object.keys(safeHeaders).length !== Object.keys(headers).length) {
+          return await doDirect(safeHeaders);
+        }
+      }
+    }
+    if (proxyRejectNote) {
+      const baseMsg = directErr instanceof Error ? directErr.message : String(directErr || "Failed to fetch");
+      throw new Error(`${baseMsg} ${proxyRejectNote}`);
+    }
+    throw directErr;
+  }
+}
+
+function isArmorFallbackStatus(status: number): boolean {
+  return status === 400 || status === 403 || status === 422 || status === 500 || status === 502;
+}
+
+export function isStEmptyOrNoneError(err: unknown): boolean {
+  if (err === null || err === undefined) return true;
+  const msg = (err instanceof Error ? err.message : String(err)).trim();
+  if (!msg) return true;
+  return /^(?:error:\s*)?(?:<none>|none|null|undefined|empty)$/i.test(msg);
+}
+
+function canUseStBackendFallback(opts: {
+  provider: ApiProfile["provider"];
+  proxyMode: ProxyTransportMode;
+  customHeaders: Record<string, string>;
+  apiKey: string;
+  hasHostOrigin: boolean;
+}): boolean {
+  if (opts.provider !== "openai") return false;
+  if (opts.proxyMode !== "auto" && opts.proxyMode !== "proxy") return false;
+  if (!opts.hasHostOrigin) return false;
+  if (!opts.apiKey) return false;
+  // Never bypass custom headers (e.g., OpenCode session/auth headers) through ST's chat-completions middleware
+  if (Object.keys(opts.customHeaders).length > 0) return false;
+  return true;
+}
+
+async function tryStChatCompletionsBackend(opts: {
+  endpoint: "/api/backends/chat-completions/generate" | "/api/backends/chat-completions/status";
+  payload: Record<string, unknown>;
+  signal?: AbortSignal;
+  fetchFn: typeof fetch;
+}): Promise<{ ok: boolean; status: number; bodyText: string; viaProxy: boolean; viaStBackend: boolean } | null> {
+  try {
+    const reqHeaders: Record<string, string> = { "Content-Type": "application/json" };
+    const csrf = getHostCsrfToken();
+    if (csrf) reqHeaders["X-CSRF-Token"] = csrf;
+    let res = await opts.fetchFn(opts.endpoint, {
+      method: "POST",
+      headers: reqHeaders,
+      body: JSON.stringify(opts.payload),
+      signal: opts.signal,
+      credentials: "same-origin",
+    });
+    let bodyText = await readResponseTextSafe(res);
+    // If host rejected with non-HTML 403 due to missing/rotated CSRF token, fetch /csrf-token once and retry
+    if (res.status === 403 && !isHtmlResponse(bodyText)) {
+      const freshCsrf = await fetchCsrfTokenOnce(opts.fetchFn, opts.signal, Boolean(csrf));
+      if (freshCsrf && freshCsrf !== csrf) {
+        reqHeaders["X-CSRF-Token"] = freshCsrf;
+        res = await opts.fetchFn(opts.endpoint, {
+          method: "POST",
+          headers: reqHeaders,
+          body: JSON.stringify(opts.payload),
+          signal: opts.signal,
+          credentials: "same-origin",
+        });
+        bodyText = await readResponseTextSafe(res);
+      }
+    }
+    // If host does not expose SillyTavern backend routes (404/405/HTML SPA), treat as unavailable
+    if (isHtmlResponse(bodyText) || res.status === 404 || res.status === 405) {
+      return null;
+    }
+    return { ok: res.ok, status: res.status, bodyText, viaProxy: false, viaStBackend: true };
+  } catch {
+    return null;
+  }
+}
+
+export interface FetchModelsResult {
+  ok: boolean;
+  models: string[];
+  viaProxy?: boolean;
+  viaStBackend?: boolean;
+  error?: string;
+}
+
+export async function fetchAvailableModels(
+  profile: ApiProfile,
+  fetchImpl?: typeof fetch,
+  chatSessionId = "",
+  forceTauriRuntime = false,
+  forceHostOrigin = false
+): Promise<FetchModelsResult> {
+  if (profile.provider === "st_fallback") {
+    return {
+      ok: false,
+      models: [],
+      error: "复用酒馆主连接模式无需单独拉取模型（直接使用酒馆当前所选模型）。",
+    };
+  }
+  const fetchFn = resolveHostFetch(fetchImpl);
+  if (!fetchFn) {
+    return { ok: false, models: [], error: "当前运行环境不支持 fetch。" };
+  }
+
+  const parsedHeaders = parseCustomHeaders(profile.customHeaders || "", chatSessionId);
+  if (parsedHeaders.error) {
+    return { ok: false, models: [], error: parsedHeaders.error };
+  }
+
+  const customHeaders = parsedHeaders.headers;
+  const apiKey = (profile.apiKey || "").trim();
+
+  if (!apiKey && !hasAuthHeader(customHeaders)) {
+    return {
+      ok: false,
+      models: [],
+      error: "请先填写 API Key，或在自定义请求头中提供鉴权头（如 Authorization / X-Api-Key）。",
+    };
+  }
+
+  const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
+  const timer = controller ? setTimeout(() => controller.abort(), 20_000) : null;
+
+  try {
+    let url = "";
+    const reqHeaders: Record<string, string> = {};
+
+    if (profile.provider === "gemini") {
+      url = buildGeminiModelsEndpoint(profile.baseUrl, apiKey);
+      Object.assign(reqHeaders, customHeaders);
+    } else if (profile.provider === "anthropic") {
+      url = buildOpenAiModelsEndpoint(profile.baseUrl);
+      if (apiKey && !hasHeaderCI(customHeaders, "x-api-key") && !hasHeaderCI(customHeaders, "authorization")) {
+        reqHeaders["x-api-key"] = apiKey;
+      }
+      if (!hasHeaderCI(customHeaders, "anthropic-version")) {
+        reqHeaders["anthropic-version"] = "2023-06-01";
+      }
+      if (isOfficialAnthropicUrl(url) && !hasHeaderCI(customHeaders, "anthropic-dangerous-direct-browser-access")) {
+        reqHeaders["anthropic-dangerous-direct-browser-access"] = "true";
+      }
+      Object.assign(reqHeaders, customHeaders);
+    } else {
+      url = buildOpenAiModelsEndpoint(profile.baseUrl);
+      if (apiKey && !hasHeaderCI(customHeaders, "authorization")) {
+        reqHeaders.Authorization = `Bearer ${apiKey}`;
+      }
+      Object.assign(reqHeaders, customHeaders);
+    }
+
+    const hasHostOrigin = Boolean(forceHostOrigin) || Boolean(forceTauriRuntime) || isBrowserHostOrigin();
+    const allowStBackendFallback = canUseStBackendFallback({
+      provider: profile.provider,
+      proxyMode: profile.proxyMode || "auto",
+      customHeaders,
+      apiKey,
+      hasHostOrigin,
+    });
+    let fetched: { ok: boolean; status: number; bodyText: string; viaProxy: boolean; viaStBackend?: boolean };
+    try {
+      fetched = await smartFetchWithProxy({
+        targetUrl: url,
+        method: "GET",
+        headers: reqHeaders,
+        signal: controller?.signal,
+        proxyMode: profile.proxyMode || "auto",
+        fetchFn,
+        forceTauriRuntime,
+        forceHostOrigin,
+        throwOnProxyUnavailable: allowStBackendFallback,
+      });
+    } catch (fetchErr) {
+      if (isNetworkOrCorsError(fetchErr) && allowStBackendFallback) {
+        const stRes = await tryStChatCompletionsBackend({
+          endpoint: "/api/backends/chat-completions/status",
+          payload: {
+            chat_completion_source: "openai",
+            reverse_proxy: normalizeOpenAiReverseProxyBase(profile.baseUrl),
+            proxy_password: apiKey,
+          },
+          signal: controller?.signal,
+          fetchFn,
+        });
+        if (stRes) {
+          fetched = stRes;
+        } else {
+          throw fetchErr;
+        }
+      } else {
+        throw fetchErr;
+      }
+    }
+    if (isHtmlResponse(fetched.bodyText)) {
+      throw new Error(
+        describeHtmlResponse({
+          url,
+          status: fetched.status,
+          viaProxy: fetched.viaProxy,
+          bodyText: fetched.bodyText,
+        })
+      );
+    }
+    if (!fetched.ok) {
+      throw new Error(`HTTP ${fetched.status}: ${fetched.bodyText.slice(0, 260)}`);
+    }
+    const data = JSON.parse(fetched.bodyText || "{}") as {
+      data?: Array<{ id?: string; name?: string }>;
+      models?: Array<{ id?: string; name?: string }>;
+    };
+    const bodyErr = extractApiErrorPayload(data);
+    if (bodyErr) {
+      throw new Error(`API 返回错误：${bodyErr.slice(0, 280)}`);
+    }
+
+    const rawList: Array<string | { id?: string; name?: string }> = Array.isArray(data?.data)
+      ? data.data
+      : Array.isArray(data?.models)
+        ? data.models
+        : Array.isArray(data)
+          ? (data as Array<string | { id?: string; name?: string }>)
+          : [];
+
+    const models = Array.from(
+      new Set(
+        rawList
+          .map((item) => {
+            if (typeof item === "string") return item.trim();
+            const id = String(item?.id || item?.name || "").trim();
+            return profile.provider === "gemini" ? id.replace(/^models\//, "") : id;
+          })
+          .filter(Boolean)
+      )
+    ).sort();
+
+    if (models.length === 0) {
+      return {
+        ok: false,
+        models: [],
+        viaProxy: fetched.viaProxy,
+        viaStBackend: fetched.viaStBackend,
+        error: "接口已返回，但未解析出任何模型 ID（请确认 Base URL 或手动输入模型名）。",
+      };
+    }
+    return { ok: true, models, viaProxy: fetched.viaProxy, viaStBackend: fetched.viaStBackend };
+  } catch (err) {
+    return { ok: false, models: [], error: diagnoseFetchError(err, profile.provider) };
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+export function diagnoseFetchError(err: unknown, provider: ApiProfile["provider"]): string {
+  if (provider === "st_fallback" && isStEmptyOrNoneError(err)) {
+    return `酒馆主连接返回空错误（Error: <none>）：可能是上游中转偶发空回/限流，或酒馆主通道正忙（已自动重试 1 次），稍候再试即可。`;
+  }
+  const msg = err instanceof Error ? err.message : String(err || "未知网络错误");
+  if (/AbortError|aborted|timeout/i.test(msg)) {
+    return `请求超时：模型响应过慢，请检查网络或适当调小上下文/换更快模型。`;
+  }
+  if (/Failed to fetch|NetworkError|Load failed|CORS/i.test(msg)) {
+    return `网络连接被浏览器跨域(CORS)拦截。解决建议：① 若在 TauriTavern 中，请把下方「传输通道」设为「自动免跨域」或「强制酒馆 /proxy/ 代理」，并在弹窗中允许访问该域名；② 若在标准 SillyTavern 中，请在 config.yaml 开启 enableCorsProxy: true；③ 或切为「复用酒馆主连接」。原始信息：${msg}`;
+  }
+  if (/401|403|API_KEY_INVALID|Unauthorized/i.test(msg)) {
+    return `鉴权失败（401/403）：请检查 ${provider} 的 API Key 或自定义请求头是否填错、余额是否充足。原始信息：${msg}`;
+  }
+  if (/404|model.*not found/i.test(msg)) {
+    return `端点或模型不存在（404）：请核对 Base URL 路径与模型名称拼写。原始信息：${msg}`;
+  }
+  return `调用失败：${msg}`;
+}
+
+export async function callLlmApi(params: LlmCallParams): Promise<LlmCallResult> {
+  const { profile, systemPrompt, userPrompt, expectJson = true, timeoutMs } = params;
+  const startedAt = Date.now();
+  const estPromptTokens = estimateTokens(systemPrompt) + estimateTokens(userPrompt);
+  const fetchFn = resolveHostFetch(params.fetchImpl);
+
+  // Channel B: SillyTavern generateRaw fallback (zero CORS)
+  if (profile.provider === "st_fallback") {
+    if (!params.stGenerateRaw) {
+      return {
+        ok: false,
+        rawText: "",
+        thinking: "",
+        cleanText: "",
+        parsedJson: null,
+        durationMs: Date.now() - startedAt,
+        estPromptTokens,
+        estCompletionTokens: 0,
+        error: "当前环境未检测到酒馆 generateRaw 通道，请切换为 OpenAI 或 Gemini 独立 API。",
+      };
+    }
+    try {
+      const bypassSystem = `<<<|NDE_SNOWFLAKE_ASYNC_BYPASS|>>>\n${systemPrompt}`;
+      const retryDelayMs =
+        typeof params.stRetryDelayMs === "number" && Number.isFinite(params.stRetryDelayMs)
+          ? Math.max(0, params.stRetryDelayMs)
+          : 1500;
+      let rawText = "";
+      let lastErr: unknown = null;
+      for (let attempt = 0; attempt < 2; attempt++) {
+        try {
+          rawText = await params.stGenerateRaw({
+            ordered_prompts: [
+              { role: "system", content: bypassSystem },
+              { role: "user", content: userPrompt },
+            ],
+          });
+          if (String(rawText || "").trim()) {
+            lastErr = null;
+            break;
+          }
+          lastErr = new Error("<none>");
+        } catch (err) {
+          lastErr = err;
+          if (attempt === 0 && isStEmptyOrNoneError(err)) {
+            if (retryDelayMs > 0) await new Promise((r) => setTimeout(r, retryDelayMs));
+            continue;
+          }
+          break;
+        }
+        if (attempt === 0 && retryDelayMs > 0) {
+          await new Promise((r) => setTimeout(r, retryDelayMs));
+        }
+      }
+      if (lastErr !== null) throw lastErr;
+      const { thinking, cleanText } = splitThinkingAndBody(rawText);
+      const parsedJson = expectJson ? parseRobustJson(cleanText) : null;
+      return {
+        ok: !expectJson || parsedJson !== null,
+        rawText,
+        thinking,
+        cleanText,
+        parsedJson,
+        durationMs: Date.now() - startedAt,
+        estPromptTokens,
+        estCompletionTokens: estimateTokens(rawText),
+        error: expectJson && parsedJson === null ? "返回内容未能解析为有效 JSON" : undefined,
+      };
+    } catch (err) {
+      return {
+        ok: false,
+        rawText: "",
+        thinking: "",
+        cleanText: "",
+        parsedJson: null,
+        durationMs: Date.now() - startedAt,
+        estPromptTokens,
+        estCompletionTokens: 0,
+        error: diagnoseFetchError(err, "st_fallback"),
+      };
+    }
+  }
+
+  if (!fetchFn) {
+    return {
+      ok: false,
+      rawText: "",
+      thinking: "",
+      cleanText: "",
+      parsedJson: null,
+      durationMs: Date.now() - startedAt,
+      estPromptTokens,
+      estCompletionTokens: 0,
+      error: "当前运行环境不支持 fetch。",
+    };
+  }
+
+  const parsedHeaders = parseCustomHeaders(profile.customHeaders || "", params.chatSessionId || "");
+  if (parsedHeaders.error) {
+    return {
+      ok: false,
+      rawText: "",
+      thinking: "",
+      cleanText: "",
+      parsedJson: null,
+      durationMs: Date.now() - startedAt,
+      estPromptTokens,
+      estCompletionTokens: 0,
+      error: parsedHeaders.error,
+    };
+  }
+  const customHeaders = parsedHeaders.headers;
+  const apiKey = (profile.apiKey || "").trim();
+
+  if (!apiKey && !hasAuthHeader(customHeaders)) {
+    return {
+      ok: false,
+      rawText: "",
+      thinking: "",
+      cleanText: "",
+      parsedJson: null,
+      durationMs: Date.now() - startedAt,
+      estPromptTokens,
+      estCompletionTokens: 0,
+      error: "未填写 API Key（请在「API与实验室」页配置 Key 或自定义鉴权请求头，或改用酒馆内置通道）。",
+    };
+  }
+  if (!profile.model?.trim()) {
+    return {
+      ok: false,
+      rawText: "",
+      thinking: "",
+      cleanText: "",
+      parsedJson: null,
+      durationMs: Date.now() - startedAt,
+      estPromptTokens,
+      estCompletionTokens: 0,
+      error: "未填写模型名称（可点「拉取模型」选择，或手动输入模型 ID）。",
+    };
+  }
+
+  const hasTimeout = typeof timeoutMs === "number" && Number.isFinite(timeoutMs) && timeoutMs > 0;
+  const controller = hasTimeout && typeof AbortController !== "undefined" ? new AbortController() : null;
+  const timer = controller ? setTimeout(() => controller.abort(), timeoutMs) : null;
+  let requestUrl = "";
+
+  try {
+    const reqHeaders: Record<string, string> = {
+      "Content-Type": "application/json",
+    };
+
+    if (profile.provider === "gemini") {
+      requestUrl = buildGeminiEndpoint(profile.baseUrl, profile.model, apiKey);
+      Object.assign(reqHeaders, customHeaders);
+    } else if (profile.provider === "anthropic") {
+      requestUrl = buildAnthropicEndpoint(profile.baseUrl);
+      if (apiKey && !hasHeaderCI(customHeaders, "x-api-key") && !hasHeaderCI(customHeaders, "authorization")) {
+        reqHeaders["x-api-key"] = apiKey;
+      }
+      if (!hasHeaderCI(customHeaders, "anthropic-version")) {
+        reqHeaders["anthropic-version"] = "2023-06-01";
+      }
+      if (
+        isOfficialAnthropicUrl(requestUrl) &&
+        !hasHeaderCI(customHeaders, "anthropic-dangerous-direct-browser-access")
+      ) {
+        reqHeaders["anthropic-dangerous-direct-browser-access"] = "true";
+      }
+      Object.assign(reqHeaders, customHeaders);
+    } else {
+      // OpenAI-compatible
+      requestUrl = buildOpenAiEndpoint(profile.baseUrl);
+      if (apiKey && !hasHeaderCI(customHeaders, "authorization")) {
+        reqHeaders.Authorization = `Bearer ${apiKey}`;
+      }
+      Object.assign(reqHeaders, customHeaders);
+    }
+
+    // If user configured x-opencode-session (or targets OpenCode Go), also attach standard
+    // OpenCode request/client companion headers unless user explicitly overrode them.
+    if (hasHeaderCI(reqHeaders, "x-opencode-session")) {
+      if (!hasHeaderCI(reqHeaders, "x-opencode-request")) {
+        reqHeaders["x-opencode-request"] = generateOpenCodeRequestId();
+      }
+      if (!hasHeaderCI(reqHeaders, "x-opencode-client")) {
+        reqHeaders["x-opencode-client"] = "cli";
+      }
+    }
+
+    const wantArmor = profile.antiRefusalMode === "tool_armor";
+    let armorUsed = wantArmor;
+    let armorFallback = false;
+    let lockedToStBackend = false;
+    const hasHostOrigin =
+      Boolean(params.forceHostOrigin) || Boolean(params.forceTauriRuntime) || isBrowserHostOrigin();
+    const allowStBackendFallback = canUseStBackendFallback({
+      provider: profile.provider,
+      proxyMode: profile.proxyMode || "auto",
+      customHeaders,
+      apiKey,
+      hasHostOrigin,
+    });
+
+    const sendOnce = async (
+      useArmor: boolean
+    ): Promise<{ ok: boolean; status: number; bodyText: string; viaProxy: boolean; viaStBackend?: boolean }> => {
+      const bodyObj = buildProviderRequestBody({
+        profile,
+        systemPrompt,
+        userPrompt,
+        expectJson,
+        useArmor,
+      });
+      const sendViaStBackend = async () =>
+        await tryStChatCompletionsBackend({
+          endpoint: "/api/backends/chat-completions/generate",
+          payload: {
+            ...bodyObj,
+            chat_completion_source: "openai",
+            reverse_proxy: normalizeOpenAiReverseProxyBase(profile.baseUrl),
+            proxy_password: apiKey,
+            stream: false,
+          },
+          signal: controller?.signal,
+          fetchFn,
+        });
+
+      if (lockedToStBackend) {
+        const stRes = await sendViaStBackend();
+        if (stRes) return stRes;
+      }
+      try {
+        return await smartFetchWithProxy({
+          targetUrl: requestUrl,
+          method: "POST",
+          headers: reqHeaders,
+          body: JSON.stringify(bodyObj),
+          signal: controller?.signal,
+          proxyMode: profile.proxyMode || "auto",
+          fetchFn,
+          forceTauriRuntime: params.forceTauriRuntime,
+          forceHostOrigin: params.forceHostOrigin,
+          throwOnProxyUnavailable: allowStBackendFallback,
+        });
+      } catch (fetchErr) {
+        if (allowStBackendFallback && isNetworkOrCorsError(fetchErr)) {
+          const stRes = await sendViaStBackend();
+          if (stRes) {
+            lockedToStBackend = true;
+            return stRes;
+          }
+        }
+        throw fetchErr;
+      }
+    };
+
+    let fetched = await sendOnce(wantArmor);
+    // Graceful auto-fallback: if a third-party gateway rejects tool_choice/tools/extra_content (400/403/422/500/502), retry cleanly without armor
+    if (wantArmor && !fetched.ok && isArmorFallbackStatus(fetched.status)) {
+      armorUsed = false;
+      armorFallback = true;
+      fetched = await sendOnce(false);
+    }
+
+    const rawBodyText = fetched.bodyText;
+    if (isHtmlResponse(rawBodyText)) {
+      throw new Error(
+        describeHtmlResponse({
+          url: requestUrl,
+          status: fetched.status,
+          viaProxy: fetched.viaProxy,
+          bodyText: rawBodyText,
+        })
+      );
+    }
+    if (!fetched.ok) {
+      throw new Error(`HTTP ${fetched.status}: ${rawBodyText.slice(0, 320)}`);
+    }
+
+    let rawText = "";
+    let explicitReasoning = "";
+    let finishReason = "";
+    let armorBodyErrorRetry = false;
+    try {
+      ({ rawText, explicitReasoning, finishReason } = parseProviderResponseText(profile.provider, rawBodyText));
+    } catch (parseErr) {
+      if (armorUsed && parseErr instanceof ApiBodyError && isArmorFallbackApiError(parseErr.message)) {
+        armorBodyErrorRetry = true;
+      } else {
+        throw parseErr;
+      }
+    }
+
+    // If armored request returned HTTP 200 with an empty body or tool-incompatible JSON error, retry once plain
+    if (armorUsed && (armorBodyErrorRetry || !rawText.trim())) {
+      armorUsed = false;
+      armorFallback = true;
+      fetched = await sendOnce(false);
+      if (isHtmlResponse(fetched.bodyText)) {
+        throw new Error(
+          describeHtmlResponse({
+            url: requestUrl,
+            status: fetched.status,
+            viaProxy: fetched.viaProxy,
+            bodyText: fetched.bodyText,
+          })
+        );
+      }
+      if (!fetched.ok) {
+        throw new Error(`HTTP ${fetched.status}: ${fetched.bodyText.slice(0, 320)}`);
+      }
+      ({ rawText, explicitReasoning, finishReason } = parseProviderResponseText(profile.provider, fetched.bodyText));
+    }
+
+    const { thinking, cleanText } = splitThinkingAndBody(rawText, explicitReasoning);
+    const parsedJson = expectJson ? parseRobustJson(cleanText) : null;
+    const routeSuffix = fetched.viaStBackend
+      ? " via ST backend"
+      : fetched.viaProxy
+        ? " via /proxy/"
+        : "";
+    return {
+      ok: !expectJson || parsedJson !== null,
+      requestUrl,
+      viaProxy: fetched.viaProxy,
+      viaStBackend: fetched.viaStBackend,
+      armorUsed,
+      armorFallback,
+      finishReason,
+      rawText,
+      thinking,
+      cleanText,
+      parsedJson,
+      durationMs: Date.now() - startedAt,
+      estPromptTokens,
+      estCompletionTokens: estimateTokens(rawText + thinking),
+      error:
+        expectJson && parsedJson === null
+          ? `[POST ${requestUrl}${routeSuffix}] 接口已返回 HTTP 200，但内容未能解析为有效 JSON（${diagnoseJsonFailure(cleanText, finishReason)}）`
+          : undefined,
+    };
+  } catch (err) {
+    const safeUrl = requestUrl ? requestUrl.replace(/([?&]key=)[^&]+/i, "$1***") : "";
+    return {
+      ok: false,
+      requestUrl: safeUrl,
+      rawText: "",
+      thinking: "",
+      cleanText: "",
+      parsedJson: null,
+      durationMs: Date.now() - startedAt,
+      estPromptTokens,
+      estCompletionTokens: 0,
+      error: `${safeUrl ? `[POST ${safeUrl}] ` : ""}${diagnoseFetchError(err, profile.provider)}`,
+    };
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+/**
+ * Lossless 1ms Natural-Delimiter Parser for Brain's freeform Screenwriter Notebook (《幕后编剧手记》):
+ * - Preserves Brain's exact prose verbatim (ZERO cheap-model rewriting / voice washing!).
+ * - Splits natural sections:
+ *     ===【导演便签】===         -> spoiler-free 1-sentence pitch + optional volume/tide/isolation metadata
+ *     ===【后台底牌与后手】===   -> physically isolated backstage vault (NEVER enters @D0)
+ *     ===【当期台前风向与引子】=== -> onstage field pressure + 2~4 ready-to-use sparks (optional character_stance & trigger_hint)
+ * - Seamlessly falls back to `parseRobustJson` if the model returned legacy JSON.
+ */
+export function parseBrainProseOutput(rawText: string): BrainUpdatePayload | null {
+  let full = String(rawText || "").trim();
+  if (!full) return null;
+
+  // 0. Compatibility unwrap for st_fallback presets that wrap tool outputs in <snowflake_json> or <game>
+  const sfMatch = full.match(/<snowflake_json\b[^>]*>([\s\S]*?)<\/snowflake_json>/i);
+  if (sfMatch && sfMatch[1] && sfMatch[1].trim()) {
+    full = sfMatch[1].trim();
+  } else {
+    const gameMatch = full.match(/<game\b[^>]*>([\s\S]*?)<\/game>/i);
+    if (gameMatch && gameMatch[1] && /===?\s*【?(?:导演便签|后台底牌|当期台前)|^\s*\{/m.test(gameMatch[1])) {
+      full = gameMatch[1].trim();
+    }
+  }
+
+  // 1. Dual-format compatibility: if response is pure/fenced JSON, parse via robust JSON parser
+  const trimmedHead = full.replace(/^```(?:json)?\s*/i, "").trim();
+  if (trimmedHead.startsWith("{")) {
+    const asJson = parseRobustJson(full);
+    if (asJson && typeof asJson === "object" && !Array.isArray(asJson)) {
+      const obj = asJson as BrainUpdatePayload;
+      if (!obj.brain_notes) obj.brain_notes = full;
+      return obj;
+    }
+  }
+
+  // 2. Explicit NO-OP detection
+  const noopMatch = full.match(/^(?:===)?\s*\[?\s*NO[-_\s]?OP\s*\]?\s*[:：-]?\s*(.*)$/im);
+  if (noopMatch && !/===?\s*【?(?:当期)?台前风向|后台底牌/i.test(full)) {
+    return {
+      noop: true,
+      noop_reason: (noopMatch[1] || "当前戏势自然流动，总编剧行使留白权").trim().slice(0, 180),
+      brain_notes: full,
+    };
+  }
+
+  // 3. Locate natural section delimiters
+  type SectionKind = "pitch" | "backstage" | "onstage" | "notes";
+  interface SectionHit {
+    kind: SectionKind;
+    start: number;
+    contentStart: number;
+  }
+
+  const headerRe =
+    /(?:^|\n)\s*(?:={2,}|#{1,4})?\s*[【\[]?\s*(导演便签|一句话风向|后台底牌与后手|后台底牌与远期走向|后台底牌|幕后底牌|当期台前风向与引子|当期台前风向|台前风向与引子|台前活切口|台前引子|编剧手记|宏观推演)\s*[】\]]?\s*(?:={2,})?\s*(?=\n|$)/g;
+
+  const hits: SectionHit[] = [];
+  let m: RegExpExecArray | null;
+  while ((m = headerRe.exec(full)) !== null) {
+    const label = m[1];
+    let kind: SectionKind = "notes";
+    if (/导演便签|一句话风向/.test(label)) kind = "pitch";
+    else if (/后台底牌|幕后底牌/.test(label)) kind = "backstage";
+    else if (/台前/.test(label)) kind = "onstage";
+    hits.push({
+      kind,
+      start: m.index,
+      contentStart: m.index + m[0].length,
+    });
+  }
+
+  if (hits.length === 0) {
+    // Unstructured fallback: treat as notes + extract bullet sparks if present
+    return null;
+  }
+
+  const sections: Record<SectionKind, string[]> = {
+    pitch: [],
+    backstage: [],
+    onstage: [],
+    notes: [],
+  };
+
+  // Anything before the first delimiter is part of freeform brainstorming notes
+  const preface = full.slice(0, hits[0].start).trim();
+  if (preface) sections.notes.push(preface);
+
+  for (let i = 0; i < hits.length; i++) {
+    const end = i + 1 < hits.length ? hits[i + 1].start : full.length;
+    const body = full.slice(hits[i].contentStart, end).trim();
+    if (body) sections[hits[i].kind].push(body);
+  }
+
+  const pitchBlock = sections.pitch.join("\n").trim();
+  const backstageVault = sections.backstage.join("\n\n").trim();
+  const onstageBlock = sections.onstage.join("\n\n").trim();
+
+  if (!pitchBlock && !backstageVault && !onstageBlock) {
+    return null;
+  }
+
+  // Parse lightweight metadata from pitchBlock (optional volume title / tidal phase / isolation axis)
+  let directorPitch = "";
+  let volumeTitle = "";
+  let advanceVolume = false;
+  let tidalPhase: TidalPhase | undefined;
+  let isolationAxis: IsolationAxis | undefined;
+  let pacingNote = "";
+  const parsedMilestones: Array<{ inscription: string }> = [];
+  const EMPTY_MILESTONE_RE = /^[（(\[【]?(?:无|暂无|无新增|留空|不写|暂无新增|none|n\/a|-+)[）)\]】]?$/i;
+
+  for (const rawLine of pitchBlock.split(/\r?\n/)) {
+    const line = rawLine.replace(/^\s*[-*•]\s*/, "").trim();
+    if (!line) continue;
+    const newVolM = line.match(/^(?:\*\*)?(?:新卷|新卷名|开启新卷|跨卷)(?:\*\*)?\s*[:：]\s*(.+)$/);
+    if (newVolM) {
+      volumeTitle = newVolM[1].trim().replace(/^[「《"']|[」》"']$/g, "");
+      advanceVolume = Boolean(volumeTitle);
+      continue;
+    }
+    const volM = line.match(/^(?:\*\*)?(?:卷名|本卷|当前卷)(?:\*\*)?\s*[:：]\s*(.+)$/);
+    if (volM) {
+      let vt = volM[1].trim();
+      const inlineNewM = vt.match(/^(?:[\[【]?\s*新卷\s*[\]】]?\s*[:：·\-]?\s*)(.+)$/);
+      if (inlineNewM) {
+        advanceVolume = true;
+        vt = inlineNewM[1].trim();
+      }
+      volumeTitle = vt.replace(/^[「《"']|[」》"']$/g, "");
+      continue;
+    }
+    const tideM = line.match(/^(?:\*\*)?(?:潮汐|节奏相位|相位)(?:\*\*)?\s*[:：]\s*(.+)$/);
+    if (tideM) {
+      const v = tideM[1].toLowerCase();
+      if (/peak|洪峰|高潮/.test(v)) tidalPhase = "peak";
+      else if (/rising|涨潮|发酵|升温/.test(v)) tidalPhase = "rising";
+      else if (/aftermath|退潮|余波|善后/.test(v)) tidalPhase = "aftermath";
+      else if (/seeding|蓄水|铺垫/.test(v)) tidalPhase = "seeding";
+      continue;
+    }
+    const isoM = line.match(/^(?:\*\*)?(?:隔离方式|隔离模式|隔离轴)(?:\*\*)?\s*[:：]\s*(.+)$/);
+    if (isoM) {
+      isolationAxis = /时间|前后拍|明牌|喜剧|timeline/i.test(isoM[1]) ? "timeline" : "spatial";
+      continue;
+    }
+    const paceM = line.match(/^(?:\*\*)?(?:气压|微调|节奏)(?:\*\*)?\s*[:：]\s*(.+)$/);
+    if (paceM) {
+      pacingNote = paceM[1].trim();
+      continue;
+    }
+    const msM = line.match(/^(?:\*\*)?(?:永久锚点|里程碑|卷末碑文)(?:\*\*)?\s*[:：]\s*(.+)$/);
+    if (msM) {
+      const val = msM[1].trim();
+      if (val && !EMPTY_MILESTONE_RE.test(val)) {
+        parsedMilestones.push({ inscription: val.slice(0, 140) });
+      }
+      continue;
+    }
+    const pitchM = line.match(/^(?:\*\*)?(?:当前主调|风向预告|一句话风向|导演便签)(?:\*\*)?\s*[:：]\s*(.+)$/);
+    if (pitchM && !directorPitch) {
+      directorPitch = pitchM[1].trim();
+      continue;
+    }
+    if (!directorPitch) {
+      directorPitch = line;
+    }
+  }
+
+  if (!isolationAxis && backstageVault) {
+    isolationAxis = /下一拍|后手|包袱|反转节奏|时间轴/.test(backstageVault) ? "timeline" : "spatial";
+  }
+
+  // Parse onstage section: field direction lines + bulleted/numbered live sparks (verbatim!)
+  const directionLines: string[] = [];
+  const parsedSparks: NonNullable<BrainUpdatePayload["sparks"]> = [];
+  let currentSpark: NonNullable<BrainUpdatePayload["sparks"]>[number] | null = null;
+
+  const STANCE_SUB_RE =
+    /^(?:[-*•]\s*)?(?:\*\*)?(?:角色当下态度|角色姿态|角色态度|当下态度|姿态指向|意图指向|态度[\/／、与]意图指向|局内姿态|角色动机|态度风向)(?:\*\*)?\s*[:：]\s*(.+)$/;
+  const HINT_SUB_RE =
+    /^(?:[-*•]\s*)?(?:\*\*)?(?:适用时机|触发时机|适用语境|触发语境|语境|时机)(?:\*\*)?\s*[:：]\s*(.+)$/;
+  const STANCE_PIPE_RE =
+    /^(?:\*\*)?(?:角色当下态度|角色姿态|角色态度|当下态度|姿态指向|意图指向|态度[\/／、与]意图指向|局内姿态|角色动机|态度风向)(?:\*\*)?\s*[:：]\s*(.+)$/;
+  const HINT_PIPE_RE =
+    /^(?:\*\*)?(?:适用时机|触发时机|适用语境|触发语境|语境|时机)(?:\*\*)?\s*[:：]\s*(.+)$/;
+
+  for (const rawLine of onstageBlock.split(/\r?\n/)) {
+    const trimmed = rawLine.trim();
+    if (!trimmed) continue;
+
+    // Sub-attributes attached to the current spark (e.g. "适用时机：..." or "角色当下态度：...")
+    const stanceSub = trimmed.match(STANCE_SUB_RE);
+    if (stanceSub && currentSpark) {
+      currentSpark.character_stance = stanceSub[1].trim().slice(0, 180);
+      continue;
+    }
+    const hintSub = trimmed.match(HINT_SUB_RE);
+    if (hintSub && currentSpark) {
+      currentSpark.trigger_hint = hintSub[1].trim().slice(0, 60);
+      continue;
+    }
+
+    // Explicit field-direction / atmosphere prefix
+    const dirM = trimmed.match(/^(?:[-*•]\s*)?(?:\*\*)?(?:场域气压|场域暗流|当期风向|台前气压|宏观气压)(?:\*\*)?\s*[:：]\s*(.+)$/);
+    if (dirM) {
+      directionLines.push(dirM[1].trim());
+      currentSpark = null;
+      continue;
+    }
+
+    // Numbered or bulleted spark item
+    const itemM = trimmed.match(/^(?:(?:\d+[\.\)、])|(?:[-*•])|(?:【?引子\s*\d*】?[:：]?)|(?:\[?SP\d+\]?[:：]?))\s+(.+)$/i);
+    if (itemM && itemM[1]) {
+      let body = itemM[1].trim();
+      let urgency: SparkItem["urgency"] = "brewing";
+      let continuesSparkId = "";
+
+      // Consume leading bracket tags in any order: [就绪] / [续写:SP_2_1] / [承重墙:SP_2_1]
+      for (let pass = 0; pass < 3; pass++) {
+        const contM = body.match(/^[\[【(（]\s*(?:续写|承重墙|承接|延续)\s*[:：]\s*([A-Za-z0-9_-]+)\s*[\]】)）]\s*/i);
+        if (contM) {
+          continuesSparkId = contM[1].trim();
+          body = body.slice(contM[0].length).trim();
+          continue;
+        }
+        const urgM = body.match(/^[\[【(（]\s*(就绪|立即可用|迫近|ready|发酵|发酵中|brewing|随缘|备用|错峰|转场|外围|casual)\s*[\]】)）]\s*/i);
+        if (urgM) {
+          const u = urgM[1].toLowerCase();
+          if (/就绪|立即可用|迫近|ready/.test(u)) urgency = "ready";
+          else if (/随缘|备用|错峰|转场|外围|casual/.test(u)) urgency = "casual";
+          else urgency = "brewing";
+          body = body.slice(urgM[0].length).trim();
+          continue;
+        }
+        break;
+      }
+
+      let characterStance = "";
+      let triggerHint = "";
+
+      // Extract inline pipe segments like "xxx｜姿态：yyy｜适用时机：zzz"
+      const pipeParts = body.split(/\s*[|｜]\s*/);
+      const coreParts: string[] = [];
+      for (const part of pipeParts) {
+        const p = part.trim();
+        if (!p) continue;
+        const sm = p.match(STANCE_PIPE_RE);
+        if (sm) {
+          characterStance = sm[1].trim().slice(0, 180);
+          continue;
+        }
+        const hm = p.match(HINT_PIPE_RE);
+        if (hm) {
+          triggerHint = hm[1].trim().slice(0, 60);
+          continue;
+        }
+        coreParts.push(p);
+      }
+
+      const sparkText = coreParts.join("｜").trim();
+      if (sparkText) {
+        const sp: NonNullable<BrainUpdatePayload["sparks"]>[number] = {
+          id: "",
+          ...(continuesSparkId ? { continues_spark_id: continuesSparkId } : {}),
+          sourceType: "thread",
+          sourceId: "",
+          urgency,
+          onstage_spark: sparkText.slice(0, 260),
+          trigger_hint: triggerHint || "气氛自然契合时",
+          ...(characterStance ? { character_stance: characterStance } : {}),
+        };
+        parsedSparks.push(sp);
+        currentSpark = sp;
+      }
+      continue;
+    }
+
+    // Plain prose line before bullets -> onstage field direction
+    if (!currentSpark) {
+      directionLines.push(trimmed);
+    } else {
+      // Continuation line of previous spark
+      currentSpark.onstage_spark = `${currentSpark.onstage_spark} ${trimmed}`.slice(0, 260);
+    }
+  }
+
+  const onstageDirection = directionLines.join(" ").trim().slice(0, 320);
+
+  return {
+    director_pitch: (directorPitch || onstageDirection.slice(0, 80)).slice(0, 180),
+    onstage_direction: onstageDirection,
+    backstage_vault: backstageVault,
+    brain_notes: full,
+    isolation_axis: isolationAxis || "spatial",
+    pacing_note: (pacingNote || onstageDirection).slice(0, 180),
+    ...(volumeTitle || tidalPhase
+      ? {
+          arc_wave: {
+            ...(volumeTitle ? { volumeTitle } : {}),
+            ...(tidalPhase ? { tidalPhase } : {}),
+          },
+        }
+      : {}),
+    ...(advanceVolume ? { advance_volume: true } : {}),
+    ...(parsedMilestones.length > 0 ? { new_milestones: parsedMilestones } : {}),
+    ...(parsedSparks.length > 0 ? { sparks: parsedSparks } : {}),
+  };
+}
+

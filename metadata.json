@@ -1,0 +1,6 @@
+{
+  "name": "NDE V5 动态故事生态引擎 · 设计草案工坊",
+  "description": "NDE V5 动态故事生态引擎的交互式高定 UI/UX 设计草案预览，支持暗夜剧作手稿、极简冷灰工作室与宣纸暖白书稿三种视觉方向对比。",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

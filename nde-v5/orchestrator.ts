@@ -1,0 +1,1623 @@
+import { compileAdvisoryCompass, createScopedBridgePayload } from "./firewall";
+import {
+  harvestContext,
+  parseTagList,
+  sanitizeMvuVariables,
+  type RawChatMessage,
+  type WorldbookEntryLike,
+} from "./harvester";
+import {
+  callLlmApi,
+  fetchAvailableModels,
+  LOCAL_API_STORAGE_KEY,
+  loadLocalApiSettings,
+  mergeApiSettings,
+  parseBrainProseOutput,
+  saveLocalApiSettings,
+} from "./llm";
+import {
+  buildBrainInitPrompt,
+  buildBrainTickPrompt,
+  buildSyncPrompt,
+  buildWritersRoomPrompt,
+} from "./prompts";
+import {
+  applySyncResult,
+  buildDiagnosticReportMarkdown,
+  buildSlimBackupState,
+  checkCircuitBreaker,
+  computeDirectivesSig,
+  createDefaultApiSettings,
+  createDefaultState,
+  createDefaultUiConfig,
+  evaluateBrainWakeup,
+  incrementShownSparks,
+  mergeBrainPayload,
+  reconcileLoadedChatState,
+  recordApiUsage,
+  recordRejectedDraft,
+  rollbackToFloor,
+  saveFloorCheckpoint,
+  selectBestLoadedStateCandidate,
+  SLOT_CAPS,
+} from "./state";
+import type {
+  ApiProfile,
+  ApiSettings,
+  BrainUpdatePayload,
+  DebugRunRecord,
+  HarvestedContext,
+  NdeV5State,
+  SyncCheckResult,
+  UiConfig,
+} from "./types";
+
+export const PROMPT_D0_ID = "nde_v5_compass_d0";
+export const BRIDGE_STORAGE_KEY = "NDE_V5_Active_Bridge";
+export const UI_CONFIG_STORAGE_KEY = "NDE_V5_UI_CONFIG";
+export const METADATA_STATE_KEY = "nde_v5_story_ecology";
+export const EXTENSION_SETTINGS_KEY = "nde_v5_ecology";
+export const CHAT_SLIM_LOCAL_PREFIX = "NDE_V5_CHAT_SLIM_";
+const MAX_SERVER_BACKUP_CHATS = 20;
+
+export interface RuntimeHost {
+  topWindow: Window & Record<string, any>;
+  getSTContext: () => Record<string, any> | null;
+  injectPrompts?: (prompts: Array<Record<string, unknown>>) => void;
+  uninjectPrompts?: (ids: string[]) => void;
+  getCharWorldbookNames?: () => { primary?: string; additional?: string[] } | null;
+  getChatWorldbookName?: () => string | null;
+  getGlobalWorldbookNames?: () => string[] | null;
+  getWorldbook?: (name: string) => Promise<WorldbookEntryLike[]> | WorldbookEntryLike[];
+  generateRaw?: (opts: {
+    ordered_prompts: Array<{ role: string; content: string }>;
+  }) => Promise<string>;
+  eventOn?: (event: string, fn: (...args: any[]) => void) => void;
+  eventOff?: (event: string, fn: (...args: any[]) => void) => void;
+  tavernEvents?: Record<string, string>;
+  getButtonEvent?: (label: string) => string;
+  fetchImpl?: typeof fetch;
+}
+
+export class NdeV5Orchestrator {
+  public state: NdeV5State;
+  public apiSettings: ApiSettings;
+  public uiConfig: UiConfig;
+  public lastD0Text = "";
+  public lastShownSparkIds: string[] = [];
+  public statusBanner = "就绪";
+  public busyKind: "" | "sync" | "brain" | "writers" | "test" = "";
+  public testResultMsg = "";
+  public fetchedModels: { brain: string[]; sync: string[] } = { brain: [], sync: [] };
+
+  private host: RuntimeHost;
+  private listeners = new Set<() => void>();
+  private lastSyncedSignature = "";
+  private activeBrainFloor: number | null = null;
+  private swipeDebounceTimer: ReturnType<typeof setTimeout> | null = null;
+  private worldbookCacheKey = "";
+  private worldbookCacheEntries: WorldbookEntryLike[] = [];
+  private disposed = false;
+  private writersRoomEpoch = 0;
+  private boundEvents: Array<{ event: string; fn: (...args: any[]) => void }> = [];
+
+  constructor(host: RuntimeHost) {
+    this.host = host;
+    this.apiSettings = this.loadApiSettings();
+    this.uiConfig = this.loadUiConfig();
+    this.state = createDefaultState("");
+  }
+
+  public subscribe(fn: () => void): () => void {
+    this.listeners.add(fn);
+    return () => this.listeners.delete(fn);
+  }
+
+  public emit(): void {
+    for (const fn of this.listeners) {
+      try {
+        fn();
+      } catch {
+        // ignore listener errors
+      }
+    }
+  }
+
+  private getStorage(): Storage | null {
+    try {
+      return this.host.topWindow?.localStorage || null;
+    } catch {
+      return null;
+    }
+  }
+
+  private getExtensionBucket(create = false): Record<string, any> | null {
+    try {
+      const ctx = this.host.getSTContext();
+      const topW = this.host.topWindow as Record<string, any> | undefined;
+      const extSettings =
+        (ctx && ctx.extensionSettings && typeof ctx.extensionSettings === "object"
+          ? ctx.extensionSettings
+          : null) ||
+        (topW && topW.extension_settings && typeof topW.extension_settings === "object"
+          ? topW.extension_settings
+          : null);
+      if (!extSettings) {
+        return null;
+      }
+      if (!extSettings[EXTENSION_SETTINGS_KEY]) {
+        if (!create) return null;
+        extSettings[EXTENSION_SETTINGS_KEY] = { chats: {} };
+      }
+      const bucket = extSettings[EXTENSION_SETTINGS_KEY];
+      if (bucket && typeof bucket === "object") {
+        if (create && (!bucket.chats || typeof bucket.chats !== "object")) {
+          bucket.chats = {};
+        }
+        return bucket;
+      }
+      return null;
+    } catch {
+      return null;
+    }
+  }
+
+  private saveServerSettingsDebounced(): boolean {
+    try {
+      const ctx = this.host.getSTContext();
+      const topW = this.host.topWindow as Record<string, any> | undefined;
+      if (typeof ctx?.saveSettingsDebounced === "function") {
+        ctx.saveSettingsDebounced();
+        return true;
+      }
+      if (typeof topW?.saveSettingsDebounced === "function") {
+        topW.saveSettingsDebounced();
+        return true;
+      }
+      if (typeof ctx?.saveSettings === "function") {
+        ctx.saveSettings();
+        return true;
+      }
+      if (typeof topW?.saveSettings === "function") {
+        topW.saveSettings();
+        return true;
+      }
+    } catch {
+      // ignore
+    }
+    return false;
+  }
+
+  private hasConfiguredApiCreds(cfg: ApiSettings | null | undefined): boolean {
+    if (!cfg) return false;
+    return Boolean(
+      cfg.brain?.apiKey?.trim() ||
+        cfg.brain?.baseUrl?.trim() ||
+        cfg.brain?.provider === "st_fallback" ||
+        cfg.sync?.apiKey?.trim() ||
+        cfg.sync?.baseUrl?.trim()
+    );
+  }
+
+  private loadApiSettings(): ApiSettings {
+    const def = createDefaultApiSettings();
+    const storage = this.getStorage();
+    const bucket = this.getExtensionBucket(false);
+    const serverRaw = bucket?.apiSettings;
+    const fromServer = serverRaw ? mergeApiSettings(serverRaw, def) : null;
+
+    let hasLocal = false;
+    try {
+      hasLocal = Boolean(storage?.getItem(LOCAL_API_STORAGE_KEY));
+    } catch {
+      hasLocal = false;
+    }
+
+    if (hasLocal) {
+      const fromLocal = loadLocalApiSettings(storage, def);
+      if (fromServer) {
+        const serverTs = typeof fromServer.updatedAt === "number" ? fromServer.updatedAt : 0;
+        const localTs = typeof fromLocal.updatedAt === "number" ? fromLocal.updatedAt : 0;
+        const serverHasCreds = this.hasConfiguredApiCreds(fromServer);
+        const localHasCreds = this.hasConfiguredApiCreds(fromLocal);
+        // Server wins if strictly newer OR if local has no real credentials while server does!
+        if (serverTs > localTs || (!localHasCreds && serverHasCreds)) {
+          saveLocalApiSettings(storage, fromServer);
+          return fromServer;
+        }
+        // Local is strictly newer -> push local up to server bucket
+        if (localTs > serverTs || (localHasCreds && !serverHasCreds)) {
+          const writeBucket = this.getExtensionBucket(true);
+          if (writeBucket) {
+            writeBucket.apiSettings = JSON.parse(JSON.stringify(fromLocal));
+            this.saveServerSettingsDebounced();
+          }
+        }
+        return fromLocal;
+      }
+      // One-time backfill into SillyTavern data/settings.json if server bucket doesn't have apiSettings yet
+      const writeBucket = this.getExtensionBucket(true);
+      if (writeBucket) {
+        writeBucket.apiSettings = JSON.parse(JSON.stringify(fromLocal));
+        this.saveServerSettingsDebounced();
+      }
+      return fromLocal;
+    }
+
+    if (fromServer) {
+      // Restored cleanly from SillyTavern data/settings.json (e.g., new browser / cleared WebView cache)
+      saveLocalApiSettings(storage, fromServer);
+      return fromServer;
+    }
+
+    return def;
+  }
+
+  /**
+   * Re-checks SillyTavern's server-side extensionSettings (handles startup race before APP_READY
+   * and pulls newer cross-device API settings saved from another device/browser).
+   */
+  public syncApiSettingsFromServer(): boolean {
+    const bucket = this.getExtensionBucket(false);
+    const serverRaw = bucket?.apiSettings;
+    if (!serverRaw || typeof serverRaw !== "object") {
+      // If we already have local credentials configured and server bucket became ready later, backfill it!
+      if (this.hasConfiguredApiCreds(this.apiSettings)) {
+        const writeBucket = this.getExtensionBucket(true);
+        if (writeBucket && !writeBucket.apiSettings) {
+          writeBucket.apiSettings = JSON.parse(JSON.stringify(this.apiSettings));
+          this.saveServerSettingsDebounced();
+        }
+      }
+      return false;
+    }
+    const def = createDefaultApiSettings();
+    const fromServer = mergeApiSettings(serverRaw, def);
+    const serverTs = typeof fromServer.updatedAt === "number" ? fromServer.updatedAt : 0;
+    const localTs = typeof this.apiSettings.updatedAt === "number" ? this.apiSettings.updatedAt : 0;
+    const serverHasCreds = this.hasConfiguredApiCreds(fromServer);
+    const localHasCreds = this.hasConfiguredApiCreds(this.apiSettings);
+    if (serverTs > localTs || (!localHasCreds && serverHasCreds)) {
+      this.apiSettings = fromServer;
+      saveLocalApiSettings(this.getStorage(), fromServer);
+      this.emit();
+      return true;
+    }
+    return false;
+  }
+
+  private loadUiConfig(): UiConfig {
+    const def = createDefaultUiConfig();
+    const storage = this.getStorage();
+    const bucket = this.getExtensionBucket(false);
+    const rawServerUi =
+      bucket?.uiConfig && typeof bucket.uiConfig === "object" ? bucket.uiConfig : null;
+    const serverUi = rawServerUi ? { ...rawServerUi } : null;
+    if (serverUi) {
+      delete serverUi.panelLeft;
+      delete serverUi.panelTop;
+      delete serverUi.edgeTop;
+    }
+    let localUi: Partial<UiConfig> | null = null;
+    if (storage) {
+      try {
+        const raw = storage.getItem(UI_CONFIG_STORAGE_KEY);
+        if (raw) localUi = JSON.parse(raw);
+      } catch {
+        localUi = null;
+      }
+    }
+    return { ...def, ...(serverUi || {}), ...(localUi || {}) };
+  }
+
+  public saveUiConfig(patch: Partial<UiConfig>): void {
+    this.uiConfig = { ...this.uiConfig, ...patch };
+    const storage = this.getStorage();
+    if (storage) {
+      try {
+        storage.setItem(UI_CONFIG_STORAGE_KEY, JSON.stringify(this.uiConfig));
+      } catch {
+        // ignore
+      }
+    }
+    const bucket = this.getExtensionBucket(true);
+    if (bucket) {
+      const syncedUi: Partial<UiConfig> = { ...this.uiConfig };
+      delete syncedUi.panelLeft;
+      delete syncedUi.panelTop;
+      delete syncedUi.edgeTop;
+      bucket.uiConfig = syncedUi;
+      this.saveServerSettingsDebounced();
+    }
+    this.emit();
+  }
+
+  public updateApiSettings(next: ApiSettings, opts: { silent?: boolean } = {}): { syncedServer: boolean } {
+    const injectChanged =
+      this.apiSettings.injectDepth !== next.injectDepth ||
+      this.apiSettings.injectRole !== next.injectRole;
+    const stamped: ApiSettings = {
+      ...next,
+      updatedAt: Date.now(),
+    };
+    this.apiSettings = stamped;
+    saveLocalApiSettings(this.getStorage(), stamped);
+    let syncedServer = false;
+    const bucket = this.getExtensionBucket(true);
+    if (bucket) {
+      bucket.apiSettings = JSON.parse(JSON.stringify(stamped));
+      syncedServer = this.saveServerSettingsDebounced();
+    }
+    if (injectChanged) {
+      this.syncBridgeToTavern(false);
+    }
+    if (!opts.silent) {
+      this.emit();
+    }
+    return { syncedServer };
+  }
+
+  private resolveLiveChatIdentity(): {
+    chatId: string;
+    charName: string;
+    bindingKey: string;
+    lastFloor: number;
+    isReliable: boolean;
+  } {
+    const ctx = this.host.getSTContext();
+    const fromGetter =
+      typeof ctx?.getCurrentChatId === "function" ? String(ctx.getCurrentChatId() || "").trim() : "";
+    const fromProp = String(ctx?.chatId || "").trim();
+    const rawChatId = fromGetter || fromProp;
+    const chatId = rawChatId || "default_chat";
+    const charName = String(ctx?.name2 || "UnknownChar").trim() || "UnknownChar";
+    const bindingKey = `${chatId}::${this.hashMini(charName)}`;
+    const lastFloor = Array.isArray(ctx?.chat) ? ctx.chat.length - 1 : -1;
+    const isReliable = Boolean(rawChatId && rawChatId !== "default_chat");
+    return { chatId, charName, bindingKey, lastFloor, isReliable };
+  }
+
+  /**
+   * Self-healing live session check: detects chat/branch switches or floor truncations
+   * even if TauriTavern / SillyTavern skipped or delayed a CHAT_CHANGED event.
+   */
+  public ensureActiveChatSynced(): boolean {
+    const identity = this.resolveLiveChatIdentity();
+    if (identity.isReliable && identity.bindingKey !== this.state.chatBindingKey) {
+      this.worldbookCacheKey = "";
+      this.worldbookCacheEntries = [];
+      this.loadStateFromChat();
+      return true;
+    }
+    if (identity.lastFloor >= 0) {
+      const ahead =
+        this.state.macro.initializedAtFloor > identity.lastFloor ||
+        this.state.macro.lastBrainFloor > identity.lastFloor ||
+        this.state.micro.lastSyncedFloor > identity.lastFloor ||
+        this.state.debugLogs.some((lg) => typeof lg.floor === "number" && lg.floor > identity.lastFloor);
+      if (ahead) {
+        this.loadStateFromChat();
+        return true;
+      }
+    }
+    return false;
+  }
+
+  public async loadWorldbookEntries(force = false): Promise<WorldbookEntryLike[]> {
+    const identity = this.resolveLiveChatIdentity();
+    const cacheKey = identity.bindingKey;
+    if (!force && this.worldbookCacheKey === cacheKey && this.worldbookCacheEntries.length > 0) {
+      return this.worldbookCacheEntries;
+    }
+    const collected: WorldbookEntryLike[] = [];
+    try {
+      if (this.host.getWorldbook) {
+        const seenBooks = new Set<string>();
+        const queue: Array<{ name: string; source: "char" | "chat" | "global" }> = [];
+        const enqueue = (bookName: unknown, source: "char" | "chat" | "global") => {
+          const clean = String(bookName || "").trim();
+          if (!clean || seenBooks.has(clean)) return;
+          seenBooks.add(clean);
+          queue.push({ name: clean, source });
+        };
+
+        if (this.host.getCharWorldbookNames) {
+          try {
+            const names = this.host.getCharWorldbookNames();
+            if (names?.primary) enqueue(names.primary, "char");
+            if (Array.isArray(names?.additional)) {
+              for (const b of names.additional.slice(0, 10)) enqueue(b, "char");
+            }
+          } catch {
+            // ignore
+          }
+        }
+
+        let chatBook = "";
+        if (this.host.getChatWorldbookName) {
+          try {
+            chatBook = String(this.host.getChatWorldbookName() || "").trim();
+          } catch {
+            // ignore
+          }
+        }
+        if (!chatBook) {
+          try {
+            const stCtx = this.host.getSTContext?.();
+            chatBook = String(stCtx?.chatMetadata?.world_info || "").trim();
+          } catch {
+            // ignore
+          }
+        }
+        if (chatBook) enqueue(chatBook, "chat");
+
+        if (this.host.getGlobalWorldbookNames) {
+          try {
+            const globals = this.host.getGlobalWorldbookNames();
+            if (Array.isArray(globals)) {
+              for (const g of globals.slice(0, 6)) enqueue(g, "global");
+            }
+          } catch {
+            // ignore
+          }
+        }
+
+        for (const item of queue) {
+          try {
+            const entries = await this.host.getWorldbook(item.name);
+            if (Array.isArray(entries)) {
+              for (const entry of entries) {
+                if (entry && typeof entry === "object") {
+                  collected.push({ ...entry, __ndeBookSource: item.source });
+                }
+              }
+            }
+          } catch {
+            // ignore single worldbook error
+          }
+        }
+      }
+    } catch {
+      // ignore worldbook fetch errors
+    }
+    this.worldbookCacheKey = cacheKey;
+    this.worldbookCacheEntries = collected;
+    return collected;
+  }
+
+  public async harvestCurrentContext(forceWb = false): Promise<HarvestedContext> {
+    const ctx = this.host.getSTContext() || {};
+    const identity = this.resolveLiveChatIdentity();
+    const chat: RawChatMessage[] = Array.isArray(ctx.chat) ? ctx.chat : [];
+    const charIdx = ctx.characterId;
+    const charObj =
+      Array.isArray(ctx.characters) && charIdx !== undefined ? ctx.characters[charIdx] : null;
+    const wbEntries = await this.loadWorldbookEntries(forceWb);
+
+    const oracleMeta = ctx.chatMetadata?.catgod_oracle;
+    const isChatMode = Boolean(oracleMeta?.chatMode);
+    const isOffStageMode = Boolean(oracleMeta?.offStageMode);
+
+    // Prioritize real MVU stat_data from latest message variables before chatMetadata.variables
+    // (skip empty {} placeholders / style-only objects and track exact source floor for freshness).
+    let msgVars: Record<string, unknown> | null = null;
+    let mvuSourceFloor: number | null = null;
+    for (let i = chat.length - 1; i >= 0; i--) {
+      const m = chat[i] as (RawChatMessage & { variables?: unknown }) | undefined;
+      if (m && m.variables) {
+        let candidate: unknown = null;
+        if (Array.isArray(m.variables)) {
+          const sid = typeof m.swipe_id === "number" ? m.swipe_id : m.variables.length - 1;
+          candidate = m.variables[sid] ?? m.variables[m.variables.length - 1];
+        } else if (typeof m.variables === "object") {
+          candidate = m.variables;
+        }
+        const cleaned = sanitizeMvuVariables(candidate);
+        if (cleaned) {
+          msgVars = cleaned;
+          mvuSourceFloor = i;
+          break;
+        }
+      }
+    }
+
+    const mvuVariables =
+      msgVars ||
+      sanitizeMvuVariables(ctx.variables?.local) ||
+      sanitizeMvuVariables(ctx.chatMetadata?.variables) ||
+      null;
+
+    return harvestContext({
+      chatId: identity.chatId,
+      charName: String(ctx.name2 || charObj?.name || "UnknownChar"),
+      userName: String(ctx.name1 || "Player"),
+      charDescription: charObj?.description || "",
+      charPersonality: charObj?.personality || "",
+      charScenario: charObj?.scenario || "",
+      chat,
+      worldbookEntries: wbEntries,
+      mvuVariables,
+      mvuSourceFloor,
+      isChatMode,
+      isOffStageMode,
+      contextTokenBudget: this.apiSettings.brainContextTokenBudget || 100_000,
+      customProseTags: parseTagList(this.apiSettings.customProseTags),
+      customStripTags: parseTagList(this.apiSettings.customStripTags),
+    });
+  }
+
+  public loadStateFromChat(): void {
+    const ctx = this.host.getSTContext();
+    const identity = this.resolveLiveChatIdentity();
+    const metaCand = ctx?.chatMetadata?.[METADATA_STATE_KEY];
+    const bucket = this.getExtensionBucket(false);
+    const extCand =
+      identity.isReliable && bucket?.chats && typeof bucket.chats === "object"
+        ? bucket.chats[identity.bindingKey]
+        : null;
+    let localCand: Partial<NdeV5State> | null = null;
+    if (identity.isReliable) {
+      const storage = this.getStorage();
+      if (storage) {
+        try {
+          const rawLocal = storage.getItem(CHAT_SLIM_LOCAL_PREFIX + identity.bindingKey);
+          if (rawLocal) localCand = JSON.parse(rawLocal);
+        } catch {
+          localCand = null;
+        }
+      }
+    }
+
+    const chosenRaw = selectBestLoadedStateCandidate({
+      metaCand,
+      extCand,
+      localCand,
+      bindingKey: identity.bindingKey,
+    });
+    const liveChat = Array.isArray(ctx?.chat) ? (ctx.chat as RawChatMessage[]) : [];
+    let latestAsstSwipeId: number | undefined;
+    let latestAsstFloor: number | undefined;
+    if (identity.lastFloor >= 0 && liveChat.length > 0) {
+      const scanFrom = Math.min(identity.lastFloor, liveChat.length - 1);
+      for (let i = scanFrom; i >= 0; i--) {
+        const m = liveChat[i];
+        if (m && !m.is_user && !m.is_system) {
+          latestAsstFloor = i;
+          latestAsstSwipeId = typeof m.swipe_id === "number" ? m.swipe_id : 0;
+          break;
+        }
+      }
+    }
+    const reconciled = reconcileLoadedChatState(
+      chosenRaw,
+      identity.bindingKey,
+      identity.lastFloor,
+      latestAsstSwipeId,
+      latestAsstFloor
+    );
+    this.state = reconciled.state;
+
+    // Backfill into chatMetadata + data/settings.json if branch reconciled, missing from chatMetadata, or backup won
+    const metaMissingOrStale =
+      !metaCand ||
+      Number(this.state.updatedAt || 0) > Number(metaCand?.updatedAt || 0);
+    if ((reconciled.needsPersist || (this.state.macro.initialized && metaMissingOrStale)) && identity.isReliable) {
+      this.persistState();
+    }
+
+    this.lastSyncedSignature = "";
+    const tideZh: Record<string, string> = {
+      seeding: "蓄水铺垫",
+      rising: "涨潮发酵",
+      peak: "洪峰质变",
+      aftermath: "退潮余波",
+    };
+    this.statusBanner = reconciled.notice
+      ? reconciled.notice
+      : this.state.macro.initialized
+        ? `第${this.state.macro.arcWave.volumeNumber}卷 · ${tideZh[this.state.macro.arcWave.tidalPhase] || this.state.macro.arcWave.tidalPhase}`
+        : "待首轮正文后自动开卷（或手动解码）";
+    this.syncBridgeToTavern(false);
+    this.emit();
+  }
+
+  public persistState(): void {
+    const ctx = this.host.getSTContext();
+    this.state.updatedAt = Date.now();
+    // Strip any accidental API secrets (defense in depth: API keys NEVER enter chatMetadata)
+    const safeClone = JSON.parse(JSON.stringify(this.state)) as NdeV5State;
+    const slimMirror = buildSlimBackupState(safeClone);
+    const bindingKey = String(safeClone.chatBindingKey || "").trim();
+    const isRealChat = Boolean(bindingKey && !bindingKey.startsWith("default_chat::"));
+
+    // 1) Primary full persistence -> data/<user>/chats/<char>/*.jsonl (chatMetadata)
+    if (ctx && ctx.chatMetadata && typeof ctx.chatMetadata === "object") {
+      ctx.chatMetadata[METADATA_STATE_KEY] = safeClone;
+      try {
+        if (typeof ctx.saveMetadataDebounced === "function") {
+          ctx.saveMetadataDebounced();
+        } else if (typeof ctx.saveMetadata === "function") {
+          ctx.saveMetadata();
+        }
+      } catch {
+        // ignore
+      }
+    }
+
+    // 2) Server-side slim mirror -> data/<user>/settings.json (extensionSettings, LRU max 20 chats)
+    if (isRealChat) {
+      const bucket = this.getExtensionBucket(true);
+      if (bucket && bucket.chats && typeof bucket.chats === "object") {
+        bucket.chats[bindingKey] = slimMirror;
+        const allKeys = Object.keys(bucket.chats);
+        if (allKeys.length > MAX_SERVER_BACKUP_CHATS) {
+          allKeys
+            .sort(
+              (a, b) =>
+                Number(bucket.chats[a]?.updatedAt || 0) - Number(bucket.chats[b]?.updatedAt || 0)
+            )
+            .slice(0, allKeys.length - MAX_SERVER_BACKUP_CHATS)
+            .forEach((oldK) => {
+              delete bucket.chats[oldK];
+            });
+        }
+        this.saveServerSettingsDebounced();
+      }
+
+      // 3) Browser localStorage slim cache
+      const storage = this.getStorage();
+      if (storage) {
+        try {
+          storage.setItem(CHAT_SLIM_LOCAL_PREFIX + bindingKey, JSON.stringify(slimMirror));
+        } catch {
+          // ignore quota errors
+        }
+      }
+    }
+  }
+
+  private hashMini(s: string): string {
+    let h = 2166136261;
+    for (let i = 0; i < s.length; i++) {
+      h ^= s.charCodeAt(i);
+      h = Math.imul(h, 16777619);
+    }
+    return (h >>> 0).toString(36);
+  }
+
+  public syncBridgeToTavern(hasExplicitDirectorNote: boolean): void {
+    const { d0Text, selectedSparkIds } = compileAdvisoryCompass(this.state, {
+      hasExplicitDirectorNote,
+    });
+    this.lastD0Text = d0Text;
+    this.lastShownSparkIds = selectedSparkIds;
+
+    const payload = createScopedBridgePayload(this.state, d0Text);
+    const w = this.host.topWindow;
+    if (w) {
+      w.__NDE_V5_BRIDGE__ = payload;
+      // Clear legacy V4 global to prevent stale interference
+      w.__NDE_V4_ACTIVE_GUIDANCE__ = "";
+      w.__NDE_V4_COMPANION_RULE__ = "";
+      try {
+        if (w.localStorage) {
+          w.localStorage.setItem(BRIDGE_STORAGE_KEY, JSON.stringify(payload));
+          w.localStorage.removeItem("NDE_Active_Bridge");
+        }
+      } catch {
+        // ignore
+      }
+    }
+
+    try {
+      this.host.uninjectPrompts?.([PROMPT_D0_ID, "nde_director_d0", "nde_companion_d1"]);
+      if (d0Text && this.host.injectPrompts) {
+        const depth =
+          this.apiSettings.injectDepth === 1 || this.apiSettings.injectDepth === 2
+            ? this.apiSettings.injectDepth
+            : 0;
+        const role = this.apiSettings.injectRole === "user" ? "user" : "system";
+        this.host.injectPrompts([
+          {
+            id: PROMPT_D0_ID,
+            position: "in_chat",
+            depth,
+            role,
+            content: d0Text,
+            should_scan: false,
+          },
+        ]);
+      }
+    } catch {
+      // ignore prompt injection failures outside ST
+    }
+  }
+
+  public setEnabled(enabled: boolean): void {
+    this.state.enabled = enabled;
+    this.persistState();
+    this.syncBridgeToTavern(false);
+    this.emit();
+  }
+
+  public addDirective(text: string): void {
+    const clean = text.trim();
+    if (!clean) return;
+    this.state.directives.push({
+      id: `DIR_${Date.now().toString(36)}`,
+      text: clean.slice(0, 160),
+      enabled: true,
+      createdAt: Date.now(),
+    });
+    this.persistState();
+    this.emit();
+  }
+
+  public toggleDirective(id: string): void {
+    const item = this.state.directives.find((d) => d.id === id);
+    if (item) {
+      item.enabled = !item.enabled;
+      this.persistState();
+      this.emit();
+    }
+  }
+
+  public removeDirective(id: string): void {
+    this.state.directives = this.state.directives.filter((d) => d.id !== id);
+    this.persistState();
+    this.emit();
+  }
+
+  public deleteBoardItem(
+    collection: "threads" | "characterArcs" | "seeds" | "clocks" | "sparks" | "coldMilestones",
+    id: string
+  ): void {
+    if (!id) return;
+    if (collection === "threads") {
+      this.state.macro.threads = this.state.macro.threads.filter((x) => x.id !== id);
+    } else if (collection === "characterArcs") {
+      this.state.macro.characterArcs = this.state.macro.characterArcs.filter((x) => x.id !== id);
+    } else if (collection === "seeds") {
+      this.state.macro.seeds = this.state.macro.seeds.filter((x) => x.id !== id);
+    } else if (collection === "clocks") {
+      this.state.macro.clocks = this.state.macro.clocks.filter((x) => x.id !== id);
+    } else if (collection === "sparks") {
+      this.state.macro.sparks = this.state.macro.sparks.filter((x) => x.id !== id);
+    } else if (collection === "coldMilestones") {
+      this.state.macro.coldMilestones = this.state.macro.coldMilestones.filter((x) => x.id !== id);
+    }
+    this.statusBanner = `🗑️ 已删除条目 ${id}`;
+    this.persistState();
+    this.syncBridgeToTavern(false);
+    this.emit();
+  }
+
+  public deleteDebugLog(id: string): void {
+    if (!id) return;
+    this.state.debugLogs = this.state.debugLogs.filter((lg) => lg.id !== id);
+    this.statusBanner = "🗑️ 已删除该条运行记录";
+    this.persistState();
+    this.emit();
+  }
+
+  public clearDebugLogs(): void {
+    this.state.debugLogs = [];
+    this.statusBanner = "🗑️ 已清空本聊运行调试记录";
+    this.persistState();
+    this.emit();
+  }
+
+  public clearWritersRoom(): void {
+    this.writersRoomEpoch += 1;
+    this.state.writersRoom = [];
+    this.statusBanner = "🗑️ 已清空编剧圆桌对话";
+    this.persistState();
+    this.emit();
+  }
+
+  /**
+   * Resets ALL engine state for the current chat (board, micro ledger, logs, usage, checkpoints, @D0)
+   * while keeping local API settings and the chat's fixed session suffix intact.
+   */
+  public resetChatState(): void {
+    this.writersRoomEpoch += 1;
+    const keepBinding = this.state.chatBindingKey;
+    const keepSession = this.state.chatSessionId;
+    const keepEnabled = this.state.enabled;
+    const fresh = createDefaultState(keepBinding);
+    fresh.chatSessionId = keepSession || fresh.chatSessionId;
+    fresh.enabled = keepEnabled;
+    this.state = fresh;
+    this.lastSyncedSignature = "";
+    this.lastShownSparkIds = [];
+
+    // Clear slim mirrors first before persisting the fresh reset state across all 3 layers
+    if (keepBinding && !keepBinding.startsWith("default_chat::")) {
+      const storage = this.getStorage();
+      try {
+        storage?.removeItem(CHAT_SLIM_LOCAL_PREFIX + keepBinding);
+      } catch {
+        // ignore
+      }
+      const bucket = this.getExtensionBucket(false);
+      if (bucket?.chats && typeof bucket.chats === "object") {
+        delete bucket.chats[keepBinding];
+      }
+    }
+
+    this.statusBanner = "🗑️ 已清空本聊引擎数据（不影响本机 API 配置）";
+    this.persistState();
+    this.syncBridgeToTavern(false);
+    this.emit();
+  }
+
+  private pushDebugLog(record: DebugRunRecord): void {
+    this.state.debugLogs.unshift(record);
+    if (this.state.debugLogs.length > SLOT_CAPS.MAX_DEBUG_LOGS) {
+      this.state.debugLogs = this.state.debugLogs.slice(0, SLOT_CAPS.MAX_DEBUG_LOGS);
+    }
+  }
+
+  public exportDiagnosticMarkdown(): string {
+    this.ensureActiveChatSynced();
+    const ctx = this.host.getSTContext();
+    return buildDiagnosticReportMarkdown({
+      state: this.state,
+      apiSettings: this.apiSettings,
+      lastD0Text: this.lastD0Text,
+      charName: String(ctx?.name2 || ""),
+      userName: String(ctx?.name1 || "Player"),
+    });
+  }
+
+  public async testApiConnection(target: "brain" | "sync"): Promise<void> {
+    const profile: ApiProfile =
+      target === "brain" ? this.apiSettings.brain : this.apiSettings.sync;
+    this.busyKind = "test";
+    this.testResultMsg = `正在测试 ${target === "brain" ? "大脑" : "核销"} 通道连通性…`;
+    this.emit();
+
+    let res: Awaited<ReturnType<typeof callLlmApi>>;
+    try {
+      res = await callLlmApi({
+        profile,
+        systemPrompt: "你是连通性探针，请严格返回 JSON: {\"ok\": true, \"pong\": \"nde_v5\"}",
+        userPrompt: "ping",
+        chatSessionId: this.state.chatSessionId,
+        expectJson: true,
+        timeoutMs: 45_000,
+        fetchImpl: this.host.fetchImpl,
+        stGenerateRaw: this.host.generateRaw,
+      });
+    } finally {
+      this.busyKind = "";
+    }
+
+    const probeText = res.cleanText || res.rawText || "";
+    const probeParsed =
+      res.parsedJson && typeof res.parsedJson === "object"
+        ? (res.parsedJson as Record<string, unknown>)
+        : null;
+    const probeMatched =
+      Boolean(probeParsed?.ok === true) ||
+      typeof probeParsed?.pong === "string" ||
+      /\b(?:pong|nde_v5)\b/i.test(probeText);
+
+    if (res.ok && probeMatched) {
+      const routeTag = res.viaStBackend
+        ? "经酒馆后端转发"
+        : res.viaProxy
+          ? "经酒馆 /proxy/ 代理"
+          : profile.provider === "st_fallback"
+            ? "酒馆主连接"
+            : "直连";
+      const armorTag =
+        profile.provider === "st_fallback"
+          ? ""
+          : res.armorUsed
+            ? " · 🛡️防拒答工具壳已生效"
+            : res.armorFallback
+              ? " · ⚠️接口不支持工具壳已自动回退原生通道"
+              : " · 原生通道";
+      this.testResultMsg = `✅ ${target === "brain" ? "大脑" : "核销"} 通道连通成功（${routeTag}${armorTag} · 耗时 ${res.durationMs}ms，模型 ${profile.model || profile.provider}${res.requestUrl ? ` · ${res.requestUrl.replace(/([?&]key=)[^&]+/i, "$1***")}` : ""}）`;
+      this.statusBanner = `✅ ${target === "brain" ? "大脑" : "核销"} 通道测通`;
+    } else if (res.ok && !probeMatched) {
+      const snippet = probeText.replace(/\s+/g, " ").trim().slice(0, 120) || "（空返回）";
+      this.testResultMsg = `❌ ${target === "brain" ? "大脑" : "核销"} 通道测试失败：接口未返回探针确认（返回内容：${snippet}）`;
+      this.statusBanner = `❌ ${target === "brain" ? "大脑" : "核销"} 测通失败`;
+    } else {
+      this.testResultMsg = `❌ ${target === "brain" ? "大脑" : "核销"} 通道测试失败：${res.error || "未知错误"}`;
+      this.statusBanner = `❌ ${target === "brain" ? "大脑" : "核销"} 测通失败`;
+    }
+    this.emit();
+  }
+
+  public async fetchModelsFor(target: "brain" | "sync"): Promise<void> {
+    const profile: ApiProfile =
+      target === "brain" ? this.apiSettings.brain : this.apiSettings.sync;
+    const label = target === "brain" ? "大脑" : "核销";
+    this.busyKind = "test";
+    this.testResultMsg = `正在拉取 ${label} 可用模型列表…`;
+    this.statusBanner = `🔄 正在拉取 ${label} 模型列表…`;
+    this.emit();
+
+    let res: Awaited<ReturnType<typeof fetchAvailableModels>>;
+    try {
+      res = await fetchAvailableModels(
+        profile,
+        this.host.fetchImpl,
+        this.state.chatSessionId
+      );
+    } finally {
+      this.busyKind = "";
+    }
+    if (res.ok) {
+      this.fetchedModels[target] = res.models;
+      // Auto-select first model if current model field is empty
+      if (!profile.model?.trim() && res.models.length > 0) {
+        if (target === "brain") {
+          this.apiSettings.brain.model = res.models[0];
+        } else {
+          this.apiSettings.sync.model = res.models[0];
+        }
+        this.updateApiSettings(this.apiSettings, { silent: true });
+      }
+      const routeTag = res.viaStBackend
+        ? "经酒馆后端转发"
+        : res.viaProxy
+          ? "经酒馆 /proxy/ 代理"
+          : "直连";
+      this.testResultMsg = `✅ 已拉取 ${label} 模型列表（${routeTag}）：共 ${res.models.length} 个（可在下方下拉框一键点选）`;
+      this.statusBanner = `✅ 已拉取 ${res.models.length} 个 ${label} 模型`;
+    } else {
+      this.testResultMsg = `❌ 拉取 ${label} 模型失败：${res.error || "未知错误"}`;
+      this.statusBanner = `❌ 拉取 ${label} 模型失败`;
+    }
+    this.emit();
+  }
+
+  public async runBrain(
+    kind: "brain_init" | "brain_tick",
+    manual = false,
+    wakeReason = ""
+  ): Promise<boolean> {
+    this.ensureActiveChatSynced();
+    if (this.activeBrainFloor !== null) {
+      this.statusBanner = "大脑正在推演中，已跳过重复请求";
+      this.emit();
+      return false;
+    }
+
+    const cb = checkCircuitBreaker(this.state, this.apiSettings.maxCallsPerMinute);
+    if (!cb.allowed && !manual) {
+      this.statusBanner = cb.reason;
+      this.emit();
+      return false;
+    }
+
+    const startBindingKey = this.state.chatBindingKey;
+    const hCtx = await this.harvestCurrentContext(kind === "brain_init");
+    if (hCtx.isBypassMode && !manual) {
+      this.statusBanner = "闲聊/体检模式，后台引擎已自动静默旁路";
+      this.emit();
+      return false;
+    }
+
+    const baseFloor = Math.max(0, hCtx.lastFloor);
+    this.activeBrainFloor = baseFloor;
+    this.busyKind = "brain";
+    this.statusBanner = kind === "brain_init" ? "🧠 正在执行开卷编排…" : "🧠 正在执行宏观重编与续脉…";
+    this.emit();
+
+    const resolvedWakeReason =
+      wakeReason || (manual ? "玩家手动唤醒总编剧重编" : "");
+    const directivesSigSnapshot = computeDirectivesSig(this.state.directives);
+    const { systemPrompt, userPrompt } =
+      kind === "brain_init"
+        ? buildBrainInitPrompt(hCtx, this.state)
+        : buildBrainTickPrompt(hCtx, this.state, resolvedWakeReason);
+
+    const profile = this.apiSettings.brain;
+    const res = await callLlmApi({
+      profile,
+      systemPrompt,
+      userPrompt,
+      chatSessionId: this.state.chatSessionId,
+      expectJson: false,
+      fetchImpl: this.host.fetchImpl,
+      stGenerateRaw: this.host.generateRaw,
+    });
+
+    this.activeBrainFloor = null;
+    this.busyKind = "";
+    // Cross-chat race guard: if user switched chats/branches while Brain was running, drop stale result!
+    this.ensureActiveChatSynced();
+    if (this.state.chatBindingKey !== startBindingKey) {
+      this.emit();
+      return false;
+    }
+
+    this.state = recordApiUsage(
+      this.state,
+      "brain",
+      res.estPromptTokens,
+      res.estCompletionTokens
+    );
+
+    const userPreview =
+      userPrompt.length > 2800
+        ? `${userPrompt.slice(0, 1400)}\n\n... [中段省略 ${userPrompt.length - 2800} 字，总入参 ${userPrompt.length} 字] ...\n\n${userPrompt.slice(-1400)}`
+        : userPrompt;
+
+    const parsedPayload: BrainUpdatePayload | null = res.ok
+      ? parseBrainProseOutput(res.cleanText || res.rawText) ||
+        (res.parsedJson as BrainUpdatePayload | null)
+      : null;
+
+    if (!res.ok || !parsedPayload) {
+      this.statusBanner = `⚠️ 大脑调用失败：${res.error || "未能识别编剧手记分隔符或结构"}`;
+      this.pushDebugLog({
+        id: `DBG_${Date.now().toString(36)}`,
+        kind,
+        timestamp: Date.now(),
+        floor: baseFloor,
+        provider: profile.provider,
+        model: profile.model || profile.provider,
+        durationMs: res.durationMs,
+        ok: false,
+        error: res.error || "parse_failed",
+        estPromptTokens: res.estPromptTokens,
+        estCompletionTokens: res.estCompletionTokens,
+        systemPromptPreview: systemPrompt.slice(0, 1200),
+        userPromptPreview: userPreview,
+        rawResponsePreview:
+          res.rawText.length > 2600
+            ? `${res.rawText.slice(0, 1300)}\n\n... [中间省略 ${res.rawText.length - 2600} 字] ...\n\n${res.rawText.slice(-1300)}`
+            : res.rawText,
+        thinkingPreview: res.thinking.slice(0, 1200),
+      });
+      this.persistState();
+      this.emit();
+      return false;
+    }
+
+    const outcome = mergeBrainPayload(
+      this.state,
+      parsedPayload,
+      baseFloor,
+      kind === "brain_init",
+      directivesSigSnapshot
+    );
+    this.state = outcome.state;
+    this.state.micro.activatedWorldbookKeys = hCtx.activeWorldbookKeys;
+    this.state.micro.mvuSnapshot = hCtx.mvuSnapshot;
+    if (outcome.accepted) {
+      this.state = saveFloorCheckpoint(
+        this.state,
+        Math.max(0, hCtx.lastFloor),
+        hCtx.latestAssistantTurn?.swipeId || 0
+      );
+    }
+
+    this.statusBanner = outcome.accepted ? `✅ ${outcome.reason}` : `🛡️ ${outcome.reason}`;
+    this.pushDebugLog({
+      id: `DBG_${Date.now().toString(36)}`,
+      kind,
+      timestamp: Date.now(),
+      floor: baseFloor,
+      provider: profile.provider,
+      model: profile.model || profile.provider,
+      durationMs: res.durationMs,
+      ok: outcome.accepted,
+      error: outcome.accepted ? undefined : outcome.reason,
+      estPromptTokens: res.estPromptTokens,
+      estCompletionTokens: res.estCompletionTokens,
+      systemPromptPreview: systemPrompt.slice(0, 1200),
+      userPromptPreview: userPreview,
+      rawResponsePreview: res.rawText.slice(0, 12000),
+      thinkingPreview: res.thinking.slice(0, 4000),
+      parsedSummary: outcome.reason,
+    });
+
+    this.persistState();
+    this.syncBridgeToTavern(hCtx.hasExplicitDirectorNote);
+    this.emit();
+    return outcome.accepted;
+  }
+
+  /**
+   * Player Director's Pitch rejection intercom:
+   * - Records a 1-line summary into `rejectedDrafts` blacklist (prevents amnesia repeats)
+   * - Strips rejected draft prose (breaks LLM anchoring inertia)
+   * - Preserves `load_bearing` sparks the player is already engaging with
+   * - Immediately triggers a fresh Brain replan
+   */
+  public async rejectAndReplan(reason: string): Promise<boolean> {
+    this.ensureActiveChatSynced();
+    const hCtx = await this.harvestCurrentContext(false);
+    const floor = Math.max(0, hCtx.lastFloor);
+    this.state = recordRejectedDraft(this.state, reason, floor);
+    this.statusBanner = "🔄 已记入退回黑名单并剥离旧稿（保留承重墙），正在重编…";
+    this.persistState();
+    this.syncBridgeToTavern(hCtx.hasExplicitDirectorNote);
+    this.emit();
+    return this.runBrain(
+      this.state.macro.initialized ? "brain_tick" : "brain_init",
+      true,
+      `玩家打回旧草案重编：${reason}`
+    );
+  }
+
+  public async runMicroSync(manual = false): Promise<boolean> {
+    this.ensureActiveChatSynced();
+    if (!this.state.macro.initialized) {
+      if (manual) {
+        this.statusBanner = "尚未开卷解码，请先执行开卷解码";
+        this.emit();
+      }
+      return false;
+    }
+
+    const startBindingKey = this.state.chatBindingKey;
+    const hCtx = await this.harvestCurrentContext(false);
+    if (hCtx.isBypassMode && !manual) return false;
+    const latest = hCtx.latestAssistantTurn;
+    if (!latest) return false;
+
+    const sig = `${hCtx.chatBindingKey}::F${latest.floor}::S${latest.swipeId}::L${latest.rawLength}`;
+    if (!manual && sig === this.lastSyncedSignature) {
+      return false;
+    }
+
+    // Track shown sparks before sync checks them off
+    if (this.lastShownSparkIds.length > 0) {
+      this.state = incrementShownSparks(this.state, this.lastShownSparkIds);
+    }
+
+    const prevKeys = new Set(this.state.micro.activatedWorldbookKeys || []);
+    const hasNewWb = hCtx.activeWorldbookKeys.some((k) => !prevKeys.has(k));
+    this.state.micro.activatedWorldbookKeys = hCtx.activeWorldbookKeys;
+    this.state.micro.mvuSnapshot = hCtx.mvuSnapshot;
+
+    const wakeupOpts = {
+      isBlankOrMinimalCard: hCtx.isBlankOrMinimalCard,
+      assistantTurnCount: hCtx.assistantTurnCount,
+    };
+
+    const cb = checkCircuitBreaker(this.state, this.apiSettings.maxCallsPerMinute);
+    if (!cb.allowed && !manual) {
+      this.statusBanner = cb.reason;
+      this.emit();
+      return false;
+    }
+
+    this.lastSyncedSignature = sig;
+    this.busyKind = "sync";
+    this.statusBanner = "⚡ 正在快速核销本轮事实与火种…";
+    this.emit();
+
+    const { systemPrompt, userPrompt } = buildSyncPrompt(hCtx, this.state);
+    const profile = this.apiSettings.sync;
+    const res = await callLlmApi({
+      profile,
+      systemPrompt,
+      userPrompt,
+      chatSessionId: this.state.chatSessionId,
+      expectJson: true,
+      fetchImpl: this.host.fetchImpl,
+      stGenerateRaw: this.host.generateRaw,
+    });
+
+    this.busyKind = "";
+    this.ensureActiveChatSynced();
+    if (this.state.chatBindingKey !== startBindingKey) {
+      this.emit();
+      return false;
+    }
+
+    this.state = recordApiUsage(
+      this.state,
+      "sync",
+      res.estPromptTokens,
+      res.estCompletionTokens
+    );
+
+    if (res.ok && res.parsedJson) {
+      const applied = applySyncResult(
+        this.state,
+        res.parsedJson as SyncCheckResult,
+        latest.floor
+      );
+      this.state = saveFloorCheckpoint(applied.state, latest.floor, latest.swipeId);
+      const retiredNote =
+        applied.retiredColdIds.length > 0
+          ? `（自动撤下冷落火种 ${applied.retiredColdIds.length} 条）`
+          : "";
+      this.statusBanner = `✅ F${latest.floor} 核销完成${retiredNote}`;
+    } else {
+      // Graceful fallback: advance turn counter even if cheap sync fails
+      this.state.micro.lastSyncedFloor = latest.floor;
+      this.state.micro.turnsSinceBrain += 1;
+      this.statusBanner = `⚠️ 核销降级（${res.error || "解析失败"}），不影响正文继续`;
+    }
+
+    this.pushDebugLog({
+      id: `DBG_${Date.now().toString(36)}`,
+      kind: "sync",
+      timestamp: Date.now(),
+      floor: latest.floor,
+      provider: profile.provider,
+      model: profile.model || profile.provider,
+      durationMs: res.durationMs,
+      ok: res.ok,
+      error: res.error,
+      estPromptTokens: res.estPromptTokens,
+      estCompletionTokens: res.estCompletionTokens,
+      systemPromptPreview: systemPrompt.slice(0, 1000),
+      userPromptPreview: userPrompt.slice(0, 1400),
+      rawResponsePreview: res.rawText.slice(0, 4000),
+      thinkingPreview: res.thinking.slice(0, 2000),
+    });
+
+    this.persistState();
+    this.syncBridgeToTavern(false);
+    this.emit();
+
+    const wake = evaluateBrainWakeup(this.state, this.apiSettings, latest.floor, hasNewWb, wakeupOpts);
+    if (wake.shouldWake && wake.kind !== "none") {
+      void this.runBrain(wake.kind, false, wake.reason);
+    }
+    return res.ok;
+  }
+
+  public async sendWritersRoomMessage(question: string): Promise<void> {
+    this.ensureActiveChatSynced();
+    if (this.busyKind) return;
+    const clean = question.trim();
+    if (!clean) return;
+
+    const startBindingKey = this.state.chatBindingKey;
+    const startEpoch = this.writersRoomEpoch;
+    this.state.writersRoom.push({
+      id: `WR_U_${Date.now().toString(36)}`,
+      role: "user",
+      content: clean,
+      timestamp: Date.now(),
+    });
+    this.busyKind = "writers";
+    this.statusBanner = "💬 编剧圆桌思考中…";
+    this.emit();
+
+    const hCtx = await this.harvestCurrentContext(true);
+    const { systemPrompt, userPrompt } = buildWritersRoomPrompt(hCtx, this.state, clean);
+    const profile = this.apiSettings.brain;
+
+    const res = await callLlmApi({
+      profile,
+      systemPrompt,
+      userPrompt,
+      chatSessionId: this.state.chatSessionId,
+      expectJson: false,
+      fetchImpl: this.host.fetchImpl,
+      stGenerateRaw: this.host.generateRaw,
+    });
+
+    if (this.busyKind === "writers") this.busyKind = "";
+    this.ensureActiveChatSynced();
+    if (this.state.chatBindingKey !== startBindingKey || this.writersRoomEpoch !== startEpoch) {
+      this.emit();
+      return;
+    }
+
+    this.state = recordApiUsage(
+      this.state,
+      "writers_room",
+      res.estPromptTokens,
+      res.estCompletionTokens
+    );
+
+    if (res.ok) {
+      const proposals: Array<{ id: string; text: string; adopted?: boolean }> = [];
+      const bodyLines: string[] = [];
+      for (const line of res.cleanText.split("\n")) {
+        const m = line.match(/^\s*\[PROPOSAL\]\s*(.+)$/i);
+        if (m && m[1]) {
+          proposals.push({
+            id: `PROP_${Date.now().toString(36)}_${proposals.length + 1}`,
+            text: m[1].trim(),
+          });
+        } else {
+          bodyLines.push(line);
+        }
+      }
+      this.state.writersRoom.push({
+        id: `WR_A_${Date.now().toString(36)}`,
+        role: "assistant",
+        content: bodyLines.join("\n").trim() || res.cleanText,
+        thinking: res.thinking,
+        proposals,
+        timestamp: Date.now(),
+      });
+      if (this.state.writersRoom.length > SLOT_CAPS.MAX_WRITERS_MESSAGES) {
+        this.state.writersRoom = this.state.writersRoom.slice(-SLOT_CAPS.MAX_WRITERS_MESSAGES);
+      }
+      this.statusBanner = "💬 圆桌回复已送达";
+    } else {
+      this.state.writersRoom.push({
+        id: `WR_E_${Date.now().toString(36)}`,
+        role: "assistant",
+        content: `调用失败：${res.error || "请检查大脑 API 配置"}`,
+        timestamp: Date.now(),
+      });
+      this.statusBanner = `⚠️ 圆桌调用失败`;
+    }
+
+    this.pushDebugLog({
+      id: `DBG_${Date.now().toString(36)}`,
+      kind: "writers_room",
+      timestamp: Date.now(),
+      floor: Math.max(0, hCtx.lastFloor),
+      provider: profile.provider,
+      model: profile.model || profile.provider,
+      durationMs: res.durationMs,
+      ok: res.ok,
+      error: res.error,
+      estPromptTokens: res.estPromptTokens,
+      estCompletionTokens: res.estCompletionTokens,
+      systemPromptPreview: systemPrompt.slice(0, 1000),
+      userPromptPreview:
+        userPrompt.length > 2400
+          ? `${userPrompt.slice(0, 1000)}\n\n... [中段省略 ${userPrompt.length - 2400} 字，总入参 ${userPrompt.length} 字] ...\n\n${userPrompt.slice(-1400)}`
+          : userPrompt,
+      rawResponsePreview: res.rawText.slice(0, 6000),
+      thinkingPreview: res.thinking.slice(0, 2000),
+    });
+
+    this.persistState();
+    this.emit();
+  }
+
+  public adoptWritersProposal(msgId: string, propId: string): void {
+    const msg = this.state.writersRoom.find((m) => m.id === msgId);
+    const prop = msg?.proposals?.find((p) => p.id === propId);
+    if (!prop || prop.adopted) return;
+    prop.adopted = true;
+    this.addDirective(prop.text);
+    this.statusBanner = `✅ 已采纳到玩家钉板：${prop.text.slice(0, 24)}`;
+    this.emit();
+  }
+
+  public retractLastWritersTurn(): string | null {
+    const beforeKey = this.state.chatBindingKey;
+    this.ensureActiveChatSynced();
+    if (beforeKey && this.state.chatBindingKey !== beforeKey) return null;
+    if (this.busyKind || this.state.writersRoom.length === 0) return null;
+    const last = this.state.writersRoom[this.state.writersRoom.length - 1];
+    let restoredText = "";
+    if (last.role === "user") {
+      this.state.writersRoom.pop();
+      restoredText = last.content;
+      this.statusBanner = "已撤回上一条提问";
+    } else {
+      this.state.writersRoom.pop();
+      const prev = this.state.writersRoom[this.state.writersRoom.length - 1];
+      if (prev && prev.role === "user") {
+        this.state.writersRoom.pop();
+        restoredText = prev.content;
+      }
+      this.statusBanner = "已撤回上一轮问答";
+    }
+    this.persistState();
+    this.emit();
+    return restoredText;
+  }
+
+  public async regenerateLastWritersReply(): Promise<void> {
+    const beforeKey = this.state.chatBindingKey;
+    this.ensureActiveChatSynced();
+    if (beforeKey && this.state.chatBindingKey !== beforeKey) return;
+    if (this.busyKind || this.state.writersRoom.length === 0) return;
+    const last = this.state.writersRoom[this.state.writersRoom.length - 1];
+    let question = "";
+    if (last.role === "user") {
+      question = last.content;
+      this.state.writersRoom.pop();
+    } else {
+      const prev = this.state.writersRoom[this.state.writersRoom.length - 2];
+      if (!prev || prev.role !== "user") return;
+      question = prev.content;
+      this.state.writersRoom.splice(this.state.writersRoom.length - 2, 2);
+    }
+    if (!question.trim()) return;
+    this.persistState();
+    await this.sendWritersRoomMessage(question);
+  }
+
+  public get isDisposed(): boolean {
+    return this.disposed;
+  }
+
+  public destroy(): void {
+    if (this.disposed) return;
+    this.disposed = true;
+    if (this.swipeDebounceTimer) {
+      clearTimeout(this.swipeDebounceTimer);
+      this.swipeDebounceTimer = null;
+    }
+    const evOff = this.host.eventOff;
+    for (const { event, fn } of this.boundEvents) {
+      try {
+        evOff?.(event, fn);
+      } catch {
+        // ignore host eventOff errors
+      }
+    }
+    this.boundEvents = [];
+    this.listeners.clear();
+  }
+
+  private registerEvent(event: string, fn: (...args: any[]) => void): void {
+    const evOn = this.host.eventOn;
+    if (!evOn || !event) return;
+    const guarded = (...args: any[]) => {
+      if (this.disposed) return;
+      return fn(...args);
+    };
+    evOn(event, guarded);
+    this.boundEvents.push({ event, fn: guarded });
+  }
+
+  public bindTavernEvents(): void {
+    const tEv = this.host.tavernEvents || {};
+    if (!this.host.eventOn) return;
+
+    const onChatSwitch = () => {
+      this.worldbookCacheKey = "";
+      this.worldbookCacheEntries = [];
+      this.syncApiSettingsFromServer();
+      this.loadStateFromChat();
+    };
+    const settingsSyncEvents = Array.from(
+      new Set(
+        [
+          tEv.APP_READY || "app_ready",
+          "app_ready",
+          tEv.SETTINGS_UPDATED || "settings_updated",
+          "settings_updated",
+        ].filter(Boolean)
+      )
+    );
+    for (const evName of settingsSyncEvents) {
+      this.registerEvent(evName, () => {
+        this.syncApiSettingsFromServer();
+      });
+    }
+    const chatSwitchEvents = Array.from(
+      new Set(
+        [
+          tEv.CHAT_CHANGED || "chat_id_changed",
+          "chat_id_changed",
+          "chat_changed",
+          tEv.CHAT_CREATED || "chat_created",
+        ].filter(Boolean)
+      )
+    );
+    for (const evName of chatSwitchEvents) {
+      this.registerEvent(evName, onChatSwitch);
+    }
+
+    this.registerEvent(
+      tEv.GENERATION_STARTED || "generation_started",
+      async (genType: unknown, _opts: unknown, dryRun: unknown) => {
+        const genStr = typeof genType === "string" ? genType.toLowerCase() : "";
+        if (dryRun || genStr === "quiet" || genStr === "impersonate") return;
+        this.ensureActiveChatSynced();
+        const hCtx = await this.harvestCurrentContext(false);
+        if (this.disposed) return;
+        // Reconcile if user deleted floors outside MESSAGE_DELETED
+        if (this.state.micro.lastSyncedFloor > hCtx.lastFloor || this.state.macro.lastBrainFloor > hCtx.lastFloor) {
+          const asst = hCtx.latestAssistantTurn;
+          const rb = rollbackToFloor(
+            this.state,
+            hCtx.lastFloor,
+            asst && asst.floor <= hCtx.lastFloor ? asst.swipeId : undefined,
+            asst && asst.floor <= hCtx.lastFloor ? asst.floor : undefined
+          );
+          if (rb.rolledBack) {
+            this.state = rb.state;
+            this.persistState();
+          }
+        }
+        this.syncBridgeToTavern(hCtx.hasExplicitDirectorNote);
+        this.emit();
+      }
+    );
+
+    this.registerEvent(tEv.MESSAGE_RECEIVED || "message_received", async () => {
+      this.ensureActiveChatSynced();
+      if (!this.state.enabled) return;
+      const hCtx = await this.harvestCurrentContext(false);
+      if (this.disposed || hCtx.isBypassMode || !hCtx.latestAssistantTurn) return;
+
+      // Turn 0 & Blank-Card 1~2 turn protection
+      if (!this.state.macro.initialized) {
+        const wake = evaluateBrainWakeup(
+          this.state,
+          this.apiSettings,
+          hCtx.latestAssistantTurn.floor,
+          false,
+          {
+            isBlankOrMinimalCard: hCtx.isBlankOrMinimalCard,
+            assistantTurnCount: hCtx.assistantTurnCount,
+          }
+        );
+        if (wake.shouldWake && wake.kind === "brain_init") {
+          const initDelayMs = this.apiSettings.brain.provider === "st_fallback" ? 1200 : 750;
+          if (this.swipeDebounceTimer) clearTimeout(this.swipeDebounceTimer);
+          this.swipeDebounceTimer = setTimeout(() => {
+            if (this.disposed) return;
+            void this.runBrain("brain_init", false);
+          }, initDelayMs);
+        } else if (wake.reason) {
+          this.statusBanner = wake.reason;
+          this.emit();
+        }
+        return;
+      }
+
+      // Non-blocking post-turn sync (debounced to let ST release generation lock / settle DOM)
+      const syncDelayMs = this.apiSettings.sync.provider === "st_fallback" ? 1100 : 450;
+      if (this.swipeDebounceTimer) clearTimeout(this.swipeDebounceTimer);
+      this.swipeDebounceTimer = setTimeout(() => {
+        if (this.disposed) return;
+        void this.runMicroSync(false);
+      }, syncDelayMs);
+    });
+
+    this.registerEvent(tEv.MESSAGE_SWIPED || "message_swiped", async (msgIdx: unknown) => {
+      if (this.swipeDebounceTimer) clearTimeout(this.swipeDebounceTimer);
+      this.ensureActiveChatSynced();
+      const hCtx = await this.harvestCurrentContext(false);
+      if (this.disposed) return;
+      const targetFloor = typeof msgIdx === "number" && msgIdx >= 0 ? msgIdx : hCtx.lastFloor;
+      const liveChat = this.host.getSTContext()?.chat;
+      const targetMsg =
+        Array.isArray(liveChat) && targetFloor >= 0 && targetFloor < liveChat.length
+          ? (liveChat[targetFloor] as RawChatMessage | undefined)
+          : null;
+      const swipeId =
+        typeof targetMsg?.swipe_id === "number"
+          ? targetMsg.swipe_id
+          : hCtx.latestAssistantTurn?.swipeId ?? 0;
+      const rb = rollbackToFloor(this.state, targetFloor, swipeId, targetFloor);
+      if (rb.rolledBack) {
+        this.state = rb.state;
+        this.lastSyncedSignature = "";
+        this.persistState();
+      }
+      this.syncBridgeToTavern(false);
+      this.emit();
+    });
+
+    this.registerEvent(tEv.MESSAGE_DELETED || "message_deleted", async () => {
+      if (this.swipeDebounceTimer) clearTimeout(this.swipeDebounceTimer);
+      this.ensureActiveChatSynced();
+      const hCtx = await this.harvestCurrentContext(false);
+      if (this.disposed) return;
+      const asst = hCtx.latestAssistantTurn;
+      const rb = rollbackToFloor(
+        this.state,
+        hCtx.lastFloor,
+        asst && asst.floor <= hCtx.lastFloor ? asst.swipeId : undefined,
+        asst && asst.floor <= hCtx.lastFloor ? asst.floor : undefined
+      );
+      if (rb.rolledBack) {
+        this.state = rb.state;
+        this.lastSyncedSignature = "";
+        this.persistState();
+      }
+      this.syncBridgeToTavern(false);
+      this.emit();
+    });
+  }
+}

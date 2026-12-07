@@ -1,0 +1,434 @@
+export type ApiProvider = "openai" | "anthropic" | "gemini" | "st_fallback";
+
+export type ProxyTransportMode = "auto" | "proxy" | "direct";
+
+export type AntiRefusalMode = "tool_armor" | "off";
+
+export type BrainTriggerMode = "auto" | "manual" | "paused";
+
+export type TidalPhase = "seeding" | "rising" | "peak" | "aftermath";
+
+export type TensionLevel = "calm" | "friction" | "peak";
+
+export type SparkUrgency = "casual" | "brewing" | "ready";
+
+export type SeedStage = "latent" | "planted" | "brewing" | "anchored" | "retired";
+
+export type DramaCeiling = "cozy" | "moderate" | "high_stakes";
+
+export type PartnerWakeSignal = "no" | "soft" | "urgent";
+
+export type D0ActionMode = "auto" | "keep_blank" | "pick";
+
+export type SparkEngagement = "load_bearing" | "neutral" | "cold";
+
+export type IsolationAxis = "spatial" | "timeline";
+
+export interface ApiProfile {
+  provider: ApiProvider;
+  proxyMode?: ProxyTransportMode;
+  antiRefusalMode?: AntiRefusalMode;
+  baseUrl: string;
+  apiKey: string;
+  model: string;
+  customHeaders: string;
+  temperature: number;
+  maxTokens: number;
+}
+
+export interface ApiSettings {
+  brain: ApiProfile;
+  sync: ApiProfile;
+  brainTriggerMode: BrainTriggerMode;
+  brainCooldownTurns: number;
+  maxCallsPerMinute: number;
+  brainContextTokenBudget: number;
+  /** Prompt injection depth in chat stream (default 0 = @D0, configurable 0/1/2 for preset compatibility). */
+  injectDepth?: 0 | 1 | 2;
+  /** Prompt injection role (default "system", switchable to "user" for strict alternating proxies). */
+  injectRole?: "system" | "user";
+  /** Optional comma-separated custom prose wrapper tag names (e.g. "story, content"). */
+  customProseTags?: string;
+  /** Optional comma-separated extra tag names to strip from prose (e.g. "statusbar, mem"). */
+  customStripTags?: string;
+  /** Last modified epoch ms for newest-wins cross-device sync between localStorage and server settings.json. */
+  updatedAt?: number;
+}
+
+export interface GenreDNA {
+  primaryAxis: string;
+  secondaryAxis: string;
+  dramaCeiling: DramaCeiling;
+  toneGuardrail: string;
+  loreRichness: "sparse" | "medium" | "dense";
+}
+
+export interface ArcWave {
+  volumeNumber: number;
+  volumeTitle: string;
+  dramaticQuestion: string;
+  tidalPhase: TidalPhase;
+  readinessNotes: string;
+  nextHorizonHint: string;
+  nonSpoilerGuard: string;
+}
+
+export interface StoryThread {
+  id: string;
+  axis: "A" | "B";
+  title: string;
+  status: "active" | "dormant" | "resolved";
+  summary: string;
+  nextShift: string;
+}
+
+export interface CharacterArc {
+  id: string;
+  name: string;
+  armor: string;
+  fracture: string;
+  shiftEvidence: string;
+  nextCatalyst: string;
+}
+
+export interface ForeshadowSeed {
+  id: string;
+  stage: SeedStage;
+  onstage_spark: string;
+  trigger_hint: string;
+  secret_truth: string;
+  plantedFloor: number | null;
+  lastEchoFloor: number | null;
+}
+
+export interface WorldClock {
+  id: string;
+  title: string;
+  progress: number;
+  maxSteps: number;
+  onstage_sign: string;
+  trigger_hint: string;
+  secret_consequence: string;
+  status: "ticking" | "ready" | "resolved";
+}
+
+export interface SparkItem {
+  id: string;
+  sourceType: "thread" | "seed" | "clock" | "arc" | "daily";
+  sourceId: string;
+  urgency: SparkUrgency;
+  onstage_spark: string;
+  trigger_hint: string;
+  /** Optional in-scene character attitude/motivation pointer (What, never acting instructions How). */
+  characterStance?: string;
+  /** Load-bearing wall (player engaged) vs neutral vs cold (scrap metal). */
+  engagement?: SparkEngagement;
+  /** Consecutive turns player actively pushed on this spark/direction (requires >=2 for real bite). */
+  engagedTurns?: number;
+  /** Suspended by Partner because an unintended backstage leak was spotted (never rewritten). */
+  blockedLeak?: boolean;
+  shownCount: number;
+  status: "available" | "consumed" | "cold";
+  createdFloor: number;
+}
+
+export interface ColdMilestone {
+  id: string;
+  volume: number;
+  floor: number;
+  inscription: string;
+}
+
+export interface RejectedDraftRecord {
+  summary: string;
+  reason: string;
+  floor: number;
+  timestamp: number;
+}
+
+export interface ImprovSeedItem {
+  floor: number;
+  detail: string;
+}
+
+export interface MacroBoard {
+  initialized: boolean;
+  initializedAtFloor: number;
+  lastBrainFloor: number;
+  genreDNA: GenreDNA;
+  arcWave: ArcWave;
+  coldMilestones: ColdMilestone[];
+  threads: StoryThread[];
+  characterArcs: CharacterArc[];
+  seeds: ForeshadowSeed[];
+  clocks: WorldClock[];
+  sparks: SparkItem[];
+  pacingNote: string;
+  /** Spoiler-free 1-sentence Director's Pitch shown to player by default. */
+  directorPitch: string;
+  /** Current onstage field pressure / atmosphere (verbatim from Brain, spoiler-free). */
+  onstageDirection: string;
+  /** Isolated backstage vault (spatial secrets OR timeline next-beat twists; NEVER enters @D0). */
+  backstageVault: string;
+  /** Brain's full lossless freeform screenwriter notebook (for player inspection & self-review). */
+  latestBrainNotes: string;
+  /** Isolation mode: spatial (surface vs truth) or timeline (this beat vs next twist). */
+  isolationAxis: IsolationAxis;
+  /** 1-line rejected draft blacklist summaries (prevents both anchoring inertia & amnesia repeats). */
+  rejectedDrafts: RejectedDraftRecord[];
+  /** True right after a player rejects a draft until the next non-noop Brain run merges, even if earlier backstageVault was preserved. */
+  pendingRejectedReplan?: boolean;
+  /** Sorted signature of enabled player directives that were active during the latest Brain run. */
+  appliedDirectivesSig?: string;
+}
+
+export interface PlayerDirective {
+  id: string;
+  text: string;
+  enabled: boolean;
+  createdAt: number;
+}
+
+export interface TensionSample {
+  floor: number;
+  level: TensionLevel;
+}
+
+export interface MicroLedger {
+  lastSyncedFloor: number;
+  lastSummaryFloor: number;
+  turnsSinceBrain: number;
+  inWorldTimeAnchor: string;
+  mvuSnapshot: string;
+  tensionHistory: TensionSample[];
+  recentFacts: Array<{ floor: number; fact: string }>;
+  pendingTopologyChange: boolean;
+  topologyChangeReason: string;
+  activatedWorldbookKeys: string[];
+  /** Partner's latest floor report handed up to the Brain. */
+  partnerFieldNote: string;
+  /** Live improvised details spotted in recent prose (potential future boomerangs). */
+  improvSeeds: ImprovSeedItem[];
+  /** Consecutive turns where prose repeated actions/dialogue with zero state shift (never judges by player msg length!). */
+  proseLoopStreak: number;
+  /** Consecutive turns where player actively pushed a new/off-plan direction (requires >=2 for real bite/drift). */
+  topicShiftStreak: number;
+  lastPartnerWakeDecision: PartnerWakeSignal;
+  lastPartnerWakeReason: string;
+  /** Partner's @D0 routing for the next turn: keep blank, pick exact spark ID, or auto. */
+  nextD0Action: D0ActionMode;
+  nextD0PickId: string;
+  nextD0Reason: string;
+}
+
+export interface FloorCheckpoint {
+  floor: number;
+  swipeId: number;
+  savedAt: number;
+  macro: MacroBoard;
+  micro: MicroLedger;
+}
+
+export interface UsageStats {
+  brainCalls: number;
+  syncCalls: number;
+  writersRoomCalls: number;
+  estimatedPromptTokens: number;
+  estimatedCompletionTokens: number;
+  recentCallTimestamps: number[];
+}
+
+export interface DebugRunRecord {
+  id: string;
+  kind: "brain_init" | "brain_tick" | "sync" | "writers_room";
+  timestamp: number;
+  floor: number;
+  provider: ApiProvider;
+  model: string;
+  durationMs: number;
+  ok: boolean;
+  error?: string;
+  estPromptTokens: number;
+  estCompletionTokens: number;
+  systemPromptPreview: string;
+  userPromptPreview: string;
+  rawResponsePreview: string;
+  thinkingPreview?: string;
+  parsedSummary?: string;
+}
+
+export interface WritersRoomMessage {
+  id: string;
+  role: "user" | "assistant";
+  content: string;
+  thinking?: string;
+  proposals?: Array<{ id: string; text: string; adopted?: boolean }>;
+  timestamp: number;
+}
+
+export interface NdeV5State {
+  version: "5.0";
+  enabled: boolean;
+  chatBindingKey: string;
+  chatSessionId: string;
+  updatedAt?: number;
+  macro: MacroBoard;
+  micro: MicroLedger;
+  directives: PlayerDirective[];
+  checkpoints: FloorCheckpoint[];
+  writersRoom: WritersRoomMessage[];
+  usage: UsageStats;
+  debugLogs: DebugRunRecord[];
+}
+
+export interface HarvestedTurn {
+  floor: number;
+  role: "user" | "assistant";
+  summary: string;
+  proseExcerpt: string;
+  rawLength: number;
+  swipeId: number;
+}
+
+export interface WorldbookEntryLike {
+  name?: string;
+  comment?: string;
+  content?: string;
+  enabled?: boolean;
+  disable?: boolean;
+  strategy?: { type?: string; keys?: string[] };
+  keys?: string[];
+  key?: string[];
+  constant?: boolean;
+  __ndeBookSource?: "char" | "chat" | "global";
+}
+
+export interface HarvestBudgetAllocation {
+  totalChars: number;
+  charBioChars: number;
+  worldbookChars: number;
+  mvuChars: number;
+  historicalSummariesChars: number;
+  recentTurnLimit: number;
+  assistantProseChars: number;
+  userProseChars: number;
+}
+
+export interface HarvestedContext {
+  chatId: string;
+  charName: string;
+  charHash: string;
+  userName: string;
+  chatBindingKey: string;
+  totalFloors: number;
+  lastFloor: number;
+  lastIsUser: boolean;
+  latestUserText: string;
+  hasExplicitDirectorNote: boolean;
+  isBypassMode: boolean;
+  charCardBio: string;
+  activeWorldbookLore: string;
+  activeWorldbookKeys: string[];
+  /** Compact catalog (title + trigger keys) of remaining valid unactivated worldbook entries. */
+  worldbookCatalogText?: string;
+  worldbookCatalogCount?: number;
+  rawWorldbookEntries?: WorldbookEntryLike[];
+  recentScanText?: string;
+  budgets?: HarvestBudgetAllocation;
+  mvuSnapshot: string;
+  /** Chat floor index where MVU variables were harvested (null when from chatMetadata/local fallback). */
+  mvuSourceFloor?: number | null;
+  historicalSummaries: Array<{ floor: number; summary: string }>;
+  recentTurns: HarvestedTurn[];
+  latestAssistantTurn: HarvestedTurn | null;
+  /** Total non-system assistant messages in chat (used for blank-card 1~2 turn breathing room). */
+  assistantTurnCount: number;
+  /** True when card has no bio and negligible worldbook lore (blank/minimal card cold start). */
+  isBlankOrMinimalCard: boolean;
+}
+
+export interface SyncCheckResult {
+  consumed_spark_ids: string[];
+  /** Sparks the player actively engaged with (load-bearing walls). */
+  engaged_spark_ids?: string[];
+  /** Sparks explicitly ignored/passed over or invalidated by scene switch (scrap metal). */
+  cold_spark_ids?: string[];
+  /** Optional legacy leak-suspension array (kept for backward compatibility). */
+  leaked_spark_ids?: string[];
+  planted_seed_ids?: string[];
+  echoed_seed_ids?: string[];
+  anchored_seed_ids?: string[];
+  clock_ticks?: Array<{ id: string; delta: number }>;
+  intensity: TensionLevel;
+  in_world_time?: string;
+  fact_line: string;
+  /** Fresh improvised detail/object/lie/NPC spotted in recent prose worth turning into a future hook. */
+  improv_seed?: string;
+  /** True ONLY when recent assistant prose repeated gestures/dialogue with zero state movement. */
+  prose_stagnant?: boolean;
+  /** True when player actively pushed into a new branch/direction not covered by current plan. */
+  player_shift_active?: boolean;
+  /** Optional legacy topology boolean (now unified into wake_brain === "urgent"). */
+  major_topology_change?: boolean;
+  topology_reason?: string;
+  wake_brain?: PartnerWakeSignal;
+  wake_reason?: string;
+  brief_for_brain?: string;
+  d0_action?: D0ActionMode;
+  d0_pick_id?: string;
+  d0_reason?: string;
+}
+
+export interface BrainUpdatePayload {
+  noop?: boolean;
+  noop_reason?: string;
+  director_pitch?: string;
+  onstage_direction?: string;
+  backstage_vault?: string;
+  brain_notes?: string;
+  isolation_axis?: IsolationAxis;
+  genre_dna?: Partial<GenreDNA>;
+  arc_wave?: Partial<ArcWave>;
+  /** True ONLY when the Brain explicitly declares a new volume/act (`新卷：...`), never on casual title edits. */
+  advance_volume?: boolean;
+  pacing_note?: string;
+  new_milestones?: Array<{ inscription: string }>;
+  threads?: StoryThread[];
+  character_arcs?: CharacterArc[];
+  seeds?: ForeshadowSeed[];
+  clocks?: WorldClock[];
+  sparks?: Array<{
+    id?: string;
+    /** Optional existing load-bearing spark ID that this deepened spark replaces in-place (`[续写:SP_X_Y]`). */
+    continues_spark_id?: string;
+    sourceType?: SparkItem["sourceType"];
+    sourceId?: string;
+    urgency?: SparkUrgency;
+    onstage_spark: string;
+    trigger_hint: string;
+    character_stance?: string;
+  }>;
+}
+
+export interface BridgePayload {
+  version: "5.0";
+  enabled: boolean;
+  chatBindingKey: string;
+  d0: string;
+  updatedAt: number;
+}
+
+export type UiThemeId = "obsidian" | "velvet" | "slate" | "parchment";
+
+export interface UiConfig {
+  dockMode: "qr" | "edge" | "native";
+  edgeSide: "right" | "left";
+  edgeTop: number;
+  panelLeft: number | null;
+  panelTop: number | null;
+  panelOpen: boolean;
+  activeTab: "play" | "board" | "writers" | "lab";
+  theme?: UiThemeId;
+  d0ViewMode?: "readable" | "raw";
+  settingsSection?: "appearance" | "models" | "cadence" | "telemetry";
+}

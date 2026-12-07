@@ -1,0 +1,4510 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import {
+  applySyncResult,
+  buildDiagnosticReportMarkdown,
+  buildSlimBackupState,
+  checkCircuitBreaker,
+  computeDirectivesSig,
+  createDefaultApiSettings,
+  createDefaultState,
+  deriveChatSessionId,
+  enforceSlotCaps,
+  evaluateBrainWakeup,
+  incrementShownSparks,
+  mergeBrainPayload,
+  reconcileLoadedChatState,
+  recordApiUsage,
+  recordRejectedDraft,
+  rollbackToFloor,
+  saveFloorCheckpoint,
+  SLOT_CAPS,
+} from "./state";
+import {
+  compileAdvisoryCompass,
+  createScopedBridgePayload,
+  resolveScopedBridgeD0,
+} from "./firewall";
+import {
+  buildAnthropicEndpoint,
+  buildGeminiEndpoint,
+  buildGeminiModelsEndpoint,
+  buildOpenAiEndpoint,
+  buildOpenAiModelsEndpoint,
+  buildProviderRequestBody,
+  buildProxyUrl,
+  callLlmApi,
+  diagnoseFetchError,
+  fetchAvailableModels,
+  isHtmlResponse,
+  loadLocalApiSettings,
+  mergeApiSettings,
+  NDE_ARMOR_TOOL_NAME,
+  parseBrainProseOutput,
+  parseCustomHeaders,
+  parseProviderResponseText,
+  parseRobustJson,
+  resetTransportCachesForTest,
+  saveLocalApiSettings,
+  splitThinkingAndBody,
+} from "./llm";
+import {
+  computeHarvestBudgets,
+  extractGameProse,
+  formatMvuSnapshot,
+  harvestContext,
+  parseTagList,
+  sanitizeMvuVariables,
+  selectActiveWorldbookLore,
+  selectWritersRoomWorldbookFunnel,
+  stripSillyTavernComments,
+} from "./harvester";
+import { buildBrainInitPrompt, buildBrainTickPrompt, buildSyncPrompt, buildWritersRoomPrompt } from "./prompts";
+import { EXTENSION_SETTINGS_KEY, METADATA_STATE_KEY, NdeV5Orchestrator } from "./orchestrator";
+import { isIOSUserAgent } from "./ui";
+
+test("Firewall physically isolates secret_truth and caps sparks to max 2", () => {
+  const st = createDefaultState("chatA::abc");
+  st.macro.initialized = true;
+  st.macro.arcWave = {
+    volumeNumber: 1,
+    volumeTitle: "雨夜试探",
+    dramaticQuestion: "她能否第一次卸下防备",
+    tidalPhase: "rising",
+    readinessNotes: "",
+    nextHorizonHint: "",
+    nonSpoilerGuard: "切勿本轮提前揭晓幕后真凶身份",
+  };
+  st.macro.seeds = [
+    {
+      id: "S1",
+      stage: "latent",
+      onstage_spark: "她袖口沾了一点城西特有的紫泥",
+      trigger_hint: "近距离递茶时",
+      secret_truth: "SUPER_SECRET_TRAITOR_IDENTITY_XYZ",
+      plantedFloor: null,
+      lastEchoFloor: null,
+    },
+  ];
+  st.macro.clocks = [
+    {
+      id: "K1",
+      title: "信使上门",
+      progress: 3,
+      maxSteps: 3,
+      onstage_sign: "院门外传来轻叩声，似是送信的小厮",
+      trigger_hint: "非私密深聊时",
+      secret_consequence: "SECRET_ASSASSINATION_ORDER_999",
+      status: "ready",
+    },
+  ];
+  st.macro.sparks = [
+    {
+      id: "SP1",
+      sourceType: "seed",
+      sourceId: "S1",
+      urgency: "brewing",
+      onstage_spark: "她袖口沾了一点城西特有的紫泥",
+      trigger_hint: "近距离递茶时",
+      shownCount: 2,
+      status: "available",
+      createdFloor: 2,
+    },
+    {
+      id: "SP2",
+      sourceType: "arc",
+      sourceId: "C1",
+      urgency: "brewing",
+      onstage_spark: "她下意识把茶盏推远半寸",
+      trigger_hint: "谈及旧事时",
+      shownCount: 0,
+      status: "available",
+      createdFloor: 2,
+    },
+    {
+      id: "SP3",
+      sourceType: "daily",
+      sourceId: "",
+      urgency: "casual",
+      onstage_spark: "檐角滴水敲在青石板上",
+      trigger_hint: "对话冷场时",
+      shownCount: 0,
+      status: "available",
+      createdFloor: 2,
+    },
+  ];
+
+  const compiled = compileAdvisoryCompass(st, { hasExplicitDirectorNote: true });
+  assert.equal(compiled.selectedSparkIds.length, 2);
+  assert.ok(compiled.d0Text.includes("0条采用完全正常"));
+  assert.ok(compiled.d0Text.includes("玩家本轮显式指令最高优先"));
+  assert.ok(compiled.d0Text.includes("已悬置2轮"));
+  assert.ok(!compiled.d0Text.includes("SUPER_SECRET_TRAITOR_IDENTITY_XYZ"));
+  assert.ok(!compiled.d0Text.includes("SECRET_ASSASSINATION_ORDER_999"));
+});
+
+test("Scoped Bridge strictly blocks cross-character / cross-chat contamination", () => {
+  const stA = createDefaultState("chatA::charA");
+  const payload = createScopedBridgePayload(stA, "<director_guidance>CharA</director_guidance>");
+  assert.equal(resolveScopedBridgeD0(payload, "chatA::charA"), "<director_guidance>CharA</director_guidance>");
+  assert.equal(resolveScopedBridgeD0(payload, "chatB::charB"), "");
+  assert.equal(resolveScopedBridgeD0(payload, ""), "");
+});
+
+test("Cheap sync prompt NEVER leaks secret_truth and marks consumed/cold sparks cleanly", () => {
+  let st = createDefaultState("chat1::c1");
+  st.macro.initialized = true;
+  st.macro.seeds = [
+    {
+      id: "S1",
+      stage: "latent",
+      onstage_spark: "袖口紫泥",
+      trigger_hint: "递茶时",
+      secret_truth: "TOP_SECRET_DO_NOT_GIVE_TO_SYNC_MODEL",
+      plantedFloor: null,
+      lastEchoFloor: null,
+    },
+  ];
+  st.macro.sparks = [
+    {
+      id: "SP1",
+      sourceType: "seed",
+      sourceId: "S1",
+      urgency: "casual",
+      onstage_spark: "袖口紫泥",
+      trigger_hint: "递茶时",
+      shownCount: 0,
+      status: "available",
+      createdFloor: 2,
+    },
+    {
+      id: "SP_OLD",
+      sourceType: "daily",
+      sourceId: "",
+      urgency: "casual",
+      onstage_spark: "老旧无人理会的火种",
+      trigger_hint: "冷场时",
+      shownCount: 3,
+      status: "available",
+      createdFloor: 1,
+    },
+  ];
+  st.macro.clocks = [
+    {
+      id: "K1",
+      title: "信使来访",
+      progress: 1,
+      maxSteps: 2,
+      onstage_sign: "门外叩门",
+      trigger_hint: "空闲时",
+      secret_consequence: "SECRET_CLOCK_END",
+      status: "ticking",
+    },
+  ];
+
+  const hCtx = harvestContext({
+    chatId: "chat1",
+    charName: "顾雪鸢",
+    userName: "韩九野",
+    chat: [
+      { is_user: false, mes: "开场白" },
+      { is_user: true, mes: "我接过茶杯，瞥见她袖口一抹紫泥。" },
+      {
+        is_user: false,
+        mes: "<game>她不动声色收回手腕。</game><summary>辰时二刻，竹林厅堂，玩家注意到她袖口紫泥。</summary>",
+      },
+    ],
+  });
+
+  const prompt = buildSyncPrompt(hCtx, st);
+  assert.ok(!prompt.userPrompt.includes("TOP_SECRET_DO_NOT_GIVE_TO_SYNC_MODEL"));
+  assert.ok(!prompt.userPrompt.includes("SECRET_CLOCK_END"));
+
+  // Increment shown on SP_OLD so it hits threshold 4
+  st = incrementShownSparks(st, ["SP_OLD"]);
+  const { state: next, retiredColdIds } = applySyncResult(
+    st,
+    {
+      consumed_spark_ids: ["SP1"],
+      planted_seed_ids: ["S1"],
+      echoed_seed_ids: [],
+      anchored_seed_ids: [],
+      clock_ticks: [{ id: "K1", delta: 1 }],
+      intensity: "friction",
+      in_world_time: "辰时二刻",
+      fact_line: "玩家注意到她袖口紫泥",
+      major_topology_change: false,
+      topology_reason: "",
+    },
+    2
+  );
+
+  assert.equal(next.macro.seeds[0].stage, "planted");
+  assert.equal(next.macro.seeds[0].plantedFloor, 2);
+  assert.equal(next.macro.clocks[0].status, "ready");
+  assert.deepEqual(retiredColdIds, ["SP_OLD"]);
+  assert.equal(next.macro.sparks.find((s) => s.id === "SP_OLD")?.status, "cold");
+  assert.equal(next.micro.tensionHistory.at(-1)?.level, "friction");
+});
+
+test("Baseline Drift Guard rejects stale Brain merge after mid-flight topology change", () => {
+  let st = createDefaultState("chat1::c1");
+  st.macro.initialized = true;
+  st.micro.lastSyncedFloor = 12;
+  st.micro.pendingTopologyChange = true;
+  st.micro.topologyChangeReason = "NPC 王二已在第11楼身亡";
+
+  const outcome = mergeBrainPayload(
+    st,
+    {
+      pacing_note: "明天让王二来拜访",
+      sparks: [{ onstage_spark: "王二敲响院门", trigger_hint: "清晨" }],
+    },
+    10,
+    false
+  );
+
+  assert.equal(outcome.accepted, false);
+  assert.ok(outcome.reason.includes("基线漂移拦截"));
+  assert.equal(outcome.state.macro.sparks.length, 0);
+});
+
+test("Slot caps enforce strict bounds and Floor Checkpoints roll back cleanly", () => {
+  let st = createDefaultState("chat1::c1");
+  st.macro.initialized = true;
+  st.macro.initializedAtFloor = 2;
+  st.macro.threads = Array.from({ length: 6 }, (_, i) => ({
+    id: `T${i}`,
+    axis: "A",
+    title: `线${i}`,
+    status: "active",
+    summary: "",
+    nextShift: "",
+  }));
+  st.macro = enforceSlotCaps(st.macro);
+  assert.equal(st.macro.threads.length, SLOT_CAPS.MAX_THREADS);
+
+  st.micro.lastSyncedFloor = 2;
+  st.macro.pacingNote = "楼层2状态";
+  st = saveFloorCheckpoint(st, 2, 0);
+
+  st.micro.lastSyncedFloor = 4;
+  st.macro.pacingNote = "楼层4状态";
+  st = saveFloorCheckpoint(st, 4, 0);
+
+  const rb = rollbackToFloor(st, 2, 0);
+  assert.equal(rb.rolledBack, true);
+  assert.equal(rb.restoredFloor, 2);
+  assert.equal(rb.state.macro.pacingNote, "楼层2状态");
+});
+
+test("Wakeup rules protect Turn 0 and Circuit Breaker blocks rapid wallet drain", () => {
+  const st = createDefaultState("chat1::c1");
+  const cfg = createDefaultApiSettings();
+
+  // Floor 0 greeting card -> MUST NOT auto-fire
+  assert.equal(evaluateBrainWakeup(st, cfg, 0, false).shouldWake, false);
+  // Floor 2 first real AI reply -> SHOULD fire brain_init
+  const wInit = evaluateBrainWakeup(st, cfg, 2, false);
+  assert.equal(wInit.shouldWake, true);
+  assert.equal(wInit.kind, "brain_init");
+
+  // Manual mode blocks auto wakeup
+  cfg.brainTriggerMode = "manual";
+  assert.equal(evaluateBrainWakeup(st, cfg, 2, false).shouldWake, false);
+
+  // Circuit breaker blocks when >= maxCallsPerMinute in 60s
+  let uState = createDefaultState("chat1::c1");
+  const now = 1_700_000_000_000;
+  for (let i = 0; i < 3; i++) {
+    uState = recordApiUsage(uState, "brain", 500, 300, now - i * 1000);
+  }
+  assert.equal(checkCircuitBreaker(uState, 3, now).allowed, false);
+  assert.equal(checkCircuitBreaker(uState, 4, now).allowed, true);
+});
+
+test("LLM utilities parse reasoning+fenced+trailing-comma JSON and isolate API keys locally", async () => {
+  const { thinking, cleanText } = splitThinkingAndBody(
+    "<think>内部推演</think>\n```json\n{\"noop\": true, \"pacing_note\": \"保持慢热\",}\n```"
+  );
+  assert.equal(thinking, "内部推演");
+  const parsed = parseRobustJson(cleanText) as { noop?: boolean; pacing_note?: string } | null;
+  assert.equal(parsed?.noop, true);
+  assert.equal(parsed?.pacing_note, "保持慢热");
+
+  assert.equal(buildOpenAiEndpoint("https://proxy.example/v1/"), "https://proxy.example/v1/chat/completions");
+  assert.ok(buildGeminiEndpoint("https://generativelanguage.googleapis.com", "gemini-2.5-pro", "K").includes("v1beta/models/gemini-2.5-pro:generateContent"));
+  assert.ok(diagnoseFetchError(new Error("TypeError: Failed to fetch"), "openai").includes("CORS"));
+
+  // Mock Storage for key isolation test
+  const mem = new Map<string, string>();
+  const mockStorage = {
+    getItem: (k: string) => mem.get(k) ?? null,
+    setItem: (k: string, v: string) => { mem.set(k, v); },
+    removeItem: (k: string) => { mem.delete(k); },
+    clear: () => mem.clear(),
+    key: () => null,
+    length: 0,
+  } as Storage;
+
+  const cfg = createDefaultApiSettings();
+  cfg.brain.apiKey = "sk-secret-local-only";
+  saveLocalApiSettings(mockStorage, cfg);
+  const loaded = loadLocalApiSettings(mockStorage, createDefaultApiSettings());
+  assert.equal(loaded.brain.apiKey, "sk-secret-local-only");
+
+  // Mock fetch call for OpenAI format with reasoning_content
+  const res = await callLlmApi({
+    profile: { ...cfg.brain, model: "deepseek-reasoner" },
+    systemPrompt: "sys",
+    userPrompt: "usr",
+    expectJson: true,
+    fetchImpl: (async () => ({
+      ok: true,
+      json: async () => ({
+        choices: [
+          {
+            message: {
+              reasoning_content: "先思考",
+              content: '{"ok": true}',
+            },
+          },
+        ],
+      }),
+    })) as unknown as typeof fetch,
+  });
+  assert.equal(res.ok, true);
+  assert.equal(res.thinking, "先思考");
+  assert.deepEqual(res.parsedJson, { ok: true });
+});
+
+test("Harvester falls back to prose excerpt without <summary> and respects Worldbook budget", () => {
+  const wb = selectActiveWorldbookLore(
+    [
+      { name: "常驻背景", content: "A".repeat(400), constant: true },
+      { name: "黑市词条", content: "城东黑市每逢初一开市。", keys: ["黑市"] },
+      { name: "剧透Boss", content: "隐藏大反派在第50层。", keys: ["秘境终章"] },
+    ],
+    "今晚我想去黑市逛逛",
+    500
+  );
+  assert.ok(wb.keys.includes("黑市词条"));
+  assert.ok(!wb.keys.includes("剧透Boss"));
+
+  const ctx = harvestContext({
+    chatId: "c2",
+    charName: "苏清晏",
+    userName: "玩家",
+    contextTokenBudget: 8000,
+    chat: [
+      { is_user: true, mes: "（小纸条：今晚只想吃面）走吧。" },
+      { is_user: false, mes: "<game>" + "正文段落".repeat(1200) + "</game>" },
+    ],
+  });
+  assert.equal(ctx.hasExplicitDirectorNote, true);
+  assert.equal(ctx.latestAssistantTurn?.summary, "");
+  assert.ok((ctx.latestAssistantTurn?.proseExcerpt || "").includes("中段省略"));
+});
+
+test("Custom headers parser (JSON & Header: Value) and fetchAvailableModels work for OpenAI & Gemini", async () => {
+  const hJson = parseCustomHeaders('{"X-Api-Key": "abc", "User-Agent": "opencode-go"}');
+  assert.equal(hJson.error, undefined);
+  assert.deepEqual(hJson.headers, { "X-Api-Key": "abc", "User-Agent": "opencode-go" });
+
+  const hLines = parseCustomHeaders("# comment\nX-Custom-Token: tok123\nUser-Agent: opencode-go\n");
+  assert.equal(hLines.error, undefined);
+  assert.deepEqual(hLines.headers, { "X-Custom-Token": "tok123", "User-Agent": "opencode-go" });
+
+  const hBad = parseCustomHeaders("NotAValidHeaderLine");
+  assert.ok(hBad.error);
+
+  assert.equal(
+    buildOpenAiModelsEndpoint("https://proxy.example/v1/chat/completions"),
+    "https://proxy.example/v1/models"
+  );
+  assert.ok(
+    buildGeminiModelsEndpoint("https://generativelanguage.googleapis.com", "k1").endsWith(
+      "/v1beta/models?key=k1"
+    )
+  );
+
+  // Verify fetchAvailableModels forwards custom headers and works even with empty apiKey if custom auth header exists
+  let capturedHeaders: Record<string, string> = {};
+  let capturedUrl = "";
+  const cfg = createDefaultApiSettings();
+  cfg.brain.baseUrl = "https://opencode.local/v1";
+  cfg.brain.apiKey = "";
+  cfg.brain.customHeaders = "Authorization: Bearer custom-go-token\nX-Client: opencode-go";
+
+  const modelsRes = await fetchAvailableModels(cfg.brain, (async (url: string, init?: RequestInit) => {
+    capturedUrl = String(url);
+    capturedHeaders = (init?.headers || {}) as Record<string, string>;
+    return {
+      ok: true,
+      json: async () => ({
+        data: [{ id: "opencode/claude-sonnet-4" }, { id: "opencode/gemini-2.5-pro" }],
+      }),
+    };
+  }) as unknown as typeof fetch);
+
+  assert.equal(modelsRes.ok, true);
+  assert.equal(capturedUrl, "https://opencode.local/v1/models");
+  assert.equal(capturedHeaders["Authorization"], "Bearer custom-go-token");
+  assert.equal(capturedHeaders["X-Client"], "opencode-go");
+  assert.deepEqual(modelsRes.models, ["opencode/claude-sonnet-4", "opencode/gemini-2.5-pro"]);
+
+  // Verify callLlmApi also sends custom headers without requiring apiKey when custom auth header is present
+  cfg.brain.model = "opencode/gemini-2.5-pro";
+  let callHeaders: Record<string, string> = {};
+  const callRes = await callLlmApi({
+    profile: cfg.brain,
+    systemPrompt: "sys",
+    userPrompt: "usr",
+    expectJson: true,
+    fetchImpl: (async (_url: string, init?: RequestInit) => {
+      callHeaders = (init?.headers || {}) as Record<string, string>;
+      return {
+        ok: true,
+        json: async () => ({ choices: [{ message: { content: '{"ok": true}' } }] }),
+      };
+    }) as unknown as typeof fetch,
+  });
+  assert.equal(callRes.ok, true);
+  assert.equal(callHeaders["Authorization"], "Bearer custom-go-token");
+  assert.equal(callHeaders["X-Client"], "opencode-go");
+});
+
+test("Per-chat session suffix is unique per chat, stable per chat, auto-appends to x-opencode-session, and supports Anthropic + SSE", async () => {
+  const sidA1 = deriveChatSessionId("chat_alpha::char1");
+  const sidA2 = deriveChatSessionId("chat_alpha::char1");
+  const sidB = deriveChatSessionId("chat_beta::char1");
+  assert.equal(sidA1, sidA2);
+  assert.notEqual(sidA1, sidB);
+
+  const parsed = parseCustomHeaders("x-opencode-session: tt-nde\nX-Other: stay", sidA1);
+  assert.equal(parsed.headers["x-opencode-session"], `tt-nde-${sidA1}`);
+  assert.equal(parsed.headers["X-Other"], "stay");
+
+  // Explicit {{chat_id}} template also works without double-appending
+  const parsedTpl = parseCustomHeaders("x-opencode-session: tt-{{chat_id}}-end", sidA1);
+  assert.equal(parsedTpl.headers["x-opencode-session"], `tt-${sidA1}-end`);
+
+  // OpenAI endpoint strips accidental /models suffix
+  assert.equal(
+    buildOpenAiEndpoint("https://opencode.ai/zen/go/v1/models"),
+    "https://opencode.ai/zen/go/v1/chat/completions"
+  );
+  // Anthropic endpoint appends /messages cleanly
+  assert.equal(
+    buildAnthropicEndpoint("https://opencode.ai/zen/go/v1"),
+    "https://opencode.ai/zen/go/v1/messages"
+  );
+
+  // Verify Anthropic call + SSE stream fallback parsing + x-opencode-session suffix
+  const cfg = createDefaultApiSettings();
+  cfg.brain.provider = "anthropic";
+  cfg.brain.baseUrl = "https://opencode.ai/zen/go/v1";
+  cfg.brain.apiKey = "go-key";
+  cfg.brain.model = "claude-sonnet-4";
+  cfg.brain.customHeaders = "x-opencode-session: tt-nde";
+
+  let seenUrl = "";
+  let seenHeaders: Record<string, string> = {};
+  const res = await callLlmApi({
+    profile: cfg.brain,
+    systemPrompt: "sys",
+    userPrompt: "usr",
+    chatSessionId: sidA1,
+    expectJson: true,
+    fetchImpl: (async (url: string, init?: RequestInit) => {
+      seenUrl = String(url);
+      seenHeaders = (init?.headers || {}) as Record<string, string>;
+      return {
+        ok: true,
+        text: async () =>
+          'event: content_block_delta\ndata: {"type":"content_block_delta","delta":{"type":"text_delta","text":"{\\"ok\\": true}"}}\n\n',
+      };
+    }) as unknown as typeof fetch,
+  });
+
+  assert.equal(seenUrl, "https://opencode.ai/zen/go/v1/messages");
+  assert.equal(seenHeaders["x-opencode-session"], `tt-nde-${sidA1}`);
+  assert.equal(seenHeaders["x-api-key"], "go-key");
+  assert.match(seenHeaders["x-opencode-request"], /^msg_[0-9a-f]{12}[A-Za-z0-9]{14}$/);
+  assert.equal(seenHeaders["x-opencode-client"], "cli");
+  assert.equal(res.ok, true);
+  assert.deepEqual(res.parsedJson, { ok: true });
+});
+
+test("TauriTavern /proxy/ transport routes OpenCode /models & completions CORS-free and falls back cleanly on disabled proxy", async () => {
+  const cfg = createDefaultApiSettings();
+  cfg.brain.provider = "openai";
+  cfg.brain.proxyMode = "auto";
+  cfg.brain.baseUrl = "https://opencode.ai/zen/go/v1";
+  cfg.brain.apiKey = "oc-key";
+  cfg.brain.model = "deepseek-v4.1-flash";
+  cfg.brain.customHeaders = "x-opencode-session: tt-nde";
+
+  const seenCalls: Array<{ url: string; headers: Record<string, string> }> = [];
+  const tauriMockFetch = (async (url: string, init?: RequestInit) => {
+    const hdrs = (init?.headers || {}) as Record<string, string>;
+    seenCalls.push({ url: String(url), headers: hdrs });
+    if (String(url).startsWith("/proxy/") && decodeURIComponent(String(url).slice(7)).endsWith("/models")) {
+      return {
+        ok: true,
+        status: 200,
+        text: async () => JSON.stringify({ data: [{ id: "deepseek-v4.1-flash" }, { id: "kimi-k3" }] }),
+      };
+    }
+    if (String(url).startsWith("/proxy/") && decodeURIComponent(String(url).slice(7)).endsWith("/chat/completions")) {
+      return {
+        ok: true,
+        status: 200,
+        text: async () => JSON.stringify({ choices: [{ message: { content: '{"ok": true}' } }] }),
+      };
+    }
+    throw new TypeError("Failed to fetch");
+  }) as unknown as typeof fetch;
+
+  const modelsRes = await fetchAvailableModels(cfg.brain, tauriMockFetch, "abcd1234", true);
+  assert.equal(modelsRes.ok, true);
+  assert.equal(modelsRes.viaProxy, true);
+  assert.deepEqual(modelsRes.models, ["deepseek-v4.1-flash", "kimi-k3"]);
+  assert.equal(seenCalls[0].url, buildProxyUrl("https://opencode.ai/zen/go/v1/models"));
+  assert.equal(seenCalls[0].headers["x-opencode-session"], "tt-nde-abcd1234");
+
+  const compRes = await callLlmApi({
+    profile: cfg.brain,
+    systemPrompt: "sys",
+    userPrompt: "usr",
+    chatSessionId: "abcd1234",
+    expectJson: true,
+    fetchImpl: tauriMockFetch,
+    forceTauriRuntime: true,
+  });
+  assert.equal(compRes.ok, true);
+  assert.equal(compRes.viaProxy, true);
+  assert.equal(seenCalls[1].url, buildProxyUrl("https://opencode.ai/zen/go/v1/chat/completions"));
+  assert.equal(seenCalls[1].headers["x-opencode-session"], "tt-nde-abcd1234");
+  assert.match(seenCalls[1].headers["x-opencode-request"], /^msg_[0-9a-f]{12}[A-Za-z0-9]{14}$/);
+  assert.equal(seenCalls[1].headers["x-opencode-client"], "cli");
+
+  // When /proxy/ is disabled (403 CORS proxy is disabled), GET /models falls back to direct without x-opencode-session
+  const fallbackSeen: Array<{ url: string; headers: Record<string, string> }> = [];
+  const disabledProxyFetch = (async (url: string, init?: RequestInit) => {
+    const hdrs = (init?.headers || {}) as Record<string, string>;
+    fallbackSeen.push({ url: String(url), headers: hdrs });
+    if (String(url).startsWith("/proxy/")) {
+      return { ok: false, status: 403, text: async () => "CORS proxy is disabled" };
+    }
+    return {
+      ok: true,
+      status: 200,
+      text: async () => JSON.stringify({ data: [{ id: "deepseek-v4.1-flash" }] }),
+    };
+  }) as unknown as typeof fetch;
+
+  const fbRes = await fetchAvailableModels(cfg.brain, disabledProxyFetch, "abcd1234", true);
+  assert.equal(fbRes.ok, true);
+  assert.equal(fbRes.viaProxy, false);
+  assert.equal(fallbackSeen.length, 2);
+  assert.equal(fallbackSeen[1].url, "https://opencode.ai/zen/go/v1/models");
+  assert.equal(fallbackSeen[1].headers["x-opencode-session"], undefined);
+  assert.equal(fallbackSeen[1].headers["Authorization"], "Bearer oc-key");
+});
+
+test("Robust JSON parser recovers unescaped inner quotes, truncated Brain JSON, and migrates legacy maxTokens", async () => {
+  // 1. Unescaped inner ASCII quotes inside Chinese prose value
+  const withInnerQuotes = `{
+    "genre_dna": {
+      "primaryAxis": "高位渡劫女修与"低微药园杂役"之间的错位拉锯",
+      "secondaryAxis": "云山宗"铁律"门规与旧战余波"
+    },
+    "pacing_note": "她冷冷丢下一句"别碰灵草"便拂袖而去"
+  }`;
+  const p1 = parseRobustJson(withInnerQuotes) as Record<string, Record<string, string>>;
+  assert.ok(p1);
+  assert.equal(p1.genre_dna.primaryAxis, '高位渡劫女修与"低微药园杂役"之间的错位拉锯');
+  assert.equal(p1.pacing_note, '她冷冷丢下一句"别碰灵草"便拂袖而去');
+
+  // 2. Truncated Brain JSON (cut off mid-string inside sparks array)
+  const truncatedBrain = `{
+    "genre_dna": { "primaryAxis": "身份错位拉锯", "secondaryAxis": "旧战余波", "dramaCeiling": "moderate", "toneGuardrail": "克制留白", "loreRichness": "dense" },
+    "arc_wave": { "volumeNumber": 1, "volumeTitle": "药园暗潮", "dramaticQuestion": "恩义与杀机何去何从", "tidalPhase": "seeding" },
+    "threads": [{ "id": "T1", "axis": "A", "title": "药田试探", "status": "active", "summary": "暗中试探", "nextShift": "深夜来访" }],
+    "sparks": [
+      { "id": "SP1", "sourceType": "seed", "sourceId": "S1", "urgency": "casual", "onstage_spark": "药锄柄上沾着一点干涸灵液", "trigger_hint": "整理药田时" },
+      { "id": "SP2", "sourceType": "thread", "sourceId": "T1", "urgency": "brewing", "onstage_spark": "石阶外传来一阵极轻的`;
+  const p2 = parseRobustJson(truncatedBrain) as {
+    genre_dna: { primaryAxis: string };
+    threads: Array<{ id: string }>;
+    sparks: Array<{ id: string }>;
+  };
+  assert.ok(p2);
+  assert.equal(p2.genre_dna.primaryAxis, "身份错位拉锯");
+  assert.equal(p2.threads.length, 1);
+  assert.ok(p2.sparks.length >= 1);
+
+  // 3. Legacy maxTokens auto-migration (3200 / 8192 -> 24576, 700 / 2048 -> 4096) while keeping custom values
+  const store = new Map<string, string>();
+  const mockStorage = {
+    getItem: (k: string) => store.get(k) ?? null,
+    setItem: (k: string, v: string) => void store.set(k, v),
+  } as unknown as Storage;
+  const oldSettings = createDefaultApiSettings();
+  assert.equal(oldSettings.brain.maxTokens, 24576);
+  oldSettings.brain.maxTokens = 3200;
+  oldSettings.sync.maxTokens = 700;
+  saveLocalApiSettings(mockStorage, oldSettings);
+  const migrated = loadLocalApiSettings(mockStorage, createDefaultApiSettings());
+  assert.equal(migrated.brain.maxTokens, 24576);
+  assert.equal(migrated.sync.maxTokens, 4096);
+
+  oldSettings.brain.maxTokens = 8192;
+  saveLocalApiSettings(mockStorage, oldSettings);
+  const migrated8k = loadLocalApiSettings(mockStorage, createDefaultApiSettings());
+  assert.equal(migrated8k.brain.maxTokens, 24576);
+
+  oldSettings.brain.maxTokens = 16384;
+  saveLocalApiSettings(mockStorage, oldSettings);
+  const preservedCustom = loadLocalApiSettings(mockStorage, createDefaultApiSettings());
+  assert.equal(preservedCustom.brain.maxTokens, 16384);
+
+  // 4. finishReason captured cleanly on callLlmApi
+  const cfg = createDefaultApiSettings();
+  cfg.brain.apiKey = "k";
+  cfg.brain.model = "m";
+  const res = await callLlmApi({
+    profile: cfg.brain,
+    systemPrompt: "sys",
+    userPrompt: "usr",
+    expectJson: true,
+    fetchImpl: (async () => ({
+      ok: true,
+      status: 200,
+      text: async () =>
+        JSON.stringify({
+          choices: [
+            {
+              finish_reason: "length",
+              message: { content: truncatedBrain },
+            },
+          ],
+        }),
+    })) as unknown as typeof fetch,
+  });
+  assert.equal(res.finishReason, "length");
+  assert.equal(res.ok, true);
+  assert.ok(res.parsedJson);
+});
+
+test("Diagnostic Markdown export includes full board, secrets, @D0, and debug logs while strictly redacting API keys and custom headers", () => {
+  const st = createDefaultState("yunshan_01::abc");
+  st.macro.initialized = true;
+  st.macro.initializedAtFloor = 2;
+  st.macro.genreDNA.primaryAxis = "高位渡劫女修与低微药园杂役的错位拉锯";
+  st.macro.seeds.push({
+    id: "S1",
+    stage: "planted",
+    onstage_spark: "药锄柄上沾着一点干涸灵液",
+    trigger_hint: "整理药田时",
+    secret_truth: "那灵液来自十三年前宗门秘库",
+    plantedFloor: 2,
+    lastEchoFloor: null,
+  });
+  st.debugLogs.push({
+    id: "DBG_1",
+    kind: "brain_init",
+    timestamp: Date.now(),
+    floor: 2,
+    provider: "openai",
+    model: "deepseek-v4.1-flash",
+    durationMs: 1200,
+    ok: true,
+    estPromptTokens: 500,
+    estCompletionTokens: 800,
+    systemPromptPreview: "sys",
+    userPromptPreview: "usr_prompt_sample",
+    rawResponsePreview: '{"ok":true}',
+    thinkingPreview: "deep_thought_sample",
+  });
+
+  const api = createDefaultApiSettings();
+  api.brain.model = "deepseek-v4.1-flash";
+  api.brain.apiKey = "sk-SUPER-SECRET-KEY-999";
+  api.brain.customHeaders = "Authorization: Bearer TOP-SECRET-HDR\nx-opencode-session: tt-nde";
+  api.sync.apiKey = "sk-SYNC-SECRET-888";
+
+  const md = buildDiagnosticReportMarkdown({
+    state: st,
+    apiSettings: api,
+    lastD0Text: "<director_guidance>sample_d0</director_guidance>",
+    charName: "苏清寒",
+    userName: "林微",
+  });
+
+  assert.ok(md.includes("高位渡劫女修与低微药园杂役的错位拉锯"));
+  assert.ok(md.includes("那灵液来自十三年前宗门秘库"));
+  assert.ok(md.includes("<director_guidance>sample_d0</director_guidance>"));
+  assert.ok(md.includes("deep_thought_sample"));
+  assert.ok(!md.includes("sk-SUPER-SECRET-KEY-999"));
+  assert.ok(!md.includes("TOP-SECRET-HDR"));
+  assert.ok(!md.includes("sk-SYNC-SECRET-888"));
+});
+
+test("100k context budget preserves dense Worldbook, F0-F12 historical summaries, and strips preset pollution from MVU", () => {
+  const budgets = computeHarvestBudgets(100_000);
+  assert.ok(budgets.worldbookChars >= 45_000);
+  assert.ok(budgets.charBioChars >= 20_000);
+  assert.ok(budgets.historicalSummariesChars >= 35_000);
+  assert.equal(budgets.recentTurnLimit, 16);
+
+  // Build a 24-floor chat where early floors have <summary> blocks
+  const chat = Array.from({ length: 24 }, (_, idx) => {
+    if (idx % 2 === 1) {
+      return { is_user: true, mes: `玩家第${idx}楼行动：提到顾雪鸢与药园。` };
+    }
+    return {
+      is_user: false,
+      mes: `<game>第${idx}楼完整正文内容，包含细节描写。</game><summary>第${idx}楼摘要：关键事件E${idx}</summary>`,
+    };
+  });
+
+  // Polluted chatMetadata.variables from third-party presets (MUST be stripped to empty!)
+  const pollutedOnly = {
+    字数要求: "至少3200",
+    状态栏: "",
+    人格: "酸糖",
+    人格内容: "**开始自言自语地思考**\n- 你是酸糖人格，暴躁老姐",
+    talk: "",
+    主奴情趣化: "",
+    NSFW逻辑: "",
+    男性向: "《糖糖公司男性向NSFW文风创作核心规则》SOP补充协议\n1. 男性为绝对中心...",
+  };
+  assert.equal(sanitizeMvuVariables(pollutedOnly), null);
+  assert.equal(formatMvuSnapshot(pollutedOnly), "");
+
+  // Mixed variables with real MVU stat_data -> keeps ONLY clean stat_data
+  const mixedVars = {
+    ...pollutedOnly,
+    stat_data: {
+      当前时间: "大秦武阳十五年三月十五夜",
+      地点: "云山宗·甲字号药畦",
+      韩九野修为: "练气三层",
+      九纹冰心草余量: "三分之二株",
+    },
+  };
+  const cleanSnap = formatMvuSnapshot(mixedVars);
+  assert.ok(cleanSnap.includes("云山宗·甲字号药畦"));
+  assert.ok(cleanSnap.includes("练气三层"));
+  assert.ok(!cleanSnap.includes("酸糖"));
+  assert.ok(!cleanSnap.includes("SOP补充协议"));
+
+  // Harvest with 100k budget and dense 12,000-char Worldbook
+  const hCtx = harvestContext({
+    chatId: "deep_chat",
+    charName: "道家仙子美母",
+    userName: "韩九野",
+    charDescription: "设定正文".repeat(1500), // 6,000 chars -> must NOT be truncated at 2,800
+    chat,
+    worldbookEntries: [
+      { name: "修炼体系详解", content: "境".repeat(7000), constant: true },
+      { name: "【人物元数据-琴宗篇】顾雪鸢", content: "仙".repeat(7000), keys: ["顾雪鸢"] },
+    ],
+    mvuVariables: mixedVars,
+    contextTokenBudget: 100_000,
+  });
+
+  assert.equal(hCtx.charCardBio.includes("设定正文".repeat(1500)), true);
+  assert.deepEqual(hCtx.activeWorldbookKeys, ["【人物元数据-琴宗篇】顾雪鸢", "修炼体系详解"]);
+  assert.ok(hCtx.activeWorldbookLore.length > 14_000);
+  // Floors 0..7 are earlier than recentTurnLimit (16 of 24 -> startIdx=8), so F0, F2, F4, F6 summaries must be captured!
+  assert.deepEqual(
+    hCtx.historicalSummaries.map((h) => h.floor),
+    [0, 2, 4, 6]
+  );
+
+  const st = createDefaultState("deep_chat::abc");
+  const initP = buildBrainInitPrompt(hCtx, st);
+  assert.ok(initP.userPrompt.includes("早年剧情编年史（历史摘要）"));
+  assert.ok(initP.userPrompt.includes("关键事件E0"));
+  assert.ok(initP.userPrompt.includes("云山宗·甲字号药畦"));
+  assert.ok(!initP.userPrompt.includes("SOP补充协议"));
+
+  const tickP = buildBrainTickPrompt(hCtx, st);
+  assert.ok(tickP.userPrompt.includes("早年剧情编年史（历史摘要）"));
+  assert.ok(tickP.userPrompt.includes("关键事件E6"));
+});
+
+test("Worldbook harvester deduplicates entries and strips MVU/divider/wrapper noise", () => {
+  const wb = selectActiveWorldbookLore(
+    [
+      { name: "【世界元数据】琴宗", content: "云山宗位于中原腹地云山，四季如春。", constant: true },
+      { name: "【人物】徐清兰", content: "徐清兰档案内容。", constant: true },
+      { name: "【人物】徐清兰", content: "徐清兰档案内容。", constant: true },
+      { name: "[mvu_update]变量更新规则", content: "UpdateVariable XML 规则", constant: true },
+      { name: "🌎世界元数据-开始", content: "<world_lore>", constant: true },
+      { name: "TavernDB-ACU-WrapperStart", content: "<acu>", constant: true },
+      { name: "TavernDB-ACU-ReadableDataTable", content: "F20 催熟百年冰心草并喂给蒙面女子", constant: true },
+      { name: "TavernDB-ACU-CustomExport-重要角色表-表头", content: "表头", constant: true },
+      { name: "TavernDB-ACU-CustomExport-重要角色表-索引", content: "索引", constant: true },
+      { name: "TavernDB-ACU-CustomExport-纪要-包裹-上", content: "<summary_wrap>", constant: true },
+      { name: "内容指导控制器", content: "文风控制规则", constant: true },
+    ],
+    "云山宗",
+    48_000
+  );
+  assert.deepEqual(wb.keys, ["【世界元数据】琴宗", "【人物】徐清兰"]);
+  assert.ok(!wb.text.includes("UpdateVariable"));
+  assert.ok(!wb.text.includes("文风控制规则"));
+  assert.ok(!wb.text.includes("F20 催熟百年冰心草"));
+});
+
+test("Orchestrator deleteBoardItem, deleteDebugLog, clearDebugLogs, clearWritersRoom, and resetChatState work cleanly", () => {
+  const chatMeta: Record<string, unknown> = {};
+  const injected: Array<Array<Record<string, unknown>>> = [];
+  const orch = new NdeV5Orchestrator({
+    topWindow: {} as unknown as Window & Record<string, any>,
+    getSTContext: () => ({
+      chatId: "branch_1",
+      name2: "道家仙子美母",
+      name1: "韩九野",
+      chat: [],
+      chatMetadata: chatMeta,
+    }),
+    injectPrompts: (p) => injected.push(p),
+    uninjectPrompts: () => {},
+  });
+
+  orch.loadStateFromChat();
+  const origSessionId = orch.state.chatSessionId;
+  orch.state.macro.initialized = true;
+  orch.state.macro.threads = [
+    { id: "T1", axis: "A", title: "线1", status: "active", summary: "s1", nextShift: "" },
+    { id: "T2", axis: "B", title: "线2", status: "active", summary: "s2", nextShift: "" },
+  ];
+  orch.state.macro.sparks = [
+    { id: "SP1", sourceType: "thread", sourceId: "T1", urgency: "ready", onstage_spark: "切口一", trigger_hint: "语境1", shownCount: 0, status: "available", createdFloor: 2 },
+    { id: "SP2", sourceType: "thread", sourceId: "T2", urgency: "casual", onstage_spark: "切口二", trigger_hint: "语境2", shownCount: 0, status: "available", createdFloor: 2 },
+  ];
+  orch.state.debugLogs = [
+    { id: "D1", kind: "brain_init", timestamp: 1, floor: 2, provider: "openai", model: "m", durationMs: 100, ok: true, estPromptTokens: 10, estCompletionTokens: 10, systemPromptPreview: "", userPromptPreview: "", rawResponsePreview: "" },
+    { id: "D2", kind: "brain_init", timestamp: 2, floor: 20, provider: "openai", model: "m", durationMs: 100, ok: false, estPromptTokens: 10, estCompletionTokens: 10, systemPromptPreview: "", userPromptPreview: "", rawResponsePreview: "" },
+  ];
+  orch.state.writersRoom = [{ id: "W1", role: "user", content: "聊聊", timestamp: 1 }];
+  orch.state.usage.brainCalls = 6;
+
+  orch.deleteBoardItem("threads", "T1");
+  assert.deepEqual(orch.state.macro.threads.map((t) => t.id), ["T2"]);
+
+  orch.deleteBoardItem("sparks", "SP1");
+  assert.deepEqual(orch.state.macro.sparks.map((s) => s.id), ["SP2"]);
+  assert.ok(!orch.lastD0Text.includes("切口一"));
+
+  orch.deleteDebugLog("D2");
+  assert.deepEqual(orch.state.debugLogs.map((d) => d.id), ["D1"]);
+
+  orch.clearDebugLogs();
+  assert.equal(orch.state.debugLogs.length, 0);
+
+  orch.clearWritersRoom();
+  assert.equal(orch.state.writersRoom.length, 0);
+
+  orch.resetChatState();
+  assert.equal(orch.state.macro.initialized, false);
+  assert.equal(orch.state.macro.threads.length, 0);
+  assert.equal(orch.state.usage.brainCalls, 0);
+  assert.equal(orch.lastD0Text, "");
+  // Session suffix stays fixed for this chat!
+  assert.equal(orch.state.chatSessionId, origSessionId);
+});
+
+test("Branching from F2 out of an F20 parent chat isolates chatSessionId, clears parent F20 logs/usage, and rolls back or resets future state", () => {
+  const parentKey = "道家仙子美母 - 2026-11-16@10h27m30s::dcjff0";
+  const branchKey = "道家仙子美母 - 2026-11-16@10h27m30s - Branch #1::dcjff0";
+
+  // 1. Parent chat only ran NDE at F20 (no F2 checkpoint)
+  const parentState = createDefaultState(parentKey);
+  parentState.macro.initialized = true;
+  parentState.macro.initializedAtFloor = 20;
+  parentState.macro.lastBrainFloor = 20;
+  parentState.macro.arcWave.volumeTitle = "F20 药畦杀机";
+  parentState.micro.lastSyncedFloor = 20;
+  parentState.usage.brainCalls = 4;
+  parentState.directives.push({ id: "DIR_1", text: "慢热温澜潮生", enabled: true, createdAt: 1 });
+  parentState.debugLogs.push({
+    id: "DBG_F20",
+    kind: "brain_init",
+    timestamp: 1,
+    floor: 20,
+    provider: "openai",
+    model: "m",
+    durationMs: 100,
+    ok: true,
+    estPromptTokens: 8000,
+    estCompletionTokens: 2000,
+    systemPromptPreview: "",
+    userPromptPreview: "",
+    rawResponsePreview: "",
+  });
+
+  const rec = reconcileLoadedChatState(parentState, branchKey, 2);
+  assert.equal(rec.branchDetected, true);
+  assert.equal(rec.truncated, true);
+  assert.equal(rec.needsPersist, true);
+  assert.equal(rec.state.chatBindingKey, branchKey);
+  assert.notEqual(rec.state.chatSessionId, parentState.chatSessionId);
+  assert.equal(rec.state.chatSessionId, deriveChatSessionId(branchKey));
+  assert.equal(rec.state.macro.initialized, false);
+  assert.equal(rec.state.debugLogs.length, 0);
+  assert.equal(rec.state.usage.brainCalls, 0);
+  // Directives are preserved as player preferences
+  assert.equal(rec.state.directives.length, 1);
+
+  // 2. Parent chat HAD a checkpoint at F2 before advancing to F20 -> branch at F2 restores F2 snapshot cleanly
+  let parentWithCp = createDefaultState(parentKey);
+  parentWithCp.macro.initialized = true;
+  parentWithCp.macro.initializedAtFloor = 2;
+  parentWithCp.macro.lastBrainFloor = 2;
+  parentWithCp.macro.arcWave.volumeTitle = "F2 望月凝露";
+  parentWithCp.micro.lastSyncedFloor = 2;
+  parentWithCp = saveFloorCheckpoint(parentWithCp, 2, 0);
+  parentWithCp.macro.lastBrainFloor = 20;
+  parentWithCp.macro.arcWave.volumeTitle = "F20 药畦杀机";
+  parentWithCp.micro.lastSyncedFloor = 20;
+  parentWithCp = saveFloorCheckpoint(parentWithCp, 20, 0);
+
+  const recCp = reconcileLoadedChatState(parentWithCp, branchKey, 2);
+  assert.equal(recCp.branchDetected, true);
+  assert.equal(recCp.state.macro.initialized, true);
+  assert.equal(recCp.state.macro.arcWave.volumeTitle, "F2 望月凝露");
+  assert.equal(recCp.state.checkpoints.length, 1);
+  assert.notEqual(recCp.state.chatSessionId, parentWithCp.chatSessionId);
+
+  // 3. Self-heal an already-saved Branch #1 that previously inherited parent's chatSessionId & F20 debugLogs
+  const alreadyPollutedBranch = createDefaultState(branchKey);
+  alreadyPollutedBranch.chatSessionId = parentState.chatSessionId; // leaked parent suffix!
+  alreadyPollutedBranch.macro.initialized = true;
+  alreadyPollutedBranch.macro.initializedAtFloor = 2;
+  alreadyPollutedBranch.macro.lastBrainFloor = 2;
+  alreadyPollutedBranch.debugLogs = [
+    { ...parentState.debugLogs[0], id: "D_F2", floor: 2 },
+    { ...parentState.debugLogs[0], id: "D_F20", floor: 20 },
+  ];
+  const healed = reconcileLoadedChatState(alreadyPollutedBranch, branchKey, 2);
+  assert.equal(healed.needsPersist, true);
+  assert.equal(healed.state.chatSessionId, deriveChatSessionId(branchKey));
+  assert.deepEqual(healed.state.debugLogs.map((d) => d.id), ["D_F2"]);
+});
+
+test("Orchestrator ensureActiveChatSynced catches silent branch switches, isolates worldbook cache, and guards mid-flight Brain results", async () => {
+  const parentMeta: Record<string, any> = {};
+  let activeCtx: Record<string, any> = {
+    chatId: "main_chat_01",
+    getCurrentChatId: () => activeCtx.chatId,
+    name2: "道家仙子美母",
+    name1: "韩九野",
+    chat: Array.from({ length: 21 }, (_, i) => ({ is_user: i % 2 === 1, mes: `F${i}` })),
+    chatMetadata: parentMeta,
+  };
+
+  let wbCalls = 0;
+  const pendingResolvers: Array<(v: any) => void> = [];
+  const orch = new NdeV5Orchestrator({
+    topWindow: {} as unknown as Window & Record<string, any>,
+    getSTContext: () => activeCtx,
+    getCharWorldbookNames: () => ({ primary: "bookA" }),
+    getWorldbook: async () => {
+      wbCalls += 1;
+      return [{ name: "琴宗", content: `wb_${wbCalls}`, constant: true }];
+    },
+    fetchImpl: (async () =>
+      new Promise((resolve) => {
+        pendingResolvers.push(resolve);
+      })) as unknown as typeof fetch,
+  });
+
+  orch.apiSettings.brain.apiKey = "k";
+  orch.apiSettings.brain.model = "m";
+  orch.loadStateFromChat();
+  const mainSid = orch.state.chatSessionId;
+  orch.state.macro.initialized = true;
+  orch.state.macro.initializedAtFloor = 20;
+  orch.state.macro.lastBrainFloor = 20;
+  orch.persistState();
+
+  // Start slow Brain call on main_chat_01 (F20)
+  const brainPromise = orch.runBrain("brain_tick", true);
+  // Wait a microtask so fetch is pending
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(wbCalls, 1);
+
+  // User silently switches to Branch #1 (F2) with copied parent metadata — NO CHAT_CHANGED fired!
+  const branchMeta = JSON.parse(JSON.stringify(parentMeta));
+  activeCtx = {
+    chatId: "main_chat_01 - Branch #1",
+    getCurrentChatId: () => activeCtx.chatId,
+    name2: "道家仙子美母",
+    name1: "韩九野",
+    chat: [
+      { is_user: false, mes: "F0" },
+      { is_user: true, mes: "F1" },
+      { is_user: false, mes: "F2" },
+    ],
+    chatMetadata: branchMeta,
+  };
+
+  // Resolving the stale main_chat_01 Brain request must NOT pollute Branch #1!
+  pendingResolvers[0]?.({
+    ok: true,
+    status: 200,
+    text: async () =>
+      JSON.stringify({
+        choices: [{ message: { content: JSON.stringify({ pacing_note: "STALE_FROM_MAIN_F20" }) } }],
+      }),
+  });
+  const accepted = await brainPromise;
+  assert.equal(accepted, false);
+  assert.notEqual(orch.state.chatSessionId, mainSid);
+  assert.equal(orch.state.macro.initialized, false);
+  assert.notEqual(orch.state.macro.pacingNote, "STALE_FROM_MAIN_F20");
+
+  // Worldbook cache key must be per-chatBindingKey (reloads cleanly for Branch #1)
+  await orch.loadWorldbookEntries(false);
+  assert.equal(wbCalls, 2);
+});
+
+test("Standalone anti-refusal tool armor builds valid OpenAI/Gemini/Anthropic payloads, parses tool outputs, and auto-falls back on 400", async () => {
+  const cfg = createDefaultApiSettings();
+  assert.equal(cfg.brain.antiRefusalMode, "tool_armor");
+  assert.equal(cfg.sync.antiRefusalMode, "off");
+
+  // 1. OpenAI-compatible with Gemini model attaches thoughtSignature; DeepSeek model does NOT
+  const geminiOai = buildProviderRequestBody({
+    profile: { ...cfg.brain, provider: "openai", model: "gemini-4-argon" },
+    systemPrompt: "SYS",
+    userPrompt: "USR",
+    expectJson: true,
+    useArmor: true,
+  });
+  const geminiOaiMsgs = geminiOai.messages as Array<{ role: string; tool_calls?: Array<Record<string, unknown>> }>;
+  assert.equal(geminiOaiMsgs.length, 6);
+  assert.ok(geminiOaiMsgs[2].tool_calls?.[0]?.extra_content);
+  assert.deepEqual(geminiOai.tool_choice, {
+    type: "function",
+    function: { name: NDE_ARMOR_TOOL_NAME },
+  });
+
+  const dsOai = buildProviderRequestBody({
+    profile: { ...cfg.brain, provider: "openai", model: "deepseek-reasoner" },
+    systemPrompt: "SYS",
+    userPrompt: "USR",
+    expectJson: true,
+    useArmor: true,
+  });
+  const dsOaiMsgs = dsOai.messages as Array<{ role: string; tool_calls?: Array<Record<string, unknown>> }>;
+  assert.equal(dsOaiMsgs[2].tool_calls?.[0]?.extra_content, undefined);
+
+  // 2. Gemini native omits responseMimeType when tools/toolConfig are attached
+  const geminiNative = buildProviderRequestBody({
+    profile: { ...cfg.brain, provider: "gemini", model: "gemini-2.5-pro" },
+    systemPrompt: "SYS",
+    userPrompt: "USR",
+    expectJson: true,
+    useArmor: true,
+  });
+  assert.equal((geminiNative.generationConfig as Record<string, unknown>).responseMimeType, undefined);
+  assert.deepEqual(geminiNative.toolConfig, {
+    functionCallingConfig: { mode: "ANY", allowedFunctionNames: [NDE_ARMOR_TOOL_NAME] },
+  });
+
+  // 3. Anthropic native uses tool_use/tool_result and tool_choice
+  const anthropicNative = buildProviderRequestBody({
+    profile: { ...cfg.brain, provider: "anthropic", model: "claude-sonnet-4" },
+    systemPrompt: "SYS",
+    userPrompt: "USR",
+    expectJson: true,
+    useArmor: true,
+  });
+  assert.deepEqual(anthropicNative.tool_choice, { type: "tool", name: NDE_ARMOR_TOOL_NAME });
+
+  // 4. Parse tool call outputs across OpenAI, Gemini, Anthropic, and <snowflake_json>
+  const parsedOai = parseProviderResponseText(
+    "openai",
+    JSON.stringify({
+      choices: [
+        {
+          finish_reason: "tool_calls",
+          message: {
+            content: null,
+            tool_calls: [
+              {
+                id: "call_1",
+                type: "function",
+                function: {
+                  name: NDE_ARMOR_TOOL_NAME,
+                  arguments: JSON.stringify({
+                    analysis: "冷静分析主副轴",
+                    result: JSON.stringify({ ok: true, axis: "A" }),
+                  }),
+                },
+              },
+            ],
+          },
+        },
+      ],
+    })
+  );
+  assert.equal(parsedOai.explicitReasoning, "冷静分析主副轴");
+  assert.deepEqual(parseRobustJson(parsedOai.rawText), { ok: true, axis: "A" });
+
+  const parsedGem = parseProviderResponseText(
+    "gemini",
+    JSON.stringify({
+      candidates: [
+        {
+          finishReason: "STOP",
+          content: {
+            parts: [
+              {
+                functionCall: {
+                  name: NDE_ARMOR_TOOL_NAME,
+                  args: { analysis: "gem思考", result: '{"ok":true,"from":"gem"}' },
+                },
+              },
+            ],
+          },
+        },
+      ],
+    })
+  );
+  assert.equal(parsedGem.explicitReasoning, "gem思考");
+  assert.deepEqual(parseRobustJson(parsedGem.rawText), { ok: true, from: "gem" });
+
+  const parsedAnth = parseProviderResponseText(
+    "anthropic",
+    JSON.stringify({
+      stop_reason: "tool_use",
+      content: [
+        {
+          type: "tool_use",
+          id: "toolu_1",
+          name: NDE_ARMOR_TOOL_NAME,
+          input: { analysis: "claude思考", result: "<snowflake_json>{\"ok\":true,\"from\":\"anth\"}</snowflake_json>" },
+        },
+      ],
+    })
+  );
+  assert.equal(parsedAnth.explicitReasoning, "claude思考");
+  assert.deepEqual(parseRobustJson(parsedAnth.rawText), { ok: true, from: "anth" });
+
+  // 5. Auto-fallback when gateway rejects tool_choice with HTTP 400
+  const seenBodies: Array<Record<string, unknown>> = [];
+  const resFallback = await callLlmApi({
+    profile: {
+      ...cfg.brain,
+      provider: "openai",
+      proxyMode: "direct",
+      antiRefusalMode: "tool_armor",
+      apiKey: "test-key",
+      model: "custom-no-tools",
+    },
+    systemPrompt: "sys",
+    userPrompt: "usr",
+    expectJson: true,
+    fetchImpl: (async (_url: string, init?: RequestInit) => {
+      const body = JSON.parse(String(init?.body || "{}")) as Record<string, unknown>;
+      seenBodies.push(body);
+      if (body.tools) {
+        return { ok: false, status: 400, text: async () => "tools not supported on this proxy" };
+      }
+      return {
+        ok: true,
+        status: 200,
+        text: async () => JSON.stringify({ choices: [{ message: { content: '{"ok": true, "fallback": 1}' } }] }),
+      };
+    }) as unknown as typeof fetch,
+  });
+  assert.equal(seenBodies.length, 2);
+  assert.ok(seenBodies[0].tools);
+  assert.equal(seenBodies[1].tools, undefined);
+  assert.equal(resFallback.ok, true);
+  assert.equal(resFallback.armorUsed, false);
+  assert.equal(resFallback.armorFallback, true);
+  assert.deepEqual(resFallback.parsedJson, { ok: true, fallback: 1 });
+});
+
+test("Self-contained @D0 rule header and targeted blank-card placeholder guard work cleanly", () => {
+  // 1. @D0 embeds standalone advisory rule so users on any preset still get non-intrusive behavior
+  const st = createDefaultState("standalone::1");
+  st.macro.initialized = true;
+  const { d0Text } = compileAdvisoryCompass(st);
+  assert.ok(d0Text.includes("🧭【使用原则】"));
+  assert.ok(d0Text.includes("0条采用完全正常"));
+
+  // 2. Blank card (empty charCardBio) adds placeholder guard; normal card does NOT add extra bloat
+  const blankCtx = harvestContext({
+    chatId: "blank_1",
+    charName: "Seraphina",
+    userName: "韩九野",
+    charDescription: "",
+    chat: [{ is_user: true, mes: "写一篇王某和妹妹的恋爱喜剧" }],
+  });
+  const blankPrompt = buildBrainInitPrompt(blankCtx, st);
+  assert.ok(blankPrompt.userPrompt.includes("无角色卡设定"));
+  assert.ok(blankPrompt.systemPrompt.includes("去说明书化"));
+  assert.ok(blankPrompt.systemPrompt.includes("双引擎因果"));
+
+  const normalCtx = harvestContext({
+    chatId: "normal_1",
+    charName: "云清霜",
+    userName: "陈安",
+    charDescription: "云山宗渡劫女修，性格清冷。",
+    chat: [{ is_user: false, mes: "她站在药园外。" }],
+  });
+  const normalPrompt = buildBrainInitPrompt(normalCtx, st);
+  assert.equal(normalPrompt.userPrompt.includes("无角色卡设定"), false);
+});
+
+test("Server data/ persistence syncs chat state, API settings, and UI config to extensionSettings + chatMetadata and survives localStorage wipe", () => {
+  const createMemStorage = (): Storage => {
+    const map = new Map<string, string>();
+    return {
+      get length() {
+        return map.size;
+      },
+      clear: () => map.clear(),
+      getItem: (k: string) => (map.has(k) ? map.get(k)! : null),
+      key: (i: number) => Array.from(map.keys())[i] ?? null,
+      removeItem: (k: string) => {
+        map.delete(k);
+      },
+      setItem: (k: string, v: string) => {
+        map.set(k, String(v));
+      },
+    };
+  };
+
+  let saveSettingsCalls = 0;
+  let saveMetaCalls = 0;
+  const serverExtSettings: Record<string, any> = {};
+  const chatMeta: Record<string, any> = {};
+  const ctx: Record<string, any> = {
+    chatId: "server_data_chat_01",
+    getCurrentChatId: () => ctx.chatId,
+    name2: "林清霜",
+    name1: "韩九野",
+    chat: [
+      { is_user: false, mes: "F0" },
+      { is_user: true, mes: "F1" },
+      { is_user: false, mes: "F2" },
+    ],
+    chatMetadata: chatMeta,
+    extensionSettings: serverExtSettings,
+    saveMetadataDebounced: () => {
+      saveMetaCalls++;
+    },
+    saveSettingsDebounced: () => {
+      saveSettingsCalls++;
+    },
+  };
+
+  const storage1 = createMemStorage();
+  const orch1 = new NdeV5Orchestrator({
+    topWindow: { localStorage: storage1 } as unknown as Window & Record<string, any>,
+    getSTContext: () => ctx,
+  });
+  orch1.loadStateFromChat();
+
+  // Save API settings & UI config -> must persist into data/settings.json (extensionSettings) and NEVER into chatMetadata
+  const nextApi = createDefaultApiSettings();
+  nextApi.brain.apiKey = "sk-server-data-secret";
+  nextApi.brain.model = "gemini-4-argon";
+  nextApi.brain.customHeaders = "x-opencode-session: tt-nde";
+  orch1.updateApiSettings(nextApi);
+  orch1.saveUiConfig({ dockMode: "edge", edgeSide: "left", panelLeft: 180 });
+
+  assert.equal(serverExtSettings[EXTENSION_SETTINGS_KEY]?.apiSettings?.brain?.apiKey, "sk-server-data-secret");
+  assert.equal(serverExtSettings[EXTENSION_SETTINGS_KEY]?.uiConfig?.dockMode, "edge");
+  assert.ok(saveSettingsCalls >= 2);
+
+  // Save initialized chat state with checkpoints & debug logs -> chatMetadata gets full state, settings.json gets slim mirror
+  orch1.state.macro.initialized = true;
+  orch1.state.macro.initializedAtFloor = 2;
+  orch1.state.macro.arcWave.volumeTitle = "药园暗潮";
+  orch1.state.debugLogs.push({
+    id: "DBG_1",
+    kind: "brain_init",
+    timestamp: Date.now(),
+    floor: 2,
+    provider: "openai",
+    model: "gemini-4-argon",
+    durationMs: 100,
+    ok: true,
+    estPromptTokens: 100,
+    estCompletionTokens: 200,
+    systemPromptPreview: "sys",
+    userPromptPreview: "usr",
+    rawResponsePreview: "raw",
+  });
+  orch1.state = saveFloorCheckpoint(orch1.state, 2, 0);
+  orch1.persistState();
+
+  assert.ok(saveMetaCalls >= 1);
+  assert.equal(chatMeta[METADATA_STATE_KEY]?.macro?.arcWave?.volumeTitle, "药园暗潮");
+  assert.equal(chatMeta[METADATA_STATE_KEY]?.checkpoints?.length, 1);
+  assert.equal(chatMeta[METADATA_STATE_KEY]?.debugLogs?.length, 1);
+  assert.equal(JSON.stringify(chatMeta).includes("sk-server-data-secret"), false);
+
+  const slimServerCopy = serverExtSettings[EXTENSION_SETTINGS_KEY]?.chats?.[orch1.state.chatBindingKey];
+  assert.ok(slimServerCopy);
+  assert.equal(slimServerCopy.macro.arcWave.volumeTitle, "药园暗潮");
+  assert.equal(slimServerCopy.checkpoints.length, 0);
+  assert.equal(slimServerCopy.debugLogs.length, 0);
+  assert.equal(buildSlimBackupState(orch1.state).checkpoints.length, 0);
+
+  // Simulate brand new browser / wiped localStorage + missing chatMetadata -> restores ALL data cleanly from data/settings.json!
+  const emptyStorage = createMemStorage();
+  const wipedMetaCtx = { ...ctx, chatMetadata: {} as Record<string, any> };
+  const orch2 = new NdeV5Orchestrator({
+    topWindow: { localStorage: emptyStorage } as unknown as Window & Record<string, any>,
+    getSTContext: () => wipedMetaCtx,
+  });
+  orch2.loadStateFromChat();
+
+  assert.equal(orch2.apiSettings.brain.apiKey, "sk-server-data-secret");
+  assert.equal(orch2.apiSettings.brain.customHeaders, "x-opencode-session: tt-nde");
+  assert.equal(orch2.uiConfig.dockMode, "edge");
+  assert.equal(orch2.uiConfig.edgeSide, "left");
+  assert.equal(orch2.state.macro.initialized, true);
+  assert.equal(orch2.state.macro.arcWave.volumeTitle, "药园暗潮");
+  // Also auto-backfilled chatMetadata from server backup
+  assert.equal(wipedMetaCtx.chatMetadata[METADATA_STATE_KEY]?.macro?.arcWave?.volumeTitle, "药园暗潮");
+
+  // Resetting chat state must clear server backup too so deleted state never resurrects on reload
+  orch2.resetChatState();
+  const orch3 = new NdeV5Orchestrator({
+    topWindow: { localStorage: emptyStorage } as unknown as Window & Record<string, any>,
+    getSTContext: () => wipedMetaCtx,
+  });
+  orch3.loadStateFromChat();
+  assert.equal(orch3.state.macro.initialized, false);
+});
+
+test("Mobile /proxy/ HTTP 200 HTML fallback auto-recovers via direct fetch across models, test connection, and LLM calls, and reports readable HTML diagnostics instead of unrecognized token '<'", async () => {
+  assert.equal(isHtmlResponse("<!DOCTYPE html><html><head><title>App</title></head></html>"), true);
+  assert.equal(isHtmlResponse("  <html><body>Login</body></html>"), true);
+  assert.equal(isHtmlResponse('{"data":[]}'), false);
+
+  const calls: Array<{ url: string; credentials?: RequestCredentials }> = [];
+  const fakeMobileSpaFetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input);
+    calls.push({ url, credentials: init?.credentials });
+
+    // Simulate mobile Tauri/SillyTavern WebView where /proxy/ returns HTTP 200 index.html / login page
+    if (url.startsWith("/proxy/")) {
+      return new Response("<!DOCTYPE html><html><head><title>SillyTavern Mobile SPA</title></head><body><div id='app'></div></body></html>", {
+        status: 200,
+        headers: { "Content-Type": "text/html; charset=utf-8" },
+      });
+    }
+
+    if (url.includes("/models")) {
+      return new Response(JSON.stringify({ data: [{ id: "gemini-4-mobile" }, { id: "claude-sonnet-4" }] }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    }
+
+    return new Response(
+      JSON.stringify({
+        choices: [{ finish_reason: "stop", message: { content: '{"ok":true,"echo":"OK"}' } }],
+      }),
+      { status: 200, headers: { "Content-Type": "application/json" } }
+    );
+  }) as typeof fetch;
+
+  const profile = {
+    ...createDefaultApiSettings().brain,
+    provider: "openai" as const,
+    baseUrl: "https://relay.example.com/v1",
+    apiKey: "sk-mobile-test",
+    model: "gemini-4-mobile",
+    proxyMode: "auto" as const,
+    antiRefusalMode: "off" as const,
+  };
+
+  // 1) Fetch models: hits /proxy/ (200 HTML) with credentials: "same-origin", auto-falls back to direct fetch and succeeds
+  const modelsRes = await fetchAvailableModels(profile, fakeMobileSpaFetch, "", true);
+  assert.equal(modelsRes.ok, true, modelsRes.error);
+  assert.equal(modelsRes.viaProxy, false);
+  assert.deepEqual(modelsRes.models, ["claude-sonnet-4", "gemini-4-mobile"]);
+  assert.equal(calls[0]?.url.startsWith("/proxy/"), true);
+  assert.equal(calls[0]?.credentials, "same-origin");
+  assert.equal(calls[1]?.url, "https://relay.example.com/v1/models");
+
+  // 2) Test API connection (plain-text ping via callLlmApi): also auto-recovers from /proxy/ 200 HTML
+  const pingRes = await callLlmApi({
+    profile,
+    systemPrompt: "Reply with OK only.",
+    userPrompt: "ping",
+    expectJson: false,
+    fetchImpl: fakeMobileSpaFetch,
+    forceTauriRuntime: true,
+  });
+  assert.equal(pingRes.ok, true, pingRes.error);
+  assert.equal(pingRes.viaProxy, false);
+
+  // 3) Call LLM API (Brain Init / Tick): also auto-recovers from /proxy/ 200 HTML
+  const llmRes = await callLlmApi({
+    profile,
+    systemPrompt: "sys",
+    userPrompt: "usr",
+    expectJson: true,
+    fetchImpl: fakeMobileSpaFetch,
+    forceTauriRuntime: true,
+  });
+  assert.equal(llmRes.ok, true, llmRes.error);
+  assert.equal(llmRes.viaProxy, false);
+  assert.equal((llmRes.parsedJson as Record<string, unknown>)?.ok, true);
+
+  // 4) When the endpoint itself (direct mode or forced proxy) returns HTML, show readable Chinese diagnostic with page title instead of raw "unrecognized token '<'"
+  const htmlOnlyFetch = (async () =>
+    new Response("<!DOCTYPE html><html><head><title>Cloudflare Just a moment...</title></head><body>Verify human</body></html>", {
+      status: 200,
+      headers: { "Content-Type": "text/html" },
+    })) as unknown as typeof fetch;
+
+  const directProfile = { ...profile, proxyMode: "direct" as const };
+  const badModels = await fetchAvailableModels(directProfile, htmlOnlyFetch);
+  assert.equal(badModels.ok, false);
+  assert.ok(badModels.error?.includes("HTML 网页"), badModels.error);
+  assert.ok(badModels.error?.includes("Cloudflare Just a moment..."), badModels.error);
+  assert.equal(badModels.error?.includes("unrecognized token"), false);
+
+  const badCall = await callLlmApi({
+    profile: directProfile,
+    systemPrompt: "sys",
+    userPrompt: "usr",
+    expectJson: true,
+    fetchImpl: htmlOnlyFetch,
+  });
+  assert.equal(badCall.ok, false);
+  assert.ok(badCall.error?.includes("HTML 网页"), badCall.error);
+  assert.ok(badCall.error?.includes("Cloudflare Just a moment..."), badCall.error);
+  assert.equal(badCall.error?.includes("unrecognized token"), false);
+});
+
+test("Phase 2: Lossless 1ms Brain prose parser handles freeform delimiters, spatial/timeline axes, characterStance, [NO-OP], and JSON fallback", () => {
+  const freeform = [
+    "《幕后编剧手记》",
+    "这两轮兄妹日常斗嘴很自然，适合走时间轴隔离，先把眼前错位演透。",
+    "",
+    "===【导演便签】===",
+    "卷名：周末失约的茶馆",
+    "潮汐：涨潮发酵",
+    "隔离方式：时间轴隔离",
+    "当前主调：两人各自揣着小心思筹备周末出游，气氛轻松又暗藏一点别扭。",
+    "",
+    "===【后台底牌与后手】===",
+    "下一拍包袱：妹妹其实早就定好另一家老字号，准备在哥哥以为计划泡汤时反将一军。",
+    "",
+    "===【当期台前风向与引子】===",
+    "场域气压：午后阳光暖洋洋，但桌上那张被折起来的菜单透着点欲言又止。",
+    "1. [就绪] 她故意把伞落在玄关，借口回头拿钥匙时顺口试探周末安排｜姿态指向：嘴上装作不在意，其实暗暗期待对方主动开口｜语境：闲聊空档",
+    "2. [随缘] 楼下便利店刚上新了限量抹茶蛋糕，提袋正放在餐桌边｜语境：饭后收尾",
+  ].join("\n");
+
+  const parsed = parseBrainProseOutput(freeform);
+  assert.ok(parsed);
+  assert.equal(parsed.isolation_axis, "timeline");
+  assert.equal(parsed.arc_wave?.volumeTitle, "周末失约的茶馆");
+  assert.equal(parsed.arc_wave?.tidalPhase, "rising");
+  assert.ok(parsed.director_pitch?.includes("揣着小心思"));
+  assert.ok(parsed.backstage_vault?.includes("反将一军"));
+  assert.ok(parsed.onstage_direction?.includes("午后阳光"));
+  assert.equal(parsed.sparks?.length, 2);
+  assert.equal(parsed.sparks?.[0]?.urgency, "ready");
+  assert.ok(parsed.sparks?.[0]?.onstage_spark.includes("把伞落在玄关"));
+  assert.equal(parsed.sparks?.[0]?.character_stance, "嘴上装作不在意，其实暗暗期待对方主动开口");
+  assert.equal(parsed.sparks?.[0]?.trigger_hint, "闲聊空档");
+  assert.equal(parsed.sparks?.[1]?.urgency, "casual");
+
+  // [NO-OP] support
+  const noop = parseBrainProseOutput("[NO-OP] 当前兄妹日常化学反应极佳，暂不插手。");
+  assert.ok(noop);
+  assert.equal(noop.noop, true);
+  assert.ok(noop.noop_reason?.includes("化学反应极佳"));
+
+  // Legacy JSON fallback still works seamlessly
+  const jsonFallback = parseBrainProseOutput('{"pacing_note":"稳步发酵","sparks":[{"id":"SP1","onstage_spark":"门铃响了","trigger_hint":"安静时"}]}');
+  assert.ok(jsonFallback);
+  assert.equal(jsonFallback.pacing_note, "稳步发酵");
+  assert.equal(jsonFallback.sparks?.length, 1);
+});
+
+test("Phase 2: Blank-card 1~2 turn breathing room, fermentation lock, 2-turn genuine bite vs Turn-1 polite reply, and single-model fallback", () => {
+  const cfg = createDefaultApiSettings();
+  const st0 = createDefaultState("blank::1");
+
+  // Blank card waits for at least 2 assistant turns before auto-init
+  const waitBlank = evaluateBrainWakeup(st0, cfg, 2, false, {
+    isBlankOrMinimalCard: true,
+    assistantTurnCount: 1,
+  });
+  assert.equal(waitBlank.shouldWake, false);
+  assert.ok(waitBlank.reason.includes("前 1~2 轮"));
+
+  const readyBlank = evaluateBrainWakeup(st0, cfg, 4, false, {
+    isBlankOrMinimalCard: true,
+    assistantTurnCount: 2,
+  });
+  assert.equal(readyBlank.shouldWake, true);
+  assert.equal(readyBlank.kind, "brain_init");
+
+  // Initialized state inside 3-turn fermentation lock
+  let st = createDefaultState("game::2");
+  st.macro.initialized = true;
+  st.usage.brainCalls = 1;
+  st.macro.sparks = [
+    { id: "SP1", sourceType: "thread", sourceId: "T1", urgency: "ready", onstage_spark: "庆典灯笼挂起来了", trigger_hint: "逛街", shownCount: 1, status: "available", createdFloor: 2 },
+    { id: "SP2", sourceType: "thread", sourceId: "T2", urgency: "casual", onstage_spark: "药铺门缝飘出苦香", trigger_hint: "路过", shownCount: 0, status: "available", createdFloor: 2 },
+  ];
+
+  // Turn 1 polite reply (engaged once, topic shift once) MUST NOT pierce fermentation cooldown lock!
+  st = applySyncResult(st, {
+    consumed_spark_ids: [],
+    engaged_spark_ids: ["SP1"],
+    planted_seed_ids: [],
+    echoed_seed_ids: [],
+    anchored_seed_ids: [],
+    clock_ticks: [],
+    intensity: "calm",
+    in_world_time: "",
+    fact_line: "玩家顺嘴问了句庆典有什么好玩的",
+    player_shift_active: true,
+    prose_stagnant: false,
+    major_topology_change: false,
+    topology_reason: "",
+    wake_brain: "soft",
+    wake_reason: "礼貌接话",
+  }, 4).state;
+  const lockCheck1 = evaluateBrainWakeup(st, cfg, 4, false);
+  assert.equal(lockCheck1.shouldWake, false);
+  assert.ok(lockCheck1.reason.includes("发酵保护期"));
+
+  // Turn 2 continuous engagement on SP1 inside default 5-turn cooldown lock MUST still wait (only urgent pierces cooldown)
+  st = applySyncResult(st, {
+    consumed_spark_ids: [],
+    engaged_spark_ids: ["SP1"],
+    planted_seed_ids: [],
+    echoed_seed_ids: [],
+    anchored_seed_ids: [],
+    clock_ticks: [],
+    intensity: "friction",
+    in_world_time: "",
+    fact_line: "玩家拉着角色直奔庆典灯会并主动追问细节",
+    player_shift_active: false,
+    prose_stagnant: false,
+    major_topology_change: false,
+    topology_reason: "",
+    wake_brain: "no",
+  }, 6).state;
+  const stillLocked = evaluateBrainWakeup(st, cfg, 6, false);
+  assert.equal(stillLocked.shouldWake, false);
+  assert.ok(stillLocked.reason.includes("冷静发酵保护期"));
+
+  // Urgent upheaval DOES pierce the cooldown lock immediately
+  st.micro.lastPartnerWakeDecision = "urgent";
+  st.micro.lastPartnerWakeReason = "宗门遇袭换地图";
+  const urgentWake = evaluateBrainWakeup(st, cfg, 6, false);
+  assert.equal(urgentWake.shouldWake, true);
+  assert.equal(urgentWake.kind, "brain_tick");
+  assert.ok(urgentWake.reason.includes("紧急唤醒"));
+});
+
+test("Phase 2: @D0 Firewall respects KEEP_BLANK, verbatim pick, blockedLeak suspension, characterStance, and strips White-Bear spoiler bans", () => {
+  const st = createDefaultState("fw2::1");
+  st.macro.initialized = true;
+  st.macro.directorPitch = "雨夜古宅暗流涌动";
+  st.macro.onstageDirection = "檐下滴水渐急，主客都在试探彼此的口风";
+  st.macro.backstageVault = "绝对机密：管家十年前调换了族谱";
+  st.macro.arcWave.nonSpoilerGuard = "严禁揭穿管家十年前调换族谱的真相";
+  st.macro.sparks = [
+    {
+      id: "SP1",
+      sourceType: "seed",
+      sourceId: "S1",
+      urgency: "ready",
+      onstage_spark: "灯芯爆了个灯花，桌上茶渍映出半枚旧印",
+      trigger_hint: "落座对谈",
+      characterStance: "表面从容沏茶，实则在观察对方是否认得那枚印记",
+      blockedLeak: false,
+      shownCount: 0,
+      status: "available",
+      createdFloor: 2,
+    },
+    {
+      id: "SP2",
+      sourceType: "seed",
+      sourceId: "S2",
+      urgency: "ready",
+      onstage_spark: "泄漏测试：管家其实换了族谱",
+      trigger_hint: "随时",
+      blockedLeak: true,
+      shownCount: 0,
+      status: "available",
+      createdFloor: 2,
+    },
+  ];
+
+  // 1) Auto mode: includes SP1 + characterStance, skips blockedLeak SP2, NEVER leaks backstageVault, and strips White-Bear negative ban!
+  const autoRes = compileAdvisoryCompass(st);
+  assert.deepEqual(autoRes.selectedSparkIds, ["SP1"]);
+  assert.ok(autoRes.d0Text.includes("灯芯爆了个灯花"));
+  assert.ok(autoRes.d0Text.includes("角色局内姿态指向"));
+  assert.ok(autoRes.d0Text.includes("表面从容沏茶"));
+  assert.equal(autoRes.d0Text.includes("泄漏测试"), false);
+  assert.equal(autoRes.d0Text.includes("调换了族谱"), false);
+  assert.equal(autoRes.d0Text.includes("严禁揭穿"), false);
+
+  // 2) Partner KEEP_BLANK -> @D0 is strictly empty (pure silence!)
+  st.micro.nextD0Action = "keep_blank";
+  st.micro.nextD0Reason = "当前处于私密情感高潮，留白让戏";
+  const blankRes = compileAdvisoryCompass(st);
+  assert.equal(blankRes.d0Text, "");
+  assert.deepEqual(blankRes.selectedSparkIds, []);
+
+  // 3) Partner pick -> selects exact spark ID verbatim; ignores leaked pick
+  st.micro.nextD0Action = "pick";
+  st.micro.nextD0PickId = "SP1";
+  const pickRes = compileAdvisoryCompass(st);
+  assert.deepEqual(pickRes.selectedSparkIds, ["SP1"]);
+  assert.ok(pickRes.d0Text.includes("灯芯爆了个灯花"));
+});
+
+test("Phase 2: recordRejectedDraft preserves load_bearing walls, strips old draft prose to break anchoring, and injects 1-line blacklist into Brain tick prompt", async () => {
+  let st = createDefaultState("rej::1");
+  st.macro.initialized = true;
+  st.macro.directorPitch = "旧草案：强行安排情敌空降搅局";
+  st.macro.backstageVault = "旧底牌：情敌是反派卧底";
+  st.macro.latestBrainNotes = "很长一段旧的狗血编剧手记内容";
+  st.macro.sparks = [
+    { id: "SP1", sourceType: "thread", sourceId: "T1", urgency: "ready", onstage_spark: "玩家喜欢的烘焙大赛准备", trigger_hint: "日常", engagement: "load_bearing", engagedTurns: 2, shownCount: 2, status: "available", createdFloor: 2 },
+    { id: "SP2", sourceType: "thread", sourceId: "T2", urgency: "ready", onstage_spark: "讨厌的情敌上门挑衅", trigger_hint: "出门", engagement: "neutral", shownCount: 1, status: "available", createdFloor: 2 },
+  ];
+
+  st = recordRejectedDraft(st, "太狗血了，往温馨日常缓一缓", 8);
+  assert.equal(st.macro.latestBrainNotes, "");
+  assert.equal(st.macro.backstageVault, "");
+  assert.equal(st.macro.directorPitch, "");
+  assert.deepEqual(st.macro.sparks.map((s) => s.id), ["SP1"]);
+  assert.equal(st.macro.rejectedDrafts.length, 1);
+  assert.ok(st.macro.rejectedDrafts[0].summary.includes("旧草案"));
+  assert.equal(st.macro.rejectedDrafts[0].reason, "太狗血了，往温馨日常缓一缓");
+
+  const hCtx = harvestContext({
+    chatId: "rej",
+    charName: "林夏",
+    userName: "陈安",
+    charDescription: "烘焙店搭档。",
+    chat: [
+      { is_user: false, mes: "她把刚烤好的可颂端上木桌。" },
+      { is_user: true, mes: "我们试一下新的奶油配方吧。" },
+      { is_user: false, mes: "林夏笑着拿出打蛋器。" },
+    ],
+  });
+  const tickPrompt = buildBrainTickPrompt(hCtx, st);
+  assert.ok(tickPrompt.userPrompt.includes("废案禁区"));
+  assert.ok(tickPrompt.userPrompt.includes("太狗血了，往温馨日常缓一缓"));
+  assert.ok(tickPrompt.userPrompt.includes("玩家喜欢的烘焙大赛准备"));
+  assert.equal(tickPrompt.userPrompt.includes("很长一段旧的狗血编剧手记内容"), false);
+
+  // Sync prompt NEVER leaks backstageVault even when populated
+  st.macro.backstageVault = "绝密底牌XYZ_NEVER_LEAK";
+  const syncPrompt = buildSyncPrompt(hCtx, st);
+  assert.equal(syncPrompt.userPrompt.includes("绝密底牌XYZ_NEVER_LEAK"), false);
+});
+
+test("Phase 2: Harvester strips ACU auto-summary entries by content while keeping MVU & detects blank cards + Orchestrator rejectAndReplan runs end-to-end", async () => {
+  const wb = selectActiveWorldbookLore(
+    [
+      { name: "世界观正典", content: "青岚城以茶商闻名。", constant: true },
+      { name: "神秘隐藏表", content: "TavernDB-ACU-ReadableDataTable\n| 楼层 | 总结 |\n| F10 | 强行大纲腔总结 |", constant: true },
+      { name: "自动总结插件条目", content: "本条由自动剧情总结生成", constant: true },
+    ],
+    "青岚城",
+    40_000
+  );
+  assert.deepEqual(wb.keys, ["世界观正典"]);
+  assert.equal(wb.text.includes("强行大纲腔总结"), false);
+
+  const blankHarvest = harvestContext({
+    chatId: "b2",
+    charName: "Blank",
+    userName: "Player",
+    charDescription: "",
+    chat: [
+      { is_user: false, mes: "开场白" },
+      { is_user: true, mes: "你好" },
+      { is_user: false, mes: "第一轮回复" },
+    ],
+  });
+  assert.equal(blankHarvest.isBlankOrMinimalCard, true);
+  assert.equal(blankHarvest.assistantTurnCount, 1);
+
+  // End-to-end Orchestrator freeform Brain + rejectAndReplan
+  const chatMeta: Record<string, any> = {};
+  let brainCalls = 0;
+  const orch = new NdeV5Orchestrator({
+    topWindow: {} as unknown as Window & Record<string, any>,
+    getSTContext: () => ({
+      chatId: "e2e_phase2",
+      name2: "林夏",
+      name1: "陈安",
+      chat: [
+        { is_user: false, mes: "开场白" },
+        { is_user: true, mes: "试新菜单" },
+        { is_user: false, mes: "她递来一杯拿铁" },
+      ],
+      chatMetadata: chatMeta,
+    }),
+    fetchImpl: (async () => {
+      brainCalls += 1;
+      const bodyText =
+        brainCalls === 1
+          ? "===【导演便签】===\n卷名：初版紧张线\n隔离方式：空间隔离\n当前主调：旧风向太紧张\n===【后台底牌与后手】===\n旧底牌\n===【当期台前风向与引子】===\n1. [就绪] 窗外有黑衣人闪过｜语境：黄昏"
+          : "===【导演便签】===\n卷名：暖灯烘焙日常\n隔离方式：时间轴隔离\n当前主调：轻松默契的深夜试吃拉锯\n===【后台底牌与后手】===\n下一拍包袱：她其实偷偷留了最后一块焦糖布丁\n===【当期台前风向与引子】===\n场域气压：烤箱散出黄油香气\n1. [就绪] 她故意把试吃勺递到嘴边半寸停住｜姿态指向：嘴硬说只是怕你评价敷衍｜语境：试吃间隙";
+      return new Response(
+        JSON.stringify({ choices: [{ finish_reason: "stop", message: { content: bodyText } }] }),
+        { status: 200, headers: { "Content-Type": "application/json" } }
+      );
+    }) as typeof fetch,
+  });
+  orch.apiSettings.brain.apiKey = "sk-test";
+  orch.apiSettings.brain.model = "mock-brain";
+  orch.apiSettings.brain.proxyMode = "direct";
+  orch.apiSettings.brain.antiRefusalMode = "off";
+  orch.loadStateFromChat();
+
+  const okInit = await orch.runBrain("brain_init", true);
+  assert.equal(okInit, true);
+  assert.equal(orch.state.macro.directorPitch, "旧风向太紧张");
+
+  const okReplan = await orch.rejectAndReplan("太紧绷·往日常缓一缓");
+  assert.equal(okReplan, true);
+  assert.equal(orch.state.macro.rejectedDrafts.length, 1);
+  assert.equal(orch.state.macro.isolationAxis, "timeline");
+  assert.equal(orch.state.macro.directorPitch, "轻松默契的深夜试吃拉锯");
+  assert.ok(orch.lastD0Text.includes("试吃勺递到嘴边半寸停住"));
+  assert.equal(orch.lastD0Text.includes("偷偷留了最后一块焦糖布丁"), false);
+});
+
+test("Finalized Brain Tick & Lean 12-Field Partner prompts enforce zero [NO-OP], rolling backstage update, 4-part handoff bundle, and previous raw prose tail", () => {
+  const st = createDefaultState("macro_prompts::1");
+  st.macro.initialized = true;
+  st.macro.arcWave.volumeTitle = "茶庄暗涌";
+  st.macro.directorPitch = "掌柜与学徒表面算账实则互相试探";
+  st.macro.backstageVault = "远期底牌：后院枯井下埋着十年前的旧账本";
+  st.macro.sparks = [
+    {
+      id: "SP_ENG",
+      sourceType: "thread",
+      sourceId: "T1",
+      urgency: "ready",
+      onstage_spark: "师姐借递茶顺口问起昨夜库房灯亮",
+      trigger_hint: "喝茶",
+      engagement: "load_bearing",
+      engagedTurns: 2,
+      shownCount: 2,
+      status: "available",
+      createdFloor: 2,
+    },
+    {
+      id: "SP_UNEXPOSED",
+      sourceType: "thread",
+      sourceId: "T2",
+      urgency: "ready",
+      onstage_spark: "门外挑夫送来一封没署名的茶样单",
+      trigger_hint: "门外",
+      engagement: "neutral",
+      shownCount: 0,
+      status: "available",
+      createdFloor: 2,
+    },
+  ];
+  st.micro.recentFacts = [
+    { floor: 3, fact: "陈安否认去过库房" },
+    { floor: 5, fact: "茶杯底出现一块陌生的松烟墨渍" },
+  ];
+  st.micro.improvSeeds = [{ floor: 5, detail: "掌柜袖口沾了后院才有的青苔" }];
+  // Intentionally empty partnerFieldNote to simulate code-counter wakeup (ammo depletion / streak)
+  st.micro.partnerFieldNote = "";
+
+  const hCtx = harvestContext({
+    chatId: "macro_prompts",
+    charName: "沈清秋",
+    userName: "陈安",
+    charDescription: "茶庄掌柜。",
+    chat: [
+      { is_user: false, mes: "上一轮正文：她把茶盏推过来，指尖在青瓷杯沿顿了一下，目光落在你沾着灰的袖口。" },
+      { is_user: true, mes: "嗯，继续。" },
+      { is_user: false, mes: "本轮正文：她微微一笑，又把茶盏往前推了半寸，指尖还是停在杯沿上。" },
+    ],
+  });
+
+  // 1. Brain Tick prompt: no [NO-OP] deadlock, full rolling backstage update, 4-part handoff bundle with wakeReason
+  const tick = buildBrainTickPrompt(hCtx, st, "台前引子弹药即将见底，需要续脉补货");
+  assert.equal(tick.systemPrompt.includes("[NO-OP]"), false);
+  assert.ok(tick.systemPrompt.includes("绝不空手而归"));
+  assert.ok(tick.systemPrompt.includes("全量滚动更新"));
+  assert.ok(tick.userPrompt.includes("① 本次唤醒原因：台前引子弹药即将见底，需要续脉补货"));
+  assert.ok(tick.userPrompt.includes("② 本阶段进展轨迹"));
+  assert.ok(tick.userPrompt.includes("茶杯底出现一块陌生的松烟墨渍"));
+  assert.ok(tick.userPrompt.includes("③ 引子核销终态"));
+  assert.ok(tick.userPrompt.includes("④ 本阶段攒下的正文即兴新苗头"));
+  assert.ok(tick.userPrompt.includes("掌柜袖口沾了后院才有的青苔"));
+
+  // 2. Lean 12-field Partner prompt: zero backstage leak, includes previous raw prose tail + unexposed spark protection
+  const sync = buildSyncPrompt(hCtx, st);
+  assert.equal(sync.userPrompt.includes("后院枯井下埋着十年前的旧账本"), false);
+  assert.equal(sync.systemPrompt.includes("leaked_spark_ids"), false);
+  assert.equal(sync.systemPrompt.includes("major_topology_change"), false);
+  assert.ok(sync.systemPrompt.includes("严禁以玩家输入字数短"));
+  assert.ok(sync.systemPrompt.includes("shownCount > 0"));
+  assert.ok(sync.userPrompt.includes("上一轮正文原文（仅用于与本轮对照判断是否原地复读"));
+  assert.ok(sync.userPrompt.includes("青瓷杯沿顿了一下"));
+  assert.ok(sync.userPrompt.includes('"shownCount":0'));
+});
+
+test("@D0 3-state firewall preserves engaged continuity in auto, sustains Turn-2 ice-breaker without vanishing, merges engaged+pick in pick, and silences in keep_blank", () => {
+  const mkState = () => {
+    const st = createDefaultState("d0_3state::1");
+    st.macro.initialized = true;
+    st.macro.onstageDirection = "雨夜茶馆里微弱的炭火与试探氛围";
+    st.macro.sparks = [
+      {
+        id: "SP_A",
+        sourceType: "thread",
+        sourceId: "T1",
+        urgency: "ready",
+        onstage_spark: "师姐借递茶试探昨夜禁药去向",
+        trigger_hint: "喝茶",
+        engagement: "neutral",
+        shownCount: 1,
+        status: "available",
+        createdFloor: 1,
+      },
+      {
+        id: "SP_B",
+        sourceType: "thread",
+        sourceId: "T2",
+        urgency: "ready",
+        onstage_spark: "柜台后传来算盘突然停住的轻响",
+        trigger_hint: "静默",
+        engagement: "neutral",
+        shownCount: 0,
+        status: "available",
+        createdFloor: 1,
+      },
+    ];
+    return st;
+  };
+
+  // (a) auto + NO engaged on Turn 2 (turnsSinceBrain: 1) -> sustains 1 ice-breaker (no Turn-2 vanish!)
+  // Fairness rotation picks lowest shownCount first (SP_B has shownCount 0 vs SP_A shownCount 1)
+  const stTurn2 = mkState();
+  stTurn2.micro.turnsSinceBrain = 1;
+  stTurn2.micro.nextD0Action = "auto";
+  const resTurn2 = compileAdvisoryCompass(stTurn2);
+  assert.deepEqual(resTurn2.selectedSparkIds, ["SP_B"]);
+  assert.ok(resTurn2.d0Text.includes("算盘突然停住"));
+  assert.equal(resTurn2.d0Text.includes("师姐借递茶试探昨夜禁药去向"), false);
+
+  // (b) auto + active engaged spark -> keeps ONLY engaged spark, does NOT interrupt with untriggered SP_B
+  const stEngaged = mkState();
+  stEngaged.micro.turnsSinceBrain = 2;
+  stEngaged.micro.nextD0Action = "auto";
+  stEngaged.macro.sparks[0].engagement = "load_bearing";
+  const resEngaged = compileAdvisoryCompass(stEngaged);
+  assert.deepEqual(resEngaged.selectedSparkIds, ["SP_A"]);
+  assert.ok(resEngaged.d0Text.includes("进行中·承接动机"));
+  assert.equal(resEngaged.d0Text.includes("算盘突然停住"), false);
+
+  // (c) pick -> keeps active engaged SP_A AND adds exact picked SP_B
+  const stPick = mkState();
+  stPick.micro.turnsSinceBrain = 3;
+  stPick.micro.nextD0Action = "pick";
+  stPick.micro.nextD0PickId = "SP_B";
+  stPick.macro.sparks[0].engagement = "load_bearing";
+  const resPick = compileAdvisoryCompass(stPick);
+  assert.deepEqual(resPick.selectedSparkIds, ["SP_A", "SP_B"]);
+  assert.ok(resPick.d0Text.includes("师姐借递茶试探昨夜禁药去向"));
+  assert.ok(resPick.d0Text.includes("算盘突然停住"));
+
+  // (d) keep_blank -> pure silence
+  const stBlank = mkState();
+  stBlank.micro.nextD0Action = "keep_blank";
+  const resBlank = compileAdvisoryCompass(stBlank);
+  assert.equal(resBlank.d0Text, "");
+  assert.deepEqual(resBlank.selectedSparkIds, []);
+});
+
+test("Same-floor Swipe rollback reverts to strictly earlier floor checkpoint instead of reusing discarded swipe state", () => {
+  let st = createDefaultState("swipe_fix::1");
+  st.macro.initialized = true;
+  st.macro.sparks = [
+    {
+      id: "SP1",
+      sourceType: "thread",
+      sourceId: "T1",
+      urgency: "ready",
+      onstage_spark: "窗外递进来一封折好的密信",
+      trigger_hint: "窗边",
+      engagement: "neutral",
+      shownCount: 1,
+      status: "available",
+      createdFloor: 1,
+    },
+  ];
+  st.micro.lastSyncedFloor = 2;
+  st = saveFloorCheckpoint(st, 2, 0);
+
+  // Floor 4 Swipe 0 consumes SP1 and adds a fact
+  st = applySyncResult(
+    st,
+    {
+      consumed_spark_ids: ["SP1"],
+      engaged_spark_ids: [],
+      cold_spark_ids: [],
+      intensity: "friction",
+      fact_line: "旧Swipe0里她烧掉了密信",
+      improv_seed: "",
+      prose_stagnant: false,
+      player_shift_active: false,
+      wake_brain: "no",
+      brief_for_brain: "",
+      d0_action: "auto",
+      d0_pick_id: "",
+    },
+    4
+  ).state;
+  st = saveFloorCheckpoint(st, 4, 0);
+  assert.equal(
+    st.macro.sparks.some((s) => s.id === "SP1" && s.status === "available"),
+    false
+  );
+
+  // Player swipes Floor 4 to a brand-new Swipe 1 (no checkpoint for F4#1 yet!)
+  const rolled = rollbackToFloor(st, 4, 1);
+  assert.equal(rolled.rolledBack, true);
+  assert.equal(rolled.restoredFloor, 2);
+  assert.equal(rolled.state.micro.lastSyncedFloor, 2);
+  assert.equal(rolled.state.macro.sparks[0].status, "available");
+  assert.equal(
+    rolled.state.micro.recentFacts.some((f) => f.fact.includes("烧掉了密信")),
+    false
+  );
+
+  // Also verify wake_brain === "urgent" directly arms pendingTopologyChange without legacy major_topology_change
+  const urgentState = applySyncResult(
+    rolled.state,
+    {
+      consumed_spark_ids: [],
+      engaged_spark_ids: [],
+      cold_spark_ids: [],
+      intensity: "peak",
+      fact_line: "玩家掀翻酒桌直接离城",
+      improv_seed: "",
+      prose_stagnant: false,
+      player_shift_active: true,
+      wake_brain: "urgent",
+      brief_for_brain: "主角彻底离城换大地图",
+      d0_action: "keep_blank",
+      d0_pick_id: "",
+    },
+    4
+  ).state;
+  assert.equal(urgentState.micro.pendingTopologyChange, true);
+  assert.equal(urgentState.micro.topologyChangeReason, "主角彻底离城换大地图");
+});
+
+test("Audit Fixes (P0-P2): Floor-scoped spark IDs never collide on replan, @D0 drops stale seeding lock, sub-attributes parse cleanly, usableSparks<=1 respects fermentation & load_bearing, and reject preserves prior backstageVault", () => {
+  // 1) P0 + P1#2: parseBrainProseOutput leaves id empty & parses 适用时机 / 角色当下态度 / 意图指向 without splitting
+  const initProse = [
+    "===【导演便签】===",
+    "卷名：初入药园",
+    "当前主调：表面平静的药园藏着旧账。",
+    "",
+    "===【后台底牌与后手】===",
+    "长线老底牌：师尊十年前封存的药鼎秘钥藏在后山枯井。",
+    "",
+    "===【当期台前风向与引子】===",
+    "场域气压：暮色压低，药炉余温里带着一丝试探。",
+    "1. [就绪] 桌上半凉的灵茶与露出一角的药囊",
+    "   - 适用时机：寒暄间隙",
+    "   - 角色当下态度：师姐心知肚明却按而不发",
+    "2. [随缘] 院门外石阶响起缓慢脚步声",
+    "   - **触发时机**：对话短暂停顿",
+    "   - **意图指向**：门外之人想旁听虚实",
+  ].join("\n");
+
+  const parsedInit = parseBrainProseOutput(initProse);
+  assert.ok(parsedInit);
+  assert.equal(parsedInit.sparks?.length, 2, "Sub-attributes must NOT split into extra sparks");
+  assert.equal(parsedInit.sparks?.[0].id, "");
+  assert.equal(parsedInit.sparks?.[0].trigger_hint, "寒暄间隙");
+  assert.equal(parsedInit.sparks?.[0].character_stance, "师姐心知肚明却按而不发");
+  assert.equal(parsedInit.sparks?.[1].trigger_hint, "对话短暂停顿");
+  assert.equal(parsedInit.sparks?.[1].character_stance, "门外之人想旁听虚实");
+
+  // Merge Floor 2 init -> SP_2_1, SP_2_2
+  let st = createDefaultState("audit::1");
+  st = mergeBrainPayload(st, parsedInit, 2, true).state;
+  assert.deepEqual(
+    st.macro.sparks.map((s) => s.id),
+    ["SP_2_1", "SP_2_2"]
+  );
+  // Save Floor 2 checkpoint (has the long-range backstageVault!)
+  st = saveFloorCheckpoint(st, 2, 0);
+
+  // Consume SP_2_1 and bump SP_2_2 shownCount to 3 on Floor 4
+  st.macro.sparks[0].status = "consumed";
+  st.macro.sparks[1].shownCount = 3;
+  st.micro.lastSyncedFloor = 6;
+  st = saveFloorCheckpoint(st, 5, 0);
+
+  // Mid-story brain_tick on Floor 6 -> new sparks MUST get SP_6_1, SP_6_2 (status=available, shownCount=0!)
+  const tickProse = [
+    "===【导演便签】===",
+    "卷名：正面交锋",
+    "当前主调：旧账摊牌，剑拔弩张。",
+    "",
+    "===【后台底牌与后手】===",
+    "烂草案底牌：突然冒出一个莫名其妙的新反派。",
+    "",
+    "===【当期台前风向与引子】===",
+    "场域气压：矛盾总爆发，双方不再遮掩。",
+    "1. [就绪] 师姐直接把残破玉牌拍在案上",
+  ].join("\n");
+  const parsedTick = parseBrainProseOutput(tickProse);
+  assert.ok(parsedTick);
+  st = mergeBrainPayload(st, parsedTick, 6, false).state;
+  assert.equal(st.macro.sparks.length, 1);
+  assert.equal(st.macro.sparks[0].id, "SP_6_1");
+  assert.equal(st.macro.sparks[0].status, "available");
+  assert.equal(st.macro.sparks[0].shownCount, 0);
+
+  // 2) P1#1: @D0 uses live fieldNote and MUST NOT prepend stale seeding ("严禁提前引爆大矛盾")
+  const compiled = compileAdvisoryCompass(st);
+  assert.ok(compiled.d0Text.includes("场域气压：矛盾总爆发"));
+  assert.ok(compiled.d0Text.includes("正面交锋"));
+  assert.equal(compiled.d0Text.includes("严禁提前引爆大矛盾"), false);
+
+  // 3) P1#3: usableSparks === 1 respects configurable cooldown lock (default 5 turns) AND respects post-cooldown load_bearing wall
+  const cfg = createDefaultApiSettings();
+  st.micro.turnsSinceBrain = 4;
+  const lockedDecision = evaluateBrainWakeup(st, cfg, 8, false);
+  assert.equal(lockedDecision.shouldWake, false, "1 concise spark must NOT pierce 5-turn cooldown lock");
+
+  st.micro.turnsSinceBrain = 5;
+  st.macro.sparks[0].engagement = "load_bearing";
+  const loadBearingDecision = evaluateBrainWakeup(st, cfg, 9, false);
+  assert.equal(loadBearingDecision.shouldWake, false, "Active load_bearing spark must NOT be interrupted solely for usableSparks<=1");
+
+  st.macro.sparks[0].engagement = "neutral";
+  const reserveLowDecision = evaluateBrainWakeup(st, cfg, 9, false);
+  assert.equal(reserveLowDecision.shouldWake, true, "After cooldown lock, 1 non-engaged spark may wake Brain to replenish");
+
+  // 4) P2#1: recordRejectedDraft on Floor 6 strips rejected draft but restores prior Floor 5 backstageVault!
+  const rejected = recordRejectedDraft(st, "不要空降新反派", 6);
+  assert.equal(rejected.macro.directorPitch, "");
+  assert.equal(rejected.macro.latestBrainNotes, "");
+  assert.ok(
+    rejected.macro.backstageVault.includes("师尊十年前封存的药鼎秘钥"),
+    "Mid-story reject must restore prior long-range backstageVault from checkpoint before rejected Brain floor"
+  );
+  assert.equal(rejected.macro.backstageVault.includes("莫名其妙的新反派"), false);
+
+  // Same-floor replan on Floor 6 disambiguates ID if SP_6_1 already existed on prev sparks
+  st.macro.sparks[0].status = "consumed";
+  const sameFloorReplan = mergeBrainPayload(st, parsedTick, 6, false).state;
+  assert.equal(sameFloorReplan.macro.sparks[0].id, "SP_6r2_1");
+  assert.equal(sameFloorReplan.macro.sparks[0].status, "available");
+});
+
+test("Audit Round 2 Fixes: load_bearing walls survive freeform replan, volumeNumber & coldMilestones auto-advance, Writers Room drops legacy placeholders, shared-Brain Sync gets >=2048 tokens, and destroy() unbinds stale events", async () => {
+  // 1) load_bearing sparks survive freeform brain_tick & rejectAndReplan
+  let st = createDefaultState("audit2::1");
+  const initPayload = parseBrainProseOutput([
+    "===【导演便签】===",
+    "卷名：初识药园",
+    "当前主调：少年与师姐在药园试探。",
+    "===【后台底牌与后手】===",
+    "后山密室藏着古方。",
+    "===【当期台前风向与引子】===",
+    "场域气压：微雨清冷。",
+    "1. [就绪] 师姐把半块玉佩搁在药炉旁",
+    "2. [随缘] 院墙外传来货郎摇鼓声",
+  ].join("\n"));
+  assert.ok(initPayload);
+  st = mergeBrainPayload(st, initPayload, 2, true).state;
+  st.macro.sparks[0].engagement = "load_bearing";
+  st.macro.sparks[0].engagedTurns = 2;
+  st.macro.sparks[0].shownCount = 2;
+  const wallId = st.macro.sparks[0].id;
+
+  // Mid-story tick explicitly advances volume via 新卷： and writes a brand-new freeform spark (empty id)
+  const tickPayload = parseBrainProseOutput([
+    "===【导演便签】===",
+    "新卷：暗流涌动",
+    "当前主调：旧案浮出水面。",
+    "永久锚点：少年替师姐隐瞒了药鼎裂痕。",
+    "===【后台底牌与后手】===",
+    "长老已派人暗中盯梢。",
+    "===【当期台前风向与引子】===",
+    "场域气压：山雨欲来。",
+    "1. [就绪] 执事堂忽然送来一封加急查验令",
+  ].join("\n"));
+  assert.ok(tickPayload);
+  st = mergeBrainPayload(st, tickPayload, 8, false).state;
+
+  // Load-bearing wall MUST survive intact alongside fresh spark!
+  const keptWall = st.macro.sparks.find((s) => s.id === wallId);
+  assert.ok(keptWall, "Active load_bearing spark must survive freeform mergeBrainPayload");
+  assert.equal(keptWall.engagement, "load_bearing");
+  assert.equal(keptWall.engagedTurns, 2);
+  assert.ok(st.macro.sparks.some((s) => s.onstage_spark.includes("加急查验令")));
+
+  // Volume number auto-advanced 1 -> 2 and coldMilestones captured both auto-chapter + explicit milestone!
+  assert.equal(st.macro.arcWave.volumeNumber, 2);
+  assert.equal(st.macro.arcWave.volumeTitle, "暗流涌动");
+  assert.ok(st.macro.coldMilestones.some((m) => m.inscription.includes("初识药园")));
+  assert.ok(st.macro.coldMilestones.some((m) => m.inscription.includes("药鼎裂痕")));
+
+  // 2) Writers Room prompt drops stale "待开卷解码" & includes live sparks + milestones
+  const hCtx = harvestContext({
+    chatId: "audit2",
+    charName: "师姐",
+    userName: "少年",
+    charDescription: "药园同门。",
+    chat: [
+      { is_user: false, mes: "开场白" },
+      { is_user: true, mes: "师姐好" },
+      { is_user: false, mes: "她点了点头。<status>HP:100</status>" },
+    ],
+  });
+  assert.equal(hCtx.assistantTurnCount, 1, "F0 greeting must NOT count as a generated assistant turn");
+  assert.equal(hCtx.latestAssistantTurn?.proseExcerpt.includes("HP:100"), false, "<status> tag stripped in fallback");
+  const wr = buildWritersRoomPrompt(hCtx, st, "接下来怎么推更有张力？");
+  assert.equal(wr.userPrompt.includes("待开卷解码"), false);
+  assert.ok(wr.userPrompt.includes("正在推进·承重墙"));
+  assert.ok(wr.userPrompt.includes("药鼎裂痕"));
+
+  // 3) Legacy shareBrainForSync=true config migrates Brain endpoint/key into Sync cleanly without breaking existing users
+  const migratedCfg = mergeApiSettings(
+    {
+      shareBrainForSync: true,
+      enableSyncModel: false,
+      brain: {
+        provider: "openai",
+        baseUrl: "https://relay.example.com/v1",
+        apiKey: "sk-legacy-key",
+        model: "claude-opus-4",
+        maxTokens: 8192,
+      },
+      sync: { apiKey: "", model: "", maxTokens: 2048 },
+    },
+    createDefaultApiSettings()
+  );
+  assert.equal(migratedCfg.sync.baseUrl, "https://relay.example.com/v1");
+  assert.equal(migratedCfg.sync.apiKey, "sk-legacy-key");
+  assert.equal(migratedCfg.sync.model, "claude-opus-4");
+  assert.equal(migratedCfg.sync.maxTokens, 4096);
+  assert.equal(migratedCfg.brain.maxTokens, 24576);
+  assert.equal("shareBrainForSync" in migratedCfg, false);
+  assert.equal("enableSyncModel" in migratedCfg, false);
+
+  // 4) Orchestrator destroy() calls eventOff & prevents stale listeners from firing
+  const handlers = new Map<string, Set<(...args: any[]) => void>>();
+  let offCalls = 0;
+  let loadCalls = 0;
+  const orch = new NdeV5Orchestrator({
+    topWindow: {} as unknown as Window & Record<string, any>,
+    getSTContext: () => {
+      loadCalls += 1;
+      return { chatId: "destroy_test", chat: [], chatMetadata: {} };
+    },
+    eventOn: (ev, fn) => {
+      if (!handlers.has(ev)) handlers.set(ev, new Set());
+      handlers.get(ev)!.add(fn);
+    },
+    eventOff: (ev, fn) => {
+      offCalls += 1;
+      handlers.get(ev)?.delete(fn);
+    },
+  });
+  orch.bindTavernEvents();
+  const initialCount = loadCalls;
+  orch.destroy();
+  assert.ok(offCalls >= 5, "destroy() must unregister all bound events via eventOff");
+  assert.equal(orch.isDisposed, true);
+  // Even if a host lacked eventOff and still invoked a stale callback, disposed guard prevents execution
+  for (const set of handlers.values()) {
+    for (const fn of set) fn();
+  }
+  assert.equal(loadCalls, initialCount);
+});
+
+test("Universal Preset Portability & Clean Tool Shell: strips status bars/HTML/CoT, supports custom tags, archives early fact_lines without <summary>, respects injectDepth/injectRole, and removes adversarial jailbreak tail", () => {
+  // 1) Clean tool_armor shell: keeps nde_deliver_result tool-call schema, strips adversarial rant
+  const cfg = createDefaultApiSettings();
+  cfg.brain.provider = "openai";
+  cfg.brain.model = "gemini-3.1-pro-preview";
+  cfg.brain.antiRefusalMode = "tool_armor";
+  const armorBody = JSON.stringify(
+    buildProviderRequestBody({
+      profile: cfg.brain,
+      systemPrompt: "sys",
+      userPrompt: "usr",
+      expectJson: false,
+      useArmor: true,
+    })
+  );
+  assert.ok(armorBody.includes(NDE_ARMOR_TOOL_NAME));
+  assert.equal(armorBody.includes("退下！"), false);
+  assert.equal(armorBody.includes("死板说教"), false);
+  assert.equal(armorBody.includes("I cannot fulfill"), false);
+
+  // 2) Universal prose sanitizer: strips <thought>, <details>, HTML status card, fenced HTML/JSON, & custom tags
+  const messyGenericReply = [
+    "<thought>内部CoT草稿不要漏进正文</thought>",
+    "雨点敲在窗棂上，她将茶盏往前推了半寸，低声道：『今晚别出门。』",
+    "<details><summary>状态栏</summary>HP: 100 / MP: 80 / 好感: 42</details>",
+    "<div class=\"status-bar\" style=\"background:#111;border:1px solid #333\"><table><tr><td>体力</td><td>99</td></tr></table></div>",
+    "```html\n<div class='hud'>HP 100</div>\n```",
+    "<custom_card>隐藏数值面板</custom_card>",
+  ].join("\n");
+  const cleaned = extractGameProse(messyGenericReply, {
+    stripTags: parseTagList("custom_card, mem"),
+  });
+  assert.ok(cleaned.includes("今晚别出门"));
+  assert.equal(cleaned.includes("内部CoT"), false);
+  assert.equal(cleaned.includes("好感: 42"), false);
+  assert.equal(cleaned.includes("体力"), false);
+  assert.equal(cleaned.includes("HP 100"), false);
+  assert.equal(cleaned.includes("隐藏数值面板"), false);
+
+  // Custom prose wrapper tag extraction
+  const wrappedReply = "<cot>思考</cot><story>山风掠过竹林。</story><bar>体力:50</bar>";
+  assert.equal(
+    extractGameProse(wrappedReply, { proseTags: parseTagList("story, content") }),
+    "山风掠过竹林。"
+  );
+
+  // 3) Self-contained long-term chronicle: early recentFacts populate Brain's chronicle even with ZERO <summary> tags
+  const st = createDefaultState("univ::1");
+  st.macro.initialized = true;
+  st.micro.recentFacts = [
+    { floor: 2, fact: "两人在北城门立下三年之约" },
+    { floor: 4, fact: "掌柜透露黑市密道入口" },
+    { floor: 16, fact: "当前正与城主府护卫周旋" },
+  ];
+  const longChat = Array.from({ length: 18 }, (_, i) => ({
+    is_user: i % 2 === 1,
+    mes: i === 0 ? "开场白：北城门外飘着细雪。" : `第${i}楼纯正文，没有任何summary标签。`,
+  }));
+  const hCtx = harvestContext({
+    chatId: "univ",
+    charName: "沈清",
+    userName: "主角",
+    charDescription: "剑客。",
+    chat: longChat,
+    recentTurnLimit: 6,
+  });
+  const tickPrompt = buildBrainTickPrompt(hCtx, st, "周期刷新");
+  assert.ok(tickPrompt.userPrompt.includes("[F2 场记归档] 两人在北城门立下三年之约"));
+  assert.ok(tickPrompt.userPrompt.includes("[F4 场记归档] 掌柜透露黑市密道入口"));
+
+  // 4) Configurable injectDepth & injectRole wired into syncBridgeToTavern
+  const injected: Array<Record<string, unknown>> = [];
+  const orch = new NdeV5Orchestrator({
+    topWindow: {} as unknown as Window & Record<string, any>,
+    getSTContext: () => ({ chatId: "inj_test", name2: "沈清", name1: "主角", chat: longChat, chatMetadata: {} }),
+    injectPrompts: (prompts) => injected.push(...prompts),
+    uninjectPrompts: () => {},
+  });
+  orch.state = st;
+  orch.state.macro.onstageDirection = "夜雨微凉";
+  orch.updateApiSettings({ ...orch.apiSettings, injectDepth: 2, injectRole: "user" });
+  assert.ok(injected.length > 0);
+  const lastInj = injected[injected.length - 1];
+  assert.equal(lastInj.depth, 2);
+  assert.equal(lastInj.role, "user");
+});
+
+test("Audit Round 3 Fixes: explicit volume transition only, rejected draft never immortalized in coldMilestones, tidalPhase & milestone wired into prompts, and rephrased load-bearing wall merges in-place without duplicates", () => {
+  // 1) Initial draft + reject MUST NOT immortalize rejected volumeTitle into coldMilestones or bump volumeNumber
+  let st = createDefaultState("audit3::1");
+  const badDraft = parseBrainProseOutput([
+    "===【导演便签】===",
+    "卷名：废案狗血开局",
+    "潮汐：蓄水铺垫",
+    "当前主调：强行逼婚。",
+    "===【后台底牌与后手】===",
+    "废案底牌。",
+    "===【当期台前风向与引子】===",
+    "场域气压：喧闹。",
+    "1. [就绪] 媒婆上门提亲",
+  ].join("\n"));
+  assert.ok(badDraft);
+  st = mergeBrainPayload(st, badDraft, 2, true).state;
+  assert.equal(st.macro.arcWave.volumeTitle, "废案狗血开局");
+
+  st = recordRejectedDraft(st, "不要狗血逼婚，改成冷清药园试探", 2);
+  assert.equal(st.macro.arcWave.volumeTitle, "", "recordRejectedDraft must clear rejected volumeTitle when no prior checkpoint exists");
+
+  const goodDraft = parseBrainProseOutput([
+    "===【导演便签】===",
+    "卷名：初识药园",
+    "潮汐：涨潮发酵",
+    "当前主调：微雨药香中的试探。",
+    "永久锚点：无",
+    "===【后台底牌与后手】===",
+    "药炉底下藏着半页残方。",
+    "===【当期台前风向与引子】===",
+    "场域气压：雨声淅沥。",
+    "1. [就绪] 师姐把半块玉佩搁在药炉旁，神色未动声色",
+    "2. [随缘] 院门外传来柴夫卸木的闷响",
+  ].join("\n"));
+  assert.ok(goodDraft);
+  assert.equal(goodDraft.arc_wave?.tidalPhase, "rising");
+  assert.equal(goodDraft.new_milestones, undefined, "Placeholder 永久锚点：无 must be ignored");
+  st = mergeBrainPayload(st, goodDraft, 2, true).state;
+  assert.equal(st.macro.arcWave.volumeNumber, 1, "Replan after reject must stay on Volume 1");
+  assert.equal(st.macro.arcWave.tidalPhase, "rising");
+  assert.equal(
+    st.macro.coldMilestones.some((m) => m.inscription.includes("废案狗血开局")),
+    false,
+    "Rejected draft title must NEVER be inscribed into coldMilestones"
+  );
+
+  // Save checkpoint at F2, mark spark 1 as active load_bearing wall
+  st = saveFloorCheckpoint(st, 2);
+  st.macro.sparks[0].engagement = "load_bearing";
+  st.macro.sparks[0].engagedTurns = 3;
+  st.macro.sparks[0].shownCount = 3;
+  const wallId = st.macro.sparks[0].id;
+
+  // 2) Prompts explicitly include 潮汐：, 永久锚点：, 新卷：, and [续写:wallId]
+  const hCtx = harvestContext({
+    chatId: "audit3",
+    charName: "师姐",
+    userName: "少年",
+    charDescription: "冷淡药师。",
+    chat: [
+      { is_user: false, mes: "细雨落进药畦。" },
+      { is_user: true, mes: "我盯着药炉旁的玉佩。" },
+      { is_user: false, mes: "她没有收回手，只是掀开了药盖。" },
+    ],
+  });
+  const initPrompt = buildBrainInitPrompt(hCtx, st);
+  assert.ok(initPrompt.systemPrompt.includes("潮汐："), "Init systemPrompt must request 潮汐：");
+  const tickPrompt = buildBrainTickPrompt(hCtx, st, "周期刷新");
+  assert.ok(tickPrompt.systemPrompt.includes("潮汐："), "Tick systemPrompt must request 潮汐：");
+  assert.ok(tickPrompt.systemPrompt.includes("新卷："), "Tick systemPrompt must document explicit 新卷： protocol");
+  assert.ok(tickPrompt.systemPrompt.includes("永久锚点："), "Tick systemPrompt must include optional 永久锚点：");
+  assert.ok(tickPrompt.systemPrompt.includes("[续写:原ID]"), "Tick systemPrompt must instruct [续写:原ID] when load_bearing wall exists");
+  assert.ok(tickPrompt.userPrompt.includes(`[${wallId} 承重墙`), "Tick userPrompt must surface active load_bearing wall ID");
+
+  // 3) Casual title tweak (卷名： without 新卷：) MUST NOT increment volumeNumber or auto-inscribe milestone
+  // AND rephrased-opening continuation (bigram overlap without prefix match) replaces load_bearing wall in-place!
+  const tweakTick = parseBrainProseOutput([
+    "===【导演便签】===",
+    "卷名：初识药园·微雨",
+    "潮汐：洪峰质变",
+    "当前主调：玉佩暗纹呼之欲出。",
+    "===【后台底牌与后手】===",
+    "药炉底下藏着半页残方。",
+    "===【当期台前风向与引子】===",
+    "场域气压：炉火骤亮。",
+    "1. [迫近] 药炉旁那半块玉佩在火光下显出暗纹，师姐神色未动声色地等他开口",
+    "2. [随缘] 屋檐雨水突然断了线",
+  ].join("\n"));
+  assert.ok(tweakTick);
+  assert.equal(tweakTick.advance_volume, undefined);
+  assert.equal(tweakTick.arc_wave?.tidalPhase, "peak");
+  st = mergeBrainPayload(st, tweakTick, 6, false).state;
+
+  assert.equal(st.macro.arcWave.volumeNumber, 1, "Casual 卷名： rewording must NOT advance volumeNumber");
+  assert.equal(st.macro.arcWave.volumeTitle, "初识药园·微雨");
+  assert.equal(st.macro.arcWave.tidalPhase, "peak");
+  assert.equal(st.macro.coldMilestones.length, 0, "Casual title tweak must NOT auto-inscribe coldMilestones");
+
+  const jadeSparks = st.macro.sparks.filter((s) => s.onstage_spark.includes("半块玉佩"));
+  assert.equal(jadeSparks.length, 1, "Rephrased load_bearing wall must replace old spark in-place (no duplicate!)");
+  assert.equal(jadeSparks[0].id, wallId, "In-place replacement preserves original wall ID");
+  assert.equal(jadeSparks[0].engagement, "load_bearing");
+  assert.equal(jadeSparks[0].engagedTurns, 3);
+  assert.ok(jadeSparks[0].onstage_spark.includes("显出暗纹"), "Updated deepened wording took effect");
+
+  // 4) Explicit [续写:wallId] tag also replaces load_bearing wall in-place even with completely different wording
+  const explicitContTick = parseBrainProseOutput([
+    "===【导演便签】===",
+    "卷名：初识药园·微雨",
+    "潮汐：退潮余波",
+    "当前主调：真相暂落，余韵未散。",
+    "===【后台底牌与后手】===",
+    "师姐决定暂不戳破。",
+    "===【当期台前风向与引子】===",
+    "场域气压：夜深人静。",
+    `1. [迫近][续写:${wallId}] 她终于收起信物，只留下一句明早卯时后山见`,
+  ].join("\n"));
+  assert.ok(explicitContTick);
+  assert.equal(explicitContTick.sparks?.[0]?.continues_spark_id, wallId);
+  st = mergeBrainPayload(st, explicitContTick, 8, false).state;
+  assert.equal(st.macro.arcWave.tidalPhase, "aftermath");
+  assert.equal(st.macro.sparks.length, 1, "Explicit [续写:ID] replaces wall cleanly without leaving old copy");
+  assert.equal(st.macro.sparks[0].id, wallId);
+  assert.equal(st.macro.sparks[0].engagement, "load_bearing");
+  assert.equal(st.macro.sparks[0].engagedTurns, 3);
+  assert.ok(st.macro.sparks[0].onstage_spark.includes("卯时后山见"));
+});
+
+test("Legacy <snowflake_json> Unwrapping & st_fallback Compatibility: parseBrainProseOutput unwraps both JSON and V5 prose cleanly", () => {
+  // Defense-in-depth: parseBrainProseOutput unwraps <snowflake_json> around both JSON and V5 prose
+  const wrappedJson = parseBrainProseOutput(
+    '<snowflake_json>{"director_pitch":"旧预设回退测试","onstage_direction":"雨夜寂静","sparks":[{"id":"SP_1","onstage_spark":"门外脚步停住","urgency":"ready"}]}</snowflake_json>'
+  );
+  assert.ok(wrappedJson);
+  assert.equal(wrappedJson.director_pitch, "旧预设回退测试");
+  assert.equal(wrappedJson.sparks?.[0]?.onstage_spark, "门外脚步停住");
+
+  const wrappedProse = parseBrainProseOutput(
+    [
+      "<snowflake_json>",
+      "===【导演便签】===",
+      "卷名：旧案重提",
+      "潮汐：涨潮发酵",
+      "当前主调：雨夜旧信引出暗涌。",
+      "===【后台底牌与后手】===",
+      "密信署名另有其人。",
+      "===【当期台前风向与引子】===",
+      "场域气压：灯花轻爆。",
+      "1. [就绪] 烛火下信封火漆裂开半角",
+      "</snowflake_json>",
+    ].join("\n")
+  );
+  assert.ok(wrappedProse);
+  assert.equal(wrappedProse.arc_wave?.volumeTitle, "旧案重提");
+  assert.equal(wrappedProse.arc_wave?.tidalPhase, "rising");
+  assert.equal(wrappedProse.sparks?.[0]?.onstage_spark, "烛火下信封火漆裂开半角");
+});
+
+test("Cross-Device API Settings Sync: newer or configured server settings beat stale/empty localStorage, APP_READY hydrates late settings, and topWindow.extension_settings fallback works", () => {
+  const makeMemStorage = (): Storage => {
+    const map = new Map<string, string>();
+    return {
+      get length() { return map.size; },
+      clear() { map.clear(); },
+      getItem(k: string) { return map.has(k) ? map.get(k)! : null; },
+      key(i: number) { return Array.from(map.keys())[i] ?? null; },
+      removeItem(k: string) { map.delete(k); },
+      setItem(k: string, v: string) { map.set(k, String(v)); },
+    };
+  };
+
+  // 1) Device B already has an older/empty localStorage entry, while Device A saved newer creds to server extensionSettings
+  const devBStorage = makeMemStorage();
+  const staleLocal = createDefaultApiSettings();
+  staleLocal.updatedAt = 1000;
+  saveLocalApiSettings(devBStorage, staleLocal);
+
+  const serverApi = createDefaultApiSettings();
+  serverApi.brain.baseUrl = "https://api.example.com/v1";
+  serverApi.brain.apiKey = "sk-synced-from-pc";
+  serverApi.brain.model = "gemini-2.5-pro";
+  serverApi.updatedAt = 5000;
+
+  let saveCount = 0;
+  const serverExtSettings: Record<string, any> = {
+    [EXTENSION_SETTINGS_KEY]: { apiSettings: serverApi, chats: {} },
+  };
+  const orchB = new NdeV5Orchestrator({
+    topWindow: { localStorage: devBStorage } as unknown as Window & Record<string, any>,
+    getSTContext: () => ({
+      chatId: "sync_test",
+      chat: [],
+      chatMetadata: {},
+      extensionSettings: serverExtSettings,
+      saveSettingsDebounced: () => { saveCount += 1; },
+    }),
+  });
+  assert.equal(orchB.apiSettings.brain.apiKey, "sk-synced-from-pc", "Newer server API key must beat stale localStorage");
+  assert.equal(orchB.apiSettings.brain.baseUrl, "https://api.example.com/v1");
+  assert.equal(loadLocalApiSettings(devBStorage, createDefaultApiSettings()).brain.apiKey, "sk-synced-from-pc");
+
+  // 2) Startup race: extensionSettings is not ready at constructor time, then hydrates on APP_READY via topWindow.extension_settings
+  const raceStorage = makeMemStorage();
+  const handlers = new Map<string, Set<(...args: any[]) => void>>();
+  let topWinExt: Record<string, any> | undefined = undefined;
+  const topWinObj: Record<string, any> = {
+    localStorage: raceStorage,
+    get extension_settings() { return topWinExt; },
+    saveSettingsDebounced: () => { saveCount += 1; },
+  };
+  const orchRace = new NdeV5Orchestrator({
+    topWindow: topWinObj as unknown as Window & Record<string, any>,
+    getSTContext: () => ({ chatId: "race_test", chat: [], chatMetadata: {} }),
+    eventOn: (ev, fn) => {
+      if (!handlers.has(ev)) handlers.set(ev, new Set());
+      handlers.get(ev)!.add(fn);
+    },
+  });
+  orchRace.bindTavernEvents();
+  assert.equal(orchRace.apiSettings.brain.apiKey, "");
+
+  // Simulate SillyTavern finishing data/settings.json hydration and firing app_ready
+  topWinExt = { [EXTENSION_SETTINGS_KEY]: { apiSettings: serverApi, chats: {} } };
+  for (const fn of handlers.get("app_ready") || []) fn();
+  assert.equal(orchRace.apiSettings.brain.apiKey, "sk-synced-from-pc", "APP_READY must pull late-hydrated server API settings");
+
+  // 3) Saving updated settings writes back to server extension_settings and returns syncedServer: true
+  const updated = { ...orchRace.apiSettings, brain: { ...orchRace.apiSettings.brain, model: "claude-opus-4" } };
+  const res = orchRace.updateApiSettings(updated, { silent: true });
+  assert.equal(res.syncedServer, true);
+  assert.equal(topWinExt[EXTENSION_SETTINGS_KEY].apiSettings.brain.model, "claude-opus-4");
+  assert.ok(saveCount >= 1);
+});
+
+test("Tension curve seeds initial baseline point on brain_init and advances on brain_tick without duplicating same-floor Sync samples", () => {
+  const st0 = createDefaultState("tension_seed::1");
+  const initOut = mergeBrainPayload(
+    st0,
+    {
+      arc_wave: { volumeTitle: "望夜凝绿", tidalPhase: "seeding" },
+      director_pitch: "月夜药园风波初起。",
+      sparks: [{ onstage_spark: "药田泥地里隐约露出半截玉瓶", trigger_hint: "空闲时" }],
+    },
+    2,
+    true
+  );
+  assert.equal(initOut.accepted, true);
+  assert.deepEqual(initOut.state.micro.tensionHistory, [{ floor: 2, level: "calm" }]);
+
+  // Partner Sync on floor 4 records friction; a Brain tick on the SAME floor 4 must not duplicate floor 4
+  const synced = applySyncResult(
+    initOut.state,
+    {
+      consumed_spark_ids: [],
+      engaged_spark_ids: [],
+      planted_seed_ids: [],
+      echoed_seed_ids: [],
+      anchored_seed_ids: [],
+      clock_ticks: [],
+      intensity: "friction",
+      in_world_time: "",
+      fact_line: "双方在泥地里短兵相接。",
+      major_topology_change: false,
+      topology_reason: "",
+    },
+    4
+  ).state;
+  assert.equal(synced.micro.tensionHistory.length, 2);
+
+  const sameFloorTick = mergeBrainPayload(
+    synced,
+    { arc_wave: { tidalPhase: "peak" }, director_pitch: "局势升级。" },
+    4,
+    false
+  );
+  assert.equal(sameFloorTick.state.micro.tensionHistory.length, 2);
+  assert.equal(sameFloorTick.state.micro.tensionHistory[1]?.level, "friction");
+
+  // Single-model Brain tick on a newer floor 8 records tidalPhase peak
+  const nextFloorTick = mergeBrainPayload(
+    sameFloorTick.state,
+    { arc_wave: { tidalPhase: "peak" }, director_pitch: "爆发时刻。" },
+    8,
+    false
+  );
+  assert.equal(nextFloorTick.state.micro.tensionHistory.length, 3);
+  assert.deepEqual(nextFloorTick.state.micro.tensionHistory[2], { floor: 8, level: "peak" });
+});
+
+test("Brain prompts enforce parallel openings, pipe metadata protocol, and capability gravity; diagnostic report omits empty legacy V4 blocks and uses text fence for prose", () => {
+  const st = createDefaultState("diag-clean-chat");
+  const hCtx = harvestContext({
+    chatId: "diag-clean-chat",
+    charName: "沈清秋",
+    userName: "林微",
+    chat: [
+      { is_user: false, mes: "夜雨敲窗，茶烟微散。" },
+      { is_user: true, mes: "我把旧账本推过半寸。" },
+      { is_user: false, mes: "她指尖未动，只抬眼看你。" },
+    ],
+  });
+
+  const initP = buildBrainInitPrompt(hCtx, st);
+  const tickP = buildBrainTickPrompt(hCtx, st, "周期刷新");
+  for (const p of [initP.systemPrompt, tickP.systemPrompt]) {
+    assert.ok(p.includes("平行"), "Prompt must explicitly require parallel independent sparks");
+    assert.ok(p.includes("｜适用时机："), "Prompt must show inline ｜适用时机： format");
+    assert.ok(p.includes("｜角色当下态度："), "Prompt must show inline ｜角色当下态度： format");
+    assert.ok(p.includes("能力边界"), "Prompt must state general capability-boundary gravity");
+    assert.ok(
+      p.includes("不知情角色的切口、动机与姿态指向"),
+      "Prompt must guard unwitting character sparks, motives, and stance against leaking secrets"
+    );
+    assert.ok(
+      p.includes("「尚不知晓XXX」"),
+      "Prompt must ban self-proving negative spoiler phrasing like 尚不知晓XXX on stage"
+    );
+  }
+
+  const parsed = parseBrainProseOutput([
+    "===【导演便签】===",
+    "卷名：夜雨茶账",
+    "潮汐：蓄水铺垫",
+    "当前主调：表面对账，暗中试探彼此底细。",
+    "===【后台底牌与后手】===",
+    "旧账本缺页藏在后院库房。",
+    "===【当期台前风向与引子】===",
+    "场域气压：炭火微弱，茶香里藏着克制试探。",
+    "1. 桌角那只空茶盏的余温正好给了顺口岔开话头的借口｜适用时机：双方沉默对峙超过两句时｜角色当下态度：借寒暄压住戒备，观察对方是否露怯",
+    "2. 窗外廊下传来伙计收拾算盘的轻响｜适用时机：场内气氛僵住需要外部呼吸时｜角色当下态度：警惕外人听见，却不愿主动放人离开",
+  ].join("\n"));
+  assert.ok(parsed);
+  assert.equal(parsed.sparks?.length, 2);
+  assert.equal(parsed.sparks?.[0]?.trigger_hint, "双方沉默对峙超过两句时");
+  assert.equal(parsed.sparks?.[0]?.character_stance, "借寒暄压住戒备，观察对方是否露怯");
+  assert.equal(parsed.sparks?.[1]?.trigger_hint, "场内气氛僵住需要外部呼吸时");
+
+  const merged = mergeBrainPayload(st, parsed, 2, true).state;
+  merged.debugLogs.push({
+    id: "log_prose_1",
+    timestamp: Date.now(),
+    kind: "brain_init",
+    floor: 2,
+    provider: "openai",
+    model: "test-brain",
+    ok: true,
+    durationMs: 1200,
+    estPromptTokens: 500,
+    estCompletionTokens: 200,
+    systemPromptPreview: "sys",
+    userPromptPreview: "preview",
+    rawResponsePreview: "===【导演便签】===\n卷名：夜雨茶账",
+  });
+  const md = buildDiagnosticReportMarkdown({
+    state: merged,
+    apiSettings: createDefaultApiSettings(),
+    lastD0Text: "<director_guidance>ok</director_guidance>",
+    charName: "沈清秋",
+    userName: "林微",
+  });
+  assert.ok(!md.includes("待开卷解码"), "Empty legacy genreDNA must not pollute V5 diagnostic report");
+  assert.ok(!md.includes("活跃故事线 (threads，共 0 条)"), "Empty legacy threads must be omitted");
+  assert.ok(!md.includes("四态伏笔管线 (seeds，共 0 条"), "Empty legacy seeds must be omitted");
+  assert.ok(md.includes("```text\n===【导演便签】==="), "Prose Brain response must use ```text fence");
+});
+
+test("V5.0.2 Fix #1: enforceSlotCaps retains recent consumed sparks for Brain Tick anti-resurrection and Board display", () => {
+  const st0 = createDefaultState("consumed_keep::1");
+  const initRes = mergeBrainPayload(
+    st0,
+    {
+      arc_wave: { volumeTitle: "夜渡青河", tidalPhase: "seeding" },
+      director_pitch: "渡口雾重。",
+      sparks: [
+        { id: "SP_1", onstage_spark: "老船夫递来一盏油灯", trigger_hint: "登船前" },
+        { id: "SP_2", onstage_spark: "岸边芦苇丛传来轻咳", trigger_hint: "船离岸时" },
+      ],
+    },
+    2,
+    true
+  );
+
+  // Partner Sync marks SP_1 consumed
+  const synced = applySyncResult(
+    initRes.state,
+    {
+      consumed_spark_ids: ["SP_1"],
+      engaged_spark_ids: [],
+      planted_seed_ids: [],
+      echoed_seed_ids: [],
+      anchored_seed_ids: [],
+      clock_ticks: [],
+      intensity: "calm",
+      in_world_time: "",
+      fact_line: "老船夫已递出油灯并离去。",
+      major_topology_change: false,
+      topology_reason: "",
+    },
+    4
+  ).state;
+
+  // SP_1 must survive enforceSlotCaps as consumed (not silently deleted!)
+  const sp1 = synced.macro.sparks.find((s) => s.id === "SP_1");
+  assert.ok(sp1, "Consumed spark SP_1 must be retained in macro.sparks");
+  assert.equal(sp1.status, "consumed");
+
+  // Firewall @D0 must NOT emit consumed sparks
+  const d0 = compileAdvisoryCompass(synced);
+  assert.ok(!d0.d0Text.includes("老船夫递来一盏油灯"));
+  assert.ok(d0.d0Text.includes("岸边芦苇丛传来轻咳"));
+
+  // Brain Tick prompt MUST show 【✅ 已兑现完结的旧引子】 so Brain does not re-emit SP_1
+  const hCtx = harvestContext({
+    chatId: "consumed_keep",
+    charName: "沈清秋",
+    userName: "林微",
+    chat: [
+      { is_user: false, mes: "渡口起雾。" },
+      { is_user: true, mes: "我接过油灯上船。" },
+      { is_user: false, mes: "老船夫摆手退进雾里。" },
+    ],
+  });
+  const tickP = buildBrainTickPrompt(hCtx, synced, "核销刷新");
+  assert.ok(tickP.userPrompt.includes("已兑现完结的旧引子"));
+  assert.ok(tickP.userPrompt.includes("SP_1"));
+
+  // Even if Brain mistakenly tries to resurrect SP_1 in the next payload, mergeBrainPayload blocks it
+  const nextTick = mergeBrainPayload(
+    synced,
+    {
+      sparks: [
+        { id: "SP_1", onstage_spark: "老船夫再次递来油灯", trigger_hint: "重复" },
+        { id: "SP_3", onstage_spark: "河心浮起半截残桨", trigger_hint: "行至中流时" },
+      ],
+    },
+    6,
+    false
+  );
+  const sp1After = nextTick.state.macro.sparks.find((s) => s.id === "SP_1");
+  assert.ok(!sp1After || sp1After.status === "consumed", "Consumed SP_1 must never resurrect as available");
+  assert.equal(nextTick.state.macro.sparks.some((s) => s.id === "SP_3" && s.status === "available"), true);
+  assert.equal(compileAdvisoryCompass(nextTick.state).d0Text.includes("老船夫再次递来油灯"), false);
+});
+
+test("V5.0.2 Fixes #2 & #4: global worldbook constant entries do not auto-pollute, 1-char keys ignored, and current WR question beats stale history", () => {
+  const entries = [
+    { name: "角色常驻设定", content: "云山宗核心规矩。", constant: true, __ndeBookSource: "char" as const },
+    { name: "全局绿灯大百科", content: "与当前故事无关的全局百科长文。", constant: true, __ndeBookSource: "global" as const },
+    { name: "全局关键词条目", content: "天玄剑宗的古老秘闻。", keys: ["天玄剑宗"], __ndeBookSource: "global" as const },
+    { name: "单字噪音条目", content: "不应被单字命中的噪音条目。", keys: ["水", "门"], __ndeBookSource: "char" as const },
+    { name: "旧话题条目", content: "三轮前聊过的灵田旧事。", keys: ["灵田"], __ndeBookSource: "char" as const },
+    { name: "新话题条目", content: "本轮刚问到的玄冰密室机关。", keys: ["玄冰密室"], __ndeBookSource: "char" as const },
+  ];
+
+  // Fix #2: Brain harvester keeps char constant, drops unmatched global constant, keeps keyword-matched global
+  const brainWb = selectActiveWorldbookLore(entries, "他提到了天玄剑宗的旧约，推开门喝了口水。", 12_000);
+  assert.ok(brainWb.keys.includes("角色常驻设定"));
+  assert.ok(brainWb.keys.includes("全局关键词条目"));
+  assert.ok(!brainWb.keys.includes("全局绿灯大百科"), "Global constant entry must not auto-inject without keyword match");
+
+  // Fix #2 & #4: Writers' Room funnel skips global constant, skips 1-char keys, ranks currentQueryText ahead of historyQueryText
+  const funnel = selectWritersRoomWorldbookFunnel(entries, {
+    currentQueryText: "我想讨论玄冰密室里的机关，门口有水吗？",
+    historyQueryText: "之前我们聊过灵田的收成",
+    recentScanText: "最近正文还在云山宗附近",
+    maxFullChars: 12_000,
+  });
+  assert.ok(funnel.queryKeys.includes("新话题条目"), "Current question hit must be in Tier 1");
+  assert.ok(!funnel.queryKeys.includes("单字噪音条目"), "1-char trigger keys must not false-match in Writers Room");
+  assert.ok(!funnel.storyKeys.includes("全局绿灯大百科"), "Global constant must not auto-inject into Tier 2");
+  assert.ok(funnel.storyKeys.includes("角色常驻设定"), "Char constant should stay in Tier 2");
+  // Current question hit must appear BEFORE stale history hit in Tier 1 order
+  const idxNew = funnel.queryKeys.indexOf("新话题条目");
+  const idxOld = funnel.queryKeys.indexOf("旧话题条目");
+  assert.ok(idxNew !== -1 && idxOld !== -1 && idxNew < idxOld, "Tier 1a (current question) must outrank Tier 1b (history)");
+  // Global unmatched constant remains discoverable in Tier 3 catalog
+  assert.ok(funnel.catalogText.includes("全局绿灯大百科"));
+});
+
+test("V5.0.2 Fix #3, directives dirty tracking, 1M budget ceiling, and V5.3.3 preset integrity", async () => {
+  const fs = await import("node:fs");
+  const path = await import("node:path");
+
+  // Fix #3: Brain prompts strictly restrict 角色当下态度 to NPCs/environment (never player POV)
+  const st = createDefaultState("npc_stance::1");
+  const hCtx = harvestContext({
+    chatId: "npc_stance",
+    charName: "顾雪鸢",
+    userName: "韩九野",
+    chat: [{ is_user: false, mes: "霜风掠过药园。" }],
+  });
+  const initP = buildBrainInitPrompt(hCtx, st);
+  const tickP = buildBrainTickPrompt(hCtx, st, "测试");
+  for (const p of [initP.systemPrompt, tickP.systemPrompt]) {
+    assert.ok(p.includes("仅写此刻在场 NPC"), "Prompt must explicitly restrict 角色当下态度 to in-scene NPCs");
+    assert.ok(p.includes("严禁替玩家预设态度或决定"), "Prompt must forbid presetting player attitude/decisions");
+  }
+
+  // Directives signature & appliedDirectivesSig tracking
+  const dirs = [
+    { id: "D1", text: "保持慢热克制", enabled: true, createdAt: 1 },
+    { id: "D2", text: "暂不启用", enabled: false, createdAt: 2 },
+  ];
+  const sig1 = computeDirectivesSig(dirs);
+  assert.equal(sig1, "保持慢热克制");
+  const mergedWithSig = mergeBrainPayload(st, { director_pitch: "稳步铺垫" }, 2, true, sig1).state;
+  assert.equal(mergedWithSig.macro.appliedDirectivesSig, sig1);
+  const sig2 = computeDirectivesSig([...dirs, { id: "D3", text: "加强环境氛围", enabled: true, createdAt: 3 }]);
+  assert.notEqual(sig2, mergedWithSig.macro.appliedDirectivesSig);
+
+  // 1M budget ceiling in computeHarvestBudgets & mergeApiSettings
+  const b500k = computeHarvestBudgets(500_000);
+  assert.ok(b500k.worldbookChars > 100_000);
+  assert.equal(b500k.recentTurnLimit, 20);
+  const mergedApi = mergeApiSettings(
+    { ...createDefaultApiSettings(), brainContextTokenBudget: 800_000 },
+    createDefaultApiSettings()
+  );
+  assert.equal(mergedApi.brainContextTokenBudget, 800_000);
+
+  // Fix #6: Verify standalone NDE-V5.0.8.json integrity & version header
+  const standalonePath = path.resolve(process.cwd(), "NDE-V5.0.8.json");
+  assert.ok(fs.existsSync(standalonePath), "NDE-V5.0.8.json must exist");
+  const standalone = JSON.parse(fs.readFileSync(standalonePath, "utf8"));
+  assert.equal(standalone.id, "nde_v5_story_ecology_engine");
+  assert.ok(String(standalone.info).includes("NDE V5.0.8"), "Standalone info must declare NDE V5.0.8");
+  assert.ok(String(standalone.content).startsWith("/* NDE V5.0.8"), "Standalone bundle must declare NDE V5.0.8 banner");
+});
+
+test("Anti-resurrection blocks [续写:已核销ID] case-insensitively, iOS UA helper scopes accurately, and Writers Room retract/regenerate works", async () => {
+  // 1) Prose-mode [续写:已核销ID] sets continues_spark_id with empty id — must be blocked case-insensitively
+  let st = createDefaultState("prose_cont_guard::1");
+  st = mergeBrainPayload(
+    st,
+    {
+      sparks: [
+        { id: "SP_12_1", onstage_spark: "药园里的残灯突然熄灭", trigger_hint: "夜风掠过时" },
+        { id: "SP_12_2", onstage_spark: "玄冰玉佩泛起微弱寒芒", trigger_hint: "靠近石阶时" },
+      ],
+    },
+    12,
+    true
+  ).state;
+  // Mark SP_12_1 consumed (and also load_bearing before completion) and SP_12_2 active load_bearing
+  st = applySyncResult(
+    st,
+    {
+      intensity: "friction",
+      consumed_spark_ids: [],
+      engaged_spark_ids: ["SP_12_1", "SP_12_2"],
+      cold_spark_ids: [],
+      fact_line: "",
+    },
+    13
+  ).state;
+  st = applySyncResult(
+    st,
+    {
+      intensity: "friction",
+      consumed_spark_ids: ["SP_12_1"],
+      engaged_spark_ids: ["SP_12_2"],
+      cold_spark_ids: [],
+      fact_line: "残灯已熄灭并收尾",
+    },
+    14
+  ).state;
+
+  // Simulate Brain prose output trying to [续写:SP_12_1] (exact) and [续写:sp_12_1] (lowercase), plus valid [续写:SP_12_2]
+  const parsed = parseBrainProseOutput(`
+【导演手记】
+测试防复活。
+
+【台前引子】
+- [续写:SP_12_1] 残灯又莫名其妙亮了起来
+- [续写:sp_12_1] 小写旧ID试图复活残灯
+- [续写:SP_12_2] 玄冰玉佩的寒芒沿着石阶蔓延，映出刻痕
+- 院外传来一阵缓慢的敲门声
+`);
+  assert.ok(parsed, "Prose output must parse into BrainUpdatePayload");
+  const merged = mergeBrainPayload(st, parsed, 15, false).state;
+  assert.equal(
+    merged.macro.sparks.some((s) => s.onstage_spark.includes("残灯")),
+    false,
+    "Consumed SP_12_1 must never resurrect via continues_spark_id (exact or lowercase)"
+  );
+  assert.equal(
+    merged.macro.sparks.some((s) => s.id === "SP_12_2" && s.engagement === "load_bearing" && s.status === "available"),
+    true,
+    "Active load-bearing wall SP_12_2 must deepen in place"
+  );
+  assert.equal(
+    merged.macro.sparks.some((s) => s.onstage_spark.includes("敲门声") && s.status === "available"),
+    true,
+    "Brand-new spark must be kept"
+  );
+
+  // 2) iOS UA detection scopes strictly to iPhone/iPad/iPadOS (never triggers on Windows/macOS/Android)
+  assert.equal(isIOSUserAgent("Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15"), true);
+  assert.equal(isIOSUserAgent("Mozilla/5.0 (iPad; CPU OS 17_5 like Mac OS X) AppleWebKit/605.1.15"), true);
+  assert.equal(isIOSUserAgent("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)", "MacIntel", 5), true);
+  assert.equal(isIOSUserAgent("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)", "MacIntel", 0), false);
+  assert.equal(isIOSUserAgent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36", "Win32", 0), false);
+  assert.equal(isIOSUserAgent("Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36", "Linux armv8l", 5), false);
+
+  // 3) Writers' Room retractLastWritersTurn & regenerateLastWritersReply
+  let callCount = 0;
+  const mockCtx = {
+    chatId: "wr_retract_chat",
+    name1: "玩家",
+    name2: "顾雪鸢",
+    chat: [{ is_user: false, mes: "夜色微凉。" }],
+    chatMetadata: {} as Record<string, unknown>,
+  };
+  const orch = new NdeV5Orchestrator({
+    topWindow: globalThis as unknown as Window,
+    getSTContext: () => mockCtx,
+    fetchImpl: async () => {
+      callCount += 1;
+      return new Response(
+        JSON.stringify({
+          choices: [{ message: { content: `第 ${callCount} 次圆桌回复` } }],
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } }
+      );
+    },
+  });
+  orch.updateApiSettings({
+    ...createDefaultApiSettings(),
+    brain: {
+      ...createDefaultApiSettings().brain,
+      provider: "openai",
+      baseUrl: "https://mock.local/v1",
+      apiKey: "sk-mock",
+      model: "mock-brain",
+      proxyMode: "direct",
+      antiRefusalMode: "off",
+    },
+  });
+
+  await orch.sendWritersRoomMessage("第一问：接下来节奏怎么控？");
+  assert.equal(orch.state.writersRoom.length, 2);
+  assert.equal(orch.state.writersRoom[1].content, "第 1 次圆桌回复");
+
+  // Regenerate replaces last assistant reply while reusing the same question
+  await orch.regenerateLastWritersReply();
+  assert.equal(orch.state.writersRoom.length, 2);
+  assert.equal(orch.state.writersRoom[0].content, "第一问：接下来节奏怎么控？");
+  assert.equal(orch.state.writersRoom[1].content, "第 2 次圆桌回复");
+
+  // Retract removes last Q&A pair and returns the user's original prompt for re-editing
+  const restoredPair = orch.retractLastWritersTurn();
+  assert.equal(restoredPair, "第一问：接下来节奏怎么控？");
+  assert.equal(orch.state.writersRoom.length, 0);
+
+  // Retract when trailing message is a solo user message
+  orch.state.writersRoom.push({
+    id: "WR_U_SOLO",
+    role: "user",
+    content: "未发送成功的问题",
+    timestamp: Date.now(),
+  });
+  const restoredSolo = orch.retractLastWritersTurn();
+  assert.equal(restoredSolo, "未发送成功的问题");
+  assert.equal(orch.state.writersRoom.length, 0);
+});
+
+test("Review Regression Fixes: recordRejectedDraft preserves non-load-bearing consumed sparks, Writers Room blocks concurrent sends & epoch-drops cleared in-flight replies, and retract/regenerate abort on chat switch", async () => {
+  // 1) recordRejectedDraft preserves BOTH load_bearing walls AND non-load-bearing consumed sparks
+  let st = createDefaultState("rej_consumed::1");
+  st.macro.initialized = true;
+  st.macro.directorPitch = "旧主调";
+  st.macro.sparks = [
+    {
+      id: "SP_WALL",
+      sourceType: "thread",
+      sourceId: "T1",
+      urgency: "ready",
+      onstage_spark: "承重墙引子：药园密约",
+      trigger_hint: "日常",
+      engagement: "load_bearing",
+      engagedTurns: 2,
+      shownCount: 2,
+      status: "available",
+      createdFloor: 2,
+    },
+    {
+      id: "SP_DONE",
+      sourceType: "thread",
+      sourceId: "T2",
+      urgency: "ready",
+      onstage_spark: "已核销非承重墙引子：廊下偶遇",
+      trigger_hint: "廊下",
+      engagement: "neutral",
+      engagedTurns: 0,
+      shownCount: 1,
+      status: "consumed",
+      createdFloor: 2,
+    },
+    {
+      id: "SP_DROP",
+      sourceType: "thread",
+      sourceId: "T3",
+      urgency: "casual",
+      onstage_spark: "待丢弃普通可用引子：路边花摊",
+      trigger_hint: "街市",
+      engagement: "neutral",
+      engagedTurns: 0,
+      shownCount: 0,
+      status: "available",
+      createdFloor: 2,
+    },
+  ];
+
+  const afterReject = recordRejectedDraft(st, "太急躁，缓一缓", 6);
+  const keptIds = afterReject.macro.sparks.map((s) => s.id);
+  assert.deepEqual(keptIds, ["SP_WALL", "SP_DONE"], "Must keep load_bearing AND non-load-bearing consumed sparks, dropping only ordinary available sparks");
+
+  // Re-merging a brain draft attempting [续写:SP_DONE] must still be blocked
+  const retryParsed = parseBrainProseOutput(`
+【导演手记】
+重编测试。
+
+【台前引子】
+- [续写:SP_DONE] 试图把已核销的廊下偶遇拉回来
+- 全新引子：雨停后檐下滴水
+`);
+  assert.ok(retryParsed);
+  const afterMerge = mergeBrainPayload(afterReject, retryParsed, 7, false).state;
+  assert.equal(
+    afterMerge.macro.sparks.some((s) => s.onstage_spark.includes("廊下偶遇") && s.status === "available"),
+    false,
+    "Non-load-bearing consumed spark must stay blocked from resurrection after rejectAndReplan"
+  );
+  assert.equal(
+    afterMerge.macro.sparks.some((s) => s.onstage_spark.includes("檐下滴水") && s.status === "available"),
+    true
+  );
+
+  // 2) Writers' Room concurrency guard + clearWritersRoom epoch guard
+  let resolveFetch: ((res: Response) => void) | null = null;
+  let fetchCalls = 0;
+  let activeChatId = "chat_alpha";
+  const metaMap: Record<string, Record<string, unknown>> = {
+    chat_alpha: {},
+    chat_beta: {},
+  };
+  const orch = new NdeV5Orchestrator({
+    topWindow: globalThis as unknown as Window,
+    getSTContext: () => ({
+      chatId: activeChatId,
+      name1: "玩家",
+      name2: "顾雪鸢",
+      chat: [{ is_user: false, mes: "开场白" }],
+      chatMetadata: metaMap[activeChatId],
+    }),
+    fetchImpl: async () => {
+      fetchCalls += 1;
+      return await new Promise<Response>((resolve) => {
+        resolveFetch = resolve;
+      });
+    },
+  });
+  orch.updateApiSettings({
+    ...createDefaultApiSettings(),
+    brain: {
+      ...createDefaultApiSettings().brain,
+      provider: "openai",
+      baseUrl: "https://mock.local/v1",
+      apiKey: "sk-mock",
+      model: "mock-brain",
+      proxyMode: "direct",
+      antiRefusalMode: "off",
+    },
+  });
+  orch.loadStateFromChat();
+
+  // Start first message (remains in-flight)
+  const p1 = orch.sendWritersRoomMessage("第一条提问");
+  // Wait a microtask so harvestCurrentContext finishes and fetch is in-flight
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(orch.busyKind, "writers");
+  assert.equal(fetchCalls, 1);
+
+  // Concurrent second send while busy MUST be ignored
+  await orch.sendWritersRoomMessage("并发第二条提问");
+  assert.equal(fetchCalls, 1, "Concurrent sendWritersRoomMessage while busy must be blocked");
+  assert.equal(orch.state.writersRoom.length, 1);
+
+  // Clear writers room while p1 is still in-flight -> epoch increments
+  orch.clearWritersRoom();
+  assert.equal(orch.state.writersRoom.length, 0);
+
+  // Now resolve in-flight p1 -> reply MUST be dropped (no orphaned assistant bubble!)
+  resolveFetch!(
+    new Response(
+      JSON.stringify({ choices: [{ message: { content: "过期的迟到回复" } }] }),
+      { status: 200, headers: { "Content-Type": "application/json" } }
+    )
+  );
+  await p1;
+  assert.equal(orch.state.writersRoom.length, 0, "Cleared in-flight reply must NOT write orphaned assistant bubble");
+  assert.equal(orch.busyKind, "");
+
+  // 3) Cross-chat race guard in retractLastWritersTurn & regenerateLastWritersReply
+  // Populate chat_beta with a real turn first
+  activeChatId = "chat_beta";
+  orch.loadStateFromChat();
+  orch.state.writersRoom.push(
+    { id: "B_U1", role: "user", content: "Beta提问", timestamp: Date.now() },
+    { id: "B_A1", role: "assistant", content: "Beta回复", timestamp: Date.now() }
+  );
+  orch.persistState();
+
+  // Switch back to chat_alpha and populate it
+  activeChatId = "chat_alpha";
+  orch.loadStateFromChat();
+  orch.state.writersRoom.push(
+    { id: "A_U1", role: "user", content: "Alpha提问", timestamp: Date.now() },
+    { id: "A_A1", role: "assistant", content: "Alpha回复", timestamp: Date.now() }
+  );
+  orch.persistState();
+
+  // Host silently switches to chat_beta before UI re-renders; user clicks retract or regenerate on stale alpha view
+  activeChatId = "chat_beta";
+  const retractResult = orch.retractLastWritersTurn();
+  assert.equal(retractResult, null, "retractLastWritersTurn must abort when active chat changed");
+  assert.equal(orch.state.writersRoom.length, 2, "chat_beta messages must NOT be deleted on stale retract");
+  assert.equal(orch.state.writersRoom[1].content, "Beta回复");
+
+  // Repeat for regenerateLastWritersReply (switch host back to alpha without calling loadStateFromChat)
+  activeChatId = "chat_alpha";
+  const callsBeforeRegen = fetchCalls;
+  await orch.regenerateLastWritersReply();
+  assert.equal(fetchCalls, callsBeforeRegen, "regenerateLastWritersReply must abort when active chat changed");
+  assert.equal(orch.state.writersRoom.length, 2, "chat_alpha messages must NOT be deleted on stale regenerate");
+  assert.equal(orch.state.writersRoom[1].content, "Alpha回复");
+});
+
+test("LLM calls impose no client-side timeout limit by default (unlimited thinking)", async () => {
+  const seenSignals: Array<AbortSignal | undefined> = [];
+  const fakeFetch: typeof fetch = async (_url, init) => {
+    seenSignals.push(init?.signal ?? undefined);
+    const body = JSON.stringify({
+      choices: [
+        {
+          message: {
+            content:
+              "===【导演便签】===\n无超时限制测试。\n\n===【后台底牌与后手】===\n无。\n\n===【当期台前风向与引子】===\n【整体气场】平稳。\n- 窗外起风 | 自然切入 | 角色略作停顿",
+          },
+          finish_reason: "stop",
+        },
+      ],
+    });
+    return new Response(body, { status: 200, headers: { "Content-Type": "application/json" } });
+  };
+
+  // 1. Direct callLlmApi with no timeoutMs must NOT attach an AbortSignal
+  const directRes = await callLlmApi({
+    profile: {
+      provider: "openai",
+      baseUrl: "https://example.test/v1",
+      apiKey: "sk-test",
+      model: "thinking-model",
+      temperature: 0.7,
+      maxTokens: 4096,
+      proxyMode: "direct",
+      antiRefusalMode: "off",
+      customHeaders: "",
+    },
+    systemPrompt: "sys",
+    userPrompt: "usr",
+    expectJson: false,
+    fetchImpl: fakeFetch,
+  });
+  assert.equal(directRes.ok, true);
+  assert.equal(seenSignals[0], undefined, "callLlmApi must not attach an AbortSignal by default");
+
+  // 2. Orchestrator runBrain & sendWritersRoomMessage must NOT attach an AbortSignal
+  const chatMeta: Record<string, unknown> = {};
+  const orch = new NdeV5Orchestrator({
+    topWindow: globalThis as unknown as Window,
+    getSTContext: () => ({
+      chatId: "chat_no_timeout",
+      characterId: "0",
+      name1: "玩家",
+      name2: "角色",
+      chat: [{ is_user: false, mes: "开场白内容足够长用于测试编剧大脑调用。", swipe_id: 0 }],
+      chatMetadata: chatMeta,
+    }),
+    fetchImpl: fakeFetch,
+  });
+  orch.updateApiSettings({
+    ...orch.apiSettings,
+    brain: {
+      ...orch.apiSettings.brain,
+      provider: "openai",
+      baseUrl: "https://example.test/v1",
+      apiKey: "sk-test",
+      model: "thinking-model",
+      proxyMode: "direct",
+      antiRefusalMode: "off",
+    },
+  });
+  seenSignals.length = 0;
+  const brainOk = await orch.runBrain("brain_init", true);
+  assert.equal(brainOk, true);
+  await orch.sendWritersRoomMessage("聊聊后续走向");
+  assert.equal(seenSignals.length, 2);
+  assert.equal(seenSignals[0], undefined, "runBrain must not impose a client-side timeout AbortSignal");
+  assert.equal(seenSignals[1], undefined, "sendWritersRoomMessage must not impose a client-side timeout AbortSignal");
+});
+
+test("V5.0.5 Resilience: root-origin /v1 & Gemini /v1 URLs, Gemini thoughtSignature & SSE, wider armor fallback, ST backend CORS fallback, and st_fallback <none> auto-retry", async () => {
+  // 1) Base URL smart normalization (root domain gets /v1; custom paths preserved; Gemini /v1 never doubles)
+  assert.equal(buildOpenAiEndpoint("https://relay.example.com"), "https://relay.example.com/v1/chat/completions");
+  assert.equal(buildOpenAiEndpoint("https://relay.example.com/"), "https://relay.example.com/v1/chat/completions");
+  assert.equal(buildOpenAiModelsEndpoint("https://relay.example.com"), "https://relay.example.com/v1/models");
+  assert.equal(buildAnthropicEndpoint("https://relay.example.com"), "https://relay.example.com/v1/messages");
+  // Non-v1 custom paths must remain untouched
+  assert.equal(
+    buildOpenAiEndpoint("https://ark.cn-beijing.volces.com/api/v3"),
+    "https://ark.cn-beijing.volces.com/api/v3/chat/completions"
+  );
+  assert.equal(
+    buildOpenAiEndpoint("https://open.bigmodel.cn/api/paas/v4"),
+    "https://open.bigmodel.cn/api/paas/v4/chat/completions"
+  );
+  assert.equal(
+    buildGeminiEndpoint("https://relay.example.com/v1", "gemini-2.5-pro", "K"),
+    "https://relay.example.com/v1/models/gemini-2.5-pro:generateContent?key=K"
+  );
+  assert.equal(
+    buildGeminiModelsEndpoint("https://relay.example.com/v1", "K"),
+    "https://relay.example.com/v1/models?key=K"
+  );
+
+  // 2) Native Gemini tool_armor fake functionCall parts carry thoughtSignature
+  const gemBody = buildProviderRequestBody({
+    profile: {
+      provider: "gemini",
+      baseUrl: "https://generativelanguage.googleapis.com",
+      apiKey: "AIza-test",
+      model: "gemini-3-pro",
+      temperature: 0.7,
+      maxTokens: 24576,
+      proxyMode: "auto",
+      antiRefusalMode: "tool_armor",
+      customHeaders: "",
+    },
+    systemPrompt: "sys",
+    userPrompt: "usr",
+    expectJson: false,
+    useArmor: true,
+  }) as { contents: Array<{ role: string; parts: Array<{ functionCall?: unknown; thoughtSignature?: string }> }> };
+  const modelTurns = gemBody.contents.filter((c) => c.role === "model");
+  assert.equal(modelTurns.length, 2);
+  for (const mt of modelTurns) {
+    assert.equal(mt.parts[0].thoughtSignature, "skip_thought_signature_validator");
+  }
+
+  // 3) Gemini SSE fallback parser extracts thought, text, and functionCall args cleanly
+  const gemSse = [
+    `data: ${JSON.stringify({ candidates: [{ content: { parts: [{ thought: true, text: "推演思路" }] } }] })}`,
+    `data: ${JSON.stringify({ candidates: [{ content: { parts: [{ text: "前半段" }] } }] })}`,
+    `data: ${JSON.stringify({ candidates: [{ content: { parts: [{ text: "后半段" }] }, finishReason: "STOP" }] })}`,
+  ].join("\n\n");
+  const parsedGemSse = parseProviderResponseText("gemini", gemSse);
+  assert.equal(parsedGemSse.explicitReasoning, "推演思路");
+  assert.equal(parsedGemSse.rawText, "前半段后半段");
+  assert.equal(parsedGemSse.finishReason, "STOP");
+
+  // 4) tool_armor auto-fallback covers 500 / 502 / 403 gateways
+  let armorAttempts = 0;
+  const res500Fallback = await callLlmApi({
+    profile: {
+      provider: "openai",
+      baseUrl: "https://relay.example.com",
+      apiKey: "sk-test",
+      model: "deepseek-r1",
+      temperature: 0.7,
+      maxTokens: 24576,
+      proxyMode: "direct",
+      antiRefusalMode: "tool_armor",
+      customHeaders: "",
+    },
+    systemPrompt: "sys",
+    userPrompt: "usr",
+    expectJson: true,
+    fetchImpl: async (_url, init) => {
+      armorAttempts += 1;
+      const body = JSON.parse(String(init?.body || "{}"));
+      if (body.tools) {
+        return new Response("gateway does not support tool_choice", { status: 500 });
+      }
+      return new Response(
+        JSON.stringify({ choices: [{ message: { content: '{"ok":true}' }, finish_reason: "stop" }] }),
+        { status: 200, headers: { "Content-Type": "application/json" } }
+      );
+    },
+  });
+  assert.equal(armorAttempts, 2);
+  assert.equal(res500Fallback.ok, true);
+  assert.equal(res500Fallback.armorFallback, true);
+  assert.equal(res500Fallback.armorUsed, false);
+
+  // 5) Zero-regression ST backend fallback on CORS deadlock (when direct fails & /proxy/ is disabled)
+  const hitUrls: string[] = [];
+  let stBackendBody: Record<string, unknown> | null = null;
+  const corsDeadlockFetch: typeof fetch = async (url, init) => {
+    const u = String(url);
+    hitUrls.push(u);
+    if (u.startsWith("https://relay.example.com")) {
+      throw new TypeError("Failed to fetch");
+    }
+    if (u.startsWith("/proxy/")) {
+      return new Response("CORS proxy is disabled", { status: 403 });
+    }
+    if (u === "/api/backends/chat-completions/generate") {
+      stBackendBody = JSON.parse(String(init?.body || "{}"));
+      return new Response(
+        JSON.stringify({ choices: [{ message: { content: '{"ok":true,"via":"st"}' }, finish_reason: "stop" }] }),
+        { status: 200, headers: { "Content-Type": "application/json" } }
+      );
+    }
+    if (u === "/api/backends/chat-completions/status") {
+      return new Response(
+        JSON.stringify({ data: [{ id: "model-alpha" }, { id: "model-beta" }] }),
+        { status: 200, headers: { "Content-Type": "application/json" } }
+      );
+    }
+    return new Response("Not Found", { status: 404 });
+  };
+  const stFallbackRes = await callLlmApi({
+    profile: {
+      provider: "openai",
+      baseUrl: "https://relay.example.com",
+      apiKey: "sk-key-123",
+      model: "model-alpha",
+      temperature: 0.7,
+      maxTokens: 24576,
+      proxyMode: "auto",
+      antiRefusalMode: "off",
+      customHeaders: "",
+    },
+    systemPrompt: "sys",
+    userPrompt: "usr",
+    expectJson: true,
+    fetchImpl: corsDeadlockFetch,
+    forceHostOrigin: true,
+  });
+  assert.equal(stFallbackRes.ok, true);
+  assert.equal(stFallbackRes.viaStBackend, true);
+  assert.equal(stBackendBody?.["reverse_proxy"], "https://relay.example.com/v1");
+  assert.equal(stBackendBody?.["proxy_password"], "sk-key-123");
+  assert.equal(stBackendBody?.["chat_completion_source"], "openai");
+
+  const stModelsRes = await fetchAvailableModels(
+    {
+      provider: "openai",
+      baseUrl: "https://relay.example.com",
+      apiKey: "sk-key-123",
+      model: "",
+      temperature: 0.7,
+      maxTokens: 24576,
+      proxyMode: "auto",
+      antiRefusalMode: "off",
+      customHeaders: "",
+    },
+    corsDeadlockFetch,
+    "",
+    false,
+    true
+  );
+  assert.equal(stModelsRes.ok, true);
+  assert.equal(stModelsRes.viaStBackend, true);
+  assert.deepEqual(stModelsRes.models, ["model-alpha", "model-beta"]);
+
+  // Custom headers must NOT fall back to ST backend (so custom headers are never silently dropped)
+  hitUrls.length = 0;
+  const customHdrRes = await callLlmApi({
+    profile: {
+      provider: "openai",
+      baseUrl: "https://relay.example.com",
+      apiKey: "sk-key-123",
+      model: "model-alpha",
+      temperature: 0.7,
+      maxTokens: 24576,
+      proxyMode: "auto",
+      antiRefusalMode: "off",
+      customHeaders: "x-custom-auth: secret",
+    },
+    systemPrompt: "sys",
+    userPrompt: "usr",
+    expectJson: true,
+    fetchImpl: corsDeadlockFetch,
+    forceHostOrigin: true,
+  });
+  assert.equal(customHdrRes.ok, false);
+  assert.equal(hitUrls.includes("/api/backends/chat-completions/generate"), false);
+  assert.ok(String(customHdrRes.error || "").includes("HTTP 403"));
+
+  // 6) st_fallback auto-retries once on Error: <none> and succeeds on retry
+  let stAttempts = 0;
+  const stRetryOk = await callLlmApi({
+    profile: {
+      provider: "st_fallback",
+      baseUrl: "",
+      apiKey: "",
+      model: "",
+      temperature: 0.7,
+      maxTokens: 24576,
+      proxyMode: "auto",
+      antiRefusalMode: "off",
+      customHeaders: "",
+    },
+    systemPrompt: "sys",
+    userPrompt: "usr",
+    expectJson: true,
+    stRetryDelayMs: 0,
+    stGenerateRaw: async () => {
+      stAttempts += 1;
+      if (stAttempts === 1) throw new Error("<none>");
+      return '{"ok":true}';
+    },
+  });
+  assert.equal(stAttempts, 2);
+  assert.equal(stRetryOk.ok, true);
+
+  // If both attempts fail with <none>, error message explains it clearly in Chinese
+  const stRetryFail = await callLlmApi({
+    profile: {
+      provider: "st_fallback",
+      baseUrl: "",
+      apiKey: "",
+      model: "",
+      temperature: 0.7,
+      maxTokens: 24576,
+      proxyMode: "auto",
+      antiRefusalMode: "off",
+      customHeaders: "",
+    },
+    systemPrompt: "sys",
+    userPrompt: "usr",
+    expectJson: true,
+    stRetryDelayMs: 0,
+    stGenerateRaw: async () => {
+      throw new Error("<none>");
+    },
+  });
+  assert.equal(stRetryFail.ok, false);
+  assert.ok(String(stRetryFail.error || "").includes("已自动重试 1 次"));
+});
+
+test("V5.0.5 Audit Hardening: HTTP 200 error trap, /proxy/ 400/403 & CSRF recovery, proxyMode=proxy ST fallback, Anthropic direct header, and testApiConnection timeout", async () => {
+  resetTransportCachesForTest();
+
+  // 1a) HTTP 200 {"error": ...} must NOT be mistaken for valid JSON success
+  let authAttempts = 0;
+  const http200AuthErr = await callLlmApi({
+    profile: {
+      provider: "openai",
+      baseUrl: "https://relay.example.com/v1",
+      apiKey: "sk-bad",
+      model: "gpt-4o",
+      temperature: 0.5,
+      maxTokens: 2048,
+      proxyMode: "direct",
+      antiRefusalMode: "tool_armor",
+      customHeaders: "",
+    },
+    systemPrompt: "sys",
+    userPrompt: "ping",
+    expectJson: true,
+    fetchImpl: async () => {
+      authAttempts += 1;
+      return new Response(JSON.stringify({ error: { message: "Invalid API key" } }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    },
+  });
+  assert.equal(http200AuthErr.ok, false);
+  assert.equal(authAttempts, 1, "clear auth error on HTTP 200 must NOT waste a second armor-fallback retry");
+  assert.ok(String(http200AuthErr.error || "").includes("Invalid API key"));
+
+  // 1b) HTTP 200 {"error": ...} on non-auth tool rejection triggers armor fallback once
+  let toolErrAttempts = 0;
+  const http200ToolFallback = await callLlmApi({
+    profile: {
+      provider: "openai",
+      baseUrl: "https://relay.example.com/v1",
+      apiKey: "sk-ok",
+      model: "claude-thinking",
+      temperature: 0.5,
+      maxTokens: 2048,
+      proxyMode: "direct",
+      antiRefusalMode: "tool_armor",
+      customHeaders: "",
+    },
+    systemPrompt: "sys",
+    userPrompt: "ping",
+    expectJson: true,
+    fetchImpl: async (_url, init) => {
+      toolErrAttempts += 1;
+      const body = JSON.parse(String(init?.body || "{}"));
+      if (body.tools) {
+        return new Response(JSON.stringify({ error: { message: "tool_choice is unsupported in thinking mode" } }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      return new Response(
+        JSON.stringify({ choices: [{ message: { content: '{"ok":true}' }, finish_reason: "stop" }] }),
+        { status: 200, headers: { "Content-Type": "application/json" } }
+      );
+    },
+  });
+  assert.equal(toolErrAttempts, 2);
+  assert.equal(http200ToolFallback.ok, true);
+  assert.equal(http200ToolFallback.armorFallback, true);
+
+  // 1c) SSE error frame and fetchAvailableModels HTTP 200 error payload both surface cleanly
+  assert.throws(
+    () => parseProviderResponseText("anthropic", `event: error\ndata: ${JSON.stringify({ type: "error", error: { message: "overloaded_error" } })}\n\n`),
+    /overloaded_error/
+  );
+  const modelsErrRes = await fetchAvailableModels(
+    {
+      provider: "openai",
+      baseUrl: "https://relay.example.com/v1",
+      apiKey: "sk-test",
+      model: "",
+      temperature: 0.5,
+      maxTokens: 2048,
+      proxyMode: "direct",
+      antiRefusalMode: "off",
+      customHeaders: "",
+    },
+    async () =>
+      new Response(JSON.stringify({ error: { message: "quota exceeded" } }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      })
+  );
+  assert.equal(modelsErrRes.ok, false);
+  assert.ok(String(modelsErrRes.error || "").includes("quota exceeded"));
+
+  // 2) /proxy/ plain-text 400 (Nginx %2F rejection) does NOT poison sessionProxyVerified, and ST backend recovers via /csrf-token on 403
+  resetTransportCachesForTest();
+  let csrfFetches = 0;
+  let seenStCsrf = "";
+  const nginxAndCsrfFetch: typeof fetch = async (url, init) => {
+    const u = String(url);
+    const hdrs = (init?.headers || {}) as Record<string, string>;
+    if (u.startsWith("https://nginx-relay.example.com")) {
+      throw new TypeError("Failed to fetch");
+    }
+    if (u.startsWith("/proxy/")) {
+      return new Response("400 Bad Request", { status: 400 });
+    }
+    if (u === "/csrf-token") {
+      csrfFetches += 1;
+      return new Response(JSON.stringify({ token: "csrf-fresh-xyz" }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    }
+    if (u === "/api/backends/chat-completions/generate") {
+      if (hdrs["X-CSRF-Token"] !== "csrf-fresh-xyz") {
+        return new Response("Forbidden", { status: 403 });
+      }
+      seenStCsrf = hdrs["X-CSRF-Token"];
+      return new Response(
+        JSON.stringify({ choices: [{ message: { content: '{"ok":true}' }, finish_reason: "stop" }] }),
+        { status: 200, headers: { "Content-Type": "application/json" } }
+      );
+    }
+    return new Response("Not Found", { status: 404 });
+  };
+  const nginxRes = await callLlmApi({
+    profile: {
+      provider: "openai",
+      baseUrl: "https://nginx-relay.example.com",
+      apiKey: "sk-nginx",
+      model: "gpt-4o",
+      temperature: 0.5,
+      maxTokens: 2048,
+      proxyMode: "auto",
+      antiRefusalMode: "off",
+      customHeaders: "",
+    },
+    systemPrompt: "sys",
+    userPrompt: "ping",
+    expectJson: true,
+    fetchImpl: nginxAndCsrfFetch,
+    forceHostOrigin: true,
+  });
+  assert.equal(nginxRes.ok, true, nginxRes.error);
+  assert.equal(nginxRes.viaStBackend, true);
+  assert.equal(csrfFetches, 1);
+  assert.equal(seenStCsrf, "csrf-fresh-xyz");
+
+  // 3a) proxyMode === "proxy" falls back to ST backend when /proxy/ is disabled, WITHOUT ever calling direct URL
+  resetTransportCachesForTest();
+  const proxyModeUrls: string[] = [];
+  const proxyModeRes = await callLlmApi({
+    profile: {
+      provider: "openai",
+      baseUrl: "https://legacy-proxy-user.example.com/v1",
+      apiKey: "sk-legacy",
+      model: "gpt-4o",
+      temperature: 0.5,
+      maxTokens: 2048,
+      proxyMode: "proxy",
+      antiRefusalMode: "off",
+      customHeaders: "",
+    },
+    systemPrompt: "sys",
+    userPrompt: "ping",
+    expectJson: true,
+    forceHostOrigin: true,
+    fetchImpl: async (url) => {
+      const u = String(url);
+      proxyModeUrls.push(u);
+      if (u.startsWith("/proxy/")) {
+        return new Response("CORS proxy is disabled", { status: 403 });
+      }
+      if (u === "/api/backends/chat-completions/generate") {
+        return new Response(
+          JSON.stringify({ choices: [{ message: { content: '{"ok":true}' }, finish_reason: "stop" }] }),
+          { status: 200, headers: { "Content-Type": "application/json" } }
+        );
+      }
+      throw new Error(`Unexpected URL: ${u}`);
+    },
+  });
+  assert.equal(proxyModeRes.ok, true, proxyModeRes.error);
+  assert.equal(proxyModeRes.viaStBackend, true);
+  assert.equal(proxyModeUrls.some((u) => u.startsWith("https://legacy-proxy-user.example.com")), false);
+
+  // 3b) Official Anthropic URL auto-attaches browser-access header; third-party Anthropic relay does NOT
+  const seenAnthropicHeaders: Record<string, Record<string, string>> = {};
+  for (const base of ["https://api.anthropic.com", "https://third-party-claude.example.com"]) {
+    await callLlmApi({
+      profile: {
+        provider: "anthropic",
+        baseUrl: base,
+        apiKey: "sk-ant-test",
+        model: "claude-sonnet-4-20250514",
+        temperature: 0.5,
+        maxTokens: 2048,
+        proxyMode: "direct",
+        antiRefusalMode: "off",
+        customHeaders: "",
+      },
+      systemPrompt: "sys",
+      userPrompt: "ping",
+      expectJson: true,
+      fetchImpl: async (_url, init) => {
+        seenAnthropicHeaders[base] = (init?.headers || {}) as Record<string, string>;
+        return new Response(JSON.stringify({ content: [{ type: "text", text: '{"ok":true}' }], stop_reason: "end_turn" }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      },
+    });
+  }
+  assert.equal(seenAnthropicHeaders["https://api.anthropic.com"]["anthropic-dangerous-direct-browser-access"], "true");
+  assert.equal(seenAnthropicHeaders["https://third-party-claude.example.com"]["anthropic-dangerous-direct-browser-access"], undefined);
+
+  // 4) testApiConnection attaches a timeout AbortSignal and always clears busyKind
+  let testSignal: AbortSignal | undefined;
+  const orch = new NdeV5Orchestrator({
+    topWindow: globalThis as unknown as Window,
+    getSTContext: () => ({
+      chatId: "chat_test_timeout",
+      characterId: "0",
+      name1: "玩家",
+      name2: "角色",
+      chat: [],
+      chatMetadata: {},
+    }),
+    fetchImpl: async (_url, init) => {
+      testSignal = init?.signal ?? undefined;
+      return new Response(
+        JSON.stringify({ choices: [{ message: { content: '{"ok":true,"pong":"nde_v5"}' }, finish_reason: "stop" }] }),
+        { status: 200, headers: { "Content-Type": "application/json" } }
+      );
+    },
+  });
+  orch.updateApiSettings({
+    ...orch.apiSettings,
+    brain: {
+      ...orch.apiSettings.brain,
+      provider: "openai",
+      baseUrl: "https://example.test/v1",
+      apiKey: "sk-test",
+      model: "gpt-4o",
+      proxyMode: "direct",
+      antiRefusalMode: "off",
+    },
+  });
+  await orch.testApiConnection("brain");
+  assert.ok(testSignal !== undefined, "testApiConnection must attach an AbortSignal timeout guard");
+  assert.equal(orch.busyKind, "");
+});
+
+test("V5.0.6 Prompt & Firewall Refinement: full previous-turn prose for Sync, de-duplicated @D0 phrasing, and concrete characterStance guidance", () => {
+  const st = createDefaultState("v506_refine::1");
+  st.macro.initialized = true;
+  st.macro.directorPitch = "雨夜试探";
+  st.macro.sparks = [
+    {
+      id: "SP_1_1",
+      sourceType: "thread",
+      sourceId: "",
+      urgency: "casual",
+      status: "available",
+      createdFloor: 1,
+      shownCount: 0,
+      onstage_spark: "柜台后算盘忽然停了一拍",
+      trigger_hint: "对话出现短暂停顿",
+      characterStance: "掌柜想借算账试探你昨晚是否去过库房，但顾忌茶客在场不愿当面戳破",
+    },
+  ];
+
+  // 1) Sync prompt passes FULL previous assistant prose (including opening & middle beyond 380-char tail) with anti-cross-turn-consumption guard
+  const longOpening = "【开篇独有锚点】雨点敲打青瓦，炉火噼啪作响。";
+  const longMiddle = "【中段车轱辘锚点】两人反复推让那盏半凉的龙井，话里话外互相兜圈子。".repeat(25);
+  const longEnding = "【结尾锚点】窗外忽有马蹄声掠过长街，屋里静了一瞬。";
+  const fullPrevProse = `${longOpening}\n${longMiddle}\n${longEnding}`;
+  const hCtx = harvestContext({
+    chatId: "v506_chat",
+    charName: "沈掌柜",
+    userName: "阿青",
+    chat: [
+      { is_user: false, mes: fullPrevProse, swipe_id: 0 },
+      { is_user: true, mes: "我端起茶杯抿了一口。", swipe_id: 0 },
+      { is_user: false, mes: "本轮正文内容。", swipe_id: 0 },
+    ],
+  });
+  const sync = buildSyncPrompt(hCtx, st);
+  assert.ok(sync.userPrompt.includes("【开篇独有锚点】"), "Sync must receive full previous-turn opening");
+  assert.ok(sync.userPrompt.includes("【中段车轱辘锚点】"), "Sync must receive full previous-turn middle");
+  assert.ok(sync.userPrompt.includes("严禁把上一轮旧事重复核销到本轮"), "Sync must clearly prevent cross-turn spark double-consumption");
+
+  // 2) @D0 de-duplicates triple self-deprecation while keeping single player-first boundary (Partner-picked casual reserve renders clean label)
+  st.micro.nextD0Action = "pick";
+  st.micro.nextD0PickId = st.macro.sparks[0].id;
+  const compiled = compileAdvisoryCompass(st);
+  const zeroMatches = compiled.d0Text.match(/0条采用完全正常/g) || [];
+  assert.equal(zeroMatches.length, 1, "@D0 should mention '0条采用完全正常' only once, not repeatedly");
+  assert.equal(compiled.d0Text.includes("随缘灵感·可完全不用"), false, "Overly self-defeating casual label must be removed");
+  assert.ok(compiled.d0Text.includes("轻量切口·顺手可融"));
+
+  // 3) Brain init & tick prompts explicitly require concrete actable motivation in characterStance
+  const initP = buildBrainInitPrompt(hCtx, st);
+  const tickP = buildBrainTickPrompt(hCtx, st);
+  assert.ok(initP.systemPrompt.includes("台面上具体可演的当场打算"));
+  assert.ok(tickP.systemPrompt.includes("台面上具体可演的当场打算"));
+});
+
+test("V5.0.7 Cadence Cooldown, Layered 3~4 Spark Magazine, CSRF/Probe Hardening, Stale Cleanup, MVU Freshness, and High-Capacity Context Upgrades", async () => {
+  // 1) Cooldown lock + 3-turn empty-ammo floor + sync.maxTokens 2048->4096 migration
+  const cfg = createDefaultApiSettings();
+  assert.equal(cfg.brainCooldownTurns, 5);
+  assert.equal(cfg.sync.maxTokens, 4096);
+
+  const migratedLegacy = mergeApiSettings(
+    { ...cfg, sync: { ...cfg.sync, maxTokens: 2048 } },
+    cfg
+  );
+  assert.equal(migratedLegacy.sync.maxTokens, 4096, "Legacy 2048 sync.maxTokens must auto-migrate to 4096");
+
+  let st = createDefaultState("v507_cadence::1");
+  st.macro.initialized = true;
+  st.macro.sparks = []; // 0 usable sparks!
+  st.micro.turnsSinceBrain = 1;
+  assert.equal(
+    evaluateBrainWakeup(st, cfg, 18, true).shouldWake,
+    false,
+    "0 usable sparks at 1 turn MUST NOT pierce 3-turn empty-ammo floor"
+  );
+  st.micro.turnsSinceBrain = 2;
+  assert.equal(
+    evaluateBrainWakeup(st, cfg, 18, true).shouldWake,
+    false,
+    "0 usable sparks at 2 turns MUST NOT pierce 3-turn empty-ammo floor"
+  );
+  st.micro.turnsSinceBrain = 3;
+  const emptyAt3 = evaluateBrainWakeup(st, cfg, 20, false);
+  assert.equal(emptyAt3.shouldWake, true, "0 usable sparks at 3 turns wakes Brain cleanly (prevents multi-turn drought)");
+  assert.ok(emptyAt3.reason.includes("耗尽"));
+
+  // With >=1 usable spark, Brain strictly waits full cooldownTurns (5 turns), never waking at 3 or 4 turns
+  st.macro.sparks = [
+    {
+      id: "SP_18_1",
+      sourceType: "thread",
+      sourceId: "",
+      urgency: "casual",
+      status: "available",
+      createdFloor: 18,
+      shownCount: 0,
+      onstage_spark: "竹林外铜铃轻响",
+      trigger_hint: "转场到小筑外时",
+    },
+  ];
+  st.micro.turnsSinceBrain = 4;
+  assert.equal(
+    evaluateBrainWakeup(st, cfg, 22, true).shouldWake,
+    false,
+    "With reserve spark still available, 4 turns stays inside 5-turn cooldown lock even with new WB entries"
+  );
+  st.micro.turnsSinceBrain = 5;
+  assert.equal(
+    evaluateBrainWakeup(st, cfg, 24, false).shouldWake,
+    true,
+    "Once 5-turn cooldown elapses, low reserve wakes Brain cleanly"
+  );
+
+  // 2) Layered 3~4 spark magazine: [备用] parses as casual and stays tucked behind near-scene brewing sparks in @D0
+  const layeredRaw = [
+    "===【导演便签】===",
+    "卷名：夜露窥寒音",
+    "潮汐：涨潮发酵",
+    "当前主调：竹林密报暗流涌动。",
+    "===【后台底牌与后手】===",
+    "后台机密：胡拳暗藏毒香。",
+    "===【当期台前风向与引子】===",
+    "场域气压：晨雾静谧暗涌。",
+    "1. 近景一：竹帘后琴音微顿｜适用时机：禀报停顿时｜角色当下态度：顾雪鸢压着余怒试探少年口风",
+    "2. 近景二：铜炉安神香烟偏斜｜适用时机：对峙空档｜角色当下态度：顾雪鸢留意他袖口湿痕",
+    "3. [备用] 错峰备弹：退回药园途中撞见胡拳院中杂役神色匆忙｜适用时机：离开竹林小筑转场回前山时｜角色当下态度：杂役奉命藏匿物件不敢多言",
+    "4. [备用] 外围备弹：入夜独处木屋窗缝月华倾落｜适用时机：回屋独处换气时｜角色当下态度：周遭静谧暗藏窥探压力",
+  ].join("\n");
+  const parsedLayered = parseBrainProseOutput(layeredRaw);
+  assert.ok(parsedLayered && parsedLayered.sparks && parsedLayered.sparks.length === 4);
+  assert.equal(parsedLayered.sparks[0].urgency, "brewing");
+  assert.equal(parsedLayered.sparks[1].urgency, "brewing");
+  assert.equal(parsedLayered.sparks[2].urgency, "casual");
+  assert.equal(parsedLayered.sparks[3].urgency, "casual");
+
+  const stLayered = mergeBrainPayload(st, parsedLayered, 18, false).state;
+  const d0Turn1 = compileAdvisoryCompass(stLayered);
+  assert.equal(d0Turn1.selectedSparkIds.length, 2);
+  assert.ok(d0Turn1.d0Text.includes("近景一") && d0Turn1.d0Text.includes("近景二"));
+  assert.equal(
+    d0Turn1.d0Text.includes("错峰备弹"),
+    false,
+    "Reserve [备用] sparks must stay tucked in background magazine while near-scene sparks are active"
+  );
+
+  // Sync Partner receives tier ("reserve(底仓备弹)" vs "front(近景)") and trigger_hint
+  const syncPromptLayered = buildSyncPrompt(
+    harvestContext({
+      chatId: "layered_sync",
+      charName: "顾雪鸢",
+      userName: "韩九野",
+      chat: [
+        { is_user: false, mes: "<game>竹林小筑内晨雾微凉。</game>" },
+        { is_user: true, mes: "我告辞离开竹林，往药园方向走去。" },
+        { is_user: false, mes: "<game>少年转身踏出竹门，沿着青石小径往回走。</game>" },
+      ],
+    }),
+    stLayered
+  );
+  assert.ok(syncPromptLayered.userPrompt.includes("reserve(底仓备弹)"));
+  assert.ok(syncPromptLayered.userPrompt.includes("front(近景)"));
+  assert.ok(syncPromptLayered.userPrompt.includes("离开竹林小筑转场回前山时"));
+
+  // Even when only 1 front spark remains (or 0 front sparks remain), auto MUST NOT leak casual reserves onto @D0
+  const stOneFront = structuredClone(stLayered);
+  stOneFront.macro.sparks[0].status = "consumed";
+  const d0OneFront = compileAdvisoryCompass(stOneFront);
+  assert.equal(d0OneFront.selectedSparkIds.length, 1);
+  assert.ok(d0OneFront.d0Text.includes("近景二"));
+  assert.equal(d0OneFront.d0Text.includes("错峰备弹"), false);
+
+  const stOnlyReserve = structuredClone(stOneFront);
+  stOnlyReserve.macro.sparks[1].status = "consumed";
+  const d0AutoHold = compileAdvisoryCompass(stOnlyReserve);
+  assert.deepEqual(
+    d0AutoHold.selectedSparkIds,
+    [],
+    "Auto must keep casual reserves tucked until Partner picks them"
+  );
+
+  // Partner explicitly picks the reserve spark on transition -> summoned onto @D0!
+  const reserveId = stOnlyReserve.macro.sparks[2].id;
+  const stPickedReserve = structuredClone(stOnlyReserve);
+  stPickedReserve.micro.nextD0Action = "pick";
+  stPickedReserve.micro.nextD0PickId = reserveId;
+  const d0Picked = compileAdvisoryCompass(stPickedReserve);
+  assert.deepEqual(d0Picked.selectedSparkIds, [reserveId]);
+  assert.ok(d0Picked.d0Text.includes("错峰备弹"));
+
+  // Unshown reserve spark is protected if Sync mistakenly lists it in cold_spark_ids before transition
+  const guardedSync = applySyncResult(
+    stOnlyReserve,
+    {
+      consumed_spark_ids: [],
+      cold_spark_ids: [reserveId],
+      intensity: "calm",
+      fact_line: "仍在屋内交谈未转场",
+    },
+    19
+  ).state;
+  const reserveAfter = guardedSync.macro.sparks.find((s) => s.id === reserveId)!;
+  assert.equal(reserveAfter.engagement, "neutral", "Unshown reserve spark must not be prematurely marked cold");
+  assert.equal(reserveAfter.status, "available");
+
+  // 3) mergeBrainPayload clears consumed partnerFieldNote (fixes F4 zombie note persisting to F16)
+  st.micro.partnerFieldNote = "F4旧实况：素手从三寸通风隙探入摸索";
+  const mergedNormal = mergeBrainPayload(st, { director_pitch: "清晨竹林密报" }, 8, false).state;
+  assert.equal(mergedNormal.micro.partnerFieldNote, "", "partnerFieldNote must clear after Brain consumes it");
+  mergedNormal.micro.partnerFieldNote = "待清空的旧实况";
+  const mergedNoop = mergeBrainPayload(mergedNormal, { noop: true, noop_reason: "自然流动" }, 10, false).state;
+  assert.equal(mergedNoop.micro.partnerFieldNote, "", "partnerFieldNote must also clear on Brain NO-OP");
+
+  // 4) stripSillyTavernComments strips {{//...}} encrypted ciphertext from card & worldbook without hurting prose
+  const cipherBio =
+    "清冷孤高的琴宗宗主。\n{{//5e0bd421065f2904:eyJjaXBoZXJ0ZXh0IjoiWUJ0Q0FiIn0=}}\n擅长抚琴压毒。";
+  const cleanedBio = stripSillyTavernComments(cipherBio);
+  assert.equal(cleanedBio.includes("eyJjaXBoZXJ0ZXh0"), false);
+  assert.ok(cleanedBio.includes("清冷孤高的琴宗宗主"));
+  assert.ok(cleanedBio.includes("擅长抚琴压毒"));
+
+  // 5) High-capacity budgets: 20k per-turn assistant prose cap & enlarged MVU budget
+  const b100k = computeHarvestBudgets(100_000);
+  assert.equal(b100k.assistantProseChars, 20_000);
+  assert.ok(b100k.mvuChars >= 14_000);
+
+  // 6) Unactivated worldbook catalog + charCardBio in brain_tick + stale MVU label + 3000-char Sync user input + 10-turn full-prose Writers Room
+  const longProse = "正文段首细节。".repeat(800); // ~5,600 chars, well within 20k cap
+  const longUserInput = "玩家详细行动说明。".repeat(220); // ~1,980 chars (> 350 old chop)
+  const chatMsgs = [
+    { is_user: false, mes: "<summary>F0开局摘要</summary>开局在药园木屋子夜相遇。", swipe_id: 0 },
+    { is_user: true, mes: "第1轮回应", swipe_id: 0 },
+    { is_user: false, mes: "<summary>F2摘要</summary>F2完整正文【含早年服饰细节：天蚕丝手套】", swipe_id: 0 },
+    { is_user: true, mes: "第3轮回应", swipe_id: 0 },
+    { is_user: false, mes: "<summary>F4摘要</summary>F4完整正文", swipe_id: 0 },
+    { is_user: true, mes: "第5轮回应", swipe_id: 0 },
+    { is_user: false, mes: "<summary>F6摘要</summary>F6完整正文", swipe_id: 0 },
+    { is_user: true, mes: "第7轮回应", swipe_id: 0 },
+    { is_user: false, mes: "<summary>F8摘要</summary>F8完整正文", swipe_id: 0 },
+    { is_user: true, mes: "第9轮回应", swipe_id: 0 },
+    { is_user: false, mes: `<summary>F10摘要</summary>${longProse}`, swipe_id: 0 },
+    { is_user: true, mes: longUserInput + "【尾部关键玩家指令】", swipe_id: 0 },
+    { is_user: false, mes: "<summary>F12摘要</summary>F12最新正文内容。", swipe_id: 0 },
+  ];
+  const wbEntries = [
+    { name: "琴宗设定", content: "云山琴宗坐落西南。{{//enc:abc123}}", constant: true, __ndeBookSource: "char" as const },
+    { name: "西域魔教秘闻", content: "远在西域的隐藏势力", keys: ["血刀老祖", "天山"], __ndeBookSource: "char" as const },
+  ];
+  const hCtx = harvestContext({
+    chatId: "v507_chat",
+    charName: "顾雪鸢",
+    userName: "韩九野",
+    charPersonality: cipherBio,
+    chat: chatMsgs,
+    worldbookEntries: wbEntries,
+    mvuVariables: { stat_data: { 天机: { 日期: "子夜" }, 倾心度: 0 } },
+    mvuSourceFloor: 0,
+    contextTokenBudget: 100_000,
+  });
+
+  // No ciphertext in bio or active WB; full 5600-char prose preserved without mid-truncation
+  assert.equal(hCtx.charCardBio.includes("eyJjaXBoZXJ0ZXh0"), false);
+  assert.equal(hCtx.activeWorldbookLore.includes("enc:abc123"), false);
+  assert.ok(hCtx.worldbookCatalogText?.includes("西域魔教秘闻"), "Unactivated WB entry must appear in catalog");
+  const f10Turn = hCtx.recentTurns.find((t) => t.floor === 10);
+  assert.ok(f10Turn && !f10Turn.proseExcerpt.includes("中段省略"), "5600-char turn must NOT be truncated under 20k cap");
+
+  // Brain Init & Tick get unactivated WB catalog, cleaned charCardBio, 3~4 layered magazine prompt, and stale MVU warning
+  const initPrompt = buildBrainInitPrompt(hCtx, st);
+  const tickPrompt = buildBrainTickPrompt(hCtx, st, "冷静期满补给");
+  assert.ok(initPrompt.userPrompt.includes("西域魔教秘闻"), "Brain Init must receive unactivated WB catalog");
+  assert.ok(tickPrompt.userPrompt.includes("西域魔教秘闻"), "Brain Tick must receive unactivated WB catalog");
+  assert.ok(tickPrompt.userPrompt.includes("清冷孤高的琴宗宗主"), "Brain Tick must receive cleaned charCardBio");
+  assert.ok(tickPrompt.userPrompt.includes("MVU 变量基线（仅同步至 F0"), "Stale F0 MVU snapshot at F12 must be explicitly marked as baseline");
+  assert.ok(initPrompt.systemPrompt.includes("3~4 条") && initPrompt.systemPrompt.includes("[备用]"));
+  assert.ok(tickPrompt.systemPrompt.includes("3~4 条") && tickPrompt.systemPrompt.includes("[备用]"));
+
+  // Sync receives full long user input up to 3000 chars
+  const syncPrompt = buildSyncPrompt(hCtx, st);
+  assert.ok(
+    syncPrompt.userPrompt.includes("【尾部关键玩家指令】"),
+    "Sync must NOT chop player input at 350 chars"
+  );
+
+  // Writers' Room receives up to 10 turns of FULL prose (not replaced by <summary> or 500-char slice)
+  const wrPrompt = buildWritersRoomPrompt(hCtx, st, "帮我检查正文细节有没有 OOC");
+  assert.ok(wrPrompt.userPrompt.includes("F4完整正文"), "Writers Room must see turns beyond the old 4-message cap");
+  assert.ok(
+    wrPrompt.userPrompt.includes(longProse.slice(-60)),
+    "Writers Room must receive full prose excerpt rather than replacing with <summary> or 500-char slice"
+  );
+
+  // 7) Orchestrator skips empty {} message.variables placeholders and tracks real mvuSourceFloor
+  const stCtx = {
+    chatId: "v507_mvu_chat",
+    name1: "韩九野",
+    name2: "顾雪鸢",
+    characterId: 0,
+    characters: [{ name: "顾雪鸢", description: "", personality: cipherBio, scenario: "" }],
+    chat: [
+      { is_user: false, mes: "F0开场", swipe_id: 0, variables: [{ stat_data: { 倾心度: 0, 时间: "子夜" } }] },
+      { is_user: true, mes: "F1", swipe_id: 0, variables: [{}] },
+      { is_user: false, mes: "F2", swipe_id: 0, variables: [{ stat_data: { 倾心度: 18, 时间: "卯时" } }] },
+      { is_user: true, mes: "F3", swipe_id: 0, variables: [{}] },
+      { is_user: false, mes: "F4", swipe_id: 0, variables: [{}] },
+    ],
+    chatMetadata: {},
+  };
+  const orch = new NdeV5Orchestrator({
+    topWindow: {} as Window & Record<string, any>,
+    getSTContext: () => stCtx,
+  });
+  const harvestedFromOrch = await orch.harvestCurrentContext();
+  assert.equal(harvestedFromOrch.mvuSourceFloor, 2, "Must skip empty {} on F3/F4 and locate real MVU stat_data on F2");
+  assert.ok(harvestedFromOrch.mvuSnapshot.includes("卯时"));
+  assert.ok(harvestedFromOrch.mvuSnapshot.includes("18"));
+  const freshTick = buildBrainTickPrompt(harvestedFromOrch, st, "测试");
+  assert.ok(freshTick.userPrompt.includes("【MVU 硬状态变量】"), "Fresh MVU (lag < 4 floors) should keep hard-state label");
+
+  // 8) Non-error HTTP 200 relay error payloads ({"code":400,"msg":...} / {"status":"fail",...}) caught + testApiConnection probe check
+  resetTransportCachesForTest();
+  const relayErrRes = await callLlmApi({
+    profile: {
+      provider: "openai",
+      proxyMode: "direct",
+      antiRefusalMode: "off",
+      baseUrl: "https://relay.example.com/v1",
+      apiKey: "sk-test",
+      model: "gpt-test",
+      customHeaders: "",
+      temperature: 0.2,
+      maxTokens: 512,
+    },
+    systemPrompt: "probe",
+    userPrompt: "ping",
+    expectJson: true,
+    fetchImpl: (async () =>
+      new Response(JSON.stringify({ code: 400, msg: "invalid api key" }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      })) as typeof fetch,
+  });
+  assert.equal(relayErrRes.ok, false, "HTTP 200 with {code:400,msg:...} must be rejected as an error");
+  assert.ok((relayErrRes.error || "").includes("invalid api key"));
+
+  const statusFailRes = await callLlmApi({
+    profile: {
+      provider: "openai",
+      proxyMode: "direct",
+      antiRefusalMode: "off",
+      baseUrl: "https://relay.example.com/v1",
+      apiKey: "sk-test",
+      model: "gpt-test",
+      customHeaders: "",
+      temperature: 0.2,
+      maxTokens: 512,
+    },
+    systemPrompt: "probe",
+    userPrompt: "ping",
+    expectJson: true,
+    fetchImpl: (async () =>
+      new Response(JSON.stringify({ status: "fail", message: "quota exceeded" }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      })) as typeof fetch,
+  });
+  assert.equal(statusFailRes.ok, false, "HTTP 200 with {status:'fail',message:...} must be rejected");
+
+  // testApiConnection must reject HTTP 200 unexpected text lacking ok/pong/nde_v5 (no false green light)
+  const badProbeOrch = new NdeV5Orchestrator({
+    topWindow: {} as Window & Record<string, any>,
+    getSTContext: () => stCtx,
+    fetchImpl: (async () =>
+      new Response(
+        JSON.stringify({ choices: [{ message: { content: "{\"hello\":\"unexpected\"}" } }] }),
+        { status: 200, headers: { "content-type": "application/json" } }
+      )) as typeof fetch,
+  });
+  badProbeOrch.apiSettings.brain = {
+    provider: "openai",
+    proxyMode: "direct",
+    antiRefusalMode: "off",
+    baseUrl: "https://relay.example.com/v1",
+    apiKey: "sk-test",
+    model: "gpt-test",
+    customHeaders: "",
+    temperature: 0.2,
+    maxTokens: 512,
+  };
+  await badProbeOrch.testApiConnection("brain");
+  assert.ok(
+    badProbeOrch.testResultMsg.includes("❌") && badProbeOrch.testResultMsg.includes("unexpected"),
+    "testApiConnection must fail and echo snippet when probe confirmation is absent"
+  );
+
+  // 9) CSRF transient failure MUST NOT permanently blacklist /csrf-token, and {"token":"disabled"} MUST NOT be sent as X-CSRF-Token
+  resetTransportCachesForTest();
+  let csrfCalls = 0;
+  let sawValidCsrfHeader = false;
+  const csrfRecoveryFetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const u = String(input);
+    if (u === "/csrf-token") {
+      csrfCalls += 1;
+      if (csrfCalls === 1) {
+        throw new Error("AbortError transient timeout");
+      }
+      return new Response(JSON.stringify({ token: "real-csrf-123" }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    }
+    if (u.startsWith("/proxy/")) {
+      const h = (init?.headers || {}) as Record<string, string>;
+      if (h["X-CSRF-Token"] === "real-csrf-123") {
+        sawValidCsrfHeader = true;
+        return new Response(
+          JSON.stringify({ choices: [{ message: { content: "{\"ok\":true,\"pong\":\"nde_v5\"}" } }] }),
+          { status: 200, headers: { "content-type": "application/json" } }
+        );
+      }
+      return new Response("Forbidden", { status: 403 });
+    }
+    throw new Error("CORS blocked direct");
+  }) as typeof fetch;
+
+  const csrfProfile = {
+    provider: "openai" as const,
+    proxyMode: "proxy" as const,
+    antiRefusalMode: "off" as const,
+    baseUrl: "https://api.example.com/v1",
+    apiKey: "sk-test",
+    model: "gpt-test",
+    customHeaders: "",
+    temperature: 0.2,
+    maxTokens: 512,
+  };
+
+  // First call hits 403 and encounters a transient /csrf-token timeout
+  const csrfFirstRes = await callLlmApi({
+    profile: csrfProfile,
+    systemPrompt: "probe",
+    userPrompt: "ping",
+    expectJson: true,
+    fetchImpl: csrfRecoveryFetch,
+    forceHostOrigin: true,
+  });
+  assert.equal(csrfFirstRes.ok, false);
+  assert.equal(csrfCalls, 1);
+
+  // Second call MUST still retry /csrf-token (proving transient error did not permanently blacklist it) and succeed
+  const csrfRecoveryRes = await callLlmApi({
+    profile: csrfProfile,
+    systemPrompt: "probe",
+    userPrompt: "ping",
+    expectJson: true,
+    fetchImpl: csrfRecoveryFetch,
+    forceHostOrigin: true,
+  });
+  assert.equal(csrfRecoveryRes.ok, true, "Transient /csrf-token timeout must NOT permanently blacklist CSRF recovery");
+  assert.equal(sawValidCsrfHeader, true);
+  assert.equal(csrfCalls, 2);
+
+  // Verify {"token":"disabled"} is filtered out, never sent as X-CSRF-Token: disabled, and does not waste a pointless retry
+  resetTransportCachesForTest();
+  let sawDisabledHeader = false;
+  let disabledCsrfCalls = 0;
+  let disabledProxyCalls = 0;
+  const disabledCsrfFetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const u = String(input);
+    if (u === "/csrf-token") {
+      disabledCsrfCalls += 1;
+      return new Response(JSON.stringify({ token: "disabled" }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    }
+    if (u.startsWith("/proxy/")) {
+      disabledProxyCalls += 1;
+      const h = (init?.headers || {}) as Record<string, string>;
+      if (String(h["X-CSRF-Token"] || "").toLowerCase() === "disabled") {
+        sawDisabledHeader = true;
+      }
+      return new Response("Forbidden", { status: 403 });
+    }
+    throw new Error("Unexpected direct fetch");
+  }) as typeof fetch;
+
+  await callLlmApi({
+    profile: csrfProfile,
+    systemPrompt: "probe",
+    userPrompt: "ping",
+    expectJson: true,
+    fetchImpl: disabledCsrfFetch,
+    forceHostOrigin: true,
+  });
+  assert.equal(disabledCsrfCalls, 1, "/csrf-token should be queried on 403");
+  assert.equal(disabledProxyCalls, 1, "Must not waste a retry when /csrf-token returns disabled");
+  assert.equal(sawDisabledHeader, false, "X-CSRF-Token: disabled must never be sent");
+
+  // 10) Dynamic Recent-Prose Pool & Idle-Budget Spillover:
+  // 64K tier must never blow context window on 8 x 15,000-char chapters while keeping latest >=2 turns 100% full
+  const longChat = Array.from({ length: 16 }, (_, idx) => {
+    if (idx % 2 === 1) {
+      return { is_user: true, mes: `玩家第${idx}楼行动：查看线索。` };
+    }
+    const body = `第${idx}楼正文` + "长文描写段落。".repeat(2100); // ~14,700 chars
+    // Mix floors with <summary> and without <summary> to verify both demotion paths
+    return {
+      is_user: false,
+      mes: idx % 4 === 0 ? `<game>${body}</game><summary>F${idx}摘要：关键推进</summary>` : `<game>${body}</game>`,
+    };
+  });
+  const heavyWb = [
+    { name: "世界观总览", content: "世".repeat(22000), constant: true },
+    { name: "扩展设定", content: "扩".repeat(16000), constant: true },
+  ];
+
+  const h64 = harvestContext({
+    chatId: "pool_64k",
+    charName: "测试角色",
+    userName: "玩家",
+    charDescription: "", // Blank card: unused bio spills into Worldbook & Recent Prose
+    chat: longChat,
+    worldbookEntries: heavyWb,
+    contextTokenBudget: 64_000,
+  });
+  const assistantKept64 = h64.recentTurns.filter((t) => t.role === "assistant");
+  assert.ok(assistantKept64.length >= 2, "Must unconditionally keep at least latest 2 assistant turns");
+  assert.ok(assistantKept64.length < 8, "64K tier must dynamically demote older long chapters instead of overflowing");
+  // Latest 2 assistant turns stay 100% untruncated (~14,700 chars each, no 中段省略)
+  assert.ok(!assistantKept64[assistantKept64.length - 1].proseExcerpt.includes("中段省略"));
+  assert.ok(assistantKept64[assistantKept64.length - 1].proseExcerpt.length > 14_000);
+  // Demoted floors MUST appear in historicalSummaries (both explicit <summary> and fallback excerpt)
+  assert.ok(h64.historicalSummaries.length >= 3, "Demoted older turns must fall back into historicalSummaries");
+  assert.ok(h64.historicalSummaries.some((h) => h.summary.includes("F0摘要：关键推进")));
+  assert.ok(h64.historicalSummaries.some((h) => h.floor === 2 && h.summary.length > 50));
+  // Blank card unused bio spillover lets Worldbook exceed raw 36% cap (33,408 -> up to ~40,800)
+  assert.ok(h64.activeWorldbookLore.length > 35_000, "Unused bio budget should spill over to dense worldbooks");
+  // Total harvested content must fit comfortably within 64K budget (~92,800 chars)
+  const totalHarvested64 =
+    h64.charCardBio.length +
+    h64.activeWorldbookLore.length +
+    (h64.worldbookCatalogText?.length || 0) +
+    h64.mvuSnapshot.length +
+    h64.historicalSummaries.reduce((a, h) => a + h.summary.length, 0) +
+    h64.recentTurns.reduce((a, t) => a + t.proseExcerpt.length + t.summary.length, 0);
+  assert.ok(totalHarvested64 <= (h64.budgets?.totalChars || 92_800), `Expected ${totalHarvested64} <= 92800`);
+
+  // Same ultra-long chat at 200K budget MUST keep ALL 16 turns intact with zero demotion
+  const h200 = harvestContext({
+    chatId: "pool_200k",
+    charName: "测试角色",
+    userName: "玩家",
+    charDescription: "",
+    chat: longChat,
+    worldbookEntries: heavyWb,
+    contextTokenBudget: 200_000,
+  });
+  assert.equal(h200.recentTurns.length, 16, "200K tier must retain all 16 ultra-long turns without demotion");
+  assert.equal(h200.historicalSummaries.length, 0);
+});
+
+test("V5.0.8 Refinements: pendingRejectedReplan with prior vault, frontSparks depletion wakeup, stance/auto prompts, checkpoint slimming, and loadStateFromChat swipeId closure", () => {
+  // 1) pendingRejectedReplan triggers isRejectedReplan even when an earlier backstageVault is restored
+  let st = createDefaultState("v508_reject::1");
+  st = mergeBrainPayload(
+    st,
+    {
+      arc_wave: { volumeTitle: "雾锁寒潭", tidalPhase: "seeding" },
+      director_pitch: "初入药谷。",
+      backstage_vault: "早期长期底牌：谷主与北境旧案有牵连。",
+      brain_notes: "F2 完整手记内容",
+      sparks: [{ onstage_spark: "药童在廊下欲言又止地盯着包袱", trigger_hint: "寒暄空档" }],
+    },
+    2,
+    true
+  ).state;
+  st = saveFloorCheckpoint(st, 2, 0);
+  // Checkpoint must strip latestBrainNotes to avoid metadata bloat
+  assert.equal(st.checkpoints[0].macro.latestBrainNotes, "");
+  assert.equal(st.macro.latestBrainNotes, "F2 完整手记内容");
+
+  // Brain runs again at F6 with a draft the player will reject
+  st = mergeBrainPayload(
+    st,
+    {
+      arc_wave: { volumeTitle: "雾锁寒潭", tidalPhase: "rising" },
+      director_pitch: "强行安排刺客夜袭。",
+      backstage_vault: "被否决的刺客线底牌。",
+      brain_notes: "F6 废案手记",
+      sparks: [{ onstage_spark: "窗外屋瓦传来刺客脚步", trigger_hint: "夜深时" }],
+    },
+    6,
+    false
+  ).state;
+  st = recordRejectedDraft(st, "不要刺客夜袭，改走日常人情暗流", 6);
+  assert.equal(st.macro.pendingRejectedReplan, true);
+  assert.ok(st.macro.backstageVault.includes("早期长期底牌"), "Earlier long-term vault must be restored");
+
+  const hCtx = harvestContext({
+    chatId: "v508_reject",
+    charName: "顾雪鸢",
+    userName: "玩家",
+    chat: [
+      { is_user: false, mes: "药谷微雨。" },
+      { is_user: true, mes: "我进院落座。" },
+      { is_user: false, mes: "她给你斟茶。" },
+    ],
+  });
+  const initP = buildBrainInitPrompt(hCtx, st);
+  const tickP = buildBrainTickPrompt(hCtx, st, "玩家打回旧草案重编");
+  const syncP = buildSyncPrompt(hCtx, st);
+  assert.ok(initP.systemPrompt.includes("把“为何如此的底牌真因”留给后台"));
+  assert.ok(tickP.systemPrompt.includes("把“为何如此的底牌真因”留给后台"));
+  assert.ok(tickP.systemPrompt.includes("跳出废案、重寻戏眼"), "pendingRejectedReplan must enter rejected-replan branch even when earlier vault exists");
+  assert.ok(tickP.userPrompt.includes("更早期长期底牌："));
+  assert.ok(syncP.systemPrompt.includes("无 engaged 引子时会自动挂 1 条近景引子作为轻量备选"));
+
+  // Merging a non-noop replan clears pendingRejectedReplan
+  const replanned = mergeBrainPayload(
+    st,
+    {
+      director_pitch: "雨夜围炉闲话中的试探。",
+      backstage_vault: "新整合底牌。",
+      sparks: [{ onstage_spark: "茶壶添水时她随口问起旧药方", trigger_hint: "斟茶空档" }],
+    },
+    6,
+    false
+  ).state;
+  assert.equal(replanned.macro.pendingRejectedReplan, false);
+
+  // 2) evaluateBrainWakeup wakes post-cooldown when frontSparks === 0 even if 2 reserve ([备用]) sparks remain
+  const apiCfg = createDefaultApiSettings();
+  apiCfg.brainCooldownTurns = 5;
+  const reserveOnly = createDefaultState("v508_ammo::1");
+  reserveOnly.macro.initialized = true;
+  reserveOnly.macro.initializedAtFloor = 2;
+  reserveOnly.macro.lastBrainFloor = 2;
+  reserveOnly.micro.turnsSinceBrain = 5;
+  reserveOnly.macro.sparks = [
+    {
+      id: "SP_R1",
+      sourceType: "thread",
+      sourceId: "",
+      urgency: "casual",
+      onstage_spark: "离开茶室后在巷口撞见旧识",
+      trigger_hint: "离开茶室时",
+      engagement: "neutral",
+      shownCount: 0,
+      status: "available",
+      createdFloor: 2,
+    },
+    {
+      id: "SP_R2",
+      sourceType: "thread",
+      sourceId: "",
+      urgency: "casual",
+      onstage_spark: "独处换气时发现袖袋多了一张字条",
+      trigger_hint: "独处时",
+      engagement: "neutral",
+      shownCount: 0,
+      status: "available",
+      createdFloor: 2,
+    },
+  ];
+  const wakeFrontEmpty = evaluateBrainWakeup(reserveOnly, apiCfg, 8, false);
+  assert.equal(wakeFrontEmpty.shouldWake, true);
+  assert.ok(wakeFrontEmpty.reason.includes("近景台前引子已全部耗尽"));
+
+  // If a reserve spark was picked and became load_bearing, do NOT interrupt it
+  reserveOnly.macro.sparks[0].engagement = "load_bearing";
+  const quietWhileActive = evaluateBrainWakeup(reserveOnly, apiCfg, 8, false);
+  assert.equal(quietWhileActive.shouldWake, false);
+
+  // 3) Checkpoint swipe retention + loadStateFromChat -> reconcileLoadedChatState swipeId closure
+  let chain = createDefaultState("parent_chat::1");
+  chain.macro.initialized = true;
+  chain.macro.initializedAtFloor = 2;
+  chain.macro.lastBrainFloor = 2;
+  chain.macro.directorPitch = "F2 状态";
+  chain.macro.latestBrainNotes = "F2 原文手记";
+  chain.micro.lastSyncedFloor = 2;
+  chain = saveFloorCheckpoint(chain, 2, 0);
+
+  // F4 swipe 0 synced -> saved
+  chain.macro.directorPitch = "F4 swipe0 弃用分支";
+  chain.micro.lastSyncedFloor = 4;
+  chain = saveFloorCheckpoint(chain, 4, 0);
+
+  // User swipes F4 to unseen swipe 1 -> rolls back to F2 while retaining F4(s0) in checkpoints
+  const rbSwipe1 = rollbackToFloor(chain, 4, 1, 4);
+  assert.equal(rbSwipe1.rolledBack, true);
+  assert.equal(rbSwipe1.restoredFloor, 2);
+  assert.equal(rbSwipe1.state.macro.directorPitch, "F2 状态");
+  assert.equal(rbSwipe1.state.macro.latestBrainNotes, "F2 原文手记", "Rolling back within same lastBrainFloor must preserve live latestBrainNotes");
+  assert.equal(
+    rbSwipe1.state.checkpoints.some((c) => c.floor === 4 && c.swipeId === 0),
+    true,
+    "Unseen swipe rollback retains sibling F4(s0) checkpoint for instant swipe-back"
+  );
+
+  // Swiping back to F4(s0) immediately restores F4(s0)
+  const rbBack0 = rollbackToFloor(rbSwipe1.state, 4, 0, 4);
+  assert.equal(rbBack0.restoredFloor, 4);
+  assert.equal(rbBack0.state.macro.directorPitch, "F4 swipe0 弃用分支");
+
+  // 4-step combo: after swiping to unsynced F4(s1), user continues to F6 (synced, rawMaxFloor = 6)
+  // while F4(s0) remains the only F4 checkpoint in the pool
+  let advanced = rbSwipe1.state;
+  advanced.macro.directorPitch = "F6 新进度";
+  advanced.micro.lastSyncedFloor = 6;
+  advanced = saveFloorCheckpoint(advanced, 6, 0);
+  assert.equal(advanced.checkpoints.some((c) => c.floor === 4 && c.swipeId === 0), true);
+
+  // Branch at F4(s1): reconcileLoadedChatState with (swipeId=1, floor=4) MUST roll back to F2, NOT resurrect F4(s0)!
+  const branchAtF4 = reconcileLoadedChatState(advanced, "branch_f4::1", 4, 1, 4);
+  assert.equal(branchAtF4.branchDetected, true);
+  assert.equal(branchAtF4.truncated, true);
+  assert.equal(branchAtF4.state.macro.directorPitch, "F2 状态");
+  assert.equal(branchAtF4.state.micro.lastSyncedFloor, 2);
+
+  // Orchestrator loadStateFromChat when branching at USER floor F5 (latest AI floor is F4 with swipe_id: 1)
+  const branchChatF5 = [
+    { is_user: false, mes: "F0 开场白", swipe_id: 0 },
+    { is_user: true, mes: "F1 玩家" },
+    { is_user: false, mes: "F2 AI", swipe_id: 0 },
+    { is_user: true, mes: "F3 玩家" },
+    { is_user: false, mes: "F4 AI swipe1", swipe_id: 1 },
+    { is_user: true, mes: "F5 玩家在用户楼层开分支" },
+  ];
+  const orchBranch = new NdeV5Orchestrator({
+    topWindow: {} as unknown as Window & Record<string, any>,
+    getSTContext: () => ({
+      chatId: "branch_f5_chat",
+      name1: "玩家",
+      name2: "顾雪鸢",
+      chat: branchChatF5,
+      chatMetadata: { nde_v5_story_ecology: JSON.parse(JSON.stringify(advanced)) },
+    }),
+  });
+  orchBranch.loadStateFromChat();
+  assert.equal(
+    orchBranch.state.macro.directorPitch,
+    "F2 状态",
+    "loadStateFromChat branching at user floor F5 must scan back to F4(swipe_id=1) and never resurrect discarded F4(s0)"
+  );
+  assert.equal(orchBranch.state.micro.lastSyncedFloor, 2);
+});
+
+
+
+
+
+
+
+
+
+

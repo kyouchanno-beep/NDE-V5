@@ -1,0 +1,64 @@
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import * as esbuild from "esbuild";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const rootDir = path.resolve(__dirname, "..");
+
+const VERSION = "5.0.8";
+const TARGET_STANDALONE = path.join(rootDir, `NDE-V${VERSION}.json`);
+const BUNDLE_OUT = path.join(__dirname, "dist", "nde-v5.bundle.js");
+
+const STANDALONE_INFO =
+  `NDE V${VERSION} 动态故事生态引擎（独立通用版）：无需依赖特定预设或 SPreset，可直接导入酒馆助手脚本配合任意预设使用。内置独立双模型 API、酒馆后端零跨域兜底转发、剧作总监工具壳防拒答装甲、零剧透 @D0 灵感罗盘（自带非强制运行简则）与移动端/SillyDroid 视口防漂移工作台。`;
+
+async function main() {
+  fs.mkdirSync(path.dirname(BUNDLE_OUT), { recursive: true });
+
+  await esbuild.build({
+    entryPoints: [path.join(__dirname, "index.ts")],
+    outfile: BUNDLE_OUT,
+    bundle: true,
+    format: "iife",
+    target: ["es2020"],
+    platform: "browser",
+    minify: false,
+    charset: "utf8",
+    banner: {
+      js: `/* NDE V${VERSION} 动态故事生态引擎 */`,
+    },
+  });
+
+  const bundledJs = fs.readFileSync(BUNDLE_OUT, "utf8");
+
+  const existing = fs.existsSync(TARGET_STANDALONE)
+    ? JSON.parse(fs.readFileSync(TARGET_STANDALONE, "utf8"))
+    : { type: "script", data: {}, export_with: { data: true, button: true } };
+
+  const standalone = {
+    ...existing,
+    type: "script",
+    enabled: true,
+    name: "NDE 故事生态",
+    id: "nde_v5_story_ecology_engine",
+    content: bundledJs,
+    info: STANDALONE_INFO,
+    button: {
+      enabled: true,
+      buttons: [{ name: "NDE", visible: true }],
+    },
+    data: existing.data || {},
+    export_with: existing.export_with || { data: true, button: true },
+  };
+  fs.writeFileSync(TARGET_STANDALONE, JSON.stringify(standalone, null, 2), "utf8");
+
+  console.log(
+    `Built ${path.basename(TARGET_STANDALONE)} successfully! Bundle: ${bundledJs.length} bytes (${bundledJs.split("\n").length} lines).`
+  );
+}
+
+main().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
