@@ -12,6 +12,8 @@ export type TensionLevel = "calm" | "friction" | "peak";
 
 export type SparkUrgency = "casual" | "brewing" | "ready";
 
+export type SparkPriority = "pinned" | "normal";
+
 export type SeedStage = "latent" | "planted" | "brewing" | "anchored" | "retired";
 
 export type DramaCeiling = "cozy" | "moderate" | "high_stakes";
@@ -119,6 +121,8 @@ export interface SparkItem {
   sourceType: "thread" | "seed" | "clock" | "arc" | "daily";
   sourceId: string;
   urgency: SparkUrgency;
+  /** Top priority tier for sparks derived from explicit player directives (`[钉板]`). */
+  priority?: SparkPriority;
   onstage_spark: string;
   trigger_hint: string;
   /** Optional in-scene character attitude/motivation pointer (What, never acting instructions How). */
@@ -130,7 +134,7 @@ export interface SparkItem {
   /** Suspended by Partner because an unintended backstage leak was spotted (never rewritten). */
   blockedLeak?: boolean;
   shownCount: number;
-  status: "available" | "consumed" | "cold";
+  status: "available" | "consumed" | "cold" | "expired";
   createdFloor: number;
 }
 
@@ -209,6 +213,12 @@ export interface MicroLedger {
   activatedWorldbookKeys: string[];
   /** Partner's latest floor report handed up to the Brain. */
   partnerFieldNote: string;
+  /** Floor where `partnerFieldNote` was last updated (prevents stale notes from sticking across many turns). */
+  partnerFieldNoteFloor?: number;
+  /** True when Sync detected a time/location shift past the current Brain `onstageDirection`. */
+  staleOnstageDirection?: boolean;
+  /** Record of a player-pinned spark that expired past its window so Brain re-anchors it cleanly. */
+  missedPinnedSparkNote?: string;
   /** Live improvised details spotted in recent prose (potential future boomerangs). */
   improvSeeds: ImprovSeedItem[];
   /** Consecutive turns where prose repeated actions/dialogue with zero state shift (never judges by player msg length!). */
@@ -272,7 +282,13 @@ export interface WritersRoomMessage {
   role: "user" | "assistant";
   content: string;
   thinking?: string;
-  proposals?: Array<{ id: string; text: string; adopted?: boolean }>;
+  proposals?: Array<{
+    id: string;
+    text: string;
+    adopted?: boolean;
+    /** Optional 1-based indices of currently enabled directives that adopting this proposal supersedes. */
+    replacesDirectiveIndices?: number[];
+  }>;
   timestamp: number;
 }
 
@@ -381,7 +397,9 @@ export interface SyncCheckResult {
   consumed_spark_ids: string[];
   /** Sparks the player actively engaged with (load-bearing walls). */
   engaged_spark_ids?: string[];
-  /** Sparks explicitly ignored/passed over or invalidated by scene switch (scrap metal). */
+  /** Sparks whose time/location/premise window has clearly passed (retires even unshown reserves or stale engaged walls). */
+  expired_spark_ids?: string[];
+  /** Sparks explicitly ignored/passed over after exposure (scrap metal). */
   cold_spark_ids?: string[];
   /** Optional legacy leak-suspension array (kept for backward compatibility). */
   leaked_spark_ids?: string[];
@@ -398,6 +416,8 @@ export interface SyncCheckResult {
   prose_stagnant?: boolean;
   /** True when player actively pushed into a new branch/direction not covered by current plan. */
   player_shift_active?: boolean;
+  /** True when time/location jumped clearly past the current onstageDirection premise. */
+  scene_shifted?: boolean;
   /** Optional legacy topology boolean (now unified into wake_brain === "urgent"). */
   major_topology_change?: boolean;
   topology_reason?: string;
@@ -434,6 +454,7 @@ export interface BrainUpdatePayload {
     sourceType?: SparkItem["sourceType"];
     sourceId?: string;
     urgency?: SparkUrgency;
+    priority?: SparkPriority;
     onstage_spark: string;
     trigger_hint: string;
     character_stance?: string;

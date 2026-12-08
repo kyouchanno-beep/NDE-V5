@@ -3819,7 +3819,7 @@ export class NdeV5PanelUI {
     const readableD0Html = `
       ${
         m.onstageDirection
-          ? `<div class="nde5-pressure-line"><span class="nde5-kicker" style="display:block;margin-bottom:4px;">场域气压</span>${esc(m.onstageDirection)}</div>`
+          ? `<div class="nde5-pressure-line"><span class="nde5-kicker" style="display:block;margin-bottom:4px;">场域气压${micro.staleOnstageDirection ? " · 场景已翻篇（@D0 已自动静音旧风向待刷新）" : ""}</span>${esc(m.onstageDirection)}</div>`
           : ""
       }
       ${
@@ -3828,10 +3828,18 @@ export class NdeV5PanelUI {
               .map((sp, idx) => {
                 const statusTag = sp.blockedLeak
                   ? `<span class="nde5-tag-inline nde5-tag-danger">防漏挂起</span>`
-                  : sp.engagement === "load_bearing"
-                    ? `<span class="nde5-tag-inline">推进中 · 承重墙</span>`
-                    : `<span class="nde5-muted">可选切口</span>`;
-                const isPrimary = sp.engagement === "load_bearing" || idx === 0;
+                  : sp.priority === "pinned"
+                    ? sp.engagement === "load_bearing"
+                      ? `<span class="nde5-tag-inline">📌 钉板 · 承重墙</span>`
+                      : sp.urgency === "casual"
+                        ? `<span class="nde5-tag-inline">📌 钉板 · 待留白窗口</span>`
+                        : `<span class="nde5-tag-inline">📌 钉板高优</span>`
+                    : sp.engagement === "load_bearing"
+                      ? `<span class="nde5-tag-inline">推进中 · 承重墙</span>`
+                      : sp.urgency === "casual"
+                        ? `<span class="nde5-muted">底仓备弹</span>`
+                        : `<span class="nde5-muted">可选切口</span>`;
+                const isPrimary = sp.priority === "pinned" || sp.engagement === "load_bearing" || idx === 0;
                 return `
                   <div class="nde5-spark-row${isPrimary ? "" : " nde5-spark-row-secondary"}">
                     <div class="nde5-spark-idx${isPrimary ? "" : " nde5-spark-idx-sub"}">${pad2(idx + 1)}</div>
@@ -4138,14 +4146,22 @@ export class NdeV5PanelUI {
             .map((sp) => {
               const tags: string[] = [];
               let dim = false;
+              if (sp.priority === "pinned" && sp.status === "available") {
+                tags.push("📌 钉板优先");
+              }
               if (sp.status === "consumed") {
                 tags.push("已核销");
+                dim = true;
+              } else if (sp.status === "expired") {
+                tags.push("⏰ 已过窗");
                 dim = true;
               } else if (sp.engagement === "load_bearing") {
                 tags.push(`承重墙${sp.engagedTurns ? ` · ${sp.engagedTurns}轮` : ""}`);
               } else if (sp.engagement === "cold" || sp.status === "cold") {
                 tags.push("已沉寂");
                 dim = true;
+              } else if (sp.urgency === "casual") {
+                tags.push("底仓备弹");
               }
               if (sp.blockedLeak) tags.push("防漏挂起");
               const statusHtml = tags.length
@@ -4338,10 +4354,13 @@ export class NdeV5PanelUI {
               const propsHtml =
                 proposals.length > 0
                   ? `<div class="nde5-chat-proposals">${proposals
-                      .map(
-                        (p) =>
-                          `<button type="button" class="nde5-btn nde5-chat-prop-btn" data-adopt-msg="${escAttr(m.id)}" data-adopt-prop="${escAttr(p.id)}" ${p.adopted ? "disabled" : ""}>${p.adopted ? `${iconCheck()}<span>已采纳至愿望板</span>` : `<span>采纳到愿望板</span>`}<span>· ${esc(p.text)}</span></button>`
-                      )
+                      .map((p) => {
+                        const repNote =
+                          !p.adopted && p.replacesDirectiveIndices && p.replacesDirectiveIndices.length > 0
+                            ? `（替换旧规则 #${p.replacesDirectiveIndices.join(",#")}）`
+                            : "";
+                        return `<button type="button" class="nde5-btn nde5-chat-prop-btn" data-adopt-msg="${escAttr(m.id)}" data-adopt-prop="${escAttr(p.id)}" ${p.adopted ? "disabled" : ""}>${p.adopted ? `${iconCheck()}<span>已采纳至愿望板</span>` : `<span>采纳到愿望板</span>`}<span>· ${esc(p.text)}${esc(repNote)}</span></button>`;
+                      })
                       .join("")}</div>`
                   : "";
               const bodyHtml =

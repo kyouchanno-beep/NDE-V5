@@ -13,6 +13,7 @@ import {
   evaluateBrainWakeup,
   incrementShownSparks,
   mergeBrainPayload,
+  normalizeVolumeTitle,
   reconcileLoadedChatState,
   recordApiUsage,
   recordRejectedDraft,
@@ -2869,13 +2870,13 @@ test("V5.0.2 Fix #3, directives dirty tracking, 1M budget ceiling, and V5.3.3 pr
   );
   assert.equal(mergedApi.brainContextTokenBudget, 800_000);
 
-  // Fix #6: Verify standalone NDE-V5.1.1.json integrity & version header
-  const standalonePath = path.resolve(process.cwd(), "NDE-V5.1.1.json");
-  assert.ok(fs.existsSync(standalonePath), "NDE-V5.1.1.json must exist");
+  // Fix #6: Verify standalone NDE-V5.1.2.json integrity & version header
+  const standalonePath = path.resolve(process.cwd(), "NDE-V5.1.2.json");
+  assert.ok(fs.existsSync(standalonePath), "NDE-V5.1.2.json must exist");
   const standalone = JSON.parse(fs.readFileSync(standalonePath, "utf8"));
   assert.equal(standalone.id, "nde_v5_story_ecology_engine");
-  assert.ok(String(standalone.info).includes("NDE V5.1.1"), "Standalone info must declare NDE V5.1.1");
-  assert.ok(String(standalone.content).startsWith("/* NDE V5.1.1"), "Standalone bundle must declare NDE V5.1.1 banner");
+  assert.ok(String(standalone.info).includes("NDE V5.1.2"), "Standalone info must declare NDE V5.1.2");
+  assert.ok(String(standalone.content).startsWith("/* NDE V5.1.2"), "Standalone bundle must declare NDE V5.1.2 banner");
 });
 
 test("Anti-resurrection blocks [续写:已核销ID] case-insensitively, iOS UA helper scopes accurately, and Writers Room retract/regenerate works", async () => {
@@ -5850,7 +5851,7 @@ test("V5.1.1 External Memory Bridge: reads ST-BaiBai-Book, ACU, and native Summa
   assert.ok(brainBodies[0].includes("EXTERNM_ACU_QUEST_TOKEN"), "Brain prompt must receive ACU quest ledger");
   assert.deepEqual(e2eOrch.state.micro.externalMemorySources, ["柏宝书", "龙血玄黄(ACU)"]);
 
-  // Diagnostic report must surface V5.1.1 header and active external memory bridge sources
+  // Diagnostic report must surface V5.1.2 header and active external memory bridge sources
   const diagMd = buildDiagnosticReportMarkdown({
     state: e2eOrch.state,
     apiSettings: e2eOrch.apiSettings,
@@ -5858,7 +5859,7 @@ test("V5.1.1 External Memory Bridge: reads ST-BaiBai-Book, ACU, and native Summa
     charName: "林雪",
     userName: "玩家",
   });
-  assert.ok(diagMd.includes("NDE V5.1.1"), "Diagnostic report must report NDE V5.1.1");
+  assert.ok(diagMd.includes("NDE V5.1.2"), "Diagnostic report must report NDE V5.1.2");
   assert.ok(diagMd.includes("外部记忆只读桥接"), "Diagnostic report must include external memory bridge status");
   assert.ok(diagMd.includes("柏宝书"));
 
@@ -6173,6 +6174,219 @@ test("V5.1.1 Audit Hardening: ST-BaiBai-Book v1 real schema (state/sceneFocus/co
     "Intermediate recentFacts (>= externalMemoryBeforeFloor && < earliestRecentFloor) must still bridge demoted floors"
   );
 });
+
+test("V5.1.2 Spark Priority ([钉板]), Window Expiration (expired_spark_ids), Scene Shift Muting, Volume Title Self-Heal, MVU/Partner Staleness, and Writers' Room Proposal Replacement", async () => {
+  // 1) Volume title normalization fixes nested `第1卷「第1卷「...」` everywhere while keeping default placeholder
+  assert.equal(normalizeVolumeTitle("第1卷「第1卷「暮雨听松」"), "暮雨听松");
+  assert.equal(normalizeVolumeTitle("第2卷：『霜降寒潭』"), "霜降寒潭");
+  assert.equal(normalizeVolumeTitle("「雨夜茶庄」"), "雨夜茶庄");
+  assert.equal(normalizeVolumeTitle("第一卷（待开卷）"), "第一卷（待开卷）");
+
+  const parsedBrain = parseBrainProseOutput(`
+===【导演便签】===
+卷名：第1卷「第1卷「暮雨听松」
+潮汐：涨潮发酵
+当前主调：夜深人静，回屋独处前尚有旧账待结。
+
+===【后台底牌与后手】===
+账房先生其实藏了半页密信。
+
+===【当期台前风向与引子】===
+场域气压：子时客栈柴房灯光将灭，掌柜正准备锁门。
+1. 掌柜临走前低声叮嘱明早渡口查货的暗号｜适用时机：告别间隙｜角色当下态度：故作镇定地试探你是否听出弦外之音
+2. [钉板][备用] 回到客房关门独处后，书案上那只旧瓷瓶的残药隐隐渗出微光｜适用时机：独自回房换气时｜角色当下态度：房内静谧无外人打扰
+3. [备用] 后院马厩传来陌生马蹄轻踏声｜适用时机：夜间外围动静｜角色当下态度：马夫在暗处警觉观望
+  `);
+  assert.ok(parsedBrain, "parseBrainProseOutput must parse V5.1.2 tags cleanly");
+  assert.equal(parsedBrain.arc_wave?.volumeTitle, "暮雨听松", "Nested volume prefix must be stripped at parse time");
+  assert.equal(parsedBrain.sparks?.length, 3);
+  assert.equal(parsedBrain.sparks?.[1]?.priority, "pinned", "[钉板][备用] must set priority='pinned'");
+  assert.equal(parsedBrain.sparks?.[1]?.urgency, "casual", "[钉板][备用] must preserve urgency='casual'");
+  assert.equal(parsedBrain.sparks?.[2]?.priority, undefined, "Ordinary [备用] must remain normal priority");
+
+  // 2) Firewall surfaces pinned `[备用]` spark alongside an active `load_bearing` spark (never buried!)
+  //    while keeping ordinary `[备用]` sparks hidden in `auto` mode
+  let st = createDefaultState("v512_pinned::1");
+  st = mergeBrainPayload(st, parsedBrain, 16, true).state;
+  assert.equal(st.macro.sparks[0].priority, "pinned", "enforceSlotCaps must protect pinned sparks at highest rank");
+  const pinnedId = st.macro.sparks.find((s) => s.priority === "pinned")!.id;
+  const frontId = st.macro.sparks.find((s) => s.priority !== "pinned" && s.urgency !== "casual")!.id;
+  const ordinaryReserveId = st.macro.sparks.find((s) => s.priority !== "pinned" && s.urgency === "casual")!.id;
+
+  // Before engagement: front spark + pinned reserve both surface, ordinary reserve stays hidden
+  const d0Before = compileAdvisoryCompass(st);
+  assert.deepEqual(d0Before.selectedSparkIds, [frontId, pinnedId]);
+  assert.ok(d0Before.d0Text.includes("玩家钉板·待留白窗口"), "Pinned casual spark must include leave-room cue in @D0");
+  assert.equal(d0Before.d0Text.includes("陌生马蹄"), false, "Ordinary reserve must stay hidden in auto mode");
+  assert.ok(d0Before.d0Text.includes("第1卷「暮雨听松」"), "Volume title must never duplicate 第1卷 prefix");
+
+  // Even when front spark becomes `load_bearing`, pinned waiting window stays in Slot #2!
+  st = applySyncResult(
+    st,
+    {
+      consumed_spark_ids: [],
+      engaged_spark_ids: [frontId],
+      intensity: "friction",
+      fact_line: "掌柜交待了明早渡口暗号",
+      brief_for_brain: "子时柴房正在谈渡口暗号",
+      d0_action: "auto",
+    },
+    18
+  ).state;
+  assert.equal(st.micro.partnerFieldNoteFloor, 18, "partnerFieldNoteFloor must track floor of brief_for_brain");
+  const d0Engaged = compileAdvisoryCompass(st);
+  assert.deepEqual(
+    d0Engaged.selectedSparkIds,
+    [frontId, pinnedId],
+    "Pinned spark must remain visible alongside active load_bearing spark to prevent fast-forward skips"
+  );
+
+  // 3) `expired_spark_ids` retires BOTH unshown reserve sparks AND stale load_bearing walls,
+  //    `scene_shifted: true` mutes stale onstageDirection in @D0, and expired pinned spark pierces cooldown!
+  const syncExpired = applySyncResult(
+    st,
+    {
+      consumed_spark_ids: [],
+      expired_spark_ids: [frontId, pinnedId, ordinaryReserveId],
+      scene_shifted: true,
+      intensity: "calm",
+      fact_line: "天已大亮，主角直接来到渡口码头",
+      d0_action: "auto",
+    },
+    20
+  );
+  st = syncExpired.state;
+  assert.equal(st.macro.sparks.find((s) => s.id === frontId)?.status, "expired", "Stale load_bearing wall must expire cleanly");
+  assert.equal(st.macro.sparks.find((s) => s.id === pinnedId)?.status, "expired", "Unshown pinned reserve must expire cleanly");
+  assert.equal(st.macro.sparks.find((s) => s.id === ordinaryReserveId)?.status, "expired", "Unshown ordinary reserve must expire cleanly");
+  assert.equal(st.micro.staleOnstageDirection, true);
+  assert.ok(st.micro.missedPinnedSparkNote?.includes(pinnedId), "Expired pinned spark must record missedPinnedSparkNote");
+
+  // @D0 must mute stale midnight cellar onstageDirection once scene_shifted is true
+  const d0Shifted = compileAdvisoryCompass(st);
+  assert.equal(
+    d0Shifted.d0Text.includes("子时客栈柴房灯光将灭"),
+    false,
+    "Stale onstageDirection must be muted in @D0 after scene_shifted"
+  );
+
+  // evaluateBrainWakeup must pierce cooldown immediately when a pinned spark missed its window
+  const wakePinned = evaluateBrainWakeup(st, createDefaultApiSettings(), 20, false);
+  assert.equal(wakePinned.shouldWake, true, "Missed pinned spark must pierce Brain cooldown");
+  assert.ok(wakePinned.reason.includes("钉板"), "Wakeup reason must reference missed pinned spark");
+
+  // 4) Stale partnerFieldNote (>4 floors old) and MVU with mvuSourceFloor === null at lastFloor >= 4
+  const hCtxStale = harvestContext({
+    chatId: "v512_stale_check",
+    charName: "林雪",
+    userName: "玩家",
+    chat: Array.from({ length: 26 }, (_, i) => ({
+      is_user: i % 2 === 0,
+      mes: `F${i} 正文内容`,
+    })),
+    mvuVariables: { 地点: "旧柴房", 时间: "子时" },
+    mvuSourceFloor: null,
+  });
+  const tickPromptStale = buildBrainTickPrompt(hCtxStale, st, "重锚钉板");
+  assert.ok(
+    tickPromptStale.userPrompt.includes("来源楼层未知，可能已落后于最新正文 F25"),
+    "MVU with mvuSourceFloor=null at lastFloor>=4 must emit staleness warning"
+  );
+  assert.equal(
+    tickPromptStale.userPrompt.includes("子时柴房正在谈渡口暗号"),
+    false,
+    "partnerFieldNote from F18 must be dropped by F25 (>4 floors old)"
+  );
+  assert.ok(
+    tickPromptStale.userPrompt.includes("钉板引子过窗提醒"),
+    "Brain tick prompt must hand over missedPinnedSparkNote for re-anchoring"
+  );
+  assert.ok(
+    tickPromptStale.userPrompt.includes("已过时间/场景窗口失效的旧引子"),
+    "Brain tick prompt must list expired sparks explicitly"
+  );
+
+  // Sync prompt must expose expired_spark_ids & scene_shifted
+  const syncPrompt = buildSyncPrompt(hCtxStale, st);
+  assert.ok(syncPrompt.systemPrompt.includes("expired_spark_ids"));
+  assert.ok(syncPrompt.systemPrompt.includes("scene_shifted"));
+
+  // 5) Loaded corrupted volumeTitle self-heals via reconcileLoadedChatState
+  const corrupted = createDefaultState("corrupt_vol::1");
+  corrupted.macro.initialized = true;
+  corrupted.macro.arcWave.volumeTitle = "第1卷「第1卷「寒江夜雪」";
+  const healed = reconcileLoadedChatState(corrupted, "corrupt_vol::1", 6);
+  assert.equal(healed.state.macro.arcWave.volumeTitle, "寒江夜雪", "reconcileLoadedChatState must self-heal nested volume prefix");
+
+  // 6) Writers' Room writes back externalMemorySources AND supports [替换钉板#1] proposal adoption
+  const wrChatMeta: Record<string, unknown> = {};
+  const wrOrch = new NdeV5Orchestrator({
+    topWindow: {
+      STBaiBaiBook: {
+        getHistory: () => ({ relativeText: "早年渡口旧事", coverage: { complete: true, missingAiFloors: [] } }),
+        getSnapshot: () => ({ state: { time: "辰时", location: "渡口" } }),
+      },
+    } as unknown as Window,
+    getSTContext: () => ({
+      chatId: "v512_wr_test",
+      name1: "玩家",
+      name2: "林雪",
+      chat: [
+        { is_user: false, mes: "开场白" },
+        { is_user: true, mes: "你好" },
+        { is_user: false, mes: "次日渡口风平浪静。" },
+      ],
+      chatMetadata: wrChatMeta,
+    }),
+    fetchImpl: (async () =>
+      new Response(
+        JSON.stringify({
+          choices: [
+            {
+              message: {
+                content: [
+                  "这里给你两个不同方案供选择：",
+                  "方案一：今晚回屋独处试瓷瓶。",
+                  "方案二：先过白天码头任务，明晚再试。",
+                  "[PROPOSAL] [替换钉板#1] [方案一] 今晚回屋独处时谨慎试探旧瓷瓶功效",
+                  "[PROPOSAL] [方案二] 先稳妥推进白天码头戏，次日夜里再开瓷瓶线",
+                ].join("\n"),
+              },
+            },
+          ],
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } }
+      )) as typeof fetch,
+  });
+  wrOrch.apiSettings.brain.baseUrl = "https://api.example.com/v1";
+  wrOrch.apiSettings.brain.apiKey = "test-key";
+  wrOrch.apiSettings.brain.model = "mock-brain";
+  wrOrch.apiSettings.brain.antiRefusalMode = "off";
+  wrOrch.addDirective("主角当前尚不知晓瓷瓶的秘密，禁止直接动用");
+  wrOrch.addDirective("保持慢热克制的氛围");
+
+  await wrOrch.sendWritersRoomMessage("瓷瓶线什么时候开比较好？");
+  assert.deepEqual(
+    wrOrch.state.micro.externalMemorySources,
+    ["柏宝书"],
+    "sendWritersRoomMessage must write back detected externalMemorySources"
+  );
+  const lastWr = wrOrch.state.writersRoom[wrOrch.state.writersRoom.length - 1];
+  assert.equal(lastWr.proposals?.length, 2, "Both distinct option proposals must be parsed");
+  assert.deepEqual(lastWr.proposals?.[0]?.replacesDirectiveIndices, [1]);
+  assert.equal(lastWr.proposals?.[0]?.text, "[方案一] 今晚回屋独处时谨慎试探旧瓷瓶功效");
+
+  // Adopting Proposal #1 must auto-disable Directive #1 and strip display-only `[方案一]` prefix
+  wrOrch.adoptWritersProposal(lastWr.id, lastWr.proposals![0].id);
+  assert.equal(wrOrch.state.directives[0].enabled, false, "Superseded directive #1 must be auto-disabled");
+  assert.equal(wrOrch.state.directives[1].enabled, true, "Unrelated directive #2 must stay enabled");
+  assert.equal(
+    wrOrch.state.directives[2].text,
+    "今晚回屋独处时谨慎试探旧瓷瓶功效",
+    "Adopted directive must strip display-only [方案一] prefix"
+  );
+});
+
 
 
 

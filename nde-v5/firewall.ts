@@ -1,3 +1,4 @@
+import { normalizeVolumeTitle } from "./state";
 import type { BridgePayload, NdeV5State, SparkItem, TidalPhase } from "./types";
 
 const TIDAL_LABELS: Record<TidalPhase, string> = {
@@ -26,6 +27,9 @@ const NEGATIVE_SPOILER_BAN_RE =
  * - Physically NEVER reads `backstageVault`, `latestBrainNotes`, `secret_truth`, or `secret_consequence`.
  * - Respects Partner's `KEEP_BLANK` routing (yields 100% stage to foreground & main preset during dense scenes).
  * - Respects Partner's verbatim `pick` ID and automatically skips any `blockedLeak` spark (never rewrites).
+ * - Prioritizes `[钉板]` (`priority === "pinned"`) player-directive sparks so imminent solo/transition windows
+ *   are never silently buried in `[备用]` or fast-forwarded past.
+ * - Automatically mutes stale `onstageDirection` when Sync detects a time/location scene shift during Brain cooldown.
  * - Passes optional in-scene `characterStance` (What attitude/motivation, NEVER acting instructions How).
  * - Strips negative "do not reveal [secret entity]" White-Bear leaks from `nonSpoilerGuard`.
  */
@@ -49,6 +53,7 @@ export function compileAdvisoryCompass(
     lastThree.length === 3 && lastThree.every((x) => x.level === "peak" || x.level === "friction");
 
   // Eligible sparks: available AND not suspended for backstage leak
+  // Sort order: pinned (player directive) first, then urgency, then fewest exposures
   const urgencyWeight: Record<SparkItem["urgency"], number> = { ready: 3, brewing: 2, casual: 1 };
   const candidates = sparks
     .filter(
@@ -60,12 +65,14 @@ export function compileAdvisoryCompass(
     )
     .sort(
       (a, b) =>
+        (b.priority === "pinned" ? 1 : 0) - (a.priority === "pinned" ? 1 : 0) ||
         urgencyWeight[b.urgency] - urgencyWeight[a.urgency] ||
         (a.shownCount || 0) - (b.shownCount || 0)
     );
 
   const engagedCandidates = candidates.filter((s) => s.engagement === "load_bearing");
   const untriggeredCandidates = candidates.filter((s) => s.engagement !== "load_bearing");
+  const pinnedCandidates = candidates.filter((s) => s.priority === "pinned");
 
   // Ready clocks with onstage_sign
   const readyClocks = clocks.filter((c) => c.status === "ready" && c.onstage_sign?.trim());
@@ -76,20 +83,43 @@ export function compileAdvisoryCompass(
     if (exact) {
       const keepEngaged = engagedCandidates.find((s) => s.id !== exact.id);
       selectedSparks = keepEngaged ? [keepEngaged, exact] : [exact];
+      if (selectedSparks.length < 2) {
+        const waitingPinned = pinnedCandidates.find((s) => !selectedSparks.some((sel) => sel.id === s.id));
+        if (waitingPinned) selectedSparks.push(waitingPinned);
+      }
     }
   }
 
   if (selectedSparks.length === 0) {
     if (engagedCandidates.length > 0) {
-      // Auto steady-state: preserve ongoing engaged motivation ONLY, do NOT interrupt with untriggered sparks!
-      selectedSparks = engagedCandidates.slice(0, 2);
+      // Auto steady-state: preserve ongoing engaged motivation.
+      // If a player-pinned (`[钉板]`) spark is waiting for its imminent window, keep it visible in Slot #2
+      // so the main model leaves room for it instead of fast-forwarding straight past the player's planned beat.
+      const waitingPinned = pinnedCandidates.find((s) => s.engagement !== "load_bearing");
+      if (waitingPinned) {
+        selectedSparks = [engagedCandidates[0], waitingPinned];
+      } else {
+        selectedSparks = engagedCandidates.slice(0, 2);
+      }
     } else {
       // No spark engaged yet: sustain ice-breaker across turns (prevents Turn-2 vanishing gap!)
-      // Always keep [备用] reserve sparks (urgency === "casual") tucked in the magazine
-      // until Partner explicitly summons them via nextD0Action === "pick".
-      const autoPool = untriggeredCandidates.filter((s) => s.urgency !== "casual");
+      // Ordinary [备用] reserve sparks (urgency === "casual") stay tucked in the magazine until Partner picks them,
+      // EXCEPT player-pinned (`[钉板]`) sparks which are ALWAYS kept visible so short replies cannot fast-forward past them.
+      const frontUntriggered = untriggeredCandidates.filter((s) => s.urgency !== "casual");
+      const pinnedUntriggered = untriggeredCandidates.filter((s) => s.priority === "pinned");
       const iceBreakerCap = (state.micro.turnsSinceBrain || 0) >= 1 ? 1 : 2;
-      selectedSparks = autoPool.slice(0, iceBreakerCap);
+      if (pinnedUntriggered.length > 0) {
+        const topPinned = pinnedUntriggered[0];
+        if (topPinned.urgency === "casual" && frontUntriggered.length > 0) {
+          // Keep current scene's front spark + pinned waiting-window spark together
+          selectedSparks = [frontUntriggered[0], topPinned];
+        } else {
+          const restFront = frontUntriggered.filter((s) => s.id !== topPinned.id);
+          selectedSparks = [topPinned, ...restFront].slice(0, iceBreakerCap);
+        }
+      } else {
+        selectedSparks = frontUntriggered.slice(0, iceBreakerCap);
+      }
     }
   }
   const selectedSparkIds = selectedSparks.map((s) => s.id);
@@ -106,14 +136,18 @@ export function compileAdvisoryCompass(
     );
   }
 
-  // 1. Macro Field Pressure (1 concise line — prefer Brain's live fieldNote over stale default seeding label)
+  // 1. Macro Field Pressure (1 concise line — prefer Brain's live fieldNote over stale default seeding label,
+  //    but automatically mute stale onstageDirection if Sync detected a time/location scene shift!)
   const tideDesc = TIDAL_LABELS[arcWave.tidalPhase] || TIDAL_LABELS.seeding;
   const breathingTag = needsBreathingDip
     ? "（近期连续高张力，建议本轮插一拍喘息波谷，放慢消化情绪与生活细节）"
     : "";
-  const fieldNote = onstageDirection?.trim() || pacingNote?.trim() || "";
-  const volLabel = arcWave.volumeTitle?.trim()
-    ? `第${arcWave.volumeNumber}卷「${arcWave.volumeTitle.trim()}」`
+  const fieldNote = state.micro.staleOnstageDirection
+    ? ""
+    : onstageDirection?.trim() || pacingNote?.trim() || "";
+  const cleanTitle = normalizeVolumeTitle(arcWave.volumeTitle || "");
+  const volLabel = cleanTitle
+    ? `第${arcWave.volumeNumber}卷「${cleanTitle}」`
     : `第${arcWave.volumeNumber}卷`;
   const headerCore = fieldNote ? `场域气压：${fieldNote}` : tideDesc;
   lines.push(`🌊【宏观气压】${volLabel} · ${headerCore}${breathingTag}`);
@@ -125,8 +159,19 @@ export function compileAdvisoryCompass(
     );
     selectedSparks.forEach((sp, i) => {
       const shelfTag = sp.shownCount >= 2 ? `·已悬置${sp.shownCount}轮` : "";
-      const engagedTag = sp.engagement === "load_bearing" ? "进行中·承接动机" : URGENCY_LABELS[sp.urgency];
-      const tag = `[${engagedTag}${shelfTag} | 语境:${sp.trigger_hint}]`;
+      let roleTag: string;
+      if (sp.priority === "pinned") {
+        if (sp.engagement === "load_bearing") {
+          roleTag = "玩家钉板·进行中承重墙";
+        } else if (sp.urgency === "casual") {
+          roleTag = "玩家钉板·待留白窗口（转场/独处时机一到请自然留出操作空间，切勿一笔快进跳过）";
+        } else {
+          roleTag = "玩家钉板·高优切口";
+        }
+      } else {
+        roleTag = sp.engagement === "load_bearing" ? "进行中·承接动机" : URGENCY_LABELS[sp.urgency];
+      }
+      const tag = `[${roleTag}${shelfTag} | 语境:${sp.trigger_hint}]`;
       const stancePart = sp.characterStance?.trim()
         ? `\n     ↳ 角色局内姿态指向：${sp.characterStance.trim()}`
         : "";

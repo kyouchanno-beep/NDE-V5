@@ -1421,15 +1421,36 @@ export class NdeV5Orchestrator {
     );
 
     if (res.ok) {
-      const proposals: Array<{ id: string; text: string; adopted?: boolean }> = [];
+      this.state.micro.externalMemorySources = hCtx.externalMemorySources || [];
+      const proposals: Array<{
+        id: string;
+        text: string;
+        adopted?: boolean;
+        replacesDirectiveIndices?: number[];
+      }> = [];
       const bodyLines: string[] = [];
       for (const line of res.cleanText.split("\n")) {
         const m = line.match(/^\s*\[PROPOSAL\]\s*(.+)$/i);
         if (m && m[1]) {
-          proposals.push({
-            id: `PROP_${Date.now().toString(36)}_${proposals.length + 1}`,
-            text: m[1].trim(),
-          });
+          let rawProp = m[1].trim();
+          const replaceIndices: number[] = [];
+          const repMatch = rawProp.match(
+            /^[\[【(（]\s*(?:替换钉板|取代钉板|替换规则|replace(?:_directive)?)\s*[:：#＃]?\s*([0-9,，、\s#＃]+)\s*[\]】)）]\s*/i
+          );
+          if (repMatch) {
+            for (const tok of repMatch[1].split(/[,，、\s#＃]+/)) {
+              const idx = Number.parseInt(tok, 10);
+              if (Number.isFinite(idx) && idx >= 1) replaceIndices.push(idx);
+            }
+            rawProp = rawProp.slice(repMatch[0].length).trim();
+          }
+          if (rawProp) {
+            proposals.push({
+              id: `PROP_${Date.now().toString(36)}_${proposals.length + 1}`,
+              text: rawProp,
+              ...(replaceIndices.length > 0 ? { replacesDirectiveIndices: replaceIndices } : {}),
+            });
+          }
         } else {
           bodyLines.push(line);
         }
@@ -1486,8 +1507,28 @@ export class NdeV5Orchestrator {
     const prop = msg?.proposals?.find((p) => p.id === propId);
     if (!prop || prop.adopted) return;
     prop.adopted = true;
-    this.addDirective(prop.text);
-    this.statusBanner = `✅ 已采纳到玩家钉板：${prop.text.slice(0, 24)}`;
+
+    const disabledNums: number[] = [];
+    if (Array.isArray(prop.replacesDirectiveIndices) && prop.replacesDirectiveIndices.length > 0) {
+      const enabledDirectives = this.state.directives.filter((d) => d.enabled);
+      for (const oneBased of prop.replacesDirectiveIndices) {
+        const target = enabledDirectives[oneBased - 1];
+        if (target && target.enabled) {
+          target.enabled = false;
+          disabledNums.push(oneBased);
+        }
+      }
+    }
+
+    // Strip display-only option prefix like "[方案一] " before pinning to directives board
+    const cleanDirectiveText = prop.text
+      .replace(/^[\[【(（]\s*(?:方案[一二三四五1-5]|折中方案|混合方案|路线[A-C一二三1-3])\s*[\]】)）]\s*/i, "")
+      .trim() || prop.text;
+
+    this.addDirective(cleanDirectiveText);
+    const replaceSuffix =
+      disabledNums.length > 0 ? `（并已自动停用旧规则 #${disabledNums.join(",#")}）` : "";
+    this.statusBanner = `✅ 已采纳到玩家钉板${replaceSuffix}：${cleanDirectiveText.slice(0, 24)}`;
     this.emit();
   }
 

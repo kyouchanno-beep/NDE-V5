@@ -166,6 +166,9 @@ export function createDefaultMicroLedger(): MicroLedger {
     topologyChangeReason: "",
     activatedWorldbookKeys: [],
     partnerFieldNote: "",
+    partnerFieldNoteFloor: -1,
+    staleOnstageDirection: false,
+    missedPinnedSparkNote: "",
     improvSeeds: [],
     proseLoopStreak: 0,
     topicShiftStreak: 0,
@@ -179,6 +182,41 @@ export function createDefaultMicroLedger(): MicroLedger {
     lastControllerSkeleton: "",
     externalMemorySources: [],
   };
+}
+
+/**
+ * Strips repeated/nested volume prefixes (`第1卷「第1卷「...」`) and unbalanced quotes/brackets
+ * while preserving the default uninitialized placeholder `"第一卷（待开卷）"`.
+ */
+export function normalizeVolumeTitle(raw: string): string {
+  let s = String(raw || "").trim();
+  if (!s) return "";
+  if (s === "第一卷（待开卷）") return s;
+
+  for (let i = 0; i < 6; i++) {
+    const prev = s;
+    // Strip wrapping or dangling quotes/brackets
+    s = s.replace(/^[「『《【"'“”]+\s*/, "").replace(/\s*[」』》】"'“”]+$/, "").trim();
+    // Strip leading `新卷：` or `第X卷` prefix when actual title text follows
+    const newVolStripped = s.replace(/^(?:[\[【]?\s*新卷\s*[\]】]?\s*[:：·\-]?\s*)/, "").trim();
+    if (newVolStripped && newVolStripped !== s) {
+      s = newVolStripped;
+      continue;
+    }
+    const volPrefixStripped = s
+      .replace(/^第\s*[0-9一二三四五六七八九十百千两]+\s*[卷章幕回部]\s*(?:[:：·\-]\s*)?/, "")
+      .trim();
+    if (
+      volPrefixStripped &&
+      volPrefixStripped !== s &&
+      !/^[（(]?待开卷[）)]?$/.test(volPrefixStripped)
+    ) {
+      s = volPrefixStripped;
+      continue;
+    }
+    if (s === prev) break;
+  }
+  return s.replace(/^[「『《【"'“”]+|[」』》】"'“”]+$/g, "").trim();
 }
 
 export function createDefaultState(chatBindingKey = ""): NdeV5State {
@@ -316,15 +354,21 @@ export function enforceSlotCaps(macro: MacroBoard): MacroBoard {
   const liveClocks = next.clocks.filter((c) => c.status !== "resolved");
   next.clocks = liveClocks.slice(0, SLOT_CAPS.MAX_ACTIVE_CLOCKS);
 
-  // Available sparks capped (keep ready > brewing > casual, freshest first)
+  // Available sparks capped (keep pinned > ready > brewing > casual, freshest first)
   const rank: Record<SparkItem["urgency"], number> = { ready: 3, brewing: 2, casual: 1 };
   const available = next.sparks
     .filter((s) => s.status === "available")
-    .sort((a, b) => rank[b.urgency] - rank[a.urgency] || b.createdFloor - a.createdFloor)
+    .sort(
+      (a, b) =>
+        (b.priority === "pinned" ? 1 : 0) - (a.priority === "pinned" ? 1 : 0) ||
+        rank[b.urgency] - rank[a.urgency] ||
+        b.createdFloor - a.createdFloor
+    )
     .slice(0, SLOT_CAPS.MAX_AVAILABLE_SPARKS);
   const consumedRecent = next.sparks.filter((s) => s.status === "consumed").slice(-6);
+  const expiredRecent = next.sparks.filter((s) => s.status === "expired").slice(-4);
   const coldRecent = next.sparks.filter((s) => s.status === "cold").slice(-4);
-  next.sparks = [...available, ...consumedRecent, ...coldRecent];
+  next.sparks = [...available, ...consumedRecent, ...expiredRecent, ...coldRecent];
 
   // Cold milestones capped (keep oldest anchor + latest ones if ever exceeds 24)
   if (next.coldMilestones.length > SLOT_CAPS.MAX_COLD_MILESTONES) {
@@ -342,22 +386,37 @@ export function applySyncResult(
   const next = clonePlain(state);
   const consumedSet = new Set(sync.consumed_spark_ids || []);
   const engagedSet = new Set(sync.engaged_spark_ids || []);
+  const expiredSet = new Set(sync.expired_spark_ids || []);
   const coldExplicitSet = new Set(sync.cold_spark_ids || []);
   const leakedSet = new Set(sync.leaked_spark_ids || []);
   const plantedSet = new Set(sync.planted_seed_ids || []);
   const echoedSet = new Set(sync.echoed_seed_ids || []);
   const anchoredSet = new Set(sync.anchored_seed_ids || []);
 
-  // 1. Mark consumed, load-bearing (承重墙), cold (废铁), or leak-suspended (绝不改字) sparks
+  const retiredColdIds: string[] = [];
+
+  // 1. Mark consumed, expired (time/scene window passed — overrides even unshown reserves & stale walls),
+  //    load-bearing (承重墙), cold (废铁), or leak-suspended (绝不改字) sparks
   for (const sp of next.macro.sparks) {
     if (consumedSet.has(sp.id)) {
       sp.status = "consumed";
+      continue;
+    }
+    if (expiredSet.has(sp.id) && sp.status === "available") {
+      sp.status = "expired";
+      sp.engagement = "cold";
+      retiredColdIds.push(sp.id);
+      if (sp.priority === "pinned") {
+        next.micro.missedPinnedSparkNote = `[${sp.id}] ${sp.onstage_spark.slice(0, 100)}（在 F${floor} 因时间/场景翻篇过窗失效，请按玩家钉板重新锚定至下一自然空档）`;
+      }
+      continue;
     }
     if (engagedSet.has(sp.id)) {
       sp.engagement = "load_bearing";
       sp.engagedTurns = (sp.engagedTurns || 0) + 1;
     } else if (coldExplicitSet.has(sp.id) && sp.engagement !== "load_bearing") {
       // Protect unshown reserve sparks from premature cold-marking before their transition/trigger arrives
+      // (true time/scene expiration uses `expired_spark_ids` above)
       if (!(sp.urgency === "casual" && (sp.shownCount || 0) === 0)) {
         sp.engagement = "cold";
         if ((sp.shownCount || 0) >= 2 && sp.status === "available") {
@@ -441,6 +500,11 @@ export function applySyncResult(
 
   if (sync.brief_for_brain && sync.brief_for_brain.trim()) {
     next.micro.partnerFieldNote = sync.brief_for_brain.trim().slice(0, 260);
+    next.micro.partnerFieldNoteFloor = floor;
+  }
+
+  if (sync.scene_shifted === true) {
+    next.micro.staleOnstageDirection = true;
   }
 
   if (sync.wake_brain === "urgent" || sync.wake_brain === "soft" || sync.wake_brain === "no") {
@@ -470,12 +534,12 @@ export function applySyncResult(
     ).slice(0, 120);
   }
 
-  // 5. Auto-retire ignored sparks (shownCount >= 4 -> cold, unless protected as load_bearing)
-  const retiredColdIds: string[] = [];
+  // 5. Auto-retire ignored sparks (shownCount >= 4 -> cold, unless protected as load_bearing or pinned)
   for (const sp of next.macro.sparks) {
     if (
       sp.status === "available" &&
       sp.engagement !== "load_bearing" &&
+      sp.priority !== "pinned" &&
       sp.shownCount >= SLOT_CAPS.SPARK_COLD_THRESHOLD
     ) {
       sp.status = "cold";
@@ -552,6 +616,7 @@ export function mergeBrainPayload(
   next.micro.lastPartnerWakeDecision = "no";
   next.micro.lastPartnerWakeReason = "";
   next.micro.partnerFieldNote = "";
+  next.micro.partnerFieldNoteFloor = -1;
   next.micro.nextD0Action = "auto";
   next.micro.nextD0PickId = "";
   next.micro.nextD0Reason = "";
@@ -570,8 +635,10 @@ export function mergeBrainPayload(
     };
   }
 
+  next.micro.staleOnstageDirection = false;
+  next.micro.missedPinnedSparkNote = "";
   next.macro.pendingRejectedReplan = false;
-  const prevVolumeTitle = (next.macro.arcWave.volumeTitle || "").trim();
+  const prevVolumeTitle = normalizeVolumeTitle(next.macro.arcWave.volumeTitle || "");
   const prevVolumeNumber = next.macro.arcWave.volumeNumber || 1;
   const prevDirectorPitch = (next.macro.directorPitch || "").trim();
 
@@ -765,11 +832,15 @@ export function mergeBrainPayload(
       }
       usedIds.add(id);
 
+      const resolvedPriority =
+        s.priority === "pinned" || prev?.priority === "pinned" ? "pinned" : undefined;
+
       freshSparks.push({
         id,
         sourceType: s.sourceType || "thread",
         sourceId: s.sourceId || "",
         urgency: s.urgency === "ready" || s.urgency === "casual" ? s.urgency : "brewing",
+        ...(resolvedPriority ? { priority: resolvedPriority } : {}),
         onstage_spark: s.onstage_spark.trim().slice(0, 260),
         trigger_hint: (s.trigger_hint || "气氛契合且非私密高潮时").trim().slice(0, 60),
         ...(s.character_stance?.trim()
@@ -898,6 +969,9 @@ function sanitizeArcWavePatch(patch: Partial<MacroBoard["arcWave"]>): Partial<Ma
   const out: Partial<MacroBoard["arcWave"]> = { ...patch };
   if (out.tidalPhase && !validPhases.includes(out.tidalPhase)) {
     delete out.tidalPhase;
+  }
+  if (typeof out.volumeTitle === "string") {
+    out.volumeTitle = normalizeVolumeTitle(out.volumeTitle);
   }
   return out;
 }
@@ -1078,6 +1152,12 @@ export function reconcileLoadedChatState(
   const branchDetected = Boolean(rawBinding && rawBinding !== bindingKey);
 
   const rawMacro = { ...def.macro, ...(raw.macro || {}) };
+  if (rawMacro.arcWave && typeof rawMacro.arcWave.volumeTitle === "string") {
+    rawMacro.arcWave = {
+      ...rawMacro.arcWave,
+      volumeTitle: normalizeVolumeTitle(rawMacro.arcWave.volumeTitle),
+    };
+  }
   if (typeof raw.macro?.appliedDirectivesSig !== "string") {
     rawMacro.appliedDirectivesSig = rawMacro.initialized
       ? computeDirectivesSig(raw.directives)
@@ -1266,6 +1346,13 @@ export function evaluateBrainWakeup(
       reason: `搭档紧急唤醒：${state.micro.lastPartnerWakeReason || "局势发生重大偏航或掀桌"}`,
     };
   }
+  if (state.micro.missedPinnedSparkNote) {
+    return {
+      shouldWake: true,
+      kind: "brain_tick",
+      reason: "玩家钉板高优引子已过窗失效，唤醒总编剧重新锚定至下一自然空档",
+    };
+  }
 
   // 2) Cooldown / fermentation lock directly tied to user-configured brainCooldownTurns (default 5)
   const cooldownTurns = Math.max(2, Math.min(20, Math.round(apiSettings.brainCooldownTurns || 5)));
@@ -1273,12 +1360,25 @@ export function evaluateBrainWakeup(
   const availableSparks = state.macro.sparks.filter((s) => s.status === "available" && !s.blockedLeak);
   const usableSparks = availableSparks.length;
   const frontSparks = availableSparks.filter((s) => s.urgency !== "casual").length;
+  const hasActiveLoadBearingEarly = availableSparks.some((s) => s.engagement === "load_bearing");
   const emptyAmmoFloor = Math.min(3, cooldownTurns);
   if (usableSparks === 0 && state.micro.turnsSinceBrain >= emptyAmmoFloor) {
     return {
       shouldWake: true,
       kind: "brain_tick",
       reason: `可用台前引子已全部兑现/耗尽（已历 ${state.micro.turnsSinceBrain} 轮），唤醒总编剧补给`,
+    };
+  }
+  if (
+    state.micro.staleOnstageDirection &&
+    frontSparks === 0 &&
+    !hasActiveLoadBearingEarly &&
+    state.micro.turnsSinceBrain >= Math.min(2, cooldownTurns)
+  ) {
+    return {
+      shouldWake: true,
+      kind: "brain_tick",
+      reason: `场景/时窗已明显翻篇且旧近景引子已清场（已历 ${state.micro.turnsSinceBrain} 轮），唤醒总编剧同步新场景`,
     };
   }
 
@@ -1408,7 +1508,7 @@ export function buildDiagnosticReportMarkdown(params: {
       : "（暂无）";
 
   const lines: string[] = [
-    `# ❄️ NDE V5.1.1 动态故事生态引擎 · 全量诊断挑刺包`,
+    `# ❄️ NDE V5.1.2 动态故事生态引擎 · 全量诊断挑刺包`,
     ``,
     `## 一、基本信息与运行态（已自动剥离 API Key 与自定义请求头）`,
     `- **导出时间**: ${stamp}`,
@@ -1489,14 +1589,14 @@ export function buildDiagnosticReportMarkdown(params: {
     ...(m.sparks.length > 0
       ? m.sparks.map(
           (sp) =>
-            `- **[${sp.id} · ${sp.status} · ${sp.urgency}${sp.engagement === "load_bearing" ? " · 🧱承重墙" : sp.engagement === "cold" ? " · ❄️废铁" : ""}${sp.blockedLeak ? " · 🚫防漏挂起" : ""} · 已曝光${sp.shownCount}轮]** ${sp.onstage_spark}${sp.characterStance ? `｜姿态指向：${sp.characterStance}` : ""}（语境：${sp.trigger_hint}）`
+            `- **[${sp.id} · ${sp.status} · ${sp.urgency}${sp.priority === "pinned" ? " · 📌钉板" : ""}${sp.engagement === "load_bearing" ? " · 🧱承重墙" : sp.status === "expired" ? " · ⏰已过窗" : sp.engagement === "cold" ? " · ❄️废铁" : ""}${sp.blockedLeak ? " · 🚫防漏挂起" : ""} · 已曝光${sp.shownCount}轮]** ${sp.onstage_spark}${sp.characterStance ? `｜姿态指向：${sp.characterStance}` : ""}（语境：${sp.trigger_hint}）`
         )
       : [`- （空）`]),
     ``,
     `### 2.3 导演便签、后台底牌与编剧手记`,
     `- **导演便签（防剧透）**: ${m.directorPitch || "（暂无）"}`,
     `- **隔离模式**: ${m.isolationAxis === "timeline" ? "时间轴隔离（当前拍 vs 下一拍后手）" : "空间隔离（表象 vs 真相）"}`,
-    `- **当期台前风向**: ${m.onstageDirection || "（暂无）"}`,
+    `- **当期台前风向**: ${m.onstageDirection || "（暂无）"}${micro.staleOnstageDirection ? "（⚠️ 场景已翻篇，@D0 已自动静音旧风向待重编）" : ""}`,
     ...(m.backstageVault
       ? [`- **🔒 后台底牌与后手**:\n\`\`\`text\n${m.backstageVault}\n\`\`\``]
       : [`- **🔒 后台底牌与后手**: （暂无）`]),
@@ -1520,7 +1620,12 @@ export function buildDiagnosticReportMarkdown(params: {
     `- **最近核销楼层**: F${micro.lastSyncedFloor} | **距上次大脑推演**: ${micro.turnsSinceBrain} 轮 | **站内时间锚点**: ${micro.inWorldTimeAnchor || "（未明示）"}`,
     `- **搭档唤醒判断**: \`${micro.lastPartnerWakeDecision || "no"}\`${micro.lastPartnerWakeReason ? `（${micro.lastPartnerWakeReason}）` : ""} | **下轮 @D0 路由**: \`${micro.nextD0Action || "auto"}\`${micro.nextD0PickId ? ` (${micro.nextD0PickId})` : ""}${micro.nextD0Reason ? ` — ${micro.nextD0Reason}` : ""}`,
     `- **正文复读停滞计数**: ${micro.proseLoopStreak || 0} | **玩家连续新方向推进**: ${micro.topicShiftStreak || 0}`,
-    ...(micro.partnerFieldNote ? [`- **搭档递交简报**: ${micro.partnerFieldNote}`] : []),
+    ...(micro.partnerFieldNote
+      ? [`- **搭档递交简报${typeof micro.partnerFieldNoteFloor === "number" && micro.partnerFieldNoteFloor >= 0 ? ` (F${micro.partnerFieldNoteFloor})` : ""}**: ${micro.partnerFieldNote}`]
+      : []),
+    ...(micro.missedPinnedSparkNote
+      ? [`- **📌 待重锚的过窗钉板引子**: ${micro.missedPinnedSparkNote}`]
+      : []),
     `- **重大拓扑变化标记**: ${micro.pendingTopologyChange ? `是 (${micro.topologyChangeReason})` : "否"}`,
     `- **近 8 轮张力心电图**: ${ecgStr}`,
     `- **已激活世界书 Key (${micro.activatedWorldbookKeys.length})**: ${micro.activatedWorldbookKeys.join("、") || "（无）"}`,
