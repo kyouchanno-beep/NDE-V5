@@ -550,6 +550,20 @@ export class NdeV5Orchestrator {
     const extMemoryEnabled =
       includeExternalMemory && this.apiSettings.externalMemoryBridge !== false;
 
+    const enabledDirectivesText = (this.state.directives || [])
+      .filter((d) => d.enabled && d.text.trim())
+      .map((d) => d.text.trim())
+      .join("\n");
+    const lastRejected = this.state.macro.rejectedDrafts?.[this.state.macro.rejectedDrafts.length - 1];
+    const activeRejectReason =
+      lastRejected &&
+      (this.state.macro.pendingRejectedReplan || lastRejected.floor >= Math.max(0, chat.length - 2))
+        ? String(lastRejected.reason || "").trim()
+        : "";
+    const extraWorldbookScanText = [enabledDirectivesText, activeRejectReason]
+      .filter(Boolean)
+      .join("\n");
+
     let extMem = {
       sources: [] as string[],
       chronicleText: "",
@@ -557,9 +571,11 @@ export class NdeV5Orchestrator {
       replacesEarlySummaries: false,
     };
     if (extMemoryEnabled) {
-      const quickRecentScan = chat
-        .slice(recentStartFloor)
-        .map((m) => String(m?.mes || ""))
+      const quickRecentScan = [
+        ...chat.slice(recentStartFloor).map((m) => String(m?.mes || "")),
+        extraWorldbookScanText,
+      ]
+        .filter(Boolean)
         .join("\n")
         .slice(-24_000);
       extMem = await harvestExternalMemory({
@@ -600,6 +616,7 @@ export class NdeV5Orchestrator {
       contextTokenBudget: contextBudget,
       customProseTags: parseTagList(this.apiSettings.customProseTags),
       customStripTags: parseTagList(this.apiSettings.customStripTags),
+      extraWorldbookScanText,
     });
   }
 
@@ -801,7 +818,7 @@ export class NdeV5Orchestrator {
     const clean = text.trim();
     if (!clean) return;
     this.state.directives.push({
-      id: `DIR_${Date.now().toString(36)}`,
+      id: `DIR_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
       text: clean.slice(0, 160),
       enabled: true,
       createdAt: Date.now(),

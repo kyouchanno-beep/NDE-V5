@@ -7221,6 +7221,190 @@ test("V5.1.3 MemoGraph Lightweight Hardening: cumulative timeline + null floorTi
   assert.equal(hardRes.ledgerText.includes("位于作废楼层的锁定快照不应还原"), false, "lockedSnapshots on blocked floor must not restore");
 });
 
+test("V5.1.3 Green-Light Worldbook Coverage: enabled directives, active reject reason, and charCardBio trigger full green-light lore without toggling to blue-light", async () => {
+  const wbEntries = [
+    {
+      name: "【人物】师妹林晚秋",
+      keys: ["晚秋", "林师妹"],
+      content:
+        "青囊宗外门女弟子，生性沉静，平日背着药篓往来于南街药铺与城郊荒岭之间，外人只道她不过是个普通采药医女，其实她早已悄悄记下城中各家茶楼与暗桩的动静，袖口深处藏着外人绝难察觉的秘密——林晚秋身负青囊宗暗印，擅长辨毒与易容。",
+      constant: false,
+      __ndeBookSource: "char" as const,
+    },
+    {
+      name: "【人物】药师周伯通",
+      keys: ["周伯通"],
+      content:
+        "年逾花甲的老药师，性情古怪，逢阴雨天便闭门不见客，只留一盏纸灯挂在草庐檐下。外人只知他医术高明、爱喝陈年老茶，却不知他在后山石室深处一直藏着一卷泛黄残页——周伯通隐居后山草庐，掌管三十年前旧药方。",
+      constant: false,
+      __ndeBookSource: "char" as const,
+    },
+    {
+      name: "【人物】客卿陆沉",
+      keys: ["陆沉"],
+      content:
+        "常驻西市客栈的青衫客卿，平日寡言少语，只爱坐在临窗位子看雨。坊间传言他是落魄书生，实则每逢朔望之夜都会在城西废塔与神秘信使接头——陆沉曾是北境斥候，暗中替城主府盯梢。",
+      constant: false,
+      __ndeBookSource: "char" as const,
+    },
+    {
+      name: "【人物】未出场路人甲",
+      keys: ["路人甲"],
+      content:
+        "城南码头一名普通脚夫，平日只在西市搬运货箱与茶饼，很少踏入城中内街，也没有与茶楼有过任何往来记录。每天天亮前便扛着麻袋去渡口排班，傍晚领完铜钱就回城外破庙歇脚，从不打听达官贵人或江湖门派的风声，也不认识茶院里的任何熟客与伙计，这里是一段足够长的设定正文，确保目录短预览绝不会截到末尾——【禁用愿望专属秘密尾句】。",
+      constant: false,
+      __ndeBookSource: "char" as const,
+    },
+    {
+      name: "全局词条·酒馆风俗",
+      keys: ["青瓦"],
+      content: "全局杂项，不应仅因角色卡简介提到青瓦就自动刷屏。",
+      constant: false,
+      __ndeBookSource: "global" as const,
+    },
+  ];
+
+  // 1) harvestContext: charDescription triggers char green-light (`周伯通`) but NOT global green-light (`青瓦`);
+  //    extraWorldbookScanText triggers by title (`林晚秋`) AND keyword (`陆沉`)
+  const hCtx = harvestContext({
+    chatId: "wb_green_1",
+    charName: "沈清",
+    userName: "主角",
+    charDescription: "青瓦小院里的年轻掌柜，自幼受后山药师周伯通照拂。",
+    chat: [
+      { is_user: false, mes: "今夜雨势渐大，院里安静无声。" },
+      { is_user: true, mes: "我先沏一壶热茶。" },
+      { is_user: false, mes: "她静静听着雨声。" },
+    ],
+    worldbookEntries: wbEntries,
+    extraWorldbookScanText: "下一幕让师妹林晚秋出场\n打回理由：把陆沉拉进暗线",
+  });
+
+  assert.ok(hCtx.activeWorldbookLore.includes("林晚秋身负青囊宗暗印"), "Directive mentioning entry title must expand green-light character full text");
+  assert.ok(hCtx.activeWorldbookLore.includes("陆沉曾是北境斥候"), "Active reject reason must expand green-light character full text");
+  assert.ok(hCtx.activeWorldbookLore.includes("周伯通隐居后山草庐"), "charDescription must expand char/chat green-light supporting character");
+  assert.equal(hCtx.activeWorldbookLore.includes("全局杂项，不应仅因角色卡简介提到青瓦"), false, "charDescription must NOT falsely auto-trigger global green-light entries");
+  assert.equal(hCtx.activeWorldbookLore.includes("禁用愿望专属秘密尾句"), false);
+
+  // 2) Writers' Room keeps enabled directive-pinned + charBio-pinned green-light characters expanded even on follow-up questions
+  const st = createDefaultState("wb_green_wr::1");
+  st.directives = [
+    { id: "D1", text: "接下来重点铺垫林晚秋的暗印线索", enabled: true, createdAt: 1 },
+    { id: "D2", text: "让路人甲出场", enabled: false, createdAt: 2 },
+  ];
+  const wrPrompt = buildWritersRoomPrompt(hCtx, st, "她什么时候摊牌最自然？");
+  assert.ok(wrPrompt.userPrompt.includes("林晚秋身负青囊宗暗印"), "Writers' Room must expand directive-pinned green-light character on follow-up");
+  assert.ok(wrPrompt.userPrompt.includes("周伯通隐居后山草庐"), "Writers' Room must expand charBio-mentioned green-light character");
+  assert.equal(wrPrompt.userPrompt.includes("禁用愿望专属秘密尾句"), false, "Disabled directive must NOT expand full green-light lore into Writers' Room");
+
+  // 3) End-to-end Orchestrator harvestCurrentContext wires enabled directives + active reject reason into Brain prompt
+  let capturedPrompt = "";
+  const orch = new NdeV5Orchestrator({
+    topWindow: {} as unknown as Window & Record<string, any>,
+    getSTContext: () => ({
+      chatId: "wb_green_e2e",
+      name1: "主角",
+      name2: "沈清",
+      characterId: "0",
+      characters: [{ name: "沈清", description: "受药师周伯通照拂的茶楼掌柜。" }],
+      chat: [
+        { is_user: false, mes: "开场白：微雨落进茶院。" },
+        { is_user: true, mes: "今晚喝点什么？" },
+        { is_user: false, mes: "她温了一壶旧茶。" },
+      ],
+      chatMetadata: {},
+    }),
+    getCharWorldbookNames: () => ({ primary: "char_book", additional: [] }),
+    getWorldbook: async () => wbEntries,
+    fetchImpl: (async (_url: RequestInfo | URL, init?: RequestInit) => {
+      capturedPrompt = String(init?.body || "");
+      return new Response(
+        JSON.stringify({
+          choices: [
+            {
+              finish_reason: "stop",
+              message: {
+                content: "===【导演便签】===\n卷名：雨夜茶院\n当前主调：暗流试探。\n===【后台底牌与后手】===\n林晚秋正在赶来。\n===【当期台前风向与引子】===\n场域气压：静谧。\n1. [就绪] 院门外传来轻叩声｜语境：茶歇",
+              },
+            },
+          ],
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } }
+      );
+    }) as typeof fetch,
+  });
+  orch.apiSettings.brain.baseUrl = "https://api.example.com/v1";
+  orch.apiSettings.brain.apiKey = "sk-test";
+  orch.apiSettings.brain.model = "mock-brain";
+  orch.apiSettings.brain.proxyMode = "direct";
+  orch.apiSettings.brain.antiRefusalMode = "off";
+  orch.loadStateFromChat();
+  orch.addDirective("接下来让师妹林晚秋顺路拜访茶院");
+  orch.addDirective("叫路人甲过来");
+  assert.notEqual(orch.state.directives[0].id, orch.state.directives[1].id, "Sequential addDirective calls must produce unique IDs");
+  orch.toggleDirective(orch.state.directives[1].id); // disable 路人甲
+
+  const ok = await orch.runBrain("brain_init", true);
+  assert.equal(ok, true);
+  assert.ok(capturedPrompt.includes("林晚秋身负青囊宗暗印"), "Brain prompt must include full green-light character mentioned in enabled directive");
+  assert.ok(capturedPrompt.includes("周伯通隐居后山草庐"), "Brain prompt must include full green-light character mentioned in charDescription");
+  assert.equal(capturedPrompt.includes("禁用愿望专属秘密尾句"), false, "Disabled directive must not leak full green-light lore into Brain");
+
+  // 4) Constant blue-light outranks charBioKeywordHit (matchTier 1 < 1.5 < 2), and charPersonality is excluded in both Brain & Writers' Room
+  const priorityEntries = [
+    {
+      name: "【人物】药师周伯通",
+      keys: ["周伯通"],
+      content: "周伯通隐居后山草庐，掌管三十年前旧药方，且与青龙殿旧案有牵连。",
+      constant: false,
+      __ndeBookSource: "char" as const,
+    },
+    {
+      name: "【世界法则】常驻铁律",
+      keys: [],
+      content: "本世界所有法阵皆以灵石驱动，绝不可凭空施法。",
+      constant: true,
+      __ndeBookSource: "char" as const,
+    },
+    {
+      name: "【地点】青龙殿",
+      keys: ["青龙殿"],
+      content: "青龙殿深藏后山石壁之内，仅凭一跳递归触达。",
+      constant: false,
+      __ndeBookSource: "char" as const,
+    },
+    {
+      name: "【杂项】冷淡性格词条",
+      keys: ["冷淡"],
+      content:
+        "这是一条测试性格形容词不应在角色卡性格字段触发的较长词条内容，平日只用来记录外人眼中的某些刻板印象、客套话与礼节细节，与主线人物或核心事件毫无瓜葛，也绝不需要在角色卡性格栏里仅凭一个形容词就被强行拉进全文上下文，这里再补足一些字数确保超过目录短预览上限，以便验证只有真正全文展开时才会命中尾句——【性格字段专属尾句】。",
+      constant: false,
+      __ndeBookSource: "char" as const,
+    },
+  ];
+  const priCtx = harvestContext({
+    chatId: "wb_green_pri",
+    charName: "沈清",
+    userName: "主角",
+    charDescription: "自幼受药师周伯通照拂。",
+    charPersonality: "外表冷淡克制。",
+    chat: [{ is_user: false, mes: "今夜无风。" }],
+    worldbookEntries: priorityEntries,
+  });
+  const constIdx = priCtx.activeWorldbookLore.indexOf("【世界法则】常驻铁律");
+  const bioIdx = priCtx.activeWorldbookLore.indexOf("【人物】药师周伯通");
+  const recIdx = priCtx.activeWorldbookLore.indexOf("【地点】青龙殿");
+  assert.ok(constIdx >= 0 && bioIdx > constIdx && recIdx > bioIdx, "Order must be constant (1) -> charBioKeywordHit (1.5) -> 1-hop recursive (2)");
+  assert.equal(priCtx.activeWorldbookLore.includes("性格字段专属尾句"), false, "Brain must not trigger green-light lore from charPersonality");
+  const wrPriPrompt = buildWritersRoomPrompt(priCtx, createDefaultState("wb_green_pri::1"), "接下来怎么走？");
+  assert.equal(wrPriPrompt.userPrompt.includes("性格字段专属尾句"), false, "Writers' Room must match Brain and not trigger green-light lore from charPersonality");
+  assert.equal(wrPriPrompt.userPrompt.includes("【【杂项】冷淡性格词条】\n"), false, "Writers' Room must not expand charPersonality-only entry into full lore");
+  const wrConstIdx = wrPriPrompt.userPrompt.indexOf("【【世界法则】常驻铁律】");
+  const wrBioIdx = wrPriPrompt.userPrompt.indexOf("【【人物】药师周伯通】");
+  assert.ok(wrConstIdx >= 0 && wrBioIdx > wrConstIdx, "Writers' Room must also rank constant ahead of charBioKeywordHit");
+});
+
+
 
 
 

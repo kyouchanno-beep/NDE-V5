@@ -473,12 +473,19 @@ export function buildWritersRoomPrompt(
     .map((m) => m.content)
     .join("\n");
 
+  const enabledDirectiveScan = (state.directives || [])
+    .filter((d) => d.enabled && d.text.trim())
+    .map((d) => d.text.trim())
+    .join("\n");
+  const historyWithDirectives = [priorUserMsgs, enabledDirectiveScan].filter(Boolean).join("\n");
+
   const writersWbCap = Math.max(3_200, Math.round(ctx.budgets?.worldbookChars || 52_000));
   const writersCatalogCap = Math.max(3_000, Math.round((ctx.budgets?.totalChars || 145_000) * 0.06));
   const wbFunnel = selectWritersRoomWorldbookFunnel(ctx.rawWorldbookEntries || [], {
     currentQueryText: userQuestion,
-    historyQueryText: priorUserMsgs,
+    historyQueryText: historyWithDirectives,
     recentScanText: ctx.recentScanText || "",
+    charBioText: ctx.charBioWorldbookScanText ?? ctx.charCardBio ?? "",
     maxFullChars: writersWbCap,
     maxCatalogItems: 200,
     maxCatalogChars: writersCatalogCap,

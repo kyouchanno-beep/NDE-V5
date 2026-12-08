@@ -376,6 +376,8 @@ export interface HarvestedContext {
   externalMemoryBeforeFloor?: number;
   rawWorldbookEntries?: WorldbookEntryLike[];
   recentScanText?: string;
+  /** Description + scenario slice scanned for char/chat green-light worldbook entries (excludes personality adjectives). */
+  charBioWorldbookScanText?: string;
   budgets?: HarvestBudgetAllocation;
   mvuSnapshot: string;
   /** Chat floor index where MVU variables were harvested (null when from chatMetadata/local fallback). */

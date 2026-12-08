@@ -48,6 +48,8 @@ export interface HarvestInput {
   recentTurnLimit?: number;
   customProseTags?: string[];
   customStripTags?: string[];
+  /** Extra player-intent scan text (enabled directives + active reject reason) for triggering green-light worldbook entries. */
+  extraWorldbookScanText?: string;
 }
 
 /**
@@ -457,7 +459,8 @@ export function selectActiveWorldbookLore(
   recentScanText: string,
   maxChars = 48_000,
   maxCatalogItems = 200,
-  maxCatalogChars = 6_000
+  maxCatalogChars = 6_000,
+  extraScan?: { queryText?: string; charBioText?: string }
 ): { text: string; keys: string[]; catalogText: string; catalogCount: number } {
   const cleanEntries = normalizeWorldbookEntries(entries);
   if (cleanEntries.length === 0) {
@@ -465,10 +468,14 @@ export function selectActiveWorldbookLore(
   }
   const scanRaw = String(recentScanText || "");
   const scanLower = scanRaw.toLowerCase();
+  const queryRaw = String(extraScan?.queryText || "");
+  const queryLower = queryRaw.toLowerCase();
+  const bioRaw = String(extraScan?.charBioText || "");
+  const bioLower = bioRaw.toLowerCase();
   const matched: Array<{ item: NormalizedWorldbookEntry; matchTier: number }> = [];
   let unmatched: NormalizedWorldbookEntry[] = [];
 
-  // Pass 1: Dynamic controller entries (-1) + direct keyword/regex (0) + constant char/chat (1)
+  // Pass 1: Dynamic controller entries (-1) + direct prose/directive hits (0) + constant & char-bio green-light hits (1)
   for (const item of cleanEntries) {
     if (item.isDynamicController) {
       matched.push({ item, matchTier: -1 });
@@ -479,11 +486,20 @@ export function selectActiveWorldbookLore(
       item.keys.length > 0 &&
       Boolean(scanRaw) &&
       item.keys.some((k) => matchesWorldbookKey(k, scanRaw, scanLower, minKeyLen));
+    const directiveQueryHit =
+      Boolean(queryLower) && matchesWorldbookQuery(item, queryRaw, queryLower);
+    const charBioKeywordHit =
+      item.sourceRank < 2 &&
+      item.keys.length > 0 &&
+      Boolean(bioRaw) &&
+      item.keys.some((k) => matchesWorldbookKey(k, bioRaw, bioLower, 2));
     const constantHit = item.isConstant && item.sourceRank < 2;
-    if (directKeywordHit) {
+    if (directKeywordHit || directiveQueryHit) {
       matched.push({ item, matchTier: 0 });
     } else if (constantHit) {
       matched.push({ item, matchTier: 1 });
+    } else if (charBioKeywordHit) {
+      matched.push({ item, matchTier: 1.5 });
     } else {
       unmatched.push(item);
     }
@@ -554,6 +570,8 @@ export interface WritersRoomWorldbookFunnelOptions {
   /** Legacy combined query scan text (used when currentQueryText is omitted). */
   queryScanText?: string;
   recentScanText?: string;
+  /** Optional character card bio/scenario text to expand char/chat green-light entries mentioned in the card itself. */
+  charBioText?: string;
   maxFullChars?: number;
   maxCatalogItems?: number;
   maxCatalogChars?: number;
@@ -627,6 +645,8 @@ export function selectWritersRoomWorldbookFunnel(
   const historyLower = historyRaw.toLowerCase();
   const recentRaw = String(opts.recentScanText || "");
   const recentLower = recentRaw.toLowerCase();
+  const bioRaw = String(opts.charBioText || "");
+  const bioLower = bioRaw.toLowerCase();
   const maxFullChars = Math.max(3_200, Math.round(opts.maxFullChars || 52_000));
   const maxCatalogItems = Math.max(20, Math.round(opts.maxCatalogItems || 200));
   const maxCatalogChars = Math.max(1_200, Math.round(opts.maxCatalogChars || 6_000));
@@ -634,6 +654,7 @@ export function selectWritersRoomWorldbookFunnel(
   const tier1Current: NormalizedWorldbookEntry[] = [];
   const tier1History: NormalizedWorldbookEntry[] = [];
   const tier2: NormalizedWorldbookEntry[] = [];
+  const tier2CharBio: NormalizedWorldbookEntry[] = [];
   let tier3: NormalizedWorldbookEntry[] = [];
 
   for (const item of cleanEntries) {
@@ -653,6 +674,8 @@ export function selectWritersRoomWorldbookFunnel(
     }
     if (hitStory) {
       tier2.push(item);
+    } else if (item.sourceRank < 2 && bioRaw && item.keys.length > 0 && item.keys.some((k) => matchesWorldbookKey(k, bioRaw, bioLower, 2))) {
+      tier2CharBio.push(item);
     } else {
       tier3.push(item);
     }
@@ -665,10 +688,12 @@ export function selectWritersRoomWorldbookFunnel(
   tier1Current.sort(sortByPriority);
   tier1History.sort(sortByPriority);
   tier2.sort(sortByPriority);
+  tier2CharBio.sort(sortByPriority);
 
-  // Safe 1-pass recursion aligned with Brain (query hits prioritized ahead of story entries; never displaces Tier 1/2)
+  // Safe 1-pass recursion aligned with Brain (query hits prioritized ahead of story entries; charBio after constants; never displaces Tier 1/2)
   const tier1 = [...tier1Current, ...tier1History];
-  const rec = collectRecursiveWorldbookMatches([...tier1, ...tier2], tier3);
+  const tier2Ordered = [...tier2, ...tier2CharBio];
+  const rec = collectRecursiveWorldbookMatches([...tier1, ...tier2Ordered], tier3);
   const tier2Recursive = rec.recursiveMatched.sort((a, b) => a.sourceRank - b.sourceRank);
   tier3 = rec.stillUnmatched.sort((a, b) => a.sourceRank - b.sourceRank);
 
@@ -677,7 +702,7 @@ export function selectWritersRoomWorldbookFunnel(
   const storyChunks: string[] = [];
   const storyKeys: string[] = [];
   const overflowToCatalog: NormalizedWorldbookEntry[] = [];
-  const tier1SoftCap = tier2.length > 0 ? Math.round(maxFullChars * 0.7) : maxFullChars;
+  const tier1SoftCap = tier2Ordered.length > 0 ? Math.round(maxFullChars * 0.7) : maxFullChars;
   let usedChars = 0;
   const deferredTier1: NormalizedWorldbookEntry[] = [];
 
@@ -709,7 +734,7 @@ export function selectWritersRoomWorldbookFunnel(
       deferredTier1.push(item);
     }
   }
-  for (const item of tier2) {
+  for (const item of tier2Ordered) {
     if (!appendBlock(item, storyChunks, storyKeys, maxFullChars)) {
       overflowToCatalog.push(item);
     }
@@ -1237,12 +1262,17 @@ export function harvestContext(input: HarvestInput): HarvestedContext {
   const wbCatalogBudget = Math.max(3_000, Math.round(budgets.totalChars * 0.06));
   const effectiveWorldbookBudget =
     input.maxWorldbookChars || budgets.worldbookChars + Math.round(unusedBioChars * 0.5);
+  const charBioWorldbookScanText = [cleanDesc, cleanScen].filter(Boolean).join("\n");
   const wb = selectActiveWorldbookLore(
     input.worldbookEntries || [],
     recentScanText,
     effectiveWorldbookBudget,
     200,
-    wbCatalogBudget
+    wbCatalogBudget,
+    {
+      queryText: input.extraWorldbookScanText,
+      charBioText: charBioWorldbookScanText,
+    }
   );
 
   // Dynamic Recent-Prose Pool with Idle-Budget Spillover:
@@ -1367,6 +1397,7 @@ export function harvestContext(input: HarvestInput): HarvestedContext {
     externalMemoryBeforeFloor,
     rawWorldbookEntries: Array.isArray(input.worldbookEntries) ? input.worldbookEntries : [],
     recentScanText,
+    charBioWorldbookScanText,
     budgets,
     mvuSnapshot,
     mvuSourceFloor: typeof input.mvuSourceFloor === "number" ? input.mvuSourceFloor : null,
