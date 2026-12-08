@@ -6,7 +6,6 @@ import type {
   IsolationAxis,
   ProxyTransportMode,
   SparkItem,
-  SparkPriority,
   TidalPhase,
 } from "./types";
 
@@ -2399,10 +2398,10 @@ export function parseBrainProseOutput(rawText: string): BrainUpdatePayload | nul
     if (itemM && itemM[1]) {
       let body = itemM[1].trim();
       let urgency: SparkItem["urgency"] = "brewing";
-      let priority: SparkPriority | undefined;
       let continuesSparkId = "";
 
-      // Consume leading bracket tags in any order: [钉板] / [就绪] / [备用] / [续写:SP_2_1] / [承重墙:SP_2_1]
+      // Consume leading bracket tags in any order: [就绪] / [备用] / [续写:SP_2_1] / [承重墙:SP_2_1]
+      // Also defensively strip any accidental OOC meta-tags (e.g. [钉板]) so they never leak into onstage prose.
       for (let pass = 0; pass < 4; pass++) {
         const contM = body.match(/^[\[【(（]\s*(?:续写|承重墙|承接|延续)\s*[:：]\s*([A-Za-z0-9_-]+)\s*[\]】)）]\s*/i);
         if (contM) {
@@ -2410,10 +2409,9 @@ export function parseBrainProseOutput(rawText: string): BrainUpdatePayload | nul
           body = body.slice(contM[0].length).trim();
           continue;
         }
-        const pinM = body.match(/^[\[【(（]\s*(?:钉板|玩家钉板|高优|愿望|pinned|priority)\s*[\]】)）]\s*/i);
-        if (pinM) {
-          priority = "pinned";
-          body = body.slice(pinM[0].length).trim();
+        const oocTagM = body.match(/^[\[【(（]\s*(?:钉板|玩家钉板|高优|愿望|pinned|priority)\s*[\]】)）]\s*/i);
+        if (oocTagM) {
+          body = body.slice(oocTagM[0].length).trim();
           continue;
         }
         const urgM = body.match(/^[\[【(（]\s*(就绪|立即可用|迫近|ready|发酵|发酵中|brewing|随缘|备用|错峰|转场|外围|casual)\s*[\]】)）]\s*/i);
@@ -2458,7 +2456,6 @@ export function parseBrainProseOutput(rawText: string): BrainUpdatePayload | nul
           sourceType: "thread",
           sourceId: "",
           urgency,
-          ...(priority ? { priority } : {}),
           onstage_spark: sparkText.slice(0, 260),
           trigger_hint: triggerHint || "气氛自然契合时",
           ...(characterStance ? { character_stance: characterStance } : {}),

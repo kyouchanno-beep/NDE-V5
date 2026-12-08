@@ -12,8 +12,6 @@ export type TensionLevel = "calm" | "friction" | "peak";
 
 export type SparkUrgency = "casual" | "brewing" | "ready";
 
-export type SparkPriority = "pinned" | "normal";
-
 export type SeedStage = "latent" | "planted" | "brewing" | "anchored" | "retired";
 
 export type DramaCeiling = "cozy" | "moderate" | "high_stakes";
@@ -121,8 +119,6 @@ export interface SparkItem {
   sourceType: "thread" | "seed" | "clock" | "arc" | "daily";
   sourceId: string;
   urgency: SparkUrgency;
-  /** Top priority tier for sparks derived from explicit player directives (`[钉板]`). */
-  priority?: SparkPriority;
   onstage_spark: string;
   trigger_hint: string;
   /** Optional in-scene character attitude/motivation pointer (What, never acting instructions How). */
@@ -217,8 +213,6 @@ export interface MicroLedger {
   partnerFieldNoteFloor?: number;
   /** True when Sync detected a time/location shift past the current Brain `onstageDirection`. */
   staleOnstageDirection?: boolean;
-  /** Record of a player-pinned spark that expired past its window so Brain re-anchors it cleanly. */
-  missedPinnedSparkNote?: string;
   /** Live improvised details spotted in recent prose (potential future boomerangs). */
   improvSeeds: ImprovSeedItem[];
   /** Consecutive turns where prose repeated actions/dialogue with zero state shift (never judges by player msg length!). */
@@ -288,6 +282,8 @@ export interface WritersRoomMessage {
     adopted?: boolean;
     /** Optional 1-based indices of currently enabled directives that adopting this proposal supersedes. */
     replacesDirectiveIndices?: number[];
+    /** Exact directive IDs captured when the Writers' Room reply arrived (prevents index drift). */
+    replacesDirectiveIds?: string[];
   }>;
   timestamp: number;
 }
@@ -454,7 +450,6 @@ export interface BrainUpdatePayload {
     sourceType?: SparkItem["sourceType"];
     sourceId?: string;
     urgency?: SparkUrgency;
-    priority?: SparkPriority;
     onstage_spark: string;
     trigger_hint: string;
     character_stance?: string;

@@ -6175,13 +6175,14 @@ test("V5.1.1 Audit Hardening: ST-BaiBai-Book v1 real schema (state/sceneFocus/co
   );
 });
 
-test("V5.1.2 Spark Priority ([钉板]), Window Expiration (expired_spark_ids), Scene Shift Muting, Volume Title Self-Heal, MVU/Partner Staleness, and Writers' Room Proposal Replacement", async () => {
+test("V5.1.2 Backstage/Stage Firewall, Anti-Sycophancy, Lean Sync, Manual One-Shot Stage-Up, Window Expiration, and Writers' Room Snapshot-ID Replacement", async () => {
   // 1) Volume title normalization fixes nested `第1卷「第1卷「...」` everywhere while keeping default placeholder
   assert.equal(normalizeVolumeTitle("第1卷「第1卷「暮雨听松」"), "暮雨听松");
   assert.equal(normalizeVolumeTitle("第2卷：『霜降寒潭』"), "霜降寒潭");
   assert.equal(normalizeVolumeTitle("「雨夜茶庄」"), "雨夜茶庄");
   assert.equal(normalizeVolumeTitle("第一卷（待开卷）"), "第一卷（待开卷）");
 
+  // Accidental [钉板] / [高优] OOC tags emitted by Brain must be stripped defensively, never entering @D0
   const parsedBrain = parseBrainProseOutput(`
 ===【导演便签】===
 卷名：第1卷「第1卷「暮雨听松」
@@ -6200,27 +6201,98 @@ test("V5.1.2 Spark Priority ([钉板]), Window Expiration (expired_spark_ids), S
   assert.ok(parsedBrain, "parseBrainProseOutput must parse V5.1.2 tags cleanly");
   assert.equal(parsedBrain.arc_wave?.volumeTitle, "暮雨听松", "Nested volume prefix must be stripped at parse time");
   assert.equal(parsedBrain.sparks?.length, 3);
-  assert.equal(parsedBrain.sparks?.[1]?.priority, "pinned", "[钉板][备用] must set priority='pinned'");
   assert.equal(parsedBrain.sparks?.[1]?.urgency, "casual", "[钉板][备用] must preserve urgency='casual'");
-  assert.equal(parsedBrain.sparks?.[2]?.priority, undefined, "Ordinary [备用] must remain normal priority");
+  assert.equal(
+    parsedBrain.sparks?.[1]?.onstage_spark.includes("钉板"),
+    false,
+    "Accidental [钉板] OOC tag must be stripped from onstage_spark"
+  );
 
-  // 2) Firewall surfaces pinned `[备用]` spark alongside an active `load_bearing` spark (never buried!)
-  //    while keeping ordinary `[备用]` sparks hidden in `auto` mode
-  let st = createDefaultState("v512_pinned::1");
+  // 2) Firewall strictly enforces backstage/stage boundary: reserve sparks stay hidden in `auto` mode,
+  //    ZERO OOC directive/pinned labels ever leak into @D0
+  let st = createDefaultState("v512_clean_stage::1");
   st = mergeBrainPayload(st, parsedBrain, 16, true).state;
-  assert.equal(st.macro.sparks[0].priority, "pinned", "enforceSlotCaps must protect pinned sparks at highest rank");
-  const pinnedId = st.macro.sparks.find((s) => s.priority === "pinned")!.id;
-  const frontId = st.macro.sparks.find((s) => s.priority !== "pinned" && s.urgency !== "casual")!.id;
-  const ordinaryReserveId = st.macro.sparks.find((s) => s.priority !== "pinned" && s.urgency === "casual")!.id;
+  const frontId = st.macro.sparks.find((s) => s.urgency !== "casual")!.id;
+  const casualSparks = st.macro.sparks.filter((s) => s.urgency === "casual");
+  assert.equal(casualSparks.length, 2);
+  const bottleReserveId = casualSparks.find((s) => s.onstage_spark.includes("旧瓷瓶"))!.id;
+  const stableReserveId = casualSparks.find((s) => s.onstage_spark.includes("马蹄"))!.id;
 
-  // Before engagement: front spark + pinned reserve both surface, ordinary reserve stays hidden
-  const d0Before = compileAdvisoryCompass(st);
-  assert.deepEqual(d0Before.selectedSparkIds, [frontId, pinnedId]);
-  assert.ok(d0Before.d0Text.includes("玩家钉板·待留白窗口"), "Pinned casual spark must include leave-room cue in @D0");
-  assert.equal(d0Before.d0Text.includes("陌生马蹄"), false, "Ordinary reserve must stay hidden in auto mode");
-  assert.ok(d0Before.d0Text.includes("第1卷「暮雨听松」"), "Volume title must never duplicate 第1卷 prefix");
+  const d0Auto = compileAdvisoryCompass(st);
+  assert.deepEqual(d0Auto.selectedSparkIds, [frontId], "Only front spark surfaces in auto mode");
+  assert.equal(d0Auto.d0Text.includes("旧瓷瓶"), false, "Reserve spark must stay in reserve in auto mode");
+  assert.equal(d0Auto.d0Text.includes("钉板"), false, "@D0 must never leak OOC 钉板 terms");
+  assert.ok(d0Auto.d0Text.includes("第1卷「暮雨听松」"), "Volume title must never duplicate 第1卷 prefix");
 
-  // Even when front spark becomes `load_bearing`, pinned waiting window stays in Slot #2!
+  // 3) Manual one-shot stage-up (`toggleManualPickSpark`): promotes reserve spark with gentle in-story wording,
+  //    respects busy guard, toggles off, and auto-resets on sync (including omitted d0_action / degraded sync) & deletion
+  const pickChatMeta: Record<string, unknown> = {};
+  const pickOrch = new NdeV5Orchestrator({
+    topWindow: {} as Window,
+    getSTContext: () => ({
+      chatId: "v512_pick_test",
+      name1: "玩家",
+      name2: "林雪",
+      chat: [
+        { is_user: false, mes: "开场白" },
+        { is_user: true, mes: "我先回客房休息。" },
+        { is_user: false, mes: "你推开客房木门，烛火微摇。" },
+      ],
+      chatMetadata: pickChatMeta,
+    }),
+    fetchImpl: (async () => new Response("server error", { status: 500 })) as typeof fetch,
+  });
+  pickOrch.loadStateFromChat();
+  pickOrch.state = mergeBrainPayload(createDefaultState(pickOrch.state.chatBindingKey), parsedBrain, 2, true).state;
+  pickOrch.apiSettings.sync.baseUrl = "https://api.example.com/v1";
+  pickOrch.apiSettings.sync.apiKey = "test-key";
+  pickOrch.apiSettings.sync.model = "mock-sync";
+  pickOrch.apiSettings.sync.antiRefusalMode = "off";
+
+  const pBottleId = pickOrch.state.macro.sparks.find((s) => s.onstage_spark.includes("旧瓷瓶"))!.id;
+  // Busy guard blocks manual stage-up while brain/sync is running
+  pickOrch.busyKind = "sync";
+  pickOrch.toggleManualPickSpark(pBottleId);
+  assert.equal(pickOrch.state.micro.nextD0Action, "auto", "Manual pick must be ignored while sync is busy");
+  pickOrch.busyKind = "";
+
+  // Toggle ON -> promotes casual reserve spark into @D0 with pure in-story gentle label
+  pickOrch.toggleManualPickSpark(pBottleId);
+  assert.equal(pickOrch.state.micro.nextD0Action, "pick");
+  assert.equal(pickOrch.state.micro.nextD0PickId, pBottleId);
+  assert.ok(pickOrch.lastShownSparkIds.includes(pBottleId), "Manually picked reserve spark must surface in @D0");
+  assert.ok(
+    pickOrch.lastD0Text.includes("轻量切口·顺手可融"),
+    "Picked casual spark must use pure in-story gentle phrasing"
+  );
+  assert.equal(pickOrch.lastD0Text.includes("钉板"), false, "Picked spark @D0 must have zero OOC wording");
+  assert.equal(pickOrch.lastD0Text.includes("玩家指定"), false, "Picked spark @D0 must have zero OOC player-meta wording");
+
+  // Toggle OFF -> cleanly returns to auto
+  pickOrch.toggleManualPickSpark(pBottleId);
+  assert.equal(pickOrch.state.micro.nextD0Action, "auto");
+  assert.equal(pickOrch.state.micro.nextD0PickId, "");
+
+  // Anti-stick on degraded sync: manual pick resets back to auto even if cheap Sync API fails
+  pickOrch.toggleManualPickSpark(pBottleId);
+  assert.equal(pickOrch.state.micro.nextD0Action, "pick");
+  await pickOrch.runMicroSync(true);
+  assert.equal(
+    pickOrch.state.micro.nextD0Action,
+    "auto",
+    "Degraded micro-sync must release one-shot manual pick so it never sticks"
+  );
+
+  // Anti-stick on spark deletion
+  pickOrch.toggleManualPickSpark(pBottleId);
+  assert.equal(pickOrch.state.micro.nextD0Action, "pick");
+  pickOrch.deleteBoardItem("sparks", pBottleId);
+  assert.equal(pickOrch.state.micro.nextD0Action, "auto", "Deleting picked spark must reset nextD0Action to auto");
+  assert.equal(pickOrch.state.micro.nextD0PickId, "");
+
+  // Anti-stick on applySyncResult when d0_action is omitted by cheap model
+  st.micro.nextD0Action = "pick";
+  st.micro.nextD0PickId = bottleReserveId;
   st = applySyncResult(
     st,
     {
@@ -6229,40 +6301,37 @@ test("V5.1.2 Spark Priority ([钉板]), Window Expiration (expired_spark_ids), S
       intensity: "friction",
       fact_line: "掌柜交待了明早渡口暗号",
       brief_for_brain: "子时柴房正在谈渡口暗号",
-      d0_action: "auto",
     },
     18
   ).state;
   assert.equal(st.micro.partnerFieldNoteFloor, 18, "partnerFieldNoteFloor must track floor of brief_for_brain");
-  const d0Engaged = compileAdvisoryCompass(st);
-  assert.deepEqual(
-    d0Engaged.selectedSparkIds,
-    [frontId, pinnedId],
-    "Pinned spark must remain visible alongside active load_bearing spark to prevent fast-forward skips"
-  );
+  assert.equal(st.micro.nextD0Action, "auto", "Omitting d0_action in Sync JSON must reset stale one-shot pick");
+  assert.equal(st.micro.nextD0PickId, "");
 
-  // 3) `expired_spark_ids` retires BOTH unshown reserve sparks AND stale load_bearing walls,
-  //    `scene_shifted: true` mutes stale onstageDirection in @D0, and expired pinned spark pierces cooldown!
+  // 4) `expired_spark_ids` retires BOTH unshown reserve sparks AND stale load_bearing walls,
+  //    `scene_shifted: true` mutes stale onstageDirection in @D0, and post-cap validation clears invalid pick
+  st.micro.nextD0Action = "pick";
+  st.micro.nextD0PickId = bottleReserveId;
   const syncExpired = applySyncResult(
     st,
     {
       consumed_spark_ids: [],
-      expired_spark_ids: [frontId, pinnedId, ordinaryReserveId],
+      expired_spark_ids: [frontId, bottleReserveId, stableReserveId],
       scene_shifted: true,
       intensity: "calm",
       fact_line: "天已大亮，主角直接来到渡口码头",
-      d0_action: "auto",
+      d0_action: "pick",
+      d0_pick_id: bottleReserveId,
     },
     20
   );
   st = syncExpired.state;
   assert.equal(st.macro.sparks.find((s) => s.id === frontId)?.status, "expired", "Stale load_bearing wall must expire cleanly");
-  assert.equal(st.macro.sparks.find((s) => s.id === pinnedId)?.status, "expired", "Unshown pinned reserve must expire cleanly");
-  assert.equal(st.macro.sparks.find((s) => s.id === ordinaryReserveId)?.status, "expired", "Unshown ordinary reserve must expire cleanly");
+  assert.equal(st.macro.sparks.find((s) => s.id === bottleReserveId)?.status, "expired", "Unshown reserve must expire cleanly");
+  assert.equal(st.macro.sparks.find((s) => s.id === stableReserveId)?.status, "expired", "Second reserve must expire cleanly");
   assert.equal(st.micro.staleOnstageDirection, true);
-  assert.ok(st.micro.missedPinnedSparkNote?.includes(pinnedId), "Expired pinned spark must record missedPinnedSparkNote");
+  assert.equal(st.micro.nextD0Action, "auto", "Picking an expired spark must auto-fallback to auto");
 
-  // @D0 must mute stale midnight cellar onstageDirection once scene_shifted is true
   const d0Shifted = compileAdvisoryCompass(st);
   assert.equal(
     d0Shifted.d0Text.includes("子时客栈柴房灯光将灭"),
@@ -6270,12 +6339,12 @@ test("V5.1.2 Spark Priority ([钉板]), Window Expiration (expired_spark_ids), S
     "Stale onstageDirection must be muted in @D0 after scene_shifted"
   );
 
-  // evaluateBrainWakeup must pierce cooldown immediately when a pinned spark missed its window
-  const wakePinned = evaluateBrainWakeup(st, createDefaultApiSettings(), 20, false);
-  assert.equal(wakePinned.shouldWake, true, "Missed pinned spark must pierce Brain cooldown");
-  assert.ok(wakePinned.reason.includes("钉板"), "Wakeup reason must reference missed pinned spark");
+  // All sparks expired -> evaluateBrainWakeup wakes Brain cleanly on ammo depletion (no removed pinned-miss trigger)
+  const wakeEmpty = evaluateBrainWakeup(st, createDefaultApiSettings(), 20, false);
+  assert.equal(wakeEmpty.shouldWake, true, "Zero remaining available sparks must wake Brain");
 
-  // 4) Stale partnerFieldNote (>4 floors old) and MVU with mvuSourceFloor === null at lastFloor >= 4
+  // 5) Prompt alignment checks: anti-sycophancy in Brain & Writers' Room, zero [钉板] instruction,
+  //    ultra-thin recentFacts window & slow-burn protection in Sync, and MVU/partner staleness guards
   const hCtxStale = harvestContext({
     chatId: "v512_stale_check",
     charName: "林雪",
@@ -6287,7 +6356,18 @@ test("V5.1.2 Spark Priority ([钉板]), Window Expiration (expired_spark_ids), S
     mvuVariables: { 地点: "旧柴房", 时间: "子时" },
     mvuSourceFloor: null,
   });
-  const tickPromptStale = buildBrainTickPrompt(hCtxStale, st, "重锚钉板");
+  const initPrompt = buildBrainInitPrompt(hCtxStale, st);
+  assert.ok(initPrompt.systemPrompt.includes("绝不廉价讨好"), "Brain init prompt must enforce anti-sycophancy");
+  assert.equal(initPrompt.systemPrompt.includes("[钉板]"), false, "Brain init prompt must not instruct [钉板] tags");
+
+  const tickPromptStale = buildBrainTickPrompt(hCtxStale, st, "重编");
+  assert.ok(tickPromptStale.systemPrompt.includes("绝不廉价讨好"), "Brain tick prompt must enforce anti-sycophancy");
+  assert.equal(tickPromptStale.systemPrompt.includes("[钉板]"), false, "Brain tick prompt must not instruct [钉板] tags");
+  assert.equal(
+    tickPromptStale.userPrompt.includes("钉板引子过窗提醒"),
+    false,
+    "Brain tick prompt must not carry removed missedPinnedSparkNote"
+  );
   assert.ok(
     tickPromptStale.userPrompt.includes("来源楼层未知，可能已落后于最新正文 F25"),
     "MVU with mvuSourceFloor=null at lastFloor>=4 must emit staleness warning"
@@ -6298,27 +6378,35 @@ test("V5.1.2 Spark Priority ([钉板]), Window Expiration (expired_spark_ids), S
     "partnerFieldNote from F18 must be dropped by F25 (>4 floors old)"
   );
   assert.ok(
-    tickPromptStale.userPrompt.includes("钉板引子过窗提醒"),
-    "Brain tick prompt must hand over missedPinnedSparkNote for re-anchoring"
-  );
-  assert.ok(
     tickPromptStale.userPrompt.includes("已过时间/场景窗口失效的旧引子"),
     "Brain tick prompt must list expired sparks explicitly"
   );
 
-  // Sync prompt must expose expired_spark_ids & scene_shifted
   const syncPrompt = buildSyncPrompt(hCtxStale, st);
   assert.ok(syncPrompt.systemPrompt.includes("expired_spark_ids"));
   assert.ok(syncPrompt.systemPrompt.includes("scene_shifted"));
+  assert.ok(syncPrompt.systemPrompt.includes("慢节奏日常"), "Sync prose_stagnant must explicitly protect slow-burn prose");
+  assert.ok(
+    syncPrompt.userPrompt.includes("近几轮客观事实流水") &&
+      syncPrompt.userPrompt.includes("天已大亮，主角直接来到渡口码头"),
+    "Sync user prompt must include compact zero-spoiler recentFacts window"
+  );
 
-  // 5) Loaded corrupted volumeTitle self-heals via reconcileLoadedChatState
+  const wrPrompt = buildWritersRoomPrompt(hCtxStale, st, "我想让她直接无条件投降");
+  assert.ok(
+    wrPrompt.systemPrompt.includes("拒绝廉价讨好") && wrPrompt.systemPrompt.includes("保张力慢火版"),
+    "Writers' Room prompt must push back honestly on tension-killing sycophancy"
+  );
+
+  // 6) Loaded corrupted volumeTitle self-heals via reconcileLoadedChatState
   const corrupted = createDefaultState("corrupt_vol::1");
   corrupted.macro.initialized = true;
   corrupted.macro.arcWave.volumeTitle = "第1卷「第1卷「寒江夜雪」";
   const healed = reconcileLoadedChatState(corrupted, "corrupt_vol::1", 6);
   assert.equal(healed.state.macro.arcWave.volumeTitle, "寒江夜雪", "reconcileLoadedChatState must self-heal nested volume prefix");
 
-  // 6) Writers' Room writes back externalMemorySources AND supports [替换钉板#1] proposal adoption
+  // 7) Writers' Room: writes back externalMemorySources, parses arbitrary tag order (`[方案一] [替换钉板#2]`),
+  //    binds snapshot directive IDs (immune to editing directives before adopting), and ignores out-of-range `#99`
   const wrChatMeta: Record<string, unknown> = {};
   const wrOrch = new NdeV5Orchestrator({
     topWindow: {
@@ -6348,8 +6436,8 @@ test("V5.1.2 Spark Priority ([钉板]), Window Expiration (expired_spark_ids), S
                   "这里给你两个不同方案供选择：",
                   "方案一：今晚回屋独处试瓷瓶。",
                   "方案二：先过白天码头任务，明晚再试。",
-                  "[PROPOSAL] [替换钉板#1] [方案一] 今晚回屋独处时谨慎试探旧瓷瓶功效",
-                  "[PROPOSAL] [方案二] 先稳妥推进白天码头戏，次日夜里再开瓷瓶线",
+                  "[PROPOSAL] [方案一] [替换钉板#2] 今晚回屋独处时谨慎试探旧瓷瓶功效",
+                  "[PROPOSAL] [替换钉板#99] [方案二] 先稳妥推进白天码头戏，次日夜里再开瓷瓶线",
                 ].join("\n"),
               },
             },
@@ -6362,8 +6450,10 @@ test("V5.1.2 Spark Priority ([钉板]), Window Expiration (expired_spark_ids), S
   wrOrch.apiSettings.brain.apiKey = "test-key";
   wrOrch.apiSettings.brain.model = "mock-brain";
   wrOrch.apiSettings.brain.antiRefusalMode = "off";
-  wrOrch.addDirective("主角当前尚不知晓瓷瓶的秘密，禁止直接动用");
   wrOrch.addDirective("保持慢热克制的氛围");
+  wrOrch.addDirective("主角当前尚不知晓瓷瓶的秘密，禁止直接动用");
+  const d1Id = wrOrch.state.directives[0].id;
+  const d2Id = wrOrch.state.directives[1].id;
 
   await wrOrch.sendWritersRoomMessage("瓷瓶线什么时候开比较好？");
   assert.deepEqual(
@@ -6373,18 +6463,32 @@ test("V5.1.2 Spark Priority ([钉板]), Window Expiration (expired_spark_ids), S
   );
   const lastWr = wrOrch.state.writersRoom[wrOrch.state.writersRoom.length - 1];
   assert.equal(lastWr.proposals?.length, 2, "Both distinct option proposals must be parsed");
-  assert.deepEqual(lastWr.proposals?.[0]?.replacesDirectiveIndices, [1]);
-  assert.equal(lastWr.proposals?.[0]?.text, "[方案一] 今晚回屋独处时谨慎试探旧瓷瓶功效");
-
-  // Adopting Proposal #1 must auto-disable Directive #1 and strip display-only `[方案一]` prefix
-  wrOrch.adoptWritersProposal(lastWr.id, lastWr.proposals![0].id);
-  assert.equal(wrOrch.state.directives[0].enabled, false, "Superseded directive #1 must be auto-disabled");
-  assert.equal(wrOrch.state.directives[1].enabled, true, "Unrelated directive #2 must stay enabled");
   assert.equal(
-    wrOrch.state.directives[2].text,
+    lastWr.proposals?.[0]?.text,
+    "[方案一] 今晚回屋独处时谨慎试探旧瓷瓶功效",
+    "Reversed tag order `[方案一] [替换钉板#2]` must strip replace tag and keep `[方案一]` cleanly"
+  );
+  assert.deepEqual(lastWr.proposals?.[0]?.replacesDirectiveIds, [d2Id]);
+  assert.deepEqual(lastWr.proposals?.[1]?.replacesDirectiveIds, [], "Out-of-range #99 must bind to empty ID array");
+
+  // Mutate directives BEFORE adopting: disable #1 and add #3 so live index #2 now points to #3 instead of d2Id!
+  wrOrch.toggleDirective(d1Id);
+  wrOrch.addDirective("新增第三条无关规则");
+  const d3Id = wrOrch.state.directives[2].id;
+
+  // Adopting Proposal #1 must disable d2Id (exact snapshot target), NOT d3Id!
+  wrOrch.adoptWritersProposal(lastWr.id, lastWr.proposals![0].id);
+  assert.equal(wrOrch.state.directives.find((d) => d.id === d2Id)?.enabled, false, "Exact snapshot target d2Id must be disabled");
+  assert.equal(wrOrch.state.directives.find((d) => d.id === d3Id)?.enabled, true, "Unrelated new directive d3Id must stay enabled");
+  assert.equal(
+    wrOrch.state.directives[3].text,
     "今晚回屋独处时谨慎试探旧瓷瓶功效",
     "Adopted directive must strip display-only [方案一] prefix"
   );
+
+  // Adopting Proposal #2 (out-of-range #99) must disable ZERO existing enabled directives
+  wrOrch.adoptWritersProposal(lastWr.id, lastWr.proposals![1].id);
+  assert.equal(wrOrch.state.directives.find((d) => d.id === d3Id)?.enabled, true, "Out-of-range #99 must never disable any directive");
 });
 
 

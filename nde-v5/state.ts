@@ -168,7 +168,6 @@ export function createDefaultMicroLedger(): MicroLedger {
     partnerFieldNote: "",
     partnerFieldNoteFloor: -1,
     staleOnstageDirection: false,
-    missedPinnedSparkNote: "",
     improvSeeds: [],
     proseLoopStreak: 0,
     topicShiftStreak: 0,
@@ -354,16 +353,11 @@ export function enforceSlotCaps(macro: MacroBoard): MacroBoard {
   const liveClocks = next.clocks.filter((c) => c.status !== "resolved");
   next.clocks = liveClocks.slice(0, SLOT_CAPS.MAX_ACTIVE_CLOCKS);
 
-  // Available sparks capped (keep pinned > ready > brewing > casual, freshest first)
+  // Available sparks capped (keep ready > brewing > casual, freshest first)
   const rank: Record<SparkItem["urgency"], number> = { ready: 3, brewing: 2, casual: 1 };
   const available = next.sparks
     .filter((s) => s.status === "available")
-    .sort(
-      (a, b) =>
-        (b.priority === "pinned" ? 1 : 0) - (a.priority === "pinned" ? 1 : 0) ||
-        rank[b.urgency] - rank[a.urgency] ||
-        b.createdFloor - a.createdFloor
-    )
+    .sort((a, b) => rank[b.urgency] - rank[a.urgency] || b.createdFloor - a.createdFloor)
     .slice(0, SLOT_CAPS.MAX_AVAILABLE_SPARKS);
   const consumedRecent = next.sparks.filter((s) => s.status === "consumed").slice(-6);
   const expiredRecent = next.sparks.filter((s) => s.status === "expired").slice(-4);
@@ -406,9 +400,6 @@ export function applySyncResult(
       sp.status = "expired";
       sp.engagement = "cold";
       retiredColdIds.push(sp.id);
-      if (sp.priority === "pinned") {
-        next.micro.missedPinnedSparkNote = `[${sp.id}] ${sp.onstage_spark.slice(0, 100)}（在 F${floor} 因时间/场景翻篇过窗失效，请按玩家钉板重新锚定至下一自然空档）`;
-      }
       continue;
     }
     if (engagedSet.has(sp.id)) {
@@ -516,6 +507,11 @@ export function applySyncResult(
     next.micro.nextD0Action = sync.d0_action;
     next.micro.nextD0PickId = sync.d0_action === "pick" ? String(sync.d0_pick_id || "").trim() : "";
     next.micro.nextD0Reason = (sync.d0_reason || "").trim().slice(0, 120);
+  } else {
+    // One-shot safety: if sync omits/invalidates d0_action, never let a prior turn's manual pick stick forever
+    next.micro.nextD0Action = "auto";
+    next.micro.nextD0PickId = "";
+    next.micro.nextD0Reason = "";
   }
 
   const level = sync.intensity === "peak" || sync.intensity === "friction" ? sync.intensity : "calm";
@@ -534,12 +530,11 @@ export function applySyncResult(
     ).slice(0, 120);
   }
 
-  // 5. Auto-retire ignored sparks (shownCount >= 4 -> cold, unless protected as load_bearing or pinned)
+  // 5. Auto-retire ignored sparks (shownCount >= 4 -> cold, unless protected as load_bearing)
   for (const sp of next.macro.sparks) {
     if (
       sp.status === "available" &&
       sp.engagement !== "load_bearing" &&
-      sp.priority !== "pinned" &&
       sp.shownCount >= SLOT_CAPS.SPARK_COLD_THRESHOLD
     ) {
       sp.status = "cold";
@@ -549,6 +544,23 @@ export function applySyncResult(
   }
 
   next.macro = enforceSlotCaps(next.macro);
+
+  // Ensure a picked spark ID still points to a live, non-leaked available spark; otherwise fall back to auto
+  if (next.micro.nextD0Action === "pick") {
+    const pickId = String(next.micro.nextD0PickId || "").trim();
+    const stillValid = Boolean(
+      pickId &&
+        next.macro.sparks.some(
+          (sp) => sp.id === pickId && sp.status === "available" && !sp.blockedLeak
+        )
+    );
+    if (!stillValid) {
+      next.micro.nextD0Action = "auto";
+      next.micro.nextD0PickId = "";
+      next.micro.nextD0Reason = "";
+    }
+  }
+
   return { state: next, retiredColdIds };
 }
 
@@ -636,7 +648,6 @@ export function mergeBrainPayload(
   }
 
   next.micro.staleOnstageDirection = false;
-  next.micro.missedPinnedSparkNote = "";
   next.macro.pendingRejectedReplan = false;
   const prevVolumeTitle = normalizeVolumeTitle(next.macro.arcWave.volumeTitle || "");
   const prevVolumeNumber = next.macro.arcWave.volumeNumber || 1;
@@ -832,15 +843,11 @@ export function mergeBrainPayload(
       }
       usedIds.add(id);
 
-      const resolvedPriority =
-        s.priority === "pinned" || prev?.priority === "pinned" ? "pinned" : undefined;
-
       freshSparks.push({
         id,
         sourceType: s.sourceType || "thread",
         sourceId: s.sourceId || "",
         urgency: s.urgency === "ready" || s.urgency === "casual" ? s.urgency : "brewing",
-        ...(resolvedPriority ? { priority: resolvedPriority } : {}),
         onstage_spark: s.onstage_spark.trim().slice(0, 260),
         trigger_hint: (s.trigger_hint || "气氛契合且非私密高潮时").trim().slice(0, 60),
         ...(s.character_stance?.trim()
@@ -1346,13 +1353,6 @@ export function evaluateBrainWakeup(
       reason: `搭档紧急唤醒：${state.micro.lastPartnerWakeReason || "局势发生重大偏航或掀桌"}`,
     };
   }
-  if (state.micro.missedPinnedSparkNote) {
-    return {
-      shouldWake: true,
-      kind: "brain_tick",
-      reason: "玩家钉板高优引子已过窗失效，唤醒总编剧重新锚定至下一自然空档",
-    };
-  }
 
   // 2) Cooldown / fermentation lock directly tied to user-configured brainCooldownTurns (default 5)
   const cooldownTurns = Math.max(2, Math.min(20, Math.round(apiSettings.brainCooldownTurns || 5)));
@@ -1589,7 +1589,7 @@ export function buildDiagnosticReportMarkdown(params: {
     ...(m.sparks.length > 0
       ? m.sparks.map(
           (sp) =>
-            `- **[${sp.id} · ${sp.status} · ${sp.urgency}${sp.priority === "pinned" ? " · 📌钉板" : ""}${sp.engagement === "load_bearing" ? " · 🧱承重墙" : sp.status === "expired" ? " · ⏰已过窗" : sp.engagement === "cold" ? " · ❄️废铁" : ""}${sp.blockedLeak ? " · 🚫防漏挂起" : ""} · 已曝光${sp.shownCount}轮]** ${sp.onstage_spark}${sp.characterStance ? `｜姿态指向：${sp.characterStance}` : ""}（语境：${sp.trigger_hint}）`
+            `- **[${sp.id} · ${sp.status} · ${sp.urgency}${sp.engagement === "load_bearing" ? " · 🧱承重墙" : sp.status === "expired" ? " · ⏰已过窗" : sp.engagement === "cold" ? " · ❄️废铁" : ""}${sp.blockedLeak ? " · 🚫防漏挂起" : ""} · 已曝光${sp.shownCount}轮]** ${sp.onstage_spark}${sp.characterStance ? `｜姿态指向：${sp.characterStance}` : ""}（语境：${sp.trigger_hint}）`
         )
       : [`- （空）`]),
     ``,
@@ -1622,9 +1622,6 @@ export function buildDiagnosticReportMarkdown(params: {
     `- **正文复读停滞计数**: ${micro.proseLoopStreak || 0} | **玩家连续新方向推进**: ${micro.topicShiftStreak || 0}`,
     ...(micro.partnerFieldNote
       ? [`- **搭档递交简报${typeof micro.partnerFieldNoteFloor === "number" && micro.partnerFieldNoteFloor >= 0 ? ` (F${micro.partnerFieldNoteFloor})` : ""}**: ${micro.partnerFieldNote}`]
-      : []),
-    ...(micro.missedPinnedSparkNote
-      ? [`- **📌 待重锚的过窗钉板引子**: ${micro.missedPinnedSparkNote}`]
       : []),
     `- **重大拓扑变化标记**: ${micro.pendingTopologyChange ? `是 (${micro.topologyChangeReason})` : "否"}`,
     `- **近 8 轮张力心电图**: ${ecgStr}`,

@@ -15,8 +15,10 @@ const PANEL_ID = "nde5-panel-root";
 const DOCK_ID = "nde5-dock-btn";
 const STYLE_ID = "nde5-styles";
 const IOS_FONT_LINK_ID = "nde5-ios-serif-font";
-const IOS_SERIF_FONT_HREF =
-  "https://fonts.loli.net/css2?family=Noto+Serif+SC:wght@400;500;600&display=swap";
+const IOS_SERIF_FONT_HREFS = [
+  "https://fonts.googleapis.cn/css2?family=Noto+Serif+SC:wght@400;500;600&display=swap",
+  "https://fonts.googleapis.com/css2?family=Noto+Serif+SC:wght@400;500;600&display=swap",
+];
 
 export function isIOSUserAgent(ua: string, platform = "", maxTouchPoints = 0): boolean {
   if (/iPad|iPhone|iPod/i.test(ua)) return true;
@@ -207,6 +209,10 @@ function iconTrash(): string {
   return `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M4 7H20M9.5 4H14.5M6.5 7L7.3 19C7.4 19.8 8 20.5 8.8 20.5H15.2C16 20.5 16.6 19.8 16.7 19L17.5 7" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>`;
 }
 
+function iconStageUp(): string {
+  return `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M12 19V5M12 5L6.5 10.5M12 5L17.5 10.5M5 20H19" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>`;
+}
+
 function iconChevron(open = false): string {
   return open
     ? `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M6 9L12 15L18 9" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>`
@@ -289,7 +295,7 @@ const NDE5_CSS = `
   --nde5-fab-bg: rgba(15, 16, 18, 0.95);
   --nde5-menu-bg: #17181B;
   --nde5-font-sans: "Plus Jakarta Sans", "Noto Sans SC", -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", sans-serif;
-  --nde5-font-serif: "Noto Serif SC", Georgia, "Source Han Serif SC", "STZhongsong", "Songti SC", "STSong", serif;
+  --nde5-font-serif: "Noto Serif SC", Georgia, "Source Han Serif SC", "STZhongsong", "Songti SC", "STSong", "Hiragino Mincho ProN", serif;
   --nde5-font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
   color-scheme: dark;
 }
@@ -687,6 +693,14 @@ const NDE5_CSS = `
 .nde5-icon-btn:hover {
   background: var(--nde5-hover);
   color: var(--nde5-ink);
+}
+.nde5-icon-btn.is-active {
+  background: var(--nde5-accent-soft);
+  color: var(--nde5-accent);
+}
+.nde5-icon-btn:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
 }
 .nde5-menu-wrap {
   position: relative;
@@ -1211,6 +1225,18 @@ const NDE5_CSS = `
 }
 .nde5-spark-row:last-child {
   border-bottom: none;
+}
+.nde5-spark-actions-col {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 4px;
+}
+.nde5-spark-actions-row {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  flex-shrink: 0;
 }
 .nde5-spark-idx {
   font-family: var(--nde5-font-serif);
@@ -2865,6 +2891,9 @@ export class NdeV5PanelUI {
   private qrResyncTimer: ReturnType<typeof setTimeout> | null = null;
   private qrWaitObserver: MutationObserver | null = null;
   private qrWaitTimer: ReturnType<typeof setTimeout> | null = null;
+  private iosFontTimer: ReturnType<typeof setTimeout> | null = null;
+  private iosFontEpoch = 0;
+  private uiDisposed = false;
   private unsubOrch: (() => void) | null = null;
   private lastRenderTab = "";
   private lastRenderSettingsSec = "";
@@ -2898,6 +2927,12 @@ export class NdeV5PanelUI {
   }
 
   public destroy(): void {
+    this.uiDisposed = true;
+    this.iosFontEpoch += 1;
+    if (this.iosFontTimer) {
+      clearTimeout(this.iosFontTimer);
+      this.iosFontTimer = null;
+    }
     if (this.toastTimer) {
       clearTimeout(this.toastTimer);
       this.toastTimer = null;
@@ -3261,18 +3296,46 @@ export class NdeV5PanelUI {
     if (this.doc.getElementById(IOS_FONT_LINK_ID)) return;
     const head = this.doc.head || this.doc.documentElement;
     if (!head) return;
-    const link = this.doc.createElement("link");
-    link.id = IOS_FONT_LINK_ID;
-    link.rel = "stylesheet";
-    link.href = IOS_SERIF_FONT_HREF;
-    link.media = "print";
-    link.onload = () => {
-      link.media = "all";
+
+    const epoch = ++this.iosFontEpoch;
+    const clearFontTimer = () => {
+      if (this.iosFontTimer) {
+        clearTimeout(this.iosFontTimer);
+        this.iosFontTimer = null;
+      }
     };
-    link.onerror = () => {
-      link.remove();
+    const trySource = (idx: number) => {
+      if (this.uiDisposed || epoch !== this.iosFontEpoch || idx >= IOS_SERIF_FONT_HREFS.length) {
+        clearFontTimer();
+        return;
+      }
+      const existing = this.doc.getElementById(IOS_FONT_LINK_ID);
+      if (existing) existing.remove();
+      const link = this.doc.createElement("link");
+      link.id = IOS_FONT_LINK_ID;
+      link.rel = "stylesheet";
+      link.href = IOS_SERIF_FONT_HREFS[idx];
+      link.media = "print";
+      let settled = false;
+      const failAndNext = () => {
+        if (settled || this.uiDisposed || epoch !== this.iosFontEpoch) return;
+        settled = true;
+        clearFontTimer();
+        link.remove();
+        trySource(idx + 1);
+      };
+      link.onload = () => {
+        if (settled || this.uiDisposed || epoch !== this.iosFontEpoch) return;
+        settled = true;
+        clearFontTimer();
+        link.media = "all";
+      };
+      link.onerror = failAndNext;
+      clearFontTimer();
+      this.iosFontTimer = setTimeout(failAndNext, 5000);
+      head.appendChild(link);
     };
-    head.appendChild(link);
+    trySource(0);
   }
 
   private injectStyles(): void {
@@ -3826,32 +3889,35 @@ export class NdeV5PanelUI {
         activeSparks.length > 0
           ? `<div class="nde5-spark-list">${activeSparks
               .map((sp, idx) => {
+                const isPicked = micro.nextD0Action === "pick" && micro.nextD0PickId === sp.id;
+                const pickDisabled = this.orch.busyKind === "brain" || this.orch.busyKind === "sync";
                 const statusTag = sp.blockedLeak
                   ? `<span class="nde5-tag-inline nde5-tag-danger">防漏挂起</span>`
-                  : sp.priority === "pinned"
-                    ? sp.engagement === "load_bearing"
-                      ? `<span class="nde5-tag-inline">📌 钉板 · 承重墙</span>`
-                      : sp.urgency === "casual"
-                        ? `<span class="nde5-tag-inline">📌 钉板 · 待留白窗口</span>`
-                        : `<span class="nde5-tag-inline">📌 钉板高优</span>`
-                    : sp.engagement === "load_bearing"
-                      ? `<span class="nde5-tag-inline">推进中 · 承重墙</span>`
-                      : sp.urgency === "casual"
-                        ? `<span class="nde5-muted">底仓备弹</span>`
-                        : `<span class="nde5-muted">可选切口</span>`;
-                const isPrimary = sp.priority === "pinned" || sp.engagement === "load_bearing" || idx === 0;
+                  : sp.engagement === "load_bearing"
+                    ? `<span class="nde5-tag-inline">推进中 · 承重墙</span>`
+                    : sp.urgency === "casual"
+                      ? `<span class="nde5-muted">底仓备弹</span>`
+                      : `<span class="nde5-muted">可选切口</span>`;
+                const isPrimary = isPicked || sp.engagement === "load_bearing" || idx === 0;
+                const pickBtnHtml = !sp.blockedLeak
+                  ? `<button type="button" class="nde5-icon-btn${isPicked ? " is-active" : ""}" data-pick-spark-id="${escAttr(sp.id)}" ${pickDisabled ? "disabled" : ""} aria-pressed="${isPicked ? "true" : "false"}" aria-label="${isPicked ? "取消下轮预推" : "下轮预推至台前"} ${escAttr(sp.id)}" title="${isPicked ? "取消下轮预推" : "下轮预推至台前（仅生效一次）"}">${iconStageUp()}</button>`
+                  : "";
                 return `
                   <div class="nde5-spark-row${isPrimary ? "" : " nde5-spark-row-secondary"}">
                     <div class="nde5-spark-idx${isPrimary ? "" : " nde5-spark-idx-sub"}">${pad2(idx + 1)}</div>
                     <div style="min-width:0;">
                       <div class="nde5-row" style="gap:8px;margin-bottom:3px;">
+                        ${isPicked ? `<span class="nde5-tag-inline">下轮预推</span>` : ""}
                         ${statusTag}
                         ${sp.trigger_hint ? `<span class="nde5-muted">${esc(sp.trigger_hint)}</span>` : ""}
                       </div>
                       <div class="nde5-spark-text">${esc(sp.onstage_spark)}</div>
                       ${sp.characterStance ? `<div class="nde5-spark-sub">姿态指向 · ${esc(sp.characterStance)}</div>` : ""}
                     </div>
-                    <button type="button" class="nde5-icon-btn" data-del-board-col="sparks" data-del-board-id="${escAttr(sp.id)}" aria-label="移除引子 ${escAttr(sp.id)}" title="移除该引子">${iconTrash()}</button>
+                    <div class="nde5-spark-actions-col">
+                      ${pickBtnHtml}
+                      <button type="button" class="nde5-icon-btn" data-del-board-col="sparks" data-del-board-id="${escAttr(sp.id)}" aria-label="移除引子 ${escAttr(sp.id)}" title="移除该引子">${iconTrash()}</button>
+                    </div>
                   </div>`;
               })
               .join("")}</div>`
@@ -4146,8 +4212,14 @@ export class NdeV5PanelUI {
             .map((sp) => {
               const tags: string[] = [];
               let dim = false;
-              if (sp.priority === "pinned" && sp.status === "available") {
-                tags.push("📌 钉板优先");
+              const isPicked =
+                sp.status === "available" &&
+                !sp.blockedLeak &&
+                micro.nextD0Action === "pick" &&
+                micro.nextD0PickId === sp.id;
+              const pickDisabled = this.orch.busyKind === "brain" || this.orch.busyKind === "sync";
+              if (isPicked) {
+                tags.push("下轮预推");
               }
               if (sp.status === "consumed") {
                 tags.push("已核销");
@@ -4167,6 +4239,10 @@ export class NdeV5PanelUI {
               const statusHtml = tags.length
                 ? `<span class="nde5-tag-inline ${sp.blockedLeak ? "nde5-tag-danger" : ""}">${esc(tags.join(" · "))}</span>`
                 : `<span class="nde5-muted">待触碰</span>`;
+              const pickBtnHtml =
+                sp.status === "available" && !sp.blockedLeak
+                  ? `<button type="button" class="nde5-icon-btn${isPicked ? " is-active" : ""}" data-pick-spark-id="${escAttr(sp.id)}" ${pickDisabled ? "disabled" : ""} aria-pressed="${isPicked ? "true" : "false"}" aria-label="${isPicked ? "取消下轮预推" : "下轮预推至台前"} ${escAttr(sp.id)}" title="${isPicked ? "取消下轮预推" : "下轮预推至台前（仅生效一次）"}">${iconStageUp()}</button>`
+                  : "";
               return `
             <div class="nde5-spark-card${dim ? " nde5-spark-card-dim" : ""}">
               <div class="nde5-ledger-head">
@@ -4174,7 +4250,10 @@ export class NdeV5PanelUI {
                   <span class="nde5-mono" style="font-size:11.5px;color:var(--nde5-muted);">${esc(sp.id)}</span>
                   ${statusHtml}
                 </div>
-                <button type="button" class="nde5-icon-btn" data-del-board-col="sparks" data-del-board-id="${escAttr(sp.id)}" aria-label="删除引子">${iconTrash()}</button>
+                <div class="nde5-spark-actions-row">
+                  ${pickBtnHtml}
+                  <button type="button" class="nde5-icon-btn" data-del-board-col="sparks" data-del-board-id="${escAttr(sp.id)}" aria-label="删除引子">${iconTrash()}</button>
+                </div>
               </div>
               <div class="nde5-board-spark-body">${esc(sp.onstage_spark)}</div>
               ${sp.characterStance ? `<div class="nde5-muted" style="line-height:1.55;">姿态指向 · ${esc(sp.characterStance)}</div>` : ""}
@@ -4355,10 +4434,27 @@ export class NdeV5PanelUI {
                 proposals.length > 0
                   ? `<div class="nde5-chat-proposals">${proposals
                       .map((p) => {
-                        const repNote =
-                          !p.adopted && p.replacesDirectiveIndices && p.replacesDirectiveIndices.length > 0
-                            ? `（替换旧规则 #${p.replacesDirectiveIndices.join(",#")}）`
-                            : "";
+                        let repNote = "";
+                        if (!p.adopted) {
+                          if (Array.isArray(p.replacesDirectiveIds)) {
+                            const activeIds = new Set(
+                              (this.orch.state.directives || [])
+                                .filter((d) => d.enabled)
+                                .map((d) => d.id)
+                            );
+                            const activeHitCount = p.replacesDirectiveIds.filter((id) =>
+                              activeIds.has(id)
+                            ).length;
+                            if (activeHitCount > 0) {
+                              repNote = `（替换 ${activeHitCount} 条旧规则）`;
+                            }
+                          } else if (
+                            p.replacesDirectiveIndices &&
+                            p.replacesDirectiveIndices.length > 0
+                          ) {
+                            repNote = `（替换旧规则 #${p.replacesDirectiveIndices.join(",#")}）`;
+                          }
+                        }
                         return `<button type="button" class="nde5-btn nde5-chat-prop-btn" data-adopt-msg="${escAttr(m.id)}" data-adopt-prop="${escAttr(p.id)}" ${p.adopted ? "disabled" : ""}>${p.adopted ? `${iconCheck()}<span>已采纳至愿望板</span>` : `<span>采纳到愿望板</span>`}<span>· ${esc(p.text)}${esc(repNote)}</span></button>`;
                       })
                       .join("")}</div>`
@@ -5249,6 +5345,13 @@ export class NdeV5PanelUI {
 
     this.bindSpoilerButtons(panel);
     this.bindDebugLogControls(panel);
+
+    panel.querySelectorAll<HTMLButtonElement>("[data-pick-spark-id]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const id = btn.getAttribute("data-pick-spark-id");
+        if (id) this.orch.toggleManualPickSpark(id);
+      });
+    });
 
     panel.querySelectorAll<HTMLButtonElement>("[data-del-board-id]").forEach((btn) => {
       btn.addEventListener("click", () => {

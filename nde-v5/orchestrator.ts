@@ -840,10 +840,40 @@ export class NdeV5Orchestrator {
       this.state.macro.clocks = this.state.macro.clocks.filter((x) => x.id !== id);
     } else if (collection === "sparks") {
       this.state.macro.sparks = this.state.macro.sparks.filter((x) => x.id !== id);
+      if (this.state.micro.nextD0Action === "pick" && this.state.micro.nextD0PickId === id) {
+        this.state.micro.nextD0Action = "auto";
+        this.state.micro.nextD0PickId = "";
+        this.state.micro.nextD0Reason = "";
+      }
     } else if (collection === "coldMilestones") {
       this.state.macro.coldMilestones = this.state.macro.coldMilestones.filter((x) => x.id !== id);
     }
     this.statusBanner = `🗑️ 已删除条目 ${id}`;
+    this.persistState();
+    this.syncBridgeToTavern(false);
+    this.emit();
+  }
+
+  public toggleManualPickSpark(sparkId: string): void {
+    this.ensureActiveChatSynced();
+    if (!sparkId) return;
+    if (this.busyKind === "brain" || this.busyKind === "sync") return;
+    const spark = this.state.macro.sparks.find(
+      (s) => s.id === sparkId && s.status === "available" && !s.blockedLeak
+    );
+    if (!spark) return;
+    const micro = this.state.micro;
+    if (micro.nextD0Action === "pick" && micro.nextD0PickId === sparkId) {
+      micro.nextD0Action = "auto";
+      micro.nextD0PickId = "";
+      micro.nextD0Reason = "";
+      this.statusBanner = `已取消下轮预推 ${sparkId}`;
+    } else {
+      micro.nextD0Action = "pick";
+      micro.nextD0PickId = sparkId;
+      micro.nextD0Reason = "玩家手动下轮预推";
+      this.statusBanner = `已设 ${sparkId} 为下轮预推（仅生效一次，下一轮核销后自动恢复）`;
+    }
     this.persistState();
     this.syncBridgeToTavern(false);
     this.emit();
@@ -1339,9 +1369,15 @@ export class NdeV5Orchestrator {
           : "";
       this.statusBanner = `✅ F${latest.floor} 核销完成${retiredNote}`;
     } else {
-      // Graceful fallback: advance turn counter even if cheap sync fails
+      // Graceful fallback: advance turn counter even if cheap sync fails,
+      // and release any one-shot manual/previous pick so it never sticks indefinitely.
       this.state.micro.lastSyncedFloor = latest.floor;
       this.state.micro.turnsSinceBrain += 1;
+      if (this.state.micro.nextD0Action === "pick") {
+        this.state.micro.nextD0Action = "auto";
+        this.state.micro.nextD0PickId = "";
+        this.state.micro.nextD0Reason = "";
+      }
       this.statusBanner = `⚠️ 核销降级（${res.error || "解析失败"}），不影响正文继续`;
     }
 
@@ -1393,6 +1429,7 @@ export class NdeV5Orchestrator {
     this.emit();
 
     const hCtx = await this.harvestCurrentContext(true, true);
+    const enabledDirectivesSnapshot = (this.state.directives || []).filter((d) => d.enabled);
     const { systemPrompt, userPrompt } = buildWritersRoomPrompt(hCtx, this.state, clean);
     const profile = this.apiSettings.brain;
 
@@ -1427,6 +1464,7 @@ export class NdeV5Orchestrator {
         text: string;
         adopted?: boolean;
         replacesDirectiveIndices?: number[];
+        replacesDirectiveIds?: string[];
       }> = [];
       const bodyLines: string[] = [];
       for (const line of res.cleanText.split("\n")) {
@@ -1434,21 +1472,42 @@ export class NdeV5Orchestrator {
         if (m && m[1]) {
           let rawProp = m[1].trim();
           const replaceIndices: number[] = [];
-          const repMatch = rawProp.match(
-            /^[\[【(（]\s*(?:替换钉板|取代钉板|替换规则|replace(?:_directive)?)\s*[:：#＃]?\s*([0-9,，、\s#＃]+)\s*[\]】)）]\s*/i
-          );
-          if (repMatch) {
-            for (const tok of repMatch[1].split(/[,，、\s#＃]+/)) {
-              const idx = Number.parseInt(tok, 10);
-              if (Number.isFinite(idx) && idx >= 1) replaceIndices.push(idx);
+          const preservedTags: string[] = [];
+          let sawReplaceTag = false;
+          while (rawProp.length > 0) {
+            const tagMatch = rawProp.match(/^([\[【(（]\s*[^\]】)）]{1,40}\s*[\]】)）])\s*/);
+            if (!tagMatch) break;
+            const fullTag = tagMatch[1];
+            const repInner = fullTag.match(
+              /^[\[【(（]\s*(?:替换钉板|取代钉板|替换规则|replace(?:_directive)?)\s*[:：#＃]?\s*([0-9,，、\s#＃]+)\s*[\]】)）]$/i
+            );
+            if (repInner) {
+              sawReplaceTag = true;
+              for (const tok of repInner[1].split(/[,，、\s#＃]+/)) {
+                const idx = Number.parseInt(tok, 10);
+                if (Number.isFinite(idx) && idx >= 1 && !replaceIndices.includes(idx)) {
+                  replaceIndices.push(idx);
+                }
+              }
+            } else {
+              preservedTags.push(fullTag.trim());
             }
-            rawProp = rawProp.slice(repMatch[0].length).trim();
+            rawProp = rawProp.slice(tagMatch[0].length).trim();
           }
-          if (rawProp) {
+          const displayPropText = [...preservedTags, rawProp].filter(Boolean).join(" ").trim();
+          if (displayPropText) {
+            const replaceIds: string[] = [];
+            for (const oneBased of replaceIndices) {
+              const target = enabledDirectivesSnapshot[oneBased - 1];
+              if (target?.id && !replaceIds.includes(target.id)) {
+                replaceIds.push(target.id);
+              }
+            }
             proposals.push({
               id: `PROP_${Date.now().toString(36)}_${proposals.length + 1}`,
-              text: rawProp,
+              text: displayPropText,
               ...(replaceIndices.length > 0 ? { replacesDirectiveIndices: replaceIndices } : {}),
+              ...(sawReplaceTag ? { replacesDirectiveIds: replaceIds } : {}),
             });
           }
         } else {
@@ -1509,7 +1568,16 @@ export class NdeV5Orchestrator {
     prop.adopted = true;
 
     const disabledNums: number[] = [];
-    if (Array.isArray(prop.replacesDirectiveIndices) && prop.replacesDirectiveIndices.length > 0) {
+    let disabledByIdCount = 0;
+    if (Array.isArray(prop.replacesDirectiveIds)) {
+      const idSet = new Set(prop.replacesDirectiveIds);
+      for (const d of this.state.directives) {
+        if (idSet.has(d.id) && d.enabled) {
+          d.enabled = false;
+          disabledByIdCount += 1;
+        }
+      }
+    } else if (Array.isArray(prop.replacesDirectiveIndices) && prop.replacesDirectiveIndices.length > 0) {
       const enabledDirectives = this.state.directives.filter((d) => d.enabled);
       for (const oneBased of prop.replacesDirectiveIndices) {
         const target = enabledDirectives[oneBased - 1];
@@ -1527,7 +1595,11 @@ export class NdeV5Orchestrator {
 
     this.addDirective(cleanDirectiveText);
     const replaceSuffix =
-      disabledNums.length > 0 ? `（并已自动停用旧规则 #${disabledNums.join(",#")}）` : "";
+      disabledByIdCount > 0
+        ? `（并已自动停用 ${disabledByIdCount} 条旧规则）`
+        : disabledNums.length > 0
+          ? `（并已自动停用旧规则 #${disabledNums.join(",#")}）`
+          : "";
     this.statusBanner = `✅ 已采纳到玩家钉板${replaceSuffix}：${cleanDirectiveText.slice(0, 24)}`;
     this.emit();
   }
