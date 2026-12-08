@@ -67,7 +67,12 @@ import {
   resolveWorldbookControllers,
 } from "./ejs-controller";
 import { EXTENSION_SETTINGS_KEY, METADATA_STATE_KEY, NdeV5Orchestrator } from "./orchestrator";
-import { harvestExternalMemory } from "./external-memory";
+import {
+  computeMemoGraphSwipeSignature,
+  harvestExternalMemory,
+  projectAndFormatMemoGraph,
+  resolveMemoGraphChatId,
+} from "./external-memory";
 import { isIOSUserAgent } from "./ui";
 
 test("Firewall physically isolates secret_truth and caps sparks to max 2", () => {
@@ -2870,13 +2875,13 @@ test("V5.0.2 Fix #3, directives dirty tracking, 1M budget ceiling, and V5.3.3 pr
   );
   assert.equal(mergedApi.brainContextTokenBudget, 800_000);
 
-  // Fix #6: Verify standalone NDE-V5.1.2.json integrity & version header
-  const standalonePath = path.resolve(process.cwd(), "NDE-V5.1.2.json");
-  assert.ok(fs.existsSync(standalonePath), "NDE-V5.1.2.json must exist");
+  // Fix #6: Verify standalone NDE-V5.1.3.json integrity & version header
+  const standalonePath = path.resolve(process.cwd(), "NDE-V5.1.3.json");
+  assert.ok(fs.existsSync(standalonePath), "NDE-V5.1.3.json must exist");
   const standalone = JSON.parse(fs.readFileSync(standalonePath, "utf8"));
   assert.equal(standalone.id, "nde_v5_story_ecology_engine");
-  assert.ok(String(standalone.info).includes("NDE V5.1.2"), "Standalone info must declare NDE V5.1.2");
-  assert.ok(String(standalone.content).startsWith("/* NDE V5.1.2"), "Standalone bundle must declare NDE V5.1.2 banner");
+  assert.ok(String(standalone.info).includes("NDE V5.1.3"), "Standalone info must declare NDE V5.1.3");
+  assert.ok(String(standalone.content).startsWith("/* NDE V5.1.3"), "Standalone bundle must declare NDE V5.1.3 banner");
 });
 
 test("Anti-resurrection blocks [续写:已核销ID] case-insensitively, iOS UA helper scopes accurately, and Writers Room retract/regenerate works", async () => {
@@ -5851,7 +5856,7 @@ test("V5.1.1 External Memory Bridge: reads ST-BaiBai-Book, ACU, and native Summa
   assert.ok(brainBodies[0].includes("EXTERNM_ACU_QUEST_TOKEN"), "Brain prompt must receive ACU quest ledger");
   assert.deepEqual(e2eOrch.state.micro.externalMemorySources, ["柏宝书", "龙血玄黄(ACU)"]);
 
-  // Diagnostic report must surface V5.1.2 header and active external memory bridge sources
+  // Diagnostic report must surface V5.1.3 header and active external memory bridge sources
   const diagMd = buildDiagnosticReportMarkdown({
     state: e2eOrch.state,
     apiSettings: e2eOrch.apiSettings,
@@ -5859,7 +5864,7 @@ test("V5.1.1 External Memory Bridge: reads ST-BaiBai-Book, ACU, and native Summa
     charName: "林雪",
     userName: "玩家",
   });
-  assert.ok(diagMd.includes("NDE V5.1.2"), "Diagnostic report must report NDE V5.1.2");
+  assert.ok(diagMd.includes("NDE V5.1.3"), "Diagnostic report must report NDE V5.1.3");
   assert.ok(diagMd.includes("外部记忆只读桥接"), "Diagnostic report must include external memory bridge status");
   assert.ok(diagMd.includes("柏宝书"));
 
@@ -6490,6 +6495,733 @@ test("V5.1.2 Backstage/Stage Firewall, Anti-Sycophancy, Lean Sync, Manual One-Sh
   wrOrch.adoptWritersProposal(lastWr.id, lastWr.proposals![1].id);
   assert.equal(wrOrch.state.directives.find((d) => d.id === d3Id)?.enabled, true, "Out-of-range #99 must never disable any directive");
 });
+
+test("MemoGraph Read-Only Bridge: zero-side-effect IDB guards, swipe replay, overrides, openLoop/epistemic formatting, chapters, and Brain-only isolation", async () => {
+  // Helper: minimal in-memory mock IDBFactory for testing read-only MemoGraph queries without creating real browser storage
+  const createMockMemoGraphIdb = (opts: {
+    hasDb?: boolean;
+    supportsDatabases?: boolean;
+    deltas?: unknown[];
+    chapters?: unknown[];
+    overridesByChat?: Record<string, unknown>;
+  }) => {
+    let openCalls = 0;
+    let databasesCalls = 0;
+    let upgradeAborts = 0;
+    let closeCalls = 0;
+
+    const makeReq = <T>(result: T): IDBRequest<T> => {
+      const req: Record<string, any> = { result, error: null, onsuccess: null, onerror: null };
+      queueMicrotask(() => {
+        if (typeof req.onsuccess === "function") req.onsuccess({ target: req });
+      });
+      return req as unknown as IDBRequest<T>;
+    };
+
+    const idb: Record<string, any> = {
+      open: (_name: string) => {
+        openCalls += 1;
+        const req: Record<string, any> = {
+          result: null,
+          error: null,
+          transaction: null,
+          onupgradeneeded: null,
+          onsuccess: null,
+          onerror: null,
+          onblocked: null,
+        };
+        queueMicrotask(() => {
+          if (!opts.hasDb) {
+            let aborted = false;
+            req.transaction = {
+              abort: () => {
+                aborted = true;
+                upgradeAborts += 1;
+              },
+            };
+            if (typeof req.onupgradeneeded === "function") {
+              req.onupgradeneeded({ oldVersion: 0, newVersion: 1, target: req });
+            }
+            if (aborted) {
+              if (typeof req.onerror === "function") req.onerror({ target: req });
+              return;
+            }
+          }
+          const storeSet = new Set(["deltas", "chapters", "overrides"]);
+          const db = {
+            onversionchange: null,
+            objectStoreNames: { contains: (n: string) => storeSet.has(n) },
+            close: () => {
+              closeCalls += 1;
+            },
+            transaction: (_stores: string[], mode: string) => {
+              assert.equal(mode, "readonly", "NDE MUST open MemoGraph IndexedDB strictly in readonly mode");
+              return {
+                objectStore: (storeName: string) => {
+                  if (storeName === "deltas") {
+                    const rows = (opts.deltas || []) as any[];
+                    return {
+                      indexNames: { contains: (n: string) => n === "chatId" },
+                      index: () => ({
+                        getAll: (cid: string) => makeReq(rows.filter((r) => r.chatId === cid)),
+                      }),
+                      getAll: () => makeReq(rows),
+                    };
+                  }
+                  if (storeName === "chapters") {
+                    const rows = (opts.chapters || []) as any[];
+                    return {
+                      indexNames: { contains: (n: string) => n === "chatId" },
+                      index: () => ({
+                        getAll: (cid: string) => makeReq(rows.filter((r) => r.chatId === cid || r.value?.chatId === cid)),
+                      }),
+                      getAll: () => makeReq(rows),
+                    };
+                  }
+                  if (storeName === "overrides") {
+                    const map = opts.overridesByChat || {};
+                    return {
+                      get: (cid: string) => makeReq(map[cid] ?? null),
+                    };
+                  }
+                  throw new Error(`Unexpected store: ${storeName}`);
+                },
+              };
+            },
+          };
+          req.result = db;
+          if (typeof req.onsuccess === "function") req.onsuccess({ target: req });
+        });
+        return req as unknown as IDBOpenDBRequest;
+      },
+    };
+
+    if (opts.supportsDatabases !== false) {
+      idb.databases = async () => {
+        databasesCalls += 1;
+        return opts.hasDb ? [{ name: "memograph-v1", version: 2 }] : [];
+      };
+    }
+
+    return {
+      idb: idb as unknown as IDBFactory,
+      stats: () => ({ openCalls, databasesCalls, upgradeAborts, closeCalls }),
+    };
+  };
+
+  // 1) Zero-side-effect guard A: no chatMetadata.memograph anchor -> NEVER touches IndexedDB at all
+  const guardNoAnchor = createMockMemoGraphIdb({ hasDb: true });
+  const emptyNoAnchor = await harvestExternalMemory({
+    stContext: { chatId: "plain_chat", chatMetadata: {}, chat: [] },
+    beforeFloor: 8,
+    indexedDB: guardNoAnchor.idb,
+  });
+  assert.deepEqual(emptyNoAnchor.sources, []);
+  assert.equal(guardNoAnchor.stats().openCalls, 0);
+  assert.equal(guardNoAnchor.stats().databasesCalls, 0);
+
+  // 2) Zero-side-effect guard B: anchor exists, `databases()` reports no `memograph-v1` -> NEVER calls `open()`
+  const guardNoDb = createMockMemoGraphIdb({ hasDb: false, supportsDatabases: true });
+  const emptyNoDb = await harvestExternalMemory({
+    stContext: {
+      chatId: "mg_missing",
+      chatMetadata: { memograph: { version: 1, chatId: "mg_missing", lastExtractedFloor: 5, updatedAt: 10 } },
+      chat: [],
+    },
+    beforeFloor: 8,
+    indexedDB: guardNoDb.idb,
+  });
+  assert.deepEqual(emptyNoDb.sources, []);
+  assert.equal(guardNoDb.stats().databasesCalls, 1);
+  assert.equal(guardNoDb.stats().openCalls, 0);
+
+  // 3) Zero-side-effect guard C: Safari/WebView without `databases()`, DB missing -> aborts `onupgradeneeded` (oldVersion === 0)
+  const guardSafariAbort = createMockMemoGraphIdb({ hasDb: false, supportsDatabases: false });
+  const emptySafari = await harvestExternalMemory({
+    stContext: {
+      chatId: "mg_safari",
+      chatMetadata: { memograph: { version: 1, chatId: "mg_safari", lastExtractedFloor: 5, updatedAt: 10 } },
+      chat: [],
+    },
+    beforeFloor: 8,
+    indexedDB: guardSafariAbort.idb,
+  });
+  assert.deepEqual(emptySafari.sources, []);
+  assert.equal(guardSafariAbort.stats().openCalls, 1);
+  assert.equal(guardSafariAbort.stats().upgradeAborts, 1, "Must abort upgrade transaction when DB does not exist");
+
+  // 4) Pure projection: swipe path filtering, dedup, overrides (merge/delete/patch), resolveLoopIds, invalidateEdgeIds, chapters
+  const sampleBundle = {
+    deltas: [
+      // Floor 1 (active swipe 0): entities + open loops + epistemic edges
+      {
+        chatId: "mg_story",
+        floorId: 1,
+        swipeId: 0,
+        extractedAt: 100,
+        status: "ok",
+        timeMark: { anchor: "深秋·戌时", days: 1, slot: "夜" },
+        upsertEntities: [
+          { id: "ent_lin", name: "林舟", kind: "character", aliases: ["林掌柜"], summary: "茶楼暗线接头人", firstFloor: 1, lastFloor: 1 },
+          { id: "ent_lin_dup", name: "茶楼掌柜", kind: "character", aliases: [], summary: "", firstFloor: 1, lastFloor: 1 },
+          { id: "ent_su", name: "苏砚", kind: "character", aliases: [], summary: "来查旧账的账房先生", firstFloor: 1, lastFloor: 1 },
+          { id: "ent_trash", name: "误提取路人", kind: "character", aliases: [], summary: "应被删除", firstFloor: 1, lastFloor: 1 },
+        ],
+        upsertEvents: [
+          {
+            id: "evt_seal",
+            floorId: 1,
+            swipeId: 0,
+            modality: "FACT",
+            actorIds: ["ent_lin_dup"],
+            atom: "茶楼地下密室藏着半枚失窃官印",
+            salience: 0.9,
+            openLoop: {
+              id: "loop_seal",
+              description: "官印另一半仍在城防司手里",
+              triggerCondition: "苏砚核对秋税账册时",
+              status: "open",
+            },
+          },
+          {
+            id: "evt_old_debt",
+            floorId: 1,
+            swipeId: 0,
+            modality: "FACT",
+            actorIds: ["ent_su"],
+            atom: "苏砚承诺三天内归还茶银",
+            salience: 0.6,
+            openLoop: {
+              id: "loop_debt",
+              description: "归还茶银的约定",
+              triggerCondition: "三日后结算",
+              status: "open",
+            },
+          },
+        ],
+        upsertEdges: [
+          {
+            id: "edg_conceal",
+            kind: "CONCEALS",
+            fromId: "ent_lin_dup",
+            toId: "evt_seal",
+            label: "隐瞒",
+            detail: "故意对外宣称地下室早已坍塌封死",
+            validFromFloor: 1,
+            sourceFloor: 1,
+            weight: 0.95,
+          },
+          {
+            id: "edg_unaware",
+            kind: "UNAWARE_OF",
+            fromId: "ent_su",
+            toId: "evt_seal",
+            label: "不知情",
+            detail: "以为官印早随旧案沉江",
+            validFromFloor: 1,
+            sourceFloor: 1,
+            weight: 0.9,
+          },
+          {
+            id: "edg_old_belief",
+            kind: "MISBELIEVES",
+            fromId: "ent_su",
+            toId: "ent_lin",
+            label: "误以为",
+            detail: "早年误以为林舟已迁居江南",
+            validFromFloor: 1,
+            sourceFloor: 1,
+            weight: 0.8,
+          },
+          {
+            id: "edg_trash",
+            kind: "KNOWS",
+            fromId: "ent_trash",
+            toId: "evt_seal",
+            label: "已知",
+            validFromFloor: 1,
+            sourceFloor: 1,
+            weight: 0.5,
+          },
+        ],
+      },
+      // Floor 3 WRONG swipe 0 (should be ignored because active swipe on floor 3 is 1)
+      {
+        chatId: "mg_story",
+        floorId: 3,
+        swipeId: 0,
+        extractedAt: 200,
+        status: "ok",
+        upsertEvents: [
+          {
+            id: "evt_wrong_swipe",
+            floorId: 3,
+            swipeId: 0,
+            modality: "PLAN",
+            atom: "废弃分支：林舟直接烧毁了茶楼",
+            salience: 0.95,
+          },
+        ],
+      },
+      // Floor 3 ACTIVE swipe 1: resolves old debt loop, invalidates old belief edge, adds active PLAN & newer timeMark
+      {
+        chatId: "mg_story",
+        floorId: 3,
+        swipeId: 1,
+        extractedAt: 300,
+        status: "ok",
+        timeMark: { anchor: "深秋·次日午后", days: 2, slot: "午后" },
+        upsertEvents: [
+          {
+            id: "evt_plan",
+            floorId: 3,
+            swipeId: 1,
+            modality: "PLAN",
+            actorIds: ["ent_su"],
+            atom: "苏砚打算趁今夜盘账潜入茶楼后院查探地窖",
+            salience: 0.85,
+          },
+        ],
+        invalidateEdgeIds: [{ edgeId: "edg_old_belief", invalidAtFloor: 3 }],
+        resolveLoopIds: [{ eventId: "evt_old_debt", status: "resolved", resolvedAtFloor: 3 }],
+      },
+      // Floor 4 error delta (must be ignored)
+      {
+        chatId: "mg_story",
+        floorId: 4,
+        swipeId: 0,
+        extractedAt: 400,
+        status: "error",
+        upsertEvents: [
+          { id: "evt_err", floorId: 4, swipeId: 0, modality: "PLAN", atom: "出错楼层不应进入图谱", salience: 0.9 },
+        ],
+      },
+    ],
+    chapters: [
+      {
+        id: "ch_1",
+        chatId: "mg_story",
+        value: {
+          id: "ch_1",
+          chatId: "mg_story",
+          floorStart: 1,
+          floorEnd: 6,
+          title: "第一卷·秋雨茶楼",
+          storyTimeSpan: "第1-2天",
+          summary: "苏砚借核查旧账入住茶楼，林舟暗中提防并藏匿半枚官印。",
+          netStateChanges: ["林舟对苏砚戒心升至警戒", "官印线索仍被封锁"],
+          status: "ok",
+        },
+      },
+      {
+        id: "ch_stale",
+        chatId: "mg_story",
+        value: {
+          id: "ch_stale",
+          chatId: "mg_story",
+          floorStart: 1,
+          floorEnd: 4,
+          title: "过期章节",
+          summary: "过期内容绝不能出现",
+          status: "stale",
+        },
+      },
+      {
+        id: "ch_recent_overlap",
+        chatId: "mg_story",
+        value: {
+          id: "ch_recent_overlap",
+          chatId: "mg_story",
+          floorStart: 7,
+          floorEnd: 10,
+          title: "重叠近楼章节",
+          summary: "重叠到最近正文窗口的章节应跳过",
+          status: "ok",
+        },
+      },
+    ],
+    overrides: {
+      mergedEntities: { ent_lin_dup: "ent_lin" },
+      deletedEntityIds: ["ent_trash"],
+      entityPatches: { ent_lin: { summary: "茶楼掌柜兼旧部暗线（已人工校订）" } },
+    },
+  };
+
+  const activeSwipes = new Map<number, number>([
+    [0, 0],
+    [1, 0],
+    [2, 0],
+    [3, 1],
+    [4, 0],
+    [5, 0],
+    [6, 0],
+    [7, 0],
+  ]);
+
+  const proj = projectAndFormatMemoGraph({
+    bundle: sampleBundle,
+    activeSwipes,
+    beforeFloor: 8,
+    recentLower: "苏砚在廊下与林舟饮茶试探",
+    needChronicle: true,
+    maxChronicleChars: 4000,
+    maxLedgerChars: 4000,
+  });
+
+  // Chronicle assertions
+  assert.ok(proj.chronicleText.includes("第一卷·秋雨茶楼"));
+  assert.ok(proj.chronicleText.includes("状态变化：林舟对苏砚戒心升至警戒"));
+  assert.equal(proj.chronicleText.includes("过期内容绝不能出现"), false);
+  assert.equal(proj.chronicleText.includes("重叠到最近正文窗口"), false);
+  assert.equal(proj.replacesEarlySummaries, true, "Chapter F1-F6 covers 6/7 >= 60% of early floors (<F8)");
+
+  // Ledger assertions
+  assert.ok(proj.ledgerText.includes("深秋·次日午后"));
+  assert.ok(proj.ledgerText.includes("官印另一半仍在城防司手里"));
+  assert.ok(proj.ledgerText.includes("触发条件：苏砚核对秋税账册时"));
+  assert.equal(proj.ledgerText.includes("归还茶银的约定"), false, "Resolved openLoop must be omitted");
+  assert.ok(proj.ledgerText.includes("林舟 [隐瞒]"), "Merged entity ent_lin_dup must resolve to canonical name 林舟");
+  assert.ok(proj.ledgerText.includes("苏砚 [不知情]"));
+  assert.equal(proj.ledgerText.includes("早年误以为林舟已迁居江南"), false, "Invalidated edge must be omitted");
+  assert.equal(proj.ledgerText.includes("误提取路人"), false, "Deleted entity and its edges must be omitted");
+  assert.equal(proj.ledgerText.includes("废弃分支：林舟直接烧毁了茶楼"), false, "Inactive swipe delta must be ignored");
+  assert.equal(proj.ledgerText.includes("出错楼层不应进入图谱"), false, "Error delta must be ignored");
+  assert.ok(proj.ledgerText.includes("已人工校订"), "entityPatches must be applied");
+  assert.ok(proj.ledgerText.includes("苏砚打算趁今夜盘账潜入茶楼后院查探地窖"), "Active swipe PLAN event must surface");
+
+  // 5) End-to-end Orchestrator integration: Brain receives MemoGraph, db.close() runs, Sync & @D0 remain 100% isolated
+  const mockLive = createMockMemoGraphIdb({
+    hasDb: true,
+    deltas: sampleBundle.deltas,
+    chapters: sampleBundle.chapters,
+    overridesByChat: { mg_story: sampleBundle.overrides },
+  });
+
+  const capturedBrainPrompts: string[] = [];
+  const chatMessages = Array.from({ length: 12 }, (_, i) => ({
+    is_user: i % 2 === 1,
+    swipe_id: i === 3 ? 1 : 0,
+    mes: i === 11 ? "苏砚与林舟在茶楼廊下对弈试探。" : `第${i}楼正文。`,
+  }));
+  const chatMeta: Record<string, any> = {
+    memograph: { version: 1, chatId: "mg_story", lastExtractedFloor: 6, updatedAt: 999 },
+  };
+
+  const mgOrch = new NdeV5Orchestrator({
+    topWindow: { indexedDB: mockLive.idb } as unknown as Window & Record<string, any>,
+    getSTContext: () => ({
+      chatId: "mg_e2e_chat",
+      name1: "苏砚",
+      name2: "林舟",
+      chat: chatMessages,
+      chatMetadata: chatMeta,
+    }),
+    fetchImpl: (async (_url: RequestInfo | URL, init?: RequestInit) => {
+      const bodyStr = String(init?.body || "");
+      capturedBrainPrompts.push(bodyStr);
+      return new Response(
+        JSON.stringify({
+          choices: [
+            {
+              finish_reason: "stop",
+              message: {
+                content: [
+                  "===【导演便签】===",
+                  "卷名：茶楼暗涌",
+                  "潮汐：涨潮发酵",
+                  "当前主调：两人围绕旧账互相试探。",
+                  "===【后台底牌与后手】===",
+                  "后台绝密：林舟已发现后院脚印。",
+                  "===【当期台前风向与引子】===",
+                  "场域气压：茶香微苦，落子缓慢。",
+                  "1. [就绪] 林舟顺手把一只沾着潮土的茶罐挪到案角｜语境：对弈间隙",
+                ].join("\n"),
+              },
+            },
+          ],
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } }
+      );
+    }) as typeof fetch,
+  });
+  mgOrch.apiSettings.brain.baseUrl = "https://api.example.com/v1";
+  mgOrch.apiSettings.brain.apiKey = "sk-test";
+  mgOrch.apiSettings.brain.model = "mock-brain";
+  mgOrch.apiSettings.brain.proxyMode = "direct";
+  mgOrch.apiSettings.brain.antiRefusalMode = "off";
+  mgOrch.apiSettings.externalMemoryBridge = true;
+  mgOrch.loadStateFromChat();
+
+  const okMgInit = await mgOrch.runBrain("brain_init", true);
+  assert.equal(okMgInit, true);
+  assert.deepEqual(mgOrch.state.micro.externalMemorySources, ["MemoGraph"]);
+  assert.equal(mockLive.stats().closeCalls, 1, "IndexedDB handle MUST be closed in finally after reading");
+  assert.ok(capturedBrainPrompts[0]?.includes("官印另一半仍在城防司手里"), "Brain prompt must receive MemoGraph openLoop");
+  assert.ok(capturedBrainPrompts[0]?.includes("林舟 [隐瞒]"), "Brain prompt must receive MemoGraph epistemic edge");
+
+  // Sync & @D0 strict isolation: NEVER leak MemoGraph secrets or backstage ledger
+  const hCtxSync = harvestContext({
+    chatId: "mg_e2e_chat",
+    charName: "林舟",
+    userName: "苏砚",
+    chat: chatMessages,
+  });
+  const syncPrompt = buildSyncPrompt(hCtxSync, mgOrch.state);
+  assert.equal(syncPrompt.userPrompt.includes("官印另一半仍在城防司手里"), false, "Sync MUST NEVER see MemoGraph openLoops");
+  assert.equal(syncPrompt.userPrompt.includes("林舟 [隐瞒]"), false, "Sync MUST NEVER see MemoGraph epistemic edges");
+  assert.equal(mgOrch.lastD0Text.includes("官印另一半仍在城防司手里"), false, "@D0 MUST NEVER leak MemoGraph openLoops");
+  assert.equal(mgOrch.lastD0Text.includes("故意对外宣称地下室早已坍塌封死"), false, "@D0 MUST NEVER leak MemoGraph secrets");
+});
+
+test("V5.1.3 MemoGraph Lightweight Hardening: cumulative timeline + null floorTimeMarks, branch/import/multi-account chatId, stale_edit/proseHash & patch->lockedSnapshots->merge order, and FNV-1a chapter swipeSignature", () => {
+  // 1) resolveMemoGraphChatId: not installed -> "", branch -> NEVER cross-reads mother chat, multi-account ST 1.19.1 preserves prefix, import works without chatMetadata.memograph
+  assert.equal(
+    resolveMemoGraphChatId({ chatId: "plain_chat", characters: [{ avatar: "lin.png" }], characterId: 0, chatMetadata: {} }, {}),
+    "",
+    "Must return empty string when MemoGraph is not installed"
+  );
+
+  // Branch created from mother_chat under multi-account ST 1.19.1 where currentUser.handle is omitted on getContext()
+  assert.equal(
+    resolveMemoGraphChatId(
+      {
+        chatId: "branch_chat_2",
+        characters: [{ avatar: "lin.png", chat: "branch_chat_2" }],
+        characterId: 0,
+        chatMetadata: {
+          memograph: { version: 1, chatId: "alice::lin.png::mother_chat", lastExtractedFloor: 10, updatedAt: 100 },
+        },
+      },
+      { memographGenerateInterceptor: () => {} }
+    ),
+    "alice::lin.png::branch_chat_2",
+    "Branch must preserve multi-account prefix `alice` while binding live branch chatId (never mother_chat)"
+  );
+
+  // Imported MemoGraph JSON backup with SillyTavern numeric-string characterId ("0" -> resolves avatar "lin.png", never "0")
+  assert.equal(
+    resolveMemoGraphChatId(
+      {
+        chatId: "imported_chat",
+        characters: [{ avatar: "lin.png", chat: "imported_chat" }],
+        characterId: "0",
+        extensionSettings: { memograph: { enabled: true } },
+        chatMetadata: {},
+      },
+      {}
+    ),
+    "default::lin.png::imported_chat",
+    "Numeric-string characterId ('0') must still resolve active character avatar and work on imported chats"
+  );
+
+  // Group chat with live currentUser.handle
+  assert.equal(
+    resolveMemoGraphChatId(
+      {
+        groupId: "grp_42",
+        getCurrentChatId: () => "group_chat_1",
+        currentUser: { handle: "bob" },
+        extensionSettings: { memograph: { enabled: true } },
+        chatMetadata: {},
+      },
+      {}
+    ),
+    "bob::group:grp_42::group_chat_1"
+  );
+
+  // 2) Cumulative timeMark replay (days is relative delta, partial slot keeps day+anchor, floorTimeMarks[key]=null clears without fallback, jump resets to phase+1 day 1)
+  const swipes = new Map<number, number>([
+    [0, 0],
+    [1, 0],
+    [2, 0],
+    [3, 0],
+    [4, 0],
+    [5, 0],
+    [6, 0],
+    [7, 0],
+  ]);
+
+  const timeBundle = {
+    deltas: [
+      { chatId: "t", floorId: 1, swipeId: 0, proseHash: "h1", status: "ok", timeMark: { days: 4, slot: "午", anchor: "秋分" } },
+      { chatId: "t", floorId: 2, swipeId: 0, proseHash: "h2", status: "ok", timeMark: { days: 1, slot: "晨" } },
+      { chatId: "t", floorId: 3, swipeId: 0, proseHash: "h3", status: "ok", timeMark: { slot: "夜" } },
+      // Floor 4 delta says +10 days, but user explicitly cleared floor 4 via overrides.floorTimeMarks["4:0"] = null
+      { chatId: "t", floorId: 4, swipeId: 0, proseHash: "h4", status: "ok", timeMark: { days: 10, slot: "晨" } },
+    ],
+    chapters: [],
+    overrides: {
+      floorTimeMarks: { "4:0": null },
+    },
+  };
+  const timeRes = projectAndFormatMemoGraph({
+    bundle: timeBundle,
+    activeSwipes: swipes,
+    beforeFloor: 6,
+    recentLower: "",
+    needChronicle: false,
+    maxChronicleChars: 2000,
+    maxLedgerChars: 2000,
+  });
+  assert.ok(timeRes.ledgerText.includes("第6天·夜"), `Expected cumulative day 1+4+1=6 with slot 夜, got: ${timeRes.ledgerText}`);
+  assert.ok(timeRes.ledgerText.includes("锚点:秋分"), "Partial slot update must preserve earlier anchor");
+  assert.equal(timeRes.ledgerText.includes("第16天"), false, "floorTimeMarks[key] === null must clear without falling back to delta.timeMark");
+
+  // Jump advances phase and resets day to 1
+  const jumpRes = projectAndFormatMemoGraph({
+    bundle: {
+      ...timeBundle,
+      deltas: [
+        ...timeBundle.deltas,
+        { chatId: "t", floorId: 5, swipeId: 0, proseHash: "h5", status: "ok", timeMark: { jump: "三年后", slot: "暮" } },
+      ],
+    },
+    activeSwipes: swipes,
+    beforeFloor: 7,
+    recentLower: "",
+    needChronicle: false,
+    maxChronicleChars: 2000,
+    maxLedgerChars: 2000,
+  });
+  assert.ok(jumpRes.ledgerText.includes("阶段2·第1天·暮"), `Jump must advance phase and reset day to 1, got: ${jumpRes.ledgerText}`);
+
+  // 3) stale_edit / proseHash === "" filtering + overrides order (patches lock id -> lockedSnapshots -> mergedEntities -> deleted)
+  const validSigF1F4 = computeMemoGraphSwipeSignature(swipes, 1, 4);
+  const oldSwipesBeforeChange = new Map(swipes);
+  oldSwipesBeforeChange.set(3, 1); // different swipe on floor 3
+  const staleSigF1F4 = computeMemoGraphSwipeSignature(oldSwipesBeforeChange, 1, 4);
+  assert.notEqual(validSigF1F4, staleSigF1F4);
+  assert.equal(validSigF1F4.length, 16, "FNV-1a swipeSignature must be 16-char zero-padded hex");
+
+  const hardBundle = {
+    deltas: [
+      {
+        chatId: "h",
+        floorId: 1,
+        swipeId: 0,
+        proseHash: "p1",
+        extractedAt: 100,
+        status: "ok",
+        upsertEntities: [
+          { id: "ent_main", name: "沈青", kind: "character", summary: "正牌主实体简介", firstFloor: 1, lastFloor: 1 },
+          { id: "ent_old", name: "青衫客", kind: "character", summary: "旧别名简介", firstFloor: 1, lastFloor: 1 },
+        ],
+      },
+      // Floor 5 had an older ok delta superseded by a newer stale_edit with empty proseHash
+      {
+        chatId: "h",
+        floorId: 5,
+        swipeId: 0,
+        proseHash: "p5_old",
+        extractedAt: 100,
+        status: "ok",
+        upsertEvents: [{ id: "evt_ghost", floorId: 5, swipeId: 0, modality: "PLAN", atom: "已编辑作废的旧计划", salience: 0.9 }],
+      },
+      {
+        chatId: "h",
+        floorId: 5,
+        swipeId: 0,
+        proseHash: "",
+        extractedAt: 200,
+        status: "stale_edit",
+        upsertEvents: [{ id: "evt_stale", floorId: 5, swipeId: 0, modality: "PLAN", atom: "绝不能泄露的作废楼层", salience: 0.9 }],
+      },
+    ],
+    chapters: [
+      // Chapter with valid swipeSignature (F1-F4) -> ACCEPTED
+      {
+        id: "ch_ok",
+        chatId: "h",
+        value: {
+          floorStart: 1,
+          floorEnd: 4,
+          swipeSignature: validSigF1F4,
+          title: "有效章节·秋夜密谈",
+          summary: "校验通过的有效早期章节。",
+          status: "ok",
+        },
+      },
+      // Chapter with stale swipeSignature despite persisted status: "ok" -> REJECTED
+      {
+        id: "ch_swiped",
+        chatId: "h",
+        value: {
+          floorStart: 1,
+          floorEnd: 4,
+          swipeSignature: staleSigF1F4,
+          title: "切Swipe失效章节",
+          summary: "旧分支残留章节绝不能进编年史。",
+          status: "ok",
+        },
+      },
+      // Chapter spanning blocked stale_edit floor 5 -> REJECTED
+      {
+        id: "ch_blocked",
+        chatId: "h",
+        value: {
+          floorStart: 4,
+          floorEnd: 6,
+          swipeSignature: computeMemoGraphSwipeSignature(swipes, 4, 6),
+          title: "跨作废楼层章节",
+          summary: "跨stale_edit楼层的章节应被拒。",
+          status: "ok",
+        },
+      },
+    ],
+    overrides: {
+      // Patch on merged-away source entity `ent_old` (even trying to mutate id & overwrite name/summary!) MUST NOT clobber `ent_main`
+      entityPatches: {
+        ent_old: { id: "hijacked_id", name: "旧补丁名", summary: "旧补丁简介不应覆盖主实体" },
+      },
+      // User-locked snapshots: alive floor 2 event MUST restore; blocked floor 5 event MUST NOT restore
+      lockedSnapshots: {
+        events: {
+          evt_locked_ok: {
+            id: "evt_locked_ok",
+            floorId: 2,
+            swipeId: 0,
+            modality: "PLAN",
+            actorIds: ["ent_main"],
+            atom: "用户手动锁定的关键伏笔快照",
+            openLoop: { description: "锁定的暗门钥匙线索", triggerCondition: "夜探书房", status: "open" },
+            salience: 0.95,
+          },
+          evt_locked_blocked: {
+            id: "evt_locked_blocked",
+            floorId: 5,
+            swipeId: 0,
+            modality: "PLAN",
+            atom: "位于作废楼层的锁定快照不应还原",
+            salience: 0.9,
+          },
+        },
+      },
+      mergedEntities: { ent_old: "ent_main" },
+    },
+  };
+
+  const hardRes = projectAndFormatMemoGraph({
+    bundle: hardBundle,
+    activeSwipes: swipes,
+    beforeFloor: 7,
+    recentLower: "沈青在书房",
+    needChronicle: true,
+    maxChronicleChars: 4000,
+    maxLedgerChars: 4000,
+  });
+
+  assert.ok(hardRes.chronicleText.includes("有效章节·秋夜密谈"), "Chapter with matching swipeSignature must be kept");
+  assert.equal(hardRes.chronicleText.includes("切Swipe失效章节"), false, "Chapter with mismatched swipeSignature must be rejected");
+  assert.equal(hardRes.chronicleText.includes("跨作废楼层章节"), false, "Chapter spanning blocked stale_edit floor must be rejected");
+  assert.equal(hardRes.ledgerText.includes("已编辑作废的旧计划"), false, "Newer stale_edit must supersede older ok delta");
+  assert.equal(hardRes.ledgerText.includes("绝不能泄露的作废楼层"), false, "stale_edit / empty proseHash delta must be skipped");
+  assert.ok(hardRes.ledgerText.includes("沈青[角色]（别名：旧补丁名）：正牌主实体简介"), "Patches must run before merge so old patch folds into aliases without clobbering canonical name/summary");
+  assert.equal(hardRes.ledgerText.includes("旧补丁简介不应覆盖主实体"), false);
+  assert.ok(hardRes.ledgerText.includes("锁定的暗门钥匙线索"), "Alive lockedSnapshots event must be restored");
+  assert.equal(hardRes.ledgerText.includes("位于作废楼层的锁定快照不应还原"), false, "lockedSnapshots on blocked floor must not restore");
+});
+
+
 
 
 

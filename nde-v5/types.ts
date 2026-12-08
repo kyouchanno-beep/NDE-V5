@@ -364,7 +364,7 @@ export interface HarvestedContext {
   controllerRenderSig?: string;
   /** Compact digit-normalized skeleton of active dynamic controller output (for anti-jitter inline branch detection). */
   controllerRenderSkeleton?: string;
-  /** Read-only external memory providers detected for Brain & Writers' Room (e.g. 柏宝书, 龙血玄黄(ACU)). */
+  /** Read-only external memory providers detected for Brain & Writers' Room (e.g. 柏宝书, MemoGraph, 龙血玄黄(ACU)). */
   externalMemorySources?: string[];
   /** Multi-layer earlier chronicle pulled from external memory bridge (strictly prior to recent prose window). */
   externalMemoryChronicle?: string;

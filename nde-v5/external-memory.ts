@@ -1,9 +1,10 @@
 /**
- * Read-Only External Memory Bridge (NDE V5.1.1):
+ * Read-Only External Memory Bridge (NDE V5.1.3):
  * - Auto-probes SillyTavern long-term memory plugins strictly in read-only mode (zero writes, zero mutations):
  *   1. ST-BaiBai-Book (`topWindow.STBaiBaiBook`: `getHistory({ before })` + `getSnapshot()`)
- *   2. AlbusKen/shujuku ACU (`topWindow.AutoCardUpdaterAPI` / `AutoCardUpdaterV2API`: `exportTableAsJson()`)
- *   3. SillyTavern native Summarize fallback (`chatMetadata.extensions.summarize.memory`)
+ *   2. MemoGraph (live `${account}::${characterKey}::${chat}` resolution + read-only IndexedDB `memograph-v1`: `deltas` / `chapters` / `overrides`)
+ *   3. AlbusKen/shujuku ACU (`topWindow.AutoCardUpdaterAPI` / `AutoCardUpdaterV2API`: `exportTableAsJson()`)
+ *   4. SillyTavern native Summarize fallback (`chatMetadata.extensions.summarize.memory`)
  * - Strictly budgeted with prose-mentioned entity prioritization so 200+ floor databases NEVER overflow Brain context.
  * - Intended ONLY for backstage Brain & Writers' Room prompts (NEVER injected into Sync or @D0).
  */
@@ -34,6 +35,8 @@ export interface HarvestExternalMemoryOptions {
   maxLedgerChars?: number;
   /** Master switch (false disables all external memory probing immediately). */
   enabled?: boolean;
+  /** Optional IndexedDB factory override (used for read-only MemoGraph probing & unit tests). */
+  indexedDB?: IDBFactory | null;
 }
 
 const ACU_SKIP_TABLE_RE =
@@ -803,6 +806,1095 @@ function extractFromAcuTables(
 }
 
 // ============================================================================
+// Bridge B2: MemoGraph (Read-Only IndexedDB `memograph-v1` Projection)
+// ============================================================================
+
+export interface MemoGraphEntity {
+  id: string;
+  name: string;
+  kind?: "character" | "item" | "location" | "faction" | "concept" | string;
+  aliases?: string[];
+  summary?: string;
+  firstFloor?: number;
+  lastFloor?: number;
+  locked?: boolean;
+}
+
+export interface MemoGraphOpenLoop {
+  id?: string;
+  description?: string;
+  triggerCondition?: string;
+  status?: "open" | "resolved" | "broken" | string;
+  resolvedAtFloor?: number;
+}
+
+export interface MemoGraphEvent {
+  id: string;
+  floorId: number;
+  swipeId?: number;
+  modality?: "FACT" | "CLAIM" | "BELIEF" | "PLAN" | string;
+  actorIds?: string[];
+  targetIds?: string[];
+  atom: string;
+  causalNotes?: string;
+  sceneTag?: string;
+  openLoop?: MemoGraphOpenLoop;
+  salience?: number;
+  locked?: boolean;
+}
+
+export interface MemoGraphEdge {
+  id: string;
+  kind:
+    | "STATE"
+    | "CAUSES"
+    | "ENABLES"
+    | "FULFILLS"
+    | "CONTRADICTS"
+    | "KNOWS"
+    | "UNAWARE_OF"
+    | "MISBELIEVES"
+    | "CONCEALS"
+    | "SYNONYM"
+    | string;
+  fromId: string;
+  toId: string;
+  label?: string;
+  detail?: string;
+  validFromFloor?: number;
+  invalidAtFloor?: number;
+  sourceFloor?: number;
+  sourceSwipeId?: number;
+  weight?: number;
+  locked?: boolean;
+}
+
+export interface MemoGraphTimeMark {
+  days?: number;
+  slot?: string;
+  jump?: string;
+  anchor?: string;
+}
+
+export interface MemoGraphFloorDelta {
+  chatId?: string;
+  floorId: number;
+  swipeId?: number;
+  proseHash?: string;
+  extractedAt?: number;
+  status?: "ok" | "stale_mvu" | "stale_edit" | "pending" | "error" | string;
+  timeMark?: MemoGraphTimeMark;
+  upsertEntities?: MemoGraphEntity[];
+  upsertEvents?: MemoGraphEvent[];
+  upsertEdges?: MemoGraphEdge[];
+  invalidateEdgeIds?: Array<{ edgeId: string; invalidAtFloor: number }>;
+  resolveLoopIds?: Array<{ eventId: string; status: "resolved" | "broken" | string; resolvedAtFloor?: number }>;
+}
+
+export interface MemoGraphChapterNode {
+  id?: string;
+  chatId?: string;
+  floorStart: number;
+  floorEnd: number;
+  swipeSignature?: string;
+  title?: string;
+  storyTimeSpan?: string;
+  summary?: string;
+  keyEntityIds?: string[];
+  milestoneEventIds?: string[];
+  netStateChanges?: string[];
+  status?: "ok" | "stale" | string;
+  createdAt?: number;
+}
+
+export type MemoGraphChapterRecord =
+  | MemoGraphChapterNode
+  | { id?: string; chatId?: string; value: MemoGraphChapterNode };
+
+export interface MemoGraphLockedSnapshots {
+  entities?: Record<string, MemoGraphEntity>;
+  events?: Record<string, MemoGraphEvent>;
+  edges?: Record<string, MemoGraphEdge>;
+}
+
+export interface MemoGraphOverrides {
+  floorTimeMarks?: Record<string, MemoGraphTimeMark | null>;
+  entityPatches?: Record<string, Partial<MemoGraphEntity>>;
+  eventPatches?: Record<string, Partial<MemoGraphEvent>>;
+  edgePatches?: Record<string, Partial<MemoGraphEdge>>;
+  lockedSnapshots?: MemoGraphLockedSnapshots;
+  deletedEntityIds?: string[];
+  deletedEventIds?: string[];
+  deletedEdgeIds?: string[];
+  mergedEntities?: Record<string, string>;
+}
+
+export interface MemoGraphRawBundle {
+  deltas: MemoGraphFloorDelta[];
+  chapters: MemoGraphChapterRecord[];
+  overrides?: MemoGraphOverrides | { chatId?: string; value?: MemoGraphOverrides } | null;
+}
+
+export interface ProjectMemoGraphParams {
+  bundle: MemoGraphRawBundle;
+  /** Optional map of active swipe index per floor (from `stContext.chat[floor].swipe_id ?? 0`). */
+  activeSwipes?: Map<number, number> | null;
+  beforeFloor: number;
+  recentLower: string;
+  needChronicle: boolean;
+  maxChronicleChars: number;
+  maxLedgerChars: number;
+}
+
+const MEMOGRAPH_DB_NAME = "memograph-v1";
+const MEMOGRAPH_IDB_TIMEOUT_MS = 1_500;
+
+const MEMOGRAPH_ENTITY_KIND_LABELS: Record<string, string> = {
+  character: "角色",
+  faction: "势力",
+  location: "地点",
+  item: "物品",
+  concept: "概念",
+};
+
+const MEMOGRAPH_EPISTEMIC_LABELS: Record<string, string> = {
+  UNAWARE_OF: "不知情",
+  MISBELIEVES: "误以为",
+  CONCEALS: "隐瞒",
+  KNOWS: "已知",
+};
+
+const MEMOGRAPH_EPISTEMIC_PRIORITY: Record<string, number> = {
+  UNAWARE_OF: 0,
+  MISBELIEVES: 0,
+  CONCEALS: 0,
+  KNOWS: 1,
+};
+
+const MEMOGRAPH_MODALITY_LABELS: Record<string, string> = {
+  PLAN: "计划",
+  BELIEF: "认知/信念",
+  CLAIM: "宣称",
+  FACT: "关键事实",
+};
+
+function unwrapMemoGraphOverrides(
+  raw: MemoGraphRawBundle["overrides"]
+): MemoGraphOverrides | null {
+  if (!isPlainObject(raw)) return null;
+  if (isPlainObject(raw.value)) return raw.value as MemoGraphOverrides;
+  return raw as MemoGraphOverrides;
+}
+
+function unwrapMemoGraphChapter(raw: MemoGraphChapterRecord): MemoGraphChapterNode | null {
+  if (!isPlainObject(raw)) return null;
+  const node = (isPlainObject(raw.value) ? raw.value : raw) as Record<string, unknown>;
+  if (typeof node.floorStart !== "number" || typeof node.floorEnd !== "number") return null;
+  return node as unknown as MemoGraphChapterNode;
+}
+
+/**
+ * Exact 64-bit FNV-1a swipeSignature matching MemoGraph `src/core/hash.ts` (`hashJson(paths)`).
+ * `{"floorId":...,"swipeId":...}` keys are already in canonical alphabetical order.
+ */
+export function computeMemoGraphSwipeSignature(
+  activeSwipes: ReadonlyMap<number, number>,
+  floorStart: number,
+  floorEnd: number
+): string {
+  const paths: Array<{ floorId: number; swipeId: number }> = [];
+  for (let f = floorStart; f <= floorEnd; f++) {
+    if (activeSwipes.has(f)) {
+      paths.push({ floorId: f, swipeId: activeSwipes.get(f)! });
+    }
+  }
+  const bytes = new TextEncoder().encode(JSON.stringify(paths));
+  let hash = 0xcbf29ce484222325n;
+  for (const byte of bytes) {
+    hash = BigInt.asUintN(64, (hash ^ BigInt(byte)) * 0x100000001b3n);
+  }
+  return hash.toString(16).padStart(16, "0");
+}
+
+/**
+ * Resolves the live MemoGraph IndexedDB `chatId` (`${account}::${characterKey}::${chat}`).
+ * - Returns "" immediately if MemoGraph is not detected (zero IDB overhead for non-users).
+ * - Preserves multi-account handle prefix from `chatMetadata.memograph.chatId` when ST 1.19.1 omits `currentUser.handle` on `getContext()`,
+ *   while ALWAYS binding the live chat name so opening a branch NEVER cross-reads the parent chat and imported backups work immediately.
+ */
+export function resolveMemoGraphChatId(
+  stContext: Record<string, any> | null | undefined,
+  topWindow?: Record<string, any> | null
+): string {
+  if (!stContext || typeof stContext !== "object") return "";
+  const mgMeta = isPlainObject(stContext.chatMetadata?.memograph)
+    ? (stContext.chatMetadata.memograph as Record<string, unknown>)
+    : null;
+  const metaChatId = typeof mgMeta?.chatId === "string" ? mgMeta.chatId.trim() : "";
+  const isInstalled =
+    typeof topWindow?.memographGenerateInterceptor === "function" ||
+    isPlainObject(stContext.extensionSettings?.memograph) ||
+    Boolean(metaChatId);
+  if (!isInstalled) return "";
+
+  const chars = Array.isArray(stContext.characters) ? stContext.characters : null;
+  const rawCharId = stContext.characterId;
+  const charIdx =
+    rawCharId !== null && rawCharId !== undefined && rawCharId !== "" ? Number(rawCharId) : -1;
+  const activeChar = chars && Number.isInteger(charIdx) && charIdx >= 0 ? chars[charIdx] : null;
+
+  const chatRaw =
+    (typeof stContext.getCurrentChatId === "function" ? stContext.getCurrentChatId() : undefined) ??
+    stContext.chatId ??
+    activeChar?.chat;
+  const chat = typeof chatRaw === "string" ? chatRaw.trim() : "";
+
+  const groupId = typeof stContext.groupId === "string" ? stContext.groupId.trim() : "";
+  const characterKey = groupId
+    ? `group:${groupId}`
+    : typeof activeChar?.avatar === "string" && activeChar.avatar.trim()
+      ? activeChar.avatar.trim()
+      : stContext.characterId != null
+        ? String(stContext.characterId)
+        : "";
+
+  const metaParts = metaChatId.includes("::") ? metaChatId.split("::") : [];
+  const metaAccount = metaParts.length >= 3 && metaParts[0].trim() ? metaParts[0].trim() : "";
+  const metaCharKey = metaParts.length >= 3 && metaParts[1].trim() ? metaParts[1].trim() : "";
+  const metaTailChat = metaParts.length >= 3 ? metaParts.slice(2).join("::").trim() : "";
+
+  const ctxHandle =
+    typeof stContext.currentUser?.handle === "string" ? stContext.currentUser.handle.trim() : "";
+  const userDir =
+    typeof stContext.userDirectory === "string" ? stContext.userDirectory.trim() : "";
+  const account = ctxHandle || metaAccount || userDir || "default";
+
+  if (chat && characterKey) {
+    return `${account}::${characterKey}::${chat}`;
+  }
+  if (chat) {
+    if (metaCharKey) return `${account}::${metaCharKey}::${chat}`;
+    if (metaChatId && (!metaTailChat || metaTailChat === chat)) return metaChatId;
+    if (metaChatId && metaTailChat !== chat) return "";
+    return `${account}::chat::${chat}`;
+  }
+  return metaChatId;
+}
+
+function buildActiveSwipeMap(stContext: Record<string, any> | null | undefined): Map<number, number> | null {
+  const chat = stContext?.chat;
+  if (!Array.isArray(chat) || chat.length === 0) return null;
+  const map = new Map<number, number>();
+  for (let i = 0; i < chat.length; i++) {
+    const msg = chat[i];
+    const sw = typeof msg?.swipe_id === "number" && Number.isFinite(msg.swipe_id) ? msg.swipe_id : 0;
+    map.set(i, sw);
+  }
+  return map;
+}
+
+/**
+ * Pure projection + budget formatter for MemoGraph `deltas` / `chapters` / `overrides`.
+ * Mirrors MemoGraph's active-swipe ledger replay without writing or mutating any external store.
+ */
+export function projectAndFormatMemoGraph(params: ProjectMemoGraphParams): {
+  chronicleText: string;
+  ledgerText: string;
+  replacesEarlySummaries: boolean;
+} {
+  const { bundle, activeSwipes, beforeFloor, recentLower, needChronicle, maxChronicleChars, maxLedgerChars } = params;
+  const rawDeltas = Array.isArray(bundle?.deltas) ? bundle.deltas : [];
+  const rawChapters = Array.isArray(bundle?.chapters) ? bundle.chapters : [];
+  const overrides = unwrapMemoGraphOverrides(bundle?.overrides);
+
+  // 1) Deduplicate per (floorId, swipeId) on active swipe path first so a newer stale_edit supersedes an older ok record
+  const deduped = new Map<string, MemoGraphFloorDelta>();
+  for (const d of rawDeltas) {
+    if (!isPlainObject(d) || typeof d.floorId !== "number" || !Number.isFinite(d.floorId)) continue;
+    const sw = typeof d.swipeId === "number" && Number.isFinite(d.swipeId) ? d.swipeId : 0;
+    if (activeSwipes) {
+      if (!activeSwipes.has(d.floorId)) continue;
+      if (activeSwipes.get(d.floorId) !== sw) continue;
+    }
+    const key = `${d.floorId}:${sw}`;
+    const prev = deduped.get(key);
+    const nextTs = typeof d.extractedAt === "number" ? d.extractedAt : 0;
+    const prevTs = typeof prev?.extractedAt === "number" ? prev.extractedAt : -1;
+    if (!prev || nextTs >= prevTs) {
+      deduped.set(key, d);
+    }
+  }
+  const sortedDeltas = Array.from(deduped.values()).sort((a, b) => a.floorId - b.floorId);
+
+  // 2) Replay deltas in chronological floor order + cumulative timeline replay (matching MemoGraph `replayTimeline`)
+  const entities = new Map<string, MemoGraphEntity>();
+  const events = new Map<string, MemoGraphEvent>();
+  const edges = new Map<string, MemoGraphEdge>();
+  const blockedFloors = new Set<number>();
+  const floorTimeMarks = isPlainObject(overrides?.floorTimeMarks)
+    ? (overrides!.floorTimeMarks as Record<string, MemoGraphTimeMark | null>)
+    : null;
+
+  let timelineActive = false;
+  let timelinePhase = 1;
+  let timelineDay = 1;
+  let timelineSlot = "";
+  let timelineAnchor = "";
+  let timelineLastFloor = 0;
+
+  for (const delta of sortedDeltas) {
+    if (delta.status === "stale_edit" || delta.proseHash === "") {
+      blockedFloors.add(delta.floorId);
+      continue;
+    }
+    if (delta.status === "error" || delta.status === "pending") continue;
+
+    // Cumulative timeline replay (supports `overrides.floorTimeMarks[key] === null` clearing via hasOwnProperty)
+    const deltaSw = typeof delta.swipeId === "number" && Number.isFinite(delta.swipeId) ? delta.swipeId : 0;
+    const tmKey = `${delta.floorId}:${deltaSw}`;
+    const hasTmOverride = Boolean(
+      floorTimeMarks && Object.prototype.hasOwnProperty.call(floorTimeMarks, tmKey)
+    );
+    const rawMark = hasTmOverride ? floorTimeMarks![tmKey] : delta.timeMark;
+    if (isPlainObject(rawMark)) {
+      const jump = typeof rawMark.jump === "string" ? cleanInline(rawMark.jump, 40) : "";
+      const days =
+        !jump && typeof rawMark.days === "number" && Number.isInteger(rawMark.days) && rawMark.days >= 1
+          ? rawMark.days
+          : 0;
+      const slot = typeof rawMark.slot === "string" ? cleanInline(rawMark.slot, 20) : "";
+      const anchor = typeof rawMark.anchor === "string" ? cleanInline(rawMark.anchor, 80) : "";
+      if (jump || days || slot || anchor) {
+        timelineActive = true;
+        timelineLastFloor = delta.floorId;
+        if (jump) {
+          timelinePhase += 1;
+          timelineDay = 1;
+          timelineSlot = slot;
+        } else if (days >= 1) {
+          timelineDay += days;
+          timelineSlot = slot;
+        } else if (slot) {
+          timelineSlot = slot;
+        }
+        if (anchor) timelineAnchor = anchor;
+      }
+    }
+
+    if (Array.isArray(delta.upsertEntities)) {
+      for (const rawEnt of delta.upsertEntities) {
+        if (!isPlainObject(rawEnt) || typeof rawEnt.id !== "string" || !rawEnt.id.trim()) continue;
+        const id = rawEnt.id.trim();
+        const prev = entities.get(id);
+        const aliasSet = new Set<string>([
+          ...(Array.isArray(prev?.aliases) ? prev!.aliases : []),
+          ...(Array.isArray(rawEnt.aliases) ? rawEnt.aliases : []),
+        ]);
+        const name = cleanInline(rawEnt.name ?? prev?.name, 50);
+        if (!name) continue;
+        aliasSet.delete(name);
+        entities.set(id, {
+          id,
+          name,
+          kind: cleanInline(rawEnt.kind ?? prev?.kind, 24) || "concept",
+          aliases: Array.from(aliasSet).map((a) => cleanInline(a, 40)).filter(Boolean),
+          summary: cleanInline(rawEnt.summary || prev?.summary, 140),
+          firstFloor:
+            typeof prev?.firstFloor === "number" && typeof rawEnt.firstFloor === "number"
+              ? Math.min(prev.firstFloor, rawEnt.firstFloor)
+              : (rawEnt.firstFloor ?? prev?.firstFloor ?? delta.floorId),
+          lastFloor:
+            typeof prev?.lastFloor === "number" && typeof rawEnt.lastFloor === "number"
+              ? Math.max(prev.lastFloor, rawEnt.lastFloor)
+              : (rawEnt.lastFloor ?? prev?.lastFloor ?? delta.floorId),
+          locked: typeof rawEnt.locked === "boolean" ? rawEnt.locked : prev?.locked,
+        });
+      }
+    }
+
+    if (Array.isArray(delta.upsertEvents)) {
+      for (const rawEv of delta.upsertEvents) {
+        if (!isPlainObject(rawEv) || typeof rawEv.id !== "string" || !rawEv.id.trim()) continue;
+        const id = rawEv.id.trim();
+        const atom = cleanInline(rawEv.atom, 180);
+        if (!atom) continue;
+        events.set(id, {
+          ...rawEv,
+          id,
+          floorId: typeof rawEv.floorId === "number" ? rawEv.floorId : delta.floorId,
+          atom,
+          actorIds: Array.isArray(rawEv.actorIds) ? rawEv.actorIds.filter((x) => typeof x === "string") : [],
+          targetIds: Array.isArray(rawEv.targetIds) ? rawEv.targetIds.filter((x) => typeof x === "string") : [],
+          openLoop: isPlainObject(rawEv.openLoop) ? { ...rawEv.openLoop } : undefined,
+        });
+      }
+    }
+
+    if (Array.isArray(delta.upsertEdges)) {
+      for (const rawEdge of delta.upsertEdges) {
+        if (
+          !isPlainObject(rawEdge) ||
+          typeof rawEdge.id !== "string" ||
+          !rawEdge.id.trim() ||
+          typeof rawEdge.fromId !== "string" ||
+          typeof rawEdge.toId !== "string"
+        ) {
+          continue;
+        }
+        const id = rawEdge.id.trim();
+        edges.set(id, {
+          ...rawEdge,
+          id,
+          fromId: rawEdge.fromId.trim(),
+          toId: rawEdge.toId.trim(),
+          sourceFloor: typeof rawEdge.sourceFloor === "number" ? rawEdge.sourceFloor : delta.floorId,
+        });
+      }
+    }
+
+    if (Array.isArray(delta.invalidateEdgeIds)) {
+      for (const inv of delta.invalidateEdgeIds) {
+        if (!isPlainObject(inv) || typeof inv.edgeId !== "string") continue;
+        const target = edges.get(inv.edgeId);
+        if (target) {
+          target.invalidAtFloor =
+            typeof inv.invalidAtFloor === "number" ? inv.invalidAtFloor : delta.floorId;
+        }
+      }
+    }
+
+    if (Array.isArray(delta.resolveLoopIds)) {
+      for (const res of delta.resolveLoopIds) {
+        if (!isPlainObject(res) || typeof res.eventId !== "string") continue;
+        const ev = events.get(res.eventId);
+        if (ev?.openLoop) {
+          ev.openLoop = {
+            ...ev.openLoop,
+            status: res.status || "resolved",
+            resolvedAtFloor:
+              typeof res.resolvedAtFloor === "number" ? res.resolvedAtFloor : delta.floorId,
+          };
+        }
+      }
+    }
+  }
+
+  const latestTimeMark = timelineActive
+    ? {
+        floorId: timelineLastFloor,
+        text: [
+          `${timelinePhase > 1 ? `阶段${timelinePhase}·` : ""}第${timelineDay}天${timelineSlot ? `·${timelineSlot}` : ""}`,
+          timelineAnchor ? `锚点:${timelineAnchor}` : "",
+        ]
+          .filter(Boolean)
+          .join("｜"),
+      }
+    : null;
+
+  // 3) Apply manual overrides in MemoGraph `ledger.ts` order:
+  //    patches (locking original id) -> lockedSnapshots -> mergedEntities -> deletedIds
+  if (isPlainObject(overrides?.entityPatches)) {
+    for (const [id, patch] of Object.entries(overrides!.entityPatches)) {
+      if (!isPlainObject(patch)) continue;
+      const target = entities.get(id);
+      if (target) entities.set(id, { ...target, ...patch, id: target.id });
+    }
+  }
+  if (isPlainObject(overrides?.eventPatches)) {
+    for (const [id, patch] of Object.entries(overrides!.eventPatches)) {
+      if (!isPlainObject(patch)) continue;
+      const target = events.get(id);
+      if (target) events.set(id, { ...target, ...patch, id: target.id });
+    }
+  }
+  if (isPlainObject(overrides?.edgePatches)) {
+    for (const [id, patch] of Object.entries(overrides!.edgePatches)) {
+      if (!isPlainObject(patch)) continue;
+      const target = edges.get(id);
+      if (target) edges.set(id, { ...target, ...patch, id: target.id });
+    }
+  }
+
+  // Lightweight restoration of user-locked node snapshots (skipping blocked/stale_edit or inactive-swipe floors)
+  const lockedSnaps = isPlainObject(overrides?.lockedSnapshots) ? overrides!.lockedSnapshots : null;
+  const floorAlive = (floor: number | undefined, swipe?: number): boolean => {
+    if (typeof floor !== "number" || !Number.isFinite(floor)) return true;
+    if (blockedFloors.has(floor)) return false;
+    if (!activeSwipes) return true;
+    if (!activeSwipes.has(floor)) return false;
+    return swipe === undefined || activeSwipes.get(floor) === swipe;
+  };
+  if (lockedSnaps && isPlainObject(lockedSnaps.entities)) {
+    for (const rawSnap of Object.values(lockedSnaps.entities)) {
+      if (!isPlainObject(rawSnap)) continue;
+      const snap = rawSnap as unknown as MemoGraphEntity;
+      if (typeof snap.id !== "string" || !snap.id.trim() || typeof snap.name !== "string") continue;
+      if (!floorAlive(snap.firstFloor) || !floorAlive(snap.lastFloor)) continue;
+      entities.set(snap.id, { ...snap, locked: true });
+    }
+  }
+  if (lockedSnaps && isPlainObject(lockedSnaps.events)) {
+    for (const rawSnap of Object.values(lockedSnaps.events)) {
+      if (!isPlainObject(rawSnap)) continue;
+      const snap = rawSnap as unknown as MemoGraphEvent;
+      if (typeof snap.id !== "string" || !snap.id.trim() || typeof snap.atom !== "string") continue;
+      if (!floorAlive(snap.floorId, snap.swipeId)) continue;
+      events.set(snap.id, { ...snap, locked: true });
+    }
+  }
+  if (lockedSnaps && isPlainObject(lockedSnaps.edges)) {
+    for (const rawSnap of Object.values(lockedSnaps.edges)) {
+      if (!isPlainObject(rawSnap)) continue;
+      const snap = rawSnap as unknown as MemoGraphEdge;
+      if (typeof snap.id !== "string" || !snap.id.trim() || typeof snap.fromId !== "string" || typeof snap.toId !== "string") continue;
+      if (!floorAlive(snap.sourceFloor, snap.sourceSwipeId)) continue;
+      edges.set(snap.id, { ...snap, locked: true });
+    }
+  }
+
+  const mergedMap = isPlainObject(overrides?.mergedEntities)
+    ? (overrides!.mergedEntities as Record<string, string>)
+    : {};
+  const resolveEntityId = (rawId: string): string => {
+    let curr = rawId;
+    const seen = new Set<string>();
+    while (mergedMap[curr] && typeof mergedMap[curr] === "string" && !seen.has(curr)) {
+      seen.add(curr);
+      curr = mergedMap[curr];
+    }
+    return curr;
+  };
+
+  for (const [srcId, dstRaw] of Object.entries(mergedMap)) {
+    if (typeof dstRaw !== "string" || !dstRaw.trim()) continue;
+    const canonId = resolveEntityId(dstRaw.trim());
+    if (srcId === canonId) continue;
+    const srcEnt = entities.get(srcId);
+    if (!srcEnt) continue;
+    const dstEnt = entities.get(canonId);
+    if (dstEnt) {
+      const aliasSet = new Set<string>([
+        ...(dstEnt.aliases || []),
+        srcEnt.name,
+        ...(srcEnt.aliases || []),
+      ]);
+      aliasSet.delete(dstEnt.name);
+      dstEnt.aliases = Array.from(aliasSet).filter(Boolean);
+      if (!dstEnt.summary && srcEnt.summary) dstEnt.summary = srcEnt.summary;
+      if (typeof srcEnt.firstFloor === "number") {
+        dstEnt.firstFloor =
+          typeof dstEnt.firstFloor === "number"
+            ? Math.min(dstEnt.firstFloor, srcEnt.firstFloor)
+            : srcEnt.firstFloor;
+      }
+      if (typeof srcEnt.lastFloor === "number") {
+        dstEnt.lastFloor =
+          typeof dstEnt.lastFloor === "number"
+            ? Math.max(dstEnt.lastFloor, srcEnt.lastFloor)
+            : srcEnt.lastFloor;
+      }
+      entities.delete(srcId);
+    } else {
+      entities.set(canonId, { ...srcEnt, id: canonId });
+      entities.delete(srcId);
+    }
+  }
+
+  const deletedEntitySet = new Set<string>(
+    Array.isArray(overrides?.deletedEntityIds)
+      ? overrides!.deletedEntityIds.map((id) => String(id))
+      : []
+  );
+  const deletedEventSet = new Set<string>(
+    Array.isArray(overrides?.deletedEventIds)
+      ? overrides!.deletedEventIds.map((id) => String(id))
+      : []
+  );
+  const deletedEdgeSet = new Set<string>(
+    Array.isArray(overrides?.deletedEdgeIds)
+      ? overrides!.deletedEdgeIds.map((id) => String(id))
+      : []
+  );
+
+  for (const id of deletedEntitySet) {
+    entities.delete(id);
+    entities.delete(resolveEntityId(id));
+  }
+  for (const id of deletedEventSet) events.delete(id);
+  for (const id of deletedEdgeSet) edges.delete(id);
+
+  // Remap IDs across events & edges after entity merges
+  for (const ev of events.values()) {
+    if (Array.isArray(ev.actorIds)) {
+      ev.actorIds = ev.actorIds.map(resolveEntityId);
+    }
+    if (Array.isArray(ev.targetIds)) {
+      ev.targetIds = ev.targetIds.map(resolveEntityId);
+    }
+  }
+  for (const [edgeId, edge] of Array.from(edges.entries())) {
+    const mappedFrom = resolveEntityId(edge.fromId);
+    const mappedTo = resolveEntityId(edge.toId);
+    if (
+      deletedEntitySet.has(edge.fromId) ||
+      deletedEntitySet.has(mappedFrom) ||
+      deletedEventSet.has(edge.fromId) ||
+      deletedEntitySet.has(edge.toId) ||
+      deletedEntitySet.has(mappedTo) ||
+      deletedEventSet.has(edge.toId)
+    ) {
+      edges.delete(edgeId);
+      continue;
+    }
+    edge.fromId = mappedFrom;
+    edge.toId = mappedTo;
+  }
+
+  // 4) Format Chronicle (strictly `< beforeFloor`, validating `swipeSignature` & `blockedFloors`)
+  let chronicleText = "";
+  let replacesEarlySummaries = false;
+
+  if (needChronicle && beforeFloor > 0) {
+    const validChapters = rawChapters
+      .map(unwrapMemoGraphChapter)
+      .filter((c): c is MemoGraphChapterNode => {
+        if (!c) return false;
+        if (c.status === "stale") return false;
+        if (c.floorStart < 0 || c.floorEnd < c.floorStart || c.floorEnd >= beforeFloor) return false;
+        for (let f = c.floorStart; f <= c.floorEnd; f++) {
+          if (blockedFloors.has(f)) return false;
+        }
+        if (activeSwipes) {
+          if (!activeSwipes.has(c.floorStart) || !activeSwipes.has(c.floorEnd)) return false;
+          if (typeof c.swipeSignature === "string" && c.swipeSignature.trim()) {
+            const liveSig = computeMemoGraphSwipeSignature(activeSwipes, c.floorStart, c.floorEnd);
+            if (liveSig !== c.swipeSignature.trim()) return false;
+          }
+        }
+        return Boolean(cleanInline(c.summary, 20) || cleanInline(c.title, 20));
+      })
+      .sort((a, b) => a.floorStart - b.floorStart || a.floorEnd - b.floorEnd);
+
+    if (validChapters.length > 0) {
+      const coveredFloors = new Set<number>();
+      const chapterLines: string[] = [];
+      for (const c of validChapters) {
+        for (let f = Math.max(0, c.floorStart); f <= Math.min(beforeFloor - 1, c.floorEnd); f++) {
+          coveredFloors.add(f);
+        }
+        const span = cleanInline(c.storyTimeSpan, 40);
+        const title = cleanInline(c.title, 60);
+        const summary = cleanInline(c.summary, 420);
+        const changes = Array.isArray(c.netStateChanges)
+          ? c.netStateChanges
+              .map((s) => cleanInline(s, 70))
+              .filter(Boolean)
+              .slice(0, 4)
+              .join("；")
+          : "";
+        const tag = `[F${c.floorStart}-F${c.floorEnd}${span ? `｜${span}` : ""}]`;
+        const body = [title, summary].filter(Boolean).join("：");
+        const suffix = changes ? `（状态变化：${changes}）` : "";
+        if (body) chapterLines.push(`- ${tag} ${body}${suffix}`);
+      }
+      if (chapterLines.length > 0) {
+        chronicleText = clipHeadTail(chapterLines.join("\n"), maxChronicleChars);
+        const targetSpan = Math.max(1, beforeFloor - 1);
+        replacesEarlySummaries = beforeFloor >= 4 && coveredFloors.size / targetSpan >= 0.6;
+      }
+    } else {
+      // No compiled chapters yet — synthesize compact factual chronicle from earlier FACT events
+      const earlyFacts = Array.from(events.values())
+        .filter(
+          (ev) =>
+            ev.floorId < beforeFloor &&
+            (ev.modality === "FACT" || !ev.modality) &&
+            (typeof ev.salience !== "number" || ev.salience >= 0.45)
+        )
+        .sort((a, b) => a.floorId - b.floorId);
+
+      if (earlyFacts.length > 0) {
+        const factLines = earlyFacts.map((ev) => `- [F${ev.floorId}] ${cleanInline(ev.atom, 160)}`);
+        chronicleText = clipHeadTail(factLines.join("\n"), maxChronicleChars);
+        replacesEarlySummaries = false;
+      }
+    }
+  }
+
+  // 5) Format Structured Ledger (openLoops, epistemic edges, entities, plans) within maxLedgerChars
+  if (maxLedgerChars < 120) {
+    return { chronicleText, ledgerText: "", replacesEarlySummaries };
+  }
+
+  const isEntMentioned = (ent: MemoGraphEntity | undefined): boolean => {
+    if (!ent || !recentLower) return false;
+    if (isMentioned(ent.name, recentLower)) return true;
+    if (Array.isArray(ent.aliases)) {
+      return ent.aliases.some((alias) => isMentioned(alias, recentLower));
+    }
+    return false;
+  };
+
+  const resolveNodeLabel = (id: string): string => {
+    const ent = entities.get(resolveEntityId(id));
+    if (ent?.name) return ent.name;
+    const ev = events.get(id);
+    if (ev?.atom) return cleanInline(ev.atom, 64);
+    // Avoid exposing opaque synthetic IDs if unresolved
+    if (/^(?:ent|evt|edg|loop|node)_[a-z0-9_-]+$/i.test(id)) return "";
+    return cleanInline(id, 48);
+  };
+
+  const isNodeMentioned = (id: string): boolean => {
+    const ent = entities.get(resolveEntityId(id));
+    if (ent) return isEntMentioned(ent);
+    const ev = events.get(id);
+    if (ev) {
+      if (ev.actorIds?.some((aid) => isEntMentioned(entities.get(aid)))) return true;
+      if (ev.targetIds?.some((tid) => isEntMentioned(entities.get(tid)))) return true;
+      return isMentioned(ev.atom.slice(0, 20), recentLower);
+    }
+    return false;
+  };
+
+  const sections: string[] = [];
+  let usedChars = 0;
+
+  const pushSection = (header: string, lines: string[]) => {
+    const cleanLines = lines.map((l) => l.trim()).filter(Boolean);
+    if (cleanLines.length === 0) return;
+    const blockLines = [header];
+    let blockLen = header.length + 1;
+    for (const line of cleanLines) {
+      if (usedChars + blockLen + line.length + 2 > maxLedgerChars) break;
+      blockLines.push(line);
+      blockLen += line.length + 1;
+    }
+    if (blockLines.length > 1) {
+      const joined = blockLines.join("\n");
+      sections.push(joined);
+      usedChars += joined.length + 2;
+    }
+  };
+
+  // 5a) Latest Story Time Anchor
+  if (latestTimeMark) {
+    pushSection("▸ 故事时间锚点（MemoGraph）", [
+      `- 当前时间坐标（F${latestTimeMark.floorId}）：${latestTimeMark.text}`,
+    ]);
+  }
+
+  // 5b) Unresolved Open Loops (foreshadowing / hooks with triggerCondition)
+  const openLoopEventIds = new Set<string>();
+  const openLoopRows: Array<{ line: string; mentioned: boolean; salience: number; floor: number }> = [];
+  for (const ev of events.values()) {
+    if (!ev.openLoop || ev.openLoop.status !== "open") continue;
+    openLoopEventIds.add(ev.id);
+    const desc = cleanInline(ev.openLoop.description || ev.atom, 140);
+    if (!desc) continue;
+    const trigger = cleanInline(ev.openLoop.triggerCondition, 100);
+    const mentioned =
+      isNodeMentioned(ev.id) ||
+      isMentioned(desc.slice(0, 24), recentLower) ||
+      (trigger ? isMentioned(trigger.slice(0, 24), recentLower) : false);
+    const line = `- [F${ev.floorId}] ${desc}${trigger ? `（触发条件：${trigger}）` : ""}`;
+    openLoopRows.push({
+      line,
+      mentioned,
+      salience: typeof ev.salience === "number" ? ev.salience : 0.5,
+      floor: ev.floorId,
+    });
+  }
+  openLoopRows.sort(
+    (a, b) => Number(b.mentioned) - Number(a.mentioned) || b.salience - a.salience || b.floor - a.floor
+  );
+  pushSection(
+    "▸ 未决伏笔与待触发悬念（MemoGraph）",
+    openLoopRows.slice(0, 14).map((r) => r.line)
+  );
+
+  // 5c) Active Epistemic Edges (KNOWS / UNAWARE_OF / MISBELIEVES / CONCEALS)
+  const epistemicRows: Array<{ line: string; tier: number; mentioned: boolean; weight: number; floor: number }> = [];
+  for (const edge of edges.values()) {
+    if (edge.invalidAtFloor !== undefined && edge.invalidAtFloor !== null) continue;
+    const kindLabel = MEMOGRAPH_EPISTEMIC_LABELS[edge.kind];
+    if (!kindLabel) continue;
+    const fromLabel = resolveNodeLabel(edge.fromId);
+    const toLabel = resolveNodeLabel(edge.toId);
+    if (!fromLabel || !toLabel) continue;
+    const detail = cleanInline(edge.detail || edge.label, 120);
+    const extraDetail =
+      detail && detail !== kindLabel && detail !== toLabel && detail !== edge.kind ? `：${detail}` : "";
+    const mentioned = isNodeMentioned(edge.fromId) || isNodeMentioned(edge.toId);
+    epistemicRows.push({
+      line: `- ${fromLabel} [${kindLabel}] ${toLabel}${extraDetail}`,
+      tier: MEMOGRAPH_EPISTEMIC_PRIORITY[edge.kind] ?? 1,
+      mentioned,
+      weight: typeof edge.weight === "number" ? edge.weight : 0.5,
+      floor: typeof edge.sourceFloor === "number" ? edge.sourceFloor : 0,
+    });
+  }
+  epistemicRows.sort(
+    (a, b) =>
+      a.tier - b.tier ||
+      Number(b.mentioned) - Number(a.mentioned) ||
+      b.weight - a.weight ||
+      b.floor - a.floor
+  );
+  pushSection(
+    "▸ 角色认知差与隐瞒关系（严守已知/未知信息边界）",
+    epistemicRows.slice(0, 18).map((r) => r.line)
+  );
+
+  // 5d) Active Canonical Entities + STATE / CONTRADICTS edges
+  const stateByEntity = new Map<string, string[]>();
+  for (const edge of edges.values()) {
+    if (edge.invalidAtFloor !== undefined && edge.invalidAtFloor !== null) continue;
+    if (edge.kind !== "STATE" && edge.kind !== "CONTRADICTS") continue;
+    const toLabel = resolveNodeLabel(edge.toId);
+    const rel = cleanInline(edge.detail || edge.label, 64);
+    const tag = edge.kind === "CONTRADICTS" ? `冲突:${rel || toLabel}` : [rel, toLabel].filter(Boolean).join("→");
+    if (!tag) continue;
+    const arr = stateByEntity.get(edge.fromId) || [];
+    if (arr.length < 3 && !arr.includes(tag)) arr.push(tag);
+    stateByEntity.set(edge.fromId, arr);
+  }
+
+  const entityRows: Array<{ line: string; mentioned: boolean; kindRank: number; lastFloor: number }> = [];
+  for (const ent of entities.values()) {
+    const summary = cleanInline(ent.summary, 110);
+    const states = stateByEntity.get(ent.id) || [];
+    if (!summary && states.length === 0) continue;
+    const kindLabel = MEMOGRAPH_ENTITY_KIND_LABELS[ent.kind || ""] || "";
+    const aliases =
+      Array.isArray(ent.aliases) && ent.aliases.length > 0
+        ? `（别名：${ent.aliases.slice(0, 3).join("/")}）`
+        : "";
+    const bodyParts = [summary, states.length > 0 ? `状态=${states.join("；")}` : ""].filter(Boolean);
+    const head = `${ent.name}${kindLabel ? `[${kindLabel}]` : ""}${aliases}`;
+    const kindRank =
+      ent.kind === "character" ? 0 : ent.kind === "faction" ? 1 : ent.kind === "item" || ent.kind === "location" ? 2 : 3;
+    entityRows.push({
+      line: `- ${head}：${bodyParts.join("｜")}`,
+      mentioned: isEntMentioned(ent),
+      kindRank,
+      lastFloor: typeof ent.lastFloor === "number" ? ent.lastFloor : 0,
+    });
+  }
+  entityRows.sort(
+    (a, b) =>
+      Number(b.mentioned) - Number(a.mentioned) || a.kindRank - b.kindRank || b.lastFloor - a.lastFloor
+  );
+  const keptEntities = entityRows.slice(0, 14).map((r) => r.line);
+  if (entityRows.length > 14) {
+    keptEntities.push(`- …另有 ${entityRows.length - 14} 个图谱实体未展开`);
+  }
+  pushSection("▸ 关键实体图谱与当前状态（MemoGraph）", keptEntities);
+
+  // 5e) Plans, Claims, Beliefs & High-Salience Recent Events (if budget remains)
+  if (maxLedgerChars - usedChars >= 180) {
+    const planRows: Array<{ line: string; priority: number; mentioned: boolean; floor: number }> = [];
+    for (const ev of events.values()) {
+      if (openLoopEventIds.has(ev.id)) continue;
+      const mod = ev.modality || "FACT";
+      const isPlanOrStance = mod === "PLAN" || mod === "BELIEF" || mod === "CLAIM";
+      const isHighSalienceFact =
+        mod === "FACT" && typeof ev.salience === "number" && ev.salience >= 0.75 && ev.floorId >= Math.max(0, beforeFloor - 8);
+      if (!isPlanOrStance && !isHighSalienceFact) continue;
+      const modLabel = MEMOGRAPH_MODALITY_LABELS[mod] || mod;
+      const actors = (ev.actorIds || [])
+        .map((id) => entities.get(id)?.name || "")
+        .filter(Boolean)
+        .slice(0, 3)
+        .join("、");
+      const line = `- [F${ev.floorId}｜${modLabel}${actors ? `｜${actors}` : ""}] ${cleanInline(ev.atom, 130)}`;
+      planRows.push({
+        line,
+        priority: mod === "PLAN" ? 0 : isPlanOrStance ? 1 : 2,
+        mentioned: isNodeMentioned(ev.id),
+        floor: ev.floorId,
+      });
+    }
+    planRows.sort(
+      (a, b) =>
+        a.priority - b.priority || Number(b.mentioned) - Number(a.mentioned) || b.floor - a.floor
+    );
+    pushSection(
+      "▸ 人物计划与高显著度事件（MemoGraph）",
+      planRows.slice(0, 10).map((r) => r.line)
+    );
+  }
+
+  return {
+    chronicleText: chronicleText.trim(),
+    ledgerText: sections.join("\n\n").slice(0, maxLedgerChars).trim(),
+    replacesEarlySummaries,
+  };
+}
+
+function idbRequestToPromise<T>(req: IDBRequest<T>): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => reject(req.error || new Error("IndexedDB request failed"));
+  });
+}
+
+function readStoreByChatId<T>(
+  tx: IDBTransaction,
+  storeName: string,
+  chatId: string
+): Promise<T[]> {
+  return new Promise<T[]>((resolve) => {
+    try {
+      const store = tx.objectStore(storeName);
+      if (store.indexNames && typeof store.indexNames.contains === "function" && store.indexNames.contains("chatId")) {
+        idbRequestToPromise(store.index("chatId").getAll(chatId))
+          .then((rows) => resolve(Array.isArray(rows) ? (rows as T[]) : []))
+          .catch(() => resolve([]));
+        return;
+      }
+      idbRequestToPromise(store.getAll())
+        .then((rows) => {
+          if (!Array.isArray(rows)) return resolve([]);
+          resolve(
+            rows.filter((r: any) => r && (r.chatId === chatId || r.value?.chatId === chatId)) as T[]
+          );
+        })
+        .catch(() => resolve([]));
+    } catch {
+      resolve([]);
+    }
+  });
+}
+
+/**
+ * Zero-side-effect read-only reader for MemoGraph's `memograph-v1` IndexedDB.
+ * - Pre-checks `indexedDB.databases()` when available so non-users never even trigger `open()`.
+ * - Aborts `onupgradeneeded` immediately if `oldVersion === 0` so an empty DB is NEVER created.
+ * - Always closes the DB handle in `finally` and attaches `onversionchange` so MemoGraph upgrades are never blocked.
+ */
+async function readMemoGraphFromIndexedDB(
+  chatId: string,
+  idbFactory: IDBFactory | null | undefined
+): Promise<MemoGraphRawBundle | null> {
+  if (!chatId || !idbFactory || typeof idbFactory.open !== "function") return null;
+
+  // Pre-check database existence when browser supports `indexedDB.databases()`
+  if (typeof idbFactory.databases === "function") {
+    try {
+      const dbs = await idbFactory.databases();
+      if (Array.isArray(dbs) && !dbs.some((d) => d && d.name === MEMOGRAPH_DB_NAME)) {
+        return null;
+      }
+    } catch {
+      // Some WebViews restrict `databases()`; fall through to safe open + onupgradeneeded abort guard
+    }
+  }
+
+  let db: IDBDatabase | null = null;
+  let timer: ReturnType<typeof setTimeout> | null = null;
+
+  try {
+    db = await new Promise<IDBDatabase | null>((resolve) => {
+      let settled = false;
+      const done = (val: IDBDatabase | null) => {
+        if (settled) return;
+        settled = true;
+        if (timer) {
+          clearTimeout(timer);
+          timer = null;
+        }
+        resolve(val);
+      };
+
+      timer = setTimeout(() => done(null), MEMOGRAPH_IDB_TIMEOUT_MS);
+
+      let req: IDBOpenDBRequest;
+      try {
+        // Open WITHOUT version number: opens existing DB at its current schema version
+        req = idbFactory.open(MEMOGRAPH_DB_NAME);
+      } catch {
+        done(null);
+        return;
+      }
+
+      req.onupgradeneeded = (ev: IDBVersionChangeEvent) => {
+        // DB did not exist yet (oldVersion === 0) — abort immediately so NDE NEVER creates a phantom DB!
+        if (!ev || ev.oldVersion === 0) {
+          try {
+            req.transaction?.abort();
+          } catch {
+            // ignore
+          }
+          done(null);
+        }
+      };
+      req.onsuccess = () => {
+        if (settled) {
+          try {
+            req.result?.close();
+          } catch {
+            // ignore
+          }
+          return;
+        }
+        done(req.result || null);
+      };
+      req.onerror = () => done(null);
+      req.onblocked = () => done(null);
+    });
+
+    if (!db) return null;
+
+    db.onversionchange = () => {
+      try {
+        db?.close();
+      } catch {
+        // ignore
+      }
+    };
+
+    const hasStore = (name: string) =>
+      Boolean(db?.objectStoreNames && typeof db.objectStoreNames.contains === "function" && db.objectStoreNames.contains(name));
+
+    const storeNames = ["deltas", "chapters", "overrides"].filter(hasStore);
+    if (!storeNames.includes("deltas") && !storeNames.includes("chapters")) {
+      return null;
+    }
+
+    const tx = db.transaction(storeNames, "readonly");
+    const [deltas, chapters, overrides] = await Promise.all([
+      storeNames.includes("deltas")
+        ? readStoreByChatId<MemoGraphFloorDelta>(tx, "deltas", chatId)
+        : Promise.resolve([]),
+      storeNames.includes("chapters")
+        ? readStoreByChatId<MemoGraphChapterRecord>(tx, "chapters", chatId)
+        : Promise.resolve([]),
+      storeNames.includes("overrides")
+        ? idbRequestToPromise(tx.objectStore("overrides").get(chatId)).catch(() => null)
+        : Promise.resolve(null),
+    ]);
+
+    return {
+      deltas,
+      chapters,
+      overrides: (overrides as MemoGraphRawBundle["overrides"]) || null,
+    };
+  } catch {
+    return null;
+  } finally {
+    if (timer) clearTimeout(timer);
+    if (db) {
+      try {
+        db.close();
+      } catch {
+        // ignore
+      }
+    }
+  }
+}
+
+// ============================================================================
 // Bridge C: SillyTavern Native Summarize Fallback
 // ============================================================================
 
@@ -894,7 +1986,45 @@ export async function harvestExternalMemory(
     // ignore BaiBai-Book probe errors
   }
 
-  // 2. Probe AlbusKen/shujuku ACU (`topWindow.AutoCardUpdaterAPI` / `AutoCardUpdaterV2API`)
+  // 2. Probe MemoGraph (live `${account}::${characterKey}::${chat}` resolution, read-only IndexedDB `memograph-v1`)
+  try {
+    const mgChatId = resolveMemoGraphChatId(opts.stContext, topW);
+    if (mgChatId && (!chronicleText || ledgerBudgetLeft >= 300)) {
+      const idbFactory: IDBFactory | null | undefined =
+        opts.indexedDB !== undefined
+          ? opts.indexedDB
+          : (topW?.indexedDB as IDBFactory | undefined) ??
+            (typeof globalThis !== "undefined" ? (globalThis as Record<string, any>).indexedDB : undefined);
+      const bundle = await readMemoGraphFromIndexedDB(mgChatId, idbFactory);
+      if (bundle) {
+        const mgRes = projectAndFormatMemoGraph({
+          bundle,
+          activeSwipes: buildActiveSwipeMap(opts.stContext),
+          beforeFloor,
+          recentLower,
+          needChronicle: !chronicleText && beforeFloor > 0,
+          maxChronicleChars,
+          maxLedgerChars: ledgerBudgetLeft,
+        });
+        let mgContributed = false;
+        if (mgRes.chronicleText && !chronicleText) {
+          chronicleText = mgRes.chronicleText;
+          replacesEarlySummaries = mgRes.replacesEarlySummaries;
+          mgContributed = true;
+        }
+        if (mgRes.ledgerText) {
+          ledgerParts.push(mgRes.ledgerText);
+          ledgerBudgetLeft = Math.max(0, ledgerBudgetLeft - mgRes.ledgerText.length - 4);
+          mgContributed = true;
+        }
+        if (mgContributed) sources.push("MemoGraph");
+      }
+    }
+  } catch {
+    // ignore MemoGraph probe errors
+  }
+
+  // 3. Probe AlbusKen/shujuku ACU (`topWindow.AutoCardUpdaterAPI` / `AutoCardUpdaterV2API`)
   try {
     const acu = topW?.AutoCardUpdaterAPI || topW?.AutoCardUpdaterV2API;
     if (acu && typeof acu === "object" && typeof acu.exportTableAsJson === "function") {
@@ -926,7 +2056,7 @@ export async function harvestExternalMemory(
     // ignore ACU probe errors
   }
 
-  // 3. Fallback to SillyTavern native Summarize (`chatMetadata.extensions.summarize.memory`)
+  // 4. Fallback to SillyTavern native Summarize (`chatMetadata.extensions.summarize.memory`)
   if (!chronicleText) {
     const nativeSum = readNativeSummarize(opts.stContext, maxChronicleChars);
     if (nativeSum) {
