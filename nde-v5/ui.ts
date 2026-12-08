@@ -2933,6 +2933,10 @@ export class NdeV5PanelUI {
       clearTimeout(this.iosFontTimer);
       this.iosFontTimer = null;
     }
+    const pendingFontLink = this.doc.getElementById(IOS_FONT_LINK_ID);
+    if (pendingFontLink && pendingFontLink.getAttribute("data-loaded") !== "1") {
+      pendingFontLink.remove();
+    }
     if (this.toastTimer) {
       clearTimeout(this.toastTimer);
       this.toastTimer = null;
@@ -3293,7 +3297,11 @@ export class NdeV5PanelUI {
     const platform = nav?.platform || "";
     const maxTouchPoints = typeof nav?.maxTouchPoints === "number" ? nav.maxTouchPoints : 0;
     if (!isIOSUserAgent(ua, platform, maxTouchPoints)) return;
-    if (this.doc.getElementById(IOS_FONT_LINK_ID)) return;
+    const prevLink = this.doc.getElementById(IOS_FONT_LINK_ID);
+    if (prevLink) {
+      if (prevLink.getAttribute("data-loaded") === "1") return;
+      prevLink.remove();
+    }
     const head = this.doc.head || this.doc.documentElement;
     if (!head) return;
 
@@ -3315,7 +3323,6 @@ export class NdeV5PanelUI {
       link.id = IOS_FONT_LINK_ID;
       link.rel = "stylesheet";
       link.href = IOS_SERIF_FONT_HREFS[idx];
-      link.media = "print";
       let settled = false;
       const failAndNext = () => {
         if (settled || this.uiDisposed || epoch !== this.iosFontEpoch) return;
@@ -3328,7 +3335,7 @@ export class NdeV5PanelUI {
         if (settled || this.uiDisposed || epoch !== this.iosFontEpoch) return;
         settled = true;
         clearFontTimer();
-        link.media = "all";
+        link.setAttribute("data-loaded", "1");
       };
       link.onerror = failAndNext;
       clearFontTimer();
@@ -3889,7 +3896,10 @@ export class NdeV5PanelUI {
         activeSparks.length > 0
           ? `<div class="nde5-spark-list">${activeSparks
               .map((sp, idx) => {
-                const isPicked = micro.nextD0Action === "pick" && micro.nextD0PickId === sp.id;
+                const isPicked =
+                  !sp.blockedLeak &&
+                  micro.nextD0Action === "pick" &&
+                  micro.nextD0PickId === sp.id;
                 const pickDisabled = this.orch.busyKind === "brain" || this.orch.busyKind === "sync";
                 const statusTag = sp.blockedLeak
                   ? `<span class="nde5-tag-inline nde5-tag-danger">防漏挂起</span>`
@@ -4246,7 +4256,7 @@ export class NdeV5PanelUI {
               return `
             <div class="nde5-spark-card${dim ? " nde5-spark-card-dim" : ""}">
               <div class="nde5-ledger-head">
-                <div class="nde5-row" style="gap:8px;">
+                <div class="nde5-row" style="gap:8px;min-width:0;">
                   <span class="nde5-mono" style="font-size:11.5px;color:var(--nde5-muted);">${esc(sp.id)}</span>
                   ${statusHtml}
                 </div>
