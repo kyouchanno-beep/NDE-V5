@@ -1,3 +1,4 @@
+import { buildContextTokenBreakdown, formatCompactTokenCount } from "./harvester";
 import { parseCustomHeaders, previewResolvedEndpoint } from "./llm";
 import type { NdeV5Orchestrator } from "./orchestrator";
 import { computeDirectivesSig } from "./state";
@@ -227,6 +228,10 @@ function iconCheck(size = 13): string {
   return `<svg width="${size}" height="${size}" viewBox="0 0 24 24" fill="none" aria-hidden="true" style="display:block;flex-shrink:0;"><path d="M5 12.5L9.8 17.2L19 7.5" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg>`;
 }
 
+function iconMeterRefresh(size = 12): string {
+  return `<svg width="${size}" height="${size}" viewBox="0 0 24 24" fill="none" aria-hidden="true" class="nde5-meter-refresh-ico"><path d="M20 12A8 8 0 1 1 17.6 6.3M20 4V9H15" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></svg>`;
+}
+
 function iconPalette(): string {
   return `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" aria-hidden="true" style="flex-shrink:0;"><path d="M12 3a9 9 0 0 0 0 18h1.5a2.2 2.2 0 0 0 1.6-3.7 1.8 1.8 0 0 1 1.3-3h2.1A4.5 4.5 0 0 0 21 9.8 9 9 0 0 0 12 3Z" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/><circle cx="7.5" cy="11.5" r="1" fill="currentColor"/><circle cx="10.5" cy="7.8" r="1" fill="currentColor"/><circle cx="15.2" cy="8.2" r="1" fill="currentColor"/></svg>`;
 }
@@ -294,6 +299,12 @@ const NDE5_CSS = `
   --nde5-raw-bg: #0A0B0D;
   --nde5-fab-bg: rgba(15, 16, 18, 0.95);
   --nde5-menu-bg: #17181B;
+  --nde5-meter-track: rgba(255, 255, 255, 0.07);
+  --nde5-seg-wb: var(--nde5-accent);
+  --nde5-seg-story: #6F8CA6;
+  --nde5-seg-mem: #7DA48E;
+  --nde5-seg-char: #B89572;
+  --nde5-seg-fw: rgba(240, 240, 244, 0.30);
   --nde5-font-sans: "Plus Jakarta Sans", "Noto Sans SC", -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", sans-serif;
   --nde5-font-serif: "Noto Serif SC", Georgia, "Source Han Serif SC", "STZhongsong", "Songti SC", "STSong", "Hiragino Mincho ProN", serif;
   --nde5-font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
@@ -375,6 +386,12 @@ const NDE5_CSS = `
   --nde5-raw-bg: #F3EEE5;
   --nde5-fab-bg: rgba(250, 247, 242, 0.97);
   --nde5-menu-bg: #F6F2EA;
+  --nde5-meter-track: rgba(28, 25, 23, 0.08);
+  --nde5-seg-wb: var(--nde5-accent);
+  --nde5-seg-story: #4E6A82;
+  --nde5-seg-mem: #47735D;
+  --nde5-seg-char: #9B7349;
+  --nde5-seg-fw: rgba(28, 25, 23, 0.28);
   -webkit-font-smoothing: auto;
   -moz-osx-font-smoothing: auto;
   color-scheme: light;
@@ -1056,6 +1073,229 @@ const NDE5_CSS = `
   align-items: center;
   gap: 8px;
   flex-shrink: 0;
+}
+.nde5-pref-row.nde5-pref-row-stack {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 12px;
+}
+.nde5-pref-row-top {
+  width: 100%;
+  box-sizing: border-box;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+}
+.nde5-meter {
+  width: 100%;
+  box-sizing: border-box;
+  border-radius: 12px;
+  border: 1px solid var(--nde5-hairline);
+  background: var(--nde5-subtle);
+  padding: 12px 14px;
+}
+.nde5-meter-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+.nde5-meter-summary {
+  display: flex;
+  align-items: baseline;
+  gap: 7px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+.nde5-meter-label {
+  font-size: 11.5px;
+  color: var(--nde5-muted);
+}
+.nde5-meter-used {
+  font-family: var(--nde5-font-mono);
+  font-variant-numeric: tabular-nums;
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--nde5-ink);
+}
+.nde5-meter-cap {
+  font-family: var(--nde5-font-mono);
+  font-variant-numeric: tabular-nums;
+  font-size: 11px;
+  color: var(--nde5-muted);
+}
+.nde5-meter-sep {
+  color: var(--nde5-hairline);
+  user-select: none;
+}
+.nde5-meter-pct {
+  font-family: var(--nde5-font-mono);
+  font-variant-numeric: tabular-nums;
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--nde5-ink-2);
+}
+.nde5-meter-pct.is-tight {
+  color: var(--nde5-accent);
+}
+.nde5-meter-pct.is-overflow {
+  color: var(--nde5-danger);
+}
+.nde5-meter-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 9px;
+  border-radius: 7px;
+  border: 1px solid var(--nde5-hairline);
+  background: transparent;
+  color: var(--nde5-ink-2);
+  font-size: 11px;
+  font-family: inherit;
+  line-height: 1.2;
+  cursor: pointer;
+  white-space: nowrap;
+  flex-shrink: 0;
+  transition: background 140ms ease, color 140ms ease, border-color 140ms ease;
+}
+.nde5-meter-btn:hover {
+  background: var(--nde5-hover);
+  color: var(--nde5-ink);
+}
+.nde5-meter-btn:disabled {
+  opacity: 0.6;
+  cursor: default;
+}
+.nde5-meter-refresh-ico {
+  display: block;
+  flex-shrink: 0;
+}
+.nde5-meter-btn.is-spinning .nde5-meter-refresh-ico {
+  animation: nde5-spin 700ms linear infinite;
+}
+.nde5-meter-track {
+  margin-top: 10px;
+  height: 8px;
+  width: 100%;
+  border-radius: 999px;
+  background: var(--nde5-meter-track);
+  overflow: hidden;
+  display: flex;
+  align-items: stretch;
+  gap: 2px;
+}
+.nde5-meter-seg {
+  height: 100%;
+  border: 0;
+  padding: 0;
+  margin: 0;
+  cursor: pointer;
+  min-width: 3px;
+  transition: opacity 150ms ease;
+}
+.nde5-meter-seg:first-child {
+  border-top-left-radius: 999px;
+  border-bottom-left-radius: 999px;
+}
+.nde5-meter-seg:last-child {
+  border-top-right-radius: 999px;
+  border-bottom-right-radius: 999px;
+}
+.nde5-meter-seg.is-dim {
+  opacity: 0.28;
+}
+.nde5-meter-legend {
+  margin-top: 10px;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 14px;
+}
+.nde5-meter-leg-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  font-family: inherit;
+  font-size: 11px;
+  line-height: 1.3;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: opacity 150ms ease;
+}
+.nde5-meter-leg-item.is-dim {
+  opacity: 0.42;
+}
+.nde5-meter-swatch {
+  width: 8px;
+  height: 8px;
+  border-radius: 2px;
+  flex-shrink: 0;
+}
+.nde5-meter-leg-name {
+  color: var(--nde5-ink-2);
+}
+.nde5-meter-leg-item.is-active .nde5-meter-leg-name {
+  color: var(--nde5-ink);
+}
+.nde5-meter-leg-val {
+  font-family: var(--nde5-font-mono);
+  font-variant-numeric: tabular-nums;
+  color: var(--nde5-muted);
+}
+.nde5-meter-foot {
+  margin-top: 9px;
+  padding-top: 8px;
+  border-top: 1px solid var(--nde5-hairline);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+  flex-wrap: wrap;
+  font-size: 11px;
+  line-height: 1.5;
+  color: var(--nde5-muted);
+}
+.nde5-meter-foot.is-overflow {
+  color: var(--nde5-danger);
+}
+.nde5-meter-foot.is-tight {
+  color: var(--nde5-accent);
+}
+.nde5-meter-foot strong {
+  font-weight: 500;
+  color: var(--nde5-ink);
+}
+.nde5-meter-foot.is-overflow strong {
+  color: var(--nde5-danger);
+}
+.nde5-meter-foot.is-tight strong {
+  color: var(--nde5-accent);
+}
+.nde5-meter-upgrade {
+  border: 0;
+  background: transparent;
+  padding: 0;
+  font-family: inherit;
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--nde5-ink);
+  text-decoration: underline;
+  text-underline-offset: 3px;
+  cursor: pointer;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+.nde5-meter-empty-note {
+  margin-top: 10px;
+  font-size: 11px;
+  line-height: 1.55;
+  color: var(--nde5-muted);
 }
 .nde5-select option {
   background: var(--nde5-menu-bg);
@@ -2436,6 +2676,11 @@ const NDE5_CSS = `
   padding: 6px 6px;
   font-size: 11.5px;
 }
+#${PANEL_ID}.nde5-is-compact .nde5-pref-row-top {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 10px;
+}
 #${PANEL_ID}.nde5-is-compact .nde5-budget-control {
   width: 100%;
   display: flex;
@@ -2449,6 +2694,9 @@ const NDE5_CSS = `
 #${PANEL_ID}.nde5-is-compact .nde5-budget-control .nde5-num-input {
   width: 82px;
   flex-shrink: 0;
+}
+#${PANEL_ID}.nde5-is-compact .nde5-meter {
+  padding: 11px 12px;
 }
 #${PANEL_ID}.nde5-is-compact .nde5-theme-grid {
   grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -2751,6 +2999,11 @@ const NDE5_CSS = `
     padding: 6px 6px;
     font-size: 11.5px;
   }
+  .nde5-pref-row-top {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 10px;
+  }
   .nde5-budget-control {
     width: 100%;
     display: flex;
@@ -2764,6 +3017,9 @@ const NDE5_CSS = `
   .nde5-budget-control .nde5-num-input {
     width: 82px;
     flex-shrink: 0;
+  }
+  .nde5-meter {
+    padding: 11px 12px;
   }
   .nde5-theme-grid {
     grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -2899,6 +3155,7 @@ export class NdeV5PanelUI {
   private lastRenderSettingsSec = "";
   private lastRenderChatKey = "";
   private lastWritersCount = 0;
+  private selectedMeterSeg: string | null = null;
 
   constructor(orch: NdeV5Orchestrator, doc: Document) {
     this.orch = orch;
@@ -4037,6 +4294,114 @@ export class NdeV5PanelUI {
     `;
   }
 
+  private renderContextBudgetMeter(budget: number): string {
+    const breakdown = buildContextTokenBreakdown(this.orch.lastContextSnapshot, budget);
+    const measuring = this.orch.measuringContext;
+    const segColorVar: Record<string, string> = {
+      worldbook: "var(--nde5-seg-wb)",
+      story: "var(--nde5-seg-story)",
+      memory: "var(--nde5-seg-mem)",
+      charCard: "var(--nde5-seg-char)",
+      framework: "var(--nde5-seg-fw)",
+    };
+
+    const pinnedSeg = this.selectedMeterSeg
+      ? breakdown.segments.find((s) => s.key === this.selectedMeterSeg) || null
+      : null;
+
+    if (breakdown.status === "empty") {
+      return `
+        <div class="nde5-meter" data-meter-root>
+          <div class="nde5-meter-head">
+            <div class="nde5-meter-summary">
+              <span class="nde5-meter-label" style="color:var(--nde5-ink-2);font-weight:500;">尚未测算当前对话占用</span>
+            </div>
+            <button type="button" class="nde5-meter-btn ${measuring ? "is-spinning" : ""}" data-act="measure-context-budget" ${measuring ? "disabled" : ""}>
+              ${iconMeterRefresh()}
+              <span>${measuring ? "测算中…" : "测算当前对话"}</span>
+            </button>
+          </div>
+          <div class="nde5-meter-track" role="img" aria-label="尚未测算上下文占用"></div>
+          <div class="nde5-meter-empty-note">总编剧首次推演后会自动记录实测分项；点右上角「测算当前对话」可按当前世界书与正文立即估算，零写入、不消耗 API。</div>
+        </div>
+      `;
+    }
+
+    const pctCls =
+      breakdown.status === "overflow"
+        ? "is-overflow"
+        : breakdown.status === "tight"
+          ? "is-tight"
+          : "";
+    const pctTag =
+      breakdown.status === "overflow"
+        ? " · 有截断"
+        : breakdown.status === "tight"
+          ? " · 偏满"
+          : "";
+
+    const defaultFootCls =
+      breakdown.status === "overflow"
+        ? "is-overflow"
+        : breakdown.status === "tight"
+          ? "is-tight"
+          : "";
+
+    const defaultFootHtml = breakdown.advisoryText
+      ? `<span><strong>${breakdown.status === "overflow" ? "触及上限：" : "余量提醒："}</strong>${esc(breakdown.advisoryText)}</span>${
+          breakdown.status === "overflow" && breakdown.suggestedBudget
+            ? `<button type="button" class="nde5-meter-upgrade" data-pick-budget="${breakdown.suggestedBudget}">切到 ${formatCompactTokenCount(breakdown.suggestedBudget)}</button>`
+            : ""
+        }`
+      : `<span>基于 F${breakdown.measuredAtFloor} 最近收割估算（约 1.45 字 ≈ 1 tok）· 世界书余量会自动流回近轮正文</span>`;
+
+    const activeFootHtml = pinnedSeg
+      ? `<span><strong>${esc(pinnedSeg.label)}</strong> · 约 ${formatCompactTokenCount(pinnedSeg.tokens)}（占预算 ${Math.max(1, Math.round(pinnedSeg.shareOfBudgetPct))}%）· ${esc(pinnedSeg.detail)}</span>`
+      : defaultFootHtml;
+
+    const footCls = pinnedSeg ? "" : defaultFootCls;
+
+    return `
+      <div class="nde5-meter" data-meter-root>
+        <div class="nde5-meter-head">
+          <div class="nde5-meter-summary">
+            <span class="nde5-meter-label">预计占用</span>
+            <span class="nde5-meter-used">~${formatCompactTokenCount(breakdown.usedTokens)}</span>
+            <span class="nde5-meter-cap">/ ${formatCompactTokenCount(breakdown.budgetTokens)}</span>
+            <span class="nde5-meter-sep" aria-hidden="true">·</span>
+            <span class="nde5-meter-pct ${pctCls}">${breakdown.usagePct}%${pctTag}</span>
+          </div>
+          <button type="button" class="nde5-meter-btn ${measuring ? "is-spinning" : ""}" data-act="measure-context-budget" ${measuring ? "disabled" : ""}>
+            ${iconMeterRefresh()}
+            <span>${measuring ? "测算中…" : "重测"}</span>
+          </button>
+        </div>
+        <div class="nde5-meter-track" role="img" aria-label="上下文预计占用 ${breakdown.usagePct}%，约 ${formatCompactTokenCount(breakdown.usedTokens)} / ${formatCompactTokenCount(breakdown.budgetTokens)}">
+          ${breakdown.segments
+            .map((seg) => {
+              const widthPct = Math.max(seg.shareOfBudgetPct, 1.2).toFixed(2);
+              const dimCls = pinnedSeg && pinnedSeg.key !== seg.key ? "is-dim" : "";
+              const detailText = `${seg.label} · 约 ${formatCompactTokenCount(seg.tokens)}（占预算 ${Math.max(1, Math.round(seg.shareOfBudgetPct))}%）· ${seg.detail}`;
+              return `<button type="button" class="nde5-meter-seg ${dimCls}" data-meter-seg="${seg.key}" data-meter-detail="${escAttr(detailText)}" style="width:${widthPct}%;background:${segColorVar[seg.key] || "var(--nde5-muted)"};" aria-label="${escAttr(detailText)}" title="${escAttr(detailText)}"></button>`;
+            })
+            .join("")}
+        </div>
+        <div class="nde5-meter-legend">
+          ${breakdown.segments
+            .map((seg) => {
+              const dimCls = pinnedSeg && pinnedSeg.key !== seg.key ? "is-dim" : "";
+              const actCls = pinnedSeg && pinnedSeg.key === seg.key ? "is-active" : "";
+              const detailText = `${seg.label} · 约 ${formatCompactTokenCount(seg.tokens)}（占预算 ${Math.max(1, Math.round(seg.shareOfBudgetPct))}%）· ${seg.detail}`;
+              return `<button type="button" class="nde5-meter-leg-item ${dimCls} ${actCls}" data-meter-seg="${seg.key}" data-meter-detail="${escAttr(detailText)}"><span class="nde5-meter-swatch" style="background:${segColorVar[seg.key] || "var(--nde5-muted)"};" aria-hidden="true"></span><span class="nde5-meter-leg-name">${esc(seg.label)}</span><span class="nde5-meter-leg-val">${formatCompactTokenCount(seg.tokens)}</span></button>`;
+            })
+            .join("")}
+        </div>
+        <div class="nde5-meter-foot ${footCls}" data-meter-foot data-default-cls="nde5-meter-foot ${defaultFootCls}">${activeFootHtml}</div>
+        <template data-meter-default-foot>${defaultFootHtml}</template>
+      </div>
+    `;
+  }
+
   private renderSteerAreaInnerHtml(busy: boolean): string {
     const m = this.orch.state.macro;
     return `
@@ -4851,22 +5216,25 @@ export class NdeV5PanelUI {
           </div>
         </div>
 
-        <div class="nde5-pref-row">
-          <div class="nde5-pref-meta">
-            <div class="nde5-pref-title">上下文收割预算</div>
-            <div class="nde5-pref-desc">动态分配世界书、MVU、编年史与近轮正文；保最新两轮完整原文，超限时更早楼层自动退回摘要防爆窗</div>
-          </div>
-          <div class="nde5-budget-control">
-            <div class="nde5-seg-track">
-              ${presets
-                .map(
-                  (p) =>
-                    `<button type="button" class="nde5-seg-opt ${budget === p.val ? "nde5-seg-opt-active" : ""}" data-pick-budget="${p.val}">${p.label}</button>`
-                )
-                .join("")}
+        <div class="nde5-pref-row nde5-pref-row-stack">
+          <div class="nde5-pref-row-top">
+            <div class="nde5-pref-meta">
+              <div class="nde5-pref-title">上下文收割预算</div>
+              <div class="nde5-pref-desc">动态分配世界书、MVU、编年史与近轮正文；保最新两轮完整原文，超限时更早楼层自动退回摘要防爆窗</div>
             </div>
-            <input id="nde5-ctx-budget" type="number" min="4000" max="1000000" step="4000" inputmode="numeric" class="nde5-num-input" style="width:86px;" value="${budget}" aria-label="上下文收割预算" />
+            <div class="nde5-budget-control">
+              <div class="nde5-seg-track">
+                ${presets
+                  .map(
+                    (p) =>
+                      `<button type="button" class="nde5-seg-opt ${budget === p.val ? "nde5-seg-opt-active" : ""}" data-pick-budget="${p.val}">${p.label}</button>`
+                  )
+                  .join("")}
+              </div>
+              <input id="nde5-ctx-budget" type="number" min="4000" max="1000000" step="4000" inputmode="numeric" class="nde5-num-input" style="width:86px;" value="${budget}" aria-label="上下文收割预算" />
+            </div>
           </div>
+          ${this.renderContextBudgetMeter(budget)}
         </div>
       </section>
 
@@ -5164,7 +5532,6 @@ export class NdeV5PanelUI {
       "#nde5-sync-maxtok",
       "#nde5-trigger-mode",
       "#nde5-cooldown",
-      "#nde5-ctx-budget",
       "#nde5-prose-tags",
       "#nde5-strip-tags",
     ].forEach((sel) => {
@@ -5175,6 +5542,16 @@ export class NdeV5PanelUI {
         });
       }
     });
+
+    const budgetInp = panel.querySelector("#nde5-ctx-budget") as HTMLInputElement | null;
+    if (budgetInp) {
+      budgetInp.addEventListener("change", () => {
+        this.readApiForm(panel);
+        if (this.orch.lastContextSnapshot) {
+          void this.orch.measureContextBudget();
+        }
+      });
+    }
 
     panel.querySelectorAll<HTMLButtonElement>("[data-tab]").forEach((btn) => {
       btn.addEventListener("click", () => {
@@ -5246,6 +5623,9 @@ export class NdeV5PanelUI {
         const enabled = btn.getAttribute("data-pick-extmem") !== "off";
         this.readApiForm(panel);
         this.orch.updateApiSettings({ ...this.orch.apiSettings, externalMemoryBridge: enabled });
+        if (this.orch.lastContextSnapshot) {
+          void this.orch.measureContextBudget();
+        }
       });
     });
 
@@ -5279,9 +5659,66 @@ export class NdeV5PanelUI {
         if (inp && valStr) {
           inp.value = valStr;
           this.readApiForm(panel);
+          if (this.orch.lastContextSnapshot) {
+            void this.orch.measureContextBudget();
+          }
         }
       });
     });
+
+    const meterRoot = panel.querySelector("[data-meter-root]") as HTMLElement | null;
+    if (meterRoot) {
+      const foot = meterRoot.querySelector("[data-meter-foot]") as HTMLElement | null;
+      const defaultFootTpl = meterRoot.querySelector("[data-meter-default-foot]") as HTMLTemplateElement | null;
+      const defaultFootHtml = defaultFootTpl ? defaultFootTpl.innerHTML : foot ? foot.innerHTML : "";
+      const defaultFootClass = (foot?.getAttribute("data-default-cls") || "nde5-meter-foot").trim();
+      const allSegEls = Array.from(meterRoot.querySelectorAll<HTMLElement>("[data-meter-seg]"));
+
+      const applyMeterFocus = (key: string | null) => {
+        for (const el of allSegEls) {
+          const elKey = el.getAttribute("data-meter-seg");
+          el.classList.toggle("is-dim", Boolean(key && elKey !== key));
+          el.classList.toggle("is-active", Boolean(key && elKey === key));
+        }
+        if (foot) {
+          if (key) {
+            const match = allSegEls.find((el) => el.getAttribute("data-meter-seg") === key);
+            const detail = match?.getAttribute("data-meter-detail") || "";
+            const sepIdx = detail.indexOf(" · ");
+            foot.className = "nde5-meter-foot";
+            foot.innerHTML =
+              sepIdx > 0
+                ? `<span><strong>${esc(detail.slice(0, sepIdx))}</strong>${esc(detail.slice(sepIdx))}</span>`
+                : `<span>${esc(detail)}</span>`;
+          } else {
+            foot.className = defaultFootClass;
+            foot.innerHTML = defaultFootHtml;
+            foot.querySelectorAll<HTMLButtonElement>("[data-pick-budget]").forEach((upBtn) => {
+              upBtn.addEventListener("click", () => {
+                const valStr = upBtn.getAttribute("data-pick-budget");
+                const inp = panel.querySelector("#nde5-ctx-budget") as HTMLInputElement | null;
+                if (inp && valStr) {
+                  inp.value = valStr;
+                  this.readApiForm(panel);
+                  void this.orch.measureContextBudget();
+                }
+              });
+            });
+          }
+        }
+      };
+
+      allSegEls.forEach((el) => {
+        const segKey = el.getAttribute("data-meter-seg");
+        if (!segKey) return;
+        el.addEventListener("mouseenter", () => applyMeterFocus(segKey));
+        el.addEventListener("mouseleave", () => applyMeterFocus(this.selectedMeterSeg));
+        el.addEventListener("click", () => {
+          this.selectedMeterSeg = this.selectedMeterSeg === segKey ? null : segKey;
+          applyMeterFocus(this.selectedMeterSeg);
+        });
+      });
+    }
 
     panel.querySelectorAll<HTMLButtonElement>("[data-pick-trigger]").forEach((btn) => {
       btn.addEventListener("click", () => {
@@ -5672,6 +6109,10 @@ export class NdeV5PanelUI {
           if (inp) inp.value = "";
           this.steerOpen = false;
           void this.orch.rejectAndReplan(reason);
+        } else if (act === "measure-context-budget") {
+          this.readApiForm(panel, true);
+          this.selectedMeterSeg = null;
+          void this.orch.measureContextBudget();
         } else if (act === "close-export") {
           this.showExportDrawer = false;
           this.exportNotice = "";

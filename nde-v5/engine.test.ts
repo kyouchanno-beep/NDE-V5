@@ -50,8 +50,10 @@ import {
   splitThinkingAndBody,
 } from "./llm";
 import {
+  buildContextTokenBreakdown,
   computeHarvestBudgets,
   extractGameProse,
+  formatCompactTokenCount,
   formatMvuSnapshot,
   harvestContext,
   parseTagList,
@@ -7402,6 +7404,147 @@ test("V5.1.3 Green-Light Worldbook Coverage: enabled directives, active reject r
   const wrConstIdx = wrPriPrompt.userPrompt.indexOf("【【世界法则】常驻铁律】");
   const wrBioIdx = wrPriPrompt.userPrompt.indexOf("【【人物】药师周伯通】");
   assert.ok(wrConstIdx >= 0 && wrBioIdx > wrConstIdx, "Writers' Room must also rank constant ahead of charBioKeywordHit");
+});
+
+test("V5.1.3 Context Token Occupancy Meter: real tokenSnapshot, overflow detection, zero-API measureContextBudget, and chat-switch isolation", async () => {
+  // 1) Empty breakdown
+  const emptyBd = buildContextTokenBreakdown(null, 100_000);
+  assert.equal(emptyBd.status, "empty");
+  assert.equal(emptyBd.usedTokens, 0);
+  assert.equal(emptyBd.segments.length, 0);
+  assert.equal(formatCompactTokenCount(64_000), "64K");
+  assert.equal(formatCompactTokenCount(14_240), "14.2K");
+  assert.equal(formatCompactTokenCount(820), "820");
+
+  // 2) Tight budget triggers real worldbookOverflowCount & overflow advisory
+  const largeEntries = Array.from({ length: 10 }, (_, idx) => ({
+    name: `【设定】宗门卷宗${idx + 1}`,
+    keys: [],
+    content: `卷宗${idx + 1}详细记录：`.repeat(90),
+    constant: true,
+    __ndeBookSource: "char" as const,
+  }));
+  const tightCtx = harvestContext({
+    chatId: "meter_tight",
+    charName: "沈清",
+    userName: "主角",
+    charDescription: "茶院掌柜，掌握南街账册。",
+    chat: [
+      { is_user: false, mes: "细雨落在青石阶上。" },
+      { is_user: true, mes: "今晚先对账。" },
+      { is_user: false, mes: "她摊开泛黄账本。" },
+    ],
+    worldbookEntries: largeEntries,
+    contextTokenBudget: 4_000,
+  });
+  assert.ok(tightCtx.tokenSnapshot, "harvestContext must populate tokenSnapshot");
+  assert.ok((tightCtx.tokenSnapshot?.worldbookOverflowCount || 0) > 0, "Tight budget must record real worldbookOverflowCount");
+  const tightBd = buildContextTokenBreakdown(tightCtx.tokenSnapshot || null, 4_000);
+  assert.equal(tightBd.status, "overflow");
+  assert.equal(tightBd.suggestedBudget, 100_000);
+  assert.ok(tightBd.advisoryText?.includes("退回目录"));
+
+  // 3) Roomy budget clears overflow
+  const roomyCtx = harvestContext({
+    chatId: "meter_tight",
+    charName: "沈清",
+    userName: "主角",
+    charDescription: "茶院掌柜，掌握南街账册。",
+    chat: [
+      { is_user: false, mes: "细雨落在青石阶上。" },
+      { is_user: true, mes: "今晚先对账。" },
+      { is_user: false, mes: "她摊开泛黄账本。" },
+    ],
+    worldbookEntries: largeEntries,
+    contextTokenBudget: 100_000,
+  });
+  assert.equal(roomyCtx.tokenSnapshot?.worldbookOverflowCount, 0);
+  const roomyBd = buildContextTokenBreakdown(roomyCtx.tokenSnapshot || null, 100_000);
+  assert.equal(roomyBd.status, "comfortable");
+  assert.equal(roomyBd.advisoryText, null);
+
+  // 4) Orchestrator.measureContextBudget is read-only (zero LLM calls), includes external memory,
+  //    guards mid-flight chat switches, and clears snapshot on chat switch
+  let llmCalls = 0;
+  let extMemCalls = 0;
+  let activeChatId = "meter_chat_A";
+  let switchChatDuringWb = false;
+  const fakeTopWindow = {
+    AutoCardUpdaterAPI: {
+      exportTableAsJson: () => {
+        extMemCalls += 1;
+        return JSON.stringify({
+          sheet_1: {
+            name: "重要角色表",
+            content: [
+              ["姓名", "关系", "当前认知"],
+              ["沈清", "同盟", "已将南街关键账页藏于暗格"],
+            ],
+          },
+        });
+      },
+    },
+  } as unknown as Window & Record<string, any>;
+
+  const orch = new NdeV5Orchestrator({
+    topWindow: fakeTopWindow,
+    getSTContext: () => ({
+      chatId: activeChatId,
+      name1: "主角",
+      name2: "沈清",
+      characterId: "0",
+      characters: [{ name: "沈清", description: "茶院掌柜。" }],
+      chat: [
+        { is_user: false, mes: "开场白。" },
+        { is_user: true, mes: "喝茶。" },
+        { is_user: false, mes: "雨夜无声，沈清合上账册。" },
+      ],
+      chatMetadata: {},
+    }),
+    getCharWorldbookNames: () => ({ primary: "char_book", additional: [] }),
+    getWorldbook: async () => {
+      if (switchChatDuringWb) {
+        activeChatId = "meter_chat_C";
+      }
+      return largeEntries;
+    },
+    fetchImpl: (async () => {
+      llmCalls += 1;
+      return new Response("{}", { status: 200 });
+    }) as typeof fetch,
+  });
+  orch.loadStateFromChat();
+  assert.equal(orch.lastContextSnapshot, null, "Fresh chat starts unmeasured with zero background IDB overhead");
+  const snap = await orch.measureContextBudget();
+  assert.ok(snap && snap.worldbookChars > 0, "measureContextBudget must populate lastContextSnapshot");
+  assert.ok(extMemCalls > 0, "measureContextBudget MUST probe external memory bridge when enabled");
+  assert.ok(
+    (snap?.memoryChars || 0) > 0 && snap?.memorySources.includes("龙血玄黄(ACU)"),
+    "measureContextBudget snapshot MUST include harvested external memory chars and sources"
+  );
+  assert.equal(llmCalls, 0, "measureContextBudget must NEVER invoke LLM APIs");
+  assert.equal(orch.measuringContext, false);
+
+  // Respect externalMemoryBridge: false
+  const prevExtCalls = extMemCalls;
+  orch.updateApiSettings({ ...orch.apiSettings, externalMemoryBridge: false });
+  const snapNoExt = await orch.measureContextBudget();
+  assert.equal(extMemCalls, prevExtCalls, "measureContextBudget must skip external memory when externalMemoryBridge is off");
+  assert.equal(snapNoExt?.memoryChars, 0);
+  assert.deepEqual(snapNoExt?.memorySources, []);
+  orch.updateApiSettings({ ...orch.apiSettings, externalMemoryBridge: true });
+
+  // Normal chat switch clears stale snapshot
+  activeChatId = "meter_chat_B";
+  orch.loadStateFromChat();
+  assert.equal(orch.lastContextSnapshot, null, "Switching chats must clear stale snapshot from previous chat");
+
+  // Mid-flight chat switch during async measureContextBudget must NOT leak old chat snapshot into new chat
+  switchChatDuringWb = true;
+  const raceSnap = await orch.measureContextBudget();
+  switchChatDuringWb = false;
+  assert.equal(raceSnap, null, "Mid-flight chat switch during measureContextBudget must discard stale snapshot");
+  assert.equal(orch.lastContextSnapshot, null, "New chat must not inherit stale snapshot from mid-flight measurement");
 });
 
 

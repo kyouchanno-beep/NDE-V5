@@ -1,4 +1,5 @@
 import type {
+  ContextTokenSnapshot,
   HarvestBudgetAllocation,
   HarvestedContext,
   HarvestedTurn,
@@ -461,10 +462,10 @@ export function selectActiveWorldbookLore(
   maxCatalogItems = 200,
   maxCatalogChars = 6_000,
   extraScan?: { queryText?: string; charBioText?: string }
-): { text: string; keys: string[]; catalogText: string; catalogCount: number } {
+): { text: string; keys: string[]; catalogText: string; catalogCount: number; overflowCount: number } {
   const cleanEntries = normalizeWorldbookEntries(entries);
   if (cleanEntries.length === 0) {
-    return { text: "", keys: [], catalogText: "", catalogCount: 0 };
+    return { text: "", keys: [], catalogText: "", catalogCount: 0, overflowCount: 0 };
   }
   const scanRaw = String(recentScanText || "");
   const scanLower = scanRaw.toLowerCase();
@@ -559,6 +560,7 @@ export function selectActiveWorldbookLore(
     keys: usedKeys,
     catalogText,
     catalogCount: catalogPool.length,
+    overflowCount: overflowToCatalog.length,
   };
 }
 
@@ -1295,6 +1297,7 @@ export function harvestContext(input: HarvestInput): HarvestedContext {
   const earlyHistoryChars = historicalSummaries.reduce((acc, h) => acc + h.summary.length + 14, 0);
 
   let recentTurns: HarvestedTurn[] = candidateRecentTurns;
+  let storyDemotedFloors = 0;
   if (candidateRecentTurns.length > 0 && rawRecentTotalChars + earlyHistoryChars > remainingForStory) {
     const chronicleReserve = Math.min(
       earlyHistoryChars,
@@ -1321,6 +1324,7 @@ export function harvestContext(input: HarvestInput): HarvestedContext {
     }
     keptRev.reverse();
     if (keptRev.length > 0 && keptRev.length < candidateRecentTurns.length) {
+      storyDemotedFloors = candidateRecentTurns.length - keptRev.length;
       recentTurns = keptRev;
       const newRecentStartFloor = recentTurns[0].floor;
       const historyBudgetAfterProse = Math.min(
@@ -1369,6 +1373,31 @@ export function harvestContext(input: HarvestInput): HarvestedContext {
     }
   }
   const isBlankOrMinimalCard = !charCardBio.trim() && wb.text.trim().length < 180;
+  const keptStoryChars =
+    recentTurns.reduce((acc, t) => acc + measureTurnChars(t), 0) +
+    historicalSummaries.reduce((acc, h) => acc + h.summary.length + 14, 0);
+  const memorySourcesCombined = [
+    ...externalMemorySources,
+    ...(mvuSnapshot ? ["MVU"] : []),
+  ];
+  const tokenSnapshot: ContextTokenSnapshot = {
+    chatBindingKey,
+    budgetTokens: Math.max(4_000, Math.min(1_000_000, Math.round(input.contextTokenBudget ?? 100_000))),
+    measuredAtFloor: lastFloor,
+    measuredAt: Date.now(),
+    worldbookChars: wb.text.length + (wb.catalogText ? wb.catalogText.length : 0),
+    worldbookActiveCount: wb.keys.length,
+    worldbookCatalogCount: wb.catalogCount,
+    worldbookOverflowCount: wb.overflowCount,
+    storyChars: keptStoryChars,
+    recentTurnsCount: recentTurns.length,
+    storyDemotedFloors,
+    memoryChars:
+      externalMemoryChronicle.length + externalMemoryLedger.length + mvuSnapshot.length,
+    memorySources: memorySourcesCombined,
+    charCardChars: charCardBio.length,
+    frameworkChars: Math.min(4_500, promptOverheadChars),
+  };
 
   return {
     chatId,
@@ -1399,6 +1428,7 @@ export function harvestContext(input: HarvestInput): HarvestedContext {
     recentScanText,
     charBioWorldbookScanText,
     budgets,
+    tokenSnapshot,
     mvuSnapshot,
     mvuSourceFloor: typeof input.mvuSourceFloor === "number" ? input.mvuSourceFloor : null,
     historicalSummaries,
@@ -1406,5 +1436,152 @@ export function harvestContext(input: HarvestInput): HarvestedContext {
     latestAssistantTurn,
     assistantTurnCount,
     isBlankOrMinimalCard,
+  };
+}
+
+export type ContextMeterSegmentKey = "worldbook" | "story" | "memory" | "charCard" | "framework";
+
+export interface ContextMeterSegment {
+  key: ContextMeterSegmentKey;
+  label: string;
+  tokens: number;
+  shareOfBudgetPct: number;
+  detail: string;
+}
+
+export interface ContextMeterBreakdown {
+  budgetTokens: number;
+  snapshotBudgetTokens: number;
+  usedTokens: number;
+  usagePct: number;
+  status: "empty" | "comfortable" | "tight" | "overflow";
+  advisoryText: string | null;
+  suggestedBudget: number | null;
+  measuredAtFloor: number;
+  segments: ContextMeterSegment[];
+}
+
+export function formatCompactTokenCount(tokens: number): string {
+  const safe = Math.max(0, Math.round(tokens));
+  if (safe >= 100_000) return `${(safe / 1_000).toFixed(0)}K`;
+  if (safe >= 1_000) {
+    const k = (safe / 1_000).toFixed(1);
+    return `${k.endsWith(".0") ? k.slice(0, -2) : k}K`;
+  }
+  return `${safe}`;
+}
+
+export function buildContextTokenBreakdown(
+  snapshot: ContextTokenSnapshot | null,
+  liveBudgetTokens: number
+): ContextMeterBreakdown {
+  const budgetTokens = Math.max(4_000, Math.min(1_000_000, Math.round(liveBudgetTokens || 100_000)));
+  if (!snapshot) {
+    return {
+      budgetTokens,
+      snapshotBudgetTokens: budgetTokens,
+      usedTokens: 0,
+      usagePct: 0,
+      status: "empty",
+      advisoryText: null,
+      suggestedBudget: null,
+      measuredAtFloor: 0,
+      segments: [],
+    };
+  }
+
+  const toTok = (chars: number) => (chars > 0 ? Math.max(1, Math.round(chars / 1.45)) : 0);
+  const wbTokens = toTok(snapshot.worldbookChars);
+  const storyTokens = toTok(snapshot.storyChars);
+  const memTokens = toTok(snapshot.memoryChars);
+  const charTokens = toTok(snapshot.charCardChars);
+  const fwTokens = toTok(snapshot.frameworkChars);
+  const usedTokens = wbTokens + storyTokens + memTokens + charTokens + fwTokens;
+  const usagePct = Math.min(100, Math.round((usedTokens / budgetTokens) * 100));
+
+  const rawSegments: ContextMeterSegment[] = [
+    {
+      key: "worldbook",
+      label: "世界书",
+      tokens: wbTokens,
+      shareOfBudgetPct: (wbTokens / budgetTokens) * 100,
+      detail:
+        snapshot.worldbookOverflowCount > 0
+          ? `展开 ${snapshot.worldbookActiveCount} 条全文，${snapshot.worldbookOverflowCount} 条因上限退回目录`
+          : `展开 ${snapshot.worldbookActiveCount} 条全文，目录 ${snapshot.worldbookCatalogCount} 条`,
+    },
+    {
+      key: "story",
+      label: "正文与编年史",
+      tokens: storyTokens,
+      shareOfBudgetPct: (storyTokens / budgetTokens) * 100,
+      detail:
+        snapshot.storyDemotedFloors > 0
+          ? `保留近 ${snapshot.recentTurnsCount} 轮原文，${snapshot.storyDemotedFloors} 层更早楼层已自动折叠为摘要`
+          : `完整保留近 ${snapshot.recentTurnsCount} 轮原文与早年编年史`,
+    },
+    {
+      key: "memory",
+      label: "外部记忆与变量",
+      tokens: memTokens,
+      shareOfBudgetPct: (memTokens / budgetTokens) * 100,
+      detail:
+        snapshot.memorySources.length > 0
+          ? `已接入 ${snapshot.memorySources.join(" · ")}`
+          : "未检测到外部记忆或状态变量",
+    },
+    {
+      key: "charCard",
+      label: "角色卡设定",
+      tokens: charTokens,
+      shareOfBudgetPct: (charTokens / budgetTokens) * 100,
+      detail: "包含角色描述、性格与开局情境",
+    },
+    {
+      key: "framework",
+      label: "导演框架",
+      tokens: fwTokens,
+      shareOfBudgetPct: (fwTokens / budgetTokens) * 100,
+      detail: "总编剧推演指令、后台底牌与愿望钉板",
+    },
+  ];
+  const segments = rawSegments.filter((s) => s.tokens > 0);
+
+  const hasOverflow =
+    snapshot.worldbookOverflowCount > 0 || snapshot.storyDemotedFloors > 0 || usedTokens > budgetTokens;
+  let status: ContextMeterBreakdown["status"] = "comfortable";
+  let advisoryText: string | null = null;
+  let suggestedBudget: number | null = null;
+
+  if (hasOverflow) {
+    status = "overflow";
+    const parts: string[] = [];
+    if (snapshot.worldbookOverflowCount > 0) {
+      parts.push(`世界书有 ${snapshot.worldbookOverflowCount} 条因上限退回目录`);
+    }
+    if (snapshot.storyDemotedFloors > 0) {
+      parts.push(`${snapshot.storyDemotedFloors} 层较早正文已自动退回摘要`);
+    }
+    if (parts.length === 0) {
+      parts.push("当前上下文已超出所选预算上限");
+    }
+    suggestedBudget = budgetTokens < 100_000 ? 100_000 : budgetTokens < 200_000 ? 200_000 : null;
+    const suggestLabel = suggestedBudget ? formatCompactTokenCount(suggestedBudget) : "更高预算";
+    advisoryText = `${parts.join("，")}；若希望总编剧看全，建议调高至 ${suggestLabel}。`;
+  } else if (usagePct >= 82) {
+    status = "tight";
+    advisoryText = `当前预算已占用 ${usagePct}%，继续长篇推进时更早楼层会自动退回摘要防爆窗。`;
+  }
+
+  return {
+    budgetTokens,
+    snapshotBudgetTokens: snapshot.budgetTokens,
+    usedTokens,
+    usagePct,
+    status,
+    advisoryText,
+    suggestedBudget,
+    measuredAtFloor: snapshot.measuredAtFloor,
+    segments,
   };
 }

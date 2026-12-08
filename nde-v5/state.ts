@@ -128,6 +128,7 @@ export function createDefaultMacroBoard(): MacroBoard {
       nonSpoilerGuard: "",
     },
     coldMilestones: [],
+    // @legacy V5.0 structured board compatibility (kept empty in V5.1+ natural-prose protocol; zero runtime overhead)
     threads: [],
     characterArcs: [],
     seeds: [],
@@ -337,6 +338,7 @@ export function selectBestLoadedStateCandidate(params: {
 export function enforceSlotCaps(macro: MacroBoard): MacroBoard {
   const next = clonePlain(macro);
 
+  // @legacy V5.0 compatibility caps (threads/characterArcs/seeds/clocks stay empty on fresh V5.1+ chats)
   // Active threads capped to MAX_THREADS (keep active first, then dormant)
   const activeThreads = next.threads.filter((t) => t.status === "active");
   const dormantThreads = next.threads.filter((t) => t.status === "dormant");
@@ -382,6 +384,7 @@ export function applySyncResult(
   const engagedSet = new Set(sync.engaged_spark_ids || []);
   const expiredSet = new Set(sync.expired_spark_ids || []);
   const coldExplicitSet = new Set(sync.cold_spark_ids || []);
+  // @legacy V5.0 sync compatibility fields (not emitted by V5.1+ 14-field Partner prompt; retained for V5.0 saves/tests)
   const leakedSet = new Set(sync.leaked_spark_ids || []);
   const plantedSet = new Set(sync.planted_seed_ids || []);
   const echoedSet = new Set(sync.echoed_seed_ids || []);
@@ -390,7 +393,7 @@ export function applySyncResult(
   const retiredColdIds: string[] = [];
 
   // 1. Mark consumed, expired (time/scene window passed — overrides even unshown reserves & stale walls),
-  //    load-bearing (承重墙), cold (废铁), or leak-suspended (绝不改字) sparks
+  //    load-bearing (承重墙), cold (废铁), or @legacy leak-suspended (绝不改字) sparks
   for (const sp of next.macro.sparks) {
     if (consumedSet.has(sp.id)) {
       sp.status = "consumed";
@@ -420,7 +423,7 @@ export function applySyncResult(
     }
   }
 
-  // 2. Advance seed 4-state lifecycle ONLY on real prose confirmation
+  // 2. @legacy V5.0 seed 4-state lifecycle (no-op when macro.seeds is empty in V5.1+)
   for (const seed of next.macro.seeds) {
     if (anchoredSet.has(seed.id)) {
       seed.stage = "anchored";
@@ -440,7 +443,7 @@ export function applySyncResult(
     }
   }
 
-  // 3. Advance clocks
+  // 3. @legacy V5.0 background clocks (no-op when macro.clocks is empty in V5.1+)
   const tickMap = new Map<string, number>();
   for (const t of sync.clock_ticks || []) {
     if (t && t.id && typeof t.delta === "number" && t.delta > 0) {

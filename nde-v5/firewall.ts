@@ -70,7 +70,7 @@ export function compileAdvisoryCompass(
   const engagedCandidates = candidates.filter((s) => s.engagement === "load_bearing");
   const untriggeredCandidates = candidates.filter((s) => s.engagement !== "load_bearing");
 
-  // Ready clocks with onstage_sign
+  // @legacy V5.0 ready clocks with onstage_sign (empty no-op on V5.1+ natural-prose chats)
   const readyClocks = clocks.filter((c) => c.status === "ready" && c.onstage_sign?.trim());
 
   let selectedSparks: SparkItem[] = [];

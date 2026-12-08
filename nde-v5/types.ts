@@ -340,6 +340,24 @@ export interface HarvestBudgetAllocation {
   userProseChars: number;
 }
 
+export interface ContextTokenSnapshot {
+  chatBindingKey: string;
+  budgetTokens: number;
+  measuredAtFloor: number;
+  measuredAt: number;
+  worldbookChars: number;
+  worldbookActiveCount: number;
+  worldbookCatalogCount: number;
+  worldbookOverflowCount: number;
+  storyChars: number;
+  recentTurnsCount: number;
+  storyDemotedFloors: number;
+  memoryChars: number;
+  memorySources: string[];
+  charCardChars: number;
+  frameworkChars: number;
+}
+
 export interface HarvestedContext {
   chatId: string;
   charName: string;
@@ -379,6 +397,8 @@ export interface HarvestedContext {
   /** Description + scenario slice scanned for char/chat green-light worldbook entries (excludes personality adjectives). */
   charBioWorldbookScanText?: string;
   budgets?: HarvestBudgetAllocation;
+  /** Measured breakdown of harvested context chars/tokens for the settings token occupancy meter. */
+  tokenSnapshot?: ContextTokenSnapshot;
   mvuSnapshot: string;
   /** Chat floor index where MVU variables were harvested (null when from chatMetadata/local fallback). */
   mvuSourceFloor?: number | null;

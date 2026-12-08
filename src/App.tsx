@@ -23,6 +23,7 @@ import {
   Activity,
   Gauge,
 } from "lucide-react";
+import { TokenBudgetMeter } from "./components/TokenBudgetMeter";
 
 type ThemeId = "obsidian" | "velvet" | "slate" | "parchment";
 type TabId = "stage" | "board" | "room" | "settings";
@@ -324,9 +325,7 @@ export default function App() {
   const [antiRefusal, setAntiRefusal] = useState<"auto" | "always" | "off">("auto");
   const [testResult, setTestResult] = useState<string | null>(null);
   const [triggerMode, setTriggerMode] = useState<"auto" | "manual">("auto");
-  const [contextBudget, setContextBudget] = useState<"compact" | "standard" | "deep">(
-    "deep"
-  );
+  const [budgetTokens, setBudgetTokens] = useState<number>(100_000);
   const [blankBreathing, setBlankBreathing] = useState<1 | 2>(2);
   const [expandedLogId, setExpandedLogId] = useState<string | null>("log1");
 
@@ -2000,7 +1999,10 @@ export default function App() {
                           className="flex flex-col divide-y"
                           style={{ borderColor: t.hairline }}
                         >
-                          <div className="py-3.5 flex items-center justify-between gap-4">
+                          <div
+                            className="py-3.5 flex items-center justify-between gap-4"
+                            style={{ borderColor: t.hairline }}
+                          >
                             <div>
                               <div className="text-xs font-medium" style={{ color: t.inkPrimary }}>
                                 总编剧唤醒方式
@@ -2041,47 +2043,87 @@ export default function App() {
                           </div>
 
                           <div
-                            className="py-3.5 flex items-center justify-between gap-4"
+                            className="py-3.5 flex flex-col"
                             style={{ borderColor: t.hairline }}
                           >
-                            <div>
-                              <div className="text-xs font-medium" style={{ color: t.inkPrimary }}>
-                                世界书与编年史预算
-                              </div>
-                              <div className="text-[11px] mt-0.5" style={{ color: t.inkMuted }}>
-                                自动过滤第三方总结插件条目，保留正典设定与 MVU 变量
-                              </div>
-                            </div>
                             <div
-                              className="flex items-center gap-1 p-0.5 rounded-lg border shrink-0"
-                              style={{
-                                backgroundColor: t.surfaceSubtle,
-                                borderColor: t.hairline,
-                              }}
+                              className={`flex ${
+                                isMobile
+                                  ? "flex-col gap-2.5"
+                                  : "items-center justify-between gap-4"
+                              }`}
                             >
-                              {(
-                                [
-                                  ["compact", "省流"],
-                                  ["standard", "标准"],
-                                  ["deep", "100K 深度"],
-                                ] as ["compact" | "standard" | "deep", string][]
-                              ).map(([v, lbl]) => (
-                                <button
-                                  key={v}
-                                  type="button"
-                                  onClick={() => setContextBudget(v)}
-                                  className="px-2.5 py-1 rounded-md text-xs cursor-pointer"
+                              <div>
+                                <div className="text-xs font-medium" style={{ color: t.inkPrimary }}>
+                                  上下文收割预算
+                                </div>
+                                <div className="text-[11px] mt-0.5" style={{ color: t.inkMuted }}>
+                                  动态分配世界书、MVU、编年史与近轮正文；保最新两轮完整原文，超限时更早楼层自动退回摘要防爆窗
+                                </div>
+                              </div>
+                              <div className="flex items-center gap-2 shrink-0 flex-wrap">
+                                <div
+                                  className="flex items-center gap-1 p-0.5 rounded-lg border shrink-0"
                                   style={{
-                                    backgroundColor:
-                                      contextBudget === v ? t.panelBg : "transparent",
-                                    color:
-                                      contextBudget === v ? t.inkPrimary : t.inkMuted,
+                                    backgroundColor: t.surfaceSubtle,
+                                    borderColor: t.hairline,
                                   }}
                                 >
-                                  {lbl}
-                                </button>
-                              ))}
+                                  {(
+                                    [
+                                      [64_000, "64K"],
+                                      [100_000, "100K"],
+                                      [200_000, "200K"],
+                                    ] as [number, string][]
+                                  ).map(([v, lbl]) => (
+                                    <button
+                                      key={v}
+                                      type="button"
+                                      onClick={() => setBudgetTokens(v)}
+                                      className="px-2.5 py-1 rounded-md text-xs font-mono tabular-nums cursor-pointer whitespace-nowrap shrink-0"
+                                      style={{
+                                        backgroundColor:
+                                          budgetTokens === v ? t.panelBg : "transparent",
+                                        color:
+                                          budgetTokens === v ? t.inkPrimary : t.inkMuted,
+                                      }}
+                                    >
+                                      {lbl}
+                                    </button>
+                                  ))}
+                                </div>
+                                <input
+                                  type="number"
+                                  min={4000}
+                                  max={1000000}
+                                  step={4000}
+                                  value={budgetTokens}
+                                  onChange={(e) => {
+                                    const n = Number(e.target.value);
+                                    if (Number.isFinite(n) && n > 0) {
+                                      setBudgetTokens(Math.min(1_000_000, Math.max(4_000, Math.round(n))));
+                                    }
+                                  }}
+                                  aria-label="自定义上下文收割预算"
+                                  className="w-[84px] px-2.5 py-1 rounded-lg border text-xs font-mono tabular-nums text-right focus:outline-none"
+                                  style={{
+                                    backgroundColor: t.inputBg,
+                                    borderColor: t.hairline,
+                                    color: t.inkPrimary,
+                                  }}
+                                />
+                              </div>
                             </div>
+
+                            <TokenBudgetMeter
+                              budgetTokens={budgetTokens}
+                              theme={t}
+                              isMobile={isMobile}
+                              onQuickApplyBudget={(next) => {
+                                setBudgetTokens(next);
+                                flashToast(`已将上下文收割预算调至 ${Math.round(next / 1000)}K`);
+                              }}
+                            />
                           </div>
 
                           <div

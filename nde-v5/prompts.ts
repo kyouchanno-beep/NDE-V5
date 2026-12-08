@@ -7,7 +7,7 @@ import type { HarvestedContext, NdeV5State } from "./types";
  *   Zero dev jargon, zero disguised closed choices, zero loaded premises, zero [NO-OP] deadlock,
  *   full rolling update on `===【后台底牌与后手】===`, and 4-part structured Partner handoff bundle.
  * - Partner (Cheap Model Floor Report):
- *   Lean 12-field orthogonal JSON, zero backstage exposure, previous-turn raw prose comparison
+ *   Lean 14-field orthogonal JSON, zero backstage exposure, previous-turn raw prose comparison
  *   for objective stagnation detection, and unexposed-spark protection.
  */
 
@@ -349,7 +349,7 @@ export function buildBrainTickPrompt(
 }
 
 /**
- * Lean 12-Field Partner Floor-Report Sync Prompt (Cheap Model — Finalized V5.2):
+ * Lean 14-Field Partner Floor-Report Sync Prompt (Cheap Model — Finalized V5.2):
  * - Sees ZERO `secret_truth`, ZERO `backstageVault`, ZERO `latestBrainNotes`.
  * - Receives full previous assistant raw prose + latest user input + latest assistant raw prose
  *   so it can objectively spot full-turn prose stagnation (including middle-section loops) without relying on 30-char summaries.

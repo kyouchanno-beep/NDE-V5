@@ -52,6 +52,7 @@ import type {
   ApiProfile,
   ApiSettings,
   BrainUpdatePayload,
+  ContextTokenSnapshot,
   DebugRunRecord,
   HarvestedContext,
   NdeV5State,
@@ -102,6 +103,8 @@ export class NdeV5Orchestrator {
   private listeners = new Set<() => void>();
   private lastSyncedSignature = "";
   private activeBrainFloor: number | null = null;
+  public lastContextSnapshot: ContextTokenSnapshot | null = null;
+  public measuringContext = false;
   private swipeDebounceTimer: ReturnType<typeof setTimeout> | null = null;
   private worldbookCacheKey = "";
   private worldbookCacheEntries: WorldbookEntryLike[] = [];
@@ -592,7 +595,7 @@ export class NdeV5Orchestrator {
       });
     }
 
-    return harvestContext({
+    const harvested = harvestContext({
       chatId: identity.chatId,
       charName: String(ctx.name2 || charObj?.name || "UnknownChar"),
       userName: String(ctx.name1 || "Player"),
@@ -618,6 +621,36 @@ export class NdeV5Orchestrator {
       customStripTags: parseTagList(this.apiSettings.customStripTags),
       extraWorldbookScanText,
     });
+    if (
+      includeExternalMemory &&
+      harvested.tokenSnapshot &&
+      identity.bindingKey === this.resolveLiveChatIdentity().bindingKey
+    ) {
+      this.lastContextSnapshot = harvested.tokenSnapshot;
+    }
+    return harvested;
+  }
+
+  public async measureContextBudget(): Promise<ContextTokenSnapshot | null> {
+    if (this.measuringContext) return this.lastContextSnapshot;
+    this.ensureActiveChatSynced();
+    const startBindingKey = this.resolveLiveChatIdentity().bindingKey;
+    this.measuringContext = true;
+    this.emit();
+    try {
+      const harvested = await this.harvestCurrentContext(true, true);
+      if (this.resolveLiveChatIdentity().bindingKey === startBindingKey) {
+        this.lastContextSnapshot = harvested.tokenSnapshot || null;
+      } else {
+        this.ensureActiveChatSynced();
+      }
+      return this.lastContextSnapshot;
+    } catch {
+      return this.lastContextSnapshot;
+    } finally {
+      this.measuringContext = false;
+      this.emit();
+    }
   }
 
   public loadStateFromChat(): void {
@@ -670,6 +703,12 @@ export class NdeV5Orchestrator {
       latestAsstFloor
     );
     this.state = reconciled.state;
+    if (
+      this.lastContextSnapshot &&
+      this.lastContextSnapshot.chatBindingKey !== this.state.chatBindingKey
+    ) {
+      this.lastContextSnapshot = null;
+    }
 
     // Backfill into chatMetadata + data/settings.json if branch reconciled, missing from chatMetadata, or backup won
     const metaMissingOrStale =
