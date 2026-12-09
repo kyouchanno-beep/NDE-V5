@@ -8297,9 +8297,55 @@ test("63. V5.2.0 Macro-Plot & Macro-DQ Dual-Track Engine: multi-modal stance, cr
   const d0Aftermath = compileAdvisoryCompass(st).d0Text;
   assert.ok(d0Aftermath.includes("沉淀新关系常态，或表面休兵、暗中重洗筹码"));
 
-  // 5) Sync prompt soft wakeup includes relationship/alliance breakthrough
+  // 6) Sync prompt soft wakeup includes relationship/alliance breakthrough
   const syncP = buildSyncPrompt(hCtx, st);
   assert.ok(syncP.systemPrompt.includes("核心同盟/人物关系防线发生实质破冰跨阶导致旧姿态已不合时宜"));
+
+  // 7) tool_armor single-pass handoff notes: analysis holds《幕后编剧手记》, result starts at ===【导演便签】===, and parseBrainProseOutput stitches analysis into brain_notes
+  const defaultCfg = createDefaultApiSettings();
+  const armorReq = JSON.stringify(
+    buildProviderRequestBody({
+      profile: defaultCfg.brain,
+      systemPrompt: initP.systemPrompt,
+      userPrompt: initP.userPrompt,
+      expectJson: false,
+      useArmor: true,
+    })
+  );
+  assert.ok(armorReq.includes("将《幕后编剧手记》3 步推演直接写在 analysis 中"));
+  assert.ok(armorReq.includes("直接从 ===【导演便签】=== 起完整呈现三段落盘内容，切勿在 result 重复抄写手记"));
+
+  const armorResultOnly = [
+    "===【导演便签】===",
+    "卷名：寒江孤影",
+    "潮汐：涨潮发酵",
+    "当前主调：盐引账目牵出暗流，堂前试探升温。",
+    "===【后台底牌与后手】===",
+    "沈清晏其实早已截获半页北境密信。",
+    "===【当期台前风向与引子】===",
+    "场域气压：烛火微晃，双方围绕第三页盐引试探底线",
+    "1. 沈清晏借核对印鉴试探陆行舟来路｜适用时机：翻页间隙｜角色当下态度：按住页角似笑非笑，拿公事公办当试探挡箭牌",
+  ].join("\n");
+  const armorAnalysisNotes =
+    "1. 摸清实况：双方初交锋，借盐引探底。\n2. 破惯性：不直接翻脸，借印鉴推拉。\n3. 切分火候：密信留后台。";
+  const parsedFromArmor = parseBrainProseOutput(armorResultOnly, armorAnalysisNotes);
+  assert.ok(parsedFromArmor);
+  assert.ok(
+    parsedFromArmor.brain_notes?.startsWith("1. 摸清实况：双方初交锋"),
+    "parseBrainProseOutput must stitch tool_armor analysis handoff notes into brain_notes when result starts at ===【导演便签】==="
+  );
+  assert.ok(parsedFromArmor.brain_notes?.includes("===【导演便签】==="));
+
+  // 8) Firewall live-field NEGATIVE_SPOILER_BAN_RE stripping on onstageDirection, onstage_spark, characterStance, and ambientTrace
+  st.macro.onstageDirection = "堂前查账气氛紧绷（切忌提前点破沈清晏截获了密信）";
+  st.macro.sparks[0].onstage_spark = "沈清晏推过盐引账册（不要提前透露她认识密使）";
+  st.macro.sparks[0].characterStance = "表面按规矩核验印鉴，但严禁提前揭穿陆行舟的暗桩身份。";
+  const d0Sanitized = compileAdvisoryCompass(st).d0Text;
+  assert.ok(d0Sanitized.includes("堂前查账气氛紧绷"));
+  assert.equal(d0Sanitized.includes("切忌提前点破"), false, "Firewall must strip negative spoiler bans from onstageDirection");
+  assert.equal(d0Sanitized.includes("不要提前透露"), false, "Firewall must strip negative spoiler bans from onstage_spark");
+  assert.ok(d0Sanitized.includes("表面按规矩核验印鉴"));
+  assert.equal(d0Sanitized.includes("严禁提前揭穿"), false, "Firewall must strip negative spoiler bans from characterStance");
 });
 
 

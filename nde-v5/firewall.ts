@@ -21,7 +21,27 @@ export interface CompiledCompass {
 }
 
 const NEGATIVE_SPOILER_BAN_RE =
-  /(?:严禁|不可|不要|切忌|禁止|绝不|尚未到).{0,12}(?:点破|剧透|揭穿|揭露|揭开|透露|说出|暴露)/;
+  /(?:严禁|不可|不要|切忌|切勿|禁止|绝不|不得|不能|尚未到|勿在台前).{0,14}(?:点破|剧透|揭穿|揭露|揭开|透露|说出|暴露|挑明|拆穿|道出|戳破|知晓)/;
+
+/**
+ * Strips negative "do not reveal [secret]" White-Bear spoiler clauses or parentheticals
+ * from live onstage strings (`onstageDirection`, `onstage_spark`, `characterStance`, `ambientTrace.motif`).
+ */
+export function stripNegativeSpoilerBans(raw: string | undefined | null): string {
+  const src = String(raw || "").trim();
+  if (!src || !NEGATIVE_SPOILER_BAN_RE.test(src)) return src;
+  let cleaned = src.replace(/[（(][^（）()]*[）)]/g, (m) =>
+    NEGATIVE_SPOILER_BAN_RE.test(m) ? "" : m
+  );
+  if (NEGATIVE_SPOILER_BAN_RE.test(cleaned)) {
+    const clauses = cleaned
+      .split(/(?<=[。；;！!？?，,])\s*/)
+      .map((c) => c.trim())
+      .filter((c) => c && !NEGATIVE_SPOILER_BAN_RE.test(c));
+    cleaned = clauses.join("");
+  }
+  return cleaned.replace(/[，,；;、\s]+$/, "").trim();
+}
 
 /**
  * Deterministic Zero-Leak @D0 Compiler (Firewall):
@@ -30,7 +50,7 @@ const NEGATIVE_SPOILER_BAN_RE =
  * - Respects Partner's verbatim `pick` ID (and explicit one-shot manual stage-up) while skipping any `blockedLeak` spark.
  * - Automatically mutes stale `onstageDirection` when Sync detects a time/location scene shift during Brain cooldown.
  * - Passes optional in-scene `characterStance` (What attitude/motivation, NEVER acting instructions How).
- * - Strips negative "do not reveal [secret entity]" White-Bear leaks from `nonSpoilerGuard`.
+ * - Strips negative "do not reveal [secret entity]" White-Bear leaks from live onstage fields (`onstageDirection`, `onstage_spark`, `characterStance`, `ambientTrace`, `nonSpoilerGuard`).
  */
 export function compileAdvisoryCompass(
   state: NdeV5State,
@@ -60,7 +80,7 @@ export function compileAdvisoryCompass(
         s.status === "available" &&
         !s.blockedLeak &&
         s.onstage_spark &&
-        s.onstage_spark.trim()
+        stripNegativeSpoilerBans(s.onstage_spark)
     )
     .sort(
       (a, b) =>
@@ -114,9 +134,10 @@ export function compileAdvisoryCompass(
   const breathingTag = needsBreathingDip
     ? "（近期连续高张力：若前事已落定阶段结果，建议本轮插一拍喘息波谷，放慢消化余温、生活肌理或关系新常态；若交锋正酣仍在中途，请转换切入角度或摩擦层面推进新进展，避免原地重复同一争执）"
     : "";
-  const fieldNote = state.micro.staleOnstageDirection
+  const rawFieldNote = state.micro.staleOnstageDirection
     ? ""
     : onstageDirection?.trim() || pacingNote?.trim() || "";
+  const fieldNote = stripNegativeSpoilerBans(rawFieldNote);
   const cleanTitle = normalizeVolumeTitle(arcWave.volumeTitle || "");
   const volLabel = cleanTitle
     ? `第${arcWave.volumeNumber}卷「${cleanTitle}」`
@@ -136,10 +157,12 @@ export function compileAdvisoryCompass(
           ? "进行中·承接动机"
           : URGENCY_LABELS[sp.urgency];
       const tag = `[${roleTag}${shelfTag} | 语境:${sp.trigger_hint}]`;
-      const stancePart = sp.characterStance?.trim()
-        ? `\n     ↳ 角色局内姿态指向：${sp.characterStance.trim()}`
+      const cleanSparkText = stripNegativeSpoilerBans(sp.onstage_spark);
+      const cleanStance = stripNegativeSpoilerBans(sp.characterStance);
+      const stancePart = cleanStance
+        ? `\n     ↳ 角色局内姿态指向：${cleanStance}`
         : "";
-      lines.push(`  ${i + 1}. ${tag} ${sp.onstage_spark}${stancePart}`);
+      lines.push(`  ${i + 1}. ${tag} ${cleanSparkText}${stancePart}`);
     });
     if (
       selectedSparks.length < 2 &&
@@ -149,7 +172,7 @@ export function compileAdvisoryCompass(
     ) {
       const clk = readyClocks[0];
       lines.push(
-        `  ${selectedSparks.length + 1}. [外界已就绪 | 语境:${clk.trigger_hint || "非私密情绪高潮时"}] ${clk.onstage_sign}`
+        `  ${selectedSparks.length + 1}. [外界已就绪 | 语境:${clk.trigger_hint || "非私密情绪高潮时"}] ${stripNegativeSpoilerBans(clk.onstage_sign)}`
       );
     }
   } else {
@@ -159,17 +182,18 @@ export function compileAdvisoryCompass(
   // 2b. Independent 1-shot Low-Gravity Ambient Trace (never blocked by load-bearing walls,
   //     strictly code-gated via Sync scene-fit + calm/cooldown valves, suppressed on explicit player director notes)
   let stagedTraceId: string | null = null;
+  const cleanTraceMotif = ambientTrace ? stripNegativeSpoilerBans(ambientTrace.motif) : "";
   if (
     !options.hasExplicitDirectorNote &&
     ambientTrace &&
     ambientTrace.status === "pending" &&
     state.micro.ambientTraceReady &&
-    ambientTrace.motif.trim()
+    cleanTraceMotif
   ) {
     stagedTraceId = ambientTrace.id;
     lines.push(`🍃【低重力背景微痕（仅此一轮·点到即止）】`);
     lines.push(
-      `  · [语境:${ambientTrace.carrier}] ${ambientTrace.motif}`
+      `  · [语境:${ambientTrace.carrier}] ${cleanTraceMotif}`
     );
     lines.push(
       `    （若本轮场景与节奏契合，可顺着在场人物的视线、举止或对风声的反应自然带过，点到即止、不喧宾夺主；若当前语境不合请直接略过）`
@@ -177,8 +201,8 @@ export function compileAdvisoryCompass(
   }
 
   // 3. Positive-only pacing boundary (blocks White-Bear negative spoiler bans like "严禁揭穿XXX")
-  const safeGuard = (arcWave.nonSpoilerGuard || "").trim();
-  if (safeGuard && !NEGATIVE_SPOILER_BAN_RE.test(safeGuard)) {
+  const safeGuard = stripNegativeSpoilerBans(arcWave.nonSpoilerGuard);
+  if (safeGuard) {
     lines.push(`🚧【当前距离感边界】${safeGuard}`);
   }
 

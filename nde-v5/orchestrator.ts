@@ -1245,7 +1245,7 @@ export class NdeV5Orchestrator {
         : userPrompt;
 
     const parsedPayload: BrainUpdatePayload | null = res.ok
-      ? parseBrainProseOutput(res.cleanText || res.rawText) ||
+      ? parseBrainProseOutput(res.cleanText || res.rawText, res.thinking) ||
         (res.parsedJson as BrainUpdatePayload | null)
       : null;
 

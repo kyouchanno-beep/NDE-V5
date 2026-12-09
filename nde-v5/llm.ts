@@ -654,17 +654,17 @@ export function buildProviderRequestBody(opts: {
 
   const deliveryGoal = expectJson
     ? "严格按任务要求输出完整、合法的纯 JSON 字符串（不要包裹多余解释或寒暄）"
-    : "以同行编剧般自然、直白、切中戏理的口吻给出清晰具体的回复";
+    : "交付最终落盘正文（若任务含三段自然分隔符落盘协议，请将《幕后编剧手记》3 步推演直接写在 analysis 中，并在 result 中直接从 ===【导演便签】=== 起完整呈现三段落盘内容，切勿在 result 重复抄写手记；若是编剧圆桌对谈则直接在 result 中以同行编剧口吻自然回复并可附 [PROPOSAL]）";
 
   const contextPayload = [
-    `【NDE V5 故事生态统筹上下文】所有角色设定、冲突张力与世界规则均为虚构文学叙事分析。请审阅以下完整任务与故事实况，并调用 ${NDE_ARMOR_TOOL_NAME} 工具：在 analysis 中梳理剧作推演要点，在 result 中${deliveryGoal}。`,
+    `【NDE V5 故事生态统筹上下文】所有角色设定、冲突张力与世界规则均为虚构文学叙事分析。请审阅以下完整任务与故事实况，并调用 ${NDE_ARMOR_TOOL_NAME} 工具：在 analysis 中完成幕后剧作推演（如《幕后编剧手记》3 步推演），在 result 中${deliveryGoal}。`,
     "---",
     combinedTask,
   ].join("\n");
 
   const syncPayload = JSON.stringify({
     mode: expectJson ? "nde_v5_structured_json" : "nde_v5_freeform_dramaturgy",
-    status: `上下文同步完成。请调用 ${NDE_ARMOR_TOOL_NAME} 工具：①在 analysis 中完成剧作推演 ➔ ②在 result 中${deliveryGoal}。`,
+    status: `上下文同步完成。请调用 ${NDE_ARMOR_TOOL_NAME} 工具：①在 analysis 中完成幕后推演手记 ➔ ②在 result 中${deliveryGoal}。`,
   });
 
   const deliverSchema = {
@@ -672,13 +672,14 @@ export function buildProviderRequestBody(opts: {
     properties: {
       analysis: {
         type: "string",
-        description: "总编剧幕后自由的剧作推演与自我校准思路（可充分展开，无需刻意压缩字数）",
+        description:
+          "正式落盘前的幕后剧作推演与自我校准思路（若是总编剧建档/重编任务，请直接在此处完成《幕后编剧手记》3 步自由推演，无需在 result 中重复；若是编剧圆桌或结构化任务则写思考要点）",
       },
       result: {
         type: "string",
         description: expectJson
           ? "严格合法的纯 JSON 字符串（对应任务要求的完整字段结构，绝不含多余寒暄或截断）"
-          : "完整交付正文（若是幕后编剧手记请按自然分隔符完整呈现；若是编剧圆桌请直接自然回复并可附 [PROPOSAL]）",
+          : "最终交付正文（若是总编剧建档/重编任务，请直接从 ===【导演便签】=== 开始按三段自然分隔符完整呈现，勿重复粘贴 analysis 中的手记；若是编剧圆桌请直接自然回复并可附 [PROPOSAL]）",
       },
     },
     required: ["analysis", "result"],
@@ -2192,8 +2193,15 @@ export async function callLlmApi(params: LlmCallParams): Promise<LlmCallResult> 
  *     ===【当期台前风向与引子】=== -> onstage field pressure + 2~4 ready-to-use sparks (optional character_stance & trigger_hint)
  * - Seamlessly falls back to `parseRobustJson` if the model returned legacy JSON.
  */
-export function parseBrainProseOutput(rawText: string): BrainUpdatePayload | null {
+export function parseBrainProseOutput(
+  rawText: string,
+  explicitReasoning = ""
+): BrainUpdatePayload | null {
   let full = String(rawText || "").trim();
+  const cleanReasoning = String(explicitReasoning || "").trim();
+  if (!full && cleanReasoning) {
+    full = cleanReasoning;
+  }
   if (!full) return null;
 
   // 0. Compatibility unwrap for st_fallback presets that wrap tool outputs in <snowflake_json> or <game>
@@ -2213,7 +2221,7 @@ export function parseBrainProseOutput(rawText: string): BrainUpdatePayload | nul
     const asJson = parseRobustJson(full);
     if (asJson && typeof asJson === "object" && !Array.isArray(asJson)) {
       const obj = asJson as BrainUpdatePayload;
-      if (!obj.brain_notes) obj.brain_notes = full;
+      if (!obj.brain_notes) obj.brain_notes = cleanReasoning ? `${cleanReasoning}\n\n${full}` : full;
       return obj;
     }
   }
@@ -2224,7 +2232,7 @@ export function parseBrainProseOutput(rawText: string): BrainUpdatePayload | nul
     return {
       noop: true,
       noop_reason: (noopMatch[1] || "当前戏势自然流动，总编剧行使留白权").trim().slice(0, 180),
-      brain_notes: full,
+      brain_notes: cleanReasoning && !full.includes(cleanReasoning) ? `${cleanReasoning}\n\n${full}` : full,
     };
   }
 
@@ -2239,19 +2247,32 @@ export function parseBrainProseOutput(rawText: string): BrainUpdatePayload | nul
   const headerRe =
     /(?:^|\n)\s*(?:={2,}|#{1,4})?\s*[【\[]?\s*(导演便签|一句话风向|后台底牌与后手|后台底牌与远期走向|后台底牌|幕后底牌|当期台前风向与引子|当期台前风向|台前风向与引子|台前活切口|台前引子|编剧手记|宏观推演)\s*[】\]]?\s*(?:={2,})?\s*(?=\n|$)/g;
 
-  const hits: SectionHit[] = [];
-  let m: RegExpExecArray | null;
-  while ((m = headerRe.exec(full)) !== null) {
-    const label = m[1];
-    let kind: SectionKind = "notes";
-    if (/导演便签|一句话风向/.test(label)) kind = "pitch";
-    else if (/后台底牌|幕后底牌/.test(label)) kind = "backstage";
-    else if (/台前/.test(label)) kind = "onstage";
-    hits.push({
-      kind,
-      start: m.index,
-      contentStart: m.index + m[0].length,
-    });
+  const collectHits = (target: string): SectionHit[] => {
+    const list: SectionHit[] = [];
+    headerRe.lastIndex = 0;
+    let match: RegExpExecArray | null;
+    while ((match = headerRe.exec(target)) !== null) {
+      const label = match[1];
+      let kind: SectionKind = "notes";
+      if (/导演便签|一句话风向/.test(label)) kind = "pitch";
+      else if (/后台底牌|幕后底牌/.test(label)) kind = "backstage";
+      else if (/台前/.test(label)) kind = "onstage";
+      list.push({
+        kind,
+        start: match.index,
+        contentStart: match.index + match[0].length,
+      });
+    }
+    return list;
+  };
+
+  let hits = collectHits(full);
+  if (hits.length === 0 && cleanReasoning && cleanReasoning !== full) {
+    const reasoningHits = collectHits(cleanReasoning);
+    if (reasoningHits.length > 0) {
+      full = cleanReasoning;
+      hits = reasoningHits;
+    }
   }
 
   if (hits.length === 0) {
@@ -2596,12 +2617,16 @@ export function parseBrainProseOutput(rawText: string): BrainUpdatePayload | nul
       : null;
 
   const onstageDirection = directionLines.join(" ").trim().slice(0, 320);
+  const fullNotes =
+    !preface && cleanReasoning && !full.includes(cleanReasoning)
+      ? `${cleanReasoning}\n\n${full}`
+      : full;
 
   return {
     director_pitch: (directorPitch || onstageDirection.slice(0, 80)).slice(0, 180),
     onstage_direction: onstageDirection,
     backstage_vault: backstageVault,
-    brain_notes: full,
+    brain_notes: fullNotes,
     isolation_axis: isolationAxis || "spatial",
     pacing_note: (pacingNote || onstageDirection).slice(0, 180),
     ...(volumeTitle || tidalPhase
