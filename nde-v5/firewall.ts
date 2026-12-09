@@ -2,10 +2,10 @@ import { normalizeVolumeTitle } from "./state";
 import type { BridgePayload, NdeV5State, SparkItem, TidalPhase } from "./types";
 
 const TIDAL_LABELS: Record<TidalPhase, string> = {
-  seeding: "蓄水铺垫（放慢吃透人物互动与日常肌理，仅可顺手轻落 1 枚细痕，严禁提前引爆大矛盾）",
-  rising: "涨潮发酵（气氛出现空档时，可让旧账或暗线露一点苗头，制造轻中度试探与摩擦）",
-  peak: "洪峰质变（前期铺垫已熟透，支持正面交锋或深度交底，允许关系与局势发生不可逆推进）",
-  aftermath: "退潮余波（大事刚落，放慢呼吸写透善后、情绪余温与新常态，切忌仓促抛新危机）",
+  seeding: "蓄水铺垫（忌突兀硬刷外部大危机；初遇期放慢立住人物脾性、处境规则与试探边界，已有交集或交锋后则借日常共事沉淀默契羁绊，或表面缓和、暗中摸底换牌，顺手最多轻落 1 枚细痕）",
+  rising: "涨潮发酵（气氛出现空档时，可让旧账、暗线或言行反差露一点苗头，借外部事态或室内话锋制造轻中度试探与筹码推拉）",
+  peak: "洪峰质变（前期铺垫已熟透，支持外部正面交锋或室内深度交底摊牌，允许关系防线与局势发生不可逆推进）",
+  aftermath: "退潮余波（大事或交锋刚落，切忌仓促抛新危机；放慢呼吸写透善后清点、互露软肋、沉淀新关系常态，或表面休兵、暗中重洗筹码）",
 };
 
 const URGENCY_LABELS: Record<SparkItem["urgency"], string> = {
@@ -112,7 +112,7 @@ export function compileAdvisoryCompass(
   //    but automatically mute stale onstageDirection if Sync detected a time/location scene shift!)
   const tideDesc = TIDAL_LABELS[arcWave.tidalPhase] || TIDAL_LABELS.seeding;
   const breathingTag = needsBreathingDip
-    ? "（近期连续高张力，建议本轮插一拍喘息波谷，放慢消化情绪与生活细节）"
+    ? "（近期连续高张力：若前事已落定阶段结果，建议本轮插一拍喘息波谷，放慢消化余温、生活肌理或关系新常态；若交锋正酣仍在中途，请转换切入角度或摩擦层面推进新进展，避免原地重复同一争执）"
     : "";
   const fieldNote = state.micro.staleOnstageDirection
     ? ""

@@ -2878,13 +2878,13 @@ test("V5.0.2 Fix #3, directives dirty tracking, 1M budget ceiling, and V5.3.3 pr
   );
   assert.equal(mergedApi.brainContextTokenBudget, 800_000);
 
-  // Fix #6: Verify standalone NDE-V5.1.3.json integrity & version header
-  const standalonePath = path.resolve(process.cwd(), "NDE-V5.1.3.json");
-  assert.ok(fs.existsSync(standalonePath), "NDE-V5.1.3.json must exist");
+  // Fix #6: Verify standalone NDE-V5.2.0.json integrity & version header
+  const standalonePath = path.resolve(process.cwd(), "NDE-V5.2.0.json");
+  assert.ok(fs.existsSync(standalonePath), "NDE-V5.2.0.json must exist");
   const standalone = JSON.parse(fs.readFileSync(standalonePath, "utf8"));
   assert.equal(standalone.id, "nde_v5_story_ecology_engine");
-  assert.ok(String(standalone.info).includes("NDE V5.1.3"), "Standalone info must declare NDE V5.1.3");
-  assert.ok(String(standalone.content).startsWith("/* NDE V5.1.3"), "Standalone bundle must declare NDE V5.1.3 banner");
+  assert.ok(String(standalone.info).includes("NDE V5.2.0"), "Standalone info must declare NDE V5.2.0");
+  assert.ok(String(standalone.content).startsWith("/* NDE V5.2.0"), "Standalone bundle must declare NDE V5.2.0 banner");
 });
 
 test("Anti-resurrection blocks [续写:已核销ID] case-insensitively, iOS UA helper scopes accurately, and Writers Room retract/regenerate works", async () => {
@@ -5867,7 +5867,7 @@ test("V5.1.1 External Memory Bridge: reads ST-BaiBai-Book, ACU, and native Summa
     charName: "林雪",
     userName: "玩家",
   });
-  assert.ok(diagMd.includes("NDE V5.1.4"), "Diagnostic report must report NDE V5.1.4");
+  assert.ok(diagMd.includes("NDE V5.2.0"), "Diagnostic report must report NDE V5.2.0");
   assert.ok(diagMd.includes("外部记忆只读桥接"), "Diagnostic report must include external memory bridge status");
   assert.ok(diagMd.includes("柏宝书"));
 
@@ -8214,6 +8214,94 @@ test("62. V5.1.4 Hardening Audit: Markdown/multiline [微痕] parser, same-floor
   assert.ok(tickFullMotif.userPrompt.includes("【青玉断簪】"), "Brain tick handoff bundle ⑥ must include full pending motif without 48-char truncation");
   assert.ok(tickFullMotif.userPrompt.includes("若本次留空不写则自动撤下"), "Brain tick handoff bundle ⑥ must explicitly state that omitting [微痕] withdraws the pending trace");
 });
+
+test("63. V5.2.0 Macro-Plot & Macro-DQ Dual-Track Engine: multi-modal stance, cross-track causal coupling, quote-free field pressure template, phase-aware tidal labels, and breakthrough soft wakeup", () => {
+  const st = createDefaultState("v520_dual_track::1");
+  st.macro.initialized = true;
+  st.macro.arcWave.volumeNumber = 1;
+  st.macro.arcWave.volumeTitle = "寒江孤影";
+  st.macro.sparks = [
+    {
+      id: "SP_LB_1",
+      sourceType: "thread",
+      sourceId: "TH_1",
+      createdFloor: 1,
+      onstage_spark: "核对北境粮草暗账",
+      trigger_hint: "议事空档",
+      urgency: "ready",
+      status: "available",
+      engagement: "load_bearing",
+      engagedTurns: 2,
+      shownCount: 1,
+    },
+  ];
+
+  const hCtx = harvestContext({
+    chatId: "v520_dual_track",
+    charName: "沈清晏",
+    userName: "陆行舟",
+    chat: [
+      { is_user: false, mes: "堂前烛火微晃，账册摊在案头。" },
+      { is_user: true, mes: "我翻开第三页盐引。" },
+      { is_user: false, mes: "她指尖按住页角，似笑非笑地睨来。" },
+    ],
+  });
+
+  // Check both buildBrainInitPrompt and buildBrainTickPrompt (with and without loadBearingSparks)
+  const initP = buildBrainInitPrompt(hCtx, st);
+  const tickWithLb = buildBrainTickPrompt(hCtx, st, "周期续脉");
+  st.macro.sparks[0].engagement = "neutral";
+  const tickWithoutLb = buildBrainTickPrompt(hCtx, st, "周期续脉");
+
+  for (const sys of [initP.systemPrompt, tickWithLb.systemPrompt, tickWithoutLb.systemPrompt]) {
+    // 1) Continuous relationship spectrum & guarded post-breakthrough shift in Criterion 4 + clean characterStance template
+    assert.ok(sys.includes("每一分戒备设防、进逼试探、借体面掩饰松动、看破不说破的默契，乃至卸下防备后的坦诚交底"), "Criterion 4 must express a continuous relationship spectrum including tacit understanding and unguarded honesty");
+    assert.ok(sys.includes("若需推进新的戏剧张力，应将支点自然转向深层理念分歧、尚未亮明的隐秘代价，或双方与外部处境规则的碰撞"), "Criterion 4 must gate post-breakthrough friction behind '若需推进新的戏剧张力'");
+    assert.ok(
+      sys.includes("借具体事见人物性情与当前关系水位，写出贴合本阶段的表里层次或博弈态度"),
+      "All 3 characterStance template branches must stay lean and drawer-free"
+    );
+
+    // 2) 3-way player action causality (incl. pragmatic fulfillment & tacit cover) in Criterion 1 & cross-track catalysis in Criterion 5
+    assert.ok(sys.includes("坦诚共担或务实履约可沉淀实质信任"), "Criterion 1 must include pragmatic fulfillment alongside honest commitment");
+    assert.ok(sys.includes("知情者看破不说破的微妙包庇、信用磨损"), "Criterion 1 must include tacit cover alongside credit erosion");
+    assert.ok(sys.includes("外在事态与人际关系水位的相互催化"), "Criterion 5 must guide A/B cross-track catalysis");
+    assert.ok(sys.includes("或在对手间表面休兵缓和、实则双向摸底与暗中换牌"), "Criterion 5 must guide rival de-escalation card-swapping");
+
+    // 3) Open Socratic questions in Step 1 & Step 2 (and ZERO slang like 吃书/降智/和稀泥)
+    assert.ok(sys.includes("表面维持着怎样的分寸或托词，内里真正"), "Step 1 must use an open Socratic question on inner/outer character stance");
+    assert.equal(/吃书|降智|和稀泥|捂热焊死/.test(sys), false, "Prompts must remain 100% free of community slang");
+
+    // 4) Lean, quote-free 场域气压 template line
+    const fieldLine = sys.split("\n").find((l) => l.startsWith("场域气压："));
+    assert.ok(fieldLine, "Prompt must contain 场域气压： format line");
+    assert.equal(/[“”"]/.test(fieldLine), false, "场域气压 format line must NOT contain double quotes");
+  }
+
+  // 5) Firewall fallback TIDAL_LABELS & breathingTag respect timeline and low-gravity dual-path climax routing
+  st.macro.onstageDirection = "";
+  st.macro.pacingNote = "";
+  st.macro.arcWave.tidalPhase = "seeding";
+  st.micro.tensionHistory = [
+    { floor: 1, level: "peak" },
+    { floor: 2, level: "friction" },
+    { floor: 3, level: "peak" },
+  ];
+  const d0Seeding = compileAdvisoryCompass(st).d0Text;
+  assert.ok(
+    d0Seeding.includes("初遇期放慢立住人物脾性、处境规则与试探边界，已有交集或交锋后则借日常共事沉淀默契羁绊，或表面缓和、暗中摸底换牌")
+  );
+  assert.ok(d0Seeding.includes("若交锋正酣仍在中途，请转换切入角度或摩擦层面推进新进展，避免原地重复同一争执"));
+
+  st.macro.arcWave.tidalPhase = "aftermath";
+  const d0Aftermath = compileAdvisoryCompass(st).d0Text;
+  assert.ok(d0Aftermath.includes("沉淀新关系常态，或表面休兵、暗中重洗筹码"));
+
+  // 5) Sync prompt soft wakeup includes relationship/alliance breakthrough
+  const syncP = buildSyncPrompt(hCtx, st);
+  assert.ok(syncP.systemPrompt.includes("核心同盟/人物关系防线发生实质破冰跨阶导致旧姿态已不合时宜"));
+});
+
 
 
 
