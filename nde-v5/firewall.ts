@@ -172,7 +172,7 @@ export function compileAdvisoryCompass(
     ) {
       const clk = readyClocks[0];
       lines.push(
-        `  ${selectedSparks.length + 1}. [外界已就绪 | 语境:${clk.trigger_hint || "非私密情绪高潮时"}] ${stripNegativeSpoilerBans(clk.onstage_sign)}`
+        `  ${selectedSparks.length + 1}. [外界已就绪 | 语境:${clk.trigger_hint || "气氛自然契合时"}] ${stripNegativeSpoilerBans(clk.onstage_sign)}`
       );
     }
   } else {

@@ -8258,8 +8258,8 @@ test("63. V5.2.0 Macro-Plot & Macro-DQ Dual-Track Engine: multi-modal stance, cr
     assert.ok(sys.includes("每一分戒备设防、进逼试探、借体面掩饰松动、看破不说破的默契，乃至卸下防备后的坦诚交底"), "Criterion 4 must express a continuous relationship spectrum including tacit understanding and unguarded honesty");
     assert.ok(sys.includes("若需推进新的戏剧张力，应将支点自然转向深层理念分歧、尚未亮明的隐秘代价，或双方与外部处境规则的碰撞"), "Criterion 4 must gate post-breakthrough friction behind '若需推进新的戏剧张力'");
     assert.ok(
-      sys.includes("借具体事见人物性情与当前关系水位，写出贴合本阶段的表里层次或博弈态度"),
-      "All 3 characterStance template branches must stay lean and drawer-free"
+      sys.includes("借具体事见人物性情与当前关系水位，写出贴合本阶段的表里层次或博弈态度，定格当前守线分寸并留出互动推进余地、勿在单条内直接写完妥协或破防结局"),
+      "All 3 characterStance template branches must anchor current boundary without writing a one-shot collapse"
     );
 
     // 2) 3-way player action causality (incl. pragmatic fulfillment & tacit cover) in Criterion 1 & cross-track catalysis in Criterion 5
@@ -8297,9 +8297,20 @@ test("63. V5.2.0 Macro-Plot & Macro-DQ Dual-Track Engine: multi-modal stance, cr
   const d0Aftermath = compileAdvisoryCompass(st).d0Text;
   assert.ok(d0Aftermath.includes("沉淀新关系常态，或表面休兵、暗中重洗筹码"));
 
-  // 6) Sync prompt soft wakeup includes relationship/alliance breakthrough
+  // 6) Sync prompt includes dual-track intensity rubric & relationship/alliance breakthrough soft wakeup, and mergeBrainPayload uses neutral trigger_hint fallback
   const syncP = buildSyncPrompt(hCtx, st);
+  assert.ok(syncP.systemPrompt.includes("intensity（本轮张力水位，外压与内生博弈双轨并重）"));
   assert.ok(syncP.systemPrompt.includes("核心同盟/人物关系防线发生实质破冰跨阶导致旧姿态已不合时宜"));
+  const mergedDefaultHint = mergeBrainPayload(
+    st,
+    {
+      director_pitch: "测试默认语境",
+      sparks: [{ id: "SP_DEF", sourceType: "thread", sourceId: "T1", urgency: "brewing", onstage_spark: "递茶试探", trigger_hint: "" }],
+    },
+    4,
+    false
+  ).state;
+  assert.equal(mergedDefaultHint.macro.sparks.find((s) => s.id === "SP_DEF")?.trigger_hint, "气氛自然契合时");
 
   // 7) tool_armor single-pass handoff notes: analysis holds《幕后编剧手记》, result starts at ===【导演便签】===, and parseBrainProseOutput stitches analysis into brain_notes
   const defaultCfg = createDefaultApiSettings();

@@ -985,7 +985,7 @@ export function mergeBrainPayload(
         sourceId: s.sourceId || "",
         urgency: s.urgency === "ready" || s.urgency === "casual" ? s.urgency : "brewing",
         onstage_spark: s.onstage_spark.trim().slice(0, 260),
-        trigger_hint: (s.trigger_hint || "气氛契合且非私密高潮时").trim().slice(0, 60),
+        trigger_hint: (s.trigger_hint || "气氛自然契合时").trim().slice(0, 60),
         ...(s.character_stance?.trim()
           ? { characterStance: s.character_stance.trim().slice(0, 180) }
           : {}),
