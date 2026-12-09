@@ -2355,10 +2355,12 @@ export function parseBrainProseOutput(rawText: string): BrainUpdatePayload | nul
     isolationAxis = /下一拍|后手|包袱|反转节奏|时间轴/.test(backstageVault) ? "timeline" : "spatial";
   }
 
-  // Parse onstage section: field direction lines + bulleted/numbered live sparks (verbatim!)
+  // Parse onstage section: field direction lines + bulleted/numbered live sparks (verbatim!) + optional portable [微痕]
   const directionLines: string[] = [];
   const parsedSparks: NonNullable<BrainUpdatePayload["sparks"]> = [];
   let currentSpark: NonNullable<BrainUpdatePayload["sparks"]>[number] | null = null;
+  let parsedAmbientTrace: { focus: string; motif: string; carrier: string } | null = null;
+  let activeTraceTarget = false;
 
   const STANCE_SUB_RE =
     /^(?:[-*•]\s*)?(?:\*\*)?(?:角色当下态度|角色姿态|角色态度|当下态度|姿态指向|意图指向|态度[\/／、与]意图指向|局内姿态|角色动机|态度风向)(?:\*\*)?\s*[:：]\s*(.+)$/;
@@ -2368,10 +2370,108 @@ export function parseBrainProseOutput(rawText: string): BrainUpdatePayload | nul
     /^(?:\*\*)?(?:角色当下态度|角色姿态|角色态度|当下态度|姿态指向|意图指向|态度[\/／、与]意图指向|局内姿态|角色动机|态度风向)(?:\*\*)?\s*[:：]\s*(.+)$/;
   const HINT_PIPE_RE =
     /^(?:\*\*)?(?:适用时机|触发时机|适用语境|触发语境|语境|时机)(?:\*\*)?\s*[:：]\s*(.+)$/;
+  const TRACE_LINE_RE =
+    /^(?:(?:\d+[\.\)、]\s*)|(?:[-*•]\s*))?(?:\*\*)?(?:[\[【(（]\s*(?:\*\*)?(?:微痕|草蛇灰线|背景微痕|铺垫微痕|暗影)(?:\*\*)?\s*[\]】)）](?:\*\*)?\s*[:：]?|(?:微痕|草蛇灰线|背景微痕|铺垫微痕)(?:\*\*)?\s*[:：])\s*(.*)$/i;
+  const TRACE_LEADING_NOTE_RE = /^(?:[（(\[【][^）)\]】]{1,80}[）)\]】]\s*)+(?:[:：\-—]+\s*)?/;
+  const TRACE_FOCUS_RE =
+    /^(?:[:：\-—]+\s*)*(?:[（(\[【][^）)\]】]{1,80}[）)\]】]\s*)*(?:[:：\-—]+\s*)*(?:\*\*)?(?:焦点|聚焦对象|聚焦|对象|人物|暗线)(?:\*\*)?\s*[:：]\s*(.+)$/;
+  const TRACE_MOTIF_RE =
+    /^(?:[:：\-—]+\s*)*(?:[（(\[【][^）)\]】]{1,80}[）)\]】]\s*)*(?:[:：\-—]+\s*)*(?:\*\*)?(?:意象|细节|锚点|意象锚点|微痕内容|内容|铺垫)(?:\*\*)?\s*[:：]\s*(.+)$/;
+  const TRACE_CARRIER_RE =
+    /^(?:[:：\-—]+\s*)*(?:[（(\[【][^）)\]】]{1,80}[）)\]】]\s*)*(?:[:：\-—]+\s*)*(?:\*\*)?(?:载体|载体门槛|场景载体|触发载体|适用场景|适用时机|触发条件|门槛)(?:\*\*)?\s*[:：]\s*(.+)$/;
+  const stripMdWrap = (s: string): string =>
+    s
+      .replace(/^\*\*+\s*/, "")
+      .replace(/\s*\*\*+$/, "")
+      .trim();
 
   for (const rawLine of onstageBlock.split(/\r?\n/)) {
     const trimmed = rawLine.trim();
     if (!trimmed) continue;
+
+    // Optional portable ambient trace ([微痕] / [草蛇灰线]) — strictly separated from onstage sparks!
+    const traceM = trimmed.match(TRACE_LINE_RE);
+    if (traceM) {
+      const rawRest = stripMdWrap((traceM[1] || "").trim());
+      const rest = rawRest.replace(TRACE_LEADING_NOTE_RE, "").trim();
+      currentSpark = null;
+      if (rawRest && (EMPTY_MILESTONE_RE.test(rawRest) || (rest && EMPTY_MILESTONE_RE.test(rest)))) {
+        parsedAmbientTrace = null;
+        activeTraceTarget = false;
+        continue;
+      }
+      // Initialize placeholder immediately so multiline sub-bullets ("- 焦点：..." / "- 意象：..." / "- 载体：...")
+      // are always captured by activeTraceTarget and NEVER fall through into itemM as garbage sparks!
+      parsedAmbientTrace = {
+        focus: "",
+        motif: "",
+        carrier: "",
+      };
+      activeTraceTarget = true;
+
+      if (rest) {
+        const freeParts: string[] = [];
+        for (const seg of rest.split(/\s*[|｜]\s*/)) {
+          const p = stripMdWrap(seg.trim());
+          if (!p) continue;
+          const fm = p.match(TRACE_FOCUS_RE);
+          if (fm) {
+            parsedAmbientTrace.focus = stripMdWrap(fm[1]).slice(0, 48);
+            continue;
+          }
+          const mm = p.match(TRACE_MOTIF_RE);
+          if (mm) {
+            parsedAmbientTrace.motif = stripMdWrap(mm[1]).slice(0, 180);
+            continue;
+          }
+          const cm = p.match(TRACE_CARRIER_RE);
+          if (cm) {
+            parsedAmbientTrace.carrier = stripMdWrap(cm[1]).slice(0, 80);
+            continue;
+          }
+          const pStripped = p.replace(TRACE_LEADING_NOTE_RE, "").trim();
+          if (pStripped && !EMPTY_MILESTONE_RE.test(pStripped)) {
+            freeParts.push(pStripped);
+          }
+        }
+        if (!parsedAmbientTrace.motif && freeParts.length > 0) {
+          parsedAmbientTrace.motif = freeParts.join("｜").trim().slice(0, 180);
+        }
+      }
+      continue;
+    }
+
+    // Sub-attributes attached to an active ambient trace (supports inline pipes OR separate bullet lines)
+    if (activeTraceTarget && parsedAmbientTrace) {
+      const subClean = stripMdWrap(trimmed.replace(/^\s*[-*•]\s*/, "").trim());
+      let matchedTraceSub = false;
+      const subSegments = subClean.split(/\s*[|｜]\s*/);
+      for (const seg of subSegments) {
+        const p = stripMdWrap(seg.trim());
+        if (!p) continue;
+        const fm = p.match(TRACE_FOCUS_RE);
+        if (fm) {
+          parsedAmbientTrace.focus = stripMdWrap(fm[1]).slice(0, 48);
+          matchedTraceSub = true;
+          continue;
+        }
+        const mm = p.match(TRACE_MOTIF_RE);
+        if (mm) {
+          parsedAmbientTrace.motif = stripMdWrap(mm[1]).slice(0, 180);
+          matchedTraceSub = true;
+          continue;
+        }
+        const cm = p.match(TRACE_CARRIER_RE);
+        if (cm) {
+          parsedAmbientTrace.carrier = stripMdWrap(cm[1]).slice(0, 80);
+          matchedTraceSub = true;
+          continue;
+        }
+      }
+      if (matchedTraceSub) {
+        continue;
+      }
+    }
 
     // Sub-attributes attached to the current spark (e.g. "适用时机：..." or "角色当下态度：...")
     const stanceSub = trimmed.match(STANCE_SUB_RE);
@@ -2390,12 +2490,14 @@ export function parseBrainProseOutput(rawText: string): BrainUpdatePayload | nul
     if (dirM) {
       directionLines.push(dirM[1].trim());
       currentSpark = null;
+      activeTraceTarget = false;
       continue;
     }
 
     // Numbered or bulleted spark item
     const itemM = trimmed.match(/^(?:(?:\d+[\.\)、])|(?:[-*•])|(?:【?引子\s*\d*】?[:：]?)|(?:\[?SP\d+\]?[:：]?))\s+(.+)$/i);
     if (itemM && itemM[1]) {
+      activeTraceTarget = false;
       let body = itemM[1].trim();
       let urgency: SparkItem["urgency"] = "brewing";
       let continuesSparkId = "";
@@ -2467,13 +2569,31 @@ export function parseBrainProseOutput(rawText: string): BrainUpdatePayload | nul
     }
 
     // Plain prose line before bullets -> onstage field direction
-    if (!currentSpark) {
+    if (!currentSpark && !activeTraceTarget) {
       directionLines.push(trimmed);
-    } else {
+    } else if (activeTraceTarget && parsedAmbientTrace) {
+      const cleanLine = stripMdWrap(trimmed);
+      if (cleanLine && !EMPTY_MILESTONE_RE.test(cleanLine)) {
+        parsedAmbientTrace.motif = parsedAmbientTrace.motif
+          ? `${parsedAmbientTrace.motif} ${cleanLine}`.slice(0, 180)
+          : cleanLine.slice(0, 180);
+      }
+    } else if (currentSpark) {
       // Continuation line of previous spark
       currentSpark.onstage_spark = `${currentSpark.onstage_spark} ${trimmed}`.slice(0, 260);
     }
   }
+
+  const finalizedAmbientTrace =
+    parsedAmbientTrace &&
+    parsedAmbientTrace.motif.trim() &&
+    !EMPTY_MILESTONE_RE.test(parsedAmbientTrace.motif.trim())
+      ? {
+          focus: parsedAmbientTrace.focus.trim() || "暗线微痕",
+          motif: parsedAmbientTrace.motif.trim().slice(0, 180),
+          carrier: parsedAmbientTrace.carrier.trim() || "当前场景自然契合且气氛平缓时",
+        }
+      : null;
 
   const onstageDirection = directionLines.join(" ").trim().slice(0, 320);
 
@@ -2495,6 +2615,7 @@ export function parseBrainProseOutput(rawText: string): BrainUpdatePayload | nul
     ...(advanceVolume ? { advance_volume: true } : {}),
     ...(parsedMilestones.length > 0 ? { new_milestones: parsedMilestones } : {}),
     ...(parsedSparks.length > 0 ? { sparks: parsedSparks } : {}),
+    ...(finalizedAmbientTrace ? { ambient_trace: finalizedAmbientTrace } : {}),
   };
 }
 

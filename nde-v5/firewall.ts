@@ -17,6 +17,7 @@ const URGENCY_LABELS: Record<SparkItem["urgency"], string> = {
 export interface CompiledCompass {
   d0Text: string;
   selectedSparkIds: string[];
+  stagedTraceId?: string | null;
 }
 
 const NEGATIVE_SPOILER_BAN_RE =
@@ -36,15 +37,15 @@ export function compileAdvisoryCompass(
   options: { hasExplicitDirectorNote?: boolean } = {}
 ): CompiledCompass {
   if (!state.enabled || !state.macro.initialized) {
-    return { d0Text: "", selectedSparkIds: [] };
+    return { d0Text: "", selectedSparkIds: [], stagedTraceId: null };
   }
 
   // Partner explicitly judged current scene is dense/intimate -> yield 100% stage to foreground
   if (state.micro.nextD0Action === "keep_blank") {
-    return { d0Text: "", selectedSparkIds: [] };
+    return { d0Text: "", selectedSparkIds: [], stagedTraceId: null };
   }
 
-  const { arcWave, sparks, clocks, pacingNote, onstageDirection } = state.macro;
+  const { arcWave, sparks, clocks, pacingNote, onstageDirection, ambientTrace } = state.macro;
   const ecg = state.micro.tensionHistory || [];
   const lastThree = ecg.slice(-3);
   const needsBreathingDip =
@@ -155,6 +156,26 @@ export function compileAdvisoryCompass(
     lines.push(`💡【可选灵感】当前无需额外变量，请完全顺着玩家与角色当下的自然化学反应深耕。`);
   }
 
+  // 2b. Independent 1-shot Low-Gravity Ambient Trace (never blocked by load-bearing walls,
+  //     strictly code-gated via Sync scene-fit + calm/cooldown valves, suppressed on explicit player director notes)
+  let stagedTraceId: string | null = null;
+  if (
+    !options.hasExplicitDirectorNote &&
+    ambientTrace &&
+    ambientTrace.status === "pending" &&
+    state.micro.ambientTraceReady &&
+    ambientTrace.motif.trim()
+  ) {
+    stagedTraceId = ambientTrace.id;
+    lines.push(`🍃【低重力背景微痕（仅此一轮·点到即止）】`);
+    lines.push(
+      `  · [语境:${ambientTrace.carrier}] ${ambientTrace.motif}`
+    );
+    lines.push(
+      `    （若本轮场景与节奏契合，可顺着在场人物的视线、举止或对风声的反应自然带过，点到即止、不喧宾夺主；若当前语境不合请直接略过）`
+    );
+  }
+
   // 3. Positive-only pacing boundary (blocks White-Bear negative spoiler bans like "严禁揭穿XXX")
   const safeGuard = (arcWave.nonSpoilerGuard || "").trim();
   if (safeGuard && !NEGATIVE_SPOILER_BAN_RE.test(safeGuard)) {
@@ -166,6 +187,7 @@ export function compileAdvisoryCompass(
   return {
     d0Text: lines.join("\n"),
     selectedSparkIds,
+    stagedTraceId,
   };
 }
 

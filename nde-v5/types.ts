@@ -153,6 +153,38 @@ export interface ImprovSeedItem {
   detail: string;
 }
 
+export type AmbientTraceStatus = "pending" | "staged" | "landed" | "promoted";
+export type AmbientTraceSignal = "hold" | "fit" | "landed" | "engaged";
+
+export interface AmbientTraceCandidate {
+  id: string;
+  /** Focus label grouping multi-angle buildup (e.g. an offscreen figure, distant current, or onstage character's hidden facet). */
+  focus: string;
+  /** Portable concrete motif/surface detail (zero backstage spoilers, anti-spoiling if inspected early). */
+  motif: string;
+  /** Required scene carrier (e.g. "需外人/市井/书信接口" or "只要某角色在场即可"). */
+  carrier: string;
+  createdFloor: number;
+  status: AmbientTraceStatus;
+  /** Turns held waiting for a fitting scene (handed back to Brain so it can pivot if player stays indoors). */
+  heldTurns: number;
+  /** Total times staged into @D0 (strictly 1-shot per staging, capped to avoid nagging). */
+  stagedCount: number;
+  /** Last floor where this trace was staged into @D0 (-1 if never staged). */
+  lastStagedFloor: number;
+}
+
+export interface PlantedTraceRecord {
+  id: string;
+  focus: string;
+  /** Original planned motif. */
+  motif: string;
+  /** Concrete 20~60 char imagery confirmed written in actual prose by Sync (prevents retcon hallucinations). */
+  echo: string;
+  floor: number;
+  swipeId: number;
+}
+
 export interface MacroBoard {
   initialized: boolean;
   initializedAtFloor: number;
@@ -182,6 +214,12 @@ export interface MacroBoard {
   pendingRejectedReplan?: boolean;
   /** Sorted signature of enabled player directives that were active during the latest Brain run. */
   appliedDirectivesSig?: string;
+  /** Optional portable ambient trace candidate for subtle buildup (physically separated from sparks pool). */
+  ambientTrace?: AmbientTraceCandidate | null;
+  /** Confirmed traces actually landed in prose (grouped by focus, rolled back cleanly on swipe/delete). */
+  plantedTraces?: PlantedTraceRecord[];
+  /** Floor where the current volume began (enforces opening/new-volume anchor grace before ambient traces fire). */
+  volumeStartFloor?: number;
 }
 
 export interface PlayerDirective {
@@ -233,6 +271,10 @@ export interface MicroLedger {
   lastControllerSkeleton?: string;
   /** Names of external memory bridges detected on the latest Brain harvest (for diagnostics). */
   externalMemorySources?: string[];
+  /** Floor where an ambient trace was last confirmed landed/promoted in prose (for cooldown gating). */
+  lastTraceLandedFloor?: number;
+  /** True when Sync confirmed the pending ambient trace fits the current scene and code valves allow staging next turn. */
+  ambientTraceReady?: boolean;
 }
 
 export interface FloorCheckpoint {
@@ -445,6 +487,10 @@ export interface SyncCheckResult {
   d0_action?: D0ActionMode;
   d0_pick_id?: string;
   d0_reason?: string;
+  /** Lightweight ambient-trace lifecycle signal: hold / fit / landed / engaged. */
+  trace_signal?: AmbientTraceSignal;
+  /** Concrete 20~50 char imagery actually written into prose when trace_signal === "landed" or "engaged". */
+  trace_echo?: string;
 }
 
 export interface BrainUpdatePayload {
@@ -476,6 +522,12 @@ export interface BrainUpdatePayload {
     trigger_hint: string;
     character_stance?: string;
   }>;
+  /** Optional portable ambient trace candidate parsed from `[微痕]` in onstage output. */
+  ambient_trace?: {
+    focus: string;
+    motif: string;
+    carrier: string;
+  } | null;
 }
 
 export interface BridgePayload {

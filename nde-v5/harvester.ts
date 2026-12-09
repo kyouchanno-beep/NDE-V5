@@ -51,6 +51,8 @@ export interface HarvestInput {
   customStripTags?: string[];
   /** Extra player-intent scan text (enabled directives + active reject reason) for triggering green-light worldbook entries. */
   extraWorldbookScanText?: string;
+  /** Optional backstageVault text (Brain/Writers' Room/measure only) for low-priority non-recursive recall of offscreen lore. */
+  backstageVaultText?: string;
 }
 
 /**
@@ -365,10 +367,11 @@ function formatWorldbookCatalog(
   for (const { item, baseLine } of fitted) {
     let line = baseLine;
     if (item.sourceRank < 2 && previewBudget >= 22 && remainingEligible > 0) {
-      // Spread surplus evenly across all eligible char/chat entries when >= 24 chars each;
-      // on very dense books, grant useful ~44-char previews to top-ranked entries until surplus runs out.
+      // Spread surplus evenly across all eligible char/chat entries (up to 320 chars when budget allows,
+      // never artificially choking at 90 chars while catalog budget sits idle); on very dense books,
+      // grant useful ~44-char previews to top-ranked entries until surplus runs out.
       const fairShare = Math.floor(previewBudget / remainingEligible) - 1;
-      const targetLen = fairShare >= 24 ? Math.min(90, fairShare) : Math.min(44, previewBudget - 1);
+      const targetLen = fairShare >= 24 ? Math.min(320, fairShare) : Math.min(44, previewBudget - 1);
       const preview = buildCatalogPreview(item.content, item.title, targetLen);
       if (preview && preview.length + 1 <= previewBudget) {
         line = `${baseLine}：${preview}`;
@@ -461,7 +464,7 @@ export function selectActiveWorldbookLore(
   maxChars = 48_000,
   maxCatalogItems = 200,
   maxCatalogChars = 6_000,
-  extraScan?: { queryText?: string; charBioText?: string }
+  extraScan?: { queryText?: string; charBioText?: string; backstageVaultText?: string }
 ): { text: string; keys: string[]; catalogText: string; catalogCount: number; overflowCount: number } {
   const cleanEntries = normalizeWorldbookEntries(entries);
   if (cleanEntries.length === 0) {
@@ -473,10 +476,12 @@ export function selectActiveWorldbookLore(
   const queryLower = queryRaw.toLowerCase();
   const bioRaw = String(extraScan?.charBioText || "");
   const bioLower = bioRaw.toLowerCase();
+  const vaultRaw = String(extraScan?.backstageVaultText || "");
+  const vaultLower = vaultRaw.toLowerCase();
   const matched: Array<{ item: NormalizedWorldbookEntry; matchTier: number }> = [];
   let unmatched: NormalizedWorldbookEntry[] = [];
 
-  // Pass 1: Dynamic controller entries (-1) + direct prose/directive hits (0) + constant & char-bio green-light hits (1)
+  // Pass 1: Dynamic controller entries (-1) + direct prose/directive hits (0) + constant (1) + char-bio green-light hits (1.5)
   for (const item of cleanEntries) {
     if (item.isDynamicController) {
       matched.push({ item, matchTier: -1 });
@@ -518,12 +523,38 @@ export function selectActiveWorldbookLore(
     unmatched = rec.stillUnmatched;
   }
 
-  // Dynamic controller entries (-1) ALWAYS come first; all non-recursive hits strictly outrank
-  // 1-hop recursive hits (2); within each group, preserve char > chat > global and direct > constant.
+  // Pass 3 (Guarded backstageVault recall — matchTier: 2.5):
+  // Allows Brain to read full lore of offscreen figures/events it is actively cultivating in backstageVault.
+  // Anti-snowball guards: strictly char/chat books only (sourceRank < 2), >=2-char keys/title match,
+  // NEVER feeds into 1-hop recursion, ranked below all active/recursive entries, sorted by relevance
+  // (title/core-title hit > multi-key hit > long specific key > single 2-char generic key), and capped by entry/char quota.
+  if (vaultLower && unmatched.length > 0) {
+    const stillUnmatched: NormalizedWorldbookEntry[] = [];
+    const vaultHits: Array<{ item: NormalizedWorldbookEntry; score: number }> = [];
+    for (const item of unmatched) {
+      if (item.sourceRank < 2) {
+        const score = scoreBackstageVaultRecall(item, vaultRaw, vaultLower);
+        if (score > 0) {
+          vaultHits.push({ item, score });
+          continue;
+        }
+      }
+      stillUnmatched.push(item);
+    }
+    vaultHits.sort((a, b) => b.score - a.score || a.item.sourceRank - b.item.sourceRank);
+    for (const h of vaultHits) {
+      matched.push({ item: h.item, matchTier: 2.5 });
+    }
+    unmatched = stillUnmatched;
+  }
+
+  // Dynamic controller entries (-1) ALWAYS come first; non-recursive onstage hits (< 2) strictly outrank
+  // 1-hop recursive hits (2), which strictly outrank backstageVault recall (2.5).
+  // (JS Array.prototype.sort is stable, preserving vaultHits relevance order within matchTier === 2.5)
+  const tierBand = (t: number) => (t === -1 ? 0 : t < 2 ? 1 : t === 2 ? 2 : 3);
   matched.sort(
     (a, b) =>
-      Number(b.matchTier === -1) - Number(a.matchTier === -1) ||
-      Number(a.matchTier === 2) - Number(b.matchTier === 2) ||
+      tierBand(a.matchTier) - tierBand(b.matchTier) ||
       a.item.sourceRank - b.item.sourceRank ||
       a.matchTier - b.matchTier
   );
@@ -532,10 +563,42 @@ export function selectActiveWorldbookLore(
   const chunks: string[] = [];
   const usedKeys: string[] = [];
   const overflowToCatalog: NormalizedWorldbookEntry[] = [];
+  const backstageFallbackCatalog: NormalizedWorldbookEntry[] = [];
   let usedChars = 0;
+  let backstageUsedCount = 0;
+  let backstageUsedChars = 0;
+  const maxBackstageEntries = 5;
+  const maxBackstageChars = Math.max(4_000, Math.round(maxChars * 0.22));
 
-  for (const { item } of matched) {
+  for (const { item, matchTier } of matched) {
     const block = `【${item.title}】\n${item.content}`;
+    if (matchTier === 2.5) {
+      if (backstageUsedCount >= maxBackstageEntries || backstageUsedChars >= maxBackstageChars) {
+        backstageFallbackCatalog.push(item);
+        continue;
+      }
+      const avail = Math.min(maxChars - usedChars, maxBackstageChars - backstageUsedChars);
+      if (block.length > avail) {
+        if (avail > 220) {
+          const clipped = block.slice(0, avail - 1) + "…";
+          chunks.push(clipped);
+          usedKeys.push(item.title);
+          usedChars += clipped.length + 2;
+          backstageUsedChars += clipped.length + 2;
+          backstageUsedCount += 1;
+        } else {
+          backstageFallbackCatalog.push(item);
+        }
+        continue;
+      }
+      chunks.push(block);
+      usedKeys.push(item.title);
+      usedChars += block.length + 2;
+      backstageUsedChars += block.length + 2;
+      backstageUsedCount += 1;
+      continue;
+    }
+
     if (usedChars + block.length > maxChars) {
       const remain = maxChars - usedChars;
       if (remain > 180) {
@@ -552,7 +615,7 @@ export function selectActiveWorldbookLore(
     usedChars += block.length + 2;
   }
 
-  const catalogPool = [...overflowToCatalog, ...unmatched];
+  const catalogPool = [...overflowToCatalog, ...backstageFallbackCatalog, ...unmatched];
   const catalogText = formatWorldbookCatalog(catalogPool, maxCatalogItems, maxCatalogChars);
 
   return {
@@ -574,6 +637,8 @@ export interface WritersRoomWorldbookFunnelOptions {
   recentScanText?: string;
   /** Optional character card bio/scenario text to expand char/chat green-light entries mentioned in the card itself. */
   charBioText?: string;
+  /** Optional backstageVault + active ambientTrace focus text for low-priority Tier 2.5 offscreen lore recall. */
+  backstageVaultText?: string;
   maxFullChars?: number;
   maxCatalogItems?: number;
   maxCatalogChars?: number;
@@ -589,6 +654,9 @@ export interface WritersRoomWorldbookFunnelResult {
   totalValidEntries: number;
 }
 
+const GENERIC_STRIPPED_TITLE_RE =
+  /^(?:背景|历史|设定|规则|人物|关系|能力|简介|说明|总览|补充|备注|世界|剧情|货币|地理|势力|常识|制度|体系)$/;
+
 function matchesWorldbookQuery(
   item: NormalizedWorldbookEntry,
   queryRaw: string,
@@ -601,8 +669,7 @@ function matchesWorldbookQuery(
     .replace(/(?:\s*[【\[（(][^】\]）)]+[】\]）)])+$/, "")
     .trim();
   const isGenericStripped =
-    coreTitle !== titleLow &&
-    /^(?:背景|历史|设定|规则|人物|关系|能力|简介|说明|总览|补充|备注|世界|剧情)$/.test(coreTitle);
+    coreTitle !== titleLow && GENERIC_STRIPPED_TITLE_RE.test(coreTitle);
   if (
     (titleLow.length >= 2 && item.title !== "未命名词条" && queryLower.includes(titleLow)) ||
     (!isGenericStripped && coreTitle.length >= 2 && coreTitle !== "未命名词条" && queryLower.includes(coreTitle))
@@ -614,6 +681,58 @@ function matchesWorldbookQuery(
     return item.keys.some((k) => matchesWorldbookKey(k, queryRaw, queryLower, 2));
   }
   return false;
+}
+
+/**
+ * Relevance scorer for Tier 2.5 `backstageVault` worldbook recall:
+ * Ensures specific offscreen character/event entries outrank broad 2-char generic setting entries
+ * (like "帝国", "学院", "银币", "规则") that happen to appear first in a large worldbook.
+ */
+function scoreBackstageVaultRecall(
+  item: NormalizedWorldbookEntry,
+  vaultRaw: string,
+  vaultLower: string
+): number {
+  if (!vaultLower || item.sourceRank >= 2) return 0;
+  let score = 0;
+  const titleLow = item.title.toLowerCase();
+  const coreTitle = titleLow
+    .replace(/^(?:[\d_.\-#、·:：\s]+|(?:[【\[（(][^】\]）)]+[】\]）)]\s*))+/, "")
+    .replace(/(?:\s*[【\[（(][^】\]）)]+[】\]）)])+$/, "")
+    .trim();
+  const isGenericStripped =
+    (coreTitle !== titleLow && GENERIC_STRIPPED_TITLE_RE.test(coreTitle)) ||
+    GENERIC_STRIPPED_TITLE_RE.test(titleLow);
+
+  if (titleLow.length >= 2 && item.title !== "未命名词条" && vaultLower.includes(titleLow)) {
+    score += isGenericStripped ? 18 : 65 + Math.min(20, titleLow.length * 2);
+  } else if (
+    !isGenericStripped &&
+    coreTitle.length >= 2 &&
+    coreTitle !== "未命名词条" &&
+    vaultLower.includes(coreTitle)
+  ) {
+    score += 55 + Math.min(20, coreTitle.length * 2);
+  }
+
+  let matchedKeyCount = 0;
+  let longestKeyLen = 0;
+  for (const rawK of item.keys) {
+    if (matchesWorldbookKey(rawK, vaultRaw, vaultLower, 2)) {
+      matchedKeyCount += 1;
+      const cleanLen = String(rawK || "")
+        .replace(WORLDBOOK_REGEX_KEY_RE, "$1")
+        .trim().length;
+      if (cleanLen > longestKeyLen) longestKeyLen = cleanLen;
+    }
+  }
+  if (matchedKeyCount > 0) {
+    score += matchedKeyCount * 16 + Math.min(18, longestKeyLen * 3);
+  }
+  if (score > 0 && isGenericStripped && matchedKeyCount <= 1 && longestKeyLen <= 2) {
+    score = Math.min(score, 12);
+  }
+  return score;
 }
 
 /**
@@ -649,6 +768,8 @@ export function selectWritersRoomWorldbookFunnel(
   const recentLower = recentRaw.toLowerCase();
   const bioRaw = String(opts.charBioText || "");
   const bioLower = bioRaw.toLowerCase();
+  const vaultRaw = String(opts.backstageVaultText || "");
+  const vaultLower = vaultRaw.toLowerCase();
   const maxFullChars = Math.max(3_200, Math.round(opts.maxFullChars || 52_000));
   const maxCatalogItems = Math.max(20, Math.round(opts.maxCatalogItems || 200));
   const maxCatalogChars = Math.max(1_200, Math.round(opts.maxCatalogChars || 6_000));
@@ -697,13 +818,35 @@ export function selectWritersRoomWorldbookFunnel(
   const tier2Ordered = [...tier2, ...tier2CharBio];
   const rec = collectRecursiveWorldbookMatches([...tier1, ...tier2Ordered], tier3);
   const tier2Recursive = rec.recursiveMatched.sort((a, b) => a.sourceRank - b.sourceRank);
-  tier3 = rec.stillUnmatched.sort((a, b) => a.sourceRank - b.sourceRank);
+  tier3 = rec.stillUnmatched;
+
+  // Guarded Tier 2.5 backstageVault recall for Writers' Room (ranked by relevance, never recurses, max 5 entries / 22% budget)
+  const tier2Backstage: NormalizedWorldbookEntry[] = [];
+  if (vaultLower && tier3.length > 0) {
+    const stillUnmatched: NormalizedWorldbookEntry[] = [];
+    const vaultHits: Array<{ item: NormalizedWorldbookEntry; score: number }> = [];
+    for (const item of tier3) {
+      if (item.sourceRank < 2) {
+        const score = scoreBackstageVaultRecall(item, vaultRaw, vaultLower);
+        if (score > 0) {
+          vaultHits.push({ item, score });
+          continue;
+        }
+      }
+      stillUnmatched.push(item);
+    }
+    vaultHits.sort((a, b) => b.score - a.score || a.item.sourceRank - b.item.sourceRank);
+    for (const h of vaultHits) tier2Backstage.push(h.item);
+    tier3 = stillUnmatched;
+  }
+  tier3.sort((a, b) => a.sourceRank - b.sourceRank);
 
   const queryChunks: string[] = [];
   const queryKeys: string[] = [];
   const storyChunks: string[] = [];
   const storyKeys: string[] = [];
   const overflowToCatalog: NormalizedWorldbookEntry[] = [];
+  const backstageFallbackCatalog: NormalizedWorldbookEntry[] = [];
   const tier1SoftCap = tier2Ordered.length > 0 ? Math.round(maxFullChars * 0.7) : maxFullChars;
   let usedChars = 0;
   const deferredTier1: NormalizedWorldbookEntry[] = [];
@@ -752,7 +895,36 @@ export function selectWritersRoomWorldbookFunnel(
     }
   }
 
-  const catalogPool = [...overflowToCatalog, ...tier3];
+  let backstageUsedCount = 0;
+  let backstageUsedChars = 0;
+  const maxBackstageEntries = 5;
+  const maxBackstageChars = Math.max(4_000, Math.round(maxFullChars * 0.22));
+  for (const item of tier2Backstage) {
+    if (backstageUsedCount >= maxBackstageEntries || backstageUsedChars >= maxBackstageChars) {
+      backstageFallbackCatalog.push(item);
+      continue;
+    }
+    const block = `【${item.title}】\n${item.content}`;
+    const avail = Math.min(maxFullChars - usedChars, maxBackstageChars - backstageUsedChars);
+    if (block.length <= avail) {
+      storyChunks.push(block);
+      storyKeys.push(item.title);
+      usedChars += block.length + 2;
+      backstageUsedChars += block.length + 2;
+      backstageUsedCount += 1;
+    } else if (avail > 220) {
+      const clipped = block.slice(0, avail - 1) + "…";
+      storyChunks.push(clipped);
+      storyKeys.push(item.title);
+      usedChars += clipped.length + 2;
+      backstageUsedChars += clipped.length + 2;
+      backstageUsedCount += 1;
+    } else {
+      backstageFallbackCatalog.push(item);
+    }
+  }
+
+  const catalogPool = [...overflowToCatalog, ...backstageFallbackCatalog, ...tier3];
   const catalogText = formatWorldbookCatalog(catalogPool, maxCatalogItems, maxCatalogChars);
 
   return {
@@ -1274,6 +1446,7 @@ export function harvestContext(input: HarvestInput): HarvestedContext {
     {
       queryText: input.extraWorldbookScanText,
       charBioText: charBioWorldbookScanText,
+      backstageVaultText: input.backstageVaultText,
     }
   );
 

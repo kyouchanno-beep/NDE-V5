@@ -6,12 +6,12 @@ import * as esbuild from "esbuild";
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const rootDir = path.resolve(__dirname, "..");
 
-const VERSION = "5.1.3";
+const VERSION = "5.1.4";
 const TARGET_STANDALONE = path.join(rootDir, `NDE-V${VERSION}.json`);
 const BUNDLE_OUT = path.join(__dirname, "dist", "nde-v5.bundle.js");
 
 const STANDALONE_INFO =
-  `NDE V${VERSION} 动态故事生态引擎（独立通用版）：无需依赖特定预设，可直接导入酒馆助手脚本配合任意预设使用。内置独立双模型 API、只读外部记忆桥接（自动兼容柏宝书 / MemoGraph / 龙血玄黄数据库 / 酒馆自带摘要）、引子手动下轮预推与过窗自动清场、酒馆后端零跨域兜底转发、剧作总监工具壳防拒答装甲、零剧透 @D0 灵感罗盘与移动端/SillyDroid 视口防漂移工作台。`;
+  `NDE V${VERSION} 动态故事生态引擎（独立通用版）：无需依赖特定预设，可直接导入酒馆助手脚本配合任意预设使用。内置独立双模型 API、只读外部记忆桥接（自动兼容柏宝书 / MemoGraph / 龙血玄黄数据库 / 酒馆自带摘要）、世界书自适应目录预览与底牌低优防滚雪球唤醒、可移植草蛇灰线微痕与实录回滚台账、上下文 Token 占用示意、引子手动下轮预推与过窗自动清场、酒馆后端零跨域兜底转发与移动端/SillyDroid 视口防漂移工作台。`;
 
 async function main() {
   fs.mkdirSync(path.dirname(BUNDLE_OUT), { recursive: true });

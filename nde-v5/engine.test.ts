@@ -12,6 +12,7 @@ import {
   enforceSlotCaps,
   evaluateBrainWakeup,
   incrementShownSparks,
+  markAmbientTraceStaged,
   mergeBrainPayload,
   normalizeVolumeTitle,
   reconcileLoadedChatState,
@@ -5866,7 +5867,7 @@ test("V5.1.1 External Memory Bridge: reads ST-BaiBai-Book, ACU, and native Summa
     charName: "林雪",
     userName: "玩家",
   });
-  assert.ok(diagMd.includes("NDE V5.1.3"), "Diagnostic report must report NDE V5.1.3");
+  assert.ok(diagMd.includes("NDE V5.1.4"), "Diagnostic report must report NDE V5.1.4");
   assert.ok(diagMd.includes("外部记忆只读桥接"), "Diagnostic report must include external memory bridge status");
   assert.ok(diagMd.includes("柏宝书"));
 
@@ -7253,7 +7254,7 @@ test("V5.1.3 Green-Light Worldbook Coverage: enabled directives, active reject r
       name: "【人物】未出场路人甲",
       keys: ["路人甲"],
       content:
-        "城南码头一名普通脚夫，平日只在西市搬运货箱与茶饼，很少踏入城中内街，也没有与茶楼有过任何往来记录。每天天亮前便扛着麻袋去渡口排班，傍晚领完铜钱就回城外破庙歇脚，从不打听达官贵人或江湖门派的风声，也不认识茶院里的任何熟客与伙计，这里是一段足够长的设定正文，确保目录短预览绝不会截到末尾——【禁用愿望专属秘密尾句】。",
+        "城南码头一名普通脚夫，平日只在西市搬运货箱与茶饼，很少踏入城中内街，也没有与茶楼有过任何往来记录。每天天亮前便扛着麻袋去渡口排班，傍晚领完铜钱就回城外破庙歇脚，从不打听达官贵人或江湖门派的风声，也不认识茶院里的任何熟客与伙计。码头边上常年停着三五艘装运粗盐与麻绳的平底木船，逢阴雨天栈桥湿滑，他总是赤脚踩着青石板把货筐扛进棚子，收工后就蹲在檐下啃两个冷馒头，跟老船工闲扯几句河水涨落与集市米价，夜里听着桨声入睡。春夏秋冬皆是如此，天晴时帮着晒网补帆，刮风时压紧油布草席，偶尔在河滩捡些漂来的枯枝生火烧水，顺手替隔壁孤寡阿婆挑两担井水，邻里见了也只点头打个招呼。既未与任何世家子弟打过照面，也从未涉足城中暗流，更没有半点可疑行踪，这里是一段超过三百六十字符的设定正文，确保目录自适应三百二十字预览绝不会截到末尾——【禁用愿望专属秘密尾句】。",
       constant: false,
       __ndeBookSource: "char" as const,
     },
@@ -7379,7 +7380,7 @@ test("V5.1.3 Green-Light Worldbook Coverage: enabled directives, active reject r
       name: "【杂项】冷淡性格词条",
       keys: ["冷淡"],
       content:
-        "这是一条测试性格形容词不应在角色卡性格字段触发的较长词条内容，平日只用来记录外人眼中的某些刻板印象、客套话与礼节细节，与主线人物或核心事件毫无瓜葛，也绝不需要在角色卡性格栏里仅凭一个形容词就被强行拉进全文上下文，这里再补足一些字数确保超过目录短预览上限，以便验证只有真正全文展开时才会命中尾句——【性格字段专属尾句】。",
+        "这是一条测试性格形容词不应在角色卡性格字段触发的较长词条内容，平日只用来记录外人眼中的某些刻板印象、客套话与礼节细节，与主线人物或核心事件毫无瓜葛，也绝不需要在角色卡性格栏里仅凭一个形容词就被强行拉进全文上下文。城中茶肆酒楼往来宾客众多，平日里总有人拿眉眼清冷、言辞简短这类寻常词句去评点生人，其实不过是市井闲谈时的随口一提，既不牵扯门派恩怨，也不涉及秘宝机关或陈年旧案。无论是寒暄拱手还是递茶让座，旁人看上两眼便很快抛诸脑后，根本算不得什么重要线索或世界观核心设定，纯粹用于填充无关紧要的礼俗杂谈与日常闲话。这里特意把无关说明补足到超过三百六十字符，确保目录自适应三百二十字预览绝不会截到末尾，以便验证只有真正全文展开时才会命中尾句——【性格字段专属尾句】。",
       constant: false,
       __ndeBookSource: "char" as const,
     },
@@ -7546,6 +7547,674 @@ test("V5.1.3 Context Token Occupancy Meter: real tokenSnapshot, overflow detecti
   assert.equal(raceSnap, null, "Mid-flight chat switch during measureContextBudget must discard stale snapshot");
   assert.equal(orch.lastContextSnapshot, null, "New chat must not inherit stale snapshot from mid-flight measurement");
 });
+
+test("61. V5.1.4 Foreshadowing & Worldbook Visibility: adaptive catalog, guarded backstageVault recall, portable ambient trace closed loop & rollback", async () => {
+  // --- A. Adaptive catalog preview > 90 chars (up to 320) & guarded backstageVault recall ---
+  const longDetail =
+    "表面温润的盐运司副使，实则暗中替北境旧主囤积私盐与海图；左腕常戴一串缺了一颗的沉香念珠，每逢雨夜便在城南旧茶寮以三叩桌面为号会见暗桩，极忌讳旁人提起三年前沉船旧案与玉蝉印记。这段关键设定特意放在一百二十字之后，用来验证未展开词条在预算充裕时不会被死锁在九十字截断。";
+  const wbEntries = [
+    {
+      name: "眼前酒馆",
+      keys: ["酒馆"],
+      content: "城东老酒馆，木梁陈旧，掌柜耳背。",
+      __ndeBookSource: "char" as const,
+    },
+    {
+      name: "未出场暗线人物A",
+      keys: ["沈砚"],
+      content: `${longDetail} 他和隐秘线索词条X毫无直接表面来往，但词条正文里提到了秘密暗号青铜铃。`,
+      __ndeBookSource: "char" as const,
+    },
+    {
+      name: "二级递归禁区词条",
+      keys: ["青铜铃"],
+      content: "这条词条只应该在正文或一级词条触发时递归，绝不能被 backstageVault 召回的词条二次雪球递归。",
+      __ndeBookSource: "char" as const,
+    },
+    {
+      name: "全局禁忌词条",
+      keys: ["全局暗语"],
+      content: "全局世界书中的词条，绝不能被 backstageVault 召回。",
+      __ndeBookSource: "global" as const,
+    },
+    // Extra 5 char entries to test max-5 backstageVault cap (total 6 vault-matched entries)
+    ...Array.from({ length: 5 }, (_, idx) => ({
+      name: `远端伏笔角色_${idx + 1}`,
+      keys: [`伏笔暗号_${idx + 1}`],
+      content: `这是远端伏笔角色_${idx + 1}的完整人物设定，包含隐藏动机与关键信物说明。`,
+      __ndeBookSource: "char" as const,
+    })),
+    {
+      name: "纯目录未触发人物",
+      keys: ["远山客"],
+      content: longDetail,
+      __ndeBookSource: "char" as const,
+    },
+  ];
+
+  // 1) Without backstageVaultText: 未出场暗线人物A and 纯目录未触发人物 stay in catalog with >90-char preview
+  const noVaultWb = selectActiveWorldbookLore(wbEntries, "两人走进酒馆坐下", 12_000, 100, 6_000);
+  assert.ok(noVaultWb.keys.includes("眼前酒馆"), "Direct prose hit should expand");
+  assert.ok(!noVaultWb.keys.includes("未出场暗线人物A"), "Unmentioned offscreen char must remain in catalog without vault");
+  const catalogLine = noVaultWb.catalogText
+    .split("\n")
+    .find((l) => l.includes("纯目录未触发人物"));
+  assert.ok(catalogLine && catalogLine.length > 140, `Adaptive catalog preview should exceed 90 chars when budget allows (got ${catalogLine?.length})`);
+  assert.ok(catalogLine!.includes("玉蝉印记"), "Catalog preview should surface post-90-char lore traits");
+
+  // 2) With backstageVaultText: recalls up to 5 char/chat entries at matchTier 2.5, skips global, NEVER recurses 1-hop, doesn't inflate overflowCount
+  const vaultText =
+    "长期暗线焦点：未出场暗线人物A（沈砚）、全局暗语、伏笔暗号_1、伏笔暗号_2、伏笔暗号_3、伏笔暗号_4、伏笔暗号_5。";
+  const withVaultWb = selectActiveWorldbookLore(wbEntries, "两人走进酒馆坐下", 20_000, 100, 6_000, {
+    backstageVaultText: vaultText,
+  });
+  assert.equal(withVaultWb.keys[0], "眼前酒馆", "Direct onstage hit must outrank backstageVault recall");
+  assert.ok(withVaultWb.keys.includes("未出场暗线人物A"), "backstageVault must recall focused offscreen char full lore");
+  assert.ok(!withVaultWb.keys.includes("二级递归禁区词条"), "backstageVault recall must NEVER trigger 1-hop recursion");
+  assert.ok(!withVaultWb.keys.includes("全局禁忌词条"), "backstageVault recall must NEVER pull global worldbook entries");
+  const vaultRecalledCount = withVaultWb.keys.filter((k) => k !== "眼前酒馆").length;
+  assert.equal(vaultRecalledCount, 5, "backstageVault recall must cap at max 5 entries");
+  assert.equal(withVaultWb.overflowCount, 0, "Capped backstageVault entries must fall back to catalog without inflating overflowCount");
+  assert.ok(withVaultWb.catalogText.includes("伏笔暗号_5") || withVaultWb.catalogText.includes("远端伏笔角色_5"), "6th vault entry should fall back to catalog");
+
+  // 3) Orchestrator Sync harvest (includeExternalMemory = false) must NOT pass backstageVaultText
+  const syncHarvestOrch = new NdeV5Orchestrator({
+    topWindow: {} as unknown as Window & Record<string, any>,
+    getSTContext: () => ({
+      chatId: "trace_vault_guard_chat",
+      name1: "玩家",
+      name2: "女主",
+      characterId: "0",
+      characters: [{ name: "女主", description: "" }],
+      chat: [
+        { mes: "两人走进酒馆坐下", is_user: true, swipe_id: 0 },
+        { mes: "掌柜慢吞吞擦着柜台。", is_user: false, swipe_id: 0 },
+      ],
+      chatMetadata: {},
+    }),
+    getCharWorldbookNames: () => ({ primary: "char_book", additional: [] }),
+    getWorldbook: async () => wbEntries,
+  });
+  syncHarvestOrch.loadStateFromChat();
+  syncHarvestOrch.state.macro.backstageVault = vaultText;
+  const syncHarvest = await syncHarvestOrch.harvestCurrentContext(false, false);
+  assert.ok(!syncHarvest.activeWorldbookKeys.includes("未出场暗线人物A"), "Sync harvest must NOT expand backstageVault entries (prevents false hasNewWb wakeup)");
+  const brainHarvest = await syncHarvestOrch.harvestCurrentContext(true, true);
+  assert.ok(brainHarvest.activeWorldbookKeys.includes("未出场暗线人物A"), "Brain harvest MUST expand backstageVault entries");
+
+  // --- B. Brain prose parser extracts [微痕] separately from sparks & ignores placeholders ---
+  const parsedTrace = parseBrainProseOutput(
+    [
+      "===【导演便签】===",
+      "卷名：雨夜旧账",
+      "潮汐：蓄水铺垫",
+      "当前主调：日常慢热推进，茶寮与街巷开始出现微弱异常。",
+      "===【后台底牌与后手】===",
+      "焦点人物：沈砚（北境暗桩接头人）。",
+      "===【当期台前风向与引子】===",
+      "场域气压：日常慢热推进，茶寮微雨渐凉。",
+      "1. 掌柜借口算账，悄悄把半张沾油的货单压在茶杯底下｜适用时机：茶寮闲谈时｜角色当下态度：借算账掩饰打量",
+      "- [微痕] 焦点：沈砚｜意象：邻桌老客无意间抱怨近来雨夜城南旧茶寮总有人三叩桌面却不点茶｜载体：市井茶寮、酒肆或闲谈场景",
+    ].join("\n")
+  );
+  assert.ok(parsedTrace, "Valid Brain prose must parse cleanly");
+  assert.equal(parsedTrace.sparks?.length, 1, "[微痕] must NEVER enter the sparks array");
+  assert.ok(parsedTrace.ambient_trace, "Valid [微痕] line must parse into payload.ambient_trace");
+  assert.equal(parsedTrace.ambient_trace?.focus, "沈砚");
+  assert.ok(parsedTrace.ambient_trace?.motif.includes("三叩桌面"));
+  assert.ok(parsedTrace.ambient_trace?.carrier.includes("茶寮"));
+
+  const parsedNoneTrace = parseBrainProseOutput(
+    [
+      "===【导演便签】===",
+      "卷名：雨夜旧账",
+      "潮汐：蓄水铺垫",
+      "当前主调：暂缓推进。",
+      "===【后台底牌与后手】===",
+      "维持原状。",
+      "===【当期台前风向与引子】===",
+      "场域气压：平静。",
+      "1. 常规引子一条｜适用时机：日常对话",
+      "- [微痕] 无",
+    ].join("\n")
+  );
+  assert.ok(parsedNoneTrace, "Brain prose with '[微痕] 无' must parse");
+  assert.equal(parsedNoneTrace.ambient_trace, undefined, "Placeholder '[微痕] 无' must produce undefined ambient_trace");
+
+  // --- C. Hard code valves, Firewall 1-shot emission, withdrawal, landing, promotion & rollback ---
+  let state = createDefaultState("trace_lifecycle_chat");
+  state = mergeBrainPayload(state, parsedTrace, 2, true).state;
+  // Simulate opening at volumeStartFloor = 2 and an active load_bearing wall
+  state.macro.volumeStartFloor = 2;
+  state.macro.sparks[0].engagement = "load_bearing";
+  assert.equal(state.macro.ambientTrace?.status, "pending");
+
+  // Valve 1: Opening anchor grace (floor 4 - volumeStartFloor 2 = 2 < 4) blocks even when Sync says "fit"
+  state = applySyncResult(
+    state,
+    {
+      consumed_spark_ids: [],
+      fact_line: "",
+      intensity: "calm",
+      d0_action: "auto",
+      trace_signal: "fit",
+    },
+    4,
+    0
+  ).state;
+  assert.equal(state.micro.ambientTraceReady, false, "Anchor grace (< 4 floors = 2 dialogue rounds from volume start) must block ambient trace");
+
+  // Valve 2: High intensity ("friction" / "peak") or keep_blank blocks even after grace (floor 6 - 2 = 4 >= 4)
+  state = applySyncResult(
+    state,
+    {
+      consumed_spark_ids: [],
+      fact_line: "",
+      intensity: "friction",
+      d0_action: "auto",
+      trace_signal: "fit",
+    },
+    6,
+    0
+  ).state;
+  assert.equal(state.micro.ambientTraceReady, false, "Friction intensity must block ambient trace");
+
+  state = applySyncResult(
+    state,
+    {
+      consumed_spark_ids: [],
+      fact_line: "",
+      intensity: "calm",
+      d0_action: "keep_blank",
+      trace_signal: "fit",
+    },
+    6,
+    0
+  ).state;
+  assert.equal(state.micro.ambientTraceReady, false, "keep_blank must block ambient trace");
+
+  // Valve 3: Past grace + calm + auto + trace_signal: "fit" -> opens valve!
+  state = applySyncResult(
+    state,
+    {
+      consumed_spark_ids: [],
+      fact_line: "",
+      intensity: "calm",
+      d0_action: "auto",
+      trace_signal: "fit",
+    },
+    6,
+    0
+  ).state;
+  assert.equal(state.micro.ambientTraceReady, true, "Calm + fit past anchor grace must arm ambientTraceReady");
+
+  // Firewall emits ambient trace alongside active load_bearing wall, and suppresses on explicit player note
+  const compassSuppressed = compileAdvisoryCompass(state, { hasExplicitDirectorNote: true });
+  assert.equal(compassSuppressed.stagedTraceId, null, "Explicit player director note must suppress ambient trace");
+  assert.ok(!compassSuppressed.d0Text.includes("低重力背景微痕"));
+
+  const compassArmed = compileAdvisoryCompass(state, { hasExplicitDirectorNote: false });
+  assert.equal(compassArmed.stagedTraceId, state.macro.ambientTrace?.id, "Firewall must return stagedTraceId alongside load_bearing spark");
+  assert.ok(compassArmed.d0Text.includes("进行中·承接动机"), "Load-bearing spark stays active");
+  assert.ok(compassArmed.d0Text.includes("🍃【低重力背景微痕（仅此一轮·点到即止）】"), "Ambient trace must bypass load-bearing lock");
+  assert.equal(compassArmed.d0Text.includes("焦点:"), false, "@D0 must NEVER leak backstage ambientTrace.focus to foreground prose model");
+  assert.ok(compassArmed.d0Text.includes("[语境:"), "@D0 ambient trace must use clean [语境:...] tag");
+
+  // Stage at F6 and test withdrawal when writer skips it at F8 (trace_signal: "hold") -> NO phantom plantedTraces entry!
+  state = markAmbientTraceStaged(state, compassArmed.stagedTraceId!, 6);
+  assert.equal(state.macro.ambientTrace?.status, "staged");
+  assert.equal(state.micro.ambientTraceReady, false, "Staging must immediately disarm ambientTraceReady (1-shot)");
+  state = applySyncResult(
+    state,
+    {
+      consumed_spark_ids: [],
+      fact_line: "",
+      intensity: "calm",
+      d0_action: "auto",
+      trace_signal: "hold",
+    },
+    8,
+    0
+  ).state;
+  assert.equal(state.macro.ambientTrace?.status, "pending", "Skipped staged trace must withdraw back to pending");
+  assert.equal(state.macro.plantedTraces?.length || 0, 0, "Skipped trace must NEVER be recorded in plantedTraces");
+  assert.equal(state.micro.ambientTraceReady, false, "Withdrawn trace must respect restage gap (not immediately re-armed)");
+
+  // Restage after 4-floor gap (floor 10 >= stagedFloor 6 + 4) -> lands cleanly at F12!
+  state = saveFloorCheckpoint(state, 9);
+  state = applySyncResult(
+    state,
+    {
+      consumed_spark_ids: [],
+      fact_line: "",
+      intensity: "calm",
+      d0_action: "auto",
+      trace_signal: "fit",
+    },
+    10,
+    0
+  ).state;
+  assert.equal(state.micro.ambientTraceReady, true, "After restage gap (4 floors), pending trace may arm for its 2nd and final try");
+  const compass2 = compileAdvisoryCompass(state);
+  state = markAmbientTraceStaged(state, compass2.stagedTraceId!, 10);
+  state = saveFloorCheckpoint(state, 10);
+  state = applySyncResult(
+    state,
+    {
+      consumed_spark_ids: [],
+      fact_line: "",
+      intensity: "calm",
+      d0_action: "auto",
+      trace_signal: "landed",
+      trace_echo: "窗边老客啐了一口，嘟囔雨夜城南旧茶寮总有人三叩桌面却不点茶",
+    },
+    12,
+    2
+  ).state;
+  assert.equal(state.macro.ambientTrace?.status, "landed");
+  assert.equal(state.micro.lastTraceLandedFloor, 12);
+  assert.equal(state.macro.plantedTraces?.length, 1);
+  assert.equal(state.macro.plantedTraces?.[0].floor, 12);
+  assert.equal(state.macro.plantedTraces?.[0].swipeId, 2);
+  assert.ok(state.macro.plantedTraces?.[0].echo.includes("三叩桌面"));
+
+  // Next turn's @D0 must NOT repeat landed trace
+  const compassAfterLand = compileAdvisoryCompass(state);
+  assert.equal(compassAfterLand.stagedTraceId, null);
+  assert.ok(!compassAfterLand.d0Text.includes("低重力背景微痕"));
+
+  // Brain tick prompt handoff bundle MUST include `⑤ 已落草蛇灰线实录台账` with actual prose echo
+  const tickCtx = harvestContext({
+    chatId: "trace_lifecycle_chat",
+    charName: "女主",
+    userName: "玩家",
+    chat: [
+      { is_user: true, mes: "喝茶" },
+      { is_user: false, mes: "茶寮微雨。" },
+    ],
+  });
+  const tickPrompt = buildBrainTickPrompt(tickCtx, state, "常规节奏推进");
+  assert.ok(tickPrompt.userPrompt.includes("⑤ 已落草蛇灰线实录台账"), "Brain tick must carry plantedTraces ledger");
+  assert.ok(tickPrompt.userPrompt.includes("窗边老客啐了一口"), "Planted trace ledger must preserve exact prose echo");
+
+  // --- D. Rollback on swipe switch AND floor delete cleanly prunes plantedTraces ---
+  const rolledSwipe = rollbackToFloor(state, 12, 3).state; // same floor 12, switched from swipe 2 -> swipe 3
+  assert.equal(rolledSwipe.macro.plantedTraces?.length || 0, 0, "Switching swipe on the landing floor must prune old swipe's planted trace");
+
+  const rolledFloor = rollbackToFloor(state, 10, 0).state;
+  assert.equal(rolledFloor.macro.plantedTraces?.length || 0, 0, "Deleting floor 12 must prune planted trace landed at floor 12");
+
+  // --- E. Engaged trace promotes into macro.sparks as load_bearing & recordRejectedDraft protects plantedTraces ---
+  let stateEngage = mergeBrainPayload(
+    state,
+    {
+      ambient_trace: {
+        focus: "玉蝉印记",
+        motif: "账房桌角滚落半枚缺口玉蝉，边缘沾着陈年盐霜",
+        carrier: "查账或书房场景",
+      },
+    },
+    16,
+    false
+  ).state;
+  stateEngage = applySyncResult(
+    stateEngage,
+    { consumed_spark_ids: [], fact_line: "", intensity: "calm", d0_action: "auto", trace_signal: "fit" },
+    16,
+    0
+  ).state;
+  assert.equal(stateEngage.micro.ambientTraceReady, true, "Cooldown elapsed (16 - 12 = 4 >= 4), new trace arms");
+  stateEngage = markAmbientTraceStaged(stateEngage, stateEngage.macro.ambientTrace!.id, 16);
+  stateEngage = applySyncResult(
+    stateEngage,
+    {
+      consumed_spark_ids: [],
+      fact_line: "",
+      intensity: "friction",
+      d0_action: "auto",
+      trace_signal: "engaged",
+      trace_echo: "玩家一眼盯住滚落桌角的缺口玉蝉，追问盐霜来历",
+    },
+    18,
+    0
+  ).state;
+  assert.equal(stateEngage.macro.ambientTrace?.status, "promoted", "Engaged trace must transition to promoted");
+  assert.equal(stateEngage.macro.plantedTraces?.length, 2, "Engaged trace must still archive into plantedTraces");
+  const promotedSpark = stateEngage.macro.sparks.find((s) => s.id === stateEngage.macro.ambientTrace?.id);
+  assert.ok(promotedSpark && promotedSpark.engagement === "load_bearing", "Engaged trace must promote into macro.sparks as load_bearing");
+
+  // Rejecting a draft with an unlanded pending trace clears unlanded trace while preserving plantedTraces
+  let stateReject = mergeBrainPayload(
+    stateEngage,
+    {
+      ambient_trace: {
+        focus: "废弃线索",
+        motif: "未落笔的废稿微痕",
+        carrier: "街巷",
+      },
+    },
+    19,
+    false
+  ).state;
+  assert.equal(stateReject.macro.ambientTrace?.status, "pending");
+  stateReject = recordRejectedDraft(stateReject, "换个方向", 19);
+  assert.equal(stateReject.macro.ambientTrace, null, "recordRejectedDraft must discard unlanded ambientTrace");
+  assert.equal(stateReject.macro.plantedTraces?.length, 2, "recordRejectedDraft must preserve already-landed plantedTraces");
+});
+
+test("62. V5.1.4 Hardening Audit: Markdown/multiline [微痕] parser, same-floor resync & concurrent brain_tick guards, backstageVault relevance ranking, and Writers' Room trace visibility", async () => {
+  // --- 1. [微痕] Parser Resilience: Markdown bolding, prefix parentheticals, and multiline formats ---
+  const parsedBoldAndPrefix = parseBrainProseOutput(
+    [
+      "===【导演便签】===",
+      "卷名：风起南城",
+      "潮汐：蓄水铺垫",
+      "当前主调：暗流渐起。",
+      "===【后台底牌与后手】===",
+      "陆公暗中收购漕船。",
+      "===【当期台前风向与引子】===",
+      "场域气压：茶肆微喧。",
+      "1. 跑堂伙计端茶时低声提醒小心脚下｜适用时机：落座时",
+      "- **[微痕]** （本阶段1条）**焦点**：陆公｜**意象**：柜台算盘旁压着一枚刻有北境旧印的铜钱｜**载体**：茶肆或市井铺面",
+    ].join("\n")
+  );
+  assert.ok(parsedBoldAndPrefix, "Bold Markdown [微痕] must parse");
+  assert.equal(parsedBoldAndPrefix.sparks?.length, 1, "Bold **[微痕]** must NEVER fall into sparks");
+  assert.equal(parsedBoldAndPrefix.ambient_trace?.focus, "陆公", "Leading parenthetical and bold **焦点** must not swallow focus");
+  assert.ok(parsedBoldAndPrefix.ambient_trace?.motif.includes("北境旧印"));
+  assert.equal(parsedBoldAndPrefix.ambient_trace?.carrier, "茶肆或市井铺面");
+
+  const parsedMultiline = parseBrainProseOutput(
+    [
+      "===【导演便签】===",
+      "卷名：风起南城",
+      "===【后台底牌与后手】===",
+      "陆公暗中收购漕船。",
+      "===【当期台前风向与引子】===",
+      "场域气压：夜雨将至。",
+      "1. 第一条常规引子｜适用时机：闲谈",
+      "- [微痕] 焦点：陆公",
+      "  - **意象**：码头船工抱怨这几日北边来的盐船全换了玄铁锁链",
+      "  - **载体**：码头、渡口或街巷闲聊",
+    ].join("\n")
+  );
+  assert.ok(parsedMultiline, "Multiline [微痕] with sub-bullets must parse");
+  assert.equal(parsedMultiline.sparks?.length, 1, "Multiline trace sub-bullets (- 意象 / - 载体) must NEVER leak as garbage sparks");
+  assert.equal(parsedMultiline.ambient_trace?.focus, "陆公");
+  assert.ok(parsedMultiline.ambient_trace?.motif.includes("玄铁锁链"));
+  assert.equal(parsedMultiline.ambient_trace?.carrier, "码头、渡口或街巷闲聊");
+
+  const parsedEmptyHeaderMultiline = parseBrainProseOutput(
+    [
+      "===【导演便签】===",
+      "卷名：风起南城",
+      "===【当期台前风向与引子】===",
+      "1. 第一条常规引子｜适用时机：闲谈",
+      "- **[微痕]**：",
+      "  焦点：沈晚音",
+      "  意象：她提及旧年琴谱时指尖无意识摩挲左手虎口的旧疤",
+      "  载体：只要沈晚音在场",
+    ].join("\n")
+  );
+  assert.ok(parsedEmptyHeaderMultiline?.ambient_trace);
+  assert.equal(parsedEmptyHeaderMultiline?.sparks?.length, 1);
+  assert.equal(parsedEmptyHeaderMultiline?.ambient_trace?.focus, "沈晚音");
+  assert.ok(parsedEmptyHeaderMultiline?.ambient_trace?.motif.includes("虎口的旧疤"));
+
+  const parsedParenColon = parseBrainProseOutput(
+    [
+      "===【导演便签】===",
+      "卷名：风起南城",
+      "===【当期台前风向与引子】===",
+      "1. 第一条常规引子｜适用时机：闲谈",
+      "- [微痕]（可选，至多1条）：焦点：沈青舟｜意象：暗红火漆印旧信｜载体：酒保擦桌时",
+    ].join("\n")
+  );
+  assert.ok(parsedParenColon?.ambient_trace, "Parenthetical followed by colon after [微痕] must parse");
+  assert.equal(parsedParenColon?.ambient_trace?.focus, "沈青舟", "Trailing colon after parenthetical must NEVER drop focus");
+  assert.equal(parsedParenColon?.ambient_trace?.motif, "暗红火漆印旧信");
+  assert.equal(parsedParenColon?.ambient_trace?.carrier, "酒保擦桌时");
+
+  // --- 2. Orchestrator: Same-floor manual re-sync MUST NOT burn staging count, and concurrent brain_tick MUST NOT drop landed trace ---
+  const liveChat: Array<{ mes: string; is_user: boolean; swipe_id: number }> = [
+    { mes: "夜雨初歇，城南茶寮檐角滴着残水，木门半掩，炉上的铜壶正冒着细碎白气。", is_user: false, swipe_id: 0 }, // F0
+    { mes: "走进茶寮找个靠窗的位置坐下", is_user: true, swipe_id: 0 }, // F1
+    { mes: "跑堂伙计连忙迎上来擦净桌面，端上一壶刚沏好的云雾粗茶，窗外街巷隐约传来更夫的梆子声。", is_user: false, swipe_id: 0 }, // F2
+    { mes: "环顾四周看看茶寮里还有什么人", is_user: true, swipe_id: 0 }, // F3
+    { mes: "角落里只有两个歇脚的行商低声核对账目，掌柜站在柜台后拨弄着乌木算盘，屋内气氛颇为平缓。", is_user: false, swipe_id: 0 }, // F4
+    { mes: "慢悠悠喝口热茶听他们闲聊", is_user: true, swipe_id: 0 }, // F5
+    { mes: "温热的茶汤入喉，微苦回甘，邻桌行商收起账册准备歇息，茶寮里一时只剩下炉火微鸣与窗外细雨。", is_user: false, swipe_id: 0 }, // F6
+  ];
+  let syncMode: "fit" | "landed" | "hold" = "fit";
+  const eventHandlers: Record<string, Array<(...args: any[]) => any>> = {};
+  const orch = new NdeV5Orchestrator({
+    topWindow: {} as unknown as Window & Record<string, any>,
+    getSTContext: () => ({
+      chatId: "trace_race_guard_chat",
+      name1: "玩家",
+      name2: "女主",
+      characterId: "0",
+      characters: [{ name: "女主", description: "" }],
+      chat: liveChat,
+      chatMetadata: {},
+    }),
+    eventOn: (ev, fn) => {
+      if (!eventHandlers[ev]) eventHandlers[ev] = [];
+      eventHandlers[ev].push(fn);
+    },
+    fetchImpl: (async (_url: RequestInfo | URL, init?: RequestInit) => {
+      const bodyStr = String(init?.body || "");
+      const isSync = bodyStr.includes("consumed_spark_ids");
+      if (isSync) {
+        return new Response(
+          JSON.stringify({
+            choices: [
+              {
+                finish_reason: "stop",
+                message: {
+                  content: JSON.stringify({
+                    consumed_spark_ids: [],
+                    engaged_spark_ids: [],
+                    expired_spark_ids: [],
+                    cold_spark_ids: [],
+                    intensity: "calm",
+                    fact_line: "茶寮饮茶",
+                    improv_seed: "",
+                    prose_stagnant: false,
+                    player_shift_active: false,
+                    scene_shifted: false,
+                    wake_brain: "no",
+                    brief_for_brain: "",
+                    d0_action: "auto",
+                    d0_pick_id: "",
+                    trace_signal: syncMode,
+                    trace_echo: syncMode === "landed" ? "柜台算盘旁压着一枚刻有北境旧印的铜钱" : "",
+                  }),
+                },
+              },
+            ],
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } }
+        );
+      }
+      return new Response("{}", { status: 200 });
+    }) as typeof fetch,
+  });
+  orch.bindTavernEvents();
+  orch.loadStateFromChat();
+  orch.updateApiSettings({
+    ...orch.apiSettings,
+    brain: { ...orch.apiSettings.brain, apiKey: "test-key", model: "gpt-4o" },
+    sync: { ...orch.apiSettings.sync, apiKey: "test-key", model: "gpt-4o-mini" },
+  });
+  orch.state.micro.lastSyncedFloor = 2;
+  orch.state = mergeBrainPayload(orch.state, parsedBoldAndPrefix!, 2, true).state;
+  orch.state.macro.volumeStartFloor = 2;
+  orch.state.micro.lastSyncedFloor = 4;
+
+  // Run Sync at F6 -> Sync returns trace_signal: "fit", arming ambientTraceReady = true and calling syncBridgeToTavern(false)
+  await orch.runMicroSync(false);
+  assert.equal(orch.state.micro.ambientTraceReady, true, "F6 Sync must arm ambientTraceReady");
+  assert.equal(orch.state.macro.ambientTrace?.stagedCount, 0, "Arming for next turn must not increment stagedCount yet");
+  assert.equal(orch.lastStagedTraceId, null, "Non-generation syncBridgeToTavern(false) must NOT prematurely set lastStagedTraceId");
+
+  // User clicks manual re-sync on the SAME floor F6 before F8 is generated -> MUST NOT burn a staging attempt!
+  await orch.runMicroSync(true);
+  assert.equal(orch.state.macro.ambientTrace?.stagedCount, 0, "Manual same-floor re-sync must NOT burn stagedCount");
+  assert.equal(orch.state.micro.ambientTraceReady, true, "Ambient trace remains ready for F8 generation");
+
+  // Now GENERATION_STARTED fires before F8 is generated -> records lastStagedTraceId & snapshot
+  for (const fn of eventHandlers["generation_started"] || []) {
+    await fn("normal", {}, false);
+  }
+  assert.equal(orch.lastStagedTraceId, orch.state.macro.ambientTrace?.id, "GENERATION_STARTED must record staged trace ID");
+
+  // Scenario A: Concurrent brain_tick finishes mid-generation and WITHDRAWS the trace (ambient_trace: null),
+  // while the in-flight turn does NOT land the trace (Sync returns "hold"). The withdrawn trace MUST stay null!
+  orch.state = mergeBrainPayload(orch.state, { ambient_trace: null }, 6, false).state;
+  assert.equal(orch.state.macro.ambientTrace, null);
+  liveChat.push({ mes: "先问问跑堂伙计今晚什么时候打烊", is_user: true, swipe_id: 0 }); // F7
+  liveChat.push({
+    mes: "跑堂伙计笑着回道今夜雨大，掌柜吩咐过了子时再关门，客官尽可安心再坐片刻。",
+    is_user: false,
+    swipe_id: 0,
+  }); // F8
+  syncMode = "hold";
+  await orch.runMicroSync(false);
+  assert.equal(orch.state.macro.ambientTrace, null, "Concurrent brain_tick withdrawal must NOT resurrect as pending when in-flight turn holds");
+  assert.equal(orch.state.micro.ambientTraceReady, false);
+
+  // Re-seed trace A and arm it at F10 to test Scenario B (concurrent duplicate retention when in-flight turn lands)
+  orch.state = mergeBrainPayload(orch.state, parsedBoldAndPrefix!, 8, false).state;
+  liveChat.push({ mes: "继续喝茶", is_user: true, swipe_id: 0 }); // F9
+  liveChat.push({
+    mes: "茶寮外雨声渐小，掌柜在柜台后翻看旧账册，炉火依旧温暖平稳。",
+    is_user: false,
+    swipe_id: 0,
+  }); // F10
+  syncMode = "fit";
+  await orch.runMicroSync(false);
+  assert.equal(orch.state.micro.ambientTraceReady, true);
+  for (const fn of eventHandlers["generation_started"] || []) {
+    await fn("normal", {}, false);
+  }
+  // Concurrent brain_tick at F10 retains the EXACT SAME trace (getting new ID TR_10_1), while F12 prose lands it!
+  orch.state = mergeBrainPayload(orch.state, parsedBoldAndPrefix!, 10, false).state;
+  assert.equal(orch.state.macro.ambientTrace?.id, "TR_10_1");
+  liveChat.push({ mes: "走到柜台前放下茶钱", is_user: true, swipe_id: 0 }); // F11
+  liveChat.push({
+    mes: "掌柜抬头收过铜板，你低头瞥见柜台乌木算盘旁压着一枚刻有北境旧印的铜钱，边缘还沾着未干的青苔水迹。",
+    is_user: false,
+    swipe_id: 0,
+  }); // F12
+  syncMode = "landed";
+  await orch.runMicroSync(false);
+  assert.equal(orch.state.macro.plantedTraces?.length, 1, "Landed trace must be archived into plantedTraces");
+  assert.notEqual(
+    orch.state.macro.ambientTrace?.status,
+    "pending",
+    "Concurrent duplicate retention of a trace that just landed MUST NOT resurrect as pending"
+  );
+
+  // Scenario C: Re-seed another trace, concurrent brain_tick replaces it with a genuinely NEW trace while in-flight lands
+  orch.state = mergeBrainPayload(
+    orch.state,
+    {
+      ambient_trace: {
+        focus: "沈晚音",
+        motif: "琴囊暗格里藏着半截断弦",
+        carrier: "内堂",
+      },
+    },
+    12,
+    false
+  ).state;
+  orch.state.micro.lastTraceLandedFloor = 4;
+  orch.state.micro.ambientTraceReady = true;
+  for (const fn of eventHandlers["generation_started"] || []) {
+    await fn("normal", {}, false);
+  }
+  orch.state = mergeBrainPayload(
+    orch.state,
+    {
+      ambient_trace: {
+        focus: "新暗线人物",
+        motif: "下一阶段的新微痕意象",
+        carrier: "书房",
+      },
+    },
+    12,
+    false
+  ).state;
+  liveChat.push({ mes: "看向内堂桌案上的琴囊", is_user: true, swipe_id: 0 }); // F13
+  liveChat.push({
+    mes: "微风吹过内堂，琴囊暗格里藏着半截断弦微微露出一角，旋即被侍女轻轻合上。",
+    is_user: false,
+    swipe_id: 0,
+  }); // F14
+  syncMode = "landed";
+  await orch.runMicroSync(false);
+  assert.equal(orch.state.macro.plantedTraces?.length, 2, "Second in-flight landed trace must also be archived");
+  assert.equal(orch.state.macro.ambientTrace?.focus, "新暗线人物", "Genuinely new concurrent brain_tick trace must remain preserved as pending");
+
+  // --- 3. BackstageVault Worldbook Recall Relevance Ranking (specific character/title beats generic 2-char setting words) ---
+  const rankingEntries = [
+    ...Array.from({ length: 5 }, (_, i) => ({
+      name: `【设定】通用常识_${i + 1}`,
+      keys: [`泛词${i + 1}`],
+      content: `这是排在世界书前排的通用背景词条_${i + 1}。`,
+      __ndeBookSource: "char" as const,
+    })),
+    {
+      name: "【人物】裴照野",
+      keys: ["裴照野", "玄甲统领", "北境旧印"],
+      content: "裴照野，北境玄甲军统领，暗中追查盐船旧案。",
+      __ndeBookSource: "char" as const,
+    },
+  ];
+  const vaultWithGenericAndSpecific =
+    "城中泛词1、泛词2、泛词3、泛词4、泛词5皆有提及，但真正的幕后焦点是【人物】裴照野（北境玄甲统领，手握北境旧印）。";
+  const rankedWb = selectActiveWorldbookLore(rankingEntries, "普通日常对话", 20_000, 100, 6_000, {
+    backstageVaultText: vaultWithGenericAndSpecific,
+  });
+  assert.equal(rankedWb.keys[0], "【人物】裴照野", "Title + multi-key character match must outrank generic single 2-char key hits in backstageVault recall");
+
+  // --- 4. Writers' Room sees ambientTrace, plantedTraces, and backstageVault-recalled lore; Brain tick handoff preserves full motif ---
+  const wrCtx = harvestContext({
+    chatId: "trace_race_guard_chat",
+    charName: "女主",
+    userName: "玩家",
+    chat: liveChat,
+    worldbookEntries: rankingEntries,
+    backstageVaultText: vaultWithGenericAndSpecific,
+  });
+  orch.state.macro.backstageVault = vaultWithGenericAndSpecific;
+  const wrPrompt = buildWritersRoomPrompt(wrCtx, orch.state, "之前埋的铜钱微痕后面怎么和裴照野接上？");
+  assert.ok(wrPrompt.userPrompt.includes("【当前待落/放行微痕】"), "Writers' Room must display current pending/staged ambientTrace");
+  assert.ok(wrPrompt.userPrompt.includes("新暗线人物"), "Writers' Room must include active ambientTrace focus");
+  assert.ok(wrPrompt.userPrompt.includes("【已落草蛇灰线实录台账（已真写进正文）】"), "Writers' Room must display plantedTraces ledger");
+  assert.ok(wrPrompt.userPrompt.includes("北境旧印的铜钱"), "Writers' Room must include planted trace echo");
+  assert.ok(wrPrompt.userPrompt.includes("北境玄甲军统领"), "Writers' Room funnel must recall backstageVault character lore");
+
+  // Full 60+ char motif in Brain tick handoff bundle without 48-char truncation
+  const longMotif =
+    "这是一条特意写到五十五个字以上的完整可移植微痕意象，末尾包含关键信物【青玉断簪】以验证交接包绝不会在四十八字处截断";
+  orch.state.macro.ambientTrace = {
+    id: "TR_LONG_1",
+    focus: "沈晚音",
+    motif: longMotif,
+    carrier: "茶叙",
+    createdFloor: 8,
+    status: "pending",
+    heldTurns: 2,
+    stagedCount: 0,
+    lastStagedFloor: -1,
+  };
+  const tickFullMotif = buildBrainTickPrompt(wrCtx, orch.state, "常规周期续脉");
+  assert.ok(tickFullMotif.userPrompt.includes("【青玉断簪】"), "Brain tick handoff bundle ⑥ must include full pending motif without 48-char truncation");
+  assert.ok(tickFullMotif.userPrompt.includes("若本次留空不写则自动撤下"), "Brain tick handoff bundle ⑥ must explicitly state that omitting [微痕] withdraws the pending trace");
+});
+
 
 
 

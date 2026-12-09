@@ -1,5 +1,5 @@
 /**
- * Read-Only External Memory Bridge (NDE V5.1.3):
+ * Read-Only External Memory Bridge (NDE V5.1.4):
  * - Auto-probes SillyTavern long-term memory plugins strictly in read-only mode (zero writes, zero mutations):
  *   1. ST-BaiBai-Book (`topWindow.STBaiBaiBook`: `getHistory({ before })` + `getSnapshot()`)
  *   2. MemoGraph (live `${account}::${characterKey}::${chat}` resolution + read-only IndexedDB `memograph-v1`: `deltas` / `chapters` / `overrides`)

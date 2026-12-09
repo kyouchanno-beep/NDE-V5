@@ -4143,6 +4143,15 @@ export class NdeV5PanelUI {
     const d0View = this.getD0ViewMode();
     const activeSparks = m.sparks.filter((s) => s.status === "available");
 
+    const readyAmbientTrace =
+      micro.nextD0Action !== "keep_blank" &&
+      micro.ambientTraceReady &&
+      m.ambientTrace &&
+      m.ambientTrace.status === "pending" &&
+      m.ambientTrace.motif.trim()
+        ? m.ambientTrace
+        : null;
+
     const readableD0Html = `
       ${
         m.onstageDirection
@@ -4188,11 +4197,27 @@ export class NdeV5PanelUI {
                   </div>`;
               })
               .join("")}</div>`
-          : `<div class="nde5-muted" style="line-height:1.75;">${
-              this.orch.lastD0Text
-                ? "当前台前仅维持柔和场域气压，或切换「原始文本」查看完整注入内容。"
-                : "开卷解码完成后，此处将以零剧透方式呈现给正文模型的非强制现场引子；若搭档判定当前戏势正顺，亦会保持干净留白。"
-            }</div>`
+          : !readyAmbientTrace
+            ? `<div class="nde5-muted" style="line-height:1.75;">${
+                this.orch.lastD0Text
+                  ? "当前台前仅维持柔和场域气压，或切换「原始文本」查看完整注入内容。"
+                  : "开卷解码完成后，此处将以零剧透方式呈现给正文模型的非强制现场引子；若搭档判定当前戏势正顺，亦会保持干净留白。"
+              }</div>`
+            : ""
+      }
+      ${
+        readyAmbientTrace
+          ? `<div class="nde5-ledger-row" style="margin-top:8px;padding-top:8px;border-top:1px dashed var(--nde5-hairline);">
+              <div class="nde5-ledger-head">
+                <div class="nde5-row" style="gap:8px;min-width:0;">
+                  <span class="nde5-tag-inline">低重力微痕 · 仅本轮点染</span>
+                  <span class="nde5-muted">焦点：${esc(readyAmbientTrace.focus)} · 载体：${esc(readyAmbientTrace.carrier)}</span>
+                </div>
+                <button type="button" class="nde5-icon-btn" data-del-board-col="ambientTrace" data-del-board-id="${escAttr(readyAmbientTrace.id)}" aria-label="移除待落微痕" title="移除该微痕">${iconTrash()}</button>
+              </div>
+              <div class="nde5-spark-text" style="margin-top:3px;">${esc(readyAmbientTrace.motif)}</div>
+            </div>`
+          : ""
       }
     `;
 
@@ -4730,6 +4755,56 @@ export class NdeV5PanelUI {
       </div>`
       : "";
 
+    const plantedTraces = Array.isArray(m.plantedTraces) ? m.plantedTraces : [];
+    const activeTrace =
+      m.ambientTrace && (m.ambientTrace.status === "pending" || m.ambientTrace.status === "staged")
+        ? m.ambientTrace
+        : null;
+    const traceSectionHtml =
+      activeTrace || plantedTraces.length > 0
+        ? `
+      <section class="nde5-board-section">
+        <div class="nde5-section-head" style="margin-bottom:10px;">
+          <h3 class="nde5-section-title">铺垫微痕与已落草蛇灰线</h3>
+          <span class="nde5-muted">${plantedTraces.length} 条已落笔${activeTrace ? ` · 1 条${activeTrace.status === "staged" ? "已放出" : "待命"}` : ""}</span>
+        </div>
+        ${
+          activeTrace
+            ? `
+          <div class="nde5-ledger-row">
+            <div class="nde5-ledger-head">
+              <div class="nde5-row" style="gap:8px;min-width:0;">
+                <span class="nde5-kicker" style="color:var(--nde5-accent);">焦点 · ${esc(activeTrace.focus)}</span>
+                <span class="nde5-tag-inline">${micro.ambientTraceReady ? "下轮低重力放行" : activeTrace.status === "staged" ? "本轮已放出待实录" : `待命 ${activeTrace.heldTurns || 0} 轮`}</span>
+              </div>
+              <button type="button" class="nde5-icon-btn" data-del-board-col="ambientTrace" data-del-board-id="${escAttr(activeTrace.id)}" aria-label="删除待落微痕">${iconTrash()}</button>
+            </div>
+            <div class="nde5-ledger-body">${esc(activeTrace.motif)}</div>
+            <div class="nde5-muted" style="font-size:11px;margin-top:2px;">载体门槛 · ${esc(activeTrace.carrier)}</div>
+          </div>`
+            : ""
+        }
+        ${
+          plantedTraces.length > 0
+            ? plantedTraces
+                .slice(-8)
+                .reverse()
+                .map(
+                  (pt) => `
+          <div class="nde5-ledger-row">
+            <div class="nde5-ledger-head">
+              <span class="nde5-kicker" style="color:var(--nde5-muted);">F${pt.floor} 已落笔 · ${esc(pt.focus)}</span>
+              <button type="button" class="nde5-icon-btn" data-del-board-col="plantedTraces" data-del-board-id="${escAttr(`${pt.id}@${pt.floor}`)}" aria-label="删除已落微痕">${iconTrash()}</button>
+            </div>
+            <div class="nde5-ledger-body">${esc(pt.echo)}</div>
+          </div>`
+                )
+                .join("")
+            : ""
+        }
+      </section>`
+        : "";
+
     return `
       <section class="nde5-board-top">
         <div class="nde5-section-head" style="margin-bottom:12px;">
@@ -4746,6 +4821,8 @@ export class NdeV5PanelUI {
         </div>
         ${sparksHtml}
       </section>
+
+      ${traceSectionHtml}
 
       <div class="nde5-board-grid">
         <div class="nde5-board-cell">
@@ -5809,6 +5886,8 @@ export class NdeV5PanelUI {
           | "clocks"
           | "sparks"
           | "coldMilestones"
+          | "ambientTrace"
+          | "plantedTraces"
           | null;
         const id = btn.getAttribute("data-del-board-id") || "";
         if (col && id) this.orch.deleteBoardItem(col, id);

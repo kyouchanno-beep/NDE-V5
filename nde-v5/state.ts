@@ -28,6 +28,12 @@ export const SLOT_CAPS = {
   MAX_IMPROV_SEEDS: 10,
   FERMENTATION_LOCK_TURNS: 3,
   BLUEPRINT_MAX_LIFESPAN: 12,
+  MAX_PLANTED_TRACES: 12,
+  /** Floor delta values (1 dialogue round = user + assistant = +2 floors in SillyTavern chat[]) */
+  AMBIENT_TRACE_COOLDOWN_TURNS: 4,
+  AMBIENT_TRACE_RESTAGE_GAP: 4,
+  AMBIENT_TRACE_MAX_STAGINGS: 2,
+  AMBIENT_TRACE_ANCHOR_GRACE_TURNS: 4,
 } as const;
 
 export function createDefaultApiSettings(): ApiSettings {
@@ -143,6 +149,9 @@ export function createDefaultMacroBoard(): MacroBoard {
     rejectedDrafts: [],
     pendingRejectedReplan: false,
     appliedDirectivesSig: "",
+    ambientTrace: null,
+    plantedTraces: [],
+    volumeStartFloor: -1,
   };
 }
 
@@ -181,6 +190,8 @@ export function createDefaultMicroLedger(): MicroLedger {
     lastControllerTitles: [],
     lastControllerSkeleton: "",
     externalMemorySources: [],
+    lastTraceLandedFloor: -1,
+    ambientTraceReady: false,
   };
 }
 
@@ -371,13 +382,19 @@ export function enforceSlotCaps(macro: MacroBoard): MacroBoard {
     next.coldMilestones = next.coldMilestones.slice(-SLOT_CAPS.MAX_COLD_MILESTONES);
   }
 
+  // Confirmed planted ambient traces capped
+  if (Array.isArray(next.plantedTraces) && next.plantedTraces.length > SLOT_CAPS.MAX_PLANTED_TRACES) {
+    next.plantedTraces = next.plantedTraces.slice(-SLOT_CAPS.MAX_PLANTED_TRACES);
+  }
+
   return next;
 }
 
 export function applySyncResult(
   state: NdeV5State,
   sync: SyncCheckResult,
-  floor: number
+  floor: number,
+  swipeId = 0
 ): { state: NdeV5State; retiredColdIds: string[] } {
   const next = clonePlain(state);
   const consumedSet = new Set(sync.consumed_spark_ids || []);
@@ -546,6 +563,98 @@ export function applySyncResult(
     }
   }
 
+  // 6. Portable Ambient Trace lifecycle & hard code valves (strictly isolated from sparks pool):
+  //    - If staged on the turn that just finished: resolve immediately (landed -> archive, engaged -> archive + promote to load_bearing, else -> withdraw back to pending)
+  //    - If pending: only allow staging next turn when Sync says `fit` AND all hard code gates pass (anchor grace, calm intensity, landed cooldown, restage breather)
+  const trace = next.macro.ambientTrace || null;
+  const rawTraceSig = sync.trace_signal;
+  const traceSig: "hold" | "fit" | "landed" | "engaged" =
+    rawTraceSig === "fit" || rawTraceSig === "landed" || rawTraceSig === "engaged"
+      ? rawTraceSig
+      : "hold";
+  const traceEcho = typeof sync.trace_echo === "string" ? sync.trace_echo.trim().slice(0, 90) : "";
+
+  const archiveAndResolveTrace = (targetTrace: NonNullable<MacroBoard["ambientTrace"]>, sig: "landed" | "engaged") => {
+    if (!Array.isArray(next.macro.plantedTraces)) next.macro.plantedTraces = [];
+    const alreadyLogged = next.macro.plantedTraces.some(
+      (p) => p.id === targetTrace.id && p.floor === floor
+    );
+    if (!alreadyLogged) {
+      next.macro.plantedTraces.push({
+        id: targetTrace.id,
+        focus: targetTrace.focus,
+        motif: targetTrace.motif,
+        echo: traceEcho || targetTrace.motif.slice(0, 60),
+        floor,
+        swipeId,
+      });
+    }
+    next.micro.lastTraceLandedFloor = floor;
+    next.micro.ambientTraceReady = false;
+    if (sig === "engaged") {
+      targetTrace.status = "promoted";
+      const existsInSparks = next.macro.sparks.some((s) => s.id === targetTrace.id);
+      if (!existsInSparks) {
+        next.macro.sparks.unshift({
+          id: targetTrace.id,
+          sourceType: "seed",
+          sourceId: targetTrace.focus,
+          urgency: "ready",
+          onstage_spark: traceEcho
+            ? `${targetTrace.focus}：${traceEcho}`.slice(0, 260)
+            : `${targetTrace.focus}：${targetTrace.motif}`.slice(0, 260),
+          trigger_hint: targetTrace.carrier || "玩家正在主动追查",
+          engagement: "load_bearing",
+          engagedTurns: 1,
+          shownCount: 1,
+          status: "available",
+          createdFloor: floor,
+        });
+      }
+    } else {
+      targetTrace.status = "landed";
+    }
+  };
+
+  if (trace && trace.status === "staged") {
+    if (traceSig === "landed" || traceSig === "engaged") {
+      archiveAndResolveTrace(trace, traceSig);
+    } else {
+      // Main model skipped it (e.g. player shifted scene or stayed focused on dialogue): withdraw immediately, never log as planted!
+      trace.status = "pending";
+      trace.heldTurns = (trace.heldTurns || 0) + 1;
+      next.micro.ambientTraceReady = false;
+    }
+  } else if (trace && trace.status === "pending") {
+    // Defensive fallback: if main model organically wrote the pending motif and Sync explicitly reported landed/engaged with a non-empty echo, archive it cleanly
+    if ((traceSig === "landed" || traceSig === "engaged") && traceEcho) {
+      archiveAndResolveTrace(trace, traceSig);
+    } else {
+      const anchorFloor =
+        typeof next.macro.volumeStartFloor === "number" && next.macro.volumeStartFloor >= 0
+          ? next.macro.volumeStartFloor
+          : Math.max(0, next.macro.initializedAtFloor);
+      const pastAnchorGrace = floor - anchorFloor >= SLOT_CAPS.AMBIENT_TRACE_ANCHOR_GRACE_TURNS;
+      const isCalmTurn = level === "calm" && next.micro.nextD0Action !== "keep_blank";
+      const lastLanded =
+        typeof next.micro.lastTraceLandedFloor === "number" ? next.micro.lastTraceLandedFloor : -1;
+      const cooldownReady =
+        lastLanded < 0 || floor - lastLanded >= SLOT_CAPS.AMBIENT_TRACE_COOLDOWN_TURNS;
+      const canStageAgain =
+        (trace.stagedCount || 0) < SLOT_CAPS.AMBIENT_TRACE_MAX_STAGINGS &&
+        (trace.lastStagedFloor < 0 || floor - trace.lastStagedFloor >= SLOT_CAPS.AMBIENT_TRACE_RESTAGE_GAP);
+
+      if (traceSig === "fit" && pastAnchorGrace && isCalmTurn && cooldownReady && canStageAgain) {
+        next.micro.ambientTraceReady = true;
+      } else {
+        next.micro.ambientTraceReady = false;
+        trace.heldTurns = (trace.heldTurns || 0) + 1;
+      }
+    }
+  } else {
+    next.micro.ambientTraceReady = false;
+  }
+
   next.macro = enforceSlotCaps(next.macro);
 
   // Ensure a picked spark ID still points to a live, non-leaked available spark; otherwise fall back to auto
@@ -575,6 +684,28 @@ export function incrementShownSparks(state: NdeV5State, shownIds: string[]): Nde
     if (sp.status === "available" && set.has(sp.id)) {
       sp.shownCount = (sp.shownCount || 0) + 1;
     }
+  }
+  return next;
+}
+
+/**
+ * Transitions a pending ambient trace into `staged` right after a turn finishes in which @D0 included it,
+ * so Sync can judge `landed` / `engaged` / `hold` and it is immediately withdrawn from the next turn's @D0.
+ */
+export function markAmbientTraceStaged(
+  state: NdeV5State,
+  stagedTraceId: string,
+  floor: number
+): NdeV5State {
+  const trace = state.macro.ambientTrace;
+  if (!stagedTraceId || !trace || trace.id !== stagedTraceId) return state;
+  const next = clonePlain(state);
+  const target = next.macro.ambientTrace;
+  if (target && (target.status === "pending" || target.status === "staged")) {
+    target.status = "staged";
+    target.stagedCount = (target.stagedCount || 0) + 1;
+    target.lastStagedFloor = floor;
+    next.micro.ambientTraceReady = false;
   }
   return next;
 }
@@ -616,6 +747,7 @@ export function mergeBrainPayload(
   if (isInit) {
     next.macro.initialized = true;
     next.macro.initializedAtFloor = floorNow;
+    next.macro.volumeStartFloor = floorNow;
   }
 
   next.macro.lastBrainFloor = floorNow;
@@ -691,6 +823,7 @@ export function mergeBrainPayload(
     next.macro.arcWave = { ...next.macro.arcWave, ...patch };
     if (hasExplicitNewVolume) {
       next.macro.arcWave.volumeNumber = prevVolumeNumber + 1;
+      next.macro.volumeStartFloor = floorNow;
       const autoInscription = `《${prevVolumeTitle}》阶段收束${prevDirectorPitch ? `：${prevDirectorPitch}` : ""}`.slice(0, 140);
       const alreadyExists = next.macro.coldMilestones.some((cm) => cm.inscription === autoInscription);
       if (!alreadyExists) {
@@ -871,6 +1004,39 @@ export function mergeBrainPayload(
     next.macro.sparks = [...preservedWalls, ...freshSparks];
   }
 
+  // Update portable ambient trace slot (strictly separate from sparks; Brain choosing silence clears stale candidate,
+  // unless an existing trace is currently in `staged` flight awaiting post-turn Sync resolution)
+  if (!isInit && currentState.macro.ambientTrace && currentState.macro.ambientTrace.status === "staged") {
+    next.macro.ambientTrace = clonePlain(currentState.macro.ambientTrace);
+    next.micro.ambientTraceReady = false;
+  } else {
+    next.micro.ambientTraceReady = false;
+    if (payload.ambient_trace && typeof payload.ambient_trace.motif === "string" && payload.ambient_trace.motif.trim()) {
+      let traceId = `TR_${floorNow}_1`;
+      const prevTraceId = currentState.macro.ambientTrace?.id || "";
+      if (prevTraceId === traceId) {
+        traceId = `TR_${floorNow}r2_1`;
+      } else if (prevTraceId.startsWith(`TR_${floorNow}r`)) {
+        const revM = prevTraceId.match(/^TR_\d+r(\d+)_1$/);
+        const nextRev = revM ? Number(revM[1]) + 1 : 2;
+        traceId = `TR_${floorNow}r${nextRev}_1`;
+      }
+      next.macro.ambientTrace = {
+        id: traceId,
+        focus: String(payload.ambient_trace.focus || "暗线微痕").trim().slice(0, 48),
+        motif: payload.ambient_trace.motif.trim().slice(0, 180),
+        carrier: String(payload.ambient_trace.carrier || "当前场景自然契合且气氛平缓时").trim().slice(0, 80),
+        createdFloor: floorNow,
+        status: "pending",
+        heldTurns: 0,
+        stagedCount: 0,
+        lastStagedFloor: -1,
+      };
+    } else {
+      next.macro.ambientTrace = null;
+    }
+  }
+
   // Ensure directorPitch always has a clean spoiler-free fallback for UI Pitch Card
   if (!next.macro.directorPitch) {
     next.macro.directorPitch = (
@@ -970,6 +1136,9 @@ export function recordRejectedDraft(
   next.macro.sparks = next.macro.sparks.filter(
     (s) => s.engagement === "load_bearing" || s.status === "consumed"
   );
+  // Drop unlanded ambient trace from rejected draft, while keeping already-landed plantedTraces from real prose
+  next.macro.ambientTrace = null;
+  next.micro.ambientTraceReady = false;
 
   return next;
 }
@@ -1115,6 +1284,17 @@ export function rollbackToFloor(
     restoredMacro.lastBrainFloor === prevLastBrainFloor
   ) {
     restoredMacro.latestBrainNotes = prevLiveNotes;
+  }
+  if (Array.isArray(restoredMacro.plantedTraces)) {
+    restoredMacro.plantedTraces = restoredMacro.plantedTraces.filter(
+      (p) =>
+        p &&
+        typeof p.floor === "number" &&
+        p.floor <= maxValidFloor &&
+        (typeof preferredSwipeId !== "number" ||
+          p.floor !== matchFloor ||
+          p.swipeId === preferredSwipeId)
+    );
   }
   next.macro = restoredMacro;
   next.micro = clonePlain(target.micro);
@@ -1511,7 +1691,7 @@ export function buildDiagnosticReportMarkdown(params: {
       : "（暂无）";
 
   const lines: string[] = [
-    `# ❄️ NDE V5.1.3 动态故事生态引擎 · 全量诊断挑刺包`,
+    `# ❄️ NDE V5.1.4 动态故事生态引擎 · 全量诊断挑刺包`,
     ``,
     `## 一、基本信息与运行态（已自动剥离 API Key 与自定义请求头）`,
     `- **导出时间**: ${stamp}`,
@@ -1595,6 +1775,18 @@ export function buildDiagnosticReportMarkdown(params: {
             `- **[${sp.id} · ${sp.status} · ${sp.urgency}${sp.engagement === "load_bearing" ? " · 🧱承重墙" : sp.status === "expired" ? " · ⏰已过窗" : sp.engagement === "cold" ? " · ❄️废铁" : ""}${sp.blockedLeak ? " · 🚫防漏挂起" : ""} · 已曝光${sp.shownCount}轮]** ${sp.onstage_spark}${sp.characterStance ? `｜姿态指向：${sp.characterStance}` : ""}（语境：${sp.trigger_hint}）`
         )
       : [`- （空）`]),
+    ``,
+    `### 2.2b 铺垫微痕与已落草蛇灰线 (ambientTrace / plantedTraces)`,
+    ...(m.ambientTrace
+      ? [
+          `- **当期微痕 [${m.ambientTrace.id} · ${m.ambientTrace.status}${micro.ambientTraceReady ? " · 下轮放行" : ""}]**：焦点「${m.ambientTrace.focus}」｜${m.ambientTrace.motif}（载体：${m.ambientTrace.carrier} · 待命 ${m.ambientTrace.heldTurns} 轮 · 已放行 ${m.ambientTrace.stagedCount} 次）`,
+        ]
+      : [`- **当期微痕**: （无）`]),
+    ...(Array.isArray(m.plantedTraces) && m.plantedTraces.length > 0
+      ? m.plantedTraces.map(
+          (p) => `- **[F${p.floor} · 焦点：${p.focus}]** 正文实录：${p.echo}`
+        )
+      : [`- **已落草蛇灰线台账**: （暂无）`]),
     ``,
     `### 2.3 导演便签、后台底牌与编剧手记`,
     `- **导演便签（防剧透）**: ${m.directorPitch || "（暂无）"}`,

@@ -39,6 +39,7 @@ import {
   createDefaultUiConfig,
   evaluateBrainWakeup,
   incrementShownSparks,
+  markAmbientTraceStaged,
   mergeBrainPayload,
   reconcileLoadedChatState,
   recordApiUsage,
@@ -94,6 +95,10 @@ export class NdeV5Orchestrator {
   public uiConfig: UiConfig;
   public lastD0Text = "";
   public lastShownSparkIds: string[] = [];
+  public lastStagedTraceId: string | null = null;
+  private generationStagedTraceSnapshot: NonNullable<NdeV5State["macro"]["ambientTrace"]> | null = null;
+  private generationBaselineFloor = -1;
+  private lastTraceSuppressedByExplicitNote = false;
   public statusBanner = "就绪";
   public busyKind: "" | "sync" | "brain" | "writers" | "test" = "";
   public testResultMsg = "";
@@ -620,6 +625,11 @@ export class NdeV5Orchestrator {
       customProseTags: parseTagList(this.apiSettings.customProseTags),
       customStripTags: parseTagList(this.apiSettings.customStripTags),
       extraWorldbookScanText,
+      backstageVaultText: includeExternalMemory
+        ? [this.state.macro.backstageVault || "", this.state.macro.ambientTrace?.focus || ""]
+            .filter(Boolean)
+            .join("\n")
+        : "",
     });
     if (
       includeExternalMemory &&
@@ -709,6 +719,10 @@ export class NdeV5Orchestrator {
     ) {
       this.lastContextSnapshot = null;
     }
+    this.lastStagedTraceId = null;
+    this.generationStagedTraceSnapshot = null;
+    this.generationBaselineFloor = -1;
+    this.lastTraceSuppressedByExplicitNote = false;
 
     // Backfill into chatMetadata + data/settings.json if branch reconciled, missing from chatMetadata, or backup won
     const metaMissingOrStale =
@@ -798,12 +812,27 @@ export class NdeV5Orchestrator {
     return (h >>> 0).toString(36);
   }
 
-  public syncBridgeToTavern(hasExplicitDirectorNote: boolean): void {
-    const { d0Text, selectedSparkIds } = compileAdvisoryCompass(this.state, {
+  public syncBridgeToTavern(
+    hasExplicitDirectorNote: boolean,
+    opts?: { fromGenerationStarted?: boolean; currentLastFloor?: number }
+  ): void {
+    const { d0Text, selectedSparkIds, stagedTraceId } = compileAdvisoryCompass(this.state, {
       hasExplicitDirectorNote,
     });
     this.lastD0Text = d0Text;
     this.lastShownSparkIds = selectedSparkIds;
+    if (opts?.fromGenerationStarted) {
+      this.lastStagedTraceId = stagedTraceId || null;
+      this.generationStagedTraceSnapshot =
+        stagedTraceId && this.state.macro.ambientTrace && this.state.macro.ambientTrace.id === stagedTraceId
+          ? JSON.parse(JSON.stringify(this.state.macro.ambientTrace))
+          : null;
+      this.generationBaselineFloor =
+        typeof opts.currentLastFloor === "number" ? opts.currentLastFloor : this.state.micro.lastSyncedFloor;
+      this.lastTraceSuppressedByExplicitNote = Boolean(hasExplicitDirectorNote);
+    } else if (!stagedTraceId && !hasExplicitDirectorNote) {
+      this.lastTraceSuppressedByExplicitNote = false;
+    }
 
     const payload = createScopedBridgePayload(this.state, d0Text);
     const w = this.host.topWindow;
@@ -882,7 +911,15 @@ export class NdeV5Orchestrator {
   }
 
   public deleteBoardItem(
-    collection: "threads" | "characterArcs" | "seeds" | "clocks" | "sparks" | "coldMilestones",
+    collection:
+      | "threads"
+      | "characterArcs"
+      | "seeds"
+      | "clocks"
+      | "sparks"
+      | "coldMilestones"
+      | "ambientTrace"
+      | "plantedTraces",
     id: string
   ): void {
     if (!id) return;
@@ -903,6 +940,17 @@ export class NdeV5Orchestrator {
       }
     } else if (collection === "coldMilestones") {
       this.state.macro.coldMilestones = this.state.macro.coldMilestones.filter((x) => x.id !== id);
+    } else if (collection === "ambientTrace") {
+      if (this.state.macro.ambientTrace && this.state.macro.ambientTrace.id === id) {
+        this.state.macro.ambientTrace = null;
+        this.state.micro.ambientTraceReady = false;
+        this.lastStagedTraceId = null;
+        this.generationStagedTraceSnapshot = null;
+      }
+    } else if (collection === "plantedTraces") {
+      this.state.macro.plantedTraces = (this.state.macro.plantedTraces || []).filter(
+        (x) => `${x.id}@${x.floor}` !== id && x.id !== id
+      );
     }
     this.statusBanner = `🗑️ 已删除条目 ${id}`;
     this.persistState();
@@ -973,6 +1021,10 @@ export class NdeV5Orchestrator {
     this.state = fresh;
     this.lastSyncedSignature = "";
     this.lastShownSparkIds = [];
+    this.lastStagedTraceId = null;
+    this.generationStagedTraceSnapshot = null;
+    this.generationBaselineFloor = -1;
+    this.lastTraceSuppressedByExplicitNote = false;
 
     // Clear slim mirrors first before persisting the fresh reset state across all 3 layers
     if (keepBinding && !keepBinding.startsWith("default_chat::")) {
@@ -1319,9 +1371,53 @@ export class NdeV5Orchestrator {
       return false;
     }
 
-    // Track shown sparks before sync checks them off
-    if (this.lastShownSparkIds.length > 0) {
-      this.state = incrementShownSparks(this.state, this.lastShownSparkIds);
+    const preSyncFloor = this.state.micro.lastSyncedFloor;
+    const isNewAssistantFloor = latest.floor > preSyncFloor;
+    let hadConcurrentBrainTraceOverride = false;
+    let inFlightStagedSnapshot: NonNullable<NdeV5State["macro"]["ambientTrace"]> | null = null;
+    let overwrittenBrainTraceAfterStage: NonNullable<NdeV5State["macro"]["ambientTrace"]> | null = null;
+
+    // Track shown sparks & 1-shot staged ambient trace ONLY when advancing to a newly generated assistant floor
+    // (never burn staging attempts or shownCounts on manual same-floor re-sync!)
+    if (isNewAssistantFloor) {
+      if (this.lastShownSparkIds.length > 0) {
+        this.state = incrementShownSparks(this.state, this.lastShownSparkIds);
+      }
+      const hadGenerationStageForTurn =
+        Boolean(this.lastStagedTraceId) &&
+        (this.generationBaselineFloor < 0 || latest.floor > this.generationBaselineFloor);
+      const effectiveStagedTraceId = hadGenerationStageForTurn
+        ? this.lastStagedTraceId
+        : !this.lastTraceSuppressedByExplicitNote &&
+            this.state.micro.ambientTraceReady &&
+            this.state.macro.ambientTrace?.status === "pending"
+          ? this.state.macro.ambientTrace.id
+          : null;
+
+      if (effectiveStagedTraceId) {
+        // If an async brain_tick finished mid-generation and replaced or cleared ambientTrace while the player
+        // was generating with the old staged trace in @D0, temporarily restore the generation snapshot so Sync
+        // can still verify and archive it into plantedTraces!
+        if (
+          this.generationStagedTraceSnapshot &&
+          this.generationStagedTraceSnapshot.id === effectiveStagedTraceId &&
+          this.state.macro.ambientTrace?.id !== effectiveStagedTraceId
+        ) {
+          hadConcurrentBrainTraceOverride = true;
+          inFlightStagedSnapshot = JSON.parse(JSON.stringify(this.generationStagedTraceSnapshot));
+          overwrittenBrainTraceAfterStage = this.state.macro.ambientTrace
+            ? JSON.parse(JSON.stringify(this.state.macro.ambientTrace))
+            : null;
+          this.state.macro.ambientTrace = JSON.parse(
+            JSON.stringify(this.generationStagedTraceSnapshot)
+          );
+        }
+        this.state = markAmbientTraceStaged(this.state, effectiveStagedTraceId, latest.floor);
+      }
+      this.lastStagedTraceId = null;
+      this.generationStagedTraceSnapshot = null;
+      this.generationBaselineFloor = -1;
+      this.lastTraceSuppressedByExplicitNote = false;
     }
 
     const prevKeys = new Set(this.state.micro.activatedWorldbookKeys || []);
@@ -1416,9 +1512,42 @@ export class NdeV5Orchestrator {
       const applied = applySyncResult(
         this.state,
         res.parsedJson as SyncCheckResult,
-        latest.floor
+        latest.floor,
+        latest.swipeId
       );
-      this.state = saveFloorCheckpoint(applied.state, latest.floor, latest.swipeId);
+      let resolvedState = applied.state;
+      if (hadConcurrentBrainTraceOverride) {
+        const inFlightResolved =
+          resolvedState.macro.ambientTrace?.status === "landed" ||
+          resolvedState.macro.ambientTrace?.status === "promoted";
+        const normTraceMotif = (s: string) =>
+          s.replace(/[\s,，.。!！?？;；:：、"'“”‘’()（）\[\]【】]/g, "").trim();
+        const isDuplicateOfInFlightStaged =
+          Boolean(overwrittenBrainTraceAfterStage && inFlightStagedSnapshot) &&
+          (normTraceMotif(overwrittenBrainTraceAfterStage!.motif) ===
+            normTraceMotif(inFlightStagedSnapshot!.motif) ||
+            computeTextBigramSimilarity(
+              overwrittenBrainTraceAfterStage!.motif,
+              inFlightStagedSnapshot!.motif
+            ) >= 0.55);
+
+        if (inFlightResolved) {
+          // In-flight trace already landed/promoted in this turn and is archived in plantedTraces:
+          // only overwrite ambientTrace if concurrent brain_tick emitted a genuinely NEW trace;
+          // never resurrect a concurrent duplicate copy of the just-landed trace back to pending!
+          if (overwrittenBrainTraceAfterStage && !isDuplicateOfInFlightStaged) {
+            resolvedState.macro.ambientTrace = overwrittenBrainTraceAfterStage;
+          }
+        } else {
+          // In-flight trace did not land (e.g. hold -> reverted to pending): honor concurrent brain_tick's
+          // latest decision, including explicit withdrawal (overwrittenBrainTraceAfterStage === null)!
+          resolvedState.macro.ambientTrace = overwrittenBrainTraceAfterStage;
+          if (!overwrittenBrainTraceAfterStage) {
+            resolvedState.micro.ambientTraceReady = false;
+          }
+        }
+      }
+      this.state = saveFloorCheckpoint(resolvedState, latest.floor, latest.swipeId);
       const retiredNote =
         applied.retiredColdIds.length > 0
           ? `（自动撤下冷落火种 ${applied.retiredColdIds.length} 条）`
@@ -1426,7 +1555,7 @@ export class NdeV5Orchestrator {
       this.statusBanner = `✅ F${latest.floor} 核销完成${retiredNote}`;
     } else {
       // Graceful fallback: advance turn counter even if cheap sync fails,
-      // and release any one-shot manual/previous pick so it never sticks indefinitely.
+      // release any one-shot manual/previous pick, and return any staged trace to pending so it never repeats.
       this.state.micro.lastSyncedFloor = latest.floor;
       this.state.micro.turnsSinceBrain += 1;
       if (this.state.micro.nextD0Action === "pick") {
@@ -1434,6 +1563,12 @@ export class NdeV5Orchestrator {
         this.state.micro.nextD0PickId = "";
         this.state.micro.nextD0Reason = "";
       }
+      if (hadConcurrentBrainTraceOverride) {
+        this.state.macro.ambientTrace = overwrittenBrainTraceAfterStage;
+      } else if (this.state.macro.ambientTrace && this.state.macro.ambientTrace.status === "staged") {
+        this.state.macro.ambientTrace.status = "pending";
+      }
+      this.state.micro.ambientTraceReady = false;
       this.statusBanner = `⚠️ 核销降级（${res.error || "解析失败"}），不影响正文继续`;
     }
 
@@ -1801,7 +1936,10 @@ export class NdeV5Orchestrator {
             this.persistState();
           }
         }
-        this.syncBridgeToTavern(hCtx.hasExplicitDirectorNote);
+        this.syncBridgeToTavern(hCtx.hasExplicitDirectorNote, {
+          fromGenerationStarted: true,
+          currentLastFloor: hCtx.lastFloor,
+        });
         this.emit();
       }
     );
