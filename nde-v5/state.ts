@@ -1716,7 +1716,9 @@ export function buildDiagnosticReportMarkdown(params: {
     ...(wave.readinessNotes ? [`- **成熟度笔记**: ${wave.readinessNotes}`] : []),
     ...(wave.nextHorizonHint ? [`- **下一视野线索**: ${wave.nextHorizonHint}`] : []),
     ...(wave.nonSpoilerGuard ? [`- **远景留白护栏**: ${wave.nonSpoilerGuard}`] : []),
-    `- **当下宏观气压微调 (pacingNote)**: ${m.pacingNote || "（空）"}`,
+    ...(m.pacingNote && m.pacingNote !== m.onstageDirection
+      ? [`- **当下宏观气压微调 (pacingNote)**: ${m.pacingNote}`]
+      : []),
     ``,
     ...(dna.primaryAxis && dna.primaryAxis !== "待开卷解码"
       ? [
@@ -1790,7 +1792,6 @@ export function buildDiagnosticReportMarkdown(params: {
     ``,
     `### 2.3 导演便签、后台底牌与编剧手记`,
     `- **导演便签（防剧透）**: ${m.directorPitch || "（暂无）"}`,
-    `- **隔离模式**: ${m.isolationAxis === "timeline" ? "时间轴隔离（当前拍 vs 下一拍后手）" : "空间隔离（表象 vs 真相）"}`,
     `- **当期台前风向**: ${m.onstageDirection || "（暂无）"}${micro.staleOnstageDirection ? "（⚠️ 场景已翻篇，@D0 已自动静音旧风向待重编）" : ""}`,
     ...(m.backstageVault
       ? [`- **🔒 后台底牌与后手**:\n\`\`\`text\n${m.backstageVault}\n\`\`\``]
@@ -1812,13 +1813,15 @@ export function buildDiagnosticReportMarkdown(params: {
     ``,
     `---`,
     `## 三、微观记账、搭档反馈与玩家钉板`,
-    `- **最近核销楼层**: F${micro.lastSyncedFloor} | **距上次大脑推演**: ${micro.turnsSinceBrain} 轮 | **站内时间锚点**: ${micro.inWorldTimeAnchor || "（未明示）"}`,
+    `- **最近核销楼层**: F${micro.lastSyncedFloor} | **距上次大脑推演**: ${micro.turnsSinceBrain} 轮${micro.inWorldTimeAnchor ? ` | **站内时间锚点**: ${micro.inWorldTimeAnchor}` : ""}`,
     `- **搭档唤醒判断**: \`${micro.lastPartnerWakeDecision || "no"}\`${micro.lastPartnerWakeReason ? `（${micro.lastPartnerWakeReason}）` : ""} | **下轮 @D0 路由**: \`${micro.nextD0Action || "auto"}\`${micro.nextD0PickId ? ` (${micro.nextD0PickId})` : ""}${micro.nextD0Reason ? ` — ${micro.nextD0Reason}` : ""}`,
     `- **正文复读停滞计数**: ${micro.proseLoopStreak || 0} | **玩家连续新方向推进**: ${micro.topicShiftStreak || 0}`,
     ...(micro.partnerFieldNote
       ? [`- **搭档递交简报${typeof micro.partnerFieldNoteFloor === "number" && micro.partnerFieldNoteFloor >= 0 ? ` (F${micro.partnerFieldNoteFloor})` : ""}**: ${micro.partnerFieldNote}`]
       : []),
-    `- **重大拓扑变化标记**: ${micro.pendingTopologyChange ? `是 (${micro.topologyChangeReason})` : "否"}`,
+    ...(micro.pendingTopologyChange
+      ? [`- **重大拓扑变化标记**: 是 (${micro.topologyChangeReason})`]
+      : []),
     `- **近 8 轮张力心电图**: ${ecgStr}`,
     `- **已激活世界书 Key (${micro.activatedWorldbookKeys.length})**: ${micro.activatedWorldbookKeys.join("、") || "（无）"}`,
     ...(micro.mvuSnapshot ? [`- **MVU 变量快照**: ${micro.mvuSnapshot}`] : []),

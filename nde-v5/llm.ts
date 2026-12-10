@@ -650,7 +650,15 @@ export function buildProviderRequestBody(opts: {
 
   // Clean Dramatist Tool-Call Shell (keeps structured analysis/result separation without adversarial jailbreak text)
   const isGeminiModel = /gemini/i.test(modelName) || profile.provider === "gemini";
-  const combinedTask = [systemPrompt.trim(), "", userPrompt.trim()].join("\n");
+  const normalizedUserPrompt = !expectJson
+    ? userPrompt
+        .trim()
+        .replace(
+          /请先写《幕后编剧手记》推演，再按三段自然分隔符精炼落盘[:：]?$/,
+          "请调用工具，在 analysis 中完成《幕后编剧手记》推演，在 result 中直接从 ===【导演便签】=== 起按三段自然分隔符精炼落盘："
+        )
+    : userPrompt.trim();
+  const combinedTask = [systemPrompt.trim(), "", normalizedUserPrompt].join("\n");
 
   const deliveryGoal = expectJson
     ? "严格按任务要求输出完整、合法的纯 JSON 字符串（不要包裹多余解释或寒暄）"
@@ -2373,7 +2381,7 @@ export function parseBrainProseOutput(
   }
 
   if (!isolationAxis && backstageVault) {
-    isolationAxis = /下一拍|后手|包袱|反转节奏|时间轴/.test(backstageVault) ? "timeline" : "spatial";
+    isolationAxis = /时间轴隔离|反转节奏/.test(backstageVault) ? "timeline" : "spatial";
   }
 
   // Parse onstage section: field direction lines + bulleted/numbered live sparks (verbatim!) + optional portable [微痕]

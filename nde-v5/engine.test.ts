@@ -8258,8 +8258,8 @@ test("63. V5.2.0 Macro-Plot & Macro-DQ Dual-Track Engine: multi-modal stance, cr
     assert.ok(sys.includes("每一分戒备设防、进逼试探、借体面掩饰松动、看破不说破的默契，乃至卸下防备后的坦诚交底"), "Criterion 4 must express a continuous relationship spectrum including tacit understanding and unguarded honesty");
     assert.ok(sys.includes("若需推进新的戏剧张力，应将支点自然转向深层理念分歧、尚未亮明的隐秘代价，或双方与外部处境规则的碰撞"), "Criterion 4 must gate post-breakthrough friction behind '若需推进新的戏剧张力'");
     assert.ok(
-      sys.includes("借具体事见人物性情与当前关系水位，写出贴合本阶段的表里层次或博弈态度，定格当前守线分寸并留出互动推进余地、勿在单条内直接写完妥协或破防结局"),
-      "All 3 characterStance template branches must anchor current boundary without writing a one-shot collapse"
+      sys.includes("仅写此刻在场 NPC 台面上具体可演的当场打算与守线分寸（贴合当前关系水位与表里层次，留出互动余地、不直接写完破防结局，把“为何如此的底牌真因”留给后台，勿写空泛神态），严禁替玩家预设态度或决定（无在场NPC则写处境压力）"),
+      "All 3 characterStance template branches must stay streamlined (128 chars), anchor current boundary, and retain solo-scene fallback"
     );
 
     // 2) 3-way player action causality (incl. pragmatic fulfillment & tacit cover) in Criterion 1 & cross-track catalysis in Criterion 5
