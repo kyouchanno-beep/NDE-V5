@@ -148,7 +148,7 @@ export function compileAdvisoryCompass(
   // 2. Advisory Sparks (strictly 0~2 items, onstage_spark verbatim + optional in-scene characterStance, ZERO backstage secrets)
   if (selectedSparks.length > 0 || readyClocks.length > 0) {
     lines.push(
-      `💡【台前可选引子（有自然空档时择一轻融，勿打断玩家当下焦点）】`
+      `💡【台前可选引子（勿打断玩家当下焦点）】`
     );
     selectedSparks.forEach((sp, i) => {
       const shelfTag = sp.shownCount >= 2 ? `·已悬置${sp.shownCount}轮` : "";

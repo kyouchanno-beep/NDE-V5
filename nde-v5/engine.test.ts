@@ -8357,6 +8357,11 @@ test("63. V5.2.0 Macro-Plot & Macro-DQ Dual-Track Engine: multi-modal stance, cr
   assert.equal(d0Sanitized.includes("不要提前透露"), false, "Firewall must strip negative spoiler bans from onstage_spark");
   assert.ok(d0Sanitized.includes("表面按规矩核验印鉴"));
   assert.equal(d0Sanitized.includes("严禁提前揭穿"), false, "Firewall must strip negative spoiler bans from characterStance");
+  assert.ok(d0Sanitized.includes("💡【台前可选引子（勿打断玩家当下焦点）】"));
+  assert.ok(
+    tickWithLb.userPrompt.includes("若用 [续写:原ID] 原位深化，须顺着近轮新进展推向下一拍新分寸或新筹码，切勿原样复述旧处境"),
+    "Load-bearing handoff header must prevent repeating the old situation verbatim"
+  );
 });
 
 
