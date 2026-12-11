@@ -558,7 +558,7 @@ export interface BridgePayload {
 export type UiThemeId = "obsidian" | "velvet" | "slate" | "parchment";
 
 export interface UiConfig {
-  dockMode: "qr" | "edge" | "native";
+  dockMode: "qr" | "edge" | "native" | "wand";
   edgeSide: "right" | "left";
   edgeTop: number;
   panelLeft: number | null;

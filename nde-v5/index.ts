@@ -58,6 +58,7 @@ export function bootstrapNdeV5(customHost?: Partial<RuntimeHost>): {
       "nde-v4-panel",
       "nde-v4-styles",
       "nde5-dock-btn",
+      "nde5-wand-item",
       "nde5-panel-root",
       "nde5-styles",
     ].forEach((id) => {

@@ -77,7 +77,7 @@ import {
   projectAndFormatMemoGraph,
   resolveMemoGraphChatId,
 } from "./external-memory";
-import { isIOSUserAgent } from "./ui";
+import { isIOSUserAgent, NdeV5PanelUI } from "./ui";
 
 test("Firewall physically isolates secret_truth and caps sparks to max 2", () => {
   const st = createDefaultState("chatA::abc");
@@ -9568,6 +9568,456 @@ test("69. V5.2.2 Deep Abort & Concurrency Audit: rejectAndReplan timeline guard,
   await fwdReplan;
   assert.equal(fwdOrch.state.macro.directorPitch, "F2 完整棋盘。", "Forward chat during failed/aborted rejectAndReplan must still restore fallbackMacro instead of wiping the board");
 });
+
+test("70. V5.2.2 Magic Wand Entry & Writers' Room Draft Preservation: #extensionsMenu switch, wand-only dockMode, tab/panel/chat/reload draft persistence, and IME guard", async () => {
+  // Minimal DOM harness supporting NdeV5PanelUI rendering, querySelector, classList, events, activeElement, and localStorage
+  class FakeClassList {
+    private set = new Set<string>();
+    constructor(init = "") {
+      this.setFromString(init);
+    }
+    setFromString(str: string): void {
+      this.set.clear();
+      for (const t of str.split(/\s+/)) if (t) this.set.add(t);
+    }
+    toString(): string {
+      return Array.from(this.set).join(" ");
+    }
+    add(...cls: string[]): void {
+      cls.forEach((c) => c && this.set.add(c));
+    }
+    remove(...cls: string[]): void {
+      cls.forEach((c) => this.set.delete(c));
+    }
+    contains(c: string): boolean {
+      return this.set.has(c);
+    }
+    toggle(c: string, force?: boolean): boolean {
+      const next = force !== undefined ? force : !this.set.has(c);
+      if (next) this.set.add(c);
+      else this.set.delete(c);
+      return next;
+    }
+  }
+
+  class FakeElement {
+    public tagName: string;
+    public id = "";
+    public classList = new FakeClassList();
+    public style: Record<string, string> = {};
+    public dataset: Record<string, string> = {};
+    public attrs = new Map<string, string>();
+    public children: FakeElement[] = [];
+    public parentElement: FakeElement | null = null;
+    public textContent = "";
+    public value = "";
+    public selectionStart = 0;
+    public selectionEnd = 0;
+    public scrollTop = 0;
+    public scrollHeight = 100;
+    public title = "";
+    private _innerHTML = "";
+    private listeners = new Map<string, Array<(ev: any) => void>>();
+    public ownerDoc: FakeDocument;
+
+    constructor(tag: string, doc: FakeDocument) {
+      this.tagName = tag.toUpperCase();
+      this.ownerDoc = doc;
+    }
+    get className(): string {
+      return this.classList.toString();
+    }
+    set className(v: string) {
+      this.classList.setFromString(v);
+    }
+    get innerHTML(): string {
+      return this._innerHTML;
+    }
+    set innerHTML(html: string) {
+      this._innerHTML = html;
+      this.children = [];
+      // Synthesize lightweight child elements for key NDE UI selectors used in tests
+      if (html.includes('class="nde5-wand-switch"')) {
+        const busySpan = new FakeElement("span", this.ownerDoc);
+        busySpan.setAttribute("data-slot", "wand-busy");
+        busySpan.className = "nde5-wand-busy";
+        const swBtn = new FakeElement("button", this.ownerDoc);
+        swBtn.className = "nde5-wand-switch";
+        swBtn.setAttribute("data-act", "wand-toggle");
+        swBtn.setAttribute("aria-checked", "true");
+        this.appendChild(busySpan);
+        this.appendChild(swBtn);
+      }
+      if (html.includes('id="nde5-wr-input"')) {
+        const ta = new FakeElement("textarea", this.ownerDoc);
+        ta.id = "nde5-wr-input";
+        ta.className = "nde5-room-input";
+        this.appendChild(ta);
+      }
+      const tabRe = /data-tab="([^"]+)"/g;
+      let m: RegExpExecArray | null;
+      const seenTabs = new Set<string>();
+      while ((m = tabRe.exec(html))) {
+        if (seenTabs.has(m[1])) continue;
+        seenTabs.add(m[1]);
+        const b = new FakeElement("button", this.ownerDoc);
+        b.setAttribute("data-tab", m[1]);
+        this.appendChild(b);
+      }
+      const dockRe = /data-pick-dock="([^"]+)"/g;
+      while ((m = dockRe.exec(html))) {
+        const b = new FakeElement("button", this.ownerDoc);
+        b.setAttribute("data-pick-dock", m[1]);
+        this.appendChild(b);
+      }
+      const actRe = /data-act="([^"]+)"/g;
+      const seenActs = new Set<string>();
+      while ((m = actRe.exec(html))) {
+        if (seenActs.has(m[1])) continue;
+        seenActs.add(m[1]);
+        const b = new FakeElement("button", this.ownerDoc);
+        b.setAttribute("data-act", m[1]);
+        this.appendChild(b);
+      }
+    }
+    appendChild(child: FakeElement): FakeElement {
+      if (child.parentElement) child.remove();
+      child.parentElement = this;
+      this.children.push(child);
+      return child;
+    }
+    remove(): void {
+      if (!this.parentElement) return;
+      const idx = this.parentElement.children.indexOf(this);
+      if (idx >= 0) this.parentElement.children.splice(idx, 1);
+      this.parentElement = null;
+    }
+    setAttribute(k: string, v: string): void {
+      this.attrs.set(k, v);
+      if (k === "id") this.id = v;
+      if (k === "class") this.className = v;
+    }
+    getAttribute(k: string): string | null {
+      if (k === "id") return this.id || null;
+      if (k === "class") return this.className || null;
+      return this.attrs.has(k) ? this.attrs.get(k)! : null;
+    }
+    addEventListener(type: string, fn: (ev: any) => void): void {
+      const arr = this.listeners.get(type) || [];
+      arr.push(fn);
+      this.listeners.set(type, arr);
+    }
+    dispatchEvent(ev: { type: string; target?: FakeElement; key?: string; shiftKey?: boolean; isComposing?: boolean; _stopped?: boolean; preventDefault?: () => void; stopPropagation?: () => void }): void {
+      const eventObj = {
+        ...ev,
+        target: ev.target || this,
+        _stopped: false,
+        preventDefault() {
+          /* noop */
+        },
+        stopPropagation() {
+          this._stopped = true;
+        },
+      };
+      let cur: FakeElement | null = this;
+      while (cur) {
+        const list = cur.listeners.get(ev.type) || [];
+        for (const fn of list) fn(eventObj);
+        if (eventObj._stopped) break;
+        cur = cur.parentElement;
+      }
+    }
+    click(): void {
+      this.dispatchEvent({ type: "click", target: this });
+    }
+    focus(): void {
+      this.ownerDoc.activeElement = this;
+    }
+    setSelectionRange(start: number, end: number): void {
+      this.selectionStart = start;
+      this.selectionEnd = end;
+    }
+    getBoundingClientRect() {
+      return { left: 10, top: 10, width: 48, height: 48, right: 58, bottom: 58 };
+    }
+    compareDocumentPosition(): number {
+      return 0;
+    }
+    matches(sel: string): boolean {
+      for (const part of sel.split(",").map((s) => s.trim())) {
+        if (!part) continue;
+        if (part.startsWith("#") && this.id === part.slice(1)) return true;
+        if (part.startsWith(".") && this.classList.contains(part.slice(1))) return true;
+        const attrM = part.match(/^\[([^=\]]+)(?:="([^"]*)")?\]$/);
+        if (attrM) {
+          const val = this.getAttribute(attrM[1]);
+          if (attrM[2] === undefined ? val !== null : val === attrM[2]) return true;
+        }
+        if (part.toUpperCase() === this.tagName) return true;
+      }
+      return false;
+    }
+    closest(sel: string): FakeElement | null {
+      let cur: FakeElement | null = this;
+      while (cur) {
+        if (cur.matches(sel)) return cur;
+        cur = cur.parentElement;
+      }
+      return null;
+    }
+    querySelectorAll(sel: string): FakeElement[] {
+      const out: FakeElement[] = [];
+      const walk = (node: FakeElement) => {
+        for (const ch of node.children) {
+          if (ch.matches(sel)) out.push(ch);
+          walk(ch);
+        }
+      };
+      walk(this);
+      return out;
+    }
+    querySelector(sel: string): FakeElement | null {
+      return this.querySelectorAll(sel)[0] || null;
+    }
+  }
+
+  const storageMap = new Map<string, string>();
+  const fakeStorage = {
+    getItem: (k: string) => (storageMap.has(k) ? storageMap.get(k)! : null),
+    setItem: (k: string, v: string) => {
+      storageMap.set(k, String(v));
+    },
+    removeItem: (k: string) => {
+      storageMap.delete(k);
+    },
+  };
+
+  class FakeDocument {
+    public head: FakeElement;
+    public body: FakeElement;
+    public documentElement: FakeElement;
+    public activeElement: FakeElement | null = null;
+    public defaultView: Record<string, any>;
+    constructor() {
+      this.documentElement = new FakeElement("html", this);
+      this.head = new FakeElement("head", this);
+      this.body = new FakeElement("body", this);
+      this.documentElement.appendChild(this.head);
+      this.documentElement.appendChild(this.body);
+      this.defaultView = {
+        innerWidth: 1280,
+        innerHeight: 800,
+        localStorage: fakeStorage,
+        addEventListener: () => {},
+        removeEventListener: () => {},
+        requestAnimationFrame: (cb: () => void) => {
+          cb();
+          return 1;
+        },
+        cancelAnimationFrame: () => {},
+      };
+    }
+    createElement(tag: string): FakeElement {
+      return new FakeElement(tag, this);
+    }
+    getElementById(id: string): FakeElement | null {
+      return this.documentElement.querySelector(`#${id}`);
+    }
+    querySelector(sel: string): FakeElement | null {
+      return this.documentElement.querySelector(sel);
+    }
+    querySelectorAll(sel: string): FakeElement[] {
+      return this.documentElement.querySelectorAll(sel);
+    }
+  }
+
+  const doc = new FakeDocument();
+  const extMenu = doc.createElement("div");
+  extMenu.id = "extensionsMenu";
+  extMenu.style.display = "flex";
+  doc.body.appendChild(extMenu);
+
+  const qrBar = doc.createElement("div");
+  qrBar.id = "qr--bar";
+  const nativeQrBtn = doc.createElement("div");
+  nativeQrBtn.className = "qr--button";
+  nativeQrBtn.textContent = "NDE";
+  qrBar.appendChild(nativeQrBtn);
+  doc.body.appendChild(qrBar);
+
+  let activeChatId = "chat_wand_A";
+  const chatMetas: Record<string, Record<string, unknown>> = {
+    chat_wand_A: {},
+    chat_wand_B: {},
+  };
+  let uninjectedCount = 0;
+
+  const orch = new NdeV5Orchestrator({
+    topWindow: doc.defaultView as unknown as Window,
+    getSTContext: () => ({
+      chatId: activeChatId,
+      name1: "玩家",
+      name2: "沈知微",
+      chat: [
+        { is_user: false, mes: "开场白" },
+        { is_user: true, mes: "开始" },
+        { is_user: false, mes: "镜湖起雾。", swipe_id: 0 },
+      ],
+      chatMetadata: chatMetas[activeChatId],
+    }),
+    uninjectPrompts: () => {
+      uninjectedCount += 1;
+    },
+    fetchImpl: (async () =>
+      new Response(
+        JSON.stringify({
+          choices: [{ message: { content: "收到，下轮可以把湖心亭伏笔再压低半格。" } }],
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } }
+      )) as typeof fetch,
+  });
+  orch.loadStateFromChat();
+  orch.apiSettings.brain = {
+    provider: "openai",
+    baseUrl: "https://api.example.com/v1",
+    apiKey: "sk-test",
+    model: "gpt-test",
+    customHeaders: "",
+    temperature: 0.7,
+    maxTokens: 1024,
+  };
+
+  const ui = new NdeV5PanelUI(orch, doc as unknown as Document);
+
+  // 1) Persistent magic wand composite item mounted inside #extensionsMenu
+  const wandItem = doc.getElementById("nde5-wand-item");
+  assert.ok(wandItem, "#nde5-wand-item must mount inside #extensionsMenu");
+  assert.equal(wandItem!.parentElement, extMenu);
+  const wandSwitch = wandItem!.querySelector(".nde5-wand-switch")!;
+  assert.ok(wandSwitch, "Magic wand item must contain independent toggle switch");
+  assert.equal(wandSwitch.getAttribute("aria-checked"), "true");
+  assert.equal(orch.uiConfig.panelOpen, false);
+
+  // 2) Clicking switch toggles enabled WITHOUT opening panel or closing #extensionsMenu
+  wandSwitch.click();
+  assert.equal(orch.state.enabled, false, "Switch click must pause NDE for active chat");
+  assert.equal(orch.uiConfig.panelOpen, false, "Switch click must NOT open panel");
+  assert.equal(extMenu.style.display, "flex", "Switch click must NOT dismiss #extensionsMenu");
+  assert.equal(wandSwitch.getAttribute("aria-checked"), "false");
+  assert.ok(doc.getElementById("nde5-dock-btn")!.classList.contains("nde5-dock-paused"));
+  assert.ok(uninjectedCount >= 1, "Pausing via wand switch must uninject @D0");
+  wandSwitch.click();
+  assert.equal(orch.state.enabled, true, "Second switch click must re-enable NDE");
+  assert.equal(wandSwitch.getAttribute("aria-checked"), "true");
+
+  // 3) Clicking main row opens panel and dismisses #extensionsMenu
+  wandItem!.click();
+  assert.equal(orch.uiConfig.panelOpen, true, "Clicking magic wand row must open NDE panel");
+  assert.equal(extMenu.style.display, "none", "Opening panel from magic wand must hide #extensionsMenu");
+
+  // 4) dockMode === 'wand' hides both floating dock button and duplicate QR button
+  orch.saveUiConfig({ dockMode: "wand" });
+  const dockBtn = doc.getElementById("nde5-dock-btn")!;
+  assert.ok(dockBtn.classList.contains("nde5-dock-hidden"), "dockMode='wand' must hide floating dock button when #extensionsMenu exists");
+  assert.equal(nativeQrBtn.style.display, "none", "dockMode='wand' must also hide duplicate native QR button");
+  // Fallback safety: if #extensionsMenu is absent, floating dock button must become visible again so user isn't locked out
+  extMenu.remove();
+  ui.render();
+  assert.ok(!dockBtn.classList.contains("nde5-dock-hidden"), "Missing #extensionsMenu must fall back to showing dock button");
+  doc.body.appendChild(extMenu);
+  ui.render();
+  assert.ok(dockBtn.classList.contains("nde5-dock-hidden"), "Restored #extensionsMenu must hide dock button again in wand mode");
+
+  // 5) Writers' Room draft preservation across tab switches, panel close/reopen, chat switches, reload, and IME
+  orch.saveUiConfig({ activeTab: "writers", panelOpen: true });
+  const panel = doc.getElementById("nde5-panel-root")!;
+  let wrTa = panel.querySelector("#nde5-wr-input")!;
+  assert.ok(wrTa, "Writers' Room textarea must exist");
+  wrTa.value = "这段关于沈知微隐瞒密信的构思别清掉";
+  wrTa.dispatchEvent({ type: "input" });
+
+  // Switch tab to board and back to writers -> draft survives!
+  panel.querySelector('[data-tab="board"]')!.click();
+  assert.equal(orch.uiConfig.activeTab, "board");
+  panel.querySelector('[data-tab="writers"]')!.click();
+  wrTa = panel.querySelector("#nde5-wr-input")!;
+  assert.equal(wrTa.value, "这段关于沈知微隐瞒密信的构思别清掉", "Draft must survive switching tabs away and back");
+
+  // Close panel and reopen -> draft survives!
+  panel.querySelector('[data-act="close-panel"]')!.click();
+  assert.equal(orch.uiConfig.panelOpen, false);
+  orch.saveUiConfig({ panelOpen: true });
+  wrTa = panel.querySelector("#nde5-wr-input")!;
+  assert.equal(wrTa.value, "这段关于沈知微隐瞒密信的构思别清掉", "Draft must survive closing and reopening panel");
+
+  // Background re-render preserves focus & selection range, and defers DOM rebuild while IME composing
+  wrTa.focus();
+  wrTa.setSelectionRange(4, 9);
+  orch.emit();
+  wrTa = panel.querySelector("#nde5-wr-input")!;
+  assert.equal(doc.activeElement, wrTa, "Background render must preserve focus on #nde5-wr-input");
+  assert.equal(wrTa.selectionStart, 4);
+  assert.equal(wrTa.selectionEnd, 9);
+
+  wrTa.dispatchEvent({ type: "compositionstart" });
+  const beforeComposeRef = wrTa;
+  orch.statusBanner = "后台同步中";
+  orch.emit();
+  assert.equal(panel.querySelector("#nde5-wr-input"), beforeComposeRef, "Active IME composition must defer destructive panel innerHTML rebuild");
+  beforeComposeRef.value = "这段关于沈知微隐瞒密信的构思别清掉+拼音完成";
+  beforeComposeRef.dispatchEvent({ type: "compositionend" });
+  wrTa = panel.querySelector("#nde5-wr-input")!;
+  assert.equal(wrTa.value, "这段关于沈知微隐瞒密信的构思别清掉+拼音完成", "Compositionend must save finalized text and flush deferred render");
+
+  // Switch to Chat B: Chat B gets its own empty draft; typing in Chat B does NOT overwrite Chat A
+  activeChatId = "chat_wand_B";
+  orch.loadStateFromChat();
+  wrTa = panel.querySelector("#nde5-wr-input")!;
+  assert.equal(wrTa.value, "", "Switching to Chat B must not leak Chat A's draft");
+  wrTa.value = "聊天B的专属草稿";
+  wrTa.dispatchEvent({ type: "input" });
+
+  // Switch back to Chat A -> Chat A's draft is intact!
+  activeChatId = "chat_wand_A";
+  orch.loadStateFromChat();
+  wrTa = panel.querySelector("#nde5-wr-input")!;
+  assert.equal(wrTa.value, "这段关于沈知微隐瞒密信的构思别清掉+拼音完成", "Switching back to Chat A must restore Chat A's own draft");
+
+  // Simulate full page reload (destroy old UI and construct fresh NdeV5PanelUI reading same localStorage)
+  ui.destroy();
+  assert.equal(doc.getElementById("nde5-wand-item"), null, "destroy() must remove #nde5-wand-item");
+  const ui2 = new NdeV5PanelUI(orch, doc as unknown as Document);
+  const panel2 = doc.getElementById("nde5-panel-root")!;
+  wrTa = panel2.querySelector("#nde5-wr-input")!;
+  assert.equal(wrTa.value, "这段关于沈知微隐瞒密信的构思别清掉+拼音完成", "Persisted localStorage draft must survive page reload");
+
+  // Sending clears draft; retracting restores message into both textarea and persisted draft
+  panel2.querySelector('[data-act="send-wr"]')!.click();
+  await new Promise((r) => setTimeout(r, 20));
+  wrTa = panel2.querySelector("#nde5-wr-input")!;
+  assert.equal(wrTa.value, "", "Sending Writers' Room message must clear textarea");
+  panel2.querySelector('[data-tab="play"]')!.click();
+  panel2.querySelector('[data-tab="writers"]')!.click();
+  assert.equal(panel2.querySelector("#nde5-wr-input")!.value, "", "Cleared draft must stay empty after tab switch");
+
+  panel2.querySelector('[data-act="retract-wr"]')!.click();
+  assert.equal(panel2.querySelector("#nde5-wr-input")!.value, "这段关于沈知微隐瞒密信的构思别清掉+拼音完成");
+  panel2.querySelector('[data-tab="board"]')!.click();
+  panel2.querySelector('[data-tab="writers"]')!.click();
+  assert.equal(
+    panel2.querySelector("#nde5-wr-input")!.value,
+    "这段关于沈知微隐瞒密信的构思别清掉+拼音完成",
+    "Retracted message must be persisted into draft storage so switching tabs does not lose it"
+  );
+
+  // reset-chat must clear both textarea and stored draft without resurrecting it during render
+  panel2.querySelector('[data-act="toggle-menu"]')!.click();
+  panel2.querySelector('[data-act="reset-chat"]')!.click(); // first click arms confirm
+  panel2.querySelector('[data-act="reset-chat"]')!.click(); // second click executes reset
+  assert.equal(panel2.querySelector("#nde5-wr-input")!.value, "", "reset-chat must clear Writers' Room draft without resurrecting it");
+  ui2.destroy();
+});
+
 
 
 

@@ -16,7 +16,9 @@ import type {
 
 const PANEL_ID = "nde5-panel-root";
 const DOCK_ID = "nde5-dock-btn";
+const WAND_ITEM_ID = "nde5-wand-item";
 const STYLE_ID = "nde5-styles";
+const WRITERS_DRAFT_STORAGE_KEY = "nde_v5_wr_drafts";
 const IOS_FONT_LINK_ID = "nde5-ios-serif-font";
 const IOS_SERIF_FONT_HREFS = [
   "https://fonts.googleapis.cn/css2?family=Noto+Serif+SC:wght@400;500;600&display=swap",
@@ -515,6 +517,80 @@ const NDE5_CSS = `
 }
 #${DOCK_ID}.nde5-dock-inline.nde5-dock-paused .nde5-inline-dot {
   background: var(--nde5-muted);
+}
+
+/* SillyTavern Magic Wand (#extensionsMenu) Composite Entry */
+#${WAND_ITEM_ID} {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  cursor: pointer;
+  user-select: none;
+}
+#${WAND_ITEM_ID} .nde5-wand-main {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  flex: 1;
+}
+#${WAND_ITEM_ID} .nde5-wand-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  opacity: 0.92;
+}
+#${WAND_ITEM_ID}.nde5-wand-paused .nde5-wand-icon {
+  opacity: 0.48;
+}
+#${WAND_ITEM_ID} .nde5-wand-label {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+#${WAND_ITEM_ID} .nde5-wand-busy {
+  font-size: 11px;
+  opacity: 0.72;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+#${WAND_ITEM_ID} .nde5-wand-switch {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  width: 32px;
+  height: 18px;
+  padding: 2px;
+  border: 1px solid rgba(128, 128, 128, 0.36);
+  border-radius: 999px;
+  background: rgba(128, 128, 128, 0.28);
+  cursor: pointer;
+  flex-shrink: 0;
+  margin: 0;
+  box-sizing: border-box;
+  transition: background 0.16s ease, border-color 0.16s ease;
+}
+#${WAND_ITEM_ID} .nde5-wand-switch:hover {
+  border-color: rgba(128, 128, 128, 0.62);
+}
+#${WAND_ITEM_ID} .nde5-wand-switch.is-on {
+  background: #2f9e6f;
+  border-color: rgba(47, 158, 111, 0.85);
+}
+#${WAND_ITEM_ID} .nde5-wand-knob {
+  width: 12px;
+  height: 12px;
+  border-radius: 999px;
+  background: #ffffff;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.28);
+  transform: translateX(0);
+  transition: transform 0.16s ease;
+  pointer-events: none;
+}
+#${WAND_ITEM_ID} .nde5-wand-switch.is-on .nde5-wand-knob {
+  transform: translateX(14px);
 }
 
 /* Main Floating Studio Panel */
@@ -3256,6 +3332,8 @@ export class NdeV5PanelUI {
   private qrResyncTimer: ReturnType<typeof setTimeout> | null = null;
   private qrWaitObserver: MutationObserver | null = null;
   private qrWaitTimer: ReturnType<typeof setTimeout> | null = null;
+  private wandWaitObserver: MutationObserver | null = null;
+  private wandWaitTimer: ReturnType<typeof setTimeout> | null = null;
   private iosFontTimer: ReturnType<typeof setTimeout> | null = null;
   private iosFontEpoch = 0;
   private uiDisposed = false;
@@ -3265,10 +3343,14 @@ export class NdeV5PanelUI {
   private lastRenderChatKey = "";
   private lastWritersCount = 0;
   private selectedMeterSeg: string | null = null;
+  private writersDrafts = new Map<string, string>();
+  private wrComposing = false;
+  private pendingDeferredRender = false;
 
   constructor(orch: NdeV5Orchestrator, doc: Document) {
     this.orch = orch;
     this.doc = doc;
+    this.loadWritersDrafts();
     this.injectStyles();
     const win = this.doc.defaultView;
     if (win) {
@@ -3337,6 +3419,12 @@ export class NdeV5PanelUI {
       this.observedQrBar = null;
     }
     this.stopQrWaitObserver();
+    this.stopWandWaitObserver();
+    try {
+      this.doc.getElementById(WAND_ITEM_ID)?.remove();
+    } catch {
+      // ignore
+    }
     this.syncDuplicateQrButtons(this.doc.getElementById("qr--bar"), false);
     if (typeof this.unsubOrch === "function") {
       try {
@@ -3346,6 +3434,97 @@ export class NdeV5PanelUI {
       }
       this.unsubOrch = null;
     }
+  }
+
+  private getDraftStorage(): Storage | null {
+    try {
+      const win = this.doc.defaultView;
+      if (win?.localStorage) return win.localStorage;
+    } catch {
+      // ignore
+    }
+    try {
+      if (typeof localStorage !== "undefined") return localStorage;
+    } catch {
+      // ignore
+    }
+    return null;
+  }
+
+  private getDraftChatKey(chatKey?: string): string {
+    return (chatKey || this.orch.state.chatBindingKey || "__default__").trim() || "__default__";
+  }
+
+  private loadWritersDrafts(): void {
+    const storage = this.getDraftStorage();
+    if (!storage) return;
+    try {
+      const raw = storage.getItem(WRITERS_DRAFT_STORAGE_KEY);
+      if (!raw) return;
+      const parsed = JSON.parse(raw);
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return;
+      for (const [k, v] of Object.entries(parsed)) {
+        if (typeof k === "string" && k.trim() && typeof v === "string" && v.length > 0) {
+          this.writersDrafts.set(k, v.slice(0, 20000));
+        }
+      }
+      while (this.writersDrafts.size > 16) {
+        const oldest = this.writersDrafts.keys().next().value;
+        if (oldest !== undefined) this.writersDrafts.delete(oldest);
+        else break;
+      }
+    } catch {
+      // ignore corrupt storage
+    }
+  }
+
+  private persistWritersDrafts(): void {
+    const storage = this.getDraftStorage();
+    if (!storage) return;
+    try {
+      if (this.writersDrafts.size === 0) {
+        storage.removeItem(WRITERS_DRAFT_STORAGE_KEY);
+        return;
+      }
+      const obj: Record<string, string> = {};
+      for (const [k, v] of this.writersDrafts.entries()) {
+        if (v) obj[k] = v;
+      }
+      storage.setItem(WRITERS_DRAFT_STORAGE_KEY, JSON.stringify(obj));
+    } catch {
+      // ignore quota/storage errors
+    }
+  }
+
+  private getWritersDraft(chatKey?: string): string {
+    return this.writersDrafts.get(this.getDraftChatKey(chatKey)) || "";
+  }
+
+  private setWritersDraft(value: string, chatKey?: string): void {
+    const key = this.getDraftChatKey(chatKey);
+    const prev = this.writersDrafts.get(key) || "";
+    const next = value ? value.slice(0, 20000) : "";
+    if (prev === next) return;
+    if (!next) {
+      this.writersDrafts.delete(key);
+    } else {
+      this.writersDrafts.delete(key);
+      this.writersDrafts.set(key, next);
+      while (this.writersDrafts.size > 16) {
+        const oldest = this.writersDrafts.keys().next().value;
+        if (oldest !== undefined) this.writersDrafts.delete(oldest);
+        else break;
+      }
+    }
+    this.persistWritersDrafts();
+  }
+
+  private captureLiveWritersDraft(panel: HTMLElement | null): void {
+    if (!panel) return;
+    const liveTa = panel.querySelector("#nde5-wr-input") as HTMLTextAreaElement | null;
+    if (!liveTa) return;
+    const key = this.lastRenderChatKey || this.orch.state.chatBindingKey;
+    this.setWritersDraft(liveTa.value, key);
   }
 
   private stopQrWaitObserver(): void {
@@ -3361,6 +3540,154 @@ export class NdeV5PanelUI {
       }
       this.qrWaitObserver = null;
     }
+  }
+
+  private stopWandWaitObserver(): void {
+    if (this.wandWaitTimer) {
+      clearTimeout(this.wandWaitTimer);
+      this.wandWaitTimer = null;
+    }
+    if (this.wandWaitObserver) {
+      try {
+        this.wandWaitObserver.disconnect();
+      } catch {
+        // ignore
+      }
+      this.wandWaitObserver = null;
+    }
+  }
+
+  /**
+   * When SillyTavern mounts #extensionsMenu (the magic wand menu) asynchronously after boot,
+   * watch document.body briefly so our composite entry & wand-only dockMode catch up immediately.
+   */
+  private ensureWandWaitObserver(): void {
+    if (this.wandWaitObserver || this.doc.getElementById("extensionsMenu")) return;
+    const win = this.doc.defaultView;
+    const ObserverCtor =
+      win?.MutationObserver || (typeof MutationObserver !== "undefined" ? MutationObserver : null);
+    const root = this.doc.body || this.doc.documentElement;
+    if (!ObserverCtor || !root) return;
+
+    this.wandWaitObserver = new ObserverCtor(() => {
+      if (this.doc.getElementById("extensionsMenu")) {
+        this.stopWandWaitObserver();
+        this.ensureDock();
+      }
+    });
+    try {
+      this.wandWaitObserver.observe(root, { childList: true, subtree: true });
+      this.wandWaitTimer = setTimeout(() => {
+        this.stopWandWaitObserver();
+      }, 15_000);
+    } catch {
+      this.stopWandWaitObserver();
+    }
+  }
+
+  /**
+   * Mounts and synchronizes a persistent composite menu item inside SillyTavern's magic wand menu
+   * (#extensionsMenu): click left/label to open/toggle panel; click right switch to toggle NDE on/off.
+   */
+  private ensureWandEntry(): boolean {
+    const extMenu = this.doc.getElementById("extensionsMenu");
+    if (!extMenu) {
+      this.ensureWandWaitObserver();
+      return false;
+    }
+    this.stopWandWaitObserver();
+
+    let item = this.doc.getElementById(WAND_ITEM_ID) as HTMLDivElement | null;
+    if (!item) {
+      item = this.doc.createElement("div");
+      item.id = WAND_ITEM_ID;
+      item.className = "list-group-item flex-container flexGap5 interactable nde5-wand-item";
+      item.setAttribute("role", "menuitem");
+      item.setAttribute("tabindex", "0");
+      item.innerHTML = `
+        <span class="nde5-wand-main">
+          <span class="nde5-wand-icon" aria-hidden="true">${folioSvg(15)}</span>
+          <span class="nde5-wand-label">NDE 故事生态</span>
+          <span class="nde5-wand-busy" data-slot="wand-busy" style="display:none;"></span>
+        </span>
+        <button type="button" class="nde5-wand-switch" data-act="wand-toggle" role="switch" aria-checked="true" aria-label="切换 NDE 故事生态开关">
+          <span class="nde5-wand-knob" aria-hidden="true"></span>
+        </button>
+      `;
+
+      const sw = item.querySelector(".nde5-wand-switch") as HTMLButtonElement | null;
+      if (sw) {
+        const stop = (ev: Event) => {
+          ev.stopPropagation();
+        };
+        sw.addEventListener("pointerdown", stop);
+        sw.addEventListener("mousedown", stop);
+        sw.addEventListener("click", (ev) => {
+          ev.preventDefault();
+          ev.stopPropagation();
+          this.orch.ensureActiveChatSynced();
+          this.orch.setEnabled(!this.orch.state.enabled);
+        });
+      }
+
+      item.addEventListener("click", (ev) => {
+        const target = ev.target as HTMLElement | null;
+        if (target?.closest?.(".nde5-wand-switch")) return;
+        const opening = !this.orch.uiConfig.panelOpen;
+        if (opening) {
+          this.orch.syncApiSettingsFromServer();
+          this.orch.ensureActiveChatSynced();
+        }
+        const menuEl = this.doc.getElementById("extensionsMenu");
+        if (menuEl) menuEl.style.display = "none";
+        this.menuOpen = false;
+        this.orch.saveUiConfig({ panelOpen: opening });
+      });
+
+      item.addEventListener("keydown", (ev) => {
+        if (ev.key === "Enter" || ev.key === " ") {
+          const target = ev.target as HTMLElement | null;
+          if (target?.closest?.(".nde5-wand-switch")) return;
+          ev.preventDefault();
+          item!.click();
+        }
+      });
+    }
+
+    if (item.parentElement !== extMenu) {
+      extMenu.appendChild(item);
+    }
+
+    const enabled = Boolean(this.orch.state.enabled);
+    const busy = this.orch.busyKind;
+    item.classList.toggle("nde5-wand-paused", !enabled);
+
+    const busyEl = item.querySelector('[data-slot="wand-busy"]') as HTMLElement | null;
+    if (busyEl) {
+      if (busy) {
+        const busyText =
+          busy === "sync"
+            ? "核销中"
+            : busy === "writers"
+              ? "圆桌中"
+              : busy === "test"
+                ? "测试中"
+                : "推演中";
+        busyEl.textContent = `· ${busyText}`;
+        busyEl.style.display = "";
+      } else {
+        busyEl.textContent = "";
+        busyEl.style.display = "none";
+      }
+    }
+
+    const swBtn = item.querySelector(".nde5-wand-switch") as HTMLButtonElement | null;
+    if (swBtn) {
+      swBtn.classList.toggle("is-on", enabled);
+      swBtn.setAttribute("aria-checked", enabled ? "true" : "false");
+      swBtn.title = enabled ? "已开启 · 点击暂停当前聊天 NDE" : "已暂停 · 点击开启当前聊天 NDE";
+    }
+    return true;
   }
 
   /**
@@ -3849,16 +4176,19 @@ export class NdeV5PanelUI {
     }
     const dockMode = this.orch.uiConfig.dockMode || "edge";
     const busy = Boolean(this.orch.busyKind);
+    const wandMounted = this.ensureWandEntry();
 
     this.qrSyncing = true;
     try {
       const nativeCount = this.syncDuplicateQrButtons(qrBar, dockMode !== "native");
       const useNativeOnly = dockMode === "native" && Boolean(qrBar) && nativeCount > 0;
+      const useWandOnly = dockMode === "wand" && wandMounted;
+      const hideDockBtn = useNativeOnly || useWandOnly;
       const isInline = dockMode === "qr" && Boolean(qrBar);
 
-      btn.classList.toggle("nde5-dock-hidden", useNativeOnly);
+      btn.classList.toggle("nde5-dock-hidden", hideDockBtn);
 
-      if (useNativeOnly) {
+      if (hideDockBtn) {
         btn.classList.remove("nde5-dock-inline");
         const mountRoot = this.getMountRoot();
         if (mountRoot && btn.parentElement !== mountRoot) mountRoot.appendChild(btn);
@@ -3939,17 +4269,42 @@ export class NdeV5PanelUI {
     this.ensureDock();
     const panel = this.ensurePanel();
 
-    if (!this.orch.uiConfig.panelOpen) {
-      panel.classList.add("nde5-is-closed");
-      return;
-    }
-    panel.classList.remove("nde5-is-closed");
-    this.clampPanelToViewport(false);
-
     const st = this.orch.state;
     const tab = this.orch.uiConfig.activeTab || "play";
     const curSettingsSec = this.getSettingsSection();
     const busy = Boolean(this.orch.busyKind);
+
+    // Always capture any live Writers' Room textarea text under the chat key it belonged to
+    // before closing, switching tabs, switching chats, or re-rendering the panel DOM.
+    const liveWrInput = panel.querySelector("#nde5-wr-input") as HTMLTextAreaElement | null;
+    if (liveWrInput) {
+      this.captureLiveWritersDraft(panel);
+    }
+
+    if (!this.orch.uiConfig.panelOpen) {
+      this.wrComposing = false;
+      this.pendingDeferredRender = false;
+      panel.classList.add("nde5-is-closed");
+      return;
+    }
+
+    // Protect active Chinese/IME composition inside Writers' Room from being aborted by background renders
+    if (
+      this.wrComposing &&
+      liveWrInput &&
+      !panel.classList.contains("nde5-is-closed") &&
+      tab === "writers" &&
+      this.lastRenderTab === "writers" &&
+      this.lastRenderChatKey === st.chatBindingKey &&
+      this.doc.activeElement === liveWrInput
+    ) {
+      this.pendingDeferredRender = true;
+      return;
+    }
+    this.pendingDeferredRender = false;
+
+    panel.classList.remove("nde5-is-closed");
+    this.clampPanelToViewport(false);
 
     const preserveScroll =
       this.lastRenderTab === tab && (tab !== "lab" || this.lastRenderSettingsSec === curSettingsSec);
@@ -3962,11 +4317,13 @@ export class NdeV5PanelUI {
     const prevChatScroll = preserveScroll
       ? (panel.querySelector(".nde5-chat-log") as HTMLElement | null)?.scrollTop || 0
       : 0;
-    const preserveWrDraft =
+    const sameWritersView =
       preserveScroll && tab === "writers" && this.lastRenderChatKey === st.chatBindingKey;
-    const prevWrDraft = preserveWrDraft
-      ? (panel.querySelector("#nde5-wr-input") as HTMLTextAreaElement | null)?.value || ""
-      : "";
+    const wrWasFocused = Boolean(sameWritersView && liveWrInput && this.doc.activeElement === liveWrInput);
+    const wrSelStart = wrWasFocused ? liveWrInput!.selectionStart : null;
+    const wrSelEnd = wrWasFocused ? liveWrInput!.selectionEnd : null;
+    const wrScrollTop = wrWasFocused ? liveWrInput!.scrollTop : 0;
+    const restoredWrDraft = tab === "writers" ? this.getWritersDraft(st.chatBindingKey) : "";
 
     const tabsHtml = (
       [
@@ -4101,9 +4458,23 @@ export class NdeV5PanelUI {
           chatLog.scrollTop = prevChatScroll;
         }
       }
-      if (prevWrDraft) {
-        const nextWrInput = panel.querySelector("#nde5-wr-input") as HTMLTextAreaElement | null;
-        if (nextWrInput) nextWrInput.value = prevWrDraft;
+      const nextWrInput = panel.querySelector("#nde5-wr-input") as HTMLTextAreaElement | null;
+      if (nextWrInput) {
+        if (restoredWrDraft) {
+          nextWrInput.value = restoredWrDraft;
+        }
+        if (wrWasFocused) {
+          try {
+            nextWrInput.focus({ preventScroll: true });
+            if (typeof wrSelStart === "number" && typeof wrSelEnd === "number") {
+              const maxLen = nextWrInput.value.length;
+              nextWrInput.setSelectionRange(Math.min(wrSelStart, maxLen), Math.min(wrSelEnd, maxLen));
+            }
+            nextWrInput.scrollTop = wrScrollTop;
+          } catch {
+            // ignore focus/selection errors in detached DOMs
+          }
+        }
       }
     }
 
@@ -5169,12 +5540,13 @@ export class NdeV5PanelUI {
         <div class="nde5-pref-row">
           <div class="nde5-pref-meta">
             <div class="nde5-pref-title">面板入口方式</div>
-            <div class="nde5-pref-desc">三选一自动避重：悬浮圆标、带状态点的快捷栏徽标，或酒馆原生按钮</div>
+            <div class="nde5-pref-desc">四选一自动避重：悬浮圆标、快捷栏徽标、酒馆原生按钮，或仅从魔法棒菜单进出（魔法棒内始终常驻快捷开关）</div>
           </div>
           <div class="nde5-seg-track">
             <button type="button" class="nde5-seg-opt ${curDock === "edge" ? "nde5-seg-opt-active" : ""}" data-pick-dock="edge">悬浮圆标</button>
-            <button type="button" class="nde5-seg-opt ${curDock === "qr" ? "nde5-seg-opt-active" : ""}" data-pick-dock="qr">快捷栏徽标</button>
+            <button type="button" class="nde5-seg-opt ${curDock === "qr" ? "nde5-seg-opt-active" : ""}" data-pick-dock="qr">快捷栏</button>
             <button type="button" class="nde5-seg-opt ${curDock === "native" ? "nde5-seg-opt-active" : ""}" data-pick-dock="native">原生按钮</button>
+            <button type="button" class="nde5-seg-opt ${curDock === "wand" ? "nde5-seg-opt-active" : ""}" data-pick-dock="wand">仅魔法棒</button>
           </div>
         </div>
 
@@ -5838,6 +6210,8 @@ export class NdeV5PanelUI {
         if (this.orch.uiConfig.activeTab === "lab") {
           this.readApiForm(panel);
         }
+        this.captureLiveWritersDraft(panel);
+        this.wrComposing = false;
         this.confirmResetArmed = false;
         this.menuOpen = false;
         const nextTab = btn.getAttribute("data-tab") as "play" | "board" | "writers" | "lab";
@@ -5862,7 +6236,7 @@ export class NdeV5PanelUI {
 
     panel.querySelectorAll<HTMLButtonElement>("[data-pick-dock]").forEach((btn) => {
       btn.addEventListener("click", () => {
-        const dockMode = btn.getAttribute("data-pick-dock") as "edge" | "qr" | "native";
+        const dockMode = btn.getAttribute("data-pick-dock") as "edge" | "qr" | "native" | "wand";
         if (dockMode) this.orch.saveUiConfig({ dockMode });
       });
     });
@@ -6016,8 +6390,22 @@ export class NdeV5PanelUI {
 
     const wrTa = panel.querySelector("#nde5-wr-input") as HTMLTextAreaElement | null;
     if (wrTa) {
+      wrTa.addEventListener("input", () => {
+        this.setWritersDraft(wrTa.value, this.orch.state.chatBindingKey);
+      });
+      wrTa.addEventListener("compositionstart", () => {
+        this.wrComposing = true;
+      });
+      wrTa.addEventListener("compositionend", () => {
+        this.wrComposing = false;
+        this.setWritersDraft(wrTa.value, this.orch.state.chatBindingKey);
+        if (this.pendingDeferredRender) {
+          this.pendingDeferredRender = false;
+          this.render();
+        }
+      });
       wrTa.addEventListener("keydown", (e) => {
-        if (!e.isComposing && e.key === "Enter" && !e.shiftKey) {
+        if (!e.isComposing && !this.wrComposing && e.key === "Enter" && !e.shiftKey) {
           if (this.orch.busyKind) {
             e.preventDefault();
             return;
@@ -6025,7 +6413,9 @@ export class NdeV5PanelUI {
           if (wrTa.value.trim()) {
             e.preventDefault();
             const q = wrTa.value;
+            this.wrComposing = false;
             wrTa.value = "";
+            this.setWritersDraft("", this.orch.state.chatBindingKey);
             void this.orch.sendWritersRoomMessage(q);
           }
         }
@@ -6227,6 +6617,8 @@ export class NdeV5PanelUI {
           if (this.orch.uiConfig.activeTab === "lab") {
             this.readApiForm(panel, true);
           }
+          this.captureLiveWritersDraft(panel);
+          this.wrComposing = false;
           this.menuOpen = false;
           this.orch.saveUiConfig({ panelOpen: false });
         } else if (act === "dismiss-toast") {
@@ -6335,6 +6727,9 @@ export class NdeV5PanelUI {
             this.confirmResetArmed = false;
             this.menuOpen = false;
             this.expandedDebugId = "";
+            const liveWr = panel.querySelector("#nde5-wr-input") as HTMLTextAreaElement | null;
+            if (liveWr) liveWr.value = "";
+            this.setWritersDraft("", this.orch.state.chatBindingKey);
             this.orch.resetChatState();
           }
         } else if (act === "clear-logs") {
@@ -6345,6 +6740,7 @@ export class NdeV5PanelUI {
         } else if (act === "retract-wr") {
           const restored = this.orch.retractLastWritersTurn();
           if (restored) {
+            this.setWritersDraft(restored, this.orch.state.chatBindingKey);
             const wrInput = panel.querySelector("#nde5-wr-input") as HTMLTextAreaElement | null;
             if (wrInput) {
               wrInput.value = restored;
@@ -6371,7 +6767,9 @@ export class NdeV5PanelUI {
           const ta = panel.querySelector("#nde5-wr-input") as HTMLTextAreaElement | null;
           if (ta && ta.value.trim()) {
             const q = ta.value;
+            this.wrComposing = false;
             ta.value = "";
+            this.setWritersDraft("", this.orch.state.chatBindingKey);
             void this.orch.sendWritersRoomMessage(q);
           }
         } else if (act === "save-api") {
