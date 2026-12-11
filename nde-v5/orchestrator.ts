@@ -1,4 +1,8 @@
-import { compileAdvisoryCompass, createScopedBridgePayload } from "./firewall";
+import {
+  compileAdvisoryCompass,
+  createScopedBridgePayload,
+  selectDefaultFirstTurnSparks,
+} from "./firewall";
 import {
   computeTextBigramSimilarity,
   resolveWorldbookControllers,
@@ -41,7 +45,6 @@ import {
   createDefaultUiConfig,
   evaluateBrainWakeup,
   incrementShownSparks,
-  markAmbientTraceStaged,
   mergeBrainPayload,
   reconcileLoadedChatState,
   recordApiUsage,
@@ -97,10 +100,6 @@ export class NdeV5Orchestrator {
   public uiConfig: UiConfig;
   public lastD0Text = "";
   public lastShownSparkIds: string[] = [];
-  public lastStagedTraceId: string | null = null;
-  private generationStagedTraceSnapshot: NonNullable<NdeV5State["macro"]["ambientTrace"]> | null = null;
-  private generationBaselineFloor = -1;
-  private lastTraceSuppressedByExplicitNote = false;
   public statusBanner = "就绪";
   public busyKind: "" | "sync" | "brain" | "writers" | "test" = "";
   public testResultMsg = "";
@@ -632,7 +631,11 @@ export class NdeV5Orchestrator {
       customStripTags: parseTagList(this.apiSettings.customStripTags),
       extraWorldbookScanText,
       backstageVaultText: includeExternalMemory
-        ? [this.state.macro.backstageVault || "", this.state.macro.ambientTrace?.focus || ""]
+        ? [
+            this.state.macro.backstageVault || "",
+            this.state.macro.sparks.find((s) => s.sourceType === "trace" && s.status === "available")
+              ?.sourceId || "",
+          ]
             .filter(Boolean)
             .join("\n")
         : "",
@@ -798,10 +801,6 @@ export class NdeV5Orchestrator {
     ) {
       this.lastContextSnapshot = null;
     }
-    this.lastStagedTraceId = null;
-    this.generationStagedTraceSnapshot = null;
-    this.generationBaselineFloor = -1;
-    this.lastTraceSuppressedByExplicitNote = false;
 
     // Backfill into chatMetadata + data/settings.json if branch reconciled, missing from chatMetadata, or backup won
     const metaMissingOrStale =
@@ -893,25 +892,13 @@ export class NdeV5Orchestrator {
 
   public syncBridgeToTavern(
     hasExplicitDirectorNote: boolean,
-    opts?: { fromGenerationStarted?: boolean; currentLastFloor?: number }
+    _opts?: { fromGenerationStarted?: boolean; currentLastFloor?: number }
   ): void {
-    const { d0Text, selectedSparkIds, stagedTraceId } = compileAdvisoryCompass(this.state, {
+    const { d0Text, selectedSparkIds } = compileAdvisoryCompass(this.state, {
       hasExplicitDirectorNote,
     });
     this.lastD0Text = d0Text;
     this.lastShownSparkIds = selectedSparkIds;
-    if (opts?.fromGenerationStarted) {
-      this.lastStagedTraceId = stagedTraceId || null;
-      this.generationStagedTraceSnapshot =
-        stagedTraceId && this.state.macro.ambientTrace && this.state.macro.ambientTrace.id === stagedTraceId
-          ? JSON.parse(JSON.stringify(this.state.macro.ambientTrace))
-          : null;
-      this.generationBaselineFloor =
-        typeof opts.currentLastFloor === "number" ? opts.currentLastFloor : this.state.micro.lastSyncedFloor;
-      this.lastTraceSuppressedByExplicitNote = Boolean(hasExplicitDirectorNote);
-    } else if (!stagedTraceId && !hasExplicitDirectorNote) {
-      this.lastTraceSuppressedByExplicitNote = false;
-    }
 
     const payload = createScopedBridgePayload(this.state, d0Text);
     const w = this.host.topWindow;
@@ -999,7 +986,6 @@ export class NdeV5Orchestrator {
       | "clocks"
       | "sparks"
       | "coldMilestones"
-      | "ambientTrace"
       | "plantedTraces",
     id: string
   ): void {
@@ -1028,13 +1014,6 @@ export class NdeV5Orchestrator {
       }
     } else if (collection === "coldMilestones") {
       this.state.macro.coldMilestones = this.state.macro.coldMilestones.filter((x) => x.id !== id);
-    } else if (collection === "ambientTrace") {
-      if (this.state.macro.ambientTrace && this.state.macro.ambientTrace.id === id) {
-        this.state.macro.ambientTrace = null;
-        this.state.micro.ambientTraceReady = false;
-        this.lastStagedTraceId = null;
-        this.generationStagedTraceSnapshot = null;
-      }
     } else if (collection === "plantedTraces") {
       this.state.macro.plantedTraces = (this.state.macro.plantedTraces || []).filter(
         (x) => `${x.id}@${x.floor}` !== id && x.id !== id
@@ -1055,18 +1034,36 @@ export class NdeV5Orchestrator {
     );
     if (!spark) return;
     const micro = this.state.micro;
-    const curPicks =
-      Array.isArray(micro.nextD0PickIds) && micro.nextD0PickIds.length > 0
+    const hasExplicitPicks =
+      (Array.isArray(micro.nextD0PickIds) && micro.nextD0PickIds.length > 0) ||
+      Boolean(micro.nextD0PickId);
+    const isAutoFirstTurn =
+      !hasExplicitPicks &&
+      micro.nextD0Action !== "keep_blank" &&
+      (micro.turnsSinceBrain || 0) === 0;
+    const curPicks = hasExplicitPicks
+      ? Array.isArray(micro.nextD0PickIds) && micro.nextD0PickIds.length > 0
         ? [...micro.nextD0PickIds]
-        : micro.nextD0PickId
-          ? [micro.nextD0PickId]
-          : [];
+        : [micro.nextD0PickId]
+      : isAutoFirstTurn
+        ? selectDefaultFirstTurnSparks(this.state).map((s) => s.id)
+        : [];
+
     if (curPicks.includes(sparkId)) {
       const nextPicks = curPicks.filter((x) => x !== sparkId);
       micro.nextD0PickIds = nextPicks;
       micro.nextD0PickId = nextPicks[0] || "";
-      micro.nextD0Action = nextPicks.length > 0 ? "pick" : "auto";
-      micro.nextD0Reason = nextPicks.length > 0 ? "玩家手动下轮预推" : "";
+      if (nextPicks.length > 0) {
+        micro.nextD0Action = "pick";
+        micro.nextD0Reason = "玩家手动下轮预推";
+      } else if ((micro.turnsSinceBrain || 0) === 0) {
+        // Turn-0 manual empty must settle to keep_blank so compileAdvisoryCompass doesn't resurrect default 2
+        micro.nextD0Action = "keep_blank";
+        micro.nextD0Reason = "玩家手动清空下轮预推";
+      } else {
+        micro.nextD0Action = "auto";
+        micro.nextD0Reason = "";
+      }
       this.statusBanner = `已取消下轮预推 ${sparkId}`;
     } else {
       const nextPicks = [sparkId, ...curPicks.filter((x) => x !== sparkId)].slice(0, 3);
@@ -1119,10 +1116,6 @@ export class NdeV5Orchestrator {
     this.state = fresh;
     this.lastSyncedSignature = "";
     this.lastShownSparkIds = [];
-    this.lastStagedTraceId = null;
-    this.generationStagedTraceSnapshot = null;
-    this.generationBaselineFloor = -1;
-    this.lastTraceSuppressedByExplicitNote = false;
 
     // Clear slim mirrors first before persisting the fresh reset state across all 3 layers
     if (keepBinding && !keepBinding.startsWith("default_chat::")) {
@@ -1453,7 +1446,6 @@ export class NdeV5Orchestrator {
    * Player Director's Pitch rejection intercom:
    * - Records a 1-line summary into `rejectedDrafts` blacklist (prevents amnesia repeats)
    * - Strips rejected draft prose (breaks LLM anchoring inertia)
-   * - Preserves `load_bearing` sparks the player is already engaging with
    * - Immediately triggers a fresh Brain replan (and atomically restores the pre-strip board if the API call fails!)
    */
   public async rejectAndReplan(reason: string): Promise<boolean> {
@@ -1464,14 +1456,13 @@ export class NdeV5Orchestrator {
     const fallbackMacro = JSON.parse(
       JSON.stringify(this.state.macro)
     ) as NdeV5State["macro"];
-    const fallbackTraceReady = this.state.micro.ambientTraceReady;
 
     this.state = recordRejectedDraft(this.state, reason, floor);
     const recordedDrafts = JSON.parse(
       JSON.stringify(this.state.macro.rejectedDrafts || [])
     ) as NdeV5State["macro"]["rejectedDrafts"];
 
-    this.statusBanner = "🔄 已记入退回黑名单并剥离旧稿（保留承重墙），正在重编…";
+    this.statusBanner = "🔄 已记入退回黑名单并剥离旧稿，正在重编…";
     this.persistState();
     this.syncBridgeToTavern(hCtx.hasExplicitDirectorNote);
     this.emit();
@@ -1490,7 +1481,6 @@ export class NdeV5Orchestrator {
         rejectedDrafts: recordedDrafts,
         pendingRejectedReplan: true,
       };
-      this.state.micro.ambientTraceReady = fallbackTraceReady;
       this.persistState();
       this.syncBridgeToTavern(hCtx.hasExplicitDirectorNote);
       this.emit();
@@ -1523,51 +1513,11 @@ export class NdeV5Orchestrator {
 
     const preSyncFloor = this.state.micro.lastSyncedFloor;
     const isNewAssistantFloor = latest.floor > preSyncFloor;
-    let hadConcurrentBrainTraceOverride = false;
-    let inFlightStagedSnapshot: NonNullable<NdeV5State["macro"]["ambientTrace"]> | null = null;
-    let overwrittenBrainTraceAfterStage: NonNullable<NdeV5State["macro"]["ambientTrace"]> | null = null;
 
-    // Track shown sparks & 1-shot staged ambient trace ONLY when advancing to a newly generated assistant floor
-    // (never burn staging attempts or shownCounts on manual same-floor re-sync!)
-    if (isNewAssistantFloor) {
-      if (this.lastShownSparkIds.length > 0) {
-        this.state = incrementShownSparks(this.state, this.lastShownSparkIds);
-      }
-      const hadGenerationStageForTurn =
-        Boolean(this.lastStagedTraceId) &&
-        (this.generationBaselineFloor < 0 || latest.floor > this.generationBaselineFloor);
-      const effectiveStagedTraceId = hadGenerationStageForTurn
-        ? this.lastStagedTraceId
-        : !this.lastTraceSuppressedByExplicitNote &&
-            this.state.micro.ambientTraceReady &&
-            this.state.macro.ambientTrace?.status === "pending"
-          ? this.state.macro.ambientTrace.id
-          : null;
-
-      if (effectiveStagedTraceId) {
-        // If an async brain_tick finished mid-generation and replaced or cleared ambientTrace while the player
-        // was generating with the old staged trace in @D0, temporarily restore the generation snapshot so Sync
-        // can still verify and archive it into plantedTraces!
-        if (
-          this.generationStagedTraceSnapshot &&
-          this.generationStagedTraceSnapshot.id === effectiveStagedTraceId &&
-          this.state.macro.ambientTrace?.id !== effectiveStagedTraceId
-        ) {
-          hadConcurrentBrainTraceOverride = true;
-          inFlightStagedSnapshot = JSON.parse(JSON.stringify(this.generationStagedTraceSnapshot));
-          overwrittenBrainTraceAfterStage = this.state.macro.ambientTrace
-            ? JSON.parse(JSON.stringify(this.state.macro.ambientTrace))
-            : null;
-          this.state.macro.ambientTrace = JSON.parse(
-            JSON.stringify(this.generationStagedTraceSnapshot)
-          );
-        }
-        this.state = markAmbientTraceStaged(this.state, effectiveStagedTraceId, latest.floor);
-      }
-      this.lastStagedTraceId = null;
-      this.generationStagedTraceSnapshot = null;
-      this.generationBaselineFloor = -1;
-      this.lastTraceSuppressedByExplicitNote = false;
+    // Track shown sparks ONLY when advancing to a newly generated assistant floor
+    // (never burn shownCounts on manual same-floor re-sync!)
+    if (isNewAssistantFloor && this.lastShownSparkIds.length > 0) {
+      this.state = incrementShownSparks(this.state, this.lastShownSparkIds, latest.floor);
     }
 
     const prevKeys = new Set(this.state.micro.activatedWorldbookKeys || []);
@@ -1665,62 +1615,25 @@ export class NdeV5Orchestrator {
         latest.floor,
         latest.swipeId
       );
-      let resolvedState = applied.state;
-      if (hadConcurrentBrainTraceOverride) {
-        const inFlightResolved =
-          resolvedState.macro.ambientTrace?.status === "landed" ||
-          resolvedState.macro.ambientTrace?.status === "promoted";
-        const normTraceMotif = (s: string) =>
-          s.replace(/[\s,，.。!！?？;；:：、"'“”‘’()（）\[\]【】]/g, "").trim();
-        const isDuplicateOfInFlightStaged =
-          Boolean(overwrittenBrainTraceAfterStage && inFlightStagedSnapshot) &&
-          (normTraceMotif(overwrittenBrainTraceAfterStage!.motif) ===
-            normTraceMotif(inFlightStagedSnapshot!.motif) ||
-            computeTextBigramSimilarity(
-              overwrittenBrainTraceAfterStage!.motif,
-              inFlightStagedSnapshot!.motif
-            ) >= 0.55);
-
-        if (inFlightResolved) {
-          // In-flight trace already landed/promoted in this turn and is archived in plantedTraces:
-          // only overwrite ambientTrace if concurrent brain_tick emitted a genuinely NEW trace;
-          // never resurrect a concurrent duplicate copy of the just-landed trace back to pending!
-          if (overwrittenBrainTraceAfterStage && !isDuplicateOfInFlightStaged) {
-            resolvedState.macro.ambientTrace = overwrittenBrainTraceAfterStage;
-          }
-        } else {
-          // In-flight trace did not land (e.g. hold -> reverted to pending): honor concurrent brain_tick's
-          // latest decision, including explicit withdrawal (overwrittenBrainTraceAfterStage === null)!
-          resolvedState.macro.ambientTrace = overwrittenBrainTraceAfterStage;
-          if (!overwrittenBrainTraceAfterStage) {
-            resolvedState.micro.ambientTraceReady = false;
-          }
-        }
-      }
-      this.state = saveFloorCheckpoint(resolvedState, latest.floor, latest.swipeId);
+      this.state = saveFloorCheckpoint(applied.state, latest.floor, latest.swipeId);
       const retiredNote =
         applied.retiredColdIds.length > 0
-          ? `（自动撤下冷落火种 ${applied.retiredColdIds.length} 条）`
+          ? `（已清理过窗切口 ${applied.retiredColdIds.length} 条）`
           : "";
       this.statusBanner = `✅ F${latest.floor} 核销完成${retiredNote}`;
     } else {
       // Graceful fallback: advance turn counter only on a new assistant floor,
-      // release any one-shot manual/previous pick, and return any staged trace to pending so it never repeats.
+      // and release any one-shot manual/previous pick so it doesn't repeat forever.
       this.state.micro.lastSyncedFloor = latest.floor;
       if (isNewAssistantFloor) {
         this.state.micro.turnsSinceBrain += 1;
       }
       if (this.state.micro.nextD0Action === "pick") {
         this.state.micro.nextD0Action = "auto";
+        this.state.micro.nextD0PickIds = [];
         this.state.micro.nextD0PickId = "";
         this.state.micro.nextD0Reason = "";
       }
-      if (hadConcurrentBrainTraceOverride) {
-        this.state.macro.ambientTrace = overwrittenBrainTraceAfterStage;
-      } else if (this.state.macro.ambientTrace && this.state.macro.ambientTrace.status === "staged") {
-        this.state.macro.ambientTrace.status = "pending";
-      }
-      this.state.micro.ambientTraceReady = false;
       this.statusBanner = `⚠️ 核销降级（${res.error || "解析失败"}），不影响正文继续`;
     }
 
@@ -2018,7 +1931,7 @@ export class NdeV5Orchestrator {
 
     const recentAdopted = adoptedTexts.slice(-3).join("；");
     const wakeReason = recentAdopted
-      ? `玩家在编剧圆桌拍板新愿望「${recentAdopted}」并请求立即推演：请结合近轮正文上下文与该愿望的时间尺度判断——若属当下或下一回合即可切入的短期目标，请优先将其列为本期【当期台前风向与引子】的近景切口（若有未完结承重墙则紧随其后）并同步场域气压，以便下一回合立即注入 @D0 生效；若属远期走向或全局基调红线，则归入后台底牌或全局护栏，勿强塞进下一回合台前`
+      ? `玩家在编剧圆桌拍板新愿望「${recentAdopted}」并请求立即推演：请结合近轮正文上下文与该愿望的时间尺度判断——若属当下或下一回合即可切入的短期目标，请优先将其列为本期【当期台前风向与引子】的近景切口并同步场域气压，以便下一回合立即注入 @D0 生效；若属远期走向或全局基调红线，则归入后台底牌或全局护栏，勿强塞进下一回合台前`
       : "玩家在编剧圆桌更新愿望钉板并请求立即推演：请结合近轮正文上下文与新愿望语义，判断短期目标优先列为近景切口注入 @D0、远期目标留入后台底牌";
 
     return this.runBrain(

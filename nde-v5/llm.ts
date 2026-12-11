@@ -2579,14 +2579,12 @@ export function parseBrainProseOutput(
       activeGuardTarget = false;
       let body = itemM[1].trim();
       let urgency: SparkItem["urgency"] = "brewing";
-      let continuesSparkId = "";
 
-      // Consume leading bracket tags in any order: [就绪] / [备用] / [续写:SP_2_1] / [承重墙:SP_2_1]
+      // Consume leading bracket tags in any order: [就绪] / [备用] / stray [续写:...]
       // Also defensively strip any accidental OOC meta-tags (e.g. [钉板]) so they never leak into onstage prose.
       for (let pass = 0; pass < 4; pass++) {
         const contM = body.match(/^[\[【(（]\s*(?:续写|承重墙|承接|延续)\s*[:：]\s*([A-Za-z0-9_-]+)\s*[\]】)）]\s*/i);
         if (contM) {
-          continuesSparkId = contM[1].trim();
           body = body.slice(contM[0].length).trim();
           continue;
         }
@@ -2632,7 +2630,6 @@ export function parseBrainProseOutput(
       if (sparkText) {
         const sp: NonNullable<BrainUpdatePayload["sparks"]>[number] = {
           id: "",
-          ...(continuesSparkId ? { continues_spark_id: continuesSparkId } : {}),
           sourceType: "thread",
           sourceId: "",
           urgency,

@@ -116,20 +116,22 @@ export interface WorldClock {
 
 export interface SparkItem {
   id: string;
-  sourceType: "thread" | "seed" | "clock" | "arc" | "daily";
+  sourceType: "thread" | "seed" | "clock" | "arc" | "daily" | "trace";
   sourceId: string;
   urgency: SparkUrgency;
   onstage_spark: string;
   trigger_hint: string;
   /** Optional in-scene character attitude/motivation pointer (What, never acting instructions How). */
   characterStance?: string;
-  /** Load-bearing wall (player engaged) vs neutral vs cold (scrap metal). */
+  /** @legacy V5.2.1 load-bearing state (kept neutral in V5.2.2+ unified card-box architecture). */
   engagement?: SparkEngagement;
-  /** Consecutive turns player actively pushed on this spark/direction (requires >=2 for real bite). */
+  /** @legacy V5.2.1 engaged turns counter (kept 0 in V5.2.2+). */
   engagedTurns?: number;
   /** Suspended by Partner because an unintended backstage leak was spotted (never rewritten). */
   blockedLeak?: boolean;
   shownCount: number;
+  /** Last assistant floor where this card was injected into @D0 (used for 1-turn trace restage cooldown). */
+  lastShownFloor?: number;
   status: "available" | "consumed" | "cold" | "expired";
   createdFloor: number;
 }
@@ -246,6 +248,9 @@ export interface MicroLedger {
   recentFacts: Array<{ floor: number; fact: string }>;
   pendingTopologyChange: boolean;
   topologyChangeReason: string;
+  /** Latest assistant floor where Sync detected a topology drift (prevents older in-flight Brain drafts from overwriting a drift). */
+  topologyDriftFloor?: number;
+  topologyDriftReason?: string;
   activatedWorldbookKeys: string[];
   /** Partner's latest floor report handed up to the Brain. */
   partnerFieldNote: string;
@@ -255,10 +260,6 @@ export interface MicroLedger {
   staleOnstageDirection?: boolean;
   /** Live improvised details spotted in recent prose (potential future boomerangs). */
   improvSeeds: ImprovSeedItem[];
-  /** Consecutive turns where prose repeated actions/dialogue with zero state shift (never judges by player msg length!). */
-  proseLoopStreak: number;
-  /** Consecutive turns where player actively pushed a new/off-plan direction (requires >=2 for real bite/drift). */
-  topicShiftStreak: number;
   lastPartnerWakeDecision: PartnerWakeSignal;
   lastPartnerWakeReason: string;
   /** Partner's @D0 routing for the next turn: keep blank, pick exact spark ID(s), or auto. */
@@ -274,10 +275,8 @@ export interface MicroLedger {
   lastControllerSkeleton?: string;
   /** Names of external memory bridges detected on the latest Brain harvest (for diagnostics). */
   externalMemorySources?: string[];
-  /** Floor where an ambient trace was last confirmed landed/promoted in prose (for cooldown gating). */
+  /** Floor where a trace card was last confirmed landed in prose (for 4-floor cooldown gating). */
   lastTraceLandedFloor?: number;
-  /** True when Sync confirmed the pending ambient trace fits the current scene and code valves allow staging next turn. */
-  ambientTraceReady?: boolean;
 }
 
 export interface FloorCheckpoint {
@@ -480,14 +479,16 @@ export interface HarvestedContext {
   isBlankOrMinimalCard: boolean;
 }
 
+export type SyncStageMode = "play_picks" | "climax_blank" | "replan_now";
+
 export interface SyncCheckResult {
   consumed_spark_ids: string[];
-  /** Sparks the player actively engaged with (load-bearing walls). */
-  engaged_spark_ids?: string[];
-  /** Sparks whose time/location/premise window has clearly passed (retires even unshown reserves or stale engaged walls). */
+  /** Optional short alias tolerated from weaker Sync models. */
+  consumed_ids?: string[];
+  /** Sparks whose time/location/premise window has clearly passed (retires even unshown reserves). */
   expired_spark_ids?: string[];
-  /** Sparks explicitly ignored/passed over after exposure (scrap metal). */
-  cold_spark_ids?: string[];
+  /** Optional short alias tolerated from weaker Sync models. */
+  expired_ids?: string[];
   /** Optional legacy leak-suspension array (kept for backward compatibility). */
   leaked_spark_ids?: string[];
   planted_seed_ids?: string[];
@@ -499,26 +500,16 @@ export interface SyncCheckResult {
   fact_line: string;
   /** Fresh improvised detail/object/lie/NPC spotted in recent prose worth turning into a future hook. */
   improv_seed?: string;
-  /** True ONLY when recent assistant prose repeated gestures/dialogue with zero state movement. */
-  prose_stagnant?: boolean;
-  /** True when player actively pushed into a new branch/direction not covered by current plan. */
-  player_shift_active?: boolean;
   /** True when time/location jumped clearly past the current onstageDirection premise. */
   scene_shifted?: boolean;
-  /** Optional legacy topology boolean (now unified into wake_brain === "urgent"). */
-  major_topology_change?: boolean;
-  topology_reason?: string;
-  wake_brain?: PartnerWakeSignal;
+  /** Mutually exclusive V5.2.2 next-turn stage routing & wakeup mode. */
+  next_stage_mode?: SyncStageMode;
+  /** Optional legacy wake_brain field tolerated from older prompts/tests. */
+  wake_brain?: PartnerWakeSignal | boolean;
   wake_reason?: string;
   brief_for_brain?: string;
-  d0_action?: D0ActionMode;
   d0_pick_id?: string;
   d0_pick_ids?: string[];
-  d0_reason?: string;
-  /** Lightweight ambient-trace lifecycle signal: hold / fit / landed / engaged. */
-  trace_signal?: AmbientTraceSignal;
-  /** Concrete 20~50 char imagery actually written into prose when trace_signal === "landed" or "engaged". */
-  trace_echo?: string;
 }
 
 export interface BrainUpdatePayload {
@@ -541,8 +532,6 @@ export interface BrainUpdatePayload {
   clocks?: WorldClock[];
   sparks?: Array<{
     id?: string;
-    /** Optional existing load-bearing spark ID that this deepened spark replaces in-place (`[续写:SP_X_Y]`). */
-    continues_spark_id?: string;
     sourceType?: SparkItem["sourceType"];
     sourceId?: string;
     urgency?: SparkUrgency;

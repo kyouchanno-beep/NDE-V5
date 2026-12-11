@@ -8,12 +8,6 @@ const TIDAL_LABELS: Record<TidalPhase, string> = {
   aftermath: "退潮余波（大事或交锋刚落，切忌仓促抛新危机；放慢呼吸写透善后清点、互露软肋、沉淀新关系常态，或表面休兵、暗中重洗筹码）",
 };
 
-const URGENCY_LABELS: Record<SparkItem["urgency"], string> = {
-  casual: "轻量切口·顺手可融",
-  brewing: "发酵中·有空档可轻渗",
-  ready: "外界已就绪·节奏空档可自然浮现",
-};
-
 export interface CompiledCompass {
   d0Text: string;
   selectedSparkIds: string[];
@@ -25,7 +19,7 @@ const NEGATIVE_SPOILER_BAN_RE =
 
 /**
  * Strips negative "do not reveal [secret]" White-Bear spoiler clauses or parentheticals
- * from live onstage strings (`onstageDirection`, `onstage_spark`, `characterStance`, `ambientTrace.motif`).
+ * from live onstage strings (`onstageDirection`, `onstage_spark`, `characterStance`, trace motif, `nonSpoilerGuard`).
  */
 export function stripNegativeSpoilerBans(raw: string | undefined | null): string {
   const src = String(raw || "").trim();
@@ -43,14 +37,43 @@ export function stripNegativeSpoilerBans(raw: string | undefined | null): string
   return cleaned.replace(/[，,；;、\s]+$/, "").trim();
 }
 
+const URGENCY_WEIGHT: Record<SparkItem["urgency"], number> = { ready: 3, brewing: 2, casual: 1 };
+
+function getEligibleSortedCards(sparks: SparkItem[]): SparkItem[] {
+  return sparks
+    .filter(
+      (s) =>
+        s.status === "available" &&
+        !s.blockedLeak &&
+        s.onstage_spark &&
+        stripNegativeSpoilerBans(s.onstage_spark)
+    )
+    .sort(
+      (a, b) =>
+        URGENCY_WEIGHT[b.urgency] - URGENCY_WEIGHT[a.urgency] ||
+        (a.shownCount || 0) - (b.shownCount || 0)
+    );
+}
+
+/**
+ * Shared Turn-0 default selection helper used consistently by @D0 firewall, UI highlights,
+ * and `toggleManualPickSpark` (selects up to 2 non-trace eligible plot sparks).
+ */
+export function selectDefaultFirstTurnSparks(state: NdeV5State): SparkItem[] {
+  return getEligibleSortedCards(state.macro.sparks || [])
+    .filter((s) => s.sourceType !== "trace")
+    .slice(0, 2);
+}
+
 /**
  * Deterministic Zero-Leak @D0 Compiler (Firewall):
  * - Physically NEVER reads `backstageVault`, `latestBrainNotes`, `secret_truth`, or `secret_consequence`.
- * - Respects Partner's `KEEP_BLANK` routing (yields 100% stage to foreground & main preset during dense scenes).
- * - Respects Partner's verbatim `pick` ID (and explicit one-shot manual stage-up) while skipping any `blockedLeak` spark.
- * - Automatically mutes stale `onstageDirection` when Sync detects a time/location scene shift during Brain cooldown.
- * - Passes optional in-scene `characterStance` (What attitude/motivation, NEVER acting instructions How).
- * - Strips negative "do not reveal [secret entity]" White-Bear leaks from live onstage fields (`onstageDirection`, `onstage_spark`, `characterStance`, `ambientTrace`, `nonSpoilerGuard`).
+ * - Respects Partner's `KEEP_BLANK` routing (yields stage to foreground during climax or replan window).
+ * - Respects Partner's verbatim `pick` IDs (and explicit manual stage-up) while skipping any `blockedLeak` spark.
+ * - Automatically mutes stale `onstageDirection` when Sync detects a time/location scene shift.
+ * - Renders any picked `trace` card with intentionally low-gravity wording (NEVER "伏笔/埋线") so the prose
+ *   model treats it as an unobtrusive background detail rather than putting a dramatic spotlight on it.
+ * - `selectedSparkIds` includes ONLY cards actually rendered into `@D0` (never suppressed trace cards).
  */
 export function compileAdvisoryCompass(
   state: NdeV5State,
@@ -62,31 +85,14 @@ export function compileAdvisoryCompass(
 
   const isKeepBlank = state.micro.nextD0Action === "keep_blank";
 
-  const { arcWave, sparks, clocks, pacingNote, onstageDirection, ambientTrace } = state.macro;
+  const { arcWave, sparks, clocks, pacingNote, onstageDirection } = state.macro;
   const ecg = state.micro.tensionHistory || [];
   const lastThree = ecg.slice(-3);
   const needsBreathingDip =
     lastThree.length === 3 && lastThree.every((x) => x.level === "peak" || x.level === "friction");
 
-  // Eligible sparks: available AND not suspended for backstage leak
-  // Sort order: urgency first, then fewest exposures
-  const urgencyWeight: Record<SparkItem["urgency"], number> = { ready: 3, brewing: 2, casual: 1 };
-  const candidates = sparks
-    .filter(
-      (s) =>
-        s.status === "available" &&
-        !s.blockedLeak &&
-        s.onstage_spark &&
-        stripNegativeSpoilerBans(s.onstage_spark)
-    )
-    .sort(
-      (a, b) =>
-        urgencyWeight[b.urgency] - urgencyWeight[a.urgency] ||
-        (a.shownCount || 0) - (b.shownCount || 0)
-    );
-
-  const engagedCandidates = candidates.filter((s) => s.engagement === "load_bearing");
-  const untriggeredCandidates = candidates.filter((s) => s.engagement !== "load_bearing");
+  const candidates = getEligibleSortedCards(sparks);
+  const normalCandidates = candidates.filter((s) => s.sourceType !== "trace");
 
   // @legacy V5.0 ready clocks with onstage_sign (empty no-op on V5.1+ natural-prose chats)
   const readyClocks = isKeepBlank
@@ -100,26 +106,52 @@ export function compileAdvisoryCompass(
         ? [state.micro.nextD0PickId]
         : [];
 
-  let selectedSparks: SparkItem[] = [];
+  let selectedCards: SparkItem[] = [];
   if (!isKeepBlank) {
     if (explicitPickIds.length > 0) {
       for (const pid of explicitPickIds) {
         const found = candidates.find((s) => s.id === pid);
-        if (found && !selectedSparks.includes(found)) {
-          selectedSparks.push(found);
+        if (found && !selectedCards.includes(found)) {
+          selectedCards.push(found);
         }
       }
     } else if ((state.micro.turnsSinceBrain || 0) === 0) {
-      selectedSparks = [...engagedCandidates, ...untriggeredCandidates].slice(0, 2);
+      selectedCards = normalCandidates.slice(0, 2);
     }
   }
-  const selectedSparkIds = selectedSparks.map((s) => s.id);
+
+  const selectedSparks = selectedCards.filter((s) => s.sourceType !== "trace");
+  const selectedTraces = selectedCards.filter((s) => s.sourceType === "trace");
+  const willRenderClock =
+    selectedSparks.length < 2 && state.micro.nextD0Action !== "pick" && readyClocks.length > 0;
+  const stagedTraceCard =
+    !options.hasExplicitDirectorNote && selectedTraces.length > 0 ? selectedTraces[0] : null;
+  const cleanTraceMotif = stagedTraceCard
+    ? stripNegativeSpoilerBans(stagedTraceCard.onstage_spark)
+    : "";
+  const stagedTraceId = stagedTraceCard && cleanTraceMotif ? stagedTraceCard.id : null;
+  // Record ONLY cards actually rendered into @D0 so suppressed trace cards never burn shownCount/cooldown
+  const selectedSparkIds = [
+    ...selectedSparks.map((s) => s.id),
+    ...(stagedTraceId ? [stagedTraceId] : []),
+  ];
+  const hasStageCues = selectedSparks.length > 0 || willRenderClock || Boolean(stagedTraceId);
 
   const lines: string[] = [];
   lines.push(`<director_guidance version="5.0" mode="advisory_compass">`);
-  lines.push(
-    `🧭【使用原则】以下为幕后场记提供的当轮行文风向参考（幕后便签与符号勿在正文回显）：玩家意图绝对优先；若下方候选切口与玩家本轮输入及当下互动自然契合，单轮最多择一轻融（若不契合或正处剧情紧要处，0 条采用完全正常）。`
-  );
+  if (hasStageCues) {
+    lines.push(
+      `🧭【使用原则】以下为幕后场记提供的当轮行文风向参考（幕后便签与符号勿在正文回显）：玩家意图绝对优先；若下方候选切口与玩家本轮输入及当下互动自然契合，单轮最多择一轻融（若不契合或正处剧情紧要处，0 条采用完全正常）。`
+    );
+  } else if (isKeepBlank) {
+    lines.push(
+      `🧭【使用原则】以下为幕后场记提供的当轮场域与关系底线参考（幕后便签与符号勿在正文回显）：本轮正处剧情关键/高潮或换盒让戏窗口，不投放额外剧情切口；请完全顺应玩家本轮输入与当下戏眼自然推进，仅守住下方关系与分寸底线。`
+    );
+  } else {
+    lines.push(
+      `🧭【使用原则】以下为幕后场记提供的当轮场域与关系底线参考（幕后便签与符号勿在正文回显）：本轮暂无额外候选切口，玩家意图绝对优先，顺应当下互动自然推进即可。`
+    );
+  }
 
   if (options.hasExplicitDirectorNote) {
     lines.push(
@@ -130,9 +162,10 @@ export function compileAdvisoryCompass(
   // 1. Macro Field Pressure (1 concise line — prefer Brain's live fieldNote over stale default seeding label,
   //    but automatically mute stale onstageDirection if Sync detected a time/location scene shift!)
   const tideDesc = TIDAL_LABELS[arcWave.tidalPhase] || TIDAL_LABELS.seeding;
-  const breathingTag = needsBreathingDip
-    ? "（近期连续高张力：若前事已落定阶段结果，建议本轮插一拍喘息波谷，放慢消化余温、生活肌理或关系新常态；若交锋正酣仍在中途，请转换切入角度或摩擦层面推进新进展，避免原地重复同一争执）"
-    : "";
+  const breathingTag =
+    !isKeepBlank && needsBreathingDip
+      ? "（近期连续高张力：若前事已落定阶段结果，建议本轮插一拍喘息波谷，放慢消化余温、生活肌理或关系新常态；若交锋正酣仍在中途，请转换切入角度或摩擦层面推进新进展，避免原地重复同一争执）"
+      : "";
   const rawFieldNote = state.micro.staleOnstageDirection
     ? ""
     : onstageDirection?.trim() || pacingNote?.trim() || "";
@@ -144,24 +177,17 @@ export function compileAdvisoryCompass(
   const headerCore = fieldNote ? `场域气压：${fieldNote}` : tideDesc;
   lines.push(`🌊【宏观气压】${volLabel} · ${headerCore}${breathingTag}`);
 
-  // 1b. Top-level Relationship Waterline & Stance Guard (independent of individual sparks so 0-spark dialogue turns
-  //     and off-spark player moves still retain evolved relationship baseline & face-saving pretext, blocking White-Bear bans)
+  // 1b. Top-level Relationship Waterline & Stance Guard
   const safeGuard = stripNegativeSpoilerBans(arcWave.nonSpoilerGuard);
   if (safeGuard) {
     lines.push(`⚖️【关系与分寸】${safeGuard}`);
   }
 
   // 2. Advisory Sparks (onstage_spark verbatim + optional in-scene characterStance, ZERO backstage secrets)
-  if (selectedSparks.length > 0 || readyClocks.length > 0) {
-    lines.push(
-      `💡【台前当轮切口（勿打断玩家当下焦点）】`
-    );
+  if (selectedSparks.length > 0 || willRenderClock) {
+    lines.push(`💡【台前当轮切口（勿打断玩家当下焦点）】`);
     selectedSparks.forEach((sp, i) => {
-      const roleTag =
-        sp.engagement === "load_bearing"
-          ? "进行中·承接焦点"
-          : "可选切口";
-      const tag = `[${roleTag} | 适用时机:${sp.trigger_hint}]`;
+      const tag = `[可选切口 | 适用时机:${sp.trigger_hint}]`;
       const cleanSparkText = stripNegativeSpoilerBans(sp.onstage_spark);
       const cleanStance = stripNegativeSpoilerBans(sp.characterStance);
       const stancePart = cleanStance
@@ -169,12 +195,7 @@ export function compileAdvisoryCompass(
         : "";
       lines.push(`  ${i + 1}. ${tag} ${cleanSparkText}${stancePart}`);
     });
-    if (
-      selectedSparks.length < 2 &&
-      engagedCandidates.length === 0 &&
-      state.micro.nextD0Action !== "pick" &&
-      readyClocks.length > 0
-    ) {
+    if (willRenderClock) {
       const clk = readyClocks[0];
       lines.push(
         `  ${selectedSparks.length + 1}. [外界已就绪 | 语境:${clk.trigger_hint || "气氛自然契合时"}] ${stripNegativeSpoilerBans(clk.onstage_sign)}`
@@ -182,22 +203,11 @@ export function compileAdvisoryCompass(
     }
   }
 
-  // 2b. Independent 1-shot Low-Gravity Ambient Trace (never blocked by load-bearing walls,
-  //     strictly code-gated via Sync scene-fit + calm/cooldown valves, suppressed on explicit player director notes)
-  let stagedTraceId: string | null = null;
-  const cleanTraceMotif = ambientTrace ? stripNegativeSpoilerBans(ambientTrace.motif) : "";
-  if (
-    !options.hasExplicitDirectorNote &&
-    ambientTrace &&
-    ambientTrace.status === "pending" &&
-    state.micro.ambientTraceReady &&
-    cleanTraceMotif
-  ) {
-    stagedTraceId = ambientTrace.id;
+  // 2b. Low-Gravity Background Detail (deliberately avoids "伏笔/埋线" wording in @D0 so the prose model
+  //     keeps it understated and never puts an unnatural spotlight on it)
+  if (stagedTraceCard && stagedTraceId) {
     lines.push(`🍃【低重力背景微痕（仅此一轮·点到即止）】`);
-    lines.push(
-      `  · [语境:${ambientTrace.carrier}] ${cleanTraceMotif}`
-    );
+    lines.push(`  · [语境:${stagedTraceCard.trigger_hint}] ${cleanTraceMotif}`);
     lines.push(
       `    （若本轮场景与节奏契合，可顺着在场人物的视线、举止或对风声的反应自然带过，点到即止、不喧宾夺主；若当前语境不合请直接略过）`
     );

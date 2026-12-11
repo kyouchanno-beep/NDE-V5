@@ -1,3 +1,4 @@
+import { selectDefaultFirstTurnSparks } from "./firewall";
 import { buildContextTokenBreakdown, formatCompactTokenCount, parseTagList } from "./harvester";
 import { parseCustomHeaders, previewResolvedEndpoint } from "./llm";
 import type { NdeV5Orchestrator } from "./orchestrator";
@@ -4253,15 +4254,11 @@ export class NdeV5PanelUI {
 
     const d0View = this.getD0ViewMode();
     const activeSparks = m.sparks.filter((s) => s.status === "available");
-
-    const readyAmbientTrace =
-      micro.nextD0Action !== "keep_blank" &&
-      micro.ambientTraceReady &&
-      m.ambientTrace &&
-      m.ambientTrace.status === "pending" &&
-      m.ambientTrace.motif.trim()
-        ? m.ambientTrace
-        : null;
+    const autoFirstTurnIds = new Set(
+      pickedList.length === 0 && micro.nextD0Action !== "keep_blank" && (micro.turnsSinceBrain || 0) === 0
+        ? selectDefaultFirstTurnSparks(st).map((s) => s.id)
+        : []
+    );
 
     const readableD0Html = `
       ${
@@ -4278,18 +4275,18 @@ export class NdeV5PanelUI {
         activeSparks.length > 0
           ? `<div class="nde5-spark-list">${activeSparks
               .map((sp, idx) => {
+                const isTrace = sp.sourceType === "trace";
                 const isPicked =
                   !sp.blockedLeak &&
                   micro.nextD0Action !== "keep_blank" &&
-                  (pickedList.includes(sp.id) ||
-                    (pickedList.length === 0 && (micro.turnsSinceBrain || 0) === 0 && idx < 2));
+                  (pickedList.includes(sp.id) || autoFirstTurnIds.has(sp.id));
                 const pickDisabled = this.orch.busyKind === "brain" || this.orch.busyKind === "sync";
                 const statusTag = sp.blockedLeak
                   ? `<span class="nde5-tag-inline nde5-tag-danger">防漏挂起</span>`
-                  : sp.engagement === "load_bearing"
-                    ? `<span class="nde5-tag-inline">推进中 · 承重墙</span>`
+                  : isTrace
+                    ? `<span class="nde5-tag-inline">🍃 伏笔埋线</span>`
                     : `<span class="nde5-muted">可选切口</span>`;
-                const isPrimary = isPicked || sp.engagement === "load_bearing" || idx === 0;
+                const isPrimary = isPicked || idx === 0;
                 const pickBtnHtml = !sp.blockedLeak
                   ? `<button type="button" class="nde5-icon-btn${isPicked ? " is-active" : ""}" data-pick-spark-id="${escAttr(sp.id)}" ${pickDisabled ? "disabled" : ""} aria-pressed="${isPicked ? "true" : "false"}" aria-label="${isPicked ? "取消下轮预推" : "下轮预推至台前"} ${escAttr(sp.id)}" title="${isPicked ? "取消下轮预推" : "下轮预推至台前（仅生效一次）"}">${iconStageUp()}</button>`
                   : "";
@@ -4312,27 +4309,11 @@ export class NdeV5PanelUI {
                   </div>`;
               })
               .join("")}</div>`
-          : !readyAmbientTrace
-            ? `<div class="nde5-muted" style="line-height:1.75;">${
-                this.orch.lastD0Text
-                  ? "当前台前仅维持柔和场域气压，或切换「原始文本」查看完整注入内容。"
-                  : "开卷解码完成后，此处将以零剧透方式呈现给正文模型的非强制现场引子；若搭档判定当前戏势正顺，亦会保持干净留白。"
-              }</div>`
-            : ""
-      }
-      ${
-        readyAmbientTrace
-          ? `<div class="nde5-ledger-row" style="margin-top:8px;padding-top:8px;border-top:1px dashed var(--nde5-hairline);">
-              <div class="nde5-ledger-head">
-                <div class="nde5-row" style="gap:8px;min-width:0;">
-                  <span class="nde5-tag-inline">低重力微痕 · 仅本轮点染</span>
-                  <span class="nde5-muted">焦点：${esc(readyAmbientTrace.focus)} · 载体：${esc(readyAmbientTrace.carrier)}</span>
-                </div>
-                <button type="button" class="nde5-icon-btn" data-del-board-col="ambientTrace" data-del-board-id="${escAttr(readyAmbientTrace.id)}" aria-label="移除待落微痕" title="移除该微痕">${iconTrash()}</button>
-              </div>
-              <div class="nde5-spark-text" style="margin-top:3px;">${esc(readyAmbientTrace.motif)}</div>
-            </div>`
-          : ""
+          : `<div class="nde5-muted" style="line-height:1.75;">${
+              this.orch.lastD0Text
+                ? "当前台前仅维持柔和场域气压，或切换「原始文本」查看完整注入内容。"
+                : "开卷解码完成后，此处将以零剧透方式呈现给正文模型的非强制现场切口与伏笔埋线；若搭档判定当前戏势正顺，亦会保持干净留白。"
+            }</div>`
       }
     `;
 
@@ -4569,7 +4550,7 @@ export class NdeV5PanelUI {
             ).join("")}
           </div>
           <div class="nde5-steer-input-row">
-            <input id="nde5-reject-input" class="nde5-input" style="flex:1;min-width:0;" placeholder="一句自然语言说明想要的风向变化（将自动保留已咬钩的承重墙）…" />
+            <input id="nde5-reject-input" class="nde5-input" style="flex:1;min-width:0;" placeholder="一句自然语言说明想要的风向变化（将记录至废案禁区并另起炉灶）…" />
             <button type="button" class="nde5-btn nde5-btn-danger" data-act="reject-replan" ${busy ? "disabled" : ""}>打回重编</button>
           </div>
         </div>`
@@ -4721,39 +4702,48 @@ export class NdeV5PanelUI {
             .join("")
         : `<div class="nde5-muted">尚未捕捉到可回响的即兴新苗头。</div>`;
 
+    const boardPickedIds =
+      Array.isArray(micro.nextD0PickIds) && micro.nextD0PickIds.length > 0
+        ? micro.nextD0PickIds
+        : micro.nextD0PickId
+          ? [micro.nextD0PickId]
+          : [];
+    const boardAutoFirstTurnIds = new Set(
+      boardPickedIds.length === 0 &&
+        micro.nextD0Action !== "keep_blank" &&
+        (micro.turnsSinceBrain || 0) === 0
+        ? selectDefaultFirstTurnSparks(this.orch.state).map((s) => s.id)
+        : []
+    );
+
     const sparksHtml =
       m.sparks.length > 0
         ? `<div class="nde5-spark-cards${m.sparks.length === 1 ? " nde5-spark-cards-single" : ""}">${m.sparks
             .map((sp) => {
               const tags: string[] = [];
               let dim = false;
-              const pickedIds =
-                Array.isArray(micro.nextD0PickIds) && micro.nextD0PickIds.length > 0
-                  ? micro.nextD0PickIds
-                  : micro.nextD0PickId
-                    ? [micro.nextD0PickId]
-                    : [];
               const isPicked =
                 sp.status === "available" &&
                 !sp.blockedLeak &&
                 micro.nextD0Action !== "keep_blank" &&
-                pickedIds.includes(sp.id);
+                (boardPickedIds.includes(sp.id) || boardAutoFirstTurnIds.has(sp.id));
               const pickDisabled = this.orch.busyKind === "brain" || this.orch.busyKind === "sync";
               if (isPicked) {
                 tags.push("下轮预推");
               }
+              if (sp.sourceType === "trace") {
+                tags.push("🍃 伏笔埋线");
+              }
               if (sp.status === "consumed") {
-                tags.push("已核销");
+                tags.push(sp.sourceType === "trace" ? "已埋入正文" : "已核销");
                 dim = true;
               } else if (sp.status === "expired") {
                 tags.push("⏰ 已过窗");
                 dim = true;
-              } else if (sp.engagement === "load_bearing") {
-                tags.push(`承重墙${sp.engagedTurns ? ` · ${sp.engagedTurns}轮` : ""}`);
               } else if (sp.engagement === "cold" || sp.status === "cold") {
                 tags.push("已沉寂");
                 dim = true;
-              } else if (sp.status === "available") {
+              } else if (sp.status === "available" && sp.sourceType !== "trace") {
                 tags.push("候选切口");
               }
               if (sp.blockedLeak) tags.push("防漏挂起");
@@ -4782,7 +4772,7 @@ export class NdeV5PanelUI {
             </div>`;
             })
             .join("")}</div>`
-        : `<div class="nde5-muted">当前引子池为空。</div>`;
+        : `<div class="nde5-muted">当前切口卡盒为空。</div>`;
 
     const coldHtml =
       m.coldMilestones.length > 0
@@ -4878,16 +4868,14 @@ export class NdeV5PanelUI {
 
     const plantedTraces = Array.isArray(m.plantedTraces) ? m.plantedTraces : [];
     const activeTrace =
-      m.ambientTrace && (m.ambientTrace.status === "pending" || m.ambientTrace.status === "staged")
-        ? m.ambientTrace
-        : null;
+      m.sparks.find((s) => s.sourceType === "trace" && s.status === "available") || null;
     const traceSectionHtml =
       activeTrace || plantedTraces.length > 0
         ? `
       <section class="nde5-board-section">
         <div class="nde5-section-head" style="margin-bottom:10px;">
-          <h3 class="nde5-section-title">铺垫微痕与已落草蛇灰线</h3>
-          <span class="nde5-muted">${plantedTraces.length} 条已落笔${activeTrace ? ` · 1 条${activeTrace.status === "staged" ? "已放出" : "待命"}` : ""}</span>
+          <h3 class="nde5-section-title">伏笔埋线与已埋台账</h3>
+          <span class="nde5-muted">${plantedTraces.length} 条已埋${activeTrace ? " · 1 条盒内待选" : ""}</span>
         </div>
         ${
           activeTrace
@@ -4895,13 +4883,14 @@ export class NdeV5PanelUI {
           <div class="nde5-ledger-row">
             <div class="nde5-ledger-head">
               <div class="nde5-row" style="gap:8px;min-width:0;">
-                <span class="nde5-kicker" style="color:var(--nde5-accent);">焦点 · ${esc(activeTrace.focus)}</span>
-                <span class="nde5-tag-inline">${micro.ambientTraceReady ? "下轮低重力放行" : activeTrace.status === "staged" ? "本轮已放出待实录" : `待命 ${activeTrace.heldTurns || 0} 轮`}</span>
+                <span class="nde5-kicker" style="color:var(--nde5-accent);">盒内伏笔埋线 · ${esc(activeTrace.id)}</span>
+                <span class="nde5-muted">焦点：${esc(activeTrace.sourceId || "暗线伏笔")}</span>
+                <span class="nde5-tag-inline">${(activeTrace.shownCount || 0) >= 2 ? "已达登台上限" : (activeTrace.shownCount || 0) > 0 ? `已登台 ${activeTrace.shownCount} 次` : "盒内待选"}</span>
               </div>
-              <button type="button" class="nde5-icon-btn" data-del-board-col="ambientTrace" data-del-board-id="${escAttr(activeTrace.id)}" aria-label="删除待落微痕">${iconTrash()}</button>
+              <button type="button" class="nde5-icon-btn" data-del-board-col="sparks" data-del-board-id="${escAttr(activeTrace.id)}" aria-label="删除待埋伏笔">${iconTrash()}</button>
             </div>
-            <div class="nde5-ledger-body">${esc(activeTrace.motif)}</div>
-            <div class="nde5-muted" style="font-size:11px;margin-top:2px;">载体门槛 · ${esc(activeTrace.carrier)}</div>
+            <div class="nde5-ledger-body">${esc(activeTrace.onstage_spark)}</div>
+            <div class="nde5-muted" style="font-size:11px;margin-top:2px;">载体门槛 · ${esc(activeTrace.trigger_hint || "气氛自然契合时")}</div>
           </div>`
             : ""
         }
@@ -4914,8 +4903,8 @@ export class NdeV5PanelUI {
                   (pt) => `
           <div class="nde5-ledger-row">
             <div class="nde5-ledger-head">
-              <span class="nde5-kicker" style="color:var(--nde5-muted);">F${pt.floor} 已落笔 · ${esc(pt.focus)}</span>
-              <button type="button" class="nde5-icon-btn" data-del-board-col="plantedTraces" data-del-board-id="${escAttr(`${pt.id}@${pt.floor}`)}" aria-label="删除已落微痕">${iconTrash()}</button>
+              <span class="nde5-kicker" style="color:var(--nde5-muted);">F${pt.floor} 已埋伏笔 · ${esc(pt.focus)}</span>
+              <button type="button" class="nde5-icon-btn" data-del-board-col="plantedTraces" data-del-board-id="${escAttr(`${pt.id}@${pt.floor}`)}" aria-label="删除已埋伏笔">${iconTrash()}</button>
             </div>
             <div class="nde5-ledger-body">${esc(pt.echo)}</div>
           </div>`
@@ -4937,7 +4926,7 @@ export class NdeV5PanelUI {
 
       <section class="nde5-board-section">
         <div class="nde5-section-head">
-          <h3 class="nde5-section-title">台前引子与承重墙池</h3>
+          <h3 class="nde5-section-title">当期台前切口与伏笔卡盒</h3>
           <span class="nde5-muted">${m.sparks.length} 条</span>
         </div>
         ${sparksHtml}
@@ -5419,7 +5408,7 @@ export class NdeV5PanelUI {
         <div class="nde5-pref-row">
           <div class="nde5-pref-meta">
             <div class="nde5-pref-title">冷静保护轮数</div>
-            <div class="nde5-pref-desc">两次自动推演之间的最小冷静轮数（期间仅重大转折可穿盾；弹药耗尽至少间隔 3 轮后补货）</div>
+            <div class="nde5-pref-desc">两次自动推演之间的最小冷静轮数（期间重大转折、动态世界书切换或场记判定全盒脱节/无卡可用时可穿盾唤醒）</div>
           </div>
           <div class="nde5-num-unit">
             <input id="nde5-cooldown" type="number" min="2" max="20" inputmode="numeric" class="nde5-num-input" value="${cfg.brainCooldownTurns}" aria-label="冷静保护轮数" />
@@ -6094,7 +6083,6 @@ export class NdeV5PanelUI {
           | "clocks"
           | "sparks"
           | "coldMilestones"
-          | "ambientTrace"
           | "plantedTraces"
           | null;
         const id = btn.getAttribute("data-del-board-id") || "";
