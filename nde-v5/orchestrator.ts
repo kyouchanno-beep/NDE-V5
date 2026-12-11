@@ -1004,11 +1004,13 @@ export class NdeV5Orchestrator {
         this.state.micro.nextD0PickIds = this.state.micro.nextD0PickIds.filter((x) => x !== id);
         this.state.micro.nextD0PickId = this.state.micro.nextD0PickIds[0] || "";
         if (this.state.micro.nextD0PickIds.length === 0) {
-          this.state.micro.nextD0Action = "auto";
+          this.state.micro.nextD0Action =
+            (this.state.micro.turnsSinceBrain || 0) === 0 ? "keep_blank" : "auto";
           this.state.micro.nextD0Reason = "";
         }
       } else if (this.state.micro.nextD0PickId === id) {
-        this.state.micro.nextD0Action = "auto";
+        this.state.micro.nextD0Action =
+          (this.state.micro.turnsSinceBrain || 0) === 0 ? "keep_blank" : "auto";
         this.state.micro.nextD0PickId = "";
         this.state.micro.nextD0Reason = "";
       }
@@ -1628,7 +1630,7 @@ export class NdeV5Orchestrator {
       if (isNewAssistantFloor) {
         this.state.micro.turnsSinceBrain += 1;
       }
-      if (this.state.micro.nextD0Action === "pick") {
+      if (isNewAssistantFloor || this.state.micro.nextD0Action === "pick") {
         this.state.micro.nextD0Action = "auto";
         this.state.micro.nextD0PickIds = [];
         this.state.micro.nextD0PickId = "";

@@ -8903,3 +8903,81 @@ test("65. V5.2.2 Audit Fixes & UX-vs-LLM Naming Split: floor-stamped drift guard
   ).state;
   assert.deepEqual(rCoolElapsed.micro.nextD0PickIds, [p5Plot.id, p5Trace.id], "Trace must be allowed once 4-floor cooldown elapses (F14 - F10 = 4)");
 });
+
+test("66. V5.2.2 Polish Fixes: degraded sync unlocks keep_blank on new floor, [微痕] parser strips meta-note tails, and Turn-0 deleteBoardItem aligns keep_blank", async () => {
+  // 1) parseBrainProseOutput strips meta-instruction parenthetical/trailing notes from [微痕] motif
+  const parsedClean = parseBrainProseOutput(
+    [
+      "===【导演便签】===",
+      "卷名：镜湖夜雨",
+      "===【后台底牌与后手】===",
+      "暗线底牌。",
+      "===【当期台前风向与引子】===",
+      "1. 常规引子｜适用时机：亭内对坐",
+      "- [微痕] 焦点：沈知微｜意象：亭柱缝隙里卡着一片边缘焦黑的旧符纸（点到即止，勿展开），只写表象不解释｜载体：湖亭避雨时",
+    ].join("\n")
+  )!;
+  assert.equal(parsedClean.ambient_trace?.motif, "亭柱缝隙里卡着一片边缘焦黑的旧符纸");
+
+  // 2) Turn-0 deleteBoardItem("sparks", id) sets keep_blank when deleting the last manually kept spark
+  const chatLog = [
+    { is_user: false, mes: "开场白" },
+    { is_user: true, mes: "入亭" },
+    { is_user: false, mes: "细雨打檐。" },
+  ];
+  const orch = new NdeV5Orchestrator({
+    topWindow: {} as Window,
+    getSTContext: () => ({
+      chatId: "v522_polish_66",
+      name1: "玩家",
+      name2: "沈知微",
+      chat: chatLog,
+      chatMetadata: {},
+    }),
+    fetchImpl: (async () => new Response("upstream 502", { status: 502 })) as typeof fetch,
+  });
+  orch.loadStateFromChat();
+  orch.apiSettings.sync.baseUrl = "https://mock.local/v1";
+  orch.apiSettings.sync.apiKey = "sk-test";
+  orch.apiSettings.sync.model = "sync-model";
+  orch.apiSettings.sync.antiRefusalMode = "off";
+  orch.state = mergeBrainPayload(
+    createDefaultState(orch.state.chatBindingKey),
+    parseBrainProseOutput(
+      [
+        "===【导演便签】===",
+        "卷名：镜湖夜雨",
+        "===【后台底牌与后手】===",
+        "底牌。",
+        "===【当期台前风向与引子】===",
+        "1. 第一条切口｜适用时机：对坐",
+        "2. 第二条切口｜适用时机：添茶",
+        "3. [备用] 第三条切口｜适用时机：离席",
+      ].join("\n")
+    )!,
+    2,
+    true
+  ).state;
+
+  const [firstId, secondId] = compileAdvisoryCompass(orch.state).selectedSparkIds;
+  orch.toggleManualPickSpark(firstId); // keeps [secondId]
+  assert.deepEqual(orch.state.micro.nextD0PickIds, [secondId]);
+  orch.deleteBoardItem("sparks", secondId); // deletes last remaining pick on Turn 0
+  assert.equal(orch.state.micro.nextD0Action, "keep_blank", "Deleting last Turn-0 pick must keep blank instead of auto-resurrecting 2 defaults");
+  assert.deepEqual(compileAdvisoryCompass(orch.state).selectedSparkIds, []);
+
+  // 3) Degraded runMicroSync: same-floor manual retry on Turn 0 preserves manual keep_blank,
+  //    while advancing to a NEW assistant floor unlocks keep_blank back to auto!
+  orch.state.micro.lastSyncedFloor = 2;
+  await orch.runMicroSync(true); // same floor F2 fails
+  assert.equal(orch.state.micro.nextD0Action, "keep_blank", "Same-floor failed re-sync on Turn 0 must not bounce back default picks");
+
+  chatLog.push(
+    { is_user: true, mes: "继续前行" },
+    { is_user: false, mes: "雨势渐歇，二人走出湖亭。" }
+  );
+  await orch.runMicroSync(false); // new floor F4 fails -> must unlock keep_blank to auto!
+  assert.equal(orch.state.micro.nextD0Action, "auto", "New-floor degraded micro-sync must clear keep_blank so engine never locks in permanent silence");
+  assert.equal(orch.state.micro.turnsSinceBrain, 1);
+});
+

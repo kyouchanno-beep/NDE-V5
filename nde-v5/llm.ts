@@ -2668,13 +2668,26 @@ export function parseBrainProseOutput(
     }
   }
 
+  const rawTraceMotif = parsedAmbientTrace?.motif?.trim() || "";
+  const cleanedTraceMotif = rawTraceMotif
+    ? rawTraceMotif
+        .replace(
+          /[（(][^（）()]*(?:点到即止|只写|仅写|勿展开|不解释|顺带|点染|铺垫|伏笔|不点破|不揭晓)[^（）()]*[）)]/g,
+          ""
+        )
+        .replace(
+          /[，,；;。]\s*(?:只写|仅写|仅作|点到即止|顺带提|顺手带过|不解释|勿解释|不可解释|切勿展开|无需展开|只描摹|仅描摹).*$/,
+          ""
+        )
+        .trim() || rawTraceMotif
+    : "";
   const finalizedAmbientTrace =
     parsedAmbientTrace &&
-    parsedAmbientTrace.motif.trim() &&
-    !EMPTY_MILESTONE_RE.test(parsedAmbientTrace.motif.trim())
+    cleanedTraceMotif &&
+    !EMPTY_MILESTONE_RE.test(cleanedTraceMotif)
       ? {
           focus: parsedAmbientTrace.focus.trim() || "暗线微痕",
-          motif: parsedAmbientTrace.motif.trim().slice(0, 180),
+          motif: cleanedTraceMotif.slice(0, 180),
           carrier: parsedAmbientTrace.carrier.trim() || "当前场景自然契合且气氛平缓时",
         }
       : null;
