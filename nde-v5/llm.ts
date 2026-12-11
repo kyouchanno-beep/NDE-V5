@@ -18,6 +18,7 @@ export interface LlmCallParams {
   chatSessionId?: string;
   expectJson?: boolean;
   timeoutMs?: number;
+  signal?: AbortSignal;
   stRetryDelayMs?: number;
   fetchImpl?: typeof fetch;
   forceTauriRuntime?: boolean;
@@ -29,6 +30,7 @@ export interface LlmCallParams {
 
 export interface LlmCallResult {
   ok: boolean;
+  aborted?: boolean;
   requestUrl?: string;
   viaProxy?: boolean;
   viaStBackend?: boolean;
@@ -1651,13 +1653,15 @@ async function tryStChatCompletionsBackend(opts: {
       return null;
     }
     return { ok: res.ok, status: res.status, bodyText, viaProxy: false, viaStBackend: true };
-  } catch {
+  } catch (err) {
+    if (opts.signal?.aborted) throw err;
     return null;
   }
 }
 
 export interface FetchModelsResult {
   ok: boolean;
+  aborted?: boolean;
   models: string[];
   viaProxy?: boolean;
   viaStBackend?: boolean;
@@ -1669,8 +1673,12 @@ export async function fetchAvailableModels(
   fetchImpl?: typeof fetch,
   chatSessionId = "",
   forceTauriRuntime = false,
-  forceHostOrigin = false
+  forceHostOrigin = false,
+  signal?: AbortSignal
 ): Promise<FetchModelsResult> {
+  if (signal?.aborted) {
+    return { ok: false, aborted: true, models: [], error: "已中止请求" };
+  }
   if (profile.provider === "st_fallback") {
     return {
       ok: false,
@@ -1700,7 +1708,23 @@ export async function fetchAvailableModels(
   }
 
   const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
-  const timer = controller ? setTimeout(() => controller.abort(), 20_000) : null;
+  let timedOut = false;
+  const timer = controller
+    ? setTimeout(() => {
+        timedOut = true;
+        controller.abort();
+      }, 20_000)
+    : null;
+  const onExternalAbort = () => {
+    controller?.abort();
+  };
+  if (signal && controller) {
+    if (signal.aborted) {
+      controller.abort();
+    } else {
+      signal.addEventListener("abort", onExternalAbort, { once: true });
+    }
+  }
 
   try {
     let url = "";
@@ -1751,6 +1775,7 @@ export async function fetchAvailableModels(
         throwOnProxyUnavailable: allowStBackendFallback,
       });
     } catch (fetchErr) {
+      if (signal?.aborted) throw fetchErr;
       if (isNetworkOrCorsError(fetchErr) && allowStBackendFallback) {
         const stRes = await tryStChatCompletionsBackend({
           endpoint: "/api/backends/chat-completions/status",
@@ -1824,9 +1849,13 @@ export async function fetchAvailableModels(
     }
     return { ok: true, models, viaProxy: fetched.viaProxy, viaStBackend: fetched.viaStBackend };
   } catch (err) {
+    if (signal?.aborted && !timedOut) {
+      return { ok: false, aborted: true, models: [], error: "已中止请求" };
+    }
     return { ok: false, models: [], error: diagnoseFetchError(err, profile.provider) };
   } finally {
     if (timer) clearTimeout(timer);
+    if (signal) signal.removeEventListener("abort", onExternalAbort);
   }
 }
 
@@ -1851,10 +1880,28 @@ export function diagnoseFetchError(err: unknown, provider: ApiProfile["provider"
 }
 
 export async function callLlmApi(params: LlmCallParams): Promise<LlmCallResult> {
-  const { profile, systemPrompt, userPrompt, expectJson = true, timeoutMs } = params;
+  const { profile, systemPrompt, userPrompt, expectJson = true, timeoutMs, signal } = params;
   const startedAt = Date.now();
   const estPromptTokens = estimateTokens(systemPrompt) + estimateTokens(userPrompt);
   const fetchFn = resolveHostFetch(params.fetchImpl);
+
+  const makeAbortedResult = (safeUrl = ""): LlmCallResult => ({
+    ok: false,
+    aborted: true,
+    ...(safeUrl ? { requestUrl: safeUrl } : {}),
+    rawText: "",
+    thinking: "",
+    cleanText: "",
+    parsedJson: null,
+    durationMs: Date.now() - startedAt,
+    estPromptTokens,
+    estCompletionTokens: 0,
+    error: "已中止请求",
+  });
+
+  if (signal?.aborted) {
+    return makeAbortedResult();
+  }
 
   // Channel B: SillyTavern generateRaw fallback (zero CORS)
   if (profile.provider === "st_fallback") {
@@ -1871,6 +1918,39 @@ export async function callLlmApi(params: LlmCallParams): Promise<LlmCallResult> 
         error: "当前环境未检测到酒馆 generateRaw 通道，请切换为 OpenAI 或 Gemini 独立 API。",
       };
     }
+    const waitOrAbort = <T>(work: Promise<T>): Promise<T> => {
+      if (!signal) return work;
+      if (signal.aborted) return Promise.reject(new Error("NDE_ABORTED"));
+      return new Promise<T>((resolve, reject) => {
+        const onAbort = () => reject(new Error("NDE_ABORTED"));
+        signal.addEventListener("abort", onAbort, { once: true });
+        work.then(
+          (val) => {
+            signal.removeEventListener("abort", onAbort);
+            resolve(val);
+          },
+          (err) => {
+            signal.removeEventListener("abort", onAbort);
+            reject(err);
+          }
+        );
+      });
+    };
+    const sleepOrAbort = (ms: number): Promise<void> => {
+      if (ms <= 0) return Promise.resolve();
+      if (signal?.aborted) return Promise.reject(new Error("NDE_ABORTED"));
+      return new Promise<void>((resolve, reject) => {
+        const t = setTimeout(() => {
+          signal?.removeEventListener("abort", onAbort);
+          resolve();
+        }, ms);
+        const onAbort = () => {
+          clearTimeout(t);
+          reject(new Error("NDE_ABORTED"));
+        };
+        signal?.addEventListener("abort", onAbort, { once: true });
+      });
+    };
     try {
       const bypassSystem = `<<<|NDE_SNOWFLAKE_ASYNC_BYPASS|>>>\n${systemPrompt}`;
       const retryDelayMs =
@@ -1880,30 +1960,38 @@ export async function callLlmApi(params: LlmCallParams): Promise<LlmCallResult> 
       let rawText = "";
       let lastErr: unknown = null;
       for (let attempt = 0; attempt < 2; attempt++) {
+        if (signal?.aborted) return makeAbortedResult();
         try {
-          rawText = await params.stGenerateRaw({
-            ordered_prompts: [
-              { role: "system", content: bypassSystem },
-              { role: "user", content: userPrompt },
-            ],
-          });
+          rawText = await waitOrAbort(
+            params.stGenerateRaw({
+              ordered_prompts: [
+                { role: "system", content: bypassSystem },
+                { role: "user", content: userPrompt },
+              ],
+            })
+          );
+          if (signal?.aborted) return makeAbortedResult();
           if (String(rawText || "").trim()) {
             lastErr = null;
             break;
           }
           lastErr = new Error("<none>");
         } catch (err) {
+          if (signal?.aborted || (err instanceof Error && err.message === "NDE_ABORTED")) {
+            return makeAbortedResult();
+          }
           lastErr = err;
           if (attempt === 0 && isStEmptyOrNoneError(err)) {
-            if (retryDelayMs > 0) await new Promise((r) => setTimeout(r, retryDelayMs));
+            if (retryDelayMs > 0) await sleepOrAbort(retryDelayMs);
             continue;
           }
           break;
         }
         if (attempt === 0 && retryDelayMs > 0) {
-          await new Promise((r) => setTimeout(r, retryDelayMs));
+          await sleepOrAbort(retryDelayMs);
         }
       }
+      if (signal?.aborted) return makeAbortedResult();
       if (lastErr !== null) throw lastErr;
       const { thinking, cleanText } = splitThinkingAndBody(rawText);
       const parsedJson = expectJson ? parseRobustJson(cleanText) : null;
@@ -1919,6 +2007,9 @@ export async function callLlmApi(params: LlmCallParams): Promise<LlmCallResult> 
         error: expectJson && parsedJson === null ? "返回内容未能解析为有效 JSON" : undefined,
       };
     } catch (err) {
+      if (signal?.aborted || (err instanceof Error && err.message === "NDE_ABORTED")) {
+        return makeAbortedResult();
+      }
       return {
         ok: false,
         rawText: "",
@@ -1992,8 +2083,28 @@ export async function callLlmApi(params: LlmCallParams): Promise<LlmCallResult> 
   }
 
   const hasTimeout = typeof timeoutMs === "number" && Number.isFinite(timeoutMs) && timeoutMs > 0;
-  const controller = hasTimeout && typeof AbortController !== "undefined" ? new AbortController() : null;
-  const timer = controller ? setTimeout(() => controller.abort(), timeoutMs) : null;
+  const controller =
+    (hasTimeout || Boolean(signal)) && typeof AbortController !== "undefined"
+      ? new AbortController()
+      : null;
+  let timedOut = false;
+  const timer =
+    hasTimeout && controller
+      ? setTimeout(() => {
+          timedOut = true;
+          controller.abort();
+        }, timeoutMs)
+      : null;
+  const onExternalAbort = () => {
+    controller?.abort();
+  };
+  if (signal && controller) {
+    if (signal.aborted) {
+      controller.abort();
+    } else {
+      signal.addEventListener("abort", onExternalAbort, { once: true });
+    }
+  }
   let requestUrl = "";
 
   try {
@@ -2095,6 +2206,7 @@ export async function callLlmApi(params: LlmCallParams): Promise<LlmCallResult> 
           throwOnProxyUnavailable: allowStBackendFallback,
         });
       } catch (fetchErr) {
+        if (signal?.aborted) throw fetchErr;
         if (allowStBackendFallback && isNetworkOrCorsError(fetchErr)) {
           const stRes = await sendViaStBackend();
           if (stRes) {
@@ -2107,11 +2219,14 @@ export async function callLlmApi(params: LlmCallParams): Promise<LlmCallResult> 
     };
 
     let fetched = await sendOnce(wantArmor);
+    const safeUrlMasked = requestUrl.replace(/([?&]key=)[^&]+/i, "$1***");
+    if (signal?.aborted) return makeAbortedResult(safeUrlMasked);
     // Graceful auto-fallback: if a third-party gateway rejects tool_choice/tools/extra_content (400/403/422/500/502), retry cleanly without armor
     if (wantArmor && !fetched.ok && isArmorFallbackStatus(fetched.status)) {
       armorUsed = false;
       armorFallback = true;
       fetched = await sendOnce(false);
+      if (signal?.aborted) return makeAbortedResult(safeUrlMasked);
     }
 
     const rawBodyText = fetched.bodyText;
@@ -2145,9 +2260,11 @@ export async function callLlmApi(params: LlmCallParams): Promise<LlmCallResult> 
 
     // If armored request returned HTTP 200 with an empty body or tool-incompatible JSON error, retry once plain
     if (armorUsed && (armorBodyErrorRetry || !rawText.trim())) {
+      if (signal?.aborted) return makeAbortedResult(safeUrlMasked);
       armorUsed = false;
       armorFallback = true;
       fetched = await sendOnce(false);
+      if (signal?.aborted) return makeAbortedResult(safeUrlMasked);
       if (isHtmlResponse(fetched.bodyText)) {
         throw new Error(
           describeHtmlResponse({
@@ -2197,6 +2314,9 @@ export async function callLlmApi(params: LlmCallParams): Promise<LlmCallResult> 
     };
   } catch (err) {
     const safeUrl = requestUrl ? requestUrl.replace(/([?&]key=)[^&]+/i, "$1***") : "";
+    if (signal?.aborted && !timedOut) {
+      return makeAbortedResult(safeUrl);
+    }
     return {
       ok: false,
       requestUrl: safeUrl,
@@ -2211,6 +2331,7 @@ export async function callLlmApi(params: LlmCallParams): Promise<LlmCallResult> 
     };
   } finally {
     if (timer) clearTimeout(timer);
+    if (signal) signal.removeEventListener("abort", onExternalAbort);
   }
 }
 

@@ -4012,7 +4012,11 @@ export class NdeV5PanelUI {
     const statusLabel = busy
       ? this.orch.busyKind === "sync"
         ? "场记核销中"
-        : "总编剧推演中"
+        : this.orch.busyKind === "writers"
+          ? "圆桌思考中"
+          : this.orch.busyKind === "test"
+            ? "连接测试中"
+            : "总编剧推演中"
       : st.enabled
         ? "运行中"
         : "已暂停";
@@ -4069,9 +4073,11 @@ export class NdeV5PanelUI {
                       <button type="button" class="nde5-btn nde5-btn-text" style="padding:4px 8px;font-size:12px;" data-act="dismiss-toast">取消</button>
                       <button type="button" class="nde5-btn nde5-btn-danger" style="padding:4px 10px;font-size:12px;" data-act="reset-chat">确认清空</button>
                     </span>`
-                  : !busy
-                    ? `<button type="button" class="nde5-toast-close" data-act="dismiss-toast" aria-label="关闭提示">${iconClose()}</button>`
-                    : ""
+                  : busy
+                    ? `<span class="nde5-toast-actions">
+                        <button type="button" class="nde5-btn nde5-btn-danger" style="padding:4px 10px;font-size:12px;" data-act="abort-active" aria-label="停止当前运行">停止</button>
+                      </span>`
+                    : `<button type="button" class="nde5-toast-close" data-act="dismiss-toast" aria-label="关闭提示">${iconClose()}</button>`
               }
             </div>`
           : ""
@@ -6308,6 +6314,8 @@ export class NdeV5PanelUI {
           } else {
             this.render();
           }
+        } else if (act === "abort-active") {
+          this.orch.abortActiveTask();
         } else if (act === "brain-init") {
           this.menuOpen = false;
           void this.orch.runBrain("brain_init", true);

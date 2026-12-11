@@ -691,6 +691,7 @@ export function incrementShownSparks(
   const next = clonePlain(state);
   for (const sp of next.macro.sparks) {
     if (sp.status === "available" && set.has(sp.id)) {
+      if (floor >= 0 && sp.lastShownFloor === floor) continue;
       sp.shownCount = (sp.shownCount || 0) + 1;
       if (floor >= 0) sp.lastShownFloor = floor;
     }

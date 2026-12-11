@@ -119,6 +119,92 @@ export class NdeV5Orchestrator {
   private disposed = false;
   private writersRoomEpoch = 0;
   private boundEvents: Array<{ event: string; fn: (...args: any[]) => void }> = [];
+  private activeControllers = new Map<"brain" | "sync" | "writers" | "test", AbortController>();
+
+  private refreshBusyKind(): void {
+    if (this.activeControllers.has("brain") || this.activeBrainFloor !== null) {
+      this.busyKind = "brain";
+    } else if (this.activeControllers.has("sync")) {
+      this.busyKind = "sync";
+    } else if (this.activeControllers.has("writers")) {
+      this.busyKind = "writers";
+    } else if (this.activeControllers.has("test")) {
+      this.busyKind = "test";
+    } else {
+      this.busyKind = "";
+    }
+  }
+
+  private createTaskController(slot: "brain" | "sync" | "writers" | "test"): AbortController {
+    const prev = this.activeControllers.get(slot);
+    if (prev) {
+      try {
+        prev.abort();
+      } catch {
+        // ignore
+      }
+    }
+    const ctrl = new AbortController();
+    this.activeControllers.set(slot, ctrl);
+    this.refreshBusyKind();
+    return ctrl;
+  }
+
+  private releaseTaskController(
+    slot: "brain" | "sync" | "writers" | "test",
+    ctrl: AbortController
+  ): void {
+    if (this.activeControllers.get(slot) === ctrl) {
+      this.activeControllers.delete(slot);
+    }
+    this.refreshBusyKind();
+  }
+
+  public abortTasks(
+    slots: Array<"brain" | "sync" | "writers" | "test"> = ["brain", "sync", "writers", "test"],
+    banner?: string
+  ): boolean {
+    let abortedAny = false;
+    if ((slots.includes("brain") || slots.includes("sync")) && this.swipeDebounceTimer) {
+      clearTimeout(this.swipeDebounceTimer);
+      this.swipeDebounceTimer = null;
+      abortedAny = true;
+    }
+    for (const slot of slots) {
+      const ctrl = this.activeControllers.get(slot);
+      if (ctrl) {
+        this.activeControllers.delete(slot);
+        try {
+          ctrl.abort();
+        } catch {
+          // ignore
+        }
+        if (slot === "brain") this.activeBrainFloor = null;
+        if (slot === "sync") this.lastSyncedSignature = "";
+        abortedAny = true;
+      } else if (slot === "brain" && this.activeBrainFloor !== null) {
+        this.activeBrainFloor = null;
+        abortedAny = true;
+      }
+    }
+    this.refreshBusyKind();
+    if (abortedAny && banner) {
+      this.statusBanner = banner;
+      this.emit();
+    }
+    return abortedAny;
+  }
+
+  public abortActiveTask(): boolean {
+    const hadTask = this.abortTasks(["brain", "sync", "writers", "test"], "⏹ 已手动中止当前运行");
+    if (!hadTask && this.busyKind) {
+      this.busyKind = "";
+      this.statusBanner = "⏹ 已手动中止当前运行";
+      this.emit();
+      return true;
+    }
+    return hadTask;
+  }
 
   constructor(host: RuntimeHost) {
     this.host = host;
@@ -1161,7 +1247,7 @@ export class NdeV5Orchestrator {
   public async testApiConnection(target: "brain" | "sync"): Promise<void> {
     const profile: ApiProfile =
       target === "brain" ? this.apiSettings.brain : this.apiSettings.sync;
-    this.busyKind = "test";
+    const ctrl = this.createTaskController("test");
     this.testResultMsg = `正在测试 ${target === "brain" ? "大脑" : "核销"} 通道连通性…`;
     this.emit();
 
@@ -1174,11 +1260,18 @@ export class NdeV5Orchestrator {
         chatSessionId: this.state.chatSessionId,
         expectJson: true,
         timeoutMs: 45_000,
+        signal: ctrl.signal,
         fetchImpl: this.host.fetchImpl,
         stGenerateRaw: this.host.generateRaw,
       });
     } finally {
-      this.busyKind = "";
+      this.releaseTaskController("test", ctrl);
+    }
+
+    if (res.aborted || ctrl.signal.aborted) {
+      this.testResultMsg = "⏹ 已中止通道连通性测试";
+      this.emit();
+      return;
     }
 
     const probeText = res.cleanText || res.rawText || "";
@@ -1224,7 +1317,7 @@ export class NdeV5Orchestrator {
     const profile: ApiProfile =
       target === "brain" ? this.apiSettings.brain : this.apiSettings.sync;
     const label = target === "brain" ? "大脑" : "核销";
-    this.busyKind = "test";
+    const ctrl = this.createTaskController("test");
     this.testResultMsg = `正在拉取 ${label} 可用模型列表…`;
     this.statusBanner = `🔄 正在拉取 ${label} 模型列表…`;
     this.emit();
@@ -1234,10 +1327,18 @@ export class NdeV5Orchestrator {
       res = await fetchAvailableModels(
         profile,
         this.host.fetchImpl,
-        this.state.chatSessionId
+        this.state.chatSessionId,
+        false,
+        false,
+        ctrl.signal
       );
     } finally {
-      this.busyKind = "";
+      this.releaseTaskController("test", ctrl);
+    }
+    if (res.aborted || ctrl.signal.aborted) {
+      this.testResultMsg = `⏹ 已中止拉取 ${label} 模型列表`;
+      this.emit();
+      return;
     }
     if (res.ok) {
       this.fetchedModels[target] = res.models;
@@ -1270,7 +1371,7 @@ export class NdeV5Orchestrator {
     wakeReason = ""
   ): Promise<boolean> {
     this.ensureActiveChatSynced();
-    if (this.activeBrainFloor !== null) {
+    if (this.activeBrainFloor !== null || this.activeControllers.has("brain")) {
       this.statusBanner = "大脑正在推演中，已跳过重复请求";
       this.emit();
       return false;
@@ -1284,43 +1385,72 @@ export class NdeV5Orchestrator {
     }
 
     const startBindingKey = this.state.chatBindingKey;
-    const hCtx = await this.harvestCurrentContext(true, true);
-    if (hCtx.isBypassMode && !manual) {
-      this.statusBanner = "闲聊/体检模式，后台引擎已自动静默旁路";
+    const ctrl = this.createTaskController("brain");
+    this.activeBrainFloor = Math.max(0, this.state.macro.lastBrainFloor || 0);
+    let hCtx: Awaited<ReturnType<typeof this.harvestCurrentContext>>;
+    let res: Awaited<ReturnType<typeof callLlmApi>>;
+    let systemPrompt = "";
+    let userPrompt = "";
+    let baseFloor = 0;
+    let baseAssistantSig = "";
+    let earlyReturnEmit = false;
+    const profile = this.apiSettings.brain;
+    const directivesSigSnapshot = computeDirectivesSig(this.state.directives);
+
+    try {
+      hCtx = await this.harvestCurrentContext(true, true);
+      if (ctrl.signal.aborted) {
+        earlyReturnEmit = true;
+        return false;
+      }
+      if (hCtx.isBypassMode && !manual) {
+        this.statusBanner = "闲聊/体检模式，后台引擎已自动静默旁路";
+        earlyReturnEmit = true;
+        return false;
+      }
+
+      baseFloor = Math.max(0, hCtx.lastFloor);
+      baseAssistantSig = hCtx.latestAssistantTurn
+        ? `F${hCtx.latestAssistantTurn.floor}::S${hCtx.latestAssistantTurn.swipeId}::L${hCtx.latestAssistantTurn.rawLength}::${hCtx.latestAssistantTurn.proseExcerpt.slice(0, 64)}`
+        : "";
+      this.activeBrainFloor = baseFloor;
+      this.statusBanner = kind === "brain_init" ? "🧠 正在执行开卷编排…" : "🧠 正在执行宏观重编与续脉…";
+      this.emit();
+
+      const resolvedWakeReason =
+        wakeReason || (manual ? "玩家手动唤醒总编剧重编" : "");
+      ({ systemPrompt, userPrompt } =
+        kind === "brain_init"
+          ? buildBrainInitPrompt(hCtx, this.state, wakeReason)
+          : buildBrainTickPrompt(hCtx, this.state, resolvedWakeReason));
+
+      res = await callLlmApi({
+        profile,
+        systemPrompt,
+        userPrompt,
+        chatSessionId: this.state.chatSessionId,
+        expectJson: false,
+        signal: ctrl.signal,
+        fetchImpl: this.host.fetchImpl,
+        stGenerateRaw: this.host.generateRaw,
+      });
+    } finally {
+      const prevBusy = this.busyKind;
+      const isCurrentBrain = this.activeControllers.get("brain") === ctrl;
+      this.releaseTaskController("brain", ctrl);
+      if (isCurrentBrain || !this.activeControllers.has("brain")) {
+        this.activeBrainFloor = null;
+        this.refreshBusyKind();
+      }
+      if (earlyReturnEmit || prevBusy !== this.busyKind) {
+        this.emit();
+      }
+    }
+
+    if (res.aborted || ctrl.signal.aborted) {
       this.emit();
       return false;
     }
-
-    const baseFloor = Math.max(0, hCtx.lastFloor);
-    const baseAssistantSig = hCtx.latestAssistantTurn
-      ? `F${hCtx.latestAssistantTurn.floor}::S${hCtx.latestAssistantTurn.swipeId}::L${hCtx.latestAssistantTurn.rawLength}::${hCtx.latestAssistantTurn.proseExcerpt.slice(0, 64)}`
-      : "";
-    this.activeBrainFloor = baseFloor;
-    this.busyKind = "brain";
-    this.statusBanner = kind === "brain_init" ? "🧠 正在执行开卷编排…" : "🧠 正在执行宏观重编与续脉…";
-    this.emit();
-
-    const resolvedWakeReason =
-      wakeReason || (manual ? "玩家手动唤醒总编剧重编" : "");
-    const directivesSigSnapshot = computeDirectivesSig(this.state.directives);
-    const { systemPrompt, userPrompt } =
-      kind === "brain_init"
-        ? buildBrainInitPrompt(hCtx, this.state, wakeReason)
-        : buildBrainTickPrompt(hCtx, this.state, resolvedWakeReason);
-
-    const profile = this.apiSettings.brain;
-    const res = await callLlmApi({
-      profile,
-      systemPrompt,
-      userPrompt,
-      chatSessionId: this.state.chatSessionId,
-      expectJson: false,
-      fetchImpl: this.host.fetchImpl,
-      stGenerateRaw: this.host.generateRaw,
-    });
-
-    this.activeBrainFloor = null;
-    this.busyKind = "";
     // Cross-chat race guard: if user switched chats/branches while Brain was running, drop stale result!
     this.ensureActiveChatSynced();
     if (this.state.chatBindingKey !== startBindingKey) {
@@ -1455,6 +1585,9 @@ export class NdeV5Orchestrator {
     const startBindingKey = this.state.chatBindingKey;
     const hCtx = await this.harvestCurrentContext(false);
     const floor = Math.max(0, hCtx.lastFloor);
+    const baseAssistantSig = hCtx.latestAssistantTurn
+      ? `F${hCtx.latestAssistantTurn.floor}::S${hCtx.latestAssistantTurn.swipeId}::L${hCtx.latestAssistantTurn.rawLength}::${hCtx.latestAssistantTurn.proseExcerpt.slice(0, 64)}`
+      : "";
     const fallbackMacro = JSON.parse(
       JSON.stringify(this.state.macro)
     ) as NdeV5State["macro"];
@@ -1476,15 +1609,32 @@ export class NdeV5Orchestrator {
     );
 
     if (!ok && this.state.chatBindingKey === startBindingKey) {
-      // Atomic rollback on API/parse failure: restore previous macro board so the player isn't left with an empty board,
-      // while preserving the newly logged rejection reason in `rejectedDrafts`.
+      const postCtx = await this.harvestCurrentContext(false, false);
+      const postFloor = Math.max(0, postCtx.lastFloor);
+      const postAssistantSig = postCtx.latestAssistantTurn
+        ? `F${postCtx.latestAssistantTurn.floor}::S${postCtx.latestAssistantTurn.swipeId}::L${postCtx.latestAssistantTurn.rawLength}::${postCtx.latestAssistantTurn.proseExcerpt.slice(0, 64)}`
+        : "";
+      const timelineChanged =
+        postFloor < floor ||
+        this.state.macro.lastBrainFloor > floor ||
+        (postFloor === floor &&
+          Boolean(baseAssistantSig) &&
+          Boolean(postAssistantSig) &&
+          postAssistantSig !== baseAssistantSig);
+      if (timelineChanged) {
+        // Timeline deleted/swiped during rejected replan: keep the rolled-back branch intact, never overwrite with stale floor snapshot
+        this.emit();
+        return ok;
+      }
+      // Atomic rollback on API/parse failure or same-floor manual abort: restore previous macro board
+      // so the player isn't left with an empty board, while preserving the rejection reason.
       this.state.macro = {
         ...fallbackMacro,
         rejectedDrafts: recordedDrafts,
         pendingRejectedReplan: true,
       };
       this.persistState();
-      this.syncBridgeToTavern(hCtx.hasExplicitDirectorNote);
+      this.syncBridgeToTavern(postCtx.hasExplicitDirectorNote);
       this.emit();
     }
 
@@ -1502,103 +1652,162 @@ export class NdeV5Orchestrator {
     }
 
     const startBindingKey = this.state.chatBindingKey;
-    // Sync only inspects recent prose + onstage sparks; skip external memory bridge for zero per-turn overhead
-    const hCtx = await this.harvestCurrentContext(false, false);
-    if (hCtx.isBypassMode && !manual) return false;
-    const latest = hCtx.latestAssistantTurn;
-    if (!latest) return false;
+    const ctrl = this.createTaskController("sync");
+    let hCtx: Awaited<ReturnType<typeof this.harvestCurrentContext>>;
+    let latest: NonNullable<HarvestedContext["latestAssistantTurn"]>;
+    let sig = "";
+    let baseFloor = 0;
+    let baseAssistantSig = "";
+    let isNewAssistantFloor = false;
+    let hasNewWb = false;
+    let wakeupOpts: {
+      isBlankOrMinimalCard: boolean;
+      assistantTurnCount: number;
+      controllerChanged: boolean;
+      controllerChangeReason: string;
+    };
+    let systemPrompt = "";
+    let userPrompt = "";
+    const profile = this.apiSettings.sync;
+    let res: Awaited<ReturnType<typeof callLlmApi>>;
+    let earlyReturnEmit = false;
 
-    const sig = `${hCtx.chatBindingKey}::F${latest.floor}::S${latest.swipeId}::L${latest.rawLength}`;
-    if (!manual && sig === this.lastSyncedSignature) {
-      return false;
-    }
+    try {
+      // Sync only inspects recent prose + onstage sparks; skip external memory bridge for zero per-turn overhead
+      hCtx = await this.harvestCurrentContext(false, false);
+      if (ctrl.signal.aborted) {
+        earlyReturnEmit = true;
+        return false;
+      }
+      if (hCtx.isBypassMode && !manual) return false;
+      if (!hCtx.latestAssistantTurn) return false;
+      latest = hCtx.latestAssistantTurn;
 
-    const preSyncFloor = this.state.micro.lastSyncedFloor;
-    const isNewAssistantFloor = latest.floor > preSyncFloor;
+      sig = `${hCtx.chatBindingKey}::F${latest.floor}::S${latest.swipeId}::L${latest.rawLength}`;
+      if (!manual && sig === this.lastSyncedSignature) {
+        return false;
+      }
 
-    // Track shown sparks ONLY when advancing to a newly generated assistant floor
-    // (never burn shownCounts on manual same-floor re-sync!)
-    if (isNewAssistantFloor && this.lastShownSparkIds.length > 0) {
-      this.state = incrementShownSparks(this.state, this.lastShownSparkIds, latest.floor);
-    }
+      const preSyncFloor = this.state.micro.lastSyncedFloor;
+      isNewAssistantFloor = latest.floor > preSyncFloor;
 
-    const prevKeys = new Set(this.state.micro.activatedWorldbookKeys || []);
-    const hasNewWb = hCtx.activeWorldbookKeys.some((k) => !prevKeys.has(k));
-    this.state.micro.activatedWorldbookKeys = hCtx.activeWorldbookKeys;
-    this.state.micro.mvuSnapshot = hCtx.mvuSnapshot;
+      // Track shown sparks ONLY when advancing to a newly generated assistant floor
+      // (never burn shownCounts on manual same-floor re-sync!)
+      if (isNewAssistantFloor && this.lastShownSparkIds.length > 0) {
+        this.state = incrementShownSparks(this.state, this.lastShownSparkIds, latest.floor);
+      }
 
-    const nextCtrlSig = hCtx.controllerRenderSig || "";
-    const nextCtrlTitles = hCtx.controllerActiveTitles || [];
-    const nextCtrlSkeleton = hCtx.controllerRenderSkeleton || "";
-    const prevCtrlSig = this.state.micro.lastControllerRenderSig || "";
-    const prevCtrlTitles = this.state.micro.lastControllerTitles || [];
-    const prevCtrlSkeleton = this.state.micro.lastControllerSkeleton || "";
-    let controllerChanged = false;
-    let controllerChangeReason = "";
-    if (nextCtrlSig && !prevCtrlSig) {
-      this.state.micro.lastControllerRenderSig = nextCtrlSig;
-      this.state.micro.lastControllerTitles = nextCtrlTitles;
-      this.state.micro.lastControllerSkeleton = nextCtrlSkeleton;
-    } else if (prevCtrlSig && nextCtrlSig && nextCtrlSig !== prevCtrlSig) {
-      const removed = prevCtrlTitles.filter((t) => !nextCtrlTitles.includes(t));
-      const added = nextCtrlTitles.filter((t) => !prevCtrlTitles.includes(t));
-      if (removed.length > 0 && added.length > 0) {
-        controllerChanged = true;
-        controllerChangeReason = `动态世界书阶段/路线切换：${removed.slice(0, 3).join("、")} → ${added.slice(0, 3).join("、")}`;
-      } else if (added.length > 0) {
-        controllerChanged = true;
-        controllerChangeReason = `动态世界书新增生效词条：${added.slice(0, 3).join("、")}`;
-      } else if (removed.length > 0) {
-        controllerChanged = true;
-        controllerChangeReason = `动态世界书移出生效词条：${removed.slice(0, 3).join("、")}`;
-      } else {
-        // Titles unchanged: only pierce cooldown when normalized skeleton similarity drops below 0.75
-        // (true inline if/else branch switch), ignoring minor inline label/status tweaks.
-        const sim =
-          prevCtrlSkeleton && nextCtrlSkeleton
-            ? computeTextBigramSimilarity(prevCtrlSkeleton, nextCtrlSkeleton)
-            : 0;
-        if (sim < 0.75) {
+      const prevKeys = new Set(this.state.micro.activatedWorldbookKeys || []);
+      hasNewWb = hCtx.activeWorldbookKeys.some((k) => !prevKeys.has(k));
+      this.state.micro.activatedWorldbookKeys = hCtx.activeWorldbookKeys;
+      this.state.micro.mvuSnapshot = hCtx.mvuSnapshot;
+
+      const nextCtrlSig = hCtx.controllerRenderSig || "";
+      const nextCtrlTitles = hCtx.controllerActiveTitles || [];
+      const nextCtrlSkeleton = hCtx.controllerRenderSkeleton || "";
+      const prevCtrlSig = this.state.micro.lastControllerRenderSig || "";
+      const prevCtrlTitles = this.state.micro.lastControllerTitles || [];
+      const prevCtrlSkeleton = this.state.micro.lastControllerSkeleton || "";
+      let controllerChanged = false;
+      let controllerChangeReason = "";
+      if (nextCtrlSig && !prevCtrlSig) {
+        this.state.micro.lastControllerRenderSig = nextCtrlSig;
+        this.state.micro.lastControllerTitles = nextCtrlTitles;
+        this.state.micro.lastControllerSkeleton = nextCtrlSkeleton;
+      } else if (prevCtrlSig && nextCtrlSig && nextCtrlSig !== prevCtrlSig) {
+        const removed = prevCtrlTitles.filter((t) => !nextCtrlTitles.includes(t));
+        const added = nextCtrlTitles.filter((t) => !prevCtrlTitles.includes(t));
+        if (removed.length > 0 && added.length > 0) {
           controllerChanged = true;
-          controllerChangeReason = "动态世界书控制器生效分支发生切换，唤醒总编剧同步重编";
+          controllerChangeReason = `动态世界书阶段/路线切换：${removed.slice(0, 3).join("、")} → ${added.slice(0, 3).join("、")}`;
+        } else if (added.length > 0) {
+          controllerChanged = true;
+          controllerChangeReason = `动态世界书新增生效词条：${added.slice(0, 3).join("、")}`;
+        } else if (removed.length > 0) {
+          controllerChanged = true;
+          controllerChangeReason = `动态世界书移出生效词条：${removed.slice(0, 3).join("、")}`;
+        } else {
+          // Titles unchanged: only pierce cooldown when normalized skeleton similarity drops below 0.75
+          // (true inline if/else branch switch), ignoring minor inline label/status tweaks.
+          const sim =
+            prevCtrlSkeleton && nextCtrlSkeleton
+              ? computeTextBigramSimilarity(prevCtrlSkeleton, nextCtrlSkeleton)
+              : 0;
+          if (sim < 0.75) {
+            controllerChanged = true;
+            controllerChangeReason = "动态世界书控制器生效分支发生切换，唤醒总编剧同步重编";
+          }
         }
+      }
+
+      wakeupOpts = {
+        isBlankOrMinimalCard: hCtx.isBlankOrMinimalCard,
+        assistantTurnCount: hCtx.assistantTurnCount,
+        controllerChanged,
+        controllerChangeReason,
+      };
+
+      const cb = checkCircuitBreaker(this.state, this.apiSettings.maxCallsPerMinute);
+      if (!cb.allowed && !manual) {
+        this.statusBanner = cb.reason;
+        earlyReturnEmit = true;
+        return false;
+      }
+
+      baseFloor = latest.floor;
+      baseAssistantSig = `F${latest.floor}::S${latest.swipeId}::L${latest.rawLength}::${latest.proseExcerpt.slice(0, 64)}`;
+      this.lastSyncedSignature = sig;
+      this.statusBanner = "⚡ 正在快速核销本轮事实与火种…";
+      this.emit();
+
+      ({ systemPrompt, userPrompt } = buildSyncPrompt(hCtx, this.state));
+      res = await callLlmApi({
+        profile,
+        systemPrompt,
+        userPrompt,
+        chatSessionId: this.state.chatSessionId,
+        expectJson: true,
+        signal: ctrl.signal,
+        fetchImpl: this.host.fetchImpl,
+        stGenerateRaw: this.host.generateRaw,
+      });
+    } finally {
+      const prevBusy = this.busyKind;
+      this.releaseTaskController("sync", ctrl);
+      if (earlyReturnEmit || prevBusy !== this.busyKind) {
+        this.emit();
       }
     }
 
-    const wakeupOpts = {
-      isBlankOrMinimalCard: hCtx.isBlankOrMinimalCard,
-      assistantTurnCount: hCtx.assistantTurnCount,
-      controllerChanged,
-      controllerChangeReason,
-    };
-
-    const cb = checkCircuitBreaker(this.state, this.apiSettings.maxCallsPerMinute);
-    if (!cb.allowed && !manual) {
-      this.statusBanner = cb.reason;
+    if (res.aborted || ctrl.signal.aborted) {
+      if (this.lastSyncedSignature === sig) this.lastSyncedSignature = "";
+      this.emit();
+      return false;
+    }
+    this.ensureActiveChatSynced();
+    if (this.state.chatBindingKey !== startBindingKey) {
       this.emit();
       return false;
     }
 
-    this.lastSyncedSignature = sig;
-    this.busyKind = "sync";
-    this.statusBanner = "⚡ 正在快速核销本轮事实与火种…";
-    this.emit();
-
-    const { systemPrompt, userPrompt } = buildSyncPrompt(hCtx, this.state);
-    const profile = this.apiSettings.sync;
-    const res = await callLlmApi({
-      profile,
-      systemPrompt,
-      userPrompt,
-      chatSessionId: this.state.chatSessionId,
-      expectJson: true,
-      fetchImpl: this.host.fetchImpl,
-      stGenerateRaw: this.host.generateRaw,
-    });
-
-    this.busyKind = "";
-    this.ensureActiveChatSynced();
-    if (this.state.chatBindingKey !== startBindingKey) {
+    // Timeline rewind / base-floor swipe race guard: if user deleted floors or swiped/rerolled
+    // while Sync was in flight, discard stale sync output instead of overwriting rolled-back state!
+    const postCtx = await this.harvestCurrentContext(false, false);
+    const postFloor = Math.max(0, postCtx.lastFloor);
+    const postAssistantSig = postCtx.latestAssistantTurn
+      ? `F${postCtx.latestAssistantTurn.floor}::S${postCtx.latestAssistantTurn.swipeId}::L${postCtx.latestAssistantTurn.rawLength}::${postCtx.latestAssistantTurn.proseExcerpt.slice(0, 64)}`
+      : "";
+    if (
+      postFloor < baseFloor ||
+      (postFloor === baseFloor &&
+        baseAssistantSig &&
+        postAssistantSig &&
+        postAssistantSig !== baseAssistantSig)
+    ) {
+      if (this.lastSyncedSignature === sig) this.lastSyncedSignature = "";
+      this.statusBanner = "🛡️ 核销期间检测到删楼或重Roll切换了时间线，已自动丢弃旧分支结果";
+      this.persistState();
+      this.syncBridgeToTavern(postCtx.hasExplicitDirectorNote);
       this.emit();
       return false;
     }
@@ -1682,11 +1891,17 @@ export class NdeV5Orchestrator {
       content: clean,
       timestamp: Date.now(),
     });
-    this.busyKind = "writers";
+    const ctrl = this.createTaskController("writers");
     this.statusBanner = "💬 编剧圆桌思考中…";
     this.emit();
 
     const hCtx = await this.harvestCurrentContext(true, true);
+    if (ctrl.signal.aborted) {
+      this.releaseTaskController("writers", ctrl);
+      this.persistState();
+      this.emit();
+      return;
+    }
     const enabledDirectivesSnapshot = (this.state.directives || []).filter((d) => d.enabled);
     const { systemPrompt, userPrompt } = buildWritersRoomPrompt(hCtx, this.state, clean);
     const profile = this.apiSettings.brain;
@@ -1697,12 +1912,18 @@ export class NdeV5Orchestrator {
       userPrompt,
       chatSessionId: this.state.chatSessionId,
       expectJson: false,
+      signal: ctrl.signal,
       fetchImpl: this.host.fetchImpl,
       stGenerateRaw: this.host.generateRaw,
     });
 
-    if (this.busyKind === "writers") this.busyKind = "";
+    this.releaseTaskController("writers", ctrl);
     this.ensureActiveChatSynced();
+    if (res.aborted || ctrl.signal.aborted) {
+      this.persistState();
+      this.emit();
+      return;
+    }
     if (this.state.chatBindingKey !== startBindingKey || this.writersRoomEpoch !== startEpoch) {
       this.emit();
       return;
@@ -1996,6 +2217,7 @@ export class NdeV5Orchestrator {
   public destroy(): void {
     if (this.disposed) return;
     this.disposed = true;
+    this.abortTasks(["brain", "sync", "writers", "test"]);
     if (this.swipeDebounceTimer) {
       clearTimeout(this.swipeDebounceTimer);
       this.swipeDebounceTimer = null;
@@ -2028,6 +2250,7 @@ export class NdeV5Orchestrator {
     if (!this.host.eventOn) return;
 
     const onChatSwitch = () => {
+      this.abortTasks(["brain", "sync", "writers", "test"]);
       this.worldbookCacheKey = "";
       this.worldbookCacheEntries = [];
       this.syncApiSettingsFromServer();
@@ -2067,11 +2290,15 @@ export class NdeV5Orchestrator {
       async (genType: unknown, _opts: unknown, dryRun: unknown) => {
         const genStr = typeof genType === "string" ? genType.toLowerCase() : "";
         if (dryRun || genStr === "quiet" || genStr === "impersonate") return;
+        if (genStr === "swipe" || genStr === "regenerate") {
+          this.abortTasks(["brain", "sync"], "🛡️ 检测到重Roll，已自动中止旧分支后台运行");
+        }
         this.ensureActiveChatSynced();
         const hCtx = await this.harvestCurrentContext(false);
         if (this.disposed) return;
         // Reconcile if user deleted floors outside MESSAGE_DELETED
         if (this.state.micro.lastSyncedFloor > hCtx.lastFloor || this.state.macro.lastBrainFloor > hCtx.lastFloor) {
+          this.abortTasks(["brain", "sync"]);
           const asst = hCtx.latestAssistantTurn;
           const rb = rollbackToFloor(
             this.state,
@@ -2134,7 +2361,7 @@ export class NdeV5Orchestrator {
     });
 
     this.registerEvent(tEv.MESSAGE_SWIPED || "message_swiped", async (msgIdx: unknown) => {
-      if (this.swipeDebounceTimer) clearTimeout(this.swipeDebounceTimer);
+      const aborted = this.abortTasks(["brain", "sync"]);
       this.ensureActiveChatSynced();
       const hCtx = await this.harvestCurrentContext(false);
       if (this.disposed) return;
@@ -2154,12 +2381,15 @@ export class NdeV5Orchestrator {
         this.lastSyncedSignature = "";
         this.persistState();
       }
+      if (aborted) {
+        this.statusBanner = "🛡️ 检测到重Roll，已自动中止旧分支后台运行";
+      }
       this.syncBridgeToTavern(false);
       this.emit();
     });
 
     this.registerEvent(tEv.MESSAGE_DELETED || "message_deleted", async () => {
-      if (this.swipeDebounceTimer) clearTimeout(this.swipeDebounceTimer);
+      const aborted = this.abortTasks(["brain", "sync"]);
       this.ensureActiveChatSynced();
       const hCtx = await this.harvestCurrentContext(false);
       if (this.disposed) return;
@@ -2174,6 +2404,9 @@ export class NdeV5Orchestrator {
         this.state = rb.state;
         this.lastSyncedSignature = "";
         this.persistState();
+      }
+      if (aborted) {
+        this.statusBanner = "🛡️ 检测到删楼，已自动中止旧分支后台运行";
       }
       this.syncBridgeToTavern(false);
       this.emit();

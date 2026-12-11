@@ -3160,7 +3160,7 @@ test("LLM calls impose no client-side timeout limit by default (unlimited thinki
   assert.equal(directRes.ok, true);
   assert.equal(seenSignals[0], undefined, "callLlmApi must not attach an AbortSignal by default");
 
-  // 2. Orchestrator runBrain & sendWritersRoomMessage must NOT attach an AbortSignal
+  // 2. Orchestrator runBrain & sendWritersRoomMessage attach only a non-timeout cancellation AbortSignal (never aborted unless manually stopped or swiped)
   const chatMeta: Record<string, unknown> = {};
   const orch = new NdeV5Orchestrator({
     topWindow: globalThis as unknown as Window,
@@ -3191,8 +3191,9 @@ test("LLM calls impose no client-side timeout limit by default (unlimited thinki
   assert.equal(brainOk, true);
   await orch.sendWritersRoomMessage("聊聊后续走向");
   assert.equal(seenSignals.length, 2);
-  assert.equal(seenSignals[0], undefined, "runBrain must not impose a client-side timeout AbortSignal");
-  assert.equal(seenSignals[1], undefined, "sendWritersRoomMessage must not impose a client-side timeout AbortSignal");
+  const [brainSig, writersSig] = seenSignals as Array<AbortSignal | undefined>;
+  assert.ok(brainSig && !brainSig.aborted, "runBrain passes a non-timeout cancellation AbortSignal");
+  assert.ok(writersSig && !writersSig.aborted, "sendWritersRoomMessage passes a non-timeout cancellation AbortSignal");
 });
 
 test("V5.0.5 Resilience: root-origin /v1 & Gemini /v1 URLs, Gemini thoughtSignature & SSE, wider armor fallback, ST backend CORS fallback, and st_fallback <none> auto-retry", async () => {
@@ -8980,4 +8981,593 @@ test("66. V5.2.2 Polish Fixes: degraded sync unlocks keep_blank on new floor, [�
   assert.equal(orch.state.micro.nextD0Action, "auto", "New-floor degraded micro-sync must clear keep_blank so engine never locks in permanent silence");
   assert.equal(orch.state.micro.turnsSinceBrain, 1);
 });
+
+test("67. V5.2.2 Cancellation & Race Guards: manual Stop aborts in-flight Brain/Sync, swipe/regenerate auto-aborts HTTP signals, sync discards post-flight swipe changes, and shownCount is per-floor idempotent", async () => {
+  // 1) Manual abortActiveTask() aborts in-flight Brain fetch immediately via AbortSignal and unlocks next run
+  let brainAbortedCount = 0;
+  let brainCallIndex = 0;
+  let releasePendingBrain: (() => void) | null = null;
+  const chatLog: Array<{ is_user: boolean; mes: string; swipe_id?: number }> = [
+    { is_user: false, mes: "开场白" },
+    { is_user: true, mes: "踏入湖亭" },
+    { is_user: false, mes: "细雨打檐，茶香微散。", swipe_id: 0 },
+  ];
+  const eventHandlers = new Map<string, (...args: any[]) => any>();
+
+  const orch = new NdeV5Orchestrator({
+    topWindow: {} as Window,
+    getSTContext: () => ({
+      chatId: "v522_abort_67",
+      name1: "玩家",
+      name2: "沈知微",
+      chat: chatLog,
+      chatMetadata: {},
+    }),
+    eventOn: (ev, fn) => {
+      eventHandlers.set(ev, fn);
+    },
+    fetchImpl: ((_url: unknown, init?: RequestInit) => {
+      brainCallIndex += 1;
+      const sig = init?.signal;
+      if (brainCallIndex === 1) {
+        return new Promise<Response>((resolve, reject) => {
+          sig?.addEventListener("abort", () => {
+            brainAbortedCount += 1;
+            reject(new DOMException("Aborted", "AbortError"));
+          });
+          releasePendingBrain = () =>
+            resolve(
+              new Response(
+                JSON.stringify({ choices: [{ message: { content: "unused" } }] }),
+                { status: 200, headers: { "Content-Type": "application/json" } }
+              )
+            );
+        });
+      }
+      return Promise.resolve(
+        new Response(
+          JSON.stringify({
+            choices: [
+              {
+                message: {
+                  content: [
+                    "===【导演便签】===",
+                    "卷名：镜湖夜雨",
+                    "潮汐：蓄水铺垫",
+                    "当前主调：雨夜初探。",
+                    "===【后台底牌与后手】===",
+                    "底牌内容。",
+                    "===【当期台前风向与引子】===",
+                    "场域气压：细雨微凉。",
+                    "关系与分寸：试探初交。",
+                    "1. 递茶试探｜适用时机：落座后｜角色当下态度：不动声色观察",
+                  ].join("\n"),
+                },
+              },
+            ],
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } }
+        )
+      );
+    }) as typeof fetch,
+  });
+  orch.bindTavernEvents();
+  orch.loadStateFromChat();
+  orch.apiSettings.brain.provider = "openai";
+  orch.apiSettings.brain.baseUrl = "https://mock.local/v1";
+  orch.apiSettings.brain.apiKey = "sk-test";
+  orch.apiSettings.brain.model = "brain-model";
+  orch.apiSettings.brain.antiRefusalMode = "off";
+  orch.apiSettings.sync.provider = "openai";
+  orch.apiSettings.sync.baseUrl = "https://mock.local/v1";
+  orch.apiSettings.sync.apiKey = "sk-test";
+  orch.apiSettings.sync.model = "sync-model";
+  orch.apiSettings.sync.antiRefusalMode = "off";
+
+  const p1 = orch.runBrain("brain_init", true);
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(orch.busyKind, "brain");
+  const didAbort = orch.abortActiveTask();
+  assert.equal(didAbort, true, "abortActiveTask must report active task aborted");
+  const ok1 = await p1;
+  assert.equal(ok1, false);
+  assert.equal(brainAbortedCount, 1, "In-flight Brain fetch must receive abort signal immediately");
+  assert.equal(orch.busyKind, "");
+  assert.equal(orch.state.debugLogs.length, 0, "Intentional manual abort must NOT record a fake API failure debug log");
+  assert.ok(orch.statusBanner.includes("已手动中止"));
+  void releasePendingBrain;
+
+  // Immediate subsequent Brain run must succeed without lock contention
+  const ok2 = await orch.runBrain("brain_init", true);
+  assert.equal(ok2, true, "New Brain run must succeed immediately after aborting prior run");
+
+  // 2) GENERATION_STARTED("regenerate") auto-aborts in-flight Sync fetch and frees signature for re-sync
+  let syncAborted = false;
+  const syncOrch = new NdeV5Orchestrator({
+    topWindow: {} as Window,
+    getSTContext: () => ({
+      chatId: "v522_sync_race_67",
+      name1: "玩家",
+      name2: "沈知微",
+      chat: chatLog,
+      chatMetadata: {},
+    }),
+    eventOn: (ev, fn) => {
+      eventHandlers.set(ev, fn);
+    },
+    fetchImpl: ((_url: unknown, init?: RequestInit) => {
+      return new Promise<Response>((_resolve, reject) => {
+        init?.signal?.addEventListener("abort", () => {
+          syncAborted = true;
+          reject(new DOMException("Aborted", "AbortError"));
+        });
+      });
+    }) as typeof fetch,
+  });
+  syncOrch.bindTavernEvents();
+  syncOrch.loadStateFromChat();
+  const syncBindingKey = syncOrch.state.chatBindingKey;
+  syncOrch.state = JSON.parse(JSON.stringify(orch.state));
+  syncOrch.state.chatBindingKey = syncBindingKey;
+  syncOrch.apiSettings.sync = { ...orch.apiSettings.sync };
+  syncOrch.state.micro.lastSyncedFloor = 1;
+  syncOrch.lastShownSparkIds = [syncOrch.state.macro.sparks[0].id];
+
+  const sp = syncOrch.runMicroSync(false);
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(syncOrch.busyKind, "sync");
+  await eventHandlers.get("generation_started")?.("regenerate", {}, false);
+  const sOk = await sp;
+  assert.equal(sOk, false);
+  assert.equal(syncAborted, true, "GENERATION_STARTED(regenerate) must immediately abort in-flight Sync fetch");
+  assert.equal(syncOrch.state.micro.lastSyncedFloor, 1, "Aborted sync must NOT advance lastSyncedFloor or trigger degraded fallback");
+  assert.equal(syncOrch.state.micro.turnsSinceBrain, 0, "Aborted sync must NOT increment turnsSinceBrain");
+
+  // 3) incrementShownSparks is idempotent on the same floor (abort + retry on same floor never double-counts)
+  const spId = syncOrch.state.macro.sparks[0].id;
+  assert.equal(syncOrch.state.macro.sparks[0].shownCount, 1);
+  const reInc = incrementShownSparks(syncOrch.state, [spId], 2);
+  assert.equal(reInc.macro.sparks[0].shownCount, 1, "Repeating incrementShownSparks on the same floor must not double-count");
+  const nextFloorInc = incrementShownSparks(reInc, [spId], 4);
+  assert.equal(nextFloorInc.macro.sparks[0].shownCount, 2, "Advancing to a new floor must still increment shownCount");
+
+  // 4) Even if a custom fetchImpl ignores AbortSignal, runMicroSync discards stale output when swipe changed mid-flight
+  let finishSlowSync: (() => void) | null = null;
+  const raceChat = [
+    { is_user: false, mes: "开场白" },
+    { is_user: true, mes: "问询" },
+    { is_user: false, mes: "旧分支正文：她冷声拒绝。", swipe_id: 0 },
+  ];
+  const raceOrch = new NdeV5Orchestrator({
+    topWindow: {} as Window,
+    getSTContext: () => ({
+      chatId: "v522_sync_post_guard_67",
+      name1: "玩家",
+      name2: "沈知微",
+      chat: raceChat,
+      chatMetadata: {},
+    }),
+    fetchImpl: (() => {
+      return new Promise<Response>((resolve) => {
+        finishSlowSync = () =>
+          resolve(
+            new Response(
+              JSON.stringify({
+                choices: [
+                  {
+                    message: {
+                      content: JSON.stringify({
+                        fact_line: "旧分支事实不应落盘",
+                        consumed_spark_ids: [orch.state.macro.sparks[0].id],
+                        expired_spark_ids: [],
+                        improv_seed: "",
+                        intensity: "friction",
+                        scene_shifted: false,
+                        next_stage_mode: "play_picks",
+                        d0_pick_ids: [],
+                        brief_for_brain: "",
+                      }),
+                    },
+                  },
+                ],
+              }),
+              { status: 200, headers: { "Content-Type": "application/json" } }
+            )
+          );
+      });
+    }) as typeof fetch,
+  });
+  raceOrch.loadStateFromChat();
+  const raceBindingKey = raceOrch.state.chatBindingKey;
+  raceOrch.state = JSON.parse(JSON.stringify(orch.state));
+  raceOrch.state.chatBindingKey = raceBindingKey;
+  raceOrch.apiSettings.sync = { ...orch.apiSettings.sync };
+  raceOrch.state.micro.lastSyncedFloor = 1;
+
+  const slowPromise = raceOrch.runMicroSync(false);
+  await new Promise((r) => setTimeout(r, 15));
+  // User swipes F2 to a different branch while slow sync is still in flight
+  raceChat[2] = { is_user: false, mes: "新分支正文：她微笑递过信封。", swipe_id: 1 };
+  (finishSlowSync as (() => void) | null)?.();
+  const raceOk = await slowPromise;
+  assert.equal(raceOk, false, "runMicroSync must discard stale output when base floor swipe changed mid-flight");
+  assert.equal(raceOrch.state.micro.lastSyncedFloor, 1, "Discarded sync must not advance lastSyncedFloor");
+  assert.ok(!raceOrch.state.micro.recentFacts.some((f) => f.fact.includes("旧分支事实")));
+  assert.ok(raceOrch.statusBanner.includes("自动丢弃旧分支结果"));
+});
+
+test("68. V5.2.2 Prompt Craft Upgrades: world-autonomy Step 1, anti-duplication focus-vs-parallel Step 3, and cognitive-gap/misjudgment tracking preserve all 5 core engines", () => {
+  const ctx = harvestContext({
+    chatId: "v522_prompt_68",
+    charName: "沈知微",
+    userName: "玩家",
+    chat: [
+      { is_user: false, mes: "开场白" },
+      { is_user: true, mes: "试探" },
+      { is_user: false, mes: "她垂眸未语。" },
+    ],
+  });
+  const st = createDefaultState("v522_prompt_68::0");
+  const initP = buildBrainInitPrompt(ctx, st);
+  const tickP = buildBrainTickPrompt(ctx, st);
+
+  for (const [label, sys] of [
+    ["Init", initP.systemPrompt],
+    ["Tick", tickP.systemPrompt],
+  ] as const) {
+    // 3 micro-upgrades present
+    assert.ok(sys.includes("谁会最先打破现状"), `${label}: Step 1 must include concrete world-autonomy question`);
+    assert.ok(sys.includes("只做策略判断，勿在此提前罗列切口全文"), `${label}: Step 3 must guard against duplicating spark fulltext in notes`);
+    assert.ok(sys.includes("围绕当前单一焦点深挖多角度") && sys.includes("开放铺开平行方向"), `${label}: Step 3 must include explicit focus-vs-parallel judgment`);
+    assert.ok(sys.includes("停留在旧印象里的认知差"), `${label}: Backstage vault must track lingering cognitive gaps`);
+    // All 5 core dramaturgical engines preserved intact
+    assert.ok(sys.includes("破局手段直接决定关系与因果质地"), `${label}: must preserve 3-way causality texture engine`);
+    assert.ok(sys.includes("外在事态与人际关系水位的相互催化"), `${label}: must preserve outer-plot x inner-relationship cross-track catalysis`);
+    assert.ok(sys.includes("深层理念分歧、尚未亮明的隐秘代价"), `${label}: must preserve post-breakthrough tension pivots`);
+    assert.ok(sys.includes("台前铁律"), `${label}: must preserve closing anti-spoiler anchor`);
+    // Zero community slang regression
+    assert.ok(!/吃书|狗血误会/.test(sys), `${label}: must not re-introduce community slang`);
+  }
+  assert.ok(tickP.systemPrompt.includes("某方形成的重大错判"), "Tick permanent anchor must track major misjudgments");
+});
+
+test("69. V5.2.2 Deep Abort & Concurrency Audit: rejectAndReplan timeline guard, fetchModelsFor controller isolation, pre-harvest re-entrancy/abort, and ST-backend abort propagation", async () => {
+  // 1) rejectAndReplan: if user deletes floor while replan runBrain is in flight, rolled-back macro is NOT overwritten;
+  //    if user manually aborts at the same floor without changing timeline, fallbackMacro IS restored cleanly.
+  const evs = new Map<string, (...args: any[]) => any>();
+  const chatMeta: Record<string, unknown> = {};
+  const chatLog: Array<{ is_user: boolean; mes: string; swipe_id?: number }> = [
+    { is_user: false, mes: "开场白" },
+    { is_user: true, mes: "入湖亭" },
+    { is_user: false, mes: "F2 正文。", swipe_id: 0 },
+    { is_user: true, mes: "问讯" },
+    { is_user: false, mes: "F4 新楼层正文。", swipe_id: 0 },
+  ];
+  const orch = new NdeV5Orchestrator({
+    topWindow: {} as Window,
+    getSTContext: () => ({
+      chatId: "v522_audit_69",
+      name1: "玩家",
+      name2: "沈知微",
+      chat: chatLog,
+      chatMetadata: chatMeta,
+    }),
+    eventOn: (ev, fn) => {
+      evs.set(ev, fn);
+    },
+    fetchImpl: ((_url: unknown, init?: RequestInit) => {
+      return new Promise<Response>((_resolve, reject) => {
+        init?.signal?.addEventListener("abort", () => {
+          reject(new DOMException("Aborted", "AbortError"));
+        });
+      });
+    }) as typeof fetch,
+  });
+  orch.bindTavernEvents();
+  orch.loadStateFromChat();
+  orch.apiSettings.brain.provider = "openai";
+  orch.apiSettings.brain.baseUrl = "https://mock.local/v1";
+  orch.apiSettings.brain.apiKey = "sk-test";
+  orch.apiSettings.brain.model = "brain-model";
+  orch.apiSettings.brain.antiRefusalMode = "off";
+
+  // Seed F2 checkpoint vs F4 current macro
+  orch.state = mergeBrainPayload(
+    orch.state,
+    parseBrainProseOutput(
+      [
+        "===【导演便签】===",
+        "卷名：镜湖夜雨",
+        "当前主调：F2 旧主调（应保留在回滚点）。",
+        "===【后台底牌与后手】===",
+        "F2 底牌。",
+        "===【当期台前风向与引子】===",
+        "场域气压：F2 气压。",
+        "1. F2 切口｜适用时机：对坐",
+      ].join("\n")
+    )!,
+    2,
+    true
+  ).state;
+  orch.state = saveFloorCheckpoint(orch.state, 2, 0);
+
+  orch.state = mergeBrainPayload(
+    orch.state,
+    parseBrainProseOutput(
+      [
+        "===【导演便签】===",
+        "卷名：镜湖夜雨",
+        "当前主调：F4 新主调（即将被打回并删楼）。",
+        "===【后台底牌与后手】===",
+        "F4 底牌。",
+        "===【当期台前风向与引子】===",
+        "场域气压：F4 气压。",
+        "1. F4 切口｜适用时机：追问",
+      ].join("\n")
+    )!,
+    4,
+    false
+  ).state;
+  orch.state = saveFloorCheckpoint(orch.state, 4, 0);
+
+  // Case 1a: Manual abort on same floor F4 restores fallbackMacro cleanly
+  const manualAbortReplan = orch.rejectAndReplan("先换方向");
+  await new Promise((r) => setTimeout(r, 15));
+  orch.abortActiveTask();
+  await manualAbortReplan;
+  assert.equal(orch.state.macro.directorPitch, "F4 新主调（即将被打回并删楼）。", "Same-floor manual abort must restore fallbackMacro");
+
+  // Case 1b: Delete F3/F4 while rejectAndReplan is in flight -> F2 checkpoint must NOT be clobbered by F4 fallbackMacro
+  const delReplan = orch.rejectAndReplan("再打回");
+  await new Promise((r) => setTimeout(r, 15));
+  chatLog.splice(3, 2); // delete F3 and F4 back to F2
+  await evs.get("message_deleted")?.();
+  const delOk = await delReplan;
+  assert.equal(delOk, false);
+  assert.equal(orch.state.macro.directorPitch, "F2 旧主调（应保留在回滚点）。", "Rolled-back F2 macro must NOT be overwritten by deleted F4 fallbackMacro");
+  assert.equal(orch.state.macro.lastBrainFloor, 2);
+
+  // 2) fetchModelsFor uses "test" controller: doesn't clear concurrent "brain" busyKind AND obeys abortActiveTask()
+  let modelsAborted = false;
+  const dualOrch = new NdeV5Orchestrator({
+    topWindow: {} as Window,
+    getSTContext: () => ({
+      chatId: "v522_dual_69",
+      name1: "玩家",
+      name2: "沈知微",
+      chat: chatLog,
+      chatMetadata: {},
+    }),
+    fetchImpl: ((url: unknown, init?: RequestInit) => {
+      const u = String(url);
+      if (u.includes("/models")) {
+        if (modelsAborted === false && u.includes("fast_models=1")) {
+          return Promise.resolve(
+            new Response(JSON.stringify({ data: [{ id: "m-1" }] }), {
+              status: 200,
+              headers: { "Content-Type": "application/json" },
+            })
+          );
+        }
+        return new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener("abort", () => {
+            modelsAborted = true;
+            reject(new DOMException("Aborted", "AbortError"));
+          });
+        });
+      }
+      return new Promise<Response>((_resolve, reject) => {
+        init?.signal?.addEventListener("abort", () => reject(new DOMException("Aborted", "AbortError")));
+      });
+    }) as typeof fetch,
+  });
+  dualOrch.loadStateFromChat();
+  dualOrch.apiSettings.brain.provider = "openai";
+  dualOrch.apiSettings.brain.baseUrl = "https://mock.local/v1";
+  dualOrch.apiSettings.brain.apiKey = "sk-test";
+  dualOrch.apiSettings.brain.model = "brain-model";
+  dualOrch.apiSettings.brain.antiRefusalMode = "off";
+  dualOrch.apiSettings.sync.provider = "openai";
+  dualOrch.apiSettings.sync.baseUrl = "https://mock.local/v1?fast_models=1";
+  dualOrch.apiSettings.sync.apiKey = "sk-test";
+  dualOrch.apiSettings.sync.model = "sync-model";
+
+  const bp = dualOrch.runBrain("brain_init", true);
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(dualOrch.busyKind, "brain");
+  await dualOrch.fetchModelsFor("sync");
+  assert.equal(dualOrch.busyKind, "brain", "Completing fetchModelsFor must NOT wipe concurrent brain busyKind");
+  dualOrch.abortActiveTask();
+  await bp;
+  assert.equal(dualOrch.busyKind, "");
+
+  // Aborting standalone fetchModelsFor cancels HTTP signal immediately
+  dualOrch.apiSettings.brain.baseUrl = "https://mock.local/v1";
+  const fp = dualOrch.fetchModelsFor("brain");
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(dualOrch.busyKind, "test");
+  dualOrch.abortActiveTask();
+  await fp;
+  assert.equal(modelsAborted, true, "abortActiveTask must abort in-flight fetchAvailableModels signal");
+  assert.equal(dualOrch.busyKind, "");
+
+  // 3) Pre-harvest controller lock & abort: concurrent runBrain calls + abort during async worldbook read
+  let wbStarted = false;
+  let releaseWb: (() => void) | null = null;
+  let llmFetchesDuringHarvest = 0;
+  const harvestOrch = new NdeV5Orchestrator({
+    topWindow: {} as Window,
+    getSTContext: () => ({
+      chatId: "v522_harvest_guard_69",
+      name1: "玩家",
+      name2: "沈知微",
+      chat: chatLog,
+      chatMetadata: {},
+    }),
+    getCharWorldbookNames: () => ({ primary: "slow_wb", additional: [] }),
+    getWorldbook: () =>
+      new Promise((resolve) => {
+        wbStarted = true;
+        releaseWb = () => resolve([]);
+      }),
+    fetchImpl: (async () => {
+      llmFetchesDuringHarvest += 1;
+      return new Response(JSON.stringify({ choices: [{ message: { content: "x" } }] }), { status: 200 });
+    }) as typeof fetch,
+  });
+  harvestOrch.loadStateFromChat();
+  harvestOrch.apiSettings.brain.provider = "openai";
+  harvestOrch.apiSettings.brain.baseUrl = "https://mock.local/v1";
+  harvestOrch.apiSettings.brain.apiKey = "sk-test";
+  harvestOrch.apiSettings.brain.model = "brain-model";
+
+  const firstRun = harvestOrch.runBrain("brain_init", true);
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(wbStarted, true);
+  assert.equal(harvestOrch.busyKind, "brain", "busyKind must already be active during async harvest");
+  // Second concurrent runBrain during harvest must be rejected by re-entrancy guard
+  const dupRunOk = await harvestOrch.runBrain("brain_init", true);
+  assert.equal(dupRunOk, false, "Duplicate runBrain during async harvest must be skipped");
+  // Abort while still awaiting getWorldbook -> must cancel BEFORE any LLM fetch runs!
+  harvestOrch.abortActiveTask();
+  (releaseWb as (() => void) | null)?.();
+  const firstOk = await firstRun;
+  assert.equal(firstOk, false);
+  assert.equal(llmFetchesDuringHarvest, 0, "Aborting during async harvest must prevent dispatching any LLM HTTP request");
+  assert.equal(harvestOrch.busyKind, "");
+
+  // 4) ST backend fallback (CORS -> /api/backends/chat-completions/generate) rethrows on abort without extra smartFetchWithProxy call
+  let fetchCallsOnLockedSt = 0;
+  const abortCtrl = new AbortController();
+  const stRes = await callLlmApi({
+    profile: {
+      provider: "openai",
+      baseUrl: "https://blocked-cors.test/v1",
+      apiKey: "sk-test",
+      model: "m",
+      temperature: 0.7,
+      maxTokens: 1024,
+      proxyMode: "auto",
+      antiRefusalMode: "off",
+      customHeaders: "",
+    },
+    systemPrompt: "sys",
+    userPrompt: "usr",
+    expectJson: false,
+    signal: abortCtrl.signal,
+    forceHostOrigin: true,
+    fetchImpl: ((url: unknown, init?: RequestInit) => {
+      const u = String(url);
+      if (u.includes("/api/backends/chat-completions/generate")) {
+        fetchCallsOnLockedSt += 1;
+        return new Promise<Response>((_resolve, reject) => {
+          setTimeout(() => abortCtrl.abort(), 5);
+          init?.signal?.addEventListener("abort", () => {
+            reject(new DOMException("Aborted", "AbortError"));
+          });
+        });
+      }
+      if (u.startsWith("https://blocked-cors.test")) {
+        return Promise.reject(new TypeError("Failed to fetch"));
+      }
+      if (u.includes("/proxy/")) {
+        return Promise.resolve(new Response("Not found", { status: 404 }));
+      }
+      fetchCallsOnLockedSt += 1;
+      return Promise.reject(new Error("Should not fall through after AbortError"));
+    }) as typeof fetch,
+  });
+  assert.equal(stRes.aborted, true, "Aborting inside ST backend fallback must return aborted result directly");
+  assert.equal(fetchCallsOnLockedSt, 1, "Aborted ST backend fetch must NOT fall through to an extra proxy fetch");
+
+  // 5) Early-return emit ordering: bypass in runBrain and circuit-breaker in runMicroSync must emit AFTER busyKind resets to ""
+  const bypassOrch = new NdeV5Orchestrator({
+    topWindow: {} as Window,
+    getSTContext: () => ({
+      chatId: "v522_early_emit_69",
+      name1: "玩家",
+      name2: "Assistant",
+      chat: [
+        { is_user: true, mes: "测试一下今天天气怎么样" },
+        { is_user: false, mes: "今天天气不错。" },
+      ],
+      chatMetadata: {},
+    }),
+  });
+  bypassOrch.loadStateFromChat();
+  const seenBrainBusy: string[] = [];
+  bypassOrch.subscribe(() => seenBrainBusy.push(bypassOrch.busyKind));
+  const bypassOk = await bypassOrch.runBrain("brain_init", false);
+  assert.equal(bypassOk, false);
+  assert.equal(seenBrainBusy[seenBrainBusy.length - 1], "", "Final UI emit after runBrain bypass early-return must observe busyKind === ''");
+
+  const cbMeta: Record<string, unknown> = {};
+  const cbOrch = new NdeV5Orchestrator({
+    topWindow: {} as Window,
+    getSTContext: () => ({
+      chatId: "v522_cb_emit_69",
+      name1: "玩家",
+      name2: "沈知微",
+      chat: [
+        { is_user: false, mes: "开场白" },
+        { is_user: true, mes: "继续" },
+        { is_user: false, mes: "雨打湖面，舟影渐远。", swipe_id: 0 },
+      ],
+      chatMetadata: cbMeta,
+    }),
+  });
+  cbOrch.loadStateFromChat();
+  cbOrch.state = mergeBrainPayload(
+    cbOrch.state,
+    parseBrainProseOutput("===【导演便签】===\n卷名：镜湖夜雨\n===【后台底牌与后手】===\n底牌。\n===【当期台前风向与引子】===\n1. 切口｜适用时机：对坐")!,
+    1,
+    true
+  ).state;
+  cbOrch.apiSettings.maxCallsPerMinute = 1;
+  cbOrch.state.usage.recentCallTimestamps = [Date.now()];
+  const seenSyncBusy: string[] = [];
+  cbOrch.subscribe(() => seenSyncBusy.push(cbOrch.busyKind));
+  const cbSyncOk = await cbOrch.runMicroSync(false);
+  assert.equal(cbSyncOk, false);
+  assert.equal(seenSyncBusy[seenSyncBusy.length - 1], "", "Final UI emit after runMicroSync circuit-breaker early-return must observe busyKind === ''");
+
+  // 6) rejectAndReplan forward-chat recovery: advancing to F6 while F4 replan fails/aborts must still restore F4 fallbackMacro
+  const fwdMeta: Record<string, unknown> = {};
+  const fwdChat: Array<{ is_user: boolean; mes: string; swipe_id?: number }> = [
+    { is_user: false, mes: "开场白" },
+    { is_user: true, mes: "问讯" },
+    { is_user: false, mes: "F2 正文。", swipe_id: 0 },
+  ];
+  const fwdOrch = new NdeV5Orchestrator({
+    topWindow: {} as Window,
+    getSTContext: () => ({
+      chatId: "v522_fwd_replan_69",
+      name1: "玩家",
+      name2: "沈知微",
+      chat: fwdChat,
+      chatMetadata: fwdMeta,
+    }),
+    fetchImpl: ((_u: unknown, init?: RequestInit) =>
+      new Promise<Response>((_res, rej) => {
+        init?.signal?.addEventListener("abort", () => rej(new DOMException("Aborted", "AbortError")));
+      })) as typeof fetch,
+  });
+  fwdOrch.loadStateFromChat();
+  fwdOrch.apiSettings.brain = { ...orch.apiSettings.brain };
+  fwdOrch.state = mergeBrainPayload(
+    fwdOrch.state,
+    parseBrainProseOutput("===【导演便签】===\n卷名：镜湖夜雨\n当前主调：F2 完整棋盘。\n===【后台底牌与后手】===\nF2 底牌。\n===【当期台前风向与引子】===\n1. F2 切口｜适用时机：对坐")!,
+    2,
+    true
+  ).state;
+  const fwdReplan = fwdOrch.rejectAndReplan("换个味道");
+  await new Promise((r) => setTimeout(r, 15));
+  // User chats forward to F4 while replan is still running, then stops/fails
+  fwdChat.push({ is_user: true, mes: "继续聊" }, { is_user: false, mes: "F4 续聊正文。", swipe_id: 0 });
+  fwdOrch.abortActiveTask();
+  await fwdReplan;
+  assert.equal(fwdOrch.state.macro.directorPitch, "F2 完整棋盘。", "Forward chat during failed/aborted rejectAndReplan must still restore fallbackMacro instead of wiping the board");
+});
+
+
 
