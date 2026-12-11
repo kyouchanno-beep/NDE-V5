@@ -151,6 +151,8 @@ export interface RejectedDraftRecord {
 export interface ImprovSeedItem {
   floor: number;
   detail: string;
+  digested?: boolean;
+  digestedAtFloor?: number;
 }
 
 export type AmbientTraceStatus = "pending" | "staged" | "landed" | "promoted";
@@ -259,9 +261,10 @@ export interface MicroLedger {
   topicShiftStreak: number;
   lastPartnerWakeDecision: PartnerWakeSignal;
   lastPartnerWakeReason: string;
-  /** Partner's @D0 routing for the next turn: keep blank, pick exact spark ID, or auto. */
+  /** Partner's @D0 routing for the next turn: keep blank, pick exact spark ID(s), or auto. */
   nextD0Action: D0ActionMode;
   nextD0PickId: string;
+  nextD0PickIds?: string[];
   nextD0Reason: string;
   /** Deterministic render signature of active EJS worldbook controllers (pierces cooldown on stage/route switch). */
   lastControllerRenderSig?: string;
@@ -322,6 +325,10 @@ export interface WritersRoomMessage {
     id: string;
     text: string;
     adopted?: boolean;
+    /** ID of the directive created when this proposal was adopted (removed when un-adopted). */
+    adoptedDirectiveId?: string;
+    /** Exact IDs of prior directives that were disabled when this proposal was adopted (re-enabled when un-adopted). */
+    disabledDirectiveIds?: string[];
     /** Optional 1-based indices of currently enabled directives that adopting this proposal supersedes. */
     replacesDirectiveIndices?: number[];
     /** Exact directive IDs captured when the Writers' Room reply arrived (prevents index drift). */
@@ -367,7 +374,7 @@ export interface WorldbookEntryLike {
   recursion?: { prevent_incoming?: boolean; prevent_outgoing?: boolean };
   excludeRecursion?: boolean;
   preventRecursion?: boolean;
-  __ndeBookSource?: "char" | "chat" | "global";
+  __ndeBookSource?: "char" | "extra" | "chat" | "global";
   __ndeDynamicController?: boolean;
 }
 
@@ -380,6 +387,23 @@ export interface HarvestBudgetAllocation {
   recentTurnLimit: number;
   assistantProseChars: number;
   userProseChars: number;
+}
+
+export interface DetectedChatTag {
+  /** Custom XML/HTML tag name as first detected in chat messages (e.g. "battle_judge", "recall", "supplement"). */
+  tag: string;
+  /** Number of tag blocks detected across scanned chat messages. */
+  count: number;
+  /** Total character volume occupied by this tag across scanned messages. */
+  totalChars: number;
+  /** Estimated token volume (~totalChars / 1.45). */
+  estTokens: number;
+  /** Roles ("user" | "assistant") in whose messages this tag appeared. */
+  roles: Array<"user" | "assistant">;
+  /** Short 1-line preview of inner content so user can identify what the tag contains. */
+  samplePreview: string;
+  /** True when already covered by built-in DEFAULT_STRIP_TAGS. */
+  isBuiltinStripped: boolean;
 }
 
 export interface ContextTokenSnapshot {
@@ -398,6 +422,7 @@ export interface ContextTokenSnapshot {
   memorySources: string[];
   charCardChars: number;
   frameworkChars: number;
+  detectedTags?: DetectedChatTag[];
 }
 
 export interface HarvestedContext {
@@ -441,6 +466,8 @@ export interface HarvestedContext {
   budgets?: HarvestBudgetAllocation;
   /** Measured breakdown of harvested context chars/tokens for the settings token occupancy meter. */
   tokenSnapshot?: ContextTokenSnapshot;
+  /** Auto-detected custom XML block tags present in recent chat messages. */
+  detectedTags?: DetectedChatTag[];
   mvuSnapshot: string;
   /** Chat floor index where MVU variables were harvested (null when from chatMetadata/local fallback). */
   mvuSourceFloor?: number | null;
@@ -486,6 +513,7 @@ export interface SyncCheckResult {
   brief_for_brain?: string;
   d0_action?: D0ActionMode;
   d0_pick_id?: string;
+  d0_pick_ids?: string[];
   d0_reason?: string;
   /** Lightweight ambient-trace lifecycle signal: hold / fit / landed / engaged. */
   trace_signal?: AmbientTraceSignal;

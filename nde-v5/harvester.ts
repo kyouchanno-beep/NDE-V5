@@ -1,5 +1,6 @@
 import type {
   ContextTokenSnapshot,
+  DetectedChatTag,
   HarvestBudgetAllocation,
   HarvestedContext,
   HarvestedTurn,
@@ -7,7 +8,7 @@ import type {
 } from "./types";
 import { stripResidualEjsTags } from "./ejs-controller";
 
-export type { HarvestBudgetAllocation, WorldbookEntryLike };
+export type { DetectedChatTag, HarvestBudgetAllocation, WorldbookEntryLike };
 
 export interface RawChatMessage {
   mes?: string;
@@ -103,7 +104,7 @@ export function hashSimple(str: string): string {
 
 export function extractSummaryFromMessage(mes: string): string {
   if (!mes) return "";
-  const m = String(mes).match(/<summary\b[^>]*>([\s\S]*?)<\/summary>/i);
+  const m = String(mes).match(/<(?:summary|wave_summary)\b[^>]*>([\s\S]*?)<\/(?:summary|wave_summary)>/i);
   return m && m[1] ? m[1].trim() : "";
 }
 
@@ -124,7 +125,7 @@ export function parseTagList(raw?: string): string[] {
   );
 }
 
-const DEFAULT_STRIP_TAGS = [
+export const DEFAULT_STRIP_TAGS = [
   "think_nya",
   "think",
   "thinking",
@@ -153,8 +154,147 @@ const DEFAULT_STRIP_TAGS = [
   "table",
 ];
 
+const STANDARD_HTML_IGNORE_TAGS = new Set([
+  "div", "span", "p", "br", "hr", "b", "i", "u", "s", "strong", "em", "a", "img",
+  "ul", "ol", "li", "dl", "dt", "dd", "h1", "h2", "h3", "h4", "h5", "h6",
+  "blockquote", "pre", "code", "font", "center", "section", "aside", "article",
+  "header", "footer", "nav", "main", "figure", "figcaption", "sup", "sub",
+  "small", "mark", "del", "ins", "ruby", "rt", "rp", "kbd", "samp", "var",
+  "q", "cite", "abbr", "time", "progress", "meter", "svg", "path", "circle",
+  "rect", "line", "polyline", "polygon", "g", "defs", "lineargradient", "stop",
+  "canvas", "audio", "video", "source", "iframe", "thead", "tbody", "tfoot",
+  "tr", "td", "th", "caption", "colgroup", "col", "statusplaceholderimpl",
+]);
+
 function escapeRegexLiteral(s: string): string {
   return s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+/**
+ * Scans recent chat messages (both user and assistant) for paired custom XML/HTML tags
+ * (`<tag>...</tag>`), reporting occurrence count, character/token footprint, message roles,
+ * a short 1-line content preview, and whether the tag is already covered by `DEFAULT_STRIP_TAGS`.
+ */
+export function detectChatXmlTags(
+  chat: RawChatMessage[],
+  opts: { customProseTags?: string[]; maxMessages?: number } = {}
+): DetectedChatTag[] {
+  if (!Array.isArray(chat) || chat.length === 0) return [];
+  const maxMsgs = Math.max(4, opts.maxMessages ?? 24);
+  const startIdx = Math.max(0, chat.length - maxMsgs);
+  const proseTagSet = new Set(
+    ["game", ...(opts.customProseTags || [])]
+      .map((s) => String(s || "").trim().toLowerCase())
+      .filter(Boolean)
+  );
+  const builtinSet = new Set(DEFAULT_STRIP_TAGS.map((s) => s.toLowerCase()));
+
+  const acc = new Map<
+    string,
+    {
+      tag: string;
+      count: number;
+      totalChars: number;
+      roles: Set<"user" | "assistant">;
+      samplePreview: string;
+      isBuiltinStripped: boolean;
+    }
+  >();
+
+  for (let i = startIdx; i < chat.length; i++) {
+    const m = chat[i];
+    if (!m || m.is_system || !m.mes) continue;
+    const role: "user" | "assistant" = m.is_user ? "user" : "assistant";
+    const text = String(m.mes).replace(/<!--[\s\S]*?-->/g, "");
+    if (!text.includes("<") || !text.includes("</")) continue;
+
+    const closingNames = new Map<string, string>();
+    const closeRe = /<\/([a-zA-Z_][\w-]{0,31})\s*>/g;
+    let cm: RegExpExecArray | null;
+    while ((cm = closeRe.exec(text)) !== null) {
+      const rawName = cm[1];
+      const lower = rawName.toLowerCase();
+      if (STANDARD_HTML_IGNORE_TAGS.has(lower) || proseTagSet.has(lower)) continue;
+      if (!closingNames.has(lower)) {
+        closingNames.set(lower, rawName);
+      }
+    }
+
+    for (const [lower, rawName] of closingNames.entries()) {
+      const blockRe = new RegExp(
+        `<${escapeRegexLiteral(rawName)}\\b[^>]*>([\\s\\S]*?)<\\/${escapeRegexLiteral(rawName)}\\s*>`,
+        "gi"
+      );
+      let bm: RegExpExecArray | null;
+      while ((bm = blockRe.exec(text)) !== null) {
+        const fullMatch = bm[0];
+        const inner = (bm[1] || "").trim();
+        let entry = acc.get(lower);
+        if (!entry) {
+          entry = {
+            tag: rawName,
+            count: 0,
+            totalChars: 0,
+            roles: new Set(),
+            samplePreview: "",
+            isBuiltinStripped: builtinSet.has(lower),
+          };
+          acc.set(lower, entry);
+        }
+        entry.count += 1;
+        entry.totalChars += fullMatch.length;
+        entry.roles.add(role);
+        if (!entry.samplePreview && inner) {
+          const cleanSample = inner
+            .replace(/<[^>]+>/g, " ")
+            .replace(/\s+/g, " ")
+            .trim();
+          if (cleanSample) {
+            entry.samplePreview =
+              cleanSample.length > 68 ? `${cleanSample.slice(0, 68)}…` : cleanSample;
+          }
+        }
+      }
+    }
+  }
+
+  const out: DetectedChatTag[] = Array.from(acc.values()).map((e) => ({
+    tag: e.tag,
+    count: e.count,
+    totalChars: e.totalChars,
+    estTokens: Math.max(1, Math.round(e.totalChars / 1.45)),
+    roles: Array.from(e.roles),
+    samplePreview: e.samplePreview,
+    isBuiltinStripped: e.isBuiltinStripped,
+  }));
+
+  out.sort((a, b) => {
+    if (a.isBuiltinStripped !== b.isBuiltinStripped) {
+      return a.isBuiltinStripped ? 1 : -1;
+    }
+    return b.totalChars - a.totalChars;
+  });
+
+  return out;
+}
+
+/**
+ * Strips HTML comments and `DEFAULT_STRIP_TAGS` + user `stripTags` from user messages
+ * (e.g. when external RAG/memory plugins inject `<recall>` or `<supplement>` into user turns).
+ */
+export function stripNoiseTagsFromUserText(mes: string, stripTags?: string[]): string {
+  if (!mes) return "";
+  let t = String(mes);
+  t = t.replace(/<!--[\s\S]*?-->/g, "").replace(/<StatusPlaceHolderImpl\s*\/?>/gi, "");
+  const allStripTags = Array.from(
+    new Set([...DEFAULT_STRIP_TAGS, ...(stripTags || [])].filter((s) => /^[a-zA-Z_][\w-]{0,31}$/.test(s)))
+  );
+  if (allStripTags.length > 0) {
+    const alt = allStripTags.map(escapeRegexLiteral).join("|");
+    const blockRe = new RegExp(`<(${alt})\\b[^>]*>[\\s\\S]*?<\\/\\1>`, "gi");
+    t = t.replace(blockRe, "");
+  }
+  return t.replace(/\n{3,}/g, "\n\n").trim();
 }
 
 export function extractGameProse(mes: string, opts: ProseExtractOptions = {}): string {
@@ -164,15 +304,16 @@ export function extractGameProse(mes: string, opts: ProseExtractOptions = {}): s
     new Set([...(opts.proseTags || []), "game"].filter((s) => /^[a-zA-Z_][\w-]{0,31}$/.test(s)))
   );
 
+  let t = raw;
   for (const tag of proseTagCandidates) {
     const re = new RegExp(`<${escapeRegexLiteral(tag)}\\b[^>]*>([\\s\\S]*?)<\\/${escapeRegexLiteral(tag)}>`, "i");
     const m = raw.match(re);
     if (m && m[1] && m[1].trim()) {
-      return m[1].replace(/\n{3,}/g, "\n\n").trim();
+      t = m[1];
+      break;
     }
   }
 
-  let t = raw;
   // Strip HTML comments & common UI placeholder tags
   t = t.replace(/<!--[\s\S]*?-->/g, "").replace(/<StatusPlaceHolderImpl\s*\/?>/gi, "");
 
@@ -234,7 +375,7 @@ const WORLDBOOK_ACU_CONTENT_RE =
   /(?:TavernDB-ACU-|ACU-CustomExport|<!--\s*ACU|【重要角色表】[\s\S]{0,80}\|.*\||自动剧情总结生成)/i;
 
 const GLOBAL_WB_HARD_TITLE_RE =
-  /^(?:[\d_.\-#、·:：\s]+|(?:[【\[（(][^】\]）)]+[】\]）)]\s*))*(?:破甲|越狱|防抢话|思维链|输出格式|格式要求|字数要求|系统指令|jailbreak|cot\b|system[\s_-]?prompt)/i;
+  /^(?:[\d_.\-#、·:：\s]+|(?:[【\[（(][^】\]）)]+[】\]）)]\s*))*(?:破甲|越狱|防抢话|思维链|输出格式|格式要求|字数要求|系统指令|行文规范|行文规则|文风要求|扮演须知|状态栏规则|jailbreak|cot\b|system[\s_-]?prompt)/i;
 
 const GLOBAL_WB_HARD_CONTENT_RE =
   /(?:禁止抢话|严禁抢话|不要替\{\{user\}\}|严禁替\{\{user\}\}|严禁替玩家|不要代替用户|输出字数必须|正文不得少于)/i;
@@ -402,14 +543,14 @@ function normalizeWorldbookEntries(entries: WorldbookEntryLike[]): NormalizedWor
     const content = stripResidualEjsTags(stripSillyTavernComments(String(e.content || "")));
     if (!content) continue;
     const title = String(e.name || e.comment || "未命名词条").trim();
-    if (!isDynamicController && WORLDBOOK_NOISE_TITLE_RE.test(title)) continue;
-    if (WORLDBOOK_ACU_CONTENT_RE.test(content)) continue;
-    if (e.__ndeBookSource === "global") {
-      if (
-        GLOBAL_WB_HARD_TITLE_RE.test(title) ||
-        PRESET_PROMPT_BLOB_RE.test(content) ||
-        GLOBAL_WB_HARD_CONTENT_RE.test(content)
-      ) {
+    if (WORLDBOOK_NOISE_TITLE_RE.test(title) || GLOBAL_WB_HARD_TITLE_RE.test(title)) continue;
+    if (WORLDBOOK_ACU_CONTENT_RE.test(content) || PRESET_PROMPT_BLOB_RE.test(content)) continue;
+    if (
+      e.__ndeBookSource === "global" ||
+      e.__ndeBookSource === "extra" ||
+      e.__ndeBookSource === "chat"
+    ) {
+      if (GLOBAL_WB_HARD_CONTENT_RE.test(content)) {
         continue;
       }
     }
@@ -429,7 +570,14 @@ function normalizeWorldbookEntries(entries: WorldbookEntryLike[]): NormalizedWor
           ? e.key
           : [];
     const keys = rawKeys.map((k) => String(k || "").trim()).filter(Boolean);
-    const sourceRank = e.__ndeBookSource === "global" ? 2 : e.__ndeBookSource === "chat" ? 1 : 0;
+    const sourceRank =
+      e.__ndeBookSource === "global"
+        ? 2
+        : e.__ndeBookSource === "extra"
+          ? 1.5
+          : e.__ndeBookSource === "chat"
+            ? 1
+            : 0;
     const preventIncoming = Boolean(e.recursion?.prevent_incoming || e.excludeRecursion);
     const preventOutgoing = Boolean(e.recursion?.prevent_outgoing || e.preventRecursion);
     out.push({
@@ -487,7 +635,7 @@ export function selectActiveWorldbookLore(
       matched.push({ item, matchTier: -1 });
       continue;
     }
-    const minKeyLen = item.sourceRank === 2 ? 2 : 1;
+    const minKeyLen = item.sourceRank >= 1.5 ? 2 : 1;
     const directKeywordHit =
       item.keys.length > 0 &&
       Boolean(scanRaw) &&
@@ -495,7 +643,7 @@ export function selectActiveWorldbookLore(
     const directiveQueryHit =
       Boolean(queryLower) && matchesWorldbookQuery(item, queryRaw, queryLower);
     const charBioKeywordHit =
-      item.sourceRank < 2 &&
+      item.sourceRank <= 1 &&
       item.keys.length > 0 &&
       Boolean(bioRaw) &&
       item.keys.some((k) => matchesWorldbookKey(k, bioRaw, bioLower, 2));
@@ -792,12 +940,12 @@ export function selectWritersRoomWorldbookFunnel(
     // Global constant books stay in Tier 3 catalog unless explicitly triggered by story text or user query
     let hitStory = item.isConstant && item.sourceRank < 2;
     if (!hitStory && recentRaw && item.keys.length > 0) {
-      const minKeyLen = item.sourceRank === 2 ? 2 : 1;
+      const minKeyLen = item.sourceRank >= 1.5 ? 2 : 1;
       hitStory = item.keys.some((k) => matchesWorldbookKey(k, recentRaw, recentLower, minKeyLen));
     }
     if (hitStory) {
       tier2.push(item);
-    } else if (item.sourceRank < 2 && bioRaw && item.keys.length > 0 && item.keys.some((k) => matchesWorldbookKey(k, bioRaw, bioLower, 2))) {
+    } else if (item.sourceRank <= 1 && bioRaw && item.keys.length > 0 && item.keys.some((k) => matchesWorldbookKey(k, bioRaw, bioLower, 2))) {
       tier2CharBio.push(item);
     } else {
       tier3.push(item);
@@ -1350,18 +1498,18 @@ export function harvestContext(input: HarvestInput): HarvestedContext {
   const charHash = hashSimple(charName);
   const chatBindingKey = `${chatId}::${charHash}`;
 
-  let latestUserText = "";
-  for (let i = lastFloor; i >= 0; i--) {
-    if (chat[i]?.is_user) {
-      latestUserText = String(chat[i].mes || "").trim();
-      break;
-    }
-  }
-
   const proseOpts: ProseExtractOptions = {
     proseTags: input.customProseTags,
     stripTags: input.customStripTags,
   };
+  let latestUserText = "";
+  for (let i = lastFloor; i >= 0; i--) {
+    if (chat[i]?.is_user) {
+      latestUserText = stripNoiseTagsFromUserText(String(chat[i].mes || ""), proseOpts.stripTags);
+      break;
+    }
+  }
+
   const limit = Math.max(4, input.recentTurnLimit || budgets.recentTurnLimit);
   const startIdx = Math.max(0, totalFloors - limit);
 
@@ -1372,7 +1520,10 @@ export function harvestContext(input: HarvestInput): HarvestedContext {
     const raw = String(m.mes || "");
     const role: "user" | "assistant" = m.is_user ? "user" : "assistant";
     const summary = role === "assistant" ? extractSummaryFromMessage(raw) : "";
-    const prose = role === "assistant" ? extractGameProse(raw, proseOpts) : raw.trim();
+    const prose =
+      role === "assistant"
+        ? extractGameProse(raw, proseOpts)
+        : stripNoiseTagsFromUserText(raw, proseOpts.stripTags);
     const excerpt =
       role === "assistant"
         ? buildProseFallbackExcerpt(prose, budgets.assistantProseChars)
@@ -1553,6 +1704,10 @@ export function harvestContext(input: HarvestInput): HarvestedContext {
     ...externalMemorySources,
     ...(mvuSnapshot ? ["MVU"] : []),
   ];
+  const detectedTags = detectChatXmlTags(chat, {
+    customProseTags: input.customProseTags,
+    maxMessages: Math.max(16, limit),
+  });
   const tokenSnapshot: ContextTokenSnapshot = {
     chatBindingKey,
     budgetTokens: Math.max(4_000, Math.min(1_000_000, Math.round(input.contextTokenBudget ?? 100_000))),
@@ -1570,6 +1725,7 @@ export function harvestContext(input: HarvestInput): HarvestedContext {
     memorySources: memorySourcesCombined,
     charCardChars: charCardBio.length,
     frameworkChars: Math.min(4_500, promptOverheadChars),
+    detectedTags,
   };
 
   return {
@@ -1602,6 +1758,7 @@ export function harvestContext(input: HarvestInput): HarvestedContext {
     charBioWorldbookScanText,
     budgets,
     tokenSnapshot,
+    detectedTags,
     mvuSnapshot,
     mvuSourceFloor: typeof input.mvuSourceFloor === "number" ? input.mvuSourceFloor : null,
     historicalSummaries,

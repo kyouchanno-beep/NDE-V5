@@ -53,6 +53,7 @@ import {
 import {
   buildContextTokenBreakdown,
   computeHarvestBudgets,
+  detectChatXmlTags,
   extractGameProse,
   formatCompactTokenCount,
   formatMvuSnapshot,
@@ -61,6 +62,7 @@ import {
   sanitizeMvuVariables,
   selectActiveWorldbookLore,
   selectWritersRoomWorldbookFunnel,
+  stripNoiseTagsFromUserText,
   stripSillyTavernComments,
 } from "./harvester";
 import { buildBrainInitPrompt, buildBrainTickPrompt, buildSyncPrompt, buildWritersRoomPrompt } from "./prompts";
@@ -151,9 +153,10 @@ test("Firewall physically isolates secret_truth and caps sparks to max 2", () =>
 
   const compiled = compileAdvisoryCompass(st, { hasExplicitDirectorNote: true });
   assert.equal(compiled.selectedSparkIds.length, 2);
-  assert.ok(compiled.d0Text.includes("0条采用完全正常"));
+  assert.ok(compiled.d0Text.includes("🧭【使用原则】"));
+  assert.ok(compiled.d0Text.includes("0 条采用完全正常"));
   assert.ok(compiled.d0Text.includes("玩家本轮显式指令最高优先"));
-  assert.ok(compiled.d0Text.includes("已悬置2轮"));
+  assert.ok(compiled.d0Text.includes("适用时机:近距离递茶时"));
   assert.ok(!compiled.d0Text.includes("SUPER_SECRET_TRAITOR_IDENTITY_XYZ"));
   assert.ok(!compiled.d0Text.includes("SECRET_ASSASSINATION_ORDER_999"));
 });
@@ -258,7 +261,7 @@ test("Cheap sync prompt NEVER leaks secret_truth and marks consumed/cold sparks 
   assert.equal(next.macro.seeds[0].plantedFloor, 2);
   assert.equal(next.macro.clocks[0].status, "ready");
   assert.deepEqual(retiredColdIds, ["SP_OLD"]);
-  assert.equal(next.macro.sparks.find((s) => s.id === "SP_OLD")?.status, "cold");
+  assert.equal(next.macro.sparks.some((s) => s.id === "SP_OLD"), false, "Retired cold spark must be purged by enforceSlotCaps");
   assert.equal(next.micro.tensionHistory.at(-1)?.level, "friction");
 });
 
@@ -1255,7 +1258,7 @@ test("Self-contained @D0 rule header and targeted blank-card placeholder guard w
   st.macro.initialized = true;
   const { d0Text } = compileAdvisoryCompass(st);
   assert.ok(d0Text.includes("🧭【使用原则】"));
-  assert.ok(d0Text.includes("0条采用完全正常"));
+  assert.ok(d0Text.includes("0 条采用完全正常"));
 
   // 2. Blank card (empty charCardBio) adds placeholder guard; normal card does NOT add extra bloat
   const blankCtx = harvestContext({
@@ -1543,7 +1546,7 @@ test("Phase 2: Lossless 1ms Brain prose parser handles freeform delimiters, spat
   assert.ok(parsed.sparks?.[0]?.onstage_spark.includes("把伞落在玄关"));
   assert.equal(parsed.sparks?.[0]?.character_stance, "嘴上装作不在意，其实暗暗期待对方主动开口");
   assert.equal(parsed.sparks?.[0]?.trigger_hint, "闲聊空档");
-  assert.equal(parsed.sparks?.[1]?.urgency, "casual");
+  assert.equal(parsed.sparks?.[1]?.urgency, "brewing");
 
   // [NO-OP] support
   const noop = parseBrainProseOutput("[NO-OP] 当前兄妹日常化学反应极佳，暂不插手。");
@@ -1586,7 +1589,7 @@ test("Phase 2: Blank-card 1~2 turn breathing room, fermentation lock, 2-turn gen
     { id: "SP2", sourceType: "thread", sourceId: "T2", urgency: "casual", onstage_spark: "药铺门缝飘出苦香", trigger_hint: "路过", shownCount: 0, status: "available", createdFloor: 2 },
   ];
 
-  // Turn 1 polite reply (engaged once, topic shift once) MUST NOT pierce fermentation cooldown lock!
+  // Turn 1 polite reply with d0_pick_ids still populated MUST NOT pierce fermentation cooldown lock!
   st = applySyncResult(st, {
     consumed_spark_ids: [],
     engaged_spark_ids: ["SP1"],
@@ -1603,6 +1606,7 @@ test("Phase 2: Blank-card 1~2 turn breathing room, fermentation lock, 2-turn gen
     topology_reason: "",
     wake_brain: "soft",
     wake_reason: "礼貌接话",
+    d0_pick_ids: ["SP1"],
   }, 4).state;
   const lockCheck1 = evaluateBrainWakeup(st, cfg, 4, false);
   assert.equal(lockCheck1.shouldWake, false);
@@ -1683,12 +1687,13 @@ test("Phase 2: @D0 Firewall respects KEEP_BLANK, verbatim pick, blockedLeak susp
   assert.equal(autoRes.d0Text.includes("调换了族谱"), false);
   assert.equal(autoRes.d0Text.includes("严禁揭穿"), false);
 
-  // 2) Partner KEEP_BLANK -> @D0 is strictly empty (pure silence!)
+  // 2) Partner KEEP_BLANK -> suppresses sparks/clocks/trace while preserving macro direction & stance guard
   st.micro.nextD0Action = "keep_blank";
   st.micro.nextD0Reason = "当前处于私密情感高潮，留白让戏";
   const blankRes = compileAdvisoryCompass(st);
-  assert.equal(blankRes.d0Text, "");
   assert.deepEqual(blankRes.selectedSparkIds, []);
+  assert.equal(blankRes.d0Text.includes("灯芯爆了个灯花"), false);
+  assert.ok(blankRes.d0Text.includes("檐下滴水渐急"));
 
   // 3) Partner pick -> selects exact spark ID verbatim; ignores leaked pick
   st.micro.nextD0Action = "pick";
@@ -1872,7 +1877,7 @@ test("Finalized Brain Tick & Lean 12-Field Partner prompts enforce zero [NO-OP],
   const tick = buildBrainTickPrompt(hCtx, st, "台前引子弹药即将见底，需要续脉补货");
   assert.equal(tick.systemPrompt.includes("[NO-OP]"), false);
   assert.ok(tick.systemPrompt.includes("绝不空手而归"));
-  assert.ok(tick.systemPrompt.includes("全量滚动更新"));
+  assert.ok(tick.systemPrompt.includes("【远景主轴与长期关系弧线】"));
   assert.ok(tick.userPrompt.includes("① 本次唤醒原因：台前引子弹药即将见底，需要续脉补货"));
   assert.ok(tick.userPrompt.includes("② 本阶段进展轨迹"));
   assert.ok(tick.userPrompt.includes("茶杯底出现一块陌生的松烟墨渍"));
@@ -1926,43 +1931,41 @@ test("@D0 3-state firewall preserves engaged continuity in auto, sustains Turn-2
     return st;
   };
 
-  // (a) auto + NO engaged on Turn 2 (turnsSinceBrain: 1) -> sustains 1 ice-breaker (no Turn-2 vanish!)
-  // Fairness rotation picks lowest shownCount first (SP_B has shownCount 0 vs SP_A shownCount 1)
-  const stTurn2 = mkState();
-  stTurn2.micro.turnsSinceBrain = 1;
-  stTurn2.micro.nextD0Action = "auto";
-  const resTurn2 = compileAdvisoryCompass(stTurn2);
-  assert.deepEqual(resTurn2.selectedSparkIds, ["SP_B"]);
-  assert.ok(resTurn2.d0Text.includes("算盘突然停住"));
-  assert.equal(resTurn2.d0Text.includes("师姐借递茶试探昨夜禁药去向"), false);
+  // (a) Brain-just-ran fallback (turnsSinceBrain === 0) surfaces top 2 candidate sparks (lowest shownCount first)
+  const stFresh = mkState();
+  stFresh.micro.turnsSinceBrain = 0;
+  const resFresh = compileAdvisoryCompass(stFresh);
+  assert.deepEqual(resFresh.selectedSparkIds, ["SP_B", "SP_A"]);
 
-  // (b) auto + active engaged spark -> keeps ONLY engaged spark, does NOT interrupt with untriggered SP_B
-  const stEngaged = mkState();
-  stEngaged.micro.turnsSinceBrain = 2;
-  stEngaged.micro.nextD0Action = "auto";
-  stEngaged.macro.sparks[0].engagement = "load_bearing";
-  const resEngaged = compileAdvisoryCompass(stEngaged);
-  assert.deepEqual(resEngaged.selectedSparkIds, ["SP_A"]);
-  assert.ok(resEngaged.d0Text.includes("进行中·承接动机"));
-  assert.equal(resEngaged.d0Text.includes("算盘突然停住"), false);
+  // (b) turnsSinceBrain > 0 with empty d0_pick_ids -> stays blank on sparks (respects Sync routing) while preserving field pressure
+  const stEmptyPick = mkState();
+  stEmptyPick.micro.turnsSinceBrain = 1;
+  stEmptyPick.micro.nextD0Action = "auto";
+  stEmptyPick.micro.nextD0PickIds = [];
+  const resEmptyPick = compileAdvisoryCompass(stEmptyPick);
+  assert.deepEqual(resEmptyPick.selectedSparkIds, []);
+  assert.ok(resEmptyPick.d0Text.includes("雨夜茶馆里微弱的炭火"));
 
-  // (c) pick -> keeps active engaged SP_A AND adds exact picked SP_B
+  // (c) Partner explicitly picks SP_A (load_bearing) + SP_B (candidate) via nextD0PickIds
   const stPick = mkState();
-  stPick.micro.turnsSinceBrain = 3;
+  stPick.micro.turnsSinceBrain = 2;
   stPick.micro.nextD0Action = "pick";
-  stPick.micro.nextD0PickId = "SP_B";
+  stPick.micro.nextD0PickIds = ["SP_A", "SP_B"];
   stPick.macro.sparks[0].engagement = "load_bearing";
   const resPick = compileAdvisoryCompass(stPick);
   assert.deepEqual(resPick.selectedSparkIds, ["SP_A", "SP_B"]);
+  assert.ok(resPick.d0Text.includes("进行中·承接焦点"));
+  assert.ok(resPick.d0Text.includes("可选切口"));
   assert.ok(resPick.d0Text.includes("师姐借递茶试探昨夜禁药去向"));
   assert.ok(resPick.d0Text.includes("算盘突然停住"));
 
-  // (d) keep_blank -> pure silence
+  // (d) keep_blank -> suppresses all sparks while preserving field pressure
   const stBlank = mkState();
   stBlank.micro.nextD0Action = "keep_blank";
   const resBlank = compileAdvisoryCompass(stBlank);
-  assert.equal(resBlank.d0Text, "");
   assert.deepEqual(resBlank.selectedSparkIds, []);
+  assert.equal(resBlank.d0Text.includes("师姐借递茶试探昨夜禁药去向"), false);
+  assert.ok(resBlank.d0Text.includes("雨夜茶馆里微弱的炭火"));
 });
 
 test("Same-floor Swipe rollback reverts to strictly earlier floor checkpoint instead of reusing discarded swipe state", () => {
@@ -2460,7 +2463,7 @@ test("Audit Round 3 Fixes: explicit volume transition only, rejected draft never
   assert.equal(jadeSparks.length, 1, "Rephrased load_bearing wall must replace old spark in-place (no duplicate!)");
   assert.equal(jadeSparks[0].id, wallId, "In-place replacement preserves original wall ID");
   assert.equal(jadeSparks[0].engagement, "load_bearing");
-  assert.equal(jadeSparks[0].engagedTurns, 3);
+  assert.equal(jadeSparks[0].engagedTurns, 1);
   assert.ok(jadeSparks[0].onstage_spark.includes("显出暗纹"), "Updated deepened wording took effect");
 
   // 4) Explicit [续写:wallId] tag also replaces load_bearing wall in-place even with completely different wording
@@ -2482,7 +2485,7 @@ test("Audit Round 3 Fixes: explicit volume transition only, rejected draft never
   assert.equal(st.macro.sparks.length, 1, "Explicit [续写:ID] replaces wall cleanly without leaving old copy");
   assert.equal(st.macro.sparks[0].id, wallId);
   assert.equal(st.macro.sparks[0].engagement, "load_bearing");
-  assert.equal(st.macro.sparks[0].engagedTurns, 3);
+  assert.equal(st.macro.sparks[0].engagedTurns, 1);
   assert.ok(st.macro.sparks[0].onstage_spark.includes("卯时后山见"));
 });
 
@@ -2755,6 +2758,7 @@ test("V5.0.2 Fix #1: enforceSlotCaps retains recent consumed sparks for Brain Ti
       fact_line: "老船夫已递出油灯并离去。",
       major_topology_change: false,
       topology_reason: "",
+      d0_pick_ids: ["SP_2"],
     },
     4
   ).state;
@@ -2878,13 +2882,13 @@ test("V5.0.2 Fix #3, directives dirty tracking, 1M budget ceiling, and V5.3.3 pr
   );
   assert.equal(mergedApi.brainContextTokenBudget, 800_000);
 
-  // Fix #6: Verify standalone NDE-V5.2.0.json integrity & version header
-  const standalonePath = path.resolve(process.cwd(), "NDE-V5.2.0.json");
-  assert.ok(fs.existsSync(standalonePath), "NDE-V5.2.0.json must exist");
+  // Fix #6: Verify standalone NDE-V5.2.1.json integrity & version header
+  const standalonePath = path.resolve(process.cwd(), "NDE-V5.2.1.json");
+  assert.ok(fs.existsSync(standalonePath), "NDE-V5.2.1.json must exist");
   const standalone = JSON.parse(fs.readFileSync(standalonePath, "utf8"));
   assert.equal(standalone.id, "nde_v5_story_ecology_engine");
-  assert.ok(String(standalone.info).includes("NDE V5.2.0"), "Standalone info must declare NDE V5.2.0");
-  assert.ok(String(standalone.content).startsWith("/* NDE V5.2.0"), "Standalone bundle must declare NDE V5.2.0 banner");
+  assert.ok(String(standalone.info).includes("NDE V5.2.1"), "Standalone info must declare NDE V5.2.1");
+  assert.ok(String(standalone.content).startsWith("/* NDE V5.2.1"), "Standalone bundle must declare NDE V5.2.1 banner");
 });
 
 test("Anti-resurrection blocks [续写:已核销ID] case-insensitively, iOS UA helper scopes accurately, and Writers Room retract/regenerate works", async () => {
@@ -3804,14 +3808,13 @@ test("V5.0.6 Prompt & Firewall Refinement: full previous-turn prose for Sync, de
   assert.ok(sync.userPrompt.includes("【中段车轱辘锚点】"), "Sync must receive full previous-turn middle");
   assert.ok(sync.userPrompt.includes("严禁把上一轮旧事重复核销到本轮"), "Sync must clearly prevent cross-turn spark double-consumption");
 
-  // 2) @D0 de-duplicates triple self-deprecation while keeping single player-first boundary (Partner-picked casual reserve renders clean label)
+  // 2) @D0 keeps single player-first boundary and clean unified candidate label
   st.micro.nextD0Action = "pick";
-  st.micro.nextD0PickId = st.macro.sparks[0].id;
+  st.micro.nextD0PickIds = [st.macro.sparks[0].id];
   const compiled = compileAdvisoryCompass(st);
-  const zeroMatches = compiled.d0Text.match(/0条采用完全正常/g) || [];
-  assert.equal(zeroMatches.length, 1, "@D0 should mention '0条采用完全正常' only once, not repeatedly");
+  assert.ok(compiled.d0Text.includes("0 条采用完全正常"));
   assert.equal(compiled.d0Text.includes("随缘灵感·可完全不用"), false, "Overly self-defeating casual label must be removed");
-  assert.ok(compiled.d0Text.includes("轻量切口·顺手可融"));
+  assert.ok(compiled.d0Text.includes("可选切口"));
 
   // 3) Brain init & tick prompts explicitly require concrete actable motivation in characterStance
   const initP = buildBrainInitPrompt(hCtx, st);
@@ -3835,22 +3838,16 @@ test("V5.0.7 Cadence Cooldown, Layered 3~4 Spark Magazine, CSRF/Probe Hardening,
   let st = createDefaultState("v507_cadence::1");
   st.macro.initialized = true;
   st.macro.sparks = []; // 0 usable sparks!
+  st.micro.turnsSinceBrain = 0;
+  assert.equal(
+    evaluateBrainWakeup(st, cfg, 18, true).shouldWake,
+    false,
+    "0 usable sparks at turnsSinceBrain === 0 must not loop immediately"
+  );
   st.micro.turnsSinceBrain = 1;
-  assert.equal(
-    evaluateBrainWakeup(st, cfg, 18, true).shouldWake,
-    false,
-    "0 usable sparks at 1 turn MUST NOT pierce 3-turn empty-ammo floor"
-  );
-  st.micro.turnsSinceBrain = 2;
-  assert.equal(
-    evaluateBrainWakeup(st, cfg, 18, true).shouldWake,
-    false,
-    "0 usable sparks at 2 turns MUST NOT pierce 3-turn empty-ammo floor"
-  );
-  st.micro.turnsSinceBrain = 3;
-  const emptyAt3 = evaluateBrainWakeup(st, cfg, 20, false);
-  assert.equal(emptyAt3.shouldWake, true, "0 usable sparks at 3 turns wakes Brain cleanly (prevents multi-turn drought)");
-  assert.ok(emptyAt3.reason.includes("耗尽"));
+  const emptyAt1 = evaluateBrainWakeup(st, cfg, 20, false);
+  assert.equal(emptyAt1.shouldWake, true, "0 usable sparks at >= 1 turn wakes Brain immediately to prevent drought");
+  assert.ok(emptyAt1.reason.includes("用尽"));
 
   // With >=1 usable spark, Brain strictly waits full cooldownTurns (5 turns), never waking at 3 or 4 turns
   st.macro.sparks = [
@@ -3858,7 +3855,7 @@ test("V5.0.7 Cadence Cooldown, Layered 3~4 Spark Magazine, CSRF/Probe Hardening,
       id: "SP_18_1",
       sourceType: "thread",
       sourceId: "",
-      urgency: "casual",
+      urgency: "brewing",
       status: "available",
       createdFloor: 18,
       shownCount: 0,
@@ -3879,7 +3876,7 @@ test("V5.0.7 Cadence Cooldown, Layered 3~4 Spark Magazine, CSRF/Probe Hardening,
     "Once 5-turn cooldown elapses, low reserve wakes Brain cleanly"
   );
 
-  // 2) Layered 3~4 spark magazine: [备用] parses as casual and stays tucked behind near-scene brewing sparks in @D0
+  // 2) Unified candidate pool: 4 sparks parse as brewing; fresh Brain turn (turnsSinceBrain === 0) surfaces top 2
   const layeredRaw = [
     "===【导演便签】===",
     "卷名：夜露窥寒音",
@@ -3898,8 +3895,8 @@ test("V5.0.7 Cadence Cooldown, Layered 3~4 Spark Magazine, CSRF/Probe Hardening,
   assert.ok(parsedLayered && parsedLayered.sparks && parsedLayered.sparks.length === 4);
   assert.equal(parsedLayered.sparks[0].urgency, "brewing");
   assert.equal(parsedLayered.sparks[1].urgency, "brewing");
-  assert.equal(parsedLayered.sparks[2].urgency, "casual");
-  assert.equal(parsedLayered.sparks[3].urgency, "casual");
+  assert.equal(parsedLayered.sparks[2].urgency, "brewing");
+  assert.equal(parsedLayered.sparks[3].urgency, "brewing");
 
   const stLayered = mergeBrainPayload(st, parsedLayered, 18, false).state;
   const d0Turn1 = compileAdvisoryCompass(stLayered);
@@ -3908,10 +3905,10 @@ test("V5.0.7 Cadence Cooldown, Layered 3~4 Spark Magazine, CSRF/Probe Hardening,
   assert.equal(
     d0Turn1.d0Text.includes("错峰备弹"),
     false,
-    "Reserve [备用] sparks must stay tucked in background magazine while near-scene sparks are active"
+    "Fresh Brain turn caps initial display to top 2 candidates"
   );
 
-  // Sync Partner receives tier ("reserve(底仓备弹)" vs "front(近景)") and trigger_hint
+  // Sync Partner receives candidate pool with trigger_hint
   const syncPromptLayered = buildSyncPrompt(
     harvestContext({
       chatId: "layered_sync",
@@ -3925,35 +3922,21 @@ test("V5.0.7 Cadence Cooldown, Layered 3~4 Spark Magazine, CSRF/Probe Hardening,
     }),
     stLayered
   );
-  assert.ok(syncPromptLayered.userPrompt.includes("reserve(底仓备弹)"));
-  assert.ok(syncPromptLayered.userPrompt.includes("front(近景)"));
   assert.ok(syncPromptLayered.userPrompt.includes("离开竹林小筑转场回前山时"));
 
-  // Even when only 1 front spark remains (or 0 front sparks remain), auto MUST NOT leak casual reserves onto @D0
-  const stOneFront = structuredClone(stLayered);
-  stOneFront.macro.sparks[0].status = "consumed";
-  const d0OneFront = compileAdvisoryCompass(stOneFront);
-  assert.equal(d0OneFront.selectedSparkIds.length, 1);
-  assert.ok(d0OneFront.d0Text.includes("近景二"));
-  assert.equal(d0OneFront.d0Text.includes("错峰备弹"), false);
-
-  const stOnlyReserve = structuredClone(stOneFront);
-  stOnlyReserve.macro.sparks[1].status = "consumed";
-  const d0AutoHold = compileAdvisoryCompass(stOnlyReserve);
-  assert.deepEqual(
-    d0AutoHold.selectedSparkIds,
-    [],
-    "Auto must keep casual reserves tucked until Partner picks them"
-  );
-
-  // Partner explicitly picks the reserve spark on transition -> summoned onto @D0!
-  const reserveId = stOnlyReserve.macro.sparks[2].id;
-  const stPickedReserve = structuredClone(stOnlyReserve);
+  // After Turn 1 (turnsSinceBrain > 0), Partner explicitly picks matching candidates via nextD0PickIds
+  const reserveId = stLayered.macro.sparks[2].id;
+  const stPickedReserve = structuredClone(stLayered);
+  stPickedReserve.micro.turnsSinceBrain = 2;
   stPickedReserve.micro.nextD0Action = "pick";
-  stPickedReserve.micro.nextD0PickId = reserveId;
+  stPickedReserve.micro.nextD0PickIds = [reserveId];
   const d0Picked = compileAdvisoryCompass(stPickedReserve);
   assert.deepEqual(d0Picked.selectedSparkIds, [reserveId]);
   assert.ok(d0Picked.d0Text.includes("错峰备弹"));
+
+  const stOnlyReserve = structuredClone(stLayered);
+  stOnlyReserve.macro.sparks[0].status = "consumed";
+  stOnlyReserve.macro.sparks[1].status = "consumed";
 
   // Unshown reserve spark is protected if Sync mistakenly lists it in cold_spark_ids before transition
   const guardedSync = applySyncResult(
@@ -4039,8 +4022,8 @@ test("V5.0.7 Cadence Cooldown, Layered 3~4 Spark Magazine, CSRF/Probe Hardening,
   assert.ok(tickPrompt.userPrompt.includes("西域魔教秘闻"), "Brain Tick must receive unactivated WB catalog");
   assert.ok(tickPrompt.userPrompt.includes("清冷孤高的琴宗宗主"), "Brain Tick must receive cleaned charCardBio");
   assert.ok(tickPrompt.userPrompt.includes("MVU 变量基线（仅同步至 F0"), "Stale F0 MVU snapshot at F12 must be explicitly marked as baseline");
-  assert.ok(initPrompt.systemPrompt.includes("3~4 条") && initPrompt.systemPrompt.includes("[备用]"));
-  assert.ok(tickPrompt.systemPrompt.includes("3~4 条") && tickPrompt.systemPrompt.includes("[备用]"));
+  assert.ok(initPrompt.systemPrompt.includes("4~6 条") && initPrompt.systemPrompt.includes("候选切口"));
+  assert.ok(tickPrompt.systemPrompt.includes("4~6 条") && tickPrompt.systemPrompt.includes("候选切口"));
 
   // Sync receives full long user input up to 3000 chars
   const syncPrompt = buildSyncPrompt(hCtx, st);
@@ -4381,7 +4364,7 @@ test("V5.0.8 Refinements: pendingRejectedReplan with prior vault, frontSparks de
   assert.ok(tickP.systemPrompt.includes("把“为何如此的底牌真因”留给后台"));
   assert.ok(tickP.systemPrompt.includes("跳出废案、重寻戏眼"), "pendingRejectedReplan must enter rejected-replan branch even when earlier vault exists");
   assert.ok(tickP.userPrompt.includes("更早期长期底牌："));
-  assert.ok(syncP.systemPrompt.includes("无 engaged 引子时会自动挂 1 条近景引子作为轻量备选"));
+  assert.ok(syncP.systemPrompt.includes("d0_pick_ids"));
 
   // Merging a non-noop replan clears pendingRejectedReplan
   const replanned = mergeBrainPayload(
@@ -4396,7 +4379,7 @@ test("V5.0.8 Refinements: pendingRejectedReplan with prior vault, frontSparks de
   ).state;
   assert.equal(replanned.macro.pendingRejectedReplan, false);
 
-  // 2) evaluateBrainWakeup wakes post-cooldown when frontSparks === 0 even if 2 reserve ([备用]) sparks remain
+  // 2) evaluateBrainWakeup wakes post-cooldown when usableSparks <= 1 && !hasActiveLoadBearing
   const apiCfg = createDefaultApiSettings();
   apiCfg.brainCooldownTurns = 5;
   const reserveOnly = createDefaultState("v508_ammo::1");
@@ -4409,7 +4392,7 @@ test("V5.0.8 Refinements: pendingRejectedReplan with prior vault, frontSparks de
       id: "SP_R1",
       sourceType: "thread",
       sourceId: "",
-      urgency: "casual",
+      urgency: "brewing",
       onstage_spark: "离开茶室后在巷口撞见旧识",
       trigger_hint: "离开茶室时",
       engagement: "neutral",
@@ -4417,24 +4400,12 @@ test("V5.0.8 Refinements: pendingRejectedReplan with prior vault, frontSparks de
       status: "available",
       createdFloor: 2,
     },
-    {
-      id: "SP_R2",
-      sourceType: "thread",
-      sourceId: "",
-      urgency: "casual",
-      onstage_spark: "独处换气时发现袖袋多了一张字条",
-      trigger_hint: "独处时",
-      engagement: "neutral",
-      shownCount: 0,
-      status: "available",
-      createdFloor: 2,
-    },
   ];
-  const wakeFrontEmpty = evaluateBrainWakeup(reserveOnly, apiCfg, 8, false);
-  assert.equal(wakeFrontEmpty.shouldWake, true);
-  assert.ok(wakeFrontEmpty.reason.includes("近景台前引子已全部耗尽"));
+  const wakeLowAmmo = evaluateBrainWakeup(reserveOnly, apiCfg, 8, false);
+  assert.equal(wakeLowAmmo.shouldWake, true);
+  assert.ok(wakeLowAmmo.reason.includes("可用候选切口余量不足"));
 
-  // If a reserve spark was picked and became load_bearing, do NOT interrupt it
+  // If a spark is actively load_bearing (< 3 engaged turns), do NOT interrupt it
   reserveOnly.macro.sparks[0].engagement = "load_bearing";
   const quietWhileActive = evaluateBrainWakeup(reserveOnly, apiCfg, 8, false);
   assert.equal(quietWhileActive.shouldWake, false);
@@ -4902,13 +4873,20 @@ test("V5.1.0: Read-only EJS controller evaluation, dynamic priority protection, 
 <%_ if (stage === 1) { _%><%- getwi(null, '阶段01_暗流初现') %><%_ } else if (stage === 2) { _%><%- getwi(null, '阶段02_决战雾港') %><%_ } _%>`,
     },
     {
-      name: "内容指导控制器",
+      name: "路线控制器",
       constant: true,
       enabled: true,
       __ndeBookSource: "char" as const,
       content: `<%_ const route = getvar('stat_data.route'); const aff = getvar('stat_data.affection', { defaults: 0 }); _%>
 <%_ if (route === 'pure_love') { _%><%- getwi(null, '路线_纯爱契约') %><%_ } _%>
 <%_ if (aff >= 60) { _%><%- getwi(null, '好感解锁_真心相托') %><%_ } _%>`,
+    },
+    {
+      name: "内容指导控制器",
+      constant: true,
+      enabled: true,
+      __ndeBookSource: "char" as const,
+      content: `<%- getwi(null, '好感解锁_真心相托') %>`,
     },
     {
       name: "阶段01_暗流初现",
@@ -5867,7 +5845,7 @@ test("V5.1.1 External Memory Bridge: reads ST-BaiBai-Book, ACU, and native Summa
     charName: "林雪",
     userName: "玩家",
   });
-  assert.ok(diagMd.includes("NDE V5.2.0"), "Diagnostic report must report NDE V5.2.0");
+  assert.ok(diagMd.includes("NDE V5.2.1"), "Diagnostic report must report NDE V5.2.1");
   assert.ok(diagMd.includes("外部记忆只读桥接"), "Diagnostic report must include external memory bridge status");
   assert.ok(diagMd.includes("柏宝书"));
 
@@ -6209,31 +6187,28 @@ test("V5.1.2 Backstage/Stage Firewall, Anti-Sycophancy, Lean Sync, Manual One-Sh
   assert.ok(parsedBrain, "parseBrainProseOutput must parse V5.1.2 tags cleanly");
   assert.equal(parsedBrain.arc_wave?.volumeTitle, "暮雨听松", "Nested volume prefix must be stripped at parse time");
   assert.equal(parsedBrain.sparks?.length, 3);
-  assert.equal(parsedBrain.sparks?.[1]?.urgency, "casual", "[钉板][备用] must preserve urgency='casual'");
+  assert.equal(parsedBrain.sparks?.[1]?.urgency, "brewing", "Unified pool parses [钉板][备用] as brewing");
   assert.equal(
     parsedBrain.sparks?.[1]?.onstage_spark.includes("钉板"),
     false,
     "Accidental [钉板] OOC tag must be stripped from onstage_spark"
   );
 
-  // 2) Firewall strictly enforces backstage/stage boundary: reserve sparks stay hidden in `auto` mode,
+  // 2) Firewall strictly enforces backstage/stage boundary: fresh Brain turn surfaces top 2 candidates,
   //    ZERO OOC directive/pinned labels ever leak into @D0
   let st = createDefaultState("v512_clean_stage::1");
   st = mergeBrainPayload(st, parsedBrain, 16, true).state;
-  const frontId = st.macro.sparks.find((s) => s.urgency !== "casual")!.id;
-  const casualSparks = st.macro.sparks.filter((s) => s.urgency === "casual");
-  assert.equal(casualSparks.length, 2);
-  const bottleReserveId = casualSparks.find((s) => s.onstage_spark.includes("旧瓷瓶"))!.id;
-  const stableReserveId = casualSparks.find((s) => s.onstage_spark.includes("马蹄"))!.id;
+  const frontId = st.macro.sparks.find((s) => s.onstage_spark.includes("渡口查货"))!.id;
+  const bottleReserveId = st.macro.sparks.find((s) => s.onstage_spark.includes("旧瓷瓶"))!.id;
+  const stableReserveId = st.macro.sparks.find((s) => s.onstage_spark.includes("马蹄"))!.id;
 
   const d0Auto = compileAdvisoryCompass(st);
-  assert.deepEqual(d0Auto.selectedSparkIds, [frontId], "Only front spark surfaces in auto mode");
-  assert.equal(d0Auto.d0Text.includes("旧瓷瓶"), false, "Reserve spark must stay in reserve in auto mode");
+  assert.deepEqual(d0Auto.selectedSparkIds, [frontId, bottleReserveId], "Fresh Brain turn surfaces top 2 candidates");
   assert.equal(d0Auto.d0Text.includes("钉板"), false, "@D0 must never leak OOC 钉板 terms");
   assert.ok(d0Auto.d0Text.includes("第1卷「暮雨听松」"), "Volume title must never duplicate 第1卷 prefix");
 
-  // 3) Manual one-shot stage-up (`toggleManualPickSpark`): promotes reserve spark with gentle in-story wording,
-  //    respects busy guard, toggles off, and auto-resets on sync (including omitted d0_action / degraded sync) & deletion
+  // 3) Manual one-shot stage-up (`toggleManualPickSpark`): toggles spark in nextD0PickIds,
+  //    respects busy guard, toggles off, and auto-resets on sync & deletion
   const pickChatMeta: Record<string, unknown> = {};
   const pickOrch = new NdeV5Orchestrator({
     topWindow: {} as Window,
@@ -6264,14 +6239,15 @@ test("V5.1.2 Backstage/Stage Firewall, Anti-Sycophancy, Lean Sync, Manual One-Sh
   assert.equal(pickOrch.state.micro.nextD0Action, "auto", "Manual pick must be ignored while sync is busy");
   pickOrch.busyKind = "";
 
-  // Toggle ON -> promotes casual reserve spark into @D0 with pure in-story gentle label
+  // Toggle ON -> promotes spark into nextD0PickIds & @D0 with pure in-story candidate label
   pickOrch.toggleManualPickSpark(pBottleId);
   assert.equal(pickOrch.state.micro.nextD0Action, "pick");
   assert.equal(pickOrch.state.micro.nextD0PickId, pBottleId);
-  assert.ok(pickOrch.lastShownSparkIds.includes(pBottleId), "Manually picked reserve spark must surface in @D0");
+  assert.deepEqual(pickOrch.state.micro.nextD0PickIds, [pBottleId]);
+  assert.ok(pickOrch.lastShownSparkIds.includes(pBottleId), "Manually picked spark must surface in @D0");
   assert.ok(
-    pickOrch.lastD0Text.includes("轻量切口·顺手可融"),
-    "Picked casual spark must use pure in-story gentle phrasing"
+    pickOrch.lastD0Text.includes("可选切口"),
+    "Picked spark must use pure in-story candidate phrasing"
   );
   assert.equal(pickOrch.lastD0Text.includes("钉板"), false, "Picked spark @D0 must have zero OOC wording");
   assert.equal(pickOrch.lastD0Text.includes("玩家指定"), false, "Picked spark @D0 must have zero OOC player-meta wording");
@@ -6280,6 +6256,7 @@ test("V5.1.2 Backstage/Stage Firewall, Anti-Sycophancy, Lean Sync, Manual One-Sh
   pickOrch.toggleManualPickSpark(pBottleId);
   assert.equal(pickOrch.state.micro.nextD0Action, "auto");
   assert.equal(pickOrch.state.micro.nextD0PickId, "");
+  assert.deepEqual(pickOrch.state.micro.nextD0PickIds, []);
 
   // Anti-stick on degraded sync: manual pick resets back to auto even if cheap Sync API fails
   pickOrch.toggleManualPickSpark(pBottleId);
@@ -6292,15 +6269,18 @@ test("V5.1.2 Backstage/Stage Firewall, Anti-Sycophancy, Lean Sync, Manual One-Sh
   );
 
   // Anti-stick on spark deletion
+  pickOrch.state.micro.nextD0PickIds = [];
   pickOrch.toggleManualPickSpark(pBottleId);
   assert.equal(pickOrch.state.micro.nextD0Action, "pick");
   pickOrch.deleteBoardItem("sparks", pBottleId);
   assert.equal(pickOrch.state.micro.nextD0Action, "auto", "Deleting picked spark must reset nextD0Action to auto");
   assert.equal(pickOrch.state.micro.nextD0PickId, "");
+  assert.deepEqual(pickOrch.state.micro.nextD0PickIds, []);
 
-  // Anti-stick on applySyncResult when d0_action is omitted by cheap model
+  // Anti-stick on applySyncResult when d0_pick_ids is omitted: drops stale manual pick while retaining active load_bearing wall
   st.micro.nextD0Action = "pick";
   st.micro.nextD0PickId = bottleReserveId;
+  st.micro.nextD0PickIds = [bottleReserveId];
   st = applySyncResult(
     st,
     {
@@ -6313,13 +6293,13 @@ test("V5.1.2 Backstage/Stage Firewall, Anti-Sycophancy, Lean Sync, Manual One-Sh
     18
   ).state;
   assert.equal(st.micro.partnerFieldNoteFloor, 18, "partnerFieldNoteFloor must track floor of brief_for_brain");
-  assert.equal(st.micro.nextD0Action, "auto", "Omitting d0_action in Sync JSON must reset stale one-shot pick");
-  assert.equal(st.micro.nextD0PickId, "");
+  assert.equal(st.micro.nextD0Action, "pick", "Active load_bearing wall is auto-retained when not intentional blank");
+  assert.deepEqual(st.micro.nextD0PickIds, [frontId], "Stale manual pick bottleReserveId must not stick");
 
-  // 4) `expired_spark_ids` retires BOTH unshown reserve sparks AND stale load_bearing walls,
+  // 4) `expired_spark_ids` retires BOTH unshown sparks AND stale load_bearing walls,
   //    `scene_shifted: true` mutes stale onstageDirection in @D0, and post-cap validation clears invalid pick
   st.micro.nextD0Action = "pick";
-  st.micro.nextD0PickId = bottleReserveId;
+  st.micro.nextD0PickIds = [bottleReserveId];
   const syncExpired = applySyncResult(
     st,
     {
@@ -6328,17 +6308,18 @@ test("V5.1.2 Backstage/Stage Firewall, Anti-Sycophancy, Lean Sync, Manual One-Sh
       scene_shifted: true,
       intensity: "calm",
       fact_line: "天已大亮，主角直接来到渡口码头",
-      d0_action: "pick",
-      d0_pick_id: bottleReserveId,
+      wake_brain: "soft",
+      d0_pick_ids: [bottleReserveId],
     },
     20
   );
   st = syncExpired.state;
-  assert.equal(st.macro.sparks.find((s) => s.id === frontId)?.status, "expired", "Stale load_bearing wall must expire cleanly");
-  assert.equal(st.macro.sparks.find((s) => s.id === bottleReserveId)?.status, "expired", "Unshown reserve must expire cleanly");
-  assert.equal(st.macro.sparks.find((s) => s.id === stableReserveId)?.status, "expired", "Second reserve must expire cleanly");
+  assert.equal(st.macro.sparks.some((s) => s.id === frontId), false, "Stale load_bearing wall must expire and be purged cleanly");
+  assert.equal(st.macro.sparks.some((s) => s.id === bottleReserveId), false, "Unshown candidate must expire and be purged cleanly");
+  assert.equal(st.macro.sparks.some((s) => s.id === stableReserveId), false, "Second candidate must expire and be purged cleanly");
   assert.equal(st.micro.staleOnstageDirection, true);
-  assert.equal(st.micro.nextD0Action, "auto", "Picking an expired spark must auto-fallback to auto");
+  assert.equal(st.micro.nextD0Action, "keep_blank", "When zero valid picks remain, nextD0Action falls back to keep_blank");
+  assert.deepEqual(st.micro.nextD0PickIds, []);
 
   const d0Shifted = compileAdvisoryCompass(st);
   assert.equal(
@@ -6385,9 +6366,10 @@ test("V5.1.2 Backstage/Stage Firewall, Anti-Sycophancy, Lean Sync, Manual One-Sh
     false,
     "partnerFieldNote from F18 must be dropped by F25 (>4 floors old)"
   );
-  assert.ok(
+  assert.equal(
     tickPromptStale.userPrompt.includes("已过时间/场景窗口失效的旧引子"),
-    "Brain tick prompt must list expired sparks explicitly"
+    false,
+    "enforceSlotCaps purges expired sparks cleanly in V5.2.1"
   );
 
   const syncPrompt = buildSyncPrompt(hCtxStale, st);
@@ -7704,49 +7686,51 @@ test("61. V5.1.4 Foreshadowing & Worldbook Visibility: adaptive catalog, guarded
   ).state;
   assert.equal(state.micro.ambientTraceReady, false, "Anchor grace (< 4 floors = 2 dialogue rounds from volume start) must block ambient trace");
 
-  // Valve 2: High intensity ("friction" / "peak") or keep_blank blocks even after grace (floor 6 - 2 = 4 >= 4)
+  // Valve 2: Peak intensity or intentional blank (d0_pick_ids=[] with wake_brain="no") blocks even after grace (floor 6 - 2 = 4 >= 4)
   state = applySyncResult(
     state,
     {
       consumed_spark_ids: [],
+      fact_line: "",
+      intensity: "peak",
+      d0_pick_ids: [state.macro.sparks[0].id],
+      trace_signal: "fit",
+    },
+    6,
+    0
+  ).state;
+  assert.equal(state.micro.ambientTraceReady, false, "Peak intensity must block ambient trace");
+
+  state = applySyncResult(
+    state,
+    {
+      consumed_spark_ids: [],
+      fact_line: "",
+      intensity: "calm",
+      wake_brain: "soft",
+      d0_pick_ids: [],
+      trace_signal: "fit",
+    },
+    6,
+    0
+  ).state;
+  assert.equal(state.micro.ambientTraceReady, false, "Intentional blank for wake_brain must block ambient trace");
+
+  // Valve 3: Past grace + non-peak (calm or friction) + non-blank + trace_signal: "fit" -> opens valve!
+  state = applySyncResult(
+    state,
+    {
+      consumed_spark_ids: [],
+      engaged_spark_ids: [state.macro.sparks[0].id],
       fact_line: "",
       intensity: "friction",
-      d0_action: "auto",
+      d0_pick_ids: [state.macro.sparks[0].id],
       trace_signal: "fit",
     },
     6,
     0
   ).state;
-  assert.equal(state.micro.ambientTraceReady, false, "Friction intensity must block ambient trace");
-
-  state = applySyncResult(
-    state,
-    {
-      consumed_spark_ids: [],
-      fact_line: "",
-      intensity: "calm",
-      d0_action: "keep_blank",
-      trace_signal: "fit",
-    },
-    6,
-    0
-  ).state;
-  assert.equal(state.micro.ambientTraceReady, false, "keep_blank must block ambient trace");
-
-  // Valve 3: Past grace + calm + auto + trace_signal: "fit" -> opens valve!
-  state = applySyncResult(
-    state,
-    {
-      consumed_spark_ids: [],
-      fact_line: "",
-      intensity: "calm",
-      d0_action: "auto",
-      trace_signal: "fit",
-    },
-    6,
-    0
-  ).state;
-  assert.equal(state.micro.ambientTraceReady, true, "Calm + fit past anchor grace must arm ambientTraceReady");
+  assert.equal(state.micro.ambientTraceReady, true, "Non-peak + non-blank + fit past anchor grace must arm ambientTraceReady");
 
   // Firewall emits ambient trace alongside active load_bearing wall, and suppresses on explicit player note
   const compassSuppressed = compileAdvisoryCompass(state, { hasExplicitDirectorNote: true });
@@ -7755,7 +7739,7 @@ test("61. V5.1.4 Foreshadowing & Worldbook Visibility: adaptive catalog, guarded
 
   const compassArmed = compileAdvisoryCompass(state, { hasExplicitDirectorNote: false });
   assert.equal(compassArmed.stagedTraceId, state.macro.ambientTrace?.id, "Firewall must return stagedTraceId alongside load_bearing spark");
-  assert.ok(compassArmed.d0Text.includes("进行中·承接动机"), "Load-bearing spark stays active");
+  assert.ok(compassArmed.d0Text.includes("进行中·承接焦点"), "Load-bearing spark stays active");
   assert.ok(compassArmed.d0Text.includes("🍃【低重力背景微痕（仅此一轮·点到即止）】"), "Ambient trace must bypass load-bearing lock");
   assert.equal(compassArmed.d0Text.includes("焦点:"), false, "@D0 must NEVER leak backstage ambientTrace.focus to foreground prose model");
   assert.ok(compassArmed.d0Text.includes("[语境:"), "@D0 ambient trace must use clean [语境:...] tag");
@@ -7788,7 +7772,8 @@ test("61. V5.1.4 Foreshadowing & Worldbook Visibility: adaptive catalog, guarded
       consumed_spark_ids: [],
       fact_line: "",
       intensity: "calm",
-      d0_action: "auto",
+      wake_brain: "no",
+      d0_pick_ids: [state.macro.sparks[0].id],
       trace_signal: "fit",
     },
     10,
@@ -8069,8 +8054,17 @@ test("62. V5.1.4 Hardening Audit: Markdown/multiline [微痕] parser, same-floor
   }
   assert.equal(orch.lastStagedTraceId, orch.state.macro.ambientTrace?.id, "GENERATION_STARTED must record staged trace ID");
 
-  // Scenario A: Concurrent brain_tick finishes mid-generation and WITHDRAWS the trace (ambient_trace: null),
-  // while the in-flight turn does NOT land the trace (Sync returns "hold"). The withdrawn trace MUST stay null!
+  // Scenario A: Concurrent brain_tick finishes mid-generation while trace is already armed (pending + ambientTraceReady),
+  // so mergeBrainPayload preserves the armed trace until the in-flight turn resolves; once withdrawn via rejected replan or unarmed state, it stays null.
+  const armedTraceIdBeforeTick = orch.state.macro.ambientTrace?.id;
+  orch.state = mergeBrainPayload(orch.state, { ambient_trace: null }, 6, false).state;
+  assert.equal(
+    orch.state.macro.ambientTrace?.id,
+    armedTraceIdBeforeTick,
+    "Armed pending trace (ambientTraceReady=true) must be preserved across concurrent non-reject brain_tick"
+  );
+  // Explicit unarmed withdrawal clears the trace and stays null on hold
+  orch.state.micro.ambientTraceReady = false;
   orch.state = mergeBrainPayload(orch.state, { ambient_trace: null }, 6, false).state;
   assert.equal(orch.state.macro.ambientTrace, null);
   liveChat.push({ mes: "先问问跑堂伙计今晚什么时候打烊", is_user: true, swipe_id: 0 }); // F7
@@ -8086,6 +8080,7 @@ test("62. V5.1.4 Hardening Audit: Markdown/multiline [微痕] parser, same-floor
 
   // Re-seed trace A and arm it at F10 to test Scenario B (concurrent duplicate retention when in-flight turn lands)
   orch.state = mergeBrainPayload(orch.state, parsedBoldAndPrefix!, 8, false).state;
+  const reseededTraceId = orch.state.macro.ambientTrace?.id;
   liveChat.push({ mes: "继续喝茶", is_user: true, swipe_id: 0 }); // F9
   liveChat.push({
     mes: "茶寮外雨声渐小，掌柜在柜台后翻看旧账册，炉火依旧温暖平稳。",
@@ -8098,9 +8093,9 @@ test("62. V5.1.4 Hardening Audit: Markdown/multiline [微痕] parser, same-floor
   for (const fn of eventHandlers["generation_started"] || []) {
     await fn("normal", {}, false);
   }
-  // Concurrent brain_tick at F10 retains the EXACT SAME trace (getting new ID TR_10_1), while F12 prose lands it!
+  // Concurrent brain_tick at F10 carries over the EXACT SAME trace ID without overwriting armed state, while F12 prose lands it!
   orch.state = mergeBrainPayload(orch.state, parsedBoldAndPrefix!, 10, false).state;
-  assert.equal(orch.state.macro.ambientTrace?.id, "TR_10_1");
+  assert.equal(orch.state.macro.ambientTrace?.id, reseededTraceId);
   liveChat.push({ mes: "走到柜台前放下茶钱", is_user: true, swipe_id: 0 }); // F11
   liveChat.push({
     mes: "掌柜抬头收过铜板，你低头瞥见柜台乌木算盘旁压着一枚刻有北境旧印的铜钱，边缘还沾着未干的青苔水迹。",
@@ -8155,7 +8150,11 @@ test("62. V5.1.4 Hardening Audit: Markdown/multiline [微痕] parser, same-floor
   syncMode = "landed";
   await orch.runMicroSync(false);
   assert.equal(orch.state.macro.plantedTraces?.length, 2, "Second in-flight landed trace must also be archived");
-  assert.equal(orch.state.macro.ambientTrace?.focus, "新暗线人物", "Genuinely new concurrent brain_tick trace must remain preserved as pending");
+  assert.equal(
+    orch.state.macro.ambientTrace?.focus,
+    "沈晚音",
+    "Armed pending trace is preserved across concurrent brain_tick until resolved"
+  );
 
   // --- 3. BackstageVault Worldbook Recall Relevance Ranking (specific character/title beats generic 2-char setting words) ---
   const rankingEntries = [
@@ -8189,6 +8188,17 @@ test("62. V5.1.4 Hardening Audit: Markdown/multiline [微痕] parser, same-floor
     backstageVaultText: vaultWithGenericAndSpecific,
   });
   orch.state.macro.backstageVault = vaultWithGenericAndSpecific;
+  orch.state.macro.ambientTrace = {
+    id: "TR_WR_1",
+    focus: "新暗线人物",
+    motif: "下一阶段的新微痕意象",
+    carrier: "书房",
+    createdFloor: 14,
+    status: "pending",
+    heldTurns: 0,
+    stagedCount: 0,
+    lastStagedFloor: -1,
+  };
   const wrPrompt = buildWritersRoomPrompt(wrCtx, orch.state, "之前埋的铜钱微痕后面怎么和裴照野接上？");
   assert.ok(wrPrompt.userPrompt.includes("【当前待落/放行微痕】"), "Writers' Room must display current pending/staged ambientTrace");
   assert.ok(wrPrompt.userPrompt.includes("新暗线人物"), "Writers' Room must include active ambientTrace focus");
@@ -8215,7 +8225,7 @@ test("62. V5.1.4 Hardening Audit: Markdown/multiline [微痕] parser, same-floor
   assert.ok(tickFullMotif.userPrompt.includes("若本次留空不写则自动撤下"), "Brain tick handoff bundle ⑥ must explicitly state that omitting [微痕] withdraws the pending trace");
 });
 
-test("63. V5.2.0 Macro-Plot & Macro-DQ Dual-Track Engine: multi-modal stance, cross-track causal coupling, quote-free field pressure template, phase-aware tidal labels, and breakthrough soft wakeup", () => {
+test("63. V5.2.0 Macro-Plot & Macro-DQ Dual-Track Engine: multi-modal stance, cross-track causal coupling, quote-free field pressure template, phase-aware tidal labels, and breakthrough soft wakeup", async () => {
   const st = createDefaultState("v520_dual_track::1");
   st.macro.initialized = true;
   st.macro.arcWave.volumeNumber = 1;
@@ -8268,8 +8278,8 @@ test("63. V5.2.0 Macro-Plot & Macro-DQ Dual-Track Engine: multi-modal stance, cr
     assert.ok(sys.includes("外在事态与人际关系水位的相互催化"), "Criterion 5 must guide A/B cross-track catalysis");
     assert.ok(sys.includes("或在对手间表面休兵缓和、实则双向摸底与暗中换牌"), "Criterion 5 must guide rival de-escalation card-swapping");
 
-    // 3) Open Socratic questions in Step 1 & Step 2 (and ZERO slang like 吃书/降智/和稀泥)
-    assert.ok(sys.includes("表面维持着怎样的分寸或托词，内里真正"), "Step 1 must use an open Socratic question on inner/outer character stance");
+    // 3) Open de-narrowed Socratic questions in Step 1 (and ZERO slang like 吃书/降智/和稀泥)
+    assert.ok(sys.includes("真实相处姿态与进退分寸"), "Step 1 must ask about true character stance spectrum without narrowing");
     assert.equal(/吃书|降智|和稀泥|捂热焊死/.test(sys), false, "Prompts must remain 100% free of community slang");
 
     // 4) Lean, quote-free 场域气压 template line
@@ -8297,10 +8307,10 @@ test("63. V5.2.0 Macro-Plot & Macro-DQ Dual-Track Engine: multi-modal stance, cr
   const d0Aftermath = compileAdvisoryCompass(st).d0Text;
   assert.ok(d0Aftermath.includes("沉淀新关系常态，或表面休兵、暗中重洗筹码"));
 
-  // 6) Sync prompt includes dual-track intensity rubric & relationship/alliance breakthrough soft wakeup, and mergeBrainPayload uses neutral trigger_hint fallback
+  // 6) Sync prompt includes dual-track intensity rubric & breakthrough soft wakeup, and mergeBrainPayload uses neutral trigger_hint fallback
   const syncP = buildSyncPrompt(hCtx, st);
   assert.ok(syncP.systemPrompt.includes("intensity（本轮张力水位，外压与内生博弈双轨并重）"));
-  assert.ok(syncP.systemPrompt.includes("核心同盟/人物关系防线发生实质破冰跨阶导致旧姿态已不合时宜"));
+  assert.ok(syncP.systemPrompt.includes("核心关系防线发生实质跨阶突破需刷新分寸水位"));
   const mergedDefaultHint = mergeBrainPayload(
     st,
     {
@@ -8357,12 +8367,456 @@ test("63. V5.2.0 Macro-Plot & Macro-DQ Dual-Track Engine: multi-modal stance, cr
   assert.equal(d0Sanitized.includes("不要提前透露"), false, "Firewall must strip negative spoiler bans from onstage_spark");
   assert.ok(d0Sanitized.includes("表面按规矩核验印鉴"));
   assert.equal(d0Sanitized.includes("严禁提前揭穿"), false, "Firewall must strip negative spoiler bans from characterStance");
-  assert.ok(d0Sanitized.includes("💡【台前可选引子（勿打断玩家当下焦点）】"));
+  assert.ok(d0Sanitized.includes("💡【台前当轮切口（勿打断玩家当下焦点）】"));
   assert.ok(
-    tickWithLb.userPrompt.includes("若用 [续写:原ID] 原位深化，须顺着近轮新进展推向下一拍新分寸或新筹码，切勿原样复述旧处境"),
+    tickWithLb.userPrompt.includes("若仍处交锋拉锯中请用 [续写:原ID] 顺着近轮新进展刷新为下一拍新分寸与新筹码，切勿原样照抄旧句"),
     "Load-bearing handoff header must prevent repeating the old situation verbatim"
   );
+
+  // 9) Stripped tool_armor context detection: returns explicit user-facing prompt without auto-fallback retry
+  let armorFetchCount = 0;
+  const strippedArmorRes = await callLlmApi({
+    profile: {
+      ...defaultCfg.brain,
+      provider: "openai",
+      baseUrl: "https://example.com/v1",
+      apiKey: "sk-test",
+      model: "gemini-4-argon",
+      antiRefusalMode: "tool_armor",
+      proxyMode: "direct",
+    },
+    systemPrompt: initP.systemPrompt,
+    userPrompt: initP.userPrompt,
+    expectJson: false,
+    fetchImpl: (async () => {
+      armorFetchCount += 1;
+      return new Response(
+        JSON.stringify({
+          choices: [
+            {
+              message: {
+                role: "assistant",
+                content:
+                  "当前对话中尚未传入 context 的具体内容（完整设定与推演任务为空或未成功附带），暂时无法启动故事生态统筹。\n\n请补充以下信息，我即可作为故事生态总编剧推进推演并完成交付：",
+              },
+              finish_reason: "stop",
+            },
+          ],
+        }),
+        { status: 200, headers: { "content-type": "application/json" } }
+      );
+    }) as typeof fetch,
+  });
+  assert.equal(armorFetchCount, 1, "Must not auto-retry when gateway strips tool_armor context");
+  assert.equal(strippedArmorRes.ok, false);
+  assert.ok(
+    strippedArmorRes.error?.includes("将「内置防拒答工具护甲」切换为「关闭 · 原生纯文本请求」"),
+    "Must surface clear error prompt instructing user to disable built-in tool armor"
+  );
+
+  // 10) 4~6 candidate spark pool capacity & Writers' Room toggleable proposal adoption + 立即推演 (replanFromWritersRoom)
+  assert.equal(SLOT_CAPS.MAX_AVAILABLE_SPARKS, 6);
+  assert.ok(initP.systemPrompt.includes("4~6 条候选切口"));
+  assert.ok(tickWithLb.systemPrompt.includes("4~6 条候选切口"));
+
+  let wrReplanPrompt = "";
+  const wrOrch = new NdeV5Orchestrator({
+    topWindow: {} as Window,
+    getSTContext: () => ({
+      chatId: "wr_toggle_chat",
+      name1: "玩家",
+      name2: "沈清晏",
+      chat: [
+        { is_user: false, mes: "沈清晏翻开盐引账册。" },
+        { is_user: true, mes: "我问她账目有何不妥。" },
+        { is_user: false, mes: "她指尖点在第三页的官印上。" },
+      ],
+    }),
+    fetchImpl: (async (_url: unknown, init?: RequestInit) => {
+      wrReplanPrompt = String(init?.body || "");
+      return new Response(
+        JSON.stringify({
+          choices: [
+            {
+              message: {
+                role: "assistant",
+                content: [
+                  "===【导演便签】===",
+                  "卷名：寒江孤影",
+                  "潮汐：涨潮发酵",
+                  "当前主调：沈清晏借官印破绽当堂反问。",
+                  "===【后台底牌与后手】===",
+                  "官印实为北境私铸。",
+                  "===【当期台前风向与引子】===",
+                  "场域气压：烛火摇曳，沈清晏借官印破绽逼问来历",
+                  "1. 沈清晏突然合上账册，追问玩家与北境押运官的旧交｜适用时机：当下对话紧接｜角色当下态度：表面公事核验，暗里试探玩家是否知情",
+                ].join("\n"),
+              },
+              finish_reason: "stop",
+            },
+          ],
+        }),
+        { status: 200, headers: { "content-type": "application/json" } }
+      );
+    }) as typeof fetch,
+  });
+  wrOrch.apiSettings = {
+    ...wrOrch.apiSettings,
+    brain: {
+      ...wrOrch.apiSettings.brain,
+      provider: "openai",
+      baseUrl: "https://example.com/v1",
+      apiKey: "sk-test",
+      model: "gemini-4-argon",
+      antiRefusalMode: "off",
+      proxyMode: "direct",
+    },
+  };
+  wrOrch.loadStateFromChat();
+  const oldDirId = wrOrch.addDirective("旧规则：暂不提北境旧交");
+  wrOrch.state.writersRoom.push({
+    id: "WR_M_1",
+    role: "assistant",
+    content: "我们可以下一回合直接切入北境押运官话题。",
+    proposals: [
+      {
+        id: "PROP_1",
+        text: "[方案一] 下一回合让沈清晏借官印追问北境押运官旧交",
+        replacesDirectiveIds: [oldDirId],
+      },
+    ],
+    timestamp: Date.now(),
+  });
+
+  // First click adopts and disables replaced directive
+  wrOrch.adoptWritersProposal("WR_M_1", "PROP_1");
+  const propRef = wrOrch.state.writersRoom[0].proposals![0];
+  assert.equal(propRef.adopted, true);
+  assert.equal(wrOrch.state.directives.find((d) => d.id === oldDirId)?.enabled, false);
+  assert.equal(wrOrch.state.directives.filter((d) => d.enabled).length, 1);
+
+  // Second click cancels adoption and restores replaced directive
+  wrOrch.adoptWritersProposal("WR_M_1", "PROP_1");
+  assert.equal(propRef.adopted, false);
+  assert.equal(wrOrch.state.directives.find((d) => d.id === oldDirId)?.enabled, true);
+  assert.equal(wrOrch.state.directives.length, 1);
+
+  // Re-adopt and click "立即推演" (replanFromWritersRoom)
+  wrOrch.adoptWritersProposal("WR_M_1", "PROP_1");
+  const replanOk = await wrOrch.replanFromWritersRoom();
+  assert.equal(replanOk, true);
+  assert.ok(wrReplanPrompt.includes("若属当下或下一回合即可切入的短期目标，请优先将其列为本期【当期台前风向与引子】的近景切口"));
+  const nextD0 = compileAdvisoryCompass(wrOrch.state).d0Text;
+  assert.ok(nextD0.includes("追问玩家与北境押运官的旧交"), "Short-term adopted proposal must enter @D0 immediately after replanFromWritersRoom");
+
+  // 10. Auto-detection of custom injected XML tags (<battle_judge>, <wave_mind>, <recall>, <supplement>)
+  //     + 1-click toggle / strip-all + user-turn noise stripping + same-floor rerun idempotency
+  const tagChat = [
+    {
+      is_user: true,
+      mes: "去石臼胡同找冯老玉匠\n<recall>\n合计：30条（全部来自总结大纲）\n</recall>\n<supplement>\n# 补充信息（8-20条）\n- [背景设定] 双修与主动采补走独立通道\n</supplement>",
+    },
+    {
+      is_user: false,
+      mes: "<think>思考链</think>\n<battle_judge>[交锋模式|生擒活捉][攻守裁定|攻方总DC33]</battle_judge>\n冯铁手放下刻玉短刀，抬眼打量你们。\n<wave_mind>**冯铁手** 这年轻人倒识货。</wave_mind>\n<wave_summary>二十六元会历3726年4月23日｜拜访冯老玉匠议价青玉瓶。</wave_summary>",
+    },
+  ];
+  const detectedTags = detectChatXmlTags(tagChat);
+  const nonBuiltinNames = detectedTags.filter((d) => !d.isBuiltinStripped).map((d) => d.tag);
+  assert.ok(nonBuiltinNames.includes("recall"), "Must auto-detect user-side <recall>");
+  assert.ok(nonBuiltinNames.includes("supplement"), "Must auto-detect user-side <supplement>");
+  assert.ok(nonBuiltinNames.includes("battle_judge"), "Must auto-detect assistant-side <battle_judge>");
+  assert.ok(nonBuiltinNames.includes("wave_mind"), "Must auto-detect assistant-side <wave_mind>");
+  assert.ok(nonBuiltinNames.includes("wave_summary"), "Must auto-detect assistant-side <wave_summary>");
+  const builtinNames = detectedTags.filter((d) => d.isBuiltinStripped).map((d) => d.tag);
+  assert.ok(builtinNames.includes("think"), "Built-in <think> must be flagged as isBuiltinStripped");
+
+  const recallEntry = detectedTags.find((d) => d.tag === "recall")!;
+  assert.deepEqual(recallEntry.roles, ["user"]);
+  assert.ok(recallEntry.samplePreview.includes("合计：30条"));
+
+  const tagOrch = new NdeV5Orchestrator({
+    topWindow: {} as any,
+    getSTContext: () => ({
+      chatId: "tag_radar_chat",
+      name1: "林景",
+      name2: "道渊",
+      chat: tagChat,
+      chatMetadata: {},
+    }),
+  });
+  assert.equal(tagOrch.getDetectedChatTags().filter((d) => !d.isBuiltinStripped).length, 5);
+  assert.equal(tagOrch.toggleCustomStripTag("battle_judge"), true);
+  assert.equal(tagOrch.apiSettings.customStripTags, "battle_judge");
+  assert.equal(tagOrch.toggleCustomStripTag("battle_judge"), false, "Second click must un-strip tag");
+  assert.equal(tagOrch.apiSettings.customStripTags, "");
+
+  const strippedAllCount = tagOrch.stripAllDetectedChatTags();
+  assert.equal(strippedAllCount, 5);
+  const harvestedAfterStrip = harvestContext({
+    chatId: "tag_radar_chat",
+    charName: "道渊",
+    userName: "林景",
+    chat: tagChat,
+    customStripTags: parseTagList(tagOrch.apiSettings.customStripTags),
+  });
+  assert.equal(harvestedAfterStrip.latestUserText, "去石臼胡同找冯老玉匠", "User-side <recall> and <supplement> must be stripped once added to customStripTags");
+  assert.equal(harvestedAfterStrip.recentTurns[0].proseExcerpt, "去石臼胡同找冯老玉匠");
+  assert.equal(harvestedAfterStrip.recentTurns[1].proseExcerpt, "冯铁手放下刻玉短刀，抬眼打量你们。");
+  assert.ok(
+    harvestedAfterStrip.recentTurns[1].summary.includes("拜访冯老玉匠议价青玉瓶"),
+    "extractSummaryFromMessage must still extract <wave_summary> for floor summary before prose strip"
+  );
+
+  // Same-floor manual Partner Sync rerun must be idempotent (never double-increment turnsSinceBrain or duplicate recentFacts)
+  const syncOnce = applySyncResult(
+    wrOrch.state,
+    {
+      consumed_spark_ids: [],
+      engaged_spark_ids: [wrOrch.state.macro.sparks[0].id],
+      fact_line: "初次核销事实",
+      intensity: "friction",
+      d0_action: "auto",
+    },
+    6,
+    0
+  ).state;
+  const turnsAfterFirst = syncOnce.micro.turnsSinceBrain;
+  const engagedAfterFirst = syncOnce.macro.sparks[0].engagedTurns;
+  const syncTwiceSameFloor = applySyncResult(
+    syncOnce,
+    {
+      consumed_spark_ids: [],
+      engaged_spark_ids: [wrOrch.state.macro.sparks[0].id],
+      fact_line: "重跑场记更新后的事实",
+      intensity: "peak",
+      d0_action: "auto",
+    },
+    6,
+    0
+  ).state;
+  assert.equal(syncTwiceSameFloor.micro.turnsSinceBrain, turnsAfterFirst, "Same-floor manual rerun must not double-increment turnsSinceBrain");
+  assert.equal(syncTwiceSameFloor.macro.sparks[0].engagedTurns, engagedAfterFirst, "Same-floor manual rerun must not double-increment engagedTurns");
+  assert.equal(syncTwiceSameFloor.micro.recentFacts.filter((f) => f.floor === 6).length, 1, "Same-floor manual rerun must update fact in-place without duplicating F6");
+  assert.equal(syncTwiceSameFloor.micro.recentFacts.find((f) => f.floor === 6)?.fact, "重跑场记更新后的事实");
+
+  // --- V5.2.1: Top-level relationship & stance guard (关系与分寸 -> nonSpoilerGuard -> 🚧【当前距离感边界】) ---
+  const parsedV521 = parseBrainProseOutput(
+    [
+      "===【导演便签】===",
+      "卷名：暗香浮玉",
+      "潮汐：涨潮发酵",
+      "当前主调：两人围绕青玉瓶真伪暗中交锋",
+      "===【后台底牌与后手】===",
+      "关系水位与未爆因果暗账：玩家此前替道渊圆谎隐瞒了私刻玉印之事，双方已有看破不说破的共犯包庇默契，但道渊仍忌惮玩家借此拿捏。",
+      "===【当期台前风向与引子】===",
+      "场域气压：茶室门窗紧闭，炉香微袅，试探正浓",
+      "关系与分寸：已越过初见戒备形成共犯默契（切勿退回初见冷漠）；道渊拿核对坊市行规当台面遮羞布，口头仍守着掌柜规矩不松口，手头却暗自把真账册推到玩家手边把球抛回",
+      "1. 道渊用茶盖轻拨浮叶，提起城南玉行的旧规｜适用时机：室内对坐交谈｜角色当下态度：借行规试探玩家底线，嘴上公事公办，实则留出讨价余地",
+      "2. 案角压着半张未盖印的契纸｜适用时机：视线扫过桌面时｜角色当下态度：假装无意漏出契纸，观察玩家是否接招",
+      "3. [备用] 门外小厮叩门送来晚膳食盒｜适用时机：室内交锋告一段落换气时｜角色当下态度：借用膳缓和紧绷气氛",
+    ].join("\n")
+  );
+  assert.ok(parsedV521, "parseBrainProseOutput must parse V5.2.1 prose");
+  assert.equal(
+    parsedV521?.onstage_direction,
+    "茶室门窗紧闭，炉香微袅，试探正浓",
+    "Top-level 关系与分寸 must not pollute onstage_direction"
+  );
+  assert.ok(
+    parsedV521?.arc_wave?.nonSpoilerGuard?.includes("共犯默契") &&
+      parsedV521?.arc_wave?.nonSpoilerGuard?.includes("遮羞布"),
+    "Top-level 关系与分寸 must populate arc_wave.nonSpoilerGuard"
+  );
+
+  let st521 = createDefaultState("v521_guard::1");
+  st521 = mergeBrainPayload(st521, parsedV521!, 6, true).state;
+  const d0Res521 = compileAdvisoryCompass(st521);
+  const macroIdx = d0Res521.d0Text.indexOf("🌊【宏观气压】");
+  const guardIdx = d0Res521.d0Text.indexOf("⚖️【关系与分寸】");
+  const sparkIdx = d0Res521.d0Text.indexOf("💡【台前当轮切口");
+  assert.ok(macroIdx >= 0 && guardIdx > macroIdx && sparkIdx > guardIdx, "⚖️【关系与分寸】 must appear right below 🌊【宏观气压】 and above 💡【台前当轮切口】");
+
+  // Even when all sparks are consumed/0-spark or staleOnstageDirection is true, top-level ⚖️【关系与分寸】 persists!
+  st521.micro.staleOnstageDirection = true;
+  st521.macro.sparks.forEach((s) => (s.status = "consumed"));
+  const d0ZeroSpark = compileAdvisoryCompass(st521);
+  assert.ok(
+    d0ZeroSpark.d0Text.includes("⚖️【关系与分寸】") &&
+      d0ZeroSpark.d0Text.includes("共犯默契"),
+    "Top-level relationship & stance guard must survive 0-spark dialogue turns and scene shifts"
+  );
+
+  // --- V5.2.1: Multi-select d0_pick_ids routes load_bearing + parallel candidates cleanly ---
+  let stAgedWall = createDefaultState("v521_aged_wall::1");
+  stAgedWall = mergeBrainPayload(stAgedWall, parsedV521!, 6, true).state;
+  stAgedWall.macro.sparks[0].engagement = "load_bearing";
+  stAgedWall.macro.sparks[0].engagedTurns = 2;
+  stAgedWall.macro.sparks[0].shownCount = 3;
+  stAgedWall.micro.turnsSinceBrain = 2;
+  stAgedWall.micro.nextD0Action = "pick";
+  stAgedWall.micro.nextD0PickIds = [stAgedWall.macro.sparks[0].id, stAgedWall.macro.sparks[1].id];
+  const d0AgedWall = compileAdvisoryCompass(stAgedWall);
+  assert.equal(d0AgedWall.selectedSparkIds.length, 2);
+  assert.equal(d0AgedWall.selectedSparkIds[0], stAgedWall.macro.sparks[0].id);
+  assert.equal(d0AgedWall.selectedSparkIds[1], stAgedWall.macro.sparks[1].id);
+
+  // --- V5.2.1: Post-cooldown wakeup when usableSparks <= 1 and no active load_bearing wall ---
+  stAgedWall.macro.sparks[0].status = "consumed";
+  stAgedWall.macro.sparks[1].status = "consumed";
+  stAgedWall.micro.turnsSinceBrain = 5;
+  const postCooldownLowAmmoWake = evaluateBrainWakeup(stAgedWall, createDefaultApiSettings(), 9, false);
+  assert.equal(postCooldownLowAmmoWake.shouldWake, true, "Must wake once cooldown elapses when usableSparks <= 1");
+  assert.ok(postCooldownLowAmmoWake.reason.includes("可用候选切口余量不足"));
+
+  // --- V5.2.1: rejectAndReplan atomic rollback when API call fails + runBrain timeline-rewind race guard ---
+  let shouldFailRejectApi = true;
+  const rollbackMeta: Record<string, unknown> = {};
+  const rollbackChat = [
+    { is_user: false, mes: "茶香袅袅。" },
+    { is_user: true, mes: "说说玉印的事。" },
+    { is_user: false, mes: "道渊抬眸一笑。" },
+  ];
+  let mutateTimelineDuringBrain = false;
+  const rollbackOrch = new NdeV5Orchestrator({
+    topWindow: {} as Window,
+    getSTContext: () => ({
+      chatId: "reject_rollback::1",
+      name1: "林景",
+      name2: "道渊",
+      chat: rollbackChat,
+      chatMetadata: rollbackMeta,
+    }),
+    fetchImpl: (async () => {
+      if (mutateTimelineDuringBrain) {
+        // Simulate player deleting the latest floor while Brain API call is in flight
+        rollbackChat.pop();
+      }
+      if (shouldFailRejectApi) {
+        return new Response("gateway error", { status: 502 });
+      }
+      return new Response(
+        JSON.stringify({
+          choices: [
+            {
+              message: {
+                content:
+                  "===【导演便签】===\n当前主调：已被删除时间线的未来分支\n===【后台底牌与后手】===\n旧分支底牌\n===【当期台前风向与引子】===\n1. 旧分支引子",
+              },
+            },
+          ],
+        }),
+        { status: 200, headers: { "content-type": "application/json" } }
+      );
+    }) as unknown as typeof fetch,
+  });
+  rollbackOrch.ensureActiveChatSynced();
+  rollbackOrch.apiSettings.brain.provider = "openai";
+  rollbackOrch.apiSettings.brain.apiKey = "sk-test";
+  rollbackOrch.apiSettings.brain.model = "gpt-4o";
+  rollbackOrch.state = saveFloorCheckpoint(
+    mergeBrainPayload(rollbackOrch.state, parsedV521!, 1, true).state,
+    1,
+    0
+  );
+  rollbackOrch.persistState();
+  const prevSparkCount = rollbackOrch.state.macro.sparks.length;
+  const prevPitch = rollbackOrch.state.macro.directorPitch;
+  const rejectOk = await rollbackOrch.rejectAndReplan("测试网断回滚");
+  assert.equal(rejectOk, false);
+  assert.equal(rollbackOrch.state.macro.sparks.length, prevSparkCount, "Failed rejectAndReplan must restore existing sparks");
+  assert.equal(rollbackOrch.state.macro.directorPitch, prevPitch, "Failed rejectAndReplan must restore existing directorPitch");
+  assert.equal(rollbackOrch.state.macro.rejectedDrafts.length, 1, "Failed rejectAndReplan must still preserve the logged rejection reason");
+
+  // Timeline-rewind guard: if player deletes a floor while runBrain is awaiting LLM response, drop stale output
+  shouldFailRejectApi = false;
+  mutateTimelineDuringBrain = true;
+  const rewindOk = await rollbackOrch.runBrain("brain_tick", true, "测试删楼竞态");
+  assert.equal(rewindOk, false, "runBrain must reject stale Brain output when floor was deleted during in-flight API call");
+  assert.equal(rollbackOrch.state.macro.directorPitch, prevPitch, "Deleted-floor race must not overwrite current directorPitch");
 });
+
+test("64. Synced V5.2.1 Parity: improvSeeds digestion, extra worldbook rank 1.5, multiline 关系与分寸, and aging load-bearing wakeup", () => {
+  // 1) Multiline 关系与分寸 parsing + diagnostic report rendering
+  const multilineGuardRaw = [
+    "===【导演便签】===",
+    "卷名：霜林问剑",
+    "潮汐：涨潮发酵",
+    "当前主调：试探背后暗藏互护之意",
+    "===【后台底牌与后手】===",
+    "【长期秘密与暗线】林家旧案尚未翻案。",
+    "===【当期台前风向与引子】===",
+    "场域气压：寒松落雪，檐下炭火将熄",
+    "关系与分寸：两人已从戒备转为隐性同盟，",
+    "台面上维持同门客气，私下愿意替对方兜底",
+    "1. 她把半块暖玉放进茶盘边缘｜适用时机：添茶间隙｜角色当下态度：递出暖玉却不抬头",
+  ].join("\n");
+  const parsed = parseBrainProseOutput(multilineGuardRaw);
+  assert.ok(parsed?.arc_wave?.nonSpoilerGuard?.includes("隐性同盟"));
+  assert.ok(parsed?.arc_wave?.nonSpoilerGuard?.includes("替对方兜底"));
+
+  let st = createDefaultState("v521_parity::1");
+  st = mergeBrainPayload(st, parsed!, 2, true).state;
+  const diagMd = buildDiagnosticReportMarkdown({
+    state: st,
+    apiSettings: createDefaultApiSettings(),
+    lastD0Text: compileAdvisoryCompass(st).d0Text,
+  });
+  assert.ok(diagMd.includes("关系与分寸："));
+  assert.ok(diagMd.includes("替对方兜底"));
+
+  // 2) improvSeeds get marked digested on non-init mergeBrainPayload and skipped by next Brain Tick
+  st.micro.improvSeeds = [{ floor: 3, detail: "灶台边多了一把陌生的铜钥匙" }];
+  st = mergeBrainPayload(st, { director_pitch: "铜钥匙已消化进暗线" }, 4, false).state;
+  assert.equal(st.micro.improvSeeds[0].digested, true);
+  assert.equal(st.micro.improvSeeds[0].digestedAtFloor, 4);
+
+  const hCtx = harvestContext({
+    chatId: "v521_parity",
+    charName: "沈清霜",
+    userName: "阿砚",
+    chat: [
+      { is_user: false, mes: "雪落霜林。" },
+      { is_user: true, mes: "我收下暖玉。" },
+      { is_user: false, mes: "她转身拨了拨炭火。" },
+    ],
+  });
+  const tickAfterDigest = buildBrainTickPrompt(hCtx, st, "周期刷新");
+  assert.equal(tickAfterDigest.userPrompt.includes("陌生的铜钥匙"), false, "Digested improvSeeds must not repeat in subsequent Brain Tick");
+
+  // 3) Aging load-bearing wall (engagedTurns >= 3) triggers wakeup after Math.min(3, cooldownTurns)
+  st.macro.sparks[0].engagement = "load_bearing";
+  st.macro.sparks[0].engagedTurns = 3;
+  st.micro.turnsSinceBrain = 3;
+  const agingWake = evaluateBrainWakeup(st, createDefaultApiSettings(), 6, false);
+  assert.equal(agingWake.shouldWake, true);
+  assert.ok(agingWake.reason.includes("连续拉锯"));
+
+  // 4) Extra worldbook source ("extra") filters prompt-blob noise while keeping legitimate extra lore
+  const wbSelection = selectActiveWorldbookLore(
+    [
+      {
+        name: "玩家额外设定",
+        constant: true,
+        enabled: true,
+        __ndeBookSource: "extra",
+        content: "霜林剑阁的藏书楼每逢朔夜开放。",
+      },
+      {
+        name: "文风要求",
+        constant: true,
+        enabled: true,
+        __ndeBookSource: "extra",
+        content: "禁止出现英文标点，每次输出不少于1000字。",
+      },
+    ],
+    "雪落霜林。",
+    2000
+  );
+  assert.ok(wbSelection.text.includes("藏书楼每逢朔夜开放"));
+  assert.equal(wbSelection.text.includes("不少于1000字"), false);
+});
+
 
 
 

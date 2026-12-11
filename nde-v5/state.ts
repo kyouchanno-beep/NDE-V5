@@ -17,9 +17,9 @@ export const SLOT_CAPS = {
   MAX_ACTIVE_SEEDS: 4,
   MAX_ACTIVE_CLOCKS: 3,
   MAX_AVAILABLE_SPARKS: 6,
-  MAX_COLD_MILESTONES: 24,
+  MAX_COLD_MILESTONES: 36,
   MAX_TENSION_HISTORY: 8,
-  MAX_RECENT_FACTS: 36,
+  MAX_RECENT_FACTS: 48,
   MAX_CHECKPOINTS: 20,
   MAX_DEBUG_LOGS: 16,
   MAX_WRITERS_MESSAGES: 24,
@@ -28,7 +28,7 @@ export const SLOT_CAPS = {
   MAX_IMPROV_SEEDS: 10,
   FERMENTATION_LOCK_TURNS: 3,
   BLUEPRINT_MAX_LIFESPAN: 12,
-  MAX_PLANTED_TRACES: 12,
+  MAX_PLANTED_TRACES: 32,
   /** Floor delta values (1 dialogue round = user + assistant = +2 floors in SillyTavern chat[]) */
   AMBIENT_TRACE_COOLDOWN_TURNS: 4,
   AMBIENT_TRACE_RESTAGE_GAP: 4,
@@ -185,6 +185,7 @@ export function createDefaultMicroLedger(): MicroLedger {
     lastPartnerWakeReason: "",
     nextD0Action: "auto",
     nextD0PickId: "",
+    nextD0PickIds: [],
     nextD0Reason: "",
     lastControllerRenderSig: "",
     lastControllerTitles: [],
@@ -366,16 +367,19 @@ export function enforceSlotCaps(macro: MacroBoard): MacroBoard {
   const liveClocks = next.clocks.filter((c) => c.status !== "resolved");
   next.clocks = liveClocks.slice(0, SLOT_CAPS.MAX_ACTIVE_CLOCKS);
 
-  // Available sparks capped (keep ready > brewing > casual, freshest first)
+  // Available sparks capped (keep load_bearing first, then ready > brewing > casual, freshest first)
   const rank: Record<SparkItem["urgency"], number> = { ready: 3, brewing: 2, casual: 1 };
   const available = next.sparks
     .filter((s) => s.status === "available")
-    .sort((a, b) => rank[b.urgency] - rank[a.urgency] || b.createdFloor - a.createdFloor)
+    .sort(
+      (a, b) =>
+        (b.engagement === "load_bearing" ? 1 : 0) - (a.engagement === "load_bearing" ? 1 : 0) ||
+        rank[b.urgency] - rank[a.urgency] ||
+        b.createdFloor - a.createdFloor
+    )
     .slice(0, SLOT_CAPS.MAX_AVAILABLE_SPARKS);
   const consumedRecent = next.sparks.filter((s) => s.status === "consumed").slice(-6);
-  const expiredRecent = next.sparks.filter((s) => s.status === "expired").slice(-4);
-  const coldRecent = next.sparks.filter((s) => s.status === "cold").slice(-4);
-  next.sparks = [...available, ...consumedRecent, ...expiredRecent, ...coldRecent];
+  next.sparks = [...available, ...consumedRecent];
 
   // Cold milestones capped (keep oldest anchor + latest ones if ever exceeds 24)
   if (next.coldMilestones.length > SLOT_CAPS.MAX_COLD_MILESTONES) {
@@ -397,6 +401,7 @@ export function applySyncResult(
   swipeId = 0
 ): { state: NdeV5State; retiredColdIds: string[] } {
   const next = clonePlain(state);
+  const isSameFloorRerun = floor >= 0 && floor === state.micro.lastSyncedFloor;
   const consumedSet = new Set(sync.consumed_spark_ids || []);
   const engagedSet = new Set(sync.engaged_spark_ids || []);
   const expiredSet = new Set(sync.expired_spark_ids || []);
@@ -406,6 +411,7 @@ export function applySyncResult(
   const plantedSet = new Set(sync.planted_seed_ids || []);
   const echoedSet = new Set(sync.echoed_seed_ids || []);
   const anchoredSet = new Set(sync.anchored_seed_ids || []);
+  const hasActiveProgressThisTurn = consumedSet.size > 0 || engagedSet.size > 0;
 
   const retiredColdIds: string[] = [];
 
@@ -423,15 +429,21 @@ export function applySyncResult(
       continue;
     }
     if (engagedSet.has(sp.id)) {
+      const wasAlreadyLoadBearing = sp.engagement === "load_bearing" && (sp.engagedTurns || 0) > 0;
       sp.engagement = "load_bearing";
-      sp.engagedTurns = (sp.engagedTurns || 0) + 1;
-    } else if (coldExplicitSet.has(sp.id) && sp.engagement !== "load_bearing") {
-      // Protect unshown reserve sparks from premature cold-marking before their transition/trigger arrives
-      // (true time/scene expiration uses `expired_spark_ids` above)
-      if (!(sp.urgency === "casual" && (sp.shownCount || 0) === 0)) {
+      if (!isSameFloorRerun || !wasAlreadyLoadBearing) {
+        sp.engagedTurns = (sp.engagedTurns || 0) + 1;
+      }
+    } else {
+      if (sp.engagement === "load_bearing") {
+        sp.engagement = "neutral";
+        sp.engagedTurns = 0;
+      }
+      if (coldExplicitSet.has(sp.id) && (sp.shownCount || 0) > 0 && !hasActiveProgressThisTurn) {
         sp.engagement = "cold";
         if ((sp.shownCount || 0) >= 2 && sp.status === "available") {
           sp.status = "cold";
+          retiredColdIds.push(sp.id);
         }
       }
     }
@@ -479,32 +491,48 @@ export function applySyncResult(
 
   // 4. Micro ledger & Partner floor observations
   next.micro.lastSyncedFloor = floor;
-  next.micro.turnsSinceBrain += 1;
+  if (!isSameFloorRerun) {
+    next.micro.turnsSinceBrain += 1;
+  }
   if (sync.in_world_time && sync.in_world_time.trim()) {
     next.micro.inWorldTimeAnchor = sync.in_world_time.trim().slice(0, 80);
   }
   if (sync.fact_line && sync.fact_line.trim()) {
-    next.micro.recentFacts.push({ floor, fact: sync.fact_line.trim().slice(0, 140) });
+    const cleanFact = sync.fact_line.trim().slice(0, 140);
+    const existingFactIdx = isSameFloorRerun
+      ? next.micro.recentFacts.findIndex((f) => f.floor === floor)
+      : -1;
+    if (existingFactIdx >= 0) {
+      next.micro.recentFacts[existingFactIdx] = { floor, fact: cleanFact };
+    } else {
+      next.micro.recentFacts.push({ floor, fact: cleanFact });
+    }
     if (next.micro.recentFacts.length > SLOT_CAPS.MAX_RECENT_FACTS) {
       next.micro.recentFacts = next.micro.recentFacts.slice(-SLOT_CAPS.MAX_RECENT_FACTS);
     }
   }
   if (sync.improv_seed && sync.improv_seed.trim()) {
-    const list = Array.isArray(next.micro.improvSeeds) ? next.micro.improvSeeds : [];
+    const list = (Array.isArray(next.micro.improvSeeds) ? next.micro.improvSeeds : []).filter(
+      (item) => !isSameFloorRerun || item.floor !== floor
+    );
     list.push({ floor, detail: sync.improv_seed.trim().slice(0, 160) });
     next.micro.improvSeeds = list.slice(-SLOT_CAPS.MAX_IMPROV_SEEDS);
   }
 
   // Prose stagnation streak (based ONLY on assistant prose repetition, NEVER player message length!)
   if (sync.prose_stagnant === true) {
-    next.micro.proseLoopStreak = (next.micro.proseLoopStreak || 0) + 1;
+    next.micro.proseLoopStreak = isSameFloorRerun
+      ? Math.max(1, next.micro.proseLoopStreak || 0)
+      : (next.micro.proseLoopStreak || 0) + 1;
   } else if (sync.prose_stagnant === false) {
     next.micro.proseLoopStreak = 0;
   }
 
   // Consecutive player off-plan / new-topic push streak (requires >=2 for real bite/drift)
   if (sync.player_shift_active === true) {
-    next.micro.topicShiftStreak = (next.micro.topicShiftStreak || 0) + 1;
+    next.micro.topicShiftStreak = isSameFloorRerun
+      ? Math.max(1, next.micro.topicShiftStreak || 0)
+      : (next.micro.topicShiftStreak || 0) + 1;
   } else if (sync.player_shift_active === false) {
     next.micro.topicShiftStreak = 0;
   }
@@ -523,19 +551,19 @@ export function applySyncResult(
     next.micro.lastPartnerWakeReason = (sync.wake_reason || sync.brief_for_brain || "").trim().slice(0, 140);
   }
 
-  if (sync.d0_action === "keep_blank" || sync.d0_action === "pick" || sync.d0_action === "auto") {
-    next.micro.nextD0Action = sync.d0_action;
-    next.micro.nextD0PickId = sync.d0_action === "pick" ? String(sync.d0_pick_id || "").trim() : "";
-    next.micro.nextD0Reason = (sync.d0_reason || "").trim().slice(0, 120);
-  } else {
-    // One-shot safety: if sync omits/invalidates d0_action, never let a prior turn's manual pick stick forever
-    next.micro.nextD0Action = "auto";
-    next.micro.nextD0PickId = "";
-    next.micro.nextD0Reason = "";
-  }
+  const rawPickList = Array.isArray(sync.d0_pick_ids)
+    ? sync.d0_pick_ids.map((x) => String(x || "").trim()).filter(Boolean)
+    : typeof sync.d0_pick_id === "string" && sync.d0_pick_id.trim()
+      ? [sync.d0_pick_id.trim()]
+      : [];
 
   const level = sync.intensity === "peak" || sync.intensity === "friction" ? sync.intensity : "calm";
-  next.micro.tensionHistory.push({ floor, level });
+  const lastTension = next.micro.tensionHistory[next.micro.tensionHistory.length - 1];
+  if (isSameFloorRerun && lastTension && lastTension.floor === floor) {
+    lastTension.level = level;
+  } else {
+    next.micro.tensionHistory.push({ floor, level });
+  }
   if (next.micro.tensionHistory.length > SLOT_CAPS.MAX_TENSION_HISTORY) {
     next.micro.tensionHistory = next.micro.tensionHistory.slice(-SLOT_CAPS.MAX_TENSION_HISTORY);
   }
@@ -635,7 +663,9 @@ export function applySyncResult(
           ? next.macro.volumeStartFloor
           : Math.max(0, next.macro.initializedAtFloor);
       const pastAnchorGrace = floor - anchorFloor >= SLOT_CAPS.AMBIENT_TRACE_ANCHOR_GRACE_TURNS;
-      const isCalmTurn = level === "calm" && next.micro.nextD0Action !== "keep_blank";
+      const intentionalBlankForClimaxOrWake =
+        rawPickList.length === 0 && (level === "peak" || next.micro.lastPartnerWakeDecision !== "no");
+      const notClimaxBlank = level !== "peak" && !intentionalBlankForClimaxOrWake;
       const lastLanded =
         typeof next.micro.lastTraceLandedFloor === "number" ? next.micro.lastTraceLandedFloor : -1;
       const cooldownReady =
@@ -644,7 +674,7 @@ export function applySyncResult(
         (trace.stagedCount || 0) < SLOT_CAPS.AMBIENT_TRACE_MAX_STAGINGS &&
         (trace.lastStagedFloor < 0 || floor - trace.lastStagedFloor >= SLOT_CAPS.AMBIENT_TRACE_RESTAGE_GAP);
 
-      if (traceSig === "fit" && pastAnchorGrace && isCalmTurn && cooldownReady && canStageAgain) {
+      if (traceSig === "fit" && pastAnchorGrace && notClimaxBlank && cooldownReady && canStageAgain) {
         next.micro.ambientTraceReady = true;
       } else {
         next.micro.ambientTraceReady = false;
@@ -657,21 +687,33 @@ export function applySyncResult(
 
   next.macro = enforceSlotCaps(next.macro);
 
-  // Ensure a picked spark ID still points to a live, non-leaked available spark; otherwise fall back to auto
-  if (next.micro.nextD0Action === "pick") {
-    const pickId = String(next.micro.nextD0PickId || "").trim();
-    const stillValid = Boolean(
-      pickId &&
-        next.macro.sparks.some(
-          (sp) => sp.id === pickId && sp.status === "available" && !sp.blockedLeak
-        )
-    );
-    if (!stillValid) {
-      next.micro.nextD0Action = "auto";
-      next.micro.nextD0PickId = "";
-      next.micro.nextD0Reason = "";
+  const validPickIds: string[] = [];
+  for (const id of rawPickList) {
+    if (
+      !validPickIds.includes(id) &&
+      next.macro.sparks.some((sp) => sp.id === id && sp.status === "available" && !sp.blockedLeak)
+    ) {
+      validPickIds.push(id);
     }
   }
+  const intentionalBlank =
+    rawPickList.length === 0 && (level === "peak" || next.micro.lastPartnerWakeDecision !== "no");
+  if (!intentionalBlank) {
+    for (const sp of next.macro.sparks) {
+      if (
+        sp.status === "available" &&
+        !sp.blockedLeak &&
+        sp.engagement === "load_bearing" &&
+        !validPickIds.includes(sp.id)
+      ) {
+        validPickIds.unshift(sp.id);
+      }
+    }
+  }
+  next.micro.nextD0PickIds = validPickIds.slice(0, 3);
+  next.micro.nextD0PickId = next.micro.nextD0PickIds[0] || "";
+  next.micro.nextD0Action = next.micro.nextD0PickIds.length > 0 ? "pick" : "keep_blank";
+  next.micro.nextD0Reason = "";
 
   return { state: next, retiredColdIds };
 }
@@ -766,6 +808,7 @@ export function mergeBrainPayload(
   next.micro.partnerFieldNoteFloor = -1;
   next.micro.nextD0Action = "auto";
   next.micro.nextD0PickId = "";
+  next.micro.nextD0PickIds = [];
   next.micro.nextD0Reason = "";
 
   // NO-OP right respected cleanly
@@ -784,6 +827,7 @@ export function mergeBrainPayload(
 
   next.micro.staleOnstageDirection = false;
   next.macro.pendingRejectedReplan = false;
+  next.macro.arcWave.nonSpoilerGuard = "";
   const prevVolumeTitle = normalizeVolumeTitle(next.macro.arcWave.volumeTitle || "");
   const prevVolumeNumber = next.macro.arcWave.volumeNumber || 1;
   const prevDirectorPitch = (next.macro.directorPitch || "").trim();
@@ -836,6 +880,32 @@ export function mergeBrainPayload(
       }
     }
   }
+  const stripPunct = (txt: string) =>
+    String(txt || "")
+      .replace(/[\s，。！？、：；“”"'（）()【】\[\]—…·\-《》]/g, "")
+      .toLowerCase();
+  const bigramDice = (a: string, b: string): number => {
+    const s1 = stripPunct(a);
+    const s2 = stripPunct(b);
+    if (s1.length < 4 || s2.length < 4) return 0;
+    if (s1.includes(s2) || s2.includes(s1)) return 1;
+    const g1 = new Set<string>();
+    for (let i = 0; i < s1.length - 1; i++) g1.add(s1.slice(i, i + 2));
+    const g2 = new Set<string>();
+    for (let i = 0; i < s2.length - 1; i++) g2.add(s2.slice(i, i + 2));
+    let inter = 0;
+    for (const bi of g1) {
+      if (g2.has(bi)) inter++;
+    }
+    return (2 * inter) / (g1.size + g2.size);
+  };
+
+  if (!isInit && Array.isArray(next.micro.improvSeeds)) {
+    next.micro.improvSeeds = next.micro.improvSeeds
+      .filter((it) => !it.digested || (it.digestedAtFloor ?? -1) >= floorNow)
+      .map((it) => (it.floor <= floorNow ? { ...it, digested: true, digestedAtFloor: floorNow } : it));
+  }
+
   if (typeof payload.pacing_note === "string" && payload.pacing_note.trim()) {
     next.macro.pacingNote = payload.pacing_note.trim().slice(0, 180);
   }
@@ -843,12 +913,18 @@ export function mergeBrainPayload(
   if (Array.isArray(payload.new_milestones)) {
     for (const m of payload.new_milestones) {
       if (m && typeof m.inscription === "string" && m.inscription.trim()) {
-        next.macro.coldMilestones.push({
-          id: `MS_${floorNow}_${next.macro.coldMilestones.length + 1}`,
-          volume: next.macro.arcWave.volumeNumber,
-          floor: floorNow,
-          inscription: m.inscription.trim().slice(0, 140),
-        });
+        const insc = m.inscription.trim().slice(0, 140);
+        const isDup = next.macro.coldMilestones.some(
+          (cm) => cm.inscription === insc || bigramDice(cm.inscription, insc) >= 0.65
+        );
+        if (!isDup) {
+          next.macro.coldMilestones.push({
+            id: `MS_${floorNow}_${next.macro.coldMilestones.length + 1}`,
+            volume: next.macro.arcWave.volumeNumber,
+            floor: floorNow,
+            inscription: insc,
+          });
+        }
       }
     }
   }
@@ -895,25 +971,6 @@ export function mergeBrainPayload(
           (s) => s.status === "available" && !s.blockedLeak && s.engagement === "load_bearing"
         )
       : [];
-    const stripPunct = (txt: string) =>
-      txt
-        .replace(/[\s，。！？、：；“”"'（）()【】\[\]—…·\-《》]/g, "")
-        .toLowerCase();
-    const bigramDice = (a: string, b: string): number => {
-      const s1 = stripPunct(a);
-      const s2 = stripPunct(b);
-      if (s1.length < 4 || s2.length < 4) return 0;
-      if (s1.includes(s2) || s2.includes(s1)) return 1;
-      const g1 = new Set<string>();
-      for (let i = 0; i < s1.length - 1; i++) g1.add(s1.slice(i, i + 2));
-      const g2 = new Set<string>();
-      for (let i = 0; i < s2.length - 1; i++) g2.add(s2.slice(i, i + 2));
-      let inter = 0;
-      for (const bi of g1) {
-        if (g2.has(bi)) inter++;
-      }
-      return (2 * inter) / (g1.size + g2.size);
-    };
 
     const matchedWallIds = new Set<string>();
     const usedIds = new Set<string>();
@@ -979,29 +1036,38 @@ export function mergeBrainPayload(
       }
       usedIds.add(id);
 
+      const isRefreshedWall = prev?.engagement === "load_bearing";
       freshSparks.push({
         id,
         sourceType: s.sourceType || "thread",
         sourceId: s.sourceId || "",
-        urgency: s.urgency === "ready" || s.urgency === "casual" ? s.urgency : "brewing",
+        urgency: s.urgency === "ready" ? "ready" : "brewing",
         onstage_spark: s.onstage_spark.trim().slice(0, 260),
         trigger_hint: (s.trigger_hint || "气氛自然契合时").trim().slice(0, 60),
         ...(s.character_stance?.trim()
           ? { characterStance: s.character_stance.trim().slice(0, 180) }
           : {}),
-        engagement: prev?.engagement === "load_bearing" ? "load_bearing" : "neutral",
-        engagedTurns: prev?.engagedTurns || 0,
-        shownCount: prev?.shownCount ?? 0,
+        engagement: isRefreshedWall ? "load_bearing" : "neutral",
+        engagedTurns: isRefreshedWall ? 1 : 0,
+        shownCount: 0,
         status: "available",
-        createdFloor: prev?.engagement === "load_bearing" ? prev.createdFloor : floorNow,
+        createdFloor: isRefreshedWall && prev ? prev.createdFloor : floorNow,
       });
     }
 
-    // Tier 3: Preserve any genuinely untouched active load-bearing wall ahead of fresh sparks
-    const preservedWalls = activeLoadBearing.filter(
+    // Tier 3: Preserve any genuinely untouched active load-bearing wall (< 3 engagedTurns) ahead of fresh sparks;
+    // auto-retire aging unmatched walls (>= 3 engagedTurns) so finished arcs don't stick forever.
+    const unmatchedWalls = activeLoadBearing.filter(
       (w) => !matchedWallIds.has(w.id) && !usedIds.has(w.id)
     );
-    next.macro.sparks = [...preservedWalls, ...freshSparks];
+    const preservedWalls = unmatchedWalls.filter((w) => (w.engagedTurns || 0) < 3);
+    const retiredWalls = unmatchedWalls
+      .filter((w) => (w.engagedTurns || 0) >= 3)
+      .map((w) => ({
+        ...w,
+        status: "consumed" as const,
+      }));
+    next.macro.sparks = [...preservedWalls, ...freshSparks, ...retiredWalls];
   }
 
   // Update portable ambient trace slot (strictly separate from sparks; Brain choosing silence clears stale candidate,
@@ -1009,28 +1075,54 @@ export function mergeBrainPayload(
   if (!isInit && currentState.macro.ambientTrace && currentState.macro.ambientTrace.status === "staged") {
     next.macro.ambientTrace = clonePlain(currentState.macro.ambientTrace);
     next.micro.ambientTraceReady = false;
+  } else if (
+    !isInit &&
+    !currentState.macro.pendingRejectedReplan &&
+    currentState.macro.ambientTrace &&
+    currentState.macro.ambientTrace.status === "pending" &&
+    currentState.micro.ambientTraceReady
+  ) {
+    next.macro.ambientTrace = clonePlain(currentState.macro.ambientTrace);
+    next.micro.ambientTraceReady = true;
   } else {
     next.micro.ambientTraceReady = false;
     if (payload.ambient_trace && typeof payload.ambient_trace.motif === "string" && payload.ambient_trace.motif.trim()) {
-      let traceId = `TR_${floorNow}_1`;
+      const newFocus = String(payload.ambient_trace.focus || "暗线微痕").trim().slice(0, 48);
+      const newMotif = payload.ambient_trace.motif.trim().slice(0, 180);
+      const newCarrier = String(payload.ambient_trace.carrier || "当前场景自然契合且气氛平缓时")
+        .trim()
+        .slice(0, 80);
+      const prevPending =
+        !isInit &&
+        currentState.macro.ambientTrace &&
+        currentState.macro.ambientTrace.status === "pending"
+          ? currentState.macro.ambientTrace
+          : null;
+      const isCarriedOver = Boolean(
+        prevPending &&
+          (prevPending.focus === newFocus || bigramDice(prevPending.motif, newMotif) >= 0.35)
+      );
+      let traceId = isCarriedOver && prevPending ? prevPending.id : `TR_${floorNow}_1`;
       const prevTraceId = currentState.macro.ambientTrace?.id || "";
-      if (prevTraceId === traceId) {
-        traceId = `TR_${floorNow}r2_1`;
-      } else if (prevTraceId.startsWith(`TR_${floorNow}r`)) {
-        const revM = prevTraceId.match(/^TR_\d+r(\d+)_1$/);
-        const nextRev = revM ? Number(revM[1]) + 1 : 2;
-        traceId = `TR_${floorNow}r${nextRev}_1`;
+      if (!isCarriedOver) {
+        if (prevTraceId === traceId) {
+          traceId = `TR_${floorNow}r2_1`;
+        } else if (prevTraceId.startsWith(`TR_${floorNow}r`)) {
+          const revM = prevTraceId.match(/^TR_\d+r(\d+)_1$/);
+          const nextRev = revM ? Number(revM[1]) + 1 : 2;
+          traceId = `TR_${floorNow}r${nextRev}_1`;
+        }
       }
       next.macro.ambientTrace = {
         id: traceId,
-        focus: String(payload.ambient_trace.focus || "暗线微痕").trim().slice(0, 48),
-        motif: payload.ambient_trace.motif.trim().slice(0, 180),
-        carrier: String(payload.ambient_trace.carrier || "当前场景自然契合且气氛平缓时").trim().slice(0, 80),
-        createdFloor: floorNow,
+        focus: newFocus,
+        motif: newMotif,
+        carrier: newCarrier,
+        createdFloor: isCarriedOver && prevPending ? prevPending.createdFloor : floorNow,
         status: "pending",
-        heldTurns: 0,
-        stagedCount: 0,
-        lastStagedFloor: -1,
+        heldTurns: isCarriedOver && prevPending ? prevPending.heldTurns || 0 : 0,
+        stagedCount: isCarriedOver && prevPending ? prevPending.stagedCount || 0 : 0,
+        lastStagedFloor: isCarriedOver && prevPending ? prevPending.lastStagedFloor ?? -1 : -1,
       };
     } else {
       next.macro.ambientTrace = null;
@@ -1126,11 +1218,13 @@ export function recordRejectedDraft(
       ...next.macro.arcWave,
       volumeTitle: priorVaultCp.macro.arcWave.volumeTitle,
       volumeNumber: priorVaultCp.macro.arcWave.volumeNumber,
+      nonSpoilerGuard: priorVaultCp.macro.arcWave.nonSpoilerGuard || "",
     };
   } else {
     next.macro.arcWave = {
       ...next.macro.arcWave,
       volumeTitle: "",
+      nonSpoilerGuard: "",
     };
   }
   next.macro.sparks = next.macro.sparks.filter(
@@ -1542,26 +1636,42 @@ export function evaluateBrainWakeup(
 
   const availableSparks = state.macro.sparks.filter((s) => s.status === "available" && !s.blockedLeak);
   const usableSparks = availableSparks.length;
-  const frontSparks = availableSparks.filter((s) => s.urgency !== "casual").length;
-  const hasActiveLoadBearingEarly = availableSparks.some((s) => s.engagement === "load_bearing");
-  const emptyAmmoFloor = Math.min(3, cooldownTurns);
-  if (usableSparks === 0 && state.micro.turnsSinceBrain >= emptyAmmoFloor) {
+  const hasActiveLoadBearing = availableSparks.some((s) => s.engagement === "load_bearing");
+  const agingLoadBearing = availableSparks.find(
+    (s) => s.engagement === "load_bearing" && (s.engagedTurns || 0) >= 3
+  );
+  const minWakeGap = Math.min(2, cooldownTurns);
+  if (usableSparks === 0 && state.micro.turnsSinceBrain >= 1) {
     return {
       shouldWake: true,
       kind: "brain_tick",
-      reason: `可用台前引子已全部兑现/耗尽（已历 ${state.micro.turnsSinceBrain} 轮），唤醒总编剧补给`,
+      reason: `候选切口已全部用尽（已历 ${state.micro.turnsSinceBrain} 轮），唤醒总编剧补给`,
     };
   }
-  if (
-    state.micro.staleOnstageDirection &&
-    frontSparks === 0 &&
-    !hasActiveLoadBearingEarly &&
-    state.micro.turnsSinceBrain >= Math.min(2, cooldownTurns)
-  ) {
+  const hasPickedSparksForNextTurn =
+    Array.isArray(state.micro.nextD0PickIds) && state.micro.nextD0PickIds.length > 0;
+  if (state.micro.lastPartnerWakeDecision === "soft") {
+    const requiredSoftGap = hasPickedSparksForNextTurn ? cooldownTurns : 1;
+    if (state.micro.turnsSinceBrain >= requiredSoftGap) {
+      return {
+        shouldWake: true,
+        kind: "brain_tick",
+        reason: `场记请求换弹：${state.micro.lastPartnerWakeReason || "当前候选池切口均不契合最新场面，唤醒总编剧换新切口"}`,
+      };
+    }
+  }
+  if (agingLoadBearing && state.micro.turnsSinceBrain >= Math.min(3, cooldownTurns)) {
     return {
       shouldWake: true,
       kind: "brain_tick",
-      reason: `场景/时窗已明显翻篇且旧近景引子已清场（已历 ${state.micro.turnsSinceBrain} 轮），唤醒总编剧同步新场景`,
+      reason: `在途承重墙[${agingLoadBearing.id}]已连续拉锯 ${agingLoadBearing.engagedTurns} 轮，唤醒总编剧刷新阶段措辞或收束转段`,
+    };
+  }
+  if (state.micro.staleOnstageDirection && !hasActiveLoadBearing && state.micro.turnsSinceBrain >= minWakeGap) {
+    return {
+      shouldWake: true,
+      kind: "brain_tick",
+      reason: `场景/时窗已明显翻篇（已历 ${state.micro.turnsSinceBrain} 轮），唤醒总编剧同步新场景风向与切口`,
     };
   }
 
@@ -1574,15 +1684,11 @@ export function evaluateBrainWakeup(
   }
 
   // 3) Post-cooldown Partner & reserve triggers (only evaluated once cooldownTurns has elapsed)
-  const hasActiveLoadBearing = availableSparks.some((s) => s.engagement === "load_bearing");
-  if ((usableSparks <= 1 || frontSparks === 0) && !hasActiveLoadBearing) {
+  if (usableSparks <= 1 && !hasActiveLoadBearing) {
     return {
       shouldWake: true,
       kind: "brain_tick",
-      reason:
-        frontSparks === 0 && usableSparks > 0
-          ? "近景台前引子已全部耗尽（仅余底仓备弹），唤醒总编剧补充近景"
-          : "可用台前引子余量不足，唤醒总编剧造血",
+      reason: "可用候选切口余量不足，唤醒总编剧造血",
     };
   }
   if ((state.micro.topicShiftStreak || 0) >= 2) {
@@ -1590,13 +1696,6 @@ export function evaluateBrainWakeup(
       shouldWake: true,
       kind: "brain_tick",
       reason: `玩家连续 ${state.micro.topicShiftStreak} 轮主动推进新方向，唤醒总编剧动态接轨`,
-    };
-  }
-  if (state.micro.lastPartnerWakeDecision === "soft") {
-    return {
-      shouldWake: true,
-      kind: "brain_tick",
-      reason: `搭档建议重编：${state.micro.lastPartnerWakeReason || "检测到新枝节或需调整宏观沙盘"}`,
     };
   }
   if ((state.micro.proseLoopStreak || 0) >= 2) {
@@ -1691,7 +1790,7 @@ export function buildDiagnosticReportMarkdown(params: {
       : "（暂无）";
 
   const lines: string[] = [
-    `# ❄️ NDE V5.2.0 动态故事生态引擎 · 全量诊断挑刺包`,
+    `# ❄️ NDE V5.2.1 动态故事生态引擎 · 全量诊断挑刺包`,
     ``,
     `## 一、基本信息与运行态（已自动剥离 API Key 与自定义请求头）`,
     `- **导出时间**: ${stamp}`,
@@ -1793,6 +1892,7 @@ export function buildDiagnosticReportMarkdown(params: {
     `### 2.3 导演便签、后台底牌与编剧手记`,
     `- **导演便签（防剧透）**: ${m.directorPitch || "（暂无）"}`,
     `- **当期台前风向**: ${m.onstageDirection || "（暂无）"}${micro.staleOnstageDirection ? "（⚠️ 场景已翻篇，@D0 已自动静音旧风向待重编）" : ""}`,
+    ...(m.arcWave.nonSpoilerGuard ? [`- **关系与分寸**: ${m.arcWave.nonSpoilerGuard}`] : []),
     ...(m.backstageVault
       ? [`- **🔒 后台底牌与后手**:\n\`\`\`text\n${m.backstageVault}\n\`\`\``]
       : [`- **🔒 后台底牌与后手**: （暂无）`]),

@@ -1,10 +1,11 @@
-import { buildContextTokenBreakdown, formatCompactTokenCount } from "./harvester";
+import { buildContextTokenBreakdown, formatCompactTokenCount, parseTagList } from "./harvester";
 import { parseCustomHeaders, previewResolvedEndpoint } from "./llm";
 import type { NdeV5Orchestrator } from "./orchestrator";
 import { computeDirectivesSig } from "./state";
 import type {
   AntiRefusalMode,
   ApiProvider,
+  ApiSettings,
   BrainTriggerMode,
   ProxyTransportMode,
   TensionLevel,
@@ -262,6 +263,10 @@ function iconRefresh(): string {
 
 function iconUndo(): string {
   return `<svg width="12" height="12" viewBox="0 0 24 24" fill="none" aria-hidden="true" style="flex-shrink:0;"><path d="M9 14L4 9l5-5" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/><path d="M4 9h10.5a5.5 5.5 0 0 1 0 11H11" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></svg>`;
+}
+
+function iconBolt(size = 12): string {
+  return `<svg width="${size}" height="${size}" viewBox="0 0 24 24" fill="none" aria-hidden="true" style="flex-shrink:0;"><path d="M13 2L4.5 13.5H12L11 22L19.5 10.5H12L13 2Z" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></svg>`;
 }
 
 /**
@@ -1297,6 +1302,91 @@ const NDE5_CSS = `
   line-height: 1.55;
   color: var(--nde5-muted);
 }
+.nde5-tag-radar {
+  border-radius: 9px;
+  border: 1px solid var(--nde5-hairline);
+  background: var(--nde5-subtle);
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.nde5-tag-radar-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.nde5-tag-radar-title {
+  font-size: 11.5px;
+  color: var(--nde5-ink-2);
+  line-height: 1.45;
+}
+.nde5-tag-radar-title strong {
+  font-weight: 500;
+  color: var(--nde5-ink);
+}
+.nde5-tag-radar-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  flex-shrink: 0;
+}
+.nde5-tag-radar-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.nde5-tag-chip-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 8px;
+  border-radius: 6px;
+  border: 1px solid var(--nde5-hairline);
+  background: var(--nde5-surface);
+  color: var(--nde5-ink);
+  font-size: 11.5px;
+  font-family: inherit;
+  line-height: 1.25;
+  cursor: pointer;
+  transition: background 140ms ease, border-color 140ms ease, color 140ms ease;
+}
+.nde5-tag-chip-btn:hover {
+  background: var(--nde5-hover);
+  border-color: var(--nde5-accent);
+}
+.nde5-tag-chip-btn.is-leaking {
+  border-color: color-mix(in srgb, var(--nde5-accent) 42%, var(--nde5-hairline));
+}
+.nde5-tag-chip-btn.is-stripped {
+  background: var(--nde5-accent-soft);
+  border-color: color-mix(in srgb, var(--nde5-accent) 48%, var(--nde5-hairline));
+  color: var(--nde5-accent);
+}
+.nde5-tag-chip-ico {
+  font-family: var(--nde5-font-mono);
+  font-weight: 600;
+  font-size: 11px;
+}
+.nde5-tag-chip-tok {
+  font-family: var(--nde5-font-mono);
+  font-variant-numeric: tabular-nums;
+  font-size: 10.5px;
+  color: var(--nde5-muted);
+}
+.nde5-tag-chip-btn.is-stripped .nde5-tag-chip-tok {
+  color: var(--nde5-accent);
+  opacity: 0.85;
+}
+.nde5-tag-radar-foot {
+  font-size: 11px;
+  line-height: 1.45;
+  color: var(--nde5-muted);
+  padding-top: 6px;
+  border-top: 1px solid var(--nde5-hairline);
+}
 .nde5-select option {
   background: var(--nde5-menu-bg);
   color: var(--nde5-ink);
@@ -1904,6 +1994,16 @@ const NDE5_CSS = `
   white-space: normal !important;
   line-height: 1.45 !important;
 }
+.nde5-chat-prop-btn.is-adopted {
+  border-color: var(--nde5-accent);
+  background: var(--nde5-accent-soft);
+  color: var(--nde5-accent);
+}
+.nde5-chat-prop-btn.is-adopted:hover:not(:disabled) {
+  border-color: var(--nde5-border);
+  background: var(--nde5-hover);
+  color: var(--nde5-ink);
+}
 .nde5-chat-user {
   align-self: flex-end;
   background: var(--nde5-accent-soft);
@@ -1942,8 +2042,16 @@ const NDE5_CSS = `
   cursor: pointer;
   transition: color 0.14s ease, opacity 0.14s ease;
 }
+.nde5-chat-act-btn.is-primary {
+  color: var(--nde5-accent);
+  font-weight: 500;
+}
 .nde5-chat-act-btn:hover:not(:disabled) {
   color: var(--nde5-ink);
+}
+.nde5-chat-act-btn.is-primary:hover:not(:disabled) {
+  color: var(--nde5-accent);
+  opacity: 0.86;
 }
 .nde5-chat-act-btn:disabled {
   opacity: 0.4;
@@ -4012,14 +4120,11 @@ export class NdeV5PanelUI {
         this.menuOpen
           ? `
         <div class="nde5-menu-pop" role="menu">
-          <button type="button" class="nde5-menu-item" data-act="brain-init" ${busy ? "disabled" : ""}>
-            <span>${st.macro.initialized ? "重跑开卷解码" : "立即开卷解码"}</span>
-          </button>
           <button type="button" class="nde5-menu-item" data-act="brain-tick" ${busy || !st.macro.initialized ? "disabled" : ""}>
-            <span>唤醒总编剧续脉</span>
+            <span>重跑总编剧</span>
           </button>
           <button type="button" class="nde5-menu-item" data-act="micro-sync" ${busy || !st.macro.initialized ? "disabled" : ""}>
-            <span>手动核销本轮</span>
+            <span>重跑场记搭档</span>
           </button>
           <div class="nde5-menu-sep"></div>
           <button type="button" class="nde5-menu-item" data-act="open-export">
@@ -4133,12 +4238,18 @@ export class NdeV5PanelUI {
     const micro = st.micro;
     const wave = m.arcWave;
     const tideLabel = TIDAL_LABEL[wave.tidalPhase] || "蓄水铺垫";
+    const pickedList =
+      Array.isArray(micro.nextD0PickIds) && micro.nextD0PickIds.length > 0
+        ? micro.nextD0PickIds
+        : micro.nextD0PickId
+          ? [micro.nextD0PickId]
+          : [];
     const d0RouteLabel =
       micro.nextD0Action === "keep_blank"
-        ? "留白让戏"
-        : micro.nextD0Action === "pick" && micro.nextD0PickId
-          ? `指定引子 ${micro.nextD0PickId}`
-          : "稳态保戏";
+        ? "暂不递弹"
+        : pickedList.length > 0
+          ? `场记选弹 ${pickedList.join("、")}`
+          : "首轮待选";
 
     const d0View = this.getD0ViewMode();
     const activeSparks = m.sparks.filter((s) => s.status === "available");
@@ -4159,21 +4270,25 @@ export class NdeV5PanelUI {
           : ""
       }
       ${
+        wave.nonSpoilerGuard
+          ? `<div class="nde5-pressure-line" style="margin-top:6px;"><span class="nde5-kicker" style="display:block;margin-bottom:4px;">关系与分寸</span>${esc(wave.nonSpoilerGuard)}</div>`
+          : ""
+      }
+      ${
         activeSparks.length > 0
           ? `<div class="nde5-spark-list">${activeSparks
               .map((sp, idx) => {
                 const isPicked =
                   !sp.blockedLeak &&
-                  micro.nextD0Action === "pick" &&
-                  micro.nextD0PickId === sp.id;
+                  micro.nextD0Action !== "keep_blank" &&
+                  (pickedList.includes(sp.id) ||
+                    (pickedList.length === 0 && (micro.turnsSinceBrain || 0) === 0 && idx < 2));
                 const pickDisabled = this.orch.busyKind === "brain" || this.orch.busyKind === "sync";
                 const statusTag = sp.blockedLeak
                   ? `<span class="nde5-tag-inline nde5-tag-danger">防漏挂起</span>`
                   : sp.engagement === "load_bearing"
                     ? `<span class="nde5-tag-inline">推进中 · 承重墙</span>`
-                    : sp.urgency === "casual"
-                      ? `<span class="nde5-muted">底仓备弹</span>`
-                      : `<span class="nde5-muted">可选切口</span>`;
+                    : `<span class="nde5-muted">可选切口</span>`;
                 const isPrimary = isPicked || sp.engagement === "load_bearing" || idx === 0;
                 const pickBtnHtml = !sp.blockedLeak
                   ? `<button type="button" class="nde5-icon-btn${isPicked ? " is-active" : ""}" data-pick-spark-id="${escAttr(sp.id)}" ${pickDisabled ? "disabled" : ""} aria-pressed="${isPicked ? "true" : "false"}" aria-label="${isPicked ? "取消下轮预推" : "下轮预推至台前"} ${escAttr(sp.id)}" title="${isPicked ? "取消下轮预推" : "下轮预推至台前（仅生效一次）"}">${iconStageUp()}</button>`
@@ -4612,11 +4727,17 @@ export class NdeV5PanelUI {
             .map((sp) => {
               const tags: string[] = [];
               let dim = false;
+              const pickedIds =
+                Array.isArray(micro.nextD0PickIds) && micro.nextD0PickIds.length > 0
+                  ? micro.nextD0PickIds
+                  : micro.nextD0PickId
+                    ? [micro.nextD0PickId]
+                    : [];
               const isPicked =
                 sp.status === "available" &&
                 !sp.blockedLeak &&
-                micro.nextD0Action === "pick" &&
-                micro.nextD0PickId === sp.id;
+                micro.nextD0Action !== "keep_blank" &&
+                pickedIds.includes(sp.id);
               const pickDisabled = this.orch.busyKind === "brain" || this.orch.busyKind === "sync";
               if (isPicked) {
                 tags.push("下轮预推");
@@ -4632,8 +4753,8 @@ export class NdeV5PanelUI {
               } else if (sp.engagement === "cold" || sp.status === "cold") {
                 tags.push("已沉寂");
                 dim = true;
-              } else if (sp.urgency === "casual") {
-                tags.push("底仓备弹");
+              } else if (sp.status === "available") {
+                tags.push("候选切口");
               }
               if (sp.blockedLeak) tags.push("防漏挂起");
               const statusHtml = tags.length
@@ -4875,6 +4996,10 @@ export class NdeV5PanelUI {
 
   private renderWritersTab(busy: boolean): string {
     const msgs = this.orch.state.writersRoom;
+    const currentDirSig = computeDirectivesSig(this.orch.state.directives);
+    const directivesPendingReplan =
+      !this.orch.state.macro.initialized ||
+      this.orch.state.macro.appliedDirectivesSig !== currentDirSig;
     const logHtml =
       msgs.length > 0
         ? msgs
@@ -4882,6 +5007,7 @@ export class NdeV5PanelUI {
               const isLast = idx === msgs.length - 1;
               const hasPrevUser = idx > 0 && msgs[idx - 1]?.role === "user";
               const proposals = m.proposals || [];
+              const hasAdoptedProposal = proposals.some((p) => p.adopted);
               const propsHtml =
                 proposals.length > 0
                   ? `<div class="nde5-chat-proposals">${proposals
@@ -4907,7 +5033,8 @@ export class NdeV5PanelUI {
                             repNote = `（替换旧规则 #${p.replacesDirectiveIndices.join(",#")}）`;
                           }
                         }
-                        return `<button type="button" class="nde5-btn nde5-chat-prop-btn" data-adopt-msg="${escAttr(m.id)}" data-adopt-prop="${escAttr(p.id)}" ${p.adopted ? "disabled" : ""}>${p.adopted ? `${iconCheck()}<span>已采纳至愿望板</span>` : `<span>采纳到愿望板</span>`}<span>· ${esc(p.text)}${esc(repNote)}</span></button>`;
+                        const titleHint = p.adopted ? "再次点击取消采纳" : "点击采纳到愿望板";
+                        return `<button type="button" class="nde5-btn nde5-chat-prop-btn ${p.adopted ? "is-adopted" : ""}" data-adopt-msg="${escAttr(m.id)}" data-adopt-prop="${escAttr(p.id)}" title="${escAttr(titleHint)}" ${busy ? "disabled" : ""}>${p.adopted ? `${iconCheck()}<span>已采纳</span>` : `<span>采纳</span>`}<span>· ${esc(p.text)}${esc(repNote)}</span></button>`;
                       })
                       .join("")}</div>`
                   : "";
@@ -4915,9 +5042,14 @@ export class NdeV5PanelUI {
                 m.role === "user"
                   ? `<div class="nde5-chat-text"><p class="nde5-chat-p">${esc(m.content).replace(/\r?\n/g, "<br/>")}</p></div>`
                   : `<div class="nde5-chat-text">${renderWritersText(m.content)}</div>`;
+              const replanBtnHtml =
+                m.role === "assistant" && hasAdoptedProposal
+                  ? `<button type="button" class="nde5-chat-act-btn ${directivesPendingReplan ? "is-primary" : ""}" data-act="replan-wr" ${busy ? "disabled" : ""}>${directivesPendingReplan ? iconBolt() : iconCheck(12)}<span>${directivesPendingReplan ? "立即推演" : "已推演"}</span></button>`
+                  : "";
               const actionsHtml = isLast
                 ? m.role === "assistant"
                   ? `<div class="nde5-chat-actions">
+                      ${replanBtnHtml}
                       ${
                         hasPrevUser
                           ? `<button type="button" class="nde5-chat-act-btn" data-act="regen-wr" ${busy ? "disabled" : ""}>${iconRefresh()}<span>重新生成</span></button>`
@@ -4928,7 +5060,9 @@ export class NdeV5PanelUI {
                   : `<div class="nde5-chat-actions">
                       <button type="button" class="nde5-chat-act-btn" data-act="retract-wr" ${busy ? "disabled" : ""}>${iconUndo()}<span>撤回重编辑</span></button>
                     </div>`
-                : "";
+                : replanBtnHtml
+                  ? `<div class="nde5-chat-actions">${replanBtnHtml}</div>`
+                  : "";
               return `<div class="nde5-chat-bubble ${m.role === "user" ? "nde5-chat-user" : "nde5-chat-ai"}">${bodyHtml}${propsHtml}${actionsHtml}</div>`;
             })
             .join("")
@@ -5372,6 +5506,80 @@ export class NdeV5PanelUI {
             <input id="nde5-strip-tags" type="text" class="nde5-input nde5-mono" value="${escAttr(cfg.customStripTags || "")}" placeholder="已默认剥离思考链/details/status" />
           </div>
         </div>
+        ${this.renderDetectedChatTagsInspector(cfg)}
+      </div>
+    `;
+  }
+
+  private renderDetectedChatTagsInspector(cfg: ApiSettings): string {
+    const detected = this.orch.getDetectedChatTags();
+    if (detected.length === 0) {
+      return `
+        <div class="nde5-tag-radar" data-tag-radar>
+          <div class="nde5-tag-radar-head">
+            <span class="nde5-tag-radar-title" style="color:var(--nde5-muted);">自动扫描当前对话内的 <code>&lt;标签&gt;</code> 注入块并估算体积，发现未过滤标签时可在此一键点选剔除</span>
+            <button type="button" class="nde5-meter-btn" data-act="rescan-chat-tags">扫描当前对话</button>
+          </div>
+        </div>
+      `;
+    }
+
+    const customTags = detected.filter((d) => !d.isBuiltinStripped);
+    const builtinTags = detected.filter((d) => d.isBuiltinStripped);
+    const stripSet = new Set(parseTagList(cfg.customStripTags).map((s) => s.toLowerCase()));
+    const unstripped = customTags.filter((d) => !stripSet.has(d.tag.toLowerCase()));
+    const unstrippedTok = unstripped.reduce((sum, d) => sum + d.estTokens, 0);
+
+    const headTextHtml =
+      unstripped.length > 0
+        ? `当前对话检测到 <strong>${unstripped.length} 个未剔除注入标签</strong>（约占 ~${formatCompactTokenCount(unstrippedTok)} tok · 点击标签即可一键剔除/恢复）`
+        : customTags.length > 0
+          ? `当前对话检测到的 <strong>${customTags.length} 个扩展注入标签均已剔除</strong>（再次点击标签可取消剔除）`
+          : `当前对话未发现额外未过滤标签（内置规则已自动拦截常见噪音块）`;
+
+    const chipsHtml =
+      customTags.length > 0
+        ? `<div class="nde5-tag-radar-list">${customTags
+            .map((d) => {
+              const isStripped = stripSet.has(d.tag.toLowerCase());
+              const isUserOnly = d.roles.includes("user") && !d.roles.includes("assistant");
+              const isBothRoles = d.roles.includes("user") && d.roles.includes("assistant");
+              const roleNote = isBothRoles ? "双向消息" : isUserOnly ? "用户消息侧注入" : "助手回复内注入";
+              const previewPart = d.samplePreview ? `｜内容预览：${d.samplePreview}` : "";
+              const actionPart = isStripped
+                ? "当前已加入额外剔除标签（点击取消剔除）"
+                : "当前未剔除，正随上下文发给模型（点击一键加入剔除）";
+              const tooltip = `<${d.tag}> · 近轮共 ${d.count} 处（${roleNote}，约 ~${formatCompactTokenCount(d.estTokens)} tok）${previewPart}｜${actionPart}`;
+              return `<button type="button" class="nde5-tag-chip-btn ${isStripped ? "is-stripped" : "is-leaking"}" data-toggle-strip-tag="${escAttr(d.tag)}" title="${escAttr(tooltip)}"><span class="nde5-tag-chip-ico">${isStripped ? "✓" : "+"}</span><span class="nde5-mono">&lt;${esc(d.tag)}&gt;</span><span class="nde5-tag-chip-tok">${isUserOnly ? "用户侧·" : ""}~${formatCompactTokenCount(d.estTokens)}</span></button>`;
+            })
+            .join("")}</div>`
+        : "";
+
+    const footHtml =
+      builtinTags.length > 0
+        ? `<div class="nde5-tag-radar-foot">已由内置规则自动剥离：${builtinTags
+            .map(
+              (b) =>
+                `<span class="nde5-mono">&lt;${esc(b.tag)}&gt;</span> (~${formatCompactTokenCount(b.estTokens)})`
+            )
+            .join("、")}</div>`
+        : "";
+
+    return `
+      <div class="nde5-tag-radar" data-tag-radar>
+        <div class="nde5-tag-radar-head">
+          <span class="nde5-tag-radar-title">${headTextHtml}</span>
+          <div class="nde5-tag-radar-actions">
+            ${
+              unstripped.length > 0
+                ? `<button type="button" class="nde5-link-accent" data-act="strip-all-detected-tags">一键剔除未过滤项 (${unstripped.length})</button>`
+                : ""
+            }
+            <button type="button" class="nde5-meter-btn" data-act="rescan-chat-tags">重扫</button>
+          </div>
+        </div>
+        ${chipsHtml}
+        ${footHtml}
       </div>
     `;
   }
@@ -5901,6 +6109,15 @@ export class NdeV5PanelUI {
         if (mId && pId) this.orch.adoptWritersProposal(mId, pId);
       });
     });
+
+    panel.querySelectorAll<HTMLButtonElement>("[data-toggle-strip-tag]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const tag = btn.getAttribute("data-toggle-strip-tag") || "";
+        if (!tag) return;
+        this.readApiForm(panel, true);
+        this.orch.toggleCustomStripTag(tag);
+      });
+    });
   }
 
   private bindSteerSubEvents(scope: HTMLElement): void {
@@ -6146,6 +6363,8 @@ export class NdeV5PanelUI {
           }
         } else if (act === "regen-wr") {
           void this.orch.regenerateLastWritersReply();
+        } else if (act === "replan-wr") {
+          void this.orch.replanFromWritersRoom();
         } else if (act === "add-directive") {
           const inp = panel.querySelector("#nde5-dir-input") as HTMLInputElement | null;
           if (inp && inp.value.trim()) {
@@ -6192,6 +6411,13 @@ export class NdeV5PanelUI {
           this.readApiForm(panel, true);
           this.selectedMeterSeg = null;
           void this.orch.measureContextBudget();
+        } else if (act === "strip-all-detected-tags") {
+          this.readApiForm(panel, true);
+          this.orch.stripAllDetectedChatTags();
+        } else if (act === "rescan-chat-tags") {
+          this.readApiForm(panel, true);
+          this.orch.getDetectedChatTags(true);
+          this.render();
         } else if (act === "close-export") {
           this.showExportDrawer = false;
           this.exportNotice = "";

@@ -995,6 +995,24 @@ function isArmorFallbackApiError(errMsg: string): boolean {
 }
 
 /**
+ * Detects when an API gateway / reverse proxy silently strips `role: "tool"` / `tool_result`
+ * messages in `tool_armor` mode, leaving the model with only the initial user prompt
+ * ("请读取 context 中的完整设定与推演任务并开始故事生态统筹。") so it replies asking for `context`.
+ */
+export function isStrippedArmorContextResponse(text: string): boolean {
+  const s = String(text || "").trim();
+  if (!s) return false;
+  if (/===\s*【(?:导演便签|后台底牌|当期台前)/.test(s)) return false;
+  return (
+    /(?:尚未|未|没有|未曾|未能|未成功|缺少|缺失).{0,16}(?:传入|提供|收到|附带|包含|读取到|看到|给出).{0,20}\bcontext\b/i.test(
+      s
+    ) ||
+    /\bcontext\b.{0,24}(?:为空|缺失|未传入|未提供|尚未传入|未成功附带|内容为空)/i.test(s) ||
+    /(?:完整设定与推演任务).{0,16}(?:为空|尚未传入|未传入|未提供|未成功附带)/i.test(s)
+  );
+}
+
+/**
  * Parses either standard JSON response text OR Server-Sent Events (`data: {...}`)
  * fallback in case a gateway streams even when `stream: false`.
  * Supports both plain text completions and structured tool_calls / functionCall / tool_use outputs.
@@ -2148,13 +2166,16 @@ export async function callLlmApi(params: LlmCallParams): Promise<LlmCallResult> 
 
     const { thinking, cleanText } = splitThinkingAndBody(rawText, explicitReasoning);
     const parsedJson = expectJson ? parseRobustJson(cleanText) : null;
+    const strippedArmorContext =
+      armorUsed &&
+      isStrippedArmorContextResponse(`${cleanText}\n${thinking}`);
     const routeSuffix = fetched.viaStBackend
       ? " via ST backend"
       : fetched.viaProxy
         ? " via /proxy/"
         : "";
     return {
-      ok: !expectJson || parsedJson !== null,
+      ok: !strippedArmorContext && (!expectJson || parsedJson !== null),
       requestUrl,
       viaProxy: fetched.viaProxy,
       viaStBackend: fetched.viaStBackend,
@@ -2168,8 +2189,9 @@ export async function callLlmApi(params: LlmCallParams): Promise<LlmCallResult> 
       durationMs: Date.now() - startedAt,
       estPromptTokens,
       estCompletionTokens: estimateTokens(rawText + thinking),
-      error:
-        expectJson && parsedJson === null
+      error: strippedArmorContext
+        ? "当前 API 中转站/反代过滤并丢弃了工具消息（context），导致模型未收到故事上下文。请在「API与实验室 ➔ 高级网络、代理与防拒答选项」中将「内置防拒答工具护甲」切换为「关闭 · 原生纯文本请求」。"
+        : expectJson && parsedJson === null
           ? `[POST ${requestUrl}${routeSuffix}] 接口已返回 HTTP 200，但内容未能解析为有效 JSON（${diagnoseJsonFailure(cleanText, finishReason)}）`
           : undefined,
     };
@@ -2320,8 +2342,11 @@ export function parseBrainProseOutput(
   let tidalPhase: TidalPhase | undefined;
   let isolationAxis: IsolationAxis | undefined;
   let pacingNote = "";
+  let nonSpoilerGuard = "";
   const parsedMilestones: Array<{ inscription: string }> = [];
   const EMPTY_MILESTONE_RE = /^[（(\[【]?(?:无|暂无|无新增|留空|不写|暂无新增|none|n\/a|-+)[）)\]】]?$/i;
+  const TOP_GUARD_RE =
+    /^(?:[-*•]\s*)?(?:\*\*)?(?:关系与分寸|当前关系与分寸|关系水位与分寸|当前关系与博弈分寸|当前距离感边界|距离感边界|人物分寸|博弈分寸|全场分寸|远景留白护栏)(?:\*\*)?\s*[:：]\s*(.+)$/;
 
   for (const rawLine of pitchBlock.split(/\r?\n/)) {
     const line = rawLine.replace(/^\s*[-*•]\s*/, "").trim();
@@ -2362,6 +2387,14 @@ export function parseBrainProseOutput(
       pacingNote = paceM[1].trim();
       continue;
     }
+    const guardPitchM = line.match(TOP_GUARD_RE);
+    if (guardPitchM) {
+      const gVal = guardPitchM[1].trim();
+      if (gVal && !EMPTY_MILESTONE_RE.test(gVal)) {
+        nonSpoilerGuard = gVal.slice(0, 260);
+      }
+      continue;
+    }
     const msM = line.match(/^(?:\*\*)?(?:永久锚点|里程碑|卷末碑文)(?:\*\*)?\s*[:：]\s*(.+)$/);
     if (msM) {
       const val = msM[1].trim();
@@ -2390,6 +2423,7 @@ export function parseBrainProseOutput(
   let currentSpark: NonNullable<BrainUpdatePayload["sparks"]>[number] | null = null;
   let parsedAmbientTrace: { focus: string; motif: string; carrier: string } | null = null;
   let activeTraceTarget = false;
+  let activeGuardTarget = false;
 
   const STANCE_SUB_RE =
     /^(?:[-*•]\s*)?(?:\*\*)?(?:角色当下态度|角色姿态|角色态度|当下态度|姿态指向|意图指向|态度[\/／、与]意图指向|局内姿态|角色动机|态度风向)(?:\*\*)?\s*[:：]\s*(.+)$/;
@@ -2424,6 +2458,7 @@ export function parseBrainProseOutput(
       const rawRest = stripMdWrap((traceM[1] || "").trim());
       const rest = rawRest.replace(TRACE_LEADING_NOTE_RE, "").trim();
       currentSpark = null;
+      activeGuardTarget = false;
       if (rawRest && (EMPTY_MILESTONE_RE.test(rawRest) || (rest && EMPTY_MILESTONE_RE.test(rest)))) {
         parsedAmbientTrace = null;
         activeTraceTarget = false;
@@ -2520,6 +2555,20 @@ export function parseBrainProseOutput(
       directionLines.push(dirM[1].trim());
       currentSpark = null;
       activeTraceTarget = false;
+      activeGuardTarget = false;
+      continue;
+    }
+
+    // Top-level relationship & stance guard (关系与分寸 / 当前距离感边界)
+    const guardM = trimmed.match(TOP_GUARD_RE);
+    if (guardM) {
+      const gVal = guardM[1].trim();
+      if (gVal && !EMPTY_MILESTONE_RE.test(gVal)) {
+        nonSpoilerGuard = gVal.slice(0, 260);
+      }
+      currentSpark = null;
+      activeTraceTarget = false;
+      activeGuardTarget = true;
       continue;
     }
 
@@ -2527,6 +2576,7 @@ export function parseBrainProseOutput(
     const itemM = trimmed.match(/^(?:(?:\d+[\.\)、])|(?:[-*•])|(?:【?引子\s*\d*】?[:：]?)|(?:\[?SP\d+\]?[:：]?))\s+(.+)$/i);
     if (itemM && itemM[1]) {
       activeTraceTarget = false;
+      activeGuardTarget = false;
       let body = itemM[1].trim();
       let urgency: SparkItem["urgency"] = "brewing";
       let continuesSparkId = "";
@@ -2549,7 +2599,6 @@ export function parseBrainProseOutput(
         if (urgM) {
           const u = urgM[1].toLowerCase();
           if (/就绪|立即可用|迫近|ready/.test(u)) urgency = "ready";
-          else if (/随缘|备用|错峰|转场|外围|casual/.test(u)) urgency = "casual";
           else urgency = "brewing";
           body = body.slice(urgM[0].length).trim();
           continue;
@@ -2597,9 +2646,18 @@ export function parseBrainProseOutput(
       continue;
     }
 
-    // Plain prose line before bullets -> onstage field direction
+    // Plain prose line before bullets -> onstage field direction or multiline nonSpoilerGuard
     if (!currentSpark && !activeTraceTarget) {
-      directionLines.push(trimmed);
+      if (activeGuardTarget) {
+        const cleanGuardLine = stripMdWrap(trimmed);
+        if (cleanGuardLine && !EMPTY_MILESTONE_RE.test(cleanGuardLine)) {
+          nonSpoilerGuard = nonSpoilerGuard
+            ? `${nonSpoilerGuard} ${cleanGuardLine}`.slice(0, 260)
+            : cleanGuardLine.slice(0, 260);
+        }
+      } else {
+        directionLines.push(trimmed);
+      }
     } else if (activeTraceTarget && parsedAmbientTrace) {
       const cleanLine = stripMdWrap(trimmed);
       if (cleanLine && !EMPTY_MILESTONE_RE.test(cleanLine)) {
@@ -2637,11 +2695,12 @@ export function parseBrainProseOutput(
     brain_notes: fullNotes,
     isolation_axis: isolationAxis || "spatial",
     pacing_note: (pacingNote || onstageDirection).slice(0, 180),
-    ...(volumeTitle || tidalPhase
+    ...(volumeTitle || tidalPhase || nonSpoilerGuard
       ? {
           arc_wave: {
             ...(volumeTitle ? { volumeTitle } : {}),
             ...(tidalPhase ? { tidalPhase } : {}),
+            ...(nonSpoilerGuard ? { nonSpoilerGuard } : {}),
           },
         }
       : {}),

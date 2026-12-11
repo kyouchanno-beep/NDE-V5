@@ -7,9 +7,11 @@ import {
 import { harvestExternalMemory } from "./external-memory";
 import {
   computeHarvestBudgets,
+  detectChatXmlTags,
   harvestContext,
   parseTagList,
   sanitizeMvuVariables,
+  type DetectedChatTag,
   type RawChatMessage,
   type WorldbookEntryLike,
 } from "./harvester";
@@ -113,6 +115,8 @@ export class NdeV5Orchestrator {
   private swipeDebounceTimer: ReturnType<typeof setTimeout> | null = null;
   private worldbookCacheKey = "";
   private worldbookCacheEntries: WorldbookEntryLike[] = [];
+  private cachedTagScanSig = "";
+  private cachedDetectedTags: DetectedChatTag[] = [];
   private disposed = false;
   private writersRoomEpoch = 0;
   private boundEvents: Array<{ event: string; fn: (...args: any[]) => void }> = [];
@@ -421,62 +425,64 @@ export class NdeV5Orchestrator {
 
   public async loadWorldbookEntries(force = false): Promise<WorldbookEntryLike[]> {
     const identity = this.resolveLiveChatIdentity();
-    const cacheKey = identity.bindingKey;
+    const seenBooks = new Set<string>();
+    const queue: Array<{ name: string; source: "char" | "extra" | "chat" | "global" }> = [];
+    const enqueue = (bookName: unknown, source: "char" | "extra" | "chat" | "global") => {
+      const clean = String(bookName || "").trim();
+      if (!clean || seenBooks.has(clean)) return;
+      seenBooks.add(clean);
+      queue.push({ name: clean, source });
+    };
+
+    if (this.host.getCharWorldbookNames) {
+      try {
+        const names = this.host.getCharWorldbookNames();
+        if (names?.primary) enqueue(names.primary, "char");
+        if (Array.isArray(names?.additional)) {
+          for (const b of names.additional.slice(0, 10)) enqueue(b, "extra");
+        }
+      } catch {
+        // ignore
+      }
+    }
+
+    let chatBook = "";
+    if (this.host.getChatWorldbookName) {
+      try {
+        chatBook = String(this.host.getChatWorldbookName() || "").trim();
+      } catch {
+        // ignore
+      }
+    }
+    if (!chatBook) {
+      try {
+        const stCtx = this.host.getSTContext?.();
+        chatBook = String(stCtx?.chatMetadata?.world_info || "").trim();
+      } catch {
+        // ignore
+      }
+    }
+    if (chatBook) enqueue(chatBook, "chat");
+
+    if (this.host.getGlobalWorldbookNames) {
+      try {
+        const globals = this.host.getGlobalWorldbookNames();
+        if (Array.isArray(globals)) {
+          for (const g of globals.slice(0, 6)) enqueue(g, "global");
+        }
+      } catch {
+        // ignore
+      }
+    }
+
+    const booksSig = queue.map((q) => `${q.source}:${q.name}`).join("|");
+    const cacheKey = `${identity.bindingKey}::${booksSig}`;
     if (!force && this.worldbookCacheKey === cacheKey && this.worldbookCacheEntries.length > 0) {
       return this.worldbookCacheEntries;
     }
     const collected: WorldbookEntryLike[] = [];
     try {
       if (this.host.getWorldbook) {
-        const seenBooks = new Set<string>();
-        const queue: Array<{ name: string; source: "char" | "chat" | "global" }> = [];
-        const enqueue = (bookName: unknown, source: "char" | "chat" | "global") => {
-          const clean = String(bookName || "").trim();
-          if (!clean || seenBooks.has(clean)) return;
-          seenBooks.add(clean);
-          queue.push({ name: clean, source });
-        };
-
-        if (this.host.getCharWorldbookNames) {
-          try {
-            const names = this.host.getCharWorldbookNames();
-            if (names?.primary) enqueue(names.primary, "char");
-            if (Array.isArray(names?.additional)) {
-              for (const b of names.additional.slice(0, 10)) enqueue(b, "char");
-            }
-          } catch {
-            // ignore
-          }
-        }
-
-        let chatBook = "";
-        if (this.host.getChatWorldbookName) {
-          try {
-            chatBook = String(this.host.getChatWorldbookName() || "").trim();
-          } catch {
-            // ignore
-          }
-        }
-        if (!chatBook) {
-          try {
-            const stCtx = this.host.getSTContext?.();
-            chatBook = String(stCtx?.chatMetadata?.world_info || "").trim();
-          } catch {
-            // ignore
-          }
-        }
-        if (chatBook) enqueue(chatBook, "chat");
-
-        if (this.host.getGlobalWorldbookNames) {
-          try {
-            const globals = this.host.getGlobalWorldbookNames();
-            if (Array.isArray(globals)) {
-              for (const g of globals.slice(0, 6)) enqueue(g, "global");
-            }
-          } catch {
-            // ignore
-          }
-        }
 
         for (const item of queue) {
           try {
@@ -661,6 +667,79 @@ export class NdeV5Orchestrator {
       this.measuringContext = false;
       this.emit();
     }
+  }
+
+  public getDetectedChatTags(forceRescan = false): DetectedChatTag[] {
+    const ctx = this.host.getSTContext();
+    const chat = Array.isArray(ctx?.chat) ? (ctx.chat as RawChatMessage[]) : [];
+    if (chat.length === 0) {
+      return this.lastContextSnapshot?.detectedTags || [];
+    }
+    const lastIdx = chat.length - 1;
+    const lastLen = String(chat[lastIdx]?.mes || "").length;
+    const proseRaw = String(this.apiSettings.customProseTags || "").trim();
+    const sig = `${this.resolveLiveChatIdentity().bindingKey}::${chat.length}::${lastLen}::${proseRaw}`;
+    if (!forceRescan && sig === this.cachedTagScanSig) {
+      return this.cachedDetectedTags;
+    }
+    const budget = this.apiSettings.brainContextTokenBudget || 100_000;
+    const budgets = computeHarvestBudgets(budget);
+    const detected = detectChatXmlTags(chat, {
+      customProseTags: parseTagList(proseRaw),
+      maxMessages: Math.max(16, budgets.recentTurnLimit),
+    });
+    this.cachedTagScanSig = sig;
+    this.cachedDetectedTags = detected;
+    return detected;
+  }
+
+  public toggleCustomStripTag(tag: string): boolean {
+    const cleanTag = String(tag || "").replace(/^[<\/]+|[>\/]+$/g, "").trim();
+    if (!cleanTag || !/^[a-zA-Z_][\w-]{0,31}$/.test(cleanTag)) return false;
+    const currentList = parseTagList(this.apiSettings.customStripTags);
+    const lowerTarget = cleanTag.toLowerCase();
+    const existingIdx = currentList.findIndex((t) => t.toLowerCase() === lowerTarget);
+    let added = false;
+    if (existingIdx >= 0) {
+      currentList.splice(existingIdx, 1);
+    } else {
+      currentList.push(cleanTag);
+      added = true;
+    }
+    this.updateApiSettings({
+      ...this.apiSettings,
+      customStripTags: currentList.join(", "),
+    });
+    if (this.lastContextSnapshot) {
+      void this.measureContextBudget();
+    }
+    return added;
+  }
+
+  public stripAllDetectedChatTags(): number {
+    const detected = this.getDetectedChatTags(true).filter((d) => !d.isBuiltinStripped);
+    if (detected.length === 0) return 0;
+    const currentList = parseTagList(this.apiSettings.customStripTags);
+    const lowerSet = new Set(currentList.map((t) => t.toLowerCase()));
+    let addedCount = 0;
+    for (const d of detected) {
+      const lower = d.tag.toLowerCase();
+      if (!lowerSet.has(lower)) {
+        lowerSet.add(lower);
+        currentList.push(d.tag);
+        addedCount += 1;
+      }
+    }
+    if (addedCount > 0) {
+      this.updateApiSettings({
+        ...this.apiSettings,
+        customStripTags: currentList.join(", "),
+      });
+      if (this.lastContextSnapshot) {
+        void this.measureContextBudget();
+      }
+    }
+    return addedCount;
   }
 
   public loadStateFromChat(): void {
@@ -882,17 +961,19 @@ export class NdeV5Orchestrator {
     this.emit();
   }
 
-  public addDirective(text: string): void {
+  public addDirective(text: string): string {
     const clean = text.trim();
-    if (!clean) return;
+    if (!clean) return "";
+    const id = `DIR_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
     this.state.directives.push({
-      id: `DIR_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
+      id,
       text: clean.slice(0, 160),
       enabled: true,
       createdAt: Date.now(),
     });
     this.persistState();
     this.emit();
+    return id;
   }
 
   public toggleDirective(id: string): void {
@@ -933,7 +1014,14 @@ export class NdeV5Orchestrator {
       this.state.macro.clocks = this.state.macro.clocks.filter((x) => x.id !== id);
     } else if (collection === "sparks") {
       this.state.macro.sparks = this.state.macro.sparks.filter((x) => x.id !== id);
-      if (this.state.micro.nextD0Action === "pick" && this.state.micro.nextD0PickId === id) {
+      if (Array.isArray(this.state.micro.nextD0PickIds) && this.state.micro.nextD0PickIds.includes(id)) {
+        this.state.micro.nextD0PickIds = this.state.micro.nextD0PickIds.filter((x) => x !== id);
+        this.state.micro.nextD0PickId = this.state.micro.nextD0PickIds[0] || "";
+        if (this.state.micro.nextD0PickIds.length === 0) {
+          this.state.micro.nextD0Action = "auto";
+          this.state.micro.nextD0Reason = "";
+        }
+      } else if (this.state.micro.nextD0PickId === id) {
         this.state.micro.nextD0Action = "auto";
         this.state.micro.nextD0PickId = "";
         this.state.micro.nextD0Reason = "";
@@ -967,16 +1055,26 @@ export class NdeV5Orchestrator {
     );
     if (!spark) return;
     const micro = this.state.micro;
-    if (micro.nextD0Action === "pick" && micro.nextD0PickId === sparkId) {
-      micro.nextD0Action = "auto";
-      micro.nextD0PickId = "";
-      micro.nextD0Reason = "";
+    const curPicks =
+      Array.isArray(micro.nextD0PickIds) && micro.nextD0PickIds.length > 0
+        ? [...micro.nextD0PickIds]
+        : micro.nextD0PickId
+          ? [micro.nextD0PickId]
+          : [];
+    if (curPicks.includes(sparkId)) {
+      const nextPicks = curPicks.filter((x) => x !== sparkId);
+      micro.nextD0PickIds = nextPicks;
+      micro.nextD0PickId = nextPicks[0] || "";
+      micro.nextD0Action = nextPicks.length > 0 ? "pick" : "auto";
+      micro.nextD0Reason = nextPicks.length > 0 ? "玩家手动下轮预推" : "";
       this.statusBanner = `已取消下轮预推 ${sparkId}`;
     } else {
+      const nextPicks = [sparkId, ...curPicks.filter((x) => x !== sparkId)].slice(0, 3);
+      micro.nextD0PickIds = nextPicks;
+      micro.nextD0PickId = nextPicks[0] || "";
       micro.nextD0Action = "pick";
-      micro.nextD0PickId = sparkId;
       micro.nextD0Reason = "玩家手动下轮预推";
-      this.statusBanner = `已设 ${sparkId} 为下轮预推（仅生效一次，下一轮核销后自动恢复）`;
+      this.statusBanner = `已加入下轮台前切口 ${nextPicks.join("、")}`;
     }
     this.persistState();
     this.syncBridgeToTavern(false);
@@ -1199,6 +1297,9 @@ export class NdeV5Orchestrator {
     }
 
     const baseFloor = Math.max(0, hCtx.lastFloor);
+    const baseAssistantSig = hCtx.latestAssistantTurn
+      ? `F${hCtx.latestAssistantTurn.floor}::S${hCtx.latestAssistantTurn.swipeId}::L${hCtx.latestAssistantTurn.rawLength}::${hCtx.latestAssistantTurn.proseExcerpt.slice(0, 64)}`
+      : "";
     this.activeBrainFloor = baseFloor;
     this.busyKind = "brain";
     this.statusBanner = kind === "brain_init" ? "🧠 正在执行开卷编排…" : "🧠 正在执行宏观重编与续脉…";
@@ -1209,7 +1310,7 @@ export class NdeV5Orchestrator {
     const directivesSigSnapshot = computeDirectivesSig(this.state.directives);
     const { systemPrompt, userPrompt } =
       kind === "brain_init"
-        ? buildBrainInitPrompt(hCtx, this.state)
+        ? buildBrainInitPrompt(hCtx, this.state, wakeReason)
         : buildBrainTickPrompt(hCtx, this.state, resolvedWakeReason);
 
     const profile = this.apiSettings.brain;
@@ -1228,6 +1329,28 @@ export class NdeV5Orchestrator {
     // Cross-chat race guard: if user switched chats/branches while Brain was running, drop stale result!
     this.ensureActiveChatSynced();
     if (this.state.chatBindingKey !== startBindingKey) {
+      this.emit();
+      return false;
+    }
+
+    // Timeline rewind / base-floor swipe race guard: if user deleted floors or swiped/rerolled the
+    // base floor while the slow Brain call was in flight, discard the stale future branch output!
+    const postCtx = await this.harvestCurrentContext(false, false);
+    const postFloor = Math.max(0, postCtx.lastFloor);
+    const postAssistantSig = postCtx.latestAssistantTurn
+      ? `F${postCtx.latestAssistantTurn.floor}::S${postCtx.latestAssistantTurn.swipeId}::L${postCtx.latestAssistantTurn.rawLength}::${postCtx.latestAssistantTurn.proseExcerpt.slice(0, 64)}`
+      : "";
+    if (
+      postFloor < baseFloor ||
+      (postFloor === baseFloor &&
+        baseAssistantSig &&
+        postAssistantSig &&
+        postAssistantSig !== baseAssistantSig)
+    ) {
+      this.statusBanner =
+        "🛡️ 推演期间检测到删楼或重Roll切换了时间线，已自动丢弃旧分支推演结果";
+      this.persistState();
+      this.syncBridgeToTavern(postCtx.hasExplicitDirectorNote);
       this.emit();
       return false;
     }
@@ -1331,22 +1454,49 @@ export class NdeV5Orchestrator {
    * - Records a 1-line summary into `rejectedDrafts` blacklist (prevents amnesia repeats)
    * - Strips rejected draft prose (breaks LLM anchoring inertia)
    * - Preserves `load_bearing` sparks the player is already engaging with
-   * - Immediately triggers a fresh Brain replan
+   * - Immediately triggers a fresh Brain replan (and atomically restores the pre-strip board if the API call fails!)
    */
   public async rejectAndReplan(reason: string): Promise<boolean> {
     this.ensureActiveChatSynced();
+    const startBindingKey = this.state.chatBindingKey;
     const hCtx = await this.harvestCurrentContext(false);
     const floor = Math.max(0, hCtx.lastFloor);
+    const fallbackMacro = JSON.parse(
+      JSON.stringify(this.state.macro)
+    ) as NdeV5State["macro"];
+    const fallbackTraceReady = this.state.micro.ambientTraceReady;
+
     this.state = recordRejectedDraft(this.state, reason, floor);
+    const recordedDrafts = JSON.parse(
+      JSON.stringify(this.state.macro.rejectedDrafts || [])
+    ) as NdeV5State["macro"]["rejectedDrafts"];
+
     this.statusBanner = "🔄 已记入退回黑名单并剥离旧稿（保留承重墙），正在重编…";
     this.persistState();
     this.syncBridgeToTavern(hCtx.hasExplicitDirectorNote);
     this.emit();
-    return this.runBrain(
+
+    const ok = await this.runBrain(
       this.state.macro.initialized ? "brain_tick" : "brain_init",
       true,
       `玩家打回旧草案重编：${reason}`
     );
+
+    if (!ok && this.state.chatBindingKey === startBindingKey) {
+      // Atomic rollback on API/parse failure: restore previous macro board so the player isn't left with an empty board,
+      // while preserving the newly logged rejection reason in `rejectedDrafts`.
+      this.state.macro = {
+        ...fallbackMacro,
+        rejectedDrafts: recordedDrafts,
+        pendingRejectedReplan: true,
+      };
+      this.state.micro.ambientTraceReady = fallbackTraceReady;
+      this.persistState();
+      this.syncBridgeToTavern(hCtx.hasExplicitDirectorNote);
+      this.emit();
+    }
+
+    return ok;
   }
 
   public async runMicroSync(manual = false): Promise<boolean> {
@@ -1554,10 +1704,12 @@ export class NdeV5Orchestrator {
           : "";
       this.statusBanner = `✅ F${latest.floor} 核销完成${retiredNote}`;
     } else {
-      // Graceful fallback: advance turn counter even if cheap sync fails,
+      // Graceful fallback: advance turn counter only on a new assistant floor,
       // release any one-shot manual/previous pick, and return any staged trace to pending so it never repeats.
       this.state.micro.lastSyncedFloor = latest.floor;
-      this.state.micro.turnsSinceBrain += 1;
+      if (isNewAssistantFloor) {
+        this.state.micro.turnsSinceBrain += 1;
+      }
       if (this.state.micro.nextD0Action === "pick") {
         this.state.micro.nextD0Action = "auto";
         this.state.micro.nextD0PickId = "";
@@ -1753,46 +1905,127 @@ export class NdeV5Orchestrator {
   }
 
   public adoptWritersProposal(msgId: string, propId: string): void {
+    this.ensureActiveChatSynced();
     const msg = this.state.writersRoom.find((m) => m.id === msgId);
     const prop = msg?.proposals?.find((p) => p.id === propId);
-    if (!prop || prop.adopted) return;
-    prop.adopted = true;
+    if (!prop) return;
 
+    const cleanDirectiveText =
+      prop.text
+        .replace(
+          /^[\[【(（]\s*(?:方案[一二三四五1-5]|折中方案|混合方案|路线[A-C一二三1-3])\s*[\]】)）]\s*/i,
+          ""
+        )
+        .trim() || prop.text;
+
+    // Toggle off (un-adopt): remove the adopted directive and re-enable any directives it replaced
+    if (prop.adopted) {
+      prop.adopted = false;
+      if (prop.adoptedDirectiveId) {
+        this.state.directives = this.state.directives.filter(
+          (d) => d.id !== prop.adoptedDirectiveId
+        );
+      } else {
+        for (let i = this.state.directives.length - 1; i >= 0; i--) {
+          if (this.state.directives[i].text === cleanDirectiveText.slice(0, 160)) {
+            this.state.directives.splice(i, 1);
+            break;
+          }
+        }
+      }
+      prop.adoptedDirectiveId = undefined;
+
+      let restoredCount = 0;
+      if (Array.isArray(prop.disabledDirectiveIds) && prop.disabledDirectiveIds.length > 0) {
+        const restoreSet = new Set(prop.disabledDirectiveIds);
+        for (const d of this.state.directives) {
+          if (restoreSet.has(d.id) && !d.enabled) {
+            d.enabled = true;
+            restoredCount += 1;
+          }
+        }
+      }
+      prop.disabledDirectiveIds = undefined;
+
+      const restoreSuffix = restoredCount > 0 ? `（并已恢复 ${restoredCount} 条原规则）` : "";
+      this.statusBanner = `↩️ 已取消采纳${restoreSuffix}：${cleanDirectiveText.slice(0, 24)}`;
+      this.persistState();
+      this.emit();
+      return;
+    }
+
+    // Toggle on (adopt)
+    prop.adopted = true;
     const disabledNums: number[] = [];
-    let disabledByIdCount = 0;
+    const disabledIds: string[] = [];
     if (Array.isArray(prop.replacesDirectiveIds)) {
       const idSet = new Set(prop.replacesDirectiveIds);
       for (const d of this.state.directives) {
         if (idSet.has(d.id) && d.enabled) {
           d.enabled = false;
-          disabledByIdCount += 1;
+          disabledIds.push(d.id);
         }
       }
-    } else if (Array.isArray(prop.replacesDirectiveIndices) && prop.replacesDirectiveIndices.length > 0) {
+    } else if (
+      Array.isArray(prop.replacesDirectiveIndices) &&
+      prop.replacesDirectiveIndices.length > 0
+    ) {
       const enabledDirectives = this.state.directives.filter((d) => d.enabled);
       for (const oneBased of prop.replacesDirectiveIndices) {
         const target = enabledDirectives[oneBased - 1];
         if (target && target.enabled) {
           target.enabled = false;
           disabledNums.push(oneBased);
+          disabledIds.push(target.id);
         }
       }
     }
 
-    // Strip display-only option prefix like "[方案一] " before pinning to directives board
-    const cleanDirectiveText = prop.text
-      .replace(/^[\[【(（]\s*(?:方案[一二三四五1-5]|折中方案|混合方案|路线[A-C一二三1-3])\s*[\]】)）]\s*/i, "")
-      .trim() || prop.text;
-
-    this.addDirective(cleanDirectiveText);
+    prop.disabledDirectiveIds = disabledIds;
+    prop.adoptedDirectiveId = this.addDirective(cleanDirectiveText);
     const replaceSuffix =
-      disabledByIdCount > 0
-        ? `（并已自动停用 ${disabledByIdCount} 条旧规则）`
+      disabledIds.length > 0 && disabledNums.length === 0
+        ? `（并已自动停用 ${disabledIds.length} 条旧规则）`
         : disabledNums.length > 0
           ? `（并已自动停用旧规则 #${disabledNums.join(",#")}）`
           : "";
     this.statusBanner = `✅ 已采纳到玩家钉板${replaceSuffix}：${cleanDirectiveText.slice(0, 24)}`;
+    this.persistState();
     this.emit();
+  }
+
+  public async replanFromWritersRoom(): Promise<boolean> {
+    this.ensureActiveChatSynced();
+    const adoptedTexts: string[] = [];
+    for (const m of this.state.writersRoom) {
+      for (const p of m.proposals || []) {
+        if (!p.adopted) continue;
+        const clean =
+          p.text
+            .replace(
+              /^[\[【(（]\s*(?:方案[一二三四五1-5]|折中方案|混合方案|路线[A-C一二三1-3])\s*[\]】)）]\s*/i,
+              ""
+            )
+            .trim() || p.text;
+        const stillActive = p.adoptedDirectiveId
+          ? this.state.directives.some((d) => d.id === p.adoptedDirectiveId && d.enabled)
+          : this.state.directives.some((d) => d.enabled && d.text === clean.slice(0, 160));
+        if (stillActive && !adoptedTexts.includes(clean)) {
+          adoptedTexts.push(clean);
+        }
+      }
+    }
+
+    const recentAdopted = adoptedTexts.slice(-3).join("；");
+    const wakeReason = recentAdopted
+      ? `玩家在编剧圆桌拍板新愿望「${recentAdopted}」并请求立即推演：请结合近轮正文上下文与该愿望的时间尺度判断——若属当下或下一回合即可切入的短期目标，请优先将其列为本期【当期台前风向与引子】的近景切口（若有未完结承重墙则紧随其后）并同步场域气压，以便下一回合立即注入 @D0 生效；若属远期走向或全局基调红线，则归入后台底牌或全局护栏，勿强塞进下一回合台前`
+      : "玩家在编剧圆桌更新愿望钉板并请求立即推演：请结合近轮正文上下文与新愿望语义，判断短期目标优先列为近景切口注入 @D0、远期目标留入后台底牌";
+
+    return this.runBrain(
+      this.state.macro.initialized ? "brain_tick" : "brain_init",
+      true,
+      wakeReason
+    );
   }
 
   public retractLastWritersTurn(): string | null {

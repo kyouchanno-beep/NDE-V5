@@ -27,7 +27,7 @@ export interface ResolvedControllerWorldbook {
 const EJS_TAG_RE = /<%[\s\S]+?%>/;
 const EJS_DYNAMIC_CALL_RE = /\b(?:getwi|getvar)\s*\(|\b(?:stat_data|variables)\s*(?:\?\.|\.|\[)/;
 const EJS_SKIP_TITLE_RE =
-  /(?:^\[mvu_update\]|^TavernDB-ACU-|^ACU[-_]|变量更新规则|变量输出格式|变量列表|状态栏|-(?:开始|结束|表头|索引)$|Wrapper(?:Start|End)$|包裹-(?:上|下)$|自动(?:剧情)?总结|第三方总结)/i;
+  /(?:^\[mvu_update\]|^TavernDB-ACU-|^ACU[-_]|变量更新规则|变量输出格式|变量列表|状态栏|-(?:开始|结束|表头|索引)$|Wrapper(?:Start|End)$|包裹-(?:上|下)$|内容指导控制器|癖好指导控制器|NPC生成规则|NSFW元数据|破甲|越狱|防抢话|思维链|输出格式|格式要求|字数要求|系统指令|行文规范|行文规则|文风要求|扮演须知|自动(?:剧情)?总结|第三方总结)/i;
 const EJS_SKIP_CONTENT_RE =
   /(?:TavernDB-ACU-|ACU-CustomExport|<!--\s*ACU|<UpdateVariable\b|自动剧情总结生成)/i;
 
