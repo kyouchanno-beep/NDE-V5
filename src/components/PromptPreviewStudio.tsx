@@ -39,6 +39,7 @@ type DiffPairId =
   | "init_vs_tick"
   | "tick_vs_replan"
   | "prod_vs_vnext4"
+  | "vnext4_init_vs_tick"
   | "vnext4_tick_vs_replan";
 
 const DIFF_PAIRS: Array<{
@@ -47,12 +48,18 @@ const DIFF_PAIRS: Array<{
   leftId: PromptEntryId;
   rightId: PromptEntryId;
 }> = [
-  { id: "init_vs_tick", label: "V5.2.2 开卷 vs 续脉", leftId: "brain_init", rightId: "brain_tick" },
-  { id: "tick_vs_replan", label: "V5.2.2 续脉 vs 打回", leftId: "brain_tick", rightId: "brain_replan" },
-  { id: "prod_vs_vnext4", label: "V5.2.2 vs 草案 vNext.4", leftId: "brain_tick", rightId: "exp_vnext4_tick" },
+  { id: "init_vs_tick", label: "V5.2.3 开卷 vs 续脉", leftId: "brain_init", rightId: "brain_tick" },
+  { id: "tick_vs_replan", label: "V5.2.3 续脉 vs 中盘打回", leftId: "brain_tick", rightId: "brain_replan" },
+  { id: "prod_vs_vnext4", label: "V5.2.3 开卷 vs 开卷打回", leftId: "brain_init", rightId: "brain_init_replan" },
+  {
+    id: "vnext4_init_vs_tick",
+    label: "V5.2.3 vs 实验沙盒",
+    leftId: "brain_tick",
+    rightId: "exp_vnext4_tick",
+  },
   {
     id: "vnext4_tick_vs_replan",
-    label: "草案 vNext.4 续脉 vs 打回",
+    label: "沙盒 续脉 vs 中盘打回",
     leftId: "exp_vnext4_tick",
     rightId: "exp_vnext4_replan",
   },
@@ -61,9 +68,11 @@ const DIFF_PAIRS: Array<{
 const BRAIN_DIFF_IDS = new Set<PromptEntryId>([
   "brain_tick",
   "brain_init",
+  "brain_init_replan",
   "brain_replan",
   "exp_vnext4_tick",
   "exp_vnext4_init",
+  "exp_vnext4_init_replan",
   "exp_vnext4_replan",
 ]);
 
@@ -264,7 +273,7 @@ export function PromptPreviewStudio({ theme: t }: PromptPreviewStudioProps) {
           </div>
         </div>
 
-        {/* Prompt Entry List: Production V5.2.2 + Experimental Preview-Only Sandbox */}
+        {/* Prompt Entry List: Production V5.2.3 + Experimental Preview-Only Sandbox */}
         <nav
           aria-label="全部提示词模块"
           className="flex lg:flex-col overflow-x-auto lg:overflow-x-visible lg:overflow-y-auto p-2 lg:p-3 gap-1"
@@ -273,7 +282,7 @@ export function PromptPreviewStudio({ theme: t }: PromptPreviewStudioProps) {
             className="hidden lg:flex items-center justify-between px-3 pt-0.5 pb-1.5 text-[11px] font-medium tracking-wide"
             style={{ color: t.inkMuted }}
           >
-            <span>线上运行版 · V5.2.2</span>
+            <span>线上运行版 · V5.2.3</span>
             <span className="font-mono-code tabular-nums">{productionCatalog.length}</span>
           </div>
           {productionCatalog.map((item) => {
@@ -399,9 +408,9 @@ export function PromptPreviewStudio({ theme: t }: PromptPreviewStudioProps) {
             </span>
           </div>
           <p className="leading-relaxed pt-1">
-            线上 6 套直连 <span className="font-mono-code">nde-v5/prompts.ts</span> 与{" "}
-            <span className="font-mono-code">firewall.ts</span>；实验草案仅存预览工坊，不打入{" "}
-            <span className="font-mono-code">NDE-V5.2.2.json</span>。
+            线上 {productionCatalog.length} 套直连 <span className="font-mono-code">nde-v5/prompts.ts</span> 与{" "}
+            <span className="font-mono-code">firewall.ts</span>；实验沙盒仅存预览工坊，不打入{" "}
+            <span className="font-mono-code">NDE-V5.2.3.json</span>。
           </p>
         </div>
       </aside>

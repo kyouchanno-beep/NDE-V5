@@ -606,6 +606,68 @@ function normalizeWorldbookEntries(entries: WorldbookEntryLike[]): NormalizedWor
  *   always ranks recursive matches below all dynamic, direct & constant hits).
  * - Formats unmatched catalog with title-reserved zero-starvation previews for char/chat entries.
  */
+const DORMANT_VAULT_HEADER_RE =
+  /^\s*(?:>{1,3}\s*)?(?:(?:#{1,6}\s+(?:(?:[①②③④⑤⑥⑦⑧⑨⑩]|\d+[.)、]?)\s*)?(?:\*\*|__)?\s*【?[^】\n]{0,24}(?:休眠|冷备|封存)[^】\n]{0,16}】?)|(?:(?:[①②③④⑤⑥⑦⑧⑨⑩]|\d+[.)、]?)\s*(?:\*\*|__)?\s*(?:={2,}\s*)?(?:【[^】\n]{0,24}(?:休眠|冷备|封存)[^】\n]{0,16}】|(?:休眠|冷备|封存)[^\n]{0,16}?(?:仓|区|库|伏笔|闲笔|旧账)?\s*(?:\*\*|__)?\s*(?:[:：]|$)))|(?:(?:\*\*|__)?\s*(?:={2,}\s*)?【[^】\n]{0,24}(?:休眠|冷备|封存)[^】\n]{0,16}】))/;
+
+const VAULT_EXIT_CIRCLED_RE =
+  /^\s*(?:>{1,3}\s*)?(?:#{1,6}\s+)?(?:\*\*|__)?\s*[①②③④⑤⑥⑦⑧⑨⑩]\s*(?:\*\*|__)?\s*(?:={2,}\s*)?(?:【[^】\n]{1,36}】|[^\n]{1,24}(?:[:：]|$))/;
+const VAULT_EXIT_MARKDOWN_RE = /^\s*(?:>{1,3}\s*)?#{1,6}\s+\S/;
+const VAULT_EXIT_DELIMITER_RE = /^\s*={3,}\s*【[^】\n]{1,36}】\s*={3,}\s*$/;
+const VAULT_EXIT_STANDALONE_BRACKET_RE =
+  /^\s*(?:>{1,3}\s*)?(?:\*\*|__)?\s*【[^】\n]{1,28}】\s*(?:\*\*|__)?\s*[:：]?\s*$/;
+const VAULT_NUMBERED_HEADER_RE =
+  /^\s*(?:>{1,3}\s*)?(?:\*\*|__)?\s*(\d+)[.、]\s*(?:\*\*|__)?\s*【[^】\n]{1,36}】/;
+
+/**
+ * Strips dormant/cold-storage vault sections (e.g. `⑤【休眠闲笔仓】`, `④ **【休眠闲笔仓】**`,
+ * `### 休眠闲笔仓`, `4.【休眠闲笔仓】`) before feeding `backstageVault` into Tier 2.5 worldbook
+ * keyword scanning so archived idle hooks never steal active worldbook recall slots.
+ *
+ * Carefully distinguishes true top-level section headers from list items (`- 【...】`, `1. 【...】`,
+ * `【旧玉佩】：正文`) so dormant items never prematurely terminate the dormant block.
+ */
+export function stripDormantVaultForWorldbookScan(vault: string | undefined | null): string {
+  const src = String(vault || "");
+  if (!src.trim()) return "";
+  const normalized = src
+    .replace(/(?<=[^\n])\s+(?=[①②③④⑤⑥⑦⑧⑨⑩]\s*(?:\*\*|__)?\s*【)/g, "\n")
+    .replace(/(?<=[^\n])\s+(?=\d+[.、]\s*(?:\*\*|__)?\s*【)/g, "\n");
+  const lines = normalized.split(/\r?\n/);
+  const kept: string[] = [];
+  let inDormantSection = false;
+  let dormantNumberPrefix: number | null = null;
+
+  for (const line of lines) {
+    if (DORMANT_VAULT_HEADER_RE.test(line)) {
+      inDormantSection = true;
+      const numMatch = line.match(VAULT_NUMBERED_HEADER_RE);
+      dormantNumberPrefix = numMatch ? Number(numMatch[1]) : null;
+      continue;
+    }
+    if (inDormantSection) {
+      const numMatch = line.match(VAULT_NUMBERED_HEADER_RE);
+      const isGreaterNumberedSection =
+        dormantNumberPrefix !== null &&
+        numMatch !== null &&
+        Number(numMatch[1]) > dormantNumberPrefix;
+      const isTrueNextSection =
+        VAULT_EXIT_CIRCLED_RE.test(line) ||
+        VAULT_EXIT_MARKDOWN_RE.test(line) ||
+        VAULT_EXIT_DELIMITER_RE.test(line) ||
+        VAULT_EXIT_STANDALONE_BRACKET_RE.test(line) ||
+        isGreaterNumberedSection;
+      if (isTrueNextSection) {
+        inDormantSection = false;
+        dormantNumberPrefix = null;
+      }
+    }
+    if (!inDormantSection) {
+      kept.push(line);
+    }
+  }
+  return kept.join("\n").trim();
+}
+
 export function selectActiveWorldbookLore(
   entries: WorldbookEntryLike[],
   recentScanText: string,
@@ -624,7 +686,7 @@ export function selectActiveWorldbookLore(
   const queryLower = queryRaw.toLowerCase();
   const bioRaw = String(extraScan?.charBioText || "");
   const bioLower = bioRaw.toLowerCase();
-  const vaultRaw = String(extraScan?.backstageVaultText || "");
+  const vaultRaw = stripDormantVaultForWorldbookScan(extraScan?.backstageVaultText);
   const vaultLower = vaultRaw.toLowerCase();
   const matched: Array<{ item: NormalizedWorldbookEntry; matchTier: number }> = [];
   let unmatched: NormalizedWorldbookEntry[] = [];
@@ -916,7 +978,7 @@ export function selectWritersRoomWorldbookFunnel(
   const recentLower = recentRaw.toLowerCase();
   const bioRaw = String(opts.charBioText || "");
   const bioLower = bioRaw.toLowerCase();
-  const vaultRaw = String(opts.backstageVaultText || "");
+  const vaultRaw = stripDormantVaultForWorldbookScan(opts.backstageVaultText);
   const vaultLower = vaultRaw.toLowerCase();
   const maxFullChars = Math.max(3_200, Math.round(opts.maxFullChars || 52_000));
   const maxCatalogItems = Math.max(20, Math.round(opts.maxCatalogItems || 200));

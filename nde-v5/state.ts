@@ -564,6 +564,7 @@ export function applySyncResult(
     lastTraceLanded >= 0 && floor - lastTraceLanded < SLOT_CAPS.TRACE_COOLDOWN_FLOORS;
 
   const validPickIds: string[] = [];
+  let suppressedTraceOnlyPick = false;
   for (const id of rawPickList) {
     const candidate = next.macro.sparks.find(
       (sp) => sp.id === id && sp.status === "available" && !sp.blockedLeak
@@ -575,6 +576,7 @@ export function applySyncResult(
         candidate.lastShownFloor === floor ||
         traceInLandedCooldown)
     ) {
+      suppressedTraceOnlyPick = true;
       continue;
     }
     validPickIds.push(id);
@@ -629,14 +631,18 @@ export function applySyncResult(
       stageMode = "climax_blank";
     } else {
       stageMode = "play_picks";
-      for (const sp of remainingPlotSparks.slice(0, 2)) {
+      for (const sp of remainingPlotSparks.slice(0, 1)) {
         if (!validPickIds.includes(sp.id)) validPickIds.push(sp.id);
       }
     }
   }
 
   if (stageMode === "play_picks" && validPickIds.length === 0) {
-    stageMode = level === "peak" ? "climax_blank" : "replan_now";
+    if (level === "peak" || (suppressedTraceOnlyPick && remainingPlotSparks.length > 0)) {
+      stageMode = "climax_blank";
+    } else {
+      stageMode = "replan_now";
+    }
   }
 
   if (stageMode === "replan_now") {
@@ -789,7 +795,7 @@ export function mergeBrainPayload(
     next.macro.onstageDirection = payload.onstage_direction.trim().slice(0, 320);
   }
   if (typeof payload.backstage_vault === "string" && payload.backstage_vault.trim()) {
-    next.macro.backstageVault = payload.backstage_vault.trim().slice(0, 8000);
+    next.macro.backstageVault = payload.backstage_vault.trim().slice(0, 80000);
   }
   if (typeof payload.brain_notes === "string" && payload.brain_notes.trim()) {
     next.macro.latestBrainNotes = payload.brain_notes.trim().slice(0, 16000);
@@ -1509,7 +1515,7 @@ export function evaluateBrainWakeup(
     return {
       shouldWake: false,
       kind: "none",
-      reason: "当前处于高潮静默让戏态（climax_blank），暂缓自动换盒以免打断高潮或抢跑结局",
+      reason: "当前处于沉浸静默让戏态（climax_blank），暂缓自动换盒以免打断高潮、温存或日常流淌",
     };
   }
 
@@ -1636,7 +1642,7 @@ export function buildDiagnosticReportMarkdown(params: {
       : "（暂无）";
 
   const lines: string[] = [
-    `# ❄️ NDE V5.2.2 动态故事生态引擎 · 全量诊断挑刺包`,
+    `# ❄️ NDE V5.2.3 动态故事生态引擎 · 全量诊断挑刺包`,
     ``,
     `## 一、基本信息与运行态（已自动剥离 API Key 与自定义请求头）`,
     `- **导出时间**: ${stamp}`,

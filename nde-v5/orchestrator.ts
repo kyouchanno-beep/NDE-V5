@@ -15,6 +15,7 @@ import {
   harvestContext,
   parseTagList,
   sanitizeMvuVariables,
+  stripDormantVaultForWorldbookScan,
   type DetectedChatTag,
   type RawChatMessage,
   type WorldbookEntryLike,
@@ -718,7 +719,7 @@ export class NdeV5Orchestrator {
       extraWorldbookScanText,
       backstageVaultText: includeExternalMemory
         ? [
-            this.state.macro.backstageVault || "",
+            stripDormantVaultForWorldbookScan(this.state.macro.backstageVault),
             this.state.macro.sparks.find((s) => s.sourceType === "trace" && s.status === "available")
               ?.sourceId || "",
           ]
@@ -1602,8 +1603,18 @@ export class NdeV5Orchestrator {
     this.syncBridgeToTavern(hCtx.hasExplicitDirectorNote);
     this.emit();
 
+    // Route opening-turn reject (no prior vault/milestones/planted traces/facts after stripping)
+    // back to brain_init (with rejected-replan slot) so Init never leaks Tick-only fields.
+    const hasEarlierMacroHistory = Boolean(
+      this.state.macro.backstageVault.trim() ||
+        (this.state.macro.coldMilestones || []).length > 0 ||
+        (this.state.macro.plantedTraces || []).length > 0 ||
+        (this.state.micro.recentFacts || []).length > 0
+    );
+    const replanKind =
+      this.state.macro.initialized && hasEarlierMacroHistory ? "brain_tick" : "brain_init";
     const ok = await this.runBrain(
-      this.state.macro.initialized ? "brain_tick" : "brain_init",
+      replanKind,
       true,
       `玩家打回旧草案重编：${reason}`
     );

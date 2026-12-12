@@ -2,10 +2,10 @@ import { normalizeVolumeTitle } from "./state";
 import type { BridgePayload, NdeV5State, SparkItem, TidalPhase } from "./types";
 
 const TIDAL_LABELS: Record<TidalPhase, string> = {
-  seeding: "蓄水铺垫（忌突兀硬刷外部大危机；初遇期放慢立住人物脾性、处境规则与试探边界，已有交集或交锋后则借日常共事沉淀默契羁绊，或表面缓和、暗中摸底换牌，顺手最多轻落 1 枚细痕）",
-  rising: "涨潮发酵（气氛出现空档时，可让旧账、暗线或言行反差露一点苗头，借外部事态或室内话锋制造轻中度试探与筹码推拉）",
+  seeding: "蓄水铺垫（忌突兀硬刷外部大危机；初遇期放慢立住人物脾性、处境规则与相处分寸，已有交集后则借日常共处沉淀默契与生活肌理，顺手最多轻落 1 枚细痕）",
+  rising: "涨潮发酵（气氛出现空档时，可让旧事余波、暗线或言行反差露一点苗头，借外部事态或室内话锋推动轻中度试探与拉扯）",
   peak: "洪峰质变（前期铺垫已熟透，支持外部正面交锋或室内深度交底摊牌，允许关系防线与局势发生不可逆推进）",
-  aftermath: "退潮余波（大事或交锋刚落，切忌仓促抛新危机；放慢呼吸写透善后清点、互露软肋、沉淀新关系常态，或表面休兵、暗中重洗筹码）",
+  aftermath: "退潮余波（大事或交锋刚落，切忌仓促抛新危机；放慢呼吸写透善后余温、互露软肋、沉淀新关系常态，让情绪与变化自然落定）",
 };
 
 export interface CompiledCompass {
@@ -57,13 +57,14 @@ function getEligibleSortedCards(sparks: SparkItem[]): SparkItem[] {
 
 /**
  * Shared Turn-0 default selection helper used consistently by @D0 firewall, UI highlights,
- * and `toggleManualPickSpark` (selects up to 2 non-trace eligible plot sparks).
+ * and `toggleManualPickSpark` (selects at most 1 non-trace top-priority plot spark so a fresh box
+ * never dumps multiple unvetted cards or burns extra shownCount before Sync runs).
  */
 export function selectDefaultFirstTurnSparks(state: NdeV5State): SparkItem[] {
   const normals = getEligibleSortedCards(state.macro.sparks || []).filter(
     (s) => s.sourceType !== "trace"
   );
-  return normals.slice(0, 2);
+  return normals.slice(0, 1);
 }
 
 /**
@@ -93,7 +94,6 @@ export function compileAdvisoryCompass(
     lastThree.length === 3 && lastThree.every((x) => x.level === "peak" || x.level === "friction");
 
   const candidates = getEligibleSortedCards(sparks);
-  const normalCandidates = candidates.filter((s) => s.sourceType !== "trace");
 
   // @legacy V5.0 ready clocks with onstage_sign (empty no-op on V5.1+ natural-prose chats)
   const readyClocks = isKeepBlank
@@ -117,7 +117,7 @@ export function compileAdvisoryCompass(
         }
       }
     } else if ((state.micro.turnsSinceBrain || 0) === 0) {
-      selectedCards = normalCandidates.slice(0, 2);
+      selectedCards = selectDefaultFirstTurnSparks(state);
     }
   }
 
@@ -142,11 +142,11 @@ export function compileAdvisoryCompass(
   lines.push(`<director_guidance version="5.0" mode="advisory_compass">`);
   if (hasStageCues) {
     lines.push(
-      `🧭【使用原则】以下为幕后场记提供的当轮行文风向参考（幕后便签与符号勿在正文回显）：玩家意图绝对优先；若下方候选切口与玩家本轮输入及当下互动自然契合，单轮最多择一轻融（若不契合或正处剧情紧要处，0条采用完全正常）。`
+      `🧭【使用原则】以下为幕后场记提供的当轮行文风向参考（幕后便签与符号勿在正文回显）：玩家意图绝对优先；若玩家本轮输入正转向亲密互动、独处交心或自选日常，请直接跳过下方剧情切口，100% 顺着玩家演；仅当下方候选切口与玩家本轮输入及当下互动自然契合时，单轮最多择一轻融（若不契合或正处剧情紧要处，0条采用完全正常）。`
     );
   } else if (isKeepBlank) {
     lines.push(
-      `🧭【使用原则】以下为幕后场记提供的当轮场域与关系底线参考（幕后便签与符号勿在正文回显）：本轮正处剧情关键/高潮或换盒让戏窗口，不投放额外剧情切口；请完全顺应玩家本轮输入与当下戏眼自然推进，仅守住下方关系与分寸底线。`
+      `🧭【使用原则】以下为幕后场记提供的当轮关系底线参考（幕后便签与符号勿在正文回显）：本轮正处高潮、亲密温存、日常沉浸或换盒让戏窗口，不投放额外剧情切口与宏观风向；请完全顺应玩家本轮输入与当下戏眼自然推进，仅守住下方关系与分寸底线。`
     );
   } else {
     lines.push(
@@ -160,22 +160,23 @@ export function compileAdvisoryCompass(
     );
   }
 
-  // 1. Macro Field Pressure (mutes stale onstageDirection when Sync detects a scene shift)
-  const tideDesc = TIDAL_LABELS[arcWave.tidalPhase] || TIDAL_LABELS.seeding;
-  const breathingTag =
-    !isKeepBlank && needsBreathingDip
+  // 1. Macro Field Pressure (muted completely during keep_blank silence windows so intimate/climax/immersion turns stay uncluttered)
+  if (!isKeepBlank) {
+    const tideDesc = TIDAL_LABELS[arcWave.tidalPhase] || TIDAL_LABELS.seeding;
+    const breathingTag = needsBreathingDip
       ? "（近期连续高张力：若前事已落定阶段结果，建议本轮插一拍喘息波谷，放慢消化余温、生活肌理或关系新常态；若交锋正酣仍在中途，请转换切入角度或摩擦层面推进新进展，避免原地重复同一争执）"
       : "";
-  const rawFieldNote = state.micro.staleOnstageDirection
-    ? ""
-    : onstageDirection?.trim() || pacingNote?.trim() || "";
-  const fieldNote = stripNegativeSpoilerBans(rawFieldNote);
-  const cleanTitle = normalizeVolumeTitle(arcWave.volumeTitle || "");
-  const volLabel = cleanTitle
-    ? `第${arcWave.volumeNumber}卷「${cleanTitle}」`
-    : `第${arcWave.volumeNumber}卷`;
-  const headerCore = fieldNote ? `场域气压：${fieldNote}` : tideDesc;
-  lines.push(`🌊【宏观气压】${volLabel} · ${headerCore}${breathingTag}`);
+    const rawFieldNote = state.micro.staleOnstageDirection
+      ? ""
+      : onstageDirection?.trim() || pacingNote?.trim() || "";
+    const fieldNote = stripNegativeSpoilerBans(rawFieldNote);
+    const cleanTitle = normalizeVolumeTitle(arcWave.volumeTitle || "");
+    const volLabel = cleanTitle
+      ? `第${arcWave.volumeNumber}卷「${cleanTitle}」`
+      : `第${arcWave.volumeNumber}卷`;
+    const headerCore = fieldNote ? `场域气压：${fieldNote}` : tideDesc;
+    lines.push(`🌊【宏观气压】${volLabel} · ${headerCore}${breathingTag}`);
+  }
 
   // 1b. Top-level Relationship Waterline & Stance Guard (always kept even in keep_blank)
   const safeGuard = stripNegativeSpoilerBans(arcWave.nonSpoilerGuard);

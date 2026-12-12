@@ -9,19 +9,27 @@ import {
   searchAcrossPrompts,
 } from "./promptInspector";
 
-test("buildLivePromptCatalog returns 6 live V5.2.2 prompts + 3 isolated experimental preview drafts", () => {
+test("buildLivePromptCatalog returns 7 live V5.2.3 prompts + 4 isolated experimental sandbox drafts", () => {
   const catalog = buildLivePromptCatalog();
-  assert.equal(catalog.length, 9);
+  assert.equal(catalog.length, 11);
 
   const prod = catalog.filter((c) => c.group === "production");
   const exp = catalog.filter((c) => c.group === "experimental");
   assert.deepEqual(
     prod.map((c) => c.id),
-    ["brain_tick", "brain_init", "brain_replan", "partner_sync", "writers_room", "d0_compass"]
+    [
+      "brain_tick",
+      "brain_init",
+      "brain_init_replan",
+      "brain_replan",
+      "partner_sync",
+      "writers_room",
+      "d0_compass",
+    ]
   );
   assert.deepEqual(
     exp.map((c) => c.id),
-    ["exp_vnext4_tick", "exp_vnext4_init", "exp_vnext4_replan"]
+    ["exp_vnext4_tick", "exp_vnext4_init", "exp_vnext4_init_replan", "exp_vnext4_replan"]
   );
 
   for (const item of catalog) {
@@ -31,28 +39,53 @@ test("buildLivePromptCatalog returns 6 live V5.2.2 prompts + 3 isolated experime
     assert.ok(item.systemSections.length >= 2, `${item.id} should parse into sections`);
   }
 
-  // Live production vs experimental sandbox structural invariants (decoupled from mutable prose wording)
+  // Live production V5.2.3 structural & constitution invariants (4 orthogonal Brain states)
   const init = catalog.find((c) => c.id === "brain_init")!;
+  const initReplan = catalog.find((c) => c.id === "brain_init_replan")!;
   const tick = catalog.find((c) => c.id === "brain_tick")!;
   const replan = catalog.find((c) => c.id === "brain_replan")!;
-  assert.ok(init.systemPrompt.includes("===【导演便签】==="));
-  assert.ok(tick.systemPrompt.includes("===【当期台前风向与引子】==="));
-  assert.ok(!init.systemPrompt.includes("⑤【休眠闲笔仓】"), "production prompt must stay isolated from experimental sandbox");
-  assert.ok(!init.systemPrompt.includes("永久锚点："), "init mode must not render 永久锚点：");
+  for (const b of [init, initReplan, tick, replan]) {
+    assert.ok(b.systemPrompt.includes("===【导演便签】==="));
+    assert.ok(b.systemPrompt.includes("===【后台底牌与后手】==="));
+    assert.ok(b.systemPrompt.includes("===【当期台前风向与引子】==="));
+    assert.ok(b.systemPrompt.includes("⑤【休眠闲笔仓】"));
+    assert.ok(b.systemPrompt.includes("挑 0~1 张"));
+    assert.ok(b.systemPrompt.includes("敞开的门"));
+    assert.ok(b.systemPrompt.includes("方向罗盘非即时点菜单"));
+    assert.ok(b.systemPrompt.includes("双轨联动"));
+    assert.ok(b.systemPrompt.includes("半句台面态度/分寸"));
+    assert.ok(!b.systemPrompt.includes("不替正文代笔"));
+    assert.ok(!b.systemPrompt.includes("盒空早醒"));
+    assert.ok(!b.systemPrompt.includes("移出世界书扫描"));
+  }
+  for (const initEntry of [init, initReplan]) {
+    assert.ok(!initEntry.systemPrompt.includes("永久锚点："), "init mode must not render 永久锚点：");
+    assert.ok(!initEntry.systemPrompt.includes("上期底牌"));
+    assert.ok(!initEntry.systemPrompt.includes("微痕待命回执"));
+    assert.ok(!initEntry.systemPrompt.includes("多次登台未落笔切口"));
+  }
+  assert.notEqual(init.systemPrompt, initReplan.systemPrompt);
+  assert.notEqual(init.systemPrompt, tick.systemPrompt);
   assert.notEqual(replan.systemPrompt, tick.systemPrompt, "replan mode must differ from normal tick");
+  assert.ok(replan.systemPrompt.includes("对照废案禁区避开刚被打回的旧套路"));
   assert.ok(replan.userPrompt.includes("废案禁区"));
 
-  // Experimental preview-only sandbox invariants
-  const expInit = catalog.find((c) => c.id === "exp_vnext4_init")!;
+  // Prefix-cache ordering check on live V5.2.3 Tick userPrompt
+  assert.ok(
+    tick.userPrompt.indexOf("【角色卡设定】") < tick.userPrompt.indexOf("【当前楼层】"),
+    "Live V5.2.3 Tick userPrompt must keep static charCardBio ahead of volatile floor header"
+  );
+  assert.ok(
+    tick.userPrompt.indexOf("【冷层永久锚点碑】") < tick.userPrompt.indexOf("【当前楼层】"),
+    "Live V5.2.3 Tick userPrompt must keep append-only cold milestones ahead of volatile floor header"
+  );
+
+  // Isolated sandbox check
   const expTick = catalog.find((c) => c.id === "exp_vnext4_tick")!;
-  const expReplan = catalog.find((c) => c.id === "exp_vnext4_replan")!;
-  assert.ok(!expInit.systemPrompt.includes("永久锚点："));
-  assert.notEqual(expInit.systemPrompt, expTick.systemPrompt);
-  assert.notEqual(expReplan.systemPrompt, expTick.systemPrompt);
-  assert.ok(expTick.experimentalNote?.includes("未写入 NDE-V5.2.2.json"));
+  assert.ok(expTick.experimentalNote?.includes("未写入 NDE-V5.2.3.json"));
 });
 
-test("buildD0PreviewText reflects each @D0 scenario accurately in V5.2.2", () => {
+test("buildD0PreviewText reflects each @D0 scenario accurately in V5.2.3", () => {
   const normal = buildD0PreviewText("normal_picks");
   const withTrace = buildD0PreviewText("with_trace");
   const keepBlank = buildD0PreviewText("keep_blank");
@@ -61,8 +94,11 @@ test("buildD0PreviewText reflects each @D0 scenario accurately in V5.2.2", () =>
 
   assert.ok(normal.includes("💡【台前当轮切口"));
   assert.ok(normal.includes("🧭【使用原则】"));
+  assert.ok(
+    normal.includes("若玩家本轮输入正转向亲密互动、独处交心或自选日常，请直接跳过下方剧情切口")
+  );
   assert.ok(withTrace.includes("🍃【低重力背景微痕"));
-  assert.ok(keepBlank.includes("🌊【宏观气压】"));
+  assert.ok(!keepBlank.includes("🌊【宏观气压】"));
   assert.ok(keepBlank.includes("⚖️【关系与分寸】"));
   assert.ok(!keepBlank.includes("💡【台前当轮切口"));
   assert.ok(breathing.includes("近期连续高张力"));
@@ -73,7 +109,7 @@ test("parsePromptSections preserves headings and computes accurate section metri
   const sample = [
     "开篇第一句",
     "",
-    "【创作准星】",
+    "【创作准则】",
     "1. 第一条原则",
     "2. 第二条原则",
     "",
@@ -84,7 +120,7 @@ test("parsePromptSections preserves headings and computes accurate section metri
   const sections = parsePromptSections(sample);
   assert.equal(sections.length, 3);
   assert.equal(sections[0].kind, "intro");
-  assert.equal(sections[1].heading, "【创作准星】");
+  assert.equal(sections[1].heading, "【创作准则】");
   assert.equal(sections[1].kind, "guideline");
   assert.equal(sections[2].heading, "===【导演便签】===");
   assert.equal(sections[2].kind, "protocol");
@@ -103,13 +139,13 @@ test("searchAcrossPrompts finds real occurrences across production and experimen
   assert.ok(d0Hits.userHits >= 1, "d0_compass boundary note should mention '底牌'");
 });
 
-test("computeLineDiff identifies clear differences between V5.2.2 and experimental vNext.4", () => {
+test("computeLineDiff identifies clear differences between V5.2.3 Init and Tick modes", () => {
   const catalog = buildLivePromptCatalog();
+  const prodInit = catalog.find((c) => c.id === "brain_init")!;
   const prodTick = catalog.find((c) => c.id === "brain_tick")!;
-  const expTick = catalog.find((c) => c.id === "exp_vnext4_tick")!;
-  const diff = computeLineDiff(prodTick.systemPrompt, expTick.systemPrompt);
+  const diff = computeLineDiff(prodInit.systemPrompt, prodTick.systemPrompt);
 
   const added = diff.filter((d) => d.kind === "added").length;
   const removed = diff.filter((d) => d.kind === "removed").length;
-  assert.ok(added >= 5 && removed >= 5, "Production V5.2.2 and vNext.4 draft should produce meaningful diff");
+  assert.ok(added >= 5 && removed >= 5, "V5.2.3 Init and Tick should produce meaningful diff");
 });
