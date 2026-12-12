@@ -24,7 +24,9 @@ import {
   Gauge,
 } from "lucide-react";
 import { TokenBudgetMeter } from "./components/TokenBudgetMeter";
+import { PromptPreviewStudio } from "./components/PromptPreviewStudio";
 
+type WorkspaceMode = "prompts" | "ui_draft";
 type ThemeId = "obsidian" | "velvet" | "slate" | "parchment";
 type TabId = "stage" | "board" | "room" | "settings";
 type SettingsSectionId = "appearance" | "models" | "cadence" | "telemetry";
@@ -267,6 +269,7 @@ const RAW_D0_SAMPLE = `<director_guidance version="5.0" mode="advisory_compass">
 </director_guidance>`;
 
 export default function App() {
+  const [workspaceMode, setWorkspaceMode] = useState<WorkspaceMode>("prompts");
   const [themeId, setThemeId] = useState<ThemeId>("obsidian");
   const [viewport, setViewport] = useState<"desktop" | "mobile">("desktop");
   const [activeTab, setActiveTab] = useState<TabId>("stage");
@@ -438,14 +441,45 @@ export default function App() {
         className="w-full px-6 py-3 flex flex-wrap items-center justify-between gap-4 border-b transition-colors duration-300"
         style={{ backgroundColor: t.topBarBg, borderColor: t.topBarBorder }}
       >
-        <div className="flex items-center gap-2.5 shrink-0">
-          <FolioEmblem className="w-[18px] h-[18px]" color={t.accent} />
-          <span
-            className="text-[13px] font-medium tracking-[0.02em] whitespace-nowrap"
-            style={{ color: t.inkPrimary }}
-          >
-            NDE V5 · 高定草案
-          </span>
+        <div className="flex items-center gap-6 shrink-0">
+          <div className="flex items-center gap-2.5 shrink-0">
+            <FolioEmblem className="w-[18px] h-[18px]" color={t.accent} />
+            <span
+              className="text-[13px] font-medium tracking-[0.02em] whitespace-nowrap"
+              style={{ color: t.inkPrimary }}
+            >
+              NDE V5 工坊
+            </span>
+          </div>
+
+          <nav aria-label="工坊模式" className="flex items-center gap-5 text-[13px] font-medium">
+            {(
+              [
+                ["prompts", "Prompt 预览"],
+                ["ui_draft", "UI 草案"],
+              ] as [WorkspaceMode, string][]
+            ).map(([mode, label]) => {
+              const active = workspaceMode === mode;
+              return (
+                <button
+                  key={mode}
+                  type="button"
+                  onClick={() => setWorkspaceMode(mode)}
+                  aria-current={active ? "page" : undefined}
+                  className="relative py-1 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                  style={{ color: active ? t.inkPrimary : t.inkMuted }}
+                >
+                  {label}
+                  {active && (
+                    <span
+                      className="absolute left-0 right-0 -bottom-[13px] h-[1.5px]"
+                      style={{ backgroundColor: t.accent }}
+                    />
+                  )}
+                </button>
+              );
+            })}
+          </nav>
         </div>
 
         {/* Theme Switcher */}
@@ -476,43 +510,49 @@ export default function App() {
           })}
         </div>
 
-        {/* Viewport Switcher */}
-        <div
-          className="flex items-center gap-1 p-1 rounded-lg border shrink-0"
-          style={{
-            backgroundColor: t.surfaceSubtle,
-            borderColor: t.hairline,
-          }}
-        >
-          <button
-            type="button"
-            onClick={() => setViewport("desktop")}
-            className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-xs font-medium transition-colors whitespace-nowrap cursor-pointer"
+        {/* Viewport Switcher (UI Draft only) */}
+        {workspaceMode === "ui_draft" && (
+          <div
+            className="flex items-center gap-1 p-1 rounded-lg border shrink-0"
             style={{
-              backgroundColor: !isMobile ? t.panelBg : "transparent",
-              color: !isMobile ? t.inkPrimary : t.inkMuted,
+              backgroundColor: t.surfaceSubtle,
+              borderColor: t.hairline,
             }}
           >
-            <Monitor className="w-3.5 h-3.5" />
-            桌面端
-          </button>
-          <button
-            type="button"
-            onClick={() => setViewport("mobile")}
-            className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-xs font-medium transition-colors whitespace-nowrap cursor-pointer"
-            style={{
-              backgroundColor: isMobile ? t.panelBg : "transparent",
-              color: isMobile ? t.inkPrimary : t.inkMuted,
-            }}
-          >
-            <Smartphone className="w-3.5 h-3.5" />
-            移动端
-          </button>
-        </div>
+            <button
+              type="button"
+              onClick={() => setViewport("desktop")}
+              className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-xs font-medium transition-colors whitespace-nowrap cursor-pointer"
+              style={{
+                backgroundColor: !isMobile ? t.panelBg : "transparent",
+                color: !isMobile ? t.inkPrimary : t.inkMuted,
+              }}
+            >
+              <Monitor className="w-3.5 h-3.5" />
+              桌面端
+            </button>
+            <button
+              type="button"
+              onClick={() => setViewport("mobile")}
+              className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-xs font-medium transition-colors whitespace-nowrap cursor-pointer"
+              style={{
+                backgroundColor: isMobile ? t.panelBg : "transparent",
+                color: isMobile ? t.inkPrimary : t.inkMuted,
+              }}
+            >
+              <Smartphone className="w-3.5 h-3.5" />
+              移动端
+            </button>
+          </div>
+        )}
       </header>
 
-      {/* Main Showcase Canvas */}
-      <main className="flex-1 w-full max-w-[1140px] mx-auto px-4 sm:px-8 py-6 sm:py-9 flex flex-col items-center gap-5">
+      {workspaceMode === "prompts" ? (
+        <main className="flex-1 flex flex-col min-h-0">
+          <PromptPreviewStudio theme={t} />
+        </main>
+      ) : (
+        <main className="flex-1 w-full max-w-[1140px] mx-auto px-4 sm:px-8 py-6 sm:py-9 flex flex-col items-center gap-5">
         <div
           className="w-full max-w-[960px] flex flex-wrap items-center justify-between gap-2 text-xs"
           style={{ color: t.inkMuted }}
@@ -2327,6 +2367,7 @@ export default function App() {
           </button>
         </div>
       </main>
+      )}
     </div>
   );
 }

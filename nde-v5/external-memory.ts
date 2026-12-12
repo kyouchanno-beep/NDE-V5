@@ -35,8 +35,10 @@ export interface HarvestExternalMemoryOptions {
   maxLedgerChars?: number;
   /** Master switch (false disables all external memory probing immediately). */
   enabled?: boolean;
-  /** Optional IndexedDB factory override (used for read-only MemoGraph probing & unit tests). */
+  /** Optional IndexedDB factory override (used for legacy MemoGraph probing & unit tests). */
   indexedDB?: IDBFactory | null;
+  /** Optional fetch implementation override (used for ChronoWeave v2 local file store & unit tests). */
+  fetchImpl?: typeof fetch | null;
 }
 
 const ACU_SKIP_TABLE_RE =
@@ -944,10 +946,15 @@ export interface ProjectMemoGraphParams {
   needChronicle: boolean;
   maxChronicleChars: number;
   maxLedgerChars: number;
+  /** Display label for section headings ("ChronoWeave" or legacy "MemoGraph"). */
+  providerLabel?: string;
 }
 
 const MEMOGRAPH_DB_NAME = "memograph-v1";
 const MEMOGRAPH_IDB_TIMEOUT_MS = 1_500;
+const CHRONOWEAVE_FILE_TIMEOUT_MS = 2_500;
+const CHRONOWEAVE_SERVER_PREFIX = "user/files/";
+const CHRONOWEAVE_SAFE_FILENAME_RE = /^[a-zA-Z0-9_\-.]+$/;
 
 const MEMOGRAPH_ENTITY_KIND_LABELS: Record<string, string> = {
   character: "角色",
@@ -1016,10 +1023,46 @@ export function computeMemoGraphSwipeSignature(
   return hash.toString(16).padStart(16, "0");
 }
 
+function mix64(value: bigint): bigint {
+  value = BigInt.asUintN(64, (value ^ (value >> 30n)) * 0xbf58476d1ce4e5b9n);
+  value = BigInt.asUintN(64, (value ^ (value >> 27n)) * 0x94d049bb133111ebn);
+  return BigInt.asUintN(64, value ^ (value >> 31n));
+}
+
 /**
- * Resolves the live MemoGraph IndexedDB `chatId` (`${account}::${characterKey}::${chat}`).
- * - Returns "" immediately if MemoGraph is not detected (zero IDB overhead for non-users).
- * - Preserves multi-account handle prefix from `chatMetadata.memograph.chatId` when ST 1.19.1 omits `currentUser.handle` on `getContext()`,
+ * Exact deterministic 96-bit (24 lowercase hex) chatId hash matching ChronoWeave `src/core/hash.ts` (`hashChatId`).
+ * Used to locate read-only `user/files/mg_<chatHash>_manifest.json` shards without touching any write API.
+ */
+export function computeChronoWeaveChatHash(chatId: string): string {
+  const bytes = new TextEncoder().encode(chatId);
+  let h1 = 0xcbf29ce484222325n;
+  let h2 = BigInt.asUintN(64, 0x84222325cbf29ce4n ^ BigInt(bytes.length));
+  for (const byte of bytes) {
+    const b = BigInt(byte);
+    h1 = BigInt.asUintN(64, (h1 ^ b) * 0x100000001b3n);
+    h2 = BigInt.asUintN(64, (h2 ^ b) * 0x100000001b3n);
+  }
+  return (
+    mix64(h1).toString(16).padStart(16, "0") +
+    mix64(h2).toString(16).padStart(16, "0").slice(0, 8)
+  );
+}
+
+function isChronoWeaveBrandDetected(
+  stContext: Record<string, any> | null | undefined,
+  topWindow?: Record<string, any> | null
+): boolean {
+  return Boolean(
+    typeof topWindow?.chronoweaveGenerateInterceptor === "function" ||
+      isPlainObject(stContext?.extensionSettings?.chronoweave) ||
+      isPlainObject(stContext?.chatMetadata?.chronoweave)
+  );
+}
+
+/**
+ * Resolves the live ChronoWeave / MemoGraph `chatId` (`${account}::${characterKey}::${chat}`).
+ * - Returns "" immediately if neither ChronoWeave nor legacy MemoGraph is detected (zero file/IDB overhead for non-users).
+ * - Preserves multi-account handle prefix from `chatMetadata.chronoweave/memograph.chatId` when ST 1.19.1 omits `currentUser.handle` on `getContext()`,
  *   while ALWAYS binding the live chat name so opening a branch NEVER cross-reads the parent chat and imported backups work immediately.
  */
 export function resolveMemoGraphChatId(
@@ -1027,12 +1070,19 @@ export function resolveMemoGraphChatId(
   topWindow?: Record<string, any> | null
 ): string {
   if (!stContext || typeof stContext !== "object") return "";
+  const cwMeta = isPlainObject(stContext.chatMetadata?.chronoweave)
+    ? (stContext.chatMetadata.chronoweave as Record<string, unknown>)
+    : null;
   const mgMeta = isPlainObject(stContext.chatMetadata?.memograph)
     ? (stContext.chatMetadata.memograph as Record<string, unknown>)
     : null;
-  const metaChatId = typeof mgMeta?.chatId === "string" ? mgMeta.chatId.trim() : "";
+  const metaChatId =
+    (typeof cwMeta?.chatId === "string" ? cwMeta.chatId.trim() : "") ||
+    (typeof mgMeta?.chatId === "string" ? mgMeta.chatId.trim() : "");
   const isInstalled =
+    typeof topWindow?.chronoweaveGenerateInterceptor === "function" ||
     typeof topWindow?.memographGenerateInterceptor === "function" ||
+    isPlainObject(stContext.extensionSettings?.chronoweave) ||
     isPlainObject(stContext.extensionSettings?.memograph) ||
     Boolean(metaChatId);
   if (!isInstalled) return "";
@@ -1065,9 +1115,11 @@ export function resolveMemoGraphChatId(
 
   const ctxHandle =
     typeof stContext.currentUser?.handle === "string" ? stContext.currentUser.handle.trim() : "";
+  const topHandle =
+    typeof topWindow?.currentUser?.handle === "string" ? topWindow.currentUser.handle.trim() : "";
   const userDir =
     typeof stContext.userDirectory === "string" ? stContext.userDirectory.trim() : "";
-  const account = ctxHandle || metaAccount || userDir || "default";
+  const account = ctxHandle || topHandle || metaAccount || userDir || "default";
 
   if (chat && characterKey) {
     return `${account}::${characterKey}::${chat}`;
@@ -1577,9 +1629,11 @@ export function projectAndFormatMemoGraph(params: ProjectMemoGraphParams): {
     }
   };
 
+  const providerLabel = params.providerLabel?.trim() || "MemoGraph";
+
   // 5a) Latest Story Time Anchor
   if (latestTimeMark) {
-    pushSection("▸ 故事时间锚点（MemoGraph）", [
+    pushSection(`▸ 故事时间锚点（${providerLabel}）`, [
       `- 当前时间坐标（F${latestTimeMark.floorId}）：${latestTimeMark.text}`,
     ]);
   }
@@ -1609,7 +1663,7 @@ export function projectAndFormatMemoGraph(params: ProjectMemoGraphParams): {
     (a, b) => Number(b.mentioned) - Number(a.mentioned) || b.salience - a.salience || b.floor - a.floor
   );
   pushSection(
-    "▸ 未决伏笔与待触发悬念（MemoGraph）",
+    `▸ 未决伏笔与待触发悬念（${providerLabel}）`,
     openLoopRows.slice(0, 14).map((r) => r.line)
   );
 
@@ -1689,7 +1743,7 @@ export function projectAndFormatMemoGraph(params: ProjectMemoGraphParams): {
   if (entityRows.length > 14) {
     keptEntities.push(`- …另有 ${entityRows.length - 14} 个图谱实体未展开`);
   }
-  pushSection("▸ 关键实体图谱与当前状态（MemoGraph）", keptEntities);
+  pushSection(`▸ 关键实体图谱与当前状态（${providerLabel}）`, keptEntities);
 
   // 5e) Plans, Claims, Beliefs & High-Salience Recent Events (if budget remains)
   if (maxLedgerChars - usedChars >= 180) {
@@ -1720,7 +1774,7 @@ export function projectAndFormatMemoGraph(params: ProjectMemoGraphParams): {
         a.priority - b.priority || Number(b.mentioned) - Number(a.mentioned) || b.floor - a.floor
     );
     pushSection(
-      "▸ 人物计划与高显著度事件（MemoGraph）",
+      `▸ 人物计划与高显著度事件（${providerLabel}）`,
       planRows.slice(0, 10).map((r) => r.line)
     );
   }
@@ -1894,6 +1948,131 @@ async function readMemoGraphFromIndexedDB(
   }
 }
 
+function normalizeChronoWeaveServerPath(rawPath: unknown): string | null {
+  if (typeof rawPath !== "string") return null;
+  const trimmed = rawPath.replace(/^\/+/, "").trim();
+  if (!trimmed.startsWith(CHRONOWEAVE_SERVER_PREFIX)) return null;
+  const fileName = trimmed.slice(CHRONOWEAVE_SERVER_PREFIX.length);
+  if (!fileName || fileName.startsWith(".") || fileName.includes("/") || fileName.includes("\\")) {
+    return null;
+  }
+  if (!CHRONOWEAVE_SAFE_FILENAME_RE.test(fileName)) return null;
+  return `${CHRONOWEAVE_SERVER_PREFIX}${fileName}`;
+}
+
+async function fetchChronoWeaveJson(
+  serverPath: string,
+  fetchFn: typeof fetch,
+  noCache: boolean,
+  signal?: AbortSignal
+): Promise<unknown | null> {
+  const normalized = normalizeChronoWeaveServerPath(serverPath);
+  if (!normalized) return null;
+  const url = noCache ? `/${normalized}?t=${Date.now()}` : `/${normalized}`;
+  try {
+    const res = await fetchFn(url, {
+      method: "GET",
+      credentials: "same-origin",
+      ...(noCache ? { cache: "no-store" as RequestCache } : {}),
+      ...(signal ? { signal } : {}),
+    });
+    if (!res || res.status === 404 || !res.ok) return null;
+    return await res.json();
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Zero-side-effect read-only reader for ChronoWeave (ex-MemoGraph v0.4+) v2 local file store.
+ * - Reads `user/files/mg_<chatHash>_manifest.json` + referenced `metaFile` and `deltaChunks` via same-origin GET.
+ * - Strictly validates ownership (`version === 2 && chatId === expectedChatId`) and filename patterns on every shard.
+ * - Skips heavy binary `vectorChunks` completely and never calls any upload/delete API.
+ */
+export async function readChronoWeaveFromLocalFiles(
+  chatId: string,
+  fetchFn: typeof fetch | null | undefined
+): Promise<MemoGraphRawBundle | null> {
+  if (!chatId || typeof fetchFn !== "function") return null;
+
+  const chatHash = computeChronoWeaveChatHash(chatId);
+  const manifestPath = `${CHRONOWEAVE_SERVER_PREFIX}mg_${chatHash}_manifest.json`;
+
+  const ctrl = typeof AbortController !== "undefined" ? new AbortController() : null;
+  const timer = ctrl ? setTimeout(() => ctrl.abort(), CHRONOWEAVE_FILE_TIMEOUT_MS) : null;
+
+  try {
+    const rawManifest = await fetchChronoWeaveJson(manifestPath, fetchFn, true, ctrl?.signal);
+    if (!isPlainObject(rawManifest)) return null;
+    if (rawManifest.version !== 2 || rawManifest.chatId !== chatId) return null;
+
+    const metaPrefix = `${CHRONOWEAVE_SERVER_PREFIX}mg_${chatHash}_meta_r`;
+    const metaPath =
+      typeof rawManifest.metaFile === "string"
+        ? normalizeChronoWeaveServerPath(rawManifest.metaFile)
+        : null;
+    const validMetaPath =
+      metaPath && metaPath.startsWith(metaPrefix) && metaPath.endsWith(".json") ? metaPath : null;
+
+    const deltaEntries: Array<{ bucket: number; path: string }> = [];
+    if (isPlainObject(rawManifest.deltaChunks)) {
+      const deltaPrefix = `${CHRONOWEAVE_SERVER_PREFIX}mg_${chatHash}_d`;
+      for (const [bucketKey, rawPath] of Object.entries(rawManifest.deltaChunks)) {
+        if (!/^\d+$/.test(bucketKey)) continue;
+        const norm = normalizeChronoWeaveServerPath(rawPath);
+        if (
+          norm &&
+          norm.startsWith(`${deltaPrefix}${bucketKey}_r`) &&
+          norm.endsWith(".json")
+        ) {
+          deltaEntries.push({ bucket: Number(bucketKey), path: norm });
+        }
+      }
+      deltaEntries.sort((a, b) => a.bucket - b.bucket);
+    }
+
+    if (!validMetaPath && deltaEntries.length === 0) return null;
+
+    const [rawMeta, ...rawDeltaChunks] = await Promise.all([
+      validMetaPath ? fetchChronoWeaveJson(validMetaPath, fetchFn, false, ctrl?.signal) : Promise.resolve(null),
+      ...deltaEntries.map((entry) => fetchChronoWeaveJson(entry.path, fetchFn, false, ctrl?.signal)),
+    ]);
+
+    let overrides: MemoGraphOverrides | null = null;
+    let chapters: MemoGraphChapterRecord[] = [];
+    if (isPlainObject(rawMeta) && rawMeta.version === 2 && rawMeta.chatId === chatId) {
+      if (isPlainObject(rawMeta.overrides)) {
+        overrides = rawMeta.overrides as MemoGraphOverrides;
+      }
+      if (Array.isArray(rawMeta.chapters)) {
+        chapters = rawMeta.chapters as MemoGraphChapterRecord[];
+      }
+    }
+
+    const deltas: MemoGraphFloorDelta[] = [];
+    for (const chunk of rawDeltaChunks) {
+      if (!isPlainObject(chunk) || chunk.version !== 2 || chunk.chatId !== chatId) continue;
+      if (Array.isArray(chunk.deltas)) {
+        for (const d of chunk.deltas) {
+          if (isPlainObject(d)) deltas.push(d as unknown as MemoGraphFloorDelta);
+        }
+      }
+    }
+
+    if (deltas.length === 0 && chapters.length === 0 && !overrides) return null;
+
+    return {
+      deltas,
+      chapters,
+      overrides,
+    };
+  } catch {
+    return null;
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
 // ============================================================================
 // Bridge C: SillyTavern Native Summarize Fallback
 // ============================================================================
@@ -1986,17 +2165,35 @@ export async function harvestExternalMemory(
     // ignore BaiBai-Book probe errors
   }
 
-  // 2. Probe MemoGraph (live `${account}::${characterKey}::${chat}` resolution, read-only IndexedDB `memograph-v1`)
+  // 2. Probe ChronoWeave (v0.4+ local file store `user/files/mg_<hash>_manifest.json`) with legacy MemoGraph IndexedDB (`memograph-v1`) fallback
   try {
     const mgChatId = resolveMemoGraphChatId(opts.stContext, topW);
     if (mgChatId && (!chronicleText || ledgerBudgetLeft >= 300)) {
+      const fetchFn: typeof fetch | null | undefined =
+        opts.fetchImpl !== undefined
+          ? opts.fetchImpl
+          : typeof topW?.fetch === "function"
+            ? (topW.fetch.bind(topW) as typeof fetch)
+            : typeof window !== "undefined" && typeof window.fetch === "function"
+              ? window.fetch.bind(window)
+              : undefined;
       const idbFactory: IDBFactory | null | undefined =
         opts.indexedDB !== undefined
           ? opts.indexedDB
           : (topW?.indexedDB as IDBFactory | undefined) ??
             (typeof globalThis !== "undefined" ? (globalThis as Record<string, any>).indexedDB : undefined);
-      const bundle = await readMemoGraphFromIndexedDB(mgChatId, idbFactory);
+
+      let bundle = await readChronoWeaveFromLocalFiles(mgChatId, fetchFn);
+      let loadedFromV2Files = Boolean(bundle);
+      if (!bundle) {
+        bundle = await readMemoGraphFromIndexedDB(mgChatId, idbFactory);
+      }
+
       if (bundle) {
+        const providerName =
+          loadedFromV2Files || isChronoWeaveBrandDetected(opts.stContext, topW)
+            ? "ChronoWeave"
+            : "MemoGraph";
         const mgRes = projectAndFormatMemoGraph({
           bundle,
           activeSwipes: buildActiveSwipeMap(opts.stContext),
@@ -2005,6 +2202,7 @@ export async function harvestExternalMemory(
           needChronicle: !chronicleText && beforeFloor > 0,
           maxChronicleChars,
           maxLedgerChars: ledgerBudgetLeft,
+          providerLabel: providerName,
         });
         let mgContributed = false;
         if (mgRes.chronicleText && !chronicleText) {
@@ -2017,11 +2215,11 @@ export async function harvestExternalMemory(
           ledgerBudgetLeft = Math.max(0, ledgerBudgetLeft - mgRes.ledgerText.length - 4);
           mgContributed = true;
         }
-        if (mgContributed) sources.push("MemoGraph");
+        if (mgContributed) sources.push(providerName);
       }
     }
   } catch {
-    // ignore MemoGraph probe errors
+    // ignore ChronoWeave / MemoGraph probe errors
   }
 
   // 3. Probe AlbusKen/shujuku ACU (`topWindow.AutoCardUpdaterAPI` / `AutoCardUpdaterV2API`)

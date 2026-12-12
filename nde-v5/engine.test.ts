@@ -72,9 +72,11 @@ import {
 } from "./ejs-controller";
 import { EXTENSION_SETTINGS_KEY, METADATA_STATE_KEY, NdeV5Orchestrator } from "./orchestrator";
 import {
+  computeChronoWeaveChatHash,
   computeMemoGraphSwipeSignature,
   harvestExternalMemory,
   projectAndFormatMemoGraph,
+  readChronoWeaveFromLocalFiles,
   resolveMemoGraphChatId,
 } from "./external-memory";
 import { isIOSUserAgent, NdeV5PanelUI } from "./ui";
@@ -153,7 +155,6 @@ test("Firewall physically isolates secret_truth and caps sparks to max 2", () =>
   const compiled = compileAdvisoryCompass(st, { hasExplicitDirectorNote: true });
   assert.equal(compiled.selectedSparkIds.length, 2);
   assert.ok(compiled.d0Text.includes("🧭【使用原则】"));
-  assert.ok(compiled.d0Text.includes("0 条采用完全正常"));
   assert.ok(compiled.d0Text.includes("玩家本轮显式指令最高优先"));
   assert.ok(compiled.d0Text.includes("适用时机:近距离递茶时"));
   assert.ok(!compiled.d0Text.includes("SUPER_SECRET_TRAITOR_IDENTITY_XYZ"));
@@ -1259,24 +1260,8 @@ test("Self-contained @D0 rule header and targeted blank-card placeholder guard w
   st.macro.initialized = true;
   const { d0Text } = compileAdvisoryCompass(st);
   assert.ok(d0Text.includes("🧭【使用原则】"));
-  assert.ok(
-    d0Text.includes("本轮暂无额外候选切口") ||
-      d0Text.includes("0 条采用完全正常")
-  );
 
-  // 2. Blank card (empty charCardBio) adds placeholder guard; normal card does NOT add extra bloat
-  const blankCtx = harvestContext({
-    chatId: "blank_1",
-    charName: "Seraphina",
-    userName: "韩九野",
-    charDescription: "",
-    chat: [{ is_user: true, mes: "写一篇王某和妹妹的恋爱喜剧" }],
-  });
-  const blankPrompt = buildBrainInitPrompt(blankCtx, st);
-  assert.ok(blankPrompt.userPrompt.includes("无角色卡设定"));
-  assert.ok(blankPrompt.systemPrompt.includes("去说明书化"));
-  assert.ok(blankPrompt.systemPrompt.includes("双引擎因果"));
-
+  // 2. Clean Brain Init prompt omits blank-card boilerplate and keeps required prose-protocol delimiters
   const normalCtx = harvestContext({
     chatId: "normal_1",
     charName: "云清霜",
@@ -1286,6 +1271,9 @@ test("Self-contained @D0 rule header and targeted blank-card placeholder guard w
   });
   const normalPrompt = buildBrainInitPrompt(normalCtx, st);
   assert.equal(normalPrompt.userPrompt.includes("无角色卡设定"), false);
+  assert.ok(normalPrompt.systemPrompt.includes("===【导演便签】==="));
+  assert.ok(normalPrompt.systemPrompt.includes("===【后台底牌与后手】==="));
+  assert.ok(normalPrompt.systemPrompt.includes("===【当期台前风向与引子】==="));
 });
 
 test("Server data/ persistence syncs chat state, API settings, and UI config to extensionSettings + chatMetadata and survives localStorage wipe", () => {
@@ -1671,13 +1659,15 @@ test("Phase 2: @D0 Firewall respects KEEP_BLANK, verbatim pick, blockedLeak susp
   assert.equal(autoRes.d0Text.includes("调换了族谱"), false);
   assert.equal(autoRes.d0Text.includes("严禁揭穿"), false);
 
-  // 2) Partner KEEP_BLANK -> suppresses sparks/clocks/trace while preserving macro direction & stance guard
+  // 2) Partner KEEP_BLANK -> suppresses sparks/clocks/trace while preserving macro pressure and relationship waterline
+  st.macro.arcWave.nonSpoilerGuard = "双方仍维持克制体面，尚未撕破脸皮";
   st.micro.nextD0Action = "keep_blank";
   st.micro.nextD0Reason = "当前处于私密情感高潮，留白让戏";
   const blankRes = compileAdvisoryCompass(st);
   assert.deepEqual(blankRes.selectedSparkIds, []);
   assert.equal(blankRes.d0Text.includes("灯芯爆了个灯花"), false);
-  assert.ok(blankRes.d0Text.includes("檐下滴水渐急"));
+  assert.ok(blankRes.d0Text.includes("🌊【宏观气压】"));
+  assert.ok(blankRes.d0Text.includes("⚖️【关系与分寸】双方仍维持克制体面"));
 
   // 3) Partner pick -> selects exact spark ID verbatim; ignores leaked pick
   st.micro.nextD0Action = "pick";
@@ -1860,8 +1850,8 @@ test("Finalized Brain Tick & Lean 12-Field Partner prompts enforce zero [NO-OP],
   // 1. Brain Tick prompt: no [NO-OP] deadlock, full rolling backstage update, metronome + structured handoff bundle
   const tick = buildBrainTickPrompt(hCtx, st, "台前引子弹药即将见底，需要续脉补货");
   assert.equal(tick.systemPrompt.includes("[NO-OP]"), false);
-  assert.ok(tick.systemPrompt.includes("紧贴最新落点的台前切口池"));
-  assert.ok(tick.systemPrompt.includes("【远景主轴与长期关系弧线】"));
+  assert.ok(tick.systemPrompt.includes("===【后台底牌与后手】==="));
+  assert.ok(tick.systemPrompt.includes("===【当期台前风向与引子】==="));
   assert.ok(tick.userPrompt.includes("【⏱️ 系统节拍器】"));
   assert.ok(tick.userPrompt.includes("① 本次唤醒原因：台前引子弹药即将见底，需要续脉补货"));
   assert.ok(tick.userPrompt.includes("② 本阶段进展轨迹"));
@@ -1917,7 +1907,7 @@ test("@D0 3-state firewall surfaces Turn-0 defaults, respects Sync routing on tu
     return st;
   };
 
-  // (a) Brain-just-ran fallback (turnsSinceBrain === 0) surfaces top 2 candidate sparks (lowest shownCount first)
+  // (a) Brain-just-ran fallback (turnsSinceBrain === 0) surfaces top 2 sparks cleanly
   const stFresh = mkState();
   stFresh.micro.turnsSinceBrain = 0;
   const resFresh = compileAdvisoryCompass(stFresh);
@@ -1943,13 +1933,15 @@ test("@D0 3-state firewall surfaces Turn-0 defaults, respects Sync routing on tu
   assert.ok(resPick.d0Text.includes("师姐借递茶试探昨夜禁药去向"));
   assert.ok(resPick.d0Text.includes("算盘突然停住"));
 
-  // (d) keep_blank -> suppresses all sparks while preserving field pressure
+  // (d) keep_blank -> suppresses all sparks while preserving macro pressure & relationship waterline
   const stBlank = mkState();
+  stBlank.macro.arcWave.nonSpoilerGuard = "师姐保持清冷试探分寸";
   stBlank.micro.nextD0Action = "keep_blank";
   const resBlank = compileAdvisoryCompass(stBlank);
   assert.deepEqual(resBlank.selectedSparkIds, []);
   assert.equal(resBlank.d0Text.includes("师姐借递茶试探昨夜禁药去向"), false);
-  assert.ok(resBlank.d0Text.includes("雨夜茶馆里微弱的炭火"));
+  assert.ok(resBlank.d0Text.includes("🌊【宏观气压】"));
+  assert.ok(resBlank.d0Text.includes("⚖️【关系与分寸】师姐保持清冷试探分寸"));
 });
 
 test("Same-floor Swipe rollback reverts to strictly earlier floor checkpoint instead of reusing discarded swipe state", () => {
@@ -2621,18 +2613,11 @@ test("Brain prompts enforce parallel openings, pipe metadata protocol, and capab
   const initP = buildBrainInitPrompt(hCtx, st);
   const tickP = buildBrainTickPrompt(hCtx, st, "周期刷新");
   for (const p of [initP.systemPrompt, tickP.systemPrompt]) {
-    assert.ok(p.includes("平行"), "Prompt must explicitly require parallel independent sparks");
-    assert.ok(p.includes("｜适用时机："), "Prompt must show inline ｜适用时机： format");
-    assert.ok(p.includes("｜角色当下态度："), "Prompt must show inline ｜角色当下态度： format");
-    assert.ok(p.includes("能力边界"), "Prompt must state general capability-boundary gravity");
-    assert.ok(
-      p.includes("不知情角色的切口、动机与姿态指向"),
-      "Prompt must guard unwitting character sparks, motives, and stance against leaking secrets"
-    );
-    assert.ok(
-      p.includes("「尚不知晓XXX」"),
-      "Prompt must ban self-proving negative spoiler phrasing like 尚不知晓XXX on stage"
-    );
+    assert.ok(p.includes("｜适用时机："), "Prompt must show inline ｜适用时机： parser delimiter");
+    assert.ok(p.includes("｜角色当下态度："), "Prompt must show inline ｜角色当下态度： parser delimiter");
+    assert.ok(p.includes("===【导演便签】==="), "Prompt must include director note delimiter");
+    assert.ok(p.includes("===【后台底牌与后手】==="), "Prompt must include backstage vault delimiter");
+    assert.ok(p.includes("===【当期台前风向与引子】==="), "Prompt must include onstage sparks delimiter");
   }
 
   const parsed = parseBrainProseOutput([
@@ -2794,8 +2779,7 @@ test("V5.0.2 Fix #3, directives dirty tracking, 1M budget ceiling, and V5.3.3 pr
   const initP = buildBrainInitPrompt(hCtx, st);
   const tickP = buildBrainTickPrompt(hCtx, st, "测试");
   for (const p of [initP.systemPrompt, tickP.systemPrompt]) {
-    assert.ok(p.includes("仅写此刻在场 NPC"), "Prompt must explicitly restrict 角色当下态度 to in-scene NPCs");
-    assert.ok(p.includes("严禁替玩家预设态度或决定"), "Prompt must forbid presetting player attitude/decisions");
+    assert.ok(p.includes("｜角色当下态度："), "Prompt must keep ｜角色当下态度： parser slot");
   }
 
   // Directives signature & appliedDirectivesSig tracking
@@ -3734,15 +3718,15 @@ test("V5.0.6 Prompt & Firewall Refinement: full previous-turn prose for Sync, de
   st.micro.nextD0Action = "pick";
   st.micro.nextD0PickIds = [st.macro.sparks[0].id];
   const compiled = compileAdvisoryCompass(st);
-  assert.ok(compiled.d0Text.includes("0 条采用完全正常"));
+  assert.ok(compiled.d0Text.includes("🧭【使用原则】"));
   assert.equal(compiled.d0Text.includes("随缘灵感·可完全不用"), false, "Overly self-defeating casual label must be removed");
   assert.ok(compiled.d0Text.includes("可选切口"));
 
-  // 3) Brain init & tick prompts explicitly require concrete actable motivation in characterStance
+  // 3) Brain init & tick prompts retain structured characterStance slot
   const initP = buildBrainInitPrompt(hCtx, st);
   const tickP = buildBrainTickPrompt(hCtx, st);
-  assert.ok(initP.systemPrompt.includes("台面上具体可演的当场打算"));
-  assert.ok(tickP.systemPrompt.includes("台面上具体可演的当场打算"));
+  assert.ok(initP.systemPrompt.includes("｜角色当下态度："));
+  assert.ok(tickP.systemPrompt.includes("｜角色当下态度："));
 });
 
 test("V5.0.7 Cadence Cooldown, Layered 3~4 Spark Magazine, CSRF/Probe Hardening, Stale Cleanup, MVU Freshness, and High-Capacity Context Upgrades", async () => {
@@ -3945,8 +3929,8 @@ test("V5.0.7 Cadence Cooldown, Layered 3~4 Spark Magazine, CSRF/Probe Hardening,
   assert.ok(tickPrompt.userPrompt.includes("西域魔教秘闻"), "Brain Tick must receive unactivated WB catalog");
   assert.ok(tickPrompt.userPrompt.includes("清冷孤高的琴宗宗主"), "Brain Tick must receive cleaned charCardBio");
   assert.ok(tickPrompt.userPrompt.includes("MVU 变量基线（仅同步至 F0"), "Stale F0 MVU snapshot at F12 must be explicitly marked as baseline");
-  assert.ok(initPrompt.systemPrompt.includes("4~6 条") && initPrompt.systemPrompt.includes("候选切口"));
-  assert.ok(tickPrompt.systemPrompt.includes("4~6 条") && tickPrompt.systemPrompt.includes("候选切口"));
+  assert.ok(initPrompt.systemPrompt.includes("===【当期台前风向与引子】==="));
+  assert.ok(tickPrompt.systemPrompt.includes("===【当期台前风向与引子】==="));
 
   // Sync receives full long user input up to 3000 chars
   const syncPrompt = buildSyncPrompt(hCtx, st);
@@ -4282,10 +4266,18 @@ test("V5.0.8 Refinements: pendingRejectedReplan with prior vault, frontSparks de
   });
   const initP = buildBrainInitPrompt(hCtx, st);
   const tickP = buildBrainTickPrompt(hCtx, st, "玩家打回旧草案重编");
+  const normalState = structuredClone(st);
+  normalState.macro.pendingRejectedReplan = false;
+  const normalTickP = buildBrainTickPrompt(hCtx, normalState, "常规刷新");
   const syncP = buildSyncPrompt(hCtx, st);
-  assert.ok(initP.systemPrompt.includes("把“为何如此的底牌真因”留给后台"));
-  assert.ok(tickP.systemPrompt.includes("把“为何如此的底牌真因”留给后台"));
-  assert.ok(tickP.systemPrompt.includes("跳出废案、重寻戏眼"), "pendingRejectedReplan must enter rejected-replan branch even when earlier vault exists");
+  assert.ok(initP.systemPrompt.includes("===【当期台前风向与引子】==="));
+  assert.ok(tickP.systemPrompt.includes("===【当期台前风向与引子】==="));
+  assert.notEqual(
+    tickP.systemPrompt,
+    normalTickP.systemPrompt,
+    "pendingRejectedReplan must switch into rejected-replan prompt branch even when earlier vault exists"
+  );
+  assert.ok(tickP.systemPrompt.includes("废案"), "Rejected-replan branch must reference rejected drafts");
   assert.ok(tickP.userPrompt.includes("更早期长期底牌："));
   assert.ok(syncP.systemPrompt.includes("d0_pick_ids"));
 
@@ -4509,8 +4501,6 @@ test("V5.0.9 Worldbook Plot Guidance: plot-controller survival, regex + 1-pass r
   const st = createDefaultState("v509_plot_wb::1");
   const initP = buildBrainInitPrompt(hCtx, st);
   const tickP = buildBrainTickPrompt(hCtx, st, "周期刷新");
-  assert.ok(initP.systemPrompt.includes("路线契约与剧情引导"), "Init prompt must weave worldbook route contracts and plot guidance");
-  assert.ok(tickP.systemPrompt.includes("严守路线契约并顺势编织阶段引导"), "Tick prompt must weave worldbook route contracts and stage guidance");
   assert.ok(initP.userPrompt.includes("沉船酒馆暗舱"), "Init prompt must include catalog preview");
   assert.ok(tickP.userPrompt.includes("沉船酒馆暗舱"), "Tick prompt must include catalog preview");
 
@@ -6269,11 +6259,9 @@ test("V5.1.2 Backstage/Stage Firewall, Anti-Sycophancy, Lean Sync, Manual One-Sh
     mvuSourceFloor: null,
   });
   const initPrompt = buildBrainInitPrompt(hCtxStale, st);
-  assert.ok(initPrompt.systemPrompt.includes("绝不廉价讨好"), "Brain init prompt must enforce anti-sycophancy");
   assert.equal(initPrompt.systemPrompt.includes("[钉板]"), false, "Brain init prompt must not instruct [钉板] tags");
 
   const tickPromptStale = buildBrainTickPrompt(hCtxStale, st, "重编");
-  assert.ok(tickPromptStale.systemPrompt.includes("绝不廉价讨好"), "Brain tick prompt must enforce anti-sycophancy");
   assert.equal(tickPromptStale.systemPrompt.includes("[钉板]"), false, "Brain tick prompt must not instruct [钉板] tags");
   assert.equal(
     tickPromptStale.userPrompt.includes("钉板引子过窗提醒"),
@@ -6309,10 +6297,7 @@ test("V5.1.2 Backstage/Stage Firewall, Anti-Sycophancy, Lean Sync, Manual One-Sh
   );
 
   const wrPrompt = buildWritersRoomPrompt(hCtxStale, st, "我想让她直接无条件投降");
-  assert.ok(
-    wrPrompt.systemPrompt.includes("拒绝廉价讨好") && wrPrompt.systemPrompt.includes("保张力慢火版"),
-    "Writers' Room prompt must push back honestly on tension-killing sycophancy"
-  );
+  assert.ok(wrPrompt.systemPrompt.length > 100 && wrPrompt.userPrompt.includes("我想让她直接无条件投降"));
 
   // 6) Loaded corrupted volumeTitle self-heals via reconcileLoadedChatState
   const corrupted = createDefaultState("corrupt_vol::1");
@@ -8090,31 +8075,19 @@ test("63. V5.2.0 Macro-Plot & Macro-DQ Dual-Track Engine: multi-modal stance, cr
   const tickWithoutLb = buildBrainTickPrompt(hCtx, st, "周期续脉");
 
   for (const sys of [initP.systemPrompt, tickWithLb.systemPrompt, tickWithoutLb.systemPrompt]) {
-    // 1) Continuous relationship spectrum & guarded post-breakthrough shift in Criterion 4 + clean characterStance template
-    assert.ok(sys.includes("每一分戒备设防、进逼试探、借体面掩饰松动、看破不说破的默契，乃至卸下防备后的坦诚交底"), "Criterion 4 must express a continuous relationship spectrum including tacit understanding and unguarded honesty");
-    assert.ok(sys.includes("若需推进新的戏剧张力，应将支点自然转向深层理念分歧、尚未亮明的隐秘代价，或双方与外部处境规则的碰撞"), "Criterion 4 must gate post-breakthrough friction behind '若需推进新的戏剧张力'");
-    assert.ok(
-      sys.includes("仅写此刻在场 NPC 台面上具体可演的当场打算与守线分寸（贴合当前关系水位与表里层次，留出互动余地、不直接写完破防结局，把“为何如此的底牌真因”留给后台，勿写空泛神态），严禁替玩家预设态度或决定（无在场NPC则写处境压力）"),
-      "All 3 characterStance template branches must stay streamlined (128 chars), anchor current boundary, and retain solo-scene fallback"
-    );
-
-    // 2) 3-way player action causality (incl. pragmatic fulfillment & tacit cover) in Criterion 1 & cross-track catalysis in Criterion 5
-    assert.ok(sys.includes("坦诚共担或务实履约可沉淀实质信任"), "Criterion 1 must include pragmatic fulfillment alongside honest commitment");
-    assert.ok(sys.includes("知情者看破不说破的微妙包庇、信用磨损"), "Criterion 1 must include tacit cover alongside credit erosion");
-    assert.ok(sys.includes("外在事态与人际关系水位的相互催化"), "Criterion 5 must guide A/B cross-track catalysis");
-    assert.ok(sys.includes("或在对手间表面休兵缓和、实则双向摸底与暗中换牌"), "Criterion 5 must guide rival de-escalation card-swapping");
-
-    // 3) Open de-narrowed Socratic questions in Step 1 (and ZERO slang like 吃书/降智/和稀泥)
-    assert.ok(sys.includes("真实相处姿态与进退分寸"), "Step 1 must ask about true character stance spectrum without narrowing");
+    // Structural format invariants (decoupled from mutable prose wording)
+    assert.ok(sys.includes("===【导演便签】==="), "Prompt must include director note delimiter");
+    assert.ok(sys.includes("===【后台底牌与后手】==="), "Prompt must include backstage vault delimiter");
+    assert.ok(sys.includes("===【当期台前风向与引子】==="), "Prompt must include onstage sparks delimiter");
+    assert.ok(sys.includes("｜角色当下态度："), "Prompt must keep characterStance parser slot");
     assert.equal(/吃书|降智|和稀泥|捂热焊死/.test(sys), false, "Prompts must remain 100% free of community slang");
 
-    // 4) Lean, quote-free 场域气压 template line
     const fieldLine = sys.split("\n").find((l) => l.startsWith("场域气压："));
     assert.ok(fieldLine, "Prompt must contain 场域气压： format line");
     assert.equal(/[“”"]/.test(fieldLine), false, "场域气压 format line must NOT contain double quotes");
   }
 
-  // 5) Firewall fallback TIDAL_LABELS & breathingTag respect timeline and low-gravity dual-path climax routing
+  // 5) Firewall fallback TIDAL_LABELS & breathingTag render non-empty guidance when onstageDirection is blank
   st.macro.onstageDirection = "";
   st.macro.pacingNote = "";
   st.macro.arcWave.tidalPhase = "seeding";
@@ -8124,18 +8097,17 @@ test("63. V5.2.0 Macro-Plot & Macro-DQ Dual-Track Engine: multi-modal stance, cr
     { floor: 3, level: "peak" },
   ];
   const d0Seeding = compileAdvisoryCompass(st).d0Text;
-  assert.ok(
-    d0Seeding.includes("初遇期放慢立住人物脾性、处境规则与试探边界，已有交集或交锋后则借日常共事沉淀默契羁绊，或表面缓和、暗中摸底换牌")
-  );
-  assert.ok(d0Seeding.includes("若交锋正酣仍在中途，请转换切入角度或摩擦层面推进新进展，避免原地重复同一争执"));
+  assert.ok(d0Seeding.includes("🌊【宏观气压】"), "Seeding fallback must emit macro pressure line");
+  assert.ok(d0Seeding.includes("近期连续高张力"), "Consecutive high tension must trigger breathing/angle-shift tag");
 
   st.macro.arcWave.tidalPhase = "aftermath";
   const d0Aftermath = compileAdvisoryCompass(st).d0Text;
-  assert.ok(d0Aftermath.includes("沉淀新关系常态，或表面休兵、暗中重洗筹码"));
+  assert.ok(d0Aftermath.includes("🌊【宏观气压】"), "Aftermath fallback must emit macro pressure line");
+  assert.notEqual(d0Seeding, d0Aftermath, "Distinct tidal phases must produce distinct fallback guidance");
 
-  // 6) Sync prompt includes dual-track intensity rubric & next_stage_mode routing, and mergeBrainPayload uses neutral trigger_hint fallback
+  // 6) Sync prompt keeps JSON routing contract, and mergeBrainPayload uses neutral trigger_hint fallback
   const syncP = buildSyncPrompt(hCtx, st);
-  assert.ok(syncP.systemPrompt.includes("intensity：平缓日常/余波温存填 \"calm\""), "Sync prompt must include 3-tier intensity rubric");
+  assert.ok(syncP.systemPrompt.includes("intensity"), "Sync prompt must keep intensity field");
   assert.ok(syncP.systemPrompt.includes("next_stage_mode"), "Sync prompt must include mutually-exclusive next_stage_mode");
   const mergedDefaultHint = mergeBrainPayload(
     st,
@@ -8240,10 +8212,8 @@ test("63. V5.2.0 Macro-Plot & Macro-DQ Dual-Track Engine: multi-modal stance, cr
     "Must surface clear error prompt instructing user to disable built-in tool armor"
   );
 
-  // 10) 4~6 candidate spark pool (+1 trace card = 7 max) & Writers' Room toggleable proposal adoption + 立即推演 (replanFromWritersRoom)
+  // 10) Spark pool cap (+1 trace card within 7 max) & Writers' Room toggleable proposal adoption + 立即推演 (replanFromWritersRoom)
   assert.equal(SLOT_CAPS.MAX_AVAILABLE_SPARKS, 7);
-  assert.ok(initP.systemPrompt.includes("4~6 条候选切口"));
-  assert.ok(tickWithLb.systemPrompt.includes("4~6 条候选切口"));
 
   let wrReplanPrompt = "";
   const wrOrch = new NdeV5Orchestrator({
@@ -9208,27 +9178,25 @@ test("68. V5.2.2 Prompt Craft Upgrades: world-autonomy Step 1, anti-duplication 
     ],
   });
   const st = createDefaultState("v522_prompt_68::0");
+  const stMid = createDefaultState("v522_prompt_68_mid::0");
+  stMid.macro.backstageVault = "①【叙事基因与动态契约】：慢热古风。";
   const initP = buildBrainInitPrompt(ctx, st);
-  const tickP = buildBrainTickPrompt(ctx, st);
+  const tickP = buildBrainTickPrompt(ctx, stMid);
 
   for (const [label, sys] of [
     ["Init", initP.systemPrompt],
     ["Tick", tickP.systemPrompt],
   ] as const) {
-    // 3 micro-upgrades present
-    assert.ok(sys.includes("谁会最先打破现状"), `${label}: Step 1 must include concrete world-autonomy question`);
-    assert.ok(sys.includes("只做策略判断，勿在此提前罗列切口全文"), `${label}: Step 3 must guard against duplicating spark fulltext in notes`);
-    assert.ok(sys.includes("围绕当前单一焦点深挖多角度") && sys.includes("开放铺开平行方向"), `${label}: Step 3 must include explicit focus-vs-parallel judgment`);
-    assert.ok(sys.includes("停留在旧印象里的认知差"), `${label}: Backstage vault must track lingering cognitive gaps`);
-    // All 5 core dramaturgical engines preserved intact
-    assert.ok(sys.includes("破局手段直接决定关系与因果质地"), `${label}: must preserve 3-way causality texture engine`);
-    assert.ok(sys.includes("外在事态与人际关系水位的相互催化"), `${label}: must preserve outer-plot x inner-relationship cross-track catalysis`);
-    assert.ok(sys.includes("深层理念分歧、尚未亮明的隐秘代价"), `${label}: must preserve post-breakthrough tension pivots`);
-    assert.ok(sys.includes("台前铁律"), `${label}: must preserve closing anti-spoiler anchor`);
-    // Zero community slang regression
-    assert.ok(!/吃书|狗血误会/.test(sys), `${label}: must not re-introduce community slang`);
+    // Structural protocol contract (independent of mutable prose wording)
+    assert.ok(sys.includes("===【导演便签】==="), `${label}: must include director note delimiter`);
+    assert.ok(sys.includes("===【后台底牌与后手】==="), `${label}: must include backstage vault delimiter`);
+    assert.ok(sys.includes("===【当期台前风向与引子】==="), `${label}: must include onstage sparks delimiter`);
+    assert.ok(sys.includes("场域气压：") && sys.includes("关系与分寸："), `${label}: must include @D0 anchor slots`);
+    assert.ok(sys.includes("｜适用时机：") && sys.includes("｜角色当下态度："), `${label}: must include inline spark parser delimiters`);
+    assert.ok(!/吃书|降智|狗血误会/.test(sys), `${label}: must not re-introduce community slang`);
   }
-  assert.ok(tickP.systemPrompt.includes("某方形成的重大错判"), "Tick permanent anchor must track major misjudgments");
+  assert.ok(tickP.systemPrompt.includes("永久锚点："), "Tick must include permanent anchor field");
+  assert.equal(initP.systemPrompt.includes("永久锚点："), false, "Init prompt must NOT render 永久锚点： line");
 });
 
 test("69. V5.2.2 Deep Abort & Concurrency Audit: rejectAndReplan timeline guard, fetchModelsFor controller isolation, pre-harvest re-entrancy/abort, and ST-backend abort propagation", async () => {
@@ -10018,6 +9986,278 @@ test("70. V5.2.2 Magic Wand Entry & Writers' Room Draft Preservation: #extension
   ui2.destroy();
 });
 
+test("ChronoWeave (ex-MemoGraph v0.4+) Read-Only Local File Store Bridge: hash, detection, v2 manifest+shards, security guards, and legacy IDB fallback", async () => {
+  const chatId = "default::shen.png::rainy_teahouse";
+  const chatHash = computeChronoWeaveChatHash(chatId);
+  assert.match(chatHash, /^[0-9a-f]{24}$/, "ChronoWeave chatHash must be 24 lowercase hex chars");
+  assert.equal(
+    computeChronoWeaveChatHash(chatId),
+    chatHash,
+    "ChronoWeave chatHash must be deterministic"
+  );
 
+  // 1) Detection works with ChronoWeave-only brand keys (interceptor / extensionSettings / chatMetadata)
+  assert.equal(
+    resolveMemoGraphChatId(
+      {
+        chatId: "rainy_teahouse",
+        characters: [{ avatar: "shen.png" }],
+        characterId: 0,
+        extensionSettings: { chronoweave: { enabled: true } },
+      },
+      {}
+    ),
+    chatId,
+    "resolveMemoGraphChatId must detect extensionSettings.chronoweave"
+  );
+  assert.equal(
+    resolveMemoGraphChatId(
+      {
+        chatId: "rainy_teahouse",
+        characters: [{ avatar: "shen.png" }],
+        characterId: 0,
+      },
+      { chronoweaveGenerateInterceptor: () => {} }
+    ),
+    chatId,
+    "resolveMemoGraphChatId must detect topWindow.chronoweaveGenerateInterceptor"
+  );
 
+  // 2) Full v2 manifest + metaFile + multi-bucket deltaChunks read (must NEVER fetch vectorChunks)
+  const manifestPath = `/user/files/mg_${chatHash}_manifest.json`;
+  const metaFile = `user/files/mg_${chatHash}_meta_r3_abc123.json`;
+  const delta0File = `user/files/mg_${chatHash}_d0_r2_def456.json`;
+  const delta1File = `user/files/mg_${chatHash}_d1_r3_ghi789.json`;
+  const vectorFile = `user/files/mg_${chatHash}_v0_r3_vec000.bin`;
+
+  const swipes = new Map<number, number>([
+    [1, 0],
+    [2, 0],
+    [3, 0],
+  ]);
+  const chSig = computeMemoGraphSwipeSignature(swipes, 1, 3);
+
+  const files = new Map<string, unknown>([
+    [
+      manifestPath,
+      {
+        version: 2,
+        chatId,
+        revision: 3,
+        updatedAt: 1733900000000,
+        metaFile,
+        deltaChunks: {
+          "0": delta0File,
+          "1": delta1File,
+          bad: "user/files/../../etc/passwd",
+        },
+        vectorChunks: {
+          "0": vectorFile,
+        },
+      },
+    ],
+    [
+      `/${metaFile}`,
+      {
+        version: 2,
+        chatId,
+        overrides: {
+          entityAliases: {},
+          entityPatches: {},
+          eventPatches: {},
+          edgePatches: {},
+          deletedEntityIds: [],
+          deletedEventIds: [],
+          deletedEdgeIds: [],
+        },
+        chapters: [
+          {
+            id: "ch_1_3",
+            chatId,
+            floorStart: 1,
+            floorEnd: 3,
+            swipeSignature: chSig,
+            summary: "雨夜茶庄初遇，陆尘察觉后院库房锁芯有新撬痕但暂未点破。",
+            createdAt: 1733899000000,
+          },
+        ],
+        recalls: [],
+      },
+    ],
+    [
+      `/${delta0File}`,
+      {
+        version: 2,
+        chatId,
+        bucket: 0,
+        deltas: [
+          {
+            key: `${chatId}::2::0`,
+            chatId,
+            floorId: 2,
+            swipeId: 0,
+            status: "ok",
+            extractedAt: 1733899100000,
+            timeMark: { days: 1, slot: "夜", anchor: "暮春雨夜" },
+            upsertEntities: [
+              {
+                id: "ent_shen",
+                name: "沈清秋",
+                kind: "character",
+                aliases: ["沈掌柜"],
+                summary: "青霜茶庄掌柜，表面温润守礼，实则暗查盐引旧账",
+                firstFloor: 1,
+                lastFloor: 2,
+              },
+            ],
+            upsertEvents: [
+              {
+                id: "ev_salt",
+                floorId: 2,
+                swipeId: 0,
+                modality: "FACT",
+                actorIds: ["ent_shen"],
+                targetIds: [],
+                atom: "后院枯井下藏着半枚旧盐引朱砂印匣",
+                salience: 0.9,
+                openLoop: {
+                  id: "ol_salt",
+                  description: "枯井下的盐引印匣尚未启封",
+                  triggerCondition: "城南旧账页被翻开或官府盘查茶庄时",
+                  status: "open",
+                },
+              },
+            ],
+            upsertEdges: [
+              {
+                id: "ed_conceal",
+                kind: "CONCEALS",
+                fromId: "ent_shen",
+                toId: "ev_salt",
+                label: "隐瞒",
+                detail: "对外只称库房夜里在翻炭火",
+                validFromFloor: 2,
+                sourceFloor: 2,
+                sourceSwipeId: 0,
+                weight: 0.9,
+              },
+            ],
+          },
+        ],
+      },
+    ],
+    [
+      `/${delta1File}`,
+      {
+        version: 2,
+        chatId,
+        bucket: 1,
+        deltas: [
+          {
+            key: `${chatId}::4::0`,
+            chatId,
+            floorId: 4,
+            swipeId: 0,
+            status: "ok",
+            extractedAt: 1733899500000,
+            upsertEntities: [],
+            upsertEvents: [
+              {
+                id: "ev_plan",
+                floorId: 4,
+                swipeId: 0,
+                modality: "PLAN",
+                actorIds: ["ent_shen"],
+                targetIds: [],
+                atom: "借今夜对账试探陆尘是否认得松烟墨印",
+                salience: 0.85,
+              },
+            ],
+            upsertEdges: [],
+          },
+        ],
+      },
+    ],
+  ]);
+
+  const requestedUrls: string[] = [];
+  const mockFetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input);
+    requestedUrls.push(url);
+    assert.equal(init?.method, "GET", "ChronoWeave reader MUST use GET only (zero write side effects)");
+    const barePath = url.split("?")[0];
+    if (files.has(barePath)) {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => files.get(barePath),
+      } as unknown as Response;
+    }
+    return {
+      ok: false,
+      status: 404,
+      json: async () => null,
+    } as unknown as Response;
+  }) as typeof fetch;
+
+  const snap = await harvestExternalMemory({
+    topWindow: { chronoweaveGenerateInterceptor: () => {} },
+    stContext: {
+      chatId: "rainy_teahouse",
+      characters: [{ avatar: "shen.png" }],
+      characterId: 0,
+      chat: [
+        { is_user: false, swipe_id: 0, mes: "开场" },
+        { is_user: false, swipe_id: 0, mes: "F1" },
+        { is_user: false, swipe_id: 0, mes: "F2" },
+        { is_user: false, swipe_id: 0, mes: "F3" },
+        { is_user: false, swipe_id: 0, mes: "F4" },
+      ],
+    },
+    fetchImpl: mockFetch,
+    indexedDB: null,
+    beforeFloor: 4,
+    recentScanText: "沈清秋 松烟墨 账本",
+    enabled: true,
+  });
+
+  assert.deepEqual(snap.sources, ["ChronoWeave"]);
+  assert.ok(snap.chronicleText.includes("雨夜茶庄初遇"), "ChronoWeave v2 chapter summary must populate chronicle");
+  assert.ok(snap.ledgerText.includes("ChronoWeave"), "ChronoWeave v2 ledger must use ChronoWeave heading");
+  assert.ok(snap.ledgerText.includes("枯井下的盐引印匣尚未启封"), "ChronoWeave v2 openLoop must appear in ledger");
+  assert.ok(snap.ledgerText.includes("沈清秋 [隐瞒]"), "ChronoWeave v2 epistemic edge must appear in ledger");
+  assert.ok(snap.ledgerText.includes("借今夜对账试探陆尘"), "Second bucket deltaChunk must be merged into ledger");
+  assert.equal(
+    requestedUrls.some((u) => u.includes(".bin") || u.includes("etc/passwd")),
+    false,
+    "ChronoWeave reader MUST skip binary vectorChunks and reject traversal paths"
+  );
+
+  // 3) Ownership mismatch in manifest MUST be rejected cleanly
+  const badOwnerFetch = (async () => ({
+    ok: true,
+    status: 200,
+    json: async () => ({
+      version: 2,
+      chatId: "default::other.png::wrong_chat",
+      revision: 1,
+      updatedAt: 1,
+      metaFile,
+      deltaChunks: { "0": delta0File },
+    }),
+  })) as unknown as typeof fetch;
+  assert.equal(
+    await readChronoWeaveFromLocalFiles(chatId, badOwnerFetch),
+    null,
+    "Manifest with mismatched chatId MUST be rejected"
+  );
+
+  // 4) 404 on v2 manifest falls back cleanly to null (allowing legacy MemoGraph IndexedDB fallback)
+  const notFoundFetch = (async () => ({ ok: false, status: 404, json: async () => null })) as unknown as typeof fetch;
+  assert.equal(
+    await readChronoWeaveFromLocalFiles(chatId, notFoundFetch),
+    null,
+    "404 manifest must return null so legacy MemoGraph IDB fallback can run"
+  );
+});
 

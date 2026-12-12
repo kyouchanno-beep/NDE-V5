@@ -860,7 +860,7 @@ export function mergeBrainPayload(
     next.macro.pacingNote = payload.pacing_note.trim().slice(0, 180);
   }
 
-  if (Array.isArray(payload.new_milestones)) {
+  if (!isInit && Array.isArray(payload.new_milestones)) {
     for (const m of payload.new_milestones) {
       if (m && typeof m.inscription === "string" && m.inscription.trim()) {
         const insc = m.inscription.trim().slice(0, 140);

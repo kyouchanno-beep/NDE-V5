@@ -60,9 +60,10 @@ function getEligibleSortedCards(sparks: SparkItem[]): SparkItem[] {
  * and `toggleManualPickSpark` (selects up to 2 non-trace eligible plot sparks).
  */
 export function selectDefaultFirstTurnSparks(state: NdeV5State): SparkItem[] {
-  return getEligibleSortedCards(state.macro.sparks || [])
-    .filter((s) => s.sourceType !== "trace")
-    .slice(0, 2);
+  const normals = getEligibleSortedCards(state.macro.sparks || []).filter(
+    (s) => s.sourceType !== "trace"
+  );
+  return normals.slice(0, 2);
 }
 
 /**
@@ -141,7 +142,7 @@ export function compileAdvisoryCompass(
   lines.push(`<director_guidance version="5.0" mode="advisory_compass">`);
   if (hasStageCues) {
     lines.push(
-      `🧭【使用原则】以下为幕后场记提供的当轮行文风向参考（幕后便签与符号勿在正文回显）：玩家意图绝对优先；若下方候选切口与玩家本轮输入及当下互动自然契合，单轮最多择一轻融（若不契合或正处剧情紧要处，0 条采用完全正常）。`
+      `🧭【使用原则】以下为幕后场记提供的当轮行文风向参考（幕后便签与符号勿在正文回显）：玩家意图绝对优先；若下方候选切口与玩家本轮输入及当下互动自然契合，单轮最多择一轻融（若不契合或正处剧情紧要处，0条采用完全正常）。`
     );
   } else if (isKeepBlank) {
     lines.push(
@@ -159,8 +160,7 @@ export function compileAdvisoryCompass(
     );
   }
 
-  // 1. Macro Field Pressure (1 concise line — prefer Brain's live fieldNote over stale default seeding label,
-  //    but automatically mute stale onstageDirection if Sync detected a time/location scene shift!)
+  // 1. Macro Field Pressure (mutes stale onstageDirection when Sync detects a scene shift)
   const tideDesc = TIDAL_LABELS[arcWave.tidalPhase] || TIDAL_LABELS.seeding;
   const breathingTag =
     !isKeepBlank && needsBreathingDip
@@ -177,7 +177,7 @@ export function compileAdvisoryCompass(
   const headerCore = fieldNote ? `场域气压：${fieldNote}` : tideDesc;
   lines.push(`🌊【宏观气压】${volLabel} · ${headerCore}${breathingTag}`);
 
-  // 1b. Top-level Relationship Waterline & Stance Guard
+  // 1b. Top-level Relationship Waterline & Stance Guard (always kept even in keep_blank)
   const safeGuard = stripNegativeSpoilerBans(arcWave.nonSpoilerGuard);
   if (safeGuard) {
     lines.push(`⚖️【关系与分寸】${safeGuard}`);
