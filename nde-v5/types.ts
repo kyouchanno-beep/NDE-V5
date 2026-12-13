@@ -208,6 +208,8 @@ export interface MacroBoard {
   onstageDirection: string;
   /** Isolated backstage vault (spatial secrets OR timeline next-beat twists; NEVER enters @D0). */
   backstageVault: string;
+  /** Deduplicated vault hash reference used inside compacted FloorCheckpoint snapshots. */
+  backstageVaultRef?: string;
   /** Brain's full lossless freeform screenwriter notebook (for player inspection & self-review). */
   latestBrainNotes: string;
   /** Isolation mode: spatial (surface vs truth) or timeline (this beat vs next twist). */
@@ -346,6 +348,8 @@ export interface NdeV5State {
   micro: MicroLedger;
   directives: PlayerDirective[];
   checkpoints: FloorCheckpoint[];
+  /** Deduplicated backstageVault pool referenced by FloorCheckpoint macro.backstageVaultRef. */
+  cpVaults?: Record<string, string>;
   writersRoom: WritersRoomMessage[];
   usage: UsageStats;
   debugLogs: DebugRunRecord[];

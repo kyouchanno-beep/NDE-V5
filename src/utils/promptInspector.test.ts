@@ -53,7 +53,8 @@ test("buildLivePromptCatalog returns 7 live V5.2.3 prompts + 4 isolated experime
     assert.ok(b.systemPrompt.includes("敞开的门"));
     assert.ok(b.systemPrompt.includes("方向罗盘非即时点菜单"));
     assert.ok(b.systemPrompt.includes("双轨联动"));
-    assert.ok(b.systemPrompt.includes("半句台面态度/分寸"));
+    assert.ok(b.systemPrompt.includes("合上外线暗流，趁热定好台前配牌提纲"));
+    assert.ok(b.systemPrompt.includes("半句守线"));
     assert.ok(!b.systemPrompt.includes("不替正文代笔"));
     assert.ok(!b.systemPrompt.includes("盒空早醒"));
     assert.ok(!b.systemPrompt.includes("移出世界书扫描"));
@@ -95,7 +96,9 @@ test("buildD0PreviewText reflects each @D0 scenario accurately in V5.2.3", () =>
   assert.ok(normal.includes("💡【台前当轮切口"));
   assert.ok(normal.includes("🧭【使用原则】"));
   assert.ok(
-    normal.includes("若玩家本轮输入正转向亲密互动、独处交心或自选日常，请直接跳过下方剧情切口")
+    normal.includes(
+      "若玩家本轮输入正转向亲密互动、独处交心或自选日常，请直接跳过任何会打断气氛的外部事件或转场切口，100% 顺着玩家演"
+    )
   );
   assert.ok(withTrace.includes("🍃【低重力背景微痕"));
   assert.ok(!keepBlank.includes("🌊【宏观气压】"));

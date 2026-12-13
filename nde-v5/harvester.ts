@@ -54,6 +54,8 @@ export interface HarvestInput {
   extraWorldbookScanText?: string;
   /** Optional backstageVault text (Brain/Writers' Room/measure only) for low-priority non-recursive recall of offscreen lore. */
   backstageVaultText?: string;
+  /** Optional raw backstageVault char length for accurate context budget accounting. */
+  backstageVaultChars?: number;
 }
 
 /**
@@ -607,19 +609,20 @@ function normalizeWorldbookEntries(entries: WorldbookEntryLike[]): NormalizedWor
  * - Formats unmatched catalog with title-reserved zero-starvation previews for char/chat entries.
  */
 const DORMANT_VAULT_HEADER_RE =
-  /^\s*(?:>{1,3}\s*)?(?:(?:#{1,6}\s+(?:(?:[①②③④⑤⑥⑦⑧⑨⑩]|\d+[.)、]?)\s*)?(?:\*\*|__)?\s*【?[^】\n]{0,24}(?:休眠|冷备|封存)[^】\n]{0,16}】?)|(?:(?:[①②③④⑤⑥⑦⑧⑨⑩]|\d+[.)、]?)\s*(?:\*\*|__)?\s*(?:={2,}\s*)?(?:【[^】\n]{0,24}(?:休眠|冷备|封存)[^】\n]{0,16}】|(?:休眠|冷备|封存)[^\n]{0,16}?(?:仓|区|库|伏笔|闲笔|旧账)?\s*(?:\*\*|__)?\s*(?:[:：]|$)))|(?:(?:\*\*|__)?\s*(?:={2,}\s*)?【[^】\n]{0,24}(?:休眠|冷备|封存)[^】\n]{0,16}】))/;
+  /^\s*(?:>{1,3}\s*)?(?:(?:#{1,6}\s+(?:\*\*|__)?\s*(?:(?:[①②③④⑤⑥⑦⑧⑨⑩]|\d+[.)、]?)\s*)?(?:\*\*|__)?\s*【?[^】\n]{0,24}(?:休眠|冷备|封存)[^】\n]{0,16}】?)|(?:(?:\*\*|__)?\s*(?:[①②③④⑤⑥⑦⑧⑨⑩]|\d+[.)、]?)\s*(?:\*\*|__)?\s*(?:={2,}\s*)?(?:【[^】\n]{0,24}(?:休眠|冷备|封存)[^】\n]{0,16}】|(?:休眠|冷备|封存)[^\n]{0,16}?(?:仓|区|库|伏笔|闲笔|旧账)?\s*(?:\*\*|__)?\s*(?:[:：]|$)))|(?:(?:\*\*|__)?\s*(?:={2,}\s*)?【[^】\n]{0,24}(?:休眠|冷备|封存)[^】\n]{0,16}】))/;
 
 const VAULT_EXIT_CIRCLED_RE =
   /^\s*(?:>{1,3}\s*)?(?:#{1,6}\s+)?(?:\*\*|__)?\s*[①②③④⑤⑥⑦⑧⑨⑩]\s*(?:\*\*|__)?\s*(?:={2,}\s*)?(?:【[^】\n]{1,36}】|[^\n]{1,24}(?:[:：]|$))/;
 const VAULT_EXIT_MARKDOWN_RE = /^\s*(?:>{1,3}\s*)?#{1,6}\s+\S/;
 const VAULT_EXIT_DELIMITER_RE = /^\s*={3,}\s*【[^】\n]{1,36}】\s*={3,}\s*$/;
 const VAULT_EXIT_STANDALONE_BRACKET_RE =
-  /^\s*(?:>{1,3}\s*)?(?:\*\*|__)?\s*【[^】\n]{1,28}】\s*(?:\*\*|__)?\s*[:：]?\s*$/;
+  /^\s*(?:>{1,3}\s*)?(?:\*\*|__)?\s*【(?!.*(?:伏线|旧账|闲笔|旧印象|旧关系|休眠|冷备|封存))[^】\n]{0,14}(?:题材底色|底色与红线|远景主轴|长期关系|关系弧线|当前中观|中观一幕|本幕推演|推演与护栏|各方力场|因果热账|演化条件|暗线真相|未爆后手|人物真实心思|台前风向|导演便签|补记|备注|附注|总纲|阶段总览)[^】\n]{0,14}】\s*(?:\*\*|__)?\s*[:：]?\s*$/;
 const VAULT_NUMBERED_HEADER_RE =
   /^\s*(?:>{1,3}\s*)?(?:\*\*|__)?\s*(\d+)[.、]\s*(?:\*\*|__)?\s*【[^】\n]{1,36}】/;
+const VAULT_NUMBERED_ITEM_RE = /^\s*(?:>{1,3}\s*)?(?:\*\*|__)?\s*(\d+)[.)、]\s+/;
 
 /**
- * Strips dormant/cold-storage vault sections (e.g. `⑤【休眠闲笔仓】`, `④ **【休眠闲笔仓】**`,
+ * Strips dormant/cold-storage vault sections (e.g. `⑤【休眠闲笔仓】`, `**⑤【休眠闲笔仓】**`, `④ **【休眠闲笔仓】**`,
  * `### 休眠闲笔仓`, `4.【休眠闲笔仓】`) before feeding `backstageVault` into Tier 2.5 worldbook
  * keyword scanning so archived idle hooks never steal active worldbook recall slots.
  *
@@ -630,26 +633,32 @@ export function stripDormantVaultForWorldbookScan(vault: string | undefined | nu
   const src = String(vault || "");
   if (!src.trim()) return "";
   const normalized = src
-    .replace(/(?<=[^\n])\s+(?=[①②③④⑤⑥⑦⑧⑨⑩]\s*(?:\*\*|__)?\s*【)/g, "\n")
-    .replace(/(?<=[^\n])\s+(?=\d+[.、]\s*(?:\*\*|__)?\s*【)/g, "\n");
+    .replace(/(?<=[^\n])\s+(?=(?:\*\*|__)?\s*[①②③④⑤⑥⑦⑧⑨⑩]\s*(?:\*\*|__)?\s*【)/g, "\n")
+    .replace(/(?<=[^\n])\s+(?=(?:\*\*|__)?\s*\d+[.、]\s*(?:\*\*|__)?\s*【)/g, "\n");
   const lines = normalized.split(/\r?\n/);
   const kept: string[] = [];
   let inDormantSection = false;
   let dormantNumberPrefix: number | null = null;
+  let lastDormantItemNum = 0;
 
   for (const line of lines) {
     if (DORMANT_VAULT_HEADER_RE.test(line)) {
       inDormantSection = true;
       const numMatch = line.match(VAULT_NUMBERED_HEADER_RE);
       dormantNumberPrefix = numMatch ? Number(numMatch[1]) : null;
+      lastDormantItemNum = 0;
       continue;
     }
     if (inDormantSection) {
       const numMatch = line.match(VAULT_NUMBERED_HEADER_RE);
+      const seqNum = numMatch ? Number(numMatch[1]) : null;
+      const isSequentialSubItem =
+        seqNum !== null && lastDormantItemNum > 0 && seqNum === lastDormantItemNum + 1;
       const isGreaterNumberedSection =
         dormantNumberPrefix !== null &&
-        numMatch !== null &&
-        Number(numMatch[1]) > dormantNumberPrefix;
+        seqNum !== null &&
+        seqNum > dormantNumberPrefix &&
+        !isSequentialSubItem;
       const isTrueNextSection =
         VAULT_EXIT_CIRCLED_RE.test(line) ||
         VAULT_EXIT_MARKDOWN_RE.test(line) ||
@@ -659,6 +668,15 @@ export function stripDormantVaultForWorldbookScan(vault: string | undefined | nu
       if (isTrueNextSection) {
         inDormantSection = false;
         dormantNumberPrefix = null;
+        lastDormantItemNum = 0;
+      } else {
+        const itemNumMatch = line.match(VAULT_NUMBERED_ITEM_RE);
+        if (itemNumMatch) {
+          const n = Number(itemNumMatch[1]);
+          if (n === 1 || (lastDormantItemNum > 0 && n === lastDormantItemNum + 1)) {
+            lastDormantItemNum = n;
+          }
+        }
       }
     }
     if (!inDormantSection) {
@@ -1668,8 +1686,13 @@ export function harvestContext(input: HarvestInput): HarvestedContext {
   // budget tier, unconditionally guarantees at least the newest 2 assistant turns (plus paired user turns)
   // and gracefully demotes older floors in the recent window back into historicalSummaries.
   const promptOverheadChars = Math.min(6_000, Math.round(budgets.totalChars * 0.08));
+  const backstageVaultChars =
+    typeof input.backstageVaultChars === "number"
+      ? Math.max(0, Math.round(input.backstageVaultChars))
+      : String(input.backstageVaultText || "").length;
   const usedStaticChars =
     promptOverheadChars +
+    backstageVaultChars +
     charCardBio.length +
     wb.text.length +
     (wb.catalogText ? wb.catalogText.length : 0) +
@@ -1786,7 +1809,7 @@ export function harvestContext(input: HarvestInput): HarvestedContext {
       externalMemoryChronicle.length + externalMemoryLedger.length + mvuSnapshot.length,
     memorySources: memorySourcesCombined,
     charCardChars: charCardBio.length,
-    frameworkChars: Math.min(4_500, promptOverheadChars),
+    frameworkChars: Math.min(4_500, promptOverheadChars) + backstageVaultChars,
     detectedTags,
   };
 

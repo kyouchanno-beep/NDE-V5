@@ -27,6 +27,7 @@ import {
   loadLocalApiSettings,
   mergeApiSettings,
   parseBrainProseOutput,
+  safeSetLocalStorageItem,
   saveLocalApiSettings,
 } from "./llm";
 import {
@@ -73,7 +74,7 @@ export const UI_CONFIG_STORAGE_KEY = "NDE_V5_UI_CONFIG";
 export const METADATA_STATE_KEY = "nde_v5_story_ecology";
 export const EXTENSION_SETTINGS_KEY = "nde_v5_ecology";
 export const CHAT_SLIM_LOCAL_PREFIX = "NDE_V5_CHAT_SLIM_";
-const MAX_SERVER_BACKUP_CHATS = 20;
+export const LAST_ACTIVE_CHAT_SLIM_KEY = "NDE_V5_LAST_ACTIVE_CHAT_SLIM";
 
 export interface RuntimeHost {
   topWindow: Window & Record<string, any>;
@@ -253,13 +254,10 @@ export class NdeV5Orchestrator {
       }
       if (!extSettings[EXTENSION_SETTINGS_KEY]) {
         if (!create) return null;
-        extSettings[EXTENSION_SETTINGS_KEY] = { chats: {} };
+        extSettings[EXTENSION_SETTINGS_KEY] = {};
       }
       const bucket = extSettings[EXTENSION_SETTINGS_KEY];
       if (bucket && typeof bucket === "object") {
-        if (create && (!bucket.chats || typeof bucket.chats !== "object")) {
-          bucket.chats = {};
-        }
         return bucket;
       }
       return null;
@@ -398,11 +396,13 @@ export class NdeV5Orchestrator {
     const bucket = this.getExtensionBucket(false);
     const rawServerUi =
       bucket?.uiConfig && typeof bucket.uiConfig === "object" ? bucket.uiConfig : null;
-    const serverUi = rawServerUi ? { ...rawServerUi } : null;
-    if (serverUi) {
-      delete serverUi.panelLeft;
-      delete serverUi.panelTop;
-      delete serverUi.edgeTop;
+    const serverUi: Partial<UiConfig> | null = rawServerUi ? {} : null;
+    if (serverUi && rawServerUi) {
+      for (const k of ["theme", "dockMode", "edgeSide", "d0ViewMode"] as const) {
+        if (rawServerUi[k] !== undefined) {
+          (serverUi as Record<string, unknown>)[k] = rawServerUi[k];
+        }
+      }
     }
     let localUi: Partial<UiConfig> | null = null;
     if (storage) {
@@ -417,28 +417,40 @@ export class NdeV5Orchestrator {
   }
 
   public saveUiConfig(patch: Partial<UiConfig>): void {
-    this.uiConfig = { ...this.uiConfig, ...patch };
+    const prevUi = this.uiConfig || createDefaultUiConfig();
+    this.uiConfig = { ...prevUi, ...patch };
     const storage = this.getStorage();
     if (storage) {
-      try {
-        storage.setItem(UI_CONFIG_STORAGE_KEY, JSON.stringify(this.uiConfig));
-      } catch {
-        // ignore
-      }
+      safeSetLocalStorageItem(storage, UI_CONFIG_STORAGE_KEY, JSON.stringify(this.uiConfig), true);
     }
-    const bucket = this.getExtensionBucket(true);
-    if (bucket) {
-      const syncedUi: Partial<UiConfig> = { ...this.uiConfig };
-      delete syncedUi.panelLeft;
-      delete syncedUi.panelTop;
-      delete syncedUi.edgeTop;
-      bucket.uiConfig = syncedUi;
-      this.saveServerSettingsDebounced();
+    const syncedChanged = (["theme", "dockMode", "edgeSide", "d0ViewMode"] as const).some(
+      (k) => prevUi[k] !== this.uiConfig[k]
+    );
+    if (syncedChanged) {
+      const bucket = this.getExtensionBucket(true);
+      if (bucket) {
+        bucket.uiConfig = {
+          theme: this.uiConfig.theme,
+          dockMode: this.uiConfig.dockMode,
+          edgeSide: this.uiConfig.edgeSide,
+          d0ViewMode: this.uiConfig.d0ViewMode,
+        };
+        this.saveServerSettingsDebounced();
+      }
     }
     this.emit();
   }
 
-  public updateApiSettings(next: ApiSettings, opts: { silent?: boolean } = {}): { syncedServer: boolean } {
+  public updateApiSettings(
+    next: ApiSettings,
+    opts: { silent?: boolean; forceSync?: boolean } = {}
+  ): { syncedServer: boolean; changed: boolean } {
+    const prevComparable = JSON.stringify({ ...this.apiSettings, updatedAt: 0 });
+    const nextComparable = JSON.stringify({ ...next, updatedAt: 0 });
+    const changed = prevComparable !== nextComparable;
+    if (!changed && !opts.forceSync) {
+      return { syncedServer: false, changed: false };
+    }
     const injectChanged =
       this.apiSettings.injectDepth !== next.injectDepth ||
       this.apiSettings.injectRole !== next.injectRole;
@@ -460,7 +472,7 @@ export class NdeV5Orchestrator {
     if (!opts.silent) {
       this.emit();
     }
-    return { syncedServer };
+    return { syncedServer, changed };
   }
 
   private resolveLiveChatIdentity(): {
@@ -717,6 +729,9 @@ export class NdeV5Orchestrator {
       customProseTags: parseTagList(this.apiSettings.customProseTags),
       customStripTags: parseTagList(this.apiSettings.customStripTags),
       extraWorldbookScanText,
+      backstageVaultChars: includeExternalMemory
+        ? String(this.state.macro.backstageVault || "").length
+        : 0,
       backstageVaultText: includeExternalMemory
         ? [
             stripDormantVaultForWorldbookScan(this.state.macro.backstageVault),
@@ -842,14 +857,39 @@ export class NdeV5Orchestrator {
         ? bucket.chats[identity.bindingKey]
         : null;
     let localCand: Partial<NdeV5State> | null = null;
+    let hadLegacyLocalKey = false;
     if (identity.isReliable) {
       const storage = this.getStorage();
       if (storage) {
+        let activeCand: Partial<NdeV5State> | null = null;
         try {
-          const rawLocal = storage.getItem(CHAT_SLIM_LOCAL_PREFIX + identity.bindingKey);
-          if (rawLocal) localCand = JSON.parse(rawLocal);
+          const rawActive = storage.getItem(LAST_ACTIVE_CHAT_SLIM_KEY);
+          if (rawActive) {
+            const parsedActive = JSON.parse(rawActive) as Partial<NdeV5State> | null;
+            if (parsedActive && parsedActive.chatBindingKey === identity.bindingKey) {
+              activeCand = parsedActive;
+            }
+          }
         } catch {
-          localCand = null;
+          activeCand = null;
+        }
+        let legacyCand: Partial<NdeV5State> | null = null;
+        try {
+          const rawLegacy = storage.getItem(CHAT_SLIM_LOCAL_PREFIX + identity.bindingKey);
+          if (rawLegacy) {
+            hadLegacyLocalKey = true;
+            legacyCand = JSON.parse(rawLegacy);
+          }
+        } catch {
+          legacyCand = null;
+        }
+        if (activeCand && legacyCand) {
+          localCand =
+            Number(activeCand.updatedAt || 0) >= Number(legacyCand.updatedAt || 0)
+              ? activeCand
+              : legacyCand;
+        } else {
+          localCand = activeCand || legacyCand;
         }
       }
     }
@@ -895,6 +935,17 @@ export class NdeV5Orchestrator {
       Number(this.state.updatedAt || 0) > Number(metaCand?.updatedAt || 0);
     if ((reconciled.needsPersist || (this.state.macro.initialized && metaMissingOrStale)) && identity.isReliable) {
       this.persistState();
+    } else if (
+      hadLegacyLocalKey &&
+      identity.isReliable &&
+      metaCand &&
+      Number(metaCand.updatedAt || 0) >= Number(localCand?.updatedAt || 0)
+    ) {
+      try {
+        this.getStorage()?.removeItem(CHAT_SLIM_LOCAL_PREFIX + identity.bindingKey);
+      } catch {
+        // ignore
+      }
     }
 
     this.lastSyncedSignature = "";
@@ -916,15 +967,15 @@ export class NdeV5Orchestrator {
   public persistState(): void {
     const ctx = this.host.getSTContext();
     this.state.updatedAt = Date.now();
-    // Strip any accidental API secrets (defense in depth: API keys NEVER enter chatMetadata)
-    const safeClone = JSON.parse(JSON.stringify(this.state)) as NdeV5State;
-    const slimMirror = buildSlimBackupState(safeClone);
-    const bindingKey = String(safeClone.chatBindingKey || "").trim();
+    // Strip any accidental API secrets & transient debugLogs before writing to chatMetadata JSONL
+    const metaClone = JSON.parse(JSON.stringify({ ...this.state, debugLogs: [] })) as NdeV5State;
+    const slimMirror = buildSlimBackupState(metaClone);
+    const bindingKey = String(metaClone.chatBindingKey || "").trim();
     const isRealChat = Boolean(bindingKey && !bindingKey.startsWith("default_chat::"));
 
     // 1) Primary full persistence -> data/<user>/chats/<char>/*.jsonl (chatMetadata)
     if (ctx && ctx.chatMetadata && typeof ctx.chatMetadata === "object") {
-      ctx.chatMetadata[METADATA_STATE_KEY] = safeClone;
+      ctx.chatMetadata[METADATA_STATE_KEY] = metaClone;
       try {
         if (typeof ctx.saveMetadataDebounced === "function") {
           ctx.saveMetadataDebounced();
@@ -936,33 +987,15 @@ export class NdeV5Orchestrator {
       }
     }
 
-    // 2) Server-side slim mirror -> data/<user>/settings.json (extensionSettings, LRU max 20 chats)
+    // 2) Single-slot browser localStorage slim cache (evicts legacy per-chat keys)
     if (isRealChat) {
-      const bucket = this.getExtensionBucket(true);
-      if (bucket && bucket.chats && typeof bucket.chats === "object") {
-        bucket.chats[bindingKey] = slimMirror;
-        const allKeys = Object.keys(bucket.chats);
-        if (allKeys.length > MAX_SERVER_BACKUP_CHATS) {
-          allKeys
-            .sort(
-              (a, b) =>
-                Number(bucket.chats[a]?.updatedAt || 0) - Number(bucket.chats[b]?.updatedAt || 0)
-            )
-            .slice(0, allKeys.length - MAX_SERVER_BACKUP_CHATS)
-            .forEach((oldK) => {
-              delete bucket.chats[oldK];
-            });
-        }
-        this.saveServerSettingsDebounced();
-      }
-
-      // 3) Browser localStorage slim cache
       const storage = this.getStorage();
       if (storage) {
+        safeSetLocalStorageItem(storage, LAST_ACTIVE_CHAT_SLIM_KEY, JSON.stringify(slimMirror), false);
         try {
-          storage.setItem(CHAT_SLIM_LOCAL_PREFIX + bindingKey, JSON.stringify(slimMirror));
+          storage.removeItem(CHAT_SLIM_LOCAL_PREFIX + bindingKey);
         } catch {
-          // ignore quota errors
+          // ignore
         }
       }
     }
@@ -996,7 +1029,7 @@ export class NdeV5Orchestrator {
       w.__NDE_V4_COMPANION_RULE__ = "";
       try {
         if (w.localStorage) {
-          w.localStorage.setItem(BRIDGE_STORAGE_KEY, JSON.stringify(payload));
+          safeSetLocalStorageItem(w.localStorage, BRIDGE_STORAGE_KEY, JSON.stringify(payload), true);
           w.localStorage.removeItem("NDE_Active_Bridge");
         }
       } catch {
@@ -1041,7 +1074,7 @@ export class NdeV5Orchestrator {
     const id = `DIR_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
     this.state.directives.push({
       id,
-      text: clean.slice(0, 160),
+      text: clean,
       enabled: true,
       createdAt: Date.now(),
     });
@@ -1057,6 +1090,17 @@ export class NdeV5Orchestrator {
       this.persistState();
       this.emit();
     }
+  }
+
+  public updateDirective(id: string, text: string, silent = false): boolean {
+    const clean = String(text || "").trim();
+    if (!clean) return false;
+    const item = this.state.directives.find((d) => d.id === id);
+    if (!item || item.text === clean) return false;
+    item.text = clean;
+    this.persistState();
+    if (!silent) this.emit();
+    return true;
   }
 
   public removeDirective(id: string): void {
@@ -1211,6 +1255,13 @@ export class NdeV5Orchestrator {
       const storage = this.getStorage();
       try {
         storage?.removeItem(CHAT_SLIM_LOCAL_PREFIX + keepBinding);
+        const rawActive = storage?.getItem(LAST_ACTIVE_CHAT_SLIM_KEY);
+        if (rawActive) {
+          const parsedActive = JSON.parse(rawActive) as { chatBindingKey?: string } | null;
+          if (parsedActive?.chatBindingKey === keepBinding) {
+            storage?.removeItem(LAST_ACTIVE_CHAT_SLIM_KEY);
+          }
+        }
       } catch {
         // ignore
       }
@@ -1564,8 +1615,14 @@ export class NdeV5Orchestrator {
       estCompletionTokens: res.estCompletionTokens,
       systemPromptPreview: systemPrompt.slice(0, 1200),
       userPromptPreview: userPreview,
-      rawResponsePreview: res.rawText.slice(0, 12000),
-      thinkingPreview: res.thinking.slice(0, 4000),
+      rawResponsePreview:
+        res.rawText.length > 30_000
+          ? `${res.rawText.slice(0, 30_000)}\n\n... [仅日志预览省略剩余 ${res.rawText.length - 30_000} 字，实际数据完整保存，总计 ${res.rawText.length} 字]`
+          : res.rawText,
+      thinkingPreview:
+        res.thinking.length > 10_000
+          ? `${res.thinking.slice(0, 10_000)}\n\n... [仅日志预览省略剩余 ${res.thinking.length - 10_000} 字，实际数据完整保存，总计 ${res.thinking.length} 字]`
+          : res.thinking,
       parsedSummary: outcome.reason,
     });
 
@@ -1671,6 +1728,8 @@ export class NdeV5Orchestrator {
     let baseAssistantSig = "";
     let isNewAssistantFloor = false;
     let hasNewWb = false;
+    let stagedShownIds: string[] = [];
+    let pendingInitCtrl: { sig: string; titles: string[]; skeleton: string } | null = null;
     let wakeupOpts: {
       isBlankOrMinimalCard: boolean;
       assistantTurnCount: number;
@@ -1699,19 +1758,26 @@ export class NdeV5Orchestrator {
         return false;
       }
 
+      const cb = checkCircuitBreaker(this.state, this.apiSettings.maxCallsPerMinute);
+      if (!cb.allowed && !manual) {
+        this.statusBanner = cb.reason;
+        earlyReturnEmit = true;
+        return false;
+      }
+
       const preSyncFloor = this.state.micro.lastSyncedFloor;
       isNewAssistantFloor = latest.floor > preSyncFloor;
 
-      // Track shown sparks ONLY when advancing to a newly generated assistant floor
-      // (never burn shownCounts on manual same-floor re-sync!)
-      if (isNewAssistantFloor && this.lastShownSparkIds.length > 0) {
-        this.state = incrementShownSparks(this.state, this.lastShownSparkIds, latest.floor);
-      }
+      // Stage shown sparks without mutating live state until the sync call survives abort/timeline checks
+      stagedShownIds =
+        isNewAssistantFloor && this.lastShownSparkIds.length > 0 ? [...this.lastShownSparkIds] : [];
+      const promptState =
+        stagedShownIds.length > 0
+          ? incrementShownSparks(this.state, stagedShownIds, latest.floor)
+          : this.state;
 
       const prevKeys = new Set(this.state.micro.activatedWorldbookKeys || []);
       hasNewWb = hCtx.activeWorldbookKeys.some((k) => !prevKeys.has(k));
-      this.state.micro.activatedWorldbookKeys = hCtx.activeWorldbookKeys;
-      this.state.micro.mvuSnapshot = hCtx.mvuSnapshot;
 
       const nextCtrlSig = hCtx.controllerRenderSig || "";
       const nextCtrlTitles = hCtx.controllerActiveTitles || [];
@@ -1722,9 +1788,11 @@ export class NdeV5Orchestrator {
       let controllerChanged = false;
       let controllerChangeReason = "";
       if (nextCtrlSig && !prevCtrlSig) {
-        this.state.micro.lastControllerRenderSig = nextCtrlSig;
-        this.state.micro.lastControllerTitles = nextCtrlTitles;
-        this.state.micro.lastControllerSkeleton = nextCtrlSkeleton;
+        pendingInitCtrl = {
+          sig: nextCtrlSig,
+          titles: nextCtrlTitles,
+          skeleton: nextCtrlSkeleton,
+        };
       } else if (prevCtrlSig && nextCtrlSig && nextCtrlSig !== prevCtrlSig) {
         const removed = prevCtrlTitles.filter((t) => !nextCtrlTitles.includes(t));
         const added = nextCtrlTitles.filter((t) => !prevCtrlTitles.includes(t));
@@ -1758,20 +1826,12 @@ export class NdeV5Orchestrator {
         controllerChangeReason,
       };
 
-      const cb = checkCircuitBreaker(this.state, this.apiSettings.maxCallsPerMinute);
-      if (!cb.allowed && !manual) {
-        this.statusBanner = cb.reason;
-        earlyReturnEmit = true;
-        return false;
-      }
-
       baseFloor = latest.floor;
       baseAssistantSig = `F${latest.floor}::S${latest.swipeId}::L${latest.rawLength}::${latest.proseExcerpt.slice(0, 64)}`;
-      this.lastSyncedSignature = sig;
       this.statusBanner = "⚡ 正在快速核销本轮事实与火种…";
       this.emit();
 
-      ({ systemPrompt, userPrompt } = buildSyncPrompt(hCtx, this.state));
+      ({ systemPrompt, userPrompt } = buildSyncPrompt(hCtx, promptState));
       res = await callLlmApi({
         profile,
         systemPrompt,
@@ -1791,7 +1851,6 @@ export class NdeV5Orchestrator {
     }
 
     if (res.aborted || ctrl.signal.aborted) {
-      if (this.lastSyncedSignature === sig) this.lastSyncedSignature = "";
       this.emit();
       return false;
     }
@@ -1815,12 +1874,22 @@ export class NdeV5Orchestrator {
         postAssistantSig &&
         postAssistantSig !== baseAssistantSig)
     ) {
-      if (this.lastSyncedSignature === sig) this.lastSyncedSignature = "";
       this.statusBanner = "🛡️ 核销期间检测到删楼或重Roll切换了时间线，已自动丢弃旧分支结果";
       this.persistState();
       this.syncBridgeToTavern(postCtx.hasExplicitDirectorNote);
       this.emit();
       return false;
+    }
+
+    if (stagedShownIds.length > 0) {
+      this.state = incrementShownSparks(this.state, stagedShownIds, latest.floor);
+    }
+    this.state.micro.activatedWorldbookKeys = hCtx.activeWorldbookKeys;
+    this.state.micro.mvuSnapshot = hCtx.mvuSnapshot;
+    if (pendingInitCtrl && !this.state.micro.lastControllerRenderSig) {
+      this.state.micro.lastControllerRenderSig = pendingInitCtrl.sig;
+      this.state.micro.lastControllerTitles = pendingInitCtrl.titles;
+      this.state.micro.lastControllerSkeleton = pendingInitCtrl.skeleton;
     }
 
     this.state = recordApiUsage(
@@ -1831,6 +1900,7 @@ export class NdeV5Orchestrator {
     );
 
     if (res.ok && res.parsedJson) {
+      this.lastSyncedSignature = sig;
       const applied = applySyncResult(
         this.state,
         res.parsedJson as SyncCheckResult,
@@ -1873,8 +1943,14 @@ export class NdeV5Orchestrator {
       estCompletionTokens: res.estCompletionTokens,
       systemPromptPreview: systemPrompt.slice(0, 1000),
       userPromptPreview: userPrompt.slice(0, 1400),
-      rawResponsePreview: res.rawText.slice(0, 4000),
-      thinkingPreview: res.thinking.slice(0, 2000),
+      rawResponsePreview:
+        res.rawText.length > 8_000
+          ? `${res.rawText.slice(0, 8_000)}\n\n... [仅日志预览省略剩余 ${res.rawText.length - 8_000} 字，实际数据完整保存，总计 ${res.rawText.length} 字]`
+          : res.rawText,
+      thinkingPreview:
+        res.thinking.length > 4_000
+          ? `${res.thinking.slice(0, 4_000)}\n\n... [仅日志预览省略剩余 ${res.thinking.length - 4_000} 字，实际数据完整保存，总计 ${res.thinking.length} 字]`
+          : res.thinking,
     });
 
     this.persistState();
@@ -2043,8 +2119,14 @@ export class NdeV5Orchestrator {
         userPrompt.length > 2400
           ? `${userPrompt.slice(0, 1000)}\n\n... [中段省略 ${userPrompt.length - 2400} 字，总入参 ${userPrompt.length} 字] ...\n\n${userPrompt.slice(-1400)}`
           : userPrompt,
-      rawResponsePreview: res.rawText.slice(0, 6000),
-      thinkingPreview: res.thinking.slice(0, 2000),
+      rawResponsePreview:
+        res.rawText.length > 16_000
+          ? `${res.rawText.slice(0, 16_000)}\n\n... [仅日志预览省略剩余 ${res.rawText.length - 16_000} 字，实际数据完整保存，总计 ${res.rawText.length} 字]`
+          : res.rawText,
+      thinkingPreview:
+        res.thinking.length > 6_000
+          ? `${res.thinking.slice(0, 6_000)}\n\n... [仅日志预览省略剩余 ${res.thinking.length - 6_000} 字，实际数据完整保存，总计 ${res.thinking.length} 字]`
+          : res.thinking,
     });
 
     this.persistState();
@@ -2074,7 +2156,10 @@ export class NdeV5Orchestrator {
         );
       } else {
         for (let i = this.state.directives.length - 1; i >= 0; i--) {
-          if (this.state.directives[i].text === cleanDirectiveText.slice(0, 160)) {
+          if (
+            this.state.directives[i].text === cleanDirectiveText ||
+            this.state.directives[i].text === cleanDirectiveText.slice(0, 160)
+          ) {
             this.state.directives.splice(i, 1);
             break;
           }

@@ -666,25 +666,28 @@ test("Robust JSON parser recovers unescaped inner quotes, truncated Brain JSON, 
   assert.equal(p2.threads.length, 1);
   assert.ok(p2.sparks.length >= 1);
 
-  // 3. Legacy maxTokens auto-migration (3200 / 8192 -> 24576, 700 / 2048 -> 4096) while keeping custom values
+  // 3. Legacy maxTokens auto-migration (3200 / 8192 / 24576 -> 0 unlimited, 700 / 2048 / 4096 -> 0 unlimited) while keeping custom values
   const store = new Map<string, string>();
   const mockStorage = {
     getItem: (k: string) => store.get(k) ?? null,
     setItem: (k: string, v: string) => void store.set(k, v),
   } as unknown as Storage;
   const oldSettings = createDefaultApiSettings();
-  assert.equal(oldSettings.brain.maxTokens, 24576);
+  assert.equal(oldSettings.brain.maxTokens, 0);
+  assert.equal(oldSettings.sync.maxTokens, 0);
   oldSettings.brain.maxTokens = 3200;
   oldSettings.sync.maxTokens = 700;
   saveLocalApiSettings(mockStorage, oldSettings);
   const migrated = loadLocalApiSettings(mockStorage, createDefaultApiSettings());
-  assert.equal(migrated.brain.maxTokens, 24576);
-  assert.equal(migrated.sync.maxTokens, 4096);
+  assert.equal(migrated.brain.maxTokens, 0);
+  assert.equal(migrated.sync.maxTokens, 0);
 
-  oldSettings.brain.maxTokens = 8192;
+  oldSettings.brain.maxTokens = 24576;
+  oldSettings.sync.maxTokens = 4096;
   saveLocalApiSettings(mockStorage, oldSettings);
-  const migrated8k = loadLocalApiSettings(mockStorage, createDefaultApiSettings());
-  assert.equal(migrated8k.brain.maxTokens, 24576);
+  const migratedLegacyCaps = loadLocalApiSettings(mockStorage, createDefaultApiSettings());
+  assert.equal(migratedLegacyCaps.brain.maxTokens, 0);
+  assert.equal(migratedLegacyCaps.sync.maxTokens, 0);
 
   oldSettings.brain.maxTokens = 16384;
   saveLocalApiSettings(mockStorage, oldSettings);
@@ -1364,19 +1367,26 @@ test("Server data/ persistence syncs chat state, API settings, and UI config to 
   assert.ok(saveMetaCalls >= 1);
   assert.equal(chatMeta[METADATA_STATE_KEY]?.macro?.arcWave?.volumeTitle, "药园暗潮");
   assert.equal(chatMeta[METADATA_STATE_KEY]?.checkpoints?.length, 1);
-  assert.equal(chatMeta[METADATA_STATE_KEY]?.debugLogs?.length, 1);
+  assert.equal(chatMeta[METADATA_STATE_KEY]?.debugLogs?.length, 0, "debugLogs stay in memory only and are stripped from chatMetadata");
   assert.equal(JSON.stringify(chatMeta).includes("sk-server-data-secret"), false);
 
-  const slimServerCopy = serverExtSettings[EXTENSION_SETTINGS_KEY]?.chats?.[orch1.state.chatBindingKey];
-  assert.ok(slimServerCopy);
-  assert.equal(slimServerCopy.macro.arcWave.volumeTitle, "药园暗潮");
-  assert.equal(slimServerCopy.checkpoints.length, 0);
-  assert.equal(slimServerCopy.debugLogs.length, 0);
+  // V5.2.3 (7): settings.json no longer bloats with per-chat mirrors; slim mirror is stored in single-slot localStorage key
+  assert.equal(serverExtSettings[EXTENSION_SETTINGS_KEY]?.chats, undefined);
   assert.equal(buildSlimBackupState(orch1.state).checkpoints.length, 0);
 
-  // Simulate brand new browser / wiped localStorage + missing chatMetadata -> restores ALL data cleanly from data/settings.json!
-  const emptyStorage = createMemStorage();
+  // 1) Wiped chatMetadata + intact localStorage restores chat state from single-slot slim cache and auto-backfills chatMetadata
   const wipedMetaCtx = { ...ctx, chatMetadata: {} as Record<string, any> };
+  const orchFromSlim = new NdeV5Orchestrator({
+    topWindow: { localStorage: storage1 } as unknown as Window & Record<string, any>,
+    getSTContext: () => wipedMetaCtx,
+  });
+  orchFromSlim.loadStateFromChat();
+  assert.equal(orchFromSlim.state.macro.initialized, true);
+  assert.equal(orchFromSlim.state.macro.arcWave.volumeTitle, "药园暗潮");
+  assert.equal(wipedMetaCtx.chatMetadata[METADATA_STATE_KEY]?.macro?.arcWave?.volumeTitle, "药园暗潮");
+
+  // 2) Brand new browser / wiped localStorage + intact chatMetadata restores API/UI from data/settings.json and chat state from chatMetadata
+  const emptyStorage = createMemStorage();
   const orch2 = new NdeV5Orchestrator({
     topWindow: { localStorage: emptyStorage } as unknown as Window & Record<string, any>,
     getSTContext: () => wipedMetaCtx,
@@ -1389,10 +1399,8 @@ test("Server data/ persistence syncs chat state, API settings, and UI config to 
   assert.equal(orch2.uiConfig.edgeSide, "left");
   assert.equal(orch2.state.macro.initialized, true);
   assert.equal(orch2.state.macro.arcWave.volumeTitle, "药园暗潮");
-  // Also auto-backfilled chatMetadata from server backup
-  assert.equal(wipedMetaCtx.chatMetadata[METADATA_STATE_KEY]?.macro?.arcWave?.volumeTitle, "药园暗潮");
 
-  // Resetting chat state must clear server backup too so deleted state never resurrects on reload
+  // 3) Resetting chat state clears chatMetadata & slim cache so deleted state never resurrects on reload
   orch2.resetChatState();
   const orch3 = new NdeV5Orchestrator({
     topWindow: { localStorage: emptyStorage } as unknown as Window & Record<string, any>,
@@ -1997,7 +2005,7 @@ test("Same-floor Swipe rollback reverts to strictly earlier floor checkpoint ins
     false
   );
 
-  // Also verify replan_now / urgent directly arms pendingTopologyChange & topologyDriftFloor
+  // Also verify replan_now + hard-replan brief (or scene_shifted) directly arms pendingTopologyChange & topologyDriftFloor
   const urgentState = applySyncResult(
     rolled.state,
     {
@@ -2006,14 +2014,14 @@ test("Same-floor Swipe rollback reverts to strictly earlier floor checkpoint ins
       fact_line: "玩家掀翻酒桌直接离城",
       improv_seed: "",
       next_stage_mode: "replan_now",
-      brief_for_brain: "主角彻底离城换大地图",
+      brief_for_brain: "主角掀桌离城换舞台",
       d0_pick_ids: [],
     },
     4
   ).state;
   assert.equal(urgentState.micro.pendingTopologyChange, true);
   assert.equal(urgentState.micro.topologyDriftFloor, 4);
-  assert.equal(urgentState.micro.topologyChangeReason, "主角彻底离城换大地图");
+  assert.equal(urgentState.micro.topologyChangeReason, "主角掀桌离城换舞台");
 });
 
 test("Audit Fixes (P0-P2): Floor-scoped spark IDs never collide on replan, @D0 drops stale seeding lock, sub-attributes parse cleanly, usableSparks<=1 respects fermentation & load_bearing, and reject preserves prior backstageVault", () => {
@@ -2199,8 +2207,8 @@ test("Audit Round 2 Fixes: load_bearing walls survive freeform replan, volumeNum
   assert.equal(migratedCfg.sync.baseUrl, "https://relay.example.com/v1");
   assert.equal(migratedCfg.sync.apiKey, "sk-legacy-key");
   assert.equal(migratedCfg.sync.model, "claude-opus-4");
-  assert.equal(migratedCfg.sync.maxTokens, 4096);
-  assert.equal(migratedCfg.brain.maxTokens, 24576);
+  assert.equal(migratedCfg.sync.maxTokens, 0);
+  assert.equal(migratedCfg.brain.maxTokens, 0);
   assert.equal("shareBrainForSync" in migratedCfg, false);
   assert.equal("enableSyncModel" in migratedCfg, false);
 
@@ -3731,16 +3739,16 @@ test("V5.0.6 Prompt & Firewall Refinement: full previous-turn prose for Sync, de
 });
 
 test("V5.0.7 Cadence Cooldown, Layered 3~4 Spark Magazine, CSRF/Probe Hardening, Stale Cleanup, MVU Freshness, and High-Capacity Context Upgrades", async () => {
-  // 1) Cooldown lock + 3-turn empty-ammo floor + sync.maxTokens 2048->4096 migration
+  // 1) Cooldown lock + 3-turn empty-ammo floor + sync.maxTokens legacy caps -> 0 (unlimited) migration
   const cfg = createDefaultApiSettings();
   assert.equal(cfg.brainCooldownTurns, 5);
-  assert.equal(cfg.sync.maxTokens, 4096);
+  assert.equal(cfg.sync.maxTokens, 0);
 
   const migratedLegacy = mergeApiSettings(
     { ...cfg, sync: { ...cfg.sync, maxTokens: 2048 } },
     cfg
   );
-  assert.equal(migratedLegacy.sync.maxTokens, 4096, "Legacy 2048 sync.maxTokens must auto-migrate to 4096");
+  assert.equal(migratedLegacy.sync.maxTokens, 0, "Legacy 2048 sync.maxTokens must auto-migrate to 0 (unlimited)");
 
   let st = createDefaultState("v507_cadence::1");
   st.macro.initialized = true;
@@ -7573,7 +7581,7 @@ test("61. V5.1.4 Foreshadowing & Worldbook Visibility: adaptive catalog, guarded
     ].join("\n")
   );
   assert.ok(parsedNoneTrace, "Brain prose with '[微痕] 无' must parse");
-  assert.equal(parsedNoneTrace.ambient_trace, undefined, "Placeholder '[微痕] 无' must produce undefined ambient_trace");
+  assert.equal(parsedNoneTrace.ambient_trace, null, "Placeholder '[微痕] 无' in valid onstageBlock must return explicit null to clear old trace");
 
   // --- C. V5.2.2 Unified Card Box Trace Lifecycle: routing, cooldown, Firewall 1-shot suppression, consumption, rollback ---
   let state = createDefaultState("trace_lifecycle_chat");
@@ -8789,7 +8797,7 @@ test("65. V5.2.2 Audit Fixes & UX-vs-LLM Naming Split: floor-stamped drift guard
   assert.equal(rTraceOnly.micro.nextD0Action, "keep_blank", "Trace-only d0_pick_ids must NOT swallow replan_now");
   assert.equal(rTraceOnly.micro.lastPartnerWakeDecision, "urgent");
 
-  const rWithBrief = applySyncResult(
+  const rPlotPickFallback = applySyncResult(
     st4,
     {
       consumed_spark_ids: [],
@@ -8802,8 +8810,27 @@ test("65. V5.2.2 Audit Fixes & UX-vs-LLM Naming Split: floor-stamped drift guard
     6,
     0
   ).state;
-  assert.equal(rWithBrief.micro.nextD0Action, "keep_blank", "Explicit brief_for_brain must NOT let residual d0_pick_ids swallow replan_now");
-  assert.equal(rWithBrief.micro.pendingTopologyChange, true);
+  assert.equal(
+    rPlotPickFallback.micro.nextD0Action,
+    "pick",
+    "When Sync still picks a valid non-trace plot spark without scene_shifted, applySyncResult falls back to play_picks"
+  );
+
+  const rHardBrief = applySyncResult(
+    st4,
+    {
+      consumed_spark_ids: [],
+      fact_line: "玩家彻底离开湖亭换舞台",
+      intensity: "calm",
+      next_stage_mode: "replan_now",
+      d0_pick_ids: [],
+      brief_for_brain: "玩家已离开湖亭换舞台，急需重编城内切口",
+    },
+    6,
+    0
+  ).state;
+  assert.equal(rHardBrief.micro.nextD0Action, "keep_blank", "Empty picks + hard-replan brief must keep replan_now blank");
+  assert.equal(rHardBrief.micro.pendingTopologyChange, true);
 
   const rSceneShifted = applySyncResult(
     st4,
@@ -9091,10 +9118,12 @@ test("67. V5.2.2 Cancellation & Race Guards: manual Stop aborts in-flight Brain/
   assert.equal(syncOrch.state.micro.lastSyncedFloor, 1, "Aborted sync must NOT advance lastSyncedFloor or trigger degraded fallback");
   assert.equal(syncOrch.state.micro.turnsSinceBrain, 0, "Aborted sync must NOT increment turnsSinceBrain");
 
-  // 3) incrementShownSparks is idempotent on the same floor (abort + retry on same floor never double-counts)
+  // 3) Aborted runMicroSync stages shownIds without mutating state; incrementShownSparks remains idempotent on the same floor
   const spId = syncOrch.state.macro.sparks[0].id;
-  assert.equal(syncOrch.state.macro.sparks[0].shownCount, 1);
-  const reInc = incrementShownSparks(syncOrch.state, [spId], 2);
+  assert.equal(syncOrch.state.macro.sparks[0].shownCount, 0, "Aborted sync must NOT prematurely increment shownCount");
+  const firstInc = incrementShownSparks(syncOrch.state, [spId], 2);
+  assert.equal(firstInc.macro.sparks[0].shownCount, 1);
+  const reInc = incrementShownSparks(firstInc, [spId], 2);
   assert.equal(reInc.macro.sparks[0].shownCount, 1, "Repeating incrementShownSparks on the same floor must not double-count");
   const nextFloorInc = incrementShownSparks(reInc, [spId], 4);
   assert.equal(nextFloorInc.macro.sparks[0].shownCount, 2, "Advancing to a new floor must still increment shownCount");
@@ -10323,7 +10352,12 @@ test("V5.2.2 Step-1 Foundation: shared Brain SSOT + Init reject routing, unadopt
     12,
     0
   ).state;
-  assert.equal(rEdge.micro.nextD0Action, "keep_blank", "Trace-only play_picks filtered by cooldown must stay blank instead of false replan_now");
+  assert.equal(
+    rEdge.micro.nextD0Action,
+    "auto",
+    "Trace-only play_picks filtered by cooldown must settle to auto_fallback ('auto') with empty picks instead of false replan_now"
+  );
+  assert.deepEqual(rEdge.micro.nextD0PickIds, []);
   assert.equal(rEdge.micro.lastPartnerWakeDecision, "no");
 
   const wbEntries = [
@@ -10377,7 +10411,7 @@ test("V5.2.2 Step-1 Foundation: shared Brain SSOT + Init reject routing, unadopt
     2,
     true
   ).state;
-  assert.equal(stOverCap.macro.backstageVault.length, 80000, "backstageVault safety cap must clamp runaway output at 80,000 chars");
+  assert.equal(stOverCap.macro.backstageVault.length, 82000, "V5.2.3 (7) preserves full backstageVault without an artificial 80k truncation cap");
 
   // 3) Opening-turn rejectAndReplan routes to brain_init (with reject slot active, no Tick-only 永久锚点)
   let capturedSystemPrompt = "";
@@ -10494,7 +10528,7 @@ test("V5.2.2 Step-1 Foundation: shared Brain SSOT + Init reject routing, unadopt
   assert.ok(v523Tick.systemPrompt.includes("挑 0~1 张"));
   assert.ok(v523Tick.systemPrompt.includes("敞开的门"));
   assert.ok(v523Tick.systemPrompt.includes("双轨联动"));
-  assert.ok(v523Tick.systemPrompt.includes("半句台面态度/分寸"));
+  assert.ok(v523Tick.systemPrompt.includes("合上外线暗流，趁热定好台前配牌提纲"));
   const charIdx = v523Tick.userPrompt.indexOf("【角色设定】");
   const milestoneIdx = v523Tick.userPrompt.indexOf("【冷层永久锚点碑】");
   const floorIdx = v523Tick.userPrompt.indexOf("【当前楼层】");
@@ -10508,9 +10542,145 @@ test("V5.2.2 Step-1 Foundation: shared Brain SSOT + Init reject routing, unadopt
   );
   const d0LiveBreak = compileAdvisoryCompass(stUnadopted).d0Text;
   assert.ok(
-    d0LiveBreak.includes("若玩家本轮输入正转向亲密互动、独处交心或自选日常，请直接跳过下方剧情切口"),
+    d0LiveBreak.includes(
+      "若玩家本轮输入正转向亲密互动、独处交心或自选日常，请直接跳过任何会打断气氛的外部事件或转场切口，100% 顺着玩家演"
+    ),
     "@D0 compass must include real-time intimacy/cozy circuit breaker when stage cues are present"
   );
+});
+
+test("V5.2.3 (7) Sync Regressions: bold header/field parsing, dormant vault edge cases, cpVaults dedup/rollback/GC, maxTokens=0 request body, inline directive update, and keep_blank maxLifespan wakeup", () => {
+  // 1) Bold Markdown fields (**新卷** / **潮汐** / **永久锚点** / bold trace subfields) + echoed format-hint skipping
+  const boldProse = [
+    "===【导演便签】===",
+    "**新卷**：风起南塘",
+    "**潮汐**：洪峰质变",
+    "**当前主调**：旧案浮出水面，风雨将至。",
+    "**永久锚点**：沈知微当众交出半枚青铜鱼符。",
+    "",
+    "===【后台底牌与后手】===",
+    "①【题材底色与红线】：江湖悬疑。",
+    "**⑤【休眠闲笔仓】**",
+    "1. 南塘老船夫：欠过沈家一艘乌篷船",
+    "2. 破损茶盏：底款刻着乙未年",
+    "3. 枯井石砖：松动三寸",
+    "4. 货栈账房：曾见过北境行商",
+    "5. 渡口青石：刻有旧帮会暗记",
+    "6. 城西铁匠铺：打过三把无柄匕首",
+    "【后山断碑】",
+    "碑文只剩半行残字。",
+    "",
+    "===【当期台前风向与引子】===",
+    "（照第 3 步提纲骨架一次写成完整精炼句，不含任何后台秘密与反向剧透禁令）",
+    "场域气压：茶肆外雨声渐急，桌旁试探拉满。",
+    "关系与分寸：二人表面客套，实则各自按着底牌。",
+    "1. 掌柜把湿透的账册推到灯下｜适用时机：茶过三巡｜角色当下态度：借核账掩饰试探",
+    "- [微痕]",
+    "  **焦点**：青铜鱼符",
+    "  **意象**：邻桌客商袖口露出半截暗纹绳结",
+    "  **载体**：茶肆闲谈或起身离座时",
+  ].join("\n");
+
+  const parsedBold = parseBrainProseOutput(boldProse);
+  assert.ok(parsedBold);
+  assert.equal(parsedBold.advance_volume, true);
+  assert.equal(parsedBold.arc_wave?.volumeTitle, "风起南塘");
+  assert.equal(parsedBold.arc_wave?.tidalPhase, "peak");
+  assert.deepEqual(parsedBold.new_milestones, [{ inscription: "沈知微当众交出半枚青铜鱼符。" }]);
+  assert.equal(parsedBold.onstage_direction?.includes("照第 3 步提纲骨架"), false);
+  assert.equal(parsedBold.ambient_trace?.focus, "青铜鱼符");
+  assert.ok(parsedBold.ambient_trace?.motif.includes("暗纹绳结"));
+  assert.ok(parsedBold.ambient_trace?.carrier.includes("茶肆"));
+
+  // 2) stripDormantVaultForWorldbookScan strips **⑤【休眠闲笔仓】**, >5 numbered items, and standalone 【物件名】
+  const strippedVault = stripDormantVaultForWorldbookScan(parsedBold.backstage_vault || "");
+  assert.ok(strippedVault.includes("江湖悬疑"));
+  assert.equal(strippedVault.includes("南塘老船夫"), false);
+  assert.equal(strippedVault.includes("城西铁匠铺"), false);
+  assert.equal(strippedVault.includes("后山断碑"), false);
+
+  // 3) cpVaults deduplicates repeated checkpoint vaults, resolves cleanly on rollback, and GC prunes unreferenced hashes
+  let stCp = createDefaultState("v523_cpvaults::1");
+  const vaultA = "A".repeat(800);
+  const vaultB = "B".repeat(800);
+  stCp.macro.initialized = true;
+  stCp.macro.backstageVault = vaultA;
+  stCp = saveFloorCheckpoint(stCp, 2, 0);
+  stCp = saveFloorCheckpoint(stCp, 4, 0);
+  assert.equal(Object.keys(stCp.cpVaults || {}).length, 1, "Identical vault text across checkpoints must deduplicate to 1 cpVaults entry");
+  assert.equal(stCp.checkpoints[0].macro.backstageVault, "");
+  assert.ok(stCp.checkpoints[0].macro.backstageVaultRef);
+  stCp.macro.backstageVault = vaultB;
+  stCp = saveFloorCheckpoint(stCp, 6, 0);
+  assert.equal(Object.keys(stCp.cpVaults || {}).length, 2);
+
+  const rolledBack = rollbackToFloor(stCp, 4, 0);
+  assert.equal(rolledBack.rolledBack, true);
+  assert.equal(rolledBack.state.macro.backstageVault, vaultA, "Rollback must restore full vault text from cpVaults");
+  assert.equal(Object.keys(rolledBack.state.cpVaults || {}).length, 1, "Rollback GC must prune orphaned cpVaults entries");
+
+  // 4) buildProviderRequestBody omits max_tokens/maxOutputTokens when maxTokens <= 0, and defaults Anthropic to 65536
+  const cfg = createDefaultApiSettings();
+  const openaiBody = buildProviderRequestBody({
+    profile: { ...cfg.brain, provider: "openai", maxTokens: 0 },
+    systemPrompt: "sys",
+    userPrompt: "usr",
+    expectJson: false,
+    useArmor: false,
+  });
+  assert.equal("max_tokens" in openaiBody, false);
+  const geminiBody = buildProviderRequestBody({
+    profile: { ...cfg.brain, provider: "gemini", maxTokens: 0 },
+    systemPrompt: "sys",
+    userPrompt: "usr",
+    expectJson: false,
+    useArmor: false,
+  });
+  assert.equal("maxOutputTokens" in (geminiBody.generationConfig as Record<string, unknown>), false);
+  const anthBody = buildProviderRequestBody({
+    profile: { ...cfg.brain, provider: "anthropic", maxTokens: 0 },
+    systemPrompt: "sys",
+    userPrompt: "usr",
+    expectJson: false,
+    useArmor: false,
+  });
+  assert.equal(anthBody.max_tokens, 65536);
+
+  // 5) evaluateBrainWakeup wakes on keep_blank maxLifespan when non-peak, but stays silent during peak climax
+  let stWake = createDefaultState("v523_keep_blank_wake::1");
+  stWake.macro.initialized = true;
+  stWake.micro.nextD0Action = "keep_blank";
+  stWake.micro.turnsSinceBrain = Math.max(cfg.brainCooldownTurns, SLOT_CAPS.BLUEPRINT_MAX_LIFESPAN);
+  stWake.micro.tensionHistory = [{ floor: 12, level: "calm" }];
+  const calmWake = evaluateBrainWakeup(stWake, cfg, 12, false);
+  assert.equal(calmWake.shouldWake, true);
+  assert.ok(calmWake.reason.includes("静默让戏已历"));
+
+  stWake.micro.tensionHistory = [{ floor: 12, level: "peak" }];
+  const peakStaySilent = evaluateBrainWakeup(stWake, cfg, 12, false);
+  assert.equal(peakStaySilent.shouldWake, false);
+
+  // 6) Orchestrator updateDirective edits directive text in-place without 160-char truncation
+  const longText = "玩家自定义超长导演钉板：".concat("细".repeat(220));
+  const mem = new Map<string, string>();
+  const mockStorage = {
+    get length() {
+      return mem.size;
+    },
+    key: (i: number) => Array.from(mem.keys())[i] ?? null,
+    getItem: (k: string) => mem.get(k) ?? null,
+    setItem: (k: string, v: string) => void mem.set(k, v),
+    removeItem: (k: string) => void mem.delete(k),
+  } as unknown as Storage;
+  const dirOrch = new NdeV5Orchestrator({
+    topWindow: { localStorage: mockStorage } as unknown as Window & Record<string, any>,
+    getSTContext: () => ({ chatId: "v523_dir_edit", name1: "玩家", name2: "沈知微", chat: [], chatMetadata: {} }),
+  });
+  dirOrch.loadStateFromChat();
+  dirOrch.addDirective("初始钉板");
+  const dId = dirOrch.state.directives[0].id;
+  assert.equal(dirOrch.updateDirective(dId, longText), true);
+  assert.equal(dirOrch.state.directives[0].text, longText);
 });
 
 

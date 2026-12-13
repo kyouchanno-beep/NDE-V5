@@ -77,9 +77,9 @@ export function mergeApiSettings(raw: unknown, fallback: ApiSettings): ApiSettin
       mergedSync.model = mergedBrain.model;
     }
   }
-  // Auto-migrate legacy low token defaults (3200 / 8192 / 700 / 2048) so reasoning models don't truncate output
-  if (mergedBrain.maxTokens === 3200 || mergedBrain.maxTokens === 8192) mergedBrain.maxTokens = 24576;
-  if (mergedSync.maxTokens === 700 || mergedSync.maxTokens === 2048) mergedSync.maxTokens = 4096;
+  // Auto-migrate legacy finite token defaults (3200 / 8192 / 24576 / 700 / 2048 / 4096) to 0 (unlimited) so reasoning models don't truncate output
+  if (mergedBrain.maxTokens === 3200 || mergedBrain.maxTokens === 8192 || mergedBrain.maxTokens === 24576) mergedBrain.maxTokens = 0;
+  if (mergedSync.maxTokens === 700 || mergedSync.maxTokens === 2048 || mergedSync.maxTokens === 4096) mergedSync.maxTokens = 0;
   const mergedBudget =
     typeof parsed.brainContextTokenBudget === "number" &&
     Number.isFinite(parsed.brainContextTokenBudget) &&
@@ -134,13 +134,66 @@ export function loadLocalApiSettings(storage: Storage | null, fallback: ApiSetti
   }
 }
 
+export function safeSetLocalStorageItem(
+  storage: Storage | null,
+  key: string,
+  value: string,
+  isCritical = false
+): boolean {
+  if (!storage) return false;
+  try {
+    storage.setItem(key, value);
+    return true;
+  } catch {
+    // quota exceeded -> evict legacy per-chat slim mirrors oldest-first
+  }
+  try {
+    const legacyKeys: Array<{ k: string; ts: number }> = [];
+    for (let i = 0; i < storage.length; i++) {
+      const k = storage.key(i);
+      if (k && k !== key && k.startsWith("NDE_V5_CHAT_SLIM_")) {
+        let ts = 0;
+        try {
+          const parsed = JSON.parse(storage.getItem(k) || "null") as { updatedAt?: number } | null;
+          ts = Number(parsed?.updatedAt || 0);
+        } catch {
+          ts = 0;
+        }
+        legacyKeys.push({ k, ts });
+      }
+    }
+    legacyKeys.sort((a, b) => a.ts - b.ts);
+    for (const item of legacyKeys) {
+      try {
+        storage.removeItem(item.k);
+      } catch {
+        // ignore
+      }
+      try {
+        storage.setItem(key, value);
+        return true;
+      } catch {
+        // continue evicting
+      }
+    }
+    if (isCritical && key !== "NDE_V5_LAST_ACTIVE_CHAT_SLIM") {
+      try {
+        storage.removeItem("NDE_V5_LAST_ACTIVE_CHAT_SLIM");
+        storage.setItem(key, value);
+        return true;
+      } catch {
+        // ignore
+      }
+    }
+  } catch {
+    // ignore storage enumeration errors
+  }
+  return false;
+}
+
 export function saveLocalApiSettings(storage: Storage | null, settings: ApiSettings): void {
   if (!storage) return;
-  try {
-    storage.setItem(LOCAL_API_STORAGE_KEY, JSON.stringify(settings));
-  } catch {
-    // ignore storage quota failures
-  }
+  safeSetLocalStorageItem(storage, LOCAL_API_STORAGE_KEY, JSON.stringify(settings), true);
 }
 
 export function splitThinkingAndBody(raw: string, explicitReasoning = ""): {
@@ -372,7 +425,7 @@ function diagnoseJsonFailure(cleanText: string, finishReason: string): string {
   }
   const truncatedHint =
     /length|max_tokens/i.test(finishReason)
-      ? "⚠️ 检测到输出达到 max_tokens 上限被截断！请在「API与实验室」把最大输出 Token 调高到 24576 或更高。"
+      ? "⚠️ 检测到输出达到 max_tokens 上限被截断！请在设置中清空「最大输出 Token」（不限）或调高数值（如 65536）。"
       : "";
   return [
     truncatedHint,
@@ -613,7 +666,9 @@ export function buildProviderRequestBody(opts: {
 }): Record<string, unknown> {
   const { profile, systemPrompt, userPrompt, expectJson, useArmor } = opts;
   const temperature = typeof profile.temperature === "number" ? profile.temperature : 0.6;
-  const maxTokens = Math.max(256, profile.maxTokens || 2048);
+  const rawMaxTokens = Number(profile.maxTokens);
+  const maxTokens = Number.isFinite(rawMaxTokens) && rawMaxTokens > 0 ? Math.max(256, Math.round(rawMaxTokens)) : 0;
+  const anthropicMaxTokens = maxTokens > 0 ? maxTokens : 65536;
   const modelName = String(profile.model || "").trim();
 
   if (!useArmor) {
@@ -623,7 +678,7 @@ export function buildProviderRequestBody(opts: {
         contents: [{ role: "user", parts: [{ text: userPrompt }] }],
         generationConfig: {
           temperature,
-          maxOutputTokens: maxTokens,
+          ...(maxTokens > 0 ? { maxOutputTokens: maxTokens } : {}),
           ...(expectJson ? { responseMimeType: "application/json" } : {}),
         },
       };
@@ -633,7 +688,7 @@ export function buildProviderRequestBody(opts: {
         model: modelName,
         system: systemPrompt,
         messages: [{ role: "user", content: userPrompt }],
-        max_tokens: maxTokens,
+        max_tokens: anthropicMaxTokens,
         temperature,
         stream: false,
       };
@@ -645,7 +700,7 @@ export function buildProviderRequestBody(opts: {
         { role: "user", content: userPrompt },
       ],
       temperature,
-      max_tokens: maxTokens,
+      ...(maxTokens > 0 ? { max_tokens: maxTokens } : {}),
       stream: false,
     };
   }
@@ -756,7 +811,7 @@ export function buildProviderRequestBody(opts: {
       },
       generationConfig: {
         temperature,
-        maxOutputTokens: maxTokens,
+        ...(maxTokens > 0 ? { maxOutputTokens: maxTokens } : {}),
       },
     };
   }
@@ -826,7 +881,7 @@ export function buildProviderRequestBody(opts: {
         },
       ],
       tool_choice: { type: "tool", name: NDE_ARMOR_TOOL_NAME },
-      max_tokens: maxTokens,
+      max_tokens: anthropicMaxTokens,
       temperature,
       stream: false,
     };
@@ -905,7 +960,7 @@ export function buildProviderRequestBody(opts: {
     ],
     tool_choice: { type: "function", function: { name: NDE_ARMOR_TOOL_NAME } },
     temperature,
-    max_tokens: maxTokens,
+    ...(maxTokens > 0 ? { max_tokens: maxTokens } : {}),
     stream: false,
   };
 }
@@ -1195,12 +1250,19 @@ export function parseProviderResponseText(
 const OPENCODE_ALPHABET = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
 let opencodeLastMs = 0;
 let opencodeCounter = 0;
-let sessionProxyVerified = false;
+const sessionProxyOrigins = new Set<string>();
+function getUrlOriginKey(url: string): string {
+  try {
+    return new URL(String(url || "")).origin.toLowerCase();
+  } catch {
+    return "";
+  }
+}
 let cachedCsrfToken = "";
 let csrfEndpointUnavailable = false;
 
 export function resetTransportCachesForTest(): void {
-  sessionProxyVerified = false;
+  sessionProxyOrigins.clear();
   cachedCsrfToken = "";
   csrfEndpointUnavailable = false;
 }
@@ -1488,9 +1550,9 @@ async function smartFetchWithProxy(opts: {
     return { ok: res.ok, status: res.status, bodyText, viaProxy: false };
   };
 
+  const originKey = getUrlOriginKey(targetUrl);
   if (proxyMode === "proxy" && canProxy) {
     const pRes = await doProxy();
-    if (pRes.ok) sessionProxyVerified = true;
     if (throwOnProxyUnavailable && isLocalProxyUnavailable(pRes.status, pRes.bodyText)) {
       const snippet = String(pRes.bodyText || "").replace(/\s+/g, " ").trim().slice(0, 80);
       throw new Error(
@@ -1503,12 +1565,13 @@ async function smartFetchWithProxy(opts: {
     return await doDirect(headers);
   }
 
-  // Auto mode: prefer host /proxy/ first on TauriTavern, previously verified proxy sessions,
+  // Auto mode: prefer host /proxy/ first on TauriTavern, previously verified proxy origins,
   // or browser requests targeting OpenCode / carrying x-opencode-session (which lacks CORS).
+  const originNeedsProxy = Boolean(originKey && sessionProxyOrigins.has(originKey));
   const preferProxyFirst =
     isTauri ||
     (hasHostOrigin &&
-      (sessionProxyVerified || isOpencodeUrl(targetUrl) || hasHeaderCI(headers, "x-opencode-session")));
+      (originNeedsProxy || isOpencodeUrl(targetUrl) || hasHeaderCI(headers, "x-opencode-session")));
 
   if (preferProxyFirst) {
     let proxyHtmlRes: { status: number; bodyText: string } | null = null;
@@ -1516,7 +1579,7 @@ async function smartFetchWithProxy(opts: {
     try {
       const pRes = await doProxy();
       if (!isLocalProxyUnavailable(pRes.status, pRes.bodyText)) {
-        if (pRes.ok) sessionProxyVerified = true;
+        if (pRes.ok && originKey && !isTauri) sessionProxyOrigins.add(originKey);
         return pRes;
       }
       if (isHtmlResponse(pRes.bodyText)) {
@@ -1563,7 +1626,7 @@ async function smartFetchWithProxy(opts: {
       try {
         const pRes = await doProxy();
         if (!isLocalProxyUnavailable(pRes.status, pRes.bodyText)) {
-          if (pRes.ok) sessionProxyVerified = true;
+          if (pRes.ok && originKey) sessionProxyOrigins.add(originKey);
           return pRes;
         }
         const snippet = String(pRes.bodyText || "").replace(/\s+/g, " ").trim().slice(0, 80);
@@ -2470,7 +2533,7 @@ export function parseBrainProseOutput(
     /^(?:[-*•]\s*)?(?:\*\*)?(?:关系与分寸|当前关系与分寸|关系水位与分寸|当前关系与博弈分寸|当前距离感边界|距离感边界|人物分寸|博弈分寸|全场分寸|远景留白护栏)(?:\*\*)?\s*[:：]\s*(.+)$/;
 
   for (const rawLine of pitchBlock.split(/\r?\n/)) {
-    const line = rawLine.replace(/^\s*[-*•]\s*/, "").trim();
+    const line = rawLine.replace(/^\s*(?:[-•]\s*|\*(?!\*)\s*)/, "").trim();
     if (!line) continue;
     const newVolM = line.match(/^(?:\*\*)?(?:新卷|新卷名|开启新卷|跨卷)(?:\*\*)?\s*[:：]\s*(.+)$/);
     if (newVolM) {
@@ -2512,7 +2575,7 @@ export function parseBrainProseOutput(
     if (guardPitchM) {
       const gVal = guardPitchM[1].trim();
       if (gVal && !EMPTY_MILESTONE_RE.test(gVal)) {
-        nonSpoilerGuard = gVal.slice(0, 260);
+        nonSpoilerGuard = gVal.slice(0, 1000);
       }
       continue;
     }
@@ -2555,7 +2618,7 @@ export function parseBrainProseOutput(
   const HINT_PIPE_RE =
     /^(?:\*\*)?(?:适用时机|触发时机|适用语境|触发语境|语境|时机)(?:\*\*)?\s*[:：]\s*(.+)$/;
   const TRACE_LINE_RE =
-    /^(?:(?:\d+[\.\)、]\s*)|(?:[-*•]\s*))?(?:\*\*)?(?:[\[【(（]\s*(?:\*\*)?(?:微痕|草蛇灰线|背景微痕|铺垫微痕|暗影)(?:\*\*)?\s*[\]】)）](?:\*\*)?\s*[:：]?|(?:微痕|草蛇灰线|背景微痕|铺垫微痕)(?:\*\*)?\s*[:：])\s*(.*)$/i;
+    /^(?:(?:\d+[\.\)、]\s*)|(?:[-*•]\s*))?(?:\*\*)?(?:[\[【(（]\s*(?:\*\*)?(?:微痕|暗线微痕|草蛇灰线|背景微痕|铺垫微痕|伏笔微痕|伏笔|闲笔|暗影)(?:\*\*)?\s*[\]】)）](?:\*\*)?\s*[:：]?|(?:微痕|暗线微痕|草蛇灰线|背景微痕|铺垫微痕|伏笔微痕|伏笔|闲笔)(?:\*\*)?\s*[:：])\s*(.*)$/i;
   const TRACE_LEADING_NOTE_RE = /^(?:[（(\[【][^）)\]】]{1,80}[）)\]】]\s*)+(?:[:：\-—]+\s*)?/;
   const TRACE_FOCUS_RE =
     /^(?:[:：\-—]+\s*)*(?:[（(\[【][^）)\]】]{1,80}[）)\]】]\s*)*(?:[:：\-—]+\s*)*(?:\*\*)?(?:焦点|聚焦对象|聚焦|对象|人物|暗线)(?:\*\*)?\s*[:：]\s*(.+)$/;
@@ -2606,12 +2669,12 @@ export function parseBrainProseOutput(
           }
           const mm = p.match(TRACE_MOTIF_RE);
           if (mm) {
-            parsedAmbientTrace.motif = stripMdWrap(mm[1]).slice(0, 180);
+            parsedAmbientTrace.motif = stripMdWrap(mm[1]).slice(0, 600);
             continue;
           }
           const cm = p.match(TRACE_CARRIER_RE);
           if (cm) {
-            parsedAmbientTrace.carrier = stripMdWrap(cm[1]).slice(0, 80);
+            parsedAmbientTrace.carrier = stripMdWrap(cm[1]).slice(0, 240);
             continue;
           }
           const pStripped = p.replace(TRACE_LEADING_NOTE_RE, "").trim();
@@ -2620,7 +2683,7 @@ export function parseBrainProseOutput(
           }
         }
         if (!parsedAmbientTrace.motif && freeParts.length > 0) {
-          parsedAmbientTrace.motif = freeParts.join("｜").trim().slice(0, 180);
+          parsedAmbientTrace.motif = freeParts.join("｜").trim().slice(0, 600);
         }
       }
       continue;
@@ -2628,7 +2691,7 @@ export function parseBrainProseOutput(
 
     // Sub-attributes attached to an active ambient trace (supports inline pipes OR separate bullet lines)
     if (activeTraceTarget && parsedAmbientTrace) {
-      const subClean = stripMdWrap(trimmed.replace(/^\s*[-*•]\s*/, "").trim());
+      const subClean = stripMdWrap(trimmed.replace(/^\s*(?:[-•]\s*|\*(?!\*)\s*)/, "").trim());
       let matchedTraceSub = false;
       const subSegments = subClean.split(/\s*[|｜]\s*/);
       for (const seg of subSegments) {
@@ -2642,13 +2705,13 @@ export function parseBrainProseOutput(
         }
         const mm = p.match(TRACE_MOTIF_RE);
         if (mm) {
-          parsedAmbientTrace.motif = stripMdWrap(mm[1]).slice(0, 180);
+          parsedAmbientTrace.motif = stripMdWrap(mm[1]).slice(0, 600);
           matchedTraceSub = true;
           continue;
         }
         const cm = p.match(TRACE_CARRIER_RE);
         if (cm) {
-          parsedAmbientTrace.carrier = stripMdWrap(cm[1]).slice(0, 80);
+          parsedAmbientTrace.carrier = stripMdWrap(cm[1]).slice(0, 240);
           matchedTraceSub = true;
           continue;
         }
@@ -2661,12 +2724,12 @@ export function parseBrainProseOutput(
     // Sub-attributes attached to the current spark (e.g. "适用时机：..." or "角色当下态度：...")
     const stanceSub = trimmed.match(STANCE_SUB_RE);
     if (stanceSub && currentSpark) {
-      currentSpark.character_stance = stanceSub[1].trim().slice(0, 180);
+      currentSpark.character_stance = stanceSub[1].trim().slice(0, 800);
       continue;
     }
     const hintSub = trimmed.match(HINT_SUB_RE);
     if (hintSub && currentSpark) {
-      currentSpark.trigger_hint = hintSub[1].trim().slice(0, 60);
+      currentSpark.trigger_hint = hintSub[1].trim().slice(0, 240);
       continue;
     }
 
@@ -2685,7 +2748,7 @@ export function parseBrainProseOutput(
     if (guardM) {
       const gVal = guardM[1].trim();
       if (gVal && !EMPTY_MILESTONE_RE.test(gVal)) {
-        nonSpoilerGuard = gVal.slice(0, 260);
+        nonSpoilerGuard = gVal.slice(0, 1000);
       }
       currentSpark = null;
       activeTraceTarget = false;
@@ -2736,12 +2799,12 @@ export function parseBrainProseOutput(
         if (!p) continue;
         const sm = p.match(STANCE_PIPE_RE);
         if (sm) {
-          characterStance = sm[1].trim().slice(0, 180);
+          characterStance = sm[1].trim().slice(0, 800);
           continue;
         }
         const hm = p.match(HINT_PIPE_RE);
         if (hm) {
-          triggerHint = hm[1].trim().slice(0, 60);
+          triggerHint = hm[1].trim().slice(0, 240);
           continue;
         }
         coreParts.push(p);
@@ -2754,7 +2817,7 @@ export function parseBrainProseOutput(
           sourceType: "thread",
           sourceId: "",
           urgency,
-          onstage_spark: sparkText.slice(0, 260),
+          onstage_spark: sparkText.slice(0, 1000),
           trigger_hint: triggerHint || "气氛自然契合时",
           ...(characterStance ? { character_stance: characterStance } : {}),
         };
@@ -2770,22 +2833,26 @@ export function parseBrainProseOutput(
         const cleanGuardLine = stripMdWrap(trimmed);
         if (cleanGuardLine && !EMPTY_MILESTONE_RE.test(cleanGuardLine)) {
           nonSpoilerGuard = nonSpoilerGuard
-            ? `${nonSpoilerGuard} ${cleanGuardLine}`.slice(0, 260)
-            : cleanGuardLine.slice(0, 260);
+            ? `${nonSpoilerGuard} ${cleanGuardLine}`.slice(0, 1000)
+            : cleanGuardLine.slice(0, 1000);
         }
-      } else {
+      } else if (
+        !/^[（(][^）)\n]*(?:提纲骨架|一次写成|草样骨架|精炼输出|不含任何后台秘密|反向剧透禁令|仅你自己下次可见)[^）)\n]*[）)]$/.test(
+          trimmed
+        )
+      ) {
         directionLines.push(trimmed);
       }
     } else if (activeTraceTarget && parsedAmbientTrace) {
       const cleanLine = stripMdWrap(trimmed);
       if (cleanLine && !EMPTY_MILESTONE_RE.test(cleanLine)) {
         parsedAmbientTrace.motif = parsedAmbientTrace.motif
-          ? `${parsedAmbientTrace.motif} ${cleanLine}`.slice(0, 180)
-          : cleanLine.slice(0, 180);
+          ? `${parsedAmbientTrace.motif} ${cleanLine}`.slice(0, 600)
+          : cleanLine.slice(0, 600);
       }
     } else if (currentSpark) {
       // Continuation line of previous spark
-      currentSpark.onstage_spark = `${currentSpark.onstage_spark} ${trimmed}`.slice(0, 260);
+      currentSpark.onstage_spark = `${currentSpark.onstage_spark} ${trimmed}`.slice(0, 1000);
     }
   }
 
@@ -2808,24 +2875,24 @@ export function parseBrainProseOutput(
     !EMPTY_MILESTONE_RE.test(cleanedTraceMotif)
       ? {
           focus: parsedAmbientTrace.focus.trim() || "暗线微痕",
-          motif: cleanedTraceMotif.slice(0, 180),
+          motif: cleanedTraceMotif.slice(0, 600),
           carrier: parsedAmbientTrace.carrier.trim() || "当前场景自然契合且气氛平缓时",
         }
       : null;
 
-  const onstageDirection = directionLines.join(" ").trim().slice(0, 320);
+  const onstageDirection = directionLines.join(" ").trim().slice(0, 1000);
   const fullNotes =
     !preface && cleanReasoning && !full.includes(cleanReasoning)
       ? `${cleanReasoning}\n\n${full}`
       : full;
 
   return {
-    director_pitch: (directorPitch || onstageDirection.slice(0, 80)).slice(0, 180),
+    director_pitch: (directorPitch || onstageDirection.slice(0, 120)).slice(0, 400),
     onstage_direction: onstageDirection,
     backstage_vault: backstageVault,
     brain_notes: fullNotes,
     isolation_axis: isolationAxis || "spatial",
-    pacing_note: (pacingNote || onstageDirection).slice(0, 180),
+    pacing_note: (pacingNote || onstageDirection).slice(0, 400),
     ...(volumeTitle || tidalPhase || nonSpoilerGuard
       ? {
           arc_wave: {
@@ -2838,7 +2905,11 @@ export function parseBrainProseOutput(
     ...(advanceVolume ? { advance_volume: true } : {}),
     ...(parsedMilestones.length > 0 ? { new_milestones: parsedMilestones } : {}),
     ...(parsedSparks.length > 0 ? { sparks: parsedSparks } : {}),
-    ...(finalizedAmbientTrace ? { ambient_trace: finalizedAmbientTrace } : {}),
+    ...(finalizedAmbientTrace
+      ? { ambient_trace: finalizedAmbientTrace }
+      : onstageBlock
+        ? { ambient_trace: null }
+        : {}),
   };
 }
 

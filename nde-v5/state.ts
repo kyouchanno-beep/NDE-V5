@@ -42,7 +42,7 @@ export function createDefaultApiSettings(): ApiSettings {
       model: "",
       customHeaders: "",
       temperature: 0.7,
-      maxTokens: 24576,
+      maxTokens: 0,
     },
     sync: {
       provider: "openai",
@@ -53,7 +53,7 @@ export function createDefaultApiSettings(): ApiSettings {
       model: "",
       customHeaders: "",
       temperature: 0.15,
-      maxTokens: 4096,
+      maxTokens: 0,
     },
     brainTriggerMode: "auto",
     brainCooldownTurns: 5,
@@ -236,6 +236,7 @@ export function createDefaultState(chatBindingKey = ""): NdeV5State {
     micro: createDefaultMicroLedger(),
     directives: [],
     checkpoints: [],
+    cpVaults: {},
     writersRoom: [],
     usage: {
       brainCalls: 0,
@@ -253,16 +254,68 @@ export function clonePlain<T>(obj: T): T {
   return JSON.parse(JSON.stringify(obj));
 }
 
+function hashVaultText(text: string): string {
+  const s = String(text || "");
+  let h1 = 2166136261;
+  let h2 = 33554467;
+  for (let i = 0; i < s.length; i++) {
+    const c = s.charCodeAt(i);
+    h1 ^= c;
+    h1 = Math.imul(h1, 16777619);
+    h2 ^= c + (i & 255);
+    h2 = Math.imul(h2, 2246822519);
+  }
+  return "v_" + s.length.toString(36) + "_" + (h1 >>> 0).toString(36) + "_" + (h2 >>> 0).toString(36);
+}
+
+function resolveCheckpointVault(state: NdeV5State, cp: FloorCheckpoint | undefined): string {
+  if (typeof cp?.macro?.backstageVault === "string" && cp.macro.backstageVault.length > 0) {
+    return cp.macro.backstageVault;
+  }
+  const ref = cp?.macro?.backstageVaultRef;
+  if (typeof ref === "string" && ref && state?.cpVaults && typeof state.cpVaults[ref] === "string") {
+    return state.cpVaults[ref];
+  }
+  return "";
+}
+
+function compactCheckpointVault(pool: Record<string, string>, cpMacro: MacroBoard | undefined): void {
+  if (!cpMacro || typeof cpMacro !== "object") return;
+  if (typeof cpMacro.backstageVault === "string" && cpMacro.backstageVault.length > 0) {
+    const ref = hashVaultText(cpMacro.backstageVault);
+    pool[ref] = cpMacro.backstageVault;
+    cpMacro.backstageVault = "";
+    cpMacro.backstageVaultRef = ref;
+  } else if (!cpMacro.backstageVaultRef) {
+    delete cpMacro.backstageVaultRef;
+  }
+}
+
+function gcCheckpointVaults(state: NdeV5State): void {
+  const cps = Array.isArray(state?.checkpoints) ? state.checkpoints : [];
+  const oldPool = state?.cpVaults && typeof state.cpVaults === "object" ? state.cpVaults : {};
+  const nextPool: Record<string, string> = {};
+  for (const cp of cps) {
+    const ref = cp?.macro?.backstageVaultRef;
+    if (typeof ref === "string" && ref && typeof oldPool[ref] === "string") {
+      nextPool[ref] = oldPool[ref];
+    }
+  }
+  state.cpVaults = nextPool;
+}
+
 /**
  * Produces a lightweight backup mirror for SillyTavern `data/settings.json` (`extensionSettings`)
  * and `localStorage`: keeps the full narrative board, micro ledger, directives, and writers' room,
  * while stripping bulky floor checkpoints and raw debug payloads to prevent bloating settings.json.
  */
 export function buildSlimBackupState(state: NdeV5State): NdeV5State {
-  const slim = clonePlain(state);
-  slim.checkpoints = [];
-  slim.debugLogs = [];
-  return slim;
+  return clonePlain({
+    ...state,
+    checkpoints: [],
+    cpVaults: {},
+    debugLogs: [],
+  });
 }
 
 /**
@@ -306,7 +359,13 @@ export function selectBestLoadedStateCandidate(params: {
     return validMeta;
   }
 
-  const sameChatCands = [validMeta, validExt, validLocal].filter(
+  // Legacy extension_settings bucket.chats must never resurrect an older state over an existing same-chat chatMetadata
+  const eligibleExt =
+    validExt &&
+    (!validMeta || !metaMatchesKey || Number(validExt.updatedAt || 0) > Number(validMeta.updatedAt || 0))
+      ? validExt
+      : null;
+  const sameChatCands = [validMeta, eligibleExt, validLocal].filter(
     (x): x is Partial<NdeV5State> => Boolean(x)
   );
   if (sameChatCands.length === 0) return null;
@@ -333,6 +392,9 @@ export function selectBestLoadedStateCandidate(params: {
   if (validMeta && winner !== validMeta) {
     if ((!winner.checkpoints || winner.checkpoints.length === 0) && Array.isArray(validMeta.checkpoints)) {
       winner.checkpoints = clonePlain(validMeta.checkpoints);
+      if (validMeta.cpVaults && typeof validMeta.cpVaults === "object") {
+        winner.cpVaults = clonePlain(validMeta.cpVaults);
+      }
     }
     if ((!winner.debugLogs || winner.debugLogs.length === 0) && Array.isArray(validMeta.debugLogs)) {
       winner.debugLogs = clonePlain(validMeta.debugLogs);
@@ -434,7 +496,7 @@ export function applySyncResult(
             id: sp.id,
             focus: sp.sourceId || "暗线埋点",
             motif: sp.onstage_spark,
-            echo: cleanMotif.slice(0, 100),
+            echo: cleanMotif.slice(0, 300),
             floor,
             swipeId,
           });
@@ -586,11 +648,11 @@ export function applySyncResult(
     (sp) => sp.status === "available" && !sp.blockedLeak && sp.sourceType !== "trace"
   );
   const rawMode = typeof sync.next_stage_mode === "string" ? sync.next_stage_mode.trim() : "";
-  const hasExplicitReplanBrief =
+  const briefText = typeof sync.brief_for_brain === "string" ? sync.brief_for_brain.trim() : "";
+  const isHardReplanBrief =
     rawMode === "replan_now" &&
-    typeof sync.brief_for_brain === "string" &&
-    sync.brief_for_brain.trim().length > 0;
-  let stageMode: "play_picks" | "climax_blank" | "replan_now" | "" =
+    /(?:复读|死循环|原地|车轱辘|打转|掀桌|彻底脱节|完全脱节|大转折|重大转折|换舞台|翻篇)/.test(briefText);
+  let stageMode: "play_picks" | "climax_blank" | "replan_now" | "auto_fallback" | "" =
     rawMode === "play_picks" || rawMode === "climax_blank" || rawMode === "replan_now"
       ? rawMode
       : "";
@@ -606,23 +668,18 @@ export function applySyncResult(
   }
 
   // Only fall back from replan_now to play_picks when Sync selected a real non-trace plot spark
-  // AND did not provide an explicit replan brief or scene shift.
+  // and did not signal a scene shift.
   const hasNonTracePick = validPickIds.some((id) => {
     const sp = next.macro.sparks.find((s) => s.id === id);
     return Boolean(sp && sp.sourceType !== "trace");
   });
-  if (
-    stageMode === "replan_now" &&
-    hasNonTracePick &&
-    !hasExplicitReplanBrief &&
-    !sync.scene_shifted
-  ) {
+  if (stageMode === "replan_now" && hasNonTracePick && !sync.scene_shifted) {
     stageMode = "play_picks";
   }
 
   if (
     stageMode === "replan_now" &&
-    !hasExplicitReplanBrief &&
+    !isHardReplanBrief &&
     next.micro.turnsSinceBrain <= 1 &&
     !sync.scene_shifted &&
     remainingPlotSparks.length > 0
@@ -638,8 +695,10 @@ export function applySyncResult(
   }
 
   if (stageMode === "play_picks" && validPickIds.length === 0) {
-    if (level === "peak" || (suppressedTraceOnlyPick && remainingPlotSparks.length > 0)) {
+    if (level === "peak") {
       stageMode = "climax_blank";
+    } else if (remainingPlotSparks.length > 0 && (suppressedTraceOnlyPick || !sync.scene_shifted)) {
+      stageMode = "auto_fallback";
     } else {
       stageMode = "replan_now";
     }
@@ -647,7 +706,7 @@ export function applySyncResult(
 
   if (stageMode === "replan_now") {
     const wakeReasonText = (
-      sync.brief_for_brain ||
+      briefText ||
       sync.wake_reason ||
       "当前卡片盒已无合适切口或局势翻篇，唤醒总编剧换盒"
     )
@@ -656,7 +715,7 @@ export function applySyncResult(
     next.micro.lastPartnerWakeDecision = "urgent";
     next.micro.lastPartnerWakeReason = wakeReasonText;
     next.micro.staleOnstageDirection = true;
-    if (hasExplicitReplanBrief || sync.scene_shifted === true) {
+    if (sync.scene_shifted === true || isHardReplanBrief) {
       next.micro.pendingTopologyChange = true;
       next.micro.topologyChangeReason = wakeReasonText;
       next.micro.topologyDriftFloor = floor;
@@ -673,6 +732,14 @@ export function applySyncResult(
     next.micro.nextD0PickIds = [];
     next.micro.nextD0PickId = "";
     next.micro.nextD0Action = "keep_blank";
+  } else if (stageMode === "auto_fallback") {
+    next.micro.lastPartnerWakeDecision = "no";
+    next.micro.lastPartnerWakeReason = "";
+    next.micro.pendingTopologyChange = false;
+    next.micro.topologyChangeReason = "";
+    next.micro.nextD0PickIds = [];
+    next.micro.nextD0PickId = "";
+    next.micro.nextD0Action = "auto";
   } else {
     next.micro.lastPartnerWakeDecision = "no";
     next.micro.lastPartnerWakeReason = "";
@@ -769,8 +836,8 @@ export function mergeBrainPayload(
 
   // NO-OP right respected cleanly
   if (payload.noop && !isInit) {
-    if (payload.pacing_note) next.macro.pacingNote = String(payload.pacing_note).slice(0, 160);
-    if (payload.brain_notes) next.macro.latestBrainNotes = String(payload.brain_notes).slice(0, 16000);
+    if (payload.pacing_note) next.macro.pacingNote = String(payload.pacing_note).trim().slice(0, 400);
+    if (payload.brain_notes) next.macro.latestBrainNotes = String(payload.brain_notes).trim();
     if (payload.arc_wave) {
       next.macro.arcWave = { ...next.macro.arcWave, ...sanitizeArcWavePatch(payload.arc_wave) };
     }
@@ -789,16 +856,16 @@ export function mergeBrainPayload(
   const prevDirectorPitch = (next.macro.directorPitch || "").trim();
 
   if (typeof payload.director_pitch === "string" && payload.director_pitch.trim()) {
-    next.macro.directorPitch = payload.director_pitch.trim().slice(0, 180);
+    next.macro.directorPitch = payload.director_pitch.trim().slice(0, 400);
   }
   if (typeof payload.onstage_direction === "string" && payload.onstage_direction.trim()) {
-    next.macro.onstageDirection = payload.onstage_direction.trim().slice(0, 320);
+    next.macro.onstageDirection = payload.onstage_direction.trim().slice(0, 1000);
   }
   if (typeof payload.backstage_vault === "string" && payload.backstage_vault.trim()) {
-    next.macro.backstageVault = payload.backstage_vault.trim().slice(0, 80000);
+    next.macro.backstageVault = payload.backstage_vault.trim();
   }
   if (typeof payload.brain_notes === "string" && payload.brain_notes.trim()) {
-    next.macro.latestBrainNotes = payload.brain_notes.trim().slice(0, 16000);
+    next.macro.latestBrainNotes = payload.brain_notes.trim();
   }
   if (payload.isolation_axis === "spatial" || payload.isolation_axis === "timeline") {
     next.macro.isolationAxis = payload.isolation_axis;
@@ -863,7 +930,7 @@ export function mergeBrainPayload(
   }
 
   if (typeof payload.pacing_note === "string" && payload.pacing_note.trim()) {
-    next.macro.pacingNote = payload.pacing_note.trim().slice(0, 180);
+    next.macro.pacingNote = payload.pacing_note.trim().slice(0, 400);
   }
 
   if (!isInit && Array.isArray(payload.new_milestones)) {
@@ -938,10 +1005,10 @@ export function mergeBrainPayload(
         sourceType: s.sourceType || "thread",
         sourceId: s.sourceId || "",
         urgency: s.urgency === "ready" ? "ready" : "brewing",
-        onstage_spark: s.onstage_spark.trim().slice(0, 260),
-        trigger_hint: (s.trigger_hint || "气氛自然契合时").trim().slice(0, 60),
+        onstage_spark: s.onstage_spark.trim().slice(0, 1000),
+        trigger_hint: (s.trigger_hint || "气氛自然契合时").trim().slice(0, 240),
         ...(s.character_stance?.trim()
-          ? { characterStance: s.character_stance.trim().slice(0, 180) }
+          ? { characterStance: s.character_stance.trim().slice(0, 800) }
           : {}),
         engagement: "neutral",
         engagedTurns: 0,
@@ -976,8 +1043,8 @@ export function mergeBrainPayload(
       sourceType: "trace",
       sourceId: String(payload.ambient_trace.focus || "暗线埋点").trim().slice(0, 48),
       urgency: "brewing",
-      onstage_spark: payload.ambient_trace.motif.trim().slice(0, 180),
-      trigger_hint: String(payload.ambient_trace.carrier || "当前场景自然契合时").trim().slice(0, 80),
+      onstage_spark: payload.ambient_trace.motif.trim().slice(0, 600),
+      trigger_hint: String(payload.ambient_trace.carrier || "当前场景自然契合时").trim().slice(0, 240),
       engagement: "neutral",
       engagedTurns: 0,
       shownCount: 0,
@@ -994,7 +1061,7 @@ export function mergeBrainPayload(
       next.macro.onstageDirection ||
       next.macro.arcWave.volumeTitle ||
       ""
-    ).slice(0, 180);
+    ).slice(0, 400);
   }
 
   // Record a baseline tension sample from tidalPhase on brain_init / brain_tick when this floor
@@ -1061,11 +1128,10 @@ export function recordRejectedDraft(
     .find(
       (cp) =>
         cp.floor < next.macro.lastBrainFloor &&
-        typeof cp.macro?.backstageVault === "string" &&
-        cp.macro.backstageVault.trim().length > 0
+        resolveCheckpointVault(next, cp).trim().length > 0
     );
   next.macro.latestBrainNotes = "";
-  next.macro.backstageVault = priorVaultCp ? priorVaultCp.macro.backstageVault : "";
+  next.macro.backstageVault = priorVaultCp ? resolveCheckpointVault(next, priorVaultCp) : "";
   next.macro.onstageDirection = "";
   next.macro.directorPitch = "";
   if (priorVaultCp?.macro?.arcWave) {
@@ -1109,8 +1175,14 @@ export function saveFloorCheckpoint(
   swipeId = 0
 ): NdeV5State {
   const next = clonePlain(state);
+  if (!next.cpVaults || typeof next.cpVaults !== "object") {
+    next.cpVaults = {};
+  }
   const cpMacro = clonePlain(next.macro);
   cpMacro.latestBrainNotes = "";
+  compactCheckpointVault(next.cpVaults, cpMacro);
+  const cpMicro = clonePlain(next.micro);
+  cpMicro.mvuSnapshot = "";
   const existing = Array.isArray(next.checkpoints) ? next.checkpoints : [];
   const maxSameSavedAt = existing.reduce(
     (mx, c) => (c.floor === floor ? Math.max(mx, c.savedAt || 0) : mx),
@@ -1121,12 +1193,11 @@ export function saveFloorCheckpoint(
     swipeId,
     savedAt: Math.max(Date.now(), maxSameSavedAt + 1),
     macro: cpMacro,
-    micro: clonePlain(next.micro),
+    micro: cpMicro,
   };
   const sameFloorOthers = existing
     .filter((c) => c.floor === floor && c.swipeId !== swipeId)
-    .sort((a, b) => (a.savedAt || 0) - (b.savedAt || 0))
-    .slice(-2);
+    .sort((a, b) => (a.savedAt || 0) - (b.savedAt || 0));
   const earlierByFloor = new Map<number, FloorCheckpoint>();
   for (const c of existing) {
     if (c.floor < floor) {
@@ -1136,9 +1207,16 @@ export function saveFloorCheckpoint(
       }
     }
   }
-  const merged = [...earlierByFloor.values(), ...sameFloorOthers, cp];
+  const earlierList = [...earlierByFloor.values()]
+    .sort((a, b) => a.floor - b.floor)
+    .slice(-(SLOT_CAPS.MAX_CHECKPOINTS - 1));
+  const merged = [...earlierList, ...sameFloorOthers, cp];
+  for (const item of merged) {
+    compactCheckpointVault(next.cpVaults, item.macro);
+  }
   merged.sort((a, b) => a.floor - b.floor || (a.savedAt || 0) - (b.savedAt || 0));
-  next.checkpoints = merged.slice(-SLOT_CAPS.MAX_CHECKPOINTS);
+  next.checkpoints = merged;
+  gcCheckpointVaults(next);
   return next;
 }
 
@@ -1173,10 +1251,12 @@ export function rollbackToFloor(
       next.macro = createDefaultMacroBoard();
       next.micro = createDefaultMicroLedger();
       next.checkpoints = [];
+      next.cpVaults = {};
       return { state: next, rolledBack: true, restoredFloor: -1 };
     }
     if (prunedFutureCps) {
       next.checkpoints = [];
+      next.cpVaults = {};
       return { state: next, rolledBack: true, restoredFloor: next.micro.lastSyncedFloor };
     }
     return { state: next, rolledBack: false, restoredFloor: next.micro.lastSyncedFloor };
@@ -1213,6 +1293,7 @@ export function rollbackToFloor(
           next.macro = createDefaultMacroBoard();
           next.micro = createDefaultMicroLedger();
           next.checkpoints = valid;
+          gcCheckpointVaults(next);
           return { state: next, rolledBack: true, restoredFloor: -1 };
         }
       }
@@ -1223,6 +1304,8 @@ export function rollbackToFloor(
   }
 
   const restoredMacro = clonePlain(target.macro);
+  restoredMacro.backstageVault = resolveCheckpointVault(next, target);
+  delete restoredMacro.backstageVaultRef;
   if (
     !restoredMacro.latestBrainNotes &&
     prevLiveNotes &&
@@ -1244,6 +1327,7 @@ export function rollbackToFloor(
   next.macro = restoredMacro;
   next.micro = clonePlain(target.micro);
   next.checkpoints = keptCheckpoints;
+  gcCheckpointVaults(next);
   return { state: next, rolledBack: true, restoredFloor: target.floor };
 }
 
@@ -1317,8 +1401,8 @@ export function reconcileLoadedChatState(
         sourceType: "trace",
         sourceId: String(tr.focus || "暗线埋点").trim().slice(0, 48),
         urgency: "brewing",
-        onstage_spark: tr.motif.trim().slice(0, 180),
-        trigger_hint: String(tr.carrier || "当前场景自然契合时").trim().slice(0, 80),
+        onstage_spark: tr.motif.trim().slice(0, 600),
+        trigger_hint: String(tr.carrier || "当前场景自然契合时").trim().slice(0, 240),
         engagement: "neutral",
         engagedTurns: 0,
         shownCount: tr.stagedCount || 0,
@@ -1352,9 +1436,11 @@ export function reconcileLoadedChatState(
             (c) => c && typeof c.floor === "number" && (currentLastFloor < 0 || c.floor <= currentLastFloor)
           )
         : [],
+      cpVaults: raw.cpVaults && typeof raw.cpVaults === "object" ? clonePlain(raw.cpVaults) : {},
       macro: clonePlain(rawMacro),
       micro: clonePlain(rawMicro),
     };
+    gcCheckpointVaults(forked);
 
     if (hasFutureFloor) {
       const rb = rollbackToFloor(forked, currentLastFloor, preferredSwipeId, preferredSwipeFloor);
@@ -1401,6 +1487,7 @@ export function reconcileLoadedChatState(
     ...raw,
     chatBindingKey: bindingKey,
     chatSessionId: sessionId,
+    cpVaults: raw.cpVaults && typeof raw.cpVaults === "object" ? clonePlain(raw.cpVaults) : {},
     macro: rawMacro,
     micro: rawMicro,
     usage: { ...def.usage, ...(raw.usage || {}) },
@@ -1511,16 +1598,26 @@ export function evaluateBrainWakeup(
       reason: `场记请求换盒（replan_now）：${state.micro.lastPartnerWakeReason || "当前卡片盒已无合适切口或局势翻篇，唤醒总编剧换新卡"}`,
     };
   }
+  // 2) Cooldown / fermentation lock directly tied to user-configured brainCooldownTurns (default 5)
+  const cooldownTurns = Math.max(2, Math.min(20, Math.round(apiSettings.brainCooldownTurns || 5)));
+  const maxLifespan = Math.max(cooldownTurns, SLOT_CAPS.BLUEPRINT_MAX_LIFESPAN);
+
   if (state.micro.nextD0Action === "keep_blank") {
+    const latestTension =
+      state.micro.tensionHistory?.[state.micro.tensionHistory.length - 1]?.level || "";
+    if (state.micro.turnsSinceBrain >= maxLifespan && latestTension !== "peak") {
+      return {
+        shouldWake: true,
+        kind: "brain_tick",
+        reason: `静默让戏已历 ${state.micro.turnsSinceBrain}/${maxLifespan} 轮且非白热高潮，后台同步最新关系水位与贴身切口`,
+      };
+    }
     return {
       shouldWake: false,
       kind: "none",
       reason: "当前处于沉浸静默让戏态（climax_blank），暂缓自动换盒以免打断高潮、温存或日常流淌",
     };
   }
-
-  // 2) Cooldown / fermentation lock directly tied to user-configured brainCooldownTurns (default 5)
-  const cooldownTurns = Math.max(2, Math.min(20, Math.round(apiSettings.brainCooldownTurns || 5)));
 
   const availableSparks = state.macro.sparks.filter(
     (s) => s.status === "available" && !s.blockedLeak && s.sourceType !== "trace"
@@ -1562,7 +1659,6 @@ export function evaluateBrainWakeup(
   }
 
   // 4) Lifespan fallback
-  const maxLifespan = Math.max(cooldownTurns, SLOT_CAPS.BLUEPRINT_MAX_LIFESPAN);
   if (state.micro.turnsSinceBrain >= maxLifespan) {
     return {
       shouldWake: true,
@@ -1655,8 +1751,8 @@ export function buildDiagnosticReportMarkdown(params: {
     ...(micro.externalMemorySources && micro.externalMemorySources.length > 0
       ? [`- **外部记忆只读桥接**: 已接入（${micro.externalMemorySources.join("、")}）`]
       : []),
-    `- **大脑模型**: \`${apiSettings.brain.provider}\` / \`${apiSettings.brain.model || "未填"}\` (proxy=${apiSettings.brain.proxyMode || "auto"}, armor=${apiSettings.brain.antiRefusalMode || "tool_armor"}, max_tokens=${apiSettings.brain.maxTokens}, 上下文预算=${apiSettings.brainContextTokenBudget || 100000} tok)`,
-    `- **核销模型**: \`${apiSettings.sync.provider}\` / \`${apiSettings.sync.model || "未填"}\` (proxy=${apiSettings.sync.proxyMode || "auto"}, armor=${apiSettings.sync.antiRefusalMode || "off"}, max_tokens=${apiSettings.sync.maxTokens})`,
+    `- **大脑模型**: \`${apiSettings.brain.provider}\` / \`${apiSettings.brain.model || "未填"}\` (proxy=${apiSettings.brain.proxyMode || "auto"}, armor=${apiSettings.brain.antiRefusalMode || "tool_armor"}, max_tokens=${apiSettings.brain.maxTokens > 0 ? apiSettings.brain.maxTokens : "不限"}, 上下文预算=${apiSettings.brainContextTokenBudget || 100000} tok)`,
+    `- **核销模型**: \`${apiSettings.sync.provider}\` / \`${apiSettings.sync.model || "未填"}\` (proxy=${apiSettings.sync.proxyMode || "auto"}, armor=${apiSettings.sync.antiRefusalMode || "off"}, max_tokens=${apiSettings.sync.maxTokens > 0 ? apiSettings.sync.maxTokens : "不限"})`,
     `- **调用统计**: 大脑 ${state.usage.brainCalls} 次 · 核销 ${state.usage.syncCalls} 次 · 编剧圆桌 ${state.usage.writersRoomCalls} 次（累计估算入 ~${state.usage.estimatedPromptTokens} / 出 ~${state.usage.estimatedCompletionTokens} tok）`,
     ``,
     `---`,
@@ -1744,7 +1840,7 @@ export function buildDiagnosticReportMarkdown(params: {
       ? [`- **🔒 后台底牌与后手**:\n\`\`\`text\n${m.backstageVault}\n\`\`\``]
       : [`- **🔒 后台底牌与后手**: （暂无）`]),
     ...(m.latestBrainNotes
-      ? [`- **📝 贵模型编剧手记原文**:\n\`\`\`text\n${m.latestBrainNotes.slice(0, 8000)}\n\`\`\``]
+      ? [`- **📝 贵模型编剧手记原文**:\n\`\`\`text\n${m.latestBrainNotes}\n\`\`\``]
       : []),
     ...(Array.isArray(m.rejectedDrafts) && m.rejectedDrafts.length > 0
       ? [

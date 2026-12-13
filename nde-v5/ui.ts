@@ -938,21 +938,24 @@ const NDE5_CSS = `
 .nde5-body::-webkit-scrollbar,
 .nde5-settings-pane::-webkit-scrollbar,
 .nde5-pre::-webkit-scrollbar,
-.nde5-chat-log::-webkit-scrollbar {
+.nde5-chat-log::-webkit-scrollbar,
+.nde5-veil-content::-webkit-scrollbar {
   width: 4px;
   height: 4px;
 }
 .nde5-body::-webkit-scrollbar-thumb,
 .nde5-settings-pane::-webkit-scrollbar-thumb,
 .nde5-pre::-webkit-scrollbar-thumb,
-.nde5-chat-log::-webkit-scrollbar-thumb {
+.nde5-chat-log::-webkit-scrollbar-thumb,
+.nde5-veil-content::-webkit-scrollbar-thumb {
   background: var(--nde5-ghost);
   border-radius: 999px;
 }
 .nde5-body::-webkit-scrollbar-track,
 .nde5-settings-pane::-webkit-scrollbar-track,
 .nde5-pre::-webkit-scrollbar-track,
-.nde5-chat-log::-webkit-scrollbar-track {
+.nde5-chat-log::-webkit-scrollbar-track,
+.nde5-veil-content::-webkit-scrollbar-track {
   background: transparent;
 }
 
@@ -1707,18 +1710,28 @@ const NDE5_CSS = `
   pointer-events: none;
   max-height: 92px;
   overflow: hidden;
-  transition:
-    filter 0.42s cubic-bezier(0.22, 1, 0.36, 1),
-    opacity 0.38s ease,
-    max-height 0.46s cubic-bezier(0.22, 1, 0.36, 1);
-  will-change: filter, opacity;
+  transition: opacity 0.28s ease;
+}
+.nde5-veil-box.nde5-veil-lifted {
+  padding: 16px 4px 16px 16px;
 }
 .nde5-veil-box.nde5-veil-lifted .nde5-veil-content {
-  filter: blur(0px);
+  filter: none;
+  will-change: auto;
   opacity: 1;
   user-select: text;
   pointer-events: auto;
-  max-height: 1400px;
+  max-height: min(56vh, 520px);
+  overflow-y: auto;
+  -webkit-overflow-scrolling: touch;
+  overscroll-behavior: contain;
+  padding-right: 12px;
+  scrollbar-width: thin;
+  scrollbar-color: var(--nde5-ghost) transparent;
+}
+.nde5-veil-content .nde5-pre {
+  max-height: none;
+  overflow-y: visible;
 }
 .nde5-veil-curtain {
   position: absolute;
@@ -1797,44 +1810,35 @@ const NDE5_CSS = `
 }
 .nde5-dir-item {
   display: flex;
-  align-items: center;
+  align-items: flex-start;
   justify-content: space-between;
-  gap: 10px;
+  gap: 8px;
   padding: 9px 0;
   border-bottom: 1px solid var(--nde5-hairline);
 }
 .nde5-dir-item:last-child {
   border-bottom: none;
 }
-.nde5-dir-toggle {
+.nde5-dir-check-btn {
   display: inline-flex;
-  align-items: flex-start;
-  gap: 9px;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  margin: -1px 0 -1px -4px;
   padding: 0;
   border: none;
+  border-radius: 6px;
   background: transparent;
-  font-family: var(--nde5-font-sans);
-  font-size: 12.5px;
-  font-weight: 400;
-  line-height: 1.5;
-  color: var(--nde5-ink-2);
-  text-align: left;
   cursor: pointer;
-  flex: 1;
-  min-width: 0;
+  flex-shrink: 0;
 }
-.nde5-dir-toggle:hover {
-  color: var(--nde5-ink);
-}
-.nde5-dir-toggle[aria-checked="false"] .nde5-dir-text {
-  text-decoration: line-through;
-  color: var(--nde5-muted);
-  opacity: 0.72;
+.nde5-dir-check-btn:hover .nde5-dir-box {
+  border-color: var(--nde5-accent);
 }
 .nde5-dir-box {
   width: 14px;
   height: 14px;
-  margin-top: 2px;
   border-radius: 4px;
   border: 1px solid var(--nde5-hairline);
   background: transparent;
@@ -1845,12 +1849,56 @@ const NDE5_CSS = `
   flex-shrink: 0;
   transition: border-color 0.15s ease, background-color 0.15s ease;
 }
-.nde5-dir-toggle[aria-checked="true"] .nde5-dir-box {
+.nde5-dir-check-btn[aria-checked="true"] .nde5-dir-box {
   border-color: var(--nde5-accent);
   background: var(--nde5-accent-soft);
 }
-.nde5-dir-text {
+.nde5-dir-text-btn {
+  display: block;
+  flex: 1;
+  min-width: 0;
+  padding: 1px 4px;
+  margin: -1px 0;
+  border: none;
+  border-radius: 5px;
+  background: transparent;
+  font-family: var(--nde5-font-sans);
+  font-size: 12.5px;
+  font-weight: 400;
+  line-height: 1.5;
+  color: var(--nde5-ink-2);
+  text-align: left;
+  cursor: text;
   word-break: break-word;
+  transition: color 0.15s ease, background-color 0.15s ease;
+}
+.nde5-dir-text-btn:hover {
+  color: var(--nde5-ink);
+  background: var(--nde5-hover);
+}
+.nde5-dir-text-btn.is-disabled {
+  text-decoration: line-through;
+  color: var(--nde5-muted);
+  opacity: 0.72;
+}
+.nde5-dir-edit-input {
+  flex: 1;
+  min-width: 0;
+  width: 100%;
+  padding: 2px 6px;
+  margin: -2px 0;
+  border: 1px solid var(--nde5-accent);
+  border-radius: 6px;
+  background: var(--nde5-input-bg);
+  font-family: var(--nde5-font-sans);
+  font-size: 12.5px;
+  font-weight: 400;
+  line-height: 1.5;
+  color: var(--nde5-ink);
+  resize: none;
+  overflow: hidden;
+  outline: none;
+  box-sizing: border-box;
 }
 
 /* Monospaced Pre (strictly for Raw @D0 & Debug) */
@@ -1866,8 +1914,9 @@ const NDE5_CSS = `
   line-height: 1.65;
   white-space: pre-wrap;
   word-break: break-word;
-  max-height: 300px;
+  max-height: 480px;
   overflow-y: auto;
+  overscroll-behavior: contain;
 }
 
 /* Tab 2: Board (Full-Width Waveform Card + Structured Editorial Ledger) */
@@ -2168,6 +2217,31 @@ const NDE5_CSS = `
 .nde5-room-input::placeholder {
   color: var(--nde5-muted);
   opacity: 0.78;
+}
+#${PANEL_ID} textarea.nde5-room-input,
+#${PANEL_ID} input.nde5-input,
+#${PANEL_ID} select.nde5-select,
+#${PANEL_ID} textarea.nde5-textarea,
+#${PANEL_ID} textarea.nde5-dir-edit-input {
+  background: var(--nde5-input-bg) !important;
+  color: var(--nde5-ink) !important;
+  -webkit-text-fill-color: var(--nde5-ink) !important;
+  caret-color: var(--nde5-accent) !important;
+}
+#${PANEL_ID} input.nde5-input-line {
+  background: transparent !important;
+  color: var(--nde5-ink) !important;
+  -webkit-text-fill-color: var(--nde5-ink) !important;
+  caret-color: var(--nde5-accent) !important;
+}
+#${PANEL_ID} textarea.nde5-room-input::placeholder,
+#${PANEL_ID} input.nde5-input::placeholder,
+#${PANEL_ID} textarea.nde5-textarea::placeholder,
+#${PANEL_ID} input.nde5-input-line::placeholder,
+#${PANEL_ID} textarea.nde5-dir-edit-input::placeholder {
+  color: var(--nde5-muted) !important;
+  -webkit-text-fill-color: var(--nde5-muted) !important;
+  opacity: 0.78 !important;
 }
 .nde5-room-send {
   height: 40px;
@@ -4301,6 +4375,18 @@ export class NdeV5PanelUI {
       this.pendingDeferredRender = true;
       return;
     }
+    const liveDirEdit = panel.querySelector("[data-edit-dir-input]") as HTMLTextAreaElement | null;
+    if (
+      liveDirEdit &&
+      !panel.classList.contains("nde5-is-closed") &&
+      tab === "play" &&
+      this.lastRenderTab === "play" &&
+      this.lastRenderChatKey === st.chatBindingKey &&
+      this.doc.activeElement === liveDirEdit
+    ) {
+      this.pendingDeferredRender = true;
+      return;
+    }
     this.pendingDeferredRender = false;
 
     panel.classList.remove("nde5-is-closed");
@@ -4324,6 +4410,34 @@ export class NdeV5PanelUI {
     const wrSelEnd = wrWasFocused ? liveWrInput!.selectionEnd : null;
     const wrScrollTop = wrWasFocused ? liveWrInput!.scrollTop : 0;
     const restoredWrDraft = tab === "writers" ? this.getWritersDraft(st.chatBindingKey) : "";
+    const sameView = preserveScroll && this.lastRenderChatKey === st.chatBindingKey;
+    const liveDirInput =
+      sameView && tab === "play"
+        ? (panel.querySelector("#nde5-dir-input") as HTMLInputElement | null)
+        : null;
+    const prevDirDraft = liveDirInput ? liveDirInput.value : "";
+    const dirWasFocused = Boolean(liveDirInput && this.doc.activeElement === liveDirInput);
+    const dirSelStart = dirWasFocused ? liveDirInput!.selectionStart : null;
+    const dirSelEnd = dirWasFocused ? liveDirInput!.selectionEnd : null;
+    const activeEl = sameView && tab === "lab" ? (this.doc.activeElement as HTMLElement | null) : null;
+    const activeSettingsInput =
+      activeEl &&
+      panel.contains(activeEl) &&
+      (activeEl.tagName === "INPUT" || activeEl.tagName === "TEXTAREA") &&
+      activeEl.id
+        ? {
+            id: activeEl.id,
+            value: (activeEl as HTMLInputElement | HTMLTextAreaElement).value,
+            selStart:
+              typeof (activeEl as HTMLInputElement | HTMLTextAreaElement).selectionStart === "number"
+                ? (activeEl as HTMLInputElement | HTMLTextAreaElement).selectionStart
+                : null,
+            selEnd:
+              typeof (activeEl as HTMLInputElement | HTMLTextAreaElement).selectionEnd === "number"
+                ? (activeEl as HTMLInputElement | HTMLTextAreaElement).selectionEnd
+                : null,
+          }
+        : null;
 
     const tabsHtml = (
       [
@@ -4477,6 +4591,44 @@ export class NdeV5PanelUI {
         }
       }
     }
+    if (tab === "play" && (prevDirDraft || dirWasFocused)) {
+      const nextDirInput = panel.querySelector("#nde5-dir-input") as HTMLInputElement | null;
+      if (nextDirInput) {
+        if (prevDirDraft) nextDirInput.value = prevDirDraft;
+        if (dirWasFocused) {
+          try {
+            nextDirInput.focus({ preventScroll: true });
+            if (typeof dirSelStart === "number" && typeof dirSelEnd === "number") {
+              const maxLen = nextDirInput.value.length;
+              nextDirInput.setSelectionRange(Math.min(dirSelStart, maxLen), Math.min(dirSelEnd, maxLen));
+            }
+          } catch {
+            // ignore
+          }
+        }
+      }
+    }
+    if (tab === "lab" && activeSettingsInput) {
+      const nextInp = panel.querySelector("#" + activeSettingsInput.id) as
+        | HTMLInputElement
+        | HTMLTextAreaElement
+        | null;
+      if (nextInp && (nextInp.tagName === "INPUT" || nextInp.tagName === "TEXTAREA")) {
+        nextInp.value = activeSettingsInput.value;
+        try {
+          nextInp.focus({ preventScroll: true });
+          if (typeof activeSettingsInput.selStart === "number" && typeof activeSettingsInput.selEnd === "number") {
+            const maxLen = nextInp.value.length;
+            nextInp.setSelectionRange(
+              Math.min(activeSettingsInput.selStart, maxLen),
+              Math.min(activeSettingsInput.selEnd, maxLen)
+            );
+          }
+        } catch {
+          // ignore
+        }
+      }
+    }
 
     this.lastRenderTab = tab;
     this.lastRenderSettingsSec = curSettingsSec;
@@ -4627,7 +4779,9 @@ export class NdeV5PanelUI {
         ? "暂不递弹"
         : pickedList.length > 0
           ? `场记选弹 ${pickedList.join("、")}`
-          : "首轮待选";
+          : (micro.turnsSinceBrain || 0) === 0
+            ? "首轮待选"
+            : "自动留白";
 
     const d0View = this.getD0ViewMode();
     const activeSparks = m.sparks.filter((s) => s.status === "available");
@@ -4704,10 +4858,10 @@ export class NdeV5PanelUI {
             .map(
               (d) => `
           <div class="nde5-dir-item">
-            <button type="button" role="checkbox" aria-checked="${d.enabled ? "true" : "false"}" class="nde5-dir-toggle" data-toggle-dir="${escAttr(d.id)}">
+            <button type="button" role="checkbox" aria-checked="${d.enabled ? "true" : "false"}" class="nde5-dir-check-btn" data-toggle-dir="${escAttr(d.id)}" aria-label="${d.enabled ? "停用愿望" : "启用愿望"}" title="${d.enabled ? "点击停用" : "点击启用"}">
               <span class="nde5-dir-box" aria-hidden="true">${d.enabled ? iconCheck(10) : ""}</span>
-              <span class="nde5-dir-text">${esc(d.text)}</span>
             </button>
+            <button type="button" class="nde5-dir-text-btn ${d.enabled ? "" : "is-disabled"}" data-edit-dir="${escAttr(d.id)}" title="点击直接修改">${esc(d.text)}</button>
             <button type="button" class="nde5-icon-btn" data-del-dir="${escAttr(d.id)}" aria-label="删除愿望">${iconTrash()}</button>
           </div>`
             )
@@ -4761,25 +4915,7 @@ export class NdeV5PanelUI {
           <div>
             <div class="nde5-section-head">
               <h3 class="nde5-section-title">场外愿望与禁令</h3>
-              ${(() => {
-                const enabledDirCount = st.directives.filter((d) => d.enabled).length;
-                const currentDirSig = computeDirectivesSig(st.directives);
-                const appliedDirSig =
-                  typeof m.appliedDirectivesSig === "string"
-                    ? m.appliedDirectivesSig
-                    : m.initialized
-                      ? currentDirSig
-                      : "";
-                const dirDirty = currentDirSig !== appliedDirSig;
-                if (!dirDirty) {
-                  return `<span class="nde5-muted">${enabledDirCount > 0 ? `${enabledDirCount} 条已生效` : "0 条启用"}</span>`;
-                }
-                return `<span class="nde5-muted" style="display:inline-flex;align-items:center;gap:6px;"><span style="color:var(--nde5-accent);">${enabledDirCount} 条 · 变更待推演生效</span>${
-                  !busy
-                    ? `<button type="button" class="nde5-btn nde5-btn-text" style="padding:0;min-height:0;font-size:11.5px;color:var(--nde5-accent);text-decoration:underline;text-underline-offset:2px;" data-act="${m.initialized ? "brain-tick" : "brain-init"}">立即推演</button>`
-                    : ""
-                }</span>`;
-              })()}
+              <span data-slot="dir-status">${this.renderDirectivesStatusHtml()}</span>
             </div>
             <div class="nde5-dir-input-row">
               <input id="nde5-dir-input" class="nde5-input-line" placeholder="写下一条希望后台遵从的节奏或偏好…" />
@@ -5719,8 +5855,8 @@ export class NdeV5PanelUI {
               </select>
             </div>
             <div class="nde5-field">
-              <label class="nde5-label" for="nde5-${prefix}-maxtok">最大输出 Token</label>
-              <input id="nde5-${prefix}-maxtok" type="number" min="${isBrain ? 1024 : 512}" max="${isBrain ? 65536 : 16384}" step="256" inputmode="numeric" class="nde5-input nde5-num-input" style="height:36px;text-align:left;" value="${profile.maxTokens || (isBrain ? 24576 : 4096)}" ${isStFallback ? "disabled" : ""} />
+              <label class="nde5-label" for="nde5-${prefix}-maxtok">最大输出 Token（留空=不限）</label>
+              <input id="nde5-${prefix}-maxtok" type="number" min="0" step="256" inputmode="numeric" placeholder="不限（交由渠道默认）" class="nde5-input nde5-num-input" style="height:36px;text-align:left;" value="${profile.maxTokens > 0 ? profile.maxTokens : ""}" ${isStFallback ? "disabled" : ""} />
             </div>
           </div>
           <div class="nde5-field">
@@ -5854,7 +5990,7 @@ export class NdeV5PanelUI {
           <div class="nde5-pref-row">
             <div class="nde5-pref-meta">
               <div class="nde5-pref-title">外部记忆只读桥接</div>
-              <div class="nde5-pref-desc">自动只读探测柏宝书、ChronoWeave(原MemoGraph)、龙血玄黄(ACU)或酒馆内置摘要，仅喂给总编剧与圆桌防长程失忆（不喂场记，零写副作用）</div>
+              <div class="nde5-pref-desc">自动只读探测柏宝书、ChronoWeave、龙血玄黄(ACU)或酒馆内置摘要，仅喂给总编剧与圆桌防长程失忆（不喂场记，零写副作用）</div>
             </div>
             <div class="nde5-seg-track">
               <button type="button" class="nde5-seg-opt ${cfg.externalMemoryBridge !== false ? "nde5-seg-opt-active" : ""}" data-pick-extmem="on">自动探测</button>
@@ -6049,7 +6185,11 @@ export class NdeV5PanelUI {
     `;
   }
 
-  private readApiForm(panel: HTMLElement, silent = false): { syncedServer: boolean } {
+  private readApiForm(
+    panel: HTMLElement,
+    silent = false,
+    forceSync = false
+  ): { syncedServer: boolean; changed: boolean } {
     const cur = this.orch.apiSettings;
     const val = (id: string, fallback: string) => {
       const el = panel.querySelector(`#${id}`) as
@@ -6078,10 +6218,12 @@ export class NdeV5PanelUI {
         baseUrl: val("nde5-brain-url", cur.brain.baseUrl).trim(),
         apiKey: val("nde5-brain-key", cur.brain.apiKey).trim(),
         customHeaders: val("nde5-brain-headers", cur.brain.customHeaders || "").trim(),
-        maxTokens: Math.max(
-          1024,
-          Math.min(65536, Number(val("nde5-brain-maxtok", String(cur.brain.maxTokens || 24576))) || 24576)
-        ),
+        maxTokens: (() => {
+          const raw = val("nde5-brain-maxtok", cur.brain.maxTokens > 0 ? String(cur.brain.maxTokens) : "").trim();
+          if (!raw) return 0;
+          const n = Number(raw);
+          return Number.isFinite(n) && n > 0 ? Math.max(256, Math.round(n)) : 0;
+        })(),
       },
       sync: {
         ...cur.sync,
@@ -6092,13 +6234,96 @@ export class NdeV5PanelUI {
         baseUrl: val("nde5-sync-url", cur.sync.baseUrl).trim(),
         apiKey: val("nde5-sync-key", cur.sync.apiKey).trim(),
         customHeaders: val("nde5-sync-headers", cur.sync.customHeaders || "").trim(),
-        maxTokens: Math.max(
-          512,
-          Math.min(16384, Number(val("nde5-sync-maxtok", String(cur.sync.maxTokens || 4096))) || 4096)
-        ),
+        maxTokens: (() => {
+          const raw = val("nde5-sync-maxtok", cur.sync.maxTokens > 0 ? String(cur.sync.maxTokens) : "").trim();
+          if (!raw) return 0;
+          const n = Number(raw);
+          return Number.isFinite(n) && n > 0 ? Math.max(256, Math.round(n)) : 0;
+        })(),
       },
     };
-    return this.orch.updateApiSettings(next, { silent });
+    return this.orch.updateApiSettings(next, { silent, forceSync });
+  }
+
+  private renderDirectivesStatusHtml(): string {
+    const st = this.orch.state;
+    const m = st.macro;
+    const busy = Boolean(this.orch.busyKind);
+    const enabledDirCount = st.directives.filter((d) => d.enabled).length;
+    const currentDirSig = computeDirectivesSig(st.directives);
+    const appliedDirSig =
+      typeof m.appliedDirectivesSig === "string"
+        ? m.appliedDirectivesSig
+        : m.initialized
+          ? currentDirSig
+          : "";
+    if (currentDirSig === appliedDirSig) {
+      return `<span class="nde5-muted">${enabledDirCount > 0 ? `${enabledDirCount} 条已生效` : "0 条启用"}</span>`;
+    }
+    return `<span class="nde5-muted" style="display:inline-flex;align-items:center;gap:6px;"><span style="color:var(--nde5-accent);">${enabledDirCount} 条 · 变更待推演生效</span>${
+      !busy
+        ? `<button type="button" class="nde5-btn nde5-btn-text" style="padding:0;min-height:0;font-size:11.5px;color:var(--nde5-accent);text-decoration:underline;text-underline-offset:2px;" data-act="${m.initialized ? "brain-tick" : "brain-init"}">立即推演</button>`
+        : ""
+    }</span>`;
+  }
+
+  private refreshDirectivesStatusSlot(panel: HTMLElement): void {
+    const slot = panel?.querySelector('[data-slot="dir-status"]') as HTMLElement | null;
+    if (!slot) return;
+    const nextHtml = this.renderDirectivesStatusHtml();
+    if (slot.innerHTML === nextHtml) return;
+    slot.innerHTML = nextHtml;
+    slot.querySelectorAll<HTMLButtonElement>("[data-act]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const act = btn.getAttribute("data-act");
+        if (act === "brain-tick") void this.orch.runBrain("brain_tick", true, "手动唤醒总编剧");
+        else if (act === "brain-init") void this.orch.runBrain("brain_init", true, "手动开卷解码");
+      });
+    });
+  }
+
+  private openInlineDirectiveEditor(panel: HTMLElement, btn: HTMLButtonElement, id: string): void {
+    const item = (this.orch.state.directives || []).find((d) => d.id === id);
+    if (!item || !btn.parentElement) return;
+    const ta = this.doc.createElement("textarea");
+    ta.className = "nde5-dir-edit-input";
+    ta.setAttribute("data-edit-dir-input", id);
+    ta.setAttribute("rows", "1");
+    ta.setAttribute("aria-label", "编辑愿望");
+    ta.value = item.text;
+    const resize = () => {
+      ta.style.height = "auto";
+      ta.style.height = `${Math.max(22, ta.scrollHeight)}px`;
+    };
+    let closed = false;
+    const close = (save: boolean) => {
+      if (closed) return;
+      closed = true;
+      const changed = save ? this.orch.updateDirective(id, ta.value, true) : false;
+      const latest = (this.orch.state.directives || []).find((d) => d.id === id);
+      btn.textContent = latest ? latest.text : item.text;
+      if (ta.parentElement) ta.replaceWith(btn);
+      if (changed) this.refreshDirectivesStatusSlot(panel);
+      if (this.pendingDeferredRender) {
+        this.pendingDeferredRender = false;
+        this.render();
+      }
+    };
+    ta.addEventListener("input", resize);
+    ta.addEventListener("keydown", (e) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        close(false);
+      } else if (!e.isComposing && e.key === "Enter" && !e.shiftKey) {
+        e.preventDefault();
+        close(true);
+      }
+    });
+    ta.addEventListener("blur", () => close(true));
+    btn.replaceWith(ta);
+    resize();
+    ta.focus({ preventScroll: true });
+    ta.setSelectionRange(ta.value.length, ta.value.length);
   }
 
   private bindPanelEvents(panel: HTMLElement): void {
@@ -6438,10 +6663,11 @@ export class NdeV5PanelUI {
     const dirInp = panel.querySelector("#nde5-dir-input") as HTMLInputElement | null;
     if (dirInp) {
       dirInp.addEventListener("keydown", (e) => {
-        if (e.key === "Enter" && dirInp.value.trim()) {
+        if (!e.isComposing && e.key === "Enter" && dirInp.value.trim()) {
           e.preventDefault();
-          this.orch.addDirective(dirInp.value);
+          const txt = dirInp.value;
           dirInp.value = "";
+          this.orch.addDirective(txt);
         }
       });
     }
@@ -6450,6 +6676,13 @@ export class NdeV5PanelUI {
       btn.addEventListener("click", () => {
         const id = btn.getAttribute("data-toggle-dir");
         if (id) this.orch.toggleDirective(id);
+      });
+    });
+
+    panel.querySelectorAll<HTMLButtonElement>("[data-edit-dir]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const id = btn.getAttribute("data-edit-dir");
+        if (id) this.openInlineDirectiveEditor(panel, btn, id);
       });
     });
 
@@ -6760,8 +6993,9 @@ export class NdeV5PanelUI {
         } else if (act === "add-directive") {
           const inp = panel.querySelector("#nde5-dir-input") as HTMLInputElement | null;
           if (inp && inp.value.trim()) {
-            this.orch.addDirective(inp.value);
+            const txt = inp.value;
             inp.value = "";
+            this.orch.addDirective(txt);
           }
         } else if (act === "send-wr") {
           const ta = panel.querySelector("#nde5-wr-input") as HTMLTextAreaElement | null;
@@ -6773,7 +7007,7 @@ export class NdeV5PanelUI {
             void this.orch.sendWritersRoomMessage(q);
           }
         } else if (act === "save-api") {
-          const { syncedServer } = this.readApiForm(panel);
+          const { syncedServer } = this.readApiForm(panel, false, true);
           this.orch.testResultMsg = syncedServer
             ? "✅ 配置已保存到本机缓存，并同步写入酒馆服务端 settings.json"
             : "⚠️ 配置已保存到本机缓存（当前宿主未暴露酒馆服务端 settings.json 写入接口，跨设备需在另一端分别填写）";
