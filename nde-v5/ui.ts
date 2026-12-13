@@ -4915,7 +4915,7 @@ export class NdeV5PanelUI {
           <div>
             <div class="nde5-section-head">
               <h3 class="nde5-section-title">场外愿望与禁令</h3>
-              <span data-slot="dir-status">${this.renderDirectivesStatusHtml()}</span>
+              <span data-slot="dir-status" data-status-sig="${this.getDirectivesStatusSig()}">${this.renderDirectivesStatusHtml()}</span>
             </div>
             <div class="nde5-dir-input-row">
               <input id="nde5-dir-input" class="nde5-input-line" placeholder="写下一条希望后台遵从的节奏或偏好…" />
@@ -6267,17 +6267,33 @@ export class NdeV5PanelUI {
     }</span>`;
   }
 
+  private getDirectivesStatusSig(): string {
+    const st = this.orch.state;
+    const m = st.macro;
+    const busy = Boolean(this.orch.busyKind);
+    const enabledDirCount = st.directives.filter((d) => d.enabled).length;
+    const currentDirSig = computeDirectivesSig(st.directives);
+    const appliedDirSig =
+      typeof m.appliedDirectivesSig === "string"
+        ? m.appliedDirectivesSig
+        : m.initialized
+          ? currentDirSig
+          : "";
+    return `${currentDirSig !== appliedDirSig ? 1 : 0}:${enabledDirCount}:${busy ? 1 : 0}:${m.initialized ? 1 : 0}`;
+  }
+
   private refreshDirectivesStatusSlot(panel: HTMLElement): void {
     const slot = panel?.querySelector('[data-slot="dir-status"]') as HTMLElement | null;
     if (!slot) return;
-    const nextHtml = this.renderDirectivesStatusHtml();
-    if (slot.innerHTML === nextHtml) return;
-    slot.innerHTML = nextHtml;
+    const sig = this.getDirectivesStatusSig();
+    if (slot.getAttribute("data-status-sig") === sig) return;
+    slot.setAttribute("data-status-sig", sig);
+    slot.innerHTML = this.renderDirectivesStatusHtml();
     slot.querySelectorAll<HTMLButtonElement>("[data-act]").forEach((btn) => {
       btn.addEventListener("click", () => {
         const act = btn.getAttribute("data-act");
-        if (act === "brain-tick") void this.orch.runBrain("brain_tick", true, "手动唤醒总编剧");
-        else if (act === "brain-init") void this.orch.runBrain("brain_init", true, "手动开卷解码");
+        if (act === "brain-tick") void this.orch.runBrain("brain_tick", true);
+        else if (act === "brain-init") void this.orch.runBrain("brain_init", true);
       });
     });
   }

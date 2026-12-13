@@ -6,9 +6,9 @@ import * as esbuild from "esbuild";
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const rootDir = path.resolve(__dirname, "..");
 
-const VERSION = "5.2.3";
+const VERSION = "5.2.4";
 const TARGET_STANDALONE = path.join(rootDir, `NDE-V${VERSION}.json`);
-const LEGACY_STANDALONE = path.join(rootDir, "NDE-V5.2.2.json");
+const LEGACY_STANDALONE = path.join(rootDir, "NDE-V5.2.3.json");
 const BUNDLE_OUT = path.join(__dirname, "dist", "nde-v5.bundle.js");
 
 const STANDALONE_INFO =

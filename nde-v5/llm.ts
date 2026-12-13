@@ -77,9 +77,7 @@ export function mergeApiSettings(raw: unknown, fallback: ApiSettings): ApiSettin
       mergedSync.model = mergedBrain.model;
     }
   }
-  // Auto-migrate legacy finite token defaults (3200 / 8192 / 24576 / 700 / 2048 / 4096) to 0 (unlimited) so reasoning models don't truncate output
-  if (mergedBrain.maxTokens === 3200 || mergedBrain.maxTokens === 8192 || mergedBrain.maxTokens === 24576) mergedBrain.maxTokens = 0;
-  if (mergedSync.maxTokens === 700 || mergedSync.maxTokens === 2048 || mergedSync.maxTokens === 4096) mergedSync.maxTokens = 0;
+  // Preserve user-configured maxTokens as-is
   const mergedBudget =
     typeof parsed.brainContextTokenBudget === "number" &&
     Number.isFinite(parsed.brainContextTokenBudget) &&
@@ -668,7 +666,7 @@ export function buildProviderRequestBody(opts: {
   const temperature = typeof profile.temperature === "number" ? profile.temperature : 0.6;
   const rawMaxTokens = Number(profile.maxTokens);
   const maxTokens = Number.isFinite(rawMaxTokens) && rawMaxTokens > 0 ? Math.max(256, Math.round(rawMaxTokens)) : 0;
-  const anthropicMaxTokens = maxTokens > 0 ? maxTokens : 65536;
+  const anthropicMaxTokens = maxTokens > 0 ? maxTokens : 64000;
   const modelName = String(profile.model || "").trim();
 
   if (!useArmor) {

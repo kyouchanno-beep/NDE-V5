@@ -1359,7 +1359,7 @@ export function reconcileLoadedChatState(
       state: def,
       branchDetected: false,
       truncated: false,
-      needsPersist: true,
+      needsPersist: false,
       notice: "",
     };
   }
@@ -1738,7 +1738,7 @@ export function buildDiagnosticReportMarkdown(params: {
       : "（暂无）";
 
   const lines: string[] = [
-    `# ❄️ NDE V5.2.3 动态故事生态引擎 · 全量诊断挑刺包`,
+    `# ❄️ NDE V5.2.4 动态故事生态引擎 · 全量诊断挑刺包`,
     ``,
     `## 一、基本信息与运行态（已自动剥离 API Key 与自定义请求头）`,
     `- **导出时间**: ${stamp}`,

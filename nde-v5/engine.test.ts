@@ -666,7 +666,7 @@ test("Robust JSON parser recovers unescaped inner quotes, truncated Brain JSON, 
   assert.equal(p2.threads.length, 1);
   assert.ok(p2.sparks.length >= 1);
 
-  // 3. Legacy maxTokens auto-migration (3200 / 8192 / 24576 -> 0 unlimited, 700 / 2048 / 4096 -> 0 unlimited) while keeping custom values
+  // 3. V5.2.4: mergeApiSettings preserves user-configured maxTokens as-is (default remains 0 unlimited)
   const store = new Map<string, string>();
   const mockStorage = {
     getItem: (k: string) => store.get(k) ?? null,
@@ -678,16 +678,16 @@ test("Robust JSON parser recovers unescaped inner quotes, truncated Brain JSON, 
   oldSettings.brain.maxTokens = 3200;
   oldSettings.sync.maxTokens = 700;
   saveLocalApiSettings(mockStorage, oldSettings);
-  const migrated = loadLocalApiSettings(mockStorage, createDefaultApiSettings());
-  assert.equal(migrated.brain.maxTokens, 0);
-  assert.equal(migrated.sync.maxTokens, 0);
+  const preserved1 = loadLocalApiSettings(mockStorage, createDefaultApiSettings());
+  assert.equal(preserved1.brain.maxTokens, 3200);
+  assert.equal(preserved1.sync.maxTokens, 700);
 
   oldSettings.brain.maxTokens = 24576;
   oldSettings.sync.maxTokens = 4096;
   saveLocalApiSettings(mockStorage, oldSettings);
-  const migratedLegacyCaps = loadLocalApiSettings(mockStorage, createDefaultApiSettings());
-  assert.equal(migratedLegacyCaps.brain.maxTokens, 0);
-  assert.equal(migratedLegacyCaps.sync.maxTokens, 0);
+  const preserved2 = loadLocalApiSettings(mockStorage, createDefaultApiSettings());
+  assert.equal(preserved2.brain.maxTokens, 24576);
+  assert.equal(preserved2.sync.maxTokens, 4096);
 
   oldSettings.brain.maxTokens = 16384;
   saveLocalApiSettings(mockStorage, oldSettings);
@@ -1367,7 +1367,8 @@ test("Server data/ persistence syncs chat state, API settings, and UI config to 
   assert.ok(saveMetaCalls >= 1);
   assert.equal(chatMeta[METADATA_STATE_KEY]?.macro?.arcWave?.volumeTitle, "药园暗潮");
   assert.equal(chatMeta[METADATA_STATE_KEY]?.checkpoints?.length, 1);
-  assert.equal(chatMeta[METADATA_STATE_KEY]?.debugLogs?.length, 0, "debugLogs stay in memory only and are stripped from chatMetadata");
+  assert.equal(chatMeta[METADATA_STATE_KEY]?.debugLogs?.length, 1, "V5.2.4 preserves debugLogs in chatMetadata while slim mirror strips them");
+  assert.equal(buildSlimBackupState(orch1.state).debugLogs.length, 0);
   assert.equal(JSON.stringify(chatMeta).includes("sk-server-data-secret"), false);
 
   // V5.2.3 (7): settings.json no longer bloats with per-chat mirrors; slim mirror is stored in single-slot localStorage key
@@ -2207,8 +2208,8 @@ test("Audit Round 2 Fixes: load_bearing walls survive freeform replan, volumeNum
   assert.equal(migratedCfg.sync.baseUrl, "https://relay.example.com/v1");
   assert.equal(migratedCfg.sync.apiKey, "sk-legacy-key");
   assert.equal(migratedCfg.sync.model, "claude-opus-4");
-  assert.equal(migratedCfg.sync.maxTokens, 0);
-  assert.equal(migratedCfg.brain.maxTokens, 0);
+  assert.equal(migratedCfg.sync.maxTokens, 2048);
+  assert.equal(migratedCfg.brain.maxTokens, 8192);
   assert.equal("shareBrainForSync" in migratedCfg, false);
   assert.equal("enableSyncModel" in migratedCfg, false);
 
@@ -2813,13 +2814,13 @@ test("V5.0.2 Fix #3, directives dirty tracking, 1M budget ceiling, and V5.3.3 pr
   );
   assert.equal(mergedApi.brainContextTokenBudget, 800_000);
 
-  // Fix #6: Verify standalone NDE-V5.2.3.json integrity & version header
-  const standalonePath = path.resolve(process.cwd(), "NDE-V5.2.3.json");
-  assert.ok(fs.existsSync(standalonePath), "NDE-V5.2.3.json must exist");
+  // Fix #6: Verify standalone NDE-V5.2.4.json integrity & version header
+  const standalonePath = path.resolve(process.cwd(), "NDE-V5.2.4.json");
+  assert.ok(fs.existsSync(standalonePath), "NDE-V5.2.4.json must exist");
   const standalone = JSON.parse(fs.readFileSync(standalonePath, "utf8"));
   assert.equal(standalone.id, "nde_v5_story_ecology_engine");
-  assert.ok(String(standalone.info).includes("NDE V5.2.3"), "Standalone info must declare NDE V5.2.3");
-  assert.ok(String(standalone.content).startsWith("/* NDE V5.2.3"), "Standalone bundle must declare NDE V5.2.3 banner");
+  assert.ok(String(standalone.info).includes("NDE V5.2.4"), "Standalone info must declare NDE V5.2.4");
+  assert.ok(String(standalone.content).startsWith("/* NDE V5.2.4"), "Standalone bundle must declare NDE V5.2.4 banner");
 });
 
 test("Anti-resurrection blocks consumed spark IDs case-insensitively, iOS UA helper scopes accurately, and Writers Room retract/regenerate works", async () => {
@@ -3744,11 +3745,11 @@ test("V5.0.7 Cadence Cooldown, Layered 3~4 Spark Magazine, CSRF/Probe Hardening,
   assert.equal(cfg.brainCooldownTurns, 5);
   assert.equal(cfg.sync.maxTokens, 0);
 
-  const migratedLegacy = mergeApiSettings(
+  const preservedLegacy = mergeApiSettings(
     { ...cfg, sync: { ...cfg.sync, maxTokens: 2048 } },
     cfg
   );
-  assert.equal(migratedLegacy.sync.maxTokens, 0, "Legacy 2048 sync.maxTokens must auto-migrate to 0 (unlimited)");
+  assert.equal(preservedLegacy.sync.maxTokens, 2048, "V5.2.4 preserves user-configured sync.maxTokens as-is");
 
   let st = createDefaultState("v507_cadence::1");
   st.macro.initialized = true;
@@ -5763,7 +5764,7 @@ test("V5.1.1 External Memory Bridge: reads ST-BaiBai-Book, ACU, and native Summa
     charName: "林雪",
     userName: "玩家",
   });
-  assert.ok(diagMd.includes("NDE V5.2.3"), "Diagnostic report must report NDE V5.2.3");
+  assert.ok(diagMd.includes("NDE V5.2.4"), "Diagnostic report must report NDE V5.2.4");
   assert.ok(diagMd.includes("外部记忆只读桥接"), "Diagnostic report must include external memory bridge status");
   assert.ok(diagMd.includes("柏宝书"));
 
@@ -8739,7 +8740,7 @@ test("65. V5.2.2 Audit Fixes & UX-vs-LLM Naming Split: floor-stamped drift guard
     apiSettings: createDefaultApiSettings(),
     lastD0Text: normalCompass.d0Text,
   });
-  assert.ok(diag.includes("NDE V5.2.3"));
+  assert.ok(diag.includes("NDE V5.2.4"));
   assert.ok(diag.includes("伏笔埋线"));
   assert.ok(diag.includes("已埋伏笔台账"));
 
@@ -10644,7 +10645,7 @@ test("V5.2.3 (7) Sync Regressions: bold header/field parsing, dormant vault edge
     expectJson: false,
     useArmor: false,
   });
-  assert.equal(anthBody.max_tokens, 65536);
+  assert.equal(anthBody.max_tokens, 64000);
 
   // 5) evaluateBrainWakeup wakes on keep_blank maxLifespan when non-peak, but stays silent during peak climax
   let stWake = createDefaultState("v523_keep_blank_wake::1");
@@ -10682,6 +10683,104 @@ test("V5.2.3 (7) Sync Regressions: bold header/field parsing, dormant vault edge
   assert.equal(dirOrch.updateDirective(dId, longText), true);
   assert.equal(dirOrch.state.directives[0].text, longText);
 });
+
+test("V5.2.4 Sync Regressions: fresh chat needsPersist=false, legacy bucket reset flush, edited directive text in replanFromWritersRoom, and non-resurrecting legacy ext backup", async () => {
+  // 1) reconcileLoadedChatState returns needsPersist=false for brand new uninitialized chats
+  const fresh = reconcileLoadedChatState(null, "v524_fresh::1", 0);
+  assert.equal(fresh.needsPersist, false);
+  assert.equal(fresh.state.chatBindingKey, "v524_fresh::1");
+
+  // 2) resetChatState deletes legacy bucket.chats entry and triggers saveSettingsDebounced
+  let saveSettingsCalls = 0;
+  const extSettings: Record<string, any> = {
+    [EXTENSION_SETTINGS_KEY]: {
+      chats: {
+        "v524_reset::1": createDefaultState("v524_reset::1"),
+      },
+    },
+  };
+  const resetOrch = new NdeV5Orchestrator({
+    topWindow: {} as unknown as Window & Record<string, any>,
+    getSTContext: () => ({
+      chatId: "v524_reset::1",
+      name1: "玩家",
+      name2: "沈知微",
+      chat: [],
+      chatMetadata: {},
+      extensionSettings: extSettings,
+      saveSettingsDebounced: () => {
+        saveSettingsCalls += 1;
+      },
+    }),
+  });
+  resetOrch.loadStateFromChat();
+  const bindingKey = resetOrch.state.chatBindingKey;
+  extSettings[EXTENSION_SETTINGS_KEY].chats[bindingKey] = createDefaultState(bindingKey);
+  const callsBefore = saveSettingsCalls;
+  resetOrch.resetChatState();
+  assert.equal(Object.prototype.hasOwnProperty.call(extSettings[EXTENSION_SETTINGS_KEY].chats, bindingKey), false);
+  assert.ok(saveSettingsCalls > callsBefore, "resetChatState must flush server settings when pruning legacy bucket.chats");
+
+  // 3) replanFromWritersRoom uses latest edited directive text instead of stale proposal text
+  let capturedBrainPrompt = "";
+  const wrOrch = new NdeV5Orchestrator({
+    topWindow: {} as unknown as Window & Record<string, any>,
+    getSTContext: () => ({
+      chatId: "v524_wr_edit",
+      name1: "玩家",
+      name2: "沈知微",
+      chat: [
+        { is_user: false, mes: "开场白：雪夜静谧。" },
+        { is_user: true, mes: "我推开木门。" },
+        { is_user: false, mes: "她抬头望来。" },
+      ],
+      chatMetadata: {},
+    }),
+    fetchImpl: (async (_url: string, init?: RequestInit) => {
+      capturedBrainPrompt = String(init?.body || "");
+      return new Response(
+        JSON.stringify({
+          choices: [
+            {
+              message: {
+                content: [
+                  "===【导演便签】===",
+                  "潮汐：seeding",
+                  "===【后台底牌与后手】===",
+                  "①【大势与暗线】\n暗流平静",
+                  "===【当期台前风向与引子】===",
+                  "【场域气压】\n灯火微明",
+                  "【候选引子】\n1. 窗外雪落 | 时机：静默时",
+                ].join("\n"),
+              },
+            },
+          ],
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } }
+      );
+    }) as typeof fetch,
+  });
+  wrOrch.loadStateFromChat();
+  wrOrch.apiSettings.brain.provider = "openai";
+  wrOrch.apiSettings.brain.baseUrl = "https://api.example.com/v1";
+  wrOrch.apiSettings.brain.apiKey = "sk-test";
+  wrOrch.apiSettings.brain.model = "gpt-5";
+  wrOrch.apiSettings.brain.antiRefusalMode = "off";
+  wrOrch.addDirective("原始提案文本");
+  const dirId = wrOrch.state.directives[0].id;
+  wrOrch.state.writersRoom.push({
+    id: "WR_1",
+    role: "assistant",
+    content: "建议如下",
+    timestamp: Date.now(),
+    proposals: [{ id: "P1", text: "【方案一】原始提案文本", adopted: true, adoptedDirectiveId: dirId }],
+  });
+  wrOrch.updateDirective(dirId, "玩家微调后的最新愿望文本");
+  await wrOrch.replanFromWritersRoom();
+  assert.ok(capturedBrainPrompt.includes("玩家微调后的最新愿望文本"), "replanFromWritersRoom must pass edited directive text");
+  assert.equal(capturedBrainPrompt.includes("原始提案文本"), false, "replanFromWritersRoom must not send stale pre-edit proposal text");
+});
+
 
 
 

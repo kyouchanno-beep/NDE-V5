@@ -967,8 +967,7 @@ export class NdeV5Orchestrator {
   public persistState(): void {
     const ctx = this.host.getSTContext();
     this.state.updatedAt = Date.now();
-    // Strip any accidental API secrets & transient debugLogs before writing to chatMetadata JSONL
-    const metaClone = JSON.parse(JSON.stringify({ ...this.state, debugLogs: [] })) as NdeV5State;
+    const metaClone = JSON.parse(JSON.stringify(this.state)) as NdeV5State;
     const slimMirror = buildSlimBackupState(metaClone);
     const bindingKey = String(metaClone.chatBindingKey || "").trim();
     const isRealChat = Boolean(bindingKey && !bindingKey.startsWith("default_chat::"));
@@ -1266,8 +1265,13 @@ export class NdeV5Orchestrator {
         // ignore
       }
       const bucket = this.getExtensionBucket(false);
-      if (bucket?.chats && typeof bucket.chats === "object") {
+      if (
+        bucket?.chats &&
+        typeof bucket.chats === "object" &&
+        Object.prototype.hasOwnProperty.call(bucket.chats, keepBinding)
+      ) {
         delete bucket.chats[keepBinding];
+        this.saveServerSettingsDebounced();
       }
     }
 
@@ -1394,14 +1398,18 @@ export class NdeV5Orchestrator {
     }
     if (res.ok) {
       this.fetchedModels[target] = res.models;
-      // Auto-select first model if current model field is empty
       if (!profile.model?.trim() && res.models.length > 0) {
-        if (target === "brain") {
-          this.apiSettings.brain.model = res.models[0];
-        } else {
-          this.apiSettings.sync.model = res.models[0];
-        }
-        this.updateApiSettings(this.apiSettings, { silent: true });
+        const nextApi: ApiSettings =
+          target === "brain"
+            ? {
+                ...this.apiSettings,
+                brain: { ...this.apiSettings.brain, model: res.models[0] },
+              }
+            : {
+                ...this.apiSettings,
+                sync: { ...this.apiSettings.sync, model: res.models[0] },
+              };
+        this.updateApiSettings(nextApi, { silent: true });
       }
       const routeTag = res.viaStBackend
         ? "经酒馆后端转发"
@@ -2239,11 +2247,14 @@ export class NdeV5Orchestrator {
               ""
             )
             .trim() || p.text;
-        const stillActive = p.adoptedDirectiveId
-          ? this.state.directives.some((d) => d.id === p.adoptedDirectiveId && d.enabled)
-          : this.state.directives.some((d) => d.enabled && d.text === clean.slice(0, 160));
-        if (stillActive && !adoptedTexts.includes(clean)) {
-          adoptedTexts.push(clean);
+        const matchedDir = p.adoptedDirectiveId
+          ? this.state.directives.find((d) => d.id === p.adoptedDirectiveId && d.enabled)
+          : this.state.directives.find(
+              (d) => d.enabled && (d.text === clean || d.text === clean.slice(0, 160))
+            );
+        const finalText = matchedDir ? matchedDir.text : "";
+        if (finalText && !adoptedTexts.includes(finalText)) {
+          adoptedTexts.push(finalText);
         }
       }
     }
