@@ -2556,6 +2556,37 @@ export function parseBrainProseOutput(
   const EMPTY_MILESTONE_RE = /^[（(\[【]?(?:无|暂无|无新增|留空|不写|暂无新增|none|n\/a|-+)[）)\]】]?$/i;
   const EMPTY_GRAVITY_RE =
     /^[（(\[【]?(?:无|暂无|无新增|留空|不写|暂无新增|不适用|无需|略|纯日常(?:\/情感)?本?(?:留空|不适用|无需)?|纯情感本?(?:留空|不适用|无需)?|日常(?:\/情感)?本?(?:留空|不适用|无需)?|none|n\/a|-+)[）)\]】]?$/i;
+  const stripMdWrap = (s: string): string =>
+    s
+      .replace(/^\*\*+\s*/, "")
+      .replace(/\s*\*\*+$/, "")
+      .trim();
+  const isEmptyWorldGravity = (raw: string): boolean => {
+    const cleaned = stripMdWrap(raw)
+      .replace(/^[（(\[【\s]+/, "")
+      .replace(/[）)\]】\s]+$/, "")
+      .replace(/[。\.…！？!?]+$/, "")
+      .trim();
+    if (!cleaned) return true;
+    if (EMPTY_GRAVITY_RE.test(cleaned)) return true;
+    if (
+      cleaned.length <= 28 &&
+      /^(?:无|暂无|无新增|留空|不写|暂无新增|不适用|无需(?:填写|设置|设定)?|略|none|n\/a|-+)(?:[，,、；;：:\s（(\[【].*)?$/i.test(
+        cleaned
+      )
+    ) {
+      return true;
+    }
+    if (
+      cleaned.length <= 32 &&
+      /^(?:纯)?(?:日常|情感|恋爱|甜宠)(?:[\/／、与和](?:日常|情感|恋爱|甜宠))?本?(?:[，,、；;：:\s（(].*)?(?:直接)?(?:留空|不写|不适用|无需(?:填写|设置|设定)?|略|无)$/i.test(
+        cleaned
+      )
+    ) {
+      return true;
+    }
+    return false;
+  };
   const TOP_GUARD_RE =
     /^(?:[-*•]\s*)?(?:\*\*)?(?:关系与分寸|当前关系与分寸|关系水位与分寸|当前关系与博弈分寸|当前距离感边界|距离感边界|人物分寸|博弈分寸|全场分寸|远景留白护栏)(?:\*\*)?\s*[:：]\s*(.*)$/;
   const TOP_GRAVITY_RE =
@@ -2602,7 +2633,7 @@ export function parseBrainProseOutput(
     }
     const guardPitchM = line.match(TOP_GUARD_RE);
     if (guardPitchM) {
-      const gVal = guardPitchM[1].trim();
+      const gVal = stripMdWrap(guardPitchM[1].trim());
       if (gVal && !EMPTY_MILESTONE_RE.test(gVal)) {
         nonSpoilerGuard = gVal.slice(0, 1000);
       }
@@ -2610,8 +2641,8 @@ export function parseBrainProseOutput(
     }
     const gravityPitchM = line.match(TOP_GRAVITY_RE);
     if (gravityPitchM) {
-      const grVal = gravityPitchM[1].trim();
-      if (grVal && !EMPTY_GRAVITY_RE.test(grVal)) {
+      const grVal = stripMdWrap(gravityPitchM[1].trim());
+      if (grVal && !isEmptyWorldGravity(grVal)) {
         worldGravity = grVal.slice(0, 400);
       }
       continue;
@@ -2664,11 +2695,6 @@ export function parseBrainProseOutput(
     /^(?:[:：\-—]+\s*)*(?:[（(\[【][^）)\]】]{1,80}[）)\]】]\s*)*(?:[:：\-—]+\s*)*(?:\*\*)?(?:意象|细节|锚点|意象锚点|微痕内容|内容|铺垫)(?:\*\*)?\s*[:：]\s*(.+)$/;
   const TRACE_CARRIER_RE =
     /^(?:[:：\-—]+\s*)*(?:[（(\[【][^）)\]】]{1,80}[）)\]】]\s*)*(?:[:：\-—]+\s*)*(?:\*\*)?(?:载体|载体门槛|场景载体|触发载体|适用场景|适用时机|触发条件|门槛)(?:\*\*)?\s*[:：]\s*(.+)$/;
-  const stripMdWrap = (s: string): string =>
-    s
-      .replace(/^\*\*+\s*/, "")
-      .replace(/\s*\*\*+$/, "")
-      .trim();
 
   for (const rawLine of onstageBlock.split(/\r?\n/)) {
     const trimmed = rawLine.trim();
@@ -2801,7 +2827,7 @@ export function parseBrainProseOutput(
     const gravityM = trimmed.match(TOP_GRAVITY_RE);
     if (gravityM) {
       const grVal = stripMdWrap(gravityM[1].trim());
-      if (grVal && !EMPTY_GRAVITY_RE.test(grVal)) {
+      if (grVal && !isEmptyWorldGravity(grVal)) {
         worldGravity = grVal.slice(0, 400);
       }
       currentSpark = null;
@@ -2887,7 +2913,7 @@ export function parseBrainProseOutput(
     if (!currentSpark && !activeTraceTarget) {
       if (activeGravityTarget) {
         const cleanGravityLine = stripMdWrap(trimmed);
-        if (cleanGravityLine && !EMPTY_GRAVITY_RE.test(cleanGravityLine)) {
+        if (cleanGravityLine && !isEmptyWorldGravity(cleanGravityLine)) {
           worldGravity = worldGravity
             ? `${worldGravity} ${cleanGravityLine}`.slice(0, 400)
             : cleanGravityLine.slice(0, 400);

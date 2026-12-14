@@ -11378,7 +11378,7 @@ test("77. Architecture Audit Hardening: direct plot-spark fallback, 1-plot+1-tra
   // Also verify Sync prompt exposes 4-way mutually exclusive next_stage_mode and 1-plot+1-trace rule
   const syncP = buildSyncPrompt(splitHarvest, tickState);
   assert.ok(syncP.systemPrompt.includes("play_picks|climax_blank|replan_now|replan_urgent"));
-  assert.ok(syncP.systemPrompt.includes("只挑 1 张最合拍的主剧情切口卡"));
+  assert.ok(syncP.systemPrompt.includes("只挑 1 张最合拍的主台前切口卡"));
 
   // 5) buildSlimBackupState strips macro.latestBrainNotes
   tickState.macro.latestBrainNotes = "超长编剧手记".repeat(500);
@@ -13811,7 +13811,21 @@ test("Landing Pipeline & World Gravity: split plot(6)/trace(1) caps never evict 
     "心法进阶须经数月水磨工夫，单日苦修只得皮毛气感。"
   );
 
-  for (const placeholder of ["不适用", "无需", "略", "（纯日常本留空）", "纯情感本留空"]) {
+  for (const placeholder of [
+    "不适用",
+    "无需",
+    "略",
+    "（纯日常本留空）",
+    "纯情感本留空",
+    "无。",
+    "留空。",
+    "不适用。",
+    "（纯日常/情感本，留空）",
+    "无（纯日常本）",
+    "（无，纯情感线）",
+    "纯日常本无需填写",
+    "**不适用。**",
+  ]) {
     const p = parseBrainProseOutput(
       [
         "===【导演便签】===",
@@ -13829,6 +13843,30 @@ test("Landing Pipeline & World Gravity: split plot(6)/trace(1) caps never evict 
       p?.arc_wave?.worldGravity,
       undefined,
       `Placeholder 世界重力：${placeholder} must be filtered to empty`
+    );
+  }
+
+  // Real world-rule statements starting with 无 / 无需 MUST NOT be false-positived as empty, and pitchBlock strips markdown bold wrap
+  for (const realRule of [
+    "无灵根散修不可越境突破。",
+    "无需灵石的秘术必耗寿元与根基。",
+  ]) {
+    const pReal = parseBrainProseOutput(
+      [
+        "===【导演便签】===",
+        "卷名：青云试炼",
+        `**世界重力**：**${realRule}**`,
+        "===【后台底牌与后手】===",
+        "底牌。",
+        "===【当期台前风向与引子】===",
+        "关系与分寸：戒备未消。",
+        "1. 石碑泛起微光｜适用时机：测试前｜角色当下态度：抱臂旁观",
+      ].join("\n")
+    );
+    assert.equal(
+      pReal?.arc_wave?.worldGravity,
+      realRule,
+      `Real rule starting with 无/无需 must be preserved cleanly: ${realRule}`
     );
   }
 
@@ -13877,7 +13915,7 @@ test("Landing Pipeline & World Gravity: split plot(6)/trace(1) caps never evict 
   const rejectedBack = recordRejectedDraft(stCleared, "方向太跳，退回原设定", 8);
   assert.ok(rejectedBack.macro.arcWave.worldGravity?.includes("单日苦练只得皮毛气感"));
 
-  // 4) Brain Init/Tick & Sync prompts pass prior worldGravity, include slow-beat consumption, M01/M04/C03, and obey 4500-char ceiling
+  // 4) Brain Init/Tick & Sync prompts pass prior worldGravity, include slow-beat consumption, M01/M04/C03, intimacy split, and Tick persistence contract
   const hCtx = harvestContext({
     chatId: "gravity_prompt_chat",
     charName: "沈清晏",
@@ -13895,6 +13933,9 @@ test("Landing Pipeline & World Gravity: split plot(6)/trace(1) caps never evict 
   assert.ok(tickP.userPrompt.includes("上期世界重力："));
   assert.ok(wrP.userPrompt.includes("【当前规则与成长重力】"));
   assert.ok(tickP.systemPrompt.includes("把推演折成台前可演的抓手"));
+  assert.ok(tickP.systemPrompt.includes("温存/日常沉浸期则直接贴近轮互动与人物毛边取切面"));
+  assert.ok(tickP.systemPrompt.includes("沿用上期请照写或改写，无需或纯日常/情感本直接留空即撤下"));
+  assert.ok(!initP.systemPrompt.includes("沿用上期请照写或改写"));
   assert.ok(tickP.systemPrompt.includes("按当下气氛按需选用以下切口类型，不必凑齐"));
   assert.ok(tickP.systemPrompt.includes("环境喘息"));
   assert.ok(tickP.systemPrompt.includes("舞台摆盘"));
@@ -13902,6 +13943,8 @@ test("Landing Pipeline & World Gravity: split plot(6)/trace(1) caps never evict 
   assert.ok(tickP.systemPrompt.includes("高弹性隐患"));
   assert.ok(tickP.systemPrompt.includes("轻刷记忆"));
   assert.ok(syncP.systemPrompt.includes("单轮氛围/环境喘息"));
+  assert.ok(syncP.systemPrompt.includes("当前阶段戏眼已自然落定"));
+  assert.ok(syncP.userPrompt.includes("spark(台前切口)"));
   assert.ok(initP.systemPrompt.length <= 4500);
   assert.ok(tickP.systemPrompt.length <= 4500);
 });
