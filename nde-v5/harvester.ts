@@ -6,7 +6,7 @@ import type {
   HarvestedTurn,
   WorldbookEntryLike,
 } from "./types";
-import { stripResidualEjsTags } from "./ejs-controller";
+import { computeTextBigramSimilarity, stripResidualEjsTags } from "./ejs-controller";
 
 export type { DetectedChatTag, HarvestBudgetAllocation, WorldbookEntryLike };
 
@@ -331,6 +331,14 @@ export function extractGameProse(mes: string, opts: ProseExtractOptions = {}): s
     t = t.replace(blockRe, "");
   }
 
+  // Strip figure/picture/svg media containers, Markdown images (including huge inline base64),
+  // and stray data:image URIs BEFORE fallback head/tail truncation so base64 payloads never leak into prompts
+  // or corrupt timeline-rewrite similarity fingerprints.
+  t = t
+    .replace(/<(figure|picture|svg)\b[^>]*>[\s\S]*?<\/\1>/gi, "")
+    .replace(/!\[[^\]]*\]\((?:data:image\/[^)]+|[^)\n]*)\)/gi, "")
+    .replace(/data:image\/[^\s"'<>)]+/gi, "");
+
   // Strip fenced markup/data code blocks (common for HTML status cards, JSON/YAML state blocks)
   t = t.replace(/```(?:html|css|json|yaml|yml|xml|status|hud)\b[\s\S]*?```/gi, "");
 
@@ -350,7 +358,74 @@ export function extractGameProse(mes: string, opts: ProseExtractOptions = {}): s
 
   if (cleaned) return cleaned;
   // Safety fallback if entire reply lived inside a styled wrapper
-  return raw.replace(/<[^>]+>/g, " ").replace(/\s{2,}/g, " ").trim();
+  return raw
+    .replace(/<(figure|picture|svg)\b[^>]*>[\s\S]*?<\/\1>/gi, " ")
+    .replace(/!\[[^\]]*\]\((?:data:image\/[^)]+|[^)\n]*)\)/gi, " ")
+    .replace(/data:image\/[^\s"'<>)]+/gi, " ")
+    .replace(/<[^>]+>/g, " ")
+    .replace(/\s{2,}/g, " ")
+    .trim();
+}
+
+export interface AssistantTurnTimelineSnapshot {
+  floor: number;
+  swipeId: number;
+  proseFingerprint: string;
+}
+
+/**
+ * Strips async post-processor artifacts (e.g. 柏宝绘 Markdown/HTML images, MVU variable blocks,
+ * residual HTML wrappers, data/http URLs) so timeline-rewrite checks compare ONLY the actual story prose.
+ */
+export function normalizeProseForTimelineGuard(proseExcerpt: string): string {
+  if (!proseExcerpt) return "";
+  return String(proseExcerpt)
+    .replace(/!\[[^\]]*\]\([^)\n]*\)/g, " ")
+    .replace(/<(figure|picture|svg|style|script)\b[^>]*>[\s\S]*?<\/\1>/gi, " ")
+    .replace(/<[^>]+>/g, " ")
+    .replace(/(?:data:image\/[^\s"'<>]+|https?:\/\/[^\s"'<>]+)/gi, " ")
+    .replace(/[\s\u3000]+/g, " ")
+    .trim();
+}
+
+export function buildAssistantTimelineSnapshot(
+  turn: Pick<HarvestedTurn, "floor" | "swipeId" | "proseExcerpt"> | null | undefined
+): AssistantTurnTimelineSnapshot | null {
+  if (!turn) return null;
+  return {
+    floor: turn.floor,
+    swipeId: turn.swipeId,
+    proseFingerprint: normalizeProseForTimelineGuard(turn.proseExcerpt),
+  };
+}
+
+/**
+ * Returns true ONLY when the active timeline genuinely rewound, swiped, or had its story prose
+ * substantially replaced (e.g. in-place Regenerate or full rewrite). Ignores rawLength/HTML/image/MVU
+ * mutations performed in-place by async post-processing plugins while Brain/Sync is in flight.
+ */
+export function hasAssistantTimelineRewritten(
+  base: AssistantTurnTimelineSnapshot | null,
+  post: AssistantTurnTimelineSnapshot | null,
+  baseFloor: number,
+  postFloor: number
+): boolean {
+  if (postFloor < baseFloor) return true;
+  if (postFloor !== baseFloor || !base || !post) return false;
+  if (post.floor !== base.floor) return true;
+  if (post.swipeId !== base.swipeId) return true;
+  const a = base.proseFingerprint;
+  const b = post.proseFingerprint;
+  if (!a || !b || a === b) return false;
+  const minLen = Math.min(a.length, b.length);
+  if (minLen < 12) {
+    return !a.includes(b) && !b.includes(a) && computeTextBigramSimilarity(a, b) < 0.5;
+  }
+  if (a.includes(b) || b.includes(a)) {
+    const ratio = minLen / Math.max(a.length, b.length);
+    if (ratio >= 0.45) return false;
+  }
+  return computeTextBigramSimilarity(a, b) < 0.55;
 }
 
 /**

@@ -52,13 +52,17 @@ import {
   splitThinkingAndBody,
 } from "./llm";
 import {
+  buildAssistantTimelineSnapshot,
   buildContextTokenBreakdown,
+  buildProseFallbackExcerpt,
   computeHarvestBudgets,
   detectChatXmlTags,
   extractGameProse,
   formatCompactTokenCount,
   formatMvuSnapshot,
   harvestContext,
+  hasAssistantTimelineRewritten,
+  normalizeProseForTimelineGuard,
   parseTagList,
   sanitizeMvuVariables,
   selectActiveWorldbookLore,
@@ -12364,6 +12368,562 @@ test("79. Edge-Case Hardening: slim-mirror latestBrainNotes recovery, group rese
     "openInlineDirectiveEditor must guard both !e.isComposing and e.keyCode !== 229 on Enter"
   );
 });
+
+test("80. Post-processor Resilience (MVU Extra Parser / 柏宝绘): prose-based timeline guard ignores HTML/image/MVU edits while still catching real swipes/regenerates, and polite ST busy-lock backoff yields cleanly & cancels on swipe", async () => {
+  // 1) Pure timeline-guard helper tests
+  const storyBody =
+    "细雨顺着青瓦滴落，沈知微将半盏温茶推过木桌，眉梢微动，目光停在门外那道模糊的油纸伞影上。";
+  const baseSnap = buildAssistantTimelineSnapshot({
+    floor: 2,
+    swipeId: 0,
+    proseExcerpt: extractGameProse(storyBody),
+  });
+
+  // 1a) MVU extra parser appends <UpdateVariable> + <status> -> rawLength changes massively, prose unchanged
+  const mvuEditedMes = `${storyBody}\n<UpdateVariable>{"stat_data":{"好感":42,"地点":"南塘茶馆"}}</UpdateVariable>\n<status>时间：申时｜天气：细雨</status>`;
+  const mvuSnap = buildAssistantTimelineSnapshot({
+    floor: 2,
+    swipeId: 0,
+    proseExcerpt: extractGameProse(mvuEditedMes),
+  });
+  assert.equal(
+    hasAssistantTimelineRewritten(baseSnap, mvuSnap, 2, 2),
+    false,
+    "MVU extra variable block edits must NOT trigger false reroll discard"
+  );
+
+  // 1b) 柏宝绘 inserts Markdown image + HTML figure at TOP and BOTTOM of message
+  const baibaoEditedMes = `![雨夜茶馆插图](https://cdn.baibao.test/img_8821.png)\n<figure class="bb-cg"><img src="data:image/png;base64,AAAA1234" /></figure>\n${storyBody}\n![尾图](https://cdn.baibao.test/end.webp)`;
+  const baibaoSnap = buildAssistantTimelineSnapshot({
+    floor: 2,
+    swipeId: 0,
+    proseExcerpt: extractGameProse(baibaoEditedMes),
+  });
+  assert.equal(normalizeProseForTimelineGuard(baibaoSnap!.proseFingerprint), normalizeProseForTimelineGuard(storyBody));
+  assert.equal(
+    hasAssistantTimelineRewritten(baseSnap, baibaoSnap, 2, 2),
+    false,
+    "柏宝绘 image/HTML injection at top or bottom must NOT trigger false reroll discard"
+  );
+
+  // 1c) Real swipe (swipeId 0 -> 1) MUST trigger discard
+  const swipedSnap = buildAssistantTimelineSnapshot({
+    floor: 2,
+    swipeId: 1,
+    proseExcerpt: extractGameProse(storyBody),
+  });
+  assert.equal(
+    hasAssistantTimelineRewritten(baseSnap, swipedSnap, 2, 2),
+    true,
+    "Real swipeId change MUST still be detected as timeline switch"
+  );
+
+  // 1d) Real floor deletion (postFloor < baseFloor) MUST trigger discard
+  assert.equal(
+    hasAssistantTimelineRewritten(baseSnap, baseSnap, 2, 1),
+    true,
+    "Floor deletion MUST still be detected"
+  );
+
+  // 1e) Real in-place Regenerate (same floor, same swipeId=0, brand-new prose) MUST trigger discard
+  const regenSnap = buildAssistantTimelineSnapshot({
+    floor: 2,
+    swipeId: 0,
+    proseExcerpt: extractGameProse(
+      "烈日炙烤着北境荒原，铁骑踏碎沙尘呼啸而来，顾将军勒马高喝，命全军结圆阵迎敌。"
+    ),
+  });
+  assert.equal(
+    hasAssistantTimelineRewritten(baseSnap, regenSnap, 2, 2),
+    true,
+    "In-place Regenerate replacing actual story prose MUST still be detected and discarded"
+  );
+
+  // 2) End-to-end Orchestrator: runBrain & runMicroSync survive in-flight MVU + 柏宝绘 mutations on chat[floor].mes,
+  //    while real in-place Regenerate during flight IS discarded!
+  const makeBrainText = (pitch: string) =>
+    [
+      "===【导演便签】===",
+      "卷名：雨夜南塘",
+      `当前主调：${pitch}`,
+      "隔离方式：时间轴隔离",
+      "===【后台底牌与后手】===",
+      "暗桩藏身掌柜后院。",
+      "===【当期台前风向与引子】===",
+      "场域气压：茶馆雨声淅沥，暗流微动",
+      "关系与分寸：试探克制，彼此留有余地",
+      "1. [就绪] 掌柜端茶时袖口闪过半枚旧印｜姿态指向：装作不经意收回袖口｜语境：落座寒暄时",
+    ].join("\n");
+
+  const chatRows: Array<Record<string, any>> = [
+    { is_user: false, mes: "开场白：初抵南塘。", swipe_id: 0 },
+    { is_user: true, mes: "我走进茶馆坐下。", swipe_id: 0 },
+    { is_user: false, mes: storyBody, swipe_id: 0 },
+  ];
+
+  let fetchMode: "brain_mvu_edit" | "sync_baibao_edit" | "brain_real_regen" = "brain_mvu_edit";
+  let syncFetchCount = 0;
+  const orch = new NdeV5Orchestrator({
+    topWindow: {} as Window,
+    getSTContext: () => ({
+      chatId: "mvu_baibao_resilience",
+      name1: "玩家",
+      name2: "沈知微",
+      chat: chatRows,
+      chatMetadata: {},
+    }),
+    fetchImpl: (async () => {
+      if (fetchMode === "brain_mvu_edit") {
+        // Simulate MVU + 柏宝绘 mutating chat[2].mes WHILE runBrain is in flight!
+        chatRows[2].mes = `![茶馆插图](https://img.test/a.png)\n${storyBody}\n<UpdateVariable>{"stat_data":{"好感":50}}</UpdateVariable>`;
+        return new Response(
+          JSON.stringify({ choices: [{ message: { content: makeBrainText("雨夜初探") } }] }),
+          { status: 200, headers: { "Content-Type": "application/json" } }
+        );
+      }
+      if (fetchMode === "sync_baibao_edit") {
+        syncFetchCount += 1;
+        // Simulate another post-processor adding an HTML image wrapper + status tag while Sync is in flight!
+        chatRows[2].mes = `<div class="baibao-card"><img src="https://img.test/b.png"/></div>\n${chatRows[2].mes}\n<status>雨势转小</status>`;
+        return new Response(
+          JSON.stringify({
+            choices: [
+              {
+                message: {
+                  content: JSON.stringify({
+                    consumed_spark_ids: [],
+                    fact_line: "二人在茶馆雨中落座试探",
+                    intensity: "calm",
+                    next_stage_mode: "play_picks",
+                    d0_pick_ids: [orch.state.macro.sparks[0]?.id || "SP_2_1"],
+                  }),
+                },
+              },
+            ],
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } }
+        );
+      }
+      // brain_real_regen: simulate real in-place Regenerate replacing the prose during Brain flight!
+      chatRows[2].mes = "烈日当空，北境烽火骤燃，铁骑破关而入，城头号角震彻四野。";
+      return new Response(
+        JSON.stringify({ choices: [{ message: { content: makeBrainText("过期旧分支") } }] }),
+        { status: 200, headers: { "Content-Type": "application/json" } }
+      );
+    }) as typeof fetch,
+  });
+  orch.apiSettings.brain.provider = "openai";
+  orch.apiSettings.brain.apiKey = "sk-test";
+  orch.apiSettings.brain.model = "gpt-test";
+  orch.apiSettings.sync.provider = "openai";
+  orch.apiSettings.sync.apiKey = "sk-test";
+  orch.apiSettings.sync.model = "gpt-mini";
+  orch.loadStateFromChat();
+
+  const brainOk = await orch.runBrain("brain_init", true);
+  assert.equal(brainOk, true, "runBrain MUST NOT discard result when MVU + 柏宝绘 edit chat[floor].mes in flight");
+  assert.equal(orch.state.macro.initialized, true);
+  assert.equal(orch.state.macro.directorPitch, "雨夜初探");
+
+  fetchMode = "sync_baibao_edit";
+  const syncOk = await orch.runMicroSync(false);
+  assert.equal(syncOk, true, "runMicroSync MUST NOT discard result when 柏宝绘/MVU edit chat[floor].mes in flight");
+  assert.equal(syncFetchCount, 1);
+
+  // Calling non-manual runMicroSync again after another rawLength-only tag edit MUST be deduplicated by normalized prose hash
+  chatRows[2].mes = `${chatRows[2].mes}\n<!-- post-render-marker-12345 -->`;
+  const dupSync = await orch.runMicroSync(false);
+  assert.equal(dupSync, false, "Normalized lastSyncedSignature must skip duplicate Sync after raw-only plugin edit");
+  assert.equal(syncFetchCount, 1);
+
+  // Real in-place Regenerate during runBrain MUST still discard stale branch output!
+  fetchMode = "brain_real_regen";
+  const regenBrainOk = await orch.runBrain("brain_tick", true);
+  assert.equal(regenBrainOk, false, "Real in-place prose Regenerate during Brain flight MUST still be discarded");
+  assert.ok(orch.statusBanner.includes("删楼或重Roll"));
+  assert.equal(orch.state.macro.directorPitch, "雨夜初探", "Stale branch pitch must not overwrite live board");
+
+  // 3) Polite ST busy-lock backoff in MESSAGE_RECEIVED (waits for MVU extra model, cancels immediately on MESSAGE_SWIPED)
+  const eventBus = new Map<string, Array<(...args: any[]) => void>>();
+  let hostBusy = true;
+  let backoffSyncRuns = 0;
+  let capturedMvuAtSync = "";
+  const busyChat: Array<Record<string, any>> = [
+    { is_user: false, mes: "开场白。", swipe_id: 0 },
+    { is_user: true, mes: "我推门入室。", swipe_id: 0 },
+    { is_user: false, mes: storyBody, swipe_id: 0, variables: [{ stat_data: { 好感: 10 } }] },
+  ];
+  const busyOrch = new NdeV5Orchestrator({
+    topWindow: {} as Window,
+    getSTContext: () => ({
+      chatId: "busy_backoff_chat",
+      name1: "玩家",
+      name2: "沈知微",
+      chat: busyChat,
+      chatMetadata: {},
+    }),
+    eventOn: (ev, fn) => {
+      const list = eventBus.get(ev) || [];
+      list.push(fn);
+      eventBus.set(ev, list);
+    },
+    eventOff: (ev, fn) => {
+      eventBus.set(ev, (eventBus.get(ev) || []).filter((f) => f !== fn));
+    },
+    tavernEvents: {
+      MESSAGE_RECEIVED: "message_received",
+      MESSAGE_SWIPED: "message_swiped",
+    },
+    isHostBusy: () => hostBusy,
+    postReceivePollIntervalMs: 30,
+    postReceiveMaxBusyWaitMs: 1500,
+    fetchImpl: (async (_url, init) => {
+      backoffSyncRuns += 1;
+      const bodyStr = String(init?.body || "");
+      capturedMvuAtSync = bodyStr;
+      return new Response(
+        JSON.stringify({
+          choices: [
+            {
+              message: {
+                content: JSON.stringify({
+                  consumed_spark_ids: [],
+                  fact_line: "推门入室",
+                  intensity: "calm",
+                  next_stage_mode: "play_picks",
+                  d0_pick_ids: [],
+                }),
+              },
+            },
+          ],
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } }
+      );
+    }) as typeof fetch,
+  });
+  busyOrch.apiSettings.sync.provider = "openai";
+  busyOrch.apiSettings.sync.apiKey = "sk-test";
+  busyOrch.apiSettings.sync.model = "gpt-mini";
+  busyOrch.loadStateFromChat();
+  busyOrch.state = mergeBrainPayload(
+    busyOrch.state,
+    { director_pitch: "初盘", backstage_vault: "底牌", sparks: [{ onstage_spark: "切口一", trigger_hint: "时" }] },
+    1,
+    true
+  ).state;
+  busyOrch.bindTavernEvents();
+
+  // Trigger MESSAGE_RECEIVED while MVU extra model is busy
+  for (const fn of eventBus.get("message_received") || []) {
+    await fn();
+  }
+  await new Promise((r) => setTimeout(r, 520));
+  assert.equal(backoffSyncRuns, 0, "Sync must wait politely while host generation lock (MVU extra model) is busy");
+  assert.ok(busyOrch.statusBanner.includes("等待完成后自动续跑"));
+
+  // MVU finishes, updates floor 2 variables, and releases busy lock -> Sync runs automatically with fresh variables!
+  busyChat[2].variables = [{ stat_data: { 好感: 99, 最新状态: "MVU已更新" } }];
+  hostBusy = false;
+  for (let i = 0; i < 20 && backoffSyncRuns === 0; i++) {
+    await new Promise((r) => setTimeout(r, 25));
+  }
+  assert.equal(backoffSyncRuns, 1, "Sync must run automatically once host busy lock releases");
+  assert.ok(capturedMvuAtSync.length > 0);
+
+  // Now verify MESSAGE_SWIPED cancels an active busy-wait backoff immediately!
+  busyChat.push({ is_user: true, mes: "下一轮", swipe_id: 0 });
+  busyChat.push({ is_user: false, mes: "第四楼的新正文内容，准备测试重Roll打断退避等待。", swipe_id: 0 });
+  hostBusy = true;
+  for (const fn of eventBus.get("message_received") || []) {
+    await fn();
+  }
+  await new Promise((r) => setTimeout(r, 500));
+  assert.equal(backoffSyncRuns, 1);
+  // User swipes while still waiting -> cancels timer!
+  for (const fn of eventBus.get("message_swiped") || []) {
+    await fn(4);
+  }
+  hostBusy = false;
+  await new Promise((r) => setTimeout(r, 120));
+  assert.equal(backoffSyncRuns, 1, "MESSAGE_SWIPED must cancel pending busy-wait backoff timer immediately");
+  busyOrch.destroy();
+});
+
+test("81. Post-Receive Backoff & Media Edge Cases: base64 Markdown image stripped before truncation, #mes_stop prefers getComputedStyle over inline style, and 16s wait guards against duplicate brain_init / setEnabled(false) / stuck wait banner", async () => {
+  // 1) Long story (>1100 chars) + huge Markdown base64 image appended at tail MUST NOT corrupt proseExcerpt or trigger false rewrite
+  const longProse = Array.from(
+    { length: 28 },
+    (_, i) =>
+      `第${i + 1}段：细雨顺着青瓦缓缓滑落，南塘茶馆内灯火摇曳，沈知微指尖轻叩瓷杯沿，听着街巷深处断续传来的更鼓与油纸伞拂过青石板的声音。`
+  ).join("\n");
+  assert.ok(longProse.length > 1400, "test prose must exceed fallback excerpt limit");
+  const baseExcerpt = buildProseFallbackExcerpt(extractGameProse(longProse), 1100);
+  const baseSnap = buildAssistantTimelineSnapshot({ floor: 2, swipeId: 0, proseExcerpt: baseExcerpt });
+
+  const hugeBase64 = "iVBORw0KGgoAAAANSUhEUgAAAAUA" + "QkFTRTY0RGF0YVBhZGRpbmc9".repeat(120);
+  const mesWithBase64Md = `${longProse}\n\n![雨夜CG插图](data:image/png;base64,${hugeBase64})`;
+  const cleanedProse = extractGameProse(mesWithBase64Md);
+  assert.ok(!cleanedProse.includes("data:image"), "extractGameProse must strip inline base64 data URI before truncation");
+  assert.ok(!cleanedProse.includes("QkFTRTY0"), "extractGameProse must strip base64 payload completely");
+  const afterExcerpt = buildProseFallbackExcerpt(cleanedProse, 1100);
+  const afterSnap = buildAssistantTimelineSnapshot({ floor: 2, swipeId: 0, proseExcerpt: afterExcerpt });
+  assert.equal(afterExcerpt, baseExcerpt, "Truncated proseExcerpt must be identical before & after Markdown base64 injection");
+  assert.equal(
+    hasAssistantTimelineRewritten(baseSnap, afterSnap, 2, 2),
+    false,
+    "Huge Markdown inline base64 image at end of long message MUST NOT trigger false rewrite"
+  );
+
+  // 2) isHostGenerationBusy must prioritize getComputedStyle over inline style="display: flex" when CSS hides #mes_stop
+  const cssHiddenStopBtn = { style: { display: "flex" } };
+  let computedStyleMock = { display: "none", visibility: "visible" };
+  const fakeWin = {
+    document: {
+      getElementById: (id: string) => (id === "mes_stop" ? cssHiddenStopBtn : null),
+    },
+    getComputedStyle: () => computedStyleMock,
+  } as unknown as Window;
+
+  const stopBus = new Map<string, Array<(...args: any[]) => void>>();
+  let stopSyncRuns = 0;
+  const stopChat: Array<Record<string, any>> = [
+    { is_user: false, mes: "开场白。", swipe_id: 0 },
+    { is_user: true, mes: "推门。", swipe_id: 0 },
+    { is_user: false, mes: "店内灯火通明，掌柜抬头望来。", swipe_id: 0 },
+  ];
+  const stopOrch = new NdeV5Orchestrator({
+    topWindow: fakeWin,
+    getSTContext: () => ({
+      chatId: "stop_btn_css_override",
+      name1: "玩家",
+      name2: "沈知微",
+      chat: stopChat,
+      chatMetadata: {},
+    }),
+    eventOn: (ev, fn) => {
+      const list = stopBus.get(ev) || [];
+      list.push(fn);
+      stopBus.set(ev, list);
+    },
+    eventOff: (ev, fn) => {
+      stopBus.set(ev, (stopBus.get(ev) || []).filter((f) => f !== fn));
+    },
+    tavernEvents: { MESSAGE_RECEIVED: "message_received" },
+    postReceivePollIntervalMs: 30,
+    postReceiveMaxBusyWaitMs: 2500,
+    fetchImpl: (async () => {
+      stopSyncRuns += 1;
+      return new Response(
+        JSON.stringify({
+          choices: [
+            {
+              message: {
+                content: JSON.stringify({
+                  consumed_spark_ids: [],
+                  fact_line: "掌柜抬头望来",
+                  intensity: "calm",
+                  next_stage_mode: "play_picks",
+                  d0_pick_ids: [],
+                }),
+              },
+            },
+          ],
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } }
+      );
+    }) as typeof fetch,
+  });
+  stopOrch.apiSettings.sync.provider = "openai";
+  stopOrch.apiSettings.sync.apiKey = "sk-test";
+  stopOrch.apiSettings.sync.model = "gpt-mini";
+  stopOrch.loadStateFromChat();
+  stopOrch.state = mergeBrainPayload(
+    stopOrch.state,
+    { director_pitch: "初盘", backstage_vault: "底牌", sparks: [{ onstage_spark: "切口", trigger_hint: "时" }] },
+    1,
+    true
+  ).state;
+  stopOrch.bindTavernEvents();
+
+  // Despite inline style.display = "flex", computedStyle.display = "none" (.displayNone !important) -> NOT busy!
+  for (const fn of stopBus.get("message_received") || []) {
+    await fn();
+  }
+  for (let i = 0; i < 30 && stopSyncRuns === 0; i++) {
+    await new Promise((r) => setTimeout(r, 30));
+  }
+  assert.equal(stopSyncRuns, 1, "CSS display:none override on #mes_stop must NOT falsely stall Sync");
+  assert.ok(!stopOrch.statusBanner.includes("等待完成后自动续跑"));
+
+  // Next floor: computedStyle.visibility = "hidden" with display = "flex" -> ALSO not busy!
+  computedStyleMock = { display: "flex", visibility: "hidden" };
+  stopChat.push({ is_user: true, mes: "落座。", swipe_id: 0 });
+  stopChat.push({ is_user: false, mes: "小二端来一壶热茶，轻声问候。", swipe_id: 0 });
+  for (const fn of stopBus.get("message_received") || []) {
+    await fn();
+  }
+  for (let i = 0; i < 30 && stopSyncRuns === 1; i++) {
+    await new Promise((r) => setTimeout(r, 30));
+  }
+  assert.equal(stopSyncRuns, 2, "CSS visibility:hidden on #mes_stop must NOT falsely stall Sync");
+  stopOrch.destroy();
+
+  // 3) 16s wait-window races:
+  //    (a) manual brain_init during wait prevents duplicate auto brain_init
+  //    (b) setEnabled(false) during wait cancels pending timer AND clears wait banner
+  //    (c) early-return in runMicroSync (duplicate sig) clears announced wait banner so it never sticks
+  const makeValidBrainText = (pitch: string) =>
+    [
+      "===【导演便签】===",
+      "卷名：南塘初夜",
+      `当前主调：${pitch}`,
+      "隔离方式：时间轴隔离",
+      "===【后台底牌与后手】===",
+      "后院藏着密信。",
+      "===【当期台前风向与引子】===",
+      "场域气压：灯影晃动",
+      "关系与分寸：试探克制",
+      "1. [就绪] 窗外忽起一阵急雨｜姿态指向：抬眼看窗｜语境：寒暄时",
+    ].join("\n");
+
+  const raceBus = new Map<string, Array<(...args: any[]) => void>>();
+  let raceHostBusy = true;
+  let raceBrainCalls = 0;
+  let raceSyncCalls = 0;
+  const raceChat: Array<Record<string, any>> = [
+    { is_user: false, mes: "开场白：初入南塘，街巷寂静无声，唯有茶馆微光摇曳。", swipe_id: 0 },
+    { is_user: true, mes: "我推门进去。", swipe_id: 0 },
+    { is_user: false, mes: "沈知微抬眸看向来客，指尖微顿，茶香袅袅升起。", swipe_id: 0 },
+  ];
+  const raceOrch = new NdeV5Orchestrator({
+    topWindow: {} as Window,
+    getSTContext: () => ({
+      chatId: "post_receive_race_chat",
+      name1: "玩家",
+      name2: "沈知微",
+      characterId: 0,
+      characters: [
+        {
+          name: "沈知微",
+          description:
+            "南塘旧城茶馆的年轻东家，表面温润克制，实则暗中替旧部联络四方耳目，擅长在细雨茶烟间以一言半语试探来客底细。",
+          personality: "冷静、含蓄、洞察人心",
+          scenario: "雨夜南塘茶馆暗流涌动，各方密探齐聚。",
+        },
+      ],
+      chat: raceChat,
+      chatMetadata: {},
+    }),
+    eventOn: (ev, fn) => {
+      const list = raceBus.get(ev) || [];
+      list.push(fn);
+      raceBus.set(ev, list);
+    },
+    eventOff: (ev, fn) => {
+      raceBus.set(ev, (raceBus.get(ev) || []).filter((f) => f !== fn));
+    },
+    tavernEvents: { MESSAGE_RECEIVED: "message_received" },
+    isHostBusy: () => raceHostBusy,
+    postReceivePollIntervalMs: 30,
+    postReceiveMaxBusyWaitMs: 2500,
+    fetchImpl: (async (_url, init) => {
+      const bodyStr = String(init?.body || "");
+      if (bodyStr.includes("幕后总编剧")) {
+        raceBrainCalls += 1;
+        return new Response(
+          JSON.stringify({ choices: [{ message: { content: makeValidBrainText(`主调${raceBrainCalls}`) } }] }),
+          { status: 200, headers: { "Content-Type": "application/json" } }
+        );
+      }
+      raceSyncCalls += 1;
+      return new Response(
+        JSON.stringify({
+          choices: [
+            {
+              message: {
+                content: JSON.stringify({
+                  consumed_spark_ids: [],
+                  fact_line: "初见试探",
+                  intensity: "calm",
+                  next_stage_mode: "play_picks",
+                  d0_pick_ids: [],
+                }),
+              },
+            },
+          ],
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } }
+      );
+    }) as typeof fetch,
+  });
+  raceOrch.apiSettings.brain.provider = "openai";
+  raceOrch.apiSettings.brain.apiKey = "sk-test";
+  raceOrch.apiSettings.brain.model = "gpt-brain";
+  raceOrch.apiSettings.sync.provider = "openai";
+  raceOrch.apiSettings.sync.apiKey = "sk-test";
+  raceOrch.apiSettings.sync.model = "gpt-sync";
+  raceOrch.loadStateFromChat();
+  raceOrch.bindTavernEvents();
+
+  // 3a) Uninitialized chat receives MESSAGE_RECEIVED while busy -> user manually runs brain_init during wait!
+  for (const fn of raceBus.get("message_received") || []) {
+    await fn();
+  }
+  await new Promise((r) => setTimeout(r, 820));
+  assert.equal(raceBrainCalls, 0);
+  assert.ok(raceOrch.statusBanner.includes("等待完成后自动续跑"));
+
+  const manualInitOk = await raceOrch.runBrain("brain_init", true);
+  assert.equal(manualInitOk, true);
+  assert.equal(raceBrainCalls, 1);
+  // Release host busy lock -> old pending init timer must have been cancelled (no 2nd brain_init!)
+  raceHostBusy = false;
+  await new Promise((r) => setTimeout(r, 150));
+  assert.equal(raceBrainCalls, 1, "Manual brain_init during wait must prevent duplicate auto brain_init");
+  // Direct non-manual brain_init on already-initialized state must also no-op
+  const dupAutoInit = await raceOrch.runBrain("brain_init", false);
+  assert.equal(dupAutoInit, false);
+  assert.equal(raceBrainCalls, 1);
+
+  // 3b) setEnabled(false) during busy-wait must cancel timer AND clear wait banner immediately
+  raceHostBusy = true;
+  for (const fn of raceBus.get("message_received") || []) {
+    await fn();
+  }
+  await new Promise((r) => setTimeout(r, 520));
+  assert.equal(raceSyncCalls, 0);
+  assert.ok(raceOrch.statusBanner.includes("等待完成后自动续跑"));
+  raceOrch.setEnabled(false);
+  assert.equal(raceOrch.statusBanner, "", "setEnabled(false) must immediately clear pending busy-wait banner");
+  raceHostBusy = false;
+  await new Promise((r) => setTimeout(r, 150));
+  assert.equal(raceSyncCalls, 0, "setEnabled(false) during wait must prevent background Sync after host unlocks");
+
+  // 3c) Early-return in runMicroSync (already-synced signature) after busy-wait must clear wait banner cleanly
+  raceOrch.setEnabled(true);
+  const firstSyncOk = await raceOrch.runMicroSync(false);
+  assert.equal(firstSyncOk, true);
+  assert.equal(raceSyncCalls, 1);
+
+  // Trigger MESSAGE_RECEIVED again on the EXACT SAME already-synced floor while host is busy
+  raceHostBusy = true;
+  for (const fn of raceBus.get("message_received") || []) {
+    await fn();
+  }
+  await new Promise((r) => setTimeout(r, 520));
+  assert.ok(raceOrch.statusBanner.includes("等待完成后自动续跑"));
+  // Release busy lock -> runMicroSync(false) hits duplicate-sig early return -> banner MUST clear!
+  raceHostBusy = false;
+  await new Promise((r) => setTimeout(r, 150));
+  assert.equal(raceSyncCalls, 1, "Duplicate signature must early-return without calling Sync API");
+  assert.equal(
+    raceOrch.statusBanner,
+    "",
+    "Wait banner MUST clear when post-wait runMicroSync hits an early-return path"
+  );
+  raceOrch.destroy();
+});
+
 
 
 

@@ -10,12 +10,17 @@ import {
 } from "./ejs-controller";
 import { harvestExternalMemory } from "./external-memory";
 import {
+  buildAssistantTimelineSnapshot,
   computeHarvestBudgets,
   detectChatXmlTags,
   harvestContext,
+  hasAssistantTimelineRewritten,
+  hashSimple,
+  normalizeProseForTimelineGuard,
   parseTagList,
   sanitizeMvuVariables,
   stripDormantVaultForWorldbookScan,
+  type AssistantTurnTimelineSnapshot,
   type DetectedChatTag,
   type RawChatMessage,
   type WorldbookEntryLike,
@@ -99,6 +104,12 @@ export interface RuntimeHost {
   getButtonEvent?: (label: string) => string;
   ejsTemplate?: HostEjsTemplateLike;
   fetchImpl?: typeof fetch;
+  /** Optional host busy-lock detector (defaults to checking ST `is_send_press` and visible `#mes_stop`). */
+  isHostBusy?: () => boolean;
+  /** Optional override for post-receive busy-wait poll interval in ms (default 600ms). */
+  postReceivePollIntervalMs?: number;
+  /** Optional override for max busy-wait duration in ms (default 16000ms). */
+  postReceiveMaxBusyWaitMs?: number;
 }
 
 export class NdeV5Orchestrator {
@@ -120,6 +131,8 @@ export class NdeV5Orchestrator {
   public measuringContext = false;
   private pendingContextRemeasure = false;
   public scanningWorldbooks = false;
+  private static readonly HOST_BUSY_WAIT_BANNER =
+    "⏳ 检测到酒馆后台生成运行中（如 MVU 额外变量），等待完成后自动续跑…";
   private swipeDebounceTimer: ReturnType<typeof setTimeout> | null = null;
   private worldbookCacheKey = "";
   private worldbookCacheEntries: WorldbookEntryLike[] = [];
@@ -173,14 +186,27 @@ export class NdeV5Orchestrator {
     this.refreshBusyKind();
   }
 
+  private clearPendingPostReceiveTimer(clearWaitBanner = false): boolean {
+    let clearedBanner = false;
+    if (this.swipeDebounceTimer) {
+      clearTimeout(this.swipeDebounceTimer);
+      this.swipeDebounceTimer = null;
+    }
+    if (clearWaitBanner && this.statusBanner === NdeV5Orchestrator.HOST_BUSY_WAIT_BANNER) {
+      this.statusBanner = "";
+      clearedBanner = true;
+    }
+    return clearedBanner;
+  }
+
   public abortTasks(
     slots: Array<"brain" | "sync" | "writers" | "test"> = ["brain", "sync", "writers", "test"],
     banner?: string
   ): boolean {
     let abortedAny = false;
+    let clearedWaitBanner = false;
     if ((slots.includes("brain") || slots.includes("sync")) && this.swipeDebounceTimer) {
-      clearTimeout(this.swipeDebounceTimer);
-      this.swipeDebounceTimer = null;
+      clearedWaitBanner = this.clearPendingPostReceiveTimer(!banner);
       abortedAny = true;
     }
     for (const slot of slots) {
@@ -203,6 +229,8 @@ export class NdeV5Orchestrator {
     this.refreshBusyKind();
     if (abortedAny && banner) {
       this.statusBanner = banner;
+      this.emit();
+    } else if (clearedWaitBanner) {
       this.emit();
     }
     return abortedAny;
@@ -1283,6 +1311,9 @@ export class NdeV5Orchestrator {
 
   public setEnabled(enabled: boolean): void {
     this.state.enabled = enabled;
+    if (!enabled) {
+      this.clearPendingPostReceiveTimer(true);
+    }
     this.persistState();
     this.syncBridgeToTavern(false);
     this.emit();
@@ -1676,6 +1707,11 @@ export class NdeV5Orchestrator {
     wakeReason = ""
   ): Promise<boolean> {
     this.ensureActiveChatSynced();
+    const clearedWaitBanner = this.clearPendingPostReceiveTimer(true);
+    if (kind === "brain_init" && !manual && this.state.macro.initialized) {
+      if (clearedWaitBanner) this.emit();
+      return false;
+    }
     if (this.activeBrainFloor !== null || this.activeControllers.has("brain")) {
       this.statusBanner = "大脑正在推演中，已跳过重复请求";
       this.emit();
@@ -1697,7 +1733,7 @@ export class NdeV5Orchestrator {
     let systemPrompt = "";
     let userPrompt = "";
     let baseFloor = 0;
-    let baseAssistantSig = "";
+    let baseAssistantSnap: AssistantTurnTimelineSnapshot | null = null;
     let earlyReturnEmit = false;
     const profile = this.apiSettings.brain;
     const directivesSigSnapshot = computeDirectivesSig(this.state.directives);
@@ -1715,9 +1751,7 @@ export class NdeV5Orchestrator {
       }
 
       baseFloor = Math.max(0, hCtx.lastFloor);
-      baseAssistantSig = hCtx.latestAssistantTurn
-        ? `F${hCtx.latestAssistantTurn.floor}::S${hCtx.latestAssistantTurn.swipeId}::L${hCtx.latestAssistantTurn.rawLength}::${hCtx.latestAssistantTurn.proseExcerpt.slice(0, 64)}`
-        : "";
+      baseAssistantSnap = buildAssistantTimelineSnapshot(hCtx.latestAssistantTurn);
       this.activeBrainFloor = baseFloor;
       this.statusBanner = kind === "brain_init" ? "🧠 正在执行开卷编排…" : "🧠 正在执行宏观重编与续脉…";
       this.emit();
@@ -1765,18 +1799,11 @@ export class NdeV5Orchestrator {
 
     // Timeline rewind / base-floor swipe race guard: if user deleted floors or swiped/rerolled the
     // base floor while the slow Brain call was in flight, discard the stale future branch output!
+    // Uses normalized prose similarity instead of rawLength so MVU extra-model / 柏宝绘 post-edits never false-trigger.
     const postCtx = await this.harvestCurrentContext(false, false);
     const postFloor = Math.max(0, postCtx.lastFloor);
-    const postAssistantSig = postCtx.latestAssistantTurn
-      ? `F${postCtx.latestAssistantTurn.floor}::S${postCtx.latestAssistantTurn.swipeId}::L${postCtx.latestAssistantTurn.rawLength}::${postCtx.latestAssistantTurn.proseExcerpt.slice(0, 64)}`
-      : "";
-    if (
-      postFloor < baseFloor ||
-      (postFloor === baseFloor &&
-        baseAssistantSig &&
-        postAssistantSig &&
-        postAssistantSig !== baseAssistantSig)
-    ) {
+    const postAssistantSnap = buildAssistantTimelineSnapshot(postCtx.latestAssistantTurn);
+    if (hasAssistantTimelineRewritten(baseAssistantSnap, postAssistantSnap, baseFloor, postFloor)) {
       this.statusBanner =
         "🛡️ 推演期间检测到删楼或重Roll切换了时间线，已自动丢弃旧分支推演结果";
       this.persistState();
@@ -1896,9 +1923,7 @@ export class NdeV5Orchestrator {
     const startBindingKey = this.state.chatBindingKey;
     const hCtx = await this.harvestCurrentContext(false);
     const floor = Math.max(0, hCtx.lastFloor);
-    const baseAssistantSig = hCtx.latestAssistantTurn
-      ? `F${hCtx.latestAssistantTurn.floor}::S${hCtx.latestAssistantTurn.swipeId}::L${hCtx.latestAssistantTurn.rawLength}::${hCtx.latestAssistantTurn.proseExcerpt.slice(0, 64)}`
-      : "";
+    const baseAssistantSnap = buildAssistantTimelineSnapshot(hCtx.latestAssistantTurn);
     const fallbackMacro = JSON.parse(
       JSON.stringify(this.state.macro)
     ) as NdeV5State["macro"];
@@ -1932,16 +1957,10 @@ export class NdeV5Orchestrator {
     if (!ok && this.state.chatBindingKey === startBindingKey) {
       const postCtx = await this.harvestCurrentContext(false, false);
       const postFloor = Math.max(0, postCtx.lastFloor);
-      const postAssistantSig = postCtx.latestAssistantTurn
-        ? `F${postCtx.latestAssistantTurn.floor}::S${postCtx.latestAssistantTurn.swipeId}::L${postCtx.latestAssistantTurn.rawLength}::${postCtx.latestAssistantTurn.proseExcerpt.slice(0, 64)}`
-        : "";
+      const postAssistantSnap = buildAssistantTimelineSnapshot(postCtx.latestAssistantTurn);
       const timelineChanged =
-        postFloor < floor ||
         this.state.macro.lastBrainFloor > floor ||
-        (postFloor === floor &&
-          Boolean(baseAssistantSig) &&
-          Boolean(postAssistantSig) &&
-          postAssistantSig !== baseAssistantSig);
+        hasAssistantTimelineRewritten(baseAssistantSnap, postAssistantSnap, floor, postFloor);
       if (timelineChanged) {
         // Timeline deleted/swiped during rejected replan: keep the rolled-back branch intact, never overwrite with stale floor snapshot
         this.emit();
@@ -1964,9 +1983,12 @@ export class NdeV5Orchestrator {
 
   public async runMicroSync(manual = false): Promise<boolean> {
     this.ensureActiveChatSynced();
+    const clearedWaitBanner = this.clearPendingPostReceiveTimer(true);
     if (!this.state.macro.initialized) {
       if (manual) {
         this.statusBanner = "尚未开卷解码，请先执行开卷解码";
+        this.emit();
+      } else if (clearedWaitBanner) {
         this.emit();
       }
       return false;
@@ -1978,7 +2000,7 @@ export class NdeV5Orchestrator {
     let latest: NonNullable<HarvestedContext["latestAssistantTurn"]>;
     let sig = "";
     let baseFloor = 0;
-    let baseAssistantSig = "";
+    let baseAssistantSnap: AssistantTurnTimelineSnapshot | null = null;
     let isNewAssistantFloor = false;
     let hasNewWb = false;
     let stagedShownIds: string[] = [];
@@ -1993,7 +2015,7 @@ export class NdeV5Orchestrator {
     let userPrompt = "";
     const profile = this.apiSettings.sync;
     let res: Awaited<ReturnType<typeof callLlmApi>>;
-    let earlyReturnEmit = false;
+    let earlyReturnEmit = clearedWaitBanner;
 
     try {
       // Sync only inspects recent prose + onstage sparks; skip external memory bridge for zero per-turn overhead
@@ -2006,7 +2028,8 @@ export class NdeV5Orchestrator {
       if (!hCtx.latestAssistantTurn) return false;
       latest = hCtx.latestAssistantTurn;
 
-      sig = `${hCtx.chatBindingKey}::F${latest.floor}::S${latest.swipeId}::L${latest.rawLength}`;
+      const proseHash = hashSimple(normalizeProseForTimelineGuard(latest.proseExcerpt));
+      sig = `${hCtx.chatBindingKey}::F${latest.floor}::S${latest.swipeId}::H${proseHash}`;
       if (!manual && sig === this.lastSyncedSignature) {
         return false;
       }
@@ -2080,7 +2103,7 @@ export class NdeV5Orchestrator {
       };
 
       baseFloor = latest.floor;
-      baseAssistantSig = `F${latest.floor}::S${latest.swipeId}::L${latest.rawLength}::${latest.proseExcerpt.slice(0, 64)}`;
+      baseAssistantSnap = buildAssistantTimelineSnapshot(latest);
       this.statusBanner = "⚡ 正在快速核销本轮事实与火种…";
       this.emit();
 
@@ -2115,18 +2138,11 @@ export class NdeV5Orchestrator {
 
     // Timeline rewind / base-floor swipe race guard: if user deleted floors or swiped/rerolled
     // while Sync was in flight, discard stale sync output instead of overwriting rolled-back state!
+    // Uses normalized prose similarity instead of rawLength so MVU extra-model / 柏宝绘 post-edits never false-trigger.
     const postCtx = await this.harvestCurrentContext(false, false);
     const postFloor = Math.max(0, postCtx.lastFloor);
-    const postAssistantSig = postCtx.latestAssistantTurn
-      ? `F${postCtx.latestAssistantTurn.floor}::S${postCtx.latestAssistantTurn.swipeId}::L${postCtx.latestAssistantTurn.rawLength}::${postCtx.latestAssistantTurn.proseExcerpt.slice(0, 64)}`
-      : "";
-    if (
-      postFloor < baseFloor ||
-      (postFloor === baseFloor &&
-        baseAssistantSig &&
-        postAssistantSig &&
-        postAssistantSig !== baseAssistantSig)
-    ) {
+    const postAssistantSnap = buildAssistantTimelineSnapshot(postCtx.latestAssistantTurn);
+    if (hasAssistantTimelineRewritten(baseAssistantSnap, postAssistantSnap, baseFloor, postFloor)) {
       this.statusBanner = "🛡️ 核销期间检测到删楼或重Roll切换了时间线，已自动丢弃旧分支结果";
       this.persistState();
       this.syncBridgeToTavern(postCtx.hasExplicitDirectorNote);
@@ -2599,6 +2615,87 @@ export class NdeV5Orchestrator {
     this.boundEvents.push({ event, fn: guarded });
   }
 
+  private isHostGenerationBusy(): boolean {
+    if (typeof this.host.isHostBusy === "function") {
+      try {
+        if (this.host.isHostBusy()) return true;
+      } catch {
+        // ignore
+      }
+    }
+    const win = this.host.topWindow as (Window & Record<string, any>) | undefined;
+    if (win && win.is_send_press === true) return true;
+    const ctx = this.host.getSTContext?.();
+    if (ctx && ctx.is_send_press === true) return true;
+    try {
+      const doc = win?.document;
+      const stopBtn = doc?.getElementById?.("mes_stop") as HTMLElement | null;
+      if (stopBtn) {
+        // Prefer computed style when available: it already accounts for inline styles AND CSS overrides
+        // like `.displayNone { display: none !important }` or `visibility: hidden`.
+        if (typeof win?.getComputedStyle === "function") {
+          const cs = win.getComputedStyle(stopBtn);
+          if (cs && cs.display) {
+            return cs.display !== "none" && cs.visibility !== "hidden";
+          }
+        }
+        const inlineDisplay = stopBtn.style?.display;
+        if (inlineDisplay && inlineDisplay !== "none") return true;
+      }
+    } catch {
+      // ignore
+    }
+    return false;
+  }
+
+  /**
+   * Schedules post-MESSAGE_RECEIVED background Brain/Sync while politely waiting for
+   * SillyTavern's generation lock to clear (e.g. MVU extra-model variable parsing),
+   * avoiding `st_fallback` lock collisions and letting NDE read fresh MVU variables.
+   * Reuses `swipeDebounceTimer` so Swipe/Regenerate/Delete/Stop/setEnabled(false) cancels it immediately.
+   */
+  private schedulePostReceiveTask(
+    initialDelayMs: number,
+    task: () => void | Promise<unknown>
+  ): void {
+    this.clearPendingPostReceiveTimer(false);
+    const maxBusyWaitMs = Math.max(0, this.host.postReceiveMaxBusyWaitMs ?? 16_000);
+    const pollIntervalMs = Math.max(20, this.host.postReceivePollIntervalMs ?? 600);
+    const scheduledAt = Date.now();
+    let announcedWait = false;
+    const attempt = async () => {
+      this.swipeDebounceTimer = null;
+      if (this.disposed) return;
+      const waitedMs = Date.now() - scheduledAt;
+      if (this.isHostGenerationBusy() && waitedMs < initialDelayMs + maxBusyWaitMs) {
+        if (!announcedWait) {
+          announcedWait = true;
+          this.statusBanner = NdeV5Orchestrator.HOST_BUSY_WAIT_BANNER;
+          this.emit();
+        }
+        this.swipeDebounceTimer = setTimeout(() => {
+          void attempt();
+        }, pollIntervalMs);
+        return;
+      }
+      try {
+        await task();
+      } finally {
+        if (
+          announcedWait &&
+          !this.disposed &&
+          this.statusBanner === NdeV5Orchestrator.HOST_BUSY_WAIT_BANNER
+        ) {
+          this.statusBanner = "";
+          this.emit();
+        }
+      }
+    };
+    this.swipeDebounceTimer = setTimeout(() => {
+      void attempt();
+    }, initialDelayMs);
+  }
+
   public bindTavernEvents(): void {
     const tEv = this.host.tavernEvents || {};
     if (!this.host.eventOn) return;
@@ -2693,11 +2790,10 @@ export class NdeV5Orchestrator {
         );
         if (wake.shouldWake && wake.kind === "brain_init") {
           const initDelayMs = this.apiSettings.brain.provider === "st_fallback" ? 1200 : 750;
-          if (this.swipeDebounceTimer) clearTimeout(this.swipeDebounceTimer);
-          this.swipeDebounceTimer = setTimeout(() => {
-            if (this.disposed) return;
-            void this.runBrain("brain_init", false);
-          }, initDelayMs);
+          this.schedulePostReceiveTask(initDelayMs, async () => {
+            if (!this.state.enabled || this.state.macro.initialized) return;
+            await this.runBrain("brain_init", false);
+          });
         } else if (wake.reason) {
           this.statusBanner = wake.reason;
           this.emit();
@@ -2705,13 +2801,12 @@ export class NdeV5Orchestrator {
         return;
       }
 
-      // Non-blocking post-turn sync (debounced to let ST release generation lock / settle DOM)
+      // Non-blocking post-turn sync (debounced + polite wait if MVU extra model holds ST generation lock)
       const syncDelayMs = this.apiSettings.sync.provider === "st_fallback" ? 1100 : 450;
-      if (this.swipeDebounceTimer) clearTimeout(this.swipeDebounceTimer);
-      this.swipeDebounceTimer = setTimeout(() => {
-        if (this.disposed) return;
-        void this.runMicroSync(false);
-      }, syncDelayMs);
+      this.schedulePostReceiveTask(syncDelayMs, async () => {
+        if (!this.state.enabled) return;
+        await this.runMicroSync(false);
+      });
     });
 
     this.registerEvent(tEv.MESSAGE_SWIPED || "message_swiped", async (msgIdx: unknown) => {
