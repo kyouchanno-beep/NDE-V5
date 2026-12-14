@@ -63,6 +63,7 @@ export function createDefaultApiSettings(): ApiSettings {
     injectRole: "system",
     customProseTags: "",
     customStripTags: "",
+    ignoredWorldbooks: [],
     externalMemoryBridge: true,
   };
 }
@@ -312,6 +313,10 @@ function gcCheckpointVaults(state: NdeV5State): void {
 export function buildSlimBackupState(state: NdeV5State): NdeV5State {
   return clonePlain({
     ...state,
+    macro: {
+      ...state.macro,
+      latestBrainNotes: "",
+    },
     checkpoints: [],
     cpVaults: {},
     debugLogs: [],
@@ -319,37 +324,79 @@ export function buildSlimBackupState(state: NdeV5State): NdeV5State {
 }
 
 /**
- * Selects the freshest valid state across SillyTavern's 3 persistence layers:
+ * Returns true when `candidateKey` is a recognized legacy key format for `targetBindingKey`:
+ * - Explicitly listed in `legacyBindingKeys` (e.g. solo `${chatId}::${hash(name2)}` -> avatar key)
+ * - Legacy group-chat key `${chatId}::${hash(anySpeakerName2)}` migrating to `group:${groupId}::${chatId}`
+ */
+export function isCompatibleLegacyBindingKey(
+  candidateKey: unknown,
+  targetBindingKey: string,
+  legacyBindingKeys?: string[]
+): boolean {
+  const cand = typeof candidateKey === "string" ? candidateKey.trim() : "";
+  if (!cand || cand === targetBindingKey) return false;
+  if (Array.isArray(legacyBindingKeys) && legacyBindingKeys.includes(cand)) {
+    return true;
+  }
+  if (targetBindingKey.startsWith("group:")) {
+    const sepIdx = targetBindingKey.indexOf("::");
+    const targetChatId = sepIdx >= 0 ? targetBindingKey.slice(sepIdx + 2).trim() : "";
+    if (targetChatId && !cand.startsWith("group:") && cand.startsWith(`${targetChatId}::`)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Returns true when `candidateKey` matches `targetBindingKey` directly, is blank/untagged,
+ * or is a compatible legacy key format for seamless migration.
+ */
+export function matchesBindingKeyOrLegacy(
+  candidateKey: unknown,
+  targetBindingKey: string,
+  legacyBindingKeys?: string[]
+): boolean {
+  const cand = typeof candidateKey === "string" ? candidateKey.trim() : "";
+  if (!cand) return true;
+  return (
+    cand === targetBindingKey ||
+    isCompatibleLegacyBindingKey(cand, targetBindingKey, legacyBindingKeys)
+  );
+}
+
+/**
+ * Selects the freshest valid state across SillyTavern's persistence layers:
  * 1) `chatMetadata` (`data/chats/*.jsonl`) — primary authoritative source (with checkpoints & logs)
- * 2) `extensionSettings` (`data/settings.json`) — server-side slim backup
- * 3) `localStorage` — local browser slim cache
- * Strictly matches exact `bindingKey` for backup layers so branches never pull another chat's state.
+ * 2) `extensionSettings` (`data/settings.json`) — legacy server-side slim backup
+ * 3) `localStorage` — local browser single-slot slim cache
+ * Strictly matches exact `bindingKey` (or compatible legacy key formats for smooth key migration)
+ * so branches never pull another chat's state, and arbitrates purely by `updatedAt` timestamp so an
+ * explicitly reset/emptied chatMetadata is never resurrected by an older backup.
  */
 export function selectBestLoadedStateCandidate(params: {
   metaCand: Partial<NdeV5State> | null | undefined;
   extCand: Partial<NdeV5State> | null | undefined;
   localCand: Partial<NdeV5State> | null | undefined;
   bindingKey: string;
+  legacyBindingKeys?: string[];
 }): Partial<NdeV5State> | null {
-  const { metaCand, extCand, localCand, bindingKey } = params;
+  const { metaCand, extCand, localCand, bindingKey, legacyBindingKeys } = params;
   const isValid = (c: unknown): c is Partial<NdeV5State> =>
     Boolean(c && typeof c === "object" && (c as Partial<NdeV5State>).version === "5.0");
 
+  const matchesAcceptedKey = (candKey: unknown): boolean =>
+    matchesBindingKeyOrLegacy(candKey, bindingKey, legacyBindingKeys);
+
   const validMeta = isValid(metaCand) ? metaCand : null;
   const validExt =
-    isValid(extCand) && (!extCand.chatBindingKey || extCand.chatBindingKey === bindingKey)
-      ? extCand
-      : null;
+    isValid(extCand) && matchesAcceptedKey(extCand.chatBindingKey) ? extCand : null;
   const validLocal =
-    isValid(localCand) && (!localCand.chatBindingKey || localCand.chatBindingKey === bindingKey)
-      ? localCand
-      : null;
+    isValid(localCand) && matchesAcceptedKey(localCand.chatBindingKey) ? localCand : null;
 
   // If metaCand belongs to a DIFFERENT chatBindingKey (a freshly forked branch), prefer
   // exact-key backup only if it exists; otherwise return metaCand so reconcileLoadedChatState runs branch isolation!
-  const metaMatchesKey = Boolean(
-    validMeta && (!validMeta.chatBindingKey || validMeta.chatBindingKey === bindingKey)
-  );
+  const metaMatchesKey = Boolean(validMeta && matchesAcceptedKey(validMeta.chatBindingKey));
   if (validMeta && !metaMatchesKey) {
     if (validExt || validLocal) {
       const backups = [validExt, validLocal].filter((x): x is Partial<NdeV5State> => Boolean(x));
@@ -370,18 +417,10 @@ export function selectBestLoadedStateCandidate(params: {
   );
   if (sameChatCands.length === 0) return null;
 
-  // Rank by: initialized/has-data first, then newest updatedAt, then metaCand tie-breaker (has full checkpoints/logs)
-  const hasData = (c: Partial<NdeV5State>) =>
-    Boolean(
-      c.macro?.initialized ||
-        (Array.isArray(c.directives) && c.directives.length > 0) ||
-        (Array.isArray(c.writersRoom) && c.writersRoom.length > 0)
-    );
-
+  // Pure timestamp arbitration (`updatedAt` desc), with `validMeta` tie-breaker (has full checkpoints/logs/notes).
+  // Untouched defaults have `updatedAt === 0`, so any real persisted backup still beats an uninitialized default,
+  // while an explicit reset/clear (`updatedAt = Date.now()`) cleanly beats older backups without resurrection.
   sameChatCands.sort((a, b) => {
-    const aHas = hasData(a) ? 1 : 0;
-    const bHas = hasData(b) ? 1 : 0;
-    if (aHas !== bHas) return bHas - aHas;
     const diff = Number(b.updatedAt || 0) - Number(a.updatedAt || 0);
     if (diff !== 0) return diff;
     return (a === validMeta ? -1 : 0) - (b === validMeta ? -1 : 0);
@@ -398,6 +437,16 @@ export function selectBestLoadedStateCandidate(params: {
     }
     if ((!winner.debugLogs || winner.debugLogs.length === 0) && Array.isArray(validMeta.debugLogs)) {
       winner.debugLogs = clonePlain(validMeta.debugLogs);
+    }
+    if (
+      winner.macro &&
+      !winner.macro.latestBrainNotes &&
+      !winner.macro.pendingRejectedReplan &&
+      validMeta.macro?.latestBrainNotes &&
+      winner.macro.lastBrainFloor === validMeta.macro.lastBrainFloor &&
+      winner.macro.directorPitch === validMeta.macro.directorPitch
+    ) {
+      winner.macro.latestBrainNotes = validMeta.macro.latestBrainNotes;
     }
   }
   return winner;
@@ -457,9 +506,11 @@ export function applySyncResult(
   state: NdeV5State,
   sync: SyncCheckResult,
   floor: number,
-  swipeId = 0
+  swipeId = 0,
+  cooldownTurns = 5
 ): { state: NdeV5State; retiredColdIds: string[] } {
   const next = clonePlain(state);
+  const effectiveCooldown = Math.max(2, Math.min(20, Math.round(cooldownTurns || 5)));
   const isSameFloorRerun = floor >= 0 && floor === state.micro.lastSyncedFloor;
   const consumedSet = new Set(sync.consumed_spark_ids || sync.consumed_ids || []);
   const expiredSet = new Set(sync.expired_spark_ids || sync.expired_ids || []);
@@ -627,19 +678,28 @@ export function applySyncResult(
 
   const validPickIds: string[] = [];
   let suppressedTraceOnlyPick = false;
+  let pickedPlotCount = 0;
+  let pickedTraceCount = 0;
   for (const id of rawPickList) {
     const candidate = next.macro.sparks.find(
       (sp) => sp.id === id && sp.status === "available" && !sp.blockedLeak
     );
     if (!candidate || validPickIds.includes(id)) continue;
-    if (
-      candidate.sourceType === "trace" &&
-      ((candidate.shownCount || 0) >= 2 ||
+    if (candidate.sourceType === "trace") {
+      if (
+        (candidate.shownCount || 0) >= 2 ||
         candidate.lastShownFloor === floor ||
-        traceInLandedCooldown)
-    ) {
-      suppressedTraceOnlyPick = true;
-      continue;
+        traceInLandedCooldown
+      ) {
+        suppressedTraceOnlyPick = true;
+        continue;
+      }
+      if (pickedTraceCount >= 1) continue;
+      pickedTraceCount += 1;
+    } else {
+      // Unify single-turn @D0 contract across Brain/Sync/Firewall: at most 1 plot spark (+ optional 1 trace)
+      if (pickedPlotCount >= 1) continue;
+      pickedPlotCount += 1;
     }
     validPickIds.push(id);
   }
@@ -649,13 +709,14 @@ export function applySyncResult(
   );
   const rawMode = typeof sync.next_stage_mode === "string" ? sync.next_stage_mode.trim() : "";
   const briefText = typeof sync.brief_for_brain === "string" ? sync.brief_for_brain.trim() : "";
-  const isHardReplanBrief =
-    rawMode === "replan_now" &&
-    /(?:复读|死循环|原地|车轱辘|打转|掀桌|彻底脱节|完全脱节|大转折|重大转折|换舞台|翻篇)/.test(briefText);
-  let stageMode: "play_picks" | "climax_blank" | "replan_now" | "auto_fallback" | "" =
-    rawMode === "play_picks" || rawMode === "climax_blank" || rawMode === "replan_now"
+  const isUrgentReplan =
+    rawMode === "replan_urgent" || (!rawMode && sync.wake_brain === "urgent");
+  let stageMode: "play_picks" | "climax_blank" | "replan_now" | "" =
+    rawMode === "play_picks" || rawMode === "climax_blank"
       ? rawMode
-      : "";
+      : rawMode === "replan_now" || rawMode === "replan_urgent"
+        ? "replan_now"
+        : "";
 
   if (!stageMode) {
     if (sync.wake_brain === "urgent" || sync.wake_brain === "soft" || sync.wake_brain === true) {
@@ -667,38 +728,23 @@ export function applySyncResult(
     }
   }
 
-  // Only fall back from replan_now to play_picks when Sync selected a real non-trace plot spark
-  // and did not signal a scene shift.
+  // Only fall back from soft replan_now to play_picks when Sync selected a real non-trace plot spark
+  // and did not signal a scene shift or explicit urgent replan.
   const hasNonTracePick = validPickIds.some((id) => {
     const sp = next.macro.sparks.find((s) => s.id === id);
     return Boolean(sp && sp.sourceType !== "trace");
   });
-  if (stageMode === "replan_now" && hasNonTracePick && !sync.scene_shifted) {
+  if (stageMode === "replan_now" && !isUrgentReplan && hasNonTracePick && !sync.scene_shifted) {
     stageMode = "play_picks";
   }
 
-  if (
-    stageMode === "replan_now" &&
-    !isHardReplanBrief &&
-    next.micro.turnsSinceBrain <= 1 &&
-    !sync.scene_shifted &&
-    remainingPlotSparks.length > 0
-  ) {
-    if (level === "peak") {
-      stageMode = "climax_blank";
-    } else {
-      stageMode = "play_picks";
-      for (const sp of remainingPlotSparks.slice(0, 1)) {
-        if (!validPickIds.includes(sp.id)) validPickIds.push(sp.id);
-      }
-    }
-  }
-
+  // When play_picks yields zero valid IDs (e.g. only a cooled-down trace or stale ID was chosen),
+  // directly pick 1 eligible plot spark into `pick` mode instead of emitting a silent 0-card `auto` turn.
   if (stageMode === "play_picks" && validPickIds.length === 0) {
     if (level === "peak") {
       stageMode = "climax_blank";
     } else if (remainingPlotSparks.length > 0 && (suppressedTraceOnlyPick || !sync.scene_shifted)) {
-      stageMode = "auto_fallback";
+      validPickIds.push(remainingPlotSparks[0].id);
     } else {
       stageMode = "replan_now";
     }
@@ -712,18 +758,47 @@ export function applySyncResult(
     )
       .trim()
       .slice(0, 140);
-    next.micro.lastPartnerWakeDecision = "urgent";
-    next.micro.lastPartnerWakeReason = wakeReasonText;
-    next.micro.staleOnstageDirection = true;
-    if (sync.scene_shifted === true || isHardReplanBrief) {
-      next.micro.pendingTopologyChange = true;
-      next.micro.topologyChangeReason = wakeReasonText;
-      next.micro.topologyDriftFloor = floor;
-      next.micro.topologyDriftReason = wakeReasonText;
+    const softHeldByCooldown =
+      !isUrgentReplan &&
+      !sync.scene_shifted &&
+      next.micro.turnsSinceBrain < effectiveCooldown &&
+      remainingPlotSparks.length > 0;
+
+    if (softHeldByCooldown) {
+      if (level === "peak") {
+        // Climax turn inside cooldown: yield the stage cleanly without dropping an interruptive spark
+        next.micro.lastPartnerWakeDecision = "no";
+        next.micro.lastPartnerWakeReason = "";
+        next.micro.pendingTopologyChange = false;
+        next.micro.topologyChangeReason = "";
+        next.micro.nextD0PickIds = [];
+        next.micro.nextD0PickId = "";
+        next.micro.nextD0Action = "keep_blank";
+      } else {
+        // Soft replan inside cooldown with ammo remaining: record "soft" (deferred until cooldown elapses
+        // or ammo empties) and stage 1 remaining plot spark so the next turn never goes blank prematurely.
+        next.micro.lastPartnerWakeDecision = "soft";
+        next.micro.lastPartnerWakeReason = wakeReasonText;
+        next.micro.pendingTopologyChange = false;
+        next.micro.topologyChangeReason = "";
+        next.micro.nextD0PickIds = [remainingPlotSparks[0].id];
+        next.micro.nextD0PickId = remainingPlotSparks[0].id;
+        next.micro.nextD0Action = "pick";
+      }
+    } else {
+      next.micro.lastPartnerWakeDecision = isUrgentReplan ? "urgent" : "soft";
+      next.micro.lastPartnerWakeReason = wakeReasonText;
+      next.micro.staleOnstageDirection = true;
+      if (sync.scene_shifted === true || isUrgentReplan) {
+        next.micro.pendingTopologyChange = true;
+        next.micro.topologyChangeReason = wakeReasonText;
+        next.micro.topologyDriftFloor = floor;
+        next.micro.topologyDriftReason = wakeReasonText;
+      }
+      next.micro.nextD0PickIds = [];
+      next.micro.nextD0PickId = "";
+      next.micro.nextD0Action = "keep_blank";
     }
-    next.micro.nextD0PickIds = [];
-    next.micro.nextD0PickId = "";
-    next.micro.nextD0Action = "keep_blank";
   } else if (stageMode === "climax_blank") {
     next.micro.lastPartnerWakeDecision = "no";
     next.micro.lastPartnerWakeReason = "";
@@ -732,20 +807,12 @@ export function applySyncResult(
     next.micro.nextD0PickIds = [];
     next.micro.nextD0PickId = "";
     next.micro.nextD0Action = "keep_blank";
-  } else if (stageMode === "auto_fallback") {
-    next.micro.lastPartnerWakeDecision = "no";
-    next.micro.lastPartnerWakeReason = "";
-    next.micro.pendingTopologyChange = false;
-    next.micro.topologyChangeReason = "";
-    next.micro.nextD0PickIds = [];
-    next.micro.nextD0PickId = "";
-    next.micro.nextD0Action = "auto";
   } else {
     next.micro.lastPartnerWakeDecision = "no";
     next.micro.lastPartnerWakeReason = "";
     next.micro.pendingTopologyChange = false;
     next.micro.topologyChangeReason = "";
-    next.micro.nextD0PickIds = validPickIds.slice(0, 3);
+    next.micro.nextD0PickIds = validPickIds.slice(0, 2);
     next.micro.nextD0PickId = next.micro.nextD0PickIds[0] || "";
     next.micro.nextD0Action = "pick";
   }
@@ -1351,7 +1418,9 @@ export function reconcileLoadedChatState(
   bindingKey: string,
   currentLastFloor: number,
   preferredSwipeId?: number,
-  preferredSwipeFloor?: number
+  preferredSwipeFloor?: number,
+  legacyBindingKeys?: string[],
+  options?: { preserveSameChatPrefixWhenNoAvatar?: boolean }
 ): ReconcileLoadedResult {
   const def = createDefaultState(bindingKey);
   if (!raw || typeof raw !== "object" || raw.version !== "5.0") {
@@ -1368,7 +1437,32 @@ export function reconcileLoadedChatState(
   const isRealChat = Boolean(bindingKey && !bindingKey.startsWith("default_chat::"));
   const expectedSessionId = isRealChat ? deriveChatSessionId(bindingKey) : def.chatSessionId;
   const rawSessionId = typeof raw.chatSessionId === "string" ? raw.chatSessionId.trim() : "";
-  const branchDetected = Boolean(rawBinding && rawBinding !== bindingKey);
+  const isLegacyKeyMigration = isCompatibleLegacyBindingKey(
+    rawBinding,
+    bindingKey,
+    legacyBindingKeys
+  );
+  // Transient 1v1 fallback guard: if host characters/avatar context wasn't ready yet,
+  // `bindingKey` temporarily degrades to `${chatId}::${hash(charName)}`. Never treat an
+  // existing avatar-anchored key with the same `${chatId}::` prefix inside chatMetadata as a
+  // branch fork (which would wipe writersRoom/debugLogs/usage and downgrade the saved key).
+  const targetSepIdx = bindingKey.indexOf("::");
+  const targetChatPrefix =
+    !bindingKey.startsWith("group:") && targetSepIdx > 0
+      ? bindingKey.slice(0, targetSepIdx + 2)
+      : "";
+  const isTransientNoAvatarMatch = Boolean(
+    options?.preserveSameChatPrefixWhenNoAvatar &&
+      rawBinding &&
+      rawBinding !== bindingKey &&
+      !isLegacyKeyMigration &&
+      targetChatPrefix &&
+      !rawBinding.startsWith("group:") &&
+      rawBinding.startsWith(targetChatPrefix)
+  );
+  const branchDetected = Boolean(
+    rawBinding && rawBinding !== bindingKey && !isLegacyKeyMigration && !isTransientNoAvatarMatch
+  );
 
   const rawMacro = { ...def.macro, ...(raw.macro || {}) };
   if (rawMacro.arcWave && typeof rawMacro.arcWave.volumeTitle === "string") {
@@ -1465,11 +1559,15 @@ export function reconcileLoadedChatState(
     };
   }
 
-  // Same chat binding key — merge cleanly and self-heal any inherited sessionId or future-floor remnants
-  let needsPersist = !rawBinding || !rawSessionId;
-  let sessionId = rawSessionId || expectedSessionId;
-  if (isRealChat && sessionId !== expectedSessionId) {
-    sessionId = expectedSessionId;
+  // Same chat binding key (or seamless legacy migration / transient no-avatar match) — merge cleanly and self-heal
+  const effectiveBindingKey = isTransientNoAvatarMatch ? rawBinding : bindingKey;
+  const effectiveExpectedSessionId = isTransientNoAvatarMatch
+    ? deriveChatSessionId(rawBinding)
+    : expectedSessionId;
+  let needsPersist = !rawBinding || !rawSessionId || isLegacyKeyMigration;
+  let sessionId = rawSessionId || effectiveExpectedSessionId;
+  if (isRealChat && sessionId !== effectiveExpectedSessionId) {
+    sessionId = effectiveExpectedSessionId;
     needsPersist = true;
   }
 
@@ -1485,7 +1583,7 @@ export function reconcileLoadedChatState(
   let merged: NdeV5State = {
     ...def,
     ...raw,
-    chatBindingKey: bindingKey,
+    chatBindingKey: effectiveBindingKey,
     chatSessionId: sessionId,
     cpVaults: raw.cpVaults && typeof raw.cpVaults === "object" ? clonePlain(raw.cpVaults) : {},
     macro: rawMacro,
@@ -1591,18 +1689,20 @@ export function evaluateBrainWakeup(
       reason: `触发重大拓扑变化：${state.micro.topologyChangeReason || "场景/关系大转折"}`,
     };
   }
-  if (state.micro.lastPartnerWakeDecision === "urgent" || state.micro.lastPartnerWakeDecision === "soft") {
+  if (state.micro.lastPartnerWakeDecision === "urgent") {
     return {
       shouldWake: true,
       kind: "brain_tick",
-      reason: `场记请求换盒（replan_now）：${state.micro.lastPartnerWakeReason || "当前卡片盒已无合适切口或局势翻篇，唤醒总编剧换新卡"}`,
+      reason: `场记紧急硬换盒（replan_urgent）：${state.micro.lastPartnerWakeReason || "当前局面大跨度转场或陷入复读，立即唤醒总编剧改道"}`,
     };
   }
   // 2) Cooldown / fermentation lock directly tied to user-configured brainCooldownTurns (default 5)
   const cooldownTurns = Math.max(2, Math.min(20, Math.round(apiSettings.brainCooldownTurns || 5)));
   const maxLifespan = Math.max(cooldownTurns, SLOT_CAPS.BLUEPRINT_MAX_LIFESPAN);
 
-  if (state.micro.nextD0Action === "keep_blank") {
+  // Only genuine climax/immersion silence (`lastPartnerWakeDecision === "no"`) holds the stage lock;
+  // soft replan requests (`"soft"`) must pass through so empty-ammo or post-cooldown wakeups never deadlock.
+  if (state.micro.nextD0Action === "keep_blank" && state.micro.lastPartnerWakeDecision === "no") {
     const latestTension =
       state.micro.tensionHistory?.[state.micro.tensionHistory.length - 1]?.level || "";
     if (state.micro.turnsSinceBrain >= maxLifespan && latestTension !== "peak") {
@@ -1640,6 +1740,13 @@ export function evaluateBrainWakeup(
   }
 
   // 3) Post-cooldown Partner & reserve triggers (only evaluated once cooldownTurns has elapsed)
+  if (state.micro.lastPartnerWakeDecision === "soft") {
+    return {
+      shouldWake: true,
+      kind: "brain_tick",
+      reason: `场记常规换盒（replan_now·已满冷静期 ${state.micro.turnsSinceBrain}/${cooldownTurns} 轮）：${state.micro.lastPartnerWakeReason || "本幕推进已熟或余卡不足，唤醒总编剧换新卡"}`,
+    };
+  }
   if (state.micro.staleOnstageDirection) {
     return {
       shouldWake: true,
@@ -1750,6 +1857,9 @@ export function buildDiagnosticReportMarkdown(params: {
       : []),
     ...(micro.externalMemorySources && micro.externalMemorySources.length > 0
       ? [`- **外部记忆只读桥接**: 已接入（${micro.externalMemorySources.join("、")}）`]
+      : []),
+    ...(Array.isArray(apiSettings.ignoredWorldbooks) && apiSettings.ignoredWorldbooks.length > 0
+      ? [`- **已按本忽略世界书（仅 NDE 后台）**: ${apiSettings.ignoredWorldbooks.join("、")}`]
       : []),
     `- **大脑模型**: \`${apiSettings.brain.provider}\` / \`${apiSettings.brain.model || "未填"}\` (proxy=${apiSettings.brain.proxyMode || "auto"}, armor=${apiSettings.brain.antiRefusalMode || "tool_armor"}, max_tokens=${apiSettings.brain.maxTokens > 0 ? apiSettings.brain.maxTokens : "不限"}, 上下文预算=${apiSettings.brainContextTokenBudget || 100000} tok)`,
     `- **核销模型**: \`${apiSettings.sync.provider}\` / \`${apiSettings.sync.model || "未填"}\` (proxy=${apiSettings.sync.proxyMode || "auto"}, armor=${apiSettings.sync.antiRefusalMode || "off"}, max_tokens=${apiSettings.sync.maxTokens > 0 ? apiSettings.sync.maxTokens : "不限"})`,

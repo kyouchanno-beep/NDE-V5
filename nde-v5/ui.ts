@@ -1467,6 +1467,21 @@ const NDE5_CSS = `
   padding-top: 6px;
   border-top: 1px solid var(--nde5-hairline);
 }
+.nde5-wb-src-tag {
+  font-size: 10px;
+  padding: 1px 4px;
+  border-radius: 4px;
+  background: var(--nde5-hover);
+  color: var(--nde5-muted);
+}
+.nde5-wb-chip-btn.is-ignored {
+  border-style: dashed;
+  opacity: 0.72;
+  color: var(--nde5-muted);
+}
+.nde5-wb-chip-btn.is-ignored .nde5-wb-name {
+  text-decoration: line-through;
+}
 .nde5-select option {
   background: var(--nde5-menu-bg);
   color: var(--nde5-ink);
@@ -3420,6 +3435,8 @@ export class NdeV5PanelUI {
   private writersDrafts = new Map<string, string>();
   private wrComposing = false;
   private pendingDeferredRender = false;
+  private activeInlineEditorCleanup: (() => void) | null = null;
+  private deferredRenderFlushCleanup: (() => void) | null = null;
 
   constructor(orch: NdeV5Orchestrator, doc: Document) {
     this.orch = orch;
@@ -3450,6 +3467,10 @@ export class NdeV5PanelUI {
 
   public destroy(): void {
     this.uiDisposed = true;
+    this.activeInlineEditorCleanup?.();
+    this.activeInlineEditorCleanup = null;
+    this.deferredRenderFlushCleanup?.();
+    this.deferredRenderFlushCleanup = null;
     this.iosFontEpoch += 1;
     if (this.iosFontTimer) {
       clearTimeout(this.iosFontTimer);
@@ -4358,6 +4379,10 @@ export class NdeV5PanelUI {
     if (!this.orch.uiConfig.panelOpen) {
       this.wrComposing = false;
       this.pendingDeferredRender = false;
+      this.activeInlineEditorCleanup?.();
+      this.activeInlineEditorCleanup = null;
+      this.deferredRenderFlushCleanup?.();
+      this.deferredRenderFlushCleanup = null;
       panel.classList.add("nde5-is-closed");
       return;
     }
@@ -4388,6 +4413,10 @@ export class NdeV5PanelUI {
       return;
     }
     this.pendingDeferredRender = false;
+    this.activeInlineEditorCleanup?.();
+    this.activeInlineEditorCleanup = null;
+    this.deferredRenderFlushCleanup?.();
+    this.deferredRenderFlushCleanup = null;
 
     panel.classList.remove("nde5-is-closed");
     this.clampPanelToViewport(false);
@@ -4419,6 +4448,14 @@ export class NdeV5PanelUI {
     const dirWasFocused = Boolean(liveDirInput && this.doc.activeElement === liveDirInput);
     const dirSelStart = dirWasFocused ? liveDirInput!.selectionStart : null;
     const dirSelEnd = dirWasFocused ? liveDirInput!.selectionEnd : null;
+    const liveRejectInput =
+      sameView && tab === "play"
+        ? (panel.querySelector("#nde5-reject-input") as HTMLInputElement | null)
+        : null;
+    const prevRejectDraft = liveRejectInput ? liveRejectInput.value : "";
+    const rejectWasFocused = Boolean(liveRejectInput && this.doc.activeElement === liveRejectInput);
+    const rejectSelStart = rejectWasFocused ? liveRejectInput!.selectionStart : null;
+    const rejectSelEnd = rejectWasFocused ? liveRejectInput!.selectionEnd : null;
     const activeEl = sameView && tab === "lab" ? (this.doc.activeElement as HTMLElement | null) : null;
     const activeSettingsInput =
       activeEl &&
@@ -4601,6 +4638,26 @@ export class NdeV5PanelUI {
             if (typeof dirSelStart === "number" && typeof dirSelEnd === "number") {
               const maxLen = nextDirInput.value.length;
               nextDirInput.setSelectionRange(Math.min(dirSelStart, maxLen), Math.min(dirSelEnd, maxLen));
+            }
+          } catch {
+            // ignore
+          }
+        }
+      }
+    }
+    if (tab === "play" && (prevRejectDraft || rejectWasFocused)) {
+      const nextRejectInput = panel.querySelector("#nde5-reject-input") as HTMLInputElement | null;
+      if (nextRejectInput) {
+        if (prevRejectDraft) nextRejectInput.value = prevRejectDraft;
+        if (rejectWasFocused) {
+          try {
+            nextRejectInput.focus({ preventScroll: true });
+            if (typeof rejectSelStart === "number" && typeof rejectSelEnd === "number") {
+              const maxLen = nextRejectInput.value.length;
+              nextRejectInput.setSelectionRange(
+                Math.min(rejectSelStart, maxLen),
+                Math.min(rejectSelEnd, maxLen)
+              );
             }
           } catch {
             // ignore
@@ -6010,6 +6067,7 @@ export class NdeV5PanelUI {
           </div>
         </div>
         ${this.renderDetectedChatTagsInspector(cfg)}
+        ${this.renderDetectedWorldbooksInspector(cfg)}
       </div>
     `;
   }
@@ -6079,6 +6137,90 @@ export class NdeV5PanelUI {
                 : ""
             }
             <button type="button" class="nde5-meter-btn" data-act="rescan-chat-tags">重扫</button>
+          </div>
+        </div>
+        ${chipsHtml}
+        ${footHtml}
+      </div>
+    `;
+  }
+
+  private renderDetectedWorldbooksInspector(cfg: ApiSettings): string {
+    const books = this.orch.getDetectedWorldbooks();
+    const ignoredList = Array.isArray(cfg.ignoredWorldbooks)
+      ? cfg.ignoredWorldbooks.map((s) => String(s || "").trim()).filter(Boolean)
+      : [];
+    const ignoredSet = new Set(ignoredList);
+    const scanning = this.orch.scanningWorldbooks;
+    const srcLabelMap: Record<string, string> = {
+      char: "主书",
+      extra: "附加",
+      chat: "聊天",
+      global: "全局",
+    };
+
+    const otherIgnored = ignoredList.filter((name) => !books.some((b) => b.name === name));
+
+    if (books.length === 0 && otherIgnored.length === 0) {
+      return `
+        <div class="nde5-tag-radar" data-wb-radar>
+          <div class="nde5-tag-radar-head">
+            <span class="nde5-tag-radar-title" style="color:var(--nde5-muted);">按本列出当前抓取的世界书（主书 / 附加 / 聊天 / 全局），可按书名排除文风/前端/工具书，不影响酒馆正文</span>
+            <button type="button" class="nde5-meter-btn" data-act="rescan-worldbooks" ${scanning ? "disabled" : ""}>${scanning ? "扫描中…" : "扫描世界书"}</button>
+          </div>
+        </div>
+      `;
+    }
+
+    const activeBooks = books.filter((b) => !ignoredSet.has(b.name));
+    const ignoredInChat = books.filter((b) => ignoredSet.has(b.name));
+    const anyUnmeasured = books.some((b) => !b.measured);
+
+    const headTextHtml =
+      books.length > 0
+        ? `当前探测到 <strong>${books.length} 本世界书</strong>（NDE 读取 ${activeBooks.length} 本${ignoredInChat.length > 0 ? ` · 已忽略 ${ignoredInChat.length} 本` : ""} · 点击书名即可排除/恢复，不影响酒馆正文）`
+        : `当前对话未绑定世界书（下方保留跨聊天全局忽略名单，点击可恢复）`;
+
+    const chipsHtml =
+      books.length > 0
+        ? `<div class="nde5-tag-radar-list">${books
+            .map((b) => {
+              const isIgnored = ignoredSet.has(b.name);
+              const srcLabel = srcLabelMap[b.source] || b.source;
+              const statsText = b.measured
+                ? `${b.enabledCount}条 · ~${formatCompactTokenCount(b.estTokens)}`
+                : "";
+              const metaHtml = isIgnored
+                ? `<span class="nde5-tag-chip-tok">已忽略${statsText ? ` · ${statsText}` : ""}</span>`
+                : statsText
+                  ? `<span class="nde5-tag-chip-tok">${statsText}</span>`
+                  : "";
+              const tooltip = `${b.name}（来源：${srcLabel}${b.measured ? `，启用 ${b.enabledCount}/${b.entryCount} 条，全量约 ~${formatCompactTokenCount(b.estTokens)} tok` : "，点击右侧扫描可估算体积"}）｜${
+                isIgnored
+                  ? "已从 NDE 后台排除，不影响酒馆正文（点击恢复抓取）"
+                  : "当前参与 NDE 后台抓取（点击排除，不影响酒馆正文）"
+              }`;
+              return `<button type="button" class="nde5-tag-chip-btn nde5-wb-chip-btn ${isIgnored ? "is-ignored" : ""}" data-toggle-ignore-wb="${escAttr(b.name)}" title="${escAttr(tooltip)}"><span class="nde5-tag-chip-ico">${isIgnored ? "×" : "✓"}</span><span class="nde5-wb-src-tag">${srcLabel}</span><span class="nde5-wb-name">${esc(b.name)}</span>${metaHtml}</button>`;
+            })
+            .join("")}</div>`
+        : "";
+
+    const footHtml =
+      otherIgnored.length > 0
+        ? `<div class="nde5-tag-radar-foot" style="display:flex;flex-wrap:wrap;align-items:center;gap:6px;"><span>跨聊天已忽略（本聊未绑定，点击恢复）：</span>${otherIgnored
+            .map(
+              (name) =>
+                `<button type="button" class="nde5-tag-chip-btn nde5-wb-chip-btn is-ignored" style="padding:2px 6px;font-size:11px;" data-toggle-ignore-wb="${escAttr(name)}" title="点击从全局忽略名单移除"><span class="nde5-tag-chip-ico">×</span><span class="nde5-wb-name">${esc(name)}</span></button>`
+            )
+            .join("")}</div>`
+        : "";
+
+    return `
+      <div class="nde5-tag-radar" data-wb-radar>
+        <div class="nde5-tag-radar-head">
+          <span class="nde5-tag-radar-title">${headTextHtml}</span>
+          <div class="nde5-tag-radar-actions">
+            <button type="button" class="nde5-meter-btn" data-act="rescan-worldbooks" ${scanning ? "disabled" : ""}>${scanning ? "扫描中…" : anyUnmeasured ? "扫描体积" : "重扫"}</button>
           </div>
         </div>
         ${chipsHtml}
@@ -6298,9 +6440,76 @@ export class NdeV5PanelUI {
     });
   }
 
+  private scheduleDeferredRenderFlush(waitForPointerUp: boolean): void {
+    this.deferredRenderFlushCleanup?.();
+    this.deferredRenderFlushCleanup = null;
+
+    let tickTimer: ReturnType<typeof setTimeout> | null = null;
+    let fallbackTimer: ReturnType<typeof setTimeout> | null = null;
+    let settled = false;
+
+    const cleanup = () => {
+      if (tickTimer !== null) {
+        clearTimeout(tickTimer);
+        tickTimer = null;
+      }
+      if (fallbackTimer !== null) {
+        clearTimeout(fallbackTimer);
+        fallbackTimer = null;
+      }
+      this.doc.removeEventListener("pointerup", onUp, true);
+      this.doc.removeEventListener("pointercancel", onUp, true);
+      this.doc.removeEventListener("mouseup", onUp, true);
+    };
+
+    const flush = () => {
+      tickTimer = null;
+      if (this.deferredRenderFlushCleanup === cleanup) {
+        this.deferredRenderFlushCleanup = null;
+      }
+      if (this.uiDisposed || !this.pendingDeferredRender) return;
+      this.pendingDeferredRender = false;
+      this.render();
+    };
+
+    const scheduleTick = () => {
+      if (this.uiDisposed) return;
+      tickTimer = setTimeout(flush, 0);
+    };
+
+    const finishWait = () => {
+      if (settled) return;
+      settled = true;
+      if (fallbackTimer !== null) {
+        clearTimeout(fallbackTimer);
+        fallbackTimer = null;
+      }
+      this.doc.removeEventListener("pointerup", onUp, true);
+      this.doc.removeEventListener("pointercancel", onUp, true);
+      this.doc.removeEventListener("mouseup", onUp, true);
+      scheduleTick();
+    };
+
+    const onUp = () => finishWait();
+    this.deferredRenderFlushCleanup = cleanup;
+
+    if (!waitForPointerUp) {
+      scheduleTick();
+      return;
+    }
+
+    fallbackTimer = setTimeout(finishWait, 1500);
+    this.doc.addEventListener("pointerup", onUp, true);
+    this.doc.addEventListener("pointercancel", onUp, true);
+    this.doc.addEventListener("mouseup", onUp, true);
+  }
+
   private openInlineDirectiveEditor(panel: HTMLElement, btn: HTMLButtonElement, id: string): void {
     const item = (this.orch.state.directives || []).find((d) => d.id === id);
     if (!item || !btn.parentElement) return;
+    this.activeInlineEditorCleanup?.();
+    this.activeInlineEditorCleanup = null;
+
     const ta = this.doc.createElement("textarea");
     ta.className = "nde5-dir-edit-input";
     ta.setAttribute("data-edit-dir-input", id);
@@ -6311,31 +6520,56 @@ export class NdeV5PanelUI {
       ta.style.height = "auto";
       ta.style.height = `${Math.max(22, ta.scrollHeight)}px`;
     };
+
+    let pointerDown = false;
+    const onDocPointerDown = (e: Event) => {
+      if (e.target !== ta) pointerDown = true;
+    };
+    const onDocPointerUp = () => {
+      pointerDown = false;
+    };
+    const detachPointerTrackers = () => {
+      this.doc.removeEventListener("pointerdown", onDocPointerDown, true);
+      this.doc.removeEventListener("mousedown", onDocPointerDown, true);
+      this.doc.removeEventListener("pointerup", onDocPointerUp, true);
+      this.doc.removeEventListener("pointercancel", onDocPointerUp, true);
+      this.doc.removeEventListener("mouseup", onDocPointerUp, true);
+    };
+    this.doc.addEventListener("pointerdown", onDocPointerDown, true);
+    this.doc.addEventListener("mousedown", onDocPointerDown, true);
+    this.doc.addEventListener("pointerup", onDocPointerUp, true);
+    this.doc.addEventListener("pointercancel", onDocPointerUp, true);
+    this.doc.addEventListener("mouseup", onDocPointerUp, true);
+    this.activeInlineEditorCleanup = detachPointerTrackers;
+
     let closed = false;
-    const close = (save: boolean) => {
+    const close = (save: boolean, deferForPointer = false) => {
       if (closed) return;
       closed = true;
+      detachPointerTrackers();
+      if (this.activeInlineEditorCleanup === detachPointerTrackers) {
+        this.activeInlineEditorCleanup = null;
+      }
       const changed = save ? this.orch.updateDirective(id, ta.value, true) : false;
       const latest = (this.orch.state.directives || []).find((d) => d.id === id);
       btn.textContent = latest ? latest.text : item.text;
       if (ta.parentElement) ta.replaceWith(btn);
       if (changed) this.refreshDirectivesStatusSlot(panel);
       if (this.pendingDeferredRender) {
-        this.pendingDeferredRender = false;
-        this.render();
+        this.scheduleDeferredRenderFlush(deferForPointer);
       }
     };
     ta.addEventListener("input", resize);
     ta.addEventListener("keydown", (e) => {
       if (e.key === "Escape") {
         e.preventDefault();
-        close(false);
-      } else if (!e.isComposing && e.key === "Enter" && !e.shiftKey) {
+        close(false, false);
+      } else if (!e.isComposing && e.keyCode !== 229 && e.key === "Enter" && !e.shiftKey) {
         e.preventDefault();
-        close(true);
+        close(true, false);
       }
     });
-    ta.addEventListener("blur", () => close(true));
+    ta.addEventListener("blur", () => close(true, pointerDown));
     btn.replaceWith(ta);
     resize();
     ta.focus({ preventScroll: true });
@@ -6751,6 +6985,15 @@ export class NdeV5PanelUI {
         this.orch.toggleCustomStripTag(tag);
       });
     });
+
+    panel.querySelectorAll<HTMLButtonElement>("[data-toggle-ignore-wb]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const bookName = btn.getAttribute("data-toggle-ignore-wb") || "";
+        if (!bookName) return;
+        this.readApiForm(panel, true);
+        this.orch.toggleIgnoredWorldbook(bookName);
+      });
+    });
   }
 
   private bindSteerSubEvents(scope: HTMLElement): void {
@@ -6767,7 +7010,7 @@ export class NdeV5PanelUI {
     const rejectInp = scope.querySelector("#nde5-reject-input") as HTMLInputElement | null;
     if (rejectInp) {
       rejectInp.addEventListener("keydown", (e) => {
-        if (e.key === "Enter" && rejectInp.value.trim()) {
+        if (e.key === "Enter" && !e.isComposing && e.keyCode !== 229 && rejectInp.value.trim()) {
           e.preventDefault();
           const reason = rejectInp.value.trim();
           rejectInp.value = "";
@@ -7062,6 +7305,9 @@ export class NdeV5PanelUI {
           this.readApiForm(panel, true);
           this.orch.getDetectedChatTags(true);
           this.render();
+        } else if (act === "rescan-worldbooks") {
+          this.readApiForm(panel, true);
+          void this.orch.rescanDetectedWorldbooks();
         } else if (act === "close-export") {
           this.showExportDrawer = false;
           this.exportNotice = "";

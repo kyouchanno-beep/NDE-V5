@@ -22,6 +22,8 @@ export interface HarvestInput {
   chatId: string;
   charName: string;
   userName: string;
+  /** Optional authoritative chatBindingKey (e.g. avatar-based or group-based) overriding chatId::hash(charName). */
+  chatBindingKey?: string;
   charDescription?: string;
   charPersonality?: string;
   charScenario?: string;
@@ -693,10 +695,26 @@ export function selectActiveWorldbookLore(
   maxCatalogItems = 200,
   maxCatalogChars = 6_000,
   extraScan?: { queryText?: string; charBioText?: string; backstageVaultText?: string }
-): { text: string; keys: string[]; catalogText: string; catalogCount: number; overflowCount: number } {
+): {
+  text: string;
+  staticText: string;
+  dynamicText: string;
+  keys: string[];
+  catalogText: string;
+  catalogCount: number;
+  overflowCount: number;
+} {
   const cleanEntries = normalizeWorldbookEntries(entries);
   if (cleanEntries.length === 0) {
-    return { text: "", keys: [], catalogText: "", catalogCount: 0, overflowCount: 0 };
+    return {
+      text: "",
+      staticText: "",
+      dynamicText: "",
+      keys: [],
+      catalogText: "",
+      catalogCount: 0,
+      overflowCount: 0,
+    };
   }
   const scanRaw = String(recentScanText || "");
   const scanLower = scanRaw.toLowerCase();
@@ -706,13 +724,19 @@ export function selectActiveWorldbookLore(
   const bioLower = bioRaw.toLowerCase();
   const vaultRaw = stripDormantVaultForWorldbookScan(extraScan?.backstageVaultText);
   const vaultLower = vaultRaw.toLowerCase();
-  const matched: Array<{ item: NormalizedWorldbookEntry; matchTier: number }> = [];
+  const matched: Array<{ item: NormalizedWorldbookEntry; matchTier: number; hadDirectHit: boolean }> = [];
   let unmatched: NormalizedWorldbookEntry[] = [];
 
-  // Pass 1: Dynamic controller entries (-1) + direct prose/directive hits (0) + constant (1) + char-bio green-light hits (1.5)
+  // Pure static blue-light classification: char/chat constant entries without EJS dynamic controller behavior.
+  // Keeping classification & ordering purely structural (independent of whether a constant title/key was also
+  // mentioned in recent text) ensures `staticText` remains bit-for-bit stable across Brain ticks for KV Prefix Cache reuse.
+  const isPureStaticConstant = (entry: NormalizedWorldbookEntry): boolean =>
+    Boolean(entry.isConstant && entry.sourceRank < 2 && !entry.isDynamicController);
+
+  // Pass 1: Dynamic controller entries (-1) + pure static blue-light constants (0.5) + direct prose/directive hits (1) + char-bio green-light hits (1.5)
   for (const item of cleanEntries) {
     if (item.isDynamicController) {
-      matched.push({ item, matchTier: -1 });
+      matched.push({ item, matchTier: -1, hadDirectHit: true });
       continue;
     }
     const minKeyLen = item.sourceRank >= 1.5 ? 2 : 1;
@@ -727,26 +751,31 @@ export function selectActiveWorldbookLore(
       item.keys.length > 0 &&
       Boolean(bioRaw) &&
       item.keys.some((k) => matchesWorldbookKey(k, bioRaw, bioLower, 2));
-    const constantHit = item.isConstant && item.sourceRank < 2;
-    if (directKeywordHit || directiveQueryHit) {
-      matched.push({ item, matchTier: 0 });
-    } else if (constantHit) {
-      matched.push({ item, matchTier: 1 });
+    if (isPureStaticConstant(item)) {
+      matched.push({ item, matchTier: 0.5, hadDirectHit: Boolean(directKeywordHit || directiveQueryHit) });
+    } else if (directKeywordHit || directiveQueryHit) {
+      matched.push({ item, matchTier: 1, hadDirectHit: true });
     } else if (charBioKeywordHit) {
-      matched.push({ item, matchTier: 1.5 });
+      matched.push({ item, matchTier: 1.5, hadDirectHit: false });
     } else {
       unmatched.push(item);
     }
   }
 
-  // Pass 2 (1-pass safe recursion): Sort dynamic & direct hits ahead of constants before slicing 48K scan text
+  // Pass 2 (1-pass safe recursion): Sort dynamic & direct hits ahead of passive constants before slicing 48K scan text
   if (matched.length > 0 && unmatched.length > 0) {
     const recursionSources = [...matched]
-      .sort((a, b) => a.matchTier - b.matchTier || a.item.sourceRank - b.item.sourceRank)
+      .sort(
+        (a, b) =>
+          (a.matchTier === -1 ? -1 : 0) - (b.matchTier === -1 ? -1 : 0) ||
+          (a.hadDirectHit ? 0 : 1) - (b.hadDirectHit ? 0 : 1) ||
+          a.matchTier - b.matchTier ||
+          a.item.sourceRank - b.item.sourceRank
+      )
       .map((m) => m.item);
     const rec = collectRecursiveWorldbookMatches(recursionSources, unmatched);
     for (const item of rec.recursiveMatched) {
-      matched.push({ item, matchTier: 2 });
+      matched.push({ item, matchTier: 2, hadDirectHit: false });
     }
     unmatched = rec.stillUnmatched;
   }
@@ -771,15 +800,19 @@ export function selectActiveWorldbookLore(
     }
     vaultHits.sort((a, b) => b.score - a.score || a.item.sourceRank - b.item.sourceRank);
     for (const h of vaultHits) {
-      matched.push({ item: h.item, matchTier: 2.5 });
+      matched.push({ item: h.item, matchTier: 2.5, hadDirectHit: false });
     }
     unmatched = stillUnmatched;
   }
 
-  // Dynamic controller entries (-1) ALWAYS come first; non-recursive onstage hits (< 2) strictly outrank
-  // 1-hop recursive hits (2), which strictly outrank backstageVault recall (2.5).
-  // (JS Array.prototype.sort is stable, preserving vaultHits relevance order within matchTier === 2.5)
-  const tierBand = (t: number) => (t === -1 ? 0 : t < 2 ? 1 : t === 2 ? 2 : 3);
+  // Tier bands:
+  // 0: Dynamic controller entries (-1) — top budget protection
+  // 1: Pure static blue-light constants (0.5) — stable sourceRank + original book order, protected from green-light eviction
+  // 2: Dynamic direct/directive/bio green-light hits (1 / 1.5)
+  // 3: 1-hop recursive hits (2)
+  // 4: Guarded backstageVault recall (2.5)
+  // (JS Array.prototype.sort is stable, preserving original book order within static constants and vaultHits relevance order within 2.5)
+  const tierBand = (t: number) => (t === -1 ? 0 : t === 0.5 ? 1 : t < 2 ? 2 : t === 2 ? 3 : 4);
   matched.sort(
     (a, b) =>
       tierBand(a.matchTier) - tierBand(b.matchTier) ||
@@ -789,6 +822,8 @@ export function selectActiveWorldbookLore(
   unmatched.sort((a, b) => a.sourceRank - b.sourceRank);
 
   const chunks: string[] = [];
+  const staticChunks: string[] = [];
+  const dynamicChunks: string[] = [];
   const usedKeys: string[] = [];
   const overflowToCatalog: NormalizedWorldbookEntry[] = [];
   const backstageFallbackCatalog: NormalizedWorldbookEntry[] = [];
@@ -797,6 +832,16 @@ export function selectActiveWorldbookLore(
   let backstageUsedChars = 0;
   const maxBackstageEntries = 5;
   const maxBackstageChars = Math.max(4_000, Math.round(maxChars * 0.22));
+
+  const pushChunk = (entry: NormalizedWorldbookEntry, chunkText: string) => {
+    chunks.push(chunkText);
+    if (isPureStaticConstant(entry)) {
+      staticChunks.push(chunkText);
+    } else {
+      dynamicChunks.push(chunkText);
+    }
+    usedKeys.push(entry.title);
+  };
 
   for (const { item, matchTier } of matched) {
     const block = `【${item.title}】\n${item.content}`;
@@ -809,8 +854,7 @@ export function selectActiveWorldbookLore(
       if (block.length > avail) {
         if (avail > 220) {
           const clipped = block.slice(0, avail - 1) + "…";
-          chunks.push(clipped);
-          usedKeys.push(item.title);
+          pushChunk(item, clipped);
           usedChars += clipped.length + 2;
           backstageUsedChars += clipped.length + 2;
           backstageUsedCount += 1;
@@ -819,8 +863,7 @@ export function selectActiveWorldbookLore(
         }
         continue;
       }
-      chunks.push(block);
-      usedKeys.push(item.title);
+      pushChunk(item, block);
       usedChars += block.length + 2;
       backstageUsedChars += block.length + 2;
       backstageUsedCount += 1;
@@ -830,16 +873,14 @@ export function selectActiveWorldbookLore(
     if (usedChars + block.length > maxChars) {
       const remain = maxChars - usedChars;
       if (remain > 180) {
-        chunks.push(block.slice(0, remain - 1) + "…");
-        usedKeys.push(item.title);
+        pushChunk(item, block.slice(0, remain - 1) + "…");
         usedChars = maxChars;
       } else {
         overflowToCatalog.push(item);
       }
       continue;
     }
-    chunks.push(block);
-    usedKeys.push(item.title);
+    pushChunk(item, block);
     usedChars += block.length + 2;
   }
 
@@ -848,6 +889,8 @@ export function selectActiveWorldbookLore(
 
   return {
     text: chunks.join("\n\n"),
+    staticText: staticChunks.join("\n\n"),
+    dynamicText: dynamicChunks.join("\n\n"),
     keys: usedKeys,
     catalogText,
     catalogCount: catalogPool.length,
@@ -1576,7 +1619,8 @@ export function harvestContext(input: HarvestInput): HarvestedContext {
   const userName = String(input.userName || "Player").trim();
   const chatId = String(input.chatId || "default_chat").trim();
   const charHash = hashSimple(charName);
-  const chatBindingKey = `${chatId}::${charHash}`;
+  const explicitBinding = typeof input.chatBindingKey === "string" ? input.chatBindingKey.trim() : "";
+  const chatBindingKey = explicitBinding || `${chatId}::${charHash}`;
 
   const proseOpts: ProseExtractOptions = {
     proseTags: input.customProseTags,
@@ -1827,6 +1871,8 @@ export function harvestContext(input: HarvestInput): HarvestedContext {
     isBypassMode: Boolean(input.isChatMode || input.isOffStageMode),
     charCardBio,
     activeWorldbookLore: wb.text,
+    staticWorldbookLore: wb.staticText,
+    dynamicWorldbookLore: wb.dynamicText,
     activeWorldbookKeys: wb.keys,
     worldbookCatalogText: wb.catalogText,
     worldbookCatalogCount: wb.catalogCount,

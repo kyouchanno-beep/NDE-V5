@@ -22,6 +22,7 @@ import {
 } from "./harvester";
 import {
   callLlmApi,
+  estimateTokens,
   fetchAvailableModels,
   LOCAL_API_STORAGE_KEY,
   loadLocalApiSettings,
@@ -47,6 +48,8 @@ import {
   createDefaultUiConfig,
   evaluateBrainWakeup,
   incrementShownSparks,
+  isCompatibleLegacyBindingKey,
+  matchesBindingKeyOrLegacy,
   mergeBrainPayload,
   reconcileLoadedChatState,
   recordApiUsage,
@@ -62,10 +65,12 @@ import type {
   BrainUpdatePayload,
   ContextTokenSnapshot,
   DebugRunRecord,
+  DetectedWorldbookInfo,
   HarvestedContext,
   NdeV5State,
   SyncCheckResult,
   UiConfig,
+  WorldbookSourceKind,
 } from "./types";
 
 export const PROMPT_D0_ID = "nde_v5_compass_d0";
@@ -113,9 +118,15 @@ export class NdeV5Orchestrator {
   private activeBrainFloor: number | null = null;
   public lastContextSnapshot: ContextTokenSnapshot | null = null;
   public measuringContext = false;
+  private pendingContextRemeasure = false;
+  public scanningWorldbooks = false;
   private swipeDebounceTimer: ReturnType<typeof setTimeout> | null = null;
   private worldbookCacheKey = "";
   private worldbookCacheEntries: WorldbookEntryLike[] = [];
+  private worldbookStatsByName = new Map<
+    string,
+    { entryCount: number; enabledCount: number; estTokens: number }
+  >();
   private cachedTagScanSig = "";
   private cachedDetectedTags: DetectedChatTag[] = [];
   private disposed = false;
@@ -478,7 +489,10 @@ export class NdeV5Orchestrator {
   private resolveLiveChatIdentity(): {
     chatId: string;
     charName: string;
+    charAvatar: string;
+    groupId: string;
     bindingKey: string;
+    legacyBindingKey: string;
     lastFloor: number;
     isReliable: boolean;
   } {
@@ -489,10 +503,47 @@ export class NdeV5Orchestrator {
     const rawChatId = fromGetter || fromProp;
     const chatId = rawChatId || "default_chat";
     const charName = String(ctx?.name2 || "UnknownChar").trim() || "UnknownChar";
-    const bindingKey = `${chatId}::${this.hashMini(charName)}`;
+
+    // Group chat anchor: groupId never changes when speakers rotate (unlike ctx.name2)
+    const rawGroupId = ctx?.groupId;
+    const groupId =
+      rawGroupId != null && String(rawGroupId).trim() && String(rawGroupId).trim() !== "null"
+        ? String(rawGroupId).trim()
+        : "";
+
+    // Solo card anchor: characters[characterId].avatar is the stable card filename
+    // (immune to display-name renames AND prevents cross-character collisions when two cards share chat name "1"/"主线")
+    let charAvatar = "";
+    if (!groupId && Array.isArray(ctx?.characters)) {
+      const rawCharId = ctx.characterId;
+      const charIdx =
+        typeof rawCharId === "number"
+          ? rawCharId
+          : typeof rawCharId === "string" && /^\d+$/.test(rawCharId.trim())
+            ? Number(rawCharId.trim())
+            : -1;
+      const activeChar = charIdx >= 0 ? ctx.characters[charIdx] : null;
+      if (activeChar && typeof activeChar.avatar === "string" && activeChar.avatar.trim()) {
+        charAvatar = activeChar.avatar.trim();
+      }
+    }
+
+    const legacyBindingKey = `${chatId}::${this.hashMini(charName)}`;
+    const bindingKey = groupId
+      ? `group:${groupId}::${chatId}`
+      : `${chatId}::${this.hashMini(charAvatar || charName)}`;
     const lastFloor = Array.isArray(ctx?.chat) ? ctx.chat.length - 1 : -1;
     const isReliable = Boolean(rawChatId && rawChatId !== "default_chat");
-    return { chatId, charName, bindingKey, lastFloor, isReliable };
+    return {
+      chatId,
+      charName,
+      charAvatar,
+      groupId,
+      bindingKey,
+      legacyBindingKey,
+      lastFloor,
+      isReliable,
+    };
   }
 
   /**
@@ -501,7 +552,18 @@ export class NdeV5Orchestrator {
    */
   public ensureActiveChatSynced(): boolean {
     const identity = this.resolveLiveChatIdentity();
-    if (identity.isReliable && identity.bindingKey !== this.state.chatBindingKey) {
+    const isTransientNoAvatarSameChat = Boolean(
+      !identity.groupId &&
+        !identity.charAvatar &&
+        this.state.chatBindingKey &&
+        !this.state.chatBindingKey.startsWith("group:") &&
+        this.state.chatBindingKey.startsWith(`${identity.chatId}::`)
+    );
+    if (
+      identity.isReliable &&
+      identity.bindingKey !== this.state.chatBindingKey &&
+      !isTransientNoAvatarSameChat
+    ) {
       this.worldbookCacheKey = "";
       this.worldbookCacheEntries = [];
       this.loadStateFromChat();
@@ -521,11 +583,10 @@ export class NdeV5Orchestrator {
     return false;
   }
 
-  public async loadWorldbookEntries(force = false): Promise<WorldbookEntryLike[]> {
-    const identity = this.resolveLiveChatIdentity();
+  private collectBoundWorldbookQueue(): Array<{ name: string; source: WorldbookSourceKind }> {
     const seenBooks = new Set<string>();
-    const queue: Array<{ name: string; source: "char" | "extra" | "chat" | "global" }> = [];
-    const enqueue = (bookName: unknown, source: "char" | "extra" | "chat" | "global") => {
+    const queue: Array<{ name: string; source: WorldbookSourceKind }> = [];
+    const enqueue = (bookName: unknown, source: WorldbookSourceKind) => {
       const clean = String(bookName || "").trim();
       if (!clean || seenBooks.has(clean)) return;
       seenBooks.add(clean);
@@ -573,19 +634,58 @@ export class NdeV5Orchestrator {
       }
     }
 
+    return queue;
+  }
+
+  private computeWorldbookStats(entries: WorldbookEntryLike[]): {
+    entryCount: number;
+    enabledCount: number;
+    estTokens: number;
+  } {
+    let entryCount = 0;
+    let enabledCount = 0;
+    let estTokens = 0;
+    for (const entry of entries) {
+      if (!entry || typeof entry !== "object") continue;
+      entryCount += 1;
+      if (entry.enabled === false || entry.disable === true) continue;
+      enabledCount += 1;
+      const title = String(entry.name || entry.comment || "");
+      const body = String(entry.content || "");
+      if (title || body) {
+        estTokens += estimateTokens(title ? `${title}\n${body}` : body);
+      }
+    }
+    return { entryCount, enabledCount, estTokens };
+  }
+
+  private getIgnoredWorldbookSet(): Set<string> {
+    const raw = Array.isArray(this.apiSettings.ignoredWorldbooks)
+      ? this.apiSettings.ignoredWorldbooks
+      : [];
+    return new Set(raw.map((s) => String(s || "").trim()).filter(Boolean));
+  }
+
+  public async loadWorldbookEntries(force = false): Promise<WorldbookEntryLike[]> {
+    const identity = this.resolveLiveChatIdentity();
+    const queue = this.collectBoundWorldbookQueue();
+    const ignoredSet = this.getIgnoredWorldbookSet();
+
     const booksSig = queue.map((q) => `${q.source}:${q.name}`).join("|");
-    const cacheKey = `${identity.bindingKey}::${booksSig}`;
-    if (!force && this.worldbookCacheKey === cacheKey && this.worldbookCacheEntries.length > 0) {
+    const ignoredSig = Array.from(ignoredSet).sort().join("|");
+    const cacheKey = `${identity.bindingKey}::${booksSig}::ign=${ignoredSig}`;
+    if (!force && this.worldbookCacheKey === cacheKey) {
       return this.worldbookCacheEntries;
     }
     const collected: WorldbookEntryLike[] = [];
     try {
       if (this.host.getWorldbook) {
-
         for (const item of queue) {
+          if (ignoredSet.has(item.name)) continue;
           try {
             const entries = await this.host.getWorldbook(item.name);
             if (Array.isArray(entries)) {
+              this.worldbookStatsByName.set(item.name, this.computeWorldbookStats(entries));
               for (const entry of entries) {
                 if (entry && typeof entry === "object") {
                   collected.push({ ...entry, __ndeBookSource: item.source });
@@ -603,6 +703,87 @@ export class NdeV5Orchestrator {
     this.worldbookCacheKey = cacheKey;
     this.worldbookCacheEntries = collected;
     return collected;
+  }
+
+  public getDetectedWorldbooks(): DetectedWorldbookInfo[] {
+    const queue = this.collectBoundWorldbookQueue();
+    return queue.map((item) => {
+      const stats = this.worldbookStatsByName.get(item.name);
+      return {
+        name: item.name,
+        source: item.source,
+        entryCount: stats?.entryCount ?? 0,
+        enabledCount: stats?.enabledCount ?? 0,
+        estTokens: stats?.estTokens ?? 0,
+        measured: Boolean(stats),
+      };
+    });
+  }
+
+  public async rescanDetectedWorldbooks(): Promise<DetectedWorldbookInfo[]> {
+    if (this.scanningWorldbooks) return this.getDetectedWorldbooks();
+    this.scanningWorldbooks = true;
+    this.emit();
+    try {
+      const queue = this.collectBoundWorldbookQueue();
+      const ignoredSet = this.getIgnoredWorldbookSet();
+      const collected: WorldbookEntryLike[] = [];
+      if (this.host.getWorldbook) {
+        for (const item of queue) {
+          try {
+            const entries = await this.host.getWorldbook(item.name);
+            if (Array.isArray(entries)) {
+              this.worldbookStatsByName.set(item.name, this.computeWorldbookStats(entries));
+              if (!ignoredSet.has(item.name)) {
+                for (const entry of entries) {
+                  if (entry && typeof entry === "object") {
+                    collected.push({ ...entry, __ndeBookSource: item.source });
+                  }
+                }
+              }
+            }
+          } catch {
+            // ignore single worldbook error
+          }
+        }
+      }
+      const identity = this.resolveLiveChatIdentity();
+      const booksSig = queue.map((q) => `${q.source}:${q.name}`).join("|");
+      const ignoredSig = Array.from(ignoredSet).sort().join("|");
+      this.worldbookCacheKey = `${identity.bindingKey}::${booksSig}::ign=${ignoredSig}`;
+      this.worldbookCacheEntries = collected;
+      return this.getDetectedWorldbooks();
+    } finally {
+      this.scanningWorldbooks = false;
+      this.emit();
+    }
+  }
+
+  public toggleIgnoredWorldbook(bookName: string): boolean {
+    const clean = String(bookName || "").trim();
+    if (!clean) return false;
+    const current = Array.isArray(this.apiSettings.ignoredWorldbooks)
+      ? this.apiSettings.ignoredWorldbooks.map((s) => String(s || "").trim()).filter(Boolean)
+      : [];
+    const idx = current.indexOf(clean);
+    let ignored = false;
+    const next = [...current];
+    if (idx >= 0) {
+      next.splice(idx, 1);
+    } else {
+      next.push(clean);
+      ignored = true;
+    }
+    this.worldbookCacheKey = "";
+    this.worldbookCacheEntries = [];
+    this.updateApiSettings({
+      ...this.apiSettings,
+      ignoredWorldbooks: next,
+    });
+    if (this.lastContextSnapshot) {
+      void this.measureContextBudget();
+    }
+    return ignored;
   }
 
   public async harvestCurrentContext(
@@ -708,6 +889,7 @@ export class NdeV5Orchestrator {
       chatId: identity.chatId,
       charName: String(ctx.name2 || charObj?.name || "UnknownChar"),
       userName: String(ctx.name1 || "Player"),
+      chatBindingKey: identity.bindingKey,
       charDescription: charObj?.description || "",
       charPersonality: charObj?.personality || "",
       charScenario: charObj?.scenario || "",
@@ -753,23 +935,30 @@ export class NdeV5Orchestrator {
   }
 
   public async measureContextBudget(): Promise<ContextTokenSnapshot | null> {
-    if (this.measuringContext) return this.lastContextSnapshot;
+    if (this.measuringContext) {
+      this.pendingContextRemeasure = true;
+      return this.lastContextSnapshot;
+    }
     this.ensureActiveChatSynced();
-    const startBindingKey = this.resolveLiveChatIdentity().bindingKey;
     this.measuringContext = true;
     this.emit();
     try {
-      const harvested = await this.harvestCurrentContext(true, true);
-      if (this.resolveLiveChatIdentity().bindingKey === startBindingKey) {
-        this.lastContextSnapshot = harvested.tokenSnapshot || null;
-      } else {
-        this.ensureActiveChatSynced();
-      }
+      do {
+        this.pendingContextRemeasure = false;
+        const startBindingKey = this.resolveLiveChatIdentity().bindingKey;
+        const harvested = await this.harvestCurrentContext(true, true);
+        if (this.resolveLiveChatIdentity().bindingKey === startBindingKey) {
+          this.lastContextSnapshot = harvested.tokenSnapshot || null;
+        } else {
+          this.ensureActiveChatSynced();
+        }
+      } while (this.pendingContextRemeasure && !this.disposed);
       return this.lastContextSnapshot;
     } catch {
       return this.lastContextSnapshot;
     } finally {
       this.measuringContext = false;
+      this.pendingContextRemeasure = false;
       this.emit();
     }
   }
@@ -850,46 +1039,67 @@ export class NdeV5Orchestrator {
   public loadStateFromChat(): void {
     const ctx = this.host.getSTContext();
     const identity = this.resolveLiveChatIdentity();
+    const legacyKeys =
+      identity.legacyBindingKey && identity.legacyBindingKey !== identity.bindingKey
+        ? [identity.legacyBindingKey]
+        : [];
     const metaCand = ctx?.chatMetadata?.[METADATA_STATE_KEY];
     const bucket = this.getExtensionBucket(false);
-    const extCand =
-      identity.isReliable && bucket?.chats && typeof bucket.chats === "object"
-        ? bucket.chats[identity.bindingKey]
-        : null;
+    let extCand: Partial<NdeV5State> | null = null;
+    if (identity.isReliable && bucket?.chats && typeof bucket.chats === "object") {
+      const extPool: Partial<NdeV5State>[] = [];
+      if (bucket.chats[identity.bindingKey]) extPool.push(bucket.chats[identity.bindingKey]);
+      for (const lk of legacyKeys) {
+        if (bucket.chats[lk]) extPool.push(bucket.chats[lk]);
+      }
+      if (identity.groupId) {
+        for (const [k, val] of Object.entries(bucket.chats)) {
+          if (val && isCompatibleLegacyBindingKey(k, identity.bindingKey, legacyKeys)) {
+            extPool.push(val as Partial<NdeV5State>);
+          }
+        }
+      }
+      if (extPool.length > 0) {
+        extPool.sort((a, b) => Number(b.updatedAt || 0) - Number(a.updatedAt || 0));
+        extCand = extPool[0];
+      }
+    }
     let localCand: Partial<NdeV5State> | null = null;
-    let hadLegacyLocalKey = false;
+    const foundLegacyLocalKeys: string[] = [];
     if (identity.isReliable) {
       const storage = this.getStorage();
       if (storage) {
-        let activeCand: Partial<NdeV5State> | null = null;
+        const localCandidates: Partial<NdeV5State>[] = [];
         try {
           const rawActive = storage.getItem(LAST_ACTIVE_CHAT_SLIM_KEY);
           if (rawActive) {
             const parsedActive = JSON.parse(rawActive) as Partial<NdeV5State> | null;
-            if (parsedActive && parsedActive.chatBindingKey === identity.bindingKey) {
-              activeCand = parsedActive;
+            if (
+              parsedActive &&
+              parsedActive.chatBindingKey &&
+              matchesBindingKeyOrLegacy(parsedActive.chatBindingKey, identity.bindingKey, legacyKeys)
+            ) {
+              localCandidates.push(parsedActive);
             }
           }
         } catch {
-          activeCand = null;
+          // ignore
         }
-        let legacyCand: Partial<NdeV5State> | null = null;
-        try {
-          const rawLegacy = storage.getItem(CHAT_SLIM_LOCAL_PREFIX + identity.bindingKey);
-          if (rawLegacy) {
-            hadLegacyLocalKey = true;
-            legacyCand = JSON.parse(rawLegacy);
+        for (const keyToCheck of [identity.bindingKey, ...legacyKeys]) {
+          try {
+            const rawLegacy = storage.getItem(CHAT_SLIM_LOCAL_PREFIX + keyToCheck);
+            if (rawLegacy) {
+              foundLegacyLocalKeys.push(keyToCheck);
+              const parsed = JSON.parse(rawLegacy) as Partial<NdeV5State> | null;
+              if (parsed) localCandidates.push(parsed);
+            }
+          } catch {
+            // ignore
           }
-        } catch {
-          legacyCand = null;
         }
-        if (activeCand && legacyCand) {
-          localCand =
-            Number(activeCand.updatedAt || 0) >= Number(legacyCand.updatedAt || 0)
-              ? activeCand
-              : legacyCand;
-        } else {
-          localCand = activeCand || legacyCand;
+        if (localCandidates.length > 0) {
+          localCandidates.sort((a, b) => Number(b.updatedAt || 0) - Number(a.updatedAt || 0));
+          localCand = localCandidates[0];
         }
       }
     }
@@ -899,6 +1109,7 @@ export class NdeV5Orchestrator {
       extCand,
       localCand,
       bindingKey: identity.bindingKey,
+      legacyBindingKeys: legacyKeys,
     });
     const liveChat = Array.isArray(ctx?.chat) ? (ctx.chat as RawChatMessage[]) : [];
     let latestAsstSwipeId: number | undefined;
@@ -919,7 +1130,9 @@ export class NdeV5Orchestrator {
       identity.bindingKey,
       identity.lastFloor,
       latestAsstSwipeId,
-      latestAsstFloor
+      latestAsstFloor,
+      legacyKeys,
+      { preserveSameChatPrefixWhenNoAvatar: !identity.groupId && !identity.charAvatar }
     );
     this.state = reconciled.state;
     if (
@@ -929,22 +1142,24 @@ export class NdeV5Orchestrator {
       this.lastContextSnapshot = null;
     }
 
-    // Backfill into chatMetadata + data/settings.json if branch reconciled, missing from chatMetadata, or backup won
+    // Backfill into chatMetadata + localStorage if branch reconciled, legacy key migrated, missing from chatMetadata, or backup won
     const metaMissingOrStale =
       !metaCand ||
       Number(this.state.updatedAt || 0) > Number(metaCand?.updatedAt || 0);
     if ((reconciled.needsPersist || (this.state.macro.initialized && metaMissingOrStale)) && identity.isReliable) {
       this.persistState();
     } else if (
-      hadLegacyLocalKey &&
+      foundLegacyLocalKeys.length > 0 &&
       identity.isReliable &&
       metaCand &&
       Number(metaCand.updatedAt || 0) >= Number(localCand?.updatedAt || 0)
     ) {
-      try {
-        this.getStorage()?.removeItem(CHAT_SLIM_LOCAL_PREFIX + identity.bindingKey);
-      } catch {
-        // ignore
+      for (const k of foundLegacyLocalKeys) {
+        try {
+          this.getStorage()?.removeItem(CHAT_SLIM_LOCAL_PREFIX + k);
+        } catch {
+          // ignore
+        }
       }
     }
 
@@ -986,15 +1201,21 @@ export class NdeV5Orchestrator {
       }
     }
 
-    // 2) Single-slot browser localStorage slim cache (evicts legacy per-chat keys)
+    // 2) Single-slot browser localStorage slim cache (evicts legacy per-chat keys including pre-migration name2 key)
     if (isRealChat) {
       const storage = this.getStorage();
       if (storage) {
         safeSetLocalStorageItem(storage, LAST_ACTIVE_CHAT_SLIM_KEY, JSON.stringify(slimMirror), false);
-        try {
-          storage.removeItem(CHAT_SLIM_LOCAL_PREFIX + bindingKey);
-        } catch {
-          // ignore
+        const liveIdentity = this.resolveLiveChatIdentity();
+        const legacyEvictKeys = Array.from(
+          new Set([bindingKey, liveIdentity.legacyBindingKey].filter((k) => k && !k.startsWith("default_chat::")))
+        );
+        for (const k of legacyEvictKeys) {
+          try {
+            storage.removeItem(CHAT_SLIM_LOCAL_PREFIX + k);
+          } catch {
+            // ignore
+          }
         }
       }
     }
@@ -1249,15 +1470,34 @@ export class NdeV5Orchestrator {
     this.lastSyncedSignature = "";
     this.lastShownSparkIds = [];
 
-    // Clear slim mirrors first before persisting the fresh reset state across all 3 layers
-    if (keepBinding && !keepBinding.startsWith("default_chat::")) {
+    // Clear slim mirrors (including any legacy name2-hashed keys & cross-speaker group keys) before persisting fresh reset state
+    const liveIdentity = this.resolveLiveChatIdentity();
+    const legacyKeys =
+      liveIdentity.legacyBindingKey && liveIdentity.legacyBindingKey !== liveIdentity.bindingKey
+        ? [liveIdentity.legacyBindingKey]
+        : [];
+    const keysToClear = Array.from(
+      new Set(
+        [keepBinding, liveIdentity.bindingKey, liveIdentity.legacyBindingKey].filter(
+          (k) => k && !k.startsWith("default_chat::")
+        )
+      )
+    );
+    if (keysToClear.length > 0) {
       const storage = this.getStorage();
       try {
-        storage?.removeItem(CHAT_SLIM_LOCAL_PREFIX + keepBinding);
+        for (const k of keysToClear) {
+          storage?.removeItem(CHAT_SLIM_LOCAL_PREFIX + k);
+        }
         const rawActive = storage?.getItem(LAST_ACTIVE_CHAT_SLIM_KEY);
         if (rawActive) {
           const parsedActive = JSON.parse(rawActive) as { chatBindingKey?: string } | null;
-          if (parsedActive?.chatBindingKey === keepBinding) {
+          if (
+            parsedActive?.chatBindingKey &&
+            (keysToClear.includes(parsedActive.chatBindingKey) ||
+              (liveIdentity.isReliable &&
+                matchesBindingKeyOrLegacy(parsedActive.chatBindingKey, liveIdentity.bindingKey, legacyKeys)))
+          ) {
             storage?.removeItem(LAST_ACTIVE_CHAT_SLIM_KEY);
           }
         }
@@ -1265,13 +1505,18 @@ export class NdeV5Orchestrator {
         // ignore
       }
       const bucket = this.getExtensionBucket(false);
-      if (
-        bucket?.chats &&
-        typeof bucket.chats === "object" &&
-        Object.prototype.hasOwnProperty.call(bucket.chats, keepBinding)
-      ) {
-        delete bucket.chats[keepBinding];
-        this.saveServerSettingsDebounced();
+      if (bucket?.chats && typeof bucket.chats === "object") {
+        let mutated = false;
+        for (const k of Object.keys(bucket.chats)) {
+          if (
+            keysToClear.includes(k) ||
+            (liveIdentity.groupId && isCompatibleLegacyBindingKey(k, liveIdentity.bindingKey, legacyKeys))
+          ) {
+            delete bucket.chats[k];
+            mutated = true;
+          }
+        }
+        if (mutated) this.saveServerSettingsDebounced();
       }
     }
 
@@ -1913,7 +2158,8 @@ export class NdeV5Orchestrator {
         this.state,
         res.parsedJson as SyncCheckResult,
         latest.floor,
-        latest.swipeId
+        latest.swipeId,
+        this.apiSettings.brainCooldownTurns
       );
       this.state = saveFloorCheckpoint(applied.state, latest.floor, latest.swipeId);
       const retiredNote =
@@ -1922,8 +2168,9 @@ export class NdeV5Orchestrator {
           : "";
       this.statusBanner = `✅ F${latest.floor} 核销完成${retiredNote}`;
     } else {
-      // Graceful fallback: advance turn counter only on a new assistant floor,
-      // and release any one-shot manual/previous pick so it doesn't repeat forever.
+      // Intentional quiet degradation on Sync failure: advance turn counter on a new assistant floor,
+      // and release any one-shot manual/previous pick so @D0 preserves macro field pressure & stance guard
+      // without repeating stale cards or blindly guessing unverified picks.
       this.state.micro.lastSyncedFloor = latest.floor;
       if (isNewAssistantFloor) {
         this.state.micro.turnsSinceBrain += 1;

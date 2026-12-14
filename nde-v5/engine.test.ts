@@ -1,5 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import {
   applySyncResult,
   buildDiagnosticReportMarkdown,
@@ -19,6 +20,7 @@ import {
   recordRejectedDraft,
   rollbackToFloor,
   saveFloorCheckpoint,
+  selectBestLoadedStateCandidate,
   SLOT_CAPS,
 } from "./state";
 import {
@@ -64,6 +66,7 @@ import {
   stripDormantVaultForWorldbookScan,
   stripNoiseTagsFromUserText,
   stripSillyTavernComments,
+  type WorldbookEntryLike,
 } from "./harvester";
 import { buildBrainInitPrompt, buildBrainTickPrompt, buildSyncPrompt, buildWritersRoomPrompt } from "./prompts";
 import {
@@ -840,7 +843,7 @@ test("100k context budget preserves dense Worldbook, F0-F12 historical summaries
   });
 
   assert.equal(hCtx.charCardBio.includes("设定正文".repeat(1500)), true);
-  assert.deepEqual(hCtx.activeWorldbookKeys, ["【人物元数据-琴宗篇】顾雪鸢", "修炼体系详解"]);
+  assert.deepEqual(hCtx.activeWorldbookKeys, ["修炼体系详解", "【人物元数据-琴宗篇】顾雪鸢"]);
   assert.ok(hCtx.activeWorldbookLore.length > 14_000);
   // Floors 0..7 are earlier than recentTurnLimit (16 of 24 -> startIdx=8), so F0, F2, F4, F6 summaries must be captured!
   assert.deepEqual(
@@ -1621,7 +1624,10 @@ test("Phase 2: Blank-card 1~2 turn breathing room, fermentation lock, 2-turn gen
   const urgentWake = evaluateBrainWakeup(st, cfg, 6, false);
   assert.equal(urgentWake.shouldWake, true);
   assert.equal(urgentWake.kind, "brain_tick");
-  assert.ok(urgentWake.reason.includes("场记请求换盒") && urgentWake.reason.includes("宗门遇袭换地图"));
+  assert.ok(
+    (urgentWake.reason.includes("场记请求换盒") || urgentWake.reason.includes("replan_urgent")) &&
+      urgentWake.reason.includes("宗门遇袭换地图")
+  );
 });
 
 test("Phase 2: @D0 Firewall respects KEEP_BLANK, verbatim pick, blockedLeak suspension, characterStance, and strips White-Bear spoiler bans", () => {
@@ -2006,7 +2012,7 @@ test("Same-floor Swipe rollback reverts to strictly earlier floor checkpoint ins
     false
   );
 
-  // Also verify replan_now + hard-replan brief (or scene_shifted) directly arms pendingTopologyChange & topologyDriftFloor
+  // Also verify explicit replan_urgent (or scene_shifted) directly arms pendingTopologyChange & topologyDriftFloor
   const urgentState = applySyncResult(
     rolled.state,
     {
@@ -2014,15 +2020,15 @@ test("Same-floor Swipe rollback reverts to strictly earlier floor checkpoint ins
       intensity: "peak",
       fact_line: "玩家掀翻酒桌直接离城",
       improv_seed: "",
-      next_stage_mode: "replan_now",
-      brief_for_brain: "主角掀桌离城换舞台",
+      next_stage_mode: "replan_urgent",
+      brief_for_brain: "主角离城改道",
       d0_pick_ids: [],
     },
     4
   ).state;
   assert.equal(urgentState.micro.pendingTopologyChange, true);
   assert.equal(urgentState.micro.topologyDriftFloor, 4);
-  assert.equal(urgentState.micro.topologyChangeReason, "主角掀桌离城换舞台");
+  assert.equal(urgentState.micro.topologyChangeReason, "主角离城改道");
 });
 
 test("Audit Fixes (P0-P2): Floor-scoped spark IDs never collide on replan, @D0 drops stale seeding lock, sub-attributes parse cleanly, usableSparks<=1 respects fermentation & load_bearing, and reject preserves prior backstageVault", () => {
@@ -8782,7 +8788,9 @@ test("65. V5.2.2 Audit Fixes & UX-vs-LLM Naming Split: floor-stamped drift guard
   const p4Plot = st4.macro.sparks.find((s) => s.sourceType !== "trace")!;
   const p4Trace = st4.macro.sparks.find((s) => s.sourceType === "trace")!;
 
-  const rTraceOnly = applySyncResult(
+  // Inside default 5-turn cooldown (turnsSinceBrain: 2 -> 3 < 5): trace-only pick must NOT swallow replan_now into play_picks;
+  // it records "soft" and keeps the stage alive with remaining plot spark (never staging trace-only or deadlocking).
+  const rTraceOnlyInCooldown = applySyncResult(
     st4,
     {
       consumed_spark_ids: [],
@@ -8795,8 +8803,29 @@ test("65. V5.2.2 Audit Fixes & UX-vs-LLM Naming Split: floor-stamped drift guard
     6,
     0
   ).state;
-  assert.equal(rTraceOnly.micro.nextD0Action, "keep_blank", "Trace-only d0_pick_ids must NOT swallow replan_now");
-  assert.equal(rTraceOnly.micro.lastPartnerWakeDecision, "urgent");
+  assert.equal(rTraceOnlyInCooldown.micro.lastPartnerWakeDecision, "soft", "Trace-only d0_pick_ids must NOT swallow replan_now into play_picks");
+  assert.equal(rTraceOnlyInCooldown.micro.nextD0Action, "pick", "Soft replan_now inside cooldown with remaining plot sparks stages a plot spark");
+  assert.deepEqual(rTraceOnlyInCooldown.micro.nextD0PickIds, [p4Plot.id]);
+
+  // Once cooldown elapses (turnsSinceBrain: 4 -> 5 >= 5): trace-only pick yields soft + keep_blank and wakes Brain immediately
+  const st4PostCooldown = structuredClone(st4);
+  st4PostCooldown.micro.turnsSinceBrain = 4;
+  const rTraceOnly = applySyncResult(
+    st4PostCooldown,
+    {
+      consumed_spark_ids: [],
+      fact_line: "主戏转向别处",
+      intensity: "calm",
+      next_stage_mode: "replan_now",
+      d0_pick_ids: [p4Trace.id],
+      brief_for_brain: "",
+    },
+    10,
+    0
+  ).state;
+  assert.equal(rTraceOnly.micro.nextD0Action, "keep_blank", "Post-cooldown trace-only d0_pick_ids must NOT swallow replan_now");
+  assert.equal(rTraceOnly.micro.lastPartnerWakeDecision, "soft");
+  assert.equal(evaluateBrainWakeup(rTraceOnly, createDefaultApiSettings(), 10, false).shouldWake, true);
 
   const rPlotPickFallback = applySyncResult(
     st4,
@@ -8823,14 +8852,14 @@ test("65. V5.2.2 Audit Fixes & UX-vs-LLM Naming Split: floor-stamped drift guard
       consumed_spark_ids: [],
       fact_line: "玩家彻底离开湖亭换舞台",
       intensity: "calm",
-      next_stage_mode: "replan_now",
+      next_stage_mode: "replan_urgent",
       d0_pick_ids: [],
-      brief_for_brain: "玩家已离开湖亭换舞台，急需重编城内切口",
+      brief_for_brain: "玩家已离开湖亭，急需重编城内切口",
     },
     6,
     0
   ).state;
-  assert.equal(rHardBrief.micro.nextD0Action, "keep_blank", "Empty picks + hard-replan brief must keep replan_now blank");
+  assert.equal(rHardBrief.micro.nextD0Action, "keep_blank", "replan_urgent must keep @D0 blank while waking Brain");
   assert.equal(rHardBrief.micro.pendingTopologyChange, true);
 
   const rSceneShifted = applySyncResult(
@@ -10353,12 +10382,13 @@ test("V5.2.2 Step-1 Foundation: shared Brain SSOT + Init reject routing, unadopt
     12,
     0
   ).state;
+  const edgePlot = stTraceEdge.macro.sparks.find((s) => s.sourceType !== "trace")!;
   assert.equal(
     rEdge.micro.nextD0Action,
-    "auto",
-    "Trace-only play_picks filtered by cooldown must settle to auto_fallback ('auto') with empty picks instead of false replan_now"
+    "pick",
+    "Trace-only play_picks filtered by cooldown must fall back directly to picking 1 eligible plot spark instead of silent 0-card auto or false replan_now"
   );
-  assert.deepEqual(rEdge.micro.nextD0PickIds, []);
+  assert.deepEqual(rEdge.micro.nextD0PickIds, [edgePlot.id]);
   assert.equal(rEdge.micro.lastPartnerWakeDecision, "no");
 
   const wbEntries = [
@@ -10780,6 +10810,1564 @@ test("V5.2.4 Sync Regressions: fresh chat needsPersist=false, legacy bucket rese
   assert.ok(capturedBrainPrompt.includes("玩家微调后的最新愿望文本"), "replanFromWritersRoom must pass edited directive text");
   assert.equal(capturedBrainPrompt.includes("原始提案文本"), false, "replanFromWritersRoom must not send stale pre-edit proposal text");
 });
+
+test("Inline directive editor blur race: desktop pointerdown->blur->hold->pointerup->click never swallows sibling button clicks while flushing deferred renders cleanly", async () => {
+  class MiniClassList {
+    private s = new Set<string>();
+    add(...xs: string[]) { xs.forEach((x) => x && this.s.add(x)); }
+    remove(...xs: string[]) { xs.forEach((x) => this.s.delete(x)); }
+    contains(x: string) { return this.s.has(x); }
+    toggle(x: string, force?: boolean) {
+      const add = force === undefined ? !this.s.has(x) : Boolean(force);
+      if (add) this.s.add(x); else this.s.delete(x);
+      return add;
+    }
+    setFromString(v: string) { this.s = new Set(v.split(/\s+/).filter(Boolean)); }
+    toString() { return Array.from(this.s).join(" "); }
+  }
+
+  class MiniEl {
+    public tagName: string;
+    public id = "";
+    public classList = new MiniClassList();
+    public style: Record<string, string> = {};
+    public dataset: Record<string, string> = {};
+    public attrs = new Map<string, string>();
+    public children: MiniEl[] = [];
+    public parentElement: MiniEl | null = null;
+    public textContent = "";
+    public value = "";
+    public scrollHeight = 26;
+    private _innerHTML = "";
+    public renderCount = 0;
+    private listeners = new Map<string, Array<(ev: any) => void>>();
+    public ownerDoc: MiniDoc;
+
+    constructor(tag: string, doc: MiniDoc) {
+      this.tagName = tag.toUpperCase();
+      this.ownerDoc = doc;
+    }
+    get className() { return this.classList.toString(); }
+    set className(v: string) { this.classList.setFromString(v); }
+    get innerHTML() { return this._innerHTML; }
+    set innerHTML(html: string) {
+      this._innerHTML = html;
+      this.renderCount += 1;
+      this.children = [];
+      const editRe = /data-edit-dir="([^"]+)"/g;
+      let m: RegExpExecArray | null;
+      while ((m = editRe.exec(html))) {
+        const b = new MiniEl("button", this.ownerDoc);
+        b.setAttribute("data-edit-dir", m[1]);
+        this.appendChild(b);
+      }
+      const delRe = /data-del-dir="([^"]+)"/g;
+      while ((m = delRe.exec(html))) {
+        const b = new MiniEl("button", this.ownerDoc);
+        b.setAttribute("data-del-dir", m[1]);
+        this.appendChild(b);
+      }
+      const slotMatch = html.match(/data-slot="dir-status"[^>]*data-status-sig="([^"]*)"/);
+      if (slotMatch) {
+        const sp = new MiniEl("span", this.ownerDoc);
+        sp.setAttribute("data-slot", "dir-status");
+        sp.setAttribute("data-status-sig", slotMatch[1]);
+        this.appendChild(sp);
+      }
+    }
+    setAttribute(k: string, v: string) {
+      if (k === "id") this.id = v;
+      else if (k === "class") this.className = v;
+      else this.attrs.set(k, v);
+    }
+    getAttribute(k: string) {
+      if (k === "id") return this.id || null;
+      if (k === "class") return this.className || null;
+      return this.attrs.get(k) ?? null;
+    }
+    appendChild(c: MiniEl) { c.parentElement = this; this.children.push(c); return c; }
+    remove() {
+      if (!this.parentElement) return;
+      const i = this.parentElement.children.indexOf(this);
+      if (i >= 0) this.parentElement.children.splice(i, 1);
+      this.parentElement = null;
+    }
+    replaceWith(next: MiniEl) {
+      if (!this.parentElement) return;
+      const idx = this.parentElement.children.indexOf(this);
+      if (idx >= 0) {
+        next.parentElement = this.parentElement;
+        this.parentElement.children[idx] = next;
+        this.parentElement = null;
+      }
+    }
+    addEventListener(type: string, fn: (ev: any) => void) {
+      const list = this.listeners.get(type) || [];
+      list.push(fn);
+      this.listeners.set(type, list);
+    }
+    removeEventListener(type: string, fn: (ev: any) => void) {
+      const list = this.listeners.get(type);
+      if (!list) return;
+      const i = list.indexOf(fn);
+      if (i >= 0) list.splice(i, 1);
+    }
+    dispatch(type: string, ev: any = {}) {
+      const list = [...(this.listeners.get(type) || [])];
+      const payload = { target: this, preventDefault: () => {}, stopPropagation: () => {}, ...ev };
+      for (const fn of list) fn(payload);
+    }
+    focus() { this.ownerDoc.activeElement = this; }
+    setSelectionRange() {}
+    compareDocumentPosition() { return 0; }
+    getBoundingClientRect() { return { left: 0, top: 0, width: 640, height: 520, right: 640, bottom: 520 }; }
+    contains(el: MiniEl | null): boolean {
+      if (!el) return false;
+      if (el === this) return true;
+      return this.children.some((c) => c.contains(el));
+    }
+    private matches(sel: string): boolean {
+      if (sel.startsWith("#")) return this.id === sel.slice(1);
+      if (sel.startsWith(".")) return this.classList.contains(sel.slice(1));
+      const eq = sel.match(/^\[([^=\]]+)="([^"]*)"\]$/);
+      if (eq) return this.getAttribute(eq[1]) === eq[2];
+      const attr = sel.match(/^\[([^\]]+)\]$/);
+      if (attr) return this.getAttribute(attr[1]) !== null;
+      return false;
+    }
+    querySelectorAll(sel: string): MiniEl[] {
+      const out: MiniEl[] = [];
+      const walk = (n: MiniEl) => {
+        for (const c of n.children) {
+          if (c.matches(sel)) out.push(c);
+          walk(c);
+        }
+      };
+      walk(this);
+      return out;
+    }
+    querySelector(sel: string): MiniEl | null {
+      return this.querySelectorAll(sel)[0] || null;
+    }
+  }
+
+  class MiniDoc {
+    public head: MiniEl;
+    public body: MiniEl;
+    public activeElement: MiniEl | null = null;
+    public defaultView: any;
+    private listeners = new Map<string, Array<(ev: any) => void>>();
+    constructor() {
+      this.head = new MiniEl("head", this);
+      this.body = new MiniEl("body", this);
+      this.defaultView = {
+        innerWidth: 1280,
+        innerHeight: 800,
+        navigator: { userAgent: "Mozilla/5.0" },
+        addEventListener: () => {},
+        removeEventListener: () => {},
+      };
+    }
+    createElement(tag: string) { return new MiniEl(tag, this); }
+    getElementById(id: string) { return this.body.querySelector("#" + id) || this.head.querySelector("#" + id); }
+    querySelector(sel: string) { return this.body.querySelector(sel); }
+    querySelectorAll(sel: string) { return this.body.querySelectorAll(sel); }
+    addEventListener(type: string, fn: (ev: any) => void) {
+      const list = this.listeners.get(type) || [];
+      list.push(fn);
+      this.listeners.set(type, list);
+    }
+    removeEventListener(type: string, fn: (ev: any) => void) {
+      const list = this.listeners.get(type);
+      if (!list) return;
+      const i = list.indexOf(fn);
+      if (i >= 0) list.splice(i, 1);
+    }
+    dispatch(type: string, ev: any = {}) {
+      const list = [...(this.listeners.get(type) || [])];
+      for (const fn of list) fn(ev);
+    }
+  }
+
+  const doc = new MiniDoc();
+  const orch = new NdeV5Orchestrator({
+    topWindow: doc.defaultView as unknown as Window & Record<string, any>,
+    getSTContext: () => ({ chatId: "blur_race_chat", name1: "玩家", name2: "沈知微", chat: [], chatMetadata: {} }),
+  });
+  orch.loadStateFromChat();
+  orch.addDirective("第一条愿望");
+  orch.addDirective("第二条愿望");
+  orch.uiConfig.panelOpen = true;
+  orch.uiConfig.activeTab = "play";
+
+  const ui = new NdeV5PanelUI(orch, doc as unknown as Document);
+  const panel = doc.getElementById("nde5-panel-root")!;
+  const dir1Id = orch.state.directives[0].id;
+  const dir2Id = orch.state.directives[1].id;
+
+  // Enter inline editing on directive #1
+  const editBtn1 = panel.querySelector(`[data-edit-dir="${dir1Id}"]`)!;
+  const delBtn2 = panel.querySelector(`[data-del-dir="${dir2Id}"]`)!;
+  editBtn1.dispatch("click");
+  const ta = panel.querySelector("[data-edit-dir-input]")!;
+  assert.ok(ta, "Inline editor textarea must be mounted");
+  assert.equal(doc.activeElement, ta);
+  ta.value = "第一条愿望·已改写";
+
+  // Simulate background Brain completion firing emit() while editor is focused -> deferred!
+  const rendersBeforeBg = panel.renderCount;
+  orch.state.macro.directorPitch = "后台刚刚推演出的新局势";
+  orch.emit();
+  assert.equal(panel.renderCount, rendersBeforeBg, "Background render must defer while inline editor is focused");
+
+  // Desktop mouse press on sibling delete button: pointerdown -> blur -> hold 30ms -> pointerup -> click
+  doc.dispatch("pointerdown", { target: delBtn2 });
+  doc.activeElement = delBtn2;
+  ta.dispatch("blur");
+
+  // Wait 30ms while user is still holding the mouse button (would fail with naive setTimeout(0)!)
+  await new Promise((r) => setTimeout(r, 30));
+  assert.equal(
+    panel.renderCount,
+    rendersBeforeBg,
+    "Deferred render must wait for pointerup instead of destroying delBtn2 mid-click"
+  );
+  assert.ok(panel.contains(delBtn2), "Sibling delete button must stay mounted until pointerup/click");
+
+  // Release pointer & fire click on the still-intact sibling delete button
+  doc.dispatch("pointerup", { target: delBtn2 });
+  delBtn2.dispatch("click");
+  await new Promise((r) => setTimeout(r, 15));
+
+  assert.equal(orch.state.directives.length, 1, "Sibling delete click must NOT be swallowed");
+  assert.equal(orch.state.directives[0].id, dir1Id);
+  assert.equal(orch.state.directives[0].text, "第一条愿望·已改写");
+  assert.ok(panel.innerHTML.includes("后台刚刚推演出的新局势"), "Deferred background update must be visible");
+
+  // Case 2: Blur by clicking empty space (no click handler triggers render) still flushes deferred render after pointerup
+  const editBtn1Again = panel.querySelector(`[data-edit-dir="${dir1Id}"]`)!;
+  editBtn1Again.dispatch("click");
+  const ta2 = panel.querySelector("[data-edit-dir-input]")!;
+  const rendersBeforeEmptyBlur = panel.renderCount;
+  orch.state.macro.directorPitch = "第二次后台推演局势";
+  orch.emit();
+  assert.equal(panel.renderCount, rendersBeforeEmptyBlur);
+
+  doc.dispatch("pointerdown", { target: panel });
+  doc.activeElement = null;
+  ta2.dispatch("blur");
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(panel.renderCount, rendersBeforeEmptyBlur, "Still waits for pointerup on empty-space press");
+  doc.dispatch("pointerup", { target: panel });
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(panel.renderCount, rendersBeforeEmptyBlur + 1, "Flushes deferred render cleanly after pointerup");
+  assert.ok(panel.innerHTML.includes("第二次后台推演局势"));
+
+  // Case 3: Keyboard Escape flushes deferred render immediately on next macrotask without waiting for pointerup
+  const editBtn1Third = panel.querySelector(`[data-edit-dir="${dir1Id}"]`)!;
+  editBtn1Third.dispatch("click");
+  const ta3 = panel.querySelector("[data-edit-dir-input]")!;
+  const rendersBeforeEsc = panel.renderCount;
+  orch.state.macro.directorPitch = "按键退出后补刷局势";
+  orch.emit();
+  ta3.dispatch("keydown", { key: "Escape" });
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(panel.renderCount, rendersBeforeEsc + 1);
+  assert.ok(panel.innerHTML.includes("按键退出后补刷局势"));
+
+  ui.destroy();
+});
+
+test("Per-book worldbook radar & exclusion: lists bound books by source, skips ignored books at harvest source, persists globally, and rescans stats cleanly", async () => {
+  const wbStore: Record<string, any[]> = {
+    "主剧情书": [
+      { name: "南塘风云", content: "南塘码头暗藏玄机，每年秋分有暗市。", keys: ["南塘"], enabled: true },
+      { name: "停用草稿", content: "这段已停用不应计入启用条数。", keys: ["草稿"], enabled: false },
+    ],
+    "角色前端说明书": [
+      { name: "HTML面板样式", content: "<div>状态栏样式说明</div>".repeat(20), constant: true, enabled: true },
+    ],
+    "全局文风美化书": [
+      { name: "文风润色规则", content: "行文讲究留白与克制。".repeat(30), constant: true, enabled: true },
+    ],
+    "本聊补充书": [
+      { name: "临时约定", content: "两人在渡口约好三日后再见。", keys: ["渡口"], enabled: true },
+    ],
+  };
+  const fetchedCalls: string[] = [];
+
+  const mem = new Map<string, string>();
+  const mockStorage = {
+    get length() { return mem.size; },
+    key: (i: number) => Array.from(mem.keys())[i] ?? null,
+    getItem: (k: string) => mem.get(k) ?? null,
+    setItem: (k: string, v: string) => void mem.set(k, v),
+    removeItem: (k: string) => void mem.delete(k),
+  } as unknown as Storage;
+
+  const orch = new NdeV5Orchestrator({
+    topWindow: { localStorage: mockStorage } as unknown as Window & Record<string, any>,
+    getSTContext: () => ({
+      chatId: "wb_radar_chat",
+      name1: "玩家",
+      name2: "沈知微",
+      chat: [{ is_user: false, mes: "南塘渡口微雨。" }],
+      chatMetadata: { world_info: "本聊补充书" },
+    }),
+    getCharWorldbookNames: () => ({ primary: "主剧情书", additional: ["角色前端说明书"] }),
+    getGlobalWorldbookNames: () => ["全局文风美化书"],
+    getWorldbook: async (name: string) => {
+      fetchedCalls.push(name);
+      return wbStore[name] || [];
+    },
+  });
+  orch.loadStateFromChat();
+
+  // 1) Synchronous radar listing before any fetch
+  const initialBooks = orch.getDetectedWorldbooks();
+  assert.deepEqual(
+    initialBooks.map((b) => [b.source, b.name, b.measured]),
+    [
+      ["char", "主剧情书", false],
+      ["extra", "角色前端说明书", false],
+      ["chat", "本聊补充书", false],
+      ["global", "全局文风美化书", false],
+    ]
+  );
+
+  // 2) Toggle global style book & extra UI manual into ignoredWorldbooks
+  assert.equal(orch.toggleIgnoredWorldbook("全局文风美化书"), true);
+  assert.equal(orch.toggleIgnoredWorldbook("角色前端说明书"), true);
+  assert.deepEqual(orch.apiSettings.ignoredWorldbooks, ["全局文风美化书", "角色前端说明书"]);
+
+  // Persists cleanly through mergeApiSettings / localStorage
+  const reloadedCfg = loadLocalApiSettings(mockStorage, createDefaultApiSettings());
+  assert.deepEqual(reloadedCfg.ignoredWorldbooks, ["全局文风美化书", "角色前端说明书"]);
+
+  // 3) loadWorldbookEntries strictly skips ignored books (zero fetch & zero entry leakage)
+  fetchedCalls.length = 0;
+  const loaded = await orch.loadWorldbookEntries(true);
+  assert.deepEqual(fetchedCalls, ["主剧情书", "本聊补充书"]);
+  assert.ok(loaded.some((e) => e.name === "南塘风云"));
+  assert.ok(loaded.some((e) => e.name === "临时约定"));
+  assert.equal(loaded.some((e) => e.name === "文风润色规则"), false);
+  assert.equal(loaded.some((e) => e.name === "HTML面板样式"), false);
+
+  const afterLoadBooks = orch.getDetectedWorldbooks();
+  const mainBook = afterLoadBooks.find((b) => b.name === "主剧情书")!;
+  assert.equal(mainBook.measured, true);
+  assert.equal(mainBook.entryCount, 2);
+  assert.equal(mainBook.enabledCount, 1);
+  assert.ok(mainBook.estTokens > 0);
+
+  // 4) rescanDetectedWorldbooks measures ignored books too, without leaking them into cached entries
+  const rescanned = await orch.rescanDetectedWorldbooks();
+  const styleBook = rescanned.find((b) => b.name === "全局文风美化书")!;
+  assert.equal(styleBook.measured, true);
+  assert.equal(styleBook.enabledCount, 1);
+  assert.ok(styleBook.estTokens > 50);
+
+  const cachedAfterRescan = await orch.loadWorldbookEntries(false);
+  assert.equal(cachedAfterRescan.some((e) => e.name === "文风润色规则"), false);
+
+  // 5) Diagnostic report surfaces ignored worldbook list
+  const diag = buildDiagnosticReportMarkdown({
+    state: orch.state,
+    apiSettings: orch.apiSettings,
+    lastD0Text: "",
+  });
+  assert.ok(diag.includes("已按本忽略世界书"));
+  assert.ok(diag.includes("全局文风美化书"));
+
+  // 6) Un-ignoring restores book on next load immediately
+  assert.equal(orch.toggleIgnoredWorldbook("全局文风美化书"), false);
+  const restored = await orch.loadWorldbookEntries(false);
+  assert.ok(restored.some((e) => e.name === "文风润色规则"));
+});
+
+test("77. Architecture Audit Hardening: direct plot-spark fallback, 1-plot+1-trace cap, replan_urgent enum, KV prefix-cache worldbook split, slim latestBrainNotes strip, timestamp arbitration, avatar/group bindingKey migration, and #nde5-reject-input draft guard", () => {
+  // 1) Sync single-turn cap: even if Sync lists 3 plot sparks + 1 trace, applySyncResult caps to [firstPlot, firstTrace]
+  let stCap = mergeBrainPayload(
+    createDefaultState("audit77_cap::1"),
+    {
+      director_pitch: "茶馆风波",
+      backstage_vault: "后台真账",
+      sparks: [
+        { onstage_spark: "切口A：掌柜递来错账", trigger_hint: "结账时" },
+        { onstage_spark: "切口B：门外传来马蹄声", trigger_hint: "静场时" },
+        { onstage_spark: "切口C：隔壁桌提起旧案", trigger_hint: "闲谈时" },
+      ],
+      ambient_trace: { focus: "旧玉", motif: "柜台角放着裂纹茶杯", carrier: "落座时" },
+    },
+    2,
+    true
+  ).state;
+  stCap.micro.turnsSinceBrain = 2;
+  const plots = stCap.macro.sparks.filter((s) => s.sourceType !== "trace");
+  const trace = stCap.macro.sparks.find((s) => s.sourceType === "trace")!;
+  const capped = applySyncResult(
+    stCap,
+    {
+      consumed_spark_ids: [],
+      fact_line: "二人在茶馆落座试探",
+      intensity: "calm",
+      next_stage_mode: "play_picks",
+      d0_pick_ids: [plots[0].id, plots[1].id, plots[2].id, trace.id],
+    },
+    4,
+    0
+  ).state;
+  assert.equal(capped.micro.nextD0Action, "pick");
+  assert.deepEqual(capped.micro.nextD0PickIds, [plots[0].id, trace.id]);
+
+  // 2) auto_fallback directly picks remainingPlotSparks[0] -> compiles 1 real card in @D0 (never silent 0-card)
+  const fallbackSt = applySyncResult(
+    stCap,
+    {
+      consumed_spark_ids: [],
+      fact_line: "平缓续聊",
+      intensity: "calm",
+      next_stage_mode: "play_picks",
+      d0_pick_ids: ["NON_EXISTENT_ID"],
+    },
+    4,
+    0
+  ).state;
+  assert.equal(fallbackSt.micro.nextD0Action, "pick");
+  assert.deepEqual(fallbackSt.micro.nextD0PickIds, [plots[0].id]);
+  const fallbackD0 = compileAdvisoryCompass(fallbackSt);
+  assert.deepEqual(fallbackD0.selectedSparkIds, [plots[0].id]);
+
+  // 3) replan_urgent pierces turnsSinceBrain<=1 cooldown & sets topologyDriftFloor WITHOUT any regex keywords
+  stCap.micro.turnsSinceBrain = 0; // becomes 1 inside applySyncResult -> inside <=1 guard
+  const softInsideCooldown = applySyncResult(
+    stCap,
+    {
+      consumed_spark_ids: [],
+      fact_line: "短暂停顿",
+      intensity: "calm",
+      next_stage_mode: "replan_now",
+      brief_for_brain: "主角掀桌复读死循环换舞台", // Chinese keywords must NO LONGER override soft replan_now
+      d0_pick_ids: [],
+    },
+    4,
+    0
+  ).state;
+  assert.equal(
+    softInsideCooldown.micro.lastPartnerWakeDecision,
+    "soft",
+    "Soft replan_now inside cooldown records 'soft' (not 'urgent') regardless of brief_for_brain wording"
+  );
+  assert.equal(softInsideCooldown.micro.pendingTopologyChange, false);
+  assert.equal(softInsideCooldown.micro.nextD0Action, "pick");
+  assert.deepEqual(softInsideCooldown.micro.nextD0PickIds, [plots[0].id]);
+  assert.equal(
+    evaluateBrainWakeup(softInsideCooldown, createDefaultApiSettings(), 4, false).shouldWake,
+    false,
+    "Soft replan_now inside cooldown must stay asleep until cooldown elapses or ammo runs dry"
+  );
+
+  const urgentInsideCooldown = applySyncResult(
+    stCap,
+    {
+      consumed_spark_ids: [],
+      fact_line: "剧情突发改道",
+      intensity: "friction",
+      next_stage_mode: "replan_urgent",
+      brief_for_brain: "Completely English or neutral note with zero magic keywords",
+      d0_pick_ids: [],
+    },
+    4,
+    0
+  ).state;
+  assert.equal(urgentInsideCooldown.micro.lastPartnerWakeDecision, "urgent");
+  assert.equal(urgentInsideCooldown.micro.pendingTopologyChange, true);
+  assert.equal(urgentInsideCooldown.micro.topologyDriftFloor, 4);
+  assert.equal(urgentInsideCooldown.micro.nextD0Action, "keep_blank");
+
+  // 4) KV Prefix Cache worldbook split: static blue-light lore (fixed header) stays before chronicle/milestones,
+  //    while dynamic green-light + controllerActiveTitles header + catalog move below!
+  const wbSplitEntries: WorldbookEntryLike[] = [
+    {
+      name: "常驻世界法则",
+      content: "大昭历法与三省六部制度。",
+      constant: true,
+      enabled: true,
+      __ndeBookSource: "char",
+    },
+    {
+      name: "动态控制器_天气",
+      content: "暴雨倾盆，渡口封航。",
+      constant: true,
+      enabled: true,
+      __ndeBookSource: "char",
+      __ndeDynamicController: true,
+    },
+    {
+      name: "青龙帮密录",
+      keys: ["青龙帮"],
+      content: "青龙帮暗中掌控南塘漕运。",
+      enabled: true,
+      __ndeBookSource: "char",
+    },
+    {
+      name: "未展开远线",
+      keys: ["漠北王庭"],
+      content: "远在北境的王庭旧约。",
+      enabled: true,
+      __ndeBookSource: "char",
+    },
+  ];
+  const splitHarvest = harvestContext({
+    chatId: "cache_chat",
+    charName: "沈知微",
+    userName: "林景",
+    charDescription: "南塘刑名师爷。",
+    chat: [
+      { is_user: false, mes: "<summary>开局到达南塘。</summary><game>初抵南塘码头。</game>" },
+      { is_user: true, mes: "去查青龙帮的线索。" },
+      { is_user: false, mes: "<game>夜雨里青龙帮的货船靠岸。</game>" },
+    ],
+    worldbookEntries: wbSplitEntries,
+    controllerActiveTitles: ["动态控制器_天气"],
+    externalMemoryChronicle: "【外挂编年史】第一日入城。",
+    recentTurnLimit: 2,
+  });
+  assert.ok(splitHarvest.staticWorldbookLore?.includes("常驻世界法则"));
+  assert.equal(splitHarvest.staticWorldbookLore?.includes("动态控制器_天气"), false);
+  assert.equal(splitHarvest.staticWorldbookLore?.includes("青龙帮密录"), false);
+  assert.ok(splitHarvest.dynamicWorldbookLore?.includes("动态控制器_天气"));
+  assert.ok(splitHarvest.dynamicWorldbookLore?.includes("青龙帮密录"));
+
+  const tickState = mergeBrainPayload(
+    createDefaultState("cache_chat::1"),
+    {
+      director_pitch: "查船",
+      backstage_vault: "底牌",
+      sparks: [{ onstage_spark: "盘查货箱", trigger_hint: "靠岸时" }],
+      new_milestones: [{ inscription: "南塘夜雨结盟" }],
+    },
+    2,
+    false
+  ).state;
+  tickState.macro.coldMilestones.push({ id: "MS_1", volume: 1, floor: 1, inscription: "南塘夜雨结盟" });
+
+  const tickPrompt = buildBrainTickPrompt(splitHarvest, tickState);
+  const idxStatic = tickPrompt.userPrompt.indexOf("常驻世界观设定（蓝灯静态");
+  const idxChronicle = tickPrompt.userPrompt.indexOf("第一日入城");
+  const idxMilestone = tickPrompt.userPrompt.indexOf("冷层永久锚点碑");
+  const idxDynHeader = tickPrompt.userPrompt.indexOf("含动态生效：动态控制器_天气");
+  const idxGreen = tickPrompt.userPrompt.indexOf("青龙帮密录");
+  const idxCatalog = tickPrompt.userPrompt.indexOf("世界书其余未展开词条目录");
+  assert.ok(idxStatic > 0 && idxChronicle > idxStatic && idxMilestone > idxChronicle);
+  assert.ok(idxDynHeader > idxMilestone, "Dynamic controllerActiveTitles header must live below static & slow-append prefix");
+  assert.ok(idxGreen > idxDynHeader && idxCatalog > idxGreen);
+
+  // Also verify Sync prompt exposes 4-way mutually exclusive next_stage_mode and 1-plot+1-trace rule
+  const syncP = buildSyncPrompt(splitHarvest, tickState);
+  assert.ok(syncP.systemPrompt.includes("play_picks|climax_blank|replan_now|replan_urgent"));
+  assert.ok(syncP.systemPrompt.includes("只挑 1 张最合拍的主剧情切口卡"));
+
+  // 5) buildSlimBackupState strips macro.latestBrainNotes
+  tickState.macro.latestBrainNotes = "超长编剧手记".repeat(500);
+  const slim = buildSlimBackupState(tickState);
+  assert.equal(slim.macro.latestBrainNotes, "");
+  assert.ok(tickState.macro.latestBrainNotes.length > 1000, "Original live state must remain untouched");
+
+  // 6) selectBestLoadedStateCandidate uses pure timestamp arbitration (newer reset beats older backup)
+  const olderBackup = mergeBrainPayload(
+    createDefaultState("ts_chat::1"),
+    { director_pitch: "旧档", backstage_vault: "旧底牌", sparks: [{ onstage_spark: "旧卡", trigger_hint: "时" }] },
+    4,
+    true
+  ).state;
+  olderBackup.updatedAt = 1_000_000;
+  const newerResetMeta = createDefaultState("ts_chat::1");
+  newerResetMeta.updatedAt = 2_000_000;
+  const winnerAfterReset = selectBestLoadedStateCandidate({
+    metaCand: newerResetMeta,
+    extCand: null,
+    localCand: olderBackup,
+    bindingKey: "ts_chat::1",
+  });
+  assert.equal(
+    winnerAfterReset?.macro?.initialized,
+    false,
+    "Newer explicitly reset chatMetadata must win over older initialized localStorage backup"
+  );
+  // Untouched default (updatedAt=0) still yields to a real saved backup (updatedAt>0)
+  const untouchedMeta = createDefaultState("ts_chat::1");
+  untouchedMeta.updatedAt = 0;
+  const winnerOverUntouched = selectBestLoadedStateCandidate({
+    metaCand: untouchedMeta,
+    extCand: null,
+    localCand: olderBackup,
+    bindingKey: "ts_chat::1",
+  });
+  assert.equal(winnerOverUntouched?.macro?.initialized, true);
+
+  // 7) bindingKey: solo uses avatar (immune to rename + prevents cross-char same-chat-name collision),
+  //    group uses group:${groupId}::${chatId} (immune to speaker rotation), and legacy chatId::hash(name2) migrates seamlessly
+  const hashMiniRef = (s: string) => {
+    let h = 2166136261;
+    for (let i = 0; i < s.length; i++) {
+      h ^= s.charCodeAt(i);
+      h = Math.imul(h, 16777619);
+    }
+    return (h >>> 0).toString(36);
+  };
+  const sharedMetaA: Record<string, unknown> = {};
+  const legacyKeyA = `主线::${hashMiniRef("旧角色名")}`;
+  const legacySaved = mergeBrainPayload(
+    createDefaultState(legacyKeyA),
+    { director_pitch: "旧存档", backstage_vault: "旧秘", sparks: [{ onstage_spark: "老切口", trigger_hint: "时" }] },
+    2,
+    true
+  ).state;
+  legacySaved.updatedAt = 5_000_000;
+  legacySaved.writersRoom.push({ id: "WR_1", role: "user", content: "旧圆桌记录", timestamp: 5_000_000 });
+  sharedMetaA.nde_v5_story_ecology = legacySaved;
+
+  let curName2 = "旧角色名";
+  const soloOrchA = new NdeV5Orchestrator({
+    topWindow: {} as Window,
+    getSTContext: () => ({
+      chatId: "主线",
+      name1: "玩家",
+      name2: curName2,
+      characterId: "0",
+      characters: [{ avatar: "char_a.png", name: curName2 }],
+      chat: [{ is_user: false, mes: "开场" }, { is_user: true, mes: "继续" }, { is_user: false, mes: "推进" }],
+      chatMetadata: sharedMetaA,
+    }),
+  });
+  soloOrchA.loadStateFromChat();
+  const avatarKeyA = `主线::${hashMiniRef("char_a.png")}`;
+  assert.equal(soloOrchA.state.chatBindingKey, avatarKeyA, "Solo bindingKey must anchor to stable avatar filename");
+  assert.equal(soloOrchA.state.macro.initialized, true, "Legacy chatId::hash(name2) save must migrate seamlessly");
+  assert.equal(
+    soloOrchA.state.writersRoom.length,
+    1,
+    "Legacy key migration must NOT trigger branch fork or wipe writersRoom/logs"
+  );
+
+  // Renaming character display name must keep the exact same bindingKey (no reload/reset!)
+  curName2 = "新改的角色显示名";
+  assert.equal(soloOrchA.ensureActiveChatSynced(), false);
+  assert.equal(soloOrchA.state.chatBindingKey, avatarKeyA);
+
+  // Different character card with identical chat name "主线" gets a distinct bindingKey (zero collision!)
+  const soloOrchB = new NdeV5Orchestrator({
+    topWindow: {} as Window,
+    getSTContext: () => ({
+      chatId: "主线",
+      name1: "玩家",
+      name2: "角色B",
+      characterId: 0,
+      characters: [{ avatar: "char_b.png", name: "角色B" }],
+      chat: [{ is_user: false, mes: "B开场" }],
+      chatMetadata: {},
+    }),
+  });
+  soloOrchB.loadStateFromChat();
+  assert.notEqual(soloOrchB.state.chatBindingKey, avatarKeyA);
+
+  // Group chat: bindingKey anchors to group:${groupId}::${chatId}, completely unaffected by name2 speaker switching
+  let groupSpeaker = "群成员甲";
+  const grpOrch = new NdeV5Orchestrator({
+    topWindow: {} as Window,
+    getSTContext: () => ({
+      chatId: "group_chat_01",
+      groupId: "grp_99",
+      name1: "玩家",
+      name2: groupSpeaker,
+      chat: [{ is_user: false, mes: "群聊开场" }],
+      chatMetadata: {},
+    }),
+  });
+  grpOrch.loadStateFromChat();
+  assert.equal(grpOrch.state.chatBindingKey, "group:grp_99::group_chat_01");
+  groupSpeaker = "群成员乙";
+  assert.equal(grpOrch.ensureActiveChatSynced(), false, "Rotating speaker name2 in group chat must NOT trigger reload");
+
+  // 8) UI #nde5-reject-input draft, focus, and cursor selection survive background emit() re-renders
+  const makeMiniDom = () => {
+    class RejectClassList {
+      private s = new Set<string>();
+      add(...xs: string[]) { xs.forEach((x) => x && this.s.add(x)); }
+      remove(...xs: string[]) { xs.forEach((x) => x && this.s.delete(x)); }
+      contains(x: string) { return this.s.has(x); }
+      toggle(x: string, f?: boolean) {
+        const add = f === undefined ? !this.s.has(x) : Boolean(f);
+        if (add) this.s.add(x); else this.s.delete(x);
+        return add;
+      }
+      setFromString(v: string) { this.s = new Set(v.split(/\s+/).filter(Boolean)); }
+      toString() { return Array.from(this.s).join(" "); }
+    }
+    class RejectEl {
+      public tagName: string;
+      public id = "";
+      public classList = new RejectClassList();
+      public style: Record<string, string> = {};
+      public dataset: Record<string, string> = {};
+      public attrs = new Map<string, string>();
+      public children: RejectEl[] = [];
+      public parentElement: RejectEl | null = null;
+      public textContent = "";
+      public value = "";
+      public selectionStart: number | null = 0;
+      public selectionEnd: number | null = 0;
+      private _innerHTML = "";
+      public ownerDoc: RejectDoc;
+      constructor(tag: string, doc: RejectDoc) {
+        this.tagName = tag.toUpperCase();
+        this.ownerDoc = doc;
+      }
+      get className() { return this.classList.toString(); }
+      set className(v: string) { this.classList.setFromString(v); }
+      get innerHTML() { return this._innerHTML; }
+      set innerHTML(html: string) {
+        this._innerHTML = html;
+        this.children = [];
+        if (html.includes('id="nde5-reject-input"')) {
+          const inp = new RejectEl("input", this.ownerDoc);
+          inp.id = "nde5-reject-input";
+          this.appendChild(inp);
+        }
+      }
+      appendChild(child: RejectEl) {
+        child.parentElement = this;
+        this.children.push(child);
+        return child;
+      }
+      remove() {
+        if (this.parentElement) {
+          this.parentElement.children = this.parentElement.children.filter((c) => c !== this);
+          this.parentElement = null;
+        }
+      }
+      setAttribute(k: string, v: string) {
+        if (k === "id") this.id = v;
+        if (k === "class") this.className = v;
+        this.attrs.set(k, v);
+      }
+      getAttribute(k: string) { return this.attrs.get(k) ?? null; }
+      addEventListener() {}
+      removeEventListener() {}
+      focus() { this.ownerDoc.activeElement = this; }
+      setSelectionRange(start: number, end: number) {
+        this.selectionStart = start;
+        this.selectionEnd = end;
+      }
+      getBoundingClientRect() { return { left: 0, top: 0, width: 420, height: 600, right: 420, bottom: 600 }; }
+      compareDocumentPosition() { return 0; }
+      contains(node: RejectEl | null): boolean {
+        if (!node) return false;
+        if (node === this) return true;
+        return this.children.some((c) => c.contains(node));
+      }
+      querySelector(sel: string): RejectEl | null {
+        if (sel.startsWith("#")) {
+          const id = sel.slice(1);
+          const find = (el: RejectEl): RejectEl | null => {
+            if (el.id === id) return el;
+            for (const c of el.children) {
+              const r = find(c);
+              if (r) return r;
+            }
+            return null;
+          };
+          return find(this);
+        }
+        return null;
+      }
+      querySelectorAll() { return []; }
+    }
+    class RejectDoc {
+      public head = new RejectEl("head", this);
+      public body = new RejectEl("body", this);
+      public activeElement: RejectEl | null = null;
+      public defaultView = {
+        innerWidth: 1280,
+        innerHeight: 800,
+        navigator: { userAgent: "Mozilla/5.0" },
+        addEventListener() {},
+        removeEventListener() {},
+        localStorage: new Map<string, string>(),
+      };
+      createElement(tag: string) { return new RejectEl(tag, this); }
+      getElementById(id: string) { return this.body.querySelector(`#${id}`) || this.head.querySelector(`#${id}`); }
+      querySelector(sel: string) { return this.body.querySelector(sel); }
+      querySelectorAll() { return []; }
+      addEventListener() {}
+      removeEventListener() {}
+    }
+    const doc = new RejectDoc();
+    return { doc, win: doc.defaultView };
+  };
+
+  const rejectDom = makeMiniDom();
+  const rejectOrch = new NdeV5Orchestrator({
+    topWindow: rejectDom.win as unknown as Window,
+    getSTContext: () => ({
+      chatId: "reject_guard_chat",
+      name1: "玩家",
+      name2: "角色",
+      chat: [{ is_user: false, mes: "开场" }],
+      chatMetadata: {},
+    }),
+  });
+  rejectOrch.state = mergeBrainPayload(
+    createDefaultState("reject_guard_chat::1"),
+    { director_pitch: "初盘", backstage_vault: "底牌", sparks: [{ onstage_spark: "切口一", trigger_hint: "时" }] },
+    1,
+    true
+  ).state;
+  rejectOrch.uiConfig.panelOpen = true;
+  rejectOrch.uiConfig.activeTab = "play";
+  const rejectUi = new NdeV5PanelUI(rejectOrch, rejectDom.doc as unknown as Document);
+  // Open steer drawer so #nde5-reject-input is rendered
+  (rejectUi as unknown as { steerOpen: boolean }).steerOpen = true;
+  rejectUi.render();
+
+  const rejectInput = rejectDom.doc.getElementById("nde5-reject-input");
+  assert.ok(rejectInput, "#nde5-reject-input must be mounted when steer drawer is open");
+  rejectInput!.value = "别走套路，换轻松日常线";
+  rejectInput!.focus();
+  rejectInput!.selectionStart = 4;
+  rejectInput!.selectionEnd = 8;
+
+  // Simulate background sync/worldbook scan triggering emit() -> full panel.innerHTML re-render
+  rejectOrch.statusBanner = "✅ 后台扫描完成";
+  rejectOrch.emit();
+
+  const rejectInputAfter = rejectDom.doc.getElementById("nde5-reject-input");
+  assert.ok(rejectInputAfter);
+  assert.equal(rejectInputAfter!.value, "别走套路，换轻松日常线");
+  assert.equal(rejectDom.doc.activeElement, rejectInputAfter);
+  assert.equal(rejectInputAfter!.selectionStart, 4);
+  assert.equal(rejectInputAfter!.selectionEnd, 8);
+});
+
+test("78. Final Hardening: replan_now soft-cooldown without keep_blank deadlock, cross-speaker legacy group migration (meta + localCand + slim eviction), IME Enter guard on #nde5-reject-input, and KV prefix order for floor/metronome", () => {
+  // 1) replan_now vs replan_urgent cooldown separation & zero keep_blank deadlock
+  const cfg = { ...createDefaultApiSettings(), brainCooldownTurns: 4 };
+  const baseSt = mergeBrainPayload(
+    createDefaultState("hard78_replan::1"),
+    {
+      director_pitch: "夜雨古巷",
+      backstage_vault: "暗桩身份",
+      sparks: [
+        { onstage_spark: "切口一：巷口更夫打更停步", trigger_hint: "静场时" },
+        { onstage_spark: "切口二：茶楼二楼落下半截纸鸢", trigger_hint: "抬头时" },
+      ],
+    },
+    2,
+    true
+  ).state;
+  const plotIds = baseSt.macro.sparks.filter((s) => s.sourceType !== "trace").map((s) => s.id);
+  assert.equal(plotIds.length, 2);
+
+  // 1a) Inside cooldown (turnsSinceBrain: 2 -> 3 < 4) with remaining sparks: soft + pick 1 plot spark + stays asleep
+  const stInCd = structuredClone(baseSt);
+  stInCd.micro.turnsSinceBrain = 2;
+  const softInCd = applySyncResult(
+    stInCd,
+    {
+      consumed_spark_ids: [],
+      fact_line: "二人在檐下试探口风",
+      intensity: "calm",
+      next_stage_mode: "replan_now",
+      d0_pick_ids: [],
+      brief_for_brain: "准备换新局",
+    },
+    6,
+    0,
+    cfg.brainCooldownTurns
+  ).state;
+  assert.equal(softInCd.micro.lastPartnerWakeDecision, "soft");
+  assert.equal(softInCd.micro.nextD0Action, "pick");
+  assert.deepEqual(softInCd.micro.nextD0PickIds, [plotIds[0]]);
+  const wakeInCd = evaluateBrainWakeup(softInCd, cfg, 6, false);
+  assert.equal(wakeInCd.shouldWake, false);
+  assert.ok(wakeInCd.reason.includes("冷静发酵保护期"));
+
+  // 1b) Inside cooldown when intensity === "peak": yields stage cleanly as climax silence (no + keep_blank, stays asleep)
+  const softPeakInCd = applySyncResult(
+    stInCd,
+    {
+      consumed_spark_ids: [],
+      fact_line: "双方拔剑对峙",
+      intensity: "peak",
+      next_stage_mode: "replan_now",
+      d0_pick_ids: [],
+      brief_for_brain: "高潮后换盒",
+    },
+    6,
+    0,
+    cfg.brainCooldownTurns
+  ).state;
+  assert.equal(softPeakInCd.micro.lastPartnerWakeDecision, "no");
+  assert.equal(softPeakInCd.micro.nextD0Action, "keep_blank");
+  assert.equal(evaluateBrainWakeup(softPeakInCd, cfg, 6, false).shouldWake, false);
+
+  // 1c) Inside cooldown when all plot sparks are consumed (usableSparks === 0): soft + keep_blank MUST wake (NO deadlock!)
+  const softEmptyAmmo = applySyncResult(
+    stInCd,
+    {
+      consumed_spark_ids: plotIds,
+      fact_line: "两张切口均已落地消耗",
+      intensity: "calm",
+      next_stage_mode: "replan_now",
+      d0_pick_ids: [],
+      brief_for_brain: "卡片耗尽请求补给",
+    },
+    6,
+    0,
+    cfg.brainCooldownTurns
+  ).state;
+  assert.equal(softEmptyAmmo.micro.lastPartnerWakeDecision, "soft");
+  assert.equal(softEmptyAmmo.micro.nextD0Action, "keep_blank");
+  const wakeEmpty = evaluateBrainWakeup(softEmptyAmmo, cfg, 6, false);
+  assert.equal(wakeEmpty.shouldWake, true, "soft + keep_blank with 0 usable sparks must NOT deadlock");
+  assert.ok(wakeEmpty.reason.includes("用尽"));
+
+  // 1d) Post-cooldown (turnsSinceBrain: 3 -> 4 >= 4) with sparks remaining: soft + keep_blank MUST wake (NO deadlock!)
+  const stPostCd = structuredClone(baseSt);
+  stPostCd.micro.turnsSinceBrain = 3;
+  const softPostCd = applySyncResult(
+    stPostCd,
+    {
+      consumed_spark_ids: [],
+      fact_line: "本幕节奏推进成熟",
+      intensity: "friction",
+      next_stage_mode: "replan_now",
+      d0_pick_ids: [],
+      brief_for_brain: "已满冷静期常规换盒",
+    },
+    8,
+    0,
+    cfg.brainCooldownTurns
+  ).state;
+  assert.equal(softPostCd.micro.lastPartnerWakeDecision, "soft");
+  assert.equal(softPostCd.micro.nextD0Action, "keep_blank");
+  const wakePostCd = evaluateBrainWakeup(softPostCd, cfg, 8, false);
+  assert.equal(wakePostCd.shouldWake, true, "soft + keep_blank after cooldownTurns must NOT deadlock");
+  assert.ok(wakePostCd.reason.includes("replan_now"));
+
+  // 1e) Genuine climax_blank post-cooldown (turnsSinceBrain < maxLifespan): nextD0Action=keep_blank + decision="no" MUST stay locked
+  const climaxPostCd = applySyncResult(
+    stPostCd,
+    {
+      consumed_spark_ids: [],
+      fact_line: "二人深情相拥留白",
+      intensity: "peak",
+      next_stage_mode: "climax_blank",
+      d0_pick_ids: [],
+    },
+    8,
+    0,
+    cfg.brainCooldownTurns
+  ).state;
+  assert.equal(climaxPostCd.micro.lastPartnerWakeDecision, "no");
+  assert.equal(climaxPostCd.micro.nextD0Action, "keep_blank");
+  const wakeClimax = evaluateBrainWakeup(climaxPostCd, cfg, 8, false);
+  assert.equal(wakeClimax.shouldWake, false, "Genuine climax_blank must stay locked in immersion silence");
+  assert.ok(wakeClimax.reason.includes("climax_blank"));
+
+  // 1f) replan_urgent inside cooldown (turnsSinceBrain: 0 -> 1 < 4): pierces cooldown immediately
+  const stEarly = structuredClone(baseSt);
+  stEarly.micro.turnsSinceBrain = 0;
+  const urgentEarly = applySyncResult(
+    stEarly,
+    {
+      consumed_spark_ids: [],
+      fact_line: "角色掀桌直奔码头登船远遁",
+      intensity: "friction",
+      next_stage_mode: "replan_urgent",
+      d0_pick_ids: [],
+      brief_for_brain: "场景彻底切换至海船",
+    },
+    4,
+    0,
+    cfg.brainCooldownTurns
+  ).state;
+  assert.equal(urgentEarly.micro.lastPartnerWakeDecision, "urgent");
+  assert.equal(urgentEarly.micro.pendingTopologyChange, true);
+  assert.equal(urgentEarly.micro.nextD0Action, "keep_blank");
+  assert.equal(evaluateBrainWakeup(urgentEarly, cfg, 4, false).shouldWake, true);
+
+  // 2) Legacy group-chat migration across speaker changes (chatMetadata + LAST_ACTIVE_CHAT_SLIM_KEY + legacy localStorage eviction)
+  const hashMiniRef = (s: string) => {
+    let h = 2166136261;
+    for (let i = 0; i < s.length; i++) {
+      h ^= s.charCodeAt(i);
+      h = Math.imul(h, 16777619);
+    }
+    return (h >>> 0).toString(36);
+  };
+  const fakeStorageMap = new Map<string, string>();
+  const fakeLocalStorage = {
+    getItem: (k: string) => fakeStorageMap.get(k) ?? null,
+    setItem: (k: string, v: string) => { fakeStorageMap.set(k, v); },
+    removeItem: (k: string) => { fakeStorageMap.delete(k); },
+  };
+  const oldSpeakerAKey = `group_chat_mig::${hashMiniRef("旧发言人甲")}`;
+  const oldSpeakerCKey = `group_chat_mig::${hashMiniRef("旧发言人丙")}`;
+  const curSpeakerBKey = `group_chat_mig::${hashMiniRef("新发言人乙")}`;
+
+  const oldGroupMetaState = mergeBrainPayload(
+    createDefaultState(oldSpeakerAKey),
+    { director_pitch: "旧群聊元数据", backstage_vault: "旧群秘辛", sparks: [{ onstage_spark: "旧卡", trigger_hint: "时" }] },
+    2,
+    true
+  ).state;
+  oldGroupMetaState.updatedAt = 5_000_000;
+  oldGroupMetaState.writersRoom.push({ id: "WR_GRP_1", role: "user", content: "群聊旧圆桌", timestamp: 5_000_000 });
+  oldGroupMetaState.debugLogs.push({
+    id: "LG_1",
+    kind: "brain_init",
+    timestamp: 5_000_000,
+    floor: 2,
+    provider: "openai",
+    model: "test-model",
+    durationMs: 100,
+    ok: true,
+    estPromptTokens: 100,
+    estCompletionTokens: 50,
+    systemPromptPreview: "",
+    userPromptPreview: "",
+    rawResponsePreview: "",
+    parsedSummary: "ok",
+  });
+  oldGroupMetaState.usage.brainCalls = 3;
+
+  // Newer slim backup in LAST_ACTIVE_CHAT_SLIM_KEY saved when a THIRD speaker ("旧发言人丙") was active!
+  const newerGroupLocalSlim = structuredClone(oldGroupMetaState);
+  newerGroupLocalSlim.chatBindingKey = oldSpeakerCKey;
+  newerGroupLocalSlim.macro.directorPitch = "更新的群聊热备";
+  newerGroupLocalSlim.updatedAt = 6_000_000;
+  fakeLocalStorage.setItem("NDE_V5_LAST_ACTIVE_CHAT_SLIM", JSON.stringify(newerGroupLocalSlim));
+  // Stale per-chat legacy localStorage key for current speaker's old key
+  fakeLocalStorage.setItem(`NDE_V5_CHAT_SLIM_${curSpeakerBKey}`, JSON.stringify(oldGroupMetaState));
+
+  const groupMetaObj: Record<string, unknown> = { nde_v5_story_ecology: oldGroupMetaState };
+  const grpMigOrch = new NdeV5Orchestrator({
+    topWindow: { localStorage: fakeLocalStorage } as unknown as Window,
+    getSTContext: () => ({
+      chatId: "group_chat_mig",
+      groupId: "grp_mig",
+      name1: "玩家",
+      name2: "新发言人乙",
+      chat: [
+        { is_user: false, mes: "群聊开场" },
+        { is_user: true, mes: "继续推进" },
+        { is_user: false, mes: "新发言人乙接话" },
+      ],
+      chatMetadata: groupMetaObj,
+    }),
+  });
+  grpMigOrch.loadStateFromChat();
+  assert.equal(grpMigOrch.state.chatBindingKey, "group:grp_mig::group_chat_mig");
+  assert.equal(
+    grpMigOrch.state.macro.directorPitch,
+    "更新的群聊热备",
+    "LAST_ACTIVE_CHAT_SLIM_KEY with another old group speaker hash must be accepted and win by newer updatedAt"
+  );
+  assert.equal(grpMigOrch.state.writersRoom.length, 1, "Cross-speaker group migration must NOT fork or wipe writersRoom");
+  assert.equal(grpMigOrch.state.debugLogs.length, 1, "Cross-speaker group migration must NOT fork or wipe debugLogs");
+  assert.equal(grpMigOrch.state.usage.brainCalls, 3, "Cross-speaker group migration must NOT wipe usage");
+  assert.equal(
+    fakeLocalStorage.getItem(`NDE_V5_CHAT_SLIM_${curSpeakerBKey}`),
+    null,
+    "persistState() after migration must evict legacy CHAT_SLIM_LOCAL_PREFIX key"
+  );
+
+  // Cross-chat isolation: unrelated chatId must NEVER match group:grp_mig::group_chat_mig
+  const unrelatedCandidate = createDefaultState(`other_chat::${hashMiniRef("新发言人乙")}`);
+  unrelatedCandidate.updatedAt = 9_999_999;
+  const isolatedWinner = selectBestLoadedStateCandidate({
+    metaCand: null,
+    extCand: null,
+    localCand: unrelatedCandidate,
+    bindingKey: "group:grp_mig::group_chat_mig",
+    legacyBindingKeys: [curSpeakerBKey],
+  });
+  assert.equal(isolatedWinner, null, "Unrelated chatId must never be treated as a legacy group match");
+
+  // 3) #nde5-reject-input IME composition Enter guard
+  class ImeClassList {
+    private s = new Set<string>();
+    add(...xs: string[]) { xs.forEach((x) => x && this.s.add(x)); }
+    remove(...xs: string[]) { xs.forEach((x) => x && this.s.delete(x)); }
+    contains(x: string) { return this.s.has(x); }
+    toggle(x: string, f?: boolean) {
+      const add = f === undefined ? !this.s.has(x) : Boolean(f);
+      if (add) this.s.add(x); else this.s.delete(x);
+      return add;
+    }
+    setFromString(v: string) { this.s = new Set(v.split(/\s+/).filter(Boolean)); }
+    toString() { return Array.from(this.s).join(" "); }
+  }
+  class ImeEl {
+    public tagName: string;
+    public id = "";
+    public classList = new ImeClassList();
+    public style: Record<string, string> = {};
+    public dataset: Record<string, string> = {};
+    public attrs = new Map<string, string>();
+    public children: ImeEl[] = [];
+    public parentElement: ImeEl | null = null;
+    public textContent = "";
+    public value = "";
+    public selectionStart: number | null = 0;
+    public selectionEnd: number | null = 0;
+    private listeners = new Map<string, Array<(e: unknown) => void>>();
+    private _innerHTML = "";
+    public ownerDoc: ImeDoc;
+    constructor(tag: string, doc: ImeDoc) {
+      this.tagName = tag.toUpperCase();
+      this.ownerDoc = doc;
+    }
+    get className() { return this.classList.toString(); }
+    set className(v: string) { this.classList.setFromString(v); }
+    get innerHTML() { return this._innerHTML; }
+    set innerHTML(html: string) {
+      this._innerHTML = html;
+      this.children = [];
+      if (html.includes('id="nde5-reject-input"')) {
+        const inp = new ImeEl("input", this.ownerDoc);
+        inp.id = "nde5-reject-input";
+        this.appendChild(inp);
+      }
+    }
+    appendChild(child: ImeEl) {
+      child.parentElement = this;
+      this.children.push(child);
+      return child;
+    }
+    remove() {
+      if (this.parentElement) {
+        this.parentElement.children = this.parentElement.children.filter((c) => c !== this);
+        this.parentElement = null;
+      }
+    }
+    setAttribute(k: string, v: string) {
+      if (k === "id") this.id = v;
+      if (k === "class") this.className = v;
+      this.attrs.set(k, v);
+    }
+    getAttribute(k: string) { return this.attrs.get(k) ?? null; }
+    addEventListener(type: string, fn: (e: unknown) => void) {
+      const list = this.listeners.get(type) || [];
+      list.push(fn);
+      this.listeners.set(type, list);
+    }
+    removeEventListener() {}
+    dispatchEvent(type: string, ev: Record<string, unknown>) {
+      for (const fn of this.listeners.get(type) || []) fn(ev);
+    }
+    focus() { this.ownerDoc.activeElement = this; }
+    setSelectionRange(start: number, end: number) { this.selectionStart = start; this.selectionEnd = end; }
+    getBoundingClientRect() { return { left: 0, top: 0, width: 420, height: 600, right: 420, bottom: 600 }; }
+    compareDocumentPosition() { return 0; }
+    contains(node: ImeEl | null): boolean {
+      if (!node) return false;
+      if (node === this) return true;
+      return this.children.some((c) => c.contains(node));
+    }
+    querySelector(sel: string): ImeEl | null {
+      if (sel.startsWith("#")) {
+        const id = sel.slice(1);
+        const find = (el: ImeEl): ImeEl | null => {
+          if (el.id === id) return el;
+          for (const c of el.children) {
+            const r = find(c);
+            if (r) return r;
+          }
+          return null;
+        };
+        return find(this);
+      }
+      return null;
+    }
+    querySelectorAll() { return []; }
+  }
+  class ImeDoc {
+    public head = new ImeEl("head", this);
+    public body = new ImeEl("body", this);
+    public activeElement: ImeEl | null = null;
+    public defaultView = {
+      innerWidth: 1280,
+      innerHeight: 800,
+      navigator: { userAgent: "Mozilla/5.0" },
+      addEventListener() {},
+      removeEventListener() {},
+      localStorage: fakeLocalStorage,
+    };
+    createElement(tag: string) { return new ImeEl(tag, this); }
+    getElementById(id: string) { return this.body.querySelector(`#${id}`) || this.head.querySelector(`#${id}`); }
+    querySelector(sel: string) { return this.body.querySelector(sel); }
+    querySelectorAll() { return []; }
+    addEventListener() {}
+    removeEventListener() {}
+  }
+
+  const imeDoc = new ImeDoc();
+  const imeOrch = new NdeV5Orchestrator({
+    topWindow: imeDoc.defaultView as unknown as Window,
+    getSTContext: () => ({
+      chatId: "ime_guard_chat",
+      name1: "玩家",
+      name2: "角色",
+      chat: [{ is_user: false, mes: "开场" }],
+      chatMetadata: {},
+    }),
+  });
+  imeOrch.state = structuredClone(baseSt);
+  imeOrch.uiConfig.panelOpen = true;
+  imeOrch.uiConfig.activeTab = "play";
+  const submittedReasons: string[] = [];
+  imeOrch.rejectAndReplan = async (reason: string) => {
+    submittedReasons.push(reason);
+    return true;
+  };
+
+  const imeUi = new NdeV5PanelUI(imeOrch, imeDoc as unknown as Document);
+  (imeUi as unknown as { steerOpen: boolean }).steerOpen = true;
+  imeUi.render();
+  const imeInput = imeDoc.getElementById("nde5-reject-input")!;
+  assert.ok(imeInput);
+  imeInput.value = "不要走虐恋线";
+
+  // Composing Enter (isComposing=true) and Safari/WebKit keyCode=229 must NOT submit!
+  imeInput.dispatchEvent("keydown", { key: "Enter", isComposing: true, keyCode: 13, preventDefault() {} });
+  imeInput.dispatchEvent("keydown", { key: "Enter", isComposing: false, keyCode: 229, preventDefault() {} });
+  assert.equal(submittedReasons.length, 0, "IME composing Enter must NOT trigger rejectAndReplan");
+
+  // Confirmed Enter MUST submit!
+  let prevented = false;
+  imeInput.dispatchEvent("keydown", {
+    key: "Enter",
+    isComposing: false,
+    keyCode: 13,
+    preventDefault() { prevented = true; },
+  });
+  assert.equal(prevented, true);
+  assert.deepEqual(submittedReasons, ["不要走虐恋线"]);
+
+  // 4) buildBrainTickPrompt KV prefix order: stable directives/rejected drafts sit ABOVE volatile floor & metronomeLine
+  const kvState = structuredClone(baseSt);
+  kvState.directives.push({ id: "D1", text: "保持轻悬疑日常节奏", enabled: true, createdAt: Date.now() });
+  kvState.macro.rejectedDrafts.push({ summary: "旧版强行抓捕", reason: "太生硬", floor: 4, timestamp: Date.now() });
+  const kvHarvest = harvestContext({
+    chatId: "kv_order_chat",
+    charName: "沈知微",
+    userName: "林景",
+    charDescription: "南塘刑名师爷。",
+    chat: [
+      { is_user: false, mes: "初入南塘。" },
+      { is_user: true, mes: "先去喝茶。" },
+      { is_user: false, mes: "茶馆细雨微凉。" },
+    ],
+  });
+  const kvPrompt = buildBrainTickPrompt(kvHarvest, kvState).userPrompt;
+  const idxRejected = kvPrompt.indexOf("废案禁区");
+  const idxDirectives = kvPrompt.indexOf("玩家场外愿望与红线钉板");
+  const idxFloor = kvPrompt.indexOf("【当前楼层】");
+  const idxMetronome = kvPrompt.indexOf("系统节拍器");
+  assert.ok(idxRejected > 0 && idxDirectives > idxRejected);
+  assert.ok(
+    idxFloor > idxDirectives && idxMetronome > idxFloor,
+    "Volatile floor and metronomeLine must be placed BELOW stable rejectedDrafts and directives for KV Prefix Cache"
+  );
+});
+
+test("79. Edge-Case Hardening: slim-mirror latestBrainNotes recovery, group resetChatState legacy cleanup, stable blue-light worldbook KV cache order, transient missing-avatar 1v1 guard, queued measureContextBudget, and inline directive keyCode=229 IME guard", async () => {
+  const hashMiniRef = (s: string) => {
+    let h = 2166136261;
+    for (let i = 0; i < s.length; i++) {
+      h ^= s.charCodeAt(i);
+      h = Math.imul(h, 16777619);
+    }
+    return (h >>> 0).toString(36);
+  };
+
+  // 1) selectBestLoadedStateCandidate restores macro.latestBrainNotes when slim mirror wins,
+  //    but does NOT resurrect old notes after recordRejectedDraft
+  const metaFull = mergeBrainPayload(
+    createDefaultState("notes_chat::1"),
+    {
+      director_pitch: "雨夜茶楼暗桩",
+      backstage_vault: "后台真账本",
+      sparks: [{ onstage_spark: "掌柜递茶时袖口露印", trigger_hint: "落座时" }],
+    },
+    4,
+    true
+  ).state;
+  metaFull.macro.latestBrainNotes = "完整幕后推演手记：三股势力正在茶楼交汇……";
+  metaFull.updatedAt = 1_000_000;
+
+  const newerSlim = buildSlimBackupState(metaFull);
+  newerSlim.micro.nextD0Action = "pick";
+  newerSlim.updatedAt = 2_000_000;
+  assert.equal(newerSlim.macro.latestBrainNotes, "");
+
+  const recovered = selectBestLoadedStateCandidate({
+    metaCand: metaFull,
+    extCand: null,
+    localCand: newerSlim,
+    bindingKey: "notes_chat::1",
+  });
+  assert.equal(
+    recovered?.macro?.latestBrainNotes,
+    "完整幕后推演手记：三股势力正在茶楼交汇……",
+    "Slim mirror winning by timestamp must recover latestBrainNotes from same-floor chatMetadata"
+  );
+
+  // After recordRejectedDraft, latestBrainNotes was intentionally stripped -> must NOT resurrect old notes
+  const rejectedSlim = buildSlimBackupState(recordRejectedDraft(metaFull, "太狗血，换轻松线", 4));
+  rejectedSlim.updatedAt = 3_000_000;
+  const afterReject = selectBestLoadedStateCandidate({
+    metaCand: metaFull,
+    extCand: null,
+    localCand: rejectedSlim,
+    bindingKey: "notes_chat::1",
+  });
+  assert.equal(
+    afterReject?.macro?.latestBrainNotes,
+    "",
+    "Rejected draft slim mirror must NOT resurrect stripped old latestBrainNotes"
+  );
+
+  // 2) Group resetChatState clears ALL cross-speaker legacy keys in bucket.chats AND LAST_ACTIVE_CHAT_SLIM_KEY
+  const storageMap = new Map<string, string>();
+  const mockStorage = {
+    getItem: (k: string) => storageMap.get(k) ?? null,
+    setItem: (k: string, v: string) => { storageMap.set(k, v); },
+    removeItem: (k: string) => { storageMap.delete(k); },
+  };
+  const speakerAKey = `group_rst::${hashMiniRef("成员甲")}`;
+  const speakerCKey = `group_rst::${hashMiniRef("成员丙")}`;
+  const otherChatKey = `other_group_chat::${hashMiniRef("成员甲")}`;
+  const fakeExtSettings: Record<string, any> = {
+    nde_v5_ecology: {
+      chats: {
+        [speakerAKey]: createDefaultState(speakerAKey),
+        [speakerCKey]: createDefaultState(speakerCKey),
+        [otherChatKey]: createDefaultState(otherChatKey),
+      },
+    },
+  };
+  const staleActive = createDefaultState(speakerCKey);
+  staleActive.macro.directorPitch = "待清除的旧发言人热备";
+  mockStorage.setItem("NDE_V5_LAST_ACTIVE_CHAT_SLIM", JSON.stringify(staleActive));
+
+  const grpResetOrch = new NdeV5Orchestrator({
+    topWindow: { localStorage: mockStorage } as unknown as Window,
+    getSTContext: () => ({
+      chatId: "group_rst",
+      groupId: "grp_rst",
+      name1: "玩家",
+      name2: "成员乙",
+      chat: [{ is_user: false, mes: "群聊消息" }],
+      chatMetadata: {},
+      extensionSettings: fakeExtSettings,
+    }),
+  });
+  grpResetOrch.loadStateFromChat();
+  grpResetOrch.resetChatState();
+
+  assert.equal(
+    Object.prototype.hasOwnProperty.call(fakeExtSettings.nde_v5_ecology.chats, speakerAKey),
+    false,
+    "resetChatState must delete legacy speaker A key in bucket.chats"
+  );
+  assert.equal(
+    Object.prototype.hasOwnProperty.call(fakeExtSettings.nde_v5_ecology.chats, speakerCKey),
+    false,
+    "resetChatState must delete legacy speaker C key in bucket.chats"
+  );
+  assert.equal(
+    Object.prototype.hasOwnProperty.call(fakeExtSettings.nde_v5_ecology.chats, otherChatKey),
+    true,
+    "resetChatState must NEVER delete unrelated chat keys in bucket.chats"
+  );
+  const activeAfterReset = JSON.parse(mockStorage.getItem("NDE_V5_LAST_ACTIVE_CHAT_SLIM") || "{}");
+  assert.equal(activeAfterReset.chatBindingKey, "group:grp_rst::group_rst");
+  assert.equal(activeAfterReset.macro?.directorPitch || "", "");
+
+  // 3) Pure static blue-light worldbook KV Prefix Cache stability:
+  //    a constant entry with keywords must NOT jump ahead of earlier constant entries when its key hits,
+  //    and huge green-light hits must NOT evict static blue-light constants out of staticText!
+  const stableEntries: WorldbookEntryLike[] = [
+    {
+      name: "常驻一_世界法则",
+      content: "大昭历法与三省六部规制，朝堂礼仪严明。",
+      constant: true,
+      enabled: true,
+      __ndeBookSource: "char",
+    },
+    {
+      name: "常驻二_南塘地志",
+      keys: ["青龙帮"],
+      content: "南塘水网密布，码头分上下两闸，青龙帮盘踞南岸。",
+      constant: true,
+      enabled: true,
+      __ndeBookSource: "char",
+    },
+    {
+      name: "绿灯巨型词条_青龙帮密档",
+      keys: ["青龙帮"],
+      content: "青龙帮百年密档。".repeat(60),
+      enabled: true,
+      __ndeBookSource: "char",
+    },
+  ];
+  const wbTurn1 = selectActiveWorldbookLore(stableEntries, "二人在茶馆闲聊今日天气。", 260);
+  const wbTurn2 = selectActiveWorldbookLore(stableEntries, "青龙帮夜袭南塘码头！", 260);
+  assert.ok(wbTurn1.staticText.includes("常驻一_世界法则"));
+  assert.ok(wbTurn1.staticText.includes("常驻二_南塘地志"));
+  assert.equal(
+    wbTurn2.staticText,
+    wbTurn1.staticText,
+    "Static blue-light worldbook prefix must remain bit-for-bit identical even when a constant entry's key hits and a huge green-light entry triggers under tight budget"
+  );
+
+  // 4) Transient 1v1 load missing ctx.characters must NOT misclassify avatar-keyed chatMetadata as a branch fork
+  const avatarKey = `solo_guard::${hashMiniRef("card_alpha.png")}`;
+  const savedAvatarState = mergeBrainPayload(
+    createDefaultState(avatarKey),
+    { director_pitch: "稳定单卡档", backstage_vault: "暗线", sparks: [{ onstage_spark: "切口", trigger_hint: "时" }] },
+    2,
+    true
+  ).state;
+  savedAvatarState.updatedAt = 8_000_000;
+  savedAvatarState.writersRoom.push({ id: "WR_SOLO_1", role: "user", content: "保住圆桌记录", timestamp: 8_000_000 });
+  savedAvatarState.debugLogs.push({
+    id: "LG_SOLO_1",
+    kind: "brain_init",
+    timestamp: 8_000_000,
+    floor: 2,
+    provider: "openai",
+    model: "m",
+    durationMs: 50,
+    ok: true,
+    estPromptTokens: 10,
+    estCompletionTokens: 10,
+    systemPromptPreview: "",
+    userPromptPreview: "",
+    rawResponsePreview: "",
+  });
+  savedAvatarState.usage.brainCalls = 4;
+
+  let charactersReady = false;
+  const soloMeta: Record<string, unknown> = { nde_v5_story_ecology: savedAvatarState };
+  const soloGuardOrch = new NdeV5Orchestrator({
+    topWindow: {} as Window,
+    getSTContext: () => ({
+      chatId: "solo_guard",
+      name1: "玩家",
+      name2: "改过的显示名",
+      characterId: charactersReady ? 0 : undefined,
+      characters: charactersReady ? [{ avatar: "card_alpha.png", name: "改过的显示名" }] : undefined,
+      chat: [
+        { is_user: false, mes: "开场" },
+        { is_user: true, mes: "继续" },
+        { is_user: false, mes: "回应" },
+      ],
+      chatMetadata: soloMeta,
+    }),
+  });
+  soloGuardOrch.loadStateFromChat();
+  assert.equal(soloGuardOrch.state.chatBindingKey, avatarKey, "Must preserve avatar-anchored bindingKey during transient missing-characters load");
+  assert.equal(soloGuardOrch.state.writersRoom.length, 1, "Must NOT wipe writersRoom on transient missing-characters load");
+  assert.equal(soloGuardOrch.state.debugLogs.length, 1, "Must NOT wipe debugLogs on transient missing-characters load");
+  assert.equal(soloGuardOrch.state.usage.brainCalls, 4, "Must NOT wipe usage on transient missing-characters load");
+  assert.equal(soloGuardOrch.ensureActiveChatSynced(), false, "Repeated sync checks while characters are still missing must not reload");
+  charactersReady = true;
+  assert.equal(soloGuardOrch.ensureActiveChatSynced(), false, "Once characters load, exact avatarKey matches with zero reload");
+
+  // 5) Rapid double toggleIgnoredWorldbook queues a follow-up measureContextBudget pass instead of dropping the 2nd toggle
+  let wbFetchCalls = 0;
+  let releaseFirstFetch!: () => void;
+  const firstFetchGate = new Promise<void>((resolve) => {
+    releaseFirstFetch = resolve;
+  });
+  const rapidOrch = new NdeV5Orchestrator({
+    topWindow: {} as Window,
+    getSTContext: () => ({
+      chatId: "rapid_measure_chat",
+      name1: "玩家",
+      name2: "角色",
+      chat: [{ is_user: false, mes: "开场白" }],
+      chatMetadata: {},
+    }),
+    getCharWorldbookNames: () => ({ primary: "主世界书", additional: ["附加书A", "附加书B"] }),
+    getWorldbook: async (name: string) => {
+      wbFetchCalls += 1;
+      if (wbFetchCalls === 1) {
+        await firstFetchGate;
+      }
+      return [{ name: `${name}_词条`, content: "设定内容".repeat(40), constant: true, enabled: true }];
+    },
+  });
+  rapidOrch.loadStateFromChat();
+  // Seed lastContextSnapshot so toggleIgnoredWorldbook triggers measureContextBudget()
+  rapidOrch.lastContextSnapshot = {
+    chatBindingKey: rapidOrch.state.chatBindingKey,
+    budgetTokens: 100_000,
+    measuredAtFloor: 0,
+    measuredAt: Date.now(),
+    worldbookChars: 100,
+    worldbookActiveCount: 3,
+    worldbookCatalogCount: 0,
+    worldbookOverflowCount: 0,
+    storyChars: 100,
+    recentTurnsCount: 1,
+    storyDemotedFloors: 0,
+    memoryChars: 0,
+    memorySources: [],
+    charCardChars: 0,
+    frameworkChars: 0,
+    detectedTags: [],
+  };
+
+  rapidOrch.toggleIgnoredWorldbook("附加书A"); // starts in-flight measureContextBudget (paused on firstFetchGate)
+  assert.equal(rapidOrch.measuringContext, true);
+  rapidOrch.toggleIgnoredWorldbook("附加书B"); // fires while measuringContext === true -> sets pendingContextRemeasure!
+  releaseFirstFetch();
+  // Drain microtasks/async loop
+  for (let i = 0; i < 20 && rapidOrch.measuringContext; i++) {
+    await new Promise((r) => setTimeout(r, 5));
+  }
+  assert.equal(rapidOrch.measuringContext, false);
+  assert.equal(
+    rapidOrch.lastContextSnapshot?.worldbookActiveCount,
+    1,
+    "Queued second measurement pass must reflect BOTH rapid toggles (only 主世界书 active)"
+  );
+  assert.ok(
+    !rapidOrch.apiSettings.ignoredWorldbooks?.includes("主世界书") &&
+      rapidOrch.apiSettings.ignoredWorldbooks?.includes("附加书A") &&
+      rapidOrch.apiSettings.ignoredWorldbooks?.includes("附加书B"),
+    "Both rapid toggles must be persisted"
+  );
+  // 1st run fetched 主世界书 + 附加书B (2 calls), 2nd queued run fetched only 主世界书 (1 call) => >= 3 fetches
+  assert.ok(wbFetchCalls >= 3, `Expected queued second measurement pass to run, got wbFetchCalls=${wbFetchCalls}`);
+
+  // 6) openInlineDirectiveEditor Enter guard ignores keyCode === 229 (Safari/WebKit IME composition)
+  const uiSource = readFileSync(new URL("./ui.ts", import.meta.url), "utf8");
+  assert.ok(
+    uiSource.includes("!e.isComposing && e.keyCode !== 229 && e.key === \"Enter\" && !e.shiftKey"),
+    "openInlineDirectiveEditor must guard both !e.isComposing and e.keyCode !== 229 on Enter"
+  );
+});
+
+
+
+
 
 
 

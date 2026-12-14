@@ -51,6 +51,8 @@ export interface ApiSettings {
   customProseTags?: string;
   /** Optional comma-separated extra tag names to strip from prose (e.g. "statusbar, mem"). */
   customStripTags?: string;
+  /** Global per-book blacklist of worldbook names excluded from NDE harvesting (does not affect main chat). */
+  ignoredWorldbooks?: string[];
   /** Auto-probe read-only external memory bridges (ST-BaiBai-Book / ACU / native Summarize) for Brain & Writers' Room (default true). */
   externalMemoryBridge?: boolean;
   /** Last modified epoch ms for newest-wins cross-device sync between localStorage and server settings.json. */
@@ -428,6 +430,17 @@ export interface ContextTokenSnapshot {
   detectedTags?: DetectedChatTag[];
 }
 
+export type WorldbookSourceKind = "char" | "extra" | "chat" | "global";
+
+export interface DetectedWorldbookInfo {
+  name: string;
+  source: WorldbookSourceKind;
+  entryCount: number;
+  enabledCount: number;
+  estTokens: number;
+  measured: boolean;
+}
+
 export interface HarvestedContext {
   chatId: string;
   charName: string;
@@ -442,6 +455,10 @@ export interface HarvestedContext {
   isBypassMode: boolean;
   charCardBio: string;
   activeWorldbookLore: string;
+  /** Pure static char/chat constant (blue-light) worldbook lore placed in the KV-cacheable prefix zone. */
+  staticWorldbookLore?: string;
+  /** Volatile green-light / EJS-controller / recursive / vault-recalled worldbook lore placed in the dynamic zone. */
+  dynamicWorldbookLore?: string;
   activeWorldbookKeys: string[];
   /** Compact catalog (title + trigger keys) of remaining valid unactivated worldbook entries. */
   worldbookCatalogText?: string;
@@ -483,7 +500,7 @@ export interface HarvestedContext {
   isBlankOrMinimalCard: boolean;
 }
 
-export type SyncStageMode = "play_picks" | "climax_blank" | "replan_now";
+export type SyncStageMode = "play_picks" | "climax_blank" | "replan_now" | "replan_urgent";
 
 export interface SyncCheckResult {
   consumed_spark_ids: string[];

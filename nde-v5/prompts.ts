@@ -95,7 +95,7 @@ function buildBrainSystemPrompt(opts: { isInit: boolean; isRejected: boolean }):
     "你是这部交互故事的幕后总编剧。",
     "你和下游的协作方式很清晰：",
     "- 写进 `===【后台底牌与后手】===` 的内容，只有你自己下次醒来会读，正文写手和玩家完全看不到，用来替你自己留真账、暗线真相与中远期布局。",
-    "- 写进 `===【当期台前风向与引子】===` 的内容，会装进未来 3~5 轮的候场卡片盒；每轮由搭档场记看玩家当下聊到哪了，挑 0~1 张最合时宜的递给正文写手参考（不契合就整轮跳过）。写手会原样看见台前区的每一个字，所以后台秘密绝不能出现在台前——哪怕前面写着“不要点破”或“尚不知晓”，写手看见秘密字眼也会忍不住在正文里暗示漏风。",
+    "- 写进 `===【当期台前风向与引子】===` 的内容，会装进未来 3~5 轮的候场卡片盒；每轮由搭档场记看玩家当下聊到哪了，挑 0~1 张最合时宜的主切口（可按需搭配 1 枚低重力微痕）递给正文写手参考（不契合就整轮跳过）。写手会原样看见台前区的每一个字，所以后台秘密绝不能出现在台前——哪怕前面写着“不要点破”或“尚不知晓”，写手看见秘密字眼也会忍不住在正文里暗示漏风。",
     taskLine,
   ].join("\n");
 
@@ -226,21 +226,37 @@ export function buildBrainInitPrompt(
     ? "（无角色卡设定：若正文或玩家钉板另有明确主角名，以正文/钉板为准，勿强套占位卡名）"
     : "";
 
-  // Prefix-cache friendly ordering: static/append-only context on top, volatile/live context at the bottom.
+  const hasSplitWorldbook =
+    ctx.staticWorldbookLore !== undefined || ctx.dynamicWorldbookLore !== undefined;
+  const staticWbText = hasSplitWorldbook ? String(ctx.staticWorldbookLore || "").trim() : "";
+  const dynamicWbText = hasSplitWorldbook
+    ? String(ctx.dynamicWorldbookLore || "").trim()
+    : String(ctx.activeWorldbookLore || "").trim();
+  const hasAnyWb = Boolean(staticWbText || dynamicWbText);
+
+  // Prefix-cache friendly ordering:
+  // 1) Pure static prefix (char card + static blue-light worldbook with FIXED header, never dynamic controller titles)
+  // 2) Slow append-only layer (external chronicle + early history)
+  // 3) Periodic / volatile layer (directives / rejected / dynamic green-light+EJS worldbook + catalog / MVU / recent prose)
   const userPrompt = [
     `【主角/角色名】${ctx.charName} | 【玩家名】${ctx.userName}${blankCardHint}`,
     ctx.charCardBio ? `\n${ctx.charCardBio}` : "",
-    ctx.activeWorldbookLore
-      ? `\n【当前已激活世界书${ctx.controllerActiveTitles?.length ? `（含动态生效：${ctx.controllerActiveTitles.join("、")}）` : "（已过滤第三方自动总结）"}】\n${ctx.activeWorldbookLore}`
-      : "\n【世界书】无已激活词条（按极简设定处理，贴近正文自然展开）",
-    ctx.worldbookCatalogText
-      ? `\n【世界书其余未展开词条目录（含角色/聊天书简短预览，共 ${ctx.worldbookCatalogCount || 0} 条，供识别潜在线索与宏观排布远线参考，勿凭空自造冲突设定）】\n${ctx.worldbookCatalogText}`
-      : "",
+    staticWbText
+      ? `\n【常驻世界观设定（蓝灯静态·已过滤第三方自动总结）】\n${staticWbText}`
+      : !hasAnyWb
+        ? "\n【世界书】无已激活词条（按极简设定处理，贴近正文自然展开）"
+        : "",
     formatExternalMemoryChronicleSection(ctx),
     historyText ? `\n【早年剧情编年史（历史摘要）】\n${historyText}` : "",
     wakeReason.trim() ? `\n【📡 本次编排触发说明】${wakeReason.trim()}` : "",
     directivesText ? `\n【📌 玩家场外愿望与红线钉板（方向罗盘与护栏，非即时点菜）】\n${directivesText}` : "",
     rejectedText ? `\n【⚠️ 废案禁区（玩家已打回，严禁换汤不换药复刻）】\n${rejectedText}` : "",
+    dynamicWbText
+      ? `\n【当前动态触发世界书${ctx.controllerActiveTitles?.length ? `（含动态生效：${ctx.controllerActiveTitles.join("、")}）` : "（绿灯触发/动态控制器）"}】\n${dynamicWbText}`
+      : "",
+    ctx.worldbookCatalogText
+      ? `\n【世界书其余未展开词条目录（含角色/聊天书简短预览，共 ${ctx.worldbookCatalogCount || 0} 条，供识别潜在线索与宏观排布远线参考，勿凭空自造冲突设定）】\n${ctx.worldbookCatalogText}`
+      : "",
     formatMvuPromptSection(ctx),
     formatExternalMemoryLedgerSection(ctx),
     `\n【近轮真实正文（最高事实基准）】\n${recentText || "（尚无正文）"}`,
@@ -420,27 +436,41 @@ export function buildBrainTickPrompt(
     .filter(Boolean)
     .join("\n");
 
-  // Prefix-cache friendly ordering: static/append-only context on top, volatile per-tick context at the bottom.
+  const hasSplitWorldbook =
+    ctx.staticWorldbookLore !== undefined || ctx.dynamicWorldbookLore !== undefined;
+  const staticWbText = hasSplitWorldbook ? String(ctx.staticWorldbookLore || "").trim() : "";
+  const dynamicWbText = hasSplitWorldbook
+    ? String(ctx.dynamicWorldbookLore || "").trim()
+    : String(ctx.activeWorldbookLore || "").trim();
+
+  // Prefix-cache friendly ordering:
+  // 1) Pure static prefix: charCardBio + constant blue-light worldbook (fixed title, NO volatile controllerActiveTitles)
+  // 2) Slow append-only layer: external chronicle + early history + cold milestones
+  // 3) Periodic change layer: floor header / metronome / rejected / directives / prior backstage vault
+  // 4) High-volatility per-tick layer: dynamic green-light & EJS worldbook (with controllerActiveTitles) + catalog / MVU / ledger / handoff / recent prose
   const userPrompt = [
     ctx.charCardBio ? ctx.charCardBio : "",
-    ctx.activeWorldbookLore
-      ? `\n【当前激活世界书${ctx.controllerActiveTitles?.length ? `（含动态生效：${ctx.controllerActiveTitles.join("、")}）` : "（已过滤第三方总结）"}】\n${ctx.activeWorldbookLore}`
-      : "",
-    ctx.worldbookCatalogText
-      ? `\n【世界书其余未展开词条目录（含角色/聊天书简短预览，共 ${ctx.worldbookCatalogCount || 0} 条，供识别潜在线索与宏观排布远线参考，勿凭空自造冲突设定）】\n${ctx.worldbookCatalogText}`
+    staticWbText
+      ? `\n【常驻世界观设定（蓝灯静态·已过滤第三方总结）】\n${staticWbText}`
       : "",
     formatExternalMemoryChronicleSection(ctx),
     historyText ? `\n【早年剧情编年史（历史摘要）】\n${historyText}` : "",
     state.macro.coldMilestones.length
       ? `\n【冷层永久锚点碑】\n${state.macro.coldMilestones.map((m) => `[V${m.volume}·F${m.floor}] ${m.inscription}`).join("\n")}`
       : "",
-    `\n【当前楼层】F${ctx.lastFloor} | 【当前卷】第${state.macro.arcWave.volumeNumber}卷「${state.macro.arcWave.volumeTitle}」`,
-    metronomeLine,
     rejectedText ? `\n【⚠️ 废案禁区（玩家已打回，严禁复刻）】\n${rejectedText}` : "",
     directivesText ? `\n【📌 玩家场外愿望与红线钉板（方向罗盘与护栏，非即时点菜）】\n${directivesText}` : "",
+    `\n【当前楼层】F${ctx.lastFloor} | 【当前卷】第${state.macro.arcWave.volumeNumber}卷「${state.macro.arcWave.volumeTitle}」`,
+    metronomeLine,
+    priorSection,
+    dynamicWbText
+      ? `\n【当前动态触发世界书${ctx.controllerActiveTitles?.length ? `（含动态生效：${ctx.controllerActiveTitles.join("、")}）` : "（绿灯触发/动态控制器）"}】\n${dynamicWbText}`
+      : "",
+    ctx.worldbookCatalogText
+      ? `\n【世界书其余未展开词条目录（含角色/聊天书简短预览，共 ${ctx.worldbookCatalogCount || 0} 条，供识别潜在线索与宏观排布远线参考，勿凭空自造冲突设定）】\n${ctx.worldbookCatalogText}`
+      : "",
     formatMvuPromptSection(ctx),
     formatExternalMemoryLedgerSection(ctx),
-    priorSection,
     `\n${handoffBundle}`,
     `\n【近轮真实正文（最高事实基准）】\n${recentText}`,
     `\n请先写《幕后编剧手记》推演，再按三段自然分隔符精炼落盘：`,
@@ -513,10 +543,11 @@ export function buildSyncPrompt(ctx: HarvestedContext, state: NdeV5State): {
     "   - consumed_spark_ids：盒子里在本轮正文【已经演完落定阶段结果】的切口卡 ID，或本轮正文【已顺手落笔带过（哪怕半句话）】的 trace(微痕闲棋) 卡 ID（系统会将已核销的微痕卡自动归档进长线伏笔台账）。注意：若某张剧情切口卡在本轮只是刚抛出起手话头、双方还在半途拉扯尚未落定结果，切勿填入 consumed_spark_ids（让它留在盒子里，在下方 play_picks 里继续勾选递上台即可）。",
     "   - expired_spark_ids：因时间段推进或场景/地点已经翻篇，导致其前提彻底过时作废的卡片 ID（直接从盒子里撕掉清场，不进伏笔台账）。",
     "   - improv_seed：仅当本轮正文自己即兴抖出了卡片盒外、明显有后续潜力的具体新物件/新人物/谎言/小约定时记一句话，无则留空 \"\"。",
-    "2. 下一轮台前 @D0 路由与摇人（向前看下一轮，next_stage_mode 互斥三选一）：",
-    "   - \"play_picks\"（正常递牌，不唤醒总编剧）：当下一轮适合自然承接推进，且盒子里至少有 1 张卡能无违和接上本轮收尾后的场面时（含半途未演完需继续推进的卡、契合结尾场面的候选卡，或处于温存/日常/交心时盒里恰有贴合当下互动的情绪拉扯/贴身细节/日常延续卡；可按需搭配 1 张满足载体条件且未处 d0_cooldown 的 trace 微痕卡），选 \"play_picks\" 并把这 1~3 张卡的 ID 填入 d0_pick_ids。",
+    "2. 下一轮台前 @D0 路由与摇人（向前看下一轮，next_stage_mode 互斥四选一）：",
+    "   - \"play_picks\"（正常递牌，不唤醒总编剧）：当下一轮适合自然承接推进，且盒子里至少有 1 张卡能无违和接上本轮收尾后的场面时（含半途未演完需继续推进的卡、契合结尾场面的候选卡，或处于温存/日常/交心时盒里恰有贴合当下互动的情绪拉扯/贴身细节/日常延续卡），选 \"play_picks\"，并在 d0_pick_ids 里【只挑 1 张最合拍的主剧情切口卡】（可按需额外搭配 1 张满足载体条件且未处 d0_cooldown 的 trace 微痕卡，单轮合计最多 2 张；切勿把多张剧情切口一股脑全塞进去）。",
     "   - \"climax_blank\"（高潮/沉浸静默，不唤醒总编剧）：仅在两种情况选此项（d0_pick_ids 填 []，盒子里的卡暂留不作废）：① 本轮正文正停在激烈决裂、核心摊牌或亲密高潮的白热化兴头上；② 正处在温存亲密、深度交心、独处余波或自然日常沉浸中，且盒内剩余卡片都是会打断眼前气氛的外部事件/转场切口（没有贴合当下互动的贴身/情绪细节卡）。",
-    "   - \"replan_now\"（立即叫醒总编剧换一盒新卡）：仅当盒子里已无可用剧情切口卡，或玩家大跨度转场/掀桌导致盒内剩余切口卡【全部】与当前场面彻底脱节（连 1 张能接上的卡都挑不出来），或对比上一轮与本轮正文发现连续两轮原地车轱辘话复读死循环时，才选 \"replan_now\"，d0_pick_ids 填 []，并在 brief_for_brain 用 1~2 句大白话汇报当前场面与换盒诉求。",
+    "   - \"replan_now\"（常规换盒，唤醒总编剧）：盒子里已无可用剧情切口卡，或本幕核心事件已自然落定需要换一盒新卡顺势续脉时选此项，d0_pick_ids 填 []，并在 brief_for_brain 用 1~2 句大白话汇报当前场面与换盒诉求。",
+    "   - \"replan_urgent\"（紧急硬换盒，击穿冷静期立刻改道）：仅当玩家大跨度转场/掀桌/彻底改道导致盒内剩余切口卡【全部】与当前场面脱节，或对比上一轮与本轮正文发现连续两轮原地车轱辘话复读死循环时，才选 \"replan_urgent\"，d0_pick_ids 填 []，并在 brief_for_brain 说明脱节或死循环实况。",
     "3. 节拍器张力与旧风向开关：",
     "   - intensity：平缓日常/余波温存填 \"calm\"；言行试探/筹码推拉/暗流拉扯填 \"friction\"；正面决裂/底牌摊牌/亲密高潮填 \"peak\"。",
     "   - scene_shifted：当本轮时间段或主场景已明显翻篇，导致上方【当前无剧透风向】里描述的旧时间/旧地点已过时，填 true（@D0 将自动静音旧风向），否则 false。",
@@ -529,9 +560,9 @@ export function buildSyncPrompt(ctx: HarvestedContext, state: NdeV5State): {
   "improv_seed": "",
   "intensity": "calm|friction|peak",
   "scene_shifted": false,
-  "next_stage_mode": "play_picks|climax_blank|replan_now",
+  "next_stage_mode": "play_picks|climax_blank|replan_now|replan_urgent",
   "d0_pick_ids": [],
-  "brief_for_brain": "仅 next_stage_mode 为 replan_now 时汇报 1~2 句台前实况，否则留空"
+  "brief_for_brain": "仅 next_stage_mode 为 replan_now 或 replan_urgent 时汇报 1~2 句台前实况，否则留空"
 }`,
   ].join("\n");
 
