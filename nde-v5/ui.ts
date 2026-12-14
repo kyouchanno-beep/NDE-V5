@@ -2585,18 +2585,18 @@ const NDE5_CSS = `
   font-weight: 500;
 }
 .nde5-nar-pill.is-dark.is-active {
-  border-color: #d96b6b;
-  background: rgba(217, 107, 107, 0.14);
-  color: #e68a8a;
+  border-color: var(--nde5-danger);
+  background: var(--nde5-danger-soft);
+  color: var(--nde5-danger);
 }
 .nde5-nar-warn {
   font-size: 11.5px;
   line-height: 1.5;
-  color: #e09a7a;
+  color: var(--nde5-danger);
   padding: 6px 9px;
   border-radius: 7px;
-  background: rgba(217, 107, 107, 0.08);
-  border: 1px solid rgba(217, 107, 107, 0.25);
+  background: var(--nde5-danger-soft);
+  border: 1px solid var(--nde5-danger);
 }
 .nde5-nar-actions {
   display: flex;
@@ -4645,11 +4645,12 @@ export class NdeV5PanelUI {
       return;
     }
     const liveInlineEdit = (panel.querySelector("[data-edit-dir-input]") ||
-      panel.querySelector("[data-edit-spark-input]")) as HTMLTextAreaElement | null;
+      panel.querySelector("[data-edit-spark-input]") ||
+      panel.querySelector("input[data-nar-note]")) as HTMLTextAreaElement | HTMLInputElement | null;
     if (
       liveInlineEdit &&
       !panel.classList.contains("nde5-is-closed") &&
-      (tab === "play" || tab === "board") &&
+      (tab === "play" || tab === "board" || tab === "lab") &&
       this.lastRenderTab === tab &&
       this.lastRenderChatKey === st.chatBindingKey &&
       this.doc.activeElement === liveInlineEdit
@@ -5367,10 +5368,10 @@ export class NdeV5PanelUI {
               <div class="nde5-row" style="gap:6px;">
                 ${
                   eff.isChatOverride
-                    ? `<button type="button" class="nde5-btn-ghost" style="padding:3px 9px;font-size:11.5px;" data-reset-chat-nar="1">恢复沿用全局</button>`
+                    ? `<button type="button" class="nde5-btn" style="padding:3px 9px;min-height:0;font-size:11.5px;" data-reset-chat-nar="1">恢复沿用全局</button>`
                     : ""
                 }
-                <button type="button" class="nde5-btn-ghost" style="padding:3px 9px;font-size:11.5px;" data-replan-chat-nar="1" ${busy ? "disabled" : ""}>${
+                <button type="button" class="nde5-btn" style="padding:3px 9px;min-height:0;font-size:11.5px;" data-replan-chat-nar="1" ${busy ? "disabled" : ""}>${
                   this.orch.state.macro.initialized ? "按新设定立即重编" : "按此设定开卷"
                 }</button>
               </div>
@@ -6830,6 +6831,19 @@ export class NdeV5PanelUI {
       ),
       customProseTags: val("nde5-prose-tags", cur.customProseTags || "").trim(),
       customStripTags: val("nde5-strip-tags", cur.customStripTags || "").trim(),
+      defaultNarrativeProfile: (() => {
+        const globalNoteEl = panel.querySelector(
+          'input[data-nar-note="global"]'
+        ) as HTMLInputElement | null;
+        const base = sanitizeNarrativeProfile(cur.defaultNarrativeProfile, {
+          allowDarkPressure: true,
+        });
+        if (!globalNoteEl) return base;
+        return sanitizeNarrativeProfile(
+          { ...base, customNote: globalNoteEl.value },
+          { allowDarkPressure: true }
+        );
+      })(),
       brain: {
         ...cur.brain,
         provider: val("nde5-brain-provider", cur.brain.provider) as ApiProvider,
@@ -7404,18 +7418,22 @@ export class NdeV5PanelUI {
     const commitScopeProfile = (
       scope: "chat" | "global",
       next: NarrativeProfile,
-      triggerReplan = false
+      triggerReplan = false,
+      silent = false
     ) => {
       if (scope === "chat") {
-        this.orch.updateChatNarrativeProfile(next, triggerReplan);
+        this.orch.updateChatNarrativeProfile(next, triggerReplan, silent);
       } else {
         if (panel.querySelector("#nde5-trigger-mode")) {
-          this.readApiForm(panel);
+          this.readApiForm(panel, true);
         }
-        this.orch.updateApiSettings({
-          ...this.orch.apiSettings,
-          defaultNarrativeProfile: sanitizeNarrativeProfile(next, { allowDarkPressure: true }),
-        });
+        this.orch.updateApiSettings(
+          {
+            ...this.orch.apiSettings,
+            defaultNarrativeProfile: sanitizeNarrativeProfile(next, { allowDarkPressure: true }),
+          },
+          { silent }
+        );
       }
     };
 
@@ -7432,7 +7450,7 @@ export class NdeV5PanelUI {
         const scope = btn.getAttribute("data-nar-scope") === "global" ? "global" : "chat";
         if (!tone) return;
         const cur = readCurrentScopeProfile(scope);
-        commitScopeProfile(scope, { ...cur, tone }, false);
+        commitScopeProfile(scope, { ...cur, tone }, false, false);
       });
     });
 
@@ -7445,13 +7463,13 @@ export class NdeV5PanelUI {
         const nextFocuses = cur.focuses.includes(focus)
           ? cur.focuses.filter((f) => f !== focus)
           : [...cur.focuses, focus];
-        commitScopeProfile(scope, { ...cur, focuses: nextFocuses }, false);
+        commitScopeProfile(scope, { ...cur, focuses: nextFocuses }, false, false);
       });
     });
 
     panel.querySelectorAll<HTMLInputElement>("[data-nar-note]").forEach((inp) => {
       const scope = inp.getAttribute("data-nar-note") === "global" ? "global" : "chat";
-      const saveNote = () => {
+      const saveNote = (silent: boolean) => {
         const cur =
           scope === "chat"
             ? this.orch.getEffectiveNarrativeProfile().profile
@@ -7459,26 +7477,19 @@ export class NdeV5PanelUI {
                 allowDarkPressure: true,
               });
         const nextVal = inp.value.trim().slice(0, 300);
-        if (nextVal === (cur.customNote || "")) return;
-        commitScopeProfile(scope, { ...cur, customNote: nextVal }, false);
-      };
-      inp.addEventListener("blur", (e) => {
-        const nextFocus = (e as FocusEvent).relatedTarget as HTMLElement | null;
-        if (
-          nextFocus &&
-          typeof nextFocus.closest === "function" &&
-          nextFocus.closest(
-            "[data-pick-nar-tone],[data-toggle-nar-focus],[data-replan-chat-nar],[data-reset-chat-nar]"
-          )
-        ) {
-          return;
+        if (nextVal !== (cur.customNote || "")) {
+          commitScopeProfile(scope, { ...cur, customNote: nextVal }, false, silent);
         }
-        saveNote();
-      });
+        if (silent && this.pendingDeferredRender) {
+          this.scheduleDeferredRenderFlush(true);
+        }
+      };
+      // Save silently on blur so we NEVER tear down panel DOM mid-click (desktop, Safari/iOS, WebViews)
+      inp.addEventListener("blur", () => saveNote(true));
       inp.addEventListener("keydown", (e) => {
         if (!e.isComposing && e.keyCode !== 229 && e.key === "Enter") {
           e.preventDefault();
-          saveNote();
+          saveNote(false);
         }
       });
     });

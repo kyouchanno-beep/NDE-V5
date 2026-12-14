@@ -701,11 +701,12 @@ function matchesWorldbookKey(
   return kw.length >= minKeyLen && scanLower.includes(kw);
 }
 
-const WORLDBOOK_REGEX_LITERAL_RE = /^\/(.+)\/([gimsuy]*)$/;
+const WORLDBOOK_REGEX_LITERAL_RE = /^\/(?:\\.|[^/\\])+\/[gimsuy]*$/;
 
 /**
  * Normalizes worldbook keyword fields (array or delimited string).
- * Preserves `/pattern/flags` regex literals intact, while splitting plain strings on
+ * Preserves `/pattern/flags` regex literals intact (even if they contain internal commas),
+ * splits multi-regex comma strings like `"/foo/i, /bar/i"`, and splits plain strings on
  * English/Chinese commas and ideographic commas (`[,，、]`) so Chinese community cards
  * that type full-width `，` inside SillyTavern's keyword input still trigger green-light lore.
  */
@@ -717,22 +718,53 @@ export function normalizeWorldbookKeys(rawKeys: unknown): string[] {
       : [];
   const out: string[] = [];
   const seen = new Set<string>();
+  const pushUnique = (val: string) => {
+    const piece = val.trim();
+    if (!piece || seen.has(piece)) return;
+    seen.add(piece);
+    out.push(piece);
+  };
   for (const item of rawList) {
     const trimmed = item.trim();
     if (!trimmed) continue;
     if (WORLDBOOK_REGEX_LITERAL_RE.test(trimmed)) {
-      if (!seen.has(trimmed)) {
-        seen.add(trimmed);
-        out.push(trimmed);
-      }
+      pushUnique(trimmed);
       continue;
     }
-    for (const part of trimmed.split(/[,，、]+/)) {
-      const piece = part.trim();
-      if (!piece || seen.has(piece)) continue;
-      seen.add(piece);
-      out.push(piece);
+    // Split outside `/.../flags` literals so both plain Chinese-comma lists and `"/foo/i, /bar/i"` work cleanly
+    let cur = "";
+    let inRegex = false;
+    let escaped = false;
+    for (let i = 0; i < trimmed.length; i++) {
+      const ch = trimmed[i];
+      if (inRegex) {
+        cur += ch;
+        if (escaped) {
+          escaped = false;
+        } else if (ch === "\\") {
+          escaped = true;
+        } else if (ch === "/") {
+          inRegex = false;
+          while (i + 1 < trimmed.length && /[gimsuy]/.test(trimmed[i + 1])) {
+            i += 1;
+            cur += trimmed[i];
+          }
+        }
+        continue;
+      }
+      if (ch === "/" && cur.trim() === "") {
+        inRegex = true;
+        cur += ch;
+        continue;
+      }
+      if (ch === "," || ch === "，" || ch === "、") {
+        pushUnique(cur);
+        cur = "";
+        continue;
+      }
+      cur += ch;
     }
+    pushUnique(cur);
   }
   return out;
 }

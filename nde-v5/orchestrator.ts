@@ -1520,20 +1520,25 @@ export class NdeV5Orchestrator {
    */
   public updateChatNarrativeProfile(
     profile: NarrativeProfile | null,
-    triggerReplan = false
+    triggerReplan = false,
+    silent = false
   ): void {
     this.ensureActiveChatSynced();
     if (profile === null) {
       this.state.narrativeProfileOverride = null;
-      const eff = this.getEffectiveNarrativeProfile();
-      this.statusBanner = `已恢复沿用全局叙事基调：${formatNarrativeProfileSummary(eff.profile)}`;
+      if (!silent) {
+        const eff = this.getEffectiveNarrativeProfile();
+        this.statusBanner = `已恢复沿用全局叙事基调：${formatNarrativeProfileSummary(eff.profile)}`;
+      }
     } else {
       const clean = sanitizeNarrativeProfile(profile, { allowDarkPressure: true });
       this.state.narrativeProfileOverride = clean;
-      this.statusBanner = `已更新本聊天叙事设定：${formatNarrativeProfileSummary(clean)}`;
+      if (!silent) {
+        this.statusBanner = `已更新本聊天叙事设定：${formatNarrativeProfileSummary(clean)}`;
+      }
     }
     this.persistState();
-    this.emit();
+    if (!silent) this.emit();
     if (triggerReplan) {
       const kind = this.state.macro.initialized ? "brain_tick" : "brain_init";
       void this.runBrain(kind, true, "玩家切换叙事基调与重点加强模块，按新设定重编");

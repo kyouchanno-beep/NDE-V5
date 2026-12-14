@@ -14531,10 +14531,16 @@ test("Tier-1 Upgrades: Writers' Room MVU visibility + structured route proposals
 });
 
 test("V5.2.6 Upgrades: Chinese-comma worldbook key splitting, pure-WB blankCardHint guard, and L3 Tone × Focus architecture with dark_pressure safety lock & KV-cache-safe mounting", async () => {
-  // 1) normalizeWorldbookKeys splits Chinese full-width commas & ideographic commas while keeping regex literals intact
+  // 1) normalizeWorldbookKeys splits Chinese full-width commas & ideographic commas, preserves regex literals with internal commas, and splits multi-regex comma strings
   assert.deepEqual(
-    normalizeWorldbookKeys(["柳清沅，柳家，云梦世家少主", "沈砚辞、大梁新政", "a, b", "/柳家，云梦/i"]),
-    ["柳清沅", "柳家", "云梦世家少主", "沈砚辞", "大梁新政", "a", "b", "/柳家，云梦/i"]
+    normalizeWorldbookKeys([
+      "柳清沅，柳家，云梦世家少主",
+      "沈砚辞、大梁新政",
+      "a, b",
+      "/柳家，云梦/i",
+      "/foo/i, /bar/i",
+    ]),
+    ["柳清沅", "柳家", "云梦世家少主", "沈砚辞", "大梁新政", "a", "b", "/柳家，云梦/i", "/foo/i", "/bar/i"]
   );
   assert.deepEqual(normalizeWorldbookKeys("大秦，铁壁关、卫峥"), ["大秦", "铁壁关", "卫峥"]);
 
@@ -14634,7 +14640,7 @@ test("V5.2.6 Upgrades: Chinese-comma worldbook key splitting, pure-WB blankCardH
   assert.deepEqual(userDark.focuses, ["scheme_tactics", "mystery_loop"]);
   assert.equal(userDark.customNote?.length, 300, "customNote must cap cleanly at 300 chars");
 
-  // 4) Default profile (auto + empty focuses + empty note) injects ZERO bytes; active profile mounts in KV-cache-safe periodic layer
+  // 4) Default profile (auto + empty focuses + empty note) injects ZERO bytes; active profile mounts at userPrompt tail (KV-cache-safe + Recency Bias)
   assert.equal(formatActiveNarrativeModulesSection({ tone: "auto", focuses: [], customNote: "" }), "");
 
   const stL3 = createDefaultState("l3_kv_test::1");
@@ -14660,7 +14666,7 @@ test("V5.2.6 Upgrades: Chinese-comma worldbook key splitting, pure-WB blankCardH
   const defaultTick = buildBrainTickPrompt(kvCtx, stL3, "周期续脉");
   assert.equal(defaultTick.userPrompt.includes("<active_narrative_modules>"), false);
 
-  // Active L3 check: KV prefix order (static charCardBio + static WB + coldMilestones BEFORE <active_narrative_modules> BEFORE volatile floor header)
+  // Active L3 check: KV prefix order & tail mounting (after recent prose, before final action line) for BOTH Init and Tick
   const activeProfile = sanitizeNarrativeProfile(
     {
       tone: "grounded_deep",
@@ -14669,20 +14675,47 @@ test("V5.2.6 Upgrades: Chinese-comma worldbook key splitting, pure-WB blankCardH
     },
     { allowDarkPressure: true }
   );
+  const activeInit = buildBrainInitPrompt(kvCtx, stL3, "开卷", { narrativeProfile: activeProfile });
+  const idxInitRecent = activeInit.userPrompt.indexOf("【近轮真实正文（最高事实基准）】");
+  const idxInitL3 = activeInit.userPrompt.indexOf("<active_narrative_modules>");
+  const idxInitAction = activeInit.userPrompt.indexOf("请先写《幕后编剧手记》推演");
+  assert.ok(
+    idxInitRecent >= 0 && idxInitL3 > idxInitRecent && idxInitL3 < idxInitAction,
+    "Init: <active_narrative_modules> must mount at userPrompt tail after recent prose and before final action line"
+  );
+
   const activeTick = buildBrainTickPrompt(kvCtx, stL3, "周期续脉", { narrativeProfile: activeProfile });
   const idxBio = activeTick.userPrompt.indexOf("架空武侠四国乱世设定");
   const idxMilestone = activeTick.userPrompt.indexOf("【冷层永久锚点碑】");
+  const idxRecent = activeTick.userPrompt.indexOf("【近轮真实正文（最高事实基准）】");
   const idxL3 = activeTick.userPrompt.indexOf("<active_narrative_modules>");
-  const idxFloor = activeTick.userPrompt.indexOf("【当前楼层】");
+  const idxAction = activeTick.userPrompt.indexOf("请先写《幕后编剧手记》推演");
   assert.ok(idxBio >= 0 && idxMilestone > idxBio, "Static bio precedes cold milestones");
-  assert.ok(idxL3 > idxMilestone && idxL3 < idxFloor, "<active_narrative_modules> must mount in periodic layer after cold milestones & before volatile floor header");
-  assert.ok(activeTick.userPrompt.includes("单轮推演仅择最贴合当下盘面的 1 项借力"));
+  assert.ok(
+    idxRecent > idxMilestone && idxL3 > idxRecent && idxL3 < idxAction,
+    "Tick: <active_narrative_modules> must mount at userPrompt tail after recent prose and before final action line"
+  );
+  assert.ok(activeTick.userPrompt.includes("故事基调与自定义附注作整盒底色常驻"));
+  assert.ok(activeTick.userPrompt.includes("单轮只择最贴合当下盘面的 1 项借力"));
   assert.ok(activeTick.userPrompt.includes("【基调：写实深沉】"));
   assert.ok(activeTick.userPrompt.includes("【加强：人物关系与组织人情】"));
   assert.ok(activeTick.userPrompt.includes("【加强：权谋交锋与硬核智斗】"));
-  assert.ok(activeTick.userPrompt.includes("禁止为反转而反转"));
+  assert.ok(activeTick.userPrompt.includes("绝不为反转而反转"));
   assert.ok(activeTick.userPrompt.includes("【玩家自定义风味附注】多写市井冷幽默"));
+  assert.ok(activeTick.systemPrompt.includes("把对应气质直接折进「场域气压」与选材"));
+  assert.ok(activeTick.systemPrompt.includes("若激活了故事基调或风味附注，将对应气质自然折入此句"));
   assert.ok(activeTick.systemPrompt.length <= 4500, "Brain Tick System Prompt must remain <= 4500 chars");
+
+  // Generalized dark_pressure & intimacy checks (no modern '来电' leak; supports dual channels & character-native intimacy)
+  const darkIntimacyBlock = formatActiveNarrativeModulesSection({
+    tone: "dark_pressure",
+    focuses: ["intimacy"],
+    customNote: "",
+  });
+  assert.ok(darkIntimacyBlock.includes("外部绝境/体制压迫"));
+  assert.ok(darkIntimacyBlock.includes("传讯/旧物"));
+  assert.equal(darkIntimacyBlock.includes("来电"), false, "dark_pressure must avoid modern-only '来电' phrasing");
+  assert.ok(darkIntimacyBlock.includes("按角色本色择契合项发力"));
 
   // 5) Downstream linkage: Sync auto tone hint + Writers' Room awareness + Diagnostic report
   const syncAutoHealing = buildSyncPrompt(kvCtx, stL3, {
@@ -14749,6 +14782,12 @@ test("V5.2.6 Upgrades: Chinese-comma worldbook key splitting, pure-WB blankCardH
   assert.ok(diagL3.includes("叙事基调与重点加强 (L3)"));
   assert.ok(diagL3.includes("写实深沉 · 权谋交锋与硬核智斗"));
   assert.ok(diagL3.includes("当前聊天独立覆盖"));
+
+  // 7) UI regression guards: no undefined .nde5-btn-ghost, theme-aware danger vars for dark_pressure, and focus guard on data-nar-note
+  const uiSrc = readFileSync(new URL("./ui.ts", import.meta.url), "utf8");
+  assert.equal(uiSrc.includes("nde5-btn-ghost"), false, "ui.ts must not reference undefined .nde5-btn-ghost class");
+  assert.ok(uiSrc.includes('panel.querySelector("input[data-nar-note]")'), "ui.ts render() must guard focused data-nar-note inputs");
+  assert.ok(uiSrc.includes("var(--nde5-danger)"), "ui.ts dark_pressure styles must use theme-aware --nde5-danger variable");
 });
 
 
