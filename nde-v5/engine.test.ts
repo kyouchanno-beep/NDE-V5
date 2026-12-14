@@ -64,6 +64,7 @@ import {
   formatMvuSnapshot,
   harvestContext,
   hasAssistantTimelineRewritten,
+  isUnsafeBacktrackingRegex,
   normalizeProseForTimelineGuard,
   parseTagList,
   sanitizeMvuVariables,
@@ -13955,6 +13956,401 @@ test("Landing Pipeline & World Gravity: split plot(6)/trace(1) caps never evict 
   assert.ok(initP.systemPrompt.length <= 4500);
   assert.ok(tickP.systemPrompt.length <= 4500);
 });
+
+test("Anti-Freeze Hardening: cyclic branching EJS getwi, worldbook ReDoS guard, immediate pre-harvest loading emit, and Promise.all async getwi", async () => {
+  // 1) Branching cyclic getwi (CTRL -> B -> C/D -> B) must terminate cleanly without V8 OOM or hang
+  const cyclicEntries: WorldbookEntryLike[] = [
+    { name: "CTRL", constant: true, enabled: true, __ndeBookSource: "char", content: "<%- getwi(null, 'B') %>" },
+    { name: "B", constant: false, enabled: true, __ndeBookSource: "char", content: "B前缀<%- getwi(null, 'C') %>|<%- getwi(null, 'D') %>" },
+    { name: "C", constant: false, enabled: true, __ndeBookSource: "char", content: "C正文<%- getwi(null, 'B') %>" },
+    { name: "D", constant: false, enabled: true, __ndeBookSource: "char", content: "D正文<%- getwi(null, 'B') %><%- getwi(null, 'C') %>" },
+  ];
+  const t0 = Date.now();
+  const cyclicRes = await resolveWorldbookControllers(cyclicEntries, { stat_data: {} });
+  const cyclicMs = Date.now() - t0;
+  assert.ok(cyclicMs < 500, `Cyclic branching getwi must finish fast, took ${cyclicMs}ms`);
+  assert.ok(cyclicRes.activeTitles.includes("B"));
+  assert.ok(cyclicRes.activeTitles.includes("C"));
+  assert.ok(cyclicRes.activeTitles.includes("D"));
+  const renderedCtrl = cyclicRes.entries.find((e) => e.__ndeDynamicController);
+  assert.ok(renderedCtrl?.content?.includes("B前缀"));
+  assert.ok(renderedCtrl?.content?.includes("C正文"));
+  assert.ok(renderedCtrl?.content?.includes("D正文"));
+
+  // 2) Host ST-Prompt-Template with Promise.all([getwi(...)]) gets async getwi + cyclic protection
+  let sawPromiseFromGetwi = false;
+  const asyncHostRes = await resolveWorldbookControllers(
+    [
+      {
+        name: "ASYNC_CTRL",
+        constant: true,
+        enabled: true,
+        __ndeBookSource: "char",
+        content: "<% const parts = await Promise.all([getwi(null, 'P1'), getwi(null, 'P2')]); %><%- parts.join('+') %>",
+      },
+      { name: "P1", constant: false, enabled: false, disable: true, __ndeBookSource: "char", content: "片段一" },
+      { name: "P2", constant: false, enabled: false, disable: true, __ndeBookSource: "char", content: "片段二" },
+    ],
+    { stat_data: {} },
+    {
+      prepareContext: () => ({}),
+      evalTemplate: async (_code, env) => {
+        const getwi = env?.getwi as (a: unknown, b?: unknown) => unknown;
+        const p1 = getwi(null, "P1");
+        if (p1 && typeof (p1 as Promise<string>).then === "function") {
+          sawPromiseFromGetwi = true;
+        }
+        const [a, b] = await Promise.all([Promise.resolve(p1), Promise.resolve(getwi(null, "P2"))]);
+        return `${String(a)}+${String(b)}`;
+      },
+    }
+  );
+  assert.equal(sawPromiseFromGetwi, true, "Promise.all([getwi(...)]) must receive async getwi");
+  assert.ok(asyncHostRes.entries.find((e) => e.__ndeDynamicController)?.content?.includes("片段一+片段二"));
+
+  // 3) ReDoS static guard rejects catastrophic backtracking regex keys (including overlapping alternation)
+  //    while allowing bounded repeats, literal-anchored whitespace, and real Chinese/English regexes
+  assert.equal(isUnsafeBacktrackingRegex("(a+)+$"), true);
+  assert.equal(isUnsafeBacktrackingRegex("(\\w+\\s*)+!"), true);
+  assert.equal(isUnsafeBacktrackingRegex("([\\s\\S]*a)+b"), true);
+  assert.equal(isUnsafeBacktrackingRegex("(.+){2,}"), true);
+  assert.equal(isUnsafeBacktrackingRegex(".*a.*b.*c.*d"), true);
+  assert.equal(isUnsafeBacktrackingRegex("(a|aa)+$"), true);
+  assert.equal(isUnsafeBacktrackingRegex("(ab|a)*$"), true);
+  assert.equal(isUnsafeBacktrackingRegex("(\\w|a)+$"), true);
+  assert.equal(isUnsafeBacktrackingRegex("(?:x.+x)+"), true);
+  assert.equal(isUnsafeBacktrackingRegex("(?:\\d{1,3}\\.){3}\\d{1,3}"), false);
+  assert.equal(isUnsafeBacktrackingRegex("(?:foo\\s+bar)+"), false);
+  assert.equal(isUnsafeBacktrackingRegex("林雪|雪儿"), false);
+  assert.equal(isUnsafeBacktrackingRegex("第[一二三\\d]+幕"), false);
+  assert.equal(isUnsafeBacktrackingRegex("好感[度值]?\\s*[:：]?\\s*\\d+"), false);
+  assert.equal(isUnsafeBacktrackingRegex("a[+*]b"), false);
+
+  const redosEntries: WorldbookEntryLike[] = [
+    {
+      name: "危险正则条目",
+      keys: ["/(a+)+$/"],
+      content: "不应卡死",
+      enabled: true,
+      constant: false,
+    },
+    {
+      name: "重叠分支危险条目",
+      keys: ["/(a|aa)+$/"],
+      content: "也不应卡死",
+      enabled: true,
+      constant: false,
+    },
+    {
+      name: "安全正则条目",
+      keys: ["/林雪|雪儿/i"],
+      content: "正常命中的人物设定",
+      enabled: true,
+      constant: false,
+    },
+  ];
+  const evilScan = "a".repeat(40) + "X 昨晚见到了林雪。";
+  const rStart = Date.now();
+  const loreRes = selectActiveWorldbookLore(redosEntries, evilScan, 4000, 20, 1000);
+  assert.ok(Date.now() - rStart < 200, "ReDoS worldbook key must be blocked instantly");
+  assert.ok(loreRes.text.includes("正常命中的人物设定"));
+  assert.ok(!loreRes.text.includes("不应卡死"));
+  assert.ok(!loreRes.text.includes("也不应卡死"));
+
+  // 4) Lazy blue-light EJS pre-filtering skips dormant keyword entries while still running matched + 1-pass recursive hits
+  const evaluatedTitles: string[] = [];
+  const mixedEjsEntries: WorldbookEntryLike[] = [
+    {
+      name: "命中蓝灯A",
+      constant: false,
+      enabled: true,
+      keys: ["雾港码头"],
+      __ndeBookSource: "char",
+      content: "雾港码头情报：<%= stat_data.stage %>，指向秘密接头点黑鸦钟楼。",
+    },
+    {
+      name: "递归命中蓝灯B",
+      constant: false,
+      enabled: true,
+      keys: ["黑鸦钟楼"],
+      __ndeBookSource: "char",
+      content: "黑鸦钟楼密室状态：<%= stat_data.stage %>。",
+    },
+    ...Array.from({ length: 40 }, (_, i) => ({
+      name: `休眠蓝灯_${i}`,
+      constant: false,
+      enabled: true,
+      keys: [`冷门暗语_${i}`],
+      __ndeBookSource: "char" as const,
+      content: `休眠设定_${i}：<% if (stat_data.stage) { %>动态分支<% } %>保留纯文本`,
+    })),
+  ];
+  const preFiltered = await resolveWorldbookControllers(
+    mixedEjsEntries,
+    { stat_data: { stage: "第一幕" } },
+    {
+      prepareContext: () => ({}),
+      evalTemplate: (code) => {
+        if (code.includes("雾港码头情报")) {
+          evaluatedTitles.push("命中蓝灯A");
+          return "雾港码头情报：第一幕，指向秘密接头点黑鸦钟楼。";
+        }
+        if (code.includes("黑鸦钟楼密室状态")) {
+          evaluatedTitles.push("递归命中蓝灯B");
+          return "黑鸦钟楼密室状态：第一幕。";
+        }
+        evaluatedTitles.push("UNEXPECTED_DORMANT");
+        return code;
+      },
+    },
+    { activeScanText: "主角今晚来到雾港码头巡查。" }
+  );
+  assert.deepEqual(
+    evaluatedTitles,
+    ["命中蓝灯A", "递归命中蓝灯B"],
+    "Dormant blue-light EJS entries must skip host evalTemplate while matched & 1-pass recursive entries still evaluate"
+  );
+  const dormant0 = preFiltered.entries.find((e) => e.name === "休眠蓝灯_0");
+  assert.ok(dormant0 && !dormant0.content?.includes("<%"), "Dormant blue-light entries must still strip raw EJS tags for clean catalog preview");
+
+  // 5) Dynamic 75% worldbook budget spillover: on 100K budget with short story (~1.7K),
+  //    a ~60K-token (~87K-char) worldbook fits completely with ZERO overflow (previously capped at 50K!)
+  const heavyLoreEntries: WorldbookEntryLike[] = Array.from({ length: 29 }, (_, idx) => ({
+    name: `世界设定卷_${idx + 1}`,
+    keys: [],
+    constant: true,
+    enabled: true,
+    __ndeBookSource: "char",
+    content: `设定卷${idx + 1}详细规则与地理志记录。`.repeat(200), // ~3000 chars each -> ~87K chars total (~60K tokens)
+  }));
+  const spilledCtx = harvestContext({
+    chatId: "spillover_75_chat",
+    charName: "林雪",
+    userName: "玩家",
+    charDescription: "雾港旧书店掌柜。",
+    chat: [
+      { is_user: false, mes: "雾港夜雨淅沥，书店门铃轻响。" },
+      { is_user: true, mes: "我推门进去避雨。" },
+      { is_user: false, mes: "她从柜台后抬眸看你。" },
+    ],
+    worldbookEntries: heavyLoreEntries,
+    contextTokenBudget: 100_000,
+  });
+  assert.equal(
+    spilledCtx.tokenSnapshot?.worldbookOverflowCount,
+    0,
+    "60K-token worldbook with short story must fit inside 100K budget via 75% spillover without truncating at 50K"
+  );
+  assert.ok(
+    (spilledCtx.tokenSnapshot?.worldbookChars || 0) >= 85_000,
+    "Spilled worldbook must retain full ~87K chars"
+  );
+
+  // Oversized worldbook (~144K chars > 75% of 145K) still caps cleanly around 75% so story prose stays protected
+  const megaLoreEntries: WorldbookEntryLike[] = Array.from({ length: 48 }, (_, idx) => ({
+    name: `超大设定卷_${idx + 1}`,
+    keys: [],
+    constant: true,
+    enabled: true,
+    __ndeBookSource: "char",
+    content: `超大卷${idx + 1}典籍内容详述。`.repeat(200), // ~3000 chars each -> ~144K chars
+  }));
+  const cappedCtx = harvestContext({
+    chatId: "spillover_cap_chat",
+    charName: "林雪",
+    userName: "玩家",
+    charDescription: "雾港旧书店掌柜。",
+    chat: [
+      { is_user: false, mes: "雾港夜雨淅沥。" },
+      { is_user: true, mes: "我推门进去。" },
+      { is_user: false, mes: "她抬眸看你。" },
+    ],
+    worldbookEntries: megaLoreEntries,
+    contextTokenBudget: 100_000,
+  });
+  assert.ok((cappedCtx.tokenSnapshot?.worldbookOverflowCount || 0) > 0, "Mega worldbook exceeding 75% must still trigger overflow");
+  assert.ok(
+    (cappedCtx.tokenSnapshot?.worldbookChars || 0) <= Math.round(145_000 * 0.76),
+    "Worldbook total (active + catalog) must respect 75% ceiling"
+  );
+
+  // 6) Clicking runBrain('brain_init', true) emits busy loading banner BEFORE getWorldbook finishes
+  const eventsOrder: string[] = [];
+  let wbStarted = false;
+  const orch = new NdeV5Orchestrator({
+    topWindow: {} as unknown as Window & Record<string, any>,
+    getSTContext: () => ({
+      chatId: "pre_emit_test_chat",
+      name1: "玩家",
+      name2: "林雪",
+      chat: [
+        { is_user: false, mes: "开场白：雾港夜雨。" },
+        { is_user: true, mes: "我推开旧书店的门。" },
+        { is_user: false, mes: "林雪从柜台后抬起头。" },
+      ],
+      chatMetadata: {},
+    }),
+    getCharWorldbookNames: () => ({ primary: "slow_book", additional: [] }),
+    getWorldbook: async () => {
+      wbStarted = true;
+      eventsOrder.push("getWorldbook");
+      return [];
+    },
+    fetchImpl: async () =>
+      new Response(
+        JSON.stringify({
+          choices: [
+            {
+              message: {
+                content:
+                  "【幕后思考】\n略\n===底牌===\n[本卷方向] 卷一：雨夜书店｜核心悬念：她为何隐姓埋名\n[后台人物] 林雪：表面书店掌柜\n[休眠闲笔] 门铃松动\n===切口===\n- 切口A：她把账本合上，指节微微发白。\n- 切口B：门外雨声骤急，屋檐滴水砸在石阶上。",
+              },
+            },
+          ],
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } }
+      ),
+  });
+  orch.updateApiSettings({
+    ...orch.apiSettings,
+    brain: { ...orch.apiSettings.brain, provider: "openai", apiKey: "k", baseUrl: "https://example.test/v1", model: "m" },
+  });
+  orch.subscribe(() => {
+    if (!wbStarted && orch.busyKind === "brain" && orch.statusBanner.includes("正在读取世界书")) {
+      eventsOrder.push("emit_before_wb");
+    }
+  });
+  await orch.runBrain("brain_init", true);
+  assert.equal(eventsOrder[0], "emit_before_wb", "runBrain must emit loading banner before getWorldbook runs");
+  assert.equal(eventsOrder[1], "getWorldbook");
+
+  // 7) Mega 120K static green-light entry must NOT evict activeScanText from blue-light EJS pre-scan,
+  //    AND static blue-light -> EJS blue-light 1-pass recursion must evaluate cleanly (no dual-branch leak!)
+  const megaGreenRes = await resolveWorldbookControllers(
+    [
+      {
+        name: "超大静态绿灯",
+        keys: [],
+        constant: true,
+        enabled: true,
+        __ndeBookSource: "global",
+        content: "全局静态规则补充说明。".repeat(12_000), // ~120K chars > 96K
+      },
+      {
+        name: "对话直连蓝灯EJS",
+        keys: ["黑曜石密匙"],
+        constant: false,
+        enabled: true,
+        __ndeBookSource: "char",
+        content: "<% if (getvar('stat_data.flag') === 1) { %>密匙已开启<% } else { %>密匙未开启<% } %>",
+      },
+      {
+        name: "静态蓝灯跳板",
+        keys: ["黑曜石密匙"],
+        constant: false,
+        enabled: true,
+        __ndeBookSource: "char",
+        content: "静态蓝灯说明：这枚密匙通往深渊回廊。",
+      },
+      {
+        name: "二级递归蓝灯EJS",
+        keys: ["深渊回廊"],
+        constant: false,
+        enabled: true,
+        __ndeBookSource: "char",
+        content: "<% if (getvar('stat_data.flag') === 1) { %>真分支<% } else { %>假分支<% } %>",
+      },
+    ],
+    { stat_data: { flag: 1 } },
+    undefined,
+    { activeScanText: "玩家在雨夜拾起了黑曜石密匙。" }
+  );
+  const directBlue = megaGreenRes.entries.find((e) => e.name === "对话直连蓝灯EJS");
+  assert.equal(directBlue?.content, "密匙已开启", "Mega static green-light lore must not evict chat activeScanText");
+  const staticRecBlue = megaGreenRes.entries.find((e) => e.name === "二级递归蓝灯EJS");
+  assert.equal(staticRecBlue?.content, "真分支", "Static blue-light -> EJS blue-light recursion must evaluate true branch only");
+  assert.equal(staticRecBlue?.content?.includes("假分支"), false, "Must never concatenate stripped if/else branches");
+
+  // 8) Writers' Room single-turn question text flows into worldbook/EJS scan
+  let writersCapturedPrompt = "";
+  const wrScanOrch = new NdeV5Orchestrator({
+    topWindow: {} as unknown as Window & Record<string, any>,
+    getSTContext: () => ({
+      chatId: "wr_scan_chat",
+      name1: "玩家",
+      name2: "林雪",
+      chat: [{ is_user: false, mes: "开场白：平静午后。" }],
+      chatMetadata: { variables: { stat_data: { secret: "星穹秘钥" } } },
+    }),
+    getCharWorldbookNames: () => ({ primary: "wr_book", additional: [] }),
+    getWorldbook: async () => [
+      {
+        name: "星穹设定EJS",
+        keys: ["星穹塔"],
+        constant: false,
+        enabled: true,
+        content: "塔顶隐藏物：<%- getvar('stat_data.secret') %>",
+      },
+    ],
+    fetchImpl: async (_url, init) => {
+      writersCapturedPrompt = String(init?.body || "");
+      return new Response(
+        JSON.stringify({ choices: [{ message: { content: "好的，可以考虑围绕星穹塔展开。" } }] }),
+        { status: 200, headers: { "Content-Type": "application/json" } }
+      );
+    },
+  });
+  wrScanOrch.updateApiSettings({
+    ...wrScanOrch.apiSettings,
+    brain: { ...wrScanOrch.apiSettings.brain, provider: "openai", apiKey: "k", baseUrl: "https://example.test/v1", model: "m" },
+  });
+  await wrScanOrch.sendWritersRoomMessage("下一章我想安排去探索星穹塔");
+  assert.ok(
+    writersCapturedPrompt.includes("塔顶隐藏物：星穹秘钥"),
+    "Writers' Room question must activate matching blue-light EJS worldbook entries"
+  );
+  wrScanOrch.destroy();
+
+  // 9) Turn-0 deleteBoardItem on last picked spark marks manual keep_blank so d0RespectClimaxBlank=false stays blank
+  orch.state.micro.turnsSinceBrain = 0;
+  orch.state.macro.sparks = [
+    {
+      id: "SP_DEL_1",
+      sourceType: "thread",
+      sourceId: "P1",
+      urgency: "brewing",
+      onstage_spark: "切口一：她合上账本，指节发白。",
+      trigger_hint: "对话间隙",
+      status: "available",
+      shownCount: 0,
+      createdFloor: 2,
+    },
+    {
+      id: "SP_DEL_2",
+      sourceType: "thread",
+      sourceId: "P2",
+      urgency: "brewing",
+      onstage_spark: "切口二：门外雨声骤急。",
+      trigger_hint: "静默时刻",
+      status: "available",
+      shownCount: 0,
+      createdFloor: 2,
+    },
+  ];
+  orch.state.micro.nextD0PickIds = ["SP_DEL_1"];
+  orch.state.micro.nextD0PickId = "SP_DEL_1";
+  orch.state.micro.nextD0Action = "pick";
+  orch.deleteBoardItem("sparks", "SP_DEL_1");
+  assert.equal(orch.state.micro.nextD0Action, "keep_blank");
+  assert.equal(orch.state.micro.nextD0Reason, "玩家手动清空下轮预推");
+  assert.deepEqual(
+    compileAdvisoryCompass(orch.state, { d0RespectClimaxBlank: false }).selectedSparkIds,
+    [],
+    "Deleting last Turn-0 picked spark must remain blank even when d0RespectClimaxBlank is false"
+  );
+  orch.destroy();
+});
+
 
 
 

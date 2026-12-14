@@ -697,6 +697,43 @@ export class NdeV5Orchestrator {
     return new Set(raw.map((s) => String(s || "").trim()).filter(Boolean));
   }
 
+  private static readonly HOST_WORLDBOOK_TIMEOUT_MS = 4_000;
+
+  private withHostTimeout<T>(work: Promise<T> | T, timeoutMs: number): Promise<T> {
+    if (!work || typeof (work as PromiseLike<T>).then !== "function") {
+      return Promise.resolve(work);
+    }
+    return new Promise<T>((resolve, reject) => {
+      let settled = false;
+      const timer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        reject(new Error("NDE_HOST_TIMEOUT"));
+      }, timeoutMs);
+      if (typeof (timer as { unref?: () => void }).unref === "function") {
+        (timer as { unref: () => void }).unref();
+      }
+      Promise.resolve(work).then(
+        (val) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          resolve(val);
+        },
+        (err) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          reject(err);
+        }
+      );
+    });
+  }
+
+  private yieldMacrotask(): Promise<void> {
+    return new Promise((resolve) => setTimeout(resolve, 0));
+  }
+
   public async loadWorldbookEntries(force = false): Promise<WorldbookEntryLike[]> {
     const identity = this.resolveLiveChatIdentity();
     const queue = this.collectBoundWorldbookQueue();
@@ -714,7 +751,10 @@ export class NdeV5Orchestrator {
         for (const item of queue) {
           if (ignoredSet.has(item.name)) continue;
           try {
-            const entries = await this.host.getWorldbook(item.name);
+            const entries = await this.withHostTimeout(
+              this.host.getWorldbook(item.name),
+              NdeV5Orchestrator.HOST_WORLDBOOK_TIMEOUT_MS
+            );
             if (Array.isArray(entries)) {
               this.worldbookStatsByName.set(item.name, this.computeWorldbookStats(entries));
               for (const entry of entries) {
@@ -724,7 +764,7 @@ export class NdeV5Orchestrator {
               }
             }
           } catch {
-            // ignore single worldbook error
+            // ignore single worldbook error or timeout
           }
         }
       }
@@ -762,7 +802,10 @@ export class NdeV5Orchestrator {
       if (this.host.getWorldbook) {
         for (const item of queue) {
           try {
-            const entries = await this.host.getWorldbook(item.name);
+            const entries = await this.withHostTimeout(
+              this.host.getWorldbook(item.name),
+              NdeV5Orchestrator.HOST_WORLDBOOK_TIMEOUT_MS
+            );
             if (Array.isArray(entries)) {
               this.worldbookStatsByName.set(item.name, this.computeWorldbookStats(entries));
               if (!ignoredSet.has(item.name)) {
@@ -774,7 +817,7 @@ export class NdeV5Orchestrator {
               }
             }
           } catch {
-            // ignore single worldbook error
+            // ignore single worldbook error or timeout
           }
         }
       }
@@ -819,7 +862,8 @@ export class NdeV5Orchestrator {
 
   public async harvestCurrentContext(
     forceWb = false,
-    includeExternalMemory = false
+    includeExternalMemory = false,
+    extraPromptScanText = ""
   ): Promise<HarvestedContext> {
     const ctx = this.host.getSTContext() || {};
     const identity = this.resolveLiveChatIdentity();
@@ -862,12 +906,6 @@ export class NdeV5Orchestrator {
       sanitizeMvuVariables(ctx.chatMetadata?.variables) ||
       null;
 
-    const resolvedWb = await resolveWorldbookControllers(
-      wbEntries,
-      mvuVariables,
-      this.host.ejsTemplate
-    );
-
     const contextBudget = this.apiSettings.brainContextTokenBudget || 100_000;
     const budgets = computeHarvestBudgets(contextBudget);
     const recentStartFloor = Math.max(0, chat.length - budgets.recentTurnLimit);
@@ -884,9 +922,41 @@ export class NdeV5Orchestrator {
       (this.state.macro.pendingRejectedReplan || lastRejected.floor >= Math.max(0, chat.length - 2))
         ? String(lastRejected.reason || "").trim()
         : "";
-    const extraWorldbookScanText = [enabledDirectivesText, activeRejectReason]
+    const extraWorldbookScanText = [
+      enabledDirectivesText,
+      activeRejectReason,
+      String(extraPromptScanText || "").trim(),
+    ]
       .filter(Boolean)
       .join("\n");
+
+    const backstageVaultScanText = includeExternalMemory
+      ? [
+          stripDormantVaultForWorldbookScan(this.state.macro.backstageVault),
+          this.state.macro.sparks.find((s) => s.sourceType === "trace" && s.status === "available")
+            ?.sourceId || "",
+        ]
+          .filter(Boolean)
+          .join("\n")
+      : "";
+
+    const ejsPreScanText = [
+      ...chat.slice(recentStartFloor).map((m) => String(m?.mes || "")),
+      charObj?.description || "",
+      charObj?.scenario || "",
+      extraWorldbookScanText,
+      backstageVaultScanText,
+    ]
+      .filter(Boolean)
+      .join("\n")
+      .slice(-64_000);
+
+    const resolvedWb = await resolveWorldbookControllers(
+      wbEntries,
+      mvuVariables,
+      this.host.ejsTemplate,
+      { activeScanText: ejsPreScanText }
+    );
 
     let extMem = {
       sources: [] as string[],
@@ -1391,15 +1461,15 @@ export class NdeV5Orchestrator {
         this.state.micro.nextD0PickIds = this.state.micro.nextD0PickIds.filter((x) => x !== id);
         this.state.micro.nextD0PickId = this.state.micro.nextD0PickIds[0] || "";
         if (this.state.micro.nextD0PickIds.length === 0) {
-          this.state.micro.nextD0Action =
-            (this.state.micro.turnsSinceBrain || 0) === 0 ? "keep_blank" : "auto";
-          this.state.micro.nextD0Reason = "";
+          const isTurn0 = (this.state.micro.turnsSinceBrain || 0) === 0;
+          this.state.micro.nextD0Action = isTurn0 ? "keep_blank" : "auto";
+          this.state.micro.nextD0Reason = isTurn0 ? "玩家手动清空下轮预推" : "";
         }
       } else if (this.state.micro.nextD0PickId === id) {
-        this.state.micro.nextD0Action =
-          (this.state.micro.turnsSinceBrain || 0) === 0 ? "keep_blank" : "auto";
+        const isTurn0 = (this.state.micro.turnsSinceBrain || 0) === 0;
+        this.state.micro.nextD0Action = isTurn0 ? "keep_blank" : "auto";
         this.state.micro.nextD0PickId = "";
-        this.state.micro.nextD0Reason = "";
+        this.state.micro.nextD0Reason = isTurn0 ? "玩家手动清空下轮预推" : "";
       }
     } else if (collection === "coldMilestones") {
       this.state.macro.coldMilestones = this.state.macro.coldMilestones.filter((x) => x.id !== id);
@@ -1747,6 +1817,18 @@ export class NdeV5Orchestrator {
     const directivesSigSnapshot = computeDirectivesSig(this.state.directives);
 
     try {
+      this.statusBanner =
+        kind === "brain_init"
+          ? "🧠 正在读取世界书与上下文，准备开卷编排…"
+          : "🧠 正在读取上下文，准备宏观重编…";
+      this.emit();
+      if (manual) {
+        await this.yieldMacrotask();
+        if (ctrl.signal.aborted) {
+          earlyReturnEmit = true;
+          return false;
+        }
+      }
       hCtx = await this.harvestCurrentContext(true, true);
       if (ctrl.signal.aborted) {
         earlyReturnEmit = true;
@@ -1929,6 +2011,9 @@ export class NdeV5Orchestrator {
   public async rejectAndReplan(reason: string): Promise<boolean> {
     this.ensureActiveChatSynced();
     const startBindingKey = this.state.chatBindingKey;
+    this.statusBanner = "🔄 正在读取上下文并记入退回黑名单…";
+    this.emit();
+    await this.yieldMacrotask();
     const hCtx = await this.harvestCurrentContext(false);
     const floor = Math.max(0, hCtx.lastFloor);
     const baseAssistantSnap = buildAssistantTimelineSnapshot(hCtx.latestAssistantTurn);
@@ -2026,6 +2111,15 @@ export class NdeV5Orchestrator {
     let earlyReturnEmit = clearedWaitBanner;
 
     try {
+      if (manual) {
+        this.statusBanner = "⚡ 正在读取上下文，准备快速核销…";
+        this.emit();
+        await this.yieldMacrotask();
+        if (ctrl.signal.aborted) {
+          earlyReturnEmit = true;
+          return false;
+        }
+      }
       // Sync only inspects recent prose + onstage sparks; skip external memory bridge for zero per-turn overhead
       hCtx = await this.harvestCurrentContext(false, false);
       if (ctrl.signal.aborted) {
@@ -2269,8 +2363,15 @@ export class NdeV5Orchestrator {
     const ctrl = this.createTaskController("writers");
     this.statusBanner = "💬 编剧圆桌思考中…";
     this.emit();
+    await this.yieldMacrotask();
+    if (ctrl.signal.aborted) {
+      this.releaseTaskController("writers", ctrl);
+      this.persistState();
+      this.emit();
+      return;
+    }
 
-    const hCtx = await this.harvestCurrentContext(true, true);
+    const hCtx = await this.harvestCurrentContext(true, true, clean);
     if (ctrl.signal.aborted) {
       this.releaseTaskController("writers", ctrl);
       this.persistState();

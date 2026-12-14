@@ -453,8 +453,8 @@ const NDE5_CSS = `
   touch-action: none;
   user-select: none;
   box-shadow: 0 14px 36px rgba(0, 0, 0, 0.34), inset 0 1px 0 rgba(255, 255, 255, 0.08);
-  backdrop-filter: blur(18px);
-  -webkit-backdrop-filter: blur(18px);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
   transition: transform 0.2s ease, border-color 0.2s ease, opacity 0.2s ease;
   box-sizing: border-box;
 }
@@ -480,6 +480,8 @@ const NDE5_CSS = `
   border-top-color: var(--nde5-accent);
   border-right-color: var(--nde5-accent);
   animation: nde5-spin 1.4s linear infinite;
+  will-change: transform;
+  transform: translateZ(0);
   pointer-events: none;
 }
 #${DOCK_ID} .nde5-fab-dot {
@@ -640,14 +642,15 @@ const NDE5_CSS = `
   font-variant-numeric: tabular-nums;
   box-shadow: var(--nde5-shadow);
   overflow: hidden;
+  contain: layout style;
   box-sizing: border-box;
   -webkit-font-smoothing: antialiased;
 }
 #${PANEL_ID}[data-theme="obsidian"],
 #${PANEL_ID}[data-theme="velvet"],
 #${PANEL_ID}[data-theme="slate"] {
-  backdrop-filter: blur(28px);
-  -webkit-backdrop-filter: blur(28px);
+  backdrop-filter: blur(14px);
+  -webkit-backdrop-filter: blur(14px);
 }
 #${PANEL_ID}::before {
   content: "";
@@ -662,7 +665,10 @@ const NDE5_CSS = `
   position: absolute;
   inset: 0;
   background-image: ${GRAIN_SVG_URI};
+  background-size: 180px 180px;
+  background-repeat: repeat;
   opacity: var(--nde5-grain);
+  contain: strict;
   pointer-events: none;
   z-index: 0;
 }
@@ -1279,6 +1285,7 @@ const NDE5_CSS = `
 }
 .nde5-meter-btn.is-spinning .nde5-meter-refresh-ico {
   animation: nde5-spin 700ms linear infinite;
+  will-change: transform;
 }
 .nde5-meter-track {
   margin-top: 10px;
@@ -2842,6 +2849,9 @@ const NDE5_CSS = `
   backdrop-filter: none !important;
   -webkit-backdrop-filter: none !important;
 }
+#${PANEL_ID}.nde5-is-compact::after {
+  display: none !important;
+}
 #${PANEL_ID}.nde5-is-compact[data-theme="obsidian"],
 #${DOCK_ID}.nde5-is-compact[data-theme="obsidian"] {
   --nde5-bg: #0F1012;
@@ -3147,6 +3157,20 @@ const NDE5_CSS = `
   gap: 8px;
 }
 
+@media (prefers-reduced-motion: reduce) {
+  #${PANEL_ID},
+  #${PANEL_ID}[data-theme="obsidian"],
+  #${PANEL_ID}[data-theme="velvet"],
+  #${PANEL_ID}[data-theme="slate"],
+  #${DOCK_ID} {
+    backdrop-filter: none !important;
+    -webkit-backdrop-filter: none !important;
+  }
+  #${PANEL_ID}::after {
+    display: none !important;
+  }
+}
+
 /* Portrait & Compact Mobile Layout (floating rounded sheet with clean proportions) */
 @media (orientation: portrait), (max-width: 768px), (max-height: 540px), (pointer: coarse) and (max-width: 1024px) {
   #${PANEL_ID},
@@ -3156,6 +3180,9 @@ const NDE5_CSS = `
   #${DOCK_ID} {
     backdrop-filter: none !important;
     -webkit-backdrop-filter: none !important;
+  }
+  #${PANEL_ID}::after {
+    display: none !important;
   }
   #${PANEL_ID}[data-theme="obsidian"],
   #${DOCK_ID}[data-theme="obsidian"] {

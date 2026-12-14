@@ -472,6 +472,205 @@ interface NormalizedWorldbookEntry {
 }
 
 const WORLDBOOK_REGEX_KEY_RE = /^\/(.+)\/([gimsuy]*)$/;
+const WORLDBOOK_REGEX_CACHE = new Map<string, RegExp | null>();
+const WORLDBOOK_REGEX_CACHE_MAX = 256;
+const WORLDBOOK_REGEX_MAX_SCAN_CHARS = 48_000;
+
+/**
+ * Static ReDoS safety guard for untrusted user worldbook regex keys:
+ * - Rejects nested unbounded repeating quantifiers such as `(a+)+`, `(\w+\s*)*`, `([\s\S]*a)+`, `(.+){2,}`
+ *   while allowing harmless small bounded repeats (`(?:\d{1,3}\.){3}`) and literal-anchored whitespace (`(?:foo\s+bar)+`).
+ * - Rejects overlapping alternation branches under an unbounded quantifier such as `(a|aa)+`, `(ab|a)*`, `(\w|a)+`.
+ * - Rejects excessive chained unbounded wildcards (`.*.*.*.*`).
+ */
+export function isUnsafeBacktrackingRegex(pattern: string): boolean {
+  if (!pattern || pattern.length > 240) return true;
+  // Reject 4+ unbounded dot/whitespace wildcard chains (`.*.*.*.*` / `[\s\S]*...`)
+  const wildcardChains = pattern.match(/(?:\.\*|\.\+|\[\\s\\S\][+*])/g);
+  if (wildcardChains && wildcardChains.length >= 4) return true;
+
+  const isGroupSafeLiteralWhitespace = (rawGroup: string): boolean => {
+    const body = rawGroup.replace(/^\?(?::|[=!]|<[=!])/, "");
+    if (!body || body.includes("|") || body.includes("(") || body.includes("[")) return false;
+    // Must not contain dot wildcards or arbitrary class repeats other than `\s+`/`\s*`
+    if (/(?:^|[^\\])\./.test(body)) return false;
+    const strippedWsQuant = body.replace(/\\s[+*]/g, " ");
+    if (/(?:^|[^\\])[+*]/.test(strippedWsQuant) || /\{\d+,/.test(strippedWsQuant)) return false;
+    // Must start and end with non-whitespace literal characters so iterations cannot overlap
+    return /^[^\s\\+*?{}()[\]|.^$][\s\S]*[^\s\\+*?{}()[\]|.^$]$/.test(body);
+  };
+
+  const hasOverlappingAlternation = (rawGroup: string): boolean => {
+    const body = rawGroup.replace(/^\?(?::|[=!]|<[=!])/, "");
+    const branches: string[] = [];
+    let cur = "";
+    let depth = 0;
+    let inCls = false;
+    let esc = false;
+    for (let i = 0; i < body.length; i++) {
+      const c = body[i];
+      if (esc) {
+        cur += c;
+        esc = false;
+        continue;
+      }
+      if (c === "\\") {
+        cur += c;
+        esc = true;
+        continue;
+      }
+      if (inCls) {
+        cur += c;
+        if (c === "]") inCls = false;
+        continue;
+      }
+      if (c === "[") {
+        cur += c;
+        inCls = true;
+        continue;
+      }
+      if (c === "(") {
+        depth += 1;
+        cur += c;
+        continue;
+      }
+      if (c === ")") {
+        depth = Math.max(0, depth - 1);
+        cur += c;
+        continue;
+      }
+      if (c === "|" && depth === 0) {
+        branches.push(cur);
+        cur = "";
+        continue;
+      }
+      cur += c;
+    }
+    branches.push(cur);
+    if (branches.length < 2) return false;
+
+    const isBroadToken = (s: string) =>
+      /(?:^|[^\\])(?:\.|\\w|\\d|\\s|\[[^\]]+\])/.test(s);
+    const plainLiteral = (s: string) =>
+      /^[a-zA-Z0-9_\u4e00-\u9fff-]+$/.test(s) ? s : null;
+
+    for (let i = 0; i < branches.length; i++) {
+      const a = branches[i];
+      if (!a) return true; // empty branch under +/* e.g. (a|)+
+      for (let j = i + 1; j < branches.length; j++) {
+        const b = branches[j];
+        if (!b) return true;
+        if (a === b) return true;
+        const la = plainLiteral(a);
+        const lb = plainLiteral(b);
+        if (la && lb) {
+          if (la.startsWith(lb) || lb.startsWith(la) || la.endsWith(lb) || lb.endsWith(la)) {
+            return true;
+          }
+          continue;
+        }
+        if (isBroadToken(a) || isBroadToken(b)) {
+          return true;
+        }
+      }
+    }
+    return false;
+  };
+
+  const stack: Array<{ startIdx: number; hasUnboundedQuantifier: boolean }> = [];
+  let inCharClass = false;
+  let escaped = false;
+
+  const readUnboundedQuantifier = (idx: number): { isUnbounded: boolean; nextIdx: number } => {
+    const ch = pattern[idx];
+    if (ch === "+" || ch === "*") {
+      return { isUnbounded: true, nextIdx: idx };
+    }
+    if (ch === "{") {
+      const m = pattern.slice(idx).match(/^\{(\d+)(,)?(\d*)\}/);
+      if (m) {
+        const hasComma = Boolean(m[2]);
+        const max = m[3] ? Number.parseInt(m[3], 10) : Infinity;
+        // Only unbounded `{m,}` or large upper bounds (`> 12`) can blow up exponentially
+        const isUnbounded = hasComma && max > 12;
+        return { isUnbounded, nextIdx: idx + m[0].length - 1 };
+      }
+    }
+    return { isUnbounded: false, nextIdx: idx };
+  };
+
+  for (let i = 0; i < pattern.length; i++) {
+    const ch = pattern[i];
+    if (escaped) {
+      escaped = false;
+      continue;
+    }
+    if (ch === "\\") {
+      escaped = true;
+      continue;
+    }
+    if (inCharClass) {
+      if (ch === "]") inCharClass = false;
+      continue;
+    }
+    if (ch === "[") {
+      inCharClass = true;
+      continue;
+    }
+    if (ch === "(") {
+      stack.push({ startIdx: i + 1, hasUnboundedQuantifier: false });
+      continue;
+    }
+    if (ch === ")") {
+      const frame = stack.pop();
+      if (!frame) continue;
+      const rawGroup = pattern.slice(frame.startIdx, i);
+      const q = readUnboundedQuantifier(i + 1);
+      if (q.isUnbounded) {
+        if (frame.hasUnboundedQuantifier && !isGroupSafeLiteralWhitespace(rawGroup)) {
+          return true;
+        }
+        if (hasOverlappingAlternation(rawGroup)) {
+          return true;
+        }
+        if (stack.length > 0) stack[stack.length - 1].hasUnboundedQuantifier = true;
+        i = q.nextIdx;
+      } else if (frame.hasUnboundedQuantifier && stack.length > 0) {
+        stack[stack.length - 1].hasUnboundedQuantifier = true;
+      }
+      continue;
+    }
+    if (ch === "+" || ch === "*" || ch === "{") {
+      const q = readUnboundedQuantifier(i);
+      if (q.isUnbounded) {
+        if (stack.length > 0) stack[stack.length - 1].hasUnboundedQuantifier = true;
+        i = q.nextIdx;
+      }
+    }
+  }
+  return false;
+}
+
+function getCompiledWorldbookRegex(pattern: string, safeFlags: string): RegExp | null {
+  const cacheKey = `${safeFlags}\0${pattern}`;
+  if (WORLDBOOK_REGEX_CACHE.has(cacheKey)) {
+    return WORLDBOOK_REGEX_CACHE.get(cacheKey) ?? null;
+  }
+  let compiled: RegExp | null = null;
+  if (!isUnsafeBacktrackingRegex(pattern)) {
+    try {
+      compiled = new RegExp(pattern, safeFlags);
+    } catch {
+      compiled = null;
+    }
+  }
+  if (WORLDBOOK_REGEX_CACHE.size >= WORLDBOOK_REGEX_CACHE_MAX) {
+    const oldest = WORLDBOOK_REGEX_CACHE.keys().next().value;
+    if (oldest !== undefined) WORLDBOOK_REGEX_CACHE.delete(oldest);
+  }
+  WORLDBOOK_REGEX_CACHE.set(cacheKey, compiled);
+  return compiled;
+}
 
 function matchesWorldbookKey(
   rawKey: string,
@@ -488,12 +687,15 @@ function matchesWorldbookKey(
     const rawFlags = regexMatch[2] || "";
     // Strip stateful g/y flags and deduplicate remaining flags
     const safeFlags = Array.from(new Set(rawFlags.replace(/[gy]/g, "").split(""))).join("");
-    try {
-      const re = new RegExp(pattern, safeFlags);
-      return re.test(scanText);
-    } catch {
-      // Fall through to plain substring match if regex syntax is invalid
+    const re = getCompiledWorldbookRegex(pattern, safeFlags);
+    if (re) {
+      const targetText =
+        scanText.length > WORLDBOOK_REGEX_MAX_SCAN_CHARS
+          ? scanText.slice(-WORLDBOOK_REGEX_MAX_SCAN_CHARS)
+          : scanText;
+      return re.test(targetText);
     }
+    if (isUnsafeBacktrackingRegex(pattern)) return false;
   }
   const kw = trimmed.toLowerCase();
   return kw.length >= minKeyLen && scanLower.includes(kw);
@@ -1782,10 +1984,44 @@ export function harvestContext(input: HarvestInput): HarvestedContext {
   const recentScanText = scanParts.join("\n");
   const mvuSnapshot = formatMvuSnapshot(input.mvuVariables, budgets.mvuChars, recentScanText);
 
-  const unusedBioChars = Math.max(0, budgets.charBioChars - charCardBio.length);
+  // Dynamic Bidirectional Budget Spillover:
+  // When story prose & external memory occupy less of the window (e.g. early turns / lore-heavy cards),
+  // let the worldbook borrow idle budget up to a 75% total ceiling (including catalog) while still
+  // protecting actual recent story + chronicle (capped at a 30% protected floor during long chats).
+  const promptOverheadChars = Math.min(6_000, Math.round(budgets.totalChars * 0.08));
+  const backstageVaultChars =
+    typeof input.backstageVaultChars === "number"
+      ? Math.max(0, Math.round(input.backstageVaultChars))
+      : String(input.backstageVaultText || "").length;
+  const measureTurnChars = (t: HarvestedTurn) => t.proseExcerpt.length + t.summary.length + 24;
+  const rawRecentTotalChars = candidateRecentTurns.reduce((acc, t) => acc + measureTurnChars(t), 0);
+  const earlyHistoryChars = historicalSummaries.reduce((acc, h) => acc + h.summary.length + 14, 0);
+  const storyProtectedChars = Math.min(
+    rawRecentTotalChars + earlyHistoryChars,
+    Math.max(3_000, Math.round(budgets.totalChars * 0.3))
+  );
+  const nonWorldbookReservedChars =
+    promptOverheadChars +
+    backstageVaultChars +
+    charCardBio.length +
+    mvuSnapshot.length +
+    externalMemoryChronicle.length +
+    externalMemoryLedger.length +
+    storyProtectedChars;
   const wbCatalogBudget = Math.max(3_000, Math.round(budgets.totalChars * 0.06));
+  const worldbookHardCapChars = Math.max(
+    budgets.worldbookChars,
+    Math.round(budgets.totalChars * 0.75) - wbCatalogBudget
+  );
   const effectiveWorldbookBudget =
-    input.maxWorldbookChars || budgets.worldbookChars + Math.round(unusedBioChars * 0.5);
+    input.maxWorldbookChars ||
+    Math.max(
+      budgets.worldbookChars,
+      Math.min(
+        worldbookHardCapChars,
+        budgets.totalChars - nonWorldbookReservedChars - wbCatalogBudget
+      )
+    );
   const charBioWorldbookScanText = [cleanDesc, cleanScen].filter(Boolean).join("\n");
   const wb = selectActiveWorldbookLore(
     input.worldbookEntries || [],
@@ -1804,11 +2040,6 @@ export function harvestContext(input: HarvestInput): HarvestedContext {
   // Preserves full 20,000-char ceiling per recent turn; if total context would exceed the user's
   // budget tier, unconditionally guarantees at least the newest 2 assistant turns (plus paired user turns)
   // and gracefully demotes older floors in the recent window back into historicalSummaries.
-  const promptOverheadChars = Math.min(6_000, Math.round(budgets.totalChars * 0.08));
-  const backstageVaultChars =
-    typeof input.backstageVaultChars === "number"
-      ? Math.max(0, Math.round(input.backstageVaultChars))
-      : String(input.backstageVaultText || "").length;
   const usedStaticChars =
     promptOverheadChars +
     backstageVaultChars +
@@ -1819,10 +2050,6 @@ export function harvestContext(input: HarvestInput): HarvestedContext {
     externalMemoryChronicle.length +
     externalMemoryLedger.length;
   const remainingForStory = Math.max(0, budgets.totalChars - usedStaticChars);
-
-  const measureTurnChars = (t: HarvestedTurn) => t.proseExcerpt.length + t.summary.length + 24;
-  const rawRecentTotalChars = candidateRecentTurns.reduce((acc, t) => acc + measureTurnChars(t), 0);
-  const earlyHistoryChars = historicalSummaries.reduce((acc, h) => acc + h.summary.length + 14, 0);
 
   let recentTurns: HarvestedTurn[] = candidateRecentTurns;
   let storyDemotedFloors = 0;

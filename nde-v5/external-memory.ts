@@ -1833,10 +1833,10 @@ async function readMemoGraphFromIndexedDB(
 ): Promise<MemoGraphRawBundle | null> {
   if (!chatId || !idbFactory || typeof idbFactory.open !== "function") return null;
 
-  // Pre-check database existence when browser supports `indexedDB.databases()`
+  // Pre-check database existence when browser supports `indexedDB.databases()` (timeout-guarded)
   if (typeof idbFactory.databases === "function") {
     try {
-      const dbs = await idbFactory.databases();
+      const dbs = await withExternalProbeTimeout(() => idbFactory.databases(), MEMOGRAPH_IDB_TIMEOUT_MS);
       if (Array.isArray(dbs) && !dbs.some((d) => d && d.name === MEMOGRAPH_DB_NAME)) {
         return null;
       }
@@ -1847,6 +1847,7 @@ async function readMemoGraphFromIndexedDB(
 
   let db: IDBDatabase | null = null;
   let timer: ReturnType<typeof setTimeout> | null = null;
+  let txTimer: ReturnType<typeof setTimeout> | null = null;
 
   try {
     db = await new Promise<IDBDatabase | null>((resolve) => {
@@ -1862,6 +1863,9 @@ async function readMemoGraphFromIndexedDB(
       };
 
       timer = setTimeout(() => done(null), MEMOGRAPH_IDB_TIMEOUT_MS);
+      if (typeof (timer as { unref?: () => void }).unref === "function") {
+        (timer as { unref: () => void }).unref();
+      }
 
       let req: IDBOpenDBRequest;
       try {
@@ -1917,7 +1921,7 @@ async function readMemoGraphFromIndexedDB(
     }
 
     const tx = db.transaction(storeNames, "readonly");
-    const [deltas, chapters, overrides] = await Promise.all([
+    const txReadPromise = Promise.all([
       storeNames.includes("deltas")
         ? readStoreByChatId<MemoGraphFloorDelta>(tx, "deltas", chatId)
         : Promise.resolve([]),
@@ -1929,6 +1933,39 @@ async function readMemoGraphFromIndexedDB(
         : Promise.resolve(null),
     ]);
 
+    const readResult = await new Promise<
+      [MemoGraphFloorDelta[], MemoGraphChapterRecord[], unknown] | null
+    >((resolve) => {
+      let settled = false;
+      const finish = (val: [MemoGraphFloorDelta[], MemoGraphChapterRecord[], unknown] | null) => {
+        if (settled) return;
+        settled = true;
+        if (txTimer) {
+          clearTimeout(txTimer);
+          txTimer = null;
+        }
+        resolve(val);
+      };
+      txTimer = setTimeout(() => {
+        try {
+          tx.abort();
+        } catch {
+          // ignore
+        }
+        finish(null);
+      }, MEMOGRAPH_IDB_TIMEOUT_MS);
+      if (typeof (txTimer as { unref?: () => void }).unref === "function") {
+        (txTimer as { unref: () => void }).unref();
+      }
+      txReadPromise.then(
+        (vals) => finish(vals),
+        () => finish(null)
+      );
+    });
+
+    if (!readResult) return null;
+    const [deltas, chapters, overrides] = readResult;
+
     return {
       deltas,
       chapters,
@@ -1938,6 +1975,7 @@ async function readMemoGraphFromIndexedDB(
     return null;
   } finally {
     if (timer) clearTimeout(timer);
+    if (txTimer) clearTimeout(txTimer);
     if (db) {
       try {
         db.close();
@@ -2102,6 +2140,46 @@ function readNativeSummarize(stContext: Record<string, any> | null | undefined, 
 // Public Orchestration Entry Point
 // ============================================================================
 
+const EXTERNAL_PLUGIN_PROBE_TIMEOUT_MS = 2_000;
+
+function withExternalProbeTimeout<T>(
+  work: () => Promise<T> | T,
+  timeoutMs = EXTERNAL_PLUGIN_PROBE_TIMEOUT_MS
+): Promise<T | null> {
+  return new Promise<T | null>((resolve) => {
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      resolve(null);
+    }, timeoutMs);
+    if (typeof (timer as { unref?: () => void }).unref === "function") {
+      (timer as { unref: () => void }).unref();
+    }
+    try {
+      Promise.resolve(work()).then(
+        (val) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          resolve(val);
+        },
+        () => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          resolve(null);
+        }
+      );
+    } catch {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve(null);
+    }
+  });
+}
+
 export async function harvestExternalMemory(
   opts: HarvestExternalMemoryOptions
 ): Promise<ExternalMemorySnapshot> {
@@ -2125,37 +2203,35 @@ export async function harvestExternalMemory(
   const ledgerParts: string[] = [];
   let ledgerBudgetLeft = maxLedgerChars;
 
-  // 1. Probe ST-BaiBai-Book (`topWindow.STBaiBaiBook`)
+  // 1. Probe ST-BaiBai-Book (`topWindow.STBaiBaiBook`) with timeout guard
   try {
     const bbs = topW?.STBaiBaiBook;
     if (bbs && typeof bbs === "object") {
       let bbsContributed = false;
 
       if (beforeFloor > 0 && typeof bbs.getHistory === "function") {
-        try {
-          const rawHist = await Promise.resolve(bbs.getHistory({ before: beforeFloor }));
+        const rawHist = await withExternalProbeTimeout(() =>
+          bbs.getHistory({ before: beforeFloor })
+        );
+        if (rawHist !== null && rawHist !== undefined) {
           const norm = normalizeBaiBaiHistoryResult(rawHist);
           if (norm.text) {
             chronicleText = clipHeadTail(norm.text, maxChronicleChars);
             replacesEarlySummaries = norm.reliableCoverage;
             bbsContributed = true;
           }
-        } catch {
-          // ignore getHistory errors gracefully
         }
       }
 
       if (typeof bbs.getSnapshot === "function" && ledgerBudgetLeft >= 400) {
-        try {
-          const rawSnap = await Promise.resolve(bbs.getSnapshot());
+        const rawSnap = await withExternalProbeTimeout(() => bbs.getSnapshot());
+        if (rawSnap !== null && rawSnap !== undefined) {
           const formatted = formatBaiBaiSnapshot(rawSnap, recentLower, ledgerBudgetLeft);
           if (formatted) {
             ledgerParts.push(formatted);
             ledgerBudgetLeft = Math.max(0, ledgerBudgetLeft - formatted.length - 4);
             bbsContributed = true;
           }
-        } catch {
-          // ignore getSnapshot errors gracefully
         }
       }
 
@@ -2222,12 +2298,12 @@ export async function harvestExternalMemory(
     // ignore ChronoWeave / MemoGraph probe errors
   }
 
-  // 3. Probe AlbusKen/shujuku ACU (`topWindow.AutoCardUpdaterAPI` / `AutoCardUpdaterV2API`)
+  // 3. Probe AlbusKen/shujuku ACU (`topWindow.AutoCardUpdaterAPI` / `AutoCardUpdaterV2API`) with timeout guard
   try {
     const acu = topW?.AutoCardUpdaterAPI || topW?.AutoCardUpdaterV2API;
     if (acu && typeof acu === "object" && typeof acu.exportTableAsJson === "function") {
-      const rawExport = await Promise.resolve(acu.exportTableAsJson());
-      const tables = normalizeAcuTables(rawExport);
+      const rawExport = await withExternalProbeTimeout(() => acu.exportTableAsJson());
+      const tables = rawExport !== null && rawExport !== undefined ? normalizeAcuTables(rawExport) : [];
       if (tables.length > 0) {
         const acuRes = extractFromAcuTables(
           tables,

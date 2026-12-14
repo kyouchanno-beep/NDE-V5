@@ -1,4 +1,5 @@
 import type { WorldbookEntryLike } from "./types";
+import { isUnsafeBacktrackingRegex } from "./harvester";
 
 export interface HostEjsTemplateLike {
   prepareContext?: (
@@ -9,6 +10,16 @@ export interface HostEjsTemplateLike {
     context?: Record<string, unknown>,
     options?: Record<string, unknown>
   ) => Promise<string> | string;
+}
+
+export interface ResolveControllersOptions {
+  /**
+   * Optional pre-scan text (recent chat + char bio + directives + vault).
+   * When provided, keyword-triggered (non-constant) EJS entries are only evaluated when their
+   * keys match this text, constant entries, or 1-pass recursive hits — avoiding running evalTemplate
+   * on 100+ dormant blue-light EJS entries.
+   */
+  activeScanText?: string;
 }
 
 export interface ResolvedControllerWorldbook {
@@ -49,6 +60,48 @@ function deepCloneReadOnly<T>(val: T): T {
   } catch {
     return val;
   }
+}
+
+const EJS_MAX_DEPTH = 4;
+const EJS_MAX_GETWI_CALLS = 64;
+const EJS_HOST_PREPARE_TIMEOUT_MS = 1_500;
+const EJS_HOST_EVAL_TIMEOUT_MS = 1_200;
+const EJS_TOTAL_HOST_BUDGET_MS = 2_800;
+const EJS_YIELD_SLICE_MS = 14;
+
+function withEjsTimeout<T>(work: Promise<T> | T, timeoutMs: number): Promise<T> {
+  if (!work || typeof (work as PromiseLike<T>).then !== "function") {
+    return Promise.resolve(work);
+  }
+  return new Promise<T>((resolve, reject) => {
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      reject(new Error("EJS_HOST_TIMEOUT"));
+    }, timeoutMs);
+    if (typeof (timer as { unref?: () => void }).unref === "function") {
+      (timer as { unref: () => void }).unref();
+    }
+    Promise.resolve(work).then(
+      (val) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolve(val);
+      },
+      (err) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        reject(err);
+      }
+    );
+  });
+}
+
+function yieldToMainThread(): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, 0));
 }
 
 /**
@@ -819,10 +872,60 @@ interface EvalTemplateOutcome {
   pulledRefs: Set<WorldbookEntryLike>;
 }
 
+function extractEntryRawKeys(entry: WorldbookEntryLike): string[] {
+  const candidates: unknown[] = [entry.keys, entry.key, entry.strategy?.keys];
+  const out: string[] = [];
+  for (const src of candidates) {
+    if (Array.isArray(src)) {
+      for (const item of src) {
+        const s = String(item || "").trim();
+        if (s) out.push(s);
+      }
+    } else if (typeof src === "string" && src.trim()) {
+      for (const part of src.split(/[,，]/)) {
+        const s = part.trim();
+        if (s) out.push(s);
+      }
+    }
+  }
+  return out;
+}
+
+const PREFILTER_REGEX_RE = /^\/(.+)\/([gimsuy]*)$/;
+
+function entryMatchesPreScan(
+  entry: WorldbookEntryLike,
+  scanText: string,
+  scanLower: string
+): boolean {
+  if (!scanText) return false;
+  const keys = extractEntryRawKeys(entry);
+  if (keys.length === 0) return false;
+  for (const rawKey of keys) {
+    const rm = rawKey.match(PREFILTER_REGEX_RE);
+    if (rm) {
+      const pattern = rm[1];
+      if (!pattern || isUnsafeBacktrackingRegex(pattern)) continue;
+      const safeFlags = Array.from(new Set((rm[2] || "").replace(/[gy]/g, "").split(""))).join("");
+      try {
+        const target = scanText.length > 48_000 ? scanText.slice(-48_000) : scanText;
+        if (new RegExp(pattern, safeFlags).test(target)) return true;
+      } catch {
+        // ignore invalid regex
+      }
+      continue;
+    }
+    const low = rawKey.toLowerCase();
+    if (low.length >= 1 && scanLower.includes(low)) return true;
+  }
+  return false;
+}
+
 export async function resolveWorldbookControllers(
   rawEntries: WorldbookEntryLike[],
   mvuVariables: Record<string, unknown> | null,
-  hostEjs?: HostEjsTemplateLike
+  hostEjs?: HostEjsTemplateLike,
+  options?: ResolveControllersOptions
 ): Promise<ResolvedControllerWorldbook> {
   if (!Array.isArray(rawEntries) || rawEntries.length === 0) {
     return { entries: [], activeTitles: [], renderSig: "", renderSkeleton: "", hasControllers: false };
@@ -854,12 +957,17 @@ export async function resolveWorldbookControllers(
   const renderedDynamicChunks: string[] = [];
   let hasConstantControllers = false;
 
-  // Prepare host base context once if ST-Prompt-Template is available
+  // Prepare host base context once if ST-Prompt-Template is available (timeout-guarded)
   let hostBaseEnv: Record<string, unknown> | null = null;
+  let hostElapsedMs = 0;
   if (hostEjs && typeof hostEjs.evalTemplate === "function") {
+    const prepStart = Date.now();
     try {
       if (typeof hostEjs.prepareContext === "function") {
-        const prepared = await hostEjs.prepareContext();
+        const prepared = await withEjsTimeout(
+          hostEjs.prepareContext(),
+          EJS_HOST_PREPARE_TIMEOUT_MS
+        );
         if (prepared && typeof prepared === "object") {
           hostBaseEnv = { ...prepared };
         }
@@ -868,15 +976,19 @@ export async function resolveWorldbookControllers(
       }
     } catch {
       hostBaseEnv = null;
+    } finally {
+      hostElapsedMs += Date.now() - prepStart;
     }
   }
 
   const evalTemplateSafe = async (
     template: string,
     depth: number,
-    visitedTitles: Set<string>
+    visitedTitles: Set<string>,
+    callBudget: { remaining: number },
+    allowHostEval: boolean
   ): Promise<EvalTemplateOutcome> => {
-    if (depth > 4) {
+    if (depth > EJS_MAX_DEPTH || callBudget.remaining <= 0) {
       return {
         text: stripResidualEjsTags(template),
         pulledTitles: new Set(),
@@ -888,29 +1000,33 @@ export async function resolveWorldbookControllers(
 
     const makeGetwiSync = (
       attemptTitles: Set<string>,
-      attemptRefs: Set<WorldbookEntryLike>
+      attemptRefs: Set<WorldbookEntryLike>,
+      curDepth: number,
+      curVisited: Set<string>
     ) => {
-      const fn = (_book: unknown, titleRaw?: unknown): string => {
+      return (_book: unknown, titleRaw?: unknown): string => {
+        if (callBudget.remaining <= 0) return "";
         const lookup = String((titleRaw === undefined ? _book : titleRaw) || "").trim();
         if (!lookup) return "";
         const target = exactMap.get(lookup) || lowerMap.get(lookup.toLowerCase());
         if (!target) return "";
         const canonicalTitle = String(target.name || target.comment || lookup).trim();
-        if (visitedTitles.has(canonicalTitle)) return "";
+        if (curVisited.has(canonicalTitle)) return "";
         if (EJS_SKIP_TITLE_RE.test(canonicalTitle)) return "";
         const rawContent = String(target.content || "");
         if (!rawContent || EJS_SKIP_CONTENT_RE.test(rawContent)) return "";
 
+        callBudget.remaining -= 1;
         attemptTitles.add(canonicalTitle);
         attemptRefs.add(target);
-        if (EJS_TAG_RE.test(rawContent) && depth < 4) {
-          const nextVisited = new Set(visitedTitles);
+        if (EJS_TAG_RE.test(rawContent) && curDepth < EJS_MAX_DEPTH) {
+          const nextVisited = new Set(curVisited);
           nextVisited.add(canonicalTitle);
           try {
             const nestedRendered = renderEjsFallback(rawContent, {
               locals: { stat_data: clonedVars.stat_data ?? clonedVars, variables: clonedVars },
               getvar,
-              getwi: (b, t) => fn(b, t),
+              getwi: makeGetwiSync(attemptTitles, attemptRefs, curDepth + 1, nextVisited),
             });
             return stripResidualEjsTags(nestedRendered);
           } catch {
@@ -919,30 +1035,39 @@ export async function resolveWorldbookControllers(
         }
         return stripResidualEjsTags(rawContent);
       };
-      return fn;
     };
 
     const makeGetwiAsync = (
       attemptTitles: Set<string>,
-      attemptRefs: Set<WorldbookEntryLike>
+      attemptRefs: Set<WorldbookEntryLike>,
+      curDepth: number,
+      curVisited: Set<string>
     ) => {
       return async (_book: unknown, titleRaw?: unknown): Promise<string> => {
+        if (callBudget.remaining <= 0) return "";
         const lookup = String((titleRaw === undefined ? _book : titleRaw) || "").trim();
         if (!lookup) return "";
         const target = exactMap.get(lookup) || lowerMap.get(lookup.toLowerCase());
         if (!target) return "";
         const canonicalTitle = String(target.name || target.comment || lookup).trim();
-        if (visitedTitles.has(canonicalTitle)) return "";
+        if (curVisited.has(canonicalTitle)) return "";
         if (EJS_SKIP_TITLE_RE.test(canonicalTitle)) return "";
         const rawContent = String(target.content || "");
         if (!rawContent || EJS_SKIP_CONTENT_RE.test(rawContent)) return "";
 
+        callBudget.remaining -= 1;
         attemptTitles.add(canonicalTitle);
         attemptRefs.add(target);
-        if (EJS_TAG_RE.test(rawContent) && depth < 4) {
-          const nextVisited = new Set(visitedTitles);
+        if (EJS_TAG_RE.test(rawContent) && curDepth < EJS_MAX_DEPTH) {
+          const nextVisited = new Set(curVisited);
           nextVisited.add(canonicalTitle);
-          const nested = await evalTemplateSafe(rawContent, depth + 1, nextVisited);
+          const nested = await evalTemplateSafe(
+            rawContent,
+            curDepth + 1,
+            nextVisited,
+            callBudget,
+            allowHostEval
+          );
           for (const t of nested.pulledTitles) attemptTitles.add(t);
           for (const r of nested.pulledRefs) attemptRefs.add(r);
           return nested.text;
@@ -953,25 +1078,33 @@ export async function resolveWorldbookControllers(
 
     // Tier 1: Delegate to host ST-Prompt-Template in strict read-only overlay
     // Uses isolated attempt sets so a mid-execution throw NEVER leaks ghost titles into activeTitles!
-    if (hostEjs && typeof hostEjs.evalTemplate === "function" && hostBaseEnv) {
+    if (allowHostEval && hostEjs && typeof hostEjs.evalTemplate === "function" && hostBaseEnv) {
       const hostTitles = new Set<string>();
       const hostRefs = new Set<WorldbookEntryLike>();
+      const usesAsyncGetwi =
+        /\bawait\s+getwi\b|\bawait\s+Promise\.(?:all|allSettled|race)\s*\([\s\S]{0,200}\bgetwi\s*\(/.test(
+          template
+        );
+      const evalStart = Date.now();
       try {
         const readOnlyEnv: Record<string, unknown> = {
           ...hostBaseEnv,
           variables: clonedVars,
           stat_data: clonedVars.stat_data ?? clonedVars,
           getvar,
-          getwi: /\bawait\s+getwi\b/.test(template)
-            ? makeGetwiAsync(hostTitles, hostRefs)
-            : makeGetwiSync(hostTitles, hostRefs),
+          getwi: usesAsyncGetwi
+            ? makeGetwiAsync(hostTitles, hostRefs, depth, visitedTitles)
+            : makeGetwiSync(hostTitles, hostRefs, depth, visitedTitles),
           // Strictly NO-OP all mutators so NDE NEVER pollutes live SillyTavern variables!
           setvar: () => undefined,
           incvar: () => undefined,
           decvar: () => undefined,
           delvar: () => undefined,
         };
-        const rendered = await hostEjs.evalTemplate(template, readOnlyEnv);
+        const rendered = await withEjsTimeout(
+          hostEjs.evalTemplate(template, readOnlyEnv),
+          EJS_HOST_EVAL_TIMEOUT_MS
+        );
         if (typeof rendered === "string") {
           return {
             text: stripResidualEjsTags(rendered),
@@ -981,6 +1114,8 @@ export async function resolveWorldbookControllers(
         }
       } catch {
         // Fall back gracefully to zero-eval evaluator with clean sets
+      } finally {
+        hostElapsedMs += Date.now() - evalStart;
       }
     }
 
@@ -991,7 +1126,7 @@ export async function resolveWorldbookControllers(
       const fallbackRendered = renderEjsFallback(template, {
         locals: { stat_data: clonedVars.stat_data ?? clonedVars, variables: clonedVars },
         getvar,
-        getwi: makeGetwiSync(fbTitles, fbRefs),
+        getwi: makeGetwiSync(fbTitles, fbRefs, depth, visitedTitles),
       });
       return {
         text: stripResidualEjsTags(fallbackRendered),
@@ -1007,69 +1142,196 @@ export async function resolveWorldbookControllers(
     }
   };
 
-  const outEntries: WorldbookEntryLike[] = [];
-  for (const entry of rawEntries) {
+  const slots: Array<WorldbookEntryLike | null> = rawEntries.map((e) => e);
+  const keywordEjsIndices: number[] = [];
+  const staticConstantTexts: string[] = [];
+  const staticKeywordEntries: WorldbookEntryLike[] = [];
+  let lastYieldAt = Date.now();
+
+  // Pass 1: Evaluate all constant EJS controllers first (and record keyword EJS entries for Pass 2)
+  for (let idx = 0; idx < rawEntries.length; idx++) {
+    const entry = rawEntries[idx];
     if (!isEjsWorldbookEntry(entry)) {
-      outEntries.push(entry);
+      if (entry.enabled !== false && entry.disable !== true) {
+        if (isConstantWorldbookEntry(entry)) {
+          const c = String(entry.content || "").trim();
+          if (c) staticConstantTexts.push(c);
+        } else {
+          staticKeywordEntries.push(entry);
+        }
+      }
       continue;
     }
 
-    const isConstantCtrl = isConstantWorldbookEntry(entry);
+    if (!isConstantWorldbookEntry(entry)) {
+      keywordEjsIndices.push(idx);
+      continue;
+    }
+
+    if (Date.now() - lastYieldAt >= EJS_YIELD_SLICE_MS) {
+      await yieldToMainThread();
+      lastYieldAt = Date.now();
+    }
+
+    hasConstantControllers = true;
     const ctrlTitle = String(entry.name || entry.comment || "动态控制器").trim();
-    const outcome = await evalTemplateSafe(String(entry.content || ""), 0, new Set([ctrlTitle]));
+    const outcome = await evalTemplateSafe(
+      String(entry.content || ""),
+      0,
+      new Set([ctrlTitle]),
+      { remaining: EJS_MAX_GETWI_CALLS },
+      true
+    );
     const rendered = outcome.text.trim();
+    if (!rendered) {
+      // Conditional constant controller evaluated to empty -> omit cleanly WITHOUT polluting activeTitlesSet!
+      slots[idx] = null;
+      continue;
+    }
 
-    if (isConstantCtrl) {
-      hasConstantControllers = true;
-      if (!rendered) {
-        // Conditional constant controller evaluated to empty -> omit cleanly WITHOUT polluting activeTitlesSet!
-        continue;
+    const newlyPulled: string[] = [];
+    if (outcome.pulledTitles.size > 0) {
+      for (const t of outcome.pulledTitles) {
+        if (!activeTitlesSet.has(t)) newlyPulled.push(t);
+        activeTitlesSet.add(t);
       }
-
-      const newlyPulled: string[] = [];
-      if (outcome.pulledTitles.size > 0) {
-        for (const t of outcome.pulledTitles) {
-          if (!activeTitlesSet.has(t)) newlyPulled.push(t);
-          activeTitlesSet.add(t);
-        }
-      } else {
-        activeTitlesSet.add(ctrlTitle);
-      }
-      for (const ref of outcome.pulledRefs) {
-        if (ref !== entry) absorbedTargetRefs.add(ref);
-      }
-
-      const displayTitle =
-        newlyPulled.length > 0
-          ? `${ctrlTitle} → ${newlyPulled.slice(0, 3).join(" / ")}${newlyPulled.length > 3 ? "…" : ""}`
-          : outcome.pulledTitles.size > 0
-            ? `${ctrlTitle} → ${Array.from(outcome.pulledTitles).slice(0, 3).join(" / ")}${outcome.pulledTitles.size > 3 ? "…" : ""}`
-            : ctrlTitle;
-
-      renderedDynamicChunks.push(`${displayTitle}\n${rendered}`);
-      outEntries.push({
-        ...entry,
-        name: displayTitle,
-        comment: displayTitle,
-        content: rendered,
-        constant: true,
-        enabled: true,
-        disable: false,
-        __ndeDynamicController: true,
-      });
     } else {
-      // Keyword-triggered EJS entry (e.g. NPC/location lore with conditional branches):
-      // Pre-render its clean content so raw EJS tags never corrupt branches,
-      // but preserve original constant: false & keys and NEVER promote into constant controllers!
-      if (!rendered) {
-        continue;
+      activeTitlesSet.add(ctrlTitle);
+    }
+    for (const ref of outcome.pulledRefs) {
+      if (ref !== entry) absorbedTargetRefs.add(ref);
+    }
+
+    const displayTitle =
+      newlyPulled.length > 0
+        ? `${ctrlTitle} → ${newlyPulled.slice(0, 3).join(" / ")}${newlyPulled.length > 3 ? "…" : ""}`
+        : outcome.pulledTitles.size > 0
+          ? `${ctrlTitle} → ${Array.from(outcome.pulledTitles).slice(0, 3).join(" / ")}${outcome.pulledTitles.size > 3 ? "…" : ""}`
+          : ctrlTitle;
+
+    renderedDynamicChunks.push(`${displayTitle}\n${rendered}`);
+    slots[idx] = {
+      ...entry,
+      name: displayTitle,
+      comment: displayTitle,
+      content: rendered,
+      constant: true,
+      enabled: true,
+      disable: false,
+      __ndeDynamicController: true,
+    };
+  }
+
+  // Pass 2 (+ 1-pass recursive blue-light check): Evaluate keyword-triggered EJS entries.
+  // When `options.activeScanText` is supplied, only evaluate entries whose keys match live scan text
+  // or constant entries (preserving 1-pass recursive activation while skipping 100+ dormant entries).
+  if (keywordEjsIndices.length > 0) {
+    const usePreFilter = typeof options?.activeScanText === "string";
+    const evaluateKeywordIdx = async (idx: number): Promise<string> => {
+      const entry = rawEntries[idx];
+      if (Date.now() - lastYieldAt >= EJS_YIELD_SLICE_MS) {
+        await yieldToMainThread();
+        lastYieldAt = Date.now();
       }
-      outEntries.push({
+      const ctrlTitle = String(entry.name || entry.comment || "动态条目").trim();
+      const allowHostEval = hostElapsedMs < EJS_TOTAL_HOST_BUDGET_MS;
+      const outcome = await evalTemplateSafe(
+        String(entry.content || ""),
+        0,
+        new Set([ctrlTitle]),
+        { remaining: EJS_MAX_GETWI_CALLS },
+        allowHostEval
+      );
+      const rendered = outcome.text.trim();
+      if (!rendered) {
+        slots[idx] = null;
+        return "";
+      }
+      slots[idx] = {
         ...entry,
         content: rendered,
-      });
+      };
+      return `${ctrlTitle}\n${rendered}`;
+    };
+
+    if (!usePreFilter) {
+      for (const idx of keywordEjsIndices) {
+        await evaluateKeywordIdx(idx);
+      }
+    } else {
+      // Put capped static/dynamic constant entries BEFORE activeScanText so mega green-light lore
+      // can NEVER evict recent chat / directives / Writers' Room prompts from the tail scan window.
+      const staticConstBlock = staticConstantTexts.join("\n").slice(0, 32_000);
+      const dynamicConstBlock = renderedDynamicChunks.join("\n").slice(0, 32_000);
+      const activeBlock = (options!.activeScanText || "").slice(-64_000);
+      const basePreScan = [staticConstBlock, dynamicConstBlock, activeBlock]
+        .filter(Boolean)
+        .join("\n");
+      const basePreScanLower = basePreScan.toLowerCase();
+
+      const deferredIndices: number[] = [];
+      const newlyRenderedBlue: string[] = [];
+
+      for (const idx of keywordEjsIndices) {
+        const entry = rawEntries[idx];
+        if (absorbedTargetRefs.has(entry)) continue;
+        if (entryMatchesPreScan(entry, basePreScan, basePreScanLower)) {
+          const txt = await evaluateKeywordIdx(idx);
+          if (txt) newlyRenderedBlue.push(txt);
+        } else {
+          deferredIndices.push(idx);
+        }
+      }
+
+      // 1-pass recursive activation check for deferred blue-light EJS entries
+      // (covers both static blue -> EJS blue and EJS blue -> EJS blue chains)
+      if (deferredIndices.length > 0) {
+        const matchedStaticBlue: string[] = [];
+        for (const se of staticKeywordEntries) {
+          if (absorbedTargetRefs.has(se)) continue;
+          if (entryMatchesPreScan(se, basePreScan, basePreScanLower)) {
+            const c = String(se.content || "").trim();
+            if (c) matchedStaticBlue.push(c);
+          }
+        }
+        const recScan = [
+          matchedStaticBlue.join("\n\n").slice(0, 32_000),
+          newlyRenderedBlue.join("\n\n").slice(0, 32_000),
+        ]
+          .filter(Boolean)
+          .join("\n\n");
+        if (recScan) {
+          const recScanLower = recScan.toLowerCase();
+          const stillDormant: number[] = [];
+          for (const idx of deferredIndices) {
+            const entry = rawEntries[idx];
+            if (entryMatchesPreScan(entry, recScan, recScanLower)) {
+              await evaluateKeywordIdx(idx);
+            } else {
+              stillDormant.push(idx);
+            }
+          }
+          for (const idx of stillDormant) {
+            const entry = rawEntries[idx];
+            slots[idx] = {
+              ...entry,
+              content: stripResidualEjsTags(String(entry.content || "")),
+            };
+          }
+        } else {
+          for (const idx of deferredIndices) {
+            const entry = rawEntries[idx];
+            slots[idx] = {
+              ...entry,
+              content: stripResidualEjsTags(String(entry.content || "")),
+            };
+          }
+        }
+      }
     }
   }
+
+  const outEntries = slots.filter((e): e is WorldbookEntryLike => e !== null);
 
   // Deduplicate enabled: true target entries already absorbed into an active constant controller
   // so they are never injected twice or leaked into the unmatched catalog.
