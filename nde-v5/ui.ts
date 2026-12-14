@@ -9,6 +9,7 @@ import type { NdeV5Orchestrator } from "./orchestrator";
 import {
   computeDirectivesSig,
   formatNarrativeProfileSummary,
+  hasActiveNarrativeModules,
   NARRATIVE_FOCUS_LABELS,
   NARRATIVE_TONE_LABELS,
   sanitizeNarrativeProfile,
@@ -2169,12 +2170,16 @@ const NDE5_CSS = `
   color: var(--nde5-ink);
   font-weight: 600;
 }
-.nde5-chat-text code {
+#${PANEL_ID} code {
+  color: var(--nde5-ink) !important;
+}
+#${PANEL_ID} .nde5-chat-text code {
   font-family: var(--nde5-font-mono);
   font-size: 11.5px;
   padding: 1px 5px;
   border-radius: 4px;
-  background: var(--nde5-bg);
+  color: var(--nde5-ink) !important;
+  background: var(--nde5-bg) !important;
   border: 1px solid var(--nde5-hairline);
 }
 .nde5-chat-proposals {
@@ -2519,18 +2524,16 @@ const NDE5_CSS = `
   padding: 3px 8px;
   font-size: 11.5px;
 }
-.nde5-nar-box {
-  margin-top: 14px;
-  padding: 10px 12px;
-  border-radius: 10px;
-  border: 1px solid var(--nde5-hairline);
-  background: var(--nde5-subtle);
+.nde5-nar-section {
+  margin-top: 16px;
+  padding-top: 14px;
+  border-top: 1px solid var(--nde5-hairline);
 }
 .nde5-nar-head {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
+  gap: 10px;
   width: 100%;
   background: transparent;
   border: 0;
@@ -2539,61 +2542,100 @@ const NDE5_CSS = `
   cursor: pointer;
   text-align: left;
 }
-.nde5-nar-head-meta {
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 6px;
-  min-width: 0;
-}
-.nde5-nar-body {
-  margin-top: 10px;
-  padding-top: 10px;
-  border-top: 1px solid var(--nde5-hairline);
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
-}
-.nde5-nar-group-label {
-  font-size: 11.5px;
-  color: var(--nde5-muted);
-  margin-bottom: 5px;
-}
-.nde5-nar-pills {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 6px;
-}
-.nde5-nar-pill {
-  padding: 4px 10px;
-  border-radius: 999px;
-  border: 1px solid var(--nde5-hairline);
-  background: transparent;
-  color: var(--nde5-muted);
-  font-size: 12px;
-  cursor: pointer;
-  transition: border-color .15s, color .15s, background .15s;
-}
-.nde5-nar-pill:hover {
-  border-color: var(--nde5-accent);
+.nde5-nar-head:hover .nde5-nar-toggle {
   color: var(--nde5-ink);
 }
-.nde5-nar-pill.is-active {
-  border-color: var(--nde5-accent);
-  background: var(--nde5-accent-soft);
+.nde5-nar-head-right {
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  flex: 1;
+  min-width: 0;
+}
+.nde5-nar-summary {
+  font-size: 11.5px;
+  color: var(--nde5-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+}
+.nde5-nar-summary.is-active {
   color: var(--nde5-accent);
   font-weight: 500;
 }
-.nde5-nar-pill.is-dark.is-active {
-  border-color: var(--nde5-danger);
-  background: var(--nde5-danger-soft);
+.nde5-nar-toggle {
+  font-size: 11.5px;
+  color: var(--nde5-muted);
+  flex-shrink: 0;
+  white-space: nowrap;
+  transition: color 0.15s ease;
+}
+.nde5-nar-body {
+  margin-top: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 11px;
+}
+.nde5-nar-group-label {
+  font-size: 11.5px;
+  font-weight: 500;
+  color: var(--nde5-muted);
+  margin-bottom: 6px;
+}
+.nde5-nar-seg {
+  display: flex;
+  flex-wrap: wrap;
+  width: 100%;
+  box-sizing: border-box;
+}
+.nde5-nar-seg .nde5-seg-opt {
+  flex: 1 1 auto;
+  text-align: center;
+  padding: 5px 6px;
+  font-size: 11.5px;
+}
+.nde5-nar-seg .nde5-seg-opt.is-dark.nde5-seg-opt-active {
   color: var(--nde5-danger);
+}
+.nde5-nar-focus-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 7px;
+}
+.nde5-nar-focus-btn {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 7px 10px;
+  min-width: 0;
+  line-height: 1.3;
+}
+.nde5-nar-focus-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+}
+.nde5-nar-focus-btn.nde5-choice-active .nde5-dir-box {
+  border-color: var(--nde5-accent);
+  background: var(--nde5-accent);
+  color: var(--nde5-bg);
+}
+.nde5-nar-note-input {
+  width: 100%;
+  padding: 7px 10px !important;
+  font-size: 12px !important;
+  min-height: 32px;
+  box-sizing: border-box;
 }
 .nde5-nar-warn {
   font-size: 11.5px;
   line-height: 1.5;
   color: var(--nde5-danger);
-  padding: 6px 9px;
+  padding: 6px 10px;
   border-radius: 7px;
   background: var(--nde5-danger-soft);
   border: 1px solid var(--nde5-danger);
@@ -2601,9 +2643,9 @@ const NDE5_CSS = `
 .nde5-nar-actions {
   display: flex;
   align-items: center;
-  justify-content: space-between;
-  flex-wrap: wrap;
+  justify-content: flex-end;
   gap: 8px;
+  padding-top: 2px;
 }
 .nde5-d0-check-btn {
   margin-left: auto;
@@ -5267,7 +5309,7 @@ export class NdeV5PanelUI {
                 )
                 .join("")}
             </div>
-            <button type="button" role="checkbox" aria-checked="${respectClimaxBlank ? "true" : "false"}" class="nde5-d0-check-btn ${respectClimaxBlank ? "is-checked" : ""}" data-toggle-climax-blank="1" title="全 4 档通用：开启时，场记判定高潮或温存沉浸期间自动暂不递弹让位给角色互动；关闭时仅穿透场记高潮留白（保留手动清空与大盘重推静默）">
+            <button type="button" role="checkbox" aria-checked="${respectClimaxBlank ? "true" : "false"}" class="nde5-d0-check-btn ${respectClimaxBlank ? "is-checked" : ""}" data-toggle-climax-blank="1" title="高潮或亲密温存期间自动暂缓递卡，让位给角色互动">
               <span class="nde5-dir-box" aria-hidden="true">${respectClimaxBlank ? iconCheck(10) : ""}</span>
               <span>高潮/温存让戏</span>
             </button>
@@ -5292,24 +5334,36 @@ export class NdeV5PanelUI {
             <div>${directivesHtml}</div>
           </div>
 
-          ${this.renderNarrativeProfileControl("chat", busy)}
+          ${this.renderNarrativeProfileControl(busy)}
         </section>
       </div>
     `;
   }
 
-  private renderNarrativeProfileControl(scope: "chat" | "global", busy = false): string {
-    const eff =
-      scope === "chat"
-        ? this.orch.getEffectiveNarrativeProfile()
-        : {
-            profile: sanitizeNarrativeProfile(this.orch.apiSettings.defaultNarrativeProfile, {
-              allowDarkPressure: true,
-            }),
-            isChatOverride: false,
-          };
+  private renderNarrativeProfileControl(busy = false): string {
+    const eff = this.orch.getEffectiveNarrativeProfile();
     const p = eff.profile;
-    const summaryText = formatNarrativeProfileSummary(p);
+    const isActive = hasActiveNarrativeModules(p);
+    const fullSummary = formatNarrativeProfileSummary(p);
+    const shortFocusLabels: Record<NarrativeFocusId, string> = {
+      intimacy: "暧昧亲密",
+      social_depth: "组织人情",
+      scheme_tactics: "权谋智斗",
+      mystery_loop: "悬疑回环",
+    };
+    const compactSummary = (() => {
+      if (!isActive) return "跟随原卡";
+      const parts: string[] = [];
+      if (p.tone !== "auto") parts.push(NARRATIVE_TONE_LABELS[p.tone]);
+      if (p.focuses.length === 1) {
+        parts.push(shortFocusLabels[p.focuses[0]]);
+      } else if (p.focuses.length > 1) {
+        parts.push(`${p.focuses.length} 项加强`);
+      }
+      if (p.customNote) parts.push("含附注");
+      return parts.join(" · ");
+    })();
+
     const toneIds: NarrativeToneId[] = [
       "auto",
       "light_humor",
@@ -5323,86 +5377,57 @@ export class NdeV5PanelUI {
       "scheme_tactics",
       "mystery_loop",
     ];
-    const scopeAttr = `data-nar-scope="${scope}"`;
 
     const bodyHtml = `
       <div>
-        <div class="nde5-nar-group-label">故事基调（单选；默认「跟随原卡」零侵入）</div>
-        <div class="nde5-nar-pills">
+        <div class="nde5-nar-group-label">故事基调</div>
+        <div class="nde5-seg-track nde5-nar-seg">
           ${toneIds
             .map(
               (tid) =>
-                `<button type="button" class="nde5-nar-pill${tid === "dark_pressure" ? " is-dark" : ""}${p.tone === tid ? " is-active" : ""}" data-pick-nar-tone="${tid}" ${scopeAttr}>${esc(NARRATIVE_TONE_LABELS[tid])}</button>`
+                `<button type="button" class="nde5-seg-opt${tid === "dark_pressure" ? " is-dark" : ""}${p.tone === tid ? " nde5-seg-opt-active" : ""}" data-pick-nar-tone="${tid}">${esc(NARRATIVE_TONE_LABELS[tid])}</button>`
             )
             .join("")}
         </div>
       </div>
       ${
         p.tone === "dark_pressure"
-          ? `<div class="nde5-nar-warn">⚠️ 深水区模式（仅手动开启）：解锁多角背德、强控反噬与高压心理张力；纯甜/日常卡请切换为「跟随原卡」或「慢热治愈」。</div>`
+          ? `<div class="nde5-nar-warn">深水区模式：解锁高张力压迫、越界博弈与心理反噬。</div>`
           : ""
       }
       <div>
-        <div class="nde5-nar-group-label">重点加强模块（可多选，默认全关不串味；单轮只择最贴盘面的 1 项借力）</div>
-        <div class="nde5-nar-pills">
+        <div class="nde5-nar-group-label">重点加强</div>
+        <div class="nde5-nar-focus-grid">
           ${focusIds
-            .map(
-              (fid) =>
-                `<button type="button" class="nde5-nar-pill${p.focuses.includes(fid) ? " is-active" : ""}" data-toggle-nar-focus="${fid}" ${scopeAttr}>${esc(NARRATIVE_FOCUS_LABELS[fid])}</button>`
-            )
+            .map((fid) => {
+              const checked = p.focuses.includes(fid);
+              return `<button type="button" role="checkbox" aria-checked="${checked ? "true" : "false"}" class="nde5-choice-btn nde5-nar-focus-btn${checked ? " nde5-choice-active" : ""}" data-toggle-nar-focus="${fid}"><span class="nde5-nar-focus-label">${esc(NARRATIVE_FOCUS_LABELS[fid])}</span><span class="nde5-dir-box" aria-hidden="true">${checked ? iconCheck(10) : ""}</span></button>`;
+            })
             .join("")}
         </div>
       </div>
       <div>
-        <div class="nde5-nar-group-label">自定义风味附注（选填，≤300 字，仅作笔法与基调补充，与愿望钉板分离）</div>
-        <input type="text" class="nde5-input-line" maxlength="300" data-nar-note="${scope}" value="${escAttr(p.customNote || "")}" placeholder="如：少苦大仇深、多带点市井冷幽默或年上克制拉扯…" />
+        <div class="nde5-nar-group-label">风味附注</div>
+        <input type="text" class="nde5-input nde5-nar-note-input" maxlength="300" data-nar-note="chat" value="${escAttr(p.customNote || "")}" placeholder="如：少苦大仇深、多带点市井冷幽默…" />
       </div>
-      ${
-        scope === "chat"
-          ? `<div class="nde5-nar-actions">
-              <span class="nde5-muted" style="font-size:11.5px;">${
-                eff.isChatOverride
-                  ? "当前为本聊天独立设定，仅影响这张卡"
-                  : "当前沿用全局默认；点选任意项即转为本聊天独立设定"
-              }</span>
-              <div class="nde5-row" style="gap:6px;">
-                ${
-                  eff.isChatOverride
-                    ? `<button type="button" class="nde5-btn" style="padding:3px 9px;min-height:0;font-size:11.5px;" data-reset-chat-nar="1">恢复沿用全局</button>`
-                    : ""
-                }
-                <button type="button" class="nde5-btn" style="padding:3px 9px;min-height:0;font-size:11.5px;" data-replan-chat-nar="1" ${busy ? "disabled" : ""}>${
-                  this.orch.state.macro.initialized ? "按新设定立即重编" : "按此设定开卷"
-                }</button>
-              </div>
-            </div>`
-          : ""
-      }
+      <div class="nde5-nar-actions">
+        ${
+          isActive
+            ? `<button type="button" class="nde5-btn" style="padding:4px 10px;min-height:0;font-size:11.5px;" data-reset-chat-nar="1">恢复默认</button>`
+            : ""
+        }
+        <button type="button" class="nde5-btn" style="padding:4px 10px;min-height:0;font-size:11.5px;" data-replan-chat-nar="1" ${busy ? "disabled" : ""}>立即推演</button>
+      </div>
     `;
 
-    if (scope === "global") {
-      return `
-        <div class="nde5-nar-box" style="margin-top:8px;">
-          <div class="nde5-pref-meta" style="margin-bottom:8px;">
-            <div class="nde5-pref-title">默认叙事基调与重点加强（L3 全局默认）</div>
-            <div class="nde5-pref-desc">当前默认：${esc(summaryText)}；每个聊天也可在剧本台单独覆盖，互不干扰</div>
-          </div>
-          <div class="nde5-nar-body" style="margin-top:6px;padding-top:8px;">
-            ${bodyHtml}
-          </div>
-        </div>
-      `;
-    }
-
     return `
-      <div class="nde5-nar-box">
+      <div class="nde5-nar-section">
         <button type="button" class="nde5-nar-head" data-toggle-nar-panel="1" aria-expanded="${this.narrativeEditorOpen ? "true" : "false"}">
-          <span class="nde5-nar-head-meta">
-            <span class="nde5-section-title" style="margin:0;">叙事基调与重点加强</span>
-            <span class="nde5-d0-ctrl-badge">${esc(summaryText)}</span>
-            <span class="nde5-muted" style="font-size:11px;">${eff.isChatOverride ? "本聊天独立" : "全局默认"}</span>
+          <span class="nde5-section-title" style="margin:0;flex-shrink:0;">叙事基调与重点加强</span>
+          <span class="nde5-nar-head-right">
+            <span class="nde5-nar-summary${isActive ? " is-active" : ""}" title="${escAttr(fullSummary)}">${esc(compactSummary)}</span>
+            <span class="nde5-nar-toggle">${this.narrativeEditorOpen ? "收起 ▴" : "调整 ▾"}</span>
           </span>
-          <span class="nde5-muted" style="font-size:11.5px;flex-shrink:0;">${this.narrativeEditorOpen ? "收起 ▴" : "调整 ▾"}</span>
         </button>
         ${this.narrativeEditorOpen ? `<div class="nde5-nar-body">${bodyHtml}</div>` : ""}
       </div>
@@ -6458,7 +6483,7 @@ export class NdeV5PanelUI {
           <div class="nde5-pref-row">
             <div class="nde5-pref-meta">
               <div class="nde5-pref-title">台前 @D0 侵入度</div>
-              <div class="nde5-pref-desc">轻柔（默认，兼容 V5.2.4 温和暗示）；引导（主推落点，不抢玩家方向盘）；强推（推动世界与 NPC 主动破局）；自动（由场记按潮汐与僵局动态切档）</div>
+              <div class="nde5-pref-desc">控制台前切口对正文的推动力度；自动模式由场记按戏势动态调节</div>
             </div>
             <div class="nde5-seg-track">
               ${(["subtle", "guided", "assertive", "auto"] as const)
@@ -6480,7 +6505,7 @@ export class NdeV5PanelUI {
           <div class="nde5-pref-row">
             <div class="nde5-pref-meta">
               <div class="nde5-pref-title">高潮 / 温存自动静默让戏</div>
-              <div class="nde5-pref-desc">全 4 档通用；开启时，情绪高潮或亲密温存期间自动暂不递弹让位给角色互动；关闭时仅穿透场记高潮留白（保留手动清空与大盘重推静默）</div>
+              <div class="nde5-pref-desc">高潮或亲密温存期间自动暂缓递卡，让位给角色互动</div>
             </div>
             <div class="nde5-seg-track">
               <button type="button" class="nde5-seg-opt ${cfg.d0RespectClimaxBlank !== false ? "nde5-seg-opt-active" : ""}" data-pick-climax-blank="on">开启</button>
@@ -6490,14 +6515,13 @@ export class NdeV5PanelUI {
           <div class="nde5-pref-row">
             <div class="nde5-pref-meta">
               <div class="nde5-pref-title">台前切口触发酒馆世界书扫描</div>
-              <div class="nde5-pref-desc">仅对当前投放的切口与微痕正文开启绿灯关键词扫描（隔离固定原则套话防误触），帮助正文模型看到切口点名的未出场人物或地点设定</div>
+              <div class="nde5-pref-desc">仅扫描当前投放切口中的关键词，帮助正文读取未出场人物或地点设定</div>
             </div>
             <div class="nde5-seg-track">
               <button type="button" class="nde5-seg-opt ${cfg.d0WorldbookScan !== false ? "nde5-seg-opt-active" : ""}" data-pick-d0-wb-scan="on">开启</button>
               <button type="button" class="nde5-seg-opt ${cfg.d0WorldbookScan === false ? "nde5-seg-opt-active" : ""}" data-pick-d0-wb-scan="off">关闭</button>
             </div>
           </div>
-          ${this.renderNarrativeProfileControl("global")}
           <div class="nde5-pref-row">
             <div class="nde5-pref-meta">
               <div class="nde5-pref-title">导演便签注入深度</div>
@@ -6831,19 +6855,6 @@ export class NdeV5PanelUI {
       ),
       customProseTags: val("nde5-prose-tags", cur.customProseTags || "").trim(),
       customStripTags: val("nde5-strip-tags", cur.customStripTags || "").trim(),
-      defaultNarrativeProfile: (() => {
-        const globalNoteEl = panel.querySelector(
-          'input[data-nar-note="global"]'
-        ) as HTMLInputElement | null;
-        const base = sanitizeNarrativeProfile(cur.defaultNarrativeProfile, {
-          allowDarkPressure: true,
-        });
-        if (!globalNoteEl) return base;
-        return sanitizeNarrativeProfile(
-          { ...base, customNote: globalNoteEl.value },
-          { allowDarkPressure: true }
-        );
-      })(),
       brain: {
         ...cur.brain,
         provider: val("nde5-brain-provider", cur.brain.provider) as ApiProvider,
@@ -7396,15 +7407,10 @@ export class NdeV5PanelUI {
       });
     });
 
-    const readCurrentScopeProfile = (scope: "chat" | "global"): NarrativeProfile => {
-      const base =
-        scope === "chat"
-          ? this.orch.getEffectiveNarrativeProfile().profile
-          : sanitizeNarrativeProfile(this.orch.apiSettings.defaultNarrativeProfile, {
-              allowDarkPressure: true,
-            });
+    const readCurrentChatProfile = (): NarrativeProfile => {
+      const base = this.orch.getEffectiveNarrativeProfile().profile;
       const noteInput = panel.querySelector(
-        `input[data-nar-note="${scope}"]`
+        'input[data-nar-note="chat"]'
       ) as HTMLInputElement | null;
       return sanitizeNarrativeProfile(
         {
@@ -7413,28 +7419,6 @@ export class NdeV5PanelUI {
         },
         { allowDarkPressure: true }
       );
-    };
-
-    const commitScopeProfile = (
-      scope: "chat" | "global",
-      next: NarrativeProfile,
-      triggerReplan = false,
-      silent = false
-    ) => {
-      if (scope === "chat") {
-        this.orch.updateChatNarrativeProfile(next, triggerReplan, silent);
-      } else {
-        if (panel.querySelector("#nde5-trigger-mode")) {
-          this.readApiForm(panel, true);
-        }
-        this.orch.updateApiSettings(
-          {
-            ...this.orch.apiSettings,
-            defaultNarrativeProfile: sanitizeNarrativeProfile(next, { allowDarkPressure: true }),
-          },
-          { silent }
-        );
-      }
     };
 
     panel.querySelectorAll<HTMLButtonElement>("[data-toggle-nar-panel]").forEach((btn) => {
@@ -7447,28 +7431,25 @@ export class NdeV5PanelUI {
     panel.querySelectorAll<HTMLButtonElement>("[data-pick-nar-tone]").forEach((btn) => {
       btn.addEventListener("click", () => {
         const tone = btn.getAttribute("data-pick-nar-tone") as NarrativeToneId | null;
-        const scope = btn.getAttribute("data-nar-scope") === "global" ? "global" : "chat";
         if (!tone) return;
-        const cur = readCurrentScopeProfile(scope);
-        commitScopeProfile(scope, { ...cur, tone }, false, false);
+        const cur = readCurrentChatProfile();
+        this.orch.updateChatNarrativeProfile({ ...cur, tone }, false, false);
       });
     });
 
     panel.querySelectorAll<HTMLButtonElement>("[data-toggle-nar-focus]").forEach((btn) => {
       btn.addEventListener("click", () => {
         const focus = btn.getAttribute("data-toggle-nar-focus") as NarrativeFocusId | null;
-        const scope = btn.getAttribute("data-nar-scope") === "global" ? "global" : "chat";
         if (!focus) return;
-        const cur = readCurrentScopeProfile(scope);
+        const cur = readCurrentChatProfile();
         const nextFocuses = cur.focuses.includes(focus)
           ? cur.focuses.filter((f) => f !== focus)
           : [...cur.focuses, focus];
-        commitScopeProfile(scope, { ...cur, focuses: nextFocuses }, false, false);
+        this.orch.updateChatNarrativeProfile({ ...cur, focuses: nextFocuses }, false, false);
       });
     });
 
     panel.querySelectorAll<HTMLInputElement>("[data-nar-note]").forEach((inp) => {
-      const scope = inp.getAttribute("data-nar-note") === "global" ? "global" : "chat";
       let pointerDown = false;
       let ignoreNextBlur = false;
       const onDocPointerDown = (e: Event) => {
@@ -7498,16 +7479,11 @@ export class NdeV5PanelUI {
         this.activeInlineEditorCleanup = detachPointerTrackers;
       });
       const saveNote = (silent: boolean, waitForPointerUp: boolean) => {
-        const cur =
-          scope === "chat"
-            ? this.orch.getEffectiveNarrativeProfile().profile
-            : sanitizeNarrativeProfile(this.orch.apiSettings.defaultNarrativeProfile, {
-                allowDarkPressure: true,
-              });
+        const cur = this.orch.getEffectiveNarrativeProfile().profile;
         const nextVal = inp.value.trim().slice(0, 300);
         const changed = nextVal !== (cur.customNote || "");
         if (changed) {
-          commitScopeProfile(scope, { ...cur, customNote: nextVal }, false, silent);
+          this.orch.updateChatNarrativeProfile({ ...cur, customNote: nextVal }, false, silent);
           if (silent) {
             this.pendingDeferredRender = true;
           }
@@ -7517,7 +7493,7 @@ export class NdeV5PanelUI {
         }
       };
       // Save silently on blur so we NEVER tear down panel DOM mid-click (desktop, Safari/iOS, WebViews),
-      // then defer UI badge sync until pointerup (or flush immediately on keyboard Tab blur).
+      // then defer UI summary sync until pointerup (or flush immediately on keyboard Tab blur).
       inp.addEventListener("blur", () => {
         const deferForPointer = pointerDown;
         detachPointerTrackers();
@@ -7540,19 +7516,28 @@ export class NdeV5PanelUI {
 
     panel.querySelectorAll<HTMLButtonElement>("[data-reset-chat-nar]").forEach((btn) => {
       btn.addEventListener("click", () => {
+        if (hasActiveNarrativeModules(this.orch.apiSettings.defaultNarrativeProfile)) {
+          this.orch.updateApiSettings(
+            {
+              ...this.orch.apiSettings,
+              defaultNarrativeProfile: { tone: "auto", focuses: [], customNote: "" },
+            },
+            { silent: true }
+          );
+        }
         this.orch.updateChatNarrativeProfile(null, false);
       });
     });
 
     panel.querySelectorAll<HTMLButtonElement>("[data-replan-chat-nar]").forEach((btn) => {
       btn.addEventListener("click", () => {
-        const cur = readCurrentScopeProfile("chat");
+        const cur = readCurrentChatProfile();
         const eff = this.orch.getEffectiveNarrativeProfile();
         if (eff.isChatOverride || (cur.customNote || "") !== (eff.profile.customNote || "")) {
           this.orch.updateChatNarrativeProfile(cur, true);
         } else {
           const kind = this.orch.state.macro.initialized ? "brain_tick" : "brain_init";
-          void this.orch.runBrain(kind, true, "玩家按当前叙事基调与重点加强模块触发重编");
+          void this.orch.runBrain(kind, true, "玩家按当前叙事基调与重点加强模块触发推演");
         }
       });
     });

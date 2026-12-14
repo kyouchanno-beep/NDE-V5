@@ -47,7 +47,7 @@ export function formatActiveNarrativeModulesSection(
   if (!hasActiveNarrativeModules(safe)) return "";
   const lines: string[] = [
     "<active_narrative_modules>",
-    "（用户主动激活的叙事基调与重点加强：故事基调与自定义附注作整盒底色常驻；若激活多个重点加强模块，单轮只择最贴合当下盘面的 1 项借力，严禁逐条打卡塞满；所有推演严格作用于 NPC 与世界侧，绝不替玩家定心境或违背既有硬事实）",
+    "（用户主动激活的叙事基调与重点加强：故事基调与自定义附注作整盒底色常驻；若激活多个重点加强模块，按当下盘面自然借力，可单用或交融 1~2 项，严禁逐条打卡塞满；所有推演严格作用于 NPC 与世界侧，绝不替玩家定心境或违背既有硬事实）",
   ];
   if (safe.tone !== "auto") {
     lines.push(NARRATIVE_TONE_PROMPTS[safe.tone]);
@@ -207,7 +207,7 @@ function buildBrainSystemPrompt(opts: { isInit: boolean; isRejected: boolean }):
     "- 世界与因果线（外轨，仅当作品含外部世界、群像、悬念、探索或对抗时按需启用）：把玩家暂时移出视野，屏幕外的角色和各方此刻按各自处境推进到哪一步——哪些会自然起变化，哪些原地照常运转？推演局势与阻力时，守住本作品已立下的规则、资源与生活常识，遇难题靠既有规则缝隙、资源限制或筹码置换另辟蹊径，不靠凭空巧合或角色突然变蠢。按需检视：各方内部掣肘、基于旧认知的误判分歧、大变化前的基层日常渗漏，以及硬碰之外的替代盘算（借信息差、临时搭伙或暂避），顺手记下已自然冒头、可留后手的小人情或小物。",
     dualTrackLine,
     step2Tail,
-    "- 若文末附带 `<active_narrative_modules>`，以其中的故事基调与附注作整盒底色，并从重点加强模块择最贴合当下盘面的 1 项顺势借力。",
+    "- 若文末附带 `<active_narrative_modules>`，以其中的故事基调与附注作整盒底色，并从重点加强模块按当下盘面自然借力。",
   ].join("\n");
 
   const step3 = [

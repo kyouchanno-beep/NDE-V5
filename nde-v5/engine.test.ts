@@ -14715,7 +14715,7 @@ test("V5.2.6 Upgrades: Chinese-comma worldbook key splitting, pure-WB blankCardH
     "Tick: <active_narrative_modules> must mount at userPrompt tail after recent prose and before final action line"
   );
   assert.ok(activeTick.userPrompt.includes("故事基调与自定义附注作整盒底色常驻"));
-  assert.ok(activeTick.userPrompt.includes("单轮只择最贴合当下盘面的 1 项借力"));
+  assert.ok(activeTick.userPrompt.includes("按当下盘面自然借力，可单用或交融 1~2 项"));
   assert.ok(activeTick.userPrompt.includes("【基调：写实深沉】"));
   assert.ok(activeTick.userPrompt.includes("【加强：人物关系与组织人情】"));
   assert.ok(activeTick.userPrompt.includes("【加强：权谋交锋与硬核智斗】"));
@@ -14806,13 +14806,17 @@ test("V5.2.6 Upgrades: Chinese-comma worldbook key splitting, pure-WB blankCardH
   assert.ok(diagL3.includes("写实深沉 · 权谋交锋与硬核智斗"));
   assert.ok(diagL3.includes("当前聊天独立覆盖"));
 
-  // 7) UI regression guards: no undefined .nde5-btn-ghost, theme-aware danger vars for dark_pressure, focus guard & Enter/blur sync on data-nar-note
+  // 7) UI regression guards: Writers' Room code contrast, single Play-tab L3 native controls, concise labels, and Enter/blur sync
   const uiSrc = readFileSync(new URL("./ui.ts", import.meta.url), "utf8");
   assert.equal(uiSrc.includes("nde5-btn-ghost"), false, "ui.ts must not reference undefined .nde5-btn-ghost class");
   assert.ok(uiSrc.includes('panel.querySelector("input[data-nar-note]")'), "ui.ts render() must guard focused data-nar-note inputs");
   assert.ok(uiSrc.includes("var(--nde5-danger)"), "ui.ts dark_pressure styles must use theme-aware --nde5-danger variable");
   assert.ok(uiSrc.includes("ignoreNextBlur = true") && uiSrc.includes("inp.blur()"), "Enter on data-nar-note must blur before saving so render() focus guard never blocks feedback");
   assert.ok(uiSrc.includes("saveNote(true, deferForPointer)"), "Blur on data-nar-note must pass pointerDown state to scheduleDeferredRenderFlush");
+  assert.ok(uiSrc.includes(".nde5-chat-text code") && uiSrc.includes("color: var(--nde5-ink) !important;"), "Writers' Room inline <code> must enforce theme ink color over ST global styles");
+  assert.equal(uiSrc.includes("默认叙事基调与重点加强"), false, "Settings must not render a duplicate global narrative profile panel");
+  assert.ok(uiSrc.includes(">恢复默认<") && uiSrc.includes(">立即推演<"), "Play-tab L3 actions must use concise 恢复默认 / 立即推演 labels");
+  assert.ok(uiSrc.includes(".nde5-nar-summary") && uiSrc.includes("text-overflow: ellipsis;"), "L3 header summary must truncate cleanly without overflowing");
 });
 
 
