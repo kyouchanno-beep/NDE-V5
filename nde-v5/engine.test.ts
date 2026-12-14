@@ -2826,7 +2826,7 @@ test("V5.0.2 Fix #3, directives dirty tracking, 1M budget ceiling, and V5.3.3 pr
   );
   assert.equal(mergedApi.brainContextTokenBudget, 800_000);
 
-  // Fix #6: Verify standalone NDE-V5.2.5.json integrity & version header (and beta2 bundle removed)
+  // Fix #6: Verify standalone NDE-V5.2.5.json integrity & version header (and superseded beta bundles removed)
   const standalonePath = path.resolve(process.cwd(), "NDE-V5.2.5.json");
   assert.ok(fs.existsSync(standalonePath), "NDE-V5.2.5.json must exist");
   assert.equal(
@@ -2834,11 +2834,18 @@ test("V5.0.2 Fix #3, directives dirty tracking, 1M budget ceiling, and V5.3.3 pr
     false,
     "Superseded NDE-V5.2.5-beta2.json must be removed before release"
   );
+  assert.equal(
+    fs.existsSync(path.resolve(process.cwd(), "NDE-V5.2.6-beta1.json")),
+    false,
+    "Superseded NDE-V5.2.6-beta1.json must be removed once folded into NDE-V5.2.5.json"
+  );
   const standalone = JSON.parse(fs.readFileSync(standalonePath, "utf8"));
   assert.equal(standalone.id, "nde_v5_story_ecology_engine");
   assert.equal(standalone.enabled, true);
   assert.ok(String(standalone.info).includes("NDE V5.2.5"), "Standalone info must declare NDE V5.2.5");
   assert.ok(String(standalone.content).startsWith("/* NDE V5.2.5"), "Standalone bundle must declare NDE V5.2.5 banner");
+  assert.ok(String(standalone.content).includes("isEmptyWorldGravity"), "Standalone V5.2.5 bundle must include hardened worldGravity parser");
+  assert.ok(String(standalone.content).includes("核心切口与实质推进"), "Standalone V5.2.5 bundle must include slow-beat aligned @D0 assertive header");
 });
 
 test("Anti-resurrection blocks consumed spark IDs case-insensitively, iOS UA helper scopes accurately, and Writers Room retract/regenerate works", async () => {
