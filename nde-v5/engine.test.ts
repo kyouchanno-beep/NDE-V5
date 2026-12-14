@@ -14351,6 +14351,173 @@ test("Anti-Freeze Hardening: cyclic branching EJS getwi, worldbook ReDoS guard, 
   orch.destroy();
 });
 
+test("Tier-1 Upgrades: Writers' Room MVU visibility + structured route proposals, zero-icon spark inline editing, and boilerplate-free @D0 green-light scan isolation", async () => {
+  // 1) buildWritersRoomPrompt includes live MVU snapshot and tiered structured proposal guidance
+  const mvuCtx = harvestContext({
+    chatId: "wr_mvu_chat",
+    charName: "清冷师姐",
+    userName: "玩家",
+    charDescription: "青云剑宗大师姐，外冷内热。",
+    chat: [
+      { is_user: false, mes: "演武场晨雾未散，她收剑回鞘。" },
+      { is_user: true, mes: "师姐，我剑柄松了。" },
+    ],
+    mvuVariables: { stat_data: { affection: 38, stage: "初识戒备", sword_trust: 2 } },
+    mvuSourceFloor: 1,
+    worldbookEntries: [],
+  });
+  const wrState = createDefaultState("wr_mvu_chat");
+  const wrBuilt = buildWritersRoomPrompt(mvuCtx, wrState, "现在好感38，我想定制一条慢热三阶段攻略师姐的路线");
+  assert.ok(wrBuilt.userPrompt.includes("【MVU 硬状态变量】"), "Writers' Room prompt must include MVU snapshot");
+  assert.ok(wrBuilt.userPrompt.includes("affection") && wrBuilt.userPrompt.includes("38"), "Writers' Room must see live MVU affection value");
+  assert.ok(wrBuilt.systemPrompt.includes("150~250 字结构化摘要"), "Writers' Room prompt must allow structured long-term route proposals");
+
+  // 2) Scoped @D0 worldbook scan splits policy header (should_scan: false) from clean stage cues (should_scan: true)
+  const injectedBatches: Array<Array<Record<string, unknown>>> = [];
+  const uninjectedIds: string[][] = [];
+  const scanOrch = new NdeV5Orchestrator({
+    topWindow: {} as unknown as Window & Record<string, any>,
+    getSTContext: () => ({
+      chatId: "d0_scan_chat",
+      name1: "玩家",
+      name2: "清冷师姐",
+      chat: [{ is_user: false, mes: "演武场晨雾未散。" }],
+      chatMetadata: {},
+    }),
+    injectPrompts: (prompts) => injectedBatches.push(prompts),
+    uninjectPrompts: (ids) => uninjectedIds.push(ids),
+  });
+  scanOrch.ensureActiveChatSynced();
+  scanOrch.state.macro.initialized = true;
+  scanOrch.state.macro.onstageDirection = "雾色清冷，剑坪人迹稀少。";
+  scanOrch.state.macro.arcWave.nonSpoilerGuard = "她守着同门礼数，仅在聊起剑理时多留两息。";
+  scanOrch.state.macro.sparks = [
+    {
+      id: "SP_SCAN_1",
+      sourceType: "thread",
+      sourceId: "T1",
+      urgency: "brewing",
+      onstage_spark: "断剑阁的杂役送来一柄刻着「玄霜」二字的旧剑鞘。",
+      trigger_hint: "收剑休整时",
+      characterStance: "表面只淡声交代把鞘放回剑架，指尖却在剑格停顿半息。",
+      status: "available",
+      shownCount: 0,
+      createdFloor: 1,
+    },
+  ];
+  scanOrch.state.micro.turnsSinceBrain = 0;
+
+  // Default d0WorldbookScan = true -> 2 prompts: header (should_scan: false) + cues (should_scan: true)
+  scanOrch.syncBridgeToTavern(false);
+  const splitBatch = injectedBatches[injectedBatches.length - 1];
+  assert.equal(splitBatch.length, 2, "Default d0WorldbookScan=true with active cues must split into header + scanned cues");
+  assert.equal(splitBatch[0].should_scan, false, "Policy header containing generic terms must NOT trigger ST worldbook scan");
+  assert.equal(splitBatch[1].should_scan, true, "Isolated stage cues must trigger ST worldbook green-light scan");
+  const cuesContent = String(splitBatch[1].content || "");
+  assert.ok(cuesContent.includes("玄霜") && cuesContent.includes("断剑阁"), "Scanned cues must include spark entities");
+  assert.equal(cuesContent.includes("高潮"), false, "Scanned cues must exclude generic policy word '高潮'");
+  assert.equal(cuesContent.includes("亲密"), false, "Scanned cues must exclude generic policy word '亲密'");
+  assert.equal(cuesContent.includes("温存"), false, "Scanned cues must exclude generic policy word '温存'");
+
+  // 3) updateSparkItem collapses newlines, updates spark text & stance in-place, avoids ghost banner when silent, and refreshes @D0 injection
+  scanOrch.statusBanner = "就绪";
+  const updatedSilent = scanOrch.updateSparkItem(
+    "SP_SCAN_1",
+    {
+      onstage_spark: "藏经阁执事托人送来一封\n盖着「寒潭印」的密函。",
+      characterStance: "接过密函时神色微敛，\r\n暂未当场拆封。",
+    },
+    true
+  );
+  assert.equal(updatedSilent, true);
+  assert.equal(
+    scanOrch.state.macro.sparks[0].onstage_spark,
+    "藏经阁执事托人送来一封 盖着「寒潭印」的密函。",
+    "updateSparkItem must collapse line breaks into single spaces"
+  );
+  assert.equal(
+    scanOrch.state.macro.sparks[0].characterStance,
+    "接过密函时神色微敛， 暂未当场拆封。",
+    "characterStance must collapse line breaks into single spaces"
+  );
+  assert.equal(
+    scanOrch.statusBanner,
+    "就绪",
+    "Silent updateSparkItem must NOT mutate statusBanner (prevents delayed ghost toast)"
+  );
+  assert.ok(scanOrch.lastD0Text.includes("寒潭印"), "updateSparkItem must recompile lastD0Text immediately");
+  const updatedBatch = injectedBatches[injectedBatches.length - 1];
+  assert.ok(String(updatedBatch[1]?.content || "").includes("寒潭印"), "Updated spark must flow immediately into scanned @D0 cues");
+
+  // 3b) Staged trace in scanned @D0 cues excludes generic helper words (视线/举止/风声)
+  scanOrch.state.macro.sparks.push({
+    id: "TR_SCAN_1",
+    sourceType: "trace",
+    sourceId: "S1",
+    urgency: "brewing",
+    onstage_spark: "院角石阶缝里卡着半枚褪色铜铃。",
+    trigger_hint: "经过廊下时",
+    status: "available",
+    shownCount: 0,
+    createdFloor: 1,
+  });
+  scanOrch.state.micro.nextD0Action = "pick";
+  scanOrch.state.micro.nextD0PickIds = ["SP_SCAN_1", "TR_SCAN_1"];
+  const traceComp = compileAdvisoryCompass(scanOrch.state);
+  const traceCues = traceComp.d0CuesText || "";
+  assert.ok(traceCues.includes("褪色铜铃"), "Scanned cues must retain trace motif entity");
+  assert.equal(traceCues.includes("视线"), false, "Scanned trace note must not include generic word 视线");
+  assert.equal(traceCues.includes("举止"), false, "Scanned trace note must not include generic word 举止");
+  assert.equal(traceCues.includes("风声"), false, "Scanned trace note must not include generic word 风声");
+  scanOrch.state.micro.nextD0Action = "auto";
+  scanOrch.state.micro.nextD0PickIds = [];
+
+  // 3c) Diagnostic report prints d0WorldbookScan status, and sparkInlineEdit defaults to false
+  assert.equal(scanOrch.uiConfig.sparkInlineEdit, false, "sparkInlineEdit hidden toggle must default to false");
+  const diagOn = scanOrch.exportDiagnosticMarkdown();
+  assert.ok(diagOn.includes("世界书绿灯扫描=开启"), "Diagnostic report must show d0WorldbookScan=开启");
+
+  // 4) Turning off d0WorldbookScan collapses back to single prompt with should_scan: false and uninjects cues ID
+  scanOrch.updateApiSettings({ ...scanOrch.apiSettings, d0WorldbookScan: false });
+  const diagOff = scanOrch.exportDiagnosticMarkdown();
+  assert.ok(diagOff.includes("世界书绿灯扫描=关闭"), "Diagnostic report must show d0WorldbookScan=关闭");
+  const offBatch = injectedBatches[injectedBatches.length - 1];
+  assert.equal(offBatch.length, 1, "Disabling d0WorldbookScan must inject single non-scanned prompt");
+  assert.equal(offBatch[0].should_scan, false);
+  assert.ok(
+    uninjectedIds[uninjectedIds.length - 1].includes("nde_v5_compass_d0_cues"),
+    "Uninject must always clean up nde_v5_compass_d0_cues"
+  );
+
+  // 5) Re-enabling d0WorldbookScan during keep_blank (no cues) stays single should_scan: false prompt
+  scanOrch.state.micro.nextD0Action = "keep_blank";
+  scanOrch.state.micro.nextD0Reason = "玩家手动清空下轮预推";
+  scanOrch.updateApiSettings({ ...scanOrch.apiSettings, d0WorldbookScan: true });
+  const blankBatch = injectedBatches[injectedBatches.length - 1];
+  assert.equal(blankBatch.length, 1, "keep_blank turn with zero cues must not emit empty scanned block");
+  assert.equal(blankBatch[0].should_scan, false);
+
+  // 6) CSS cascade safety: .nde5-spark-edit-btn must precede .nde5-muted, .nde5-spark-text, .nde5-spark-sub, .nde5-board-spark-body
+  const uiSrc = readFileSync(new URL("./ui.ts", import.meta.url), "utf8");
+  const idxEditBtn = uiSrc.indexOf(".nde5-spark-edit-btn {");
+  const idxMuted = uiSrc.indexOf(".nde5-muted {");
+  const idxSparkText = uiSrc.indexOf(".nde5-spark-text {");
+  const idxSparkSub = uiSrc.indexOf(".nde5-spark-sub {");
+  const idxBoardBody = uiSrc.indexOf(".nde5-board-spark-body {");
+  assert.ok(idxEditBtn > 0 && idxEditBtn < idxMuted, ".nde5-spark-edit-btn must precede .nde5-muted");
+  assert.ok(idxEditBtn < idxSparkText, ".nde5-spark-edit-btn must precede .nde5-spark-text");
+  assert.ok(idxEditBtn < idxSparkSub, ".nde5-spark-edit-btn must precede .nde5-spark-sub");
+  assert.ok(idxEditBtn < idxBoardBody, ".nde5-spark-edit-btn must precede .nde5-board-spark-body");
+
+  // 7) sparkInlineEdit persists via saveUiConfig
+  scanOrch.saveUiConfig({ sparkInlineEdit: true });
+  assert.equal(scanOrch.uiConfig.sparkInlineEdit, true);
+  scanOrch.saveUiConfig({ sparkInlineEdit: false });
+  assert.equal(scanOrch.uiConfig.sparkInlineEdit, false);
+
+  scanOrch.destroy();
+});
+
 
 
 

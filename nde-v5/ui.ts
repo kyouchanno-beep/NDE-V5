@@ -712,6 +712,8 @@ const NDE5_CSS = `
   letter-spacing: 0.02em;
   color: var(--nde5-ink);
   white-space: nowrap;
+  user-select: none;
+  -webkit-user-select: none;
 }
 .nde5-tabs-desktop {
   display: flex;
@@ -894,7 +896,7 @@ const NDE5_CSS = `
   display: flex;
   align-items: center;
   justify-content: space-between;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
   gap: 8px 10px;
   padding: 9px 13px;
   border-radius: 10px;
@@ -907,11 +909,14 @@ const NDE5_CSS = `
   box-sizing: border-box;
   transition: opacity 0.26s ease, transform 0.26s ease;
 }
+.nde5-toast-confirm {
+  flex-wrap: wrap;
+}
 .nde5-toast-main {
   display: inline-flex;
   align-items: center;
   gap: 8px;
-  flex: 1 1 180px;
+  flex: 1 1 auto;
   min-width: 0;
 }
 .nde5-toast-text {
@@ -941,6 +946,8 @@ const NDE5_CSS = `
   padding: 2px;
   display: inline-flex;
   align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
   cursor: pointer;
 }
 .nde5-toast-close:hover {
@@ -1010,6 +1017,24 @@ const NDE5_CSS = `
   font-weight: 500;
   letter-spacing: 0.04em;
   color: var(--nde5-muted);
+}
+.nde5-spark-edit-btn {
+  display: block;
+  width: calc(100% + 8px);
+  padding: 1px 4px;
+  margin: -1px -4px;
+  border: none;
+  border-radius: 5px;
+  background: transparent;
+  font: inherit;
+  color: inherit;
+  line-height: inherit;
+  text-align: left;
+  cursor: text;
+  transition: background 0.14s ease;
+}
+.nde5-spark-edit-btn:hover {
+  background: var(--nde5-hover);
 }
 .nde5-muted {
   color: var(--nde5-muted);
@@ -2157,9 +2182,25 @@ const NDE5_CSS = `
   min-height: 32px;
   padding: 7px 11px !important;
   justify-content: flex-start !important;
+  align-items: flex-start !important;
   text-align: left;
   white-space: normal !important;
   line-height: 1.45 !important;
+}
+.nde5-chat-prop-badge {
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+.nde5-chat-prop-text {
+  flex: 1;
+  min-width: 0;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  word-break: break-word;
 }
 .nde5-chat-prop-btn.is-adopted {
   border-color: var(--nde5-accent);
@@ -3541,6 +3582,9 @@ export class NdeV5PanelUI {
   private pendingDeferredRender = false;
   private activeInlineEditorCleanup: (() => void) | null = null;
   private deferredRenderFlushCleanup: (() => void) | null = null;
+  private brandTapCount = 0;
+  private brandTapLastAt = 0;
+  private lastHeaderDragAt = 0;
 
   constructor(orch: NdeV5Orchestrator, doc: Document) {
     this.orch = orch;
@@ -4504,14 +4548,15 @@ export class NdeV5PanelUI {
       this.pendingDeferredRender = true;
       return;
     }
-    const liveDirEdit = panel.querySelector("[data-edit-dir-input]") as HTMLTextAreaElement | null;
+    const liveInlineEdit = (panel.querySelector("[data-edit-dir-input]") ||
+      panel.querySelector("[data-edit-spark-input]")) as HTMLTextAreaElement | null;
     if (
-      liveDirEdit &&
+      liveInlineEdit &&
       !panel.classList.contains("nde5-is-closed") &&
-      tab === "play" &&
-      this.lastRenderTab === "play" &&
+      (tab === "play" || tab === "board") &&
+      this.lastRenderTab === tab &&
       this.lastRenderChatKey === st.chatBindingKey &&
-      this.doc.activeElement === liveDirEdit
+      this.doc.activeElement === liveInlineEdit
     ) {
       this.pendingDeferredRender = true;
       return;
@@ -5020,8 +5065,18 @@ export class NdeV5PanelUI {
                         ${statusTag}
                         ${sp.trigger_hint ? `<span class="nde5-muted">${esc(sp.trigger_hint)}</span>` : ""}
                       </div>
-                      <div class="nde5-spark-text">${esc(sp.onstage_spark)}</div>
-                      ${sp.characterStance ? `<div class="nde5-spark-sub">姿态指向 · ${esc(sp.characterStance)}</div>` : ""}
+                      ${
+                        !sp.blockedLeak && this.orch.uiConfig.sparkInlineEdit
+                          ? `<button type="button" class="nde5-spark-text nde5-spark-edit-btn" data-edit-spark-id="${escAttr(sp.id)}" data-edit-spark-field="onstage_spark">${esc(sp.onstage_spark)}</button>`
+                          : `<div class="nde5-spark-text">${esc(sp.onstage_spark)}</div>`
+                      }
+                      ${
+                        sp.characterStance
+                          ? !sp.blockedLeak && this.orch.uiConfig.sparkInlineEdit
+                            ? `<button type="button" class="nde5-spark-sub nde5-spark-edit-btn" data-edit-spark-id="${escAttr(sp.id)}" data-edit-spark-field="characterStance">姿态指向 · ${esc(sp.characterStance)}</button>`
+                            : `<div class="nde5-spark-sub">姿态指向 · ${esc(sp.characterStance)}</div>`
+                          : ""
+                      }
                     </div>
                     <div class="nde5-spark-actions-col">
                       ${pickBtnHtml}
@@ -5498,8 +5553,18 @@ export class NdeV5PanelUI {
                   <button type="button" class="nde5-icon-btn" data-del-board-col="sparks" data-del-board-id="${escAttr(sp.id)}" aria-label="删除引子">${iconTrash()}</button>
                 </div>
               </div>
-              <div class="nde5-board-spark-body">${esc(sp.onstage_spark)}</div>
-              ${sp.characterStance ? `<div class="nde5-muted" style="line-height:1.55;">姿态指向 · ${esc(sp.characterStance)}</div>` : ""}
+              ${
+                sp.status === "available" && !sp.blockedLeak && this.orch.uiConfig.sparkInlineEdit
+                  ? `<button type="button" class="nde5-board-spark-body nde5-spark-edit-btn" data-edit-spark-id="${escAttr(sp.id)}" data-edit-spark-field="onstage_spark">${esc(sp.onstage_spark)}</button>`
+                  : `<div class="nde5-board-spark-body">${esc(sp.onstage_spark)}</div>`
+              }
+              ${
+                sp.characterStance
+                  ? sp.status === "available" && !sp.blockedLeak && this.orch.uiConfig.sparkInlineEdit
+                    ? `<button type="button" class="nde5-muted nde5-spark-edit-btn" style="line-height:1.55;" data-edit-spark-id="${escAttr(sp.id)}" data-edit-spark-field="characterStance">姿态指向 · ${esc(sp.characterStance)}</button>`
+                    : `<div class="nde5-muted" style="line-height:1.55;">姿态指向 · ${esc(sp.characterStance)}</div>`
+                  : ""
+              }
               <div class="nde5-muted" style="font-size:11px;margin-top:auto;padding-top:2px;">${esc(sp.trigger_hint || "随时自然融入")} · 已曝光 ${sp.shownCount} 轮</div>
             </div>`;
             })
@@ -5754,8 +5819,8 @@ export class NdeV5PanelUI {
                             repNote = `（替换旧规则 #${p.replacesDirectiveIndices.join(",#")}）`;
                           }
                         }
-                        const titleHint = p.adopted ? "再次点击取消采纳" : "点击采纳到愿望板";
-                        return `<button type="button" class="nde5-btn nde5-chat-prop-btn ${p.adopted ? "is-adopted" : ""}" data-adopt-msg="${escAttr(m.id)}" data-adopt-prop="${escAttr(p.id)}" title="${escAttr(titleHint)}" ${busy ? "disabled" : ""}>${p.adopted ? `${iconCheck()}<span>已采纳</span>` : `<span>采纳</span>`}<span>· ${esc(p.text)}${esc(repNote)}</span></button>`;
+                        const titleHint = `${p.adopted ? "再次点击取消采纳" : "点击采纳到愿望板"}\n${p.text}${repNote}`;
+                        return `<button type="button" class="nde5-btn nde5-chat-prop-btn ${p.adopted ? "is-adopted" : ""}" data-adopt-msg="${escAttr(m.id)}" data-adopt-prop="${escAttr(p.id)}" title="${escAttr(titleHint)}" ${busy ? "disabled" : ""}><span class="nde5-chat-prop-badge">${p.adopted ? `${iconCheck()}<span>已采纳</span>` : `<span>采纳</span>`}</span><span class="nde5-chat-prop-text">· ${esc(p.text)}${esc(repNote)}</span></button>`;
                       })
                       .join("")}</div>`
                   : "";
@@ -6210,6 +6275,16 @@ export class NdeV5PanelUI {
             <div class="nde5-seg-track">
               <button type="button" class="nde5-seg-opt ${cfg.d0RespectClimaxBlank !== false ? "nde5-seg-opt-active" : ""}" data-pick-climax-blank="on">开启</button>
               <button type="button" class="nde5-seg-opt ${cfg.d0RespectClimaxBlank === false ? "nde5-seg-opt-active" : ""}" data-pick-climax-blank="off">关闭</button>
+            </div>
+          </div>
+          <div class="nde5-pref-row">
+            <div class="nde5-pref-meta">
+              <div class="nde5-pref-title">台前切口触发酒馆世界书扫描</div>
+              <div class="nde5-pref-desc">仅对当前投放的切口与微痕正文开启绿灯关键词扫描（隔离固定原则套话防误触），帮助正文模型看到切口点名的未出场人物或地点设定</div>
+            </div>
+            <div class="nde5-seg-track">
+              <button type="button" class="nde5-seg-opt ${cfg.d0WorldbookScan !== false ? "nde5-seg-opt-active" : ""}" data-pick-d0-wb-scan="on">开启</button>
+              <button type="button" class="nde5-seg-opt ${cfg.d0WorldbookScan === false ? "nde5-seg-opt-active" : ""}" data-pick-d0-wb-scan="off">关闭</button>
             </div>
           </div>
           <div class="nde5-pref-row">
@@ -6770,6 +6845,107 @@ export class NdeV5PanelUI {
     ta.setSelectionRange(ta.value.length, ta.value.length);
   }
 
+  private openInlineSparkEditor(
+    panel: HTMLElement,
+    btn: HTMLButtonElement,
+    id: string,
+    field: "onstage_spark" | "characterStance"
+  ): void {
+    const item = (this.orch.state.macro.sparks || []).find((s) => s.id === id);
+    if (!item || !btn.parentElement) return;
+    this.activeInlineEditorCleanup?.();
+    this.activeInlineEditorCleanup = null;
+
+    const initialVal = field === "characterStance" ? String(item.characterStance || "") : item.onstage_spark;
+    const ta = this.doc.createElement("textarea");
+    ta.className = "nde5-dir-edit-input";
+    ta.setAttribute("data-edit-spark-input", id);
+    ta.setAttribute("rows", "2");
+    ta.setAttribute("aria-label", field === "characterStance" ? "微调姿态指向" : "微调切口文案");
+    ta.value = initialVal;
+    const resize = () => {
+      ta.style.height = "auto";
+      ta.style.height = `${Math.max(24, ta.scrollHeight)}px`;
+    };
+
+    let pointerDown = false;
+    const onDocPointerDown = (e: Event) => {
+      if (e.target !== ta) pointerDown = true;
+    };
+    const onDocPointerUp = () => {
+      pointerDown = false;
+    };
+    const detachPointerTrackers = () => {
+      this.doc.removeEventListener("pointerdown", onDocPointerDown, true);
+      this.doc.removeEventListener("mousedown", onDocPointerDown, true);
+      this.doc.removeEventListener("pointerup", onDocPointerUp, true);
+      this.doc.removeEventListener("pointercancel", onDocPointerUp, true);
+      this.doc.removeEventListener("mouseup", onDocPointerUp, true);
+    };
+    this.doc.addEventListener("pointerdown", onDocPointerDown, true);
+    this.doc.addEventListener("mousedown", onDocPointerDown, true);
+    this.doc.addEventListener("pointerup", onDocPointerUp, true);
+    this.doc.addEventListener("pointercancel", onDocPointerUp, true);
+    this.doc.addEventListener("mouseup", onDocPointerUp, true);
+    this.activeInlineEditorCleanup = detachPointerTrackers;
+
+    let closed = false;
+    const close = (save: boolean, deferForPointer = false) => {
+      if (closed) return;
+      closed = true;
+      detachPointerTrackers();
+      if (this.activeInlineEditorCleanup === detachPointerTrackers) {
+        this.activeInlineEditorCleanup = null;
+      }
+      const changed = save
+        ? this.orch.updateSparkItem(
+            id,
+            field === "characterStance"
+              ? { characterStance: ta.value }
+              : { onstage_spark: ta.value },
+            true
+          )
+        : false;
+      const latest = (this.orch.state.macro.sparks || []).find((s) => s.id === id);
+      if (field === "characterStance") {
+        const nextStance = String(latest?.characterStance || "").trim();
+        if (!nextStance) {
+          if (ta.parentElement) ta.remove();
+        } else {
+          btn.textContent = `姿态指向 · ${nextStance}`;
+          if (ta.parentElement) ta.replaceWith(btn);
+        }
+      } else {
+        btn.textContent = latest ? latest.onstage_spark : item.onstage_spark;
+        if (ta.parentElement) ta.replaceWith(btn);
+      }
+      if (changed) {
+        const rawViewBtn = panel.querySelector('[data-d0-view="raw"]');
+        if (rawViewBtn) {
+          rawViewBtn.textContent = `原始文本${this.orch.lastD0Text ? ` (${this.orch.lastD0Text.length})` : ""}`;
+        }
+      }
+      if (this.pendingDeferredRender) {
+        this.scheduleDeferredRenderFlush(deferForPointer);
+      }
+    };
+    ta.addEventListener("input", resize);
+    ta.addEventListener("keydown", (e) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        close(false, false);
+      } else if (!e.isComposing && e.keyCode !== 229 && e.key === "Enter" && !e.shiftKey) {
+        e.preventDefault();
+        close(true, false);
+      }
+    });
+    ta.addEventListener("blur", () => close(true, pointerDown));
+    btn.replaceWith(ta);
+    resize();
+    ta.focus({ preventScroll: true });
+    ta.setSelectionRange(ta.value.length, ta.value.length);
+  }
+
   private bindPanelEvents(panel: HTMLElement): void {
     // Draggable header bar with strict viewport boundary clamping
     const header = panel.querySelector(".nde5-header") as HTMLElement | null;
@@ -6821,6 +6997,7 @@ export class NdeV5PanelUI {
             }
           }
           if (moved) {
+            this.lastHeaderDragAt = Date.now();
             this.orch.saveUiConfig({ panelLeft: lastLeft, panelTop: lastTop });
           }
         };
@@ -6828,6 +7005,26 @@ export class NdeV5PanelUI {
         header.addEventListener("pointermove", onMove);
         header.addEventListener("pointerup", onUp);
         header.addEventListener("pointercancel", onUp);
+      });
+    }
+
+    const brandTitle = panel.querySelector(".nde5-brand-title") as HTMLElement | null;
+    if (brandTitle) {
+      brandTitle.addEventListener("click", () => {
+        const now = Date.now();
+        if (now - this.lastHeaderDragAt < 300) return;
+        if (now - this.brandTapLastAt > 900) {
+          this.brandTapCount = 0;
+        }
+        this.brandTapCount += 1;
+        this.brandTapLastAt = now;
+        if (this.brandTapCount >= 3) {
+          this.brandTapCount = 0;
+          this.brandTapLastAt = 0;
+          const next = !this.orch.uiConfig.sparkInlineEdit;
+          this.orch.statusBanner = next ? "已开启切口编辑模式" : "已关闭切口编辑模式";
+          this.orch.saveUiConfig({ sparkInlineEdit: next });
+        }
       });
     }
 
@@ -6962,6 +7159,16 @@ export class NdeV5PanelUI {
           this.readApiForm(panel);
         }
         this.orch.updateApiSettings({ ...this.orch.apiSettings, d0RespectClimaxBlank });
+      });
+    });
+
+    panel.querySelectorAll<HTMLButtonElement>("[data-pick-d0-wb-scan]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const d0WorldbookScan = btn.getAttribute("data-pick-d0-wb-scan") !== "off";
+        if (panel.querySelector("#nde5-trigger-mode")) {
+          this.readApiForm(panel);
+        }
+        this.orch.updateApiSettings({ ...this.orch.apiSettings, d0WorldbookScan });
       });
     });
 
@@ -7176,6 +7383,17 @@ export class NdeV5PanelUI {
       btn.addEventListener("click", () => {
         const id = btn.getAttribute("data-pick-spark-id");
         if (id) this.orch.toggleManualPickSpark(id);
+      });
+    });
+
+    panel.querySelectorAll<HTMLButtonElement>("[data-edit-spark-id]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const id = btn.getAttribute("data-edit-spark-id");
+        const field =
+          btn.getAttribute("data-edit-spark-field") === "characterStance"
+            ? "characterStance"
+            : "onstage_spark";
+        if (id) this.openInlineSparkEditor(panel, btn, id, field);
       });
     });
 

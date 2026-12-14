@@ -99,6 +99,10 @@ export function mergeApiSettings(raw: unknown, fallback: ApiSettings): ApiSettin
     typeof parsed.d0RespectClimaxBlank === "boolean"
       ? parsed.d0RespectClimaxBlank
       : fallback.d0RespectClimaxBlank !== false;
+  const mergedD0WorldbookScan =
+    typeof parsed.d0WorldbookScan === "boolean"
+      ? parsed.d0WorldbookScan
+      : fallback.d0WorldbookScan !== false;
   const mergedIgnoredWbs = Array.isArray(parsed.ignoredWorldbooks)
     ? Array.from(
         new Set(
@@ -128,6 +132,7 @@ export function mergeApiSettings(raw: unknown, fallback: ApiSettings): ApiSettin
     injectRole: mergedRole,
     d0PressureMode: mergedPressureMode,
     d0RespectClimaxBlank: mergedRespectClimaxBlank,
+    d0WorldbookScan: mergedD0WorldbookScan,
     customProseTags: typeof parsed.customProseTags === "string" ? parsed.customProseTags : (fallback.customProseTags || ""),
     customStripTags: typeof parsed.customStripTags === "string" ? parsed.customStripTags : (fallback.customStripTags || ""),
     ignoredWorldbooks: mergedIgnoredWbs,

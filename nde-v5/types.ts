@@ -55,6 +55,8 @@ export interface ApiSettings {
   d0PressureMode?: D0PressureMode;
   /** Whether high-tension/warmth climax_blank mutes @D0 plot sparks across all 4 pressure modes. Default true. */
   d0RespectClimaxBlank?: boolean;
+  /** Whether active @D0 stage cues (isolated from policy boilerplate) trigger SillyTavern worldbook keyword scan. Default true. */
+  d0WorldbookScan?: boolean;
   /** Optional comma-separated custom prose wrapper tag names (e.g. "story, content"). */
   customProseTags?: string;
   /** Optional comma-separated extra tag names to strip from prose (e.g. "statusbar, mem"). */
@@ -606,5 +608,6 @@ export interface UiConfig {
   activeTab: "play" | "board" | "writers" | "lab";
   theme?: UiThemeId;
   d0ViewMode?: "readable" | "raw";
+  sparkInlineEdit?: boolean;
   settingsSection?: "appearance" | "models" | "cadence" | "telemetry";
 }

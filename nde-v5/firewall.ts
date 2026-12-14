@@ -23,6 +23,10 @@ export interface CompileCompassOptions {
 
 export interface CompiledCompass {
   d0Text: string;
+  /** Policy + macro pressure + relationship/gravity header (contains generic terms -> keep should_scan: false). */
+  d0HeaderText?: string;
+  /** Isolated active cues block (sparks / ready clock / trace) with zero policy boilerplate -> safe for should_scan: true. */
+  d0CuesText?: string;
   selectedSparkIds: string[];
   stagedTraceId?: string | null;
   effectivePressure: D0PressureLevel;
@@ -153,6 +157,8 @@ export function compileAdvisoryCompass(
   if (!state.enabled || !state.macro.initialized) {
     return {
       d0Text: "",
+      d0HeaderText: "",
+      d0CuesText: "",
       selectedSparkIds: [],
       stagedTraceId: null,
       effectivePressure: "subtle",
@@ -285,7 +291,11 @@ export function compileAdvisoryCompass(
     lines.push(`⛰️【规则与成长重力】${safeGravity}`);
   }
 
+  const headerLines = [...lines];
+
   // 2. Advisory Sparks (onstage_spark verbatim + optional in-scene characterStance, ZERO backstage secrets)
+  const cueLines: string[] = [];
+  const scanCueLines: string[] = [];
   if (selectedSparks.length > 0 || willRenderClock) {
     const sparkHeading =
       protocolPressure === "assertive"
@@ -293,13 +303,20 @@ export function compileAdvisoryCompass(
         : protocolPressure === "guided"
           ? `💡【本轮推荐落点（顺势编织·勿抢玩家主控权）】`
           : `💡【台前当轮切口（勿打断玩家当下焦点）】`;
+    const scanSparkHeading =
+      protocolPressure === "assertive"
+        ? `💡【本轮核心切口与实质推进】`
+        : protocolPressure === "guided"
+          ? `💡【本轮推荐落点】`
+          : `💡【台前当轮切口】`;
     const sparkLabel =
       protocolPressure === "assertive"
         ? "核心推进"
         : protocolPressure === "guided"
           ? "推荐落点"
           : "可选切口";
-    lines.push(sparkHeading);
+    cueLines.push(sparkHeading);
+    scanCueLines.push(scanSparkHeading);
     selectedSparks.forEach((sp, i) => {
       const tag = `[${sparkLabel} | 适用时机:${sp.trigger_hint}]`;
       const cleanSparkText = stripNegativeSpoilerBans(sp.onstage_spark);
@@ -307,30 +324,42 @@ export function compileAdvisoryCompass(
       const stancePart = cleanStance
         ? `\n     ↳ 角色局内姿态指向：${cleanStance}`
         : "";
-      lines.push(`  ${i + 1}. ${tag} ${cleanSparkText}${stancePart}`);
+      const row = `  ${i + 1}. ${tag} ${cleanSparkText}${stancePart}`;
+      cueLines.push(row);
+      scanCueLines.push(row);
     });
     if (willRenderClock) {
       const clk = readyClocks[0];
-      lines.push(
-        `  ${selectedSparks.length + 1}. [外界已就绪 | 语境:${clk.trigger_hint || "气氛自然契合时"}] ${stripNegativeSpoilerBans(clk.onstage_sign)}`
-      );
+      const clkRow = `  ${selectedSparks.length + 1}. [外界已就绪 | 语境:${clk.trigger_hint || "气氛自然契合时"}] ${stripNegativeSpoilerBans(clk.onstage_sign)}`;
+      cueLines.push(clkRow);
+      scanCueLines.push(clkRow);
     }
   }
 
   // 2b. Low-Gravity Background Detail (deliberately avoids "伏笔/埋线" wording in @D0 so the prose model
   //     keeps it understated and never puts an unnatural spotlight on it, regardless of pressure mode)
   if (stagedTraceCard && stagedTraceId) {
-    lines.push(`🍃【低重力背景微痕（仅此一轮·点到即止）】`);
-    lines.push(`  · [语境:${stagedTraceCard.trigger_hint}] ${cleanTraceMotif}`);
-    lines.push(
-      `    （若本轮场景与节奏契合，可顺着在场人物的视线、举止或对风声的反应自然带过，点到即止、不喧宾夺主；若当前语境不合请直接略过）`
-    );
+    const traceHeader = `🍃【低重力背景微痕（仅此一轮·点到即止）】`;
+    const traceBody = `  · [语境:${stagedTraceCard.trigger_hint}] ${cleanTraceMotif}`;
+    const traceNote = `    （若本轮场景与节奏契合，可顺着在场人物的视线、举止或对风声的反应自然带过，点到即止、不喧宾夺主；若当前语境不合请直接略过）`;
+    const scanTraceNote = `    （仅作背景细节，契合时顺手带过、不喧宾夺主；不合则略）`;
+    cueLines.push(traceHeader, traceBody, traceNote);
+    scanCueLines.push(traceHeader, traceBody, scanTraceNote);
   }
 
+  lines.push(...cueLines);
   lines.push(`</director_guidance>`);
+
+  const d0HeaderText = [...headerLines, `</director_guidance>`].join("\n");
+  const d0CuesText =
+    scanCueLines.length > 0
+      ? [`<director_stage_cues>`, ...scanCueLines, `</director_stage_cues>`].join("\n")
+      : "";
 
   return {
     d0Text: lines.join("\n"),
+    d0HeaderText,
+    d0CuesText,
     selectedSparkIds,
     stagedTraceId,
     effectivePressure,

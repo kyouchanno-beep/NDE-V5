@@ -80,6 +80,7 @@ import type {
 } from "./types";
 
 export const PROMPT_D0_ID = "nde_v5_compass_d0";
+export const PROMPT_D0_CUES_ID = "nde_v5_compass_d0_cues";
 export const BRIDGE_STORAGE_KEY = "NDE_V5_Active_Bridge";
 export const UI_CONFIG_STORAGE_KEY = "NDE_V5_UI_CONFIG";
 export const METADATA_STATE_KEY = "nde_v5_story_ecology";
@@ -438,7 +439,7 @@ export class NdeV5Orchestrator {
       bucket?.uiConfig && typeof bucket.uiConfig === "object" ? bucket.uiConfig : null;
     const serverUi: Partial<UiConfig> | null = rawServerUi ? {} : null;
     if (serverUi && rawServerUi) {
-      for (const k of ["theme", "dockMode", "edgeSide", "d0ViewMode"] as const) {
+      for (const k of ["theme", "dockMode", "edgeSide", "d0ViewMode", "sparkInlineEdit"] as const) {
         if (rawServerUi[k] !== undefined) {
           (serverUi as Record<string, unknown>)[k] = rawServerUi[k];
         }
@@ -463,9 +464,9 @@ export class NdeV5Orchestrator {
     if (storage) {
       safeSetLocalStorageItem(storage, UI_CONFIG_STORAGE_KEY, JSON.stringify(this.uiConfig), true);
     }
-    const syncedChanged = (["theme", "dockMode", "edgeSide", "d0ViewMode"] as const).some(
-      (k) => prevUi[k] !== this.uiConfig[k]
-    );
+    const syncedChanged = (
+      ["theme", "dockMode", "edgeSide", "d0ViewMode", "sparkInlineEdit"] as const
+    ).some((k) => prevUi[k] !== this.uiConfig[k]);
     if (syncedChanged) {
       const bucket = this.getExtensionBucket(true);
       if (bucket) {
@@ -474,6 +475,7 @@ export class NdeV5Orchestrator {
           dockMode: this.uiConfig.dockMode,
           edgeSide: this.uiConfig.edgeSide,
           d0ViewMode: this.uiConfig.d0ViewMode,
+          sparkInlineEdit: Boolean(this.uiConfig.sparkInlineEdit),
         };
         this.saveServerSettingsDebounced();
       }
@@ -495,7 +497,8 @@ export class NdeV5Orchestrator {
       this.apiSettings.injectDepth !== next.injectDepth ||
       this.apiSettings.injectRole !== next.injectRole ||
       (this.apiSettings.d0PressureMode || "subtle") !== (next.d0PressureMode || "subtle") ||
-      (this.apiSettings.d0RespectClimaxBlank !== false) !== (next.d0RespectClimaxBlank !== false);
+      (this.apiSettings.d0RespectClimaxBlank !== false) !== (next.d0RespectClimaxBlank !== false) ||
+      (this.apiSettings.d0WorldbookScan !== false) !== (next.d0WorldbookScan !== false);
     const stamped: ApiSettings = {
       ...next,
       updatedAt: Date.now(),
@@ -1335,7 +1338,7 @@ export class NdeV5Orchestrator {
     hasExplicitDirectorNote: boolean,
     _opts?: { fromGenerationStarted?: boolean; currentLastFloor?: number }
   ): void {
-    const { d0Text, selectedSparkIds } = compileAdvisoryCompass(this.state, {
+    const { d0Text, d0HeaderText, d0CuesText, selectedSparkIds } = compileAdvisoryCompass(this.state, {
       hasExplicitDirectorNote,
       d0PressureMode: this.apiSettings.d0PressureMode,
       d0RespectClimaxBlank: this.apiSettings.d0RespectClimaxBlank,
@@ -1361,23 +1364,53 @@ export class NdeV5Orchestrator {
     }
 
     try {
-      this.host.uninjectPrompts?.([PROMPT_D0_ID, "nde_director_d0", "nde_companion_d1"]);
+      this.host.uninjectPrompts?.([
+        PROMPT_D0_ID,
+        PROMPT_D0_CUES_ID,
+        "nde_director_d0",
+        "nde_companion_d1",
+      ]);
       if (d0Text && this.host.injectPrompts) {
         const depth =
           this.apiSettings.injectDepth === 1 || this.apiSettings.injectDepth === 2
             ? this.apiSettings.injectDepth
             : 0;
         const role = this.apiSettings.injectRole === "user" ? "user" : "system";
-        this.host.injectPrompts([
-          {
-            id: PROMPT_D0_ID,
-            position: "in_chat",
-            depth,
-            role,
-            content: d0Text,
-            should_scan: false,
-          },
-        ]);
+        const enableScopedScan =
+          this.apiSettings.d0WorldbookScan !== false &&
+          Boolean(d0HeaderText) &&
+          Boolean(d0CuesText);
+        if (enableScopedScan) {
+          this.host.injectPrompts([
+            {
+              id: PROMPT_D0_ID,
+              position: "in_chat",
+              depth,
+              role,
+              content: d0HeaderText,
+              should_scan: false,
+            },
+            {
+              id: PROMPT_D0_CUES_ID,
+              position: "in_chat",
+              depth,
+              role,
+              content: d0CuesText,
+              should_scan: true,
+            },
+          ]);
+        } else {
+          this.host.injectPrompts([
+            {
+              id: PROMPT_D0_ID,
+              position: "in_chat",
+              depth,
+              role,
+              content: d0Text,
+              should_scan: false,
+            },
+          ]);
+        }
       }
     } catch {
       // ignore prompt injection failures outside ST
@@ -1425,6 +1458,50 @@ export class NdeV5Orchestrator {
     if (!item || item.text === clean) return false;
     item.text = clean;
     this.persistState();
+    if (!silent) this.emit();
+    return true;
+  }
+
+  public updateSparkItem(
+    id: string,
+    patch: { onstage_spark?: string; characterStance?: string; trigger_hint?: string },
+    silent = false
+  ): boolean {
+    if (!id) return false;
+    const spark = this.state.macro.sparks.find((s) => s.id === id);
+    if (!spark) return false;
+    const normalizeInline = (raw: string): string =>
+      String(raw || "")
+        .replace(/\s*[\r\n]+\s*/g, " ")
+        .trim();
+    let changed = false;
+    if (patch.onstage_spark !== undefined) {
+      const clean = normalizeInline(patch.onstage_spark);
+      if (clean && clean !== spark.onstage_spark) {
+        spark.onstage_spark = clean;
+        changed = true;
+      }
+    }
+    if (patch.characterStance !== undefined) {
+      const clean = normalizeInline(patch.characterStance);
+      if (clean !== normalizeInline(spark.characterStance || "")) {
+        spark.characterStance = clean || undefined;
+        changed = true;
+      }
+    }
+    if (patch.trigger_hint !== undefined) {
+      const clean = normalizeInline(patch.trigger_hint);
+      if (clean && clean !== spark.trigger_hint) {
+        spark.trigger_hint = clean;
+        changed = true;
+      }
+    }
+    if (!changed) return false;
+    if (!silent) {
+      this.statusBanner = "已微调切口文案并同步台前";
+    }
+    this.persistState();
+    this.syncBridgeToTavern(false);
     if (!silent) this.emit();
     return true;
   }
