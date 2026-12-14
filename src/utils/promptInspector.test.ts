@@ -55,8 +55,9 @@ test("buildLivePromptCatalog returns 7 live V5.2.6 prompts + 4 isolated experime
     assert.ok(b.systemPrompt.includes("双轨联动"));
     assert.ok(b.systemPrompt.includes("把推演折成台前可演的抓手"));
     assert.ok(b.systemPrompt.includes("世界重力："));
-    assert.ok(b.systemPrompt.includes("姿态盘算"));
-    assert.ok(b.systemPrompt.includes("一件事生两层戏"));
+    assert.ok(b.systemPrompt.includes("当下姿态"));
+    assert.ok(b.systemPrompt.includes("复合抓手"));
+    assert.equal(b.systemPrompt.includes("私下正盘算"), false);
     assert.ok(b.systemPrompt.includes("<active_narrative_modules>"));
     assert.ok(b.systemPrompt.length <= 4500, `${b.id} must stay within 4500-char Constitution ceiling`);
     assert.ok(!b.systemPrompt.includes("不替正文代笔"));
