@@ -2554,10 +2554,12 @@ export function parseBrainProseOutput(
   let worldGravity = "";
   const parsedMilestones: Array<{ inscription: string }> = [];
   const EMPTY_MILESTONE_RE = /^[（(\[【]?(?:无|暂无|无新增|留空|不写|暂无新增|none|n\/a|-+)[）)\]】]?$/i;
+  const EMPTY_GRAVITY_RE =
+    /^[（(\[【]?(?:无|暂无|无新增|留空|不写|暂无新增|不适用|无需|略|纯日常(?:\/情感)?本?(?:留空|不适用|无需)?|纯情感本?(?:留空|不适用|无需)?|日常(?:\/情感)?本?(?:留空|不适用|无需)?|none|n\/a|-+)[）)\]】]?$/i;
   const TOP_GUARD_RE =
-    /^(?:[-*•]\s*)?(?:\*\*)?(?:关系与分寸|当前关系与分寸|关系水位与分寸|当前关系与博弈分寸|当前距离感边界|距离感边界|人物分寸|博弈分寸|全场分寸|远景留白护栏)(?:\*\*)?\s*[:：]\s*(.+)$/;
+    /^(?:[-*•]\s*)?(?:\*\*)?(?:关系与分寸|当前关系与分寸|关系水位与分寸|当前关系与博弈分寸|当前距离感边界|距离感边界|人物分寸|博弈分寸|全场分寸|远景留白护栏)(?:\*\*)?\s*[:：]\s*(.*)$/;
   const TOP_GRAVITY_RE =
-    /^(?:[-*•]\s*)?(?:\*\*)?(?:世界重力|规则重力|成长与规则重力|规则与成长重力|现实与成长重力|现实重力|阻力底线)(?:\*\*)?\s*[:：]\s*(.+)$/;
+    /^(?:[-*•]\s*)?(?:\*\*)?(?:世界重力|规则重力|成长与规则重力|规则与成长重力|现实与成长重力|现实重力|阻力底线)(?:\*\*)?\s*[:：]\s*(.*)$/;
 
   for (const rawLine of pitchBlock.split(/\r?\n/)) {
     const line = rawLine.replace(/^\s*(?:[-•]\s*|\*(?!\*)\s*)/, "").trim();
@@ -2609,7 +2611,7 @@ export function parseBrainProseOutput(
     const gravityPitchM = line.match(TOP_GRAVITY_RE);
     if (gravityPitchM) {
       const grVal = gravityPitchM[1].trim();
-      if (grVal && !EMPTY_MILESTONE_RE.test(grVal)) {
+      if (grVal && !EMPTY_GRAVITY_RE.test(grVal)) {
         worldGravity = grVal.slice(0, 400);
       }
       continue;
@@ -2798,8 +2800,8 @@ export function parseBrainProseOutput(
     // Optional public world-rule & progression gravity guardrail (世界重力 / 规则与成长重力)
     const gravityM = trimmed.match(TOP_GRAVITY_RE);
     if (gravityM) {
-      const grVal = gravityM[1].trim();
-      if (grVal && !EMPTY_MILESTONE_RE.test(grVal)) {
+      const grVal = stripMdWrap(gravityM[1].trim());
+      if (grVal && !EMPTY_GRAVITY_RE.test(grVal)) {
         worldGravity = grVal.slice(0, 400);
       }
       currentSpark = null;
@@ -2885,7 +2887,7 @@ export function parseBrainProseOutput(
     if (!currentSpark && !activeTraceTarget) {
       if (activeGravityTarget) {
         const cleanGravityLine = stripMdWrap(trimmed);
-        if (cleanGravityLine && !EMPTY_MILESTONE_RE.test(cleanGravityLine)) {
+        if (cleanGravityLine && !EMPTY_GRAVITY_RE.test(cleanGravityLine)) {
           worldGravity = worldGravity
             ? `${worldGravity} ${cleanGravityLine}`.slice(0, 400)
             : cleanGravityLine.slice(0, 400);

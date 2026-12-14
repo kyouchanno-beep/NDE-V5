@@ -13031,7 +13031,7 @@ test("Proposal 2: @D0 pressure levels, auto escalation, unified d0RespectClimaxB
   assert.ok(assertiveOut.d0Text.includes(`<director_guidance version="5.0" mode="director_push">`));
   assert.ok(assertiveOut.d0Text.includes("严禁替玩家做决定、代写台词或剥夺操控权"));
   assert.ok(
-    assertiveOut.d0Text.includes("💡【本轮核心事件与局势推进（实质落地·仅推世界与NPC主动性）】")
+    assertiveOut.d0Text.includes("💡【本轮核心切口与实质推进（实质落地·仅推世界与NPC主动性）】")
   );
   assert.ok(assertiveOut.d0Text.includes("[核心推进 | 适用时机:"));
 
@@ -13771,7 +13771,68 @@ test("Landing Pipeline & World Gravity: split plot(6)/trace(1) caps never evict 
   const parsedNoGravity = parseBrainProseOutput(proseNoGravity);
   assert.equal(parsedNoGravity?.arc_wave?.worldGravity, undefined, "世界重力：无 must parse as empty/undefined");
 
-  // 3) mergeBrainPayload, @D0 firewall (including keep_blank & White-Bear strip), diagnostic report, and recordRejectedDraft
+  // Empty trailing-colon line `世界重力：` MUST NOT leak into nonSpoilerGuard, and placeholder variants must filter out
+  const proseEmptyColonGravity = [
+    "===【导演便签】===",
+    "卷名：晚风便利店",
+    "潮汐：蓄水铺垫",
+    "当前主调：日常闲聊。",
+    "===【后台底牌与后手】===",
+    "①【题材底色与红线】：纯现代日常。",
+    "===【当期台前风向与引子】===",
+    "场域气压：夏夜微风轻柔。",
+    "关系与分寸：嘴硬互怼但熟稔自然。",
+    "世界重力：",
+    "1. 冰柜里最后两支苏打冰棍黏在了一起｜适用时机：闲聊间隙｜角色当下态度：嘴上嫌太甜却先挑走半融那支",
+  ].join("\n");
+  const parsedEmptyColon = parseBrainProseOutput(proseEmptyColonGravity);
+  assert.equal(parsedEmptyColon?.arc_wave?.nonSpoilerGuard, "嘴硬互怼但熟稔自然。");
+  assert.equal(parsedEmptyColon?.arc_wave?.worldGravity, undefined);
+
+  // Multiline `世界重力：\n...` must bind to worldGravity cleanly without contaminating nonSpoilerGuard
+  const proseMultilineGravity = [
+    "===【导演便签】===",
+    "卷名：青锋试剑",
+    "潮汐：蓄水铺垫",
+    "当前主调：慢功出细活。",
+    "===【后台底牌与后手】===",
+    "①【题材底色与红线】：低魔武侠。",
+    "===【当期台前风向与引子】===",
+    "场域气压：演武场晨雾微凉。",
+    "关系与分寸：师兄口头严厉。",
+    "世界重力：",
+    "心法进阶须经数月水磨工夫，单日苦修只得皮毛气感。",
+    "1. 演武场木桩裂开一道新缝｜适用时机：练功间隙｜角色当下态度：抱臂点评重心不稳",
+  ].join("\n");
+  const parsedMultiline = parseBrainProseOutput(proseMultilineGravity);
+  assert.equal(parsedMultiline?.arc_wave?.nonSpoilerGuard, "师兄口头严厉。");
+  assert.equal(
+    parsedMultiline?.arc_wave?.worldGravity,
+    "心法进阶须经数月水磨工夫，单日苦修只得皮毛气感。"
+  );
+
+  for (const placeholder of ["不适用", "无需", "略", "（纯日常本留空）", "纯情感本留空"]) {
+    const p = parseBrainProseOutput(
+      [
+        "===【导演便签】===",
+        "卷名：晚风便利店",
+        "===【后台底牌与后手】===",
+        "底牌。",
+        "===【当期台前风向与引子】===",
+        "关系与分寸：熟稔自然。",
+        `世界重力：${placeholder}`,
+        "1. 冰柜门发出轻响｜适用时机：闲聊间隙｜角色当下态度：顺手递来冰水",
+      ].join("\n")
+    );
+    assert.equal(p?.arc_wave?.nonSpoilerGuard, "熟稔自然。");
+    assert.equal(
+      p?.arc_wave?.worldGravity,
+      undefined,
+      `Placeholder 世界重力：${placeholder} must be filtered to empty`
+    );
+  }
+
+  // 3) mergeBrainPayload, @D0 firewall (muted during keep_blank, active normally, White-Bear stripped), diagnostic report, and recordRejectedDraft
   let stG = createDefaultState("gravity_e2e::1");
   stG = mergeBrainPayload(stG, parsedWithGravity!, 4, true).state;
   assert.ok(stG.macro.arcWave.worldGravity?.includes("单日苦练只得皮毛气感"));
@@ -13785,13 +13846,17 @@ test("Landing Pipeline & World Gravity: split plot(6)/trace(1) caps never evict 
     "stripNegativeSpoilerBans must sanitize accidental negative spoiler clauses inside worldGravity"
   );
 
-  // World gravity stays active during keep_blank silence so players cannot accidentally skip progression rules in downtime
+  // During keep_blank climax/intimacy silence, worldGravity is muted to avoid breaking immersion while 关系与分寸 remains active
   const keepBlankGravityState = {
     ...stG,
     micro: { ...stG.micro, nextD0Action: "keep_blank" as const, lastPartnerWakeDecision: "no" as const },
   };
   const d0KeepBlankGravity = compileAdvisoryCompass(keepBlankGravityState, { d0RespectClimaxBlank: true });
-  assert.ok(d0KeepBlankGravity.d0Text.includes("⛰️【规则与成长重力】"));
+  assert.ok(d0KeepBlankGravity.d0Text.includes("⚖️【关系与分寸】"));
+  assert.ok(
+    !d0KeepBlankGravity.d0Text.includes("⛰️【规则与成长重力】"),
+    "worldGravity must mute during keep_blank climax/intimacy silence windows"
+  );
 
   // Diagnostic report surfaces worldGravity when set
   const diagWithGravity = buildDiagnosticReportMarkdown({
@@ -13812,7 +13877,7 @@ test("Landing Pipeline & World Gravity: split plot(6)/trace(1) caps never evict 
   const rejectedBack = recordRejectedDraft(stCleared, "方向太跳，退回原设定", 8);
   assert.ok(rejectedBack.macro.arcWave.worldGravity?.includes("单日苦练只得皮毛气感"));
 
-  // 4) Brain Init & Tick prompts pass prior worldGravity, include upgraded landing pipeline/M01/C03, and obey 4500-char ceiling
+  // 4) Brain Init/Tick & Sync prompts pass prior worldGravity, include slow-beat consumption, M01/M04/C03, and obey 4500-char ceiling
   const hCtx = harvestContext({
     chatId: "gravity_prompt_chat",
     charName: "沈清晏",
@@ -13825,15 +13890,22 @@ test("Landing Pipeline & World Gravity: split plot(6)/trace(1) caps never evict 
   });
   const initP = buildBrainInitPrompt(hCtx, stG);
   const tickP = buildBrainTickPrompt(hCtx, stG);
+  const syncP = buildSyncPrompt(hCtx, stG);
   const wrP = buildWritersRoomPrompt(hCtx, stG, "这套剑法练多久才算小成？");
   assert.ok(tickP.userPrompt.includes("上期世界重力："));
   assert.ok(wrP.userPrompt.includes("【当前规则与成长重力】"));
   assert.ok(tickP.systemPrompt.includes("把推演折成台前可演的抓手"));
+  assert.ok(tickP.systemPrompt.includes("按当下气氛按需选用以下切口类型，不必凑齐"));
+  assert.ok(tickP.systemPrompt.includes("环境喘息"));
   assert.ok(tickP.systemPrompt.includes("舞台摆盘"));
   assert.ok(tickP.systemPrompt.includes("认知盲区"));
+  assert.ok(tickP.systemPrompt.includes("高弹性隐患"));
+  assert.ok(tickP.systemPrompt.includes("轻刷记忆"));
+  assert.ok(syncP.systemPrompt.includes("单轮氛围/环境喘息"));
   assert.ok(initP.systemPrompt.length <= 4500);
   assert.ok(tickP.systemPrompt.length <= 4500);
 });
+
 
 
 

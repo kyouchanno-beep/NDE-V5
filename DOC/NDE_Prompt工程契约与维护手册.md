@@ -122,7 +122,7 @@
 - **100% 轮次输出头段**：`🧭【使用原则】`（按侵入度、是否 `hasStageCues` 与是否 `isKeepBlank` 动态切换）。
 - **条件最高优先段**：`【⚡ 玩家本轮显式指令最高优先】`（仅 `hasExplicitDirectorNote === true` 时输出，并同步压制本轮 `trace` 微痕投放）。
 - **常驻关系段**：`⚖️【关系与分寸】`（只要 `stripNegativeSpoilerBans(arcWave.nonSpoilerGuard)` 非空即输出，包括 `keep_blank` 静默期）。
-- **可选规则重力段**：`⛰️【规则与成长重力】`（来自 Brain 台前可选字段 `世界重力：` → `arcWave.worldGravity`；仅当非空且经 `stripNegativeSpoilerBans` 过滤后仍有内容时输出，包括 `keep_blank` 静默期；纯日常/纯情感本留空 0 字输出）。
+- **可选规则重力段**：`⛰️【规则与成长重力】`（来自 Brain 台前可选字段 `世界重力：` → `arcWave.worldGravity`；`keep_blank` 高潮/温存静默期自动静音，非静默期仅当非空且经 `stripNegativeSpoilerBans` 过滤后仍有内容时输出；纯日常/纯情感本留空 0 字输出）。
 - **非常驻段**：
   - `🌊【宏观气压】`：`keep_blank` 静默期自动静音；正常期按 `onstageDirection → pacingNote → TIDAL_LABELS`（`seeding` / `rising` / `peak` / `aftermath`）回退；`staleOnstageDirection === true` 时屏蔽旧 `onstageDirection`/`pacingNote` 直接回退至 `TIDAL_LABELS`；连续 3 轮 `peak`/`friction` 时自动追加 `breathingTag` 喘息提示。
   - `💡【台前当轮切口】`：正常递牌时输出可选切口与角色局内姿态指向。
