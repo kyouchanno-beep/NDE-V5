@@ -14531,7 +14531,7 @@ test("Tier-1 Upgrades: Writers' Room MVU visibility + structured route proposals
 });
 
 test("V5.2.6 Upgrades: Chinese-comma worldbook key splitting, pure-WB blankCardHint guard, and L3 Tone × Focus architecture with dark_pressure safety lock & KV-cache-safe mounting", async () => {
-  // 1) normalizeWorldbookKeys splits Chinese full-width commas & ideographic commas, preserves regex literals with internal commas, and splits multi-regex comma strings
+  // 1) normalizeWorldbookKeys splits Chinese full-width commas & ideographic commas, preserves regex literals with internal commas, splits multi-regex comma strings, and does NOT let unclosed slash tokens swallow commas
   assert.deepEqual(
     normalizeWorldbookKeys([
       "柳清沅，柳家，云梦世家少主",
@@ -14539,8 +14539,27 @@ test("V5.2.6 Upgrades: Chinese-comma worldbook key splitting, pure-WB blankCardH
       "a, b",
       "/柳家，云梦/i",
       "/foo/i, /bar/i",
+      "/a,b/i, /c,d/g",
+      "/me, hello",
+      "hello, /me, world",
     ]),
-    ["柳清沅", "柳家", "云梦世家少主", "沈砚辞", "大梁新政", "a", "b", "/柳家，云梦/i", "/foo/i", "/bar/i"]
+    [
+      "柳清沅",
+      "柳家",
+      "云梦世家少主",
+      "沈砚辞",
+      "大梁新政",
+      "a",
+      "b",
+      "/柳家，云梦/i",
+      "/foo/i",
+      "/bar/i",
+      "/a,b/i",
+      "/c,d/g",
+      "/me",
+      "hello",
+      "world",
+    ]
   );
   assert.deepEqual(normalizeWorldbookKeys("大秦，铁壁关、卫峥"), ["大秦", "铁壁关", "卫峥"]);
 
@@ -14785,11 +14804,13 @@ test("V5.2.6 Upgrades: Chinese-comma worldbook key splitting, pure-WB blankCardH
   assert.ok(diagL3.includes("写实深沉 · 权谋交锋与硬核智斗"));
   assert.ok(diagL3.includes("当前聊天独立覆盖"));
 
-  // 7) UI regression guards: no undefined .nde5-btn-ghost, theme-aware danger vars for dark_pressure, and focus guard on data-nar-note
+  // 7) UI regression guards: no undefined .nde5-btn-ghost, theme-aware danger vars for dark_pressure, focus guard & Enter/blur sync on data-nar-note
   const uiSrc = readFileSync(new URL("./ui.ts", import.meta.url), "utf8");
   assert.equal(uiSrc.includes("nde5-btn-ghost"), false, "ui.ts must not reference undefined .nde5-btn-ghost class");
   assert.ok(uiSrc.includes('panel.querySelector("input[data-nar-note]")'), "ui.ts render() must guard focused data-nar-note inputs");
   assert.ok(uiSrc.includes("var(--nde5-danger)"), "ui.ts dark_pressure styles must use theme-aware --nde5-danger variable");
+  assert.ok(uiSrc.includes("ignoreNextBlur = true") && uiSrc.includes("inp.blur()"), "Enter on data-nar-note must blur before saving so render() focus guard never blocks feedback");
+  assert.ok(uiSrc.includes("saveNote(true, deferForPointer)"), "Blur on data-nar-note must pass pointerDown state to scheduleDeferredRenderFlush");
 });
 
 

@@ -7469,7 +7469,35 @@ export class NdeV5PanelUI {
 
     panel.querySelectorAll<HTMLInputElement>("[data-nar-note]").forEach((inp) => {
       const scope = inp.getAttribute("data-nar-note") === "global" ? "global" : "chat";
-      const saveNote = (silent: boolean) => {
+      let pointerDown = false;
+      let ignoreNextBlur = false;
+      const onDocPointerDown = (e: Event) => {
+        if (e.target !== inp) pointerDown = true;
+      };
+      const onDocPointerUp = () => {
+        pointerDown = false;
+      };
+      const detachPointerTrackers = () => {
+        pointerDown = false;
+        this.doc.removeEventListener("pointerdown", onDocPointerDown, true);
+        this.doc.removeEventListener("mousedown", onDocPointerDown, true);
+        this.doc.removeEventListener("pointerup", onDocPointerUp, true);
+        this.doc.removeEventListener("pointercancel", onDocPointerUp, true);
+        this.doc.removeEventListener("mouseup", onDocPointerUp, true);
+        if (this.activeInlineEditorCleanup === detachPointerTrackers) {
+          this.activeInlineEditorCleanup = null;
+        }
+      };
+      inp.addEventListener("focus", () => {
+        this.activeInlineEditorCleanup?.();
+        this.doc.addEventListener("pointerdown", onDocPointerDown, true);
+        this.doc.addEventListener("mousedown", onDocPointerDown, true);
+        this.doc.addEventListener("pointerup", onDocPointerUp, true);
+        this.doc.addEventListener("pointercancel", onDocPointerUp, true);
+        this.doc.addEventListener("mouseup", onDocPointerUp, true);
+        this.activeInlineEditorCleanup = detachPointerTrackers;
+      });
+      const saveNote = (silent: boolean, waitForPointerUp: boolean) => {
         const cur =
           scope === "chat"
             ? this.orch.getEffectiveNarrativeProfile().profile
@@ -7477,19 +7505,35 @@ export class NdeV5PanelUI {
                 allowDarkPressure: true,
               });
         const nextVal = inp.value.trim().slice(0, 300);
-        if (nextVal !== (cur.customNote || "")) {
+        const changed = nextVal !== (cur.customNote || "");
+        if (changed) {
           commitScopeProfile(scope, { ...cur, customNote: nextVal }, false, silent);
+          if (silent) {
+            this.pendingDeferredRender = true;
+          }
         }
-        if (silent && this.pendingDeferredRender) {
-          this.scheduleDeferredRenderFlush(true);
+        if (this.pendingDeferredRender) {
+          this.scheduleDeferredRenderFlush(waitForPointerUp);
         }
       };
-      // Save silently on blur so we NEVER tear down panel DOM mid-click (desktop, Safari/iOS, WebViews)
-      inp.addEventListener("blur", () => saveNote(true));
+      // Save silently on blur so we NEVER tear down panel DOM mid-click (desktop, Safari/iOS, WebViews),
+      // then defer UI badge sync until pointerup (or flush immediately on keyboard Tab blur).
+      inp.addEventListener("blur", () => {
+        const deferForPointer = pointerDown;
+        detachPointerTrackers();
+        if (ignoreNextBlur) {
+          ignoreNextBlur = false;
+          return;
+        }
+        saveNote(true, deferForPointer);
+      });
       inp.addEventListener("keydown", (e) => {
         if (!e.isComposing && e.keyCode !== 229 && e.key === "Enter") {
           e.preventDefault();
-          saveNote(false);
+          ignoreNextBlur = true;
+          detachPointerTrackers();
+          inp.blur();
+          saveNote(false, false);
         }
       });
     });
