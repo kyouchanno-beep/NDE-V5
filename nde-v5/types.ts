@@ -83,6 +83,8 @@ export interface ArcWave {
   readinessNotes: string;
   nextHorizonHint: string;
   nonSpoilerGuard: string;
+  /** Optional public world-rule & progression gravity guardrail (empty for pure slice-of-life/romance). */
+  worldGravity?: string;
 }
 
 export interface StoryThread {

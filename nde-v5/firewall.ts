@@ -229,7 +229,7 @@ export function compileAdvisoryCompass(
   if (hasStageCues) {
     if (protocolPressure === "assertive") {
       lines.push(
-        `🧭【使用原则】以下为幕后导演拍板的当轮核心事件推进（幕后便签与符号勿在正文回显）：仅增强世界运转与 NPC 主动性，严禁替玩家做决定、代写台词或剥夺操控权；除非玩家本轮直接反向掀桌或给出显式指令，请围绕下方核心切口在本轮正文实质落地该事件或让 NPC 主动出招破局，确保本轮产生清晰可见的局势或关系进展。`
+        `🧭【使用原则】以下为幕后导演拍板的当轮核心切口推进（幕后便签与符号勿在正文回显）：仅增强世界运转与 NPC 主动性，严禁替玩家做决定、代写台词或剥夺操控权；除非玩家本轮直接反向掀桌或给出显式指令，请围绕下方核心切口在本轮正文实质落地推进或让 NPC 主动出招破局，确保本轮产生清晰可见的局势、情绪或关系进展。`
       );
     } else if (protocolPressure === "guided") {
       lines.push(
@@ -279,12 +279,17 @@ export function compileAdvisoryCompass(
   if (safeGuard) {
     lines.push(`⚖️【关系与分寸】${safeGuard}`);
   }
+  // 1c. Optional Public World-Rule & Progression Gravity Guardrail (muted during keep_blank climax/intimacy silence; empty no-op on pure daily/romance chats)
+  const safeGravity = stripNegativeSpoilerBans(arcWave.worldGravity);
+  if (!isKeepBlank && safeGravity) {
+    lines.push(`⛰️【规则与成长重力】${safeGravity}`);
+  }
 
   // 2. Advisory Sparks (onstage_spark verbatim + optional in-scene characterStance, ZERO backstage secrets)
   if (selectedSparks.length > 0 || willRenderClock) {
     const sparkHeading =
       protocolPressure === "assertive"
-        ? `💡【本轮核心事件与局势推进（实质落地·仅推世界与NPC主动性）】`
+        ? `💡【本轮核心切口与实质推进（实质落地·仅推世界与NPC主动性）】`
         : protocolPressure === "guided"
           ? `💡【本轮推荐落点（顺势编织·勿抢玩家主控权）】`
           : `💡【台前当轮切口（勿打断玩家当下焦点）】`;

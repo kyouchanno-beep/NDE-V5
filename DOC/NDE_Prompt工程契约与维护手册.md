@@ -87,7 +87,7 @@
 ## 四、`Sync` / `State` / `Firewall @D0` / `WritersRoom` 协同契约
 
 ### 4.1 卡片盒容量、单轮递卡与冷却阈值（`nde-v5/state.ts` & `nde-v5/firewall.ts`）
-- **卡片盒容量**：每次 Brain 产出候选切口应稳定保持 **3~5 条**（状态机保留上限 `SLOT_CAPS.MAX_AVAILABLE_SPARKS = 7`）。切勿在温存期缩成 1~2 条，以免提前触发 `usableSparks === 0`（无视冷静期早醒）或冷却后 `usableSparks <= 1` 补给唤醒。
+- **卡片盒容量（主切口与微痕分桶限流）**：每次 Brain 产出候选切口应稳定保持 **4~6 条**（状态机将主切口与微痕拆桶限流：`SLOT_CAPS.MAX_AVAILABLE_PLOT_SPARKS = 6` + `SLOT_CAPS.MAX_AVAILABLE_TRACE_SPARKS = 1`，总池上限 `MAX_AVAILABLE_SPARKS = 7`，主切口绝不会挤掉微痕卡）。切勿在温存期缩成 1~2 条，以免提前触发 `usableSparks === 0`（无视冷静期早醒）或冷却后 `usableSparks <= 1` 补给唤醒。
 - **单轮自动递卡口径**：`buildSyncPrompt` 与 `applySyncResult` 已统一收口为**每轮最多 1 张主剧情切口 + 可选 1 张满足载体且未处冷却的 `trace` 微痕卡（合计 ≤ 2 张）**；面板玩家手动点选 `toggleManualPickSpark` 保留最多 3 张的自由度。
 - **换盒首轮默认投放与排序隐坑**：`turnsSinceBrain === 0` 且非 `keep_blank` 且无显式 pick 时，`selectDefaultFirstTurnSparks` 自动投放排序第 1 的非 `trace` 切口。**注意**：排序依据为 `urgency`（`ready > brewing > casual`）+ `shownCount` 升序；因此不要在 Prompt 中诱导模型给后排切口加 `[就绪]` 标签（会被解析为 `ready`），否则会劫持首顺位“敞开的门”。
 - **微痕三重冷却与上限**：① 落地冷却 `SLOT_CAPS.TRACE_COOLDOWN_FLOORS = 4`（约 2 个对话回合）；② 单卡刚登台次轮冷却（`lastShownFloor === floor`）；③ 单卡最多登台 2 次封顶（`shownCount >= 2`）。
@@ -122,11 +122,12 @@
 - **100% 轮次输出头段**：`🧭【使用原则】`（按侵入度、是否 `hasStageCues` 与是否 `isKeepBlank` 动态切换）。
 - **条件最高优先段**：`【⚡ 玩家本轮显式指令最高优先】`（仅 `hasExplicitDirectorNote === true` 时输出，并同步压制本轮 `trace` 微痕投放）。
 - **常驻关系段**：`⚖️【关系与分寸】`（只要 `stripNegativeSpoilerBans(arcWave.nonSpoilerGuard)` 非空即输出，包括 `keep_blank` 静默期）。
+- **可选规则重力段**：`⛰️【规则与成长重力】`（来自 Brain 台前可选字段 `世界重力：` → `arcWave.worldGravity`；`keep_blank` 高潮/温存静默期自动静音，非静默期仅当非空且经 `stripNegativeSpoilerBans` 过滤后仍有内容时输出；纯日常/纯情感本留空 0 字输出）。
 - **非常驻段**：
   - `🌊【宏观气压】`：`keep_blank` 静默期自动静音；正常期按 `onstageDirection → pacingNote → TIDAL_LABELS`（`seeding` / `rising` / `peak` / `aftermath`）回退；`staleOnstageDirection === true` 时屏蔽旧 `onstageDirection`/`pacingNote` 直接回退至 `TIDAL_LABELS`；连续 3 轮 `peak`/`friction` 时自动追加 `breathingTag` 喘息提示。
   - `💡【台前当轮切口】`：正常递牌时输出可选切口与角色局内姿态指向。
   - `🍃【低重力背景微痕】`：未触发玩家显式指令覆盖且选中有效 `trace` 卡时输出，刻意规避“伏笔/埋线”字眼以保持低重力。
-- **全量台前白熊剥离**：`stripNegativeSpoilerBans` 覆盖 `onstageDirection`、`pacingNote`、`nonSpoilerGuard`、`onstage_spark`、`characterStance`、`trace motif` 与 legacy `readyClocks` 全部台前字段，自动清除“严禁点破/不要揭穿”类负向剧透句。
+- **全量台前白熊剥离**：`stripNegativeSpoilerBans` 覆盖 `onstageDirection`、`pacingNote`、`nonSpoilerGuard`、`worldGravity`、`onstage_spark`、`characterStance`、`trace motif` 与 legacy `readyClocks` 全部台前字段，自动清除“严禁点破/不要揭穿”类负向剧透句。
 - `TIDAL_LABELS` 兜底文案会在旧风向静音或未填风向时直接暴露给正文写手，维护时须保持跨题材中性，避免权谋偏置。
 
 ### 4.4 `WritersRoom` 提案协议（`nde-v5/prompts.ts` & `nde-v5/orchestrator.ts`）

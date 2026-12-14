@@ -24,6 +24,9 @@ export const SLOT_CAPS = {
   MAX_CHARACTER_ARCS: 4,
   MAX_ACTIVE_SEEDS: 4,
   MAX_ACTIVE_CLOCKS: 3,
+  /** Separate caps so plot sparks (max 6) and the single portable trace card (max 1) never evict each other. */
+  MAX_AVAILABLE_PLOT_SPARKS: 6,
+  MAX_AVAILABLE_TRACE_SPARKS: 1,
   MAX_AVAILABLE_SPARKS: 7,
   MAX_COLD_MILESTONES: 36,
   MAX_TENSION_HISTORY: 8,
@@ -138,6 +141,7 @@ export function createDefaultMacroBoard(): MacroBoard {
       readinessNotes: "",
       nextHorizonHint: "",
       nonSpoilerGuard: "",
+      worldGravity: "",
     },
     coldMilestones: [],
     // @legacy V5.0 structured board compatibility (kept empty in V5.1+ natural-prose protocol; zero runtime overhead)
@@ -484,17 +488,18 @@ export function enforceSlotCaps(macro: MacroBoard): MacroBoard {
   const liveClocks = next.clocks.filter((c) => c.status !== "resolved");
   next.clocks = liveClocks.slice(0, SLOT_CAPS.MAX_ACTIVE_CLOCKS);
 
-  // Available sparks capped (plot sparks ahead of trace card, then ready > brewing > casual, freshest first)
+  // Available sparks capped separately: up to 6 plot sparks + up to 1 portable trace card
+  // so an extra plot spark can never silently evict the trace card.
   const rank: Record<SparkItem["urgency"], number> = { ready: 3, brewing: 2, casual: 1 };
-  const available = next.sparks
-    .filter((s) => s.status === "available")
-    .sort(
-      (a, b) =>
-        (a.sourceType === "trace" ? 1 : 0) - (b.sourceType === "trace" ? 1 : 0) ||
-        rank[b.urgency] - rank[a.urgency] ||
-        b.createdFloor - a.createdFloor
-    )
-    .slice(0, SLOT_CAPS.MAX_AVAILABLE_SPARKS);
+  const availablePlots = next.sparks
+    .filter((s) => s.status === "available" && s.sourceType !== "trace")
+    .sort((a, b) => rank[b.urgency] - rank[a.urgency] || b.createdFloor - a.createdFloor)
+    .slice(0, SLOT_CAPS.MAX_AVAILABLE_PLOT_SPARKS);
+  const availableTraces = next.sparks
+    .filter((s) => s.status === "available" && s.sourceType === "trace")
+    .sort((a, b) => b.createdFloor - a.createdFloor)
+    .slice(0, SLOT_CAPS.MAX_AVAILABLE_TRACE_SPARKS);
+  const available = [...availablePlots, ...availableTraces];
   const expiredTraces = next.sparks
     .filter((s) => s.sourceType === "trace" && s.status === "expired")
     .slice(-1);
@@ -999,6 +1004,7 @@ export function mergeBrainPayload(
   next.micro.staleOnstageDirection = false;
   next.macro.pendingRejectedReplan = false;
   next.macro.arcWave.nonSpoilerGuard = "";
+  next.macro.arcWave.worldGravity = "";
   const prevVolumeTitle = normalizeVolumeTitle(next.macro.arcWave.volumeTitle || "");
   const prevVolumeNumber = next.macro.arcWave.volumeNumber || 1;
   const prevDirectorPitch = (next.macro.directorPitch || "").trim();
@@ -1288,12 +1294,14 @@ export function recordRejectedDraft(
       volumeTitle: priorVaultCp.macro.arcWave.volumeTitle,
       volumeNumber: priorVaultCp.macro.arcWave.volumeNumber,
       nonSpoilerGuard: priorVaultCp.macro.arcWave.nonSpoilerGuard || "",
+      worldGravity: priorVaultCp.macro.arcWave.worldGravity || "",
     };
   } else {
     next.macro.arcWave = {
       ...next.macro.arcWave,
       volumeTitle: "",
       nonSpoilerGuard: "",
+      worldGravity: "",
     };
   }
   next.macro.sparks = next.macro.sparks.filter((s) => s.status === "consumed");
@@ -2035,6 +2043,7 @@ export function buildDiagnosticReportMarkdown(params: {
     `- **导演便签（防剧透）**: ${m.directorPitch || "（暂无）"}`,
     `- **当期台前风向**: ${m.onstageDirection || "（暂无）"}${micro.staleOnstageDirection ? "（⚠️ 场景已翻篇，@D0 已自动静音旧风向待重编）" : ""}`,
     ...(m.arcWave.nonSpoilerGuard ? [`- **关系与分寸**: ${m.arcWave.nonSpoilerGuard}`] : []),
+    ...(m.arcWave.worldGravity ? [`- **规则与成长重力**: ${m.arcWave.worldGravity}`] : []),
     ...(m.backstageVault
       ? [`- **🔒 后台底牌与后手**:\n\`\`\`text\n${m.backstageVault}\n\`\`\``]
       : [`- **🔒 后台底牌与后手**: （暂无）`]),
