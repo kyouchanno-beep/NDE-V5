@@ -17,7 +17,7 @@ declare const __NDE_BUILD_VERSION__: string | undefined;
 const NDE_DISPLAY_VERSION =
   typeof __NDE_BUILD_VERSION__ === "string" && __NDE_BUILD_VERSION__.trim()
     ? __NDE_BUILD_VERSION__.trim()
-    : "5.2.4";
+    : "5.2.5";
 
 export const SLOT_CAPS = {
   MAX_THREADS: 3,

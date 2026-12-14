@@ -2826,13 +2826,19 @@ test("V5.0.2 Fix #3, directives dirty tracking, 1M budget ceiling, and V5.3.3 pr
   );
   assert.equal(mergedApi.brainContextTokenBudget, 800_000);
 
-  // Fix #6: Verify standalone NDE-V5.2.4.json integrity & version header
-  const standalonePath = path.resolve(process.cwd(), "NDE-V5.2.4.json");
-  assert.ok(fs.existsSync(standalonePath), "NDE-V5.2.4.json must exist");
+  // Fix #6: Verify standalone NDE-V5.2.5.json integrity & version header (and beta2 bundle removed)
+  const standalonePath = path.resolve(process.cwd(), "NDE-V5.2.5.json");
+  assert.ok(fs.existsSync(standalonePath), "NDE-V5.2.5.json must exist");
+  assert.equal(
+    fs.existsSync(path.resolve(process.cwd(), "NDE-V5.2.5-beta2.json")),
+    false,
+    "Superseded NDE-V5.2.5-beta2.json must be removed before release"
+  );
   const standalone = JSON.parse(fs.readFileSync(standalonePath, "utf8"));
   assert.equal(standalone.id, "nde_v5_story_ecology_engine");
-  assert.ok(String(standalone.info).includes("NDE V5.2.4"), "Standalone info must declare NDE V5.2.4");
-  assert.ok(String(standalone.content).startsWith("/* NDE V5.2.4"), "Standalone bundle must declare NDE V5.2.4 banner");
+  assert.equal(standalone.enabled, true);
+  assert.ok(String(standalone.info).includes("NDE V5.2.5"), "Standalone info must declare NDE V5.2.5");
+  assert.ok(String(standalone.content).startsWith("/* NDE V5.2.5"), "Standalone bundle must declare NDE V5.2.5 banner");
 });
 
 test("Anti-resurrection blocks consumed spark IDs case-insensitively, iOS UA helper scopes accurately, and Writers Room retract/regenerate works", async () => {
@@ -5776,7 +5782,7 @@ test("V5.1.1 External Memory Bridge: reads ST-BaiBai-Book, ACU, and native Summa
     charName: "林雪",
     userName: "玩家",
   });
-  assert.ok(diagMd.includes("NDE V5.2.4"), "Diagnostic report must report NDE V5.2.4");
+  assert.ok(diagMd.includes("NDE V5.2.5"), "Diagnostic report must report NDE V5.2.5");
   assert.ok(diagMd.includes("外部记忆只读桥接"), "Diagnostic report must include external memory bridge status");
   assert.ok(diagMd.includes("柏宝书"));
 
@@ -8752,7 +8758,7 @@ test("65. V5.2.2 Audit Fixes & UX-vs-LLM Naming Split: floor-stamped drift guard
     apiSettings: createDefaultApiSettings(),
     lastD0Text: normalCompass.d0Text,
   });
-  assert.ok(diag.includes("NDE V5.2.4"));
+  assert.ok(diag.includes("NDE V5.2.5"));
   assert.ok(diag.includes("伏笔埋线"));
   assert.ok(diag.includes("已埋伏笔台账"));
 
