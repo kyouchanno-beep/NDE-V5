@@ -4,7 +4,7 @@ import type { HarvestedContext, NdeV5State } from "../../nde-v5/types";
  * Preview-only experimental Brain prompt sandbox (vNext.8 Final Candidate Draft).
  * NEVER imported by `nde-v5/` or bundled into `NDE-V5.2.2.json`.
  *
- * Follows `/DOC/NDE_Prompt维护与编写宪法.md`:
+ * Follows `/DOC/NDE_Prompt设计宪法.md` & `/DOC/NDE_Prompt工程契约与维护手册.md`:
  * - Explains real pipeline collaboration & WHY upfront (private backstage vault vs 3–5 turn 0-or-1 card box vs why negative spoiler bans leak)
  * - Zero code-comment/state-machine leakage, zero White-Bear prohibitions, zero academic buzzwords
  * - Single-source pinboard tiering & dynamic worldbook boundaries across all 4 orthogonal states
