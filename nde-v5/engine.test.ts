@@ -26,6 +26,8 @@ import {
 import {
   compileAdvisoryCompass,
   createScopedBridgePayload,
+  getKeepBlankState,
+  resolveEffectiveD0Pressure,
   resolveScopedBridgeD0,
 } from "./firewall";
 import {
@@ -2824,13 +2826,19 @@ test("V5.0.2 Fix #3, directives dirty tracking, 1M budget ceiling, and V5.3.3 pr
   );
   assert.equal(mergedApi.brainContextTokenBudget, 800_000);
 
-  // Fix #6: Verify standalone NDE-V5.2.4.json integrity & version header
-  const standalonePath = path.resolve(process.cwd(), "NDE-V5.2.4.json");
-  assert.ok(fs.existsSync(standalonePath), "NDE-V5.2.4.json must exist");
+  // Fix #6: Verify standalone NDE-V5.2.5.json integrity & version header (and beta2 bundle removed)
+  const standalonePath = path.resolve(process.cwd(), "NDE-V5.2.5.json");
+  assert.ok(fs.existsSync(standalonePath), "NDE-V5.2.5.json must exist");
+  assert.equal(
+    fs.existsSync(path.resolve(process.cwd(), "NDE-V5.2.5-beta2.json")),
+    false,
+    "Superseded NDE-V5.2.5-beta2.json must be removed before release"
+  );
   const standalone = JSON.parse(fs.readFileSync(standalonePath, "utf8"));
   assert.equal(standalone.id, "nde_v5_story_ecology_engine");
-  assert.ok(String(standalone.info).includes("NDE V5.2.4"), "Standalone info must declare NDE V5.2.4");
-  assert.ok(String(standalone.content).startsWith("/* NDE V5.2.4"), "Standalone bundle must declare NDE V5.2.4 banner");
+  assert.equal(standalone.enabled, true);
+  assert.ok(String(standalone.info).includes("NDE V5.2.5"), "Standalone info must declare NDE V5.2.5");
+  assert.ok(String(standalone.content).startsWith("/* NDE V5.2.5"), "Standalone bundle must declare NDE V5.2.5 banner");
 });
 
 test("Anti-resurrection blocks consumed spark IDs case-insensitively, iOS UA helper scopes accurately, and Writers Room retract/regenerate works", async () => {
@@ -5774,7 +5782,7 @@ test("V5.1.1 External Memory Bridge: reads ST-BaiBai-Book, ACU, and native Summa
     charName: "林雪",
     userName: "玩家",
   });
-  assert.ok(diagMd.includes("NDE V5.2.4"), "Diagnostic report must report NDE V5.2.4");
+  assert.ok(diagMd.includes("NDE V5.2.5"), "Diagnostic report must report NDE V5.2.5");
   assert.ok(diagMd.includes("外部记忆只读桥接"), "Diagnostic report must include external memory bridge status");
   assert.ok(diagMd.includes("柏宝书"));
 
@@ -8750,7 +8758,7 @@ test("65. V5.2.2 Audit Fixes & UX-vs-LLM Naming Split: floor-stamped drift guard
     apiSettings: createDefaultApiSettings(),
     lastD0Text: normalCompass.d0Text,
   });
-  assert.ok(diag.includes("NDE V5.2.4"));
+  assert.ok(diag.includes("NDE V5.2.5"));
   assert.ok(diag.includes("伏笔埋线"));
   assert.ok(diag.includes("已埋伏笔台账"));
 
@@ -12923,6 +12931,766 @@ test("81. Post-Receive Backoff & Media Edge Cases: base64 Markdown image strippe
   );
   raceOrch.destroy();
 });
+
+test("Proposal 2: @D0 pressure levels, auto escalation, unified d0RespectClimaxBlank, Sync physical gating, and orchestrator live recompile", async () => {
+  // 1) Defaults & mergeApiSettings validation
+  const defApi = createDefaultApiSettings();
+  assert.equal(defApi.d0PressureMode, "subtle");
+  assert.equal(defApi.d0RespectClimaxBlank, true);
+
+  const validMerged = mergeApiSettings(
+    { ...defApi, d0PressureMode: "assertive", d0RespectClimaxBlank: false },
+    defApi
+  );
+  assert.equal(validMerged.d0PressureMode, "assertive");
+  assert.equal(validMerged.d0RespectClimaxBlank, false);
+
+  const autoMerged = mergeApiSettings(
+    { ...defApi, d0PressureMode: "auto", d0RespectClimaxBlank: true },
+    defApi
+  );
+  assert.equal(autoMerged.d0PressureMode, "auto");
+
+  const invalidMerged = mergeApiSettings(
+    { ...defApi, d0PressureMode: "force_hijack" as any },
+    defApi
+  );
+  assert.equal(invalidMerged.d0PressureMode, "subtle");
+
+  // 2) compileAdvisoryCompass across 3 pressure modes + auto + invariants
+  let st = createDefaultState("proposal2_compass::1");
+  st.macro.initialized = true;
+  st.macro.directorPitch = "雨夜古刹暂避风头";
+  st.macro.arcWave = {
+    volumeNumber: 1,
+    volumeTitle: "雨夜试探",
+    dramaticQuestion: "她是否会交出半块符牌",
+    tidalPhase: "rising",
+    readinessNotes: "",
+    nextHorizonHint: "",
+    nonSpoilerGuard: "保持彼此礼貌试探的分寸",
+  };
+  st.macro.backstageVault = "SECRET_VAULT_NEVER_LEAK_P2";
+  st.macro.sparks = [
+    {
+      id: "SP_MAIN",
+      sourceType: "seed",
+      sourceId: "S1",
+      urgency: "ready",
+      onstage_spark: "檐角铜铃无风自响，门外青石板上多出一双湿漉漉的草鞋印",
+      trigger_hint: "对话出现短暂停顿时",
+      characterStance: "她指尖按住茶盏边缘，视线扫向门缝",
+      shownCount: 0,
+      status: "available",
+      createdFloor: 2,
+    },
+    {
+      id: "SP_LOW",
+      sourceType: "thread",
+      sourceId: "T1",
+      urgency: "casual",
+      onstage_spark: "灶台炭火轻轻爆出一粒火星",
+      trigger_hint: "日常闲聊时",
+      shownCount: 0,
+      status: "available",
+      createdFloor: 2,
+    },
+    {
+      id: "SP_TRACE",
+      sourceType: "trace",
+      sourceId: "TR1",
+      urgency: "brewing",
+      onstage_spark: "窗棂角落卡着半片带着焦痕的干枫叶",
+      trigger_hint: "目光掠过窗边时",
+      shownCount: 0,
+      status: "available",
+      createdFloor: 2,
+    },
+  ];
+  st.micro.nextD0Action = "pick";
+  st.micro.nextD0PickIds = ["SP_MAIN", "SP_TRACE"];
+  st.micro.nextD0PickId = "SP_MAIN";
+  st.micro.lastD0Pressure = "guided";
+  st.micro.lastD0PressureReason = "连续观望需轻推场外动静";
+
+  const subtleOut = compileAdvisoryCompass(st, { d0PressureMode: "subtle" });
+  assert.equal(subtleOut.effectivePressure, "subtle");
+  assert.ok(subtleOut.d0Text.includes(`<director_guidance version="5.0" mode="advisory_compass">`));
+  assert.ok(subtleOut.d0Text.includes("💡【台前当轮切口（勿打断玩家当下焦点）】"));
+  assert.ok(subtleOut.d0Text.includes("[可选切口 | 适用时机:"));
+
+  const guidedOut = compileAdvisoryCompass(st, { d0PressureMode: "guided" });
+  assert.equal(guidedOut.effectivePressure, "guided");
+  assert.ok(guidedOut.d0Text.includes(`<director_guidance version="5.0" mode="active_direction">`));
+  assert.ok(guidedOut.d0Text.includes("绝不替玩家做决定或代写台词"));
+  assert.ok(guidedOut.d0Text.includes("💡【本轮推荐落点（顺势编织·勿抢玩家主控权）】"));
+  assert.ok(guidedOut.d0Text.includes("[推荐落点 | 适用时机:"));
+
+  const assertiveOut = compileAdvisoryCompass(st, { d0PressureMode: "assertive" });
+  assert.equal(assertiveOut.effectivePressure, "assertive");
+  assert.ok(assertiveOut.d0Text.includes(`<director_guidance version="5.0" mode="director_push">`));
+  assert.ok(assertiveOut.d0Text.includes("严禁替玩家做决定、代写台词或剥夺操控权"));
+  assert.ok(
+    assertiveOut.d0Text.includes("💡【本轮核心事件与局势推进（实质落地·仅推世界与NPC主动性）】")
+  );
+  assert.ok(assertiveOut.d0Text.includes("[核心推进 | 适用时机:"));
+
+  for (const out of [subtleOut, guidedOut, assertiveOut]) {
+    assert.ok(out.d0Text.includes("🍃【低重力背景微痕（仅此一轮·点到即止）】"));
+    assert.ok(!out.d0Text.includes("伏笔"));
+    assert.ok(!out.d0Text.includes("埋线"));
+    assert.ok(!out.d0Text.includes("SECRET_VAULT_NEVER_LEAK_P2"));
+    assert.ok(!out.d0Text.includes("连续观望需轻推场外动静"));
+  }
+
+  // Auto mode tracks lastD0Pressure and downgrades to subtle on explicit player directive
+  const autoGuidedOut = compileAdvisoryCompass(st, { d0PressureMode: "auto" });
+  assert.equal(autoGuidedOut.effectivePressure, "guided");
+  assert.ok(autoGuidedOut.d0Text.includes(`mode="active_direction"`));
+
+  const autoExplicitOut = compileAdvisoryCompass(st, {
+    d0PressureMode: "auto",
+    hasExplicitDirectorNote: true,
+  });
+  assert.equal(autoExplicitOut.effectivePressure, "subtle");
+  assert.equal(autoExplicitOut.stagedTraceId, null);
+  assert.ok(autoExplicitOut.d0Text.includes(`mode="advisory_compass"`));
+
+  // 3) Unified d0RespectClimaxBlank (Sync-time + mid-turn + preservation of manual & replan)
+  const hCtx = harvestContext({
+    chatId: "proposal2_sync_chat",
+    charName: "沈知微",
+    userName: "玩家",
+    chat: [
+      { is_user: false, mes: "雨声渐密，茶香弥漫。" },
+      { is_user: true, mes: "我静静握住她的手。" },
+      { is_user: false, mes: "<game>她轻轻回握指尖，没有抽回。</game>" },
+    ],
+  });
+
+  // Fixed mode + respectClimaxBlank=true -> Sync climax_blank holds blank even under assertive @D0
+  const syncRespectClimax = applySyncResult(
+    st,
+    {
+      fact_line: "两人握紧彼此手指",
+      consumed_spark_ids: [],
+      expired_spark_ids: [],
+      improv_seed: "",
+      intensity: "peak",
+      scene_shifted: false,
+      next_stage_mode: "climax_blank",
+      d0_pick_ids: [],
+      brief_for_brain: "",
+    },
+    4,
+    0,
+    5,
+    { d0PressureMode: "assertive", d0RespectClimaxBlank: true }
+  ).state;
+  assert.equal(syncRespectClimax.micro.nextD0Action, "keep_blank");
+  const climaxBlockedCompass = compileAdvisoryCompass(syncRespectClimax, {
+    d0PressureMode: "assertive",
+    d0RespectClimaxBlank: true,
+  });
+  assert.deepEqual(climaxBlockedCompass.selectedSparkIds, []);
+  assert.ok(climaxBlockedCompass.d0Text.includes(`mode="advisory_compass"`));
+
+  // Mid-turn toggle d0RespectClimaxBlank=false penetrates Sync climax_blank and falls back to top plot spark & subtle in auto
+  const climaxStateWithAutoGuided = {
+    ...syncRespectClimax,
+    micro: {
+      ...syncRespectClimax.micro,
+      lastD0Pressure: "guided" as const,
+      lastD0PressureReason: "测试穿透回落",
+    },
+  };
+  const kbMidTurn = getKeepBlankState(climaxStateWithAutoGuided, { d0RespectClimaxBlank: false });
+  assert.equal(kbMidTurn.isClimaxBlank, true);
+  assert.equal(kbMidTurn.isManualKeepBlank, false);
+  assert.equal(kbMidTurn.isReplanKeepBlank, false);
+  assert.equal(kbMidTurn.isKeepBlank, false);
+  assert.equal(
+    resolveEffectiveD0Pressure(climaxStateWithAutoGuided, {
+      d0PressureMode: "auto",
+      d0RespectClimaxBlank: false,
+    }),
+    "subtle"
+  );
+  const penetratedCompass = compileAdvisoryCompass(climaxStateWithAutoGuided, {
+    d0PressureMode: "auto",
+    d0RespectClimaxBlank: false,
+  });
+  assert.equal(penetratedCompass.effectivePressure, "subtle");
+  assert.deepEqual(penetratedCompass.selectedSparkIds, ["SP_MAIN"]);
+
+  // Sync-time d0RespectClimaxBlank=false overrides climax_blank, play_picks peak empty, and softHeldByCooldown && peak
+  const syncBypassClimax = applySyncResult(
+    st,
+    {
+      fact_line: "气氛炙热但关闭了高潮让戏",
+      consumed_spark_ids: [],
+      expired_spark_ids: [],
+      improv_seed: "",
+      intensity: "peak",
+      scene_shifted: false,
+      next_stage_mode: "climax_blank",
+      d0_pick_ids: [],
+      brief_for_brain: "",
+    },
+    4,
+    0,
+    5,
+    { d0PressureMode: "guided", d0RespectClimaxBlank: false }
+  ).state;
+  assert.equal(syncBypassClimax.micro.nextD0Action, "pick");
+  assert.deepEqual(syncBypassClimax.micro.nextD0PickIds, ["SP_MAIN"]);
+
+  const syncBypassPeakEmpty = applySyncResult(
+    st,
+    {
+      fact_line: "高潮选空时同样补首顺位切口",
+      consumed_spark_ids: [],
+      expired_spark_ids: [],
+      improv_seed: "",
+      intensity: "peak",
+      scene_shifted: false,
+      next_stage_mode: "play_picks",
+      d0_pick_ids: [],
+      brief_for_brain: "",
+    },
+    4,
+    0,
+    5,
+    { d0PressureMode: "subtle", d0RespectClimaxBlank: false }
+  ).state;
+  assert.equal(syncBypassPeakEmpty.micro.nextD0Action, "pick");
+  assert.deepEqual(syncBypassPeakEmpty.micro.nextD0PickIds, ["SP_MAIN"]);
+
+  const syncCooldownPeakBypass = applySyncResult(
+    { ...st, micro: { ...st.micro, turnsSinceBrain: 1 } },
+    {
+      fact_line: "冷静期内高潮常规换盒请求被关闭让戏穿透",
+      consumed_spark_ids: [],
+      expired_spark_ids: [],
+      improv_seed: "",
+      intensity: "peak",
+      scene_shifted: false,
+      next_stage_mode: "replan_now",
+      d0_pick_ids: [],
+      brief_for_brain: "事件已落定",
+    },
+    4,
+    0,
+    5,
+    { d0PressureMode: "subtle", d0RespectClimaxBlank: false }
+  ).state;
+  assert.equal(syncCooldownPeakBypass.micro.nextD0Action, "pick");
+  assert.deepEqual(syncCooldownPeakBypass.micro.nextD0PickIds, ["SP_MAIN"]);
+
+  // Manual empty & replan silence MUST remain blank even when d0RespectClimaxBlank=false
+  const manualEmptyState = {
+    ...st,
+    micro: {
+      ...st.micro,
+      nextD0Action: "keep_blank" as const,
+      nextD0PickIds: [],
+      nextD0PickId: "",
+      nextD0Reason: "玩家手动清空下轮预推",
+      lastPartnerWakeDecision: "no" as const,
+    },
+  };
+  assert.equal(getKeepBlankState(manualEmptyState, { d0RespectClimaxBlank: false }).isManualKeepBlank, true);
+  assert.equal(getKeepBlankState(manualEmptyState, { d0RespectClimaxBlank: false }).isKeepBlank, true);
+  assert.deepEqual(
+    compileAdvisoryCompass(manualEmptyState, { d0PressureMode: "assertive", d0RespectClimaxBlank: false })
+      .selectedSparkIds,
+    []
+  );
+
+  const replanBlankState = {
+    ...st,
+    micro: {
+      ...st.micro,
+      nextD0Action: "keep_blank" as const,
+      nextD0PickIds: [],
+      nextD0PickId: "",
+      nextD0Reason: "准备换盒让戏",
+      lastPartnerWakeDecision: "urgent" as const,
+    },
+  };
+  assert.equal(getKeepBlankState(replanBlankState, { d0RespectClimaxBlank: false }).isReplanKeepBlank, true);
+  assert.equal(getKeepBlankState(replanBlankState, { d0RespectClimaxBlank: false }).isKeepBlank, true);
+  assert.deepEqual(
+    compileAdvisoryCompass(replanBlankState, { d0PressureMode: "assertive", d0RespectClimaxBlank: false })
+      .selectedSparkIds,
+    []
+  );
+
+  // 4) buildSyncPrompt physical gating (9 vs 11 fields + climax note)
+  const syncFixedPrompt = buildSyncPrompt(hCtx, st, {
+    d0PressureMode: "subtle",
+    d0RespectClimaxBlank: true,
+  });
+  assert.ok(!syncFixedPrompt.systemPrompt.includes("d0_pressure"));
+  assert.ok(!syncFixedPrompt.systemPrompt.includes("d0_pressure_reason"));
+  assert.ok(!syncFixedPrompt.systemPrompt.includes("已关闭「高潮/温存自动让戏」"));
+  assert.ok(!syncFixedPrompt.userPrompt.includes("【当前潮汐阶段】"));
+  assert.ok(syncFixedPrompt.userPrompt.includes("9 字段"));
+
+  const syncFixedNoClimaxPrompt = buildSyncPrompt(hCtx, st, {
+    d0PressureMode: "guided",
+    d0RespectClimaxBlank: false,
+  });
+  assert.ok(syncFixedNoClimaxPrompt.systemPrompt.includes("已关闭「高潮/温存自动让戏」"));
+  assert.ok(!syncFixedNoClimaxPrompt.systemPrompt.includes("d0_pressure"));
+  assert.ok(syncFixedNoClimaxPrompt.userPrompt.includes("9 字段"));
+
+  const syncAutoPrompt = buildSyncPrompt(hCtx, st, {
+    d0PressureMode: "auto",
+    d0RespectClimaxBlank: true,
+  });
+  assert.ok(syncAutoPrompt.systemPrompt.includes("d0_pressure"));
+  assert.ok(syncAutoPrompt.systemPrompt.includes("d0_pressure_reason"));
+  assert.ok(syncAutoPrompt.userPrompt.includes("【当前潮汐阶段】"));
+  assert.ok(syncAutoPrompt.userPrompt.includes("11 字段"));
+
+  // 5) applySyncResult auto d0_pressure + mergeBrainPayload reset + diagnostic markdown
+  const autoApplied = applySyncResult(
+    st,
+    {
+      fact_line: "玩家简短应声，局面需要外部主动抛球",
+      consumed_spark_ids: [],
+      expired_spark_ids: [],
+      improv_seed: "",
+      intensity: "friction",
+      scene_shifted: false,
+      next_stage_mode: "play_picks",
+      d0_pick_ids: ["SP_MAIN"],
+      brief_for_brain: "",
+      d0_pressure: "assertive",
+      d0_pressure_reason: "连续观望需主动破局",
+    },
+    5,
+    0,
+    5,
+    { d0PressureMode: "auto", d0RespectClimaxBlank: true }
+  ).state;
+  assert.equal(autoApplied.micro.lastD0Pressure, "assertive");
+  assert.equal(autoApplied.micro.lastD0PressureReason, "连续观望需主动破局");
+
+  const diagMd = buildDiagnosticReportMarkdown({
+    state: autoApplied,
+    apiSettings: {
+      ...defApi,
+      d0PressureMode: "auto",
+      d0RespectClimaxBlank: false,
+    },
+    lastD0Text: "",
+    charName: "沈知微",
+    userName: "玩家",
+  });
+  assert.ok(diagMd.includes("@D0 侵入度"));
+  assert.ok(diagMd.includes("assertive"));
+  assert.ok(diagMd.includes("连续观望需主动破局"));
+
+  const resetOnNonPlayPicks = applySyncResult(
+    autoApplied,
+    {
+      fact_line: "转入高潮静默",
+      consumed_spark_ids: [],
+      expired_spark_ids: [],
+      improv_seed: "",
+      intensity: "peak",
+      scene_shifted: false,
+      next_stage_mode: "climax_blank",
+      d0_pick_ids: [],
+      brief_for_brain: "",
+      d0_pressure: "assertive",
+      d0_pressure_reason: "不应保留",
+    },
+    6,
+    0,
+    5,
+    { d0PressureMode: "auto", d0RespectClimaxBlank: true }
+  ).state;
+  assert.equal(resetOnNonPlayPicks.micro.lastD0Pressure, "subtle");
+  assert.equal(resetOnNonPlayPicks.micro.lastD0PressureReason, "");
+
+  const resetOnFixedMode = applySyncResult(
+    autoApplied,
+    {
+      fact_line: "固定档下覆盖归零",
+      consumed_spark_ids: [],
+      expired_spark_ids: [],
+      improv_seed: "",
+      intensity: "friction",
+      scene_shifted: false,
+      next_stage_mode: "play_picks",
+      d0_pick_ids: ["SP_MAIN"],
+      brief_for_brain: "",
+      d0_pressure: "assertive",
+      d0_pressure_reason: "固定档忽略",
+    },
+    6,
+    0,
+    5,
+    { d0PressureMode: "guided", d0RespectClimaxBlank: true }
+  ).state;
+  assert.equal(resetOnFixedMode.micro.lastD0Pressure, "subtle");
+  assert.equal(resetOnFixedMode.micro.lastD0PressureReason, "");
+
+  const resetOnBrainMerge = mergeBrainPayload(
+    autoApplied,
+    { director_pitch: "新一盒开卷" },
+    7,
+    false
+  ).state;
+  assert.equal(resetOnBrainMerge.micro.lastD0Pressure, "subtle");
+  assert.equal(resetOnBrainMerge.micro.lastD0PressureReason, "");
+
+  // 6) Orchestrator live recompile, manual unpick on overridden climax, and Sync failure reset
+  const p2Chat: Array<Record<string, any>> = [
+    { is_user: false, mes: "雨夜茶馆灯火昏黄。", swipe_id: 0 },
+    { is_user: true, mes: "我推门入座。", swipe_id: 0 },
+    { is_user: false, mes: "沈知微递来一杯热茶。", swipe_id: 0 },
+  ];
+  let failSyncFetch = false;
+  const p2Orch = new NdeV5Orchestrator({
+    topWindow: {} as Window,
+    getSTContext: () => ({
+      chatId: "proposal2_orch_chat",
+      name1: "玩家",
+      name2: "沈知微",
+      characterId: 0,
+      characters: [{ name: "沈知微", description: "茶馆东家" }],
+      chat: p2Chat,
+      chatMetadata: {},
+    }),
+    fetchImpl: (async () => {
+      if (failSyncFetch) {
+        return new Response("upstream error", { status: 500 });
+      }
+      return new Response(
+        JSON.stringify({
+          choices: [{ message: { content: "{}" } }],
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } }
+      );
+    }) as typeof fetch,
+  });
+  p2Orch.apiSettings.brain.provider = "openai";
+  p2Orch.apiSettings.brain.apiKey = "sk-test";
+  p2Orch.apiSettings.brain.model = "gpt-brain";
+  p2Orch.apiSettings.sync.provider = "openai";
+  p2Orch.apiSettings.sync.apiKey = "sk-test";
+  p2Orch.apiSettings.sync.model = "gpt-sync";
+  p2Orch.loadStateFromChat();
+  p2Orch.state = applySyncResult(
+    mergeBrainPayload(
+      p2Orch.state,
+      {
+        director_pitch: "雨夜试探",
+        sparks: [
+          {
+            id: "SP_ORCH_1",
+            onstage_spark: "门环忽被叩响三下，湿冷夜风灌进大堂",
+            trigger_hint: "静场间隙",
+            urgency: "ready",
+          },
+        ],
+      },
+      2,
+      true
+    ).state,
+    {
+      fact_line: "高潮静默暂不递牌",
+      consumed_spark_ids: [],
+      expired_spark_ids: [],
+      improv_seed: "",
+      intensity: "peak",
+      scene_shifted: false,
+      next_stage_mode: "climax_blank",
+      d0_pick_ids: [],
+      brief_for_brain: "",
+    },
+    2,
+    0,
+    5,
+    { d0PressureMode: "subtle", d0RespectClimaxBlank: true }
+  ).state;
+  p2Orch.syncBridgeToTavern(false);
+  assert.ok(p2Orch.lastD0Text.includes(`mode="advisory_compass"`));
+  assert.ok(p2Orch.lastD0Text.includes("高潮、亲密温存、日常沉浸或换盒让戏窗口"));
+
+  // Updating pressure mode + turning off d0RespectClimaxBlank immediately recompiles @D0
+  p2Orch.updateApiSettings({
+    ...p2Orch.apiSettings,
+    d0PressureMode: "assertive",
+    d0RespectClimaxBlank: false,
+  });
+  assert.ok(p2Orch.lastD0Text.includes(`mode="director_push"`));
+  assert.ok(p2Orch.lastD0Text.includes("[核心推进"));
+
+  // Manual unpick during overridden Sync climax_blank settles to manual keep_blank (never resurrects fallback spark)
+  p2Orch.toggleManualPickSpark("SP_ORCH_1");
+  assert.equal(p2Orch.state.micro.nextD0Action, "keep_blank");
+  assert.equal(p2Orch.state.micro.nextD0Reason, "玩家手动清空下轮预推");
+  assert.ok(p2Orch.lastD0Text.includes("高潮、亲密温存、日常沉浸或换盒让戏窗口"));
+  assert.ok(!p2Orch.lastD0Text.includes("[核心推进"));
+
+  // Sync API degradation resets dynamic auto pressure fields
+  p2Orch.updateApiSettings({
+    ...p2Orch.apiSettings,
+    d0PressureMode: "auto",
+    d0RespectClimaxBlank: true,
+  });
+  p2Orch.state.micro.lastD0Pressure = "assertive";
+  p2Orch.state.micro.lastD0PressureReason = "上一轮旧理由";
+  p2Chat.push({ is_user: true, mes: "继续观望。", swipe_id: 0 });
+  p2Chat.push({ is_user: false, mes: "茶香渐散。", swipe_id: 0 });
+  failSyncFetch = true;
+  const okAfterFail = await p2Orch.runMicroSync(true);
+  assert.equal(okAfterFail, false);
+  assert.equal(p2Orch.state.micro.lastD0Pressure, "subtle");
+  assert.equal(p2Orch.state.micro.lastD0PressureReason, "");
+  p2Orch.destroy();
+});
+
+test("Proposal 2 Audit Fixes: climax_blank empty-box wakeup, auto peak pressure consistency, readyClock exclusion on climax override, and full-mode explicit directive soft-yield", () => {
+  const baseApi = createDefaultApiSettings();
+  let st = createDefaultState("p2_audit_fixes::1");
+  st.macro.initialized = true;
+  st.macro.arcWave = {
+    volumeNumber: 1,
+    volumeTitle: "雨夜暗涌",
+    dramaticQuestion: "谁会先亮出底牌",
+    tidalPhase: "peak",
+    readinessNotes: "",
+    nextHorizonHint: "",
+    nonSpoilerGuard: "保持克制试探",
+  };
+  st.macro.sparks = [
+    {
+      id: "SP_LAST",
+      sourceType: "seed",
+      sourceId: "S1",
+      urgency: "ready",
+      onstage_spark: "门外马蹄声骤停",
+      trigger_hint: "静场间隙",
+      shownCount: 1,
+      status: "available",
+      createdFloor: 2,
+    },
+  ];
+  st.macro.clocks = [
+    {
+      id: "CLK_LEGACY",
+      title: "旧倒计时",
+      progress: 3,
+      maxSteps: 3,
+      onstage_sign: "远方钟楼敲响三下子时梆子",
+      trigger_hint: "夜深时",
+      secret_consequence: "LEGACY_SECRET",
+      status: "ready",
+    },
+  ];
+  st.micro.turnsSinceBrain = 2;
+
+  // Fix 1a: d0RespectClimaxBlank=false + climax_blank + last plot spark just consumed -> MUST wake Brain (no deadlock)
+  const emptyClimax = applySyncResult(
+    st,
+    {
+      fact_line: "最后一张切口已演完，场面进入白热高潮",
+      consumed_spark_ids: ["SP_LAST"],
+      expired_spark_ids: [],
+      improv_seed: "",
+      intensity: "peak",
+      scene_shifted: false,
+      next_stage_mode: "climax_blank",
+      d0_pick_ids: [],
+      brief_for_brain: "",
+    },
+    6,
+    0,
+    5,
+    { d0PressureMode: "guided", d0RespectClimaxBlank: false }
+  ).state;
+  assert.equal(emptyClimax.micro.lastPartnerWakeDecision, "soft");
+  const wakeAfterEmptyClimax = evaluateBrainWakeup(
+    emptyClimax,
+    { ...baseApi, brainTriggerMode: "auto", d0RespectClimaxBlank: false },
+    6,
+    false
+  );
+  assert.equal(wakeAfterEmptyClimax.shouldWake, true);
+  assert.equal(wakeAfterEmptyClimax.kind, "brain_tick");
+
+  // Fix 1b: Existing Sync climax_blank (recorded while respect=true) is bypassed by evaluateBrainWakeup
+  // once user turns d0RespectClimaxBlank=false, whereas explicit manual keep_blank still holds!
+  const syncedWithRespect = applySyncResult(
+    st,
+    {
+      fact_line: "开启让戏时进入高潮静默并消耗最后一张卡",
+      consumed_spark_ids: ["SP_LAST"],
+      expired_spark_ids: [],
+      improv_seed: "",
+      intensity: "peak",
+      scene_shifted: false,
+      next_stage_mode: "climax_blank",
+      d0_pick_ids: [],
+      brief_for_brain: "",
+    },
+    6,
+    0,
+    5,
+    { d0PressureMode: "subtle", d0RespectClimaxBlank: true }
+  ).state;
+  assert.equal(syncedWithRespect.micro.nextD0Action, "keep_blank");
+  assert.equal(syncedWithRespect.micro.lastPartnerWakeDecision, "no");
+  assert.equal(
+    evaluateBrainWakeup(
+      syncedWithRespect,
+      { ...baseApi, brainTriggerMode: "auto", d0RespectClimaxBlank: true },
+      6,
+      false
+    ).shouldWake,
+    false
+  );
+  assert.equal(
+    evaluateBrainWakeup(
+      syncedWithRespect,
+      { ...baseApi, brainTriggerMode: "auto", d0RespectClimaxBlank: false },
+      6,
+      false
+    ).shouldWake,
+    true
+  );
+
+  const manualEmptyStillHolds = {
+    ...syncedWithRespect,
+    micro: {
+      ...syncedWithRespect.micro,
+      nextD0Action: "keep_blank" as const,
+      nextD0Reason: "玩家手动清空下轮预推",
+      lastPartnerWakeDecision: "no" as const,
+    },
+  };
+  assert.equal(
+    evaluateBrainWakeup(
+      manualEmptyStillHolds,
+      { ...baseApi, brainTriggerMode: "auto", d0RespectClimaxBlank: false },
+      6,
+      false
+    ).shouldWake,
+    false,
+    "Manual empty keep_blank must still hold Brain wakeup even when d0RespectClimaxBlank=false"
+  );
+
+  // Fix 2a: auto + peak + play_picks + assertive MUST stay assertive (never inverted to softer when respect=false)
+  const autoPeakPlay = applySyncResult(
+    st,
+    {
+      fact_line: "洪峰破局由NPC主动出招",
+      consumed_spark_ids: [],
+      expired_spark_ids: [],
+      improv_seed: "",
+      intensity: "peak",
+      scene_shifted: false,
+      next_stage_mode: "play_picks",
+      d0_pick_ids: ["SP_LAST"],
+      brief_for_brain: "",
+      d0_pressure: "assertive",
+      d0_pressure_reason: "洪峰破局由NPC主动出招",
+    },
+    6,
+    0,
+    5,
+    { d0PressureMode: "auto", d0RespectClimaxBlank: false }
+  ).state;
+  assert.equal(autoPeakPlay.micro.lastD0Pressure, "assertive");
+  assert.equal(autoPeakPlay.micro.lastD0PressureReason, "洪峰破局由NPC主动出招");
+
+  // Fix 2b: Forced downgrade on climax_blank override / cooldown peak fallback MUST overwrite conflicting aggressive reason
+  const forcedDowngradeClimax = applySyncResult(
+    st,
+    {
+      fact_line: "高潮穿透强制降档",
+      consumed_spark_ids: [],
+      expired_spark_ids: [],
+      improv_seed: "",
+      intensity: "peak",
+      scene_shifted: false,
+      next_stage_mode: "climax_blank",
+      d0_pick_ids: [],
+      brief_for_brain: "",
+      d0_pressure: "assertive",
+      d0_pressure_reason: "洪峰破局由NPC主动出招",
+    },
+    6,
+    0,
+    5,
+    { d0PressureMode: "auto", d0RespectClimaxBlank: false }
+  ).state;
+  assert.equal(forcedDowngradeClimax.micro.lastD0Pressure, "subtle");
+  assert.equal(forcedDowngradeClimax.micro.lastD0PressureReason, "高潮/温存期降档轻托");
+
+  // Fix 3: Mid-turn climax_blank override MUST NOT piggyback a legacy readyClock alongside the fallback spark
+  const climaxWithSpark = applySyncResult(
+    st,
+    {
+      fact_line: "开启让戏时保留卡并静默",
+      consumed_spark_ids: [],
+      expired_spark_ids: [],
+      improv_seed: "",
+      intensity: "peak",
+      scene_shifted: false,
+      next_stage_mode: "climax_blank",
+      d0_pick_ids: [],
+      brief_for_brain: "",
+    },
+    6,
+    0,
+    5,
+    { d0PressureMode: "subtle", d0RespectClimaxBlank: true }
+  ).state;
+  const overrideCompass = compileAdvisoryCompass(climaxWithSpark, {
+    d0PressureMode: "guided",
+    d0RespectClimaxBlank: false,
+  });
+  assert.deepEqual(overrideCompass.selectedSparkIds, ["SP_LAST"]);
+  assert.ok(!overrideCompass.d0Text.includes("远方钟楼敲响三下子时梆子"));
+  assert.ok(!overrideCompass.d0Text.includes("[外界已就绪"));
+
+  // Fix 4: Fixed guided & assertive modes soft-yield to subtle for the single turn when player gives explicit directive
+  const pickState = {
+    ...st,
+    micro: {
+      ...st.micro,
+      nextD0Action: "pick" as const,
+      nextD0PickIds: ["SP_LAST"],
+      nextD0PickId: "SP_LAST",
+    },
+  };
+  for (const fixedMode of ["guided", "assertive"] as const) {
+    const withNote = compileAdvisoryCompass(pickState, {
+      d0PressureMode: fixedMode,
+      hasExplicitDirectorNote: true,
+    });
+    assert.equal(withNote.effectivePressure, "subtle");
+    assert.ok(withNote.d0Text.includes(`mode="advisory_compass"`));
+    assert.ok(withNote.d0Text.includes("【⚡ 玩家本轮显式指令最高优先】"));
+    assert.ok(!withNote.d0Text.includes(`mode="director_push"`));
+    assert.ok(!withNote.d0Text.includes(`mode="active_direction"`));
+
+    const withoutNote = compileAdvisoryCompass(pickState, {
+      d0PressureMode: fixedMode,
+      hasExplicitDirectorNote: false,
+    });
+    assert.equal(withoutNote.effectivePressure, fixedMode);
+  }
+});
+
+
 
 
 

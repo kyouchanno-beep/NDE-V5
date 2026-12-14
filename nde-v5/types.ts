@@ -20,6 +20,10 @@ export type PartnerWakeSignal = "no" | "soft" | "urgent";
 
 export type D0ActionMode = "auto" | "keep_blank" | "pick";
 
+export type D0PressureLevel = "subtle" | "guided" | "assertive";
+
+export type D0PressureMode = D0PressureLevel | "auto";
+
 export type SparkEngagement = "load_bearing" | "neutral" | "cold";
 
 export type IsolationAxis = "spatial" | "timeline";
@@ -47,6 +51,10 @@ export interface ApiSettings {
   injectDepth?: 0 | 1 | 2;
   /** Prompt injection role (default "system", switchable to "user" for strict alternating proxies). */
   injectRole?: "system" | "user";
+  /** @D0 pressure level (fixed subtle/guided/assertive or dynamic auto decided by Sync). Default "subtle". */
+  d0PressureMode?: D0PressureMode;
+  /** Whether high-tension/warmth climax_blank mutes @D0 plot sparks across all 4 pressure modes. Default true. */
+  d0RespectClimaxBlank?: boolean;
   /** Optional comma-separated custom prose wrapper tag names (e.g. "story, content"). */
   customProseTags?: string;
   /** Optional comma-separated extra tag names to strip from prose (e.g. "statusbar, mem"). */
@@ -271,6 +279,10 @@ export interface MicroLedger {
   nextD0PickId: string;
   nextD0PickIds?: string[];
   nextD0Reason: string;
+  /** Latest dynamic @D0 pressure level chosen by Sync when d0PressureMode === "auto". */
+  lastD0Pressure?: D0PressureLevel;
+  /** Short UI/diagnostic-only reason for lastD0Pressure (never injected into @D0). */
+  lastD0PressureReason?: string;
   /** Deterministic render signature of active EJS worldbook controllers (pierces cooldown on stage/route switch). */
   lastControllerRenderSig?: string;
   /** Sorted active dynamic worldbook titles from the latest controller evaluation. */
@@ -531,6 +543,10 @@ export interface SyncCheckResult {
   brief_for_brain?: string;
   d0_pick_id?: string;
   d0_pick_ids?: string[];
+  /** Dynamic @D0 pressure level chosen by Sync when d0PressureMode === "auto". */
+  d0_pressure?: D0PressureLevel;
+  /** Concise reason for UI hover & diagnostic log only (never injected into @D0). */
+  d0_pressure_reason?: string;
 }
 
 export interface BrainUpdatePayload {

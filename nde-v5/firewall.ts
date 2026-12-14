@@ -1,5 +1,12 @@
 import { normalizeVolumeTitle } from "./state";
-import type { BridgePayload, NdeV5State, SparkItem, TidalPhase } from "./types";
+import type {
+  BridgePayload,
+  D0PressureLevel,
+  D0PressureMode,
+  NdeV5State,
+  SparkItem,
+  TidalPhase,
+} from "./types";
 
 const TIDAL_LABELS: Record<TidalPhase, string> = {
   seeding: "蓄水铺垫（忌突兀硬刷外部大危机；初遇期放慢立住人物脾性、处境规则与相处分寸，已有交集后则借日常共处沉淀默契与生活肌理，顺手最多轻落 1 枚细痕）",
@@ -8,10 +15,69 @@ const TIDAL_LABELS: Record<TidalPhase, string> = {
   aftermath: "退潮余波（大事或交锋刚落，切忌仓促抛新危机；放慢呼吸写透善后余温、互露软肋、沉淀新关系常态，让情绪与变化自然落定）",
 };
 
+export interface CompileCompassOptions {
+  hasExplicitDirectorNote?: boolean;
+  d0PressureMode?: D0PressureMode;
+  d0RespectClimaxBlank?: boolean;
+}
+
 export interface CompiledCompass {
   d0Text: string;
   selectedSparkIds: string[];
   stagedTraceId?: string | null;
+  effectivePressure: D0PressureLevel;
+}
+
+export function getKeepBlankState(
+  state: NdeV5State,
+  options: { d0RespectClimaxBlank?: boolean } = {}
+): {
+  isManualKeepBlank: boolean;
+  isReplanKeepBlank: boolean;
+  isClimaxBlank: boolean;
+  isKeepBlank: boolean;
+} {
+  const rawKeepBlank = state.micro.nextD0Action === "keep_blank";
+  const isManualKeepBlank =
+    rawKeepBlank && Boolean(state.micro.nextD0Reason?.includes("手动"));
+  const isReplanKeepBlank =
+    rawKeepBlank && state.micro.lastPartnerWakeDecision !== "no";
+  const isClimaxBlank =
+    rawKeepBlank && !isManualKeepBlank && !isReplanKeepBlank;
+  const respectClimaxBlank = options.d0RespectClimaxBlank !== false;
+  const isKeepBlank =
+    rawKeepBlank &&
+    (respectClimaxBlank || isManualKeepBlank || isReplanKeepBlank);
+  return {
+    isManualKeepBlank,
+    isReplanKeepBlank,
+    isClimaxBlank,
+    isKeepBlank,
+  };
+}
+
+export function resolveEffectiveD0Pressure(
+  state: NdeV5State,
+  options: CompileCompassOptions = {}
+): D0PressureLevel {
+  if (options.hasExplicitDirectorNote) {
+    return "subtle";
+  }
+  const mode: D0PressureMode = options.d0PressureMode || "subtle";
+  if (mode === "subtle" || mode === "guided" || mode === "assertive") {
+    return mode;
+  }
+  const { isClimaxBlank } = getKeepBlankState(state, options);
+  if (isClimaxBlank && options.d0RespectClimaxBlank === false) {
+    return "subtle";
+  }
+  if (
+    state.micro.lastD0Pressure === "guided" ||
+    state.micro.lastD0Pressure === "assertive"
+  ) {
+    return state.micro.lastD0Pressure;
+  }
+  return "subtle";
 }
 
 const NEGATIVE_SPOILER_BAN_RE =
@@ -70,8 +136,11 @@ export function selectDefaultFirstTurnSparks(state: NdeV5State): SparkItem[] {
 /**
  * Deterministic Zero-Leak @D0 Compiler (Firewall):
  * - Physically NEVER reads `backstageVault`, `latestBrainNotes`, `secret_truth`, or `secret_consequence`.
- * - Respects Partner's `KEEP_BLANK` routing (yields stage to foreground during climax or replan window).
+ * - Respects Partner's `KEEP_BLANK` routing (yields stage to foreground during climax or replan window,
+ *   unless user turned off `d0RespectClimaxBlank` on a Sync climax_blank turn).
  * - Respects Partner's verbatim `pick` IDs (and explicit manual stage-up) while skipping any `blockedLeak` spark.
+ * - Supports 3 @D0 pressure levels (`subtle` -> `advisory_compass`, `guided` -> `active_direction`, `assertive` -> `director_push`)
+ *   plus dynamic `auto` selection from Sync.
  * - Automatically mutes stale `onstageDirection` when Sync detects a time/location scene shift.
  * - Renders any picked `trace` card with intentionally low-gravity wording (NEVER "伏笔/埋线") so the prose
  *   model treats it as an unobtrusive background detail rather than putting a dramatic spotlight on it.
@@ -79,13 +148,20 @@ export function selectDefaultFirstTurnSparks(state: NdeV5State): SparkItem[] {
  */
 export function compileAdvisoryCompass(
   state: NdeV5State,
-  options: { hasExplicitDirectorNote?: boolean } = {}
+  options: CompileCompassOptions = {}
 ): CompiledCompass {
   if (!state.enabled || !state.macro.initialized) {
-    return { d0Text: "", selectedSparkIds: [], stagedTraceId: null };
+    return {
+      d0Text: "",
+      selectedSparkIds: [],
+      stagedTraceId: null,
+      effectivePressure: "subtle",
+    };
   }
 
-  const isKeepBlank = state.micro.nextD0Action === "keep_blank";
+  const { isClimaxBlank, isKeepBlank } = getKeepBlankState(state, options);
+  const effectivePressure = resolveEffectiveD0Pressure(state, options);
+  const protocolPressure: D0PressureLevel = isKeepBlank ? "subtle" : effectivePressure;
 
   const { arcWave, sparks, clocks, pacingNote, onstageDirection } = state.macro;
   const ecg = state.micro.tensionHistory || [];
@@ -116,7 +192,7 @@ export function compileAdvisoryCompass(
           selectedCards.push(found);
         }
       }
-    } else if ((state.micro.turnsSinceBrain || 0) === 0) {
+    } else if ((state.micro.turnsSinceBrain || 0) === 0 || isClimaxBlank) {
       selectedCards = selectDefaultFirstTurnSparks(state);
     }
   }
@@ -124,7 +200,10 @@ export function compileAdvisoryCompass(
   const selectedSparks = selectedCards.filter((s) => s.sourceType !== "trace");
   const selectedTraces = selectedCards.filter((s) => s.sourceType === "trace");
   const willRenderClock =
-    selectedSparks.length < 2 && state.micro.nextD0Action !== "pick" && readyClocks.length > 0;
+    selectedSparks.length < 2 &&
+    state.micro.nextD0Action !== "pick" &&
+    !isClimaxBlank &&
+    readyClocks.length > 0;
   const stagedTraceCard =
     !options.hasExplicitDirectorNote && selectedTraces.length > 0 ? selectedTraces[0] : null;
   const cleanTraceMotif = stagedTraceCard
@@ -138,12 +217,29 @@ export function compileAdvisoryCompass(
   ];
   const hasStageCues = selectedSparks.length > 0 || willRenderClock || Boolean(stagedTraceId);
 
+  const protocolMode =
+    protocolPressure === "assertive"
+      ? "director_push"
+      : protocolPressure === "guided"
+        ? "active_direction"
+        : "advisory_compass";
+
   const lines: string[] = [];
-  lines.push(`<director_guidance version="5.0" mode="advisory_compass">`);
+  lines.push(`<director_guidance version="5.0" mode="${protocolMode}">`);
   if (hasStageCues) {
-    lines.push(
-      `🧭【使用原则】以下为幕后场记提供的当轮行文风向参考（幕后便签与符号勿在正文回显）：玩家意图绝对优先；若玩家本轮输入正转向亲密互动、独处交心或自选日常，请直接跳过任何会打断气氛的外部事件或转场切口，100% 顺着玩家演；仅当下方切口本身就是贴合当下互动的情绪细节、表里分寸或自然延续时，单轮最多择一轻融（不契合或正处高潮兴头时，0条采用完全正常）。`
-    );
+    if (protocolPressure === "assertive") {
+      lines.push(
+        `🧭【使用原则】以下为幕后导演拍板的当轮核心事件推进（幕后便签与符号勿在正文回显）：仅增强世界运转与 NPC 主动性，严禁替玩家做决定、代写台词或剥夺操控权；除非玩家本轮直接反向掀桌或给出显式指令，请围绕下方核心切口在本轮正文实质落地该事件或让 NPC 主动出招破局，确保本轮产生清晰可见的局势或关系进展。`
+      );
+    } else if (protocolPressure === "guided") {
+      lines.push(
+        `🧭【使用原则】以下为幕后场记提供的当轮推进风向（幕后便签与符号勿在正文回显）：玩家意图与显式指令最高优先，绝不替玩家做决定或代写台词；只要不与玩家本轮明确走向冲突，请优先将下方推荐切口自然编织进本轮正文，借世界或 NPC 的合理动作推进至少一拍实质变化（若玩家本轮正转向亲密温存、深度交心或自选日常，可放轻力度顺势承接或跳过冲突类外事）。`
+      );
+    } else {
+      lines.push(
+        `🧭【使用原则】以下为幕后场记提供的当轮行文风向参考（幕后便签与符号勿在正文回显）：玩家意图绝对优先；若玩家本轮输入正转向亲密互动、独处交心或自选日常，请直接跳过任何会打断气氛的外部事件或转场切口，100% 顺着玩家演；仅当下方切口本身就是贴合当下互动的情绪细节、表里分寸或自然延续时，单轮最多择一轻融（不契合或正处高潮兴头时，0条采用完全正常）。`
+      );
+    }
   } else if (isKeepBlank) {
     lines.push(
       `🧭【使用原则】以下为幕后场记提供的当轮关系底线参考（幕后便签与符号勿在正文回显）：本轮正处高潮、亲密温存、日常沉浸或换盒让戏窗口，不投放额外剧情切口与宏观风向；请完全顺应玩家本轮输入与当下戏眼自然推进，仅守住下方关系与分寸底线。`
@@ -186,9 +282,21 @@ export function compileAdvisoryCompass(
 
   // 2. Advisory Sparks (onstage_spark verbatim + optional in-scene characterStance, ZERO backstage secrets)
   if (selectedSparks.length > 0 || willRenderClock) {
-    lines.push(`💡【台前当轮切口（勿打断玩家当下焦点）】`);
+    const sparkHeading =
+      protocolPressure === "assertive"
+        ? `💡【本轮核心事件与局势推进（实质落地·仅推世界与NPC主动性）】`
+        : protocolPressure === "guided"
+          ? `💡【本轮推荐落点（顺势编织·勿抢玩家主控权）】`
+          : `💡【台前当轮切口（勿打断玩家当下焦点）】`;
+    const sparkLabel =
+      protocolPressure === "assertive"
+        ? "核心推进"
+        : protocolPressure === "guided"
+          ? "推荐落点"
+          : "可选切口";
+    lines.push(sparkHeading);
     selectedSparks.forEach((sp, i) => {
-      const tag = `[可选切口 | 适用时机:${sp.trigger_hint}]`;
+      const tag = `[${sparkLabel} | 适用时机:${sp.trigger_hint}]`;
       const cleanSparkText = stripNegativeSpoilerBans(sp.onstage_spark);
       const cleanStance = stripNegativeSpoilerBans(sp.characterStance);
       const stancePart = cleanStance
@@ -205,7 +313,7 @@ export function compileAdvisoryCompass(
   }
 
   // 2b. Low-Gravity Background Detail (deliberately avoids "伏笔/埋线" wording in @D0 so the prose model
-  //     keeps it understated and never puts an unnatural spotlight on it)
+  //     keeps it understated and never puts an unnatural spotlight on it, regardless of pressure mode)
   if (stagedTraceCard && stagedTraceId) {
     lines.push(`🍃【低重力背景微痕（仅此一轮·点到即止）】`);
     lines.push(`  · [语境:${stagedTraceCard.trigger_hint}] ${cleanTraceMotif}`);
@@ -220,6 +328,7 @@ export function compileAdvisoryCompass(
     d0Text: lines.join("\n"),
     selectedSparkIds,
     stagedTraceId,
+    effectivePressure,
   };
 }
 

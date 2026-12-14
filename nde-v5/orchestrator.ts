@@ -1,6 +1,7 @@
 import {
   compileAdvisoryCompass,
   createScopedBridgePayload,
+  getKeepBlankState,
   selectDefaultFirstTurnSparks,
 } from "./firewall";
 import {
@@ -492,7 +493,9 @@ export class NdeV5Orchestrator {
     }
     const injectChanged =
       this.apiSettings.injectDepth !== next.injectDepth ||
-      this.apiSettings.injectRole !== next.injectRole;
+      this.apiSettings.injectRole !== next.injectRole ||
+      (this.apiSettings.d0PressureMode || "subtle") !== (next.d0PressureMode || "subtle") ||
+      (this.apiSettings.d0RespectClimaxBlank !== false) !== (next.d0RespectClimaxBlank !== false);
     const stamped: ApiSettings = {
       ...next,
       updatedAt: Date.now(),
@@ -1264,6 +1267,8 @@ export class NdeV5Orchestrator {
   ): void {
     const { d0Text, selectedSparkIds } = compileAdvisoryCompass(this.state, {
       hasExplicitDirectorNote,
+      d0PressureMode: this.apiSettings.d0PressureMode,
+      d0RespectClimaxBlank: this.apiSettings.d0RespectClimaxBlank,
     });
     this.lastD0Text = d0Text;
     this.lastShownSparkIds = selectedSparkIds;
@@ -1418,18 +1423,21 @@ export class NdeV5Orchestrator {
     );
     if (!spark) return;
     const micro = this.state.micro;
+    const keepBlankState = getKeepBlankState(this.state, {
+      d0RespectClimaxBlank: this.apiSettings.d0RespectClimaxBlank,
+    });
     const hasExplicitPicks =
       (Array.isArray(micro.nextD0PickIds) && micro.nextD0PickIds.length > 0) ||
       Boolean(micro.nextD0PickId);
-    const isAutoFirstTurn =
+    const isAutoFallback =
       !hasExplicitPicks &&
-      micro.nextD0Action !== "keep_blank" &&
-      (micro.turnsSinceBrain || 0) === 0;
+      !keepBlankState.isKeepBlank &&
+      ((micro.turnsSinceBrain || 0) === 0 || keepBlankState.isClimaxBlank);
     const curPicks = hasExplicitPicks
       ? Array.isArray(micro.nextD0PickIds) && micro.nextD0PickIds.length > 0
         ? [...micro.nextD0PickIds]
         : [micro.nextD0PickId]
-      : isAutoFirstTurn
+      : isAutoFallback
         ? selectDefaultFirstTurnSparks(this.state).map((s) => s.id)
         : [];
 
@@ -1440,8 +1448,8 @@ export class NdeV5Orchestrator {
       if (nextPicks.length > 0) {
         micro.nextD0Action = "pick";
         micro.nextD0Reason = "玩家手动下轮预推";
-      } else if ((micro.turnsSinceBrain || 0) === 0) {
-        // Turn-0 manual empty must settle to keep_blank so compileAdvisoryCompass doesn't resurrect default 2
+      } else if ((micro.turnsSinceBrain || 0) === 0 || keepBlankState.isClimaxBlank) {
+        // Turn-0 or overridden climax manual empty must settle to keep_blank so compileAdvisoryCompass doesn't resurrect default fallback
         micro.nextD0Action = "keep_blank";
         micro.nextD0Reason = "玩家手动清空下轮预推";
       } else {
@@ -2107,7 +2115,10 @@ export class NdeV5Orchestrator {
       this.statusBanner = "⚡ 正在快速核销本轮事实与火种…";
       this.emit();
 
-      ({ systemPrompt, userPrompt } = buildSyncPrompt(hCtx, promptState));
+      ({ systemPrompt, userPrompt } = buildSyncPrompt(hCtx, promptState, {
+        d0PressureMode: this.apiSettings.d0PressureMode,
+        d0RespectClimaxBlank: this.apiSettings.d0RespectClimaxBlank,
+      }));
       res = await callLlmApi({
         profile,
         systemPrompt,
@@ -2175,7 +2186,11 @@ export class NdeV5Orchestrator {
         res.parsedJson as SyncCheckResult,
         latest.floor,
         latest.swipeId,
-        this.apiSettings.brainCooldownTurns
+        this.apiSettings.brainCooldownTurns,
+        {
+          d0PressureMode: this.apiSettings.d0PressureMode,
+          d0RespectClimaxBlank: this.apiSettings.d0RespectClimaxBlank,
+        }
       );
       this.state = saveFloorCheckpoint(applied.state, latest.floor, latest.swipeId);
       const retiredNote =
@@ -2197,6 +2212,8 @@ export class NdeV5Orchestrator {
         this.state.micro.nextD0PickId = "";
         this.state.micro.nextD0Reason = "";
       }
+      this.state.micro.lastD0Pressure = "subtle";
+      this.state.micro.lastD0PressureReason = "";
       this.statusBanner = `⚠️ 核销降级（${res.error || "解析失败"}），不影响正文继续`;
     }
 

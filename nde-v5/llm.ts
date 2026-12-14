@@ -3,6 +3,7 @@ import type {
   ApiProfile,
   ApiSettings,
   BrainUpdatePayload,
+  D0PressureMode,
   IsolationAxis,
   ProxyTransportMode,
   SparkItem,
@@ -87,6 +88,17 @@ export function mergeApiSettings(raw: unknown, fallback: ApiSettings): ApiSettin
   const mergedDepth: 0 | 1 | 2 =
     parsed.injectDepth === 1 || parsed.injectDepth === 2 ? parsed.injectDepth : 0;
   const mergedRole: "system" | "user" = parsed.injectRole === "user" ? "user" : "system";
+  const mergedPressureMode: D0PressureMode =
+    parsed.d0PressureMode === "subtle" ||
+    parsed.d0PressureMode === "guided" ||
+    parsed.d0PressureMode === "assertive" ||
+    parsed.d0PressureMode === "auto"
+      ? parsed.d0PressureMode
+      : fallback.d0PressureMode || "subtle";
+  const mergedRespectClimaxBlank =
+    typeof parsed.d0RespectClimaxBlank === "boolean"
+      ? parsed.d0RespectClimaxBlank
+      : fallback.d0RespectClimaxBlank !== false;
   const mergedIgnoredWbs = Array.isArray(parsed.ignoredWorldbooks)
     ? Array.from(
         new Set(
@@ -114,6 +126,8 @@ export function mergeApiSettings(raw: unknown, fallback: ApiSettings): ApiSettin
     brainContextTokenBudget: mergedBudget,
     injectDepth: mergedDepth,
     injectRole: mergedRole,
+    d0PressureMode: mergedPressureMode,
+    d0RespectClimaxBlank: mergedRespectClimaxBlank,
     customProseTags: typeof parsed.customProseTags === "string" ? parsed.customProseTags : (fallback.customProseTags || ""),
     customStripTags: typeof parsed.customStripTags === "string" ? parsed.customStripTags : (fallback.customStripTags || ""),
     ignoredWorldbooks: mergedIgnoredWbs,

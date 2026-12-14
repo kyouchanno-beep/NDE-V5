@@ -1,4 +1,8 @@
-import { selectDefaultFirstTurnSparks } from "./firewall";
+import {
+  getKeepBlankState,
+  resolveEffectiveD0Pressure,
+  selectDefaultFirstTurnSparks,
+} from "./firewall";
 import { buildContextTokenBreakdown, formatCompactTokenCount, parseTagList } from "./harvester";
 import { parseCustomHeaders, previewResolvedEndpoint } from "./llm";
 import type { NdeV5Orchestrator } from "./orchestrator";
@@ -8,6 +12,8 @@ import type {
   ApiProvider,
   ApiSettings,
   BrainTriggerMode,
+  D0PressureLevel,
+  D0PressureMode,
   ProxyTransportMode,
   TensionLevel,
   TidalPhase,
@@ -45,6 +51,19 @@ const TENSION_LABEL: Record<TensionLevel, string> = {
   calm: "平缓",
   friction: "摩擦",
   peak: "高潮",
+};
+
+const D0_PRESSURE_MODE_LABEL: Record<D0PressureMode, string> = {
+  subtle: "轻柔暗示",
+  guided: "明确引导",
+  assertive: "强力推进",
+  auto: "自动调档",
+};
+
+const D0_PRESSURE_LEVEL_LABEL: Record<D0PressureLevel, string> = {
+  subtle: "轻柔",
+  guided: "引导",
+  assertive: "强推",
 };
 
 const THEME_META: Array<{
@@ -2413,6 +2432,64 @@ const NDE5_CSS = `
   color: var(--nde5-ink);
   font-weight: 500;
   box-shadow: 0 1px 2px rgba(0, 0, 0, 0.16);
+}
+.nde5-d0-ctrl-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 10px;
+  margin-bottom: 12px;
+  padding: 7px 10px;
+  border-radius: 9px;
+  border: 1px solid var(--nde5-hairline);
+  background: var(--nde5-subtle);
+}
+.nde5-d0-ctrl-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.nde5-d0-ctrl-badge {
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--nde5-accent);
+  background: var(--nde5-accent-soft);
+  padding: 2px 7px;
+  border-radius: 999px;
+  white-space: nowrap;
+}
+.nde5-d0-seg .nde5-seg-opt {
+  padding: 3px 8px;
+  font-size: 11.5px;
+}
+.nde5-d0-check-btn {
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  border: 1px solid var(--nde5-hairline);
+  border-radius: 7px;
+  background: transparent;
+  color: var(--nde5-muted);
+  padding: 4px 8px;
+  font-family: var(--nde5-font-sans);
+  font-size: 11.5px;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background 0.14s ease, color 0.14s ease, border-color 0.14s ease;
+}
+.nde5-d0-check-btn:hover {
+  background: var(--nde5-hover);
+  color: var(--nde5-ink);
+}
+.nde5-d0-check-btn.is-checked {
+  color: var(--nde5-ink);
+  border-color: var(--nde5-accent);
+}
+.nde5-d0-check-btn.is-checked .nde5-dir-box {
+  background: var(--nde5-accent);
+  border-color: var(--nde5-accent);
+  color: var(--nde5-accent-on);
 }
 .nde5-chan-track {
   display: inline-flex;
@@ -4831,21 +4908,45 @@ export class NdeV5PanelUI {
         : micro.nextD0PickId
           ? [micro.nextD0PickId]
           : [];
+    const cfg = this.orch.apiSettings;
+    const keepBlankState = getKeepBlankState(st, {
+      d0RespectClimaxBlank: cfg.d0RespectClimaxBlank,
+    });
+    const d0PressureMode: D0PressureMode = cfg.d0PressureMode || "subtle";
+    const respectClimaxBlank = cfg.d0RespectClimaxBlank !== false;
+    const effectivePressure: D0PressureLevel = resolveEffectiveD0Pressure(st, {
+      d0PressureMode,
+      d0RespectClimaxBlank: respectClimaxBlank,
+    });
+    const d0PressureReason = String(micro.lastD0PressureReason || "").trim();
+    const d0ModeBadgeText =
+      d0PressureMode === "auto"
+        ? `自动 → ${D0_PRESSURE_LEVEL_LABEL[effectivePressure]}`
+        : D0_PRESSURE_MODE_LABEL[d0PressureMode];
+    const d0PressureBadgeTitle =
+      d0PressureMode === "auto"
+        ? d0PressureReason || "自动模式：待场记按当前潮汐与僵局动态切档"
+        : `当前固定档位：${D0_PRESSURE_MODE_LABEL[d0PressureMode]}`;
+
     const d0RouteLabel =
-      micro.nextD0Action === "keep_blank"
+      keepBlankState.isKeepBlank
         ? "暂不递弹"
         : pickedList.length > 0
           ? `场记选弹 ${pickedList.join("、")}`
-          : (micro.turnsSinceBrain || 0) === 0
-            ? "首轮待选"
-            : "自动留白";
+          : keepBlankState.isClimaxBlank
+            ? "高潮续弹"
+            : (micro.turnsSinceBrain || 0) === 0
+              ? "首轮待选"
+              : "自动留白";
 
     const d0View = this.getD0ViewMode();
     const activeSparks = m.sparks.filter((s) => s.status === "available");
+    const isAutoFallback =
+      pickedList.length === 0 &&
+      !keepBlankState.isKeepBlank &&
+      ((micro.turnsSinceBrain || 0) === 0 || keepBlankState.isClimaxBlank);
     const autoFirstTurnIds = new Set(
-      pickedList.length === 0 && micro.nextD0Action !== "keep_blank" && (micro.turnsSinceBrain || 0) === 0
-        ? selectDefaultFirstTurnSparks(st).map((s) => s.id)
-        : []
+      isAutoFallback ? selectDefaultFirstTurnSparks(st).map((s) => s.id) : []
     );
 
     const readableD0Html = `
@@ -4866,7 +4967,7 @@ export class NdeV5PanelUI {
                 const isTrace = sp.sourceType === "trace";
                 const isPicked =
                   !sp.blockedLeak &&
-                  micro.nextD0Action !== "keep_blank" &&
+                  !keepBlankState.isKeepBlank &&
                   (pickedList.includes(sp.id) || autoFirstTurnIds.has(sp.id));
                 const pickDisabled = this.orch.busyKind === "brain" || this.orch.busyKind === "sync";
                 const statusTag = sp.blockedLeak
@@ -4960,6 +5061,32 @@ export class NdeV5PanelUI {
               <button type="button" class="nde5-seg-btn ${d0View === "readable" ? "nde5-seg-active" : ""}" data-d0-view="readable">可读视图</button>
               <button type="button" class="nde5-seg-btn ${d0View === "raw" ? "nde5-seg-active" : ""}" data-d0-view="raw">原始文本${this.orch.lastD0Text ? ` (${this.orch.lastD0Text.length})` : ""}</button>
             </div>
+          </div>
+          <div class="nde5-d0-ctrl-bar">
+            <div class="nde5-d0-ctrl-meta">
+              <span class="nde5-muted" style="font-size:11.5px;">侵入度</span>
+              <span class="nde5-d0-ctrl-badge" title="${escAttr(d0PressureBadgeTitle)}">${esc(d0ModeBadgeText)}</span>
+            </div>
+            <div class="nde5-seg-track nde5-d0-seg">
+              ${(["subtle", "guided", "assertive", "auto"] as const)
+                .map(
+                  (mode) =>
+                    `<button type="button" class="nde5-seg-opt ${d0PressureMode === mode ? "nde5-seg-opt-active" : ""}" data-pick-d0-pressure="${mode}">${
+                      mode === "subtle"
+                        ? "轻柔"
+                        : mode === "guided"
+                          ? "引导"
+                          : mode === "assertive"
+                            ? "强推"
+                            : "自动"
+                    }</button>`
+                )
+                .join("")}
+            </div>
+            <button type="button" role="checkbox" aria-checked="${respectClimaxBlank ? "true" : "false"}" class="nde5-d0-check-btn ${respectClimaxBlank ? "is-checked" : ""}" data-toggle-climax-blank="1" title="全 4 档通用：开启时，场记判定高潮或温存沉浸期间自动暂不递弹让位给角色互动；关闭时仅穿透场记高潮留白（保留手动清空与大盘重推静默）">
+              <span class="nde5-dir-box" aria-hidden="true">${respectClimaxBlank ? iconCheck(10) : ""}</span>
+              <span>高潮/温存让戏</span>
+            </button>
           </div>
           ${d0View === "readable" ? readableD0Html : rawD0Html}
         </section>
@@ -5272,6 +5399,9 @@ export class NdeV5PanelUI {
             .join("")
         : `<div class="nde5-muted">尚未捕捉到可回响的即兴新苗头。</div>`;
 
+    const boardKeepBlankState = getKeepBlankState(this.orch.state, {
+      d0RespectClimaxBlank: this.orch.apiSettings.d0RespectClimaxBlank,
+    });
     const boardPickedIds =
       Array.isArray(micro.nextD0PickIds) && micro.nextD0PickIds.length > 0
         ? micro.nextD0PickIds
@@ -5280,8 +5410,8 @@ export class NdeV5PanelUI {
           : [];
     const boardAutoFirstTurnIds = new Set(
       boardPickedIds.length === 0 &&
-        micro.nextD0Action !== "keep_blank" &&
-        (micro.turnsSinceBrain || 0) === 0
+        !boardKeepBlankState.isKeepBlank &&
+        ((micro.turnsSinceBrain || 0) === 0 || boardKeepBlankState.isClimaxBlank)
         ? selectDefaultFirstTurnSparks(this.orch.state).map((s) => s.id)
         : []
     );
@@ -5295,7 +5425,7 @@ export class NdeV5PanelUI {
               const isPicked =
                 sp.status === "available" &&
                 !sp.blockedLeak &&
-                micro.nextD0Action !== "keep_blank" &&
+                !boardKeepBlankState.isKeepBlank &&
                 (boardPickedIds.includes(sp.id) || boardAutoFirstTurnIds.has(sp.id));
               const pickDisabled = this.orch.busyKind === "brain" || this.orch.busyKind === "sync";
               if (isPicked) {
@@ -6020,6 +6150,38 @@ export class NdeV5PanelUI {
         <section class="nde5-pref-list nde5-pref-flush">
           <div class="nde5-pref-row">
             <div class="nde5-pref-meta">
+              <div class="nde5-pref-title">台前 @D0 侵入度</div>
+              <div class="nde5-pref-desc">轻柔（默认，兼容 V5.2.4 温和暗示）；引导（主推落点，不抢玩家方向盘）；强推（推动世界与 NPC 主动破局）；自动（由场记按潮汐与僵局动态切档）</div>
+            </div>
+            <div class="nde5-seg-track">
+              ${(["subtle", "guided", "assertive", "auto"] as const)
+                .map(
+                  (mode) =>
+                    `<button type="button" class="nde5-seg-opt ${(cfg.d0PressureMode || "subtle") === mode ? "nde5-seg-opt-active" : ""}" data-pick-d0-pressure="${mode}">${
+                      mode === "subtle"
+                        ? "轻柔"
+                        : mode === "guided"
+                          ? "引导"
+                          : mode === "assertive"
+                            ? "强推"
+                            : "自动"
+                    }</button>`
+                )
+                .join("")}
+            </div>
+          </div>
+          <div class="nde5-pref-row">
+            <div class="nde5-pref-meta">
+              <div class="nde5-pref-title">高潮 / 温存自动静默让戏</div>
+              <div class="nde5-pref-desc">全 4 档通用；开启时，情绪高潮或亲密温存期间自动暂不递弹让位给角色互动；关闭时仅穿透场记高潮留白（保留手动清空与大盘重推静默）</div>
+            </div>
+            <div class="nde5-seg-track">
+              <button type="button" class="nde5-seg-opt ${cfg.d0RespectClimaxBlank !== false ? "nde5-seg-opt-active" : ""}" data-pick-climax-blank="on">开启</button>
+              <button type="button" class="nde5-seg-opt ${cfg.d0RespectClimaxBlank === false ? "nde5-seg-opt-active" : ""}" data-pick-climax-blank="off">关闭</button>
+            </div>
+          </div>
+          <div class="nde5-pref-row">
+            <div class="nde5-pref-meta">
               <div class="nde5-pref-title">导演便签注入深度</div>
               <div class="nde5-pref-desc">默认 @D0 贴近最新回复；如与其它脚本冲突可调整至 @D1/@D2</div>
             </div>
@@ -6736,6 +6898,38 @@ export class NdeV5PanelUI {
         const injectDepth: 0 | 1 | 2 = d === 1 || d === 2 ? d : 0;
         this.readApiForm(panel);
         this.orch.updateApiSettings({ ...this.orch.apiSettings, injectDepth });
+      });
+    });
+
+    panel.querySelectorAll<HTMLButtonElement>("[data-pick-d0-pressure]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const raw = btn.getAttribute("data-pick-d0-pressure");
+        const d0PressureMode: D0PressureMode =
+          raw === "guided" || raw === "assertive" || raw === "auto" ? raw : "subtle";
+        if (panel.querySelector("#nde5-trigger-mode")) {
+          this.readApiForm(panel);
+        }
+        this.orch.updateApiSettings({ ...this.orch.apiSettings, d0PressureMode });
+      });
+    });
+
+    panel.querySelectorAll<HTMLButtonElement>("[data-toggle-climax-blank]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const curRespect = this.orch.apiSettings.d0RespectClimaxBlank !== false;
+        this.orch.updateApiSettings({
+          ...this.orch.apiSettings,
+          d0RespectClimaxBlank: !curRespect,
+        });
+      });
+    });
+
+    panel.querySelectorAll<HTMLButtonElement>("[data-pick-climax-blank]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const d0RespectClimaxBlank = btn.getAttribute("data-pick-climax-blank") !== "off";
+        if (panel.querySelector("#nde5-trigger-mode")) {
+          this.readApiForm(panel);
+        }
+        this.orch.updateApiSettings({ ...this.orch.apiSettings, d0RespectClimaxBlank });
       });
     });
 
