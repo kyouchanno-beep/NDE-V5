@@ -3,7 +3,7 @@ import {
   stripDormantVaultForWorldbookScan,
 } from "./harvester";
 import { SLOT_CAPS } from "./state";
-import type { HarvestedContext, NdeV5State } from "./types";
+import type { D0PressureMode, HarvestedContext, NdeV5State } from "./types";
 
 /**
  * Finalized Production Prompts (V5.2.3):
@@ -496,10 +496,19 @@ export function buildBrainTickPrompt(
  * - Receives full previous assistant raw prose + latest user input + latest assistant raw prose
  *   and enforces 4-floor landed trace cooldown + per-turn trace cooldown hints.
  */
-export function buildSyncPrompt(ctx: HarvestedContext, state: NdeV5State): {
+export function buildSyncPrompt(
+  ctx: HarvestedContext,
+  state: NdeV5State,
+  options: {
+    d0PressureMode?: D0PressureMode;
+    d0RespectClimaxBlank?: boolean;
+  } = {}
+): {
   systemPrompt: string;
   userPrompt: string;
 } {
+  const isAutoPressure = options.d0PressureMode === "auto";
+  const respectClimaxBlank = options.d0RespectClimaxBlank !== false;
   const latest = ctx.latestAssistantTurn;
   const assistantTurns = (ctx.recentTurns || []).filter((t) => t.role === "assistant");
   const prevAssistant =
@@ -543,9 +552,9 @@ export function buildSyncPrompt(ctx: HarvestedContext, state: NdeV5State): {
     .join("；");
 
   const systemPrompt = [
-    "你是故事总编剧的【副导演兼场记】。每轮正文结束后站在台侧巡场，手头拿着总编剧留下的一盒卡片（切口与微痕闲棋），只做 3 件事：① 记账与撕掉已演完/过时的卡；② 决定下一轮 @D0 路由（递哪几张卡 vs 静默留白让戏 vs 立即叫醒总编剧换盒）；③ 标注当轮张力与旧风向是否翻篇。",
+    `你是故事总编剧的【副导演兼场记】。每轮正文结束后站在台侧巡场，手头拿着总编剧留下的一盒卡片（切口与微痕闲棋），只做 ${isAutoPressure ? "4" : "3"} 件事：① 记账与撕掉已演完/过时的卡；② 决定下一轮 @D0 路由（递哪几张卡 vs 静默留白让戏 vs 立即叫醒总编剧换盒）；③ 标注当轮张力与旧风向是否翻篇${isAutoPressure ? "；④ 判断下一轮台前推力档位（d0_pressure）" : ""}。`,
     "",
-    "【3 项职责准则】",
+    `【${isAutoPressure ? "4" : "3"} 项职责准则】`,
     "1. 记账与核销（向后看刚结束的这一轮正文）：",
     "   - fact_line：35~45字内客观记下本轮不可逆的事实推进（兼顾物理行动与已落定的台面态度/筹码交割/关系防线位移，不脑补未写出的心理）。",
     "   - consumed_spark_ids：盒子里在本轮正文【已经演完落定阶段结果】的切口卡 ID，或本轮正文【已顺手落笔带过（哪怕半句话）】的 trace(微痕闲棋) 卡 ID（系统会将已核销的微痕卡自动归档进长线伏笔台账）。注意：若某张剧情切口卡在本轮只是刚抛出起手话头、双方还在半途拉扯尚未落定结果，切勿填入 consumed_spark_ids（让它留在盒子里，在下方 play_picks 里继续勾选递上台即可）。",
@@ -554,28 +563,53 @@ export function buildSyncPrompt(ctx: HarvestedContext, state: NdeV5State): {
     "2. 下一轮台前 @D0 路由与摇人（向前看下一轮，next_stage_mode 互斥四选一）：",
     "   - \"play_picks\"（正常递牌，不唤醒总编剧）：当下一轮适合自然承接推进，且盒子里至少有 1 张卡能无违和接上本轮收尾后的场面时（含半途未演完需继续推进的卡、契合结尾场面的候选卡，或处于温存/日常/交心时盒里恰有贴合当下互动的情绪拉扯/贴身细节/日常延续卡），选 \"play_picks\"，并在 d0_pick_ids 里【只挑 1 张最合拍的主剧情切口卡】（可按需额外搭配 1 张满足载体条件且未处 d0_cooldown 的 trace 微痕卡，单轮合计最多 2 张；切勿把多张剧情切口一股脑全塞进去）。",
     "   - \"climax_blank\"（高潮/沉浸静默，不唤醒总编剧）：仅在两种情况选此项（d0_pick_ids 填 []，盒子里的卡暂留不作废）：① 本轮正文正停在激烈决裂、核心摊牌或亲密高潮的白热化兴头上；② 正处在温存亲密、深度交心、独处余波或自然日常沉浸中，且盒内剩余卡片都是会打断眼前气氛的外部事件/转场切口（没有贴合当下互动的贴身/情绪细节卡）。",
+    ...(respectClimaxBlank
+      ? []
+      : [
+          "     （⚠️ 玩家当前已关闭「高潮/温存自动让戏」：只要盒内仍有可接卡，即使处于高潮或温存期也请改选 \"play_picks\" 并挑出最贴合当下气氛的 1 张卡，尽量少选 \"climax_blank\"。）",
+        ]),
     "   - \"replan_now\"（常规换盒，唤醒总编剧）：盒子里已无可用剧情切口卡，或本幕核心事件已自然落定需要换一盒新卡顺势续脉时选此项，d0_pick_ids 填 []，并在 brief_for_brain 用 1~2 句大白话汇报当前场面与换盒诉求。",
     "   - \"replan_urgent\"（紧急硬换盒，击穿冷静期立刻改道）：仅当玩家大跨度转场/掀桌/彻底改道导致盒内剩余切口卡【全部】与当前场面脱节，或对比上一轮与本轮正文发现连续两轮原地车轱辘话复读死循环时，才选 \"replan_urgent\"，d0_pick_ids 填 []，并在 brief_for_brain 说明脱节或死循环实况。",
     "3. 节拍器张力与旧风向开关：",
     "   - intensity：平缓日常/余波温存填 \"calm\"；言行试探/筹码推拉/暗流拉扯填 \"friction\"；正面决裂/底牌摊牌/亲密高潮填 \"peak\"。",
     "   - scene_shifted：当本轮时间段或主场景已明显翻篇，导致上方【当前无剧透风向】里描述的旧时间/旧地点已过时，填 true（@D0 将自动静音旧风向），否则 false。",
+    ...(isAutoPressure
+      ? [
+          "4. 下轮台前推力档位（d0_pressure 与 d0_pressure_reason；仅 next_stage_mode 为 \"play_picks\" 时按以下 4 维判断，其余模式填 \"subtle\"）：",
+          "   - 戏眼饱和度与玩家主动性（最高权重）：玩家与角色正处于高密度自主戏眼（激烈对峙、走心交谈、亲密温存、情绪消化或刚抛明确行动方案）降为 \"subtle\"；玩家连续简短观望、客套原地打转或刚落幕出现冷场真空，升为 \"guided\"（必要时 \"assertive\"）由世界主动抛球；",
+          "   - 节奏阶段与切口熟度：蓄水期(seeding)/退潮期(aftermath)偏 \"subtle\"；涨潮期(rising)或普通切口已温和递出 1~2 轮仍悬空可升 \"guided\"；洪峰(peak)破局或倒计时临门一拍可用 \"assertive\"（点起交锋后迅速降回 \"subtle\" 让戏）；",
+          "   - 题材基调：高压追逃、权谋暗战、悬疑倒计时基线偏 \"guided\"；慢热日常、治愈生活流基线偏 \"subtle\"；",
+          "   - 显式指令退让：只要本轮玩家输入含明确小纸条/导演指令，d0_pressure 强制填 \"subtle\"。d0_pressure_reason 写 15 字以内短理由（仅面板悬停与日志展示）。",
+        ]
+      : []),
     "",
     "仅输出严格合法 JSON（不要多余解释）：",
-    `{
-  "fact_line": "35~45字内客观本轮实绩",
-  "consumed_spark_ids": [],
-  "expired_spark_ids": [],
-  "improv_seed": "",
-  "intensity": "calm|friction|peak",
-  "scene_shifted": false,
-  "next_stage_mode": "play_picks|climax_blank|replan_now|replan_urgent",
-  "d0_pick_ids": [],
-  "brief_for_brain": "仅 next_stage_mode 为 replan_now 或 replan_urgent 时汇报 1~2 句台前实况，否则留空"
-}`,
+    [
+      "{",
+      `  "fact_line": "35~45字内客观本轮实绩",`,
+      `  "consumed_spark_ids": [],`,
+      `  "expired_spark_ids": [],`,
+      `  "improv_seed": "",`,
+      `  "intensity": "calm|friction|peak",`,
+      `  "scene_shifted": false,`,
+      `  "next_stage_mode": "play_picks|climax_blank|replan_now|replan_urgent",`,
+      `  "d0_pick_ids": [],`,
+      `  "brief_for_brain": "仅 next_stage_mode 为 replan_now 或 replan_urgent 时汇报 1~2 句台前实况，否则留空"${isAutoPressure ? "," : ""}`,
+      ...(isAutoPressure
+        ? [
+            `  "d0_pressure": "subtle|guided|assertive",`,
+            `  "d0_pressure_reason": "15字内短理由（仅面板与日志展示）"`,
+          ]
+        : []),
+      "}",
+    ].join("\n"),
   ].join("\n");
 
   const userPrompt = [
     `【当前无剧透风向】${state.macro.directorPitch || state.macro.onstageDirection || "尚未设定"}`,
+    isAutoPressure
+      ? `【当前潮汐阶段】${state.macro.arcWave.tidalPhase || "seeding"}`
+      : "",
     recentFactsBrief
       ? `【近几轮客观事实流水（仅作连续性参考，严禁重复核销旧事）】${recentFactsBrief}`
       : "",
@@ -587,7 +621,7 @@ export function buildSyncPrompt(ctx: HarvestedContext, state: NdeV5State): {
     latest?.summary ? `【本轮 <summary> 补充参考】\n${latest.summary}` : "",
     `\n【当前卡片盒（含剧情切口与微痕闲棋，无剧透）】`,
     JSON.stringify(activeSparks),
-    `\n请仅返回 9 字段严格 JSON：`,
+    `\n请仅返回 ${isAutoPressure ? "11" : "9"} 字段严格 JSON：`,
   ]
     .filter(Boolean)
     .join("\n");

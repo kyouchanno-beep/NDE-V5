@@ -1,6 +1,8 @@
 import type {
   ApiSettings,
   BrainUpdatePayload,
+  D0PressureLevel,
+  D0PressureMode,
   FloorCheckpoint,
   MacroBoard,
   MicroLedger,
@@ -61,6 +63,8 @@ export function createDefaultApiSettings(): ApiSettings {
     brainContextTokenBudget: 100_000,
     injectDepth: 0,
     injectRole: "system",
+    d0PressureMode: "subtle",
+    d0RespectClimaxBlank: true,
     customProseTags: "",
     customStripTags: "",
     ignoredWorldbooks: [],
@@ -183,6 +187,8 @@ export function createDefaultMicroLedger(): MicroLedger {
     nextD0PickId: "",
     nextD0PickIds: [],
     nextD0Reason: "",
+    lastD0Pressure: "subtle",
+    lastD0PressureReason: "",
     lastControllerRenderSig: "",
     lastControllerTitles: [],
     lastControllerSkeleton: "",
@@ -502,12 +508,22 @@ export function enforceSlotCaps(macro: MacroBoard): MacroBoard {
   return next;
 }
 
+const SPARK_URGENCY_WEIGHT: Record<SparkItem["urgency"], number> = {
+  ready: 3,
+  brewing: 2,
+  casual: 1,
+};
+
 export function applySyncResult(
   state: NdeV5State,
   sync: SyncCheckResult,
   floor: number,
   swipeId = 0,
-  cooldownTurns = 5
+  cooldownTurns = 5,
+  options: {
+    d0PressureMode?: D0PressureMode;
+    d0RespectClimaxBlank?: boolean;
+  } = {}
 ): { state: NdeV5State; retiredColdIds: string[] } {
   const next = clonePlain(state);
   const effectiveCooldown = Math.max(2, Math.min(20, Math.round(cooldownTurns || 5)));
@@ -704,9 +720,23 @@ export function applySyncResult(
     validPickIds.push(id);
   }
 
-  const remainingPlotSparks = next.macro.sparks.filter(
-    (sp) => sp.status === "available" && !sp.blockedLeak && sp.sourceType !== "trace"
-  );
+  const remainingPlotSparks = next.macro.sparks
+    .filter((sp) => sp.status === "available" && !sp.blockedLeak && sp.sourceType !== "trace")
+    .sort(
+      (a, b) =>
+        (SPARK_URGENCY_WEIGHT[b.urgency] || 2) - (SPARK_URGENCY_WEIGHT[a.urgency] || 2) ||
+        (a.shownCount || 0) - (b.shownCount || 0)
+    );
+  const pressureMode: D0PressureMode = options.d0PressureMode || "subtle";
+  const respectClimaxBlank = options.d0RespectClimaxBlank !== false;
+  const rawPressure = typeof sync.d0_pressure === "string" ? sync.d0_pressure.trim() : "";
+  const normalizedSyncPressure: D0PressureLevel =
+    rawPressure === "guided" || rawPressure === "assertive" ? rawPressure : "subtle";
+  const normalizedSyncPressureReason =
+    rawPressure === "subtle" || rawPressure === "guided" || rawPressure === "assertive"
+      ? String(sync.d0_pressure_reason || "").trim().slice(0, 40)
+      : "";
+
   const rawMode = typeof sync.next_stage_mode === "string" ? sync.next_stage_mode.trim() : "";
   const briefText = typeof sync.brief_for_brain === "string" ? sync.brief_for_brain.trim() : "";
   const isUrgentReplan =
@@ -741,13 +771,22 @@ export function applySyncResult(
   // When play_picks yields zero valid IDs (e.g. only a cooled-down trace or stale ID was chosen),
   // directly pick 1 eligible plot spark into `pick` mode instead of emitting a silent 0-card `auto` turn.
   if (stageMode === "play_picks" && validPickIds.length === 0) {
-    if (level === "peak") {
+    if (level === "peak" && respectClimaxBlank) {
       stageMode = "climax_blank";
     } else if (remainingPlotSparks.length > 0 && (suppressedTraceOnlyPick || !sync.scene_shifted)) {
       validPickIds.push(remainingPlotSparks[0].id);
     } else {
       stageMode = "replan_now";
     }
+  }
+
+  if (pressureMode === "auto") {
+    next.micro.lastD0Pressure = stageMode === "play_picks" ? normalizedSyncPressure : "subtle";
+    next.micro.lastD0PressureReason =
+      stageMode === "play_picks" ? normalizedSyncPressureReason : "";
+  } else {
+    next.micro.lastD0Pressure = "subtle";
+    next.micro.lastD0PressureReason = "";
   }
 
   if (stageMode === "replan_now") {
@@ -765,7 +804,7 @@ export function applySyncResult(
       remainingPlotSparks.length > 0;
 
     if (softHeldByCooldown) {
-      if (level === "peak") {
+      if (level === "peak" && respectClimaxBlank) {
         // Climax turn inside cooldown: yield the stage cleanly without dropping an interruptive spark
         next.micro.lastPartnerWakeDecision = "no";
         next.micro.lastPartnerWakeReason = "";
@@ -784,6 +823,11 @@ export function applySyncResult(
         next.micro.nextD0PickIds = [remainingPlotSparks[0].id];
         next.micro.nextD0PickId = remainingPlotSparks[0].id;
         next.micro.nextD0Action = "pick";
+        if (level === "peak" && pressureMode === "auto") {
+          next.micro.lastD0Pressure = "subtle";
+          next.micro.lastD0PressureReason =
+            next.micro.lastD0PressureReason || "高潮/温存期降档轻托";
+        }
       }
     } else {
       next.micro.lastPartnerWakeDecision = isUrgentReplan ? "urgent" : "soft";
@@ -800,13 +844,28 @@ export function applySyncResult(
       next.micro.nextD0Action = "keep_blank";
     }
   } else if (stageMode === "climax_blank") {
-    next.micro.lastPartnerWakeDecision = "no";
-    next.micro.lastPartnerWakeReason = "";
-    next.micro.pendingTopologyChange = false;
-    next.micro.topologyChangeReason = "";
-    next.micro.nextD0PickIds = [];
-    next.micro.nextD0PickId = "";
-    next.micro.nextD0Action = "keep_blank";
+    if (!respectClimaxBlank && remainingPlotSparks.length > 0) {
+      next.micro.lastPartnerWakeDecision = "no";
+      next.micro.lastPartnerWakeReason = "";
+      next.micro.pendingTopologyChange = false;
+      next.micro.topologyChangeReason = "";
+      next.micro.nextD0PickIds = [remainingPlotSparks[0].id];
+      next.micro.nextD0PickId = remainingPlotSparks[0].id;
+      next.micro.nextD0Action = "pick";
+      if (pressureMode === "auto") {
+        next.micro.lastD0Pressure = "subtle";
+        next.micro.lastD0PressureReason =
+          normalizedSyncPressureReason || "高潮/温存期降档轻托";
+      }
+    } else {
+      next.micro.lastPartnerWakeDecision = "no";
+      next.micro.lastPartnerWakeReason = "";
+      next.micro.pendingTopologyChange = false;
+      next.micro.topologyChangeReason = "";
+      next.micro.nextD0PickIds = [];
+      next.micro.nextD0PickId = "";
+      next.micro.nextD0Action = "keep_blank";
+    }
   } else {
     next.micro.lastPartnerWakeDecision = "no";
     next.micro.lastPartnerWakeReason = "";
@@ -815,6 +874,11 @@ export function applySyncResult(
     next.micro.nextD0PickIds = validPickIds.slice(0, 2);
     next.micro.nextD0PickId = next.micro.nextD0PickIds[0] || "";
     next.micro.nextD0Action = "pick";
+    if (level === "peak" && pressureMode === "auto" && !respectClimaxBlank) {
+      next.micro.lastD0Pressure = "subtle";
+      next.micro.lastD0PressureReason =
+        next.micro.lastD0PressureReason || "高潮/温存期降档轻托";
+    }
   }
   next.micro.nextD0Reason = "";
 
@@ -900,6 +964,8 @@ export function mergeBrainPayload(
   next.micro.nextD0PickId = "";
   next.micro.nextD0PickIds = [];
   next.micro.nextD0Reason = "";
+  next.micro.lastD0Pressure = "subtle";
+  next.micro.lastD0PressureReason = "";
 
   // NO-OP right respected cleanly
   if (payload.noop && !isInit) {
@@ -1968,6 +2034,7 @@ export function buildDiagnosticReportMarkdown(params: {
     `## 三、微观记账、搭档反馈与玩家钉板`,
     `- **最近核销楼层**: F${micro.lastSyncedFloor} | **距上次大脑推演**: ${micro.turnsSinceBrain} 轮${micro.inWorldTimeAnchor ? ` | **站内时间锚点**: ${micro.inWorldTimeAnchor}` : ""}`,
     `- **搭档唤醒判断**: \`${micro.lastPartnerWakeDecision || "no"}\`${micro.lastPartnerWakeReason ? `（${micro.lastPartnerWakeReason}）` : ""} | **下轮 @D0 路由**: \`${micro.nextD0Action || "auto"}\`${Array.isArray(micro.nextD0PickIds) && micro.nextD0PickIds.length > 0 ? ` (${micro.nextD0PickIds.join("、")})` : micro.nextD0PickId ? ` (${micro.nextD0PickId})` : ""}${micro.nextD0Reason ? ` — ${micro.nextD0Reason}` : ""}`,
+    `- **@D0 侵入度**: 模式=\`${apiSettings.d0PressureMode || "subtle"}\` | 高潮/温存自动让戏=${apiSettings.d0RespectClimaxBlank !== false ? "开启" : "关闭"}${(apiSettings.d0PressureMode || "subtle") === "auto" ? ` | 场记当前判定=\`${micro.lastD0Pressure || "subtle"}\`${micro.lastD0PressureReason ? `（${micro.lastD0PressureReason}）` : ""}` : ""}`,
     ...(micro.partnerFieldNote
       ? [`- **搭档递交简报${typeof micro.partnerFieldNoteFloor === "number" && micro.partnerFieldNoteFloor >= 0 ? ` (F${micro.partnerFieldNoteFloor})` : ""}**: ${micro.partnerFieldNote}`]
       : []),
