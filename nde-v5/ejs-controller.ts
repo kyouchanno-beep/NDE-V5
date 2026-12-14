@@ -1,5 +1,5 @@
 import type { WorldbookEntryLike } from "./types";
-import { isUnsafeBacktrackingRegex } from "./harvester";
+import { isUnsafeBacktrackingRegex, normalizeWorldbookKeys } from "./harvester";
 
 export interface HostEjsTemplateLike {
   prepareContext?: (
@@ -875,16 +875,12 @@ interface EvalTemplateOutcome {
 function extractEntryRawKeys(entry: WorldbookEntryLike): string[] {
   const candidates: unknown[] = [entry.keys, entry.key, entry.strategy?.keys];
   const out: string[] = [];
+  const seen = new Set<string>();
   for (const src of candidates) {
-    if (Array.isArray(src)) {
-      for (const item of src) {
-        const s = String(item || "").trim();
-        if (s) out.push(s);
-      }
-    } else if (typeof src === "string" && src.trim()) {
-      for (const part of src.split(/[,，]/)) {
-        const s = part.trim();
-        if (s) out.push(s);
+    for (const k of normalizeWorldbookKeys(src)) {
+      if (!seen.has(k)) {
+        seen.add(k);
+        out.push(k);
       }
     }
   }

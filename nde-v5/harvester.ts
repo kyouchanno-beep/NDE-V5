@@ -701,6 +701,42 @@ function matchesWorldbookKey(
   return kw.length >= minKeyLen && scanLower.includes(kw);
 }
 
+const WORLDBOOK_REGEX_LITERAL_RE = /^\/(.+)\/([gimsuy]*)$/;
+
+/**
+ * Normalizes worldbook keyword fields (array or delimited string).
+ * Preserves `/pattern/flags` regex literals intact, while splitting plain strings on
+ * English/Chinese commas and ideographic commas (`[,，、]`) so Chinese community cards
+ * that type full-width `，` inside SillyTavern's keyword input still trigger green-light lore.
+ */
+export function normalizeWorldbookKeys(rawKeys: unknown): string[] {
+  const rawList: string[] = Array.isArray(rawKeys)
+    ? rawKeys.map((k) => String(k || ""))
+    : typeof rawKeys === "string"
+      ? [rawKeys]
+      : [];
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const item of rawList) {
+    const trimmed = item.trim();
+    if (!trimmed) continue;
+    if (WORLDBOOK_REGEX_LITERAL_RE.test(trimmed)) {
+      if (!seen.has(trimmed)) {
+        seen.add(trimmed);
+        out.push(trimmed);
+      }
+      continue;
+    }
+    for (const part of trimmed.split(/[,，、]+/)) {
+      const piece = part.trim();
+      if (!piece || seen.has(piece)) continue;
+      seen.add(piece);
+      out.push(piece);
+    }
+  }
+  return out;
+}
+
 function buildCatalogPreview(content: string, title: string, maxLen = 90): string {
   if (maxLen < 8) return "";
   const compact = String(content || "")
@@ -843,14 +879,15 @@ function normalizeWorldbookEntries(entries: WorldbookEntryLike[]): NormalizedWor
     seenSig.add(sig);
 
     const isConstant = Boolean(e.constant || e.strategy?.type === "constant");
-    const rawKeys: string[] = Array.isArray(e.strategy?.keys)
-      ? e.strategy.keys
-      : Array.isArray(e.keys)
-        ? e.keys
-        : Array.isArray(e.key)
-          ? e.key
-          : [];
-    const keys = rawKeys.map((k) => String(k || "").trim()).filter(Boolean);
+    const rawKeySource =
+      Array.isArray(e.strategy?.keys) || typeof e.strategy?.keys === "string"
+        ? e.strategy?.keys
+        : Array.isArray(e.keys) || typeof e.keys === "string"
+          ? e.keys
+          : Array.isArray(e.key) || typeof e.key === "string"
+            ? e.key
+            : [];
+    const keys = normalizeWorldbookKeys(rawKeySource);
     const sourceRank =
       e.__ndeBookSource === "global"
         ? 2

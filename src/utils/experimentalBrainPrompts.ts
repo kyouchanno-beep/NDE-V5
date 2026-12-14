@@ -135,6 +135,7 @@ export function buildExperimentalVNext4BrainSystemPrompt({
     "- 世界与因果线（外轨，仅当作品含外部世界、群像、悬念、探索或对抗时按需启用）：把玩家暂时移出视野，屏幕外的角色和各方此刻按各自处境推进到哪一步——哪些会自然起变化，哪些原地照常运转？推演局势与阻力时，守住本作品已立下的规则、资源与生活常识，遇难题靠既有规则缝隙、资源限制或筹码置换另辟蹊径，不靠凭空巧合或角色突然变蠢。按需检视：各方内部掣肘、基于旧认知的误判分歧、大变化前的基层日常渗漏，以及硬碰之外的替代盘算（借信息差、临时搭伙或暂避），并记下可留后手的小人情或小物。",
     dualTrackLine,
     step2Tail,
+    "- 若下方附带 `<active_narrative_modules>`，按其中激活的基调与重点模块择最契合的一项顺势借力。",
   ].join("\n");
 
   const step3 = [
@@ -226,10 +227,6 @@ export function buildExperimentalVNext4InitPrompt(
     isRejected: Boolean(state.macro.pendingRejectedReplan) || (state.macro.rejectedDrafts || []).length > 0,
   });
 
-  const blankCardHint = !ctx.charCardBio
-    ? "（无角色卡设定：若正文或玩家钉板另有明确主角名，以正文/钉板为准，勿强套占位卡名）"
-    : "";
-
   const hasSplitWorldbook =
     ctx.staticWorldbookLore !== undefined || ctx.dynamicWorldbookLore !== undefined;
   const staticWbText = hasSplitWorldbook ? String(ctx.staticWorldbookLore || "").trim() : "";
@@ -237,6 +234,10 @@ export function buildExperimentalVNext4InitPrompt(
     ? String(ctx.dynamicWorldbookLore || "").trim()
     : String(ctx.activeWorldbookLore || "").trim();
   const hasAnyWb = Boolean(staticWbText || dynamicWbText);
+
+  const blankCardHint = !ctx.charCardBio && !hasAnyWb
+    ? "（无角色卡设定：若正文或玩家钉板另有明确主角名，以正文/钉板为准，勿强套占位卡名）"
+    : "";
 
   // Prefix-cache friendly ordering aligned with production V5.2.4 & engineering handbook Section 2.
   const userPrompt = [

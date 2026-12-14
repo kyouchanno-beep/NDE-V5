@@ -53,6 +53,7 @@ import {
   createDefaultState,
   createDefaultUiConfig,
   evaluateBrainWakeup,
+  formatNarrativeProfileSummary,
   incrementShownSparks,
   isCompatibleLegacyBindingKey,
   matchesBindingKeyOrLegacy,
@@ -60,7 +61,9 @@ import {
   reconcileLoadedChatState,
   recordApiUsage,
   recordRejectedDraft,
+  resolveEffectiveNarrativeProfile,
   rollbackToFloor,
+  sanitizeNarrativeProfile,
   saveFloorCheckpoint,
   selectBestLoadedStateCandidate,
   SLOT_CAPS,
@@ -73,6 +76,7 @@ import type {
   DebugRunRecord,
   DetectedWorldbookInfo,
   HarvestedContext,
+  NarrativeProfile,
   NdeV5State,
   SyncCheckResult,
   UiConfig,
@@ -1506,6 +1510,36 @@ export class NdeV5Orchestrator {
     return true;
   }
 
+  public getEffectiveNarrativeProfile(): { profile: NarrativeProfile; isChatOverride: boolean } {
+    return resolveEffectiveNarrativeProfile(this.state, this.apiSettings);
+  }
+
+  /**
+   * Updates per-chat L3 narrative tone & focus override (`null` clears override and falls back to global default).
+   * Explicitly user-triggered, so `allowDarkPressure: true` is permitted here.
+   */
+  public updateChatNarrativeProfile(
+    profile: NarrativeProfile | null,
+    triggerReplan = false
+  ): void {
+    this.ensureActiveChatSynced();
+    if (profile === null) {
+      this.state.narrativeProfileOverride = null;
+      const eff = this.getEffectiveNarrativeProfile();
+      this.statusBanner = `已恢复沿用全局叙事基调：${formatNarrativeProfileSummary(eff.profile)}`;
+    } else {
+      const clean = sanitizeNarrativeProfile(profile, { allowDarkPressure: true });
+      this.state.narrativeProfileOverride = clean;
+      this.statusBanner = `已更新本聊天叙事设定：${formatNarrativeProfileSummary(clean)}`;
+    }
+    this.persistState();
+    this.emit();
+    if (triggerReplan) {
+      const kind = this.state.macro.initialized ? "brain_tick" : "brain_init";
+      void this.runBrain(kind, true, "玩家切换叙事基调与重点加强模块，按新设定重编");
+    }
+  }
+
   public removeDirective(id: string): void {
     this.state.directives = this.state.directives.filter((d) => d.id !== id);
     this.persistState();
@@ -1925,10 +1959,15 @@ export class NdeV5Orchestrator {
 
       const resolvedWakeReason =
         wakeReason || (manual ? "玩家手动唤醒总编剧重编" : "");
+      const effectiveNarrative = this.getEffectiveNarrativeProfile().profile;
       ({ systemPrompt, userPrompt } =
         kind === "brain_init"
-          ? buildBrainInitPrompt(hCtx, this.state, wakeReason)
-          : buildBrainTickPrompt(hCtx, this.state, resolvedWakeReason));
+          ? buildBrainInitPrompt(hCtx, this.state, wakeReason, {
+              narrativeProfile: effectiveNarrative,
+            })
+          : buildBrainTickPrompt(hCtx, this.state, resolvedWakeReason, {
+              narrativeProfile: effectiveNarrative,
+            }));
 
       res = await callLlmApi({
         profile,
@@ -2289,6 +2328,7 @@ export class NdeV5Orchestrator {
       ({ systemPrompt, userPrompt } = buildSyncPrompt(hCtx, promptState, {
         d0PressureMode: this.apiSettings.d0PressureMode,
         d0RespectClimaxBlank: this.apiSettings.d0RespectClimaxBlank,
+        narrativeProfile: this.getEffectiveNarrativeProfile().profile,
       }));
       res = await callLlmApi({
         profile,
@@ -2456,7 +2496,9 @@ export class NdeV5Orchestrator {
       return;
     }
     const enabledDirectivesSnapshot = (this.state.directives || []).filter((d) => d.enabled);
-    const { systemPrompt, userPrompt } = buildWritersRoomPrompt(hCtx, this.state, clean);
+    const { systemPrompt, userPrompt } = buildWritersRoomPrompt(hCtx, this.state, clean, {
+      narrativeProfile: this.getEffectiveNarrativeProfile().profile,
+    });
     const profile = this.apiSettings.brain;
 
     const res = await callLlmApi({

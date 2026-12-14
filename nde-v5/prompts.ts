@@ -2,8 +2,82 @@ import {
   selectWritersRoomWorldbookFunnel,
   stripDormantVaultForWorldbookScan,
 } from "./harvester";
-import { SLOT_CAPS } from "./state";
-import type { D0PressureMode, HarvestedContext, NdeV5State } from "./types";
+import {
+  formatNarrativeProfileSummary,
+  hasActiveNarrativeModules,
+  resolveEffectiveNarrativeProfile,
+  sanitizeNarrativeProfile,
+  SLOT_CAPS,
+} from "./state";
+import type {
+  D0PressureMode,
+  HarvestedContext,
+  NarrativeFocusId,
+  NarrativeProfile,
+  NarrativeToneId,
+  NdeV5State,
+} from "./types";
+
+const NARRATIVE_TONE_PROMPTS: Record<Exclude<NarrativeToneId, "auto">, string> = {
+  light_humor:
+    "【基调：轻松幽默】把笑点根植在人物本色、认知错位、境遇反差与生活烟火里，拒绝强行玩梗或把角色降智成丑角；日常摩擦、小误会与尴尬僵局优先留出体面又好笑的泄压台阶，让轻松调剂与真实情意并存。",
+  slow_healing:
+    "【基调：慢热治愈】放慢推进流速，把重心放在生活共建、细微照应与情绪自然消化上；遇分歧或旧伤不靠猛药或强塞外部危机逼和，优先借共同做一件具体小事、平实陪伴与时间沉淀慢慢松动防线。",
+  grounded_deep:
+    "【基调：写实深沉】每个重要选择都带可见的现实代价与成年人两难，拒绝廉价说教、强行完美大团圆或反派无脑发癫；留出冷峻余震与克制悲悯，让角色在利益、责任与本心的夹缝里做出合乎处境的真实取舍。",
+  dark_pressure:
+    "【基调：暗黑高压】可承接多角背德、强控博弈或暗黑写实张力，但严禁拍成无脑发癫虐主或说教洗白：① 借缺席第三者的日常物件/来电间接施压，或让临界温存因一件旧痕突然冻僵未遂；② 执念越界与关系滑坡须由处境落差、权力失衡或道德挟持一步步铺平；③ 同步写出支配/越界方的心虚破绽与“强迫换来的无灵魂顺从”背后的空虚反噬，以人物逃不掉的心理循环无说教落刀。",
+};
+
+const NARRATIVE_FOCUS_PROMPTS: Record<NarrativeFocusId, string> = {
+  intimacy:
+    "【加强：暧昧与亲密推进】严禁写完美霸总或一键发糖：① 写出 NPC 的不对称克制与动情反羞（低门槛敢近身，唯独触及真心的最后半寸退缩，或真交心后反被一句贴己话弄红耳尖）；② 僵局或仪式感太重时，允许用无伤大雅的小出糗、胡闹扮演中途突然破戏漏一句真心，或先开“限时发泄坏情绪”的排毒阀再慢节奏重置；③ 主被动拉扯里用顺从喊停即刻撤手的“一收一放”与上位者的心软生涩破绽勾出余韵。",
+  social_depth:
+    "【加强：人物关系与组织人情】组织与群像不搞忠奸二分：① 写出上下级与同僚的现实算盘——高层遇急报先疑心流程怕担责、基层报喜不报忧、逆风算投入产出止损；② 熟稔世故的 NPC 把善意、拒绝与劝和包在体面外壳里（顺坡借口送人情、架高格局台阶翻篇、位阶悬殊后坦然受礼并给实惠）；③ 信任裂痕与集体内耗不靠发誓失忆一键翻篇，须靠共担实质代价、交出命脉筹码或日常人情桥梁慢修。",
+  scheme_tactics:
+    "【加强：权谋交锋与硬核智斗】严禁降智嘴炮或凭空开挂：① 势力与谈判本质是校准筹码水位——赢家同样算止损账（留一线换对手主动割肉、成交后故意装吃亏防反悔），多余下马威被接住会变“沉没理亏”，动员利己群体靠算收益与断退路而非热血口号；② 高阶对手设局会把陷阱织在“聪明人做出谨慎反应后的落点”；③ 弱势方破局靠反利用对手规则约束、制造两强僵局成关键摇摆票、或强塞烫手筹码绑定中立者。",
+  mystery_loop:
+    "【加强：悬疑回环与线索拆解】中长篇张力优先借既有线索做“不推翻硬事实的二次重释”：① 当玩家重返旧地或重遇相似困境时，用同境对照验出角色成长或立场变化；② 让前期不起眼的重复意象随防线变化逐次改写语义，或借补全另一方视角与时间线差翻转旧事解读。硬护栏：禁止为反转而反转，严禁吃书推翻已演出硬事实，仅当玩家路径自然触及旧线索时顺势翻盘，绝不暗中拉轨。",
+};
+
+export function formatActiveNarrativeModulesSection(
+  profile: NarrativeProfile | null | undefined
+): string {
+  const safe = sanitizeNarrativeProfile(profile, { allowDarkPressure: true });
+  if (!hasActiveNarrativeModules(safe)) return "";
+  const lines: string[] = [
+    "<active_narrative_modules>",
+    "（用户主动激活的叙事基调与重点加强模块：单轮推演仅择最贴合当下盘面的 1 项借力，严禁逐条打卡塞满；所有推演严格作用于 NPC 与世界侧，绝不替玩家定心境或违背既有硬事实）",
+  ];
+  if (safe.tone !== "auto") {
+    lines.push(NARRATIVE_TONE_PROMPTS[safe.tone]);
+  }
+  for (const focus of safe.focuses) {
+    lines.push(NARRATIVE_FOCUS_PROMPTS[focus]);
+  }
+  if (safe.customNote) {
+    lines.push(`【玩家自定义风味附注】${safe.customNote}`);
+  }
+  lines.push("</active_narrative_modules>");
+  return `\n${lines.join("\n")}`;
+}
+
+function formatSyncToneHint(profile: NarrativeProfile | null | undefined): string {
+  const safe = sanitizeNarrativeProfile(profile, { allowDarkPressure: true });
+  if (!hasActiveNarrativeModules(safe)) return "";
+  const summary = formatNarrativeProfileSummary(safe);
+  if (safe.tone === "light_humor" || safe.tone === "slow_healing") {
+    return `【当前故事基调提示】${summary}（无冷场真空时推力基线自然偏 subtle，给足轻松/慢热呼吸感）`;
+  }
+  if (
+    safe.tone === "dark_pressure" ||
+    safe.focuses.includes("scheme_tactics") ||
+    safe.focuses.includes("mystery_loop")
+  ) {
+    return `【当前故事基调提示】${summary}（常规推进与冷场博弈期可适当偏 guided，但高密度自主戏眼与亲密温存仍须退让）`;
+  }
+  return `【当前故事基调提示】${summary}（按现场戏势自然调档）`;
+}
 
 /**
  * Finalized Production Prompts (V5.2.3):
@@ -133,6 +207,7 @@ function buildBrainSystemPrompt(opts: { isInit: boolean; isRejected: boolean }):
     "- 世界与因果线（外轨，仅当作品含外部世界、群像、悬念、探索或对抗时按需启用）：把玩家暂时移出视野，屏幕外的角色和各方此刻按各自处境推进到哪一步——哪些会自然起变化，哪些原地照常运转？推演局势与阻力时，守住本作品已立下的规则、资源与生活常识，遇难题靠既有规则缝隙、资源限制或筹码置换另辟蹊径，不靠凭空巧合或角色突然变蠢。按需检视：各方内部掣肘、基于旧认知的误判分歧、大变化前的基层日常渗漏，以及硬碰之外的替代盘算（借信息差、临时搭伙或暂避），并记下可留后手的小人情或小物。",
     dualTrackLine,
     step2Tail,
+    "- 若下方附带 `<active_narrative_modules>`，按其中激活的基调与重点模块择最契合的一项顺势借力。",
   ].join("\n");
 
   const step3 = [
@@ -203,11 +278,16 @@ function buildBrainSystemPrompt(opts: { isInit: boolean; isRejected: boolean }):
 export function buildBrainInitPrompt(
   ctx: HarvestedContext,
   state: NdeV5State,
-  wakeReason = ""
+  wakeReason = "",
+  options?: { narrativeProfile?: NarrativeProfile }
 ): {
   systemPrompt: string;
   userPrompt: string;
 } {
+  const effectiveNarrativeProfile =
+    options?.narrativeProfile ?? resolveEffectiveNarrativeProfile(state, null).profile;
+  const narrativeModulesSection = formatActiveNarrativeModulesSection(effectiveNarrativeProfile);
+
   const directivesText = state.directives
     .filter((d) => d.enabled)
     .map((d, i) => `${i + 1}. ${d.text}`)
@@ -233,10 +313,6 @@ export function buildBrainInitPrompt(
     .map((t) => `[F${t.floor} ${t.role}] ${t.summary ? `摘要:${t.summary}\n` : ""}${t.proseExcerpt}`)
     .join("\n\n");
 
-  const blankCardHint = !ctx.charCardBio
-    ? "（无角色卡设定：若正文或玩家钉板另有明确主角名，以正文/钉板为准，勿强套占位卡名）"
-    : "";
-
   const hasSplitWorldbook =
     ctx.staticWorldbookLore !== undefined || ctx.dynamicWorldbookLore !== undefined;
   const staticWbText = hasSplitWorldbook ? String(ctx.staticWorldbookLore || "").trim() : "";
@@ -245,10 +321,14 @@ export function buildBrainInitPrompt(
     : String(ctx.activeWorldbookLore || "").trim();
   const hasAnyWb = Boolean(staticWbText || dynamicWbText);
 
+  const blankCardHint = !ctx.charCardBio && !hasAnyWb
+    ? "（无角色卡设定：若正文或玩家钉板另有明确主角名，以正文/钉板为准，勿强套占位卡名）"
+    : "";
+
   // Prefix-cache friendly ordering:
   // 1) Pure static prefix (char card + static blue-light worldbook with FIXED header, never dynamic controller titles)
   // 2) Slow append-only layer (external chronicle + early history)
-  // 3) Periodic / volatile layer (directives / rejected / dynamic green-light+EJS worldbook + catalog / MVU / recent prose)
+  // 3) Periodic / volatile layer (narrative modules / directives / rejected / dynamic green-light+EJS worldbook + catalog / MVU / recent prose)
   const userPrompt = [
     `【主角/角色名】${ctx.charName} | 【玩家名】${ctx.userName}${blankCardHint}`,
     ctx.charCardBio ? `\n${ctx.charCardBio}` : "",
@@ -260,6 +340,7 @@ export function buildBrainInitPrompt(
     formatExternalMemoryChronicleSection(ctx),
     historyText ? `\n【早年剧情编年史（历史摘要）】\n${historyText}` : "",
     wakeReason.trim() ? `\n【📡 本次编排触发说明】${wakeReason.trim()}` : "",
+    narrativeModulesSection,
     directivesText ? `\n【📌 玩家场外愿望与红线钉板（方向罗盘与护栏，非即时点菜）】\n${directivesText}` : "",
     rejectedText ? `\n【⚠️ 废案禁区（玩家已打回，严禁换汤不换药复刻）】\n${rejectedText}` : "",
     dynamicWbText
@@ -282,11 +363,15 @@ export function buildBrainInitPrompt(
 export function buildBrainTickPrompt(
   ctx: HarvestedContext,
   state: NdeV5State,
-  wakeReason = ""
+  wakeReason = "",
+  options?: { narrativeProfile?: NarrativeProfile }
 ): {
   systemPrompt: string;
   userPrompt: string;
 } {
+  const effectiveNarrativeProfile =
+    options?.narrativeProfile ?? resolveEffectiveNarrativeProfile(state, null).profile;
+  const narrativeModulesSection = formatActiveNarrativeModulesSection(effectiveNarrativeProfile);
   const directivesText = state.directives
     .filter((d) => d.enabled)
     .map((d, i) => `${i + 1}. ${d.text}`)
@@ -460,7 +545,7 @@ export function buildBrainTickPrompt(
   // Prefix-cache friendly ordering:
   // 1) Pure static prefix: charCardBio + constant blue-light worldbook (fixed title, NO volatile controllerActiveTitles)
   // 2) Slow append-only layer: external chronicle + early history + cold milestones
-  // 3) Periodic change layer: floor header / metronome / rejected / directives / prior backstage vault
+  // 3) Periodic change layer: rejected / narrative modules / directives / floor header / metronome / prior backstage vault
   // 4) High-volatility per-tick layer: dynamic green-light & EJS worldbook (with controllerActiveTitles) + catalog / MVU / ledger / handoff / recent prose
   const userPrompt = [
     ctx.charCardBio ? ctx.charCardBio : "",
@@ -473,6 +558,7 @@ export function buildBrainTickPrompt(
       ? `\n【冷层永久锚点碑】\n${state.macro.coldMilestones.map((m) => `[V${m.volume}·F${m.floor}] ${m.inscription}`).join("\n")}`
       : "",
     rejectedText ? `\n【⚠️ 废案禁区（玩家已打回，严禁复刻）】\n${rejectedText}` : "",
+    narrativeModulesSection,
     directivesText ? `\n【📌 玩家场外愿望与红线钉板（方向罗盘与护栏，非即时点菜）】\n${directivesText}` : "",
     `\n【当前楼层】F${ctx.lastFloor} | 【当前卷】第${state.macro.arcWave.volumeNumber}卷「${state.macro.arcWave.volumeTitle}」`,
     metronomeLine,
@@ -508,6 +594,7 @@ export function buildSyncPrompt(
   options: {
     d0PressureMode?: D0PressureMode;
     d0RespectClimaxBlank?: boolean;
+    narrativeProfile?: NarrativeProfile;
   } = {}
 ): {
   systemPrompt: string;
@@ -515,6 +602,9 @@ export function buildSyncPrompt(
 } {
   const isAutoPressure = options.d0PressureMode === "auto";
   const respectClimaxBlank = options.d0RespectClimaxBlank !== false;
+  const effectiveNarrativeProfile =
+    options.narrativeProfile ?? resolveEffectiveNarrativeProfile(state, null).profile;
+  const syncToneHint = isAutoPressure ? formatSyncToneHint(effectiveNarrativeProfile) : "";
   const latest = ctx.latestAssistantTurn;
   const assistantTurns = (ctx.recentTurns || []).filter((t) => t.role === "assistant");
   const prevAssistant =
@@ -616,6 +706,7 @@ export function buildSyncPrompt(
     isAutoPressure
       ? `【当前潮汐阶段】${state.macro.arcWave.tidalPhase || "seeding"}`
       : "",
+    syncToneHint,
     recentFactsBrief
       ? `【近几轮客观事实流水（仅作连续性参考，严禁重复核销旧事）】${recentFactsBrief}`
       : "",
@@ -625,7 +716,7 @@ export function buildSyncPrompt(
     `【本轮玩家输入】${ctx.latestUserText.slice(0, 3000) || "无"}`,
     `【本轮正文原文】\n${latest?.proseExcerpt || "无"}`,
     latest?.summary ? `【本轮 <summary> 补充参考】\n${latest.summary}` : "",
-    `\n【当前卡片盒（含剧情切口与微痕闲棋，无剧透）】`,
+    `\n【当前卡片盒（含台前切口与微痕闲棋，无剧透）】`,
     JSON.stringify(activeSparks),
     `\n请仅返回 ${isAutoPressure ? "11" : "9"} 字段严格 JSON：`,
   ]
@@ -638,8 +729,15 @@ export function buildSyncPrompt(
 export function buildWritersRoomPrompt(
   ctx: HarvestedContext,
   state: NdeV5State,
-  userQuestion: string
+  userQuestion: string,
+  options?: { narrativeProfile?: NarrativeProfile }
 ): { systemPrompt: string; userPrompt: string } {
+  const effectiveNarrativeProfile =
+    options?.narrativeProfile ?? resolveEffectiveNarrativeProfile(state, null).profile;
+  const wrNarrativeLine = hasActiveNarrativeModules(effectiveNarrativeProfile)
+    ? `【当前激活的叙事基调与重点加强 (L3)】${formatNarrativeProfileSummary(effectiveNarrativeProfile)}${effectiveNarrativeProfile.customNote ? `｜自定义附注：${effectiveNarrativeProfile.customNote}` : ""}`
+    : "";
+
   const systemPrompt = [
     "你是《NDE V5 动态故事生态引擎》的幕后总编剧，正在「编剧圆桌」里和玩家直接交流剧情构思。",
     "用同行聊天般自然、直白、切中戏理的口吻回答；结合角色卡、世界书设定、生态板与最近真实正文给出 1~2 个真正有意思且不 OOC 的具体思路——出点子时优先靠既有规则与资源限制、具体行动、角色固有的性格毛边或信息差破局，少用廉价安慰开导或天降巧合糊弄过去。",
@@ -757,6 +855,7 @@ export function buildWritersRoomPrompt(
     wbFunnel.catalogText
       ? `【世界书其余未展开词条目录（含角色/聊天书简短预览，共 ${wbFunnel.catalogCount} 条，点名即可展开全文）】\n${wbFunnel.catalogText}`
       : "",
+    wrNarrativeLine,
     directivesText ? `【📌 玩家场外愿望与红线钉板】\n${directivesText}` : "",
     state.macro.directorPitch ? `【导演便签】${state.macro.directorPitch}` : "",
     state.macro.onstageDirection ? `【当期场域气压】${state.macro.onstageDirection}` : "",

@@ -1,4 +1,4 @@
-import { normalizeVolumeTitle } from "./state";
+import { normalizeVolumeTitle, sanitizeNarrativeProfile } from "./state";
 import type {
   ApiProfile,
   ApiSettings,
@@ -103,6 +103,10 @@ export function mergeApiSettings(raw: unknown, fallback: ApiSettings): ApiSettin
     typeof parsed.d0WorldbookScan === "boolean"
       ? parsed.d0WorldbookScan
       : fallback.d0WorldbookScan !== false;
+  const mergedDefaultNarrativeProfile = sanitizeNarrativeProfile(
+    parsed.defaultNarrativeProfile ?? fallback.defaultNarrativeProfile,
+    { allowDarkPressure: true }
+  );
   const mergedIgnoredWbs = Array.isArray(parsed.ignoredWorldbooks)
     ? Array.from(
         new Set(
@@ -133,6 +137,7 @@ export function mergeApiSettings(raw: unknown, fallback: ApiSettings): ApiSettin
     d0PressureMode: mergedPressureMode,
     d0RespectClimaxBlank: mergedRespectClimaxBlank,
     d0WorldbookScan: mergedD0WorldbookScan,
+    defaultNarrativeProfile: mergedDefaultNarrativeProfile,
     customProseTags: typeof parsed.customProseTags === "string" ? parsed.customProseTags : (fallback.customProseTags || ""),
     customStripTags: typeof parsed.customStripTags === "string" ? parsed.customStripTags : (fallback.customStripTags || ""),
     ignoredWorldbooks: mergedIgnoredWbs,

@@ -12,13 +12,16 @@ import {
   deriveChatSessionId,
   enforceSlotCaps,
   evaluateBrainWakeup,
+  formatNarrativeProfileSummary,
   incrementShownSparks,
   mergeBrainPayload,
   normalizeVolumeTitle,
   reconcileLoadedChatState,
   recordApiUsage,
   recordRejectedDraft,
+  resolveEffectiveNarrativeProfile,
   rollbackToFloor,
+  sanitizeNarrativeProfile,
   saveFloorCheckpoint,
   selectBestLoadedStateCandidate,
   SLOT_CAPS,
@@ -66,6 +69,7 @@ import {
   hasAssistantTimelineRewritten,
   isUnsafeBacktrackingRegex,
   normalizeProseForTimelineGuard,
+  normalizeWorldbookKeys,
   parseTagList,
   sanitizeMvuVariables,
   selectActiveWorldbookLore,
@@ -75,7 +79,13 @@ import {
   stripSillyTavernComments,
   type WorldbookEntryLike,
 } from "./harvester";
-import { buildBrainInitPrompt, buildBrainTickPrompt, buildSyncPrompt, buildWritersRoomPrompt } from "./prompts";
+import {
+  buildBrainInitPrompt,
+  buildBrainTickPrompt,
+  buildSyncPrompt,
+  buildWritersRoomPrompt,
+  formatActiveNarrativeModulesSection,
+} from "./prompts";
 import {
   computeTextBigramSimilarity,
   readVarByPath,
@@ -2827,26 +2837,28 @@ test("V5.0.2 Fix #3, directives dirty tracking, 1M budget ceiling, and V5.3.3 pr
   );
   assert.equal(mergedApi.brainContextTokenBudget, 800_000);
 
-  // Fix #6: Verify standalone NDE-V5.2.5.json integrity & version header (and superseded beta bundles removed)
-  const standalonePath = path.resolve(process.cwd(), "NDE-V5.2.5.json");
-  assert.ok(fs.existsSync(standalonePath), "NDE-V5.2.5.json must exist");
+  // Fix #6: Verify standalone NDE-V5.2.6.json integrity & version header (and superseded bundles removed)
+  const standalonePath = path.resolve(process.cwd(), "NDE-V5.2.6.json");
+  assert.ok(fs.existsSync(standalonePath), "NDE-V5.2.6.json must exist");
   assert.equal(
-    fs.existsSync(path.resolve(process.cwd(), "NDE-V5.2.5-beta2.json")),
+    fs.existsSync(path.resolve(process.cwd(), "NDE-V5.2.5.json")),
     false,
-    "Superseded NDE-V5.2.5-beta2.json must be removed before release"
+    "Superseded NDE-V5.2.5.json must be removed before V5.2.6 release"
   );
   assert.equal(
     fs.existsSync(path.resolve(process.cwd(), "NDE-V5.2.6-beta1.json")),
     false,
-    "Superseded NDE-V5.2.6-beta1.json must be removed once folded into NDE-V5.2.5.json"
+    "Superseded NDE-V5.2.6-beta1.json must be removed before V5.2.6 release"
   );
   const standalone = JSON.parse(fs.readFileSync(standalonePath, "utf8"));
   assert.equal(standalone.id, "nde_v5_story_ecology_engine");
   assert.equal(standalone.enabled, true);
-  assert.ok(String(standalone.info).includes("NDE V5.2.5"), "Standalone info must declare NDE V5.2.5");
-  assert.ok(String(standalone.content).startsWith("/* NDE V5.2.5"), "Standalone bundle must declare NDE V5.2.5 banner");
-  assert.ok(String(standalone.content).includes("isEmptyWorldGravity"), "Standalone V5.2.5 bundle must include hardened worldGravity parser");
-  assert.ok(String(standalone.content).includes("核心切口与实质推进"), "Standalone V5.2.5 bundle must include slow-beat aligned @D0 assertive header");
+  assert.ok(String(standalone.info).includes("NDE V5.2.6"), "Standalone info must declare NDE V5.2.6");
+  assert.ok(String(standalone.content).startsWith("/* NDE V5.2.6"), "Standalone bundle must declare NDE V5.2.6 banner");
+  assert.ok(String(standalone.content).includes("isEmptyWorldGravity"), "Standalone V5.2.6 bundle must include hardened worldGravity parser");
+  assert.ok(String(standalone.content).includes("核心切口与实质推进"), "Standalone V5.2.6 bundle must include slow-beat aligned @D0 assertive header");
+  assert.ok(String(standalone.content).includes("normalizeWorldbookKeys"), "Standalone V5.2.6 bundle must include Chinese-comma worldbook key splitter");
+  assert.ok(String(standalone.content).includes("<active_narrative_modules>"), "Standalone V5.2.6 bundle must include L3 narrative module mounting");
 });
 
 test("Anti-resurrection blocks consumed spark IDs case-insensitively, iOS UA helper scopes accurately, and Writers Room retract/regenerate works", async () => {
@@ -5790,7 +5802,7 @@ test("V5.1.1 External Memory Bridge: reads ST-BaiBai-Book, ACU, and native Summa
     charName: "林雪",
     userName: "玩家",
   });
-  assert.ok(diagMd.includes("NDE V5.2.5"), "Diagnostic report must report NDE V5.2.5");
+  assert.ok(diagMd.includes("NDE V5.2.6"), "Diagnostic report must report NDE V5.2.6");
   assert.ok(diagMd.includes("外部记忆只读桥接"), "Diagnostic report must include external memory bridge status");
   assert.ok(diagMd.includes("柏宝书"));
 
@@ -8766,7 +8778,7 @@ test("65. V5.2.2 Audit Fixes & UX-vs-LLM Naming Split: floor-stamped drift guard
     apiSettings: createDefaultApiSettings(),
     lastD0Text: normalCompass.d0Text,
   });
-  assert.ok(diag.includes("NDE V5.2.5"));
+  assert.ok(diag.includes("NDE V5.2.6"));
   assert.ok(diag.includes("伏笔埋线"));
   assert.ok(diag.includes("已埋伏笔台账"));
 
@@ -14516,6 +14528,227 @@ test("Tier-1 Upgrades: Writers' Room MVU visibility + structured route proposals
   assert.equal(scanOrch.uiConfig.sparkInlineEdit, false);
 
   scanOrch.destroy();
+});
+
+test("V5.2.6 Upgrades: Chinese-comma worldbook key splitting, pure-WB blankCardHint guard, and L3 Tone × Focus architecture with dark_pressure safety lock & KV-cache-safe mounting", async () => {
+  // 1) normalizeWorldbookKeys splits Chinese full-width commas & ideographic commas while keeping regex literals intact
+  assert.deepEqual(
+    normalizeWorldbookKeys(["柳清沅，柳家，云梦世家少主", "沈砚辞、大梁新政", "a, b", "/柳家，云梦/i"]),
+    ["柳清沅", "柳家", "云梦世家少主", "沈砚辞", "大梁新政", "a", "b", "/柳家，云梦/i"]
+  );
+  assert.deepEqual(normalizeWorldbookKeys("大秦，铁壁关、卫峥"), ["大秦", "铁壁关", "卫峥"]);
+
+  // Green-light worldbook entry with Chinese full-width comma keys MUST trigger in both harvestContext and EJS pre-filter
+  const cnCommaEntries: WorldbookEntryLike[] = [
+    {
+      name: "可攻略NPC：柳清沅",
+      constant: false,
+      enabled: true,
+      keys: ["柳清沅，柳家，云梦世家少主"],
+      content: "柳清沅，24岁，云梦世家少主，袖藏短匕归去来，内心明知世家截漕是死路却背负千口族人。",
+    },
+    {
+      name: "动态密报",
+      constant: false,
+      enabled: true,
+      keys: ["燕子矶，漕运账册"],
+      content: "<% const flag = true; %><% if (flag) { %>燕子矶暗闸由柳家私兵把守。<% } %>",
+    },
+  ];
+  const resolvedCn = await resolveWorldbookControllers(cnCommaEntries, null, undefined, {
+    activeScanText: "江陵码头旁有人低声提起柳家与燕子矶扣船一事。",
+  });
+  const dynResolved = resolvedCn.entries.find((e) => e.name === "动态密报");
+  assert.ok(
+    dynResolved?.content?.includes("燕子矶暗闸由柳家私兵把守"),
+    "EJS pre-filter must evaluate green-light EJS entry whose keys use Chinese full-width commas"
+  );
+  const cnHarvest = harvestContext({
+    chatId: "cn_comma_wb::1",
+    charName: "四国风云录",
+    userName: "玩家",
+    chat: [{ is_user: false, mes: "小声些，柳家收鱼的就在隔壁，燕子矶外头拦了三天船。" }],
+    worldbookEntries: resolvedCn.entries,
+  });
+  assert.ok(
+    (cnHarvest.dynamicWorldbookLore || "").includes("云梦世家少主"),
+    "harvestContext must match green-light worldbook entries with Chinese full-width comma keys"
+  );
+  assert.ok(
+    (cnHarvest.dynamicWorldbookLore || "").includes("燕子矶暗闸由柳家私兵把守"),
+    "harvestContext must include pre-evaluated green-light EJS entry triggered via Chinese comma keys"
+  );
+
+  // 2) blankCardHint is suppressed when character lore lives inside blue-light worldbook (like pure-WB character cards),
+  //    but still appears when both charCardBio and worldbook are completely empty
+  const pureWbCtx = harvestContext({
+    chatId: "pure_wb_card::1",
+    charName: "李淑纯",
+    userName: "玩家",
+    charDescription: "",
+    charPersonality: "",
+    charScenario: "",
+    chat: [{ is_user: false, mes: "她拖着深蓝色行李箱站在教学楼侧门外。" }],
+    worldbookEntries: [
+      {
+        name: "角色设定",
+        constant: true,
+        enabled: true,
+        content: "李淑纯，18岁大一新生，性格底色要强，主色调傲娇与尊重。",
+      },
+    ],
+  });
+  const pureWbInit = buildBrainInitPrompt(pureWbCtx, createDefaultState("pure_wb_card::1"));
+  assert.equal(
+    pureWbInit.userPrompt.includes("无角色卡设定"),
+    false,
+    "Pure-worldbook character card must NOT emit misleading 无角色卡设定 notice"
+  );
+  const trulyBlankCtx = harvestContext({
+    chatId: "truly_blank::1",
+    charName: "占位角色",
+    userName: "玩家",
+    chat: [{ is_user: false, mes: "雨夜街角，路灯微微闪烁。" }],
+  });
+  const trulyBlankInit = buildBrainInitPrompt(trulyBlankCtx, createDefaultState("truly_blank::1"));
+  assert.ok(
+    trulyBlankInit.userPrompt.includes("无角色卡设定"),
+    "Truly blank card (no bio & no worldbook) must still show 无角色卡设定 guidance"
+  );
+
+  // 3) Hardcoded Module F safety lock: dark_pressure is rejected unless allowDarkPressure: true is explicitly passed
+  const blockedDark = sanitizeNarrativeProfile({
+    tone: "dark_pressure",
+    focuses: ["intimacy", "unknown_focus"],
+    customNote: "  保持高压  ",
+  });
+  assert.equal(blockedDark.tone, "auto", "Automated sanitization MUST reject dark_pressure by default");
+  assert.deepEqual(blockedDark.focuses, ["intimacy"]);
+  assert.equal(blockedDark.customNote, "保持高压");
+
+  const userDark = sanitizeNarrativeProfile(
+    { tone: "dark_pressure", focuses: ["scheme_tactics", "mystery_loop"], customNote: "a".repeat(400) },
+    { allowDarkPressure: true }
+  );
+  assert.equal(userDark.tone, "dark_pressure");
+  assert.deepEqual(userDark.focuses, ["scheme_tactics", "mystery_loop"]);
+  assert.equal(userDark.customNote?.length, 300, "customNote must cap cleanly at 300 chars");
+
+  // 4) Default profile (auto + empty focuses + empty note) injects ZERO bytes; active profile mounts in KV-cache-safe periodic layer
+  assert.equal(formatActiveNarrativeModulesSection({ tone: "auto", focuses: [], customNote: "" }), "");
+
+  const stL3 = createDefaultState("l3_kv_test::1");
+  stL3.macro.coldMilestones.push({ id: "MS_1", volume: 1, floor: 6, inscription: "燕子矶锁闸风波初定" });
+  stL3.macro.backstageVault = "底牌";
+  stL3.directives.push({ id: "D1", text: "不轻易死人", enabled: true, createdAt: 1 });
+  const kvCtx = harvestContext({
+    chatId: "l3_kv_test::1",
+    charName: "四国风云录",
+    userName: "玩家",
+    charDescription: "架空武侠四国乱世设定。",
+    chat: [
+      { is_user: false, mes: "江陵码头江风微冷。" },
+      { is_user: true, mes: "我去茶馆打听风声。" },
+      { is_user: false, mes: "说书人拍响了醒木。" },
+    ],
+    worldbookEntries: [
+      { name: "世界观总纲", constant: true, enabled: true, content: "四国鼎峙，武学分六境。" },
+    ],
+  });
+
+  // Zero-noise check when default
+  const defaultTick = buildBrainTickPrompt(kvCtx, stL3, "周期续脉");
+  assert.equal(defaultTick.userPrompt.includes("<active_narrative_modules>"), false);
+
+  // Active L3 check: KV prefix order (static charCardBio + static WB + coldMilestones BEFORE <active_narrative_modules> BEFORE volatile floor header)
+  const activeProfile = sanitizeNarrativeProfile(
+    {
+      tone: "grounded_deep",
+      focuses: ["social_depth", "scheme_tactics", "mystery_loop"],
+      customNote: "多写市井冷幽默",
+    },
+    { allowDarkPressure: true }
+  );
+  const activeTick = buildBrainTickPrompt(kvCtx, stL3, "周期续脉", { narrativeProfile: activeProfile });
+  const idxBio = activeTick.userPrompt.indexOf("架空武侠四国乱世设定");
+  const idxMilestone = activeTick.userPrompt.indexOf("【冷层永久锚点碑】");
+  const idxL3 = activeTick.userPrompt.indexOf("<active_narrative_modules>");
+  const idxFloor = activeTick.userPrompt.indexOf("【当前楼层】");
+  assert.ok(idxBio >= 0 && idxMilestone > idxBio, "Static bio precedes cold milestones");
+  assert.ok(idxL3 > idxMilestone && idxL3 < idxFloor, "<active_narrative_modules> must mount in periodic layer after cold milestones & before volatile floor header");
+  assert.ok(activeTick.userPrompt.includes("单轮推演仅择最贴合当下盘面的 1 项借力"));
+  assert.ok(activeTick.userPrompt.includes("【基调：写实深沉】"));
+  assert.ok(activeTick.userPrompt.includes("【加强：人物关系与组织人情】"));
+  assert.ok(activeTick.userPrompt.includes("【加强：权谋交锋与硬核智斗】"));
+  assert.ok(activeTick.userPrompt.includes("禁止为反转而反转"));
+  assert.ok(activeTick.userPrompt.includes("【玩家自定义风味附注】多写市井冷幽默"));
+  assert.ok(activeTick.systemPrompt.length <= 4500, "Brain Tick System Prompt must remain <= 4500 chars");
+
+  // 5) Downstream linkage: Sync auto tone hint + Writers' Room awareness + Diagnostic report
+  const syncAutoHealing = buildSyncPrompt(kvCtx, stL3, {
+    d0PressureMode: "auto",
+    narrativeProfile: { tone: "slow_healing", focuses: ["intimacy"], customNote: "" },
+  });
+  assert.ok(syncAutoHealing.userPrompt.includes("【当前故事基调提示】慢热治愈 · 暧昧与亲密推进"));
+  assert.ok(syncAutoHealing.userPrompt.includes("推力基线自然偏 subtle"));
+
+  const syncFixedNoHint = buildSyncPrompt(kvCtx, stL3, {
+    d0PressureMode: "subtle",
+    narrativeProfile: { tone: "slow_healing", focuses: ["intimacy"], customNote: "" },
+  });
+  assert.equal(syncFixedNoHint.userPrompt.includes("【当前故事基调提示】"), false);
+
+  const wrWithL3 = buildWritersRoomPrompt(kvCtx, stL3, "下一幕怎么推进权谋？", {
+    narrativeProfile: activeProfile,
+  });
+  assert.ok(wrWithL3.userPrompt.includes("【当前激活的叙事基调与重点加强 (L3)】写实深沉 · 人物关系与组织人情 + 权谋交锋与硬核智斗 + 悬疑回环与线索拆解"));
+
+  // 6) Global default + per-chat override, persistence via mergeApiSettings, and floor-rollback immunity
+  const mergedSettings = mergeApiSettings(
+    {
+      defaultNarrativeProfile: { tone: "slow_healing", focuses: ["intimacy"], customNote: "慢热" },
+    },
+    createDefaultApiSettings()
+  );
+  assert.equal(mergedSettings.defaultNarrativeProfile?.tone, "slow_healing");
+  assert.deepEqual(mergedSettings.defaultNarrativeProfile?.focuses, ["intimacy"]);
+
+  const effInherited = resolveEffectiveNarrativeProfile(stL3, mergedSettings);
+  assert.equal(effInherited.isChatOverride, false);
+  assert.equal(effInherited.profile.tone, "slow_healing");
+
+  stL3.narrativeProfileOverride = { tone: "grounded_deep", focuses: ["scheme_tactics"], customNote: "江陵线" };
+  const effOverride = resolveEffectiveNarrativeProfile(stL3, mergedSettings);
+  assert.equal(effOverride.isChatOverride, true);
+  assert.equal(effOverride.profile.tone, "grounded_deep");
+  assert.equal(formatNarrativeProfileSummary(effOverride.profile), "写实深沉 · 权谋交锋与硬核智斗 · 含自定义附注");
+
+  // Floor rollback MUST NOT wipe user's per-chat narrativeProfileOverride
+  let stRb = saveFloorCheckpoint(stL3, 2, 0);
+  stRb.narrativeProfileOverride = { tone: "light_humor", focuses: [], customNote: "改轻松" };
+  const rbOut = rollbackToFloor(stRb, 2, 0, 2);
+  assert.equal(
+    rbOut.state.narrativeProfileOverride?.tone,
+    "light_humor",
+    "Floor rollback must preserve user's chat-level narrativeProfileOverride"
+  );
+
+  // reconcileLoadedChatState preserves narrativeProfileOverride on both same-chat hydration and branch fork
+  const reconciledSame = reconcileLoadedChatState(stRb, "l3_kv_test::1", 2);
+  assert.equal(reconciledSame.state.narrativeProfileOverride?.tone, "light_humor");
+  const reconciledFork = reconcileLoadedChatState(stRb, "l3_kv_test_fork::2", 2);
+  assert.equal(reconciledFork.branchDetected, true);
+  assert.equal(reconciledFork.state.narrativeProfileOverride?.tone, "light_humor");
+
+  const diagL3 = buildDiagnosticReportMarkdown({
+    state: stL3,
+    apiSettings: mergedSettings,
+    lastD0Text: "",
+  });
+  assert.ok(diagL3.includes("NDE V5.2.6"));
+  assert.ok(diagL3.includes("叙事基调与重点加强 (L3)"));
+  assert.ok(diagL3.includes("写实深沉 · 权谋交锋与硬核智斗"));
+  assert.ok(diagL3.includes("当前聊天独立覆盖"));
 });
 
 

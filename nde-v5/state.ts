@@ -6,6 +6,9 @@ import type {
   FloorCheckpoint,
   MacroBoard,
   MicroLedger,
+  NarrativeFocusId,
+  NarrativeProfile,
+  NarrativeToneId,
   NdeV5State,
   SparkItem,
   SyncCheckResult,
@@ -17,7 +20,114 @@ declare const __NDE_BUILD_VERSION__: string | undefined;
 const NDE_DISPLAY_VERSION =
   typeof __NDE_BUILD_VERSION__ === "string" && __NDE_BUILD_VERSION__.trim()
     ? __NDE_BUILD_VERSION__.trim()
-    : "5.2.5";
+    : "5.2.6";
+
+export const NARRATIVE_TONE_LABELS: Record<NarrativeToneId, string> = {
+  auto: "跟随原卡",
+  light_humor: "轻松幽默",
+  slow_healing: "慢热治愈",
+  grounded_deep: "写实深沉",
+  dark_pressure: "暗黑高压",
+};
+
+export const NARRATIVE_FOCUS_LABELS: Record<NarrativeFocusId, string> = {
+  intimacy: "暧昧与亲密推进",
+  social_depth: "人物关系与组织人情",
+  scheme_tactics: "权谋交锋与硬核智斗",
+  mystery_loop: "悬疑回环与线索拆解",
+};
+
+const VALID_NARRATIVE_TONES = new Set<NarrativeToneId>([
+  "auto",
+  "light_humor",
+  "slow_healing",
+  "grounded_deep",
+  "dark_pressure",
+]);
+
+const VALID_NARRATIVE_FOCUSES = new Set<NarrativeFocusId>([
+  "intimacy",
+  "social_depth",
+  "scheme_tactics",
+  "mystery_loop",
+]);
+
+export function createDefaultNarrativeProfile(): NarrativeProfile {
+  return {
+    tone: "auto",
+    focuses: [],
+    customNote: "",
+  };
+}
+
+/**
+ * Sanitizes an L3 NarrativeProfile.
+ * Hardcoded safety lock (Module F): `dark_pressure` is strictly rejected unless
+ * `allowDarkPressure: true` is explicitly passed by a direct user-triggered UI/persistence path.
+ */
+export function sanitizeNarrativeProfile(
+  raw: unknown,
+  opts?: { allowDarkPressure?: boolean }
+): NarrativeProfile {
+  const def = createDefaultNarrativeProfile();
+  if (!raw || typeof raw !== "object") return def;
+  const obj = raw as Record<string, unknown>;
+  const rawTone = typeof obj.tone === "string" ? (obj.tone.trim() as NarrativeToneId) : "auto";
+  let tone: NarrativeToneId = VALID_NARRATIVE_TONES.has(rawTone) ? rawTone : "auto";
+  if (tone === "dark_pressure" && !opts?.allowDarkPressure) {
+    tone = "auto";
+  }
+  const rawFocuses = Array.isArray(obj.focuses) ? obj.focuses : [];
+  const focuses: NarrativeFocusId[] = [];
+  for (const item of rawFocuses) {
+    const f = typeof item === "string" ? (item.trim() as NarrativeFocusId) : ("" as NarrativeFocusId);
+    if (VALID_NARRATIVE_FOCUSES.has(f) && !focuses.includes(f)) {
+      focuses.push(f);
+    }
+  }
+  const customNote =
+    typeof obj.customNote === "string"
+      ? obj.customNote.replace(/\r\n/g, "\n").trim().slice(0, 300)
+      : "";
+  return { tone, focuses, customNote };
+}
+
+export function resolveEffectiveNarrativeProfile(
+  state?: Partial<NdeV5State> | null,
+  apiSettings?: Partial<ApiSettings> | null
+): { profile: NarrativeProfile; isChatOverride: boolean } {
+  if (state && state.narrativeProfileOverride && typeof state.narrativeProfileOverride === "object") {
+    return {
+      profile: sanitizeNarrativeProfile(state.narrativeProfileOverride, { allowDarkPressure: true }),
+      isChatOverride: true,
+    };
+  }
+  return {
+    profile: sanitizeNarrativeProfile(apiSettings?.defaultNarrativeProfile, { allowDarkPressure: true }),
+    isChatOverride: false,
+  };
+}
+
+export function hasActiveNarrativeModules(profile: NarrativeProfile | null | undefined): boolean {
+  if (!profile) return false;
+  return (
+    profile.tone !== "auto" ||
+    (Array.isArray(profile.focuses) && profile.focuses.length > 0) ||
+    Boolean(String(profile.customNote || "").trim())
+  );
+}
+
+export function formatNarrativeProfileSummary(profile: NarrativeProfile | null | undefined): string {
+  const safe = sanitizeNarrativeProfile(profile, { allowDarkPressure: true });
+  const parts: string[] = [NARRATIVE_TONE_LABELS[safe.tone]];
+  if (safe.focuses.length > 0) {
+    parts.push(safe.focuses.map((f) => NARRATIVE_FOCUS_LABELS[f]).join(" + "));
+  }
+  if (safe.customNote) {
+    parts.push("含自定义附注");
+  }
+  return parts.join(" · ");
+}
 
 export const SLOT_CAPS = {
   MAX_THREADS: 3,
@@ -75,6 +185,7 @@ export function createDefaultApiSettings(): ApiSettings {
     d0PressureMode: "subtle",
     d0RespectClimaxBlank: true,
     d0WorldbookScan: true,
+    defaultNarrativeProfile: createDefaultNarrativeProfile(),
     customProseTags: "",
     customStripTags: "",
     ignoredWorldbooks: [],
@@ -254,6 +365,7 @@ export function createDefaultState(chatBindingKey = ""): NdeV5State {
     macro: createDefaultMacroBoard(),
     micro: createDefaultMicroLedger(),
     directives: [],
+    narrativeProfileOverride: null,
     checkpoints: [],
     cpVaults: {},
     writersRoom: [],
@@ -1605,6 +1717,11 @@ export function reconcileLoadedChatState(
   );
   const hasFutureFloor = currentLastFloor >= 0 && rawMaxFloor > currentLastFloor;
 
+  const sanitizedOverride =
+    raw.narrativeProfileOverride && typeof raw.narrativeProfileOverride === "object"
+      ? sanitizeNarrativeProfile(raw.narrativeProfileOverride, { allowDarkPressure: true })
+      : null;
+
   if (branchDetected) {
     const forked: NdeV5State = {
       ...def,
@@ -1612,6 +1729,7 @@ export function reconcileLoadedChatState(
       chatBindingKey: bindingKey,
       chatSessionId: expectedSessionId,
       directives: Array.isArray(raw.directives) ? clonePlain(raw.directives) : [],
+      narrativeProfileOverride: sanitizedOverride,
       // Parent chat's debugLogs, usage, and writersRoom belong to the parent chat, never the new branch
       debugLogs: [],
       writersRoom: [],
@@ -1676,6 +1794,7 @@ export function reconcileLoadedChatState(
     ...raw,
     chatBindingKey: effectiveBindingKey,
     chatSessionId: sessionId,
+    narrativeProfileOverride: sanitizedOverride,
     cpVaults: raw.cpVaults && typeof raw.cpVaults === "object" ? clonePlain(raw.cpVaults) : {},
     macro: rawMacro,
     micro: rawMicro,
@@ -2069,6 +2188,10 @@ export function buildDiagnosticReportMarkdown(params: {
     `- **最近核销楼层**: F${micro.lastSyncedFloor} | **距上次大脑推演**: ${micro.turnsSinceBrain} 轮${micro.inWorldTimeAnchor ? ` | **站内时间锚点**: ${micro.inWorldTimeAnchor}` : ""}`,
     `- **搭档唤醒判断**: \`${micro.lastPartnerWakeDecision || "no"}\`${micro.lastPartnerWakeReason ? `（${micro.lastPartnerWakeReason}）` : ""} | **下轮 @D0 路由**: \`${micro.nextD0Action || "auto"}\`${Array.isArray(micro.nextD0PickIds) && micro.nextD0PickIds.length > 0 ? ` (${micro.nextD0PickIds.join("、")})` : micro.nextD0PickId ? ` (${micro.nextD0PickId})` : ""}${micro.nextD0Reason ? ` — ${micro.nextD0Reason}` : ""}`,
     `- **@D0 侵入度**: 模式=\`${apiSettings.d0PressureMode || "subtle"}\` | 高潮/温存自动让戏=${apiSettings.d0RespectClimaxBlank !== false ? "开启" : "关闭"} | 世界书绿灯扫描=${apiSettings.d0WorldbookScan !== false ? "开启" : "关闭"}${(apiSettings.d0PressureMode || "subtle") === "auto" ? ` | 场记当前判定=\`${micro.lastD0Pressure || "subtle"}\`${micro.lastD0PressureReason ? `（${micro.lastD0PressureReason}）` : ""}` : ""}`,
+    (() => {
+      const eff = resolveEffectiveNarrativeProfile(state, apiSettings);
+      return `- **叙事基调与重点加强 (L3)**: ${formatNarrativeProfileSummary(eff.profile)}（${eff.isChatOverride ? "当前聊天独立覆盖" : "沿用全局默认"}）${eff.profile.customNote ? ` | 附注：${eff.profile.customNote}` : ""}`;
+    })(),
     ...(micro.partnerFieldNote
       ? [`- **搭档递交简报${typeof micro.partnerFieldNoteFloor === "number" && micro.partnerFieldNoteFloor >= 0 ? ` (F${micro.partnerFieldNoteFloor})` : ""}**: ${micro.partnerFieldNote}`]
       : []),

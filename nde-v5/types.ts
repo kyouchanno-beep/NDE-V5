@@ -28,6 +28,28 @@ export type SparkEngagement = "load_bearing" | "neutral" | "cold";
 
 export type IsolationAxis = "spatial" | "timeline";
 
+export type NarrativeToneId =
+  | "auto"
+  | "light_humor"
+  | "slow_healing"
+  | "grounded_deep"
+  | "dark_pressure";
+
+export type NarrativeFocusId =
+  | "intimacy"
+  | "social_depth"
+  | "scheme_tactics"
+  | "mystery_loop";
+
+export interface NarrativeProfile {
+  /** Single-select story tone flavor. Default "auto" (zero injection). "dark_pressure" requires explicit user opt-in. */
+  tone: NarrativeToneId;
+  /** Optional multi-select narrative focus booster modules. Default [] (zero injection). */
+  focuses: NarrativeFocusId[];
+  /** Optional user custom flavor note (<= 300 chars), independent from plot pinboard directives. */
+  customNote?: string;
+}
+
 export interface ApiProfile {
   provider: ApiProvider;
   proxyMode?: ProxyTransportMode;
@@ -57,6 +79,8 @@ export interface ApiSettings {
   d0RespectClimaxBlank?: boolean;
   /** Whether active @D0 stage cues (isolated from policy boilerplate) trigger SillyTavern worldbook keyword scan. Default true. */
   d0WorldbookScan?: boolean;
+  /** Global default L3 narrative tone & focus booster profile (overridable per chat). */
+  defaultNarrativeProfile?: NarrativeProfile;
   /** Optional comma-separated custom prose wrapper tag names (e.g. "story, content"). */
   customProseTags?: string;
   /** Optional comma-separated extra tag names to strip from prose (e.g. "statusbar, mem"). */
@@ -365,6 +389,8 @@ export interface NdeV5State {
   macro: MacroBoard;
   micro: MicroLedger;
   directives: PlayerDirective[];
+  /** Optional per-chat override for L3 narrative tone & focus boosters (null/undefined = inherit global default). */
+  narrativeProfileOverride?: NarrativeProfile | null;
   checkpoints: FloorCheckpoint[];
   /** Deduplicated backstageVault pool referenced by FloorCheckpoint macro.backstageVaultRef. */
   cpVaults?: Record<string, string>;

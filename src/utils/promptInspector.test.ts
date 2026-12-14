@@ -9,7 +9,7 @@ import {
   searchAcrossPrompts,
 } from "./promptInspector";
 
-test("buildLivePromptCatalog returns 7 live V5.2.5 prompts + 4 isolated experimental sandbox drafts", () => {
+test("buildLivePromptCatalog returns 7 live V5.2.6 prompts + 4 isolated experimental sandbox drafts", () => {
   const catalog = buildLivePromptCatalog();
   assert.equal(catalog.length, 11);
 
@@ -39,7 +39,7 @@ test("buildLivePromptCatalog returns 7 live V5.2.5 prompts + 4 isolated experime
     assert.ok(item.systemSections.length >= 2, `${item.id} should parse into sections`);
   }
 
-  // Live production V5.2.5 structural & constitution invariants (4 orthogonal Brain states)
+  // Live production V5.2.6 structural & constitution invariants (4 orthogonal Brain states)
   const init = catalog.find((c) => c.id === "brain_init")!;
   const initReplan = catalog.find((c) => c.id === "brain_init_replan")!;
   const tick = catalog.find((c) => c.id === "brain_tick")!;
@@ -56,6 +56,7 @@ test("buildLivePromptCatalog returns 7 live V5.2.5 prompts + 4 isolated experime
     assert.ok(b.systemPrompt.includes("把推演折成台前可演的抓手"));
     assert.ok(b.systemPrompt.includes("世界重力："));
     assert.ok(b.systemPrompt.includes("半句守线"));
+    assert.ok(b.systemPrompt.includes("<active_narrative_modules>"));
     assert.ok(b.systemPrompt.length <= 4500, `${b.id} must stay within 4500-char Constitution ceiling`);
     assert.ok(!b.systemPrompt.includes("不替正文代笔"));
     assert.ok(!b.systemPrompt.includes("盒空早醒"));
@@ -73,22 +74,22 @@ test("buildLivePromptCatalog returns 7 live V5.2.5 prompts + 4 isolated experime
   assert.ok(replan.systemPrompt.includes("对照废案禁区避开刚被打回的旧套路"));
   assert.ok(replan.userPrompt.includes("废案禁区"));
 
-  // Prefix-cache ordering check on live V5.2.5 Tick userPrompt
+  // Prefix-cache ordering check on live V5.2.6 Tick userPrompt
   assert.ok(
     tick.userPrompt.indexOf("【角色卡设定】") < tick.userPrompt.indexOf("【当前楼层】"),
-    "Live V5.2.5 Tick userPrompt must keep static charCardBio ahead of volatile floor header"
+    "Live V5.2.6 Tick userPrompt must keep static charCardBio ahead of volatile floor header"
   );
   assert.ok(
     tick.userPrompt.indexOf("【冷层永久锚点碑】") < tick.userPrompt.indexOf("【当前楼层】"),
-    "Live V5.2.5 Tick userPrompt must keep append-only cold milestones ahead of volatile floor header"
+    "Live V5.2.6 Tick userPrompt must keep append-only cold milestones ahead of volatile floor header"
   );
 
   // Isolated sandbox check
   const expTick = catalog.find((c) => c.id === "exp_vnext4_tick")!;
-  assert.ok(expTick.experimentalNote?.includes("未写入 NDE-V5.2.5.json"));
+  assert.ok(expTick.experimentalNote?.includes("未写入 NDE-V5.2.6.json"));
 });
 
-test("buildD0PreviewText reflects each @D0 scenario accurately in V5.2.5", () => {
+test("buildD0PreviewText reflects each @D0 scenario accurately in V5.2.6", () => {
   const normal = buildD0PreviewText("normal_picks");
   const withTrace = buildD0PreviewText("with_trace");
   const keepBlank = buildD0PreviewText("keep_blank");
@@ -144,7 +145,7 @@ test("searchAcrossPrompts finds real occurrences across production and experimen
   assert.ok(d0Hits.userHits >= 1, "d0_compass boundary note should mention '底牌'");
 });
 
-test("computeLineDiff identifies clear differences between V5.2.5 Init and Tick modes", () => {
+test("computeLineDiff identifies clear differences between V5.2.6 Init and Tick modes", () => {
   const catalog = buildLivePromptCatalog();
   const prodInit = catalog.find((c) => c.id === "brain_init")!;
   const prodTick = catalog.find((c) => c.id === "brain_tick")!;
@@ -152,5 +153,5 @@ test("computeLineDiff identifies clear differences between V5.2.5 Init and Tick 
 
   const added = diff.filter((d) => d.kind === "added").length;
   const removed = diff.filter((d) => d.kind === "removed").length;
-  assert.ok(added >= 5 && removed >= 5, "V5.2.5 Init and Tick should produce meaningful diff");
+  assert.ok(added >= 5 && removed >= 5, "V5.2.6 Init and Tick should produce meaningful diff");
 });

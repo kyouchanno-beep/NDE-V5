@@ -6,7 +6,13 @@ import {
 import { buildContextTokenBreakdown, formatCompactTokenCount, parseTagList } from "./harvester";
 import { parseCustomHeaders, previewResolvedEndpoint } from "./llm";
 import type { NdeV5Orchestrator } from "./orchestrator";
-import { computeDirectivesSig } from "./state";
+import {
+  computeDirectivesSig,
+  formatNarrativeProfileSummary,
+  NARRATIVE_FOCUS_LABELS,
+  NARRATIVE_TONE_LABELS,
+  sanitizeNarrativeProfile,
+} from "./state";
 import type {
   AntiRefusalMode,
   ApiProvider,
@@ -14,6 +20,9 @@ import type {
   BrainTriggerMode,
   D0PressureLevel,
   D0PressureMode,
+  NarrativeFocusId,
+  NarrativeProfile,
+  NarrativeToneId,
   ProxyTransportMode,
   TensionLevel,
   TidalPhase,
@@ -2510,6 +2519,92 @@ const NDE5_CSS = `
   padding: 3px 8px;
   font-size: 11.5px;
 }
+.nde5-nar-box {
+  margin-top: 14px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--nde5-hairline);
+  background: var(--nde5-subtle);
+}
+.nde5-nar-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  width: 100%;
+  background: transparent;
+  border: 0;
+  padding: 0;
+  color: inherit;
+  cursor: pointer;
+  text-align: left;
+}
+.nde5-nar-head-meta {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  min-width: 0;
+}
+.nde5-nar-body {
+  margin-top: 10px;
+  padding-top: 10px;
+  border-top: 1px solid var(--nde5-hairline);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.nde5-nar-group-label {
+  font-size: 11.5px;
+  color: var(--nde5-muted);
+  margin-bottom: 5px;
+}
+.nde5-nar-pills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.nde5-nar-pill {
+  padding: 4px 10px;
+  border-radius: 999px;
+  border: 1px solid var(--nde5-hairline);
+  background: transparent;
+  color: var(--nde5-muted);
+  font-size: 12px;
+  cursor: pointer;
+  transition: border-color .15s, color .15s, background .15s;
+}
+.nde5-nar-pill:hover {
+  border-color: var(--nde5-accent);
+  color: var(--nde5-ink);
+}
+.nde5-nar-pill.is-active {
+  border-color: var(--nde5-accent);
+  background: var(--nde5-accent-soft);
+  color: var(--nde5-accent);
+  font-weight: 500;
+}
+.nde5-nar-pill.is-dark.is-active {
+  border-color: #d96b6b;
+  background: rgba(217, 107, 107, 0.14);
+  color: #e68a8a;
+}
+.nde5-nar-warn {
+  font-size: 11.5px;
+  line-height: 1.5;
+  color: #e09a7a;
+  padding: 6px 9px;
+  border-radius: 7px;
+  background: rgba(217, 107, 107, 0.08);
+  border: 1px solid rgba(217, 107, 107, 0.25);
+}
+.nde5-nar-actions {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+}
 .nde5-d0-check-btn {
   margin-left: auto;
   display: inline-flex;
@@ -3550,6 +3645,7 @@ export class NdeV5PanelUI {
   private confirmResetArmed = false;
   private vaultOpen = false;
   private steerOpen = false;
+  private narrativeEditorOpen = false;
   private menuOpen = false;
   private modelChannel: "brain" | "sync" = "brain";
   private showApiKey = false;
@@ -5194,7 +5290,120 @@ export class NdeV5PanelUI {
             </div>
             <div>${directivesHtml}</div>
           </div>
+
+          ${this.renderNarrativeProfileControl("chat", busy)}
         </section>
+      </div>
+    `;
+  }
+
+  private renderNarrativeProfileControl(scope: "chat" | "global", busy = false): string {
+    const eff =
+      scope === "chat"
+        ? this.orch.getEffectiveNarrativeProfile()
+        : {
+            profile: sanitizeNarrativeProfile(this.orch.apiSettings.defaultNarrativeProfile, {
+              allowDarkPressure: true,
+            }),
+            isChatOverride: false,
+          };
+    const p = eff.profile;
+    const summaryText = formatNarrativeProfileSummary(p);
+    const toneIds: NarrativeToneId[] = [
+      "auto",
+      "light_humor",
+      "slow_healing",
+      "grounded_deep",
+      "dark_pressure",
+    ];
+    const focusIds: NarrativeFocusId[] = [
+      "intimacy",
+      "social_depth",
+      "scheme_tactics",
+      "mystery_loop",
+    ];
+    const scopeAttr = `data-nar-scope="${scope}"`;
+
+    const bodyHtml = `
+      <div>
+        <div class="nde5-nar-group-label">故事基调（单选；默认「跟随原卡」零侵入）</div>
+        <div class="nde5-nar-pills">
+          ${toneIds
+            .map(
+              (tid) =>
+                `<button type="button" class="nde5-nar-pill${tid === "dark_pressure" ? " is-dark" : ""}${p.tone === tid ? " is-active" : ""}" data-pick-nar-tone="${tid}" ${scopeAttr}>${esc(NARRATIVE_TONE_LABELS[tid])}</button>`
+            )
+            .join("")}
+        </div>
+      </div>
+      ${
+        p.tone === "dark_pressure"
+          ? `<div class="nde5-nar-warn">⚠️ 深水区模式（仅手动开启）：解锁多角背德、强控反噬与高压心理张力；纯甜/日常卡请切换为「跟随原卡」或「慢热治愈」。</div>`
+          : ""
+      }
+      <div>
+        <div class="nde5-nar-group-label">重点加强模块（可多选，默认全关不串味；单轮只择最贴盘面的 1 项借力）</div>
+        <div class="nde5-nar-pills">
+          ${focusIds
+            .map(
+              (fid) =>
+                `<button type="button" class="nde5-nar-pill${p.focuses.includes(fid) ? " is-active" : ""}" data-toggle-nar-focus="${fid}" ${scopeAttr}>${esc(NARRATIVE_FOCUS_LABELS[fid])}</button>`
+            )
+            .join("")}
+        </div>
+      </div>
+      <div>
+        <div class="nde5-nar-group-label">自定义风味附注（选填，≤300 字，仅作笔法与基调补充，与愿望钉板分离）</div>
+        <input type="text" class="nde5-input-line" maxlength="300" data-nar-note="${scope}" value="${escAttr(p.customNote || "")}" placeholder="如：少苦大仇深、多带点市井冷幽默或年上克制拉扯…" />
+      </div>
+      ${
+        scope === "chat"
+          ? `<div class="nde5-nar-actions">
+              <span class="nde5-muted" style="font-size:11.5px;">${
+                eff.isChatOverride
+                  ? "当前为本聊天独立设定，仅影响这张卡"
+                  : "当前沿用全局默认；点选任意项即转为本聊天独立设定"
+              }</span>
+              <div class="nde5-row" style="gap:6px;">
+                ${
+                  eff.isChatOverride
+                    ? `<button type="button" class="nde5-btn-ghost" style="padding:3px 9px;font-size:11.5px;" data-reset-chat-nar="1">恢复沿用全局</button>`
+                    : ""
+                }
+                <button type="button" class="nde5-btn-ghost" style="padding:3px 9px;font-size:11.5px;" data-replan-chat-nar="1" ${busy ? "disabled" : ""}>${
+                  this.orch.state.macro.initialized ? "按新设定立即重编" : "按此设定开卷"
+                }</button>
+              </div>
+            </div>`
+          : ""
+      }
+    `;
+
+    if (scope === "global") {
+      return `
+        <div class="nde5-nar-box" style="margin-top:8px;">
+          <div class="nde5-pref-meta" style="margin-bottom:8px;">
+            <div class="nde5-pref-title">默认叙事基调与重点加强（L3 全局默认）</div>
+            <div class="nde5-pref-desc">当前默认：${esc(summaryText)}；每个聊天也可在剧本台单独覆盖，互不干扰</div>
+          </div>
+          <div class="nde5-nar-body" style="margin-top:6px;padding-top:8px;">
+            ${bodyHtml}
+          </div>
+        </div>
+      `;
+    }
+
+    return `
+      <div class="nde5-nar-box">
+        <button type="button" class="nde5-nar-head" data-toggle-nar-panel="1" aria-expanded="${this.narrativeEditorOpen ? "true" : "false"}">
+          <span class="nde5-nar-head-meta">
+            <span class="nde5-section-title" style="margin:0;">叙事基调与重点加强</span>
+            <span class="nde5-d0-ctrl-badge">${esc(summaryText)}</span>
+            <span class="nde5-muted" style="font-size:11px;">${eff.isChatOverride ? "本聊天独立" : "全局默认"}</span>
+          </span>
+          <span class="nde5-muted" style="font-size:11.5px;flex-shrink:0;">${this.narrativeEditorOpen ? "收起 ▴" : "调整 ▾"}</span>
+        </button>
+        ${this.narrativeEditorOpen ? `<div class="nde5-nar-body">${bodyHtml}</div>` : ""}
       </div>
     `;
   }
@@ -6287,6 +6496,7 @@ export class NdeV5PanelUI {
               <button type="button" class="nde5-seg-opt ${cfg.d0WorldbookScan === false ? "nde5-seg-opt-active" : ""}" data-pick-d0-wb-scan="off">关闭</button>
             </div>
           </div>
+          ${this.renderNarrativeProfileControl("global")}
           <div class="nde5-pref-row">
             <div class="nde5-pref-meta">
               <div class="nde5-pref-title">导演便签注入深度</div>
@@ -7169,6 +7379,126 @@ export class NdeV5PanelUI {
           this.readApiForm(panel);
         }
         this.orch.updateApiSettings({ ...this.orch.apiSettings, d0WorldbookScan });
+      });
+    });
+
+    const readCurrentScopeProfile = (scope: "chat" | "global"): NarrativeProfile => {
+      const base =
+        scope === "chat"
+          ? this.orch.getEffectiveNarrativeProfile().profile
+          : sanitizeNarrativeProfile(this.orch.apiSettings.defaultNarrativeProfile, {
+              allowDarkPressure: true,
+            });
+      const noteInput = panel.querySelector(
+        `input[data-nar-note="${scope}"]`
+      ) as HTMLInputElement | null;
+      return sanitizeNarrativeProfile(
+        {
+          ...base,
+          ...(noteInput ? { customNote: noteInput.value } : {}),
+        },
+        { allowDarkPressure: true }
+      );
+    };
+
+    const commitScopeProfile = (
+      scope: "chat" | "global",
+      next: NarrativeProfile,
+      triggerReplan = false
+    ) => {
+      if (scope === "chat") {
+        this.orch.updateChatNarrativeProfile(next, triggerReplan);
+      } else {
+        if (panel.querySelector("#nde5-trigger-mode")) {
+          this.readApiForm(panel);
+        }
+        this.orch.updateApiSettings({
+          ...this.orch.apiSettings,
+          defaultNarrativeProfile: sanitizeNarrativeProfile(next, { allowDarkPressure: true }),
+        });
+      }
+    };
+
+    panel.querySelectorAll<HTMLButtonElement>("[data-toggle-nar-panel]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        this.narrativeEditorOpen = !this.narrativeEditorOpen;
+        this.render();
+      });
+    });
+
+    panel.querySelectorAll<HTMLButtonElement>("[data-pick-nar-tone]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const tone = btn.getAttribute("data-pick-nar-tone") as NarrativeToneId | null;
+        const scope = btn.getAttribute("data-nar-scope") === "global" ? "global" : "chat";
+        if (!tone) return;
+        const cur = readCurrentScopeProfile(scope);
+        commitScopeProfile(scope, { ...cur, tone }, false);
+      });
+    });
+
+    panel.querySelectorAll<HTMLButtonElement>("[data-toggle-nar-focus]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const focus = btn.getAttribute("data-toggle-nar-focus") as NarrativeFocusId | null;
+        const scope = btn.getAttribute("data-nar-scope") === "global" ? "global" : "chat";
+        if (!focus) return;
+        const cur = readCurrentScopeProfile(scope);
+        const nextFocuses = cur.focuses.includes(focus)
+          ? cur.focuses.filter((f) => f !== focus)
+          : [...cur.focuses, focus];
+        commitScopeProfile(scope, { ...cur, focuses: nextFocuses }, false);
+      });
+    });
+
+    panel.querySelectorAll<HTMLInputElement>("[data-nar-note]").forEach((inp) => {
+      const scope = inp.getAttribute("data-nar-note") === "global" ? "global" : "chat";
+      const saveNote = () => {
+        const cur =
+          scope === "chat"
+            ? this.orch.getEffectiveNarrativeProfile().profile
+            : sanitizeNarrativeProfile(this.orch.apiSettings.defaultNarrativeProfile, {
+                allowDarkPressure: true,
+              });
+        const nextVal = inp.value.trim().slice(0, 300);
+        if (nextVal === (cur.customNote || "")) return;
+        commitScopeProfile(scope, { ...cur, customNote: nextVal }, false);
+      };
+      inp.addEventListener("blur", (e) => {
+        const nextFocus = (e as FocusEvent).relatedTarget as HTMLElement | null;
+        if (
+          nextFocus &&
+          typeof nextFocus.closest === "function" &&
+          nextFocus.closest(
+            "[data-pick-nar-tone],[data-toggle-nar-focus],[data-replan-chat-nar],[data-reset-chat-nar]"
+          )
+        ) {
+          return;
+        }
+        saveNote();
+      });
+      inp.addEventListener("keydown", (e) => {
+        if (!e.isComposing && e.keyCode !== 229 && e.key === "Enter") {
+          e.preventDefault();
+          saveNote();
+        }
+      });
+    });
+
+    panel.querySelectorAll<HTMLButtonElement>("[data-reset-chat-nar]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        this.orch.updateChatNarrativeProfile(null, false);
+      });
+    });
+
+    panel.querySelectorAll<HTMLButtonElement>("[data-replan-chat-nar]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const cur = readCurrentScopeProfile("chat");
+        const eff = this.orch.getEffectiveNarrativeProfile();
+        if (eff.isChatOverride || (cur.customNote || "") !== (eff.profile.customNote || "")) {
+          this.orch.updateChatNarrativeProfile(cur, true);
+        } else {
+          const kind = this.orch.state.macro.initialized ? "brain_tick" : "brain_init";
+          void this.orch.runBrain(kind, true, "玩家按当前叙事基调与重点加强模块触发重编");
+        }
       });
     });
 
