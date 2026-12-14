@@ -10571,7 +10571,7 @@ test("V5.2.2 Step-1 Foundation: shared Brain SSOT + Init reject routing, unadopt
   assert.ok(v523Tick.systemPrompt.includes("挑 0~1 张"));
   assert.ok(v523Tick.systemPrompt.includes("敞开的门"));
   assert.ok(v523Tick.systemPrompt.includes("双轨联动"));
-  assert.ok(v523Tick.systemPrompt.includes("合上外线暗流，趁热定好台前配牌提纲"));
+  assert.ok(v523Tick.systemPrompt.includes("把推演折成台前可演的抓手"));
   const charIdx = v523Tick.userPrompt.indexOf("【角色设定】");
   const milestoneIdx = v523Tick.userPrompt.indexOf("【冷层永久锚点碑】");
   const floorIdx = v523Tick.userPrompt.indexOf("【当前楼层】");
@@ -13689,6 +13689,152 @@ test("Proposal 2 Audit Fixes: climax_blank empty-box wakeup, auto peak pressure 
     assert.equal(withoutNote.effectivePressure, fixedMode);
   }
 });
+
+test("Landing Pipeline & World Gravity: split plot(6)/trace(1) caps never evict trace, worldGravity flows end-to-end with zero noise when empty, and Brain prompt stays within Constitution budget", () => {
+  // 1) enforceSlotCaps splits plot sparks (max 6) and trace cards (max 1) so 7+ plots NEVER evict the trace card
+  assert.equal(SLOT_CAPS.MAX_AVAILABLE_PLOT_SPARKS, 6);
+  assert.equal(SLOT_CAPS.MAX_AVAILABLE_TRACE_SPARKS, 1);
+
+  const stCap = createDefaultState("split_caps::1");
+  stCap.macro.sparks = [
+    ...Array.from({ length: 8 }, (_, i) => ({
+      id: `SP_P_${i + 1}`,
+      sourceType: "thread" as const,
+      sourceId: `T${i + 1}`,
+      urgency: (i < 2 ? "ready" : "brewing") as "ready" | "brewing",
+      onstage_spark: `剧情切口 #${i + 1}`,
+      trigger_hint: "契合时",
+      shownCount: 0,
+      status: "available" as const,
+      createdFloor: 10 + i,
+    })),
+    {
+      id: "TR_KEEP_1",
+      sourceType: "trace" as const,
+      sourceId: "旧案暗线",
+      urgency: "brewing" as const,
+      onstage_spark: "柜台角落放着半块缺角青砖",
+      trigger_hint: "经过柜台时",
+      shownCount: 0,
+      status: "available" as const,
+      createdFloor: 5,
+    },
+    {
+      id: "TR_KEEP_2",
+      sourceType: "trace" as const,
+      sourceId: "更新暗线",
+      urgency: "brewing" as const,
+      onstage_spark: "茶盏底残留一圈暗红药渍",
+      trigger_hint: "收茶时",
+      shownCount: 0,
+      status: "available" as const,
+      createdFloor: 18,
+    },
+  ];
+  const capped = enforceSlotCaps(stCap.macro);
+  const availPlots = capped.sparks.filter((s) => s.status === "available" && s.sourceType !== "trace");
+  const availTraces = capped.sparks.filter((s) => s.status === "available" && s.sourceType === "trace");
+  assert.equal(availPlots.length, 6, "Plot sparks must cap independently at 6");
+  assert.equal(availTraces.length, 1, "Trace card must NEVER be evicted by overflow plot sparks");
+  assert.equal(availTraces[0].id, "TR_KEEP_2", "Newest trace card must be kept when >1 available traces exist");
+
+  // 2) parseBrainProseOutput parses single-line, multiline, and empty ("无") 世界重力 cleanly
+  const proseWithGravity = [
+    "===【导演便签】===",
+    "卷名：青锋试剑",
+    "潮汐：蓄水铺垫",
+    "当前主调：初入外门，功法磨合尚需时日。",
+    "===【后台底牌与后手】===",
+    "①【题材底色与红线】：硬核低魔武侠，破境慢。",
+    "===【当期台前风向与引子】===",
+    "场域气压：演武场晨雾微凉，节奏克制扎实。",
+    "关系与分寸：师兄口头挑剔基本功，仍暗中留意弟子体能极限。",
+    "世界重力：新学心法须耗时数月打磨经脉与气机，单日苦练只得皮毛气感，切勿跳过瓶颈直接小成（严禁点破后山秘洞真相）。",
+    "1. 演武场石锁边缘磨出一道新缺口，师兄把一柄无刃重木剑丢到脚边｜适用时机：午后练功起手｜角色当下态度：抱臂挑刺招式松散，见人硬撑会顺手丢一瓶跌打散过去",
+  ].join("\n");
+  const parsedWithGravity = parseBrainProseOutput(proseWithGravity);
+  assert.ok(parsedWithGravity?.arc_wave?.worldGravity?.includes("单日苦练只得皮毛气感"));
+
+  const proseNoGravity = [
+    "===【导演便签】===",
+    "卷名：晚风便利店",
+    "潮汐：蓄水铺垫",
+    "当前主调：日常闲聊。",
+    "===【后台底牌与后手】===",
+    "①【题材底色与红线】：纯现代日常。",
+    "===【当期台前风向与引子】===",
+    "场域气压：夏夜微风轻柔。",
+    "关系与分寸：嘴硬互怼但熟稔自然。",
+    "世界重力：无",
+    "1. 冰柜里最后两支苏打冰棍黏在了一起｜适用时机：闲聊间隙｜角色当下态度：嘴上嫌太甜却先挑走半融那支",
+  ].join("\n");
+  const parsedNoGravity = parseBrainProseOutput(proseNoGravity);
+  assert.equal(parsedNoGravity?.arc_wave?.worldGravity, undefined, "世界重力：无 must parse as empty/undefined");
+
+  // 3) mergeBrainPayload, @D0 firewall (including keep_blank & White-Bear strip), diagnostic report, and recordRejectedDraft
+  let stG = createDefaultState("gravity_e2e::1");
+  stG = mergeBrainPayload(stG, parsedWithGravity!, 4, true).state;
+  assert.ok(stG.macro.arcWave.worldGravity?.includes("单日苦练只得皮毛气感"));
+  stG = saveFloorCheckpoint(stG, 4, 0);
+
+  const d0WithGravity = compileAdvisoryCompass(stG, { d0PressureMode: "subtle" });
+  assert.ok(d0WithGravity.d0Text.includes("⛰️【规则与成长重力】"));
+  assert.ok(d0WithGravity.d0Text.includes("单日苦练只得皮毛气感"));
+  assert.ok(
+    !d0WithGravity.d0Text.includes("后山秘洞真相"),
+    "stripNegativeSpoilerBans must sanitize accidental negative spoiler clauses inside worldGravity"
+  );
+
+  // World gravity stays active during keep_blank silence so players cannot accidentally skip progression rules in downtime
+  const keepBlankGravityState = {
+    ...stG,
+    micro: { ...stG.micro, nextD0Action: "keep_blank" as const, lastPartnerWakeDecision: "no" as const },
+  };
+  const d0KeepBlankGravity = compileAdvisoryCompass(keepBlankGravityState, { d0RespectClimaxBlank: true });
+  assert.ok(d0KeepBlankGravity.d0Text.includes("⛰️【规则与成长重力】"));
+
+  // Diagnostic report surfaces worldGravity when set
+  const diagWithGravity = buildDiagnosticReportMarkdown({
+    state: stG,
+    apiSettings: createDefaultApiSettings(),
+    lastD0Text: d0WithGravity.d0Text,
+  });
+  assert.ok(diagWithGravity.includes("规则与成长重力"));
+  assert.ok(diagWithGravity.includes("单日苦练只得皮毛气感"));
+
+  // Next merge without worldGravity clears old gravity cleanly (zero output in @D0 for pure daily/romance)
+  const stCleared = mergeBrainPayload(stG, parsedNoGravity!, 8, false).state;
+  assert.equal(stCleared.macro.arcWave.worldGravity, "");
+  const d0NoGravity = compileAdvisoryCompass(stCleared, { d0PressureMode: "subtle" });
+  assert.ok(!d0NoGravity.d0Text.includes("⛰️【规则与成长重力】"));
+
+  // recordRejectedDraft rolls worldGravity back to prior checkpoint
+  const rejectedBack = recordRejectedDraft(stCleared, "方向太跳，退回原设定", 8);
+  assert.ok(rejectedBack.macro.arcWave.worldGravity?.includes("单日苦练只得皮毛气感"));
+
+  // 4) Brain Init & Tick prompts pass prior worldGravity, include upgraded landing pipeline/M01/C03, and obey 4500-char ceiling
+  const hCtx = harvestContext({
+    chatId: "gravity_prompt_chat",
+    charName: "沈清晏",
+    userName: "玩家",
+    chat: [
+      { is_user: false, mes: "演武场晨雾未散。" },
+      { is_user: true, mes: "我接过木剑开始练起手式。" },
+      { is_user: false, mes: "她抱臂立在石阶旁看着你的步伐。" },
+    ],
+  });
+  const initP = buildBrainInitPrompt(hCtx, stG);
+  const tickP = buildBrainTickPrompt(hCtx, stG);
+  const wrP = buildWritersRoomPrompt(hCtx, stG, "这套剑法练多久才算小成？");
+  assert.ok(tickP.userPrompt.includes("上期世界重力："));
+  assert.ok(wrP.userPrompt.includes("【当前规则与成长重力】"));
+  assert.ok(tickP.systemPrompt.includes("把推演折成台前可演的抓手"));
+  assert.ok(tickP.systemPrompt.includes("舞台摆盘"));
+  assert.ok(tickP.systemPrompt.includes("认知盲区"));
+  assert.ok(initP.systemPrompt.length <= 4500);
+  assert.ok(tickP.systemPrompt.length <= 4500);
+});
+
 
 
 

@@ -53,8 +53,10 @@ test("buildLivePromptCatalog returns 7 live V5.2.5 prompts + 4 isolated experime
     assert.ok(b.systemPrompt.includes("敞开的门"));
     assert.ok(b.systemPrompt.includes("方向罗盘非即时点菜单"));
     assert.ok(b.systemPrompt.includes("双轨联动"));
-    assert.ok(b.systemPrompt.includes("合上外线暗流，趁热定好台前配牌提纲"));
+    assert.ok(b.systemPrompt.includes("把推演折成台前可演的抓手"));
+    assert.ok(b.systemPrompt.includes("世界重力："));
     assert.ok(b.systemPrompt.includes("半句守线"));
+    assert.ok(b.systemPrompt.length <= 4500, `${b.id} must stay within 4500-char Constitution ceiling`);
     assert.ok(!b.systemPrompt.includes("不替正文代笔"));
     assert.ok(!b.systemPrompt.includes("盒空早醒"));
     assert.ok(!b.systemPrompt.includes("移出世界书扫描"));

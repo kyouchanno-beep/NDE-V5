@@ -279,6 +279,11 @@ export function compileAdvisoryCompass(
   if (safeGuard) {
     lines.push(`⚖️【关系与分寸】${safeGuard}`);
   }
+  // 1c. Optional Public World-Rule & Progression Gravity Guardrail (empty no-op on pure daily/romance chats)
+  const safeGravity = stripNegativeSpoilerBans(arcWave.worldGravity);
+  if (safeGravity) {
+    lines.push(`⛰️【规则与成长重力】${safeGravity}`);
+  }
 
   // 2. Advisory Sparks (onstage_spark verbatim + optional in-scene characterStance, ZERO backstage secrets)
   if (selectedSparks.length > 0 || willRenderClock) {

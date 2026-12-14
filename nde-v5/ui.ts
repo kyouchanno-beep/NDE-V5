@@ -4961,6 +4961,11 @@ export class NdeV5PanelUI {
           : ""
       }
       ${
+        wave.worldGravity
+          ? `<div class="nde5-pressure-line" style="margin-top:6px;"><span class="nde5-kicker" style="display:block;margin-bottom:4px;">规则与成长重力</span>${esc(wave.worldGravity)}</div>`
+          : ""
+      }
+      ${
         activeSparks.length > 0
           ? `<div class="nde5-spark-list">${activeSparks
               .map((sp, idx) => {

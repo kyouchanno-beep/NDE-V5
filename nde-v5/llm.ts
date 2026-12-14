@@ -2551,10 +2551,13 @@ export function parseBrainProseOutput(
   let isolationAxis: IsolationAxis | undefined;
   let pacingNote = "";
   let nonSpoilerGuard = "";
+  let worldGravity = "";
   const parsedMilestones: Array<{ inscription: string }> = [];
   const EMPTY_MILESTONE_RE = /^[（(\[【]?(?:无|暂无|无新增|留空|不写|暂无新增|none|n\/a|-+)[）)\]】]?$/i;
   const TOP_GUARD_RE =
     /^(?:[-*•]\s*)?(?:\*\*)?(?:关系与分寸|当前关系与分寸|关系水位与分寸|当前关系与博弈分寸|当前距离感边界|距离感边界|人物分寸|博弈分寸|全场分寸|远景留白护栏)(?:\*\*)?\s*[:：]\s*(.+)$/;
+  const TOP_GRAVITY_RE =
+    /^(?:[-*•]\s*)?(?:\*\*)?(?:世界重力|规则重力|成长与规则重力|规则与成长重力|现实与成长重力|现实重力|阻力底线)(?:\*\*)?\s*[:：]\s*(.+)$/;
 
   for (const rawLine of pitchBlock.split(/\r?\n/)) {
     const line = rawLine.replace(/^\s*(?:[-•]\s*|\*(?!\*)\s*)/, "").trim();
@@ -2603,6 +2606,14 @@ export function parseBrainProseOutput(
       }
       continue;
     }
+    const gravityPitchM = line.match(TOP_GRAVITY_RE);
+    if (gravityPitchM) {
+      const grVal = gravityPitchM[1].trim();
+      if (grVal && !EMPTY_MILESTONE_RE.test(grVal)) {
+        worldGravity = grVal.slice(0, 400);
+      }
+      continue;
+    }
     const msM = line.match(/^(?:\*\*)?(?:永久锚点|里程碑|卷末碑文)(?:\*\*)?\s*[:：]\s*(.+)$/);
     if (msM) {
       const val = msM[1].trim();
@@ -2632,6 +2643,7 @@ export function parseBrainProseOutput(
   let parsedAmbientTrace: { focus: string; motif: string; carrier: string } | null = null;
   let activeTraceTarget = false;
   let activeGuardTarget = false;
+  let activeGravityTarget = false;
 
   const STANCE_SUB_RE =
     /^(?:[-*•]\s*)?(?:\*\*)?(?:角色当下态度|角色姿态|角色态度|当下态度|姿态指向|意图指向|态度[\/／、与]意图指向|局内姿态|角色动机|态度风向)(?:\*\*)?\s*[:：]\s*(.+)$/;
@@ -2667,6 +2679,7 @@ export function parseBrainProseOutput(
       const rest = rawRest.replace(TRACE_LEADING_NOTE_RE, "").trim();
       currentSpark = null;
       activeGuardTarget = false;
+      activeGravityTarget = false;
       if (rawRest && (EMPTY_MILESTONE_RE.test(rawRest) || (rest && EMPTY_MILESTONE_RE.test(rest)))) {
         parsedAmbientTrace = null;
         activeTraceTarget = false;
@@ -2764,6 +2777,7 @@ export function parseBrainProseOutput(
       currentSpark = null;
       activeTraceTarget = false;
       activeGuardTarget = false;
+      activeGravityTarget = false;
       continue;
     }
 
@@ -2777,6 +2791,21 @@ export function parseBrainProseOutput(
       currentSpark = null;
       activeTraceTarget = false;
       activeGuardTarget = true;
+      activeGravityTarget = false;
+      continue;
+    }
+
+    // Optional public world-rule & progression gravity guardrail (世界重力 / 规则与成长重力)
+    const gravityM = trimmed.match(TOP_GRAVITY_RE);
+    if (gravityM) {
+      const grVal = gravityM[1].trim();
+      if (grVal && !EMPTY_MILESTONE_RE.test(grVal)) {
+        worldGravity = grVal.slice(0, 400);
+      }
+      currentSpark = null;
+      activeTraceTarget = false;
+      activeGuardTarget = false;
+      activeGravityTarget = true;
       continue;
     }
 
@@ -2785,6 +2814,7 @@ export function parseBrainProseOutput(
     if (itemM && itemM[1]) {
       activeTraceTarget = false;
       activeGuardTarget = false;
+      activeGravityTarget = false;
       let body = itemM[1].trim();
       let urgency: SparkItem["urgency"] = "brewing";
 
@@ -2851,9 +2881,16 @@ export function parseBrainProseOutput(
       continue;
     }
 
-    // Plain prose line before bullets -> onstage field direction or multiline nonSpoilerGuard
+    // Plain prose line before bullets -> onstage field direction or multiline nonSpoilerGuard / worldGravity
     if (!currentSpark && !activeTraceTarget) {
-      if (activeGuardTarget) {
+      if (activeGravityTarget) {
+        const cleanGravityLine = stripMdWrap(trimmed);
+        if (cleanGravityLine && !EMPTY_MILESTONE_RE.test(cleanGravityLine)) {
+          worldGravity = worldGravity
+            ? `${worldGravity} ${cleanGravityLine}`.slice(0, 400)
+            : cleanGravityLine.slice(0, 400);
+        }
+      } else if (activeGuardTarget) {
         const cleanGuardLine = stripMdWrap(trimmed);
         if (cleanGuardLine && !EMPTY_MILESTONE_RE.test(cleanGuardLine)) {
           nonSpoilerGuard = nonSpoilerGuard
@@ -2917,12 +2954,13 @@ export function parseBrainProseOutput(
     brain_notes: fullNotes,
     isolation_axis: isolationAxis || "spatial",
     pacing_note: (pacingNote || onstageDirection).slice(0, 400),
-    ...(volumeTitle || tidalPhase || nonSpoilerGuard
+    ...(volumeTitle || tidalPhase || nonSpoilerGuard || worldGravity
       ? {
           arc_wave: {
             ...(volumeTitle ? { volumeTitle } : {}),
             ...(tidalPhase ? { tidalPhase } : {}),
             ...(nonSpoilerGuard ? { nonSpoilerGuard } : {}),
+            ...(worldGravity ? { worldGravity } : {}),
           },
         }
       : {}),
