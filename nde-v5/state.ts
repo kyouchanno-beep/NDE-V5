@@ -13,6 +13,12 @@ import type {
   UiConfig,
 } from "./types";
 
+declare const __NDE_BUILD_VERSION__: string | undefined;
+const NDE_DISPLAY_VERSION =
+  typeof __NDE_BUILD_VERSION__ === "string" && __NDE_BUILD_VERSION__.trim()
+    ? __NDE_BUILD_VERSION__.trim()
+    : "5.2.4";
+
 export const SLOT_CAPS = {
   MAX_THREADS: 3,
   MAX_CHARACTER_ARCS: 4,
@@ -826,7 +832,9 @@ export function applySyncResult(
         if (level === "peak" && pressureMode === "auto") {
           next.micro.lastD0Pressure = "subtle";
           next.micro.lastD0PressureReason =
-            next.micro.lastD0PressureReason || "高潮/温存期降档轻托";
+            normalizedSyncPressure === "subtle" && normalizedSyncPressureReason
+              ? normalizedSyncPressureReason
+              : "高潮/温存期降档轻托";
         }
       }
     } else {
@@ -855,8 +863,20 @@ export function applySyncResult(
       if (pressureMode === "auto") {
         next.micro.lastD0Pressure = "subtle";
         next.micro.lastD0PressureReason =
-          normalizedSyncPressureReason || "高潮/温存期降档轻托";
+          normalizedSyncPressure === "subtle" && normalizedSyncPressureReason
+            ? normalizedSyncPressureReason
+            : "高潮/温存期降档轻托";
       }
+    } else if (!respectClimaxBlank) {
+      // User disabled climax silence yielding AND no plot sparks remain: hand off to Brain replenishment
+      next.micro.lastPartnerWakeDecision = "soft";
+      next.micro.lastPartnerWakeReason =
+        briefText || "高潮/温存让戏已关闭且盒内无可用切口，唤醒总编剧补卡";
+      next.micro.pendingTopologyChange = false;
+      next.micro.topologyChangeReason = "";
+      next.micro.nextD0PickIds = [];
+      next.micro.nextD0PickId = "";
+      next.micro.nextD0Action = "keep_blank";
     } else {
       next.micro.lastPartnerWakeDecision = "no";
       next.micro.lastPartnerWakeReason = "";
@@ -874,11 +894,6 @@ export function applySyncResult(
     next.micro.nextD0PickIds = validPickIds.slice(0, 2);
     next.micro.nextD0PickId = next.micro.nextD0PickIds[0] || "";
     next.micro.nextD0Action = "pick";
-    if (level === "peak" && pressureMode === "auto" && !respectClimaxBlank) {
-      next.micro.lastD0Pressure = "subtle";
-      next.micro.lastD0PressureReason =
-        next.micro.lastD0PressureReason || "高潮/温存期降档轻托";
-    }
   }
   next.micro.nextD0Reason = "";
 
@@ -1768,7 +1783,15 @@ export function evaluateBrainWakeup(
 
   // Only genuine climax/immersion silence (`lastPartnerWakeDecision === "no"`) holds the stage lock;
   // soft replan requests (`"soft"`) must pass through so empty-ammo or post-cooldown wakeups never deadlock.
-  if (state.micro.nextD0Action === "keep_blank" && state.micro.lastPartnerWakeDecision === "no") {
+  // When user disabled `d0RespectClimaxBlank`, only Sync climax_blank is bypassed; explicit manual empty still holds.
+  const isManualKeepBlank =
+    state.micro.nextD0Action === "keep_blank" &&
+    Boolean(state.micro.nextD0Reason?.includes("手动"));
+  if (
+    state.micro.nextD0Action === "keep_blank" &&
+    state.micro.lastPartnerWakeDecision === "no" &&
+    (apiSettings.d0RespectClimaxBlank !== false || isManualKeepBlank)
+  ) {
     const latestTension =
       state.micro.tensionHistory?.[state.micro.tensionHistory.length - 1]?.level || "";
     if (state.micro.turnsSinceBrain >= maxLifespan && latestTension !== "peak") {
@@ -1911,7 +1934,7 @@ export function buildDiagnosticReportMarkdown(params: {
       : "（暂无）";
 
   const lines: string[] = [
-    `# ❄️ NDE V5.2.4 动态故事生态引擎 · 全量诊断挑刺包`,
+    `# ❄️ NDE V${NDE_DISPLAY_VERSION} 动态故事生态引擎 · 全量诊断挑刺包`,
     ``,
     `## 一、基本信息与运行态（已自动剥离 API Key 与自定义请求头）`,
     `- **导出时间**: ${stamp}`,

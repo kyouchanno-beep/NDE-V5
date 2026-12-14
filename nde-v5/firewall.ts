@@ -60,12 +60,12 @@ export function resolveEffectiveD0Pressure(
   state: NdeV5State,
   options: CompileCompassOptions = {}
 ): D0PressureLevel {
+  if (options.hasExplicitDirectorNote) {
+    return "subtle";
+  }
   const mode: D0PressureMode = options.d0PressureMode || "subtle";
   if (mode === "subtle" || mode === "guided" || mode === "assertive") {
     return mode;
-  }
-  if (options.hasExplicitDirectorNote) {
-    return "subtle";
   }
   const { isClimaxBlank } = getKeepBlankState(state, options);
   if (isClimaxBlank && options.d0RespectClimaxBlank === false) {
@@ -200,7 +200,10 @@ export function compileAdvisoryCompass(
   const selectedSparks = selectedCards.filter((s) => s.sourceType !== "trace");
   const selectedTraces = selectedCards.filter((s) => s.sourceType === "trace");
   const willRenderClock =
-    selectedSparks.length < 2 && state.micro.nextD0Action !== "pick" && readyClocks.length > 0;
+    selectedSparks.length < 2 &&
+    state.micro.nextD0Action !== "pick" &&
+    !isClimaxBlank &&
+    readyClocks.length > 0;
   const stagedTraceCard =
     !options.hasExplicitDirectorNote && selectedTraces.length > 0 ? selectedTraces[0] : null;
   const cleanTraceMotif = stagedTraceCard

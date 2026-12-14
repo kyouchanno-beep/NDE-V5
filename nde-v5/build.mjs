@@ -59,6 +59,9 @@ async function main() {
     platform: "browser",
     minify: false,
     charset: "utf8",
+    define: {
+      __NDE_BUILD_VERSION__: JSON.stringify(VERSION),
+    },
     banner: {
       js: IS_BETA
         ? `/* NDE V${VERSION} 动态故事生态引擎（vNext.9 + 提案2 实测版） */`

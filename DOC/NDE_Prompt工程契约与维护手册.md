@@ -107,7 +107,7 @@
   - 当 `d0RespectClimaxBlank === false` 时，仅在 `climax_blank` 说明下追加 1 行提示告知用户已关闭高潮让戏；
   - 仅当 `d0PressureMode === "auto"` 时，Prompt 按需注入 `【当前潮汐阶段】` 与规则 4，JSON Schema 扩为 **11 字段**，追加 `d0_pressure`（`"subtle" | "guided" | "assertive"`）与 `d0_pressure_reason`（≤16 字极简理由，**仅限 UI 悬停与诊断日志，严禁渗入 `@D0`**）。在非 `play_picks`、固定档位、`mergeBrainPayload` 换盒或 Sync 降级时均自动归零为 `"subtle"` / `""`。
 - **状态机关键防踩坑提醒**：
-  - `evaluateBrainWakeup` 中 `keep_blank` 静默锁仅在 `nextD0Action === "keep_blank" && lastPartnerWakeDecision === "no"` 时拦截（且达到 `maxLifespan` 且非 `peak` 时仍会放行同步）；切勿放宽为无条件拦截 `keep_blank`，否则会锁死 `"soft"` 换盒或盒空补给。
+  - `evaluateBrainWakeup` 中 `keep_blank` 静默锁仅在 `nextD0Action === "keep_blank" && lastPartnerWakeDecision === "no"` 且（`d0RespectClimaxBlank !== false` 或为玩家手动清空留白）时拦截（且达到 `maxLifespan` 且非 `peak` 时仍会放行同步）；当用户关闭 `d0RespectClimaxBlank` 且 Sync `climax_blank` 遇盒空时，`applySyncResult` 直接转为 `"soft"` 放行补卡，避免锁死。切勿放宽为无条件拦截 `keep_blank`，否则会锁死 `"soft"` 换盒或盒空补给。
   - `runMicroSync` 接口超时/解析失败降级时，仅在 `isNewAssistantFloor || nextD0Action === "pick"` 时重置为 `nextD0Action = "auto"` + `nextD0PickIds = []`（保留气压与分寸、不盲推未核销余卡、不触发 `keep_blank` 静默锁；同楼层手动重跑若原态为 `keep_blank` 会保持 `keep_blank`），并同步重置 `lastD0Pressure = "subtle"` / `lastD0PressureReason = ""`，**切勿把新楼层降级改为 `keep_blank`**。
   - `pendingTopologyChange`（在 `replan_now + scene_shifted` 或 `replan_urgent` 时置真）与 `controllerChanged`（动态世界书单条词条增减或同标题分支变更即置真）的触发口径仍偏宽，仅表示“需尽快唤醒大脑同步盘面”，**绝不可被 Brain Prompt 当成“必然大换幕/强制换卷”的硬开关**。
 
@@ -116,9 +116,9 @@
   - `subtle` → `mode="advisory_compass"`（默认，与 V5.2.4 字节一致的温和可忽略罗盘）；
   - `guided` → `mode="active_direction"`（明确主推落点，仍锁死禁止替玩家做决定或代写台词）；
   - `assertive` → `mode="director_push"`（推动世界与 NPC 主动出招破局，同样严禁夺走玩家方向盘）；
-  - `auto` 档通过 `resolveEffectiveD0Pressure` 读取 `lastD0Pressure`（遇玩家本轮显式指令 `hasExplicitDirectorNote` 时强制降回 `"subtle"`）；所有档位下的 `trace` 卡均保持低重力写法（严禁出现「伏笔/埋线」）。
+  - `auto` 档通过 `resolveEffectiveD0Pressure` 读取 `lastD0Pressure`；遇玩家本轮显式指令（`hasExplicitDirectorNote`）时，**全部档位**均单轮临时软化为 `"subtle"`（不修改用户设置），消除与显式指令优先提示的语气冲突；所有档位下的 `trace` 卡均保持低重力写法（严禁出现「伏笔/埋线」）。
 - **全档统一高潮/温存让戏开关（`d0RespectClimaxBlank`，默认 `true`）**：
-  - 由共享解析器 `getKeepBlankState` 统一驱动防火墙 `@D0`、导演台/卡片盒高亮及 `toggleManualPickSpark`：当关闭（`false`）时，**仅穿透 Sync 判定的 `climax_blank` / `peak` 高潮留白**（`auto` 档回落为 `"subtle"` 并自动选出排序第 1 常规切口），**严格保留玩家手动清空留白（`玩家手动清空下轮预推`）与大盘重推静默窗口**。
+  - 由共享解析器 `getKeepBlankState` 统一驱动防火墙 `@D0`、导演台/卡片盒高亮及 `toggleManualPickSpark`（并与 `evaluateBrainWakeup` 同口径）：当关闭（`false`）时，**仅穿透 Sync 判定的 `climax_blank` / `peak` 高潮留白**（`auto` 档在 `climax_blank` 穿透或冷却兜底强降时回落为 `"subtle"` 并覆写降档理由，且不额外叠加 legacy `readyClock`），**严格保留玩家手动清空留白（`玩家手动清空下轮预推`）与大盘重推静默窗口**。
 - **100% 轮次输出头段**：`🧭【使用原则】`（按侵入度、是否 `hasStageCues` 与是否 `isKeepBlank` 动态切换）。
 - **条件最高优先段**：`【⚡ 玩家本轮显式指令最高优先】`（仅 `hasExplicitDirectorNote === true` 时输出，并同步压制本轮 `trace` 微痕投放）。
 - **常驻关系段**：`⚖️【关系与分寸】`（只要 `stripNegativeSpoilerBans(arcWave.nonSpoilerGuard)` 非空即输出，包括 `keep_blank` 静默期）。

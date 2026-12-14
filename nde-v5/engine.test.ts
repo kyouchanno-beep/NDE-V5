@@ -13450,6 +13450,241 @@ test("Proposal 2: @D0 pressure levels, auto escalation, unified d0RespectClimaxB
   p2Orch.destroy();
 });
 
+test("Proposal 2 Audit Fixes: climax_blank empty-box wakeup, auto peak pressure consistency, readyClock exclusion on climax override, and full-mode explicit directive soft-yield", () => {
+  const baseApi = createDefaultApiSettings();
+  let st = createDefaultState("p2_audit_fixes::1");
+  st.macro.initialized = true;
+  st.macro.arcWave = {
+    volumeNumber: 1,
+    volumeTitle: "雨夜暗涌",
+    dramaticQuestion: "谁会先亮出底牌",
+    tidalPhase: "peak",
+    readinessNotes: "",
+    nextHorizonHint: "",
+    nonSpoilerGuard: "保持克制试探",
+  };
+  st.macro.sparks = [
+    {
+      id: "SP_LAST",
+      sourceType: "seed",
+      sourceId: "S1",
+      urgency: "ready",
+      onstage_spark: "门外马蹄声骤停",
+      trigger_hint: "静场间隙",
+      shownCount: 1,
+      status: "available",
+      createdFloor: 2,
+    },
+  ];
+  st.macro.clocks = [
+    {
+      id: "CLK_LEGACY",
+      title: "旧倒计时",
+      progress: 3,
+      maxSteps: 3,
+      onstage_sign: "远方钟楼敲响三下子时梆子",
+      trigger_hint: "夜深时",
+      secret_consequence: "LEGACY_SECRET",
+      status: "ready",
+    },
+  ];
+  st.micro.turnsSinceBrain = 2;
+
+  // Fix 1a: d0RespectClimaxBlank=false + climax_blank + last plot spark just consumed -> MUST wake Brain (no deadlock)
+  const emptyClimax = applySyncResult(
+    st,
+    {
+      fact_line: "最后一张切口已演完，场面进入白热高潮",
+      consumed_spark_ids: ["SP_LAST"],
+      expired_spark_ids: [],
+      improv_seed: "",
+      intensity: "peak",
+      scene_shifted: false,
+      next_stage_mode: "climax_blank",
+      d0_pick_ids: [],
+      brief_for_brain: "",
+    },
+    6,
+    0,
+    5,
+    { d0PressureMode: "guided", d0RespectClimaxBlank: false }
+  ).state;
+  assert.equal(emptyClimax.micro.lastPartnerWakeDecision, "soft");
+  const wakeAfterEmptyClimax = evaluateBrainWakeup(
+    emptyClimax,
+    { ...baseApi, brainTriggerMode: "auto", d0RespectClimaxBlank: false },
+    6,
+    false
+  );
+  assert.equal(wakeAfterEmptyClimax.shouldWake, true);
+  assert.equal(wakeAfterEmptyClimax.kind, "brain_tick");
+
+  // Fix 1b: Existing Sync climax_blank (recorded while respect=true) is bypassed by evaluateBrainWakeup
+  // once user turns d0RespectClimaxBlank=false, whereas explicit manual keep_blank still holds!
+  const syncedWithRespect = applySyncResult(
+    st,
+    {
+      fact_line: "开启让戏时进入高潮静默并消耗最后一张卡",
+      consumed_spark_ids: ["SP_LAST"],
+      expired_spark_ids: [],
+      improv_seed: "",
+      intensity: "peak",
+      scene_shifted: false,
+      next_stage_mode: "climax_blank",
+      d0_pick_ids: [],
+      brief_for_brain: "",
+    },
+    6,
+    0,
+    5,
+    { d0PressureMode: "subtle", d0RespectClimaxBlank: true }
+  ).state;
+  assert.equal(syncedWithRespect.micro.nextD0Action, "keep_blank");
+  assert.equal(syncedWithRespect.micro.lastPartnerWakeDecision, "no");
+  assert.equal(
+    evaluateBrainWakeup(
+      syncedWithRespect,
+      { ...baseApi, brainTriggerMode: "auto", d0RespectClimaxBlank: true },
+      6,
+      false
+    ).shouldWake,
+    false
+  );
+  assert.equal(
+    evaluateBrainWakeup(
+      syncedWithRespect,
+      { ...baseApi, brainTriggerMode: "auto", d0RespectClimaxBlank: false },
+      6,
+      false
+    ).shouldWake,
+    true
+  );
+
+  const manualEmptyStillHolds = {
+    ...syncedWithRespect,
+    micro: {
+      ...syncedWithRespect.micro,
+      nextD0Action: "keep_blank" as const,
+      nextD0Reason: "玩家手动清空下轮预推",
+      lastPartnerWakeDecision: "no" as const,
+    },
+  };
+  assert.equal(
+    evaluateBrainWakeup(
+      manualEmptyStillHolds,
+      { ...baseApi, brainTriggerMode: "auto", d0RespectClimaxBlank: false },
+      6,
+      false
+    ).shouldWake,
+    false,
+    "Manual empty keep_blank must still hold Brain wakeup even when d0RespectClimaxBlank=false"
+  );
+
+  // Fix 2a: auto + peak + play_picks + assertive MUST stay assertive (never inverted to softer when respect=false)
+  const autoPeakPlay = applySyncResult(
+    st,
+    {
+      fact_line: "洪峰破局由NPC主动出招",
+      consumed_spark_ids: [],
+      expired_spark_ids: [],
+      improv_seed: "",
+      intensity: "peak",
+      scene_shifted: false,
+      next_stage_mode: "play_picks",
+      d0_pick_ids: ["SP_LAST"],
+      brief_for_brain: "",
+      d0_pressure: "assertive",
+      d0_pressure_reason: "洪峰破局由NPC主动出招",
+    },
+    6,
+    0,
+    5,
+    { d0PressureMode: "auto", d0RespectClimaxBlank: false }
+  ).state;
+  assert.equal(autoPeakPlay.micro.lastD0Pressure, "assertive");
+  assert.equal(autoPeakPlay.micro.lastD0PressureReason, "洪峰破局由NPC主动出招");
+
+  // Fix 2b: Forced downgrade on climax_blank override / cooldown peak fallback MUST overwrite conflicting aggressive reason
+  const forcedDowngradeClimax = applySyncResult(
+    st,
+    {
+      fact_line: "高潮穿透强制降档",
+      consumed_spark_ids: [],
+      expired_spark_ids: [],
+      improv_seed: "",
+      intensity: "peak",
+      scene_shifted: false,
+      next_stage_mode: "climax_blank",
+      d0_pick_ids: [],
+      brief_for_brain: "",
+      d0_pressure: "assertive",
+      d0_pressure_reason: "洪峰破局由NPC主动出招",
+    },
+    6,
+    0,
+    5,
+    { d0PressureMode: "auto", d0RespectClimaxBlank: false }
+  ).state;
+  assert.equal(forcedDowngradeClimax.micro.lastD0Pressure, "subtle");
+  assert.equal(forcedDowngradeClimax.micro.lastD0PressureReason, "高潮/温存期降档轻托");
+
+  // Fix 3: Mid-turn climax_blank override MUST NOT piggyback a legacy readyClock alongside the fallback spark
+  const climaxWithSpark = applySyncResult(
+    st,
+    {
+      fact_line: "开启让戏时保留卡并静默",
+      consumed_spark_ids: [],
+      expired_spark_ids: [],
+      improv_seed: "",
+      intensity: "peak",
+      scene_shifted: false,
+      next_stage_mode: "climax_blank",
+      d0_pick_ids: [],
+      brief_for_brain: "",
+    },
+    6,
+    0,
+    5,
+    { d0PressureMode: "subtle", d0RespectClimaxBlank: true }
+  ).state;
+  const overrideCompass = compileAdvisoryCompass(climaxWithSpark, {
+    d0PressureMode: "guided",
+    d0RespectClimaxBlank: false,
+  });
+  assert.deepEqual(overrideCompass.selectedSparkIds, ["SP_LAST"]);
+  assert.ok(!overrideCompass.d0Text.includes("远方钟楼敲响三下子时梆子"));
+  assert.ok(!overrideCompass.d0Text.includes("[外界已就绪"));
+
+  // Fix 4: Fixed guided & assertive modes soft-yield to subtle for the single turn when player gives explicit directive
+  const pickState = {
+    ...st,
+    micro: {
+      ...st.micro,
+      nextD0Action: "pick" as const,
+      nextD0PickIds: ["SP_LAST"],
+      nextD0PickId: "SP_LAST",
+    },
+  };
+  for (const fixedMode of ["guided", "assertive"] as const) {
+    const withNote = compileAdvisoryCompass(pickState, {
+      d0PressureMode: fixedMode,
+      hasExplicitDirectorNote: true,
+    });
+    assert.equal(withNote.effectivePressure, "subtle");
+    assert.ok(withNote.d0Text.includes(`mode="advisory_compass"`));
+    assert.ok(withNote.d0Text.includes("【⚡ 玩家本轮显式指令最高优先】"));
+    assert.ok(!withNote.d0Text.includes(`mode="director_push"`));
+    assert.ok(!withNote.d0Text.includes(`mode="active_direction"`));
+
+    const withoutNote = compileAdvisoryCompass(pickState, {
+      d0PressureMode: fixedMode,
+      hasExplicitDirectorNote: false,
+    });
+    assert.equal(withoutNote.effectivePressure, fixedMode);
+  }
+});
+
+
 
 
 
