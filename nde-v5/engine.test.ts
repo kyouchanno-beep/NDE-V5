@@ -14704,6 +14704,8 @@ test("V5.2.6 Upgrades: Chinese-comma worldbook key splitting, pure-WB blankCardH
   assert.ok(activeTick.userPrompt.includes("【玩家自定义风味附注】多写市井冷幽默"));
   assert.ok(activeTick.systemPrompt.includes("把对应气质直接折进「场域气压」与选材"));
   assert.ok(activeTick.systemPrompt.includes("若激活了故事基调或风味附注，将对应气质自然折入此句"));
+  assert.ok(activeTick.systemPrompt.includes("心里正打的小算盘或想主动抛出的试探"));
+  assert.ok(activeTick.systemPrompt.includes("一件事生两层戏"));
   assert.ok(activeTick.systemPrompt.length <= 4500, "Brain Tick System Prompt must remain <= 4500 chars");
 
   // Generalized dark_pressure & intimacy checks (no modern '来电' leak; supports dual channels & character-native intimacy)
