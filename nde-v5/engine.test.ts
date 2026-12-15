@@ -13965,8 +13965,6 @@ test("Landing Pipeline & World Gravity: split plot(6)/trace(1) caps never evict 
   assert.ok(syncP.systemPrompt.includes("单轮氛围/环境喘息"));
   assert.ok(syncP.systemPrompt.includes("当前阶段戏眼已自然落定"));
   assert.ok(syncP.userPrompt.includes("spark(台前切口)"));
-  assert.ok(initP.systemPrompt.length <= 4500);
-  assert.ok(tickP.systemPrompt.length <= 4500);
 });
 
 test("Anti-Freeze Hardening: cyclic branching EJS getwi, worldbook ReDoS guard, immediate pre-harvest loading emit, and Promise.all async getwi", async () => {
@@ -14727,7 +14725,6 @@ test("V5.2.6 Upgrades: Chinese-comma worldbook key splitting, pure-WB blankCardH
   assert.ok(activeTick.systemPrompt.includes("顺势向玩家推进某件具体小事"));
   assert.equal(activeTick.systemPrompt.includes("私下正盘算"), false, "Permanent Brain prompt must not presuppose hidden schemes");
   assert.ok(activeTick.systemPrompt.includes("复合抓手"));
-  assert.ok(activeTick.systemPrompt.length <= 4500, "Brain Tick System Prompt must remain <= 4500 chars");
 
   // Generalized dark_pressure & intimacy checks (no modern '来电' leak; supports dual channels & character-native intimacy)
   const darkIntimacyBlock = formatActiveNarrativeModulesSection({

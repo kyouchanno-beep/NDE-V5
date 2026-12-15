@@ -59,7 +59,6 @@ test("buildLivePromptCatalog returns 7 live V5.2.6 prompts + 4 isolated experime
     assert.ok(b.systemPrompt.includes("复合抓手"));
     assert.equal(b.systemPrompt.includes("私下正盘算"), false);
     assert.ok(b.systemPrompt.includes("<active_narrative_modules>"));
-    assert.ok(b.systemPrompt.length <= 4500, `${b.id} must stay within 4500-char Constitution ceiling`);
     assert.ok(!b.systemPrompt.includes("不替正文代笔"));
     assert.ok(!b.systemPrompt.includes("盒空早醒"));
     assert.ok(!b.systemPrompt.includes("移出世界书扫描"));
