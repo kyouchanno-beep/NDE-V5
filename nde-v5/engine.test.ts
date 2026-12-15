@@ -14830,6 +14830,266 @@ test("V5.2.6 Upgrades: Chinese-comma worldbook key splitting, pure-WB blankCardH
   assert.ok(uiSrc.includes(".nde5-nar-summary") && uiSrc.includes("text-overflow: ellipsis;"), "L3 header summary must truncate cleanly without overflowing");
 });
 
+test("88. Send-Message Anti-Freeze & Lightweight Timeline Probe: zero worldbook/EJS on GENERATION_STARTED/SWIPE/DELETE/RECEIVED/postCtx, Pass-1 EJS host budget cap, and O(K) MVU packing", async () => {
+  // 1) Event hooks (GENERATION_STARTED, MESSAGE_RECEIVED when initialized, MESSAGE_SWIPED, MESSAGE_DELETED)
+  //    MUST NOT call getWorldbook, ejsTemplate.prepareContext, or ejsTemplate.evalTemplate!
+  let wbFetchCalls = 0;
+  let ejsPrepareCalls = 0;
+  let ejsEvalCalls = 0;
+  const evMap = new Map<string, Array<(...args: any[]) => any>>();
+  const chatMeta: Record<string, unknown> = {};
+  const injectedLog: Array<Array<Record<string, unknown>>> = [];
+  const chatLog: Array<{ is_user: boolean; mes: string; swipe_id?: number }> = [
+    { is_user: false, mes: "F0 开场白：夜雨落屋檐。" },
+    { is_user: true, mes: "F1 我推门进屋。" },
+    { is_user: false, mes: "F2 她抬头望向门口。", swipe_id: 0 },
+    { is_user: true, mes: "F3 我坐下倒茶。" },
+    { is_user: false, mes: "F4 茶烟袅袅升起。", swipe_id: 0 },
+    { is_user: true, mes: "F5 <<<直接推进告白>>>" },
+  ];
+
+  const orch = new NdeV5Orchestrator({
+    topWindow: {} as Window,
+    getSTContext: () => ({
+      chatId: "send_antifreeze_chat",
+      name1: "玩家",
+      name2: "沈月",
+      characterId: 0,
+      characters: [{ name: "沈月", avatar: "shenyue.png", description: "沈月，茶馆掌柜。" }],
+      chat: chatLog,
+      chatMetadata: chatMeta,
+    }),
+    getCharWorldbookNames: () => ({ primary: "heavy_ejs_wb" }),
+    getWorldbook: async () => {
+      wbFetchCalls += 1;
+      return [
+        {
+          name: "常驻EJS控制器",
+          constant: true,
+          enabled: true,
+          content: "<% if (getvar('stat_data.stage', 1) >= 1) { %>阶段一<% } %>",
+        },
+      ];
+    },
+    ejsTemplate: {
+      prepareContext: async () => {
+        ejsPrepareCalls += 1;
+        return {};
+      },
+      evalTemplate: async (code: string) => {
+        ejsEvalCalls += 1;
+        return code;
+      },
+    },
+    injectPrompts: (prompts) => {
+      injectedLog.push(prompts);
+    },
+    uninjectPrompts: () => {},
+    eventOn: (ev, fn) => {
+      const list = evMap.get(ev) || [];
+      list.push(fn);
+      evMap.set(ev, list);
+    },
+    fetchImpl: async () =>
+      new Response(
+        JSON.stringify({
+          choices: [
+            {
+              message: {
+                content: JSON.stringify({
+                  fact_line: "F4 二人对坐饮茶。",
+                  consumed_spark_ids: [],
+                  expired_spark_ids: [],
+                  improv_seed: "",
+                  intensity: "calm",
+                  scene_shifted: false,
+                  next_stage_mode: "play_picks",
+                  d0_pick_ids: [],
+                  brief_for_brain: "",
+                }),
+              },
+            },
+          ],
+        }),
+        { status: 200, headers: { "content-type": "application/json" } }
+      ),
+  });
+
+  orch.loadStateFromChat();
+  orch.bindTavernEvents();
+  orch.updateApiSettings({
+    ...orch.apiSettings,
+    d0PressureMode: "assertive",
+    brain: { ...orch.apiSettings.brain, provider: "openai", baseUrl: "https://example.test", apiKey: "k", model: "m" },
+    sync: { ...orch.apiSettings.sync, provider: "openai", baseUrl: "https://example.test", apiKey: "k", model: "m" },
+  });
+  orch.state = mergeBrainPayload(
+    orch.state,
+    {
+      arc_wave: { volumeTitle: "雨夜茶馆" },
+      director_pitch: "雨夜茶馆对坐试探。",
+      onstage_direction: "雨声敲窗，氛围渐缓。",
+      backstage_vault: "底牌内容。",
+      sparks: [
+        { onstage_spark: "茶杯底压着一张折角纸条", trigger_hint: "倒茶时" },
+        { onstage_spark: "门外风铃轻晃了一下", trigger_hint: "静默间隙", sourceType: "trace", sourceId: "风铃" },
+      ],
+    },
+    2,
+    true
+  ).state;
+  orch.state = saveFloorCheckpoint(orch.state, 2, 0);
+  orch.state.macro.lastBrainFloor = 4;
+  orch.state.micro.nextD0Action = "pick";
+  orch.state.micro.nextD0PickIds = orch.state.macro.sparks.map((s) => s.id);
+  orch.state = saveFloorCheckpoint(orch.state, 4, 0);
+
+  // Fire GENERATION_STARTED (simulating user clicking Send Message)
+  wbFetchCalls = 0;
+  ejsPrepareCalls = 0;
+  ejsEvalCalls = 0;
+  injectedLog.length = 0;
+  for (const fn of evMap.get("generation_started") || []) {
+    await fn("normal", {}, false);
+  }
+  assert.equal(wbFetchCalls, 0, "GENERATION_STARTED must NOT fetch worldbooks");
+  assert.equal(ejsPrepareCalls, 0, "GENERATION_STARTED must NOT call EjsTemplate.prepareContext()");
+  assert.equal(ejsEvalCalls, 0, "GENERATION_STARTED must NOT call EjsTemplate.evalTemplate()");
+  assert.ok(injectedLog.length > 0, "GENERATION_STARTED must still inject @D0 synchronously");
+  assert.ok(
+    orch.lastD0Text.includes('mode="advisory_compass"'),
+    "GENERATION_STARTED must still detect explicit <<<...>>> director note and yield assertive pressure to subtle"
+  );
+
+  // Fire MESSAGE_RECEIVED on initialized chat -> zero worldbook/EJS calls on the event hook itself
+  for (const fn of evMap.get("message_received") || []) {
+    await fn();
+  }
+  assert.equal(wbFetchCalls, 0, "Initialized MESSAGE_RECEIVED must NOT synchronously fetch worldbooks");
+  assert.equal(ejsPrepareCalls, 0, "Initialized MESSAGE_RECEIVED must NOT call EjsTemplate.prepareContext()");
+  assert.equal(ejsEvalCalls, 0, "Initialized MESSAGE_RECEIVED must NOT call EjsTemplate.evalTemplate()");
+
+  // Cancel pending scheduled post-receive task via MESSAGE_SWIPED -> zero worldbook/EJS calls
+  for (const fn of evMap.get("message_swiped") || []) {
+    await fn(4);
+  }
+  assert.equal(wbFetchCalls, 0, "MESSAGE_SWIPED must NOT fetch worldbooks");
+  assert.equal(ejsPrepareCalls, 0, "MESSAGE_SWIPED must NOT call EjsTemplate.prepareContext()");
+  assert.equal(ejsEvalCalls, 0, "MESSAGE_SWIPED must NOT call EjsTemplate.evalTemplate()");
+
+  // Fire MESSAGE_DELETED (deleting F5 and F4 back to F3) -> rolls back cleanly with zero worldbook/EJS calls
+  chatLog.splice(4, 2);
+  for (const fn of evMap.get("message_deleted") || []) {
+    await fn();
+  }
+  assert.equal(wbFetchCalls, 0, "MESSAGE_DELETED must NOT fetch worldbooks");
+  assert.equal(ejsPrepareCalls, 0, "MESSAGE_DELETED must NOT call EjsTemplate.prepareContext()");
+  assert.equal(ejsEvalCalls, 0, "MESSAGE_DELETED must NOT call EjsTemplate.evalTemplate()");
+
+  // runMicroSync calls EJS ONCE (pre-flight), NOT twice (post-flight timeline guard uses lightweight probe!)
+  chatLog.push({ is_user: false, mes: "F4 新的回复内容。", swipe_id: 0 });
+  wbFetchCalls = 0;
+  ejsPrepareCalls = 0;
+  ejsEvalCalls = 0;
+  const syncOk = await orch.runMicroSync(true);
+  assert.equal(syncOk, true);
+  assert.equal(ejsPrepareCalls, 1, "runMicroSync must run EJS only once (pre-flight), skipping redundant post-flight EJS");
+  assert.equal(ejsEvalCalls, 1, "runMicroSync must evaluate EJS only once (pre-flight)");
+
+  // 2) Uninitialized MESSAGE_RECEIVED on non-empty charCardBio skips worldbook/EJS,
+  //    while uninitialized MESSAGE_RECEIVED on truly empty charCardBio still checks worldbook for blank-card guard!
+  let blankWbCalls = 0;
+  const blankEvMap = new Map<string, Array<(...args: any[]) => any>>();
+  const blankOrch = new NdeV5Orchestrator({
+    topWindow: {} as Window,
+    getSTContext: () => ({
+      chatId: "blank_probe_chat",
+      name1: "玩家",
+      name2: "空白角色",
+      characterId: 0,
+      characters: [{ name: "空白角色", avatar: "blank.png", description: "", personality: "", scenario: "" }],
+      chat: [
+        { is_user: false, mes: "开场白" },
+        { is_user: true, mes: "你好" },
+        { is_user: false, mes: "第一轮回复" },
+      ],
+      chatMetadata: {},
+    }),
+    getCharWorldbookNames: () => ({ primary: "empty_wb" }),
+    getWorldbook: async () => {
+      blankWbCalls += 1;
+      return [];
+    },
+    eventOn: (ev, fn) => {
+      const list = blankEvMap.get(ev) || [];
+      list.push(fn);
+      blankEvMap.set(ev, list);
+    },
+  });
+  blankOrch.loadStateFromChat();
+  blankOrch.bindTavernEvents();
+  for (const fn of blankEvMap.get("message_received") || []) {
+    await fn();
+  }
+  assert.equal(blankWbCalls, 1, "Uninitialized blank-bio card at turn 1 must still check worldbook for blank-card protection");
+  assert.ok(blankOrch.statusBanner.includes("留白"), "Truly blank card at turn 1 must preserve blank-card cold-start notice");
+  blankOrch.destroy();
+
+  // 3) Pass 1 constant EJS controllers MUST honor totalHostBudgetMs and gracefully fall back to zero-eval evaluator
+  let pass1HostCalls = 0;
+  const slowConstEntries: WorldbookEntryLike[] = [1, 2, 3, 4].map((n) => ({
+    name: `常驻控制器${n}`,
+    constant: true,
+    enabled: true,
+    content: `<% if (getvar('stat_data.stage', 1) === 1) { %>常驻分支${n}<% } %>`,
+  }));
+  const budgetRes = await resolveWorldbookControllers(
+    slowConstEntries,
+    { stat_data: { stage: 1 } },
+    {
+      prepareContext: async () => ({}),
+      evalTemplate: async () => {
+        pass1HostCalls += 1;
+        await new Promise((r) => setTimeout(r, 25));
+        return "宿主渲染结果";
+      },
+    },
+    { hostBudgetMs: 35 }
+  );
+  assert.ok(
+    pass1HostCalls >= 1 && pass1HostCalls < slowConstEntries.length,
+    `Pass 1 constant EJS controllers must cap host evalTemplate calls once hostBudgetMs expires (got ${pass1HostCalls}/${slowConstEntries.length})`
+  );
+  assert.equal(budgetRes.entries.length, 4, "Fallback evaluator must still cleanly render remaining constant controllers");
+  assert.ok(
+    String(budgetRes.entries[3].content || "").includes("常驻分支4"),
+    "Constant controller after budget exhaustion must render cleanly via zero-eval fallback"
+  );
+
+  // 4) skipTagDetection skips detectChatXmlTags, and O(K) packObjectWithinBudget produces valid complete JSON within cap
+  const skippedHarvest = harvestContext({
+    chatId: "skip_tags_chat",
+    charName: "测试",
+    userName: "玩家",
+    chat: [{ is_user: false, mes: "<custom_hud>HP 100</custom_hud> 正文内容。" }],
+    skipTagDetection: true,
+  });
+  assert.deepEqual(skippedHarvest.detectedTags, [], "skipTagDetection: true must skip detectChatXmlTags");
+
+  const hugeMvu: Record<string, unknown> = {};
+  for (let i = 0; i < 60; i++) {
+    hugeMvu[`字段_${i}`] = { 状态: `描述_${"甲".repeat(40)}`, 数值: i };
+  }
+  const packedJson = formatMvuSnapshot({ stat_data: hugeMvu }, 600, "字段_5");
+  assert.ok(packedJson.length > 0 && packedJson.length <= 600, `formatMvuSnapshot must stay within 600 chars (got ${packedJson.length})`);
+  const parsedPacked = JSON.parse(packedJson) as { stat_data: Record<string, unknown> };
+  assert.ok(parsedPacked.stat_data && typeof parsedPacked.stat_data === "object");
+  assert.ok("…省略字段" in parsedPacked.stat_data, "Over-budget MVU snapshot must record …省略字段 cleanly");
+
+  orch.destroy();
+});
+
+
 
 
 

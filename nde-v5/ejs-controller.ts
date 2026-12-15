@@ -1,5 +1,5 @@
 import type { WorldbookEntryLike } from "./types";
-import { isUnsafeBacktrackingRegex, normalizeWorldbookKeys } from "./harvester";
+import { getCompiledWorldbookRegex, normalizeWorldbookKeys } from "./harvester";
 
 export interface HostEjsTemplateLike {
   prepareContext?: (
@@ -20,6 +20,8 @@ export interface ResolveControllersOptions {
    * on 100+ dormant blue-light EJS entries.
    */
   activeScanText?: string;
+  /** Optional override for total host evalTemplate budget in ms (defaults to EJS_TOTAL_HOST_BUDGET_MS). */
+  hostBudgetMs?: number;
 }
 
 export interface ResolvedControllerWorldbook {
@@ -901,13 +903,12 @@ function entryMatchesPreScan(
     const rm = rawKey.match(PREFILTER_REGEX_RE);
     if (rm) {
       const pattern = rm[1];
-      if (!pattern || isUnsafeBacktrackingRegex(pattern)) continue;
+      if (!pattern || pattern.length > 240) continue;
       const safeFlags = Array.from(new Set((rm[2] || "").replace(/[gy]/g, "").split(""))).join("");
-      try {
+      const re = getCompiledWorldbookRegex(pattern, safeFlags);
+      if (re) {
         const target = scanText.length > 48_000 ? scanText.slice(-48_000) : scanText;
-        if (new RegExp(pattern, safeFlags).test(target)) return true;
-      } catch {
-        // ignore invalid regex
+        if (re.test(target)) return true;
       }
       continue;
     }
@@ -956,6 +957,10 @@ export async function resolveWorldbookControllers(
   // Prepare host base context once if ST-Prompt-Template is available (timeout-guarded)
   let hostBaseEnv: Record<string, unknown> | null = null;
   let hostElapsedMs = 0;
+  const totalHostBudgetMs =
+    typeof options?.hostBudgetMs === "number" && Number.isFinite(options.hostBudgetMs)
+      ? Math.max(0, options.hostBudgetMs)
+      : EJS_TOTAL_HOST_BUDGET_MS;
   if (hostEjs && typeof hostEjs.evalTemplate === "function") {
     const prepStart = Date.now();
     try {
@@ -1171,12 +1176,13 @@ export async function resolveWorldbookControllers(
 
     hasConstantControllers = true;
     const ctrlTitle = String(entry.name || entry.comment || "动态控制器").trim();
+    const allowHostEval = hostElapsedMs < totalHostBudgetMs;
     const outcome = await evalTemplateSafe(
       String(entry.content || ""),
       0,
       new Set([ctrlTitle]),
       { remaining: EJS_MAX_GETWI_CALLS },
-      true
+      allowHostEval
     );
     const rendered = outcome.text.trim();
     if (!rendered) {
@@ -1230,7 +1236,7 @@ export async function resolveWorldbookControllers(
         lastYieldAt = Date.now();
       }
       const ctrlTitle = String(entry.name || entry.comment || "动态条目").trim();
-      const allowHostEval = hostElapsedMs < EJS_TOTAL_HOST_BUDGET_MS;
+      const allowHostEval = hostElapsedMs < totalHostBudgetMs;
       const outcome = await evalTemplateSafe(
         String(entry.content || ""),
         0,
@@ -1268,7 +1274,12 @@ export async function resolveWorldbookControllers(
       const deferredIndices: number[] = [];
       const newlyRenderedBlue: string[] = [];
 
-      for (const idx of keywordEjsIndices) {
+      for (let i = 0; i < keywordEjsIndices.length; i++) {
+        if ((i & 31) === 31 && Date.now() - lastYieldAt >= EJS_YIELD_SLICE_MS) {
+          await yieldToMainThread();
+          lastYieldAt = Date.now();
+        }
+        const idx = keywordEjsIndices[i];
         const entry = rawEntries[idx];
         if (absorbedTargetRefs.has(entry)) continue;
         if (entryMatchesPreScan(entry, basePreScan, basePreScanLower)) {
@@ -1283,7 +1294,12 @@ export async function resolveWorldbookControllers(
       // (covers both static blue -> EJS blue and EJS blue -> EJS blue chains)
       if (deferredIndices.length > 0) {
         const matchedStaticBlue: string[] = [];
-        for (const se of staticKeywordEntries) {
+        for (let i = 0; i < staticKeywordEntries.length; i++) {
+          if ((i & 31) === 31 && Date.now() - lastYieldAt >= EJS_YIELD_SLICE_MS) {
+            await yieldToMainThread();
+            lastYieldAt = Date.now();
+          }
+          const se = staticKeywordEntries[i];
           if (absorbedTargetRefs.has(se)) continue;
           if (entryMatchesPreScan(se, basePreScan, basePreScanLower)) {
             const c = String(se.content || "").trim();
@@ -1299,7 +1315,12 @@ export async function resolveWorldbookControllers(
         if (recScan) {
           const recScanLower = recScan.toLowerCase();
           const stillDormant: number[] = [];
-          for (const idx of deferredIndices) {
+          for (let i = 0; i < deferredIndices.length; i++) {
+            if ((i & 31) === 31 && Date.now() - lastYieldAt >= EJS_YIELD_SLICE_MS) {
+              await yieldToMainThread();
+              lastYieldAt = Date.now();
+            }
+            const idx = deferredIndices[i];
             const entry = rawEntries[idx];
             if (entryMatchesPreScan(entry, recScan, recScanLower)) {
               await evaluateKeywordIdx(idx);

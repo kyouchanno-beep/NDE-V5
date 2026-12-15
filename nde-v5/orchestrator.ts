@@ -12,8 +12,11 @@ import {
 import { harvestExternalMemory } from "./external-memory";
 import {
   buildAssistantTimelineSnapshot,
+  buildProseFallbackExcerpt,
   computeHarvestBudgets,
   detectChatXmlTags,
+  detectExplicitDirectorNote,
+  extractGameProse,
   harvestContext,
   hasAssistantTimelineRewritten,
   hashSimple,
@@ -21,6 +24,8 @@ import {
   parseTagList,
   sanitizeMvuVariables,
   stripDormantVaultForWorldbookScan,
+  stripNoiseTagsFromUserText,
+  stripSillyTavernComments,
   type AssistantTurnTimelineSnapshot,
   type DetectedChatTag,
   type RawChatMessage,
@@ -867,10 +872,103 @@ export class NdeV5Orchestrator {
     return ignored;
   }
 
+  /**
+   * Synchronous O(1) live chat timeline probe (zero worldbook fetch, zero EJS evaluation,
+   * zero full-chat or XML-tag scans). Used by latency-critical SillyTavern event hooks
+   * (`GENERATION_STARTED`, `MESSAGE_RECEIVED`, `MESSAGE_SWIPED`, `MESSAGE_DELETED`) and
+   * post-flight timeline guards so clicking Send / Swipe / Delete never freezes the page.
+   */
+  private probeLiveChatTimeline(
+    options: {
+      extractLatestAssistantProse?: boolean;
+      countAssistantTurns?: boolean;
+      checkExplicitDirectorNote?: boolean;
+    } = {}
+  ): {
+    lastFloor: number;
+    isBypassMode: boolean;
+    hasCharCardBio: boolean;
+    hasExplicitDirectorNote: boolean;
+    assistantTurnCount: number;
+    latestAssistant: {
+      floor: number;
+      swipeId: number;
+      proseExcerpt: string;
+    } | null;
+  } {
+    const ctx = this.host.getSTContext() || {};
+    const chat: RawChatMessage[] = Array.isArray(ctx.chat) ? ctx.chat : [];
+    const lastFloor = chat.length - 1;
+    const oracleMeta = ctx.chatMetadata?.catgod_oracle;
+    const isBypassMode = Boolean(oracleMeta?.chatMode || oracleMeta?.offStageMode);
+
+    const charIdx = ctx.characterId;
+    const charObj =
+      Array.isArray(ctx.characters) && charIdx !== undefined ? ctx.characters[charIdx] : null;
+    const hasCharCardBio = Boolean(
+      stripSillyTavernComments(String(charObj?.description || "")) ||
+        stripSillyTavernComments(String(charObj?.personality || "")) ||
+        stripSillyTavernComments(String(charObj?.scenario || ""))
+    );
+
+    let latestAssistant: { floor: number; swipeId: number; proseExcerpt: string } | null = null;
+    for (let i = lastFloor; i >= 0; i--) {
+      const m = chat[i];
+      if (!m || m.is_system || m.is_user) continue;
+      let proseExcerpt = "";
+      if (options.extractLatestAssistantProse) {
+        const budgets = computeHarvestBudgets(this.apiSettings.brainContextTokenBudget || 100_000);
+        const prose = extractGameProse(String(m.mes || ""), {
+          proseTags: parseTagList(this.apiSettings.customProseTags),
+          stripTags: parseTagList(this.apiSettings.customStripTags),
+        });
+        proseExcerpt = buildProseFallbackExcerpt(prose, budgets.assistantProseChars);
+      }
+      latestAssistant = {
+        floor: i,
+        swipeId: typeof m.swipe_id === "number" ? m.swipe_id : 0,
+        proseExcerpt,
+      };
+      break;
+    }
+
+    let hasExplicitDirectorNote = false;
+    if (options.checkExplicitDirectorNote) {
+      const stripTags = parseTagList(this.apiSettings.customStripTags);
+      for (let i = lastFloor; i >= 0; i--) {
+        if (chat[i]?.is_user) {
+          const latestUserText = stripNoiseTagsFromUserText(String(chat[i].mes || ""), stripTags);
+          hasExplicitDirectorNote = detectExplicitDirectorNote(latestUserText);
+          break;
+        }
+      }
+    }
+
+    let assistantTurnCount = 0;
+    if (options.countAssistantTurns) {
+      for (let i = 1; i < chat.length; i++) {
+        const m = chat[i];
+        if (m && !m.is_system && !m.is_user && String(m.mes || "").trim()) {
+          assistantTurnCount += 1;
+        }
+      }
+    }
+
+    return {
+      lastFloor,
+      isBypassMode,
+      hasCharCardBio,
+      hasExplicitDirectorNote,
+      assistantTurnCount,
+      latestAssistant,
+    };
+  }
+
   public async harvestCurrentContext(
     forceWb = false,
     includeExternalMemory = false,
-    extraPromptScanText = ""
+    extraPromptScanText = "",
+    harvestOptions?: { skipTagDetection?: boolean }
   ): Promise<HarvestedContext> {
     const ctx = this.host.getSTContext() || {};
     const identity = this.resolveLiveChatIdentity();
@@ -1031,6 +1129,7 @@ export class NdeV5Orchestrator {
             .filter(Boolean)
             .join("\n")
         : "",
+      skipTagDetection: Boolean(harvestOptions?.skipTagDetection),
     });
     if (
       includeExternalMemory &&
@@ -2011,14 +2110,17 @@ export class NdeV5Orchestrator {
     // Timeline rewind / base-floor swipe race guard: if user deleted floors or swiped/rerolled the
     // base floor while the slow Brain call was in flight, discard the stale future branch output!
     // Uses normalized prose similarity instead of rawLength so MVU extra-model / 柏宝绘 post-edits never false-trigger.
-    const postCtx = await this.harvestCurrentContext(false, false);
-    const postFloor = Math.max(0, postCtx.lastFloor);
-    const postAssistantSnap = buildAssistantTimelineSnapshot(postCtx.latestAssistantTurn);
+    const postProbe = this.probeLiveChatTimeline({
+      extractLatestAssistantProse: true,
+      checkExplicitDirectorNote: true,
+    });
+    const postFloor = Math.max(0, postProbe.lastFloor);
+    const postAssistantSnap = buildAssistantTimelineSnapshot(postProbe.latestAssistant);
     if (hasAssistantTimelineRewritten(baseAssistantSnap, postAssistantSnap, baseFloor, postFloor)) {
       this.statusBanner =
         "🛡️ 推演期间检测到删楼或重Roll切换了时间线，已自动丢弃旧分支推演结果";
       this.persistState();
-      this.syncBridgeToTavern(postCtx.hasExplicitDirectorNote);
+      this.syncBridgeToTavern(postProbe.hasExplicitDirectorNote);
       this.emit();
       return false;
     }
@@ -2132,12 +2234,12 @@ export class NdeV5Orchestrator {
   public async rejectAndReplan(reason: string): Promise<boolean> {
     this.ensureActiveChatSynced();
     const startBindingKey = this.state.chatBindingKey;
-    this.statusBanner = "🔄 正在读取上下文并记入退回黑名单…";
-    this.emit();
-    await this.yieldMacrotask();
-    const hCtx = await this.harvestCurrentContext(false);
-    const floor = Math.max(0, hCtx.lastFloor);
-    const baseAssistantSnap = buildAssistantTimelineSnapshot(hCtx.latestAssistantTurn);
+    const preProbe = this.probeLiveChatTimeline({
+      extractLatestAssistantProse: true,
+      checkExplicitDirectorNote: true,
+    });
+    const floor = Math.max(0, preProbe.lastFloor);
+    const baseAssistantSnap = buildAssistantTimelineSnapshot(preProbe.latestAssistant);
     const fallbackMacro = JSON.parse(
       JSON.stringify(this.state.macro)
     ) as NdeV5State["macro"];
@@ -2149,7 +2251,7 @@ export class NdeV5Orchestrator {
 
     this.statusBanner = "🔄 已记入退回黑名单并剥离旧稿，正在重编…";
     this.persistState();
-    this.syncBridgeToTavern(hCtx.hasExplicitDirectorNote);
+    this.syncBridgeToTavern(preProbe.hasExplicitDirectorNote);
     this.emit();
 
     // Route opening-turn reject (no prior vault/milestones/planted traces/facts after stripping)
@@ -2169,9 +2271,12 @@ export class NdeV5Orchestrator {
     );
 
     if (!ok && this.state.chatBindingKey === startBindingKey) {
-      const postCtx = await this.harvestCurrentContext(false, false);
-      const postFloor = Math.max(0, postCtx.lastFloor);
-      const postAssistantSnap = buildAssistantTimelineSnapshot(postCtx.latestAssistantTurn);
+      const postProbe = this.probeLiveChatTimeline({
+        extractLatestAssistantProse: true,
+        checkExplicitDirectorNote: true,
+      });
+      const postFloor = Math.max(0, postProbe.lastFloor);
+      const postAssistantSnap = buildAssistantTimelineSnapshot(postProbe.latestAssistant);
       const timelineChanged =
         this.state.macro.lastBrainFloor > floor ||
         hasAssistantTimelineRewritten(baseAssistantSnap, postAssistantSnap, floor, postFloor);
@@ -2188,7 +2293,7 @@ export class NdeV5Orchestrator {
         pendingRejectedReplan: true,
       };
       this.persistState();
-      this.syncBridgeToTavern(postCtx.hasExplicitDirectorNote);
+      this.syncBridgeToTavern(postProbe.hasExplicitDirectorNote);
       this.emit();
     }
 
@@ -2241,8 +2346,8 @@ export class NdeV5Orchestrator {
           return false;
         }
       }
-      // Sync only inspects recent prose + onstage sparks; skip external memory bridge for zero per-turn overhead
-      hCtx = await this.harvestCurrentContext(false, false);
+      // Sync only inspects recent prose + onstage sparks; skip external memory bridge and XML tag discovery for low per-turn overhead
+      hCtx = await this.harvestCurrentContext(false, false, "", { skipTagDetection: true });
       if (ctrl.signal.aborted) {
         earlyReturnEmit = true;
         return false;
@@ -2366,13 +2471,16 @@ export class NdeV5Orchestrator {
     // Timeline rewind / base-floor swipe race guard: if user deleted floors or swiped/rerolled
     // while Sync was in flight, discard stale sync output instead of overwriting rolled-back state!
     // Uses normalized prose similarity instead of rawLength so MVU extra-model / 柏宝绘 post-edits never false-trigger.
-    const postCtx = await this.harvestCurrentContext(false, false);
-    const postFloor = Math.max(0, postCtx.lastFloor);
-    const postAssistantSnap = buildAssistantTimelineSnapshot(postCtx.latestAssistantTurn);
+    const postProbe = this.probeLiveChatTimeline({
+      extractLatestAssistantProse: true,
+      checkExplicitDirectorNote: true,
+    });
+    const postFloor = Math.max(0, postProbe.lastFloor);
+    const postAssistantSnap = buildAssistantTimelineSnapshot(postProbe.latestAssistant);
     if (hasAssistantTimelineRewritten(baseAssistantSnap, postAssistantSnap, baseFloor, postFloor)) {
       this.statusBanner = "🛡️ 核销期间检测到删楼或重Roll切换了时间线，已自动丢弃旧分支结果";
       this.persistState();
-      this.syncBridgeToTavern(postCtx.hasExplicitDirectorNote);
+      this.syncBridgeToTavern(postProbe.hasExplicitDirectorNote);
       this.emit();
       return false;
     }
@@ -2980,33 +3088,36 @@ export class NdeV5Orchestrator {
 
     this.registerEvent(
       tEv.GENERATION_STARTED || "generation_started",
-      async (genType: unknown, _opts: unknown, dryRun: unknown) => {
+      (genType: unknown, _opts: unknown, dryRun: unknown) => {
         const genStr = typeof genType === "string" ? genType.toLowerCase() : "";
         if (dryRun || genStr === "quiet" || genStr === "impersonate") return;
         if (genStr === "swipe" || genStr === "regenerate") {
           this.abortTasks(["brain", "sync"], "🛡️ 检测到重Roll，已自动中止旧分支后台运行");
         }
         this.ensureActiveChatSynced();
-        const hCtx = await this.harvestCurrentContext(false);
+        const probe = this.probeLiveChatTimeline({ checkExplicitDirectorNote: true });
         if (this.disposed) return;
         // Reconcile if user deleted floors outside MESSAGE_DELETED
-        if (this.state.micro.lastSyncedFloor > hCtx.lastFloor || this.state.macro.lastBrainFloor > hCtx.lastFloor) {
+        if (
+          this.state.micro.lastSyncedFloor > probe.lastFloor ||
+          this.state.macro.lastBrainFloor > probe.lastFloor
+        ) {
           this.abortTasks(["brain", "sync"]);
-          const asst = hCtx.latestAssistantTurn;
+          const asst = probe.latestAssistant;
           const rb = rollbackToFloor(
             this.state,
-            hCtx.lastFloor,
-            asst && asst.floor <= hCtx.lastFloor ? asst.swipeId : undefined,
-            asst && asst.floor <= hCtx.lastFloor ? asst.floor : undefined
+            probe.lastFloor,
+            asst && asst.floor <= probe.lastFloor ? asst.swipeId : undefined,
+            asst && asst.floor <= probe.lastFloor ? asst.floor : undefined
           );
           if (rb.rolledBack) {
             this.state = rb.state;
             this.persistState();
           }
         }
-        this.syncBridgeToTavern(hCtx.hasExplicitDirectorNote, {
+        this.syncBridgeToTavern(probe.hasExplicitDirectorNote, {
           fromGenerationStarted: true,
-          currentLastFloor: hCtx.lastFloor,
+          currentLastFloor: probe.lastFloor,
         });
         this.emit();
       }
@@ -3015,19 +3126,34 @@ export class NdeV5Orchestrator {
     this.registerEvent(tEv.MESSAGE_RECEIVED || "message_received", async () => {
       this.ensureActiveChatSynced();
       if (!this.state.enabled) return;
-      const hCtx = await this.harvestCurrentContext(false);
-      if (this.disposed || hCtx.isBypassMode || !hCtx.latestAssistantTurn) return;
+      const probe = this.probeLiveChatTimeline({
+        countAssistantTurns: !this.state.macro.initialized,
+      });
+      if (this.disposed || probe.isBypassMode || !probe.latestAssistant) return;
 
       // Turn 0 & Blank-Card 1~2 turn protection
       if (!this.state.macro.initialized) {
+        let isBlankOrMinimalCard = false;
+        if (
+          this.apiSettings.brainTriggerMode === "auto" &&
+          probe.latestAssistant.floor >= 2 &&
+          !probe.hasCharCardBio &&
+          probe.assistantTurnCount < 2
+        ) {
+          const hCtx = await this.harvestCurrentContext(false, false, "", {
+            skipTagDetection: true,
+          });
+          if (this.disposed || !this.state.enabled || this.state.macro.initialized) return;
+          isBlankOrMinimalCard = hCtx.isBlankOrMinimalCard;
+        }
         const wake = evaluateBrainWakeup(
           this.state,
           this.apiSettings,
-          hCtx.latestAssistantTurn.floor,
+          probe.latestAssistant.floor,
           false,
           {
-            isBlankOrMinimalCard: hCtx.isBlankOrMinimalCard,
-            assistantTurnCount: hCtx.assistantTurnCount,
+            isBlankOrMinimalCard,
+            assistantTurnCount: probe.assistantTurnCount,
           }
         );
         if (wake.shouldWake && wake.kind === "brain_init") {
@@ -3051,12 +3177,12 @@ export class NdeV5Orchestrator {
       });
     });
 
-    this.registerEvent(tEv.MESSAGE_SWIPED || "message_swiped", async (msgIdx: unknown) => {
+    this.registerEvent(tEv.MESSAGE_SWIPED || "message_swiped", (msgIdx: unknown) => {
       const aborted = this.abortTasks(["brain", "sync"]);
       this.ensureActiveChatSynced();
-      const hCtx = await this.harvestCurrentContext(false);
+      const probe = this.probeLiveChatTimeline();
       if (this.disposed) return;
-      const targetFloor = typeof msgIdx === "number" && msgIdx >= 0 ? msgIdx : hCtx.lastFloor;
+      const targetFloor = typeof msgIdx === "number" && msgIdx >= 0 ? msgIdx : probe.lastFloor;
       const liveChat = this.host.getSTContext()?.chat;
       const targetMsg =
         Array.isArray(liveChat) && targetFloor >= 0 && targetFloor < liveChat.length
@@ -3065,7 +3191,7 @@ export class NdeV5Orchestrator {
       const swipeId =
         typeof targetMsg?.swipe_id === "number"
           ? targetMsg.swipe_id
-          : hCtx.latestAssistantTurn?.swipeId ?? 0;
+          : probe.latestAssistant?.swipeId ?? 0;
       const rb = rollbackToFloor(this.state, targetFloor, swipeId, targetFloor);
       if (rb.rolledBack) {
         this.state = rb.state;
@@ -3079,17 +3205,17 @@ export class NdeV5Orchestrator {
       this.emit();
     });
 
-    this.registerEvent(tEv.MESSAGE_DELETED || "message_deleted", async () => {
+    this.registerEvent(tEv.MESSAGE_DELETED || "message_deleted", () => {
       const aborted = this.abortTasks(["brain", "sync"]);
       this.ensureActiveChatSynced();
-      const hCtx = await this.harvestCurrentContext(false);
+      const probe = this.probeLiveChatTimeline();
       if (this.disposed) return;
-      const asst = hCtx.latestAssistantTurn;
+      const asst = probe.latestAssistant;
       const rb = rollbackToFloor(
         this.state,
-        hCtx.lastFloor,
-        asst && asst.floor <= hCtx.lastFloor ? asst.swipeId : undefined,
-        asst && asst.floor <= hCtx.lastFloor ? asst.floor : undefined
+        probe.lastFloor,
+        asst && asst.floor <= probe.lastFloor ? asst.swipeId : undefined,
+        asst && asst.floor <= probe.lastFloor ? asst.floor : undefined
       );
       if (rb.rolledBack) {
         this.state = rb.state;

@@ -58,6 +58,8 @@ export interface HarvestInput {
   backstageVaultText?: string;
   /** Optional raw backstageVault char length for accurate context budget accounting. */
   backstageVaultChars?: number;
+  /** Skip per-turn dynamic XML tag discovery (`detectChatXmlTags`) when caller doesn't display tag telemetry (e.g. Sync). */
+  skipTagDetection?: boolean;
 }
 
 /**
@@ -318,8 +320,14 @@ export function extractGameProse(mes: string, opts: ProseExtractOptions = {}): s
     }
   }
 
-  // Strip HTML comments & common UI placeholder tags
-  t = t.replace(/<!--[\s\S]*?-->/g, "").replace(/<StatusPlaceHolderImpl\s*\/?>/gi, "");
+  // Strip HTML comments, UI placeholder tags, and huge inline base64 / media payloads FIRST
+  // so subsequent multi-tag regexes never scan megabytes of base64 image noise.
+  t = t
+    .replace(/<!--[\s\S]*?-->/g, "")
+    .replace(/<StatusPlaceHolderImpl\s*\/?>/gi, "")
+    .replace(/<(figure|picture|svg)\b[^>]*>[\s\S]*?<\/\1>/gi, "")
+    .replace(/!\[[^\]]*\]\((?:data:image\/[^)]+|[^)\n]*)\)/gi, "")
+    .replace(/data:image\/[^\s"'<>)]+/gi, "");
 
   // Strip CoT, status bars, collapsible panels, styles/scripts, and any user-configured tags
   const allStripTags = Array.from(
@@ -330,14 +338,6 @@ export function extractGameProse(mes: string, opts: ProseExtractOptions = {}): s
     const blockRe = new RegExp(`<(${alt})\\b[^>]*>[\\s\\S]*?<\\/\\1>`, "gi");
     t = t.replace(blockRe, "");
   }
-
-  // Strip figure/picture/svg media containers, Markdown images (including huge inline base64),
-  // and stray data:image URIs BEFORE fallback head/tail truncation so base64 payloads never leak into prompts
-  // or corrupt timeline-rewrite similarity fingerprints.
-  t = t
-    .replace(/<(figure|picture|svg)\b[^>]*>[\s\S]*?<\/\1>/gi, "")
-    .replace(/!\[[^\]]*\]\((?:data:image\/[^)]+|[^)\n]*)\)/gi, "")
-    .replace(/data:image\/[^\s"'<>)]+/gi, "");
 
   // Strip fenced markup/data code blocks (common for HTML status cards, JSON/YAML state blocks)
   t = t.replace(/```(?:html|css|json|yaml|yml|xml|status|hud)\b[\s\S]*?```/gi, "");
@@ -651,7 +651,7 @@ export function isUnsafeBacktrackingRegex(pattern: string): boolean {
   return false;
 }
 
-function getCompiledWorldbookRegex(pattern: string, safeFlags: string): RegExp | null {
+export function getCompiledWorldbookRegex(pattern: string, safeFlags: string): RegExp | null {
   const cacheKey = `${safeFlags}\0${pattern}`;
   if (WORLDBOOK_REGEX_CACHE.has(cacheKey)) {
     return WORLDBOOK_REGEX_CACHE.get(cacheKey) ?? null;
@@ -1822,30 +1822,51 @@ function packObjectWithinBudget(
   });
 
   const packed: Record<string, unknown> = {};
+  const packedOrder: Array<{ key: string; cost: number }> = [];
+  // Exact serialized overhead of `{}` or `{"<wrapKey>":{}}`
+  const baseOverhead = wrapKey ? JSON.stringify(wrapKey).length + 5 : 2;
+  let currentLen = baseOverhead;
   let omitted = 0;
+
+  const tryAddEntry = (k: string, val: unknown): boolean => {
+    const valStr = JSON.stringify(val);
+    if (valStr === undefined) return true;
+    const keyPartLen = JSON.stringify(k).length + 1;
+    const commaLen = packedOrder.length > 0 ? 1 : 0;
+    const delta = commaLen + keyPartLen + valStr.length;
+    if (currentLen + delta <= maxChars) {
+      packed[k] = val;
+      packedOrder.push({ key: k, cost: keyPartLen + valStr.length });
+      currentLen += delta;
+      return true;
+    }
+    return false;
+  };
+
   for (const [k, v] of entries) {
-    packed[k] = v;
-    if (serialize(packed).length <= maxChars) continue;
+    if (tryAddEntry(k, v)) continue;
     // Try nested-aware compaction (preserves prose-mentioned sub-entities inside dictionaries like `人物`/`任务`)
     if (isPlainObject(v)) {
-      packed[k] = compactFallbackObject(v, recentLower, 3, 40, 4);
-      if (serialize(packed).length <= maxChars) continue;
-      packed[k] = compactFallbackObject(v, recentLower, 2, 28, 2);
-      if (serialize(packed).length <= maxChars) continue;
+      if (tryAddEntry(k, compactFallbackObject(v, recentLower, 3, 40, 4))) continue;
+      if (tryAddEntry(k, compactFallbackObject(v, recentLower, 2, 28, 2))) continue;
     }
-    delete packed[k];
     omitted += 1;
   }
   if (omitted > 0) {
-    packed["…省略字段"] = omitted;
-    while (serialize(packed).length > maxChars) {
-      const keys = Object.keys(packed).filter((k) => k !== "…省略字段");
-      if (keys.length === 0) {
-        delete packed["…省略字段"];
+    const omittedKeyLen = JSON.stringify("…省略字段").length + 1;
+    let totalOmitted = omitted;
+    while (true) {
+      const omitValLen = String(totalOmitted).length;
+      const commaLen = packedOrder.length > 0 ? 1 : 0;
+      if (currentLen + commaLen + omittedKeyLen + omitValLen <= maxChars) {
+        packed["…省略字段"] = totalOmitted;
         break;
       }
-      delete packed[keys[keys.length - 1]];
-      packed["…省略字段"] = Number(packed["…省略字段"] || 0) + 1;
+      const popped = packedOrder.pop();
+      if (!popped) break;
+      delete packed[popped.key];
+      currentLen -= popped.cost + (packedOrder.length > 0 ? 1 : 0);
+      totalOmitted += 1;
     }
   }
   const finalStr = serialize(packed);
@@ -2194,10 +2215,12 @@ export function harvestContext(input: HarvestInput): HarvestedContext {
     ...externalMemorySources,
     ...(mvuSnapshot ? ["MVU"] : []),
   ];
-  const detectedTags = detectChatXmlTags(chat, {
-    customProseTags: input.customProseTags,
-    maxMessages: Math.max(16, limit),
-  });
+  const detectedTags = input.skipTagDetection
+    ? []
+    : detectChatXmlTags(chat, {
+        customProseTags: input.customProseTags,
+        maxMessages: Math.max(16, limit),
+      });
   const tokenSnapshot: ContextTokenSnapshot = {
     chatBindingKey,
     budgetTokens: Math.max(4_000, Math.min(1_000_000, Math.round(input.contextTokenBudget ?? 100_000))),
