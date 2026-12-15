@@ -1528,7 +1528,7 @@ export class NdeV5Orchestrator {
       this.state.narrativeProfileOverride = null;
       if (!silent) {
         const eff = this.getEffectiveNarrativeProfile();
-        this.statusBanner = `已恢复沿用全局叙事基调：${formatNarrativeProfileSummary(eff.profile)}`;
+        this.statusBanner = `已恢复默认叙事设定：${formatNarrativeProfileSummary(eff.profile)}`;
       }
     } else {
       const clean = sanitizeNarrativeProfile(profile, { allowDarkPressure: true });

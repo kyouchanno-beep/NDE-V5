@@ -20,7 +20,7 @@ declare const __NDE_BUILD_VERSION__: string | undefined;
 const NDE_DISPLAY_VERSION =
   typeof __NDE_BUILD_VERSION__ === "string" && __NDE_BUILD_VERSION__.trim()
     ? __NDE_BUILD_VERSION__.trim()
-    : "5.2.6";
+    : "5.2.7";
 
 export const NARRATIVE_TONE_LABELS: Record<NarrativeToneId, string> = {
   auto: "跟随原卡",
@@ -2190,7 +2190,7 @@ export function buildDiagnosticReportMarkdown(params: {
     `- **@D0 侵入度**: 模式=\`${apiSettings.d0PressureMode || "subtle"}\` | 高潮/温存自动让戏=${apiSettings.d0RespectClimaxBlank !== false ? "开启" : "关闭"} | 世界书绿灯扫描=${apiSettings.d0WorldbookScan !== false ? "开启" : "关闭"}${(apiSettings.d0PressureMode || "subtle") === "auto" ? ` | 场记当前判定=\`${micro.lastD0Pressure || "subtle"}\`${micro.lastD0PressureReason ? `（${micro.lastD0PressureReason}）` : ""}` : ""}`,
     (() => {
       const eff = resolveEffectiveNarrativeProfile(state, apiSettings);
-      return `- **叙事基调与重点加强 (L3)**: ${formatNarrativeProfileSummary(eff.profile)}（${eff.isChatOverride ? "当前聊天独立覆盖" : "沿用全局默认"}）${eff.profile.customNote ? ` | 附注：${eff.profile.customNote}` : ""}`;
+      return `- **叙事基调与重点加强 (L3)**: ${formatNarrativeProfileSummary(eff.profile)}（${eff.isChatOverride ? "当前聊天独立设定" : "默认"}）${eff.profile.customNote ? ` | 附注：${eff.profile.customNote}` : ""}`;
     })(),
     ...(micro.partnerFieldNote
       ? [`- **搭档递交简报${typeof micro.partnerFieldNoteFloor === "number" && micro.partnerFieldNoteFloor >= 0 ? ` (F${micro.partnerFieldNoteFloor})` : ""}**: ${micro.partnerFieldNote}`]

@@ -2837,28 +2837,29 @@ test("V5.0.2 Fix #3, directives dirty tracking, 1M budget ceiling, and V5.3.3 pr
   );
   assert.equal(mergedApi.brainContextTokenBudget, 800_000);
 
-  // Fix #6: Verify standalone NDE-V5.2.6.json integrity & version header (and superseded bundles removed)
-  const standalonePath = path.resolve(process.cwd(), "NDE-V5.2.6.json");
-  assert.ok(fs.existsSync(standalonePath), "NDE-V5.2.6.json must exist");
+  // Fix #6: Verify standalone NDE-V5.2.7.json integrity & version header (and superseded bundles removed)
+  const standalonePath = path.resolve(process.cwd(), "NDE-V5.2.7.json");
+  assert.ok(fs.existsSync(standalonePath), "NDE-V5.2.7.json must exist");
+  assert.equal(
+    fs.existsSync(path.resolve(process.cwd(), "NDE-V5.2.6.json")),
+    false,
+    "Superseded NDE-V5.2.6.json must be removed before V5.2.7 release"
+  );
   assert.equal(
     fs.existsSync(path.resolve(process.cwd(), "NDE-V5.2.5.json")),
     false,
-    "Superseded NDE-V5.2.5.json must be removed before V5.2.6 release"
-  );
-  assert.equal(
-    fs.existsSync(path.resolve(process.cwd(), "NDE-V5.2.6-beta1.json")),
-    false,
-    "Superseded NDE-V5.2.6-beta1.json must be removed before V5.2.6 release"
+    "Superseded NDE-V5.2.5.json must be removed before V5.2.7 release"
   );
   const standalone = JSON.parse(fs.readFileSync(standalonePath, "utf8"));
   assert.equal(standalone.id, "nde_v5_story_ecology_engine");
   assert.equal(standalone.enabled, true);
-  assert.ok(String(standalone.info).includes("NDE V5.2.6"), "Standalone info must declare NDE V5.2.6");
-  assert.ok(String(standalone.content).startsWith("/* NDE V5.2.6"), "Standalone bundle must declare NDE V5.2.6 banner");
-  assert.ok(String(standalone.content).includes("isEmptyWorldGravity"), "Standalone V5.2.6 bundle must include hardened worldGravity parser");
-  assert.ok(String(standalone.content).includes("核心切口与实质推进"), "Standalone V5.2.6 bundle must include slow-beat aligned @D0 assertive header");
-  assert.ok(String(standalone.content).includes("normalizeWorldbookKeys"), "Standalone V5.2.6 bundle must include Chinese-comma worldbook key splitter");
-  assert.ok(String(standalone.content).includes("<active_narrative_modules>"), "Standalone V5.2.6 bundle must include L3 narrative module mounting");
+  assert.ok(String(standalone.info).includes("NDE V5.2.7"), "Standalone info must declare NDE V5.2.7");
+  assert.ok(String(standalone.content).startsWith("/* NDE V5.2.7"), "Standalone bundle must declare NDE V5.2.7 banner");
+  assert.ok(String(standalone.content).includes("isEmptyWorldGravity"), "Standalone V5.2.7 bundle must include hardened worldGravity parser");
+  assert.ok(String(standalone.content).includes("核心切口与实质推进"), "Standalone V5.2.7 bundle must include slow-beat aligned @D0 assertive header");
+  assert.ok(String(standalone.content).includes("normalizeWorldbookKeys"), "Standalone V5.2.7 bundle must include Chinese-comma worldbook key splitter");
+  assert.ok(String(standalone.content).includes("<active_narrative_modules>"), "Standalone V5.2.7 bundle must include L3 narrative module mounting");
+  assert.ok(String(standalone.content).includes("先读人："), "Standalone V5.2.7 bundle must include M01/M02/M03 deep-probe Brain prompt");
 });
 
 test("Anti-resurrection blocks consumed spark IDs case-insensitively, iOS UA helper scopes accurately, and Writers Room retract/regenerate works", async () => {
@@ -5802,7 +5803,7 @@ test("V5.1.1 External Memory Bridge: reads ST-BaiBai-Book, ACU, and native Summa
     charName: "林雪",
     userName: "玩家",
   });
-  assert.ok(diagMd.includes("NDE V5.2.6"), "Diagnostic report must report NDE V5.2.6");
+  assert.ok(diagMd.includes("NDE V5.2.7"), "Diagnostic report must report NDE V5.2.7");
   assert.ok(diagMd.includes("外部记忆只读桥接"), "Diagnostic report must include external memory bridge status");
   assert.ok(diagMd.includes("柏宝书"));
 
@@ -8778,7 +8779,7 @@ test("65. V5.2.2 Audit Fixes & UX-vs-LLM Naming Split: floor-stamped drift guard
     apiSettings: createDefaultApiSettings(),
     lastD0Text: normalCompass.d0Text,
   });
-  assert.ok(diag.includes("NDE V5.2.6"));
+  assert.ok(diag.includes("NDE V5.2.7"));
   assert.ok(diag.includes("伏笔埋线"));
   assert.ok(diag.includes("已埋伏笔台账"));
 
@@ -13959,7 +13960,7 @@ test("Landing Pipeline & World Gravity: split plot(6)/trace(1) caps never evict 
   assert.ok(tickP.systemPrompt.includes("按当下气氛按需选用以下切口类型，不必凑齐"));
   assert.ok(tickP.systemPrompt.includes("环境喘息"));
   assert.ok(tickP.systemPrompt.includes("舞台摆盘"));
-  assert.ok(tickP.systemPrompt.includes("认知盲区"));
+  assert.ok(tickP.systemPrompt.includes("判断盲区"));
   assert.ok(tickP.systemPrompt.includes("高弹性隐患"));
   assert.ok(tickP.systemPrompt.includes("轻刷记忆"));
   assert.ok(syncP.systemPrompt.includes("单轮氛围/环境喘息"));
@@ -14714,28 +14715,41 @@ test("V5.2.6 Upgrades: Chinese-comma worldbook key splitting, pure-WB blankCardH
   );
   assert.ok(activeTick.userPrompt.includes("故事基调与自定义附注作整盒底色常驻"));
   assert.ok(activeTick.userPrompt.includes("按当下盘面自然借力，可单用或交融 1~2 项"));
-  assert.ok(activeTick.userPrompt.includes("【基调：写实深沉】"));
+  assert.ok(activeTick.userPrompt.includes("【基调：写实深沉】眼下这个选择背后绕不开的现实代价"));
   assert.ok(activeTick.userPrompt.includes("【加强：人物关系与组织人情】"));
-  assert.ok(activeTick.userPrompt.includes("【加强：权谋交锋与硬核智斗】"));
+  assert.ok(activeTick.userPrompt.includes("【加强：权谋交锋与硬核智斗】① 假设对手不蠢且已预判到玩家大概率谨慎应对"));
   assert.ok(activeTick.userPrompt.includes("绝不为反转而反转"));
   assert.ok(activeTick.userPrompt.includes("【玩家自定义风味附注】多写市井冷幽默"));
   assert.ok(activeTick.systemPrompt.includes("把对应气质直接折进「场域气压」与选材"));
   assert.ok(activeTick.systemPrompt.includes("若激活了故事基调或风味附注，将对应气质自然折入此句"));
-  assert.ok(activeTick.systemPrompt.includes("眼下真在意或想做的事（若有主动念头或顾忌一并写实）"));
-  assert.ok(activeTick.systemPrompt.includes("顺势向玩家推进某件具体小事"));
+  assert.ok(activeTick.systemPrompt.includes("先读人："));
+  assert.ok(activeTick.systemPrompt.includes("再读关系："));
+  assert.ok(activeTick.systemPrompt.includes("已传到哪几方、改了谁的盘算"));
+  assert.ok(activeTick.systemPrompt.includes("外显的态度倾向、主动念头或顾忌表现（真实私心、误读原因与深层松口前提全留④区）"));
   assert.equal(activeTick.systemPrompt.includes("私下正盘算"), false, "Permanent Brain prompt must not presuppose hidden schemes");
-  assert.ok(activeTick.systemPrompt.includes("复合抓手"));
 
-  // Generalized dark_pressure & intimacy checks (no modern '来电' leak; supports dual channels & character-native intimacy)
+  // Generalized dark_pressure & intimacy checks (no modern '来电' leak; supports dual channels, moral coercion, and character-native intimacy)
   const darkIntimacyBlock = formatActiveNarrativeModulesSection({
     tone: "dark_pressure",
     focuses: ["intimacy"],
     customNote: "",
   });
   assert.ok(darkIntimacyBlock.includes("外部绝境/体制压迫"));
+  assert.ok(darkIntimacyBlock.includes("道德挟持"));
+  assert.ok(darkIntimacyBlock.includes("刚露头的喘息或温存"));
+  assert.ok(darkIntimacyBlock.includes("上位者/高压体系"));
   assert.ok(darkIntimacyBlock.includes("传讯/旧物"));
   assert.equal(darkIntimacyBlock.includes("来电"), false, "dark_pressure must avoid modern-only '来电' phrasing");
-  assert.ok(darkIntimacyBlock.includes("按角色本色择契合项发力"));
+  assert.ok(darkIntimacyBlock.includes("按角色本色择契合处发力"));
+  assert.ok(darkIntimacyBlock.includes("再慢节奏重置"));
+
+  // Multi-select Focus modules MUST remain statement toolboxes (0 question marks) to avoid tail questionnaire bombardment
+  const allFocusBlock = formatActiveNarrativeModulesSection({
+    tone: "auto",
+    focuses: ["intimacy", "social_depth", "scheme_tactics", "mystery_loop"],
+    customNote: "",
+  });
+  assert.equal(allFocusBlock.includes("？"), false, "Multi-select focus modules must avoid forced question-mark bombardment");
 
   // 5) Downstream linkage: Sync auto tone hint + Writers' Room awareness + Diagnostic report
   const syncAutoHealing = buildSyncPrompt(kvCtx, stL3, {
@@ -14798,10 +14812,10 @@ test("V5.2.6 Upgrades: Chinese-comma worldbook key splitting, pure-WB blankCardH
     apiSettings: mergedSettings,
     lastD0Text: "",
   });
-  assert.ok(diagL3.includes("NDE V5.2.6"));
+  assert.ok(diagL3.includes("NDE V5.2.7"));
   assert.ok(diagL3.includes("叙事基调与重点加强 (L3)"));
   assert.ok(diagL3.includes("写实深沉 · 权谋交锋与硬核智斗"));
-  assert.ok(diagL3.includes("当前聊天独立覆盖"));
+  assert.ok(diagL3.includes("当前聊天独立设定"));
 
   // 7) UI regression guards: Writers' Room code contrast, single Play-tab L3 native controls, concise labels, and Enter/blur sync
   const uiSrc = readFileSync(new URL("./ui.ts", import.meta.url), "utf8");

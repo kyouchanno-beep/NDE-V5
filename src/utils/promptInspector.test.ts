@@ -9,7 +9,7 @@ import {
   searchAcrossPrompts,
 } from "./promptInspector";
 
-test("buildLivePromptCatalog returns 7 live V5.2.6 prompts + 4 isolated experimental sandbox drafts", () => {
+test("buildLivePromptCatalog returns 7 live V5.2.7 prompts + 4 isolated experimental sandbox drafts", () => {
   const catalog = buildLivePromptCatalog();
   assert.equal(catalog.length, 11);
 
@@ -39,7 +39,7 @@ test("buildLivePromptCatalog returns 7 live V5.2.6 prompts + 4 isolated experime
     assert.ok(item.systemSections.length >= 2, `${item.id} should parse into sections`);
   }
 
-  // Live production V5.2.6 structural & constitution invariants (4 orthogonal Brain states)
+  // Live production V5.2.7 structural & constitution invariants (4 orthogonal Brain states)
   const init = catalog.find((c) => c.id === "brain_init")!;
   const initReplan = catalog.find((c) => c.id === "brain_init_replan")!;
   const tick = catalog.find((c) => c.id === "brain_tick")!;
@@ -55,8 +55,10 @@ test("buildLivePromptCatalog returns 7 live V5.2.6 prompts + 4 isolated experime
     assert.ok(b.systemPrompt.includes("双轨联动"));
     assert.ok(b.systemPrompt.includes("把推演折成台前可演的抓手"));
     assert.ok(b.systemPrompt.includes("世界重力："));
+    assert.ok(b.systemPrompt.includes("先读人："));
+    assert.ok(b.systemPrompt.includes("再读关系："));
     assert.ok(b.systemPrompt.includes("当下姿态"));
-    assert.ok(b.systemPrompt.includes("复合抓手"));
+    assert.ok(b.systemPrompt.includes("外显的态度倾向"));
     assert.equal(b.systemPrompt.includes("私下正盘算"), false);
     assert.ok(b.systemPrompt.includes("<active_narrative_modules>"));
     assert.ok(!b.systemPrompt.includes("不替正文代笔"));
@@ -68,29 +70,33 @@ test("buildLivePromptCatalog returns 7 live V5.2.6 prompts + 4 isolated experime
     assert.ok(!initEntry.systemPrompt.includes("上期底牌"));
     assert.ok(!initEntry.systemPrompt.includes("微痕待命回执"));
     assert.ok(!initEntry.systemPrompt.includes("多次登台未落笔切口"));
+    assert.ok(initEntry.systemPrompt.includes("对玩家的初始印象"));
+    assert.ok(!initEntry.systemPrompt.includes("已传到哪几方"));
   }
+  assert.ok(tick.systemPrompt.includes("已传到哪几方"));
+  assert.ok(tick.systemPrompt.includes("对玩家近来举动的现行读法"));
   assert.notEqual(init.systemPrompt, initReplan.systemPrompt);
   assert.notEqual(init.systemPrompt, tick.systemPrompt);
   assert.notEqual(replan.systemPrompt, tick.systemPrompt, "replan mode must differ from normal tick");
   assert.ok(replan.systemPrompt.includes("对照废案禁区避开刚被打回的旧套路"));
   assert.ok(replan.userPrompt.includes("废案禁区"));
 
-  // Prefix-cache ordering check on live V5.2.6 Tick userPrompt
+  // Prefix-cache ordering check on live V5.2.7 Tick userPrompt
   assert.ok(
     tick.userPrompt.indexOf("【角色卡设定】") < tick.userPrompt.indexOf("【当前楼层】"),
-    "Live V5.2.6 Tick userPrompt must keep static charCardBio ahead of volatile floor header"
+    "Live V5.2.7 Tick userPrompt must keep static charCardBio ahead of volatile floor header"
   );
   assert.ok(
     tick.userPrompt.indexOf("【冷层永久锚点碑】") < tick.userPrompt.indexOf("【当前楼层】"),
-    "Live V5.2.6 Tick userPrompt must keep append-only cold milestones ahead of volatile floor header"
+    "Live V5.2.7 Tick userPrompt must keep append-only cold milestones ahead of volatile floor header"
   );
 
   // Isolated sandbox check
   const expTick = catalog.find((c) => c.id === "exp_vnext4_tick")!;
-  assert.ok(expTick.experimentalNote?.includes("未写入 NDE-V5.2.6.json"));
+  assert.ok(expTick.experimentalNote?.includes("未写入 NDE-V5.2.7.json"));
 });
 
-test("buildD0PreviewText reflects each @D0 scenario accurately in V5.2.6", () => {
+test("buildD0PreviewText reflects each @D0 scenario accurately in V5.2.7", () => {
   const normal = buildD0PreviewText("normal_picks");
   const withTrace = buildD0PreviewText("with_trace");
   const keepBlank = buildD0PreviewText("keep_blank");
@@ -146,7 +152,7 @@ test("searchAcrossPrompts finds real occurrences across production and experimen
   assert.ok(d0Hits.userHits >= 1, "d0_compass boundary note should mention '底牌'");
 });
 
-test("computeLineDiff identifies clear differences between V5.2.6 Init and Tick modes", () => {
+test("computeLineDiff identifies clear differences between V5.2.7 Init and Tick modes", () => {
   const catalog = buildLivePromptCatalog();
   const prodInit = catalog.find((c) => c.id === "brain_init")!;
   const prodTick = catalog.find((c) => c.id === "brain_tick")!;
@@ -154,5 +160,5 @@ test("computeLineDiff identifies clear differences between V5.2.6 Init and Tick 
 
   const added = diff.filter((d) => d.kind === "added").length;
   const removed = diff.filter((d) => d.kind === "removed").length;
-  assert.ok(added >= 5 && removed >= 5, "V5.2.6 Init and Tick should produce meaningful diff");
+  assert.ok(added >= 5 && removed >= 5, "V5.2.7 Init and Tick should produce meaningful diff");
 });

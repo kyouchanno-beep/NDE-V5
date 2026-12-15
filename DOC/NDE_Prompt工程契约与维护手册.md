@@ -1,6 +1,6 @@
 # NDE Prompt 工程契约与维护手册
 
-> **适配引擎版本**：`NDE V5.2.6`  
+> **适配引擎版本**：`NDE V5.2.7`  
 > **定位**：与《[NDE_Prompt设计宪法.md](./NDE_Prompt设计宪法.md)》配套的**代码基座硬契约文档**。凡修改 Prompt 结构、段标题、字段名、枚举值、上下文拼接顺序或状态机耦合逻辑前，必须核对本手册；**代码迭代若变更了下列任意契约，须在同一变更中同步更新本手册与版本号**。  
 > **红线提醒**：本手册记录的是**维护者必须暗中对齐的代码契约**，绝不要把正则、扫描器或阈值实现细节写成注释塞进给模型看的 Prompt 正文里。
 
@@ -14,7 +14,7 @@
 | :--- | :--- | :--- | :--- |
 | **冷事实层** | 永久锚点碑 `coldMilestones`（上限 `MAX_COLD_MILESTONES = 36`）、已落微痕实录 `plantedTraces`（上限 `MAX_PLANTED_TRACES = 32`）、外部事实台账/编年史、近轮事实流 `recentFacts`（上限 `MAX_RECENT_FACTS = 48`） | 系统持久化只增/滚动维护，编剧只读不抄；`mergeBrainPayload` 对 `new_milestones` 设有 `!isInit` 守卫及 `bigramDice >= 0.65` 去重 | 永久锚点仅在 Tick 路径下于 `导演便签` 输出 1 句新因果；严禁把待命微痕当既成事实 |
 | **热盘面层** | 后台底牌 `backstageVault` ①~④ 区（题材底色、远景主轴、当前一幕、各方力场/热账与火候） | 每次 Brain 落盘整块覆写 | 每 5~8 轮盘面本就动态演化，整块重写比碎片 patch 更鲜活连贯，且打回/换幕不留脏数据；Prompt 侧要求保留具体锚点（人名/物件/数字/未决代价）、结清即核销，防跨轮抽象压缩衰减 |
-| **休眠闲笔层** | 后台底牌 `backstageVault` ⑤【休眠闲笔仓】 | **现行 V5.2.6 实现**：仍存储在 `backstageVault` 文本内，由 `stripDormantVaultForWorldbookScan`（`nde-v5/harvester.ts`）在世界书扫描时按段屏蔽 | 原样保留仍有效旧条、按需追加新条、仅删已兑现/失效旧条；单行写成 `- 名称：具体细节与出处`，勿带独立全角方头括号非休眠分区标题（`【...】`）或跳号大标题，防扫描屏蔽提前退出 |
+| **休眠闲笔层** | 后台底牌 `backstageVault` ⑤【休眠闲笔仓】 | **现行 V5.2.7 实现**：仍存储在 `backstageVault` 文本内，由 `stripDormantVaultForWorldbookScan`（`nde-v5/harvester.ts`）在世界书扫描时按段屏蔽 | 原样保留仍有效旧条、按需追加新条、仅删已兑现/失效旧条；单行写成 `- 名称：具体细节与出处`，勿带独立全角方头括号非休眠分区标题（`【...】`）或跳号大标题，防扫描屏蔽提前退出 |
 | **L3 叙事基调与焦点层** | 分聊天独立配置 `state.narrativeProfileOverride`（不在 `macro` 内，免疫楼层回滚；兼容保留 `apiSettings.defaultNarrativeProfile` 读取） | 默认 `tone="auto", focuses=[], customNote=""` 时零注入；激活时以 `<active_narrative_modules>` 挂载于 `userPrompt` 最尾部（`【近轮真实正文】` 之后、最后一句行动指令之前），既 100% 不击穿前面全部 KV 前缀缓存，又吃满尾部近因注意力；`dark_pressure` 硬编码禁止任何自动/LLM 路径开启 | 故事基调与附注作整盒底色常驻并折入 `场域气压`；多选重点加强模块按当下盘面自然借力（可单用或交融 1~2 项、严禁逐条打卡塞满），所有机制锁死 NPC 与世界侧；同步向 `buildWritersRoomPrompt` 与 `auto` 档 `buildSyncPrompt` 透传轻量摘要 |
 | **精简兜底备份** | `buildSlimBackupState`（写入 `localStorage` 单槽兜底） | 剥离 `checkpoints`、`cpVaults`、`debugLogs` 及纯展示用的 `macro.latestBrainNotes` | 无（引擎运行不依赖 `latestBrainNotes`） |
 

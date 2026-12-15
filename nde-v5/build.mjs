@@ -33,10 +33,10 @@ if (IS_BETA && !/^[0-9A-Za-z._-]+$/.test(BETA_TAG)) {
   throw new Error(`Invalid --beta tag "${BETA_TAG}". Allowed chars: 0-9 A-Z a-z . _ -`);
 }
 
-const STABLE_VERSION = "5.2.6";
+const STABLE_VERSION = "5.2.7";
 const VERSION = IS_BETA ? BETA_TAG : STABLE_VERSION;
 const TARGET_STANDALONE = path.join(rootDir, `NDE-V${VERSION}.json`);
-const LEGACY_STANDALONE = path.join(rootDir, "NDE-V5.2.5.json");
+const LEGACY_STANDALONE = path.join(rootDir, "NDE-V5.2.6.json");
 const BUNDLE_OUT = path.join(
   __dirname,
   "dist",
