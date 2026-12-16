@@ -3323,43 +3323,53 @@ export function validateAndSanitizeSyncResult(
     };
   }
 
-  if (obj.next_stage_mode !== undefined && obj.next_stage_mode !== null && obj.next_stage_mode !== "") {
-    if (
-      typeof obj.next_stage_mode !== "string" ||
-      !VALID_SYNC_STAGE_MODES.has(obj.next_stage_mode.trim())
-    ) {
+  let normalizedStageMode: SyncCheckResult["next_stage_mode"] | undefined;
+  if (obj.next_stage_mode !== undefined && obj.next_stage_mode !== null) {
+    if (typeof obj.next_stage_mode !== "string") {
       return {
         ok: false,
         errorKind: "parse_failed",
         reason: `场记字段 next_stage_mode 非法：${String(obj.next_stage_mode)}`,
       };
     }
-  }
-
-  if (obj.intensity !== undefined && obj.intensity !== null && obj.intensity !== "") {
-    if (typeof obj.intensity !== "string" || !VALID_SYNC_INTENSITIES.has(obj.intensity.trim())) {
-      return {
-        ok: false,
-        errorKind: "parse_failed",
-        reason: `场记字段 intensity 非法：${String(obj.intensity)}`,
-      };
+    const modeLower = obj.next_stage_mode.trim().toLowerCase();
+    if (modeLower) {
+      if (!VALID_SYNC_STAGE_MODES.has(modeLower)) {
+        return {
+          ok: false,
+          errorKind: "parse_failed",
+          reason: `场记字段 next_stage_mode 非法：${String(obj.next_stage_mode)}`,
+        };
+      }
+      normalizedStageMode = modeLower as SyncCheckResult["next_stage_mode"];
     }
   }
 
-  if (obj.d0_pressure !== undefined && obj.d0_pressure !== null && obj.d0_pressure !== "") {
-    if (typeof obj.d0_pressure !== "string" || !VALID_SYNC_PRESSURES.has(obj.d0_pressure.trim())) {
-      return {
-        ok: false,
-        errorKind: "parse_failed",
-        reason: `场记字段 d0_pressure 非法：${String(obj.d0_pressure)}`,
-      };
-    }
-  }
+  const rawIntensityLower =
+    typeof obj.intensity === "string" ? obj.intensity.trim().toLowerCase() : "";
+  const hasValidIntensity = VALID_SYNC_INTENSITIES.has(rawIntensityLower);
+  const normalizedIntensity: SyncCheckResult["intensity"] = hasValidIntensity
+    ? (rawIntensityLower as SyncCheckResult["intensity"])
+    : "calm";
+
+  const rawPressureLower =
+    typeof obj.d0_pressure === "string" ? obj.d0_pressure.trim().toLowerCase() : "";
+  const hasExplicitNonEmptyPressure =
+    obj.d0_pressure !== undefined &&
+    obj.d0_pressure !== null &&
+    !(typeof obj.d0_pressure === "string" && rawPressureLower === "");
+  const normalizedPressure: SyncCheckResult["d0_pressure"] | undefined = VALID_SYNC_PRESSURES.has(
+    rawPressureLower
+  )
+    ? (rawPressureLower as SyncCheckResult["d0_pressure"])
+    : hasExplicitNonEmptyPressure
+      ? "subtle"
+      : undefined;
 
   const hasBusinessContent =
     (typeof obj.fact_line === "string" && obj.fact_line.trim().length > 0) ||
-    typeof obj.next_stage_mode === "string" ||
-    typeof obj.intensity === "string" ||
+    normalizedStageMode !== undefined ||
+    hasValidIntensity ||
     obj.wake_brain !== undefined ||
     sanitizedArrays.consumed_spark_ids !== undefined ||
     sanitizedArrays.consumed_ids !== undefined ||
@@ -3388,17 +3398,18 @@ export function validateAndSanitizeSyncResult(
     ...(sanitizedArrays.anchored_seed_ids ? { anchored_seed_ids: sanitizedArrays.anchored_seed_ids } : {}),
     ...(sanitizedArrays.d0_pick_ids ? { d0_pick_ids: sanitizedArrays.d0_pick_ids } : {}),
     fact_line: typeof obj.fact_line === "string" ? obj.fact_line : "",
-    intensity:
-      typeof obj.intensity === "string" && VALID_SYNC_INTENSITIES.has(obj.intensity.trim())
-        ? (obj.intensity.trim() as SyncCheckResult["intensity"])
-        : "calm",
-    ...(typeof obj.next_stage_mode === "string" && obj.next_stage_mode.trim()
-      ? { next_stage_mode: obj.next_stage_mode.trim() as SyncCheckResult["next_stage_mode"] }
-      : {}),
-    ...(typeof obj.d0_pressure === "string" && obj.d0_pressure.trim()
-      ? { d0_pressure: obj.d0_pressure.trim() as SyncCheckResult["d0_pressure"] }
-      : {}),
+    intensity: normalizedIntensity,
   };
+  if (normalizedStageMode) {
+    sanitized.next_stage_mode = normalizedStageMode;
+  } else {
+    delete sanitized.next_stage_mode;
+  }
+  if (normalizedPressure) {
+    sanitized.d0_pressure = normalizedPressure;
+  } else {
+    delete sanitized.d0_pressure;
+  }
 
   return { ok: true, value: sanitized };
 }

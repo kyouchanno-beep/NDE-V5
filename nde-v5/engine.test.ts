@@ -15830,6 +15830,56 @@ test("94. V5.2.8 Data-Integrity & Exception-Recovery Hardening (P0-1/P0-2/P1-1~P
   );
   assert.equal(badTypeSync.ok, false, "Non-array consumed_spark_ids (number 42) must be rejected");
 
+  const emptyStageModeSync = validateAndSanitizeSyncResult(
+    { next_stage_mode: "" },
+    { finishReason: "stop" }
+  );
+  assert.equal(emptyStageModeSync.ok, false, 'Empty {"next_stage_mode": ""} must not bypass empty-content guard');
+  const emptyIntensitySync = validateAndSanitizeSyncResult(
+    { intensity: "   " },
+    { finishReason: "stop" }
+  );
+  assert.equal(emptyIntensitySync.ok, false, 'Blank {"intensity": "   "} must not bypass empty-content guard');
+
+  const upperCaseSync = validateAndSanitizeSyncResult(
+    {
+      fact_line: "二人茶室交谈",
+      consumed_spark_ids: ["SP_1"],
+      next_stage_mode: "  PLAY_PICKS ",
+      intensity: "Friction",
+      d0_pressure: "GUIDED",
+    },
+    { finishReason: "stop" }
+  );
+  assert.equal(upperCaseSync.ok, true, "Uppercase/mixed-case Sync enums must normalize cleanly");
+  assert.ok(upperCaseSync.value, "Normalized Sync payload must be present");
+  assert.equal(upperCaseSync.value.next_stage_mode, "play_picks");
+  assert.equal(upperCaseSync.value.intensity, "friction");
+  assert.equal(upperCaseSync.value.d0_pressure, "guided");
+
+  const auxFallbackSync = validateAndSanitizeSyncResult(
+    {
+      fact_line: "高潮对峙，保留有效核销",
+      consumed_spark_ids: ["SP_2"],
+      next_stage_mode: "CLIMAX_BLANK",
+      intensity: "medium",
+      d0_pressure: "none",
+    },
+    { finishReason: "stop" }
+  );
+  assert.equal(auxFallbackSync.ok, true, "Invalid auxiliary intensity/d0_pressure must fall back instead of rejecting valid Sync payload");
+  assert.ok(auxFallbackSync.value, "Fallback Sync payload must be present");
+  assert.equal(auxFallbackSync.value.next_stage_mode, "climax_blank");
+  assert.equal(auxFallbackSync.value.intensity, "calm");
+  assert.equal(auxFallbackSync.value.d0_pressure, "subtle");
+  assert.deepEqual(auxFallbackSync.value.consumed_spark_ids, ["SP_2"]);
+
+  const badStageModeSync = validateAndSanitizeSyncResult(
+    { fact_line: "正常事实", next_stage_mode: "unknown_mode" },
+    { finishReason: "stop" }
+  );
+  assert.equal(badStageModeSync.ok, false, "Invalid next_stage_mode must still be hard-rejected");
+
   // Direct applySyncResult with malformed non-array fields must NEVER throw TypeError
   let safeState = createDefaultState("p02_safe_apply");
   safeState.macro.initialized = true;
