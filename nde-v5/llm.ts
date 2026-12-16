@@ -3200,7 +3200,22 @@ export function validateBrainCommitPayload(
   const hasBackstage = Boolean(
     typeof payload.backstage_vault === "string" && payload.backstage_vault.trim()
   );
-  const hasExistingVault = Boolean(String(opts.existingBackstageVault || "").trim());
+  const existingVaultLen = String(opts.existingBackstageVault || "").trim().length;
+  const newVaultLen =
+    typeof payload.backstage_vault === "string" ? payload.backstage_vault.trim().length : 0;
+  const sparkCount = Array.isArray(payload.sparks) ? payload.sparks.length : 0;
+  const hasExistingVault = existingVaultLen > 0;
+
+  // Opening init must deliver usable stage output (never accept a title-only empty board)
+  if (opts.isInit && !hasOnstage) {
+    return {
+      ok: false,
+      errorKind: hasBackstage ? "truncated_output" : "parse_failed",
+      reason: hasBackstage
+        ? "开卷输出缺少「当期台前风向与引子」核心区，疑似中途截断，已拒绝落盘"
+        : "开卷输出仅含标题或缺少有效底牌与台前切口，已拒绝写入空白生态板",
+    };
+  }
 
   // If Brain emitted a backstage section (or we already have an established vault) but failed to reach
   // ===【当期台前风向与引子】===, the output was cut off mid-stream — refuse to overwrite the vault!
@@ -3209,6 +3224,16 @@ export function validateBrainCommitPayload(
       ok: false,
       errorKind: "truncated_output",
       reason: "大脑输出缺少「当期台前风向与引子」核心区，疑似中途截断，已拒绝覆盖上一版完整底牌",
+    };
+  }
+
+  // Guard against partial-collapse overwrites where a rich established vault (>=400 chars)
+  // collapses into a tiny stub (<80 chars) with zero sparks.
+  if (!opts.isInit && existingVaultLen >= 400 && hasBackstage && newVaultLen < 80 && sparkCount === 0) {
+    return {
+      ok: false,
+      errorKind: "truncated_output",
+      reason: "大脑新底牌异常严重缩水且未产出任何台前切口，疑似中途残缺，已拒绝覆盖上一版完整底牌",
     };
   }
   return { ok: true };
@@ -3366,23 +3391,44 @@ export function validateAndSanitizeSyncResult(
       ? "subtle"
       : undefined;
 
+  const sanitizeOptionalString = (val: unknown): string | undefined =>
+    typeof val === "string" && val.trim().length > 0 ? val.trim() : undefined;
+
+  let normalizedWakeBrain: SyncCheckResult["wake_brain"] | undefined;
+  let hasActionableWakeBrain = false;
+  if (typeof obj.wake_brain === "boolean") {
+    normalizedWakeBrain = obj.wake_brain;
+    hasActionableWakeBrain = obj.wake_brain === true;
+  } else if (typeof obj.wake_brain === "string") {
+    const wbLower = obj.wake_brain.trim().toLowerCase();
+    if (wbLower === "no" || wbLower === "soft" || wbLower === "urgent") {
+      normalizedWakeBrain = wbLower;
+      hasActionableWakeBrain = wbLower === "soft" || wbLower === "urgent";
+    }
+  }
+
+  const sanitizedPickId = sanitizeOptionalString(obj.d0_pick_id);
+  const hasNonEmptyActionArray =
+    (sanitizedArrays.consumed_spark_ids?.length || 0) > 0 ||
+    (sanitizedArrays.consumed_ids?.length || 0) > 0 ||
+    (sanitizedArrays.expired_spark_ids?.length || 0) > 0 ||
+    (sanitizedArrays.expired_ids?.length || 0) > 0 ||
+    (sanitizedArrays.d0_pick_ids?.length || 0) > 0;
+
+  // Auxiliary fields (intensity/d0_pressure) may degrade gracefully, while core business
+  // validity must be backed by a real fact, stage routing mode, actionable wake signal, or non-empty IDs.
   const hasBusinessContent =
     (typeof obj.fact_line === "string" && obj.fact_line.trim().length > 0) ||
     normalizedStageMode !== undefined ||
-    hasValidIntensity ||
-    obj.wake_brain !== undefined ||
-    sanitizedArrays.consumed_spark_ids !== undefined ||
-    sanitizedArrays.consumed_ids !== undefined ||
-    sanitizedArrays.expired_spark_ids !== undefined ||
-    sanitizedArrays.expired_ids !== undefined ||
-    sanitizedArrays.d0_pick_ids !== undefined ||
-    (typeof obj.d0_pick_id === "string" && obj.d0_pick_id.trim().length > 0);
+    hasActionableWakeBrain ||
+    hasNonEmptyActionArray ||
+    sanitizedPickId !== undefined;
 
   if (!hasBusinessContent) {
     return {
       ok: false,
       errorKind: "parse_failed",
-      reason: "场记返回对象缺少核心业务字段（fact_line / next_stage_mode / 核销数组）",
+      reason: "场记返回对象缺少核心业务字段（fact_line / next_stage_mode / 非空核销数组）",
     };
   }
 
@@ -3409,6 +3455,29 @@ export function validateAndSanitizeSyncResult(
     sanitized.d0_pressure = normalizedPressure;
   } else {
     delete sanitized.d0_pressure;
+  }
+  if (normalizedWakeBrain !== undefined) {
+    sanitized.wake_brain = normalizedWakeBrain;
+  } else {
+    delete sanitized.wake_brain;
+  }
+
+  // Coerce all optional string fields so non-string LLM drift (e.g. array/object) degrades cleanly to empty
+  const optionalStringFields = [
+    "in_world_time",
+    "improv_seed",
+    "brief_for_brain",
+    "wake_reason",
+    "d0_pressure_reason",
+    "d0_pick_id",
+  ] as const;
+  for (const field of optionalStringFields) {
+    const cleanStr = sanitizeOptionalString(obj[field]);
+    if (cleanStr !== undefined) {
+      sanitized[field] = cleanStr;
+    } else {
+      delete sanitized[field];
+    }
   }
 
   return { ok: true, value: sanitized };

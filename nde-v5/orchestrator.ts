@@ -153,7 +153,12 @@ export class NdeV5Orchestrator {
   private listeners = new Set<() => void>();
   private lastSyncedSignature = "";
   private lastFailedSyncSignature = "";
-  private lastFailedSyncSnap: { floor: number; swipeId: number; normLen: number } | null = null;
+  private lastFailedSyncSnap: {
+    floor: number;
+    swipeId: number;
+    normLen: number;
+    hadTruncatedShell?: boolean;
+  } | null = null;
   private lastSyncedProseByFloor = new Map<
     number,
     { swipeId: number; normLen: number; hadTruncatedFact: boolean }
@@ -2631,6 +2636,33 @@ export class NdeV5Orchestrator {
     const postFloor = Math.max(0, postProbe.lastFloor);
     const postAssistantSnap = buildAssistantTimelineSnapshot(postProbe.latestAssistant);
     if (hasAssistantTimelineRewritten(baseAssistantSnap, postAssistantSnap, baseFloor, postFloor)) {
+      const isSameFloorInPlaceEdit =
+        Boolean(baseAssistantSnap && postAssistantSnap) &&
+        baseFloor === postFloor &&
+        baseAssistantSnap!.floor === postAssistantSnap!.floor &&
+        baseAssistantSnap!.swipeId === postAssistantSnap!.swipeId;
+      if (isSameFloorInPlaceEdit && postProbe.latestAssistant) {
+        const baseWasTruncatedShell = /^\[本轮正文未产出/.test(latest.proseExcerpt || "");
+        const postIsRealProse =
+          !/^\[本轮正文未产出/.test(postProbe.latestAssistant.proseExcerpt || "") &&
+          postProbe.latestAssistant.cleanProseLength >= 10;
+        const grewViaContinue =
+          postProbe.latestAssistant.cleanProseLength >= normProseLen + 60 ||
+          (baseWasTruncatedShell && postIsRealProse);
+        this.lastFailedSyncSnap = {
+          floor: baseAssistantSnap!.floor,
+          swipeId: baseAssistantSnap!.swipeId,
+          normLen: baseWasTruncatedShell ? 0 : normProseLen,
+          hadTruncatedShell: baseWasTruncatedShell,
+        };
+        if (grewViaContinue) {
+          this.pendingContinueRefresh = {
+            chatBindingKey: this.state.chatBindingKey,
+            msgIdx: postAssistantSnap!.floor,
+          };
+          this.schedulePendingContinueFlush();
+        }
+      }
       this.statusBanner = "🛡️ 核销期间检测到删楼或重Roll切换了时间线，已自动丢弃旧分支结果";
       this.persistState();
       this.syncBridgeToTavern(postProbe.hasExplicitDirectorNote);
@@ -2665,10 +2697,21 @@ export class NdeV5Orchestrator {
     const syncCommitted = Boolean(res.ok && syncValidation.ok && syncValidation.value);
 
     if (syncCommitted && syncValidation.value) {
+      const syncObj = syncValidation.value;
+      const applied = applySyncResult(
+        this.state,
+        syncObj,
+        latest.floor,
+        latest.swipeId,
+        this.apiSettings.brainCooldownTurns,
+        {
+          d0PressureMode: this.apiSettings.d0PressureMode,
+          d0RespectClimaxBlank: this.apiSettings.d0RespectClimaxBlank,
+        }
+      );
       this.lastSyncedSignature = sig;
       this.lastFailedSyncSignature = "";
       this.lastFailedSyncSnap = null;
-      const syncObj = syncValidation.value;
       const hadTruncatedFact = /截断|仅出提纲|未完成演出|正文未产出|未产出正文|外壳提纲/.test(
         String(syncObj?.fact_line || "")
       );
@@ -2681,17 +2724,6 @@ export class NdeV5Orchestrator {
         const oldestKey = this.lastSyncedProseByFloor.keys().next().value;
         if (typeof oldestKey === "number") this.lastSyncedProseByFloor.delete(oldestKey);
       }
-      const applied = applySyncResult(
-        this.state,
-        syncObj,
-        latest.floor,
-        latest.swipeId,
-        this.apiSettings.brainCooldownTurns,
-        {
-          d0PressureMode: this.apiSettings.d0PressureMode,
-          d0RespectClimaxBlank: this.apiSettings.d0RespectClimaxBlank,
-        }
-      );
       let coveredMissedFloors: number[] = [];
       if (missedAssistantFloors.length > 0) {
         const assistantTurns = (hCtx.recentTurns || []).filter((t) => t.role === "assistant");
@@ -3551,9 +3583,14 @@ export class NdeV5Orchestrator {
 
     let shouldResync = false;
     if (failedSnap) {
+      const recoveredFromTruncatedShell =
+        Boolean(failedSnap.hadTruncatedShell) &&
+        !/^\[本轮正文未产出/.test(latestAsst.proseExcerpt || "") &&
+        nextNormLen >= 10;
       shouldResync =
         failedSnap.swipeId !== latestAsst.swipeId ||
-        nextNormLen >= failedSnap.normLen + 60;
+        nextNormLen >= failedSnap.normLen + 60 ||
+        recoveredFromTruncatedShell;
     } else if (prevSnap) {
       shouldResync =
         prevSnap.swipeId === latestAsst.swipeId &&

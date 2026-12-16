@@ -775,7 +775,7 @@ export function applySyncResult(
   if (typeof sync.in_world_time === "string" && sync.in_world_time.trim()) {
     next.micro.inWorldTimeAnchor = sync.in_world_time.trim().slice(0, 80);
   }
-  if (sync.fact_line && sync.fact_line.trim()) {
+  if (typeof sync.fact_line === "string" && sync.fact_line.trim()) {
     const cleanFact = sync.fact_line.trim().slice(0, 140);
     const existingFactIdx = isSameFloorRerun
       ? next.micro.recentFacts.findIndex((f) => f.floor === floor)
@@ -789,7 +789,7 @@ export function applySyncResult(
       next.micro.recentFacts = next.micro.recentFacts.slice(-SLOT_CAPS.MAX_RECENT_FACTS);
     }
   }
-  if (sync.improv_seed && sync.improv_seed.trim()) {
+  if (typeof sync.improv_seed === "string" && sync.improv_seed.trim()) {
     const list = (Array.isArray(next.micro.improvSeeds) ? next.micro.improvSeeds : []).filter(
       (item) => !isSameFloorRerun || item.floor !== floor
     );
@@ -797,7 +797,7 @@ export function applySyncResult(
     next.micro.improvSeeds = list.slice(-SLOT_CAPS.MAX_IMPROV_SEEDS);
   }
 
-  if (sync.brief_for_brain && sync.brief_for_brain.trim()) {
+  if (typeof sync.brief_for_brain === "string" && sync.brief_for_brain.trim()) {
     next.micro.partnerFieldNote = sync.brief_for_brain.trim().slice(0, 260);
     next.micro.partnerFieldNoteFloor = floor;
   }
@@ -805,13 +805,9 @@ export function applySyncResult(
   if (sync.scene_shifted === true) {
     next.micro.staleOnstageDirection = true;
     next.micro.topologyDriftFloor = floor;
-    next.micro.topologyDriftReason = (
-      sync.brief_for_brain ||
-      sync.fact_line ||
-      "场景或局势已翻篇"
-    )
-      .trim()
-      .slice(0, 140);
+    const safeBrief = typeof sync.brief_for_brain === "string" ? sync.brief_for_brain.trim() : "";
+    const safeFact = typeof sync.fact_line === "string" ? sync.fact_line.trim() : "";
+    next.micro.topologyDriftReason = (safeBrief || safeFact || "场景或局势已翻篇").slice(0, 140);
   }
 
   const rawPickList = Array.isArray(sync.d0_pick_ids)
@@ -945,13 +941,12 @@ export function applySyncResult(
   }
 
   if (stageMode === "replan_now") {
+    const safeWakeReason = typeof sync.wake_reason === "string" ? sync.wake_reason.trim() : "";
     const wakeReasonText = (
       briefText ||
-      sync.wake_reason ||
+      safeWakeReason ||
       "当前卡片盒已无合适切口或局势翻篇，唤醒总编剧换盒"
-    )
-      .trim()
-      .slice(0, 140);
+    ).slice(0, 140);
     const softHeldByCooldown =
       !isUrgentReplan &&
       !sync.scene_shifted &&

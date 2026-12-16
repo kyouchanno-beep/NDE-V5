@@ -16165,6 +16165,197 @@ test("94. V5.2.8 Data-Integrity & Exception-Recovery Hardening (P0-1/P0-2/P1-1~P
   orch.destroy();
 });
 
+test("95. V5.2.8 Edge-Case Audit Fixes: Tightened Sync Empty-Payload Guards, Optional String Coercion, Brain Empty-Init/Collapse Protection, and In-Flight Sync Continue Recovery", async () => {
+  // 1) Auxiliary-only / empty-array / null-wake Sync payloads must NOT pass business-content gate
+  assert.equal(
+    validateAndSanitizeSyncResult({ intensity: "Calm" }, { finishReason: "stop" }).ok,
+    false,
+    '{"intensity":"Calm"} alone must not advance Sync floor'
+  );
+  assert.equal(
+    validateAndSanitizeSyncResult({ consumed_spark_ids: [] }, { finishReason: "stop" }).ok,
+    false,
+    '{"consumed_spark_ids":[]} alone must not advance Sync floor'
+  );
+  assert.equal(
+    validateAndSanitizeSyncResult({ wake_brain: null }, { finishReason: "stop" }).ok,
+    false,
+    '{"wake_brain":null} alone must not advance Sync floor'
+  );
+
+  // 2) Non-string optional Sync fields (array/object) must sanitize cleanly & never throw TypeError in applySyncResult
+  const driftedOptionalSync = validateAndSanitizeSyncResult(
+    {
+      fact_line: "正常事实记录",
+      next_stage_mode: "play_picks",
+      improv_seed: ["新发现的线索"],
+      brief_for_brain: { note: "bad" },
+      wake_reason: 999,
+      d0_pressure_reason: ["bad"],
+    },
+    { finishReason: "stop" }
+  );
+  assert.equal(driftedOptionalSync.ok, true, "Malformed optional string fields should degrade to empty without failing valid Sync");
+  assert.ok(driftedOptionalSync.value);
+  assert.equal(driftedOptionalSync.value.improv_seed, undefined);
+  assert.equal(driftedOptionalSync.value.brief_for_brain, undefined);
+  assert.equal(driftedOptionalSync.value.wake_reason, undefined);
+
+  let stSafeStr = createDefaultState("p95_safe_strings");
+  stSafeStr.macro.initialized = true;
+  stSafeStr.macro.lastBrainFloor = 0;
+  stSafeStr.micro.lastSyncedFloor = 0;
+  assert.doesNotThrow(() => {
+    stSafeStr = applySyncResult(
+      stSafeStr,
+      {
+        fact_line: "直接调用安全兜底",
+        consumed_spark_ids: [],
+        intensity: "calm",
+        next_stage_mode: "replan_now",
+        scene_shifted: true,
+        improv_seed: ["array_val"] as any,
+        brief_for_brain: {} as any,
+        wake_reason: 42 as any,
+      },
+      2
+    ).state;
+  });
+  assert.equal(stSafeStr.micro.lastSyncedFloor, 2);
+
+  // 3) Brain stop-with-title-only init & severe vault collapse stub must be rejected
+  const emptyInitCheck = validateBrainCommitPayload(
+    {
+      arc_wave: { volumeTitle: "新开局" },
+      backstage_vault: "",
+      onstage_direction: "",
+      sparks: [],
+    },
+    { finishReason: "stop", isInit: true, existingBackstageVault: "" }
+  );
+  assert.equal(emptyInitCheck.ok, false, "Title-only opening init with empty vault and 0 sparks must be rejected");
+
+  const collapsedTickCheck = validateBrainCommitPayload(
+    {
+      backstage_vault: "只有一行残缺底牌",
+      onstage_direction: "一行场域气压",
+      sparks: [],
+    },
+    {
+      finishReason: "stop",
+      isInit: false,
+      existingBackstageVault: "完整五区长底牌内容。".repeat(60),
+    }
+  );
+  assert.equal(collapsedTickCheck.ok, false, "Severe vault collapse (<80 chars & 0 sparks over >=400-char vault) must be rejected");
+  assert.equal(collapsedTickCheck.errorKind, "truncated_output");
+
+  // 4) In-flight Sync + Continue completion race on unclosed thinking shell must re-run Sync and commit F2
+  const chatLog: Array<{ is_user: boolean; mes: string; swipe_id?: number }> = [
+    { is_user: false, mes: "F0 开场白：秋夜茶楼灯火摇曳。", swipe_id: 0 },
+    { is_user: true, mes: "F1 我推门落座，把木牌放在桌上。", swipe_id: 0 },
+    { is_user: false, mes: "<rainchain>步骤1：构思茶楼对峙开场……", swipe_id: 0 },
+  ];
+  const evMap = new Map<string, Array<(...args: any[]) => any>>();
+  const chatMeta: Record<string, unknown> = {};
+  let syncCalls = 0;
+  let releaseFirstSync: (() => void) | null = null;
+  const firstSyncStarted = new Promise<void>((resolve) => {
+    // resolved inside fetchImpl on call 1
+    (globalThis as any).__p95ResolveFirstSync = resolve;
+  });
+
+  const orch = new NdeV5Orchestrator({
+    topWindow: {} as unknown as Window & Record<string, any>,
+    getSTContext: () => ({
+      chatId: "p95_inflight_continue_chat",
+      characterId: 0,
+      name1: "玩家",
+      name2: "苏晚",
+      characters: [{ name: "苏晚", avatar: "suwan_p95.png", description: "茶楼掌柜。" }],
+      chat: chatLog,
+      chatMetadata: chatMeta,
+      saveMetadataDebounced: () => {},
+    }),
+    eventOn: (ev, fn) => {
+      const list = evMap.get(ev) || [];
+      list.push(fn);
+      evMap.set(ev, list);
+    },
+    eventOff: () => {},
+    tavernEvents: { MESSAGE_UPDATED: "message_updated" },
+    messageUpdatedDebounceMs: 30,
+    fetchImpl: (async () => {
+      syncCalls += 1;
+      if (syncCalls === 1) {
+        (globalThis as any).__p95ResolveFirstSync?.();
+        await new Promise<void>((resolve) => {
+          releaseFirstSync = resolve;
+        });
+      }
+      return {
+        ok: true,
+        status: 200,
+        text: async () =>
+          JSON.stringify({
+            choices: [
+              {
+                finish_reason: "stop",
+                message: {
+                  content: JSON.stringify({
+                    fact_line: syncCalls === 1 ? "仅出提纲未完成演出" : "苏晚认出木牌并低声询问来意",
+                    consumed_spark_ids: [],
+                    expired_spark_ids: [],
+                    intensity: "calm",
+                    scene_shifted: false,
+                    next_stage_mode: "play_picks",
+                    d0_pick_ids: [],
+                  }),
+                },
+              },
+            ],
+          }),
+      } as unknown as Response;
+    }) as typeof fetch,
+  });
+
+  orch.apiSettings.sync = {
+    ...orch.apiSettings.sync,
+    provider: "openai",
+    proxyMode: "direct",
+    baseUrl: "https://api.example.com/v1",
+    apiKey: "sk-test",
+    model: "test-sync",
+  };
+  orch.bindTavernEvents();
+  orch.ensureActiveChatSynced();
+  orch.state.enabled = true;
+  orch.state.macro.initialized = true;
+  orch.state.macro.lastBrainFloor = 0;
+  orch.state.micro.lastSyncedFloor = 0;
+  orch.state.micro.lastTurnCountedFloor = 0;
+
+  const firstSyncPromise = orch.runMicroSync(false);
+  await firstSyncStarted;
+  // User clicks Continue while first Sync is still in flight -> F2 completes & fires MESSAGE_UPDATED
+  chatLog[2].mes =
+    "<rainchain>步骤1：构思茶楼对峙开场</rainchain>\n" +
+    "苏晚目光落在那枚旧木牌上，指尖轻轻停在茶壶盖沿，沉默两息后低声问你从何处得来此物。窗外秋雨敲打檐瓦，茶烟在灯影里缓缓散开。";
+  for (const fn of evMap.get("message_updated") || []) fn(2);
+  await new Promise((r) => setTimeout(r, 60));
+
+  // First Sync finishes -> discarded by timeline rewrite guard -> must trigger automatic Continue resync!
+  (releaseFirstSync as (() => void) | null)?.();
+  const firstOk = await firstSyncPromise;
+  assert.equal(firstOk, false, "Stale in-flight Sync over unclosed shell must be discarded");
+
+  await new Promise((r) => setTimeout(r, 450));
+  assert.equal(syncCalls, 2, "In-flight Sync discarded during Continue must trigger a follow-up Sync");
+  assert.equal(orch.state.micro.lastSyncedFloor, 2, "Follow-up Sync must commit completed F2 prose");
+  delete (globalThis as any).__p95ResolveFirstSync;
+  orch.destroy();
+});
+
 
 
 
