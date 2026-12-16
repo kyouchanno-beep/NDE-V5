@@ -323,8 +323,12 @@ export interface MicroLedger {
   lastTraceLandedFloor?: number;
   /** Non-empty when Sync picked more cards than single-turn cap and extra IDs were trimmed transparently. */
   lastTrimmedPickIds?: string[];
-  /** Assistant floors observed as skipped/unsynced prior to the latest Sync (for gap audit & compensation). */
+  /** Assistant floors whose prose was actually included in a catch-up Sync card/trace reconciliation pass. */
   missedSyncFloors?: number[];
+  /** Older missed assistant floors beyond Sync's catch-up excerpt window that were NOT sent to Sync. */
+  unrecoveredMissedFloors?: number[];
+  /** Highest assistant floor already counted toward turnsSinceBrain (prevents double counting on fail -> retry). */
+  lastTurnCountedFloor?: number;
 }
 
 export interface FloorCheckpoint {

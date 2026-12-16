@@ -600,6 +600,60 @@ export function buildBrainTickPrompt(
  * - Receives full previous assistant raw prose + latest user input + latest assistant raw prose
  *   and enforces 4-floor landed trace cooldown + per-turn trace cooldown hints.
  */
+export function selectCatchupMissedFloors(
+  assistantTurns: HarvestedContext["recentTurns"],
+  missedAssistantFloors: number[] | undefined,
+  latestFloor: number | undefined
+): {
+  missedFloors: number[];
+  prevAssistant: HarvestedContext["recentTurns"][number] | null;
+  prevWasMissed: boolean;
+  earlierMissedTurns: HarvestedContext["recentTurns"];
+  coveredFloors: number[];
+  uncoveredFloors: number[];
+} {
+  const prevAssistant =
+    assistantTurns.length >= 2 ? assistantTurns[assistantTurns.length - 2] : null;
+  const missedFloors = Array.isArray(missedAssistantFloors)
+    ? Array.from(
+        new Set(
+          missedAssistantFloors.filter(
+            (f) => typeof f === "number" && Number.isFinite(f) && f >= 0
+          )
+        )
+      ).sort((a, b) => a - b)
+    : [];
+  const prevWasMissed = Boolean(
+    prevAssistant &&
+      missedFloors.includes(prevAssistant.floor) &&
+      Boolean(prevAssistant.proseExcerpt?.trim())
+  );
+  const earlierMissedTurns =
+    missedFloors.length > 0
+      ? assistantTurns
+          .filter(
+            (t) =>
+              missedFloors.includes(t.floor) &&
+              t.floor !== latestFloor &&
+              t.floor !== prevAssistant?.floor &&
+              Boolean(t.proseExcerpt?.trim())
+          )
+          .slice(-3)
+      : [];
+  const coveredSet = new Set<number>(earlierMissedTurns.map((t) => t.floor));
+  if (prevWasMissed && prevAssistant) coveredSet.add(prevAssistant.floor);
+  const coveredFloors = missedFloors.filter((f) => coveredSet.has(f));
+  const uncoveredFloors = missedFloors.filter((f) => !coveredSet.has(f));
+  return {
+    missedFloors,
+    prevAssistant,
+    prevWasMissed,
+    earlierMissedTurns,
+    coveredFloors,
+    uncoveredFloors,
+  };
+}
+
 export function buildSyncPrompt(
   ctx: HarvestedContext,
   state: NdeV5State,
@@ -620,31 +674,14 @@ export function buildSyncPrompt(
   const syncToneHint = isAutoPressure ? formatSyncToneHint(effectiveNarrativeProfile) : "";
   const latest = ctx.latestAssistantTurn;
   const assistantTurns = (ctx.recentTurns || []).filter((t) => t.role === "assistant");
-  const prevAssistant =
-    assistantTurns.length >= 2 ? assistantTurns[assistantTurns.length - 2] : null;
+  const {
+    missedFloors: _allMissedFloors,
+    prevAssistant,
+    prevWasMissed,
+    earlierMissedTurns,
+    coveredFloors: missedFloors,
+  } = selectCatchupMissedFloors(assistantTurns, options.missedAssistantFloors, latest?.floor);
   const prevProseFull = prevAssistant?.proseExcerpt?.trim() || "";
-  const missedFloors = Array.isArray(options.missedAssistantFloors)
-    ? Array.from(
-        new Set(
-          options.missedAssistantFloors.filter(
-            (f) => typeof f === "number" && Number.isFinite(f) && f >= 0
-          )
-        )
-      ).sort((a, b) => a - b)
-    : [];
-  const prevWasMissed = Boolean(prevAssistant && missedFloors.includes(prevAssistant.floor));
-  const earlierMissedTurns =
-    missedFloors.length > 0
-      ? assistantTurns
-          .filter(
-            (t) =>
-              missedFloors.includes(t.floor) &&
-              t.floor !== latest?.floor &&
-              t.floor !== prevAssistant?.floor &&
-              Boolean(t.proseExcerpt?.trim())
-          )
-          .slice(-3)
-      : [];
   const earlierMissedBlock =
     earlierMissedTurns.length > 0
       ? earlierMissedTurns

@@ -8,6 +8,7 @@ import type {
   LlmErrorKind,
   ProxyTransportMode,
   SparkItem,
+  SyncCheckResult,
   TidalPhase,
 } from "./types";
 
@@ -3150,5 +3151,255 @@ export function parseBrainProseOutput(
         ? { ambient_trace: null }
         : {}),
   };
+}
+
+export interface BrainCommitValidationResult {
+  ok: boolean;
+  errorKind?: LlmErrorKind;
+  reason?: string;
+}
+
+/**
+ * Pre-commit integrity gate for Brain responses:
+ * Never allow an explicitly truncated response (`finish_reason=length|max_tokens`) or a
+ * partial prose output missing the onstage section to overwrite an existing backstage vault.
+ */
+export function validateBrainCommitPayload(
+  payload: BrainUpdatePayload | null,
+  opts: {
+    finishReason?: string;
+    existingBackstageVault?: string;
+    isInit?: boolean;
+  } = {}
+): BrainCommitValidationResult {
+  const isTruncated = /length|max_tokens/i.test(String(opts.finishReason || "").trim());
+  if (!payload) {
+    return {
+      ok: false,
+      errorKind: isTruncated ? "truncated_output" : "parse_failed",
+      reason: isTruncated
+        ? "检测到大脑输出达到 max_tokens 上限被截断，已保留上一版完整底牌与生态板"
+        : "未能识别编剧手记分隔符或结构",
+    };
+  }
+  if (isTruncated) {
+    return {
+      ok: false,
+      errorKind: "truncated_output",
+      reason: `检测到大脑输出达到输出上限被截断（finish_reason=${opts.finishReason}），已拒绝合入并保留上一版完整底牌`,
+    };
+  }
+  if (payload.noop && !opts.isInit) {
+    return { ok: true };
+  }
+  const hasOnstage = Boolean(
+    (typeof payload.onstage_direction === "string" && payload.onstage_direction.trim()) ||
+      (Array.isArray(payload.sparks) && payload.sparks.length > 0) ||
+      (typeof payload.pacing_note === "string" && payload.pacing_note.trim() && !payload.backstage_vault)
+  );
+  const hasBackstage = Boolean(
+    typeof payload.backstage_vault === "string" && payload.backstage_vault.trim()
+  );
+  const hasExistingVault = Boolean(String(opts.existingBackstageVault || "").trim());
+
+  // If Brain emitted a backstage section (or we already have an established vault) but failed to reach
+  // ===【当期台前风向与引子】===, the output was cut off mid-stream — refuse to overwrite the vault!
+  if (!hasOnstage && (hasBackstage || hasExistingVault)) {
+    return {
+      ok: false,
+      errorKind: "truncated_output",
+      reason: "大脑输出缺少「当期台前风向与引子」核心区，疑似中途截断，已拒绝覆盖上一版完整底牌",
+    };
+  }
+  return { ok: true };
+}
+
+export interface SyncValidationResult {
+  ok: boolean;
+  value?: SyncCheckResult;
+  errorKind?: LlmErrorKind;
+  reason?: string;
+}
+
+const VALID_SYNC_STAGE_MODES = new Set([
+  "play_picks",
+  "climax_blank",
+  "replan_now",
+  "replan_urgent",
+]);
+const VALID_SYNC_INTENSITIES = new Set(["calm", "friction", "peak"]);
+const VALID_SYNC_PRESSURES = new Set(["subtle", "guided", "assertive"]);
+
+/**
+ * Business-schema integrity gate for Sync JSON responses:
+ * - Rejects truncated JSON outputs (`finish_reason=length|max_tokens`) even if `closeTruncatedJson` patched syntax.
+ * - Rejects empty `{}` or unrelated objects so failed Sync can NEVER advance `lastSyncedFloor`.
+ * - Strictly validates array & enum field types so malformed values (e.g. `consumed_spark_ids: 42`)
+ *   degrade cleanly instead of throwing uncaught `TypeError`.
+ */
+export function validateAndSanitizeSyncResult(
+  raw: unknown,
+  opts: { finishReason?: string } = {}
+): SyncValidationResult {
+  const isTruncated = /length|max_tokens/i.test(String(opts.finishReason || "").trim());
+  if (isTruncated) {
+    return {
+      ok: false,
+      errorKind: "truncated_output",
+      reason: `场记输出达到上限被截断（finish_reason=${opts.finishReason}），已拒绝合入并保留原楼层游标`,
+    };
+  }
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    return {
+      ok: false,
+      errorKind: "parse_failed",
+      reason: "场记返回结果不是有效 JSON 对象",
+    };
+  }
+
+  const obj = raw as Record<string, unknown>;
+  const keys = Object.keys(obj);
+  if (keys.length === 0) {
+    return {
+      ok: false,
+      errorKind: "parse_failed",
+      reason: "场记返回空 JSON 对象（{}），拒绝当作有效核销推进楼层",
+    };
+  }
+
+  const validateStringArrayField = (
+    field: string
+  ): { ok: true; value?: string[] } | { ok: false; reason: string } => {
+    const v = obj[field];
+    if (v === undefined || v === null) return { ok: true };
+    if (!Array.isArray(v)) {
+      return { ok: false, reason: `场记字段 ${field} 类型非法（应为字符串数组）` };
+    }
+    const out: string[] = [];
+    for (const item of v) {
+      if (typeof item !== "string") {
+        return { ok: false, reason: `场记字段 ${field} 包含非字符串元素` };
+      }
+      const trimmed = item.trim();
+      if (trimmed) out.push(trimmed);
+    }
+    return { ok: true, value: out };
+  };
+
+  const arrayFields = [
+    "consumed_spark_ids",
+    "consumed_ids",
+    "expired_spark_ids",
+    "expired_ids",
+    "leaked_spark_ids",
+    "planted_seed_ids",
+    "echoed_seed_ids",
+    "anchored_seed_ids",
+    "d0_pick_ids",
+  ] as const;
+
+  const sanitizedArrays: Record<string, string[] | undefined> = {};
+  for (const field of arrayFields) {
+    const chk = validateStringArrayField(field);
+    if (!chk.ok) {
+      return { ok: false, errorKind: "parse_failed", reason: chk.reason };
+    }
+    if (chk.value !== undefined) sanitizedArrays[field] = chk.value;
+  }
+
+  if (obj.clock_ticks !== undefined && obj.clock_ticks !== null && !Array.isArray(obj.clock_ticks)) {
+    return {
+      ok: false,
+      errorKind: "parse_failed",
+      reason: "场记字段 clock_ticks 类型非法（应为数组）",
+    };
+  }
+
+  if (obj.fact_line !== undefined && obj.fact_line !== null && typeof obj.fact_line !== "string") {
+    return {
+      ok: false,
+      errorKind: "parse_failed",
+      reason: "场记字段 fact_line 类型非法（应为字符串）",
+    };
+  }
+
+  if (obj.next_stage_mode !== undefined && obj.next_stage_mode !== null && obj.next_stage_mode !== "") {
+    if (
+      typeof obj.next_stage_mode !== "string" ||
+      !VALID_SYNC_STAGE_MODES.has(obj.next_stage_mode.trim())
+    ) {
+      return {
+        ok: false,
+        errorKind: "parse_failed",
+        reason: `场记字段 next_stage_mode 非法：${String(obj.next_stage_mode)}`,
+      };
+    }
+  }
+
+  if (obj.intensity !== undefined && obj.intensity !== null && obj.intensity !== "") {
+    if (typeof obj.intensity !== "string" || !VALID_SYNC_INTENSITIES.has(obj.intensity.trim())) {
+      return {
+        ok: false,
+        errorKind: "parse_failed",
+        reason: `场记字段 intensity 非法：${String(obj.intensity)}`,
+      };
+    }
+  }
+
+  if (obj.d0_pressure !== undefined && obj.d0_pressure !== null && obj.d0_pressure !== "") {
+    if (typeof obj.d0_pressure !== "string" || !VALID_SYNC_PRESSURES.has(obj.d0_pressure.trim())) {
+      return {
+        ok: false,
+        errorKind: "parse_failed",
+        reason: `场记字段 d0_pressure 非法：${String(obj.d0_pressure)}`,
+      };
+    }
+  }
+
+  const hasBusinessContent =
+    (typeof obj.fact_line === "string" && obj.fact_line.trim().length > 0) ||
+    typeof obj.next_stage_mode === "string" ||
+    typeof obj.intensity === "string" ||
+    obj.wake_brain !== undefined ||
+    sanitizedArrays.consumed_spark_ids !== undefined ||
+    sanitizedArrays.consumed_ids !== undefined ||
+    sanitizedArrays.expired_spark_ids !== undefined ||
+    sanitizedArrays.expired_ids !== undefined ||
+    sanitizedArrays.d0_pick_ids !== undefined ||
+    (typeof obj.d0_pick_id === "string" && obj.d0_pick_id.trim().length > 0);
+
+  if (!hasBusinessContent) {
+    return {
+      ok: false,
+      errorKind: "parse_failed",
+      reason: "场记返回对象缺少核心业务字段（fact_line / next_stage_mode / 核销数组）",
+    };
+  }
+
+  const sanitized: SyncCheckResult = {
+    ...(obj as unknown as SyncCheckResult),
+    consumed_spark_ids: sanitizedArrays.consumed_spark_ids ?? sanitizedArrays.consumed_ids ?? [],
+    ...(sanitizedArrays.consumed_ids ? { consumed_ids: sanitizedArrays.consumed_ids } : {}),
+    ...(sanitizedArrays.expired_spark_ids ? { expired_spark_ids: sanitizedArrays.expired_spark_ids } : {}),
+    ...(sanitizedArrays.expired_ids ? { expired_ids: sanitizedArrays.expired_ids } : {}),
+    ...(sanitizedArrays.leaked_spark_ids ? { leaked_spark_ids: sanitizedArrays.leaked_spark_ids } : {}),
+    ...(sanitizedArrays.planted_seed_ids ? { planted_seed_ids: sanitizedArrays.planted_seed_ids } : {}),
+    ...(sanitizedArrays.echoed_seed_ids ? { echoed_seed_ids: sanitizedArrays.echoed_seed_ids } : {}),
+    ...(sanitizedArrays.anchored_seed_ids ? { anchored_seed_ids: sanitizedArrays.anchored_seed_ids } : {}),
+    ...(sanitizedArrays.d0_pick_ids ? { d0_pick_ids: sanitizedArrays.d0_pick_ids } : {}),
+    fact_line: typeof obj.fact_line === "string" ? obj.fact_line : "",
+    intensity:
+      typeof obj.intensity === "string" && VALID_SYNC_INTENSITIES.has(obj.intensity.trim())
+        ? (obj.intensity.trim() as SyncCheckResult["intensity"])
+        : "calm",
+    ...(typeof obj.next_stage_mode === "string" && obj.next_stage_mode.trim()
+      ? { next_stage_mode: obj.next_stage_mode.trim() as SyncCheckResult["next_stage_mode"] }
+      : {}),
+    ...(typeof obj.d0_pressure === "string" && obj.d0_pressure.trim()
+      ? { d0_pressure: obj.d0_pressure.trim() as SyncCheckResult["d0_pressure"] }
+      : {}),
+  };
+
+  return { ok: true, value: sanitized };
 }
 

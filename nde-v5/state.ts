@@ -318,6 +318,7 @@ export function createDefaultMicroLedger(): MicroLedger {
     lastControllerSkeleton: "",
     externalMemorySources: [],
     lastTraceLandedFloor: -1,
+    lastTurnCountedFloor: -1,
   };
 }
 
@@ -657,13 +658,25 @@ export function applySyncResult(
   const next = clonePlain(state);
   const effectiveCooldown = Math.max(2, Math.min(20, Math.round(cooldownTurns || 5)));
   const isSameFloorRerun = floor >= 0 && floor === state.micro.lastSyncedFloor;
-  const consumedSet = new Set(sync.consumed_spark_ids || sync.consumed_ids || []);
-  const expiredSet = new Set(sync.expired_spark_ids || sync.expired_ids || []);
+  const toSafeStringArray = (val: unknown): string[] =>
+    Array.isArray(val)
+      ? val.filter((x): x is string => typeof x === "string" && x.trim().length > 0).map((x) => x.trim())
+      : [];
+  const consumedSet = new Set(
+    toSafeStringArray(sync.consumed_spark_ids).length > 0
+      ? toSafeStringArray(sync.consumed_spark_ids)
+      : toSafeStringArray(sync.consumed_ids)
+  );
+  const expiredSet = new Set(
+    toSafeStringArray(sync.expired_spark_ids).length > 0
+      ? toSafeStringArray(sync.expired_spark_ids)
+      : toSafeStringArray(sync.expired_ids)
+  );
   // @legacy V5.0 sync compatibility fields (not emitted by V5.2.2 9-field Partner prompt)
-  const leakedSet = new Set(sync.leaked_spark_ids || []);
-  const plantedSet = new Set(sync.planted_seed_ids || []);
-  const echoedSet = new Set(sync.echoed_seed_ids || []);
-  const anchoredSet = new Set(sync.anchored_seed_ids || []);
+  const leakedSet = new Set(toSafeStringArray(sync.leaked_spark_ids));
+  const plantedSet = new Set(toSafeStringArray(sync.planted_seed_ids));
+  const echoedSet = new Set(toSafeStringArray(sync.echoed_seed_ids));
+  const anchoredSet = new Set(toSafeStringArray(sync.anchored_seed_ids));
 
   const retiredColdIds: string[] = [];
 
@@ -750,11 +763,16 @@ export function applySyncResult(
   }
 
   // 4. Micro ledger & Partner floor observations
+  const prevTurnCountedFloor =
+    typeof state.micro.lastTurnCountedFloor === "number"
+      ? state.micro.lastTurnCountedFloor
+      : state.micro.lastSyncedFloor;
   next.micro.lastSyncedFloor = floor;
-  if (!isSameFloorRerun) {
+  if (!isSameFloorRerun && floor > prevTurnCountedFloor) {
     next.micro.turnsSinceBrain += 1;
   }
-  if (sync.in_world_time && sync.in_world_time.trim()) {
+  next.micro.lastTurnCountedFloor = Math.max(prevTurnCountedFloor, floor);
+  if (typeof sync.in_world_time === "string" && sync.in_world_time.trim()) {
     next.micro.inWorldTimeAnchor = sync.in_world_time.trim().slice(0, 80);
   }
   if (sync.fact_line && sync.fact_line.trim()) {
@@ -1098,6 +1116,10 @@ export function mergeBrainPayload(
       ? appliedDirectivesSig
       : computeDirectivesSig(next.directives);
   next.micro.turnsSinceBrain = 0;
+  next.micro.lastTurnCountedFloor = Math.max(
+    floorNow,
+    typeof next.micro.lastTurnCountedFloor === "number" ? next.micro.lastTurnCountedFloor : -1
+  );
   next.micro.pendingTopologyChange = false;
   next.micro.topologyChangeReason = "";
   next.micro.topologyDriftFloor = -1;
@@ -2244,7 +2266,10 @@ export function buildDiagnosticReportMarkdown(params: {
     `## 三、微观记账、搭档反馈与玩家钉板`,
     `- **最近核销楼层**: F${micro.lastSyncedFloor} | **距上次大脑推演**: ${micro.turnsSinceBrain} 轮${micro.inWorldTimeAnchor ? ` | **站内时间锚点**: ${micro.inWorldTimeAnchor}` : ""}`,
     ...(Array.isArray(micro.missedSyncFloors) && micro.missedSyncFloors.length > 0
-      ? [`- **曾补核销的漏跑楼层**: ${micro.missedSyncFloors.map((f) => `F${f}`).join("、")}`]
+      ? [`- **曾送检补核销卡片/微痕的漏跑楼层**: ${micro.missedSyncFloors.map((f) => `F${f}`).join("、")}`]
+      : []),
+    ...(Array.isArray(micro.unrecoveredMissedFloors) && micro.unrecoveredMissedFloors.length > 0
+      ? [`- **超出补核销窗口未送检楼层**: ${micro.unrecoveredMissedFloors.map((f) => `F${f}`).join("、")}`]
       : []),
     ...(factGaps.length > 0
       ? [`- **事实流水楼层跳跨检测**: ${factGaps.join("、")}`]

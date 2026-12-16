@@ -57,6 +57,8 @@ import {
   resetTransportCachesForTest,
   saveLocalApiSettings,
   splitThinkingAndBody,
+  validateAndSanitizeSyncResult,
+  validateBrainCommitPayload,
 } from "./llm";
 import {
   buildAssistantTimelineSnapshot,
@@ -88,6 +90,7 @@ import {
   buildSyncPrompt,
   buildWritersRoomPrompt,
   formatActiveNarrativeModulesSection,
+  selectCatchupMissedFloors,
 } from "./prompts";
 import {
   computeTextBigramSimilarity,
@@ -15537,7 +15540,7 @@ test("91. V5.2.8 Error Taxonomy (safety_refusal vs parse_failed), Zombie Consume
   assert.ok(diagMd.includes("NDE V5.2.8"));
   assert.ok(diagMd.includes("未剔除标签 1 个（~5400 tok）"));
   assert.ok(diagMd.includes("触发单楼截断上限 2 轮（F152、F156）"));
-  assert.ok(diagMd.includes("曾补核销的漏跑楼层**: F154"));
+  assert.ok(diagMd.includes("曾送检补核销卡片/微痕的漏跑楼层**: F154"));
   assert.ok(diagMd.includes("单轮切口上限裁剪记录"));
   assert.ok(diagMd.includes("SP_156_2"));
   assert.ok(diagMd.includes("[FAIL · safety_refusal]"));
@@ -15769,6 +15772,346 @@ test("93. V5.2.8 Audit Hardening: Cached-Only Hot Path, Narrowed Safety Refusal,
 
   // Step D: getCachedDetectedChatTags must return cached results in O(1) without scanning chat
   assert.deepEqual(orch.getCachedDetectedChatTags(), []);
+  orch.destroy();
+});
+
+test("94. V5.2.8 Data-Integrity & Exception-Recovery Hardening (P0-1/P0-2/P1-1~P1-5)", async () => {
+  // === P1-5: Pure thinking-shell anti-leak & short-prose root_match consistency ===
+  const pureThink = extractGameProse("<think>内部规划秘密，绝对不该回漏进正文</think>");
+  assert.ok(
+    pureThink.includes("本轮正文未产出") && !pureThink.includes("内部规划秘密"),
+    `Pure <think> shell must NOT leak inner CoT via fallback (got: ${pureThink})`
+  );
+  const pureRain = extractGameProse("<rainchain>步骤1：幕后大纲与伏笔安排</rainchain>");
+  assert.ok(
+    pureRain.includes("本轮正文未产出") && !pureRain.includes("幕后大纲"),
+    `Pure closed <rainchain> shell must NOT leak inner CoT (got: ${pureRain})`
+  );
+  const shortAfterRain = extractGameProse("<rainchain>步骤1：推演计划</rainchain>\n她点头。");
+  assert.equal(shortAfterRain, "她点头。", "High-confidence root_match tag must strip cleanly even before 4-char prose");
+  const rainDetected = detectChatXmlTags([{ is_user: false, mes: "<rainchain>步骤1：推演计划</rainchain>\n她点头。" }]);
+  assert.equal(rainDetected[0]?.isBuiltinStripped, true, "detectChatXmlTags must agree with extractGameProse on short prose");
+
+  // === P0-1: Brain pre-commit integrity gate rejects length truncation & missing onstage ===
+  const truncatedBrainCheck = validateBrainCommitPayload(
+    {
+      backstage_vault: "①【题材底色】\n残缺一半被截断",
+      onstage_direction: "",
+      sparks: [],
+    },
+    { finishReason: "length", existingBackstageVault: "旧底牌" }
+  );
+  assert.equal(truncatedBrainCheck.ok, false);
+  assert.equal(truncatedBrainCheck.errorKind, "truncated_output");
+
+  const missingOnstageCheck = validateBrainCommitPayload(
+    {
+      backstage_vault: "①【题材底色】\n有底牌但台前整段丢失，没有输出切口区。",
+      onstage_direction: "",
+      sparks: [],
+    },
+    { finishReason: "stop", existingBackstageVault: "旧底牌" }
+  );
+  assert.equal(missingOnstageCheck.ok, false);
+  assert.equal(missingOnstageCheck.errorKind, "truncated_output");
+
+  // === P0-2: Sync business-schema validator & applySyncResult defensive coercion ===
+  const emptyObjSync = validateAndSanitizeSyncResult({}, { finishReason: "stop" });
+  assert.equal(emptyObjSync.ok, false, "Empty {} JSON must be rejected by Sync schema validator");
+  const truncSync = validateAndSanitizeSyncResult(
+    { fact_line: "半截事实", next_stage_mode: "play_picks" },
+    { finishReason: "length" }
+  );
+  assert.equal(truncSync.ok, false, "finish_reason=length Sync response must be rejected");
+  assert.equal(truncSync.errorKind, "truncated_output");
+  const badTypeSync = validateAndSanitizeSyncResult(
+    { fact_line: "正常事实", consumed_spark_ids: 42 },
+    { finishReason: "stop" }
+  );
+  assert.equal(badTypeSync.ok, false, "Non-array consumed_spark_ids (number 42) must be rejected");
+
+  // Direct applySyncResult with malformed non-array fields must NEVER throw TypeError
+  let safeState = createDefaultState("p02_safe_apply");
+  safeState.macro.initialized = true;
+  safeState.macro.lastBrainFloor = 0;
+  safeState.micro.lastSyncedFloor = 0;
+  assert.doesNotThrow(() => {
+    safeState = applySyncResult(
+      safeState,
+      {
+        fact_line: "安全兜底测试",
+        consumed_spark_ids: 42 as any,
+        expired_spark_ids: "SP_X" as any,
+        d0_pick_ids: { bad: true } as any,
+        intensity: "calm",
+        scene_shifted: false,
+        next_stage_mode: "play_picks",
+      },
+      2
+    ).state;
+  });
+  assert.equal(safeState.micro.turnsSinceBrain, 1);
+  assert.equal(safeState.micro.lastTurnCountedFloor, 2);
+
+  // === P1-1: Persisted idempotent turn counting across same-floor retry & rollback ===
+  let idemState = createDefaultState("p11_idem_turn");
+  idemState.macro.initialized = true;
+  idemState.macro.lastBrainFloor = 0;
+  idemState.micro.lastSyncedFloor = 0;
+  idemState.micro.lastTurnCountedFloor = 0;
+  idemState = saveFloorCheckpoint(idemState, 0);
+  idemState.micro.turnsSinceBrain += 1;
+  idemState.micro.lastTurnCountedFloor = 2;
+  idemState = applySyncResult(
+    idemState,
+    {
+      fact_line: "F2 重试成功核销",
+      consumed_spark_ids: [],
+      expired_spark_ids: [],
+      intensity: "calm",
+      scene_shifted: false,
+      next_stage_mode: "play_picks",
+      d0_pick_ids: [],
+    },
+    2
+  ).state;
+  assert.equal(
+    idemState.micro.turnsSinceBrain,
+    1,
+    "Retrying Sync on the same floor must NOT double-increment turnsSinceBrain"
+  );
+  idemState = rollbackToFloor(idemState, 0).state;
+  assert.equal(idemState.micro.turnsSinceBrain, 0);
+  assert.equal(idemState.micro.lastTurnCountedFloor, 0);
+
+  // === P1-3: Honest multi-missed-floor tracking (4-floor catch-up window + unrecovered overflow) ===
+  const asstTurns = [0, 2, 4, 6, 8, 10, 12].map((f) => ({
+    floor: f,
+    role: "assistant" as const,
+    name: "苏晚",
+    swipeId: 0,
+    proseExcerpt: `第${f}楼剧情正文`,
+    cleanProseLength: 20,
+    summary: "",
+    rawLength: 20,
+    wasTruncated: false,
+  }));
+  const catchup = selectCatchupMissedFloors(asstTurns, [2, 4, 6, 8, 10], 12);
+  assert.deepEqual(catchup.coveredFloors, [4, 6, 8, 10], "Latest 4 missed floors (prev + 3 earlier) are sent in catch-up");
+  assert.deepEqual(catchup.uncoveredFloors, [2], "5th older missed floor must be honestly flagged as uncovered");
+
+  // === End-to-end Orchestrator checks: P0-1 preserve vault, P0-2 malformed Sync, P1-2 opening catch-up, P1-4 long Brain Continue queue ===
+  const chatLog: any[] = [
+    { is_user: false, mes: "开场白：秋雨微凉，城南茶楼初遇。", swipe_id: 0 },
+    { is_user: true, mes: "推门入座点了一壶碧螺春。", swipe_id: 0 },
+    { is_user: false, mes: "苏晚微微颔首，把温热的茶杯推至桌沿，顺口提起城西旧铺今晚要清账。", swipe_id: 0 },
+  ];
+  const evMap = new Map<string, Array<(...args: any[]) => void>>();
+  let brainMode: "truncated" | "valid_delayed" = "truncated";
+  let syncMode: "malformed" | "ok" = "malformed";
+  let syncCalls = 0;
+  let lastSyncUserPrompt = "";
+  let releaseBrainGate: (() => void) | null = null;
+  let brainStartedResolve: (() => void) | null = null;
+  const brainStarted = new Promise<void>((r) => {
+    brainStartedResolve = r;
+  });
+
+  const orch = new NdeV5Orchestrator({
+    topWindow: {} as any,
+    getSTContext: () => ({
+      chatId: "v528_hardening_e2e",
+      chat: chatLog,
+      characters: [{ name: "苏晚", avatar: "suwan.png" }],
+      characterId: 0,
+      chatMetadata: {},
+      extensionSettings: {},
+    }),
+    eventOn: (ev: string, fn: (...a: any[]) => void) => {
+      const arr = evMap.get(ev) || [];
+      arr.push(fn);
+      evMap.set(ev, arr);
+    },
+    tavernEvents: {
+      MESSAGE_RECEIVED: "message_received",
+      MESSAGE_UPDATED: "message_updated",
+      GENERATION_STARTED: "generation_started",
+    },
+    messageUpdatedDebounceMs: 25,
+    fetchImpl: (async (_url: string, init: any) => {
+      const body = JSON.parse(String(init?.body || "{}"));
+      const sysText = String(body?.messages?.[0]?.content || "");
+      const usrText = String(body?.messages?.[1]?.content || "");
+      const isSync = sysText.includes("场记核销") || usrText.includes("consumed_spark_ids") || sysText.includes("JSON");
+      if (!isSync) {
+        if (brainMode === "truncated") {
+          return new Response(
+            JSON.stringify({
+              choices: [
+                {
+                  finish_reason: "length",
+                  message: { content: "===【后台机密底牌】===\n①【题材底色】\n半截被截断的新底牌……" },
+                },
+              ],
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } }
+          );
+        }
+        brainStartedResolve?.();
+        await new Promise<void>((resolve) => {
+          releaseBrainGate = resolve;
+        });
+        return new Response(
+          JSON.stringify({
+            choices: [
+              {
+                finish_reason: "stop",
+                message: {
+                  content:
+                    "===【后台机密底牌】===\n①【题材底色】\n完整新版底牌内容，保留既有关系与暗脉。\n\n===【当期台前风向与引子】===\n- 场域气压：茶楼细雨微冷，试探与人情暗涌。\n- [内轨] 茶楼账册夹着一张褪色旧票据，角上写着玩家熟悉的旧字号。 | 角色当下态度：苏晚言语留三分，静待玩家接话。",
+                },
+              },
+            ],
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } }
+        );
+      }
+
+      syncCalls += 1;
+      lastSyncUserPrompt = usrText;
+      if (syncMode === "malformed") {
+        return new Response(
+          JSON.stringify({
+            choices: [{ finish_reason: "stop", message: { content: '{"consumed_spark_ids": 42}' } }],
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } }
+        );
+      }
+      return new Response(
+        JSON.stringify({
+          choices: [
+            {
+              finish_reason: "stop",
+              message: {
+                content: JSON.stringify({
+                  fact_line: `第${syncCalls}次核销：完整记录本楼进展`,
+                  consumed_spark_ids: [],
+                  expired_spark_ids: [],
+                  improv_seed: "",
+                  intensity: "calm",
+                  scene_shifted: false,
+                  next_stage_mode: "play_picks",
+                  d0_pick_ids: [],
+                  brief_for_brain: "",
+                }),
+              },
+            },
+          ],
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } }
+      );
+    }) as any,
+  });
+
+  orch.loadStateFromChat();
+  orch.bindTavernEvents();
+  orch.updateApiSettings({
+    ...createDefaultApiSettings(),
+    brainTriggerMode: "manual",
+    brain: {
+      ...createDefaultApiSettings().brain,
+      provider: "openai",
+      baseUrl: "https://api.example.com/v1",
+      apiKey: "sk-test",
+      model: "gpt-4o",
+      proxyMode: "direct",
+      antiRefusalMode: "off",
+    },
+    sync: {
+      ...createDefaultApiSettings().sync,
+      provider: "openai",
+      baseUrl: "https://api.example.com/v1",
+      apiKey: "sk-test",
+      model: "gpt-4o-mini",
+      proxyMode: "direct",
+      antiRefusalMode: "off",
+    },
+  });
+  orch.state.enabled = true;
+  orch.state.macro.initialized = true;
+  orch.state.macro.lastBrainFloor = 0;
+  orch.state.macro.backstageVault = "原始完整底牌：苏晚暗中查旧账，绝不可被半截输出覆盖。";
+  orch.state.micro.lastSyncedFloor = -1; // Fresh init state (P1-2 scenario!)
+  orch.state.micro.turnsSinceBrain = 0;
+  orch.state.micro.lastTurnCountedFloor = 0;
+
+  // 1) P0-1 end-to-end: truncated Brain response must NOT overwrite existing backstageVault
+  const brainOk1 = await orch.runBrain("brain_tick");
+  assert.equal(brainOk1, false, "Truncated Brain output must return false");
+  assert.equal(
+    orch.state.macro.backstageVault,
+    "原始完整底牌：苏晚暗中查旧账，绝不可被半截输出覆盖。",
+    "Existing full backstageVault must remain 100% intact after truncated Brain rejection"
+  );
+  assert.equal(orch.state.debugLogs[0]?.ok, false);
+  assert.equal(orch.state.debugLogs[0]?.errorKind, "truncated_output");
+
+  // 2) P0-2 + P1-2 end-to-end: opening F2 Sync fails due to malformed non-array JSON -> lastSyncedFloor stays -1, turnsSinceBrain=1
+  const syncOk1 = await orch.runMicroSync(false);
+  assert.equal(syncOk1, false, "Malformed Sync payload must degrade cleanly without advancing lastSyncedFloor");
+  assert.equal(orch.state.micro.lastSyncedFloor, -1);
+  assert.equal(orch.state.micro.turnsSinceBrain, 1);
+  assert.equal(orch.state.micro.lastTurnCountedFloor, 2);
+
+  // Next turn F4 arrives -> Sync succeeds -> P1-2 baseline falls back to lastBrainFloor=0 so F2 is caught up!
+  chatLog.push(
+    { is_user: true, mes: "我随手翻开桌边旧册。", swipe_id: 0 },
+    {
+      is_user: false,
+      mes: "纸页间滑出一张印着青瓦商号的旧收据，苏晚目光微凝，抬手按住泛黄的边角，窗外秋雨顺着檐瓦滴落，茶楼二层一时只剩炭炉细微的噼啪声。她迟疑片刻，把收据慢慢推回桌面中央，指腹在朱红印泥的残痕上停了一瞬，似乎正在权衡要不要把城西旧铺三年前那笔未结清的货账如实托出。",
+      swipe_id: 0,
+    }
+  );
+  syncMode = "ok";
+  const syncOk2 = await orch.runMicroSync(false);
+  assert.equal(syncOk2, true);
+  assert.equal(orch.state.micro.lastSyncedFloor, 4);
+  assert.ok(
+    lastSyncUserPrompt.includes("F2") && (orch.state.micro.missedSyncFloors || []).includes(2),
+    "Opening-turn Sync failure on F2 must trigger missed-floor catch-up on F4 via lastBrainFloor baseline"
+  );
+  assert.ok(!(orch.state.micro.missedSyncFloors || []).includes(0), "Pre-init floor 0 must NOT be flagged as missed");
+
+  // 3) P1-4 end-to-end: long busy Brain run holds lock while Continue MESSAGE_UPDATED fires -> auto-flushes once Brain completes!
+  brainMode = "valid_delayed";
+  const brainPromise = orch.runBrain("brain_tick");
+  await brainStarted;
+  assert.equal(orch.busyKind, "brain");
+  const callsBeforeContinue = syncCalls;
+  chatLog[4].mes += "续写补全内容：苏晚轻声道出旧收据背后牵连的三家旧铺与当年雨夜失火的实情，顺手将账册折角按平。".repeat(4);
+  for (const fn of evMap.get("message_updated") || []) fn(4);
+  await new Promise((r) => setTimeout(r, 80));
+  assert.equal(syncCalls, callsBeforeContinue, "Continue refresh must wait while Brain is running");
+  (releaseBrainGate as (() => void) | null)?.();
+  const brainOk2 = await brainPromise;
+  assert.equal(brainOk2, true);
+  await new Promise((r) => setTimeout(r, 420));
+  assert.equal(
+    syncCalls,
+    callsBeforeContinue + 1,
+    "Event-driven pendingContinueRefresh must automatically fire Sync once long Brain task finishes"
+  );
+
+  // Diagnostic report must separately display unrecovered overflow floors when present
+  orch.state.micro.unrecoveredMissedFloors = [2];
+  const diag = buildDiagnosticReportMarkdown({
+    state: orch.state,
+    apiSettings: orch.apiSettings,
+    lastD0Text: "",
+    charName: "苏晚",
+  });
+  assert.ok(diag.includes("曾送检补核销卡片/微痕的漏跑楼层**: F2"));
+  assert.ok(diag.includes("超出补核销窗口未送检楼层**: F2"));
   orch.destroy();
 });
 

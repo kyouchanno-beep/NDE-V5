@@ -406,14 +406,25 @@ export function extractGameProse(mes: string, opts: ProseExtractOptions = {}): s
   const allStripTags = Array.from(
     new Set([...DEFAULT_STRIP_TAGS, ...(opts.stripTags || [])].filter((s) => /^[a-zA-Z_][\w-]{0,31}$/.test(s)))
   );
+  let strippedExplicitNoiseTag = "";
   if (allStripTags.length > 0) {
     const alt = allStripTags.map(escapeRegexLiteral).join("|");
     const blockRe = new RegExp(`<(${alt})\\b[^>]*>[\\s\\S]*?<\\/\\1>`, "gi");
-    t = t.replace(blockRe, "");
+    t = t.replace(blockRe, (_match, tagName) => {
+      if (!strippedExplicitNoiseTag) strippedExplicitNoiseTag = String(tagName || "");
+      return "";
+    });
   }
 
+  // Unambiguous CoT/thinking tag names (never legitimate story containers even when outside prose is empty)
+  const STRICT_COT_ONLY_TAG_RE =
+    /(?:^|[_-])(?:think|thinking|thought|cot|reasoning|scratchpad)(?:$|[_-])|(?:(?:rain|thought|think|reason|logic|mind|cot)chain$)/i;
+
   // Adaptive root-word & content-fingerprint stripping for unknown future preset shells (e.g. <rainchain>, <Analysis>, <xyz_cot>)
-  // Protected by a strict anti-false-positive safety valve: never empties the reply or strips prose containers.
+  // Protected by a two-tier anti-false-positive safety valve:
+  // - High-confidence `root_match` strips whenever real outside prose exists (>=2 chars), or when outside is empty
+  //   and the tag is unambiguously a CoT shell (strict CoT tag name or CoT fingerprint inside).
+  // - Unknown non-root `content_fingerprint` tags require >=30 chars of outside prose so story wrappers are never wiped.
   if (t.includes("<") && t.includes("</")) {
     const candidateNames = new Map<string, string>();
     const closeRe = /<\/([a-zA-Z_][\w-]{0,31})\s*>/g;
@@ -437,9 +448,11 @@ export function extractGameProse(mes: string, opts: ProseExtractOptions = {}): s
         "gi"
       );
       let shouldStrip = false;
+      let combinedInner = "";
       let m: RegExpExecArray | null;
       while ((m = blockRe.exec(t)) !== null) {
         const inner = (m[1] || "").trim();
+        if (inner) combinedInner += (combinedInner ? "\n" : "") + inner;
         const outsideLen = Math.max(0, t.length - m[0].length);
         const reason = classifyAutoNoiseTag(
           rawName,
@@ -453,14 +466,18 @@ export function extractGameProse(mes: string, opts: ProseExtractOptions = {}): s
       if (shouldStrip) {
         const afterStrip = t.replace(blockRe, "").trim();
         const afterPlain = afterStrip.replace(/<[^>]+>/g, "").trim();
-        // Safety valve: never wipe a message whose actual story lives inside the unknown tag.
-        // High-confidence root matches require >=12 chars of remaining prose; content-fingerprint matches require >=30 chars.
-        // Note: we deliberately do NOT require a % ratio, because a 4,000-char CoT block paired with a 150-char short story beat
-        // leaves <5% of raw length yet is the exact case that must be stripped.
         const rootReason = classifyAutoNoiseTag(rawName, "", proseTagSet);
-        const minRemain = rootReason === "root_match" ? 12 : AUTO_FINGERPRINT_MIN_OUTSIDE_CHARS;
-        if (afterPlain.length >= minRemain) {
+        if (rootReason === "root_match") {
+          const isStrictCotShell =
+            STRICT_COT_ONLY_TAG_RE.test(rawName) ||
+            COT_META_FINGERPRINT_PATTERNS.some((re) => re.test(combinedInner));
+          if (afterPlain.length >= 2 || (afterPlain.length === 0 && isStrictCotShell)) {
+            t = afterStrip;
+            if (!strippedExplicitNoiseTag) strippedExplicitNoiseTag = rawName;
+          }
+        } else if (afterPlain.length >= AUTO_FINGERPRINT_MIN_OUTSIDE_CHARS) {
           t = afterStrip;
+          if (!strippedExplicitNoiseTag) strippedExplicitNoiseTag = rawName;
         }
       }
     }
@@ -477,6 +494,13 @@ export function extractGameProse(mes: string, opts: ProseExtractOptions = {}): s
     if (isNoiseHead && !closeTagRe.test(t)) {
       return `[本轮正文未产出：仅含未闭合的 <${tagName}> 外壳提纲]`;
     }
+  }
+
+  // Pure noise/CoT shell guard: if stripping explicit built-in/CoT tags left zero narrative text,
+  // NEVER fall back to raw tag stripping (which would leak internal CoT back into prose!).
+  const afterNoiseStrip = t;
+  if (strippedExplicitNoiseTag && !afterNoiseStrip.replace(/<[^>]+>/g, "").trim()) {
+    return `[本轮正文未产出：仅含 <${strippedExplicitNoiseTag}> 外壳提纲]`;
   }
 
   // Strip fenced markup/data code blocks (common for HTML status cards, JSON/YAML state blocks)
@@ -497,14 +521,19 @@ export function extractGameProse(mes: string, opts: ProseExtractOptions = {}): s
     .trim();
 
   if (cleaned) return cleaned;
-  // Safety fallback if entire reply lived inside a styled wrapper
-  return raw
+  // Safety fallback if entire reply lived inside a styled wrapper (uses afterNoiseStrip so stripped CoT never resurrects)
+  const fallback = afterNoiseStrip
     .replace(/<(figure|picture|svg)\b[^>]*>[\s\S]*?<\/\1>/gi, " ")
     .replace(/!\[[^\]]*\]\((?:data:image\/[^)]+|[^)\n]*)\)/gi, " ")
     .replace(/data:image\/[^\s"'<>)]+/gi, " ")
     .replace(/<[^>]+>/g, " ")
     .replace(/\s{2,}/g, " ")
     .trim();
+  if (fallback) return fallback;
+  if (strippedExplicitNoiseTag) {
+    return `[本轮正文未产出：仅含 <${strippedExplicitNoiseTag}> 外壳提纲]`;
+  }
+  return "";
 }
 
 export interface AssistantTurnTimelineSnapshot {

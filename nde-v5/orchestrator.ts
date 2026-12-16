@@ -42,12 +42,15 @@ import {
   parseBrainProseOutput,
   safeSetLocalStorageItem,
   saveLocalApiSettings,
+  validateAndSanitizeSyncResult,
+  validateBrainCommitPayload,
 } from "./llm";
 import {
   buildBrainInitPrompt,
   buildBrainTickPrompt,
   buildSyncPrompt,
   buildWritersRoomPrompt,
+  selectCatchupMissedFloors,
 } from "./prompts";
 import {
   applySyncResult,
@@ -133,7 +136,16 @@ export class NdeV5Orchestrator {
   public lastD0Text = "";
   public lastShownSparkIds: string[] = [];
   public statusBanner = "就绪";
-  public busyKind: "" | "sync" | "brain" | "writers" | "test" = "";
+  private _busyKind: "" | "sync" | "brain" | "writers" | "test" = "";
+  public get busyKind(): "" | "sync" | "brain" | "writers" | "test" {
+    return this._busyKind;
+  }
+  public set busyKind(val: "" | "sync" | "brain" | "writers" | "test") {
+    this._busyKind = val;
+    if (!val && this.pendingContinueRefresh) {
+      this.schedulePendingContinueFlush();
+    }
+  }
   public testResultMsg = "";
   public fetchedModels: { brain: string[]; sync: string[] } = { brain: [], sync: [] };
 
@@ -142,11 +154,14 @@ export class NdeV5Orchestrator {
   private lastSyncedSignature = "";
   private lastFailedSyncSignature = "";
   private lastFailedSyncSnap: { floor: number; swipeId: number; normLen: number } | null = null;
-  private lastDegradedTurnFloor = -1;
   private lastSyncedProseByFloor = new Map<
     number,
     { swipeId: number; normLen: number; hadTruncatedFact: boolean }
   >();
+  private pendingContinueRefresh: {
+    chatBindingKey: string;
+    msgIdx?: number;
+  } | null = null;
   private activeBrainFloor: number | null = null;
   public lastContextSnapshot: ContextTokenSnapshot | null = null;
   public measuringContext = false;
@@ -181,7 +196,23 @@ export class NdeV5Orchestrator {
       this.busyKind = "test";
     } else {
       this.busyKind = "";
+      this.schedulePendingContinueFlush();
     }
+  }
+
+  private schedulePendingContinueFlush(): void {
+    if (this.disposed || this.busyKind || !this.pendingContinueRefresh) return;
+    if (this.messageUpdatedTimer) return;
+    const pending = this.pendingContinueRefresh;
+    this.pendingContinueRefresh = null;
+    const flushDelay = Math.min(120, Math.max(20, this.host.messageUpdatedDebounceMs ?? 900));
+    this.messageUpdatedTimer = setTimeout(() => {
+      this.messageUpdatedTimer = null;
+      if (this.disposed) return;
+      this.ensureActiveChatSynced();
+      if (this.state.chatBindingKey !== pending.chatBindingKey) return;
+      this.evaluateContinueRefresh(pending.msgIdx);
+    }, flushDelay);
   }
 
   private createTaskController(slot: "brain" | "sync" | "writers" | "test"): AbortController {
@@ -232,9 +263,12 @@ export class NdeV5Orchestrator {
       clearedWaitBanner = this.clearPendingPostReceiveTimer(!banner);
       abortedAny = true;
     }
-    if (slots.includes("sync") && this.messageUpdatedTimer) {
-      clearTimeout(this.messageUpdatedTimer);
-      this.messageUpdatedTimer = null;
+    if (slots.includes("sync")) {
+      if (this.messageUpdatedTimer) {
+        clearTimeout(this.messageUpdatedTimer);
+        this.messageUpdatedTimer = null;
+      }
+      this.pendingContinueRefresh = null;
     }
     for (const slot of slots) {
       const ctrl = this.activeControllers.get(slot);
@@ -1427,7 +1461,7 @@ export class NdeV5Orchestrator {
     this.lastSyncedSignature = "";
     this.lastFailedSyncSignature = "";
     this.lastFailedSyncSnap = null;
-    this.lastDegradedTurnFloor = -1;
+    this.pendingContinueRefresh = null;
     this.lastSyncedProseByFloor.clear();
     const tideZh: Record<string, string> = {
       seeding: "蓄水铺垫",
@@ -1852,7 +1886,7 @@ export class NdeV5Orchestrator {
     this.lastSyncedSignature = "";
     this.lastFailedSyncSignature = "";
     this.lastFailedSyncSnap = null;
-    this.lastDegradedTurnFloor = -1;
+    this.pendingContinueRefresh = null;
     this.lastSyncedProseByFloor.clear();
     this.lastShownSparkIds = [];
 
@@ -2204,19 +2238,28 @@ export class NdeV5Orchestrator {
       ? parseBrainProseOutput(res.cleanText || res.rawText, res.thinking) ||
         (res.parsedJson as BrainUpdatePayload | null)
       : null;
+    const brainValidation = res.ok
+      ? validateBrainCommitPayload(parsedPayload, {
+          finishReason: res.finishReason,
+          existingBackstageVault: this.state.macro.backstageVault,
+          isInit: kind === "brain_init",
+        })
+      : { ok: false, errorKind: res.errorKind, reason: res.error };
 
-    if (!res.ok || !parsedPayload) {
+    if (!res.ok || !parsedPayload || !brainValidation.ok) {
       const errKind =
+        brainValidation.errorKind ||
         res.errorKind ||
         classifyLlmErrorKind({
           finishReason: res.finishReason,
           rawText: res.cleanText || res.rawText,
           thinking: res.thinking,
-          error: res.error,
+          error: brainValidation.reason || res.error,
           expectJson: false,
         }) ||
         "parse_failed";
       const errDetail =
+        brainValidation.reason ||
         res.error ||
         (errKind === "safety_refusal"
           ? "模型触发安全审查拒绝（Safety Refusal）"
@@ -2224,7 +2267,9 @@ export class NdeV5Orchestrator {
       this.statusBanner =
         errKind === "safety_refusal"
           ? "🛡️ 大脑触发安全审查拒绝，可在设置中切换防拒答护甲或更换模型"
-          : `⚠️ 大脑调用失败：${res.error || "未能识别编剧手记分隔符或结构"}`;
+          : errKind === "truncated_output"
+            ? `⚠️ ${errDetail}`
+            : `⚠️ 大脑调用失败：${errDetail}`;
       this.pushDebugLog({
         id: `DBG_${Date.now().toString(36)}`,
         kind,
@@ -2458,11 +2503,21 @@ export class NdeV5Orchestrator {
       }
 
       const preSyncFloor = this.state.micro.lastSyncedFloor;
+      const catchupBaselineFloor =
+        preSyncFloor >= 0
+          ? preSyncFloor
+          : this.state.macro.initialized && this.state.macro.lastBrainFloor >= 0
+            ? this.state.macro.lastBrainFloor
+            : -1;
       isNewAssistantFloor = latest.floor > preSyncFloor;
-      if (preSyncFloor >= 0 && latest.floor > preSyncFloor) {
+      if (catchupBaselineFloor >= 0 && latest.floor > catchupBaselineFloor) {
         const seenMissed = new Set<number>();
         for (const turn of hCtx.recentTurns || []) {
-          if (turn.role === "assistant" && turn.floor > preSyncFloor && turn.floor < latest.floor) {
+          if (
+            turn.role === "assistant" &&
+            turn.floor > catchupBaselineFloor &&
+            turn.floor < latest.floor
+          ) {
             seenMissed.add(turn.floor);
           }
         }
@@ -2602,11 +2657,18 @@ export class NdeV5Orchestrator {
     );
 
     let syncLogErrorKind: DebugRunRecord["errorKind"];
-    if (res.ok && res.parsedJson) {
+    let syncLogErrorDetail: string | undefined = res.error;
+    const syncValidation =
+      res.ok && res.parsedJson
+        ? validateAndSanitizeSyncResult(res.parsedJson, { finishReason: res.finishReason })
+        : { ok: false as const, errorKind: res.errorKind, reason: res.error };
+    const syncCommitted = Boolean(res.ok && syncValidation.ok && syncValidation.value);
+
+    if (syncCommitted && syncValidation.value) {
       this.lastSyncedSignature = sig;
       this.lastFailedSyncSignature = "";
       this.lastFailedSyncSnap = null;
-      const syncObj = res.parsedJson as SyncCheckResult;
+      const syncObj = syncValidation.value;
       const hadTruncatedFact = /截断|仅出提纲|未完成演出|正文未产出|未产出正文|外壳提纲/.test(
         String(syncObj?.fact_line || "")
       );
@@ -2630,13 +2692,32 @@ export class NdeV5Orchestrator {
           d0RespectClimaxBlank: this.apiSettings.d0RespectClimaxBlank,
         }
       );
+      let coveredMissedFloors: number[] = [];
       if (missedAssistantFloors.length > 0) {
-        const mergedMissed = Array.from(
-          new Set([...(applied.state.micro.missedSyncFloors || []), ...missedAssistantFloors])
-        )
-          .sort((a, b) => a - b)
-          .slice(-8);
-        applied.state.micro.missedSyncFloors = mergedMissed;
+        const assistantTurns = (hCtx.recentTurns || []).filter((t) => t.role === "assistant");
+        const catchup = selectCatchupMissedFloors(
+          assistantTurns,
+          missedAssistantFloors,
+          latest.floor
+        );
+        coveredMissedFloors = catchup.coveredFloors;
+        if (catchup.coveredFloors.length > 0) {
+          applied.state.micro.missedSyncFloors = Array.from(
+            new Set([...(applied.state.micro.missedSyncFloors || []), ...catchup.coveredFloors])
+          )
+            .sort((a, b) => a - b)
+            .slice(-8);
+        }
+        if (catchup.uncoveredFloors.length > 0) {
+          applied.state.micro.unrecoveredMissedFloors = Array.from(
+            new Set([
+              ...(applied.state.micro.unrecoveredMissedFloors || []),
+              ...catchup.uncoveredFloors,
+            ])
+          )
+            .sort((a, b) => a - b)
+            .slice(-8);
+        }
       }
       this.state = saveFloorCheckpoint(applied.state, latest.floor, latest.swipeId);
       const retiredNote =
@@ -2644,12 +2725,12 @@ export class NdeV5Orchestrator {
           ? `（已清理过窗切口 ${applied.retiredColdIds.length} 条）`
           : "";
       const catchupNote =
-        missedAssistantFloors.length > 0
-          ? `（含 ${missedAssistantFloors.map((f) => `F${f}`).join("、")} 补核销）`
+        coveredMissedFloors.length > 0
+          ? `（含 ${coveredMissedFloors.map((f) => `F${f}`).join("、")} 补核销）`
           : "";
       this.statusBanner = `✅ F${latest.floor} 核销完成${retiredNote}${catchupNote}`;
     } else {
-      // Intentional quiet degradation on Sync failure:
+      // Intentional quiet degradation on Sync failure / invalid schema / truncated JSON:
       // NEVER advance `lastSyncedFloor` on failed Sync — keep it at the last successful floor so
       // the next turn detects the gap and triggers catch-up reconciliation instead of silently losing
       // an entire floor! Guard against infinite same-floor retries via `lastFailedSyncSignature`.
@@ -2659,9 +2740,13 @@ export class NdeV5Orchestrator {
         swipeId: latest.swipeId,
         normLen: normProseLen,
       };
-      if (isNewAssistantFloor && this.lastDegradedTurnFloor !== latest.floor) {
+      const prevCounted =
+        typeof this.state.micro.lastTurnCountedFloor === "number"
+          ? this.state.micro.lastTurnCountedFloor
+          : this.state.micro.lastSyncedFloor;
+      if (isNewAssistantFloor && latest.floor > prevCounted) {
         this.state.micro.turnsSinceBrain += 1;
-        this.lastDegradedTurnFloor = latest.floor;
+        this.state.micro.lastTurnCountedFloor = latest.floor;
       }
       if (isNewAssistantFloor || this.state.micro.nextD0Action === "pick") {
         this.state.micro.nextD0Action = "auto";
@@ -2671,13 +2756,15 @@ export class NdeV5Orchestrator {
       }
       this.state.micro.lastD0Pressure = "subtle";
       this.state.micro.lastD0PressureReason = "";
+      syncLogErrorDetail = syncValidation.reason || res.error || "解析失败";
       syncLogErrorKind =
+        syncValidation.errorKind ||
         res.errorKind ||
         classifyLlmErrorKind({
           finishReason: res.finishReason,
           rawText: res.cleanText || res.rawText,
           thinking: res.thinking,
-          error: res.error,
+          error: syncLogErrorDetail,
           expectJson: true,
           parsedJson: res.parsedJson,
         }) ||
@@ -2685,7 +2772,7 @@ export class NdeV5Orchestrator {
       this.statusBanner =
         syncLogErrorKind === "safety_refusal"
           ? "🛡️ 核销触发安全审查拒绝，已降级放行不影响正文继续"
-          : `⚠️ 核销降级（${res.error || "解析失败"}），不影响正文继续`;
+          : `⚠️ 核销降级（${syncLogErrorDetail}），不影响正文继续`;
     }
 
     this.pushDebugLog({
@@ -2696,8 +2783,8 @@ export class NdeV5Orchestrator {
       provider: profile.provider,
       model: profile.model || profile.provider,
       durationMs: res.durationMs,
-      ok: res.ok,
-      error: res.error,
+      ok: syncCommitted,
+      error: syncCommitted ? undefined : syncLogErrorDetail,
       ...(syncLogErrorKind ? { errorKind: syncLogErrorKind } : {}),
       ...(res.finishReason ? { finishReason: res.finishReason } : {}),
       estPromptTokens: res.estPromptTokens,
@@ -2722,7 +2809,7 @@ export class NdeV5Orchestrator {
     if (wake.shouldWake && wake.kind !== "none") {
       void this.runBrain(wake.kind, false, wake.reason);
     }
-    return res.ok;
+    return syncCommitted;
   }
 
   public async sendWritersRoomMessage(question: string): Promise<void> {
@@ -3409,8 +3496,9 @@ export class NdeV5Orchestrator {
     // Continue / in-place completion refresh: when the latest assistant floor was truncated on
     // initial MESSAGE_RECEIVED, failed Sync before being completed, or grew substantially via
     // Continue / manual completion, re-run an idempotent same-floor Sync using pre-truncation clean
-    // prose length while ignoring small MVU/HTML/image post-processor edits. If busy, defer rather
-    // than silently dropping the event.
+    // prose length while ignoring small MVU/HTML/image post-processor edits.
+    // If busy (even for 90~180s Brain runs), queue a lightweight pendingContinueRefresh marker
+    // consumed automatically when tasks return to idle instead of giving up after fixed polling!
     const msgUpdatedEvent = tEv.MESSAGE_UPDATED || "message_updated";
     this.registerEvent(msgUpdatedEvent, (msgIdx: unknown) => {
       if (this.disposed || !this.state.enabled || !this.state.macro.initialized) return;
@@ -3419,67 +3507,71 @@ export class NdeV5Orchestrator {
         this.messageUpdatedTimer = null;
       }
       const debounceMs = Math.max(20, this.host.messageUpdatedDebounceMs ?? 900);
-      const runContinueCheck = (busyRetries: number) => {
+      const numericMsgIdx = typeof msgIdx === "number" && msgIdx >= 0 ? msgIdx : undefined;
+      this.messageUpdatedTimer = setTimeout(() => {
         this.messageUpdatedTimer = null;
-        if (this.disposed) return;
-        this.ensureActiveChatSynced();
-        if (!this.state.enabled || !this.state.macro.initialized) return;
-        if (this.busyKind) {
-          if (busyRetries < 6) {
-            const retryDelay = Math.max(debounceMs, Math.min(1200, debounceMs * 2));
-            this.messageUpdatedTimer = setTimeout(() => runContinueCheck(busyRetries + 1), retryDelay);
-          }
-          return;
-        }
-        const probe = this.probeLiveChatTimeline({ extractLatestAssistantProse: true });
-        if (this.disposed || probe.isBypassMode || !probe.latestAssistant) return;
-        const latestAsst = probe.latestAssistant;
-        if (typeof msgIdx === "number" && msgIdx >= 0 && msgIdx !== latestAsst.floor) return;
+        this.evaluateContinueRefresh(numericMsgIdx);
+      }, debounceMs);
+    });
+  }
 
-        const floor = latestAsst.floor;
-        const prevSnap = this.lastSyncedProseByFloor.get(floor);
-        const failedSnap =
-          this.lastFailedSyncSnap && this.lastFailedSyncSnap.floor === floor
-            ? this.lastFailedSyncSnap
-            : null;
-        const canRetryThisFloor =
-          this.state.micro.lastSyncedFloor === floor || Boolean(prevSnap) || Boolean(failedSnap);
-        if (!canRetryThisFloor) return;
-
-        // Compare pre-truncation clean prose length so long turns near/above per-turn cap still detect Continue growth
-        const nextNormLen = latestAsst.cleanProseLength;
-        const existingFact =
-          (this.state.micro.recentFacts || []).find((f) => f.floor === floor)?.fact || "";
-        const hadTruncatedFact =
-          Boolean(prevSnap?.hadTruncatedFact) ||
-          /截断|仅出提纲|未完成演出|正文未产出|未产出正文|外壳提纲/.test(existingFact);
-
-        let shouldResync = false;
-        if (failedSnap) {
-          shouldResync =
-            failedSnap.swipeId !== latestAsst.swipeId ||
-            nextNormLen >= failedSnap.normLen + 60;
-        } else if (prevSnap) {
-          shouldResync =
-            prevSnap.swipeId === latestAsst.swipeId &&
-            (nextNormLen >= prevSnap.normLen + 160 ||
-              (hadTruncatedFact && nextNormLen >= prevSnap.normLen + 60));
-        } else {
-          shouldResync = hadTruncatedFact && nextNormLen >= 120;
-        }
-
-        if (!shouldResync) return;
-        if (failedSnap) {
-          this.lastFailedSyncSignature = "";
-        }
-
-        const syncDelayMs = this.apiSettings.sync.provider === "st_fallback" ? 900 : 200;
-        this.schedulePostReceiveTask(syncDelayMs, async () => {
-          if (!this.state.enabled || this.disposed) return;
-          await this.runMicroSync(false);
-        });
+  private evaluateContinueRefresh(msgIdx?: number): void {
+    if (this.disposed) return;
+    this.ensureActiveChatSynced();
+    if (!this.state.enabled || !this.state.macro.initialized) return;
+    if (this.busyKind) {
+      this.pendingContinueRefresh = {
+        chatBindingKey: this.state.chatBindingKey,
+        msgIdx,
       };
-      this.messageUpdatedTimer = setTimeout(() => runContinueCheck(0), debounceMs);
+      return;
+    }
+    const probe = this.probeLiveChatTimeline({ extractLatestAssistantProse: true });
+    if (this.disposed || probe.isBypassMode || !probe.latestAssistant) return;
+    const latestAsst = probe.latestAssistant;
+    if (typeof msgIdx === "number" && msgIdx >= 0 && msgIdx !== latestAsst.floor) return;
+
+    const floor = latestAsst.floor;
+    const prevSnap = this.lastSyncedProseByFloor.get(floor);
+    const failedSnap =
+      this.lastFailedSyncSnap && this.lastFailedSyncSnap.floor === floor
+        ? this.lastFailedSyncSnap
+        : null;
+    const canRetryThisFloor =
+      this.state.micro.lastSyncedFloor === floor || Boolean(prevSnap) || Boolean(failedSnap);
+    if (!canRetryThisFloor) return;
+
+    // Compare pre-truncation clean prose length so long turns near/above per-turn cap still detect Continue growth
+    const nextNormLen = latestAsst.cleanProseLength;
+    const existingFact =
+      (this.state.micro.recentFacts || []).find((f) => f.floor === floor)?.fact || "";
+    const hadTruncatedFact =
+      Boolean(prevSnap?.hadTruncatedFact) ||
+      /截断|仅出提纲|未完成演出|正文未产出|未产出正文|外壳提纲/.test(existingFact);
+
+    let shouldResync = false;
+    if (failedSnap) {
+      shouldResync =
+        failedSnap.swipeId !== latestAsst.swipeId ||
+        nextNormLen >= failedSnap.normLen + 60;
+    } else if (prevSnap) {
+      shouldResync =
+        prevSnap.swipeId === latestAsst.swipeId &&
+        (nextNormLen >= prevSnap.normLen + 160 ||
+          (hadTruncatedFact && nextNormLen >= prevSnap.normLen + 60));
+    } else {
+      shouldResync = hadTruncatedFact && nextNormLen >= 120;
+    }
+
+    if (!shouldResync) return;
+    if (failedSnap) {
+      this.lastFailedSyncSignature = "";
+    }
+
+    const syncDelayMs = this.apiSettings.sync.provider === "st_fallback" ? 900 : 200;
+    this.schedulePostReceiveTask(syncDelayMs, async () => {
+      if (!this.state.enabled || this.disposed) return;
+      await this.runMicroSync(false);
     });
   }
 }
