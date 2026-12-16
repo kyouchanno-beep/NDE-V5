@@ -33,6 +33,7 @@ import {
 } from "./harvester";
 import {
   callLlmApi,
+  classifyLlmErrorKind,
   estimateTokens,
   fetchAvailableModels,
   LOCAL_API_STORAGE_KEY,
@@ -121,6 +122,8 @@ export interface RuntimeHost {
   postReceivePollIntervalMs?: number;
   /** Optional override for max busy-wait duration in ms (default 16000ms). */
   postReceiveMaxBusyWaitMs?: number;
+  /** Optional override for MESSAGE_UPDATED Continue-completion debounce in ms (default 900ms). */
+  messageUpdatedDebounceMs?: number;
 }
 
 export class NdeV5Orchestrator {
@@ -137,6 +140,13 @@ export class NdeV5Orchestrator {
   private host: RuntimeHost;
   private listeners = new Set<() => void>();
   private lastSyncedSignature = "";
+  private lastFailedSyncSignature = "";
+  private lastFailedSyncSnap: { floor: number; swipeId: number; normLen: number } | null = null;
+  private lastDegradedTurnFloor = -1;
+  private lastSyncedProseByFloor = new Map<
+    number,
+    { swipeId: number; normLen: number; hadTruncatedFact: boolean }
+  >();
   private activeBrainFloor: number | null = null;
   public lastContextSnapshot: ContextTokenSnapshot | null = null;
   public measuringContext = false;
@@ -145,6 +155,7 @@ export class NdeV5Orchestrator {
   private static readonly HOST_BUSY_WAIT_BANNER =
     "⏳ 检测到酒馆后台生成运行中（如 MVU 额外变量），等待完成后自动续跑…";
   private swipeDebounceTimer: ReturnType<typeof setTimeout> | null = null;
+  private messageUpdatedTimer: ReturnType<typeof setTimeout> | null = null;
   private worldbookCacheKey = "";
   private worldbookCacheEntries: WorldbookEntryLike[] = [];
   private worldbookStatsByName = new Map<
@@ -152,6 +163,7 @@ export class NdeV5Orchestrator {
     { entryCount: number; enabledCount: number; estTokens: number }
   >();
   private cachedTagScanSig = "";
+  private cachedTagScanAt = 0;
   private cachedDetectedTags: DetectedChatTag[] = [];
   private disposed = false;
   private writersRoomEpoch = 0;
@@ -220,6 +232,10 @@ export class NdeV5Orchestrator {
       clearedWaitBanner = this.clearPendingPostReceiveTimer(!banner);
       abortedAny = true;
     }
+    if (slots.includes("sync") && this.messageUpdatedTimer) {
+      clearTimeout(this.messageUpdatedTimer);
+      this.messageUpdatedTimer = null;
+    }
     for (const slot of slots) {
       const ctrl = this.activeControllers.get(slot);
       if (ctrl) {
@@ -230,7 +246,11 @@ export class NdeV5Orchestrator {
           // ignore
         }
         if (slot === "brain") this.activeBrainFloor = null;
-        if (slot === "sync") this.lastSyncedSignature = "";
+        if (slot === "sync") {
+          this.lastSyncedSignature = "";
+          this.lastFailedSyncSignature = "";
+          this.lastFailedSyncSnap = null;
+        }
         abortedAny = true;
       } else if (slot === "brain" && this.activeBrainFloor !== null) {
         this.activeBrainFloor = null;
@@ -894,6 +914,7 @@ export class NdeV5Orchestrator {
       floor: number;
       swipeId: number;
       proseExcerpt: string;
+      cleanProseLength: number;
     } | null;
   } {
     const ctx = this.host.getSTContext() || {};
@@ -911,23 +932,31 @@ export class NdeV5Orchestrator {
         stripSillyTavernComments(String(charObj?.scenario || ""))
     );
 
-    let latestAssistant: { floor: number; swipeId: number; proseExcerpt: string } | null = null;
+    let latestAssistant: {
+      floor: number;
+      swipeId: number;
+      proseExcerpt: string;
+      cleanProseLength: number;
+    } | null = null;
     for (let i = lastFloor; i >= 0; i--) {
       const m = chat[i];
       if (!m || m.is_system || m.is_user) continue;
       let proseExcerpt = "";
+      let cleanProseLength = 0;
       if (options.extractLatestAssistantProse) {
         const budgets = computeHarvestBudgets(this.apiSettings.brainContextTokenBudget || 100_000);
         const prose = extractGameProse(String(m.mes || ""), {
           proseTags: parseTagList(this.apiSettings.customProseTags),
           stripTags: parseTagList(this.apiSettings.customStripTags),
         });
+        cleanProseLength = normalizeProseForTimelineGuard(prose).length;
         proseExcerpt = buildProseFallbackExcerpt(prose, budgets.assistantProseChars);
       }
       latestAssistant = {
         floor: i,
         swipeId: typeof m.swipe_id === "number" ? m.swipe_id : 0,
         proseExcerpt,
+        cleanProseLength,
       };
       break;
     }
@@ -1170,6 +1199,30 @@ export class NdeV5Orchestrator {
     }
   }
 
+  /**
+   * Read-only cache accessor for hot UI paths (main panel render / GENERATION_STARTED).
+   * NEVER scans chat messages synchronously; only returns already-cached tag discovery results
+   * for the active chat binding.
+   */
+  public getCachedDetectedChatTags(): DetectedChatTag[] {
+    const curKey = this.state.chatBindingKey;
+    const hasScanCache =
+      Boolean(this.cachedTagScanSig) && this.cachedTagScanSig.startsWith(`${curKey}::`);
+    const snap =
+      this.lastContextSnapshot &&
+      this.lastContextSnapshot.chatBindingKey === curKey &&
+      Array.isArray(this.lastContextSnapshot.detectedTags)
+        ? this.lastContextSnapshot
+        : null;
+    if (snap && (!hasScanCache || (snap.measuredAt || 0) >= this.cachedTagScanAt)) {
+      return snap.detectedTags || [];
+    }
+    if (hasScanCache) {
+      return this.cachedDetectedTags;
+    }
+    return [];
+  }
+
   public getDetectedChatTags(forceRescan = false): DetectedChatTag[] {
     const ctx = this.host.getSTContext();
     const chat = Array.isArray(ctx?.chat) ? (ctx.chat as RawChatMessage[]) : [];
@@ -1190,6 +1243,7 @@ export class NdeV5Orchestrator {
       maxMessages: Math.max(16, budgets.recentTurnLimit),
     });
     this.cachedTagScanSig = sig;
+    this.cachedTagScanAt = Date.now();
     this.cachedDetectedTags = detected;
     return detected;
   }
@@ -1371,6 +1425,10 @@ export class NdeV5Orchestrator {
     }
 
     this.lastSyncedSignature = "";
+    this.lastFailedSyncSignature = "";
+    this.lastFailedSyncSnap = null;
+    this.lastDegradedTurnFloor = -1;
+    this.lastSyncedProseByFloor.clear();
     const tideZh: Record<string, string> = {
       seeding: "蓄水铺垫",
       rising: "涨潮发酵",
@@ -1792,6 +1850,10 @@ export class NdeV5Orchestrator {
     fresh.enabled = keepEnabled;
     this.state = fresh;
     this.lastSyncedSignature = "";
+    this.lastFailedSyncSignature = "";
+    this.lastFailedSyncSnap = null;
+    this.lastDegradedTurnFloor = -1;
+    this.lastSyncedProseByFloor.clear();
     this.lastShownSparkIds = [];
 
     // Clear slim mirrors (including any legacy name2-hashed keys & cross-speaker group keys) before persisting fresh reset state
@@ -1866,6 +1928,7 @@ export class NdeV5Orchestrator {
       lastD0Text: this.lastD0Text,
       charName: String(ctx?.name2 || ""),
       userName: String(ctx?.name1 || "Player"),
+      tokenSnapshot: this.lastContextSnapshot,
     });
   }
 
@@ -2143,7 +2206,25 @@ export class NdeV5Orchestrator {
       : null;
 
     if (!res.ok || !parsedPayload) {
-      this.statusBanner = `⚠️ 大脑调用失败：${res.error || "未能识别编剧手记分隔符或结构"}`;
+      const errKind =
+        res.errorKind ||
+        classifyLlmErrorKind({
+          finishReason: res.finishReason,
+          rawText: res.cleanText || res.rawText,
+          thinking: res.thinking,
+          error: res.error,
+          expectJson: false,
+        }) ||
+        "parse_failed";
+      const errDetail =
+        res.error ||
+        (errKind === "safety_refusal"
+          ? "模型触发安全审查拒绝（Safety Refusal）"
+          : "parse_failed");
+      this.statusBanner =
+        errKind === "safety_refusal"
+          ? "🛡️ 大脑触发安全审查拒绝，可在设置中切换防拒答护甲或更换模型"
+          : `⚠️ 大脑调用失败：${res.error || "未能识别编剧手记分隔符或结构"}`;
       this.pushDebugLog({
         id: `DBG_${Date.now().toString(36)}`,
         kind,
@@ -2153,7 +2234,9 @@ export class NdeV5Orchestrator {
         model: profile.model || profile.provider,
         durationMs: res.durationMs,
         ok: false,
-        error: res.error || "parse_failed",
+        error: errDetail,
+        errorKind: errKind,
+        ...(res.finishReason ? { finishReason: res.finishReason } : {}),
         estPromptTokens: res.estPromptTokens,
         estCompletionTokens: res.estCompletionTokens,
         systemPromptPreview: systemPrompt.slice(0, 1200),
@@ -2318,9 +2401,11 @@ export class NdeV5Orchestrator {
     let hCtx: Awaited<ReturnType<typeof this.harvestCurrentContext>>;
     let latest: NonNullable<HarvestedContext["latestAssistantTurn"]>;
     let sig = "";
+    let normProseLen = 0;
     let baseFloor = 0;
     let baseAssistantSnap: AssistantTurnTimelineSnapshot | null = null;
     let isNewAssistantFloor = false;
+    let missedAssistantFloors: number[] = [];
     let hasNewWb = false;
     let stagedShownIds: string[] = [];
     let pendingInitCtrl: { sig: string; titles: string[]; skeleton: string } | null = null;
@@ -2356,9 +2441,12 @@ export class NdeV5Orchestrator {
       if (!hCtx.latestAssistantTurn) return false;
       latest = hCtx.latestAssistantTurn;
 
-      const proseHash = hashSimple(normalizeProseForTimelineGuard(latest.proseExcerpt));
-      sig = `${hCtx.chatBindingKey}::F${latest.floor}::S${latest.swipeId}::H${proseHash}`;
-      if (!manual && sig === this.lastSyncedSignature) {
+      const normProse = normalizeProseForTimelineGuard(latest.proseExcerpt);
+      normProseLen =
+        typeof latest.cleanProseLength === "number" ? latest.cleanProseLength : normProse.length;
+      const proseHash = hashSimple(normProse);
+      sig = `${hCtx.chatBindingKey}::F${latest.floor}::S${latest.swipeId}::H${proseHash}::L${normProseLen}`;
+      if (!manual && (sig === this.lastSyncedSignature || sig === this.lastFailedSyncSignature)) {
         return false;
       }
 
@@ -2371,6 +2459,15 @@ export class NdeV5Orchestrator {
 
       const preSyncFloor = this.state.micro.lastSyncedFloor;
       isNewAssistantFloor = latest.floor > preSyncFloor;
+      if (preSyncFloor >= 0 && latest.floor > preSyncFloor) {
+        const seenMissed = new Set<number>();
+        for (const turn of hCtx.recentTurns || []) {
+          if (turn.role === "assistant" && turn.floor > preSyncFloor && turn.floor < latest.floor) {
+            seenMissed.add(turn.floor);
+          }
+        }
+        missedAssistantFloors = Array.from(seenMissed).sort((a, b) => a - b);
+      }
 
       // Stage shown sparks without mutating live state until the sync call survives abort/timeline checks
       stagedShownIds =
@@ -2439,6 +2536,7 @@ export class NdeV5Orchestrator {
         d0PressureMode: this.apiSettings.d0PressureMode,
         d0RespectClimaxBlank: this.apiSettings.d0RespectClimaxBlank,
         narrativeProfile: this.getEffectiveNarrativeProfile().profile,
+        missedAssistantFloors,
       }));
       res = await callLlmApi({
         profile,
@@ -2503,11 +2601,27 @@ export class NdeV5Orchestrator {
       res.estCompletionTokens
     );
 
+    let syncLogErrorKind: DebugRunRecord["errorKind"];
     if (res.ok && res.parsedJson) {
       this.lastSyncedSignature = sig;
+      this.lastFailedSyncSignature = "";
+      this.lastFailedSyncSnap = null;
+      const syncObj = res.parsedJson as SyncCheckResult;
+      const hadTruncatedFact = /截断|仅出提纲|未完成演出|正文未产出|未产出正文|外壳提纲/.test(
+        String(syncObj?.fact_line || "")
+      );
+      this.lastSyncedProseByFloor.set(latest.floor, {
+        swipeId: latest.swipeId,
+        normLen: normProseLen,
+        hadTruncatedFact,
+      });
+      if (this.lastSyncedProseByFloor.size > 10) {
+        const oldestKey = this.lastSyncedProseByFloor.keys().next().value;
+        if (typeof oldestKey === "number") this.lastSyncedProseByFloor.delete(oldestKey);
+      }
       const applied = applySyncResult(
         this.state,
-        res.parsedJson as SyncCheckResult,
+        syncObj,
         latest.floor,
         latest.swipeId,
         this.apiSettings.brainCooldownTurns,
@@ -2516,19 +2630,38 @@ export class NdeV5Orchestrator {
           d0RespectClimaxBlank: this.apiSettings.d0RespectClimaxBlank,
         }
       );
+      if (missedAssistantFloors.length > 0) {
+        const mergedMissed = Array.from(
+          new Set([...(applied.state.micro.missedSyncFloors || []), ...missedAssistantFloors])
+        )
+          .sort((a, b) => a - b)
+          .slice(-8);
+        applied.state.micro.missedSyncFloors = mergedMissed;
+      }
       this.state = saveFloorCheckpoint(applied.state, latest.floor, latest.swipeId);
       const retiredNote =
         applied.retiredColdIds.length > 0
           ? `（已清理过窗切口 ${applied.retiredColdIds.length} 条）`
           : "";
-      this.statusBanner = `✅ F${latest.floor} 核销完成${retiredNote}`;
+      const catchupNote =
+        missedAssistantFloors.length > 0
+          ? `（含 ${missedAssistantFloors.map((f) => `F${f}`).join("、")} 补核销）`
+          : "";
+      this.statusBanner = `✅ F${latest.floor} 核销完成${retiredNote}${catchupNote}`;
     } else {
-      // Intentional quiet degradation on Sync failure: advance turn counter on a new assistant floor,
-      // and release any one-shot manual/previous pick so @D0 preserves macro field pressure & stance guard
-      // without repeating stale cards or blindly guessing unverified picks.
-      this.state.micro.lastSyncedFloor = latest.floor;
-      if (isNewAssistantFloor) {
+      // Intentional quiet degradation on Sync failure:
+      // NEVER advance `lastSyncedFloor` on failed Sync — keep it at the last successful floor so
+      // the next turn detects the gap and triggers catch-up reconciliation instead of silently losing
+      // an entire floor! Guard against infinite same-floor retries via `lastFailedSyncSignature`.
+      this.lastFailedSyncSignature = sig;
+      this.lastFailedSyncSnap = {
+        floor: latest.floor,
+        swipeId: latest.swipeId,
+        normLen: normProseLen,
+      };
+      if (isNewAssistantFloor && this.lastDegradedTurnFloor !== latest.floor) {
         this.state.micro.turnsSinceBrain += 1;
+        this.lastDegradedTurnFloor = latest.floor;
       }
       if (isNewAssistantFloor || this.state.micro.nextD0Action === "pick") {
         this.state.micro.nextD0Action = "auto";
@@ -2538,7 +2671,21 @@ export class NdeV5Orchestrator {
       }
       this.state.micro.lastD0Pressure = "subtle";
       this.state.micro.lastD0PressureReason = "";
-      this.statusBanner = `⚠️ 核销降级（${res.error || "解析失败"}），不影响正文继续`;
+      syncLogErrorKind =
+        res.errorKind ||
+        classifyLlmErrorKind({
+          finishReason: res.finishReason,
+          rawText: res.cleanText || res.rawText,
+          thinking: res.thinking,
+          error: res.error,
+          expectJson: true,
+          parsedJson: res.parsedJson,
+        }) ||
+        "parse_failed";
+      this.statusBanner =
+        syncLogErrorKind === "safety_refusal"
+          ? "🛡️ 核销触发安全审查拒绝，已降级放行不影响正文继续"
+          : `⚠️ 核销降级（${res.error || "解析失败"}），不影响正文继续`;
     }
 
     this.pushDebugLog({
@@ -2551,6 +2698,8 @@ export class NdeV5Orchestrator {
       durationMs: res.durationMs,
       ok: res.ok,
       error: res.error,
+      ...(syncLogErrorKind ? { errorKind: syncLogErrorKind } : {}),
+      ...(res.finishReason ? { finishReason: res.finishReason } : {}),
       estPromptTokens: res.estPromptTokens,
       estCompletionTokens: res.estCompletionTokens,
       systemPromptPreview: systemPrompt.slice(0, 1000),
@@ -2723,6 +2872,16 @@ export class NdeV5Orchestrator {
       this.statusBanner = `⚠️ 圆桌调用失败`;
     }
 
+    const writersErrorKind = res.ok
+      ? undefined
+      : res.errorKind ||
+        classifyLlmErrorKind({
+          finishReason: res.finishReason,
+          rawText: res.cleanText || res.rawText,
+          thinking: res.thinking,
+          error: res.error,
+          expectJson: false,
+        });
     this.pushDebugLog({
       id: `DBG_${Date.now().toString(36)}`,
       kind: "writers_room",
@@ -2733,6 +2892,8 @@ export class NdeV5Orchestrator {
       durationMs: res.durationMs,
       ok: res.ok,
       error: res.error,
+      ...(writersErrorKind ? { errorKind: writersErrorKind } : {}),
+      ...(res.finishReason ? { finishReason: res.finishReason } : {}),
       estPromptTokens: res.estPromptTokens,
       estCompletionTokens: res.estCompletionTokens,
       systemPromptPreview: systemPrompt.slice(0, 1000),
@@ -2941,6 +3102,10 @@ export class NdeV5Orchestrator {
     if (this.swipeDebounceTimer) {
       clearTimeout(this.swipeDebounceTimer);
       this.swipeDebounceTimer = null;
+    }
+    if (this.messageUpdatedTimer) {
+      clearTimeout(this.messageUpdatedTimer);
+      this.messageUpdatedTimer = null;
     }
     const evOff = this.host.eventOff;
     for (const { event, fn } of this.boundEvents) {
@@ -3196,6 +3361,11 @@ export class NdeV5Orchestrator {
       if (rb.rolledBack) {
         this.state = rb.state;
         this.lastSyncedSignature = "";
+        this.lastFailedSyncSignature = "";
+        if (this.lastFailedSyncSnap?.floor === targetFloor) {
+          this.lastFailedSyncSnap = null;
+        }
+        this.lastSyncedProseByFloor.delete(targetFloor);
         this.persistState();
       }
       if (aborted) {
@@ -3220,6 +3390,13 @@ export class NdeV5Orchestrator {
       if (rb.rolledBack) {
         this.state = rb.state;
         this.lastSyncedSignature = "";
+        this.lastFailedSyncSignature = "";
+        if (this.lastFailedSyncSnap && this.lastFailedSyncSnap.floor > probe.lastFloor) {
+          this.lastFailedSyncSnap = null;
+        }
+        for (const f of Array.from(this.lastSyncedProseByFloor.keys())) {
+          if (f > probe.lastFloor) this.lastSyncedProseByFloor.delete(f);
+        }
         this.persistState();
       }
       if (aborted) {
@@ -3227,6 +3404,82 @@ export class NdeV5Orchestrator {
       }
       this.syncBridgeToTavern(false);
       this.emit();
+    });
+
+    // Continue / in-place completion refresh: when the latest assistant floor was truncated on
+    // initial MESSAGE_RECEIVED, failed Sync before being completed, or grew substantially via
+    // Continue / manual completion, re-run an idempotent same-floor Sync using pre-truncation clean
+    // prose length while ignoring small MVU/HTML/image post-processor edits. If busy, defer rather
+    // than silently dropping the event.
+    const msgUpdatedEvent = tEv.MESSAGE_UPDATED || "message_updated";
+    this.registerEvent(msgUpdatedEvent, (msgIdx: unknown) => {
+      if (this.disposed || !this.state.enabled || !this.state.macro.initialized) return;
+      if (this.messageUpdatedTimer) {
+        clearTimeout(this.messageUpdatedTimer);
+        this.messageUpdatedTimer = null;
+      }
+      const debounceMs = Math.max(20, this.host.messageUpdatedDebounceMs ?? 900);
+      const runContinueCheck = (busyRetries: number) => {
+        this.messageUpdatedTimer = null;
+        if (this.disposed) return;
+        this.ensureActiveChatSynced();
+        if (!this.state.enabled || !this.state.macro.initialized) return;
+        if (this.busyKind) {
+          if (busyRetries < 6) {
+            const retryDelay = Math.max(debounceMs, Math.min(1200, debounceMs * 2));
+            this.messageUpdatedTimer = setTimeout(() => runContinueCheck(busyRetries + 1), retryDelay);
+          }
+          return;
+        }
+        const probe = this.probeLiveChatTimeline({ extractLatestAssistantProse: true });
+        if (this.disposed || probe.isBypassMode || !probe.latestAssistant) return;
+        const latestAsst = probe.latestAssistant;
+        if (typeof msgIdx === "number" && msgIdx >= 0 && msgIdx !== latestAsst.floor) return;
+
+        const floor = latestAsst.floor;
+        const prevSnap = this.lastSyncedProseByFloor.get(floor);
+        const failedSnap =
+          this.lastFailedSyncSnap && this.lastFailedSyncSnap.floor === floor
+            ? this.lastFailedSyncSnap
+            : null;
+        const canRetryThisFloor =
+          this.state.micro.lastSyncedFloor === floor || Boolean(prevSnap) || Boolean(failedSnap);
+        if (!canRetryThisFloor) return;
+
+        // Compare pre-truncation clean prose length so long turns near/above per-turn cap still detect Continue growth
+        const nextNormLen = latestAsst.cleanProseLength;
+        const existingFact =
+          (this.state.micro.recentFacts || []).find((f) => f.floor === floor)?.fact || "";
+        const hadTruncatedFact =
+          Boolean(prevSnap?.hadTruncatedFact) ||
+          /截断|仅出提纲|未完成演出|正文未产出|未产出正文|外壳提纲/.test(existingFact);
+
+        let shouldResync = false;
+        if (failedSnap) {
+          shouldResync =
+            failedSnap.swipeId !== latestAsst.swipeId ||
+            nextNormLen >= failedSnap.normLen + 60;
+        } else if (prevSnap) {
+          shouldResync =
+            prevSnap.swipeId === latestAsst.swipeId &&
+            (nextNormLen >= prevSnap.normLen + 160 ||
+              (hadTruncatedFact && nextNormLen >= prevSnap.normLen + 60));
+        } else {
+          shouldResync = hadTruncatedFact && nextNormLen >= 120;
+        }
+
+        if (!shouldResync) return;
+        if (failedSnap) {
+          this.lastFailedSyncSignature = "";
+        }
+
+        const syncDelayMs = this.apiSettings.sync.provider === "st_fallback" ? 900 : 200;
+        this.schedulePostReceiveTask(syncDelayMs, async () => {
+          if (!this.state.enabled || this.disposed) return;
+          await this.runMicroSync(false);
+        });
+      };
+      this.messageUpdatedTimer = setTimeout(() => runContinueCheck(0), debounceMs);
     });
   }
 }

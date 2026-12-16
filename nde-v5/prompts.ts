@@ -607,6 +607,7 @@ export function buildSyncPrompt(
     d0PressureMode?: D0PressureMode;
     d0RespectClimaxBlank?: boolean;
     narrativeProfile?: NarrativeProfile;
+    missedAssistantFloors?: number[];
   } = {}
 ): {
   systemPrompt: string;
@@ -622,6 +623,39 @@ export function buildSyncPrompt(
   const prevAssistant =
     assistantTurns.length >= 2 ? assistantTurns[assistantTurns.length - 2] : null;
   const prevProseFull = prevAssistant?.proseExcerpt?.trim() || "";
+  const missedFloors = Array.isArray(options.missedAssistantFloors)
+    ? Array.from(
+        new Set(
+          options.missedAssistantFloors.filter(
+            (f) => typeof f === "number" && Number.isFinite(f) && f >= 0
+          )
+        )
+      ).sort((a, b) => a - b)
+    : [];
+  const prevWasMissed = Boolean(prevAssistant && missedFloors.includes(prevAssistant.floor));
+  const earlierMissedTurns =
+    missedFloors.length > 0
+      ? assistantTurns
+          .filter(
+            (t) =>
+              missedFloors.includes(t.floor) &&
+              t.floor !== latest?.floor &&
+              t.floor !== prevAssistant?.floor &&
+              Boolean(t.proseExcerpt?.trim())
+          )
+          .slice(-3)
+      : [];
+  const earlierMissedBlock =
+    earlierMissedTurns.length > 0
+      ? earlierMissedTurns
+          .map((t) => {
+            const rawText = t.proseExcerpt.trim();
+            const clipped =
+              rawText.length > 1200 ? `${rawText.slice(0, 1200)}…` : rawText;
+            return `【更早漏跑正文 F${t.floor}（⚠️ 曾因故障漏跑场记，请一并补核销已演完切口/微痕）】\n${clipped}`;
+          })
+          .join("\n")
+      : "";
 
   const lastTraceLanded =
     typeof state.micro.lastTraceLandedFloor === "number" ? state.micro.lastTraceLandedFloor : -1;
@@ -722,12 +756,18 @@ export function buildSyncPrompt(
     recentFactsBrief
       ? `【近几轮客观事实流水（仅作连续性参考，严禁重复核销旧事）】${recentFactsBrief}`
       : "",
+    earlierMissedBlock,
     prevProseFull
-      ? `【上一轮正文原文（仅用于对照是否原地复读死循环，严禁把上一轮旧事重复核销到本轮）】\n${prevProseFull}`
+      ? prevWasMissed
+        ? `【上一轮正文原文（⚠️ 检测到 F${prevAssistant!.floor} 曾漏跑场记：请一并核对本段与本轮正文，凡已演完的盒内切口/微痕请正常列入 consumed_spark_ids 补核销，勿因跨楼误判为 expired）】\n${prevProseFull}`
+        : `【上一轮正文原文（仅用于对照是否原地复读死循环，严禁把上一轮旧事重复核销到本轮）】\n${prevProseFull}`
       : "",
     `【本轮玩家输入】${ctx.latestUserText.slice(0, 3000) || "无"}`,
     `【本轮正文原文】\n${latest?.proseExcerpt || "无"}`,
     latest?.summary ? `【本轮 <summary> 补充参考】\n${latest.summary}` : "",
+    missedFloors.length > 0
+      ? `\n⚠️【漏跑补核销提示】系统检测到 ${missedFloors.map((f) => `F${f}`).join("、")} 曾因故障漏跑场记。若上方漏跑正文、【上一轮正文原文】或【本轮正文原文】已实际演完盒内某张 available 切口或微痕，请一并列入 consumed_spark_ids 补核销，切勿仅因“发生在前序漏跑楼层”而误判为 expired！`
+      : "",
     `\n【当前卡片盒（含台前切口与微痕闲棋，无剧透）】`,
     JSON.stringify(activeSparks),
     `\n请仅返回 ${isAutoPressure ? "11" : "9"} 字段严格 JSON：`,

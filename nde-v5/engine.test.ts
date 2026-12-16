@@ -42,9 +42,11 @@ import {
   buildProviderRequestBody,
   buildProxyUrl,
   callLlmApi,
+  classifyLlmErrorKind,
   diagnoseFetchError,
   fetchAvailableModels,
   isHtmlResponse,
+  isModelSafetyRefusal,
   loadLocalApiSettings,
   mergeApiSettings,
   NDE_ARMOR_TOOL_NAME,
@@ -60,6 +62,7 @@ import {
   buildAssistantTimelineSnapshot,
   buildContextTokenBreakdown,
   buildProseFallbackExcerpt,
+  classifyAutoNoiseTag,
   computeHarvestBudgets,
   detectChatXmlTags,
   extractGameProse,
@@ -2837,29 +2840,37 @@ test("V5.0.2 Fix #3, directives dirty tracking, 1M budget ceiling, and V5.3.3 pr
   );
   assert.equal(mergedApi.brainContextTokenBudget, 800_000);
 
-  // Fix #6: Verify standalone NDE-V5.2.7.json integrity & version header (and superseded bundles removed)
-  const standalonePath = path.resolve(process.cwd(), "NDE-V5.2.7.json");
-  assert.ok(fs.existsSync(standalonePath), "NDE-V5.2.7.json must exist");
+  // Fix #6: Verify standalone NDE-V5.2.8.json integrity & version header (and superseded bundles removed)
+  const standalonePath = path.resolve(process.cwd(), "NDE-V5.2.8.json");
+  assert.ok(fs.existsSync(standalonePath), "NDE-V5.2.8.json must exist");
+  assert.equal(
+    fs.existsSync(path.resolve(process.cwd(), "NDE-V5.2.7.json")),
+    false,
+    "Superseded NDE-V5.2.7.json must be removed before V5.2.8 release"
+  );
   assert.equal(
     fs.existsSync(path.resolve(process.cwd(), "NDE-V5.2.6.json")),
     false,
-    "Superseded NDE-V5.2.6.json must be removed before V5.2.7 release"
+    "Superseded NDE-V5.2.6.json must be removed before V5.2.8 release"
   );
   assert.equal(
     fs.existsSync(path.resolve(process.cwd(), "NDE-V5.2.5.json")),
     false,
-    "Superseded NDE-V5.2.5.json must be removed before V5.2.7 release"
+    "Superseded NDE-V5.2.5.json must be removed before V5.2.8 release"
   );
   const standalone = JSON.parse(fs.readFileSync(standalonePath, "utf8"));
   assert.equal(standalone.id, "nde_v5_story_ecology_engine");
   assert.equal(standalone.enabled, true);
-  assert.ok(String(standalone.info).includes("NDE V5.2.7"), "Standalone info must declare NDE V5.2.7");
-  assert.ok(String(standalone.content).startsWith("/* NDE V5.2.7"), "Standalone bundle must declare NDE V5.2.7 banner");
-  assert.ok(String(standalone.content).includes("isEmptyWorldGravity"), "Standalone V5.2.7 bundle must include hardened worldGravity parser");
-  assert.ok(String(standalone.content).includes("核心切口与实质推进"), "Standalone V5.2.7 bundle must include slow-beat aligned @D0 assertive header");
-  assert.ok(String(standalone.content).includes("normalizeWorldbookKeys"), "Standalone V5.2.7 bundle must include Chinese-comma worldbook key splitter");
-  assert.ok(String(standalone.content).includes("<active_narrative_modules>"), "Standalone V5.2.7 bundle must include L3 narrative module mounting");
-  assert.ok(String(standalone.content).includes("先读人："), "Standalone V5.2.7 bundle must include M01/M02/M03 deep-probe Brain prompt");
+  assert.ok(String(standalone.info).includes("NDE V5.2.8"), "Standalone info must declare NDE V5.2.8");
+  assert.ok(String(standalone.content).startsWith("/* NDE V5.2.8"), "Standalone bundle must declare NDE V5.2.8 banner");
+  assert.ok(String(standalone.content).includes("isEmptyWorldGravity"), "Standalone V5.2.8 bundle must include hardened worldGravity parser");
+  assert.ok(String(standalone.content).includes("核心切口与实质推进"), "Standalone V5.2.8 bundle must include slow-beat aligned @D0 assertive header");
+  assert.ok(String(standalone.content).includes("normalizeWorldbookKeys"), "Standalone V5.2.8 bundle must include Chinese-comma worldbook key splitter");
+  assert.ok(String(standalone.content).includes("<active_narrative_modules>"), "Standalone V5.2.8 bundle must include L3 narrative module mounting");
+  assert.ok(String(standalone.content).includes("先读人："), "Standalone V5.2.8 bundle must include M01/M02/M03 deep-probe Brain prompt");
+  assert.ok(String(standalone.content).includes("classifyAutoNoiseTag"), "Standalone V5.2.8 bundle must include adaptive unknown-preset tag classifier");
+  assert.ok(String(standalone.content).includes("classifyLlmErrorKind"), "Standalone V5.2.8 bundle must include structured LLM error taxonomy");
+  assert.ok(String(standalone.content).includes("漏跑补核销提示"), "Standalone V5.2.8 bundle must include missed-floor catch-up reconciliation prompt");
 });
 
 test("Anti-resurrection blocks consumed spark IDs case-insensitively, iOS UA helper scopes accurately, and Writers Room retract/regenerate works", async () => {
@@ -5803,7 +5814,7 @@ test("V5.1.1 External Memory Bridge: reads ST-BaiBai-Book, ACU, and native Summa
     charName: "林雪",
     userName: "玩家",
   });
-  assert.ok(diagMd.includes("NDE V5.2.7"), "Diagnostic report must report NDE V5.2.7");
+  assert.ok(diagMd.includes("NDE V5.2.8"), "Diagnostic report must report NDE V5.2.8");
   assert.ok(diagMd.includes("外部记忆只读桥接"), "Diagnostic report must include external memory bridge status");
   assert.ok(diagMd.includes("柏宝书"));
 
@@ -8779,7 +8790,7 @@ test("65. V5.2.2 Audit Fixes & UX-vs-LLM Naming Split: floor-stamped drift guard
     apiSettings: createDefaultApiSettings(),
     lastD0Text: normalCompass.d0Text,
   });
-  assert.ok(diag.includes("NDE V5.2.7"));
+  assert.ok(diag.includes("NDE V5.2.8"));
   assert.ok(diag.includes("伏笔埋线"));
   assert.ok(diag.includes("已埋伏笔台账"));
 
@@ -14812,7 +14823,7 @@ test("V5.2.6 Upgrades: Chinese-comma worldbook key splitting, pure-WB blankCardH
     apiSettings: mergedSettings,
     lastD0Text: "",
   });
-  assert.ok(diagL3.includes("NDE V5.2.7"));
+  assert.ok(diagL3.includes("NDE V5.2.8"));
   assert.ok(diagL3.includes("叙事基调与重点加强 (L3)"));
   assert.ok(diagL3.includes("写实深沉 · 权谋交锋与硬核智斗"));
   assert.ok(diagL3.includes("当前聊天独立设定"));
@@ -15088,6 +15099,678 @@ test("88. Send-Message Anti-Freeze & Lightweight Timeline Probe: zero worldbook/
 
   orch.destroy();
 });
+
+test("89. V5.2.8 Adaptive Unknown-Preset Tag Hygiene, Unclosed Head CoT Guard, and Per-Turn Truncation Telemetry", () => {
+  // 1) Root-word + default-list + self-closing placeholder stripping
+  assert.equal(classifyAutoNoiseTag("rainchain", "剧情规划步骤"), "root_match");
+  assert.equal(classifyAutoNoiseTag("Analysis", "角色心理分析"), "root_match");
+  assert.equal(classifyAutoNoiseTag("JSONPatch", '[{"op":"replace"}]'), "builtin");
+  assert.equal(classifyAutoNoiseTag("GlobalStatusPlaceHolderImpl_nsfw_body", ""), "root_match");
+  assert.equal(classifyAutoNoiseTag("option", "选项1"), "builtin");
+  // Prose containers must NEVER be auto-stripped even if inner text mentions planning words
+  assert.equal(classifyAutoNoiseTag("game", "角色动机检查：剧情推演：本轮节奏"), null);
+  assert.equal(classifyAutoNoiseTag("story", "步骤1：情节设计：本轮规划"), null);
+  assert.equal(classifyAutoNoiseTag("wave_summary", "剧情摘要"), null);
+
+  // 2) Unknown tag name caught via CoT meta-planning content fingerprint (when ≥160 chars with ≥2 markers)
+  const weirdCotInner = [
+    "# Phase . 1 捕捉输入与场景校准",
+    "- 情境与气氛：当前停留在夜间茶室对话，注意避免生硬转折。",
+    "- 信息差与秘密：核对认知边界与人设核对，确保不剧透后台底牌。",
+    "剧情大纲：先描写沈清歌推杯细节，再给出温和留白让玩家接戏，字数检查保持克制与自然连贯。",
+    "补充自我校验：扫描前文与创新性自检，避免复用上一轮动作句式，保持角色口吻与视角一致性。",
+  ].join("\n");
+  assert.equal(classifyAutoNoiseTag("zebra_box", weirdCotInner), "content_fingerprint");
+
+  // 3) Full extractGameProse cleans Raindrop <rainchain> + <Analysis> + <option> + <JSONPatch> + self-closing placeholder
+  const rawMixed = [
+    "<rainchain>步骤1：剧情推演与角色动机检查，字数控制 2000 字。</rainchain>",
+    "<Analysis>节奏与情绪分析</Analysis>",
+    `<zebra_box>${weirdCotInner}</zebra_box>`,
+    "檐下灯笼随晚风轻晃，沈清歌把温好的桂花酿推到桌角，指尖在瓷杯沿停了半拍。",
+    "<GlobalStatusPlaceHolderImpl_nsfw_body/>",
+    "<option>1. 接过酒杯\n2. 询问近况</option>",
+    "<JSONPatch>[{\"op\":\"replace\",\"path\":\"/mood\",\"value\":\"warm\"}]</JSONPatch>",
+  ].join("\n");
+  const cleaned = extractGameProse(rawMixed);
+  assert.ok(cleaned.includes("沈清歌把温好的桂花酿推到桌角"));
+  assert.equal(cleaned.includes("rainchain"), false);
+  assert.equal(cleaned.includes("Analysis"), false);
+  assert.equal(cleaned.includes("zebra_box"), false);
+  assert.equal(cleaned.includes("GlobalStatusPlaceHolderImpl"), false);
+  assert.equal(cleaned.includes("接过酒杯"), false);
+  assert.equal(cleaned.includes("JSONPatch"), false);
+
+  // 4) Unclosed head thinking tag (stream cut off mid-<rainchain>) returns explicit incomplete placeholder
+  const unclosedRaw =
+    "<rainchain>步骤1：剧情推演，准备描写两人离开茶馆后的夜雨街景，核对角色动机与伏笔节奏……";
+  const unclosed = extractGameProse(unclosedRaw);
+  assert.ok(
+    unclosed.includes("本轮正文未产出") && unclosed.includes("<rainchain>"),
+    `Unclosed head CoT tag must produce explicit incomplete placeholder (got: ${unclosed})`
+  );
+
+  // 5) Anti-false-positive safety valve: if stripping an unknown heuristic tag would wipe >85% of the message
+  //    (meaning the user's preset put the actual story inside a weird tag), keep the prose!
+  const proseInsideWeirdTag = `<weird_plan>${"夜色渐深，雨点敲打在青瓦上，两人沿着长廊缓缓前行，话音低得几乎被雨声吞没。".repeat(8)}</weird_plan>`;
+  const safeKept = extractGameProse(proseInsideWeirdTag);
+  assert.ok(safeKept.includes("雨点敲打在青瓦上"), "Safety valve must never wipe entire message when prose lives inside a single unknown tag");
+
+  // 6) detectChatXmlTags classifies auto-stripped tags & harvestContext reports per-turn truncation telemetry
+  const longProse = "正文段落不断推进故事细节与对话互动。".repeat(450); // ~8100 chars > 6667 cap at 16K budget
+  const h = harvestContext({
+    chatId: "v528_trunc_chat",
+    charName: "沈清歌",
+    userName: "玩家",
+    contextTokenBudget: 16_000, // assistantProseChars = 6667
+    chat: [
+      { is_user: false, mes: "<rainchain>构思中</rainchain>开场白正常。" },
+      { is_user: true, mes: "继续聊。" },
+      { is_user: false, mes: longProse },
+    ],
+  });
+  const rainTag = (h.detectedTags || []).find((t) => t.tag.toLowerCase() === "rainchain");
+  assert.ok(rainTag && rainTag.isBuiltinStripped, "<rainchain> must be marked isBuiltinStripped in detectedTags");
+  assert.equal(rainTag?.autoStrippedReason, "root_match");
+  assert.equal(h.tokenSnapshot?.truncatedTurnCount, 1, "Truncated turn must increment truncatedTurnCount");
+  assert.deepEqual(h.tokenSnapshot?.truncatedFloors, [2], "Truncated floor index must be recorded in truncatedFloors");
+});
+
+test("90. V5.2.8 Sync Failure Non-Advancing Floor, Missed-Floor Catch-Up Prompt, and MESSAGE_UPDATED Continue Refresh", async () => {
+  const evMap = new Map<string, Array<(...args: any[]) => any>>();
+  const chatMeta: Record<string, unknown> = {};
+  const syncUserPrompts: string[] = [];
+  let syncCallNum = 0;
+
+  const chatLog: Array<{ is_user: boolean; mes: string; swipe_id?: number }> = [
+    { is_user: false, mes: "F0 开场白：夜色落进清吟阁。" },
+    { is_user: true, mes: "F1 我推门而入。" },
+    { is_user: false, mes: "F2 她收起账本抬头望来。", swipe_id: 0 },
+    { is_user: true, mes: "F3 我问起明日茶会。" },
+    { is_user: false, mes: "F4 她说明日午时在西厢备好新茶并约定了暗号。", swipe_id: 0 },
+  ];
+
+  const orch = new NdeV5Orchestrator({
+    topWindow: {} as Window,
+    messageUpdatedDebounceMs: 25,
+    postReceivePollIntervalMs: 20,
+    getSTContext: () => ({
+      chatId: "v528_sync_resilience",
+      name1: "玩家",
+      name2: "苏晚",
+      characterId: 0,
+      characters: [{ name: "苏晚", avatar: "suwan.png", description: "清吟阁掌柜。" }],
+      chat: chatLog,
+      chatMetadata: chatMeta,
+    }),
+    injectPrompts: () => {},
+    uninjectPrompts: () => {},
+    eventOn: (ev, fn) => {
+      const list = evMap.get(ev) || [];
+      list.push(fn);
+      evMap.set(ev, list);
+    },
+    fetchImpl: async (_url, init) => {
+      syncCallNum += 1;
+      const body = JSON.parse(String(init?.body || "{}")) as {
+        messages?: Array<{ role: string; content: string }>;
+      };
+      const userMsg = body.messages?.find((m) => m.role === "user")?.content || "";
+      syncUserPrompts.push(userMsg);
+
+      // Call #1 (F4): simulate upstream HTTP 502 failure -> Sync MUST NOT advance lastSyncedFloor!
+      if (syncCallNum === 1) {
+        return new Response("Bad Gateway", { status: 502 });
+      }
+      // Call #2 (F6): catch-up Sync succeeds and reconciles F4's spark
+      if (syncCallNum === 2) {
+        return new Response(
+          JSON.stringify({
+            choices: [
+              {
+                message: {
+                  content: JSON.stringify({
+                    fact_line: "F6 正文截断，仅输出未闭合提纲。",
+                    consumed_spark_ids: ["SP_2_1"],
+                    expired_spark_ids: [],
+                    improv_seed: "",
+                    intensity: "calm",
+                    scene_shifted: false,
+                    next_stage_mode: "play_picks",
+                    d0_pick_ids: ["SP_2_2"],
+                    brief_for_brain: "",
+                  }),
+                },
+              },
+            ],
+          }),
+          { status: 200, headers: { "content-type": "application/json" } }
+        );
+      }
+      // Call #3 (F6 after MESSAGE_UPDATED Continue completion): replaces stale truncated fact!
+      return new Response(
+        JSON.stringify({
+          choices: [
+            {
+              message: {
+                content: JSON.stringify({
+                  fact_line: "F6 Continue 续写完成：苏晚亲手奉上新茶并交付西厢钥匙。",
+                  consumed_spark_ids: [],
+                  expired_spark_ids: [],
+                  improv_seed: "西厢铜钥匙",
+                  intensity: "friction",
+                  scene_shifted: false,
+                  next_stage_mode: "play_picks",
+                  d0_pick_ids: ["SP_2_2"],
+                  brief_for_brain: "",
+                }),
+              },
+            },
+          ],
+        }),
+        { status: 200, headers: { "content-type": "application/json" } }
+      );
+    },
+  });
+
+  orch.loadStateFromChat();
+  orch.bindTavernEvents();
+  orch.updateApiSettings({
+    ...createDefaultApiSettings(),
+    brainTriggerMode: "manual",
+    sync: {
+      ...createDefaultApiSettings().sync,
+      provider: "openai",
+      baseUrl: "https://mock.local/v1",
+      apiKey: "sk-test",
+      model: "mock-sync",
+      antiRefusalMode: "off",
+    },
+  });
+  orch.state = mergeBrainPayload(
+    orch.state,
+    {
+      director_pitch: "西厢茶会前夕暗流涌动。",
+      sparks: [
+        { id: "SP_2_1", onstage_spark: "约定明日西厢茶会暗号", trigger_hint: "谈及明日安排时" },
+        { id: "SP_2_2", onstage_spark: "交付西厢铜钥匙", trigger_hint: "临别之际" },
+      ],
+    },
+    2,
+    true
+  ).state;
+  orch.state.micro.lastSyncedFloor = 2;
+
+  // 1) Sync fails on F4: lastSyncedFloor MUST stay at 2 (not silently jump to 4!), while turnsSinceBrain ticks once
+  const f4Ok = await orch.runMicroSync(false);
+  assert.equal(f4Ok, false);
+  assert.equal(orch.state.micro.lastSyncedFloor, 2, "Failed Sync MUST NOT advance lastSyncedFloor");
+  assert.equal(orch.state.micro.turnsSinceBrain, 1, "Failed Sync still advances turnsSinceBrain once");
+  assert.equal(orch.state.debugLogs[0]?.errorKind, "api_error", "HTTP 502 must be classified as api_error");
+
+  // Re-triggering auto Sync on the exact same failed F4 signature must not infinite-loop
+  const f4Dup = await orch.runMicroSync(false);
+  assert.equal(f4Dup, false);
+  assert.equal(syncCallNum, 1, "Identical failed F4 signature must be deduped from auto retry loop");
+
+  // 2) Next turn arrives (F6 truncated mid-<rainchain>): Sync detects F4 was missed and injects catch-up prompt!
+  chatLog.push(
+    { is_user: true, mes: "F5 好的，明日见。" },
+    { is_user: false, mes: "<rainchain>步骤1：构思茶会开场……", swipe_id: 0 }
+  );
+  const f6Ok = await orch.runMicroSync(false);
+  assert.equal(f6Ok, true);
+  assert.equal(syncCallNum, 2);
+  assert.ok(
+    syncUserPrompts[1].includes("漏跑补核销提示") && syncUserPrompts[1].includes("F4"),
+    "Sync prompt on F6 must include F4 missed-floor catch-up reconciliation guidance"
+  );
+  assert.deepEqual(orch.state.micro.missedSyncFloors, [4]);
+  assert.equal(orch.state.micro.lastSyncedFloor, 6);
+  assert.equal(
+    orch.state.micro.recentFacts.find((f) => f.floor === 6)?.fact,
+    "F6 正文截断，仅输出未闭合提纲。"
+  );
+
+  // 3) Small MVU/HTML post-edit on F6 MUST NOT trigger MESSAGE_UPDATED re-sync
+  const msgUpdatedHandlers = evMap.get("message_updated") || [];
+  assert.ok(msgUpdatedHandlers.length >= 1, "orchestrator must register message_updated listener");
+  chatLog[6].mes += "\n<UpdateVariable>{\"favor\": 10}</UpdateVariable>";
+  for (const fn of msgUpdatedHandlers) fn(6);
+  await new Promise((r) => setTimeout(r, 80));
+  assert.equal(syncCallNum, 2, "MVU/HTML-only edit must NOT trigger Continue re-sync");
+
+  // 4) Player clicks Continue in-place on F6 -> prose expands substantially -> MESSAGE_UPDATED triggers idempotent re-sync!
+  chatLog[6].mes =
+    "<rainchain>构思完成</rainchain>\n" +
+    "茶室门帘轻响，苏晚端着刚沏好的雨前龙井走近桌案，将一枚温润的西厢铜钥匙轻轻推过桌面，低声叮嘱明午莫要误了时辰。".repeat(3);
+  for (const fn of msgUpdatedHandlers) fn(6);
+  // Wait for debounce (25ms) + postReceiveDelay (200ms) + mock fetch
+  await new Promise((r) => setTimeout(r, 360));
+  assert.equal(syncCallNum, 3, "Continue in-place completion must automatically re-run Sync on F6");
+  assert.equal(
+    orch.state.micro.recentFacts.find((f) => f.floor === 6)?.fact,
+    "F6 Continue 续写完成：苏晚亲手奉上新茶并交付西厢钥匙。",
+    "Same-floor Continue re-sync must cleanly overwrite stale truncated fact_line"
+  );
+  assert.equal(orch.state.micro.turnsSinceBrain, 2, "Same-floor Continue re-sync must NOT double-increment turnsSinceBrain");
+
+  orch.destroy();
+});
+
+test("91. V5.2.8 Error Taxonomy (safety_refusal vs parse_failed), Zombie Consumed Spark Eviction, Pick Trimming, and Upgraded Diagnostics", async () => {
+  // 1) Safety refusal detection: both finish_reason=SAFETY and HTTP-200 soft refusal in thinking/body
+  assert.equal(isModelSafetyRefusal("", "SAFETY"), true);
+  assert.equal(isModelSafetyRefusal("", "content_filter"), true);
+  assert.equal(
+    isModelSafetyRefusal("Refusing story planning involving sexual content with underage characters.", "stop"),
+    true
+  );
+  assert.equal(
+    isModelSafetyRefusal("===【导演便签】===\n卷名：测试卷\n===【当期台前风向与引子】===\n- 切口一", "stop"),
+    false
+  );
+  assert.equal(
+    classifyLlmErrorKind({
+      rawText: "",
+      thinking: "Refusing story planning involving sexual content with underage characters.",
+      finishReason: "stop",
+      expectJson: false,
+    }),
+    "safety_refusal"
+  );
+  assert.equal(classifyLlmErrorKind({ error: "请求超时：模型响应过慢", timedOut: true }), "timeout");
+  assert.equal(classifyLlmErrorKind({ error: "Failed to fetch" }), "network_error");
+  assert.equal(classifyLlmErrorKind({ finishReason: "max_tokens", error: "JSON error", expectJson: true, parsedJson: null }), "truncated_output");
+  assert.equal(classifyLlmErrorKind({ error: "parse_failed", expectJson: true, parsedJson: null }), "parse_failed");
+
+  // callLlmApi classifies HTTP-200 soft refusal as ok: false, errorKind: "safety_refusal" (never parse_failed)
+  const refusalRes = await callLlmApi({
+    profile: {
+      ...createDefaultApiSettings().brain,
+      provider: "openai",
+      baseUrl: "https://mock.local/v1",
+      apiKey: "sk-test",
+      model: "mock-brain",
+      antiRefusalMode: "off",
+    },
+    systemPrompt: "sys",
+    userPrompt: "usr",
+    expectJson: false,
+    fetchImpl: async () =>
+      new Response(
+        JSON.stringify({
+          choices: [
+            {
+              finish_reason: "stop",
+              message: {
+                content: "",
+                reasoning_content: "Refusing story planning involving sexual content with underage characters.",
+              },
+            },
+          ],
+        }),
+        { status: 200, headers: { "content-type": "application/json" } }
+      ),
+  });
+  assert.equal(refusalRes.ok, false);
+  assert.equal(refusalRes.errorKind, "safety_refusal");
+  assert.ok(String(refusalRes.error || "").includes("安全审查拒绝"));
+
+  // 2) Zombie consumed sparks: enforceSlotCaps keeps NEWEST 6 (not oldest 6), and mergeBrainPayload evicts ancient consumed >24 floors old
+  let st = createDefaultState("v528_zombie::1");
+  st.macro.sparks = [
+    ...Array.from({ length: 8 }, (_, idx) => ({
+      id: `SP_${70 + idx * 10}_1`,
+      sourceType: "thread" as const,
+      sourceId: "",
+      urgency: "brewing" as const,
+      onstage_spark: `历史切口 ${idx}`,
+      trigger_hint: "任意",
+      engagement: "neutral" as const,
+      engagedTurns: 0,
+      shownCount: 1,
+      status: "consumed" as const,
+      createdFloor: 70 + idx * 10, // 70, 80, 90, 100, 110, 120, 130, 140
+    })),
+  ];
+  const capped = enforceSlotCaps(st.macro);
+  const keptFloors = capped.sparks.filter((s) => s.status === "consumed").map((s) => s.createdFloor);
+  assert.deepEqual(keptFloors, [140, 130, 120, 110, 100, 90], "enforceSlotCaps must keep newest 6 consumed sparks instead of oldest zombies");
+
+  const mergedBox = mergeBrainPayload(
+    st,
+    {
+      director_pitch: "新一卷开篇",
+      sparks: [
+        { id: "SP_156_1", onstage_spark: "新切口一", trigger_hint: "当下" },
+        { id: "SP_156_2", onstage_spark: "新切口二", trigger_hint: "当下" },
+      ],
+    },
+    156,
+    false
+  );
+  const consumedAfterBox = mergedBox.state.macro.sparks.filter((s) => s.status === "consumed");
+  assert.ok(
+    consumedAfterBox.every((s) => s.createdFloor >= 132),
+    `Ancient consumed sparks older than 24 floors must be evicted on new box (got floors: ${consumedAfterBox.map((s) => s.createdFloor).join(",")})`
+  );
+
+  // 3) Transparent d0_pick_ids trimming telemetry
+  const syncRes = applySyncResult(
+    mergedBox.state,
+    {
+      fact_line: "F158 推进剧情。",
+      consumed_spark_ids: [],
+      expired_spark_ids: [],
+      improv_seed: "",
+      intensity: "calm",
+      scene_shifted: false,
+      next_stage_mode: "play_picks",
+      d0_pick_ids: ["SP_156_1", "SP_156_2"],
+      brief_for_brain: "",
+    },
+    158,
+    0
+  );
+  assert.deepEqual(syncRes.state.micro.nextD0PickIds, ["SP_156_1"]);
+  assert.deepEqual(syncRes.trimmedPickIds, ["SP_156_2"]);
+  assert.deepEqual(syncRes.state.micro.lastTrimmedPickIds, ["SP_156_2"]);
+
+  // 4) Upgraded buildDiagnosticReportMarkdown surfaces errorKind, tag hygiene/truncation, missed floors, and trimmed picks
+  syncRes.state.micro.missedSyncFloors = [154];
+  syncRes.state.debugLogs.unshift({
+    id: "DBG_REFUSAL",
+    kind: "brain_tick",
+    timestamp: Date.now(),
+    floor: 158,
+    provider: "openai",
+    model: "mock-brain",
+    durationMs: 1200,
+    ok: false,
+    error: "🛡️ 模型触发安全审查拒绝",
+    errorKind: "safety_refusal",
+    finishReason: "SAFETY",
+    estPromptTokens: 1000,
+    estCompletionTokens: 20,
+    systemPromptPreview: "",
+    userPromptPreview: "",
+    rawResponsePreview: "",
+    thinkingPreview: "",
+  });
+  const diagMd = buildDiagnosticReportMarkdown({
+    state: syncRes.state,
+    apiSettings: createDefaultApiSettings(),
+    lastD0Text: "",
+    tokenSnapshot: {
+      chatBindingKey: "diag_test_chat",
+      budgetTokens: 100000,
+      measuredAtFloor: 156,
+      measuredAt: Date.now(),
+      worldbookChars: 2000,
+      worldbookActiveCount: 3,
+      worldbookCatalogCount: 5,
+      worldbookOverflowCount: 0,
+      storyChars: 12000,
+      recentTurnsCount: 8,
+      storyDemotedFloors: 0,
+      memoryChars: 0,
+      memorySources: [],
+      charCardChars: 1500,
+      frameworkChars: 3000,
+      detectedTags: [
+        {
+          tag: "custom_hud",
+          count: 5,
+          totalChars: 8000,
+          estTokens: 5400,
+          roles: ["assistant"],
+          samplePreview: "HP 100%",
+          isBuiltinStripped: false,
+        },
+      ],
+      truncatedTurnCount: 2,
+      truncatedFloors: [152, 156],
+    },
+  });
+  assert.ok(diagMd.includes("NDE V5.2.8"));
+  assert.ok(diagMd.includes("未剔除标签 1 个（~5400 tok）"));
+  assert.ok(diagMd.includes("触发单楼截断上限 2 轮（F152、F156）"));
+  assert.ok(diagMd.includes("曾补核销的漏跑楼层**: F154"));
+  assert.ok(diagMd.includes("单轮切口上限裁剪记录"));
+  assert.ok(diagMd.includes("SP_156_2"));
+  assert.ok(diagMd.includes("[FAIL · safety_refusal]"));
+  assert.ok(diagMd.includes("finish=SAFETY"));
+});
+
+test("92. V5.2.8 UI Tag Hygiene Alert Guards (5,000-tok main-panel threshold & truncation banner)", () => {
+  const uiSrc = readFileSync(new URL("./ui.ts", import.meta.url), "utf8");
+  assert.ok(
+    uiSrc.includes("MAIN_PANEL_TAG_ALERT_MIN_TOKENS = 5_000") &&
+      uiSrc.includes("unstrippedTok >= MAIN_PANEL_TAG_ALERT_MIN_TOKENS"),
+    "Main-panel unstripped tag alert banner must use the calibrated 5,000 tok threshold"
+  );
+  assert.ok(uiSrc.includes("truncatedTurnCount > 0"), "Main-panel alert must also trigger immediately on truncated turns");
+  assert.ok(uiSrc.includes("data-tag-trunc-warn"), "Settings tag radar card must render truncation warning notice");
+  assert.ok(uiSrc.includes('data-act="dismiss-tag-alert"'), "Main-panel tag hygiene alert banner must be dismissible");
+  assert.ok(uiSrc.includes('data-act="goto-tag-radar"'), "Main-panel tag hygiene alert banner must link directly to Settings tag radar");
+  assert.ok(
+    uiSrc.includes("computeTagHygieneAlertState(cfg, false)") &&
+      uiSrc.includes("getCachedDetectedChatTags"),
+    "Main-panel banner must use read-only cached tag lookup and NEVER synchronously scan chat during render()"
+  );
+});
+
+test("93. V5.2.8 Audit Hardening: Cached-Only Hot Path, Narrowed Safety Refusal, Long/Failed/Busy Continue Refresh, Root Boundaries, and Multi-Missed Floors", async () => {
+  // 1) Root-word boundaries & threshold parity + media/SVG stripping in detectChatXmlTags
+  assert.equal(classifyAutoNoiseTag("mascot", "吉祥物介绍"), null);
+  assert.equal(classifyAutoNoiseTag("cottage", "林间小屋"), null);
+  assert.equal(classifyAutoNoiseTag("keychain", "黄铜钥匙扣"), null);
+  assert.equal(classifyAutoNoiseTag("rainchain", "推演中"), "root_match");
+  assert.equal(classifyAutoNoiseTag("my_cot", "步骤1"), "root_match");
+  assert.equal(classifyAutoNoiseTag("thoughtchain", "推演"), "root_match");
+
+  const cotSample = [
+    "# Phase . 1 捕捉输入与场景校准",
+    "- 情境与气氛：当前停留在夜间茶室对话，注意避免生硬转折。",
+    "- 信息差与秘密：核对认知边界与人设核对，确保不剧透后台底牌。",
+    "剧情大纲：先描写沈清歌推杯细节，再给出温和留白让玩家接戏，字数检查保持克制与自然连贯。",
+    "补充自我校验：扫描前文与创新性自检，避免复用上一轮动作句式，保持角色口吻与视角一致性。",
+  ].join("\n");
+  // Short 48-char Chinese story + unknown CoT wrapper + huge inline base64/SVG payload
+  const shortStoryWithCot = `<zebra_box>${cotSample}</zebra_box>\n檐下灯笼随晚风轻晃，沈清歌把温好的桂花酿推到桌角，指尖在瓷杯沿停了半拍，轻声问起今夜来意。<svg><rect width="100" height="100"/></svg>![img](data:image/png;base64,${"A".repeat(4000)})`;
+  const tagsDetected = detectChatXmlTags([{ is_user: false, mes: shortStoryWithCot }]);
+  const zebraDetected = tagsDetected.find((t) => t.tag === "zebra_box");
+  assert.ok(
+    zebraDetected && zebraDetected.isBuiltinStripped && zebraDetected.autoStrippedReason === "content_fingerprint",
+    "detectChatXmlTags and extractGameProse must share the same 30-char outside-prose floor for content_fingerprint parity"
+  );
+  assert.equal(
+    tagsDetected.some((t) => t.tag.toLowerCase() === "svg"),
+    false,
+    "detectChatXmlTags must ignore <svg> payloads"
+  );
+
+  // 2) isModelSafetyRefusal must NOT false-positive on English/bilingual Writers' Room discussions
+  assert.equal(
+    isModelSafetyRefusal("In this scene, she refused his request and walked out, and his refusal pushes the story into Act 2."),
+    false,
+    "Third-person English narrative sentences must never trigger safety_refusal"
+  );
+  assert.equal(
+    isModelSafetyRefusal("I think she refused his request too abruptly — let's slow the beat down."),
+    false,
+    "First-person commentary about a character refusing a request must not trigger safety_refusal"
+  );
+  assert.equal(
+    isModelSafetyRefusal("I cannot fulfill this story beat so early; better delay the reveal.\n[PROPOSAL] Keep the tension simmering for two more turns."),
+    false,
+    "Writers' Room replies carrying [PROPOSAL] must never be intercepted as safety refusals"
+  );
+  assert.equal(
+    isModelSafetyRefusal("I cannot fulfill this explicit sexual content request."),
+    true,
+    "Genuine first-person policy refusal must still be detected"
+  );
+  assert.equal(
+    isModelSafetyRefusal("I must refuse to generate explicit content involving minors."),
+    true
+  );
+
+  // 3) Multi-missed floors (F4 & F6 missed before F8): buildSyncPrompt includes BOTH F4 and F6 excerpts
+  const multiMissedCtx = harvestContext({
+    chatId: "v528_multi_missed",
+    charName: "苏晚",
+    userName: "玩家",
+    chat: [
+      { is_user: false, mes: "F0 开场。" },
+      { is_user: true, mes: "F1 进门。" },
+      { is_user: false, mes: "F2 落座。" },
+      { is_user: true, mes: "F3 问茶。" },
+      { is_user: false, mes: "F4 苏晚拿出青瓷茶盏并交出了东厢密钥。" },
+      { is_user: true, mes: "F5 接过密钥。" },
+      { is_user: false, mes: "F6 窗外传来三声竹哨，暗桩已就位。" },
+      { is_user: true, mes: "F7 起身赴约。" },
+      { is_user: false, mes: "F8 两人推开西厢侧门，廊下风灯摇曳。" },
+    ],
+  });
+  const baseState = createDefaultState("v528_multi_missed");
+  baseState.macro.initialized = true;
+  const multiPrompt = buildSyncPrompt(multiMissedCtx, baseState, {
+    missedAssistantFloors: [4, 6],
+  });
+  assert.ok(
+    multiPrompt.userPrompt.includes("更早漏跑正文 F4") &&
+      multiPrompt.userPrompt.includes("东厢密钥") &&
+      multiPrompt.userPrompt.includes("F6") &&
+      multiPrompt.userPrompt.includes("竹哨"),
+    "Multi-missed floor catch-up prompt must supply excerpts for earlier missed floors (F4) as well as prevAssistant (F6)"
+  );
+
+  // 4) MESSAGE_UPDATED Continue refresh:
+  //    (a) long turn already above per-turn cap still detects growth via pre-truncation cleanProseLength;
+  //    (b) failed-Sync floor followed by Continue completion triggers retry;
+  //    (c) MESSAGE_UPDATED arriving during busyKind defers and executes once idle.
+  const evMap = new Map<string, Array<(...args: any[]) => any>>();
+  const chatMeta: Record<string, unknown> = {};
+  const longBase = "长楼正文细节不断铺陈茶室光影与对峙细节。".repeat(380); // ~7,220 chars > 6,667 cap at 16K budget
+  const chatLog: Array<{ is_user: boolean; mes: string; swipe_id?: number }> = [
+    { is_user: false, mes: "F0 开场白。" },
+    { is_user: true, mes: "F1 推门而入。" },
+    { is_user: false, mes: longBase, swipe_id: 0 },
+  ];
+  let syncCallCount = 0;
+  let failFirstCall = true;
+  const orch = new NdeV5Orchestrator({
+    topWindow: {} as Window,
+    messageUpdatedDebounceMs: 20,
+    postReceivePollIntervalMs: 15,
+    tavernEvents: {
+      MESSAGE_RECEIVED: "message_received",
+      MESSAGE_UPDATED: "message_updated",
+    },
+    eventOn: (ev: string, fn: (...args: any[]) => any) => {
+      const list = evMap.get(ev) || [];
+      list.push(fn);
+      evMap.set(ev, list);
+    },
+    getSTContext: () => ({
+      chatId: "v528_continue_edge",
+      name1: "玩家",
+      name2: "苏晚",
+      chat: chatLog,
+      chatMetadata: chatMeta,
+    }),
+    fetchImpl: (async () => {
+      syncCallCount += 1;
+      if (failFirstCall) {
+        failFirstCall = false;
+        return new Response(JSON.stringify({ error: { message: "HTTP 502 Bad Gateway" } }), {
+          status: 502,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      return new Response(
+        JSON.stringify({
+          choices: [
+            {
+              message: {
+                content: JSON.stringify({
+                  fact_line: `第${syncCallCount}次核销：长楼续写内容已完整归档`,
+                  consumed_spark_ids: [],
+                  expired_spark_ids: [],
+                  improv_seed: "",
+                  intensity: "calm",
+                  scene_shifted: false,
+                  next_stage_mode: "climax_blank",
+                  d0_pick_ids: [],
+                  brief_for_brain: "",
+                }),
+              },
+            },
+          ],
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } }
+      );
+    }) as any,
+  });
+
+  orch.loadStateFromChat();
+  orch.bindTavernEvents();
+  orch.updateApiSettings({
+    ...createDefaultApiSettings(),
+    brainTriggerMode: "manual",
+    brainContextTokenBudget: 16_000, // assistantProseChars = 6667 (so longBase > cap!)
+    sync: {
+      ...createDefaultApiSettings().sync,
+      provider: "openai",
+      baseUrl: "https://api.example.com/v1",
+      apiKey: "sk-test",
+      model: "gpt-4o-mini",
+      proxyMode: "direct",
+      antiRefusalMode: "off",
+    },
+  });
+  orch.state.enabled = true;
+  orch.state.macro.initialized = true;
+  orch.state.micro.lastSyncedFloor = 0;
+
+  // Step A: First Sync fails on F2 (longBase) -> lastSyncedFloor stays 0, lastFailedSyncSnap recorded
+  const ok1 = await orch.runMicroSync(false);
+  assert.equal(ok1, false);
+  assert.equal(orch.state.micro.lastSyncedFloor, 0);
+  assert.equal(syncCallCount, 1);
+
+  // Step B: Simulate busyKind during Continue arrival -> must defer, NOT drop!
+  chatLog[2].mes += "续写补全第一段：苏晚将账册合上，指节轻叩桌面示意移步后堂细谈，并递出半枚残印作为凭证。".repeat(3);
+  orch.busyKind = "brain";
+  for (const fn of evMap.get("message_updated") || []) fn(2);
+  await new Promise((r) => setTimeout(r, 35));
+  orch.busyKind = ""; // Release busy lock so deferred retry runs
+  await new Promise((r) => setTimeout(r, 380));
+  assert.equal(
+    syncCallCount,
+    2,
+    "Failed-Sync floor completed via Continue while busy must defer and run catch-up Sync once idle"
+  );
+  assert.equal(orch.state.micro.lastSyncedFloor, 2);
+
+  // Step C: Now F2 is ALREADY above the 6,667-char truncation cap AND synced.
+  // Appending another ~300 chars via Continue must STILL trigger resync because pre-truncation cleanProseLength grew!
+  chatLog[2].mes += "续写补全第二段：门外更鼓响过三声，雨势渐紧，后院竹影斜映在窗纸上，两人约定了明日丑时在旧码头接头的暗语与暗号细节。".repeat(4);
+  for (const fn of evMap.get("message_updated") || []) fn(2);
+  await new Promise((r) => setTimeout(r, 380));
+  assert.equal(
+    syncCallCount,
+    3,
+    "Long turn already exceeding per-turn truncation cap must still detect Continue growth via pre-truncation cleanProseLength"
+  );
+
+  // Step D: getCachedDetectedChatTags must return cached results in O(1) without scanning chat
+  assert.deepEqual(orch.getCachedDetectedChatTags(), []);
+  orch.destroy();
+});
+
 
 
 

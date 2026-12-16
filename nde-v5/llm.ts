@@ -5,6 +5,7 @@ import type {
   BrainUpdatePayload,
   D0PressureMode,
   IsolationAxis,
+  LlmErrorKind,
   ProxyTransportMode,
   SparkItem,
   TidalPhase,
@@ -46,6 +47,7 @@ export interface LlmCallResult {
   estPromptTokens: number;
   estCompletionTokens: number;
   error?: string;
+  errorKind?: LlmErrorKind;
 }
 
 export function estimateTokens(text: string): number {
@@ -1104,6 +1106,93 @@ export function isStrippedArmorContextResponse(text: string): boolean {
 }
 
 /**
+ * Detects model safety/content-policy refusals (both explicit finish_reason flags like
+ * `SAFETY`/`content_filter`/`PROHIBITED_CONTENT` and HTTP-200 soft-refusal text in body/thinking)
+ * so safety refusals are never mislabeled as `parse_failed`.
+ */
+export function isModelSafetyRefusal(text: string, finishReason = ""): boolean {
+  const fr = String(finishReason || "").trim();
+  if (/^(?:content_filter|safety|prohibited_content|recitation|blocklist|spii|image_safety)$/i.test(fr)) {
+    return true;
+  }
+  if (/safety|content_filter|prohibited/i.test(fr)) {
+    return true;
+  }
+  const s = String(text || "").trim();
+  if (!s) return false;
+  // Never flag a valid structured Brain deliverable, valid JSON object, or Writers' Room [PROPOSAL] reply as a refusal
+  if (/===\s*【(?:导演便签|后台底牌|当期台前)/.test(s)) return false;
+  if (/^\s*\{[\s\S]*\}\s*$/.test(s)) return false;
+  if (/\[PROPOSAL\]/.test(s)) return false;
+
+  const enRefusal =
+    /(?:^|\b(?:i|we|as an ai,?|this model|the model)\s+(?:(?:must|will|have to|need to|regrettably|unfortunately|simply|respectfully|politely|firmly|cannot|can'?t|am|are|do|strongly)\s+){0,3})\b(?:refus(?:ing|e|ed|al)|cannot\s+(?:fulfill|comply|assist|generate|continue|plan|process|provide)|can'?t\s+(?:fulfill|comply|assist|generate|continue|plan)|(?:am|are)\s+unable\s+to\s+(?:fulfill|comply|assist|generate|continue|plan)|decline\s+to\s+(?:generate|assist|write|plan|engage))\b[\s\S]{0,120}\b(?:sexual|explicit|minors?|underage|nsfw|harassment|policy|policies|guidelines|harmful|safety|inappropriate|non-?consensual|story|content|request)\b/i.test(
+      s
+    ) ||
+    /\b(?:violates?|against|contrary\s+to)\s+(?:my\s+|our\s+)?(?:safety|content|usage|ethical)\s+(?:policy|policies|guidelines|standards)\b/i.test(
+      s
+    ) ||
+    /^\s*(?:i(?:'m|\s+am)\s+sorry,?\s+(?:but\s+)?i\s+(?:can'?t|cannot)|i\s+(?:must\s+)?(?:cannot|refuse\s+to)\s+(?:fulfill|assist|generate|comply|continue|engage)|refusing\s+(?:to\s+|story|content|request))/i.test(
+      s
+    );
+  if (enRefusal) return true;
+
+  const zhRefusal =
+    /(?:抱歉|很抱歉|对不起|无法满足|不能满足|拒绝生成|拒绝协助|触发安全|违反安全|不符合安全).{0,48}(?:安全政策|使用政策|内容政策|安全规范|未成年|色情|露骨|成人内容|不当内容|此请求|该请求)/.test(
+      s
+    ) ||
+    /(?:我无法|我不能|不便)(?:生成|编写|创作|协助|继续|提供|规划).{0,36}(?:露骨|色情|未成年|暴力|不当|违规|性内容)/.test(
+      s
+    );
+  return zhRefusal;
+}
+
+export function classifyLlmErrorKind(input: {
+  finishReason?: string;
+  rawText?: string;
+  thinking?: string;
+  error?: string;
+  expectJson?: boolean;
+  parsedJson?: unknown;
+  strippedArmorContext?: boolean;
+  timedOut?: boolean;
+}): LlmErrorKind | undefined {
+  if (input.strippedArmorContext) return "armor_stripped";
+  const err = String(input.error || "").trim();
+  const fr = String(input.finishReason || "").trim();
+  const combined = [input.rawText || "", input.thinking || ""].filter(Boolean).join("\n");
+
+  if (input.timedOut || /AbortError|请求超时|timeout|timed?\s*out/i.test(err)) {
+    return "timeout";
+  }
+  if (
+    isModelSafetyRefusal(combined, fr) ||
+    /PROHIBITED_CONTENT|content_filter|SAFETY|安全审查|safety_refusal/i.test(err)
+  ) {
+    return "safety_refusal";
+  }
+  if (/\b429\b|rate.?limit|too many requests|quota|RESOURCE_EXHAUSTED|限流/i.test(err)) {
+    return "rate_limit";
+  }
+  if (/\b(?:401|403)\b|API_KEY_INVALID|Unauthorized|鉴权失败|未填写 API Key/i.test(err)) {
+    return "auth_error";
+  }
+  if (/Failed to fetch|NetworkError|Load failed|CORS|ECONNRESET|ETIMEDOUT|fetch failed|网络连接/i.test(err)) {
+    return "network_error";
+  }
+  if (/length|max_tokens/i.test(fr) || /达到 max_tokens 上限被截断/i.test(err)) {
+    return "truncated_output";
+  }
+  if (/HTTP\s*(?:4\d\d|5\d\d)|API 返回错误|未填写模型|HTML|404|generateRaw/i.test(err)) {
+    return "api_error";
+  }
+  if ((input.expectJson && input.parsedJson === null) || /parse_failed|JSON|未能解析|分隔符/i.test(err)) {
+    return "parse_failed";
+  }
+  return err ? "api_error" : undefined;
+}
+
+/**
  * Parses either standard JSON response text OR Server-Sent Events (`data: {...}`)
  * fallback in case a gateway streams even when `stream: false`.
  * Supports both plain text completions and structured tool_calls / functionCall / tool_use outputs.
@@ -2092,8 +2181,18 @@ export async function callLlmApi(params: LlmCallParams): Promise<LlmCallResult> 
       if (lastErr !== null) throw lastErr;
       const { thinking, cleanText } = splitThinkingAndBody(rawText);
       const parsedJson = expectJson ? parseRobustJson(cleanText) : null;
+      const safetyRefused =
+        (!expectJson &&
+          (isModelSafetyRefusal(cleanText) || (!cleanText.trim() && isModelSafetyRefusal(thinking)))) ||
+        (expectJson && parsedJson === null && isModelSafetyRefusal(cleanText || thinking));
+      const errMsg = safetyRefused
+        ? "🛡️ 模型触发安全审查拒绝（Safety Refusal），请尝试更换模型或调整预设破限。"
+        : expectJson && parsedJson === null
+          ? "返回内容未能解析为有效 JSON"
+          : undefined;
+      const ok = !safetyRefused && (!expectJson || parsedJson !== null);
       return {
-        ok: !expectJson || parsedJson !== null,
+        ok,
         rawText,
         thinking,
         cleanText,
@@ -2101,12 +2200,24 @@ export async function callLlmApi(params: LlmCallParams): Promise<LlmCallResult> 
         durationMs: Date.now() - startedAt,
         estPromptTokens,
         estCompletionTokens: estimateTokens(rawText),
-        error: expectJson && parsedJson === null ? "返回内容未能解析为有效 JSON" : undefined,
+        error: errMsg,
+        ...(ok
+          ? {}
+          : {
+              errorKind: classifyLlmErrorKind({
+                rawText: cleanText,
+                thinking,
+                error: errMsg,
+                expectJson,
+                parsedJson,
+              }),
+            }),
       };
     } catch (err) {
       if (signal?.aborted || (err instanceof Error && err.message === "NDE_ABORTED")) {
         return makeAbortedResult();
       }
+      const errMsg = diagnoseFetchError(err, "st_fallback");
       return {
         ok: false,
         rawText: "",
@@ -2116,7 +2227,8 @@ export async function callLlmApi(params: LlmCallParams): Promise<LlmCallResult> 
         durationMs: Date.now() - startedAt,
         estPromptTokens,
         estCompletionTokens: 0,
-        error: diagnoseFetchError(err, "st_fallback"),
+        error: errMsg,
+        errorKind: classifyLlmErrorKind({ error: errMsg }),
       };
     }
   }
@@ -2383,13 +2495,41 @@ export async function callLlmApi(params: LlmCallParams): Promise<LlmCallResult> 
     const strippedArmorContext =
       armorUsed &&
       isStrippedArmorContextResponse(`${cleanText}\n${thinking}`);
+    const safetyRefused =
+      !strippedArmorContext &&
+      (isModelSafetyRefusal("", finishReason) ||
+        (!expectJson &&
+          (isModelSafetyRefusal(cleanText, finishReason) ||
+            (!cleanText.trim() && isModelSafetyRefusal(thinking, finishReason)))) ||
+        (expectJson &&
+          parsedJson === null &&
+          isModelSafetyRefusal(cleanText || thinking, finishReason)));
     const routeSuffix = fetched.viaStBackend
       ? " via ST backend"
       : fetched.viaProxy
         ? " via /proxy/"
         : "";
+    const ok = !strippedArmorContext && !safetyRefused && (!expectJson || parsedJson !== null);
+    const errMsg = strippedArmorContext
+      ? "当前 API 中转站/反代过滤并丢弃了工具消息（context），导致模型未收到故事上下文。请在「API与实验室 ➔ 高级网络、代理与防拒答选项」中将「内置防拒答工具护甲」切换为「关闭 · 原生纯文本请求」。"
+      : safetyRefused
+        ? `🛡️ 模型触发安全审查拒绝（Safety Refusal${finishReason ? ` · finish_reason=${finishReason}` : ""}），可在「API与实验室」切换防拒答工具护甲或更换模型/中转。`
+        : expectJson && parsedJson === null
+          ? `[POST ${requestUrl}${routeSuffix}] 接口已返回 HTTP 200，但内容未能解析为有效 JSON（${diagnoseJsonFailure(cleanText, finishReason)}）`
+          : undefined;
+    const errorKind = ok
+      ? undefined
+      : classifyLlmErrorKind({
+          finishReason,
+          rawText: cleanText,
+          thinking,
+          error: errMsg,
+          expectJson,
+          parsedJson,
+          strippedArmorContext,
+        });
     return {
-      ok: !strippedArmorContext && (!expectJson || parsedJson !== null),
+      ok,
       requestUrl,
       viaProxy: fetched.viaProxy,
       viaStBackend: fetched.viaStBackend,
@@ -2403,17 +2543,15 @@ export async function callLlmApi(params: LlmCallParams): Promise<LlmCallResult> 
       durationMs: Date.now() - startedAt,
       estPromptTokens,
       estCompletionTokens: estimateTokens(rawText + thinking),
-      error: strippedArmorContext
-        ? "当前 API 中转站/反代过滤并丢弃了工具消息（context），导致模型未收到故事上下文。请在「API与实验室 ➔ 高级网络、代理与防拒答选项」中将「内置防拒答工具护甲」切换为「关闭 · 原生纯文本请求」。"
-        : expectJson && parsedJson === null
-          ? `[POST ${requestUrl}${routeSuffix}] 接口已返回 HTTP 200，但内容未能解析为有效 JSON（${diagnoseJsonFailure(cleanText, finishReason)}）`
-          : undefined,
+      error: errMsg,
+      ...(errorKind ? { errorKind } : {}),
     };
   } catch (err) {
     const safeUrl = requestUrl ? requestUrl.replace(/([?&]key=)[^&]+/i, "$1***") : "";
     if (signal?.aborted && !timedOut) {
       return makeAbortedResult(safeUrl);
     }
+    const errMsg = `${safeUrl ? `[POST ${safeUrl}] ` : ""}${diagnoseFetchError(err, profile.provider)}`;
     return {
       ok: false,
       requestUrl: safeUrl,
@@ -2424,7 +2562,8 @@ export async function callLlmApi(params: LlmCallParams): Promise<LlmCallResult> 
       durationMs: Date.now() - startedAt,
       estPromptTokens,
       estCompletionTokens: 0,
-      error: `${safeUrl ? `[POST ${safeUrl}] ` : ""}${diagnoseFetchError(err, profile.provider)}`,
+      error: errMsg,
+      errorKind: classifyLlmErrorKind({ error: errMsg, timedOut }),
     };
   } finally {
     if (timer) clearTimeout(timer);

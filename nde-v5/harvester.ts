@@ -139,10 +139,12 @@ export const DEFAULT_STRIP_TAGS = [
   "cot",
   "audit",
   "summary",
+  "option",
   "options",
   "comment",
   "nde_meta",
   "UpdateVariable",
+  "JSONPatch",
   "status",
   "statusbar",
   "status_bar",
@@ -159,6 +161,58 @@ export const DEFAULT_STRIP_TAGS = [
   "script",
   "table",
 ];
+
+const DEFAULT_STRIP_TAG_SET = new Set(DEFAULT_STRIP_TAGS.map((s) => s.toLowerCase()));
+
+/** Known story prose wrapper tags that must NEVER be stripped by heuristics. */
+const PROTECTED_PROSE_TAG_SET = new Set([
+  "game", "story", "content", "narrative", "prose", "maintext", "main_text",
+  "body", "response", "reply", "output", "chapter", "scene", "dialogue", "text",
+  "wave_summary",
+]);
+
+/**
+ * Root-word matcher for future unknown preset thinking/CoT/analysis/patch/placeholder tags
+ * (e.g. `<rainchain>`, `<Analysis>`, `<JSONPatch>`, `<miao_plan>`, `<deep_reasoning>`).
+ * Uses word/separator boundaries for short roots (`cot`, `chain`, `plan`, etc.) so ordinary English
+ * nouns like `<mascot>`, `<cottage>`, or `<keychain>` are NEVER false-stripped.
+ */
+const AUTO_NOISE_TAG_ROOT_RE =
+  /(?:^|[_-])(?:think|thought|cot|chain|reason|reasoning|plan|planning|outline|draft|scratchpad|reflect|reflection|analysis|analyze|analyse|process|brainstorm)(?:$|[_-])|(?:(?:rain|thought|think|reason|logic|mind|cot)chain$)|(?:think|thought|reasoning|analysis|scratchpad|jsonpatch|placeholder)/i;
+
+/** Shared outside-prose floor (chars) for content-fingerprint matching across both detectChatXmlTags and extractGameProse. */
+const AUTO_FINGERPRINT_MIN_OUTSIDE_CHARS = 30;
+
+/** Meta-planning content fingerprint patterns for weirdly named CoT wrappers whose tag name has no recognizable root. */
+const COT_META_FINGERPRINT_PATTERNS: RegExp[] = [
+  /(?:^|\n)\s*#?\s*(?:Phase\s*\.\s*\d|Phase\s*\.\s*[^\n]{1,16}|Step\s*[1-9]\b)/i,
+  /\[(?:INFERENCE\s*RULE|ONE_STEP|Information\s*Integrity|GENDER\s*PORTRAYAL)\]/i,
+  /<(?:user_input|novelhistory|daily_limits|认知边界)>/i,
+  /(?:捕捉输入|分析\s*input|信息边界|认知边界|创新性自检|避免复用|人设核对|字数检查|剧情大纲|自我校验|思考过程)/i,
+  /(?:^|\n)\s*[-*]\s*(?:情境与气氛|当前情境|角色能获知|信息差与秘密|理解输入|扫描前文)/,
+];
+
+export function classifyAutoNoiseTag(
+  tagName: string,
+  innerSample = "",
+  proseTagSet?: Set<string>
+): "builtin" | "root_match" | "content_fingerprint" | null {
+  const lower = String(tagName || "").trim().toLowerCase();
+  if (!lower) return null;
+  if (proseTagSet?.has(lower) || PROTECTED_PROSE_TAG_SET.has(lower)) return null;
+  if (DEFAULT_STRIP_TAG_SET.has(lower)) return "builtin";
+  if (AUTO_NOISE_TAG_ROOT_RE.test(lower)) return "root_match";
+  if (innerSample && innerSample.length >= 160) {
+    let hits = 0;
+    for (const re of COT_META_FINGERPRINT_PATTERNS) {
+      if (re.test(innerSample)) {
+        hits += 1;
+        if (hits >= 2) return "content_fingerprint";
+      }
+    }
+  }
+  return null;
+}
 
 const STANDARD_HTML_IGNORE_TAGS = new Set([
   "div", "span", "p", "br", "hr", "b", "i", "u", "s", "strong", "em", "a", "img",
@@ -193,7 +247,6 @@ export function detectChatXmlTags(
       .map((s) => String(s || "").trim().toLowerCase())
       .filter(Boolean)
   );
-  const builtinSet = new Set(DEFAULT_STRIP_TAGS.map((s) => s.toLowerCase()));
 
   const acc = new Map<
     string,
@@ -204,6 +257,7 @@ export function detectChatXmlTags(
       roles: Set<"user" | "assistant">;
       samplePreview: string;
       isBuiltinStripped: boolean;
+      autoStrippedReason?: "builtin" | "root_match" | "content_fingerprint";
     }
   >();
 
@@ -211,7 +265,11 @@ export function detectChatXmlTags(
     const m = chat[i];
     if (!m || m.is_system || !m.mes) continue;
     const role: "user" | "assistant" = m.is_user ? "user" : "assistant";
-    const text = String(m.mes).replace(/<!--[\s\S]*?-->/g, "");
+    const text = String(m.mes)
+      .replace(/<!--[\s\S]*?-->/g, "")
+      .replace(/<(figure|picture|svg)\b[^>]*>[\s\S]*?<\/\1>/gi, "")
+      .replace(/!\[[^\]]*\]\((?:data:image\/[^)]+|[^)\n]*)\)/gi, "")
+      .replace(/data:image\/[^\s"'<>)]+/gi, "");
     if (!text.includes("<") || !text.includes("</")) continue;
 
     const closingNames = new Map<string, string>();
@@ -235,6 +293,13 @@ export function detectChatXmlTags(
       while ((bm = blockRe.exec(text)) !== null) {
         const fullMatch = bm[0];
         const inner = (bm[1] || "").trim();
+        const outsideLen = Math.max(0, text.length - fullMatch.length);
+        const autoReason =
+          classifyAutoNoiseTag(
+            rawName,
+            outsideLen >= AUTO_FINGERPRINT_MIN_OUTSIDE_CHARS ? inner : "",
+            proseTagSet
+          ) || undefined;
         let entry = acc.get(lower);
         if (!entry) {
           entry = {
@@ -243,9 +308,13 @@ export function detectChatXmlTags(
             totalChars: 0,
             roles: new Set(),
             samplePreview: "",
-            isBuiltinStripped: builtinSet.has(lower),
+            isBuiltinStripped: Boolean(autoReason),
+            ...(autoReason ? { autoStrippedReason: autoReason } : {}),
           };
           acc.set(lower, entry);
+        } else if (autoReason && !entry.isBuiltinStripped) {
+          entry.isBuiltinStripped = true;
+          entry.autoStrippedReason = autoReason;
         }
         entry.count += 1;
         entry.totalChars += fullMatch.length;
@@ -272,6 +341,7 @@ export function detectChatXmlTags(
     roles: Array.from(e.roles),
     samplePreview: e.samplePreview,
     isBuiltinStripped: e.isBuiltinStripped,
+    ...(e.autoStrippedReason ? { autoStrippedReason: e.autoStrippedReason } : {}),
   }));
 
   out.sort((a, b) => {
@@ -291,7 +361,9 @@ export function detectChatXmlTags(
 export function stripNoiseTagsFromUserText(mes: string, stripTags?: string[]): string {
   if (!mes) return "";
   let t = String(mes);
-  t = t.replace(/<!--[\s\S]*?-->/g, "").replace(/<StatusPlaceHolderImpl\s*\/?>/gi, "");
+  t = t
+    .replace(/<!--[\s\S]*?-->/g, "")
+    .replace(/<[a-zA-Z_][\w-]*placeholder[\w-]*\s*\/?>/gi, "");
   const allStripTags = Array.from(
     new Set([...DEFAULT_STRIP_TAGS, ...(stripTags || [])].filter((s) => /^[a-zA-Z_][\w-]{0,31}$/.test(s)))
   );
@@ -309,6 +381,7 @@ export function extractGameProse(mes: string, opts: ProseExtractOptions = {}): s
   const proseTagCandidates = Array.from(
     new Set([...(opts.proseTags || []), "game"].filter((s) => /^[a-zA-Z_][\w-]{0,31}$/.test(s)))
   );
+  const proseTagSet = new Set(proseTagCandidates.map((s) => s.toLowerCase()));
 
   let t = raw;
   for (const tag of proseTagCandidates) {
@@ -320,16 +393,16 @@ export function extractGameProse(mes: string, opts: ProseExtractOptions = {}): s
     }
   }
 
-  // Strip HTML comments, UI placeholder tags, and huge inline base64 / media payloads FIRST
-  // so subsequent multi-tag regexes never scan megabytes of base64 image noise.
+  // Strip HTML comments, UI placeholder self-closing tags (including GlobalStatusPlaceHolderImpl_*),
+  // and huge inline base64 / media payloads FIRST so subsequent regexes never scan megabytes of image noise.
   t = t
     .replace(/<!--[\s\S]*?-->/g, "")
-    .replace(/<StatusPlaceHolderImpl\s*\/?>/gi, "")
+    .replace(/<[a-zA-Z_][\w-]*placeholder[\w-]*\s*\/?>/gi, "")
     .replace(/<(figure|picture|svg)\b[^>]*>[\s\S]*?<\/\1>/gi, "")
     .replace(/!\[[^\]]*\]\((?:data:image\/[^)]+|[^)\n]*)\)/gi, "")
     .replace(/data:image\/[^\s"'<>)]+/gi, "");
 
-  // Strip CoT, status bars, collapsible panels, styles/scripts, and any user-configured tags
+  // Strip built-in CoT, status bars, collapsible panels, styles/scripts, and any user-configured tags
   const allStripTags = Array.from(
     new Set([...DEFAULT_STRIP_TAGS, ...(opts.stripTags || [])].filter((s) => /^[a-zA-Z_][\w-]{0,31}$/.test(s)))
   );
@@ -337,6 +410,73 @@ export function extractGameProse(mes: string, opts: ProseExtractOptions = {}): s
     const alt = allStripTags.map(escapeRegexLiteral).join("|");
     const blockRe = new RegExp(`<(${alt})\\b[^>]*>[\\s\\S]*?<\\/\\1>`, "gi");
     t = t.replace(blockRe, "");
+  }
+
+  // Adaptive root-word & content-fingerprint stripping for unknown future preset shells (e.g. <rainchain>, <Analysis>, <xyz_cot>)
+  // Protected by a strict anti-false-positive safety valve: never empties the reply or strips prose containers.
+  if (t.includes("<") && t.includes("</")) {
+    const candidateNames = new Map<string, string>();
+    const closeRe = /<\/([a-zA-Z_][\w-]{0,31})\s*>/g;
+    let cm: RegExpExecArray | null;
+    while ((cm = closeRe.exec(t)) !== null) {
+      const rawName = cm[1];
+      const lower = rawName.toLowerCase();
+      if (
+        STANDARD_HTML_IGNORE_TAGS.has(lower) ||
+        proseTagSet.has(lower) ||
+        PROTECTED_PROSE_TAG_SET.has(lower) ||
+        DEFAULT_STRIP_TAG_SET.has(lower)
+      ) {
+        continue;
+      }
+      if (!candidateNames.has(lower)) candidateNames.set(lower, rawName);
+    }
+    for (const [, rawName] of candidateNames.entries()) {
+      const blockRe = new RegExp(
+        `<${escapeRegexLiteral(rawName)}\\b[^>]*>([\\s\\S]*?)<\\/${escapeRegexLiteral(rawName)}\\s*>`,
+        "gi"
+      );
+      let shouldStrip = false;
+      let m: RegExpExecArray | null;
+      while ((m = blockRe.exec(t)) !== null) {
+        const inner = (m[1] || "").trim();
+        const outsideLen = Math.max(0, t.length - m[0].length);
+        const reason = classifyAutoNoiseTag(
+          rawName,
+          outsideLen >= AUTO_FINGERPRINT_MIN_OUTSIDE_CHARS ? inner : "",
+          proseTagSet
+        );
+        if (reason) {
+          shouldStrip = true;
+        }
+      }
+      if (shouldStrip) {
+        const afterStrip = t.replace(blockRe, "").trim();
+        const afterPlain = afterStrip.replace(/<[^>]+>/g, "").trim();
+        // Safety valve: never wipe a message whose actual story lives inside the unknown tag.
+        // High-confidence root matches require >=12 chars of remaining prose; content-fingerprint matches require >=30 chars.
+        // Note: we deliberately do NOT require a % ratio, because a 4,000-char CoT block paired with a 150-char short story beat
+        // leaves <5% of raw length yet is the exact case that must be stripped.
+        const rootReason = classifyAutoNoiseTag(rawName, "", proseTagSet);
+        const minRemain = rootReason === "root_match" ? 12 : AUTO_FINGERPRINT_MIN_OUTSIDE_CHARS;
+        if (afterPlain.length >= minRemain) {
+          t = afterStrip;
+        }
+      }
+    }
+  }
+
+  // Unclosed thinking/CoT tag guard: if stream cut off mid-<rainchain> / mid-<think> without closing tag
+  const unclosedHead = t.match(/^\s*<([a-zA-Z_][\w-]{0,31})\b[^>]*>/);
+  if (unclosedHead) {
+    const tagName = unclosedHead[1];
+    const closeTagRe = new RegExp(`<\\/${escapeRegexLiteral(tagName)}\\s*>`, "i");
+    const isNoiseHead =
+      DEFAULT_STRIP_TAG_SET.has(tagName.toLowerCase()) ||
+      classifyAutoNoiseTag(tagName, t.slice(unclosedHead[0].length, 2400), proseTagSet) !== null;
+    if (isNoiseHead && !closeTagRe.test(t)) {
+      return `[本轮正文未产出：仅含未闭合的 <${tagName}> 外壳提纲]`;
+    }
   }
 
   // Strip fenced markup/data code blocks (common for HTML status cards, JSON/YAML state blocks)
@@ -2009,6 +2149,11 @@ export function harvestContext(input: HarvestInput): HarvestedContext {
       role === "assistant"
         ? buildProseFallbackExcerpt(prose, budgets.assistantProseChars)
         : prose.slice(0, budgets.userProseChars);
+    const wasTruncated =
+      role === "assistant"
+        ? prose.trim().length > budgets.assistantProseChars
+        : prose.length > budgets.userProseChars;
+    const cleanProseLength = normalizeProseForTimelineGuard(prose).length;
 
     candidateRecentTurns.push({
       floor: i,
@@ -2016,7 +2161,9 @@ export function harvestContext(input: HarvestInput): HarvestedContext {
       summary,
       proseExcerpt: excerpt,
       rawLength: raw.length,
+      cleanProseLength,
       swipeId: typeof m.swipe_id === "number" ? m.swipe_id : 0,
+      ...(wasTruncated ? { wasTruncated: true } : {}),
     });
   }
 
@@ -2221,6 +2368,9 @@ export function harvestContext(input: HarvestInput): HarvestedContext {
         customProseTags: input.customProseTags,
         maxMessages: Math.max(16, limit),
       });
+  const truncatedFloors = recentTurns
+    .filter((t) => t.role === "assistant" && t.wasTruncated)
+    .map((t) => t.floor);
   const tokenSnapshot: ContextTokenSnapshot = {
     chatBindingKey,
     budgetTokens: Math.max(4_000, Math.min(1_000_000, Math.round(input.contextTokenBudget ?? 100_000))),
@@ -2239,6 +2389,8 @@ export function harvestContext(input: HarvestInput): HarvestedContext {
     charCardChars: charCardBio.length,
     frameworkChars: Math.min(4_500, promptOverheadChars) + backstageVaultChars,
     detectedTags,
+    truncatedTurnCount: truncatedFloors.length,
+    truncatedFloors,
   };
 
   return {

@@ -321,6 +321,10 @@ export interface MicroLedger {
   externalMemorySources?: string[];
   /** Floor where a trace card was last confirmed landed in prose (for 4-floor cooldown gating). */
   lastTraceLandedFloor?: number;
+  /** Non-empty when Sync picked more cards than single-turn cap and extra IDs were trimmed transparently. */
+  lastTrimmedPickIds?: string[];
+  /** Assistant floors observed as skipped/unsynced prior to the latest Sync (for gap audit & compensation). */
+  missedSyncFloors?: number[];
 }
 
 export interface FloorCheckpoint {
@@ -340,6 +344,17 @@ export interface UsageStats {
   recentCallTimestamps: number[];
 }
 
+export type LlmErrorKind =
+  | "safety_refusal"
+  | "network_error"
+  | "timeout"
+  | "rate_limit"
+  | "auth_error"
+  | "truncated_output"
+  | "armor_stripped"
+  | "api_error"
+  | "parse_failed";
+
 export interface DebugRunRecord {
   id: string;
   kind: "brain_init" | "brain_tick" | "sync" | "writers_room";
@@ -350,6 +365,8 @@ export interface DebugRunRecord {
   durationMs: number;
   ok: boolean;
   error?: string;
+  errorKind?: LlmErrorKind;
+  finishReason?: string;
   estPromptTokens: number;
   estCompletionTokens: number;
   systemPromptPreview: string;
@@ -405,7 +422,11 @@ export interface HarvestedTurn {
   summary: string;
   proseExcerpt: string;
   rawLength: number;
+  /** Normalized length of cleaned prose BEFORE per-turn truncation (used for Continue growth detection). */
+  cleanProseLength?: number;
   swipeId: number;
+  /** True when the turn's cleaned prose exceeded per-turn budget and was trimmed via fallback excerpt. */
+  wasTruncated?: boolean;
 }
 
 export interface WorldbookEntryLike {
@@ -449,8 +470,10 @@ export interface DetectedChatTag {
   roles: Array<"user" | "assistant">;
   /** Short 1-line preview of inner content so user can identify what the tag contains. */
   samplePreview: string;
-  /** True when already covered by built-in DEFAULT_STRIP_TAGS. */
+  /** True when automatically covered by built-in list, root-word heuristic, or content fingerprint. */
   isBuiltinStripped: boolean;
+  /** Reason this tag was auto-stripped (omitted for unstripped custom tags). */
+  autoStrippedReason?: "builtin" | "root_match" | "content_fingerprint";
 }
 
 export interface ContextTokenSnapshot {
@@ -470,6 +493,10 @@ export interface ContextTokenSnapshot {
   charCardChars: number;
   frameworkChars: number;
   detectedTags?: DetectedChatTag[];
+  /** Number of recent assistant turns that exceeded per-turn prose budget and got cropped. */
+  truncatedTurnCount?: number;
+  /** Exact floor numbers of recent assistant turns that got cropped. */
+  truncatedFloors?: number[];
 }
 
 export type WorldbookSourceKind = "char" | "extra" | "chat" | "global";

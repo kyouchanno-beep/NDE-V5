@@ -1528,6 +1528,40 @@ const NDE5_CSS = `
   padding-top: 6px;
   border-top: 1px solid var(--nde5-hairline);
 }
+.nde5-tag-radar-warn {
+  font-size: 11.5px;
+  line-height: 1.45;
+  color: var(--nde5-danger);
+  padding: 6px 8px;
+  border-radius: 6px;
+  border: 1px solid color-mix(in srgb, var(--nde5-danger) 32%, var(--nde5-hairline));
+  background: color-mix(in srgb, var(--nde5-danger) 7%, var(--nde5-surface));
+}
+.nde5-tag-alert-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin-bottom: 12px;
+  padding: 8px 11px;
+  border-radius: 8px;
+  border: 1px solid color-mix(in srgb, var(--nde5-accent) 42%, var(--nde5-hairline));
+  background: var(--nde5-subtle);
+  font-size: 11.5px;
+  line-height: 1.45;
+  color: var(--nde5-ink-2);
+}
+.nde5-tag-alert-bar.is-truncated {
+  border-color: color-mix(in srgb, var(--nde5-danger) 42%, var(--nde5-hairline));
+  background: color-mix(in srgb, var(--nde5-danger) 6%, var(--nde5-surface));
+}
+.nde5-tag-alert-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
 .nde5-wb-src-tag {
   font-size: 10px;
   padding: 1px 4px;
@@ -3695,6 +3729,7 @@ export class NdeV5PanelUI {
   private lastSeenBanner = "";
   private toastDismissed = true;
   private toastTimer: ReturnType<typeof setTimeout> | null = null;
+  private dismissedTagAlertSig = "";
   private dockDragging = false;
   private viewportSyncRaf: number | null = null;
   private boundViewportListeners: Array<() => void> = [];
@@ -4845,6 +4880,7 @@ export class NdeV5PanelUI {
 
       <div class="nde5-body">
         ${this.showExportDrawer ? this.renderExportDrawer() : ""}
+        ${tab !== "lab" ? this.renderMainTagHygieneAlertBanner(this.orch.apiSettings) : ""}
         ${
           tab === "play"
             ? this.renderPlayTab(busy)
@@ -6576,8 +6612,97 @@ export class NdeV5PanelUI {
     `;
   }
 
+  private computeTagHygieneAlertState(cfg: ApiSettings, allowLiveScan = false) {
+    const detected = allowLiveScan
+      ? typeof this.orch.getDetectedChatTags === "function"
+        ? this.orch.getDetectedChatTags()
+        : []
+      : typeof this.orch.getCachedDetectedChatTags === "function"
+        ? this.orch.getCachedDetectedChatTags()
+        : this.orch.lastContextSnapshot?.detectedTags || [];
+    const customTags = detected.filter((d) => !d.isBuiltinStripped);
+    const builtinTags = detected.filter((d) => d.isBuiltinStripped);
+    const stripSet = new Set(parseTagList(cfg.customStripTags).map((s) => s.toLowerCase()));
+    const unstripped = customTags.filter((d) => !stripSet.has(d.tag.toLowerCase()));
+    const unstrippedTok = unstripped.reduce((sum, d) => sum + d.estTokens, 0);
+    const snap = this.orch.lastContextSnapshot || null;
+    const truncatedFloors = Array.isArray(snap?.truncatedFloors) ? snap.truncatedFloors : [];
+    const truncatedTurnCount = Number(snap?.truncatedTurnCount || truncatedFloors.length || 0);
+    const MAIN_PANEL_TAG_ALERT_MIN_TOKENS = 5_000;
+    const shouldAlertMain = truncatedTurnCount > 0 || unstrippedTok >= MAIN_PANEL_TAG_ALERT_MIN_TOKENS;
+    const alertSig = `${this.orch.state.chatBindingKey}::${truncatedFloors.join(",")}::${unstripped
+      .map((d) => d.tag.toLowerCase())
+      .sort()
+      .join(",")}`;
+    return {
+      detected,
+      customTags,
+      builtinTags,
+      stripSet,
+      unstripped,
+      unstrippedTok,
+      truncatedFloors,
+      truncatedTurnCount,
+      shouldAlertMain,
+      alertSig,
+    };
+  }
+
+  private renderMainTagHygieneAlertBanner(cfg: ApiSettings): string {
+    const info = this.computeTagHygieneAlertState(cfg, false);
+    if (!info.shouldAlertMain || info.alertSig === this.dismissedTagAlertSig) return "";
+    const floorPreview = info.truncatedFloors
+      .slice(-3)
+      .map((f) => `F${f}`)
+      .join("、");
+    const msg =
+      info.truncatedTurnCount > 0
+        ? `检测到 <strong>${info.truncatedTurnCount} 层正文触发单楼裁剪</strong>${floorPreview ? `（${floorPreview}）` : ""}${
+            info.unstripped.length > 0
+              ? `，且有 ${info.unstripped.length} 个未剔除标签约占 ~${formatCompactTokenCount(info.unstrippedTok)} tok`
+              : ""
+          }`
+        : `检测到 <strong>${info.unstripped.length} 个未剔除注入标签</strong>（约占 ~${formatCompactTokenCount(info.unstrippedTok)} tok），可能拖慢响应或挤占预算`;
+    return `
+      <div class="nde5-tag-alert-bar ${info.truncatedTurnCount > 0 ? "is-truncated" : ""}" data-main-tag-alert role="status">
+        <span>${msg}</span>
+        <span class="nde5-tag-alert-actions">
+          ${
+            info.unstripped.length > 0
+              ? `<button type="button" class="nde5-link-accent" data-act="strip-all-detected-tags">一键剔除 (${info.unstripped.length})</button>`
+              : ""
+          }
+          <button type="button" class="nde5-meter-btn" data-act="goto-tag-radar">查看</button>
+          <button type="button" class="nde5-icon-btn" style="width:22px;height:22px;font-size:13px;" data-act="dismiss-tag-alert" data-alert-sig="${escAttr(info.alertSig)}" aria-label="忽略此提醒">×</button>
+        </span>
+      </div>
+    `;
+  }
+
   private renderDetectedChatTagsInspector(cfg: ApiSettings): string {
-    const detected = this.orch.getDetectedChatTags();
+    const info = this.computeTagHygieneAlertState(cfg, true);
+    const {
+      detected,
+      customTags,
+      builtinTags,
+      stripSet,
+      unstripped,
+      unstrippedTok,
+      truncatedFloors,
+      truncatedTurnCount,
+    } = info;
+    const truncWarnHtml =
+      truncatedTurnCount > 0
+        ? `<div class="nde5-tag-radar-warn" data-tag-trunc-warn>⚠️ 检测到近期有 <strong>${truncatedTurnCount} 层</strong>正文超出单楼上限发生裁剪（${truncatedFloors
+            .slice(-4)
+            .map((f) => `F${f}`)
+            .join("、")}）；${
+            unstripped.length > 0
+              ? "建议先一键剔除上方未过滤大标签，再视情况调高上下文预算。"
+              : "建议在上方适当调高上下文预算或排查长文本注入。"
+          }</div>`
+        : "";
+
     if (detected.length === 0) {
       return `
         <div class="nde5-tag-radar" data-tag-radar>
@@ -6585,22 +6710,17 @@ export class NdeV5PanelUI {
             <span class="nde5-tag-radar-title" style="color:var(--nde5-muted);">自动扫描当前对话内的 <code>&lt;标签&gt;</code> 注入块并估算体积，发现未过滤标签时可在此一键点选剔除</span>
             <button type="button" class="nde5-meter-btn" data-act="rescan-chat-tags">扫描当前对话</button>
           </div>
+          ${truncWarnHtml}
         </div>
       `;
     }
-
-    const customTags = detected.filter((d) => !d.isBuiltinStripped);
-    const builtinTags = detected.filter((d) => d.isBuiltinStripped);
-    const stripSet = new Set(parseTagList(cfg.customStripTags).map((s) => s.toLowerCase()));
-    const unstripped = customTags.filter((d) => !stripSet.has(d.tag.toLowerCase()));
-    const unstrippedTok = unstripped.reduce((sum, d) => sum + d.estTokens, 0);
 
     const headTextHtml =
       unstripped.length > 0
         ? `当前对话检测到 <strong>${unstripped.length} 个未剔除注入标签</strong>（约占 ~${formatCompactTokenCount(unstrippedTok)} tok · 点击标签即可一键剔除/恢复）`
         : customTags.length > 0
           ? `当前对话检测到的 <strong>${customTags.length} 个扩展注入标签均已剔除</strong>（再次点击标签可取消剔除）`
-          : `当前对话未发现额外未过滤标签（内置规则已自动拦截常见噪音块）`;
+          : `当前对话未发现额外未过滤标签（内置与自适应规则已自动拦截常见噪音块）`;
 
     const chipsHtml =
       customTags.length > 0
@@ -6622,11 +6742,16 @@ export class NdeV5PanelUI {
 
     const footHtml =
       builtinTags.length > 0
-        ? `<div class="nde5-tag-radar-foot">已由内置规则自动剥离：${builtinTags
-            .map(
-              (b) =>
-                `<span class="nde5-mono">&lt;${esc(b.tag)}&gt;</span> (~${formatCompactTokenCount(b.estTokens)})`
-            )
+        ? `<div class="nde5-tag-radar-foot">已由内置/自适应规则自动剥离：${builtinTags
+            .map((b) => {
+              const reasonHint =
+                b.autoStrippedReason === "root_match"
+                  ? "词根自动识别"
+                  : b.autoStrippedReason === "content_fingerprint"
+                    ? "提纲指纹自动识别"
+                    : "内置默认规则";
+              return `<span class="nde5-mono" title="${escAttr(reasonHint)}">&lt;${esc(b.tag)}&gt;</span> (~${formatCompactTokenCount(b.estTokens)})`;
+            })
             .join("、")}</div>`
         : "";
 
@@ -6643,6 +6768,7 @@ export class NdeV5PanelUI {
             <button type="button" class="nde5-meter-btn" data-act="rescan-chat-tags">重扫</button>
           </div>
         </div>
+        ${truncWarnHtml}
         ${chipsHtml}
         ${footHtml}
       </div>
@@ -8115,6 +8241,12 @@ export class NdeV5PanelUI {
         } else if (act === "strip-all-detected-tags") {
           this.readApiForm(panel, true);
           this.orch.stripAllDetectedChatTags();
+        } else if (act === "goto-tag-radar") {
+          this.orch.saveUiConfig({ activeTab: "lab", settingsSection: "cadence" });
+          this.render();
+        } else if (act === "dismiss-tag-alert") {
+          this.dismissedTagAlertSig = btn.getAttribute("data-alert-sig") || "";
+          this.render();
         } else if (act === "rescan-chat-tags") {
           this.readApiForm(panel, true);
           this.orch.getDetectedChatTags(true);

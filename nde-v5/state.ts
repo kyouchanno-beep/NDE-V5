@@ -1,6 +1,7 @@
 import type {
   ApiSettings,
   BrainUpdatePayload,
+  ContextTokenSnapshot,
   D0PressureLevel,
   D0PressureMode,
   FloorCheckpoint,
@@ -20,7 +21,7 @@ declare const __NDE_BUILD_VERSION__: string | undefined;
 const NDE_DISPLAY_VERSION =
   typeof __NDE_BUILD_VERSION__ === "string" && __NDE_BUILD_VERSION__.trim()
     ? __NDE_BUILD_VERSION__.trim()
-    : "5.2.7";
+    : "5.2.8";
 
 export const NARRATIVE_TONE_LABELS: Record<NarrativeToneId, string> = {
   auto: "跟随原卡",
@@ -617,7 +618,10 @@ export function enforceSlotCaps(macro: MacroBoard): MacroBoard {
   const expiredTraces = next.sparks
     .filter((s) => s.sourceType === "trace" && s.status === "expired")
     .slice(-1);
-  const consumedRecent = next.sparks.filter((s) => s.status === "consumed").slice(-6);
+  const consumedRecent = next.sparks
+    .filter((s) => s.status === "consumed")
+    .sort((a, b) => (b.createdFloor || 0) - (a.createdFloor || 0))
+    .slice(0, 6);
   next.sparks = [...available, ...expiredTraces, ...consumedRecent];
 
   // Cold milestones capped (keep oldest anchor + latest ones if ever exceeds 24)
@@ -649,7 +653,7 @@ export function applySyncResult(
     d0PressureMode?: D0PressureMode;
     d0RespectClimaxBlank?: boolean;
   } = {}
-): { state: NdeV5State; retiredColdIds: string[] } {
+): { state: NdeV5State; retiredColdIds: string[]; trimmedPickIds: string[] } {
   const next = clonePlain(state);
   const effectiveCooldown = Math.max(2, Math.min(20, Math.round(cooldownTurns || 5)));
   const isSameFloorRerun = floor >= 0 && floor === state.micro.lastSyncedFloor;
@@ -818,6 +822,7 @@ export function applySyncResult(
     lastTraceLanded >= 0 && floor - lastTraceLanded < SLOT_CAPS.TRACE_COOLDOWN_FLOORS;
 
   const validPickIds: string[] = [];
+  const trimmedPickIds: string[] = [];
   let suppressedTraceOnlyPick = false;
   let pickedPlotCount = 0;
   let pickedTraceCount = 0;
@@ -835,15 +840,22 @@ export function applySyncResult(
         suppressedTraceOnlyPick = true;
         continue;
       }
-      if (pickedTraceCount >= 1) continue;
+      if (pickedTraceCount >= 1) {
+        trimmedPickIds.push(id);
+        continue;
+      }
       pickedTraceCount += 1;
     } else {
       // Unify single-turn @D0 contract across Brain/Sync/Firewall: at most 1 plot spark (+ optional 1 trace)
-      if (pickedPlotCount >= 1) continue;
+      if (pickedPlotCount >= 1) {
+        trimmedPickIds.push(id);
+        continue;
+      }
       pickedPlotCount += 1;
     }
     validPickIds.push(id);
   }
+  next.micro.lastTrimmedPickIds = trimmedPickIds;
 
   const remainingPlotSparks = next.macro.sparks
     .filter((sp) => sp.status === "available" && !sp.blockedLeak && sp.sourceType !== "trace")
@@ -1016,7 +1028,7 @@ export function applySyncResult(
   }
   next.micro.nextD0Reason = "";
 
-  return { state: next, retiredColdIds };
+  return { state: next, retiredColdIds, trimmedPickIds };
 }
 
 export function incrementShownSparks(
@@ -1285,7 +1297,17 @@ export function mergeBrainPayload(
         createdFloor: floorNow,
       });
     }
-    next.macro.sparks = [...freshSparks, ...existingConsumed];
+    const retainedConsumed =
+      freshSparks.length > 0
+        ? existingConsumed
+            .filter((s) => (s.createdFloor || 0) >= floorNow - 24)
+            .sort((a, b) => (b.createdFloor || 0) - (a.createdFloor || 0))
+            .slice(0, 6)
+        : existingConsumed
+            .slice()
+            .sort((a, b) => (b.createdFloor || 0) - (a.createdFloor || 0))
+            .slice(0, 6);
+    next.macro.sparks = [...freshSparks, ...retainedConsumed];
   }
 
   if (payload.ambient_trace === null) {
@@ -2049,8 +2071,17 @@ export function buildDiagnosticReportMarkdown(params: {
   charName?: string;
   userName?: string;
   now?: Date;
+  tokenSnapshot?: ContextTokenSnapshot | null;
 }): string {
-  const { state, apiSettings, lastD0Text, charName = "", userName = "", now = new Date() } = params;
+  const {
+    state,
+    apiSettings,
+    lastD0Text,
+    charName = "",
+    userName = "",
+    now = new Date(),
+    tokenSnapshot = null,
+  } = params;
   const m = state.macro;
   const micro = state.micro;
   const wave = m.arcWave;
@@ -2061,6 +2092,27 @@ export function buildDiagnosticReportMarkdown(params: {
     micro.tensionHistory.length > 0
       ? micro.tensionHistory.map((x) => `F${x.floor}:${x.level}`).join(" → ")
       : "（暂无）";
+
+  const userStripSet = new Set(
+    String(apiSettings.customStripTags || "")
+      .split(/[,，\s;；]+/)
+      .map((s) => s.trim().toLowerCase())
+      .filter(Boolean)
+  );
+  const unstrippedTags = (tokenSnapshot?.detectedTags || []).filter(
+    (t) => !t.isBuiltinStripped && !userStripSet.has(t.tag.toLowerCase())
+  );
+  const unstrippedTagTokens = unstrippedTags.reduce((sum, t) => sum + (t.estTokens || 0), 0);
+  const truncatedTurnCount = tokenSnapshot?.truncatedTurnCount || 0;
+  const truncatedFloors = tokenSnapshot?.truncatedFloors || [];
+  const factGaps: string[] = [];
+  for (let i = 1; i < (micro.recentFacts || []).length; i++) {
+    const prevF = micro.recentFacts[i - 1].floor;
+    const curF = micro.recentFacts[i].floor;
+    if (curF - prevF > 2) {
+      factGaps.push(`F${prevF}→F${curF}`);
+    }
+  }
 
   const lines: string[] = [
     `# ❄️ NDE V${NDE_DISPLAY_VERSION} 动态故事生态引擎 · 全量诊断挑刺包`,
@@ -2078,6 +2130,11 @@ export function buildDiagnosticReportMarkdown(params: {
       : []),
     ...(Array.isArray(apiSettings.ignoredWorldbooks) && apiSettings.ignoredWorldbooks.length > 0
       ? [`- **已按本忽略世界书（仅 NDE 后台）**: ${apiSettings.ignoredWorldbooks.join("、")}`]
+      : []),
+    ...(tokenSnapshot
+      ? [
+          `- **正文净化与截断体检**: 未剔除标签 ${unstrippedTags.length} 个（~${unstrippedTagTokens} tok）${unstrippedTags.length > 0 ? ` [${unstrippedTags.slice(0, 6).map((t) => `<${t.tag}>~${t.estTokens}`).join("、")}]` : ""} | 触发单楼截断上限 ${truncatedTurnCount} 轮${truncatedFloors.length > 0 ? `（${truncatedFloors.map((f) => `F${f}`).join("、")}）` : ""}`,
+        ]
       : []),
     `- **大脑模型**: \`${apiSettings.brain.provider}\` / \`${apiSettings.brain.model || "未填"}\` (proxy=${apiSettings.brain.proxyMode || "auto"}, armor=${apiSettings.brain.antiRefusalMode || "tool_armor"}, max_tokens=${apiSettings.brain.maxTokens > 0 ? apiSettings.brain.maxTokens : "不限"}, 上下文预算=${apiSettings.brainContextTokenBudget || 100000} tok)`,
     `- **核销模型**: \`${apiSettings.sync.provider}\` / \`${apiSettings.sync.model || "未填"}\` (proxy=${apiSettings.sync.proxyMode || "auto"}, armor=${apiSettings.sync.antiRefusalMode || "off"}, max_tokens=${apiSettings.sync.maxTokens > 0 ? apiSettings.sync.maxTokens : "不限"})`,
@@ -2186,7 +2243,16 @@ export function buildDiagnosticReportMarkdown(params: {
     `---`,
     `## 三、微观记账、搭档反馈与玩家钉板`,
     `- **最近核销楼层**: F${micro.lastSyncedFloor} | **距上次大脑推演**: ${micro.turnsSinceBrain} 轮${micro.inWorldTimeAnchor ? ` | **站内时间锚点**: ${micro.inWorldTimeAnchor}` : ""}`,
+    ...(Array.isArray(micro.missedSyncFloors) && micro.missedSyncFloors.length > 0
+      ? [`- **曾补核销的漏跑楼层**: ${micro.missedSyncFloors.map((f) => `F${f}`).join("、")}`]
+      : []),
+    ...(factGaps.length > 0
+      ? [`- **事实流水楼层跳跨检测**: ${factGaps.join("、")}`]
+      : []),
     `- **搭档唤醒判断**: \`${micro.lastPartnerWakeDecision || "no"}\`${micro.lastPartnerWakeReason ? `（${micro.lastPartnerWakeReason}）` : ""} | **下轮 @D0 路由**: \`${micro.nextD0Action || "auto"}\`${Array.isArray(micro.nextD0PickIds) && micro.nextD0PickIds.length > 0 ? ` (${micro.nextD0PickIds.join("、")})` : micro.nextD0PickId ? ` (${micro.nextD0PickId})` : ""}${micro.nextD0Reason ? ` — ${micro.nextD0Reason}` : ""}`,
+    ...(Array.isArray(micro.lastTrimmedPickIds) && micro.lastTrimmedPickIds.length > 0
+      ? [`- **单轮切口上限裁剪记录**: 已按单轮至多 1 主切口 + 1 微痕裁剪多余推荐：${micro.lastTrimmedPickIds.join("、")}`]
+      : []),
     `- **@D0 侵入度**: 模式=\`${apiSettings.d0PressureMode || "subtle"}\` | 高潮/温存自动让戏=${apiSettings.d0RespectClimaxBlank !== false ? "开启" : "关闭"} | 世界书绿灯扫描=${apiSettings.d0WorldbookScan !== false ? "开启" : "关闭"}${(apiSettings.d0PressureMode || "subtle") === "auto" ? ` | 场记当前判定=\`${micro.lastD0Pressure || "subtle"}\`${micro.lastD0PressureReason ? `（${micro.lastD0PressureReason}）` : ""}` : ""}`,
     (() => {
       const eff = resolveEffectiveNarrativeProfile(state, apiSettings);
@@ -2241,7 +2307,7 @@ export function buildDiagnosticReportMarkdown(params: {
     `## 六、近期后台运行调试记录（含入参、思考链与原始输出，共 ${state.debugLogs.length} 条）`,
     ...(state.debugLogs.length > 0
       ? state.debugLogs.flatMap((lg, idx) => [
-          `### 6.${idx + 1} [${lg.ok ? "OK" : "FAIL"}] ${lg.kind} · F${lg.floor} · ${lg.model} (${lg.durationMs}ms, ~${lg.estPromptTokens + lg.estCompletionTokens} tok)`,
+          `### 6.${idx + 1} [${lg.ok ? "OK" : lg.errorKind ? `FAIL · ${lg.errorKind}` : "FAIL"}] ${lg.kind} · F${lg.floor} · ${lg.model} (${lg.durationMs}ms, ~${lg.estPromptTokens + lg.estCompletionTokens} tok${lg.finishReason ? `, finish=${lg.finishReason}` : ""})`,
           ...(lg.error ? [`- **错误**: ${lg.error}`] : []),
           `<details><summary>User Prompt 预览</summary>`,
           "",

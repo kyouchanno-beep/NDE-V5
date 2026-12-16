@@ -33,10 +33,10 @@ if (IS_BETA && !/^[0-9A-Za-z._-]+$/.test(BETA_TAG)) {
   throw new Error(`Invalid --beta tag "${BETA_TAG}". Allowed chars: 0-9 A-Z a-z . _ -`);
 }
 
-const STABLE_VERSION = "5.2.7";
+const STABLE_VERSION = "5.2.8";
 const VERSION = IS_BETA ? BETA_TAG : STABLE_VERSION;
 const TARGET_STANDALONE = path.join(rootDir, `NDE-V${VERSION}.json`);
-const LEGACY_STANDALONE = path.join(rootDir, "NDE-V5.2.6.json");
+const LEGACY_STANDALONE = path.join(rootDir, "NDE-V5.2.7.json");
 const BUNDLE_OUT = path.join(
   __dirname,
   "dist",
@@ -44,8 +44,8 @@ const BUNDLE_OUT = path.join(
 );
 
 const STANDALONE_INFO = IS_BETA
-  ? `NDE V${VERSION} 动态故事生态引擎（实测版）：内置 L3 基调×重点加强模块、世界书中文逗号触发词修复与全链路体验升级。⚠️ 实测前请先在酒馆助手脚本库关闭正式版「NDE 故事生态」开关，再启用本测试版，避免双开重挂；API 设置与现有聊天存档会自动沿用。`
-  : `NDE V${VERSION} 动态故事生态引擎（独立通用版）：无需依赖特定预设，可直接导入酒馆助手脚本配合任意预设使用。内置升级版总编剧引擎（L1+L2 全部 8 条常驻母机制 + L3 故事基调×重点加强模块与分聊天独立覆盖、KV 缓存零击穿挂载与暗黑高压手动安全锁 + 思考→落盘转译管道 + 五类多元节拍与温存满铺 + 拆分主切口(6)/微痕(1)独立上限 + 可选「规则与成长重力」公开常识护栏 + 2x2 正交开卷/续脉/双打回入口 + 五区高保真底牌与休眠闲笔仓防扫描隔离）、场记慢拍核销与基调感知自动调档、编剧圆桌防剧透/MVU 视野/弹性路线提案、台前 @D0 侵入度 4 档控制与切口绿灯隔离扫描、全链路防卡死加固（EJS 超时/ReDoS 防护/75% 世界书动态溢出/中文全角逗号触发词兼容）、独立双模型 API、只读外部记忆桥接（柏宝书 / ChronoWeave / ACU / 酒馆自带摘要）、统一卡片盒与移动端视口防漂移工作台。`;
+  ? `NDE V${VERSION} 动态故事生态引擎（实测版）：内置自适应未知预设外壳剥离、单楼截断告警、Sync 漏跑补核销与 Continue 原地续写刷新。⚠️ 实测前请先在酒馆助手脚本库关闭正式版「NDE 故事生态」开关，再启用本测试版，避免双开重挂；API 设置与现有聊天存档会自动沿用。`
+  : `NDE V${VERSION} 动态故事生态引擎（独立通用版）：无需依赖特定预设，可直接导入酒馆助手脚本配合任意预设使用。V5.2.8 工程止血与可观测性升级：内置未知预设 CoT/面板/占位符自适应剥离与防误杀保护阀、设置页标签截断预警与主面板未剔除标签轻横幅（≥5K tok 或触发截断时提醒）、场记失败不再吞楼与跨楼漏跑自动补核销、Continue 原地续写自动重跑核销消除截断脏账、安全拒答/超时/网络/截断错误细分类诊断、过期已用卡自动回收与单轮切口裁剪透明日志；同时完整保留总编剧 L1+L2+L3 模块、五区高保真底牌、编剧圆桌、台前 @D0 4 档侵入度、独立双模型 API 与只读外部记忆桥接。`;
 
 async function main() {
   fs.mkdirSync(path.dirname(BUNDLE_OUT), { recursive: true });
