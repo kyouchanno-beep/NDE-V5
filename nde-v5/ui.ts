@@ -3721,7 +3721,7 @@ export class NdeV5PanelUI {
   private confirmResetArmed = false;
   private vaultOpen = false;
   private steerOpen = false;
-  private narrativeEditorOpen = false;
+  private narrativeEditorOpen = true;
   private menuOpen = false;
   private modelChannel: "brain" | "sync" = "brain";
   private showApiKey = false;

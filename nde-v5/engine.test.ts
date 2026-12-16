@@ -14839,6 +14839,7 @@ test("V5.2.6 Upgrades: Chinese-comma worldbook key splitting, pure-WB blankCardH
   assert.equal(uiSrc.includes("默认叙事基调与重点加强"), false, "Settings must not render a duplicate global narrative profile panel");
   assert.ok(uiSrc.includes(">恢复默认<") && uiSrc.includes(">立即推演<"), "Play-tab L3 actions must use concise 恢复默认 / 立即推演 labels");
   assert.ok(uiSrc.includes(".nde5-nar-summary") && uiSrc.includes("text-overflow: ellipsis;"), "L3 header summary must truncate cleanly without overflowing");
+  assert.ok(uiSrc.includes("private narrativeEditorOpen = true;"), "L3 narrative tone & focus panel must be expanded by default for discoverability");
 });
 
 test("88. Send-Message Anti-Freeze & Lightweight Timeline Probe: zero worldbook/EJS on GENERATION_STARTED/SWIPE/DELETE/RECEIVED/postCtx, Pass-1 EJS host budget cap, and O(K) MVU packing", async () => {
