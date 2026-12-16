@@ -161,7 +161,7 @@ export class NdeV5Orchestrator {
   } | null = null;
   private lastSyncedProseByFloor = new Map<
     number,
-    { swipeId: number; normLen: number; hadTruncatedFact: boolean }
+    { swipeId: number; normLen: number; hadTruncatedFact: boolean; hadTruncatedShell?: boolean }
   >();
   private pendingContinueRefresh: {
     chatBindingKey: string;
@@ -2635,6 +2635,7 @@ export class NdeV5Orchestrator {
     });
     const postFloor = Math.max(0, postProbe.lastFloor);
     const postAssistantSnap = buildAssistantTimelineSnapshot(postProbe.latestAssistant);
+    const baseWasTruncatedShell = /^\[本轮正文未产出/.test(latest.proseExcerpt || "");
     if (hasAssistantTimelineRewritten(baseAssistantSnap, postAssistantSnap, baseFloor, postFloor)) {
       const isSameFloorInPlaceEdit =
         Boolean(baseAssistantSnap && postAssistantSnap) &&
@@ -2642,7 +2643,6 @@ export class NdeV5Orchestrator {
         baseAssistantSnap!.floor === postAssistantSnap!.floor &&
         baseAssistantSnap!.swipeId === postAssistantSnap!.swipeId;
       if (isSameFloorInPlaceEdit && postProbe.latestAssistant) {
-        const baseWasTruncatedShell = /^\[本轮正文未产出/.test(latest.proseExcerpt || "");
         const postIsRealProse =
           !/^\[本轮正文未产出/.test(postProbe.latestAssistant.proseExcerpt || "") &&
           postProbe.latestAssistant.cleanProseLength >= 10;
@@ -2690,9 +2690,13 @@ export class NdeV5Orchestrator {
 
     let syncLogErrorKind: DebugRunRecord["errorKind"];
     let syncLogErrorDetail: string | undefined = res.error;
+    const knownSparkIds = (this.state.macro.sparks || []).map((s) => s.id);
     const syncValidation =
       res.ok && res.parsedJson
-        ? validateAndSanitizeSyncResult(res.parsedJson, { finishReason: res.finishReason })
+        ? validateAndSanitizeSyncResult(res.parsedJson, {
+            finishReason: res.finishReason,
+            knownSparkIds,
+          })
         : { ok: false as const, errorKind: res.errorKind, reason: res.error };
     const syncCommitted = Boolean(res.ok && syncValidation.ok && syncValidation.value);
 
@@ -2717,8 +2721,9 @@ export class NdeV5Orchestrator {
       );
       this.lastSyncedProseByFloor.set(latest.floor, {
         swipeId: latest.swipeId,
-        normLen: normProseLen,
+        normLen: baseWasTruncatedShell ? 0 : normProseLen,
         hadTruncatedFact,
+        hadTruncatedShell: baseWasTruncatedShell,
       });
       if (this.lastSyncedProseByFloor.size > 10) {
         const oldestKey = this.lastSyncedProseByFloor.keys().next().value;
@@ -2770,7 +2775,8 @@ export class NdeV5Orchestrator {
       this.lastFailedSyncSnap = {
         floor: latest.floor,
         swipeId: latest.swipeId,
-        normLen: normProseLen,
+        normLen: baseWasTruncatedShell ? 0 : normProseLen,
+        hadTruncatedShell: baseWasTruncatedShell,
       };
       const prevCounted =
         typeof this.state.micro.lastTurnCountedFloor === "number"
@@ -3581,21 +3587,23 @@ export class NdeV5Orchestrator {
       Boolean(prevSnap?.hadTruncatedFact) ||
       /截断|仅出提纲|未完成演出|正文未产出|未产出正文|外壳提纲/.test(existingFact);
 
+    const isRealProseNow =
+      !/^\[本轮正文未产出/.test(latestAsst.proseExcerpt || "") && nextNormLen >= 10;
+
     let shouldResync = false;
     if (failedSnap) {
-      const recoveredFromTruncatedShell =
-        Boolean(failedSnap.hadTruncatedShell) &&
-        !/^\[本轮正文未产出/.test(latestAsst.proseExcerpt || "") &&
-        nextNormLen >= 10;
+      const recoveredFromTruncatedShell = Boolean(failedSnap.hadTruncatedShell) && isRealProseNow;
       shouldResync =
         failedSnap.swipeId !== latestAsst.swipeId ||
         nextNormLen >= failedSnap.normLen + 60 ||
         recoveredFromTruncatedShell;
     } else if (prevSnap) {
+      const recoveredFromTruncatedShell = Boolean(prevSnap.hadTruncatedShell) && isRealProseNow;
       shouldResync =
         prevSnap.swipeId === latestAsst.swipeId &&
         (nextNormLen >= prevSnap.normLen + 160 ||
-          (hadTruncatedFact && nextNormLen >= prevSnap.normLen + 60));
+          (hadTruncatedFact && nextNormLen >= prevSnap.normLen + 60) ||
+          recoveredFromTruncatedShell);
     } else {
       shouldResync = hadTruncatedFact && nextNormLen >= 120;
     }

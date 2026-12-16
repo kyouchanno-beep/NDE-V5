@@ -16356,6 +16356,253 @@ test("95. V5.2.8 Edge-Case Audit Fixes: Tightened Sync Empty-Payload Guards, Opt
   orch.destroy();
 });
 
+test("96. V5.2.8 Final Seal: Vault Collapse With Sparks, Empty Init Guard, Sync Known-ID & Bare Play-Picks Gate, 3-Path Shell Continue Recovery, and Narrative-Freedom Long-Term Memory", async () => {
+  // 1) Brain extreme vault collapse (<80 chars over >=400-char vault) must be rejected EVEN WITH 1 spark
+  const collapsedWithSpark = validateBrainCommitPayload(
+    {
+      backstage_vault: "五字残缺底",
+      onstage_direction: "茶楼夜雨微冷",
+      sparks: [{ id: "SP_NEW", onstage_spark: "苏晚推来一只温热的青瓷杯", trigger_hint: "茶楼夜雨中自然递茶" }],
+    },
+    {
+      finishReason: "stop",
+      isInit: false,
+      existingBackstageVault: "完整五区后台底牌内容。".repeat(200),
+    }
+  );
+  assert.equal(
+    collapsedWithSpark.ok,
+    false,
+    "2100->5 char vault collapse must be rejected even when Brain emitted 1 spark"
+  );
+  assert.equal(collapsedWithSpark.errorKind, "truncated_output");
+
+  // Opening init with single-line onstage_direction but NO vault and 0 sparks must be rejected
+  const emptyOnstageInit = validateBrainCommitPayload(
+    {
+      backstage_vault: "",
+      onstage_direction: "微风拂过院落。",
+      sparks: [],
+    },
+    { finishReason: "stop", isInit: true, existingBackstageVault: "" }
+  );
+  assert.equal(
+    emptyOnstageInit.ok,
+    false,
+    "Opening init with 0 vault and 0 sparks must not initialize an empty board"
+  );
+
+  // 2) Sync bare play_picks & unknown MISSING IDs rejected when no fact_line, while climax_blank & real fact_line pass
+  assert.equal(
+    validateAndSanitizeSyncResult(
+      { next_stage_mode: "play_picks" },
+      { finishReason: "stop", knownSparkIds: ["SP_1"] }
+    ).ok,
+    false,
+    'Bare {"next_stage_mode":"play_picks"} without fact_line or valid IDs must be rejected'
+  );
+  assert.equal(
+    validateAndSanitizeSyncResult(
+      { d0_pick_ids: ["MISSING"] },
+      { finishReason: "stop", knownSparkIds: ["SP_1"] }
+    ).ok,
+    false,
+    'Hollow {"d0_pick_ids":["MISSING"]} against known box must be rejected'
+  );
+  assert.equal(
+    validateAndSanitizeSyncResult(
+      { consumed_spark_ids: ["MISSING"] },
+      { finishReason: "stop", knownSparkIds: ["SP_1"] }
+    ).ok,
+    false,
+    'Hollow {"consumed_spark_ids":["MISSING"]} against known box must be rejected'
+  );
+  assert.equal(
+    validateAndSanitizeSyncResult(
+      { next_stage_mode: "climax_blank" },
+      { finishReason: "stop", knownSparkIds: ["SP_1"] }
+    ).ok,
+    true,
+    'Standalone {"next_stage_mode":"climax_blank"} remains a valid stage routing decision'
+  );
+  assert.equal(
+    validateAndSanitizeSyncResult(
+      { fact_line: "苏晚递来旧账本并要求查清货单", consumed_spark_ids: ["MISSING"] },
+      { finishReason: "stop", knownSparkIds: ["SP_1"] }
+    ).ok,
+    true,
+    "Valid fact_line must still pass even if a weak model typo'd one spark ID"
+  );
+
+  // 3) Narrative Freedom: permanent coldMilestones (>36) & plantedTraces (>32) never drop oldest; opposite-polarity milestones both survive!
+  let memState = createDefaultState("p96_memory_freedom");
+  memState.macro.initialized = true;
+  memState.macro.coldMilestones = Array.from({ length: 40 }, (_, i) => ({
+    id: `MS_OLD_${i + 1}`,
+    volume: 1,
+    floor: (i + 1) * 2,
+    inscription: `第${i + 1}条关键历史事件锚点`,
+  }));
+  memState.macro.plantedTraces = Array.from({ length: 36 }, (_, i) => ({
+    id: `PT_OLD_${i + 1}`,
+    floor: (i + 1) * 2,
+    swipeId: 0,
+    focus: `伏笔焦点${i + 1}`,
+    motif: `意象${i + 1}`,
+    echo: `第${i + 1}条尚未回收的长线伏笔`,
+  }));
+  memState = mergeBrainPayload(
+    memState,
+    {
+      backstage_vault: "完整底牌内容。".repeat(20),
+      onstage_direction: "风起青萍。",
+      sparks: [{ id: "SP_M1", onstage_spark: "旧书信的一角从袖口滑落", trigger_hint: "落座取物时" }],
+      new_milestones: [
+        { inscription: "林岚尚未把北门钥匙交给守夜人" },
+        { inscription: "林岚已经把北门钥匙交给守夜人" },
+        { inscription: "林岚已经把北门钥匙交给守夜人！" }, // normalized exact dup -> ignored
+      ],
+    },
+    100,
+    false
+  ).state;
+  assert.equal(
+    memState.macro.coldMilestones[0].inscription,
+    "第1条关键历史事件锚点",
+    "Oldest opening milestone must NEVER be deleted when exceeding 36 milestones"
+  );
+  assert.equal(
+    memState.macro.coldMilestones.length,
+    42,
+    "All 40 existing + 2 distinct polarity milestones must survive (normalized exact dup skipped)"
+  );
+  assert.ok(
+    memState.macro.coldMilestones.some((m) => m.inscription === "林岚尚未把北门钥匙交给守夜人") &&
+      memState.macro.coldMilestones.some((m) => m.inscription === "林岚已经把北门钥匙交给守夜人"),
+    "Opposite-polarity milestones with high lexical overlap must BOTH survive"
+  );
+  assert.ok(memState.macro.plantedTraces, "plantedTraces must remain present");
+  assert.equal(
+    memState.macro.plantedTraces.length,
+    36,
+    "All 36 planted traces must be preserved without FIFO dropping the earliest uncollected trace"
+  );
+  assert.equal(memState.macro.plantedTraces[0].focus, "伏笔焦点1");
+
+  // 4) Short-prose (~20 chars) Continue recovery from unclosed thinking shell across BOTH normal-success and normal-failure Sync paths,
+  //    while regular 20-char edit on full prose stays debounced by 160-char anti-false-trigger guard.
+  const runShellContinueCase = async (firstSyncShouldFail: boolean) => {
+    const chatLog: Array<{ is_user: boolean; mes: string; swipe_id?: number }> = [
+      { is_user: false, mes: "F0 开场白：夜雨微寒。", swipe_id: 0 },
+      { is_user: true, mes: "F1 我把木牌推过去。", swipe_id: 0 },
+      { is_user: false, mes: "<rainchain>构思：准备描写接过木牌的反应……", swipe_id: 0 },
+    ];
+    const evMap = new Map<string, Array<(...args: any[]) => any>>();
+    let syncCalls = 0;
+
+    const orch = new NdeV5Orchestrator({
+      topWindow: {} as unknown as Window & Record<string, any>,
+      getSTContext: () => ({
+        chatId: firstSyncShouldFail ? "p96_shell_fail" : "p96_shell_ok",
+        characterId: 0,
+        name1: "玩家",
+        name2: "苏晚",
+        characters: [{ name: "苏晚", avatar: "suwan_p96.png", description: "茶楼掌柜。" }],
+        chat: chatLog,
+        chatMetadata: {},
+        saveMetadataDebounced: () => {},
+      }),
+      eventOn: (ev, fn) => {
+        const list = evMap.get(ev) || [];
+        list.push(fn);
+        evMap.set(ev, list);
+      },
+      eventOff: () => {},
+      tavernEvents: { MESSAGE_UPDATED: "message_updated" },
+      messageUpdatedDebounceMs: 25,
+      fetchImpl: (async () => {
+        syncCalls += 1;
+        if (syncCalls === 1 && firstSyncShouldFail) {
+          return {
+            ok: true,
+            status: 200,
+            text: async () =>
+              JSON.stringify({
+                choices: [{ finish_reason: "stop", message: { content: "{}" } }],
+              }),
+          } as unknown as Response;
+        }
+        return {
+          ok: true,
+          status: 200,
+          text: async () =>
+            JSON.stringify({
+              choices: [
+                {
+                  finish_reason: "stop",
+                  message: {
+                    content: JSON.stringify({
+                      fact_line: syncCalls === 1 ? "台面暂未展开" : "苏晚收起木牌并低声答应今晚相见",
+                      consumed_spark_ids: [],
+                      expired_spark_ids: [],
+                      intensity: "calm",
+                      scene_shifted: false,
+                      next_stage_mode: "play_picks",
+                      d0_pick_ids: [],
+                    }),
+                  },
+                },
+              ],
+            }),
+        } as unknown as Response;
+      }) as typeof fetch,
+    });
+
+    orch.apiSettings.sync = {
+      ...orch.apiSettings.sync,
+      provider: "openai",
+      proxyMode: "direct",
+      baseUrl: "https://api.example.com/v1",
+      apiKey: "sk-test",
+      model: "test-sync",
+    };
+    orch.bindTavernEvents();
+    orch.ensureActiveChatSynced();
+    orch.state.enabled = true;
+    orch.state.macro.initialized = true;
+    orch.state.macro.lastBrainFloor = 0;
+    orch.state.micro.lastSyncedFloor = 0;
+    orch.state.micro.lastTurnCountedFloor = 0;
+
+    // First Sync finishes (succeeds OR fails) on unclosed thinking shell
+    const ok1 = await orch.runMicroSync(false);
+    assert.equal(ok1, !firstSyncShouldFail);
+    assert.equal(syncCalls, 1);
+
+    // User clicks Continue -> produces ~20 chars of real prose after closing tag
+    chatLog[2].mes = "<rainchain>构思：准备描写接过木牌的反应</rainchain>\n苏晚收起木牌，低声答应今晚在后院相见。";
+    for (const fn of evMap.get("message_updated") || []) fn(2);
+    await new Promise((r) => setTimeout(r, 380));
+    assert.equal(
+      syncCalls,
+      2,
+      `Continue 20-char prose recovery after ${firstSyncShouldFail ? "failed" : "successful"} shell Sync must re-run Sync`
+    );
+    assert.equal(orch.state.micro.lastSyncedFloor, 2);
+
+    // Subsequent minor 15-char manual edit on already-synced real prose must stay debounced (no 3rd Sync)
+    chatLog[2].mes += "她顺手拂了拂衣袖。";
+    for (const fn of evMap.get("message_updated") || []) fn(2);
+    await new Promise((r) => setTimeout(r, 350));
+    assert.equal(syncCalls, 2, "Minor manual edit on real prose must stay debounced by 160-char guard");
+
+    orch.destroy();
+  };
+
+  await runShellContinueCase(false);
+  await runShellContinueCase(true);
+});
+
 
 
 

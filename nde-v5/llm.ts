@@ -3206,14 +3206,14 @@ export function validateBrainCommitPayload(
   const sparkCount = Array.isArray(payload.sparks) ? payload.sparks.length : 0;
   const hasExistingVault = existingVaultLen > 0;
 
-  // Opening init must deliver usable stage output (never accept a title-only empty board)
-  if (opts.isInit && !hasOnstage) {
+  // Opening init must deliver usable stage output AND at least a vault or spark (never accept an empty board)
+  if (opts.isInit && (!hasOnstage || (!hasBackstage && sparkCount === 0))) {
     return {
       ok: false,
       errorKind: hasBackstage ? "truncated_output" : "parse_failed",
       reason: hasBackstage
         ? "开卷输出缺少「当期台前风向与引子」核心区，疑似中途截断，已拒绝落盘"
-        : "开卷输出仅含标题或缺少有效底牌与台前切口，已拒绝写入空白生态板",
+        : "开卷输出缺少有效后台底牌或台前引子，已拒绝写入空白生态板",
     };
   }
 
@@ -3227,13 +3227,14 @@ export function validateBrainCommitPayload(
     };
   }
 
-  // Guard against partial-collapse overwrites where a rich established vault (>=400 chars)
-  // collapses into a tiny stub (<80 chars) with zero sparks.
-  if (!opts.isInit && existingVaultLen >= 400 && hasBackstage && newVaultLen < 80 && sparkCount === 0) {
+  // Guard against extreme vault collapse where an established 5-zone vault (>=400 chars)
+  // shrinks into a tiny broken stub (<80 chars), regardless of whether Brain also emitted sparks.
+  // (To be re-evaluated in V5.3.1 if the strategic skeleton structure changes.)
+  if (!opts.isInit && existingVaultLen >= 400 && hasBackstage && newVaultLen < 80) {
     return {
       ok: false,
       errorKind: "truncated_output",
-      reason: "大脑新底牌异常严重缩水且未产出任何台前切口，疑似中途残缺，已拒绝覆盖上一版完整底牌",
+      reason: "大脑新底牌异常严重缩水（不足五区最小骨架），疑似中途残缺，已拒绝覆盖上一版完整底牌",
     };
   }
   return { ok: true };
@@ -3264,7 +3265,7 @@ const VALID_SYNC_PRESSURES = new Set(["subtle", "guided", "assertive"]);
  */
 export function validateAndSanitizeSyncResult(
   raw: unknown,
-  opts: { finishReason?: string } = {}
+  opts: { finishReason?: string; knownSparkIds?: Iterable<string> } = {}
 ): SyncValidationResult {
   const isTruncated = /length|max_tokens/i.test(String(opts.finishReason || "").trim());
   if (isTruncated) {
@@ -3408,27 +3409,44 @@ export function validateAndSanitizeSyncResult(
   }
 
   const sanitizedPickId = sanitizeOptionalString(obj.d0_pick_id);
-  const hasNonEmptyActionArray =
-    (sanitizedArrays.consumed_spark_ids?.length || 0) > 0 ||
-    (sanitizedArrays.consumed_ids?.length || 0) > 0 ||
-    (sanitizedArrays.expired_spark_ids?.length || 0) > 0 ||
-    (sanitizedArrays.expired_ids?.length || 0) > 0 ||
-    (sanitizedArrays.d0_pick_ids?.length || 0) > 0;
+  const knownSparkIdSet =
+    opts.knownSparkIds !== undefined
+      ? new Set(
+          Array.from(opts.knownSparkIds)
+            .map((id) => String(id || "").trim())
+            .filter(Boolean)
+        )
+      : null;
+  const hasEffectiveIdIn = (arr?: string[]): boolean =>
+    Boolean(arr && arr.some((id) => !knownSparkIdSet || knownSparkIdSet.has(id)));
+  const hasEffectiveActionId =
+    hasEffectiveIdIn(sanitizedArrays.consumed_spark_ids) ||
+    hasEffectiveIdIn(sanitizedArrays.consumed_ids) ||
+    hasEffectiveIdIn(sanitizedArrays.expired_spark_ids) ||
+    hasEffectiveIdIn(sanitizedArrays.expired_ids) ||
+    hasEffectiveIdIn(sanitizedArrays.d0_pick_ids) ||
+    Boolean(sanitizedPickId && (!knownSparkIdSet || knownSparkIdSet.has(sanitizedPickId)));
+
+  // Standalone stage routing decisions (climax_blank / replan_now / replan_urgent) are valid on their own,
+  // whereas default steady-state play_picks must be backed by a real fact_line, actionable wake, or valid spark ID.
+  const hasStandaloneStageMode =
+    normalizedStageMode === "climax_blank" ||
+    normalizedStageMode === "replan_now" ||
+    normalizedStageMode === "replan_urgent";
 
   // Auxiliary fields (intensity/d0_pressure) may degrade gracefully, while core business
-  // validity must be backed by a real fact, stage routing mode, actionable wake signal, or non-empty IDs.
+  // validity must be backed by a real fact, standalone routing mode, actionable wake signal, or valid spark IDs.
   const hasBusinessContent =
     (typeof obj.fact_line === "string" && obj.fact_line.trim().length > 0) ||
-    normalizedStageMode !== undefined ||
+    hasStandaloneStageMode ||
     hasActionableWakeBrain ||
-    hasNonEmptyActionArray ||
-    sanitizedPickId !== undefined;
+    hasEffectiveActionId;
 
   if (!hasBusinessContent) {
     return {
       ok: false,
       errorKind: "parse_failed",
-      reason: "场记返回对象缺少核心业务字段（fact_line / next_stage_mode / 非空核销数组）",
+      reason: "场记返回对象缺少核心业务字段（fact_line / 明确路由决策 / 有效卡片 ID）",
     };
   }
 

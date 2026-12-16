@@ -625,15 +625,8 @@ export function enforceSlotCaps(macro: MacroBoard): MacroBoard {
     .slice(0, 6);
   next.sparks = [...available, ...expiredTraces, ...consumedRecent];
 
-  // Cold milestones capped (keep oldest anchor + latest ones if ever exceeds 24)
-  if (next.coldMilestones.length > SLOT_CAPS.MAX_COLD_MILESTONES) {
-    next.coldMilestones = next.coldMilestones.slice(-SLOT_CAPS.MAX_COLD_MILESTONES);
-  }
-
-  // Confirmed planted ambient traces capped
-  if (Array.isArray(next.plantedTraces) && next.plantedTraces.length > SLOT_CAPS.MAX_PLANTED_TRACES) {
-    next.plantedTraces = next.plantedTraces.slice(-SLOT_CAPS.MAX_PLANTED_TRACES);
-  }
+  // Narrative Freedom Principle: permanent coldMilestones and confirmed plantedTraces
+  // are NEVER silently dropped by arbitrary FIFO caps — long-running stories retain full history.
 
   return next;
 }
@@ -1204,21 +1197,6 @@ export function mergeBrainPayload(
     String(txt || "")
       .replace(/[\s，。！？、：；“”"'（）()【】\[\]—…·\-《》]/g, "")
       .toLowerCase();
-  const bigramDice = (a: string, b: string): number => {
-    const s1 = stripPunct(a);
-    const s2 = stripPunct(b);
-    if (s1.length < 4 || s2.length < 4) return 0;
-    if (s1.includes(s2) || s2.includes(s1)) return 1;
-    const g1 = new Set<string>();
-    for (let i = 0; i < s1.length - 1; i++) g1.add(s1.slice(i, i + 2));
-    const g2 = new Set<string>();
-    for (let i = 0; i < s2.length - 1; i++) g2.add(s2.slice(i, i + 2));
-    let inter = 0;
-    for (const bi of g1) {
-      if (g2.has(bi)) inter++;
-    }
-    return (2 * inter) / (g1.size + g2.size);
-  };
 
   if (!isInit && Array.isArray(next.micro.improvSeeds)) {
     next.micro.improvSeeds = next.micro.improvSeeds
@@ -1234,8 +1212,11 @@ export function mergeBrainPayload(
     for (const m of payload.new_milestones) {
       if (m && typeof m.inscription === "string" && m.inscription.trim()) {
         const insc = m.inscription.trim().slice(0, 140);
+        const normInsc = stripPunct(insc);
+        // Never use fuzzy character similarity (e.g. bigramDice >= 0.65) to judge plot semantics:
+        // opposite-polarity facts ("尚未交出钥匙" vs "已经交出钥匙") share high lexical overlap and must both survive.
         const isDup = next.macro.coldMilestones.some(
-          (cm) => cm.inscription === insc || bigramDice(cm.inscription, insc) >= 0.65
+          (cm) => cm.inscription === insc || (normInsc.length > 0 && stripPunct(cm.inscription) === normInsc)
         );
         if (!isDup) {
           next.macro.coldMilestones.push({
