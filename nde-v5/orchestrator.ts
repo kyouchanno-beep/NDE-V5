@@ -64,16 +64,25 @@ import {
   createDefaultUiConfig,
   evaluateBrainWakeup,
   formatNarrativeProfileSummary,
+  formatRhythmProfileSummary,
+  hasUnappliedDirectiveChange,
   incrementShownSparks,
   isCompatibleLegacyBindingKey,
+  isDirectiveFreezeBlankReason,
   matchesBindingKeyOrLegacy,
   mergeBrainPayload,
+  NARRATIVE_FOCUS_LABELS,
+  NARRATIVE_TONE_LABELS,
   reconcileLoadedChatState,
   recordApiUsage,
   recordRejectedDraft,
+  resolveEffectiveD0PressureMode,
   resolveEffectiveNarrativeProfile,
+  resolveEffectiveRhythmProfile,
   rollbackToFloor,
+  sanitizeD0PressureMode,
   sanitizeNarrativeProfile,
+  sanitizeRhythmProfile,
   saveFloorCheckpoint,
   selectBestLoadedStateCandidate,
   SLOT_CAPS,
@@ -83,11 +92,15 @@ import type {
   ApiSettings,
   BrainUpdatePayload,
   ContextTokenSnapshot,
+  D0PressureMode,
   DebugRunRecord,
   DetectedWorldbookInfo,
   HarvestedContext,
+  NarrativeFocusId,
   NarrativeProfile,
+  NarrativeToneId,
   NdeV5State,
+  RhythmProfile,
   SyncCheckResult,
   UiConfig,
   WorldbookSourceKind,
@@ -189,6 +202,7 @@ export class NdeV5Orchestrator {
   private cachedDetectedTags: DetectedChatTag[] = [];
   private disposed = false;
   private writersRoomEpoch = 0;
+  private directiveAutoReplanFailures = new Map<string, number>();
   private boundEvents: Array<{ event: string; fn: (...args: any[]) => void }> = [];
   private activeControllers = new Map<"brain" | "sync" | "writers" | "test", AbortController>();
 
@@ -1553,12 +1567,14 @@ export class NdeV5Orchestrator {
       latestUserInput?: string;
     }
   ): void {
+    const effectivePressureMode = this.getEffectiveD0PressureMode().mode;
+    const effectiveRhythm = this.getEffectiveRhythmProfile().profile;
     const compiled = compileAdvisoryCompass(this.state, {
       hasExplicitDirectorNote,
-      d0PressureMode: this.apiSettings.d0PressureMode,
+      d0PressureMode: effectivePressureMode,
       d0RespectClimaxBlank: this.apiSettings.d0RespectClimaxBlank,
       d0MaxPlotSparks: this.apiSettings.d0MaxPlotSparks,
-      rhythmProfile: this.apiSettings.rhythmProfile,
+      rhythmProfile: effectiveRhythm,
       latestUserInput: opts?.latestUserInput,
       narrativeProfile: this.getEffectiveNarrativeProfile().profile,
     });
@@ -1699,12 +1715,28 @@ export class NdeV5Orchestrator {
     this.state.micro.nextDecelerateLens = undefined;
     this.state.micro.nextNonEventAnchor = undefined;
     this.state.micro.nextDecelerateReason = undefined;
-    this.state.micro.nextD0Reason = "玩家手动退出降速留韵";
-    this.statusBanner = "已退出降速留韵，恢复常规台前路由";
+    this.state.micro.nextD0Reason = "玩家手动恢复自然节奏";
+    this.statusBanner = "已恢复自然节奏，解除本轮降速建议";
     this.persistState();
     this.syncBridgeToTavern(false);
     this.emit();
     return true;
+  }
+
+  private syncDirectiveFreezeState(): boolean {
+    if (hasUnappliedDirectiveChange(this.state)) {
+      return this.freezeStaleStageForNewDirective();
+    }
+    const micro = this.state.micro;
+    if (
+      micro.nextD0Action === "keep_blank" &&
+      isDirectiveFreezeBlankReason(micro.nextD0Reason)
+    ) {
+      micro.nextD0Action = "auto";
+      micro.nextD0Reason = "";
+      return true;
+    }
+    return false;
   }
 
   public addDirective(text: string): string {
@@ -1717,9 +1749,9 @@ export class NdeV5Orchestrator {
       enabled: true,
       createdAt: Date.now(),
     });
-    const frozeStage = this.freezeStaleStageForNewDirective();
+    const stageChanged = this.syncDirectiveFreezeState();
     this.persistState();
-    if (frozeStage) {
+    if (stageChanged) {
       this.syncBridgeToTavern(false);
     }
     this.emit();
@@ -1730,9 +1762,9 @@ export class NdeV5Orchestrator {
     const item = this.state.directives.find((d) => d.id === id);
     if (item) {
       item.enabled = !item.enabled;
-      const frozeStage = item.enabled ? this.freezeStaleStageForNewDirective() : false;
+      const stageChanged = this.syncDirectiveFreezeState();
       this.persistState();
-      if (frozeStage) {
+      if (stageChanged) {
         this.syncBridgeToTavern(false);
       }
       this.emit();
@@ -1745,9 +1777,9 @@ export class NdeV5Orchestrator {
     const item = this.state.directives.find((d) => d.id === id);
     if (!item || item.text === clean) return false;
     item.text = clean;
-    const frozeStage = item.enabled ? this.freezeStaleStageForNewDirective() : false;
+    const stageChanged = this.syncDirectiveFreezeState();
     this.persistState();
-    if (frozeStage) {
+    if (stageChanged) {
       this.syncBridgeToTavern(false);
     }
     if (!silent) this.emit();
@@ -1802,6 +1834,62 @@ export class NdeV5Orchestrator {
     return resolveEffectiveNarrativeProfile(this.state, this.apiSettings);
   }
 
+  public getEffectiveRhythmProfile(): { profile: RhythmProfile; isChatOverride: boolean } {
+    return resolveEffectiveRhythmProfile(this.state, this.apiSettings);
+  }
+
+  public getEffectiveD0PressureMode(): { mode: D0PressureMode; isChatOverride: boolean } {
+    return resolveEffectiveD0PressureMode(this.state, this.apiSettings);
+  }
+
+  public updateChatRhythmProfile(profile: RhythmProfile | null, silent = false): void {
+    this.ensureActiveChatSynced();
+    if (profile === null) {
+      this.state.rhythmProfileOverride = null;
+      if (!silent) {
+        this.statusBanner = `已恢复继承全局节奏偏好：${formatRhythmProfileSummary(this.getEffectiveRhythmProfile().profile)}`;
+      }
+    } else {
+      const clean = sanitizeRhythmProfile(profile);
+      this.state.rhythmProfileOverride = clean;
+      if (!silent) {
+        this.statusBanner = `已更新当前存档节奏偏好：${formatRhythmProfileSummary(clean)}`;
+      }
+    }
+    this.persistState();
+    this.syncBridgeToTavern(false);
+    if (!silent) this.emit();
+  }
+
+  public updateChatD0PressureMode(mode: D0PressureMode | null, silent = false): void {
+    this.ensureActiveChatSynced();
+    if (mode === null) {
+      this.state.d0PressureModeOverride = null;
+      if (!silent) {
+        this.statusBanner = "已恢复继承全局导演主动性设置";
+      }
+    } else {
+      const clean = sanitizeD0PressureMode(mode);
+      this.state.d0PressureModeOverride = clean;
+      if (!silent) {
+        this.statusBanner = "已更新当前存档导演主动性设置";
+      }
+    }
+    this.persistState();
+    this.syncBridgeToTavern(false);
+    if (!silent) this.emit();
+  }
+
+  public resetChatPacingOverrides(): void {
+    this.ensureActiveChatSynced();
+    this.state.rhythmProfileOverride = null;
+    this.state.d0PressureModeOverride = null;
+    this.statusBanner = "当前存档已恢复继承全局节奏与导演主动性默认";
+    this.persistState();
+    this.syncBridgeToTavern(false);
+    this.emit();
+  }
+
   /**
    * Updates per-chat L3 narrative tone & focus override (`null` clears override and falls back to global default).
    * Explicitly user-triggered, so `allowDarkPressure: true` is permitted here.
@@ -1835,7 +1923,9 @@ export class NdeV5Orchestrator {
 
   public removeDirective(id: string): void {
     this.state.directives = this.state.directives.filter((d) => d.id !== id);
+    this.syncDirectiveFreezeState();
     this.persistState();
+    this.syncBridgeToTavern(false);
     this.emit();
   }
 
@@ -1905,7 +1995,7 @@ export class NdeV5Orchestrator {
       Boolean(micro.nextD0PickId);
     const isDecelASuppressed = isDecelerateASuppressedByAssertive(
       this.state,
-      this.apiSettings.d0PressureMode
+      this.getEffectiveD0PressureMode().mode
     );
     const isActiveDecelerate = micro.nextD0Action === "decelerate" && !isDecelASuppressed;
     const isAutoFallback =
@@ -2223,6 +2313,21 @@ export class NdeV5Orchestrator {
     }
 
     const startBindingKey = this.state.chatBindingKey;
+    const directivesSigSnapshot = computeDirectivesSig(this.state.directives);
+    const isAutoDirectiveReplan = !manual && hasUnappliedDirectiveChange(this.state);
+    const directiveRetryKey = `${startBindingKey}::${directivesSigSnapshot}`;
+    if (manual) {
+      this.directiveAutoReplanFailures.delete(directiveRetryKey);
+    } else if (
+      isAutoDirectiveReplan &&
+      (this.directiveAutoReplanFailures.get(directiveRetryKey) || 0) >= 2
+    ) {
+      this.statusBanner =
+        "🛡️ 新钉板自动重编已连续两次未完成，已暂停自动重试（旧切口保持冻结，可点手动刷新重试）";
+      this.emit();
+      return false;
+    }
+
     const ctrl = this.createTaskController("brain");
     this.activeBrainFloor = Math.max(0, this.state.macro.lastBrainFloor || 0);
     let hCtx: Awaited<ReturnType<typeof this.harvestCurrentContext>>;
@@ -2233,7 +2338,6 @@ export class NdeV5Orchestrator {
     let baseAssistantSnap: AssistantTurnTimelineSnapshot | null = null;
     let earlyReturnEmit = false;
     const profile = this.apiSettings.brain;
-    const directivesSigSnapshot = computeDirectivesSig(this.state.directives);
 
     try {
       this.statusBanner =
@@ -2268,15 +2372,16 @@ export class NdeV5Orchestrator {
       const resolvedWakeReason =
         wakeReason || (manual ? "玩家手动唤醒总编剧重编" : "");
       const effectiveNarrative = this.getEffectiveNarrativeProfile().profile;
+      const effectiveRhythm = this.getEffectiveRhythmProfile().profile;
       ({ systemPrompt, userPrompt } =
         kind === "brain_init"
           ? buildBrainInitPrompt(hCtx, this.state, wakeReason, {
               narrativeProfile: effectiveNarrative,
-              rhythmProfile: this.apiSettings.rhythmProfile,
+              rhythmProfile: effectiveRhythm,
             })
           : buildBrainTickPrompt(hCtx, this.state, resolvedWakeReason, {
               narrativeProfile: effectiveNarrative,
-              rhythmProfile: this.apiSettings.rhythmProfile,
+              rhythmProfile: effectiveRhythm,
             }));
 
       res = await callLlmApi({
@@ -2401,6 +2506,12 @@ export class NdeV5Orchestrator {
             : res.rawText,
         thinkingPreview: res.thinking.slice(0, 1200),
       });
+      if (isAutoDirectiveReplan) {
+        this.directiveAutoReplanFailures.set(
+          directiveRetryKey,
+          (this.directiveAutoReplanFailures.get(directiveRetryKey) || 0) + 1
+        );
+      }
       this.persistState();
       this.emit();
       return false;
@@ -2418,6 +2529,7 @@ export class NdeV5Orchestrator {
     this.state.micro.mvuSnapshot = hCtx.mvuSnapshot;
     this.state.micro.externalMemorySources = hCtx.externalMemorySources || [];
     if (outcome.accepted) {
+      this.directiveAutoReplanFailures.delete(directiveRetryKey);
       if (hCtx.controllerRenderSig) {
         this.state.micro.lastControllerRenderSig = hCtx.controllerRenderSig;
         this.state.micro.lastControllerTitles = hCtx.controllerActiveTitles || [];
@@ -2427,6 +2539,11 @@ export class NdeV5Orchestrator {
         this.state,
         Math.max(0, hCtx.lastFloor),
         hCtx.latestAssistantTurn?.swipeId || 0
+      );
+    } else if (isAutoDirectiveReplan) {
+      this.directiveAutoReplanFailures.set(
+        directiveRetryKey,
+        (this.directiveAutoReplanFailures.get(directiveRetryKey) || 0) + 1
       );
     }
 
@@ -2697,10 +2814,10 @@ export class NdeV5Orchestrator {
       this.emit();
 
       ({ systemPrompt, userPrompt } = buildSyncPrompt(hCtx, promptState, {
-        d0PressureMode: this.apiSettings.d0PressureMode,
+        d0PressureMode: this.getEffectiveD0PressureMode().mode,
         d0RespectClimaxBlank: this.apiSettings.d0RespectClimaxBlank,
         d0MaxPlotSparks: this.apiSettings.d0MaxPlotSparks,
-        rhythmProfile: this.apiSettings.rhythmProfile,
+        rhythmProfile: this.getEffectiveRhythmProfile().profile,
         narrativeProfile: this.getEffectiveNarrativeProfile().profile,
         missedAssistantFloors,
       }));
@@ -2817,7 +2934,7 @@ export class NdeV5Orchestrator {
         latest.swipeId,
         this.apiSettings.brainCooldownTurns,
         {
-          d0PressureMode: this.apiSettings.d0PressureMode,
+          d0PressureMode: this.getEffectiveD0PressureMode().mode,
           d0RespectClimaxBlank: this.apiSettings.d0RespectClimaxBlank,
           d0MaxPlotSparks: this.apiSettings.d0MaxPlotSparks,
         }
@@ -2916,7 +3033,15 @@ export class NdeV5Orchestrator {
         this.state.micro.turnsSinceBrain += 1;
         this.state.micro.lastTurnCountedFloor = latest.floor;
       }
-      if (
+      if (hasUnappliedDirectiveChange(this.state)) {
+        this.state.micro.nextD0Action = "keep_blank";
+        this.state.micro.nextD0PickIds = [];
+        this.state.micro.nextD0PickId = "";
+        this.state.micro.nextD0Reason = "新钉板方向待重编，暂缓旧切口";
+        this.state.micro.nextDecelerateLens = undefined;
+        this.state.micro.nextNonEventAnchor = undefined;
+        this.state.micro.nextDecelerateReason = undefined;
+      } else if (
         isNewAssistantFloor ||
         this.state.micro.nextD0Action === "pick" ||
         this.state.micro.nextD0Action === "decelerate"
@@ -3085,8 +3210,57 @@ export class NdeV5Orchestrator {
         replacesDirectiveIndices?: number[];
         replacesDirectiveIds?: string[];
       }> = [];
+      const l3Suggestions: Array<{
+        kind: "tone" | "focus";
+        id: NarrativeToneId | NarrativeFocusId;
+        label: string;
+        applied?: boolean;
+      }> = [];
+      const currentEffNarrative = this.getEffectiveNarrativeProfile().profile;
+      const validToneIds = new Set<string>([
+        "light_humor",
+        "slow_healing",
+        "grounded_deep",
+        "dark_pressure",
+      ]);
+      const validFocusIds = new Set<string>([
+        "intimacy",
+        "social_depth",
+        "scheme_tactics",
+        "mystery_loop",
+      ]);
       const bodyLines: string[] = [];
       for (const line of res.cleanText.split("\n")) {
+        const l3m = line.match(/^\s*\[SUGGEST_L3\]\s*([a-z_]+)/i);
+        if (l3m && l3m[1]) {
+          const rawId = l3m[1].trim().toLowerCase();
+          if (
+            validToneIds.has(rawId) &&
+            currentEffNarrative.tone !== rawId &&
+            !l3Suggestions.some((s) => s.id === rawId) &&
+            l3Suggestions.length < 2
+          ) {
+            const toneId = rawId as Exclude<NarrativeToneId, "auto">;
+            l3Suggestions.push({
+              kind: "tone",
+              id: toneId,
+              label: `基调 · ${NARRATIVE_TONE_LABELS[toneId]}`,
+            });
+          } else if (
+            validFocusIds.has(rawId) &&
+            !currentEffNarrative.focuses.includes(rawId as NarrativeFocusId) &&
+            !l3Suggestions.some((s) => s.id === rawId) &&
+            l3Suggestions.length < 2
+          ) {
+            const focusId = rawId as NarrativeFocusId;
+            l3Suggestions.push({
+              kind: "focus",
+              id: focusId,
+              label: `重点加强 · ${NARRATIVE_FOCUS_LABELS[focusId]}`,
+            });
+          }
+          continue;
+        }
         const m = line.match(/^\s*\[PROPOSAL\]\s*(.+)$/i);
         if (m && m[1]) {
           let rawProp = m[1].trim();
@@ -3139,6 +3313,7 @@ export class NdeV5Orchestrator {
         content: bodyLines.join("\n").trim() || res.cleanText,
         thinking: res.thinking,
         proposals,
+        ...(l3Suggestions.length > 0 ? { l3Suggestions } : {}),
         timestamp: Date.now(),
       });
       if (this.state.writersRoom.length > SLOT_CAPS.MAX_WRITERS_MESSAGES) {
@@ -3244,9 +3419,13 @@ export class NdeV5Orchestrator {
       }
       prop.disabledDirectiveIds = undefined;
 
+      const stageChanged = this.syncDirectiveFreezeState();
       const restoreSuffix = restoredCount > 0 ? `（并已恢复 ${restoredCount} 条原规则）` : "";
       this.statusBanner = `↩️ 已取消采纳${restoreSuffix}：${cleanDirectiveText.slice(0, 24)}`;
       this.persistState();
+      if (stageChanged) {
+        this.syncBridgeToTavern(false);
+      }
       this.emit();
       return;
     }
@@ -3289,6 +3468,37 @@ export class NdeV5Orchestrator {
     this.statusBanner = `✅ 已采纳到玩家钉板${replaceSuffix}：${cleanDirectiveText.slice(0, 24)}`;
     this.persistState();
     this.emit();
+  }
+
+  /**
+   * 1-click apply for an on-demand Writers' Room L3 suggestion (current chat override only).
+   */
+  public applyWritersRoomL3Suggestion(
+    msgId: string,
+    kind: "tone" | "focus",
+    id: NarrativeToneId | NarrativeFocusId
+  ): boolean {
+    this.ensureActiveChatSynced();
+    const msg = this.state.writersRoom.find((m) => m.id === msgId);
+    const sug = msg?.l3Suggestions?.find((s) => s.kind === kind && s.id === id);
+    if (!sug) return false;
+    const cur = this.getEffectiveNarrativeProfile().profile;
+    const nextProfile: NarrativeProfile =
+      kind === "tone"
+        ? { ...cur, tone: id as NarrativeToneId }
+        : {
+            ...cur,
+            focuses: cur.focuses.includes(id as NarrativeFocusId)
+              ? cur.focuses
+              : [...cur.focuses, id as NarrativeFocusId],
+          };
+    sug.applied = true;
+    this.updateChatNarrativeProfile(nextProfile, false, true);
+    this.statusBanner = `✅ 已为当前存档启用 ${sug.label}`;
+    this.persistState();
+    this.syncBridgeToTavern(false);
+    this.emit();
+    return true;
   }
 
   public async replanFromWritersRoom(): Promise<boolean> {

@@ -26,26 +26,27 @@ const TIDAL_LABELS: Record<TidalPhase, string> = {
 
 const DECELERATE_LENS_PRINCIPLES: Record<DecelerateLens, string> = {
   air_aftermath:
-    `🧭【使用原则】本轮为「降速留韵 · 空气与余波」轨道（幕后便签与符号勿在正文回显）：已明确授权本轮【不必推进新剧情、不必制造外部变故或转场】；放心把篇幅留在眼前的余温、沉默质感、呼吸停顿与生活肌理上，让情绪与当下处境自然沉淀。`,
+    `🧭【条件性降速留韵建议 · 留白与余波】（幕后便签与符号勿在正文回显）：仅在玩家本轮未主动推进剧情或切换场景时适用——此时可放心【不必制造新事件或外部变故】，把篇幅自然留在眼前的余温、沉默质感、呼吸停顿与生活肌理上，推进到情绪落点或留给对方接球的瞬间即可自然收笔。`,
   inward_trace:
-    `🧭【使用原则】本轮为「降速留韵 · 内在反刍与旧痕」轨道（幕后便签与符号勿在正文回显）：已明确授权本轮【不必推进新事件或外部变故】；可将镜头贴近人物微妙的情绪褶皱、未出口的顾虑或旧日细节的自然余响，稳稳写出表里分寸。`,
+    `🧭【条件性降速留韵建议 · 人物留韵与旧痕】（幕后便签与符号勿在正文回显）：仅在玩家本轮未主动打破当前节奏时适用——此时【不必急于引入新事件或外部变故】，可将镜头贴近人物微妙的情绪褶皱、未出口的顾虑或旧日细节的自然余响，稳稳写出表里分寸并留足接球空间。`,
   tabletop_profile:
-    `🧭【使用原则】本轮为「降速留韵 · 桌面临场与侧写」轨道（幕后便签与符号勿在正文回显）：已明确授权本轮【不必急于拉爆主事件】；可专注写实手头的盘点、准备动作、站位筹码或对手/环境侧写，把下一步的实感铺垫做厚。`,
+    `🧭【条件性降速留韵建议 · 临场铺垫与侧写】（幕后便签与符号勿在正文回显）：仅在玩家本轮未主动强推主事件时适用——此时【不必急于拉爆大冲突】，可专注写实手头的盘点、准备动作、站位筹码或对手/环境侧写，把下一步的实感做厚后自然收笔。`,
 };
 
-const HIGH_CONFIDENCE_STRONG_ACTION_RE =
-  /(?:拔出(?:武器|长剑|长刀|佩刀|佩剑|短刀|刀|剑|枪|匕首)|抽出(?:武器|长剑|长刀|佩刀|佩剑|匕首|短刀)|举枪|拔刀|拔剑|亮出武器|扣动扳机|挥刀|出剑|一拳砸|踹开门|踹开大门|掀翻(?:桌子|茶几)|掀桌|直接开打|动手开打|开枪射击|一刀刺向|扑上去打|摔门而出|头也不回地离开|立刻出发前往|连夜撤离|快进到(?:第二天|次日|几天后|一周后|下个场景)|直接跳到(?:第二天|次日|下个场景)|立刻推进主线|直接推进剧情|别慢了直接|现在就摊牌)/;
+const EXPLICIT_OOC_PACING_OVERRIDE_RE =
+  /(?:[\[【(（]\s*(?:(?:OOC|ooc|系统|导演|指令)\s*[:：]?\s*)?(?:直接推进|立刻推进|跳过留白|退出降速|快进(?:到[^\n\]】)）]{0,20})?|跳过日常|直接跳到[^\n\]】)）]{0,20}|加速推进|现在就摊牌)(?:[^\n\]】)）]{0,28})?\s*[\]】)）])/;
 
 /**
- * Tier-2 precision-first detector for unmistakable strong actions, hard scene jumps,
- * or explicit OOC pacing overrides in natural-language user input.
- * Used at GENERATION_STARTED to pre-downgrade a pre-compiled `decelerate` brake without
- * false-triggering on normal conversation, warmth, or mild hesitation.
+ * Deterministic explicit-command detector for unambiguous bracketed OOC pacing overrides
+ * (e.g. `[直接推进]`, `(OOC: 跳过留白)`, `【快进到第二天】`).
+ * Intentionally NEVER guesses from in-character narrative prose (such as "我没有拔剑" or
+ * dialogue "别拔剑") so negation and dialogue are never misclassified; natural-language
+ * intent is evaluated in context by the prose model under the conditional decelerate rule.
  */
 export function detectHighConfidenceStrongAction(userInput: string | undefined | null): boolean {
   const clean = String(userInput || "").trim();
   if (!clean) return false;
-  return HIGH_CONFIDENCE_STRONG_ACTION_RE.test(clean);
+  return EXPLICIT_OOC_PACING_OVERRIDE_RE.test(clean);
 }
 
 function formatRhythmD0Line(profile: RhythmProfile | null | undefined): string {
@@ -310,7 +311,7 @@ export function compileAdvisoryCompass(
     const headerLines: string[] = [
       `<director_guidance version="5.0" mode="decelerate">`,
       DECELERATE_LENS_PRINCIPLES[rawDecelLens],
-      `【⚡ 玩家抢占最高优先】若玩家本轮输入已主动抛出明确大动作、直接发难、硬切场景或显式指令，本条降速建议立即自动失效，100% 顺着玩家的推进节奏回应。`,
+      `【⚡ 玩家抢占最高优先】本降速建议仅为条件性参考而非强制命令：一旦玩家本轮输入已有明确大动作、直接发难、硬切场景或推进诉求，请自动忽略本条降速建议，100% 顺着玩家的推进节奏自然回应。`,
     ];
     if (rhythmLine) {
       headerLines.push(rhythmLine);
@@ -422,14 +423,28 @@ export function compileAdvisoryCompass(
         ? [state.micro.nextD0PickId]
         : [];
 
+  const isManualPick =
+    state.micro.nextD0Action === "pick" &&
+    Boolean(state.micro.nextD0Reason?.includes("手动"));
+  const hasExplicitPlotCap = options.d0MaxPlotSparks !== undefined;
+  const maxPlotCap = sanitizeD0MaxPlotSparks(options.d0MaxPlotSparks);
+
   let selectedCards: SparkItem[] = [];
+  const trimmedAutoPickIds = new Set<string>();
   if (!isKeepBlank) {
     if (explicitPickIds.length > 0) {
+      let autoPlotCount = 0;
       for (const pid of explicitPickIds) {
         const found = candidates.find((s) => s.id === pid);
-        if (found && !selectedCards.includes(found)) {
-          selectedCards.push(found);
+        if (!found || selectedCards.includes(found)) continue;
+        if (hasExplicitPlotCap && !isManualPick && found.sourceType !== "trace") {
+          if (autoPlotCount >= maxPlotCap) {
+            trimmedAutoPickIds.add(pid);
+            continue;
+          }
+          autoPlotCount += 1;
         }
+        selectedCards.push(found);
       }
     } else if (
       (state.micro.turnsSinceBrain || 0) === 0 ||
@@ -459,8 +474,7 @@ export function compileAdvisoryCompass(
     ...(stagedTraceId ? [stagedTraceId] : []),
   ];
   const hasStageCues = selectedSparks.length > 0 || willRenderClock || Boolean(stagedTraceId);
-  const allowMultiSparkBeat =
-    sanitizeD0MaxPlotSparks(options.d0MaxPlotSparks) >= 2 || selectedSparks.length >= 2;
+  const allowMultiSparkBeat = maxPlotCap >= 2 || selectedSparks.length >= 2;
   const multiBeatClause =
     selectedSparks.length >= 2
       ? "（多切口仅限同节拍顺势串联，严禁替玩家越过中途决策节点）"
@@ -478,19 +492,19 @@ export function compileAdvisoryCompass(
   if (hasStageCues) {
     if (protocolPressure === "assertive") {
       lines.push(
-        `🧭【使用原则】以下为幕后导演拍板的当轮核心切口推进（幕后便签与符号勿在正文回显）：仅增强世界运转与 NPC 主动性，严禁替玩家做决定、代写台词或剥夺操控权；除非玩家本轮直接反向掀桌或给出显式指令，请围绕下方核心切口在本轮正文实质落地推进或让 NPC 主动出招破局，确保本轮产生清晰可见的局势、情绪或关系进展${multiBeatClause}。`
+        `🧭【使用原则】以下为幕后导演拍板的当轮核心切口推进（幕后便签与符号勿在正文回显，切忌照搬原文或生硬转场）：仅增强世界运转与 NPC 主动性，严禁替玩家做决定、代写台词或剥夺操控权，严禁一口气演完结局；除非玩家本轮直接反向掀桌或给出显式指令，请围绕下方核心切口在本轮正文自然化用、实质推进一拍并在交还给玩家的接球处收笔${multiBeatClause}。`
       );
     } else if (protocolPressure === "guided") {
       lines.push(
-        `🧭【使用原则】以下为幕后场记提供的当轮推进风向（幕后便签与符号勿在正文回显）：玩家意图与显式指令最高优先，绝不替玩家做决定或代写台词；只要不与玩家本轮明确走向冲突，请优先将下方推荐切口自然编织进本轮正文，借世界或 NPC 的合理动作推进至少一拍实质变化（若玩家本轮正转向亲密温存、深度交心或自选日常，可放轻力度顺势承接或跳过冲突类外事）${multiBeatClause}。`
+        `🧭【使用原则】以下为幕后场记提供的当轮推进风向（幕后便签与符号勿在正文回显，切忌照搬原文或生硬转场）：玩家意图与显式指令最高优先，绝不替玩家做决定或代写台词；只要不与玩家本轮明确走向冲突，请将下方推荐切口自然化用进本轮正文，推进一拍实质变化后在合适接球处收笔（若玩家本轮正转向亲密温存、深度交心或自选日常，可放轻力度留白或跳过冲突类外事）${multiBeatClause}。`
       );
     } else if (allowMultiSparkBeat) {
       lines.push(
-        `🧭【使用原则】以下为幕后场记提供的当轮行文风向参考（幕后便签与符号勿在正文回显）：玩家意图绝对优先；若玩家本轮输入正转向亲密互动、独处交心或自选日常，请直接跳过任何会打断气氛的外部事件或转场切口，100% 顺着玩家演；若下方多张切口同属眼前同一拍交互，可顺势自然串联共融，但绝不替玩家越过中途决策节点（不契合或正处高潮兴头时，少用或0条采用完全正常）。`
+        `🧭【使用原则】以下为幕后场记提供的低侵入行文参考（幕后便签与符号勿在正文回显，切忌照搬原文、生硬转场或提前点破未落地悬念）：玩家意图与情感流向绝对优先，允许场景自然留白停顿，不必每轮硬造冲突；若玩家本轮输入正转向亲密互动、独处交心或自选日常，请直接跳过任何会打断气氛的外部事件或转场切口，100% 顺着玩家演；若下方多张切口同属眼前同一拍交互，可顺势自然串联共融并演至接球处收笔（不契合时少用或 0 条采用完全正常）。`
       );
     } else {
       lines.push(
-        `🧭【使用原则】以下为幕后场记提供的当轮行文风向参考（幕后便签与符号勿在正文回显）：玩家意图绝对优先；若玩家本轮输入正转向亲密互动、独处交心或自选日常，请直接跳过任何会打断气氛的外部事件或转场切口，100% 顺着玩家演；仅当下方切口本身就是贴合当下互动的情绪细节、表里分寸或自然延续时，单轮最多择一轻融（不契合或正处高潮兴头时，0条采用完全正常）。`
+        `🧭【使用原则】以下为幕后场记提供的低侵入行文参考（幕后便签与符号勿在正文回显，切忌照搬原文、生硬转场或提前点破未落地悬念）：玩家意图与情感流向绝对优先，允许场景自然留白停顿，不必每轮硬造冲突；若玩家本轮输入正转向亲密互动、独处交心或自选日常，请直接跳过任何会打断气氛的外部事件或转场切口，100% 顺着玩家演；仅当下方切口贴合当下互动时自然化用一处并在接球处收笔（不契合或正处高潮兴头时，0 条采用完全正常）。`
       );
     }
   } else if (isKeepBlank) {
@@ -654,11 +668,19 @@ export function compileAdvisoryCompass(
   }
 
   if (!isKeepBlank && explicitPickIds.length > 0) {
+    if (trimmedAutoPickIds.size > 0) {
+      suppressionReasons.push(
+        `capped_by_max_plot_sparks:${Array.from(trimmedAutoPickIds).join(",")}`
+      );
+    }
     const traceSuppressedIds = new Set(
       options.hasExplicitDirectorNote && !stagedTraceId ? selectedTraces.map((t) => t.id) : []
     );
     const unavailablePlanned = explicitPickIds.filter(
-      (pid) => !selectedSparkIds.includes(pid) && !traceSuppressedIds.has(pid)
+      (pid) =>
+        !selectedSparkIds.includes(pid) &&
+        !traceSuppressedIds.has(pid) &&
+        !trimmedAutoPickIds.has(pid)
     );
     if (unavailablePlanned.length > 0) {
       suppressionReasons.push(`planned_ids_unavailable:${unavailablePlanned.join(",")}`);

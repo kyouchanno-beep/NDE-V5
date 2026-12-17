@@ -10,18 +10,22 @@ import {
   createDefaultApiSettings,
   createDefaultRhythmProfile,
   createDefaultState,
+  DECELERATE_LENS_PLAY_LABELS,
   deriveChatSessionId,
   enforceSlotCaps,
   evaluateBrainWakeup,
   formatNarrativeProfileSummary,
   formatRhythmProfileSummary,
+  hasUnappliedDirectiveChange,
   incrementShownSparks,
   mergeBrainPayload,
   normalizeVolumeTitle,
   reconcileLoadedChatState,
   recordApiUsage,
   recordRejectedDraft,
+  resolveEffectiveD0PressureMode,
   resolveEffectiveNarrativeProfile,
+  resolveEffectiveRhythmProfile,
   rollbackToFloor,
   sanitizeD0MaxPlotSparks,
   sanitizeNarrativeProfile,
@@ -17028,7 +17032,8 @@ test("98. V5.3.0 Step 2: emotion/plot decoupling, three-track decelerate + 3-tie
   assert.equal(decelACompass.effectivePressure, "subtle");
   assert.deepEqual(decelACompass.selectedSparkIds, []);
   assert.ok(decelACompass.d0HeaderText?.includes('mode="decelerate"'));
-  assert.ok(decelACompass.d0HeaderText?.includes("不必推进新剧情"));
+  assert.ok(decelACompass.d0HeaderText?.includes("不必制造新事件或外部变故"));
+  assert.ok(decelACompass.d0HeaderText?.includes("仅在玩家本轮未主动推进剧情或切换场景时适用"));
   assert.ok(
     decelACompass.d0HeaderText?.includes("玩家抢占最高优先"),
     "Tier-3 preemption clause must be welded inside d0HeaderText (should_scan: false)"
@@ -17060,12 +17065,16 @@ test("98. V5.3.0 Step 2: emotion/plot decoupling, three-track decelerate + 3-tie
   const decelBCompass = compileAdvisoryCompass(decelBState);
   assert.equal(decelBCompass.stageMode, "decelerate_b");
   assert.equal(decelBCompass.d0CuesText, "", "When no anchor is needed, d0CuesText must stay empty");
-  assert.ok(decelBCompass.d0HeaderText?.includes("内在反刍与旧痕"));
+  assert.ok(decelBCompass.d0HeaderText?.includes("人物留韵与旧痕"));
 
-  // 2e) Tier-1 preemption (explicit director note) & Tier-2 preemption (strong action / scene jump)
+  // 2e) Tier-1 preemption (explicit director note) & Tier-2 preemption (explicit bracketed OOC command ONLY — never broad prose regex!)
   assert.equal(detectHighConfidenceStrongAction("我轻轻握住他的手，问他今天累不累"), false);
-  assert.equal(detectHighConfidenceStrongAction("我直接拔出长剑冲了出去"), true);
-  assert.equal(detectHighConfidenceStrongAction("我摔门而出，快进到第二天清晨"), true);
+  assert.equal(detectHighConfidenceStrongAction("我没有拔剑，只是握住了她的手。"), false);
+  assert.equal(detectHighConfidenceStrongAction("“别拔剑。”我轻声说。"), false);
+  assert.equal(detectHighConfidenceStrongAction("我直接拔出长剑冲了出去"), false, "In-character narrative prose must be handled by the prose model under conditional @D0, never regex-guessed");
+  assert.equal(detectHighConfidenceStrongAction("[直接推进] 别停顿了"), true);
+  assert.equal(detectHighConfidenceStrongAction("(OOC: 跳过留白，直接快进到第二天)"), true);
+  assert.equal(detectHighConfidenceStrongAction("【快进到第二天清晨】"), true);
 
   const tier1Preempt = compileAdvisoryCompass(decelApplied, { hasExplicitDirectorNote: true });
   assert.equal(tier1Preempt.stageMode, "decelerate_preempted");
@@ -17073,16 +17082,16 @@ test("98. V5.3.0 Step 2: emotion/plot decoupling, three-track decelerate + 3-tie
   assert.ok(!tier1Preempt.d0Text.includes('mode="decelerate"'));
 
   const tier2Preempt = compileAdvisoryCompass(decelApplied, {
-    latestUserInput: "我一拳砸在桌上，拔刀指向门外黑影",
+    latestUserInput: "[直接推进] 门外传来异响，立刻展开交锋",
   });
   assert.equal(tier2Preempt.stageMode, "decelerate_preempted");
   assert.ok(tier2Preempt.suppressionReasons.includes("decelerate_preempted_by_strong_action"));
   assert.ok(!tier2Preempt.d0Text.includes('mode="decelerate"'));
 
   const calmNoPreempt = compileAdvisoryCompass(decelApplied, {
-    latestUserInput: "我慢慢靠在窗边听雨，轻声问她手还冷不冷",
+    latestUserInput: "我没有拔剑，只是慢慢靠在窗边听雨",
   });
-  assert.equal(calmNoPreempt.stageMode, "decelerate_a", "Normal gentle dialogue must NOT preempt decelerate");
+  assert.equal(calmNoPreempt.stageMode, "decelerate_a", "In-character prose including negation must NOT false-trigger Tier-2 regex preemption");
 
   // 2f) Manual `assertive` lock arbitration: suppresses decelerate_a (air/aftermath) but preserves decelerate_c (tabletop/tactical)
   const assertiveOnA = compileAdvisoryCompass(decelApplied, { d0PressureMode: "assertive" });
@@ -17146,15 +17155,32 @@ test("98. V5.3.0 Step 2: emotion/plot decoupling, three-track decelerate + 3-tie
   );
   assert.deepEqual(pickAll3.state.micro.nextD0PickIds, ["SP_1", "SP_2", "SP_3", traceId]);
 
-  // Subtle header wording fix: BOTH when d0MaxPlotSparks>=2 AND when manual multi-pick yields 2 sparks under cap=1!
-  const manualTwoPickCompass = compileAdvisoryCompass(pick3Result.state, {
+  // Live d0MaxPlotSparks cap trims AUTO Sync picks when lowered, while respecting explicit MANUAL multi-picks!
+  const autoCappedCompass = compileAdvisoryCompass(pick3Result.state, {
+    d0PressureMode: "subtle",
+    d0MaxPlotSparks: 1,
+  });
+  assert.deepEqual(
+    autoCappedCompass.selectedSparkIds,
+    ["SP_1", traceId],
+    "Lowering d0MaxPlotSparks to 1 must immediately trim auto Sync plot picks to 1 (+trace)"
+  );
+  assert.ok(
+    autoCappedCompass.suppressionReasons.some((r) => r.startsWith("capped_by_max_plot_sparks:")),
+    "Auto plot spark trimming must be audited in suppressionReasons"
+  );
+
+  // Subtle header wording fix: explicit manual multi-pick (2 plot + 1 trace) is NEVER truncated by auto cap=1
+  const manualPickState = structuredClone(pick3Result.state);
+  manualPickState.micro.nextD0Reason = "玩家手动点选 3 张切口";
+  const manualTwoPickCompass = compileAdvisoryCompass(manualPickState, {
     d0PressureMode: "subtle",
     d0MaxPlotSparks: 1,
   });
   assert.equal(manualTwoPickCompass.selectedSparkIds.length, 3);
   assert.ok(
     !manualTwoPickCompass.d0Text.includes("单轮最多择一轻融"),
-    "When 2 plot sparks are staged (even manually under subtle cap=1), header must NOT contradict with 单轮最多择一轻融"
+    "When 2 plot sparks are staged manually under subtle cap=1, header must NOT contradict with 单轮最多择一轻融"
   );
   assert.ok(manualTwoPickCompass.d0Text.includes("可顺势自然串联共融"));
 
@@ -17190,9 +17216,9 @@ test("98. V5.3.0 Step 2: emotion/plot decoupling, three-track decelerate + 3-tie
   assert.ok(syncPromptCap2.systemPrompt.includes("decelerate_lens"));
   assert.ok(syncPromptCap2.systemPrompt.includes("tension_mood"));
 
-  // === 4) Three-Dimension Rhythm Preferences (Zero Overhead on Default, Full Propagation When Custom) ===
+  // === 4) Three-Dimension Rhythm Preferences (True Adaptive Default, Full Propagation When Custom) ===
   const defaultRhythm = createDefaultRhythmProfile();
-  assert.equal(formatRhythmProfileSummary(defaultRhythm), "默认均衡");
+  assert.ok(formatRhythmProfileSummary(defaultRhythm).includes("自适应"));
   assert.equal(sanitizeD0MaxPlotSparks(99), 1);
   assert.equal(sanitizeD0MaxPlotSparks(2), 2);
   assert.equal(sanitizeD0MaxPlotSparks(3), 3);
@@ -17202,7 +17228,7 @@ test("98. V5.3.0 Step 2: emotion/plot decoupling, three-track decelerate + 3-tie
   });
   assert.ok(
     !defaultBrainTick.userPrompt.includes("玩家三维度节奏偏好"),
-    "Default balanced rhythm profile must add zero extra tokens to Brain prompt"
+    "Default adaptive rhythm profile must add zero extra tokens to Brain prompt"
   );
 
   const customRhythm = {
@@ -17227,7 +17253,7 @@ test("98. V5.3.0 Step 2: emotion/plot decoupling, three-track decelerate + 3-tie
   const customSyncPrompt = buildSyncPrompt(syncHarvestStub, baseBox, {
     rhythmProfile: customRhythm,
   });
-  assert.ok(customSyncPrompt.userPrompt.includes("长篇慢热 · 场景细品 · 单轮留白接球"));
+  assert.ok(customSyncPrompt.userPrompt.includes("长篇慢热 · 场景细品 · 单轮多留白"));
 
   const customD0 = compileAdvisoryCompass(baseBox, { rhythmProfile: customRhythm });
   assert.ok(customD0.d0HeaderText?.includes("⏱️【节奏偏好】"));
@@ -17241,14 +17267,14 @@ test("98. V5.3.0 Step 2: emotion/plot decoupling, three-track decelerate + 3-tie
     charName: "苏晚",
   });
   assert.ok(diagCustom.includes("单轮主切口上限=`2张`"));
-  assert.ok(diagCustom.includes("长篇慢热 · 场景细品 · 单轮留白接球"));
+  assert.ok(diagCustom.includes("长篇慢热 · 场景细品 · 单轮多留白"));
   assert.ok(diagCustom.includes("空气余波(A轨)"));
 
-  // === 5) End-to-End Orchestrator GENERATION_STARTED Tier-2 Preemption & Live Recompile on Settings Change ===
+  // === 5) End-to-End Orchestrator GENERATION_STARTED Tier-2 Explicit OOC Preemption & Live Recompile on Settings Change ===
   const evMap = new Map<string, Array<(...args: any[]) => any>>();
   const chatLog: any[] = [
     { is_user: false, mes: "开场白", swipe_id: 0 },
-    { is_user: true, mes: "我直接拔出长剑冲向窗外黑影！", swipe_id: 0 },
+    { is_user: true, mes: "[直接推进] 别停顿了，直接切入门外黑影！", swipe_id: 0 },
   ];
   const chatMeta: Record<string, any> = {};
   const orch = new NdeV5Orchestrator({
@@ -17412,9 +17438,10 @@ test("99. V5.3.0 Step 3: Directive Freeze of Stale Sparks, Manual Decelerate Exi
   const uiSrc = readFileSync(new URL("./ui.ts", import.meta.url), "utf8");
   assert.ok(uiSrc.includes('data-act="clear-decelerate"'));
   assert.ok(uiSrc.includes('data-act="copy-companion-style"'));
-  assert.ok(uiSrc.includes("本轮降速留韵"));
+  assert.ok(uiSrc.includes("本轮放慢节奏"));
+  assert.ok(uiSrc.includes("恢复自然节奏"));
   assert.ok(uiSrc.includes("新钉板待重编 · 已暂缓旧切口"));
-  assert.ok(uiSrc.includes("强势档已压制 A 轨降速 · 自动续推切口"));
+  assert.ok(uiSrc.includes("强势推进已覆盖留白建议 · 自动续推切口"));
   assert.ok(uiSrc.includes("clearTimeout(this.companionCopyTimer)"));
 
   // 5) evaluateBrainWakeup must NEVER misclassify directive_freeze_blank as climax_blank
@@ -17467,6 +17494,327 @@ test("99. V5.3.0 Step 3: Directive Freeze of Stale Sparks, Manual Decelerate Exi
   const orchSrc = readFileSync(new URL("./orchestrator.ts", import.meta.url), "utf8");
   assert.ok(orchSrc.includes('this.state.micro.nextD0Action === "decelerate"'));
   assert.ok(orchSrc.includes("this.state.micro.nextDecelerateReason = undefined;"));
+
+  orch.destroy();
+});
+
+test("100. V5.3.0 Usability Convergence & P1/P2 Hardening: Directive Auto-Replan Anti-Resurrection, Retry Cap, Per-Chat Overrides, Adaptive Defaults & 1-Click L3 Apply", async () => {
+  // 1) Directive freeze persists across Sync, pierces cooldown automatically, and NEVER resurrects old sparks on NO-OP / omitted sparks / mid-flight edit
+  let st = createDefaultState("v530_p1_dir_replan::1");
+  st = mergeBrainPayload(
+    st,
+    {
+      onstage_direction: "雨夜官差逼近茶庄",
+      arc_wave: { nonSpoilerGuard: "表面平静克制" },
+      sparks: [
+        { id: "SP_OLD_A", onstage_spark: "门外官差重重拍门", trigger_hint: "安静时" },
+        { id: "SP_OLD_B", onstage_spark: "账房小厮慌张递进公文", trigger_hint: "闲聊时" },
+      ],
+    },
+    4,
+    true
+  ).state;
+  st.macro.appliedDirectivesSig = computeDirectivesSig(st.directives);
+  assert.equal(hasUnappliedDirectiveChange(st), false);
+
+  // Player adds a directive -> unapplied signature mismatch
+  st.directives.push({
+    id: "DIR_NO_GUARD",
+    text: "别让官差来打扰，先安安静静吃饭",
+    enabled: true,
+    createdAt: Date.now(),
+  });
+  st.micro.nextD0Action = "keep_blank";
+  st.micro.nextD0Reason = "新钉板方向待重编，暂缓旧切口";
+  assert.equal(hasUnappliedDirectiveChange(st), true);
+
+  // 1a) applySyncResult MUST keep directive freeze intact (cannot unfreeze & pick SP_OLD_A)
+  const syncAfterDir = applySyncResult(
+    st,
+    {
+      consumed_spark_ids: [],
+      intensity: "calm",
+      fact_line: "两人坐下喝茶",
+      next_stage_mode: "play_picks",
+      d0_pick_ids: ["SP_OLD_A"],
+    },
+    6,
+    0,
+    5
+  ).state;
+  assert.equal(syncAfterDir.micro.nextD0Action, "keep_blank", "Sync must preserve directive freeze while directive change is unapplied");
+  assert.deepEqual(syncAfterDir.micro.nextD0PickIds, []);
+  assert.ok(syncAfterDir.micro.nextD0Reason?.includes("新钉板"));
+
+  // 1b) evaluateBrainWakeup MUST pierce cooldown in auto mode, and respect manual mode
+  const autoWake = evaluateBrainWakeup(
+    syncAfterDir,
+    { ...createDefaultApiSettings(), brainTriggerMode: "auto", brainCooldownTurns: 8 },
+    6,
+    false
+  );
+  assert.equal(autoWake.shouldWake, true, "Unapplied directive change must automatically pierce cooldown");
+  assert.ok(autoWake.reason.includes("钉板"));
+
+  const manualWake = evaluateBrainWakeup(
+    syncAfterDir,
+    { ...createDefaultApiSettings(), brainTriggerMode: "manual", brainCooldownTurns: 8 },
+    6,
+    false
+  );
+  assert.equal(manualWake.shouldWake, false, "Manual trigger mode must still respect user choice");
+
+  // 1c) Brain returns NO-OP -> MUST NOT advance appliedDirectivesSig or resurrect SP_OLD_A!
+  const sigBeforeBrain = computeDirectivesSig(syncAfterDir.directives);
+  const afterNoop = mergeBrainPayload(
+    syncAfterDir,
+    { noop: true, pacing_note: "当前自然发展即可" },
+    6,
+    false,
+    sigBeforeBrain
+  );
+  assert.equal(afterNoop.accepted, false, "NO-OP during unapplied directive replan must be rejected");
+  assert.equal(hasUnappliedDirectiveChange(afterNoop.state), true, "NO-OP must NOT confirm directive change as applied");
+  assert.equal(afterNoop.state.micro.nextD0Action, "keep_blank", "NO-OP must keep conflicting old sparks frozen");
+  const noopCompass = compileAdvisoryCompass(afterNoop.state);
+  assert.deepEqual(noopCompass.selectedSparkIds, [], "Old sparks must stay frozen after NO-OP");
+
+  // 1d) Brain only updates onstage_direction and omits sparks -> MUST NOT confirm or resurrect SP_OLD_A!
+  const afterOmitSparks = mergeBrainPayload(
+    syncAfterDir,
+    { onstage_direction: "灯下安静用晚膳，暂不提外事" },
+    6,
+    false,
+    sigBeforeBrain
+  );
+  assert.equal(hasUnappliedDirectiveChange(afterOmitSparks.state), true, "Omitting sparks while old sparks remain must NOT confirm directive replan");
+  assert.equal(afterOmitSparks.state.micro.nextD0Action, "keep_blank");
+  assert.deepEqual(compileAdvisoryCompass(afterOmitSparks.state).selectedSparkIds, []);
+
+  // 1e) Mid-flight directive edit during Brain call -> MUST NOT confirm newer directive signature!
+  const editedMidFlight = structuredClone(syncAfterDir);
+  editedMidFlight.directives.push({
+    id: "DIR_EXTRA",
+    text: "顺便聊起童年旧事",
+    enabled: true,
+    createdAt: Date.now() + 10,
+  });
+  const afterMidFlight = mergeBrainPayload(
+    editedMidFlight,
+    {
+      onstage_direction: "灯下安静用晚膳",
+      sparks: [{ id: "SP_NEW_1", onstage_spark: "她夹了一筷子青菜放到你碗里", trigger_hint: "用膳时" }],
+    },
+    6,
+    false,
+    sigBeforeBrain
+  );
+  assert.equal(hasUnappliedDirectiveChange(afterMidFlight.state), true, "Stale request must not mark mid-flight directive edit as applied");
+  assert.equal(afterMidFlight.state.micro.nextD0Action, "keep_blank");
+
+  // 1f) Explicit empty sparks via Brain prose ("- 暂无新切口") MUST parse to sparks: [] and confirm replan cleanly!
+  const explicitEmptyParsed = parseBrainProseOutput(
+    "===【导演便签】===\n按新钉板清空旧冲突切口。\n\n===【后台底牌与后手】===\n暂无外线介入。\n\n===【当期台前风向与引子】===\n场域气压：灯下静静吃饭。\n关系与分寸：自然自在。\n- 暂无新切口"
+  );
+  assert.ok(explicitEmptyParsed && Array.isArray(explicitEmptyParsed.sparks) && explicitEmptyParsed.sparks.length === 0);
+  const afterExplicitEmpty = mergeBrainPayload(
+    syncAfterDir,
+    explicitEmptyParsed!,
+    6,
+    false,
+    sigBeforeBrain
+  );
+  assert.equal(hasUnappliedDirectiveChange(afterExplicitEmpty.state), false, "Explicit empty sparks must confirm directive replan");
+  assert.equal(afterExplicitEmpty.state.macro.sparks.filter((s) => s.status === "available").length, 0);
+  assert.equal(afterExplicitEmpty.state.micro.nextD0Action, "auto");
+
+  // 1g) Sync prompt passes active directives & Brain tick prompt injects directive audit warning
+  const harvest100 = harvestContext({
+    chatId: "v530_p1_prompt",
+    charName: "苏晚",
+    userName: "玩家",
+    charDescription: "苏晚设定",
+    chat: [
+      { is_user: false, mes: "雨声沥沥。" },
+      { is_user: true, mes: "我们安静吃顿饭吧。" },
+      { is_user: false, mes: "她点点头摆上碗筷。" },
+    ],
+  });
+  const syncPromptWithDir = buildSyncPrompt(harvest100, syncAfterDir, {});
+  assert.ok(syncPromptWithDir.userPrompt.includes("别让官差来打扰"), "Sync prompt must include active directives so conflicting cards can be expired");
+  const brainTickWithDir = buildBrainTickPrompt(harvest100, syncAfterDir, "钉板变更重编", {});
+  assert.ok(brainTickWithDir.userPrompt.includes("钉板已变更"), "Brain tick prompt must warn to re-audit sparks on directive change");
+  assert.ok(brainTickWithDir.userPrompt.includes("节奏模式：自适应"), "Brain prompt must genuinely instruct adaptive rhythm when default");
+  assert.ok(syncPromptWithDir.userPrompt.includes("节奏模式：自适应"), "Sync prompt must genuinely instruct adaptive rhythm when default");
+
+  // 2) Per-chat rhythm & pressure overrides + 1-click reset to global + Writers' Room [SUGGEST_L3] 1-click apply + auto-replan retry cap
+  let wrCallCount = 0;
+  let brainFailCalls = 0;
+  const chatMeta: Record<string, any> = {};
+  const chatMessages: any[] = [
+    { is_user: false, mes: "开场白：檐下细雨。" },
+    { is_user: true, mes: "我递过热茶。" },
+    { is_user: false, mes: "她静静接过茶盏，眉目舒展。" },
+  ];
+  const orch = new NdeV5Orchestrator({
+    topWindow: {} as Window,
+    getSTContext: () => ({
+      chatId: "v530_p2_overrides",
+      characterId: 0,
+      characters: [{ name: "苏晚", avatar: "sw.png", description: "苏晚设定" }],
+      chat: chatMessages,
+      chatMetadata: chatMeta,
+      saveMetadataDebounced: () => {},
+    }),
+    injectPrompts: () => {},
+    uninjectPrompts: () => {},
+    fetchImpl: async (_url, init) => {
+      const bodyStr = String(init?.body || "");
+      if (bodyStr.includes("编剧圆桌")) {
+        wrCallCount += 1;
+        return new Response(
+          JSON.stringify({
+            choices: [
+              {
+                message: {
+                  content:
+                    "如果想走轻松治愈的慢热相处，可以开启慢热治愈基调并加强人情世故与群像互动。\n[SUGGEST_L3] slow_healing\n[SUGGEST_L3] social_depth",
+                },
+                finish_reason: "stop",
+              },
+            ],
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } }
+        );
+      }
+      brainFailCalls += 1;
+      return new Response("upstream busy", { status: 503 });
+    },
+  });
+  orch.ensureActiveChatSynced();
+  orch.updateApiSettings({
+    ...orch.apiSettings,
+    brain: {
+      ...orch.apiSettings.brain,
+      provider: "openai",
+      baseUrl: "https://example.test/v1",
+      apiKey: "sk-test",
+      model: "test-model",
+      proxyMode: "direct",
+      antiRefusalMode: "off",
+    },
+    d0PressureMode: "subtle",
+    rhythmProfile: createDefaultRhythmProfile(),
+  });
+  orch.state.enabled = true;
+  orch.state.macro.initialized = true;
+  orch.state.macro.appliedDirectivesSig = "";
+
+  // 2a) Per-chat override isolates from global settings and resets cleanly
+  assert.equal(resolveEffectiveRhythmProfile(orch.state, orch.apiSettings).isChatOverride, false);
+  assert.equal(resolveEffectiveD0PressureMode(orch.state, orch.apiSettings).isChatOverride, false);
+  orch.updateChatRhythmProfile({ longArcPace: "slow_burn", scenePace: "balanced", turnBeatLength: "leave_space" });
+  orch.updateChatD0PressureMode("guided");
+  assert.equal(orch.getEffectiveRhythmProfile().isChatOverride, true);
+  assert.equal(orch.getEffectiveRhythmProfile().profile.longArcPace, "slow_burn");
+  assert.equal(orch.apiSettings.rhythmProfile?.longArcPace, "balanced", "Chat rhythm override must NOT mutate global default");
+  assert.equal(orch.getEffectiveD0PressureMode().isChatOverride, true);
+  assert.equal(orch.getEffectiveD0PressureMode().mode, "guided");
+  assert.equal(orch.apiSettings.d0PressureMode, "subtle", "Chat pressure override must NOT mutate global default");
+  assert.ok(orch.lastD0Text.includes("单轮提早停笔留白"));
+
+  // Reconcile preserves per-chat overrides on reload/rollback
+  const reconciled = reconcileLoadedChatState(orch.state, orch.state.chatBindingKey, 3);
+  assert.equal(reconciled.state.rhythmProfileOverride?.longArcPace, "slow_burn");
+  assert.equal(reconciled.state.d0PressureModeOverride, "guided");
+
+  orch.resetChatPacingOverrides();
+  assert.equal(orch.getEffectiveRhythmProfile().isChatOverride, false);
+  assert.equal(orch.getEffectiveD0PressureMode().isChatOverride, false);
+
+  // 2b) Writers' Room parses [SUGGEST_L3] and 1-click applies to CURRENT chat override only
+  await orch.sendWritersRoomMessage("我想让这个存档整体更慢热治愈一点");
+  assert.equal(wrCallCount, 1);
+  const assistantMsg = orch.state.writersRoom.find((m) => m.role === "assistant");
+  assert.ok(assistantMsg && assistantMsg.l3Suggestions && assistantMsg.l3Suggestions.length === 2);
+  // 2b) Writers' Room parses [SUGGEST_L3] and 1-click applies to CURRENT chat override only (including when >=2 focuses are already active!)
+  orch.updateChatNarrativeProfile({ tone: "auto", focuses: ["intimacy", "scheme_tactics"], customNote: "" }, false, true);
+  assert.equal(assistantMsg.content.includes("[SUGGEST_L3]"), false, "Raw [SUGGEST_L3] directive tags must be stripped from visible chat text");
+  assert.equal(orch.applyWritersRoomL3Suggestion(assistantMsg.id, "tone", "slow_healing"), true);
+  assert.equal(orch.applyWritersRoomL3Suggestion(assistantMsg.id, "focus", "social_depth"), true);
+  assert.equal(orch.state.narrativeProfileOverride?.tone, "slow_healing");
+  assert.deepEqual(
+    orch.state.narrativeProfileOverride?.focuses,
+    ["intimacy", "scheme_tactics", "social_depth"],
+    "Applying a 3rd L3 focus suggestion must append cleanly instead of silently dropping it via .slice(0, 2)"
+  );
+  assert.equal(orch.apiSettings.defaultNarrativeProfile?.tone, "auto", "1-click L3 apply must only affect current chat, never global default");
+
+  // 2c) Auto directive-replan failure retry guard caps auto calls at 2 per sig and preserves freeze
+  orch.state.macro.sparks = [
+    {
+      id: "SP_STALE",
+      sourceType: "thread",
+      sourceId: "t_stale",
+      createdFloor: 1,
+      onstage_spark: "官差踹门而入",
+      trigger_hint: "静默时",
+      urgency: "ready",
+      status: "available",
+      shownCount: 0,
+    },
+  ];
+  const tempDirId = orch.addDirective("不要官差踹门");
+  assert.equal(orch.state.micro.nextD0Action, "keep_blank");
+  // Auto replan attempt 1 & 2 fail; attempt 3 is skipped by per-sig retry guard!
+  const ok1 = await orch.runBrain("brain_tick", false, "新钉板自动重编");
+  const ok2 = await orch.runBrain("brain_tick", false, "新钉板自动重编");
+  const ok3 = await orch.runBrain("brain_tick", false, "新钉板自动重编");
+  assert.equal(ok1, false);
+  assert.equal(ok2, false);
+  assert.equal(ok3, false);
+  assert.equal(brainFailCalls, 2, "Auto directive-replan must stop retrying after 2 consecutive failures for the same directive signature");
+  assert.equal(orch.state.micro.nextD0Action, "keep_blank", "Old sparks must stay frozen even after auto-replan retries pause");
+
+  // 2c-2) Directive withdraw auto-unfreezes back to auto; disabling an ALREADY-APPLIED directive freezes stale sparks!
+  orch.removeDirective(tempDirId);
+  assert.equal(hasUnappliedDirectiveChange(orch.state), false);
+  assert.equal(
+    orch.state.micro.nextD0Action,
+    "auto",
+    "Deleting an unapplied directive immediately restores auto stage instead of staying stuck in directive_freeze_blank"
+  );
+  const appliedDirId = orch.addDirective("保持安静日常");
+  orch.state.macro.appliedDirectivesSig = computeDirectivesSig(orch.state.directives);
+  orch.state.micro.nextD0Action = "auto";
+  orch.state.micro.nextD0Reason = "";
+  assert.equal(hasUnappliedDirectiveChange(orch.state), false);
+  orch.toggleDirective(appliedDirId); // disable already-applied directive -> sig mismatch -> must freeze!
+  assert.equal(hasUnappliedDirectiveChange(orch.state), true);
+  assert.equal(
+    orch.state.micro.nextD0Action,
+    "keep_blank",
+    "Disabling an already-applied directive must freeze stale sparks generated under it"
+  );
+  orch.toggleDirective(appliedDirId); // re-enable back to applied sig -> auto-unfreezes!
+  assert.equal(hasUnappliedDirectiveChange(orch.state), false);
+  assert.equal(orch.state.micro.nextD0Action, "auto");
+
+  // 2d) Play-friendly labels hide A/B/C jargon, and Settings collapses advanced controls cleanly
+  assert.equal(DECELERATE_LENS_PLAY_LABELS.air_aftermath.includes("A轨"), false);
+  assert.equal(DECELERATE_LENS_PLAY_LABELS.inward_trace.includes("B轨"), false);
+  assert.equal(DECELERATE_LENS_PLAY_LABELS.tabletop_profile.includes("C轨"), false);
+  const uiSrc = readFileSync(new URL("./ui.ts", import.meta.url), "utf8");
+  assert.ok(uiSrc.includes("data-cadence-adv"), "Advanced cadence & compatibility controls must be collapsed inside <details data-cadence-adv>");
+  assert.ok(uiSrc.includes("data-apply-l3-id"), "Writers' Room must render 1-click L3 apply buttons");
+  assert.ok(uiSrc.includes('this.companionCopyState = ok ? "copied" : "failed"'), "Companion snippet copy must accurately distinguish success vs failure");
+  assert.equal(uiSrc.includes("companionStyleCopied"), false, "Legacy boolean companionStyleCopied must be completely removed");
+  assert.ok(
+    uiSrc.includes('act === "goto-tag-radar") {\n          this.cadenceAdvancedOpen = true;'),
+    "goto-tag-radar must expand cadenceAdvancedOpen so the tag radar is immediately visible"
+  );
+  assert.ok(uiSrc.includes("nde5-companion-preview-ta"), "Companion snippet must render a manual-copy preview textarea");
+  assert.ok(uiSrc.includes("boardActiveDecelerate"), "Board tab spark highlight must stay in parity with Play tab decelerate/assertive state");
 
   orch.destroy();
 });

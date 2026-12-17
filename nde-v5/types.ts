@@ -465,6 +465,13 @@ export interface WritersRoomMessage {
     /** Exact directive IDs captured when the Writers' Room reply arrived (prevents index drift). */
     replacesDirectiveIds?: string[];
   }>;
+  /** Optional on-demand L3 module suggestions (1-click apply to current chat only). */
+  l3Suggestions?: Array<{
+    kind: "tone" | "focus";
+    id: NarrativeToneId | NarrativeFocusId;
+    label: string;
+    applied?: boolean;
+  }>;
   timestamp: number;
 }
 
@@ -479,6 +486,10 @@ export interface NdeV5State {
   directives: PlayerDirective[];
   /** Optional per-chat override for L3 narrative tone & focus boosters (null/undefined = inherit global default). */
   narrativeProfileOverride?: NarrativeProfile | null;
+  /** Optional per-chat override for 3D rhythm preferences (null/undefined = inherit global default). */
+  rhythmProfileOverride?: RhythmProfile | null;
+  /** Optional per-chat override for @D0 director initiative / pressure mode (null/undefined = inherit global default). */
+  d0PressureModeOverride?: D0PressureMode | null;
   checkpoints: FloorCheckpoint[];
   /** Deduplicated backstageVault pool referenced by FloorCheckpoint macro.backstageVaultRef. */
   cpVaults?: Record<string, string>;

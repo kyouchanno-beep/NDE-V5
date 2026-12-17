@@ -16,7 +16,7 @@
 | **热盘面层** | 后台底牌 `backstageVault` ①~④ 区（题材底色、远景主轴、当前一幕、各方力场/热账与火候） | 每次 Brain 落盘整块覆写（保留 `>=400 → <80` 极端异常缩水保护阀，不限制合法长底牌字数） | 每 5~8 轮盘面本就动态演化，整块重写比碎片 patch 更鲜活连贯，且打回/换幕不留脏数据；Prompt 侧要求保留具体锚点（人名/物件/数字/未决代价）、结清即核销，防跨轮抽象压缩衰减 |
 | **休眠闲笔层** | 后台底牌 `backstageVault` ⑤【休眠闲笔仓】 | **现行 V5.3.0 实现**：仍存储在 `backstageVault` 文本内，由 `stripDormantVaultForWorldbookScan`（`nde-v5/harvester.ts`）在世界书扫描时按段屏蔽 | 原样保留仍有效旧条、按需追加新条、仅删已兑现/失效旧条；单行写成 `- 名称：具体细节与出处`，勿带独立全角方头括号非休眠分区标题（`【...】`）或跳号大标题，防扫描屏蔽提前退出 |
 | **L3 叙事基调与焦点层** | 分聊天独立配置 `state.narrativeProfileOverride`（不在 `macro` 内，免疫楼层回滚；兼容保留 `apiSettings.defaultNarrativeProfile` 读取） | 默认 `tone="auto", focuses=[], customNote=""` 时零注入；激活时以 `<active_narrative_modules>` 挂载于 `userPrompt` 最尾部（`【近轮真实正文】` 之后、最后一句行动指令之前），既 100% 不击穿前面全部 KV 前缀缓存，又吃满尾部近因注意力；`dark_pressure` 硬编码禁止任何自动/LLM 路径开启 | 故事基调与附注作整盒底色常驻并折入 `场域气压`；多选重点加强模块按当下盘面自然借力（可单用或交融 1~2 项、严禁逐条打卡塞满），所有机制锁死 NPC 与世界侧；同步向 `buildWritersRoomPrompt`（含未启用 L3 按需轻提清单）与 `auto` 档 `buildSyncPrompt` 透传轻量摘要 |
-| **三维度节奏与 `@D0` 审计层** | `apiSettings.rhythmProfile`（`longArcPace` / `scenePace` / `turnBeatLength`）、`apiSettings.d0MaxPlotSparks`（`1 \| 2 \| 3`）、逐轮审计环 `state.d0AuditTrail`（滚动 24 轮） | `rhythmProfile` 全默认时零注入；`d0AuditTrail` 在 `GENERATION_STARTED` 记录实际注入 `@D0` 快照并于 `runMicroSync` 回填消费/落空结果，回滚/分支分叉自动按楼层裁剪 | 诊断报告 4.1 节提供真实 `@D0` 因果回放，用于验证提示是否真正传递到正文模型 |
+| **三维度节奏、单存档覆盖与 `@D0` 审计层** | `apiSettings.rhythmProfile` / `d0PressureMode`（全局默认）+ `state.rhythmProfileOverride` / `state.d0PressureModeOverride`（单存档覆盖，随聊天持久化、免疫回滚、可一键恢复继承全局）；`apiSettings.d0MaxPlotSparks`（`1 \| 2 \| 3`，收于高级设置）；逐轮审计环 `state.d0AuditTrail`（滚动 24 轮） | 三维度默认档均语义对齐为**真正自适应**（由 Brain/Sync 按题材、场景与玩家近期行为自主定速，全自适应默认时不额外注入固定节奏条）；`d0AuditTrail` 在 `GENERATION_STARTED` 记录实际注入 `@D0` 快照并于 `runMicroSync` 回填消费/落空结果，回滚/分支分叉自动按楼层裁剪 | 诊断报告 4.1 节提供真实 `@D0` 因果回放，并标明节奏/主动性来源为当前存档覆盖或全局默认 |
 | **精简兜底备份** | `buildSlimBackupState`（写入 `localStorage` 单槽兜底） | 剥离 `checkpoints`、`cpVaults`、`debugLogs`、`d0AuditTrail` 及纯展示用的 `macro.latestBrainNotes` | 无（引擎运行不依赖 `latestBrainNotes` 或 `d0AuditTrail`） |
 
 > 注：若后续 V5.3.1 将 ⑤【休眠闲笔仓】升级为代码托管的独立增量列表（如 `+新增 / -核销` 协议），须在代码解析器落地后再同步修订本表与 Brain 落盘格式。
@@ -63,7 +63,7 @@
   - 顶层字段：`场域气压：`、`关系与分寸：`（兼容 `TOP_GUARD_RE` 白名单别名）。
   - 切口条目：**强依赖行首列表前缀且前缀后必须至少有 1 个空格（`\s+`）**（支持 `1. ` / `1、 ` / `1) ` / `- ` / `* ` / `• `，亦兼容 `【引子1】 `、`[SP1] `；若紧贴写成 `1.正文` 或 `【引子1】正文` 会解析失败被吞为普通行）。竖线分隔字段：
     `1. 切口正文｜适用时机：...｜角色当下态度：...`
-    （`角色当下态度` 与 `适用时机` 分别匹配 `STANCE_PIPE_RE` / `STANCE_SUB_RE` 与 `HINT_PIPE_RE` / `HINT_SUB_RE` 白名单；若重命名 Prompt 字段，须确认命中白名单或同步扩展正则）。
+    （`角色当下态度` 与 `适用时机` 分别匹配 `STANCE_PIPE_RE` / `STANCE_SUB_RE` 与 `HINT_PIPE_RE` / `HINT_SUB_RE` 白名单；若重命名 Prompt 字段，须确认命中白名单或同步扩展正则）。当 Brain 明确需要清空旧盒且暂无新切口时，可写 `- 暂无新切口` / `- 清空旧切口`，解析器显式产出 `sparks: []`（与“漏写切口区导致 `sparks: undefined`”严格区分）。
   - 低重力微痕（可选）：`- [微痕] 焦点：...｜意象：...｜载体：...`（匹配 `TRACE_LINE_RE`、`TRACE_FOCUS_RE`、`TRACE_MOTIF_RE`、`TRACE_CARRIER_RE`；留空或命中 `EMPTY_MILESTONE_RE` 即撤下）。
 
 ### 3.2 休眠闲笔仓的世界书扫描屏蔽（`stripDormantVaultForWorldbookScan` in `nde-v5/harvester.ts`）
@@ -90,15 +90,15 @@
 
 ### 4.1 卡片盒容量、单轮递卡与冷却阈值（`nde-v5/state.ts` & `nde-v5/firewall.ts`）
 - **卡片盒容量（主切口与微痕分桶限流）**：每次 Brain 产出候选切口应稳定保持 **4~6 条**（状态机将主切口与微痕拆桶限流：`SLOT_CAPS.MAX_AVAILABLE_PLOT_SPARKS = 6` + `SLOT_CAPS.MAX_AVAILABLE_TRACE_SPARKS = 1`，总池上限 `MAX_AVAILABLE_SPARKS = 7`，主切口绝不会挤掉微痕卡）。切勿在温存期缩成 1~2 条，以免提前触发 `usableSparks === 0`（无视冷静期早醒）或冷却后 `usableSparks <= 1` 补给唤醒。
-- **单轮自动递卡口径（V5.3.0 可调上限 `d0MaxPlotSparks`）**：`buildSyncPrompt` 与 `applySyncResult` 动态遵循 `apiSettings.d0MaxPlotSparks`（支持 `1 | 2 | 3`，默认 `1`），即每轮最多 `d0MaxPlotSparks` 张主剧情切口 + 可选 1 张满足载体且未处冷却的 `trace` 微痕卡；面板玩家手动点选 `toggleManualPickSpark` 保留最多 3 张的自由度；`subtle` 档下多主切口时协议措辞自动切换为“可顺势自然串联共融”。
+- **单轮自动递卡口径（`d0MaxPlotSparks` 实时生效且尊重手动多选）**：`buildSyncPrompt`、`applySyncResult` 与 `compileAdvisoryCompass` 均动态遵循 `apiSettings.d0MaxPlotSparks`（支持 `1 | 2 | 3`，默认 `1`，收于高级设置）；自动选卡在设置调低时会即时裁切生效（记入 `capped_by_max_plot_sparks:...`），但**绝不截断玩家在台前主动勾选的多张切口**（`toggleManualPickSpark` 保留最多 3 张自由度）；`subtle` 档下多主切口时协议措辞自动切换为“可顺势自然串联共融”。
 - **换盒首轮默认投放与排序隐坑**：`turnsSinceBrain === 0` 且非 `keep_blank` 且非激活态 `decelerate` 且无显式 pick 时，`selectDefaultFirstTurnSparks` 自动投放排序第 1 的非 `trace` 切口。**注意**：排序依据为 `urgency`（`ready > brewing > casual`）+ `shownCount` 升序；因此不要在 Prompt 中诱导模型给后排切口加 `[就绪]` 标签（会被解析为 `ready`），否则会劫持首顺位“敞开的门”。
 - **微痕三重冷却与上限**：① 落地冷却 `SLOT_CAPS.TRACE_COOLDOWN_FLOORS = 4`（约 2 个对话回合）；② 单卡刚登台次轮冷却（`lastShownFloor === floor`）；③ 单卡最多登台 2 次封顶（`shownCount >= 2`）。
-- **蓝图保底寿命与冷静期**：默认 `brainCooldownTurns = 5`（设置页可调 `2~20`），实际最长寿命按 `maxLifespan = Math.max(cooldownTurns, SLOT_CAPS.BLUEPRINT_MAX_LIFESPAN)` 计算（`BLUEPRINT_MAX_LIFESPAN = 12`）。
+- **蓝图保底寿命与冷静期**：默认 `brainCooldownTurns = 5`（高级设置可调 `2~20`），实际最长寿命按 `maxLifespan = Math.max(cooldownTurns, SLOT_CAPS.BLUEPRINT_MAX_LIFESPAN)` 计算（`BLUEPRINT_MAX_LIFESPAN = 12`）。
 
 ### 4.2 `Sync` 路由五档与状态机语义（`nde-v5/prompts.ts` & `nde-v5/state.ts`）
 - `next_stage_mode` 五档互斥枚举（V5.3.0 三轨舞台协议）：
   - `"play_picks"`：正常递牌（最多 `d0MaxPlotSparks` 主切口 + 1 微痕），不唤醒大脑。温存/日常期若盒内恰有贴合当下互动的贴身/情绪/日常延续卡，照常走此项。若同时报 `scene_shifted === true`，仅置 `staleOnstageDirection = true`（不置 `pendingTopologyChange`，满冷静期后唤醒）。
-  - `"decelerate"`（V5.3.0 新增正向降速轨）：非白热高潮、且本轮需要放慢事件流速让人物呼吸/余波/内在旧痕/桌面侧写自然沉淀时选此项；设 `nextD0Action = "decelerate"`、`lastPartnerWakeDecision = "no"`，携带 `decelerate_lens`（`"air_aftermath" | "inward_trace" | "tabletop_profile"`，对应 A/B/C 三镜）与可选 `non_event_anchor`（单句无事件临场抓手，≤45 字）；卡片盒内旧卡暂留不作废。
+  - `"decelerate"`（V5.3.0 新增正向降速轨）：非白热高潮、且本轮需要放慢事件流速让人物呼吸/余波/内在旧痕/桌面侧写自然沉淀时选此项；设 `nextD0Action = "decelerate"`、`lastPartnerWakeDecision = "no"`，携带 `decelerate_lens`（`"air_aftermath" | "inward_trace" | "tabletop_profile"`，台前以人话展示「留白与余波 / 人物留韵与旧痕 / 临场铺垫与侧写」，诊断保留 A/B/C 轨代号）与可选 `non_event_anchor`（单句无事件临场抓手，≤45 字）；卡片盒内旧卡暂留不作废。玩家点击「恢复自然节奏」（`clearDecelerateMode`）仅解除降速、恢复 `auto` 常规判断，不强行塞入新事件。
   - `"climax_blank"`：高潮白热化，或温存/交心/日常沉浸且盒内剩余卡全是打断气氛的外线/转场卡时选此项；设 `nextD0Action = "keep_blank"` 与 `lastPartnerWakeDecision = "no"`，卡片暂留不作废。若同时报 `scene_shifted === true`，同样仅置 `staleOnstageDirection = true`，不击穿冷静期。
   - `"replan_now"`：常规换盒（盒空或本幕核心事件自然落定）。在冷静期内若盒内仍有可用主切口且未 `scene_shifted`：
     - 若 `intensity === "peak"`：转为 `lastPartnerWakeDecision = "no"` + `nextD0Action = "keep_blank"` 静默让戏（**不唤醒大脑**）；
@@ -107,21 +107,23 @@
   - `"replan_urgent"`：紧急硬换盒（大跨度转场/掀桌导致余卡全脱节，或连续两轮原地复读死循环），设 `lastPartnerWakeDecision = "urgent"` 并置 `pendingTopologyChange = true` 击穿冷静期。
 - **V5.3.0 JSON Schema 字段口径（12 字段 / 14 字段）与物理门控**：
   - 固定侵入档位（`subtle` / `guided` / `assertive`）输出 **12 字段 JSON**（在原 9 字段基础上新增 `tension_mood`: `"conflict" | "intimate" | "aftermath" | "calm"`、`decelerate_lens`、`non_event_anchor`）；
+  - `buildSyncPrompt` 同步透传当前生效的玩家钉板（`directives`）摘要，便于场记直接核销与新钉板冲突的旧切口；
   - 当 `d0RespectClimaxBlank === false` 时，仅在 `climax_blank` 说明下追加 1 行提示告知用户已关闭高潮让戏；
-  - 仅当 `d0PressureMode === "auto"` 时，Prompt 按需注入 `【当前潮汐阶段】` 与动态定档规则，JSON Schema 扩为 **14 字段**，追加 `d0_pressure`（`"subtle" | "guided" | "assertive"`）与 `d0_pressure_reason`（≤16 字极简理由，**仅限 UI 悬停与诊断日志，严禁渗入 `@D0`**）。在非 `play_picks`、固定档位、`mergeBrainPayload` 换盒或 Sync 降级时均自动归零为 `"subtle"` / `""`。
+  - 仅当有效侵入度为 `"auto"` 时，Prompt 按需注入 `【当前潮汐阶段】` 与动态定档规则，JSON Schema 扩为 **14 字段**，追加 `d0_pressure`（`"subtle" | "guided" | "assertive"`）与 `d0_pressure_reason`（≤16 字极简理由，**仅限 UI 悬停与诊断日志，严禁渗入 `@D0`**）。在非 `play_picks`、固定档位、`mergeBrainPayload` 换盒或 Sync 降级时均自动归零为 `"subtle"` / `""`。
   - 已知卡片 ID 门控与防空洞核销：`validateAndSanitizeSyncResult` 会校验 `d0_pick_ids` / `consumed_spark_ids` 是否为当前卡片盒有效 ID，拦截仅返 `play_picks` 空壳或全无效 ID 的空洞成功，同时放行合法纯 `climax_blank` / `decelerate` / `replan_*` 路由。
-- **状态机关键防踩坑提醒**：
-  - `evaluateBrainWakeup` 中 `keep_blank` 静默锁仅在 `nextD0Action === "keep_blank" && lastPartnerWakeDecision === "no" && !isDirectiveFreezeBlank` 且（`d0RespectClimaxBlank !== false` 或为玩家手动清空留白）时拦截（且达到 `maxLifespan` 且非 `peak` 时仍会放行同步）；**新钉板暂缓（`isDirectiveFreezeBlank`，由 `isDirectiveFreezeBlankReason` 判定）必须穿透静默锁**，避免误报 `climax_blank` 拦住待重编的新愿望。当用户关闭 `d0RespectClimaxBlank` 且 Sync `climax_blank` 遇盒空时，`applySyncResult` 直接转为 `"soft"` 放行补卡，避免锁死。
-  - `runMicroSync` 接口超时/解析失败降级时，仅在 `isNewAssistantFloor || nextD0Action === "pick" || nextD0Action === "decelerate"` 时重置为 `nextD0Action = "auto"` + `nextD0PickIds = []` 并清空 `nextDecelerateLens` / `nextNonEventAnchor` / `nextDecelerateReason`（保留气压与分寸、不盲推未核销余卡、不触发 `keep_blank` 静默锁；同楼层手动重跑若原态为 `keep_blank` 会保持 `keep_blank`），并同步重置 `lastD0Pressure = "subtle"` / `lastD0PressureReason = ""`。
+- **状态机关键防踩坑提醒（含新钉板自动重编与防旧卡复活闭环）**：
+  - **新钉板签名驱动冻结与自动重编**：复用 `computeDirectivesSig(state.directives)` 与 `state.macro.appliedDirectivesSig`（单一真相函数 `hasUnappliedDirectiveChange(state)`），不维护重复布尔位。凡存在未落实的钉板变更：① `applySyncResult` 与 `runMicroSync` 失败降级均持续保持 `directive_freeze_blank`（不解冻旧切口）；② `evaluateBrainWakeup` 在自动模式下自动击穿冷静期唤醒 Brain（遵守每签名最多 2 次自动重试保护与调用熔断，避免失败死循环烧额度）；③ `buildBrainTickPrompt` 自动注入 `⚠️【钉板已变更 · 必须重审切口盒】` 提示；④ `mergeBrainPayload` 在确认 `appliedDirectivesSig` 前先处理 `NO-OP` 与切口处置校验——若 Brain 返回 `NO-OP`、仅改台前风向却遗漏 `sparks`（而盒内仍有旧可用卡）、请求失败或重编途中玩家再次修改了钉板，**均拒绝推进 `appliedDirectivesSig` 且继续保持旧切口冻结**，严防冲突旧卡复活。
+  - `evaluateBrainWakeup` 中 `keep_blank` 静默锁仅在 `nextD0Action === "keep_blank" && lastPartnerWakeDecision === "no" && !isDirectiveFreezeBlank` 且（`d0RespectClimaxBlank !== false` 或为玩家手动清空留白）时拦截（且达到 `maxLifespan` 且非 `peak` 时仍会放行同步）；**新钉板暂缓（`isDirectiveFreezeBlank`）必须穿透静默锁**，避免误报 `climax_blank`。当用户关闭 `d0RespectClimaxBlank` 且 Sync `climax_blank` 遇盒空时，`applySyncResult` 直接转为 `"soft"` 放行补卡，避免锁死。
+  - `runMicroSync` 接口超时/解析失败降级时，若当前无未落实钉板冻结，则仅在 `isNewAssistantFloor || nextD0Action === "pick" || nextD0Action === "decelerate"` 时重置为 `nextD0Action = "auto"` + `nextD0PickIds = []` 并清空 `nextDecelerateLens` / `nextNonEventAnchor` / `nextDecelerateReason`，同时重置 `lastD0Pressure = "subtle"` / `lastD0PressureReason = ""`。
   - `pendingTopologyChange`（在 `replan_now + scene_shifted` 或 `replan_urgent` 时置真）与 `controllerChanged`（动态世界书单条词条增减或同标题分支变更即置真）的触发口径仍偏宽，仅表示“需尽快唤醒大脑同步盘面”，**绝不可被 Brain Prompt 当成“必然大换幕/强制换卷”的硬开关**。
 
 ### 4.3 `Firewall @D0` 输出槽位、三轨协议与审计契约（`nde-v5/firewall.ts`）
 - **三轨舞台路由与协议模式（`<director_guidance version="5.0" mode="...">`）**：
-  - 轨 1 递牌推进：`subtle` → `mode="advisory_compass"`、`guided` → `mode="active_direction"`、`assertive` → `mode="director_push"`；`auto` 档通过 `resolveEffectiveD0Pressure` 读取 `lastD0Pressure`；遇玩家本轮显式指令（`hasExplicitDirectorNote`）时全部档位均单轮临时软化为 `"subtle"`；所有档位下的 `trace` 卡均保持低重力写法（严禁出现「伏笔/埋线」）。
-  - 轨 2 正向降速留韵（`mode="decelerate"`，与切口推牌互斥）：输出 A/B/C 三镜正向授权原则 + 焊死在头段的 Tier-3 `【⚡ 玩家抢占最高优先】` + 可选 `⏱️【节奏偏好】` + `⚖️【关系与分寸】` + 独立扫描槽 `d0CuesText` 内的可选 `🍃【可选临场锚点（非事件 · 用不用皆可）】`。三级反抢占护栏：Tier-1 玩家显式小纸条抢占、Tier-2 `GENERATION_STARTED` O(1) 扫描最新玩家消息命中 `detectHighConfidenceStrongAction` 时即刻让位退场、Tier-3 `@D0` 头段正文模型实时兜底。
+  - 轨 1 递牌推进：`subtle` → `mode="advisory_compass"`、`guided` → `mode="active_direction"`、`assertive` → `mode="director_push"`；`auto` 档通过 `resolveEffectiveD0Pressure` 读取 `lastD0Pressure`；遇玩家本轮显式指令（`hasExplicitDirectorNote`）时全部档位均单轮临时软化为 `"subtle"`；所有档位下的 `trace` 卡均保持低重力写法（严禁出现「伏笔/埋线」）；常规 `使用原则` 已内建停笔留白与节奏配合原则，不依赖玩家手工修改酒馆主预设。
+  - 轨 2 正向降速留韵（`mode="decelerate"`，与切口推牌互斥）：输出**条件化**的 A/B/C 三镜建议（仅在玩家未主动开启新动作/冲突/转场时作为参考，玩家行为绝对优先）+ 焊死在头段的 Tier-3 `【⚡ 玩家抢占最高优先】` + 可选 `⏱️【节奏偏好】` + `⚖️【关系与分寸】` + 独立扫描槽 `d0CuesText` 内的可选 `🍃【可选临场锚点（非事件 · 用不用皆可）】`。三级反抢占护栏：Tier-1 玩家显式小纸条抢占、Tier-2 `GENERATION_STARTED` 仅对**确定性的显式括号 OOC 节奏指令**（`detectHighConfidenceStrongAction`，绝不用宽泛动作词正则扫叙事正文）让位退场、Tier-3 `@D0` 头段正文模型实时语义兜底。
   - **手动 `assertive` 仲裁（共享断言 `isDecelerateASuppressedByAssertive`）**：用户手动锁定 `assertive` 时压制纯空气余波降速（A 轨 `air_aftermath`）并自动续推首顺位切口（防火墙、台前 UI 与 `toggleManualPickSpark` 共用同一判定保持完全一致），B 轨（`inward_trace`）与 C 轨（`tabletop_profile`）仍予保留。
   - 轨 3 静默让戏（`getKeepBlankState` 统一驱动）：严格区分 `manual_keep_blank`（玩家手动清空）、`directive_freeze_blank`（新增/启用/编辑钉板自动暂缓旧切口，无视 `d0RespectClimaxBlank` 始终暂缓）、`replan_keep_blank`（换盒窗口）与 `climax_blank`（高潮/温存让戏，受 `d0RespectClimaxBlank` 开关控制）。
-- **100% 轮次输出头段**：`🧭【使用原则】`（降速轨则输出对应 A/B/C 镜原则）；自定义 `rhythmProfile` 时在头段追加单行 `⏱️【节奏偏好】`。
+- **100% 轮次输出头段**：`🧭【使用原则】`（降速轨则输出条件化的对应镜原则）；自定义非自适应 `rhythmProfile` 时在头段追加单行 `⏱️【节奏偏好】`。
 - **条件最高优先段**：`【⚡ 玩家本轮显式指令最高优先】`（仅 `hasExplicitDirectorNote === true` 时输出，并同步压制本轮 `trace` 微痕投放与 `decelerate`）。
 - **常驻关系段**：`⚖️【关系与分寸】`（只要 `stripNegativeSpoilerBans(arcWave.nonSpoilerGuard)` 非空即输出，包括 `keep_blank` 与 `decelerate` 轨）。
 - **可选规则重力段**：`⛰️【规则与成长重力】`（来自 Brain 台前可选字段 `世界重力：` → `arcWave.worldGravity`；`keep_blank` 与 `decelerate` 自动静音，非静默期仅当非空且经 `stripNegativeSpoilerBans` 过滤后仍有内容时输出；纯日常/纯情感本留空 0 字输出）。
@@ -140,7 +142,7 @@
   ```
 - 支持可选前缀 `[替换钉板#序号]`（采纳时自动停用对应旧钉板条目）及多方案标签 `[方案一]` / `[方案二]`，须与正文给出的主要方案一一对应。
 - **采纳/新增钉板即时暂缓旧切口**：在已开卷存档中，新增、启用、编辑生效钉板或采纳圆桌提案都会立即触发 `freezeStaleStageForNewDirective`（进入 `directive_freeze_blank` 并同步刷新 `@D0`），防止旧盒切口在重编前与新愿望撞车。
-- **未启用 L3 按需轻提**：`buildWritersRoomPrompt` 动态注入 `【当前未启用的 L3 可选开关】`（自动过滤已启用模块，标注 `dark_pressure` 仅玩家主动要求暗黑高压时提及），仅当玩家明确要求长期切换对应基调或玩法侧重时轻提一次。
+- **未启用 L3 按需轻提与一键应用**：`buildWritersRoomPrompt` 动态注入 `【当前未启用的 L3 可选开关】`（自动过滤已启用模块，标注 `dark_pressure` 仅玩家主动要求暗黑高压时提及），需要建议长期切换基调或玩法侧重时可附 `[SUGGEST_L3] <module_id>`（解析正则 `/^\s*\[SUGGEST_L3\]\s*([a-z_]+)\b/i`），界面自动渲染「应用到当前存档」确认按钮，点击后仅更新当前存档覆盖配置，绝不改动全局默认。
 
 ---
 

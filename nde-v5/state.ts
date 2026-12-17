@@ -138,26 +138,32 @@ export function formatNarrativeProfileSummary(profile: NarrativeProfile | null |
 
 export const LONG_ARC_PACE_LABELS: Record<LongArcPace, string> = {
   slow_burn: "慢热",
-  balanced: "适中",
+  balanced: "自适应",
   brisk: "紧凑",
 };
 
 export const SCENE_PACE_LABELS: Record<ScenePace, string> = {
   linger: "细品",
-  balanced: "适中",
+  balanced: "自适应",
   crisp: "利落",
 };
 
 export const TURN_BEAT_LENGTH_LABELS: Record<TurnBeatLength, string> = {
-  leave_space: "留白接球",
-  standard: "常规一拍",
-  full_beat: "完整落定",
+  leave_space: "多留白",
+  standard: "自适应",
+  full_beat: "充分展开",
 };
 
 export const DECELERATE_LENS_LABELS: Record<DecelerateLens, string> = {
   air_aftermath: "空气余波(A轨)",
   inward_trace: "内在旧痕(B轨)",
   tabletop_profile: "桌面侧写(C轨)",
+};
+
+export const DECELERATE_LENS_PLAY_LABELS: Record<DecelerateLens, string> = {
+  air_aftermath: "留白与余波",
+  inward_trace: "人物留韵与旧痕",
+  tabletop_profile: "临场铺垫与侧写",
 };
 
 export function createDefaultRhythmProfile(): RhythmProfile {
@@ -194,8 +200,53 @@ export function hasCustomRhythmProfile(profile: RhythmProfile | null | undefined
 
 export function formatRhythmProfileSummary(profile: RhythmProfile | null | undefined): string {
   const safe = sanitizeRhythmProfile(profile);
-  if (!hasCustomRhythmProfile(safe)) return "默认均衡";
+  if (!hasCustomRhythmProfile(safe)) return "自适应（由导演按题材与场面动态拿捏）";
   return `长篇${LONG_ARC_PACE_LABELS[safe.longArcPace]} · 场景${SCENE_PACE_LABELS[safe.scenePace]} · 单轮${TURN_BEAT_LENGTH_LABELS[safe.turnBeatLength]}`;
+}
+
+export function resolveEffectiveRhythmProfile(
+  state: NdeV5State | null | undefined,
+  apiSettings: ApiSettings | null | undefined
+): { profile: RhythmProfile; isChatOverride: boolean } {
+  if (state && state.rhythmProfileOverride && typeof state.rhythmProfileOverride === "object") {
+    return {
+      profile: sanitizeRhythmProfile(state.rhythmProfileOverride),
+      isChatOverride: true,
+    };
+  }
+  return {
+    profile: sanitizeRhythmProfile(apiSettings?.rhythmProfile),
+    isChatOverride: false,
+  };
+}
+
+export function sanitizeD0PressureMode(raw: unknown): D0PressureMode {
+  if (raw === "subtle" || raw === "guided" || raw === "assertive" || raw === "auto") {
+    return raw;
+  }
+  return "subtle";
+}
+
+export function resolveEffectiveD0PressureMode(
+  state: NdeV5State | null | undefined,
+  apiSettings: ApiSettings | null | undefined
+): { mode: D0PressureMode; isChatOverride: boolean } {
+  if (
+    state &&
+    (state.d0PressureModeOverride === "subtle" ||
+      state.d0PressureModeOverride === "guided" ||
+      state.d0PressureModeOverride === "assertive" ||
+      state.d0PressureModeOverride === "auto")
+  ) {
+    return {
+      mode: state.d0PressureModeOverride,
+      isChatOverride: true,
+    };
+  }
+  return {
+    mode: sanitizeD0PressureMode(apiSettings?.d0PressureMode),
+    isChatOverride: false,
+  };
 }
 
 export function sanitizeD0MaxPlotSparks(raw: unknown): 1 | 2 | 3 {
@@ -362,6 +413,19 @@ export function computeDirectivesSig(directives: NdeV5State["directives"] | unde
     .map((d) => String(d.text).trim())
     .sort()
     .join("\n---\n");
+}
+
+/**
+ * Single source of truth for whether the player's enabled directives have changed
+ * since the last completed Brain run that actually audited & digested the spark box.
+ */
+export function hasUnappliedDirectiveChange(state: NdeV5State | null | undefined): boolean {
+  if (!state || !state.macro?.initialized) return false;
+  const applied =
+    typeof state.macro.appliedDirectivesSig === "string"
+      ? state.macro.appliedDirectivesSig
+      : "";
+  return computeDirectivesSig(state.directives) !== applied;
 }
 
 export function createDefaultMicroLedger(): MicroLedger {
@@ -1153,6 +1217,19 @@ export function applySyncResult(
   }
   next.micro.nextD0Reason = "";
 
+  // Directive-freeze persistence: while new/edited directives have not yet been digested
+  // by Brain (appliedDirectivesSig mismatch), Sync still records facts/consumptions/expirations
+  // cleanly, but MUST keep old sparks frozen so conflicting pre-directive cards cannot resurrect.
+  if (hasUnappliedDirectiveChange(next)) {
+    next.micro.nextD0Action = "keep_blank";
+    next.micro.nextD0PickIds = [];
+    next.micro.nextD0PickId = "";
+    next.micro.nextDecelerateLens = undefined;
+    next.micro.nextNonEventAnchor = "";
+    next.micro.nextDecelerateReason = "";
+    next.micro.nextD0Reason = "新钉板方向待重编，暂缓旧切口";
+  }
+
   return { state: next, retiredColdIds, trimmedPickIds };
 }
 
@@ -1210,6 +1287,86 @@ export function mergeBrainPayload(
 
   const next = clonePlain(currentState);
   const floorNow = Math.max(baseFloor, next.micro.lastSyncedFloor);
+  const prevAppliedSig =
+    typeof currentState.macro.appliedDirectivesSig === "string"
+      ? currentState.macro.appliedDirectivesSig
+      : "";
+  const snapshotSig =
+    typeof appliedDirectivesSig === "string"
+      ? appliedDirectivesSig
+      : computeDirectivesSig(next.directives);
+  const liveSigNow = computeDirectivesSig(next.directives);
+  const isDirectiveReplanRun = !isInit && snapshotSig !== prevAppliedSig;
+  const directivesChangedMidFlight = !isInit && liveSigNow !== snapshotSig;
+  const hadExistingAvailableSparks = (currentState.macro.sparks || []).some(
+    (s) => s.status === "available" && !s.blockedLeak
+  );
+
+  // NO-OP right respected cleanly — EXCEPT when unapplied directives are waiting to be digested:
+  // never confirm appliedDirectivesSig or unfreeze conflicting old sparks on a NO-OP!
+  if (payload.noop && !isInit) {
+    if (isDirectiveReplanRun || directivesChangedMidFlight) {
+      next.macro.lastBrainFloor = floorNow;
+      next.macro.appliedDirectivesSig = prevAppliedSig;
+      if (payload.pacing_note) next.macro.pacingNote = String(payload.pacing_note).trim().slice(0, 400);
+      if (payload.brain_notes) next.macro.latestBrainNotes = String(payload.brain_notes).trim();
+      if (payload.arc_wave) {
+        next.macro.arcWave = { ...next.macro.arcWave, ...sanitizeArcWavePatch(payload.arc_wave) };
+      }
+      next.micro.turnsSinceBrain = Math.max(1, currentState.micro.turnsSinceBrain || 1);
+      next.micro.nextD0Action = "keep_blank";
+      next.micro.nextD0PickId = "";
+      next.micro.nextD0PickIds = [];
+      next.micro.nextD0Reason = "新钉板方向待重编，暂缓旧切口";
+      next.micro.nextDecelerateLens = undefined;
+      next.micro.nextNonEventAnchor = "";
+      next.micro.nextDecelerateReason = "";
+      return {
+        accepted: false,
+        reason: "新钉板待重编期间总编剧返回 NO-OP，未确认生效并已继续冻结旧切口防冲突复活",
+        state: next,
+      };
+    }
+
+    next.macro.lastBrainFloor = floorNow;
+    next.macro.appliedDirectivesSig = snapshotSig;
+    next.micro.turnsSinceBrain = 0;
+    next.micro.lastTurnCountedFloor = Math.max(
+      floorNow,
+      typeof next.micro.lastTurnCountedFloor === "number" ? next.micro.lastTurnCountedFloor : -1
+    );
+    next.micro.pendingTopologyChange = false;
+    next.micro.topologyChangeReason = "";
+    next.micro.topologyDriftFloor = -1;
+    next.micro.topologyDriftReason = "";
+    next.micro.lastPartnerWakeDecision = "no";
+    next.micro.lastPartnerWakeReason = "";
+    next.micro.partnerFieldNote = "";
+    next.micro.partnerFieldNoteFloor = -1;
+    next.micro.nextD0Action = "auto";
+    next.micro.nextD0PickId = "";
+    next.micro.nextD0PickIds = [];
+    next.micro.nextD0Reason = "";
+    next.micro.nextDecelerateLens = undefined;
+    next.micro.nextNonEventAnchor = "";
+    next.micro.nextDecelerateReason = "";
+    next.micro.lastD0Pressure = "subtle";
+    next.micro.lastD0PressureReason = "";
+    if (payload.pacing_note) next.macro.pacingNote = String(payload.pacing_note).trim().slice(0, 400);
+    if (payload.brain_notes) next.macro.latestBrainNotes = String(payload.brain_notes).trim();
+    if (payload.arc_wave) {
+      next.macro.arcWave = { ...next.macro.arcWave, ...sanitizeArcWavePatch(payload.arc_wave) };
+    }
+    return {
+      accepted: true,
+      reason: `大脑行使留白权（NO-OP）：${payload.noop_reason || "当前节奏良好，不强造新事件"}`,
+      state: next,
+    };
+  }
+
+  const brainDisposedSparks = Array.isArray(payload.sparks);
+  const incompleteDirectiveReplan =
+    isDirectiveReplanRun && !brainDisposedSparks && hadExistingAvailableSparks;
 
   if (isInit) {
     next.macro.initialized = true;
@@ -1218,11 +1375,11 @@ export function mergeBrainPayload(
   }
 
   next.macro.lastBrainFloor = floorNow;
-  next.macro.appliedDirectivesSig =
-    typeof appliedDirectivesSig === "string"
-      ? appliedDirectivesSig
-      : computeDirectivesSig(next.directives);
-  next.micro.turnsSinceBrain = 0;
+  next.macro.appliedDirectivesSig = incompleteDirectiveReplan ? prevAppliedSig : snapshotSig;
+  next.micro.turnsSinceBrain =
+    incompleteDirectiveReplan || directivesChangedMidFlight
+      ? Math.max(1, currentState.micro.turnsSinceBrain || 1)
+      : 0;
   next.micro.lastTurnCountedFloor = Math.max(
     floorNow,
     typeof next.micro.lastTurnCountedFloor === "number" ? next.micro.lastTurnCountedFloor : -1
@@ -1235,29 +1392,22 @@ export function mergeBrainPayload(
   next.micro.lastPartnerWakeReason = "";
   next.micro.partnerFieldNote = "";
   next.micro.partnerFieldNoteFloor = -1;
-  next.micro.nextD0Action = "auto";
-  next.micro.nextD0PickId = "";
-  next.micro.nextD0PickIds = [];
-  next.micro.nextD0Reason = "";
+  if (incompleteDirectiveReplan || directivesChangedMidFlight) {
+    next.micro.nextD0Action = "keep_blank";
+    next.micro.nextD0PickId = "";
+    next.micro.nextD0PickIds = [];
+    next.micro.nextD0Reason = "新钉板方向待重编，暂缓旧切口";
+  } else {
+    next.micro.nextD0Action = "auto";
+    next.micro.nextD0PickId = "";
+    next.micro.nextD0PickIds = [];
+    next.micro.nextD0Reason = "";
+  }
   next.micro.nextDecelerateLens = undefined;
   next.micro.nextNonEventAnchor = "";
   next.micro.nextDecelerateReason = "";
   next.micro.lastD0Pressure = "subtle";
   next.micro.lastD0PressureReason = "";
-
-  // NO-OP right respected cleanly
-  if (payload.noop && !isInit) {
-    if (payload.pacing_note) next.macro.pacingNote = String(payload.pacing_note).trim().slice(0, 400);
-    if (payload.brain_notes) next.macro.latestBrainNotes = String(payload.brain_notes).trim();
-    if (payload.arc_wave) {
-      next.macro.arcWave = { ...next.macro.arcWave, ...sanitizeArcWavePatch(payload.arc_wave) };
-    }
-    return {
-      accepted: true,
-      reason: `大脑行使留白权（NO-OP）：${payload.noop_reason || "当前节奏良好，不强造新事件"}`,
-      state: next,
-    };
-  }
 
   next.micro.staleOnstageDirection = false;
   next.macro.pendingRejectedReplan = false;
@@ -1488,9 +1638,20 @@ export function mergeBrainPayload(
   }
 
   next.macro = enforceSlotCaps(next.macro);
+  if (incompleteDirectiveReplan) {
+    return {
+      accepted: false,
+      reason: "新钉板重编未返回重审后的切口卡盒，未确认生效并已继续冻结旧切口防冲突复活",
+      state: next,
+    };
+  }
   return {
     accepted: true,
-    reason: isInit ? "开卷编排已完成并建立导演便签与生态板" : "宏观动态重编已安全合入生态板",
+    reason: isInit
+      ? "开卷编排已完成并建立导演便签与生态板"
+      : directivesChangedMidFlight
+        ? "宏观编排已落盘（推演期间检测到新钉板变更，已保持旧切口冻结待下轮重编）"
+        : "宏观动态重编已安全合入生态板",
     state: next,
   };
 }
@@ -1866,6 +2027,17 @@ export function reconcileLoadedChatState(
     raw.narrativeProfileOverride && typeof raw.narrativeProfileOverride === "object"
       ? sanitizeNarrativeProfile(raw.narrativeProfileOverride, { allowDarkPressure: true })
       : null;
+  const sanitizedRhythmOverride =
+    raw.rhythmProfileOverride && typeof raw.rhythmProfileOverride === "object"
+      ? sanitizeRhythmProfile(raw.rhythmProfileOverride)
+      : null;
+  const sanitizedPressureOverride: D0PressureMode | null =
+    raw.d0PressureModeOverride === "subtle" ||
+    raw.d0PressureModeOverride === "guided" ||
+    raw.d0PressureModeOverride === "assertive" ||
+    raw.d0PressureModeOverride === "auto"
+      ? raw.d0PressureModeOverride
+      : null;
 
   if (branchDetected) {
     const forked: NdeV5State = {
@@ -1875,6 +2047,8 @@ export function reconcileLoadedChatState(
       chatSessionId: expectedSessionId,
       directives: Array.isArray(raw.directives) ? clonePlain(raw.directives) : [],
       narrativeProfileOverride: sanitizedOverride,
+      rhythmProfileOverride: sanitizedRhythmOverride,
+      d0PressureModeOverride: sanitizedPressureOverride,
       // Parent chat's debugLogs, d0AuditTrail, usage, and writersRoom belong to the parent chat, never the new branch
       debugLogs: [],
       d0AuditTrail: [],
@@ -1950,6 +2124,8 @@ export function reconcileLoadedChatState(
     chatBindingKey: effectiveBindingKey,
     chatSessionId: sessionId,
     narrativeProfileOverride: sanitizedOverride,
+    rhythmProfileOverride: sanitizedRhythmOverride,
+    d0PressureModeOverride: sanitizedPressureOverride,
     cpVaults: raw.cpVaults && typeof raw.cpVaults === "object" ? clonePlain(raw.cpVaults) : {},
     macro: rawMacro,
     micro: rawMicro,
@@ -2065,6 +2241,13 @@ export function evaluateBrainWakeup(
       shouldWake: true,
       kind: "brain_tick",
       reason: `场记紧急硬换盒（replan_urgent）：${state.micro.lastPartnerWakeReason || "当前局面大跨度转场或陷入复读，立即唤醒总编剧改道"}`,
+    };
+  }
+  if (hasUnappliedDirectiveChange(state)) {
+    return {
+      shouldWake: true,
+      kind: "brain_tick",
+      reason: "玩家新钉板尚未被总编剧消化，自动穿盾重编卡盒",
     };
   }
   // 2) Cooldown / fermentation lock directly tied to user-configured brainCooldownTurns (default 5)
@@ -2401,7 +2584,11 @@ export function buildDiagnosticReportMarkdown(params: {
     ...(Array.isArray(micro.lastTrimmedPickIds) && micro.lastTrimmedPickIds.length > 0
       ? [`- **单轮切口上限裁剪记录**: 已按单轮至多 ${sanitizeD0MaxPlotSparks(apiSettings.d0MaxPlotSparks)} 主切口 + 1 微痕裁剪多余推荐：${micro.lastTrimmedPickIds.join("、")}`]
       : []),
-    `- **@D0 侵入度与节奏**: 模式=\`${apiSettings.d0PressureMode || "subtle"}\` | 单轮主切口上限=\`${sanitizeD0MaxPlotSparks(apiSettings.d0MaxPlotSparks)}张\` | 节奏偏好=${formatRhythmProfileSummary(apiSettings.rhythmProfile)} | 高潮/温存自动让戏=${apiSettings.d0RespectClimaxBlank !== false ? "开启" : "关闭"} | 世界书绿灯扫描=${apiSettings.d0WorldbookScan !== false ? "开启" : "关闭"}${(apiSettings.d0PressureMode || "subtle") === "auto" ? ` | 场记当前判定=\`${micro.lastD0Pressure || "subtle"}\`${micro.lastD0PressureReason ? `（${micro.lastD0PressureReason}）` : ""}` : ""}`,
+    (() => {
+      const effPressure = resolveEffectiveD0PressureMode(state, apiSettings);
+      const effRhythm = resolveEffectiveRhythmProfile(state, apiSettings);
+      return `- **@D0 侵入度与节奏**: 模式=\`${effPressure.mode}\`${effPressure.isChatOverride ? "（当前存档独立）" : "（继承全局）"} | 单轮主切口上限=\`${sanitizeD0MaxPlotSparks(apiSettings.d0MaxPlotSparks)}张\` | 节奏偏好=${formatRhythmProfileSummary(effRhythm.profile)}${effRhythm.isChatOverride ? "（当前存档独立）" : "（继承全局）"} | 高潮/温存自动让戏=${apiSettings.d0RespectClimaxBlank !== false ? "开启" : "关闭"} | 世界书绿灯扫描=${apiSettings.d0WorldbookScan !== false ? "开启" : "关闭"}${effPressure.mode === "auto" ? ` | 场记当前判定=\`${micro.lastD0Pressure || "subtle"}\`${micro.lastD0PressureReason ? `（${micro.lastD0PressureReason}）` : ""}` : ""}`;
+    })(),
     (() => {
       const eff = resolveEffectiveNarrativeProfile(state, apiSettings);
       return `- **叙事基调与重点加强 (L3)**: ${formatNarrativeProfileSummary(eff.profile)}（${eff.isChatOverride ? "当前聊天独立设定" : "默认"}）${eff.profile.customNote ? ` | 附注：${eff.profile.customNote}` : ""}`;

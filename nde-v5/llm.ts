@@ -3058,6 +3058,12 @@ export function parseBrainProseOutput(
       }
 
       const sparkText = coreParts.join("｜").trim();
+      const explicitClearSentinelRe =
+        /^(?:\*\*)?(?:暂无新切口|无新切口|清空旧切口|无需新切口|本轮暂不递卡|暂不新增切口|无切口)(?:\*\*)?(?:\s*[（(][^）)\n]{0,40}[）)])?[。.]?$/;
+      if (sparkText && explicitClearSentinelRe.test(sparkText)) {
+        currentSpark = null;
+        continue;
+      }
       if (sparkText) {
         const sp: NonNullable<BrainUpdatePayload["sparks"]>[number] = {
           id: "",
@@ -3091,6 +3097,9 @@ export function parseBrainProseOutput(
             : cleanGuardLine.slice(0, 1000);
         }
       } else if (
+        !/^(?:\*\*)?(?:暂无新切口|无新切口|清空旧切口|无需新切口|本轮暂不递卡|暂不新增切口|无切口)(?:\*\*)?(?:\s*[（(][^）)\n]{0,40}[）)])?[。.]?$/.test(
+          trimmed
+        ) &&
         !/^[（(][^）)\n]*(?:提纲骨架|一次写成|草样骨架|精炼输出|不含任何后台秘密|反向剧透禁令|仅你自己下次可见)[^）)\n]*[）)]$/.test(
           trimmed
         )
@@ -3140,6 +3149,13 @@ export function parseBrainProseOutput(
       ? `${cleanReasoning}\n\n${full}`
       : full;
 
+  const explicitClearSparks =
+    parsedSparks.length === 0 &&
+    Boolean(onstageBlock) &&
+    /(?:^|\n)\s*(?:[-*•]|\d+[\.\)、])?\s*(?:\*\*)?(?:暂无新切口|无新切口|清空旧切口|无需新切口|本轮暂不递卡|暂不新增切口|无切口)(?:\*\*)?(?:\s*[（(][^）)\n]{0,40}[）)])?[。.]?\s*(?:$|\n)/.test(
+      onstageBlock
+    );
+
   return {
     director_pitch: (directorPitch || onstageDirection.slice(0, 120)).slice(0, 400),
     onstage_direction: onstageDirection,
@@ -3159,7 +3175,11 @@ export function parseBrainProseOutput(
       : {}),
     ...(advanceVolume ? { advance_volume: true } : {}),
     ...(parsedMilestones.length > 0 ? { new_milestones: parsedMilestones } : {}),
-    ...(parsedSparks.length > 0 ? { sparks: parsedSparks } : {}),
+    ...(parsedSparks.length > 0
+      ? { sparks: parsedSparks }
+      : explicitClearSparks
+        ? { sparks: [] }
+        : {}),
     ...(finalizedAmbientTrace
       ? { ambient_trace: finalizedAmbientTrace }
       : onstageBlock

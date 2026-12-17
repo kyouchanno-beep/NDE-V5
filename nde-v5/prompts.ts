@@ -7,6 +7,7 @@ import {
   formatRhythmProfileSummary,
   hasActiveNarrativeModules,
   hasCustomRhythmProfile,
+  hasUnappliedDirectiveChange,
   NARRATIVE_FOCUS_LABELS,
   NARRATIVE_TONE_LABELS,
   resolveEffectiveNarrativeProfile,
@@ -25,8 +26,10 @@ import type {
 } from "./types";
 
 function formatRhythmPromptLine(rhythmProfile?: RhythmProfile | null): string {
-  if (!hasCustomRhythmProfile(rhythmProfile)) return "";
-  return `【🎚️ 玩家三维度节奏偏好】${formatRhythmProfileSummary(rhythmProfile)}（请顺应该节奏排布推进疏密与候选切口体量，勿违背玩家偏好的慢热/紧凑或留白停笔习惯）`;
+  if (!hasCustomRhythmProfile(rhythmProfile)) {
+    return `【🎚️ 节奏模式：自适应】请结合作品题材、当前场域气氛与玩家近轮互动表现自主拿捏长线推进疏密、眼前场景流速与单轮留白，不必机械卡死在中等速度。`;
+  }
+  return `【🎚️ 玩家三维度节奏偏好】${formatRhythmProfileSummary(rhythmProfile)}（标明“自适应”的维度请由你结合题材与当下气氛动态拿捏，其余维度请顺应玩家偏好的慢热/紧凑或留白停笔习惯）`;
 }
 
 const NARRATIVE_TONE_PROMPTS: Record<Exclude<NarrativeToneId, "auto">, string> = {
@@ -401,6 +404,7 @@ export function buildBrainTickPrompt(
     .filter((d) => d.enabled)
     .map((d, i) => `${i + 1}. ${d.text}`)
     .join("\n");
+  const directiveChangePending = hasUnappliedDirectiveChange(state);
 
   const rejectedText = (state.macro.rejectedDrafts || [])
     .map((r, i) => `${i + 1}. [F${r.floor} 废案] ${r.summary} —— 玩家退回原因：${r.reason}`)
@@ -585,6 +589,9 @@ export function buildBrainTickPrompt(
       : "",
     rejectedText ? `\n【⚠️ 废案禁区（玩家已打回，严禁复刻）】\n${rejectedText}` : "",
     directivesText ? `\n【📌 玩家场外愿望与红线钉板（方向罗盘与护栏，非即时点菜）】\n${directivesText}` : "",
+    directiveChangePending
+      ? `\n⚠️【钉板已变更 · 必须重审切口盒】玩家刚调整了场外钉板方向，本轮严禁返回 NO-OP；请重新审视旧盒中所有台前切口，淘汰一切与最新钉板冲突的旧卡，并在台前区显式输出更新后的引子列表（若旧卡全部作废且当前宜暂缓递卡，请在台前区写一行「- 暂无新切口」以完成旧盒清理）。`
+      : "",
     `\n【当前楼层】F${ctx.lastFloor} | 【当前卷】第${state.macro.arcWave.volumeNumber}卷「${state.macro.arcWave.volumeTitle}」`,
     metronomeLine,
     rhythmPromptLine,
@@ -691,8 +698,12 @@ export function buildSyncPrompt(
     options.narrativeProfile ?? resolveEffectiveNarrativeProfile(state, null).profile;
   const syncToneHint = isAutoPressure ? formatSyncToneHint(effectiveNarrativeProfile) : "";
   const syncRhythmHint = hasCustomRhythmProfile(options.rhythmProfile)
-    ? `【玩家三维度节奏偏好】${formatRhythmProfileSummary(options.rhythmProfile)}`
-    : "";
+    ? `【玩家三维度节奏偏好】${formatRhythmProfileSummary(options.rhythmProfile)}（标明“自适应”的维度请按当前题材、气氛与玩家近期表现自主拿捏）`
+    : `【节奏模式：自适应】请结合当前题材、场面气氛与玩家近轮互动表现自主拿捏推进、留白或降速节奏。`;
+  const activeDirectivesBrief = (state.directives || [])
+    .filter((d) => d && d.enabled && d.text.trim())
+    .map((d, i) => `${i + 1}. ${d.text.trim()}`)
+    .join("；");
   const latest = ctx.latestAssistantTurn;
   const assistantTurns = (ctx.recentTurns || []).filter((t) => t.role === "assistant");
   const {
@@ -822,6 +833,9 @@ export function buildSyncPrompt(
       : "",
     syncToneHint,
     syncRhythmHint,
+    activeDirectivesBrief
+      ? `【📌 玩家场外愿望与禁令（硬约束参考：若盒内旧切口与以下禁令/方向明显冲突，请勿选入 d0_pick_ids 并列入 expired_spark_ids）】${activeDirectivesBrief}`
+      : "",
     recentFactsBrief
       ? `【近几轮客观事实流水（仅作连续性参考，严禁重复核销旧事）】${recentFactsBrief}`
       : "",
@@ -890,7 +904,7 @@ export function buildWritersRoomPrompt(
     "【坦诚同行编剧立场（拒绝廉价讨好）】你是懂戏剧张力的同行编剧，不是无条件附和的应声虫。若玩家的想法会提前泄气、毁掉正在积蓄的张力，或让角色脱离立场无代价滑跪 OOC，请先坦诚点明戏剧代价与更好玩的火候，再并行给出「保张力慢火版」与「直给推进版」供玩家权衡（绝不替玩家做决定，也绝不无脑顺着拍马屁）。",
     "【按需摊牌，不主动剧透】围绕玩家当前提问按需推演与回答，绝不主动把玩家未问及的后台暗线、伏笔真相与远期反转全盘抖落剧透（仅当玩家明确要求剧透或追问该暗线时才照实展开）。",
     "若世界书目录中存在与话题相关但尚未展开全文的词条，可结合标题参考并提醒玩家点名展开，切勿脱离原设定胡编冲突组织或人物。",
-    "【按需提及 L3 模块开关（不主动推销）】仅当玩家明确提出想长期切换某类叙事基调或玩法侧重，且下方【当前未启用的 L3 可选开关】恰好有对应模块时，可在回复末尾顺带一句提醒玩家去「叙事基调与重点加强」手动开启对应模块（高度契合才提一次，绝不每轮推销；「暗黑高压」仅在玩家明确要求暗黑或强压路线时才提及）。",
+    "【按需提及 L3 模块开关（不主动推销）】仅当玩家明确提出想长期切换某类叙事基调或玩法侧重，且下方【当前未启用的 L3 可选开关】恰好有对应模块时，可在回复末尾顺带说明，并在独立末尾行附带 `[SUGGEST_L3] 模块ID`（可选 ID：`light_humor` / `slow_healing` / `grounded_deep` / `dark_pressure` / `intimacy` / `social_depth` / `scheme_tactics` / `mystery_loop`，最多 2 条，高度契合才提，绝不每轮推销；`dark_pressure` 暗黑高压仅在玩家明确要求暗黑高压路线时才提及），方便玩家一键应用到当前存档。",
     "【可采纳钉板提案铁律】如果你给出了明确的可落地调整建议，请在回复最末尾另起一行附带可采纳钉板提案（最多 3 条，没有则不写），格式严格为：`[PROPOSAL] 可执行方向、禁令或阶段路线`（单点红线/偏好保持一句精炼约 50 字；若涉及多阶段角色攻略或长线路线规划，可放宽至 150~250 字结构化摘要，如「【角色名路线】一阶段破冰…｜二阶段转折…｜雷区…」）：",
     "1. 方案与按钮严格一一对应：若正文给出了多个不同方案/分支（如方案一、方案二或折中方案），必须为每个主要方案各自提供 1 条独立 `[PROPOSAL]` 并在开头标明对应方案（如 `[PROPOSAL] [方案一] ...`、`[PROPOSAL] [方案二] ...`），严禁只把你个人最推荐的那一个方案拆成 2 条按钮而吞掉其他备选方案。",
     "2. 避免愿望板自相矛盾：区分长期基调禁令与一次性节点（一次性节点写清触发窗口）；若某条新提案明显取代或推翻了上方【📌 玩家场外愿望与红线钉板】里的某条旧规则，可在该行开头加 `[替换钉板#序号]`（例如 `[PROPOSAL] [替换钉板#1] [方案一] ...`），玩家一键采纳时系统会自动停用被取代的旧条目。",
