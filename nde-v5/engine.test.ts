@@ -8,11 +8,13 @@ import {
   checkCircuitBreaker,
   computeDirectivesSig,
   createDefaultApiSettings,
+  createDefaultRhythmProfile,
   createDefaultState,
   deriveChatSessionId,
   enforceSlotCaps,
   evaluateBrainWakeup,
   formatNarrativeProfileSummary,
+  formatRhythmProfileSummary,
   incrementShownSparks,
   mergeBrainPayload,
   normalizeVolumeTitle,
@@ -21,6 +23,7 @@ import {
   recordRejectedDraft,
   resolveEffectiveNarrativeProfile,
   rollbackToFloor,
+  sanitizeD0MaxPlotSparks,
   sanitizeNarrativeProfile,
   saveFloorCheckpoint,
   selectBestLoadedStateCandidate,
@@ -29,7 +32,9 @@ import {
 import {
   compileAdvisoryCompass,
   createScopedBridgePayload,
+  detectHighConfidenceStrongAction,
   getKeepBlankState,
+  isDecelerateASuppressedByAssertive,
   resolveEffectiveD0Pressure,
   resolveScopedBridgeD0,
 } from "./firewall";
@@ -106,7 +111,7 @@ import {
   readChronoWeaveFromLocalFiles,
   resolveMemoGraphChatId,
 } from "./external-memory";
-import { isIOSUserAgent, NdeV5PanelUI } from "./ui";
+import { COMPANION_PROSE_STYLE_SNIPPET, isIOSUserAgent, NdeV5PanelUI } from "./ui";
 
 test("Firewall physically isolates secret_truth and caps sparks to max 2", () => {
   const st = createDefaultState("chatA::abc");
@@ -2843,37 +2848,42 @@ test("V5.0.2 Fix #3, directives dirty tracking, 1M budget ceiling, and V5.3.3 pr
   );
   assert.equal(mergedApi.brainContextTokenBudget, 800_000);
 
-  // Fix #6: Verify standalone NDE-V5.2.8.json integrity & version header (and superseded bundles removed)
-  const standalonePath = path.resolve(process.cwd(), "NDE-V5.2.8.json");
-  assert.ok(fs.existsSync(standalonePath), "NDE-V5.2.8.json must exist");
+  // Fix #6: Verify standalone NDE-V5.3.0.json integrity & version header (and superseded bundles removed)
+  const standalonePath = path.resolve(process.cwd(), "NDE-V5.3.0.json");
+  assert.ok(fs.existsSync(standalonePath), "NDE-V5.3.0.json must exist");
+  assert.equal(
+    fs.existsSync(path.resolve(process.cwd(), "NDE-V5.2.8.json")),
+    false,
+    "Superseded NDE-V5.2.8.json must be removed before V5.3.0 release"
+  );
   assert.equal(
     fs.existsSync(path.resolve(process.cwd(), "NDE-V5.2.7.json")),
     false,
-    "Superseded NDE-V5.2.7.json must be removed before V5.2.8 release"
+    "Superseded NDE-V5.2.7.json must be removed before V5.3.0 release"
   );
   assert.equal(
     fs.existsSync(path.resolve(process.cwd(), "NDE-V5.2.6.json")),
     false,
-    "Superseded NDE-V5.2.6.json must be removed before V5.2.8 release"
-  );
-  assert.equal(
-    fs.existsSync(path.resolve(process.cwd(), "NDE-V5.2.5.json")),
-    false,
-    "Superseded NDE-V5.2.5.json must be removed before V5.2.8 release"
+    "Superseded NDE-V5.2.6.json must be removed before V5.3.0 release"
   );
   const standalone = JSON.parse(fs.readFileSync(standalonePath, "utf8"));
   assert.equal(standalone.id, "nde_v5_story_ecology_engine");
   assert.equal(standalone.enabled, true);
-  assert.ok(String(standalone.info).includes("NDE V5.2.8"), "Standalone info must declare NDE V5.2.8");
-  assert.ok(String(standalone.content).startsWith("/* NDE V5.2.8"), "Standalone bundle must declare NDE V5.2.8 banner");
-  assert.ok(String(standalone.content).includes("isEmptyWorldGravity"), "Standalone V5.2.8 bundle must include hardened worldGravity parser");
-  assert.ok(String(standalone.content).includes("核心切口与实质推进"), "Standalone V5.2.8 bundle must include slow-beat aligned @D0 assertive header");
-  assert.ok(String(standalone.content).includes("normalizeWorldbookKeys"), "Standalone V5.2.8 bundle must include Chinese-comma worldbook key splitter");
-  assert.ok(String(standalone.content).includes("<active_narrative_modules>"), "Standalone V5.2.8 bundle must include L3 narrative module mounting");
-  assert.ok(String(standalone.content).includes("先读人："), "Standalone V5.2.8 bundle must include M01/M02/M03 deep-probe Brain prompt");
-  assert.ok(String(standalone.content).includes("classifyAutoNoiseTag"), "Standalone V5.2.8 bundle must include adaptive unknown-preset tag classifier");
-  assert.ok(String(standalone.content).includes("classifyLlmErrorKind"), "Standalone V5.2.8 bundle must include structured LLM error taxonomy");
-  assert.ok(String(standalone.content).includes("漏跑补核销提示"), "Standalone V5.2.8 bundle must include missed-floor catch-up reconciliation prompt");
+  assert.ok(String(standalone.info).includes("NDE V5.3.0"), "Standalone info must declare NDE V5.3.0");
+  assert.ok(String(standalone.content).startsWith("/* NDE V5.3.0"), "Standalone bundle must declare NDE V5.3.0 banner");
+  assert.ok(String(standalone.content).includes("isEmptyWorldGravity"), "Standalone V5.3.0 bundle must include hardened worldGravity parser");
+  assert.ok(String(standalone.content).includes("核心切口与实质推进"), "Standalone V5.3.0 bundle must include slow-beat aligned @D0 assertive header");
+  assert.ok(String(standalone.content).includes("normalizeWorldbookKeys"), "Standalone V5.3.0 bundle must include Chinese-comma worldbook key splitter");
+  assert.ok(String(standalone.content).includes("<active_narrative_modules>"), "Standalone V5.3.0 bundle must include L3 narrative module mounting");
+  assert.ok(String(standalone.content).includes("先读人："), "Standalone V5.3.0 bundle must include M01/M02/M03 deep-probe Brain prompt");
+  assert.ok(String(standalone.content).includes("classifyAutoNoiseTag"), "Standalone V5.3.0 bundle must include adaptive unknown-preset tag classifier");
+  assert.ok(String(standalone.content).includes("classifyLlmErrorKind"), "Standalone V5.3.0 bundle must include structured LLM error taxonomy");
+  assert.ok(String(standalone.content).includes("漏跑补核销提示"), "Standalone V5.3.0 bundle must include missed-floor catch-up reconciliation prompt");
+  assert.ok(String(standalone.content).includes("d0AuditTrail"), "Standalone V5.3.0 bundle must include per-turn @D0 audit loop");
+  assert.ok(String(standalone.content).includes("detectHighConfidenceStrongAction"), "Standalone V5.3.0 bundle must include decelerate Tier-2 preemption");
+  assert.ok(String(standalone.content).includes("sanitizeRhythmProfile"), "Standalone V5.3.0 bundle must include three-dimension rhythm preferences");
+  assert.ok(String(standalone.content).includes("directive_freeze_blank"), "Standalone V5.3.0 bundle must include directive-triggered stale spark freeze");
+  assert.ok(String(standalone.content).includes("copy-companion-style"), "Standalone V5.3.0 bundle must include companion style snippet copy button");
 });
 
 test("Anti-resurrection blocks consumed spark IDs case-insensitively, iOS UA helper scopes accurately, and Writers Room retract/regenerate works", async () => {
@@ -5817,7 +5827,7 @@ test("V5.1.1 External Memory Bridge: reads ST-BaiBai-Book, ACU, and native Summa
     charName: "林雪",
     userName: "玩家",
   });
-  assert.ok(diagMd.includes("NDE V5.2.8"), "Diagnostic report must report NDE V5.2.8");
+  assert.ok(diagMd.includes("NDE V5.3.0"), "Diagnostic report must report NDE V5.3.0");
   assert.ok(diagMd.includes("外部记忆只读桥接"), "Diagnostic report must include external memory bridge status");
   assert.ok(diagMd.includes("柏宝书"));
 
@@ -8793,7 +8803,7 @@ test("65. V5.2.2 Audit Fixes & UX-vs-LLM Naming Split: floor-stamped drift guard
     apiSettings: createDefaultApiSettings(),
     lastD0Text: normalCompass.d0Text,
   });
-  assert.ok(diag.includes("NDE V5.2.8"));
+  assert.ok(diag.includes("NDE V5.3.0"));
   assert.ok(diag.includes("伏笔埋线"));
   assert.ok(diag.includes("已埋伏笔台账"));
 
@@ -13261,7 +13271,7 @@ test("Proposal 2: @D0 pressure levels, auto escalation, unified d0RespectClimaxB
     []
   );
 
-  // 4) buildSyncPrompt physical gating (9 vs 11 fields + climax note)
+  // 4) buildSyncPrompt physical gating (12 vs 14 fields + climax note)
   const syncFixedPrompt = buildSyncPrompt(hCtx, st, {
     d0PressureMode: "subtle",
     d0RespectClimaxBlank: true,
@@ -13270,7 +13280,7 @@ test("Proposal 2: @D0 pressure levels, auto escalation, unified d0RespectClimaxB
   assert.ok(!syncFixedPrompt.systemPrompt.includes("d0_pressure_reason"));
   assert.ok(!syncFixedPrompt.systemPrompt.includes("已关闭「高潮/温存自动让戏」"));
   assert.ok(!syncFixedPrompt.userPrompt.includes("【当前潮汐阶段】"));
-  assert.ok(syncFixedPrompt.userPrompt.includes("9 字段"));
+  assert.ok(syncFixedPrompt.userPrompt.includes("12 字段"));
 
   const syncFixedNoClimaxPrompt = buildSyncPrompt(hCtx, st, {
     d0PressureMode: "guided",
@@ -13278,7 +13288,7 @@ test("Proposal 2: @D0 pressure levels, auto escalation, unified d0RespectClimaxB
   });
   assert.ok(syncFixedNoClimaxPrompt.systemPrompt.includes("已关闭「高潮/温存自动让戏」"));
   assert.ok(!syncFixedNoClimaxPrompt.systemPrompt.includes("d0_pressure"));
-  assert.ok(syncFixedNoClimaxPrompt.userPrompt.includes("9 字段"));
+  assert.ok(syncFixedNoClimaxPrompt.userPrompt.includes("12 字段"));
 
   const syncAutoPrompt = buildSyncPrompt(hCtx, st, {
     d0PressureMode: "auto",
@@ -13287,7 +13297,7 @@ test("Proposal 2: @D0 pressure levels, auto escalation, unified d0RespectClimaxB
   assert.ok(syncAutoPrompt.systemPrompt.includes("d0_pressure"));
   assert.ok(syncAutoPrompt.systemPrompt.includes("d0_pressure_reason"));
   assert.ok(syncAutoPrompt.userPrompt.includes("【当前潮汐阶段】"));
-  assert.ok(syncAutoPrompt.userPrompt.includes("11 字段"));
+  assert.ok(syncAutoPrompt.userPrompt.includes("14 字段"));
 
   // 5) applySyncResult auto d0_pressure + mergeBrainPayload reset + diagnostic markdown
   const autoApplied = applySyncResult(
@@ -14826,7 +14836,7 @@ test("V5.2.6 Upgrades: Chinese-comma worldbook key splitting, pure-WB blankCardH
     apiSettings: mergedSettings,
     lastD0Text: "",
   });
-  assert.ok(diagL3.includes("NDE V5.2.8"));
+  assert.ok(diagL3.includes("NDE V5.3.0"));
   assert.ok(diagL3.includes("叙事基调与重点加强 (L3)"));
   assert.ok(diagL3.includes("写实深沉 · 权谋交锋与硬核智斗"));
   assert.ok(diagL3.includes("当前聊天独立设定"));
@@ -15537,7 +15547,7 @@ test("91. V5.2.8 Error Taxonomy (safety_refusal vs parse_failed), Zombie Consume
       truncatedFloors: [152, 156],
     },
   });
-  assert.ok(diagMd.includes("NDE V5.2.8"));
+  assert.ok(diagMd.includes("NDE V5.3.0"));
   assert.ok(diagMd.includes("未剔除标签 1 个（~5400 tok）"));
   assert.ok(diagMd.includes("触发单楼截断上限 2 轮（F152、F156）"));
   assert.ok(diagMd.includes("曾送检补核销卡片/微痕的漏跑楼层**: F154"));
@@ -16602,6 +16612,865 @@ test("96. V5.2.8 Final Seal: Vault Collapse With Sparks, Empty Init Guard, Sync 
   await runShellContinueCase(false);
   await runShellContinueCase(true);
 });
+
+test("97. 5.2.8 Old-Card Duplicate Consumption Guard & V5.3.0 Step 1 Per-Turn @D0 Audit Loop", async () => {
+  // 1) Old-card duplicate consumption guard in applySyncResult:
+  //    already-consumed trace card mentioned again on a later floor must NOT duplicate plantedTraces or reset cooldown
+  let st = createDefaultState("p97_old_card_dup");
+  st.macro.initialized = true;
+  st.macro.sparks = [
+    {
+      id: "TR_1",
+      sourceType: "trace",
+      sourceId: "旧铜钥匙",
+      urgency: "casual",
+      onstage_spark: "柜台暗格露出一截生锈的铜钥匙",
+      trigger_hint: "整理柜台时",
+      status: "available",
+      shownCount: 1,
+      createdFloor: 2,
+      engagement: "neutral",
+      engagedTurns: 0,
+    },
+    {
+      id: "SP_1",
+      sourceType: "arc",
+      sourceId: "arc_main",
+      urgency: "ready",
+      onstage_spark: "门外传来商队伙计敲门声",
+      trigger_hint: "茶凉之后",
+      status: "available",
+      shownCount: 0,
+      createdFloor: 2,
+      engagement: "neutral",
+      engagedTurns: 0,
+    },
+  ];
+  st = applySyncResult(
+    st,
+    {
+      fact_line: "F6 顺手扫见暗格里的铜钥匙",
+      consumed_spark_ids: ["TR_1"],
+      intensity: "calm",
+      next_stage_mode: "play_picks",
+      d0_pick_ids: ["SP_1"],
+    },
+    6
+  ).state;
+  assert.equal(st.macro.plantedTraces?.length, 1);
+  assert.equal(st.micro.lastTraceLandedFloor, 6);
+
+  // Later floor F10 erroneously repeats TR_1 in consumed_spark_ids -> must be ignored!
+  st = applySyncResult(
+    st,
+    {
+      fact_line: "F10 两人商议明早动身",
+      consumed_spark_ids: ["TR_1"],
+      intensity: "calm",
+      next_stage_mode: "play_picks",
+      d0_pick_ids: ["SP_1"],
+    },
+    10
+  ).state;
+  assert.equal(
+    st.macro.plantedTraces?.length,
+    1,
+    "Re-consuming an already-consumed trace card on a later floor must NOT push a duplicate plantedTrace"
+  );
+  assert.equal(
+    st.micro.lastTraceLandedFloor,
+    6,
+    "Re-consuming an already-consumed trace card must NOT overwrite lastTraceLandedFloor"
+  );
+
+  // 2) compileAdvisoryCompass emits structured @D0 audit fields (plannedSparkIds vs selectedSparkIds, suppressionReasons, summary)
+  st.micro.nextD0Action = "pick";
+  st.micro.nextD0PickIds = ["SP_1", "TR_1"]; // TR_1 is already consumed -> planned_ids_unavailable
+  const auditCompass1 = compileAdvisoryCompass(st, { d0PressureMode: "assertive" });
+  assert.deepEqual(auditCompass1.plannedSparkIds, ["SP_1", "TR_1"]);
+  assert.deepEqual(auditCompass1.selectedSparkIds, ["SP_1"]);
+  assert.equal(auditCompass1.stageMode, "play_picks");
+  assert.ok(
+    auditCompass1.suppressionReasons.includes("planned_ids_unavailable:TR_1"),
+    "Unavailable planned ID must be surfaced explicitly in suppressionReasons"
+  );
+  assert.ok(auditCompass1.injectedD0Summary.includes("SP_1"));
+
+  // Explicit director note suppresses active trace and yields assertive pressure
+  st.macro.sparks.push({
+    id: "TR_2",
+    sourceType: "trace",
+    sourceId: "雨声檐水",
+    urgency: "casual",
+    onstage_spark: "檐下铜铃被夜风吹响一声",
+    trigger_hint: "片刻静默时",
+    status: "available",
+    shownCount: 0,
+    createdFloor: 10,
+    engagement: "neutral",
+    engagedTurns: 0,
+  });
+  st.micro.nextD0PickIds = ["SP_1", "TR_2"];
+  const auditCompassExplicit = compileAdvisoryCompass(st, {
+    d0PressureMode: "assertive",
+    hasExplicitDirectorNote: true,
+  });
+  assert.deepEqual(auditCompassExplicit.plannedSparkIds, ["SP_1", "TR_2"]);
+  assert.deepEqual(auditCompassExplicit.selectedSparkIds, ["SP_1"]);
+  assert.ok(auditCompassExplicit.suppressionReasons.includes("explicit_note_pressure_yield"));
+  assert.ok(auditCompassExplicit.suppressionReasons.includes("explicit_note_trace_suppressed"));
+
+  // 3) End-to-end Orchestrator: GENERATION_STARTED records audit entry -> Sync back-links outcome -> old-card-only Sync rejected -> Diagnostic report renders Section 4.1
+  const chatLog: Array<{ is_user: boolean; mes: string; swipe_id?: number }> = [
+    { is_user: false, mes: "F0 开场白：夜色初沉，茶铺灯火微明。", swipe_id: 0 },
+    { is_user: true, mes: "F1 我推门坐下，等伙计端茶过来。", swipe_id: 0 },
+  ];
+  const evMap = new Map<string, Array<(...args: any[]) => any>>();
+  let syncCallCount = 0;
+
+  const orch = new NdeV5Orchestrator({
+    topWindow: {} as unknown as Window & Record<string, any>,
+    getSTContext: () => ({
+      chatId: "p97_d0_audit_e2e",
+      characterId: 0,
+      name1: "玩家",
+      name2: "苏晚",
+      characters: [{ name: "苏晚", avatar: "suwan_p97.png", description: "茶楼掌柜。" }],
+      chat: chatLog,
+      chatMetadata: {},
+      saveMetadataDebounced: () => {},
+    }),
+    eventOn: (ev, fn) => {
+      const list = evMap.get(ev) || [];
+      list.push(fn);
+      evMap.set(ev, list);
+    },
+    eventOff: () => {},
+    tavernEvents: {
+      GENERATION_STARTED: "generation_started",
+      MESSAGE_RECEIVED: "message_received",
+    },
+    fetchImpl: (async () => {
+      syncCallCount += 1;
+      // Call 1: hollow Sync referencing ONLY an already-consumed card -> must be rejected!
+      if (syncCallCount === 1) {
+        return {
+          ok: true,
+          status: 200,
+          text: async () =>
+            JSON.stringify({
+              choices: [
+                {
+                  finish_reason: "stop",
+                  message: { content: JSON.stringify({ consumed_spark_ids: ["SP_DONE"] }) },
+                },
+              ],
+            }),
+        } as unknown as Response;
+      }
+      // Call 2: normal valid Sync consuming SP_LIVE
+      return {
+        ok: true,
+        status: 200,
+        text: async () =>
+          JSON.stringify({
+            choices: [
+              {
+                finish_reason: "stop",
+                message: {
+                  content: JSON.stringify({
+                    fact_line: "商队伙计敲门送来急信，苏晚神色微沉",
+                    consumed_spark_ids: ["SP_LIVE"],
+                    expired_spark_ids: [],
+                    intensity: "friction",
+                    scene_shifted: false,
+                    next_stage_mode: "climax_blank",
+                    d0_pick_ids: [],
+                  }),
+                },
+              },
+            ],
+          }),
+      } as unknown as Response;
+    }) as typeof fetch,
+  });
+
+  orch.apiSettings.sync = {
+    ...orch.apiSettings.sync,
+    provider: "openai",
+    proxyMode: "direct",
+    baseUrl: "https://api.example.com/v1",
+    apiKey: "sk-test",
+    model: "test-sync",
+  };
+  orch.apiSettings.d0PressureMode = "guided";
+  orch.bindTavernEvents();
+  orch.ensureActiveChatSynced();
+  orch.state.enabled = true;
+  orch.state.macro.initialized = true;
+  orch.state.macro.lastBrainFloor = 0;
+  orch.state.micro.lastSyncedFloor = 0;
+  orch.state.micro.lastTurnCountedFloor = 0;
+  orch.state.macro.sparks = [
+    {
+      id: "SP_DONE",
+      sourceType: "arc",
+      sourceId: "arc_main",
+      urgency: "ready",
+      onstage_spark: "早已演完的旧切口",
+      trigger_hint: "已过期",
+      status: "consumed",
+      shownCount: 2,
+      createdFloor: 0,
+      engagement: "neutral",
+      engagedTurns: 0,
+    },
+    {
+      id: "SP_LIVE",
+      sourceType: "arc",
+      sourceId: "arc_main",
+      urgency: "ready",
+      onstage_spark: "商队伙计急促敲门递来密信",
+      trigger_hint: "落座后",
+      status: "available",
+      shownCount: 0,
+      createdFloor: 0,
+      engagement: "neutral",
+      engagedTurns: 0,
+    },
+  ];
+  orch.state.micro.nextD0Action = "pick";
+  orch.state.micro.nextD0PickIds = ["SP_LIVE", "SP_DONE"];
+
+  // Fire GENERATION_STARTED for F2 -> records audit entry #1
+  for (const fn of evMap.get("generation_started") || []) fn("normal", {}, false);
+  assert.equal(orch.state.d0AuditTrail?.length, 1);
+  const firstAudit = orch.state.d0AuditTrail![0];
+  assert.equal(firstAudit.floor, 2);
+  assert.equal(firstAudit.genType, "normal");
+  assert.deepEqual(firstAudit.plannedIds, ["SP_LIVE", "SP_DONE"]);
+  assert.deepEqual(firstAudit.injectedIds, ["SP_LIVE"]);
+  assert.ok(firstAudit.suppressionReasons.includes("planned_ids_unavailable:SP_DONE"));
+
+  // Assistant F2 arrives -> Sync call 1 returns ONLY consumed old card SP_DONE -> must fail & link failure outcome!
+  chatLog.push({
+    is_user: false,
+    mes: "门外急促的敲门声骤然响起，商队伙计冒雨递进一封沾着泥点的火漆密信，苏晚接过信封时指节微微收紧。",
+    swipe_id: 0,
+  });
+  const okFail = await orch.runMicroSync(false);
+  assert.equal(
+    okFail,
+    false,
+    "Hollow Sync referencing only already-consumed spark ID must be rejected"
+  );
+  const updatedFirstAudit = orch.state.d0AuditTrail?.find((e) => e.generationId === firstAudit.generationId);
+  assert.ok(updatedFirstAudit, "First audit entry must remain in persisted d0AuditTrail");
+  assert.equal(updatedFirstAudit.syncOutcome?.ok, false);
+  assert.equal(updatedFirstAudit.syncOutcome?.errorKind, "parse_failed");
+
+  // User swipes F2 -> GENERATION_STARTED("swipe") mints a NEW generationId on F2 -> Sync call 2 succeeds & back-links!
+  for (const fn of evMap.get("generation_started") || []) fn("swipe", {}, false);
+  assert.equal(orch.state.d0AuditTrail?.length, 2);
+  const swipeAudit = orch.state.d0AuditTrail![0];
+  assert.notEqual(swipeAudit.generationId, firstAudit.generationId);
+  assert.equal(swipeAudit.floor, 2);
+  assert.equal(swipeAudit.genType, "swipe");
+
+  chatLog[2].swipe_id = 1;
+  chatLog[2].mes = "商队伙计叩响木门递来急信，苏晚拆开火漆扫过两行字，眼底温度骤然沉了下来。";
+  const okSwipe = await orch.runMicroSync(false);
+  assert.equal(okSwipe, true);
+  const updatedSwipeAudit = orch.state.d0AuditTrail?.find((e) => e.generationId === swipeAudit.generationId);
+  assert.ok(updatedSwipeAudit, "Swipe audit entry must remain in persisted d0AuditTrail");
+  assert.equal(updatedSwipeAudit.syncOutcome?.ok, true);
+  assert.deepEqual(updatedSwipeAudit.syncOutcome?.consumedIds, ["SP_LIVE"]);
+  assert.equal(updatedSwipeAudit.syncOutcome?.nextStageMode, "climax_blank");
+
+  const diagMd = buildDiagnosticReportMarkdown({
+    state: orch.state,
+    apiSettings: orch.apiSettings,
+    lastD0Text: orch.lastD0Text,
+    charName: "苏晚",
+  });
+  assert.ok(diagMd.includes("4.1 逐轮 @D0 注入与核销审计流水"));
+  assert.ok(diagMd.includes(swipeAudit.generationId));
+  assert.ok(diagMd.includes("planned_ids_unavailable:SP_DONE"));
+  assert.ok(diagMd.includes("核销:SP_LIVE"));
+
+  // Rollback prunes future-floor audit entries & branch fork clears parent audit trail
+  const rb = rollbackToFloor(orch.state, 1);
+  assert.equal(rb.state.d0AuditTrail?.length, 0, "Rollback before F2 must prune F2 audit entries");
+  const forked = reconcileLoadedChatState(
+    orch.state,
+    "p97_d0_audit_e2e_branch2::hash",
+    2
+  );
+  assert.equal(forked.branchDetected, true);
+  assert.equal(forked.state.d0AuditTrail?.length, 0, "New branch fork must isolate parent d0AuditTrail");
+
+  orch.destroy();
+});
+
+test("98. V5.3.0 Step 2: emotion/plot decoupling, three-track decelerate + 3-tier preemption, d0MaxPlotSparks + subtle multi-pick fix, and 3D rhythm preferences", async () => {
+  // === 1) Emotion-peak vs Plot-advancement Decoupling (firewall needsBreathingDip bug fix) ===
+  const baseBox = mergeBrainPayload(
+    createDefaultState("p98_rhythm::1"),
+    {
+      director_pitch: "雨夜书房余温与旧约",
+      onstage_direction: "灯火昏暖，两人隔案相对",
+      backstage_vault: "【主线暗流】城北粮仓暗账\n【人物里层】苏晚嘴硬心软\n【伏笔底牌】旧玉佩\n【后续钩子】明早商队入城\n【雷区】勿突兀翻脸",
+      arc_wave: {
+        volumeTitle: "灯下旧约",
+        tidalPhase: "peak",
+        nonSpoilerGuard: "嘴上克制，手下已松动半寸",
+      },
+      sparks: [
+        { id: "SP_1", onstage_spark: "门外信使轻叩窗棂", trigger_hint: "气氛有空档时" },
+        { id: "SP_2", onstage_spark: "案头茶盏渐凉，她指尖摩挲杯沿", trigger_hint: "两人安静相对时" },
+        { id: "SP_3", onstage_spark: "窗外雨声骤紧，屋檐漏水滴落青砖", trigger_hint: "对话停顿处" },
+      ],
+      ambient_trace: {
+        focus: "旧玉佩",
+        motif: "她袖口不经意露出一截褪色红绳",
+        carrier: "近身递物时",
+      },
+    },
+    4,
+    true
+  ).state;
+
+  // 1a) Sustained high tension with mood: "intimate" must NEVER inject conflict angle-shift push
+  const intimateState = JSON.parse(JSON.stringify(baseBox)) as ReturnType<typeof createDefaultState>;
+  intimateState.micro.tensionHistory = [
+    { floor: 2, level: "friction", mood: "intimate" },
+    { floor: 3, level: "peak", mood: "intimate" },
+    { floor: 4, level: "peak", mood: "intimate" },
+  ];
+  const intimateCompass = compileAdvisoryCompass(intimateState, { d0PressureMode: "subtle" });
+  assert.ok(
+    !intimateCompass.d0Text.includes("转换切入角度或摩擦层面推进新进展"),
+    "Intimate high-emotion peak must NEVER inject conflict plot-push angle shift"
+  );
+  assert.ok(
+    intimateCompass.d0Text.includes("近期连续高浓度情绪投入"),
+    "Intimate high-emotion peak should emit pure slow-digestion breathing note"
+  );
+
+  // 1b) Sustained high tension with mood: "conflict" MUST still emit anti-deadlock angle-shift guidance
+  const conflictState = JSON.parse(JSON.stringify(baseBox)) as ReturnType<typeof createDefaultState>;
+  conflictState.micro.tensionHistory = [
+    { floor: 2, level: "friction", mood: "conflict" },
+    { floor: 3, level: "friction", mood: "conflict" },
+    { floor: 4, level: "peak", mood: "conflict" },
+  ];
+  const conflictCompass = compileAdvisoryCompass(conflictState, { d0PressureMode: "subtle" });
+  assert.ok(
+    conflictCompass.d0Text.includes("转换切入角度或摩擦层面推进新进展"),
+    "Genuine 3-turn conflict deadlock must retain angle-shift anti-deadlock guidance"
+  );
+
+  // 1c) Aftermath tidalPhase or L3 intimacy without explicit conflict mood also avoids conflict push
+  const aftermathState = JSON.parse(JSON.stringify(baseBox)) as ReturnType<typeof createDefaultState>;
+  aftermathState.macro.arcWave.tidalPhase = "aftermath";
+  aftermathState.micro.tensionHistory = [
+    { floor: 2, level: "peak" },
+    { floor: 3, level: "friction" },
+    { floor: 4, level: "peak" },
+  ];
+  const aftermathCompass = compileAdvisoryCompass(aftermathState);
+  assert.ok(
+    !aftermathCompass.d0Text.includes("转换切入角度或摩擦层面推进新进展"),
+    "Aftermath phase must never inject conflict angle-shift push"
+  );
+
+  // === 2) Three-Track Decelerate Protocol (A/B/C), should_scan isolation, 3-Tier Preemption & Assertive Arbitration ===
+  // 2a) Sync validator accepts standalone decelerate & sanitizes lens/anchor/mood
+  const decelValid = validateAndSanitizeSyncResult({
+    next_stage_mode: "decelerate",
+    decelerate_lens: "AIR_AFTERMATH",
+    non_event_anchor: "桌角蜡油慢慢凝成一小块白蜡",
+    tension_mood: "AFTERMATH",
+  });
+  assert.equal(decelValid.ok, true);
+  assert.equal(decelValid.value?.next_stage_mode, "decelerate");
+  assert.equal(decelValid.value?.decelerate_lens, "air_aftermath");
+  assert.equal(decelValid.value?.non_event_anchor, "桌角蜡油慢慢凝成一小块白蜡");
+  assert.equal(decelValid.value?.tension_mood, "aftermath");
+
+  // 2b) applySyncResult applies decelerate cleanly without waking Brain & records tension_mood
+  const decelApplied = applySyncResult(
+    baseBox,
+    {
+      consumed_spark_ids: [],
+      intensity: "calm",
+      tension_mood: "aftermath",
+      fact_line: "两人在雨声中暂歇，情绪缓缓回落",
+      next_stage_mode: "decelerate",
+      decelerate_lens: "air_aftermath",
+      non_event_anchor: "窗外檐水滴在青石阶上，屋里火盆微微噼啪",
+    },
+    6,
+    0,
+    5
+  ).state;
+  assert.equal(decelApplied.micro.nextD0Action, "decelerate");
+  assert.equal(decelApplied.micro.nextDecelerateLens, "air_aftermath");
+  assert.equal(decelApplied.micro.lastPartnerWakeDecision, "no");
+  assert.equal(
+    decelApplied.micro.tensionHistory[decelApplied.micro.tensionHistory.length - 1]?.mood,
+    "aftermath"
+  );
+
+  // 2c) Compile decelerate_a with elastic non_event_anchor: strict should_scan: false header vs should_scan: true cues isolation
+  const decelACompass = compileAdvisoryCompass(decelApplied, { d0PressureMode: "subtle" });
+  assert.equal(decelACompass.stageMode, "decelerate_a");
+  assert.equal(decelACompass.effectivePressure, "subtle");
+  assert.deepEqual(decelACompass.selectedSparkIds, []);
+  assert.ok(decelACompass.d0HeaderText?.includes('mode="decelerate"'));
+  assert.ok(decelACompass.d0HeaderText?.includes("不必推进新剧情"));
+  assert.ok(
+    decelACompass.d0HeaderText?.includes("玩家抢占最高优先"),
+    "Tier-3 preemption clause must be welded inside d0HeaderText (should_scan: false)"
+  );
+  assert.ok(
+    !decelACompass.d0CuesText?.includes("玩家抢占最高优先"),
+    "Policy preemption clause must NEVER leak into scannable d0CuesText"
+  );
+  assert.ok(
+    decelACompass.d0CuesText?.includes("窗外檐水滴在青石阶上"),
+    "Elastic non_event_anchor must appear inside scannable d0CuesText"
+  );
+
+  // 2d) Pure decelerate_b without non_event_anchor produces empty d0CuesText (zero mechanical tea-pouring boilerplate)
+  const decelBState = applySyncResult(
+    baseBox,
+    {
+      consumed_spark_ids: [],
+      intensity: "calm",
+      fact_line: "她收起旧信沉默片刻",
+      next_stage_mode: "decelerate",
+      decelerate_lens: "inward_trace",
+      non_event_anchor: "",
+    },
+    6,
+    0,
+    5
+  ).state;
+  const decelBCompass = compileAdvisoryCompass(decelBState);
+  assert.equal(decelBCompass.stageMode, "decelerate_b");
+  assert.equal(decelBCompass.d0CuesText, "", "When no anchor is needed, d0CuesText must stay empty");
+  assert.ok(decelBCompass.d0HeaderText?.includes("内在反刍与旧痕"));
+
+  // 2e) Tier-1 preemption (explicit director note) & Tier-2 preemption (strong action / scene jump)
+  assert.equal(detectHighConfidenceStrongAction("我轻轻握住他的手，问他今天累不累"), false);
+  assert.equal(detectHighConfidenceStrongAction("我直接拔出长剑冲了出去"), true);
+  assert.equal(detectHighConfidenceStrongAction("我摔门而出，快进到第二天清晨"), true);
+
+  const tier1Preempt = compileAdvisoryCompass(decelApplied, { hasExplicitDirectorNote: true });
+  assert.equal(tier1Preempt.stageMode, "decelerate_preempted");
+  assert.ok(tier1Preempt.suppressionReasons.includes("decelerate_preempted_by_explicit_note"));
+  assert.ok(!tier1Preempt.d0Text.includes('mode="decelerate"'));
+
+  const tier2Preempt = compileAdvisoryCompass(decelApplied, {
+    latestUserInput: "我一拳砸在桌上，拔刀指向门外黑影",
+  });
+  assert.equal(tier2Preempt.stageMode, "decelerate_preempted");
+  assert.ok(tier2Preempt.suppressionReasons.includes("decelerate_preempted_by_strong_action"));
+  assert.ok(!tier2Preempt.d0Text.includes('mode="decelerate"'));
+
+  const calmNoPreempt = compileAdvisoryCompass(decelApplied, {
+    latestUserInput: "我慢慢靠在窗边听雨，轻声问她手还冷不冷",
+  });
+  assert.equal(calmNoPreempt.stageMode, "decelerate_a", "Normal gentle dialogue must NOT preempt decelerate");
+
+  // 2f) Manual `assertive` lock arbitration: suppresses decelerate_a (air/aftermath) but preserves decelerate_c (tabletop/tactical)
+  const assertiveOnA = compileAdvisoryCompass(decelApplied, { d0PressureMode: "assertive" });
+  assert.equal(assertiveOnA.stageMode, "decelerate_assertive_override");
+  assert.ok(assertiveOnA.suppressionReasons.includes("decelerate_a_suppressed_by_assertive"));
+  assert.equal(assertiveOnA.effectivePressure, "assertive");
+  assert.equal(assertiveOnA.selectedSparkIds.length, 1);
+
+  const decelCState = applySyncResult(
+    baseBox,
+    {
+      consumed_spark_ids: [],
+      intensity: "friction",
+      fact_line: "双方摊开沙盘清点筹码",
+      next_stage_mode: "decelerate",
+      decelerate_lens: "tabletop_profile",
+    },
+    6,
+    0,
+    5
+  ).state;
+  const assertiveOnC = compileAdvisoryCompass(decelCState, { d0PressureMode: "assertive" });
+  assert.equal(assertiveOnC.stageMode, "decelerate_c", "Manual assertive lock must keep decelerate_c tactical prep active");
+
+  // === 3) User-Configurable d0MaxPlotSparks (1/2/3) & Subtle Multi-Pick Mismatch Fix ===
+  const traceId = baseBox.macro.sparks.find((s) => s.sourceType === "trace")!.id;
+  const pick3Result = applySyncResult(
+    baseBox,
+    {
+      consumed_spark_ids: [],
+      intensity: "friction",
+      fact_line: "测试单轮多切口上限",
+      next_stage_mode: "play_picks",
+      d0_pick_ids: ["SP_1", "SP_2", "SP_3", traceId],
+    },
+    6,
+    0,
+    5,
+    { d0MaxPlotSparks: 2 }
+  );
+  assert.deepEqual(
+    pick3Result.state.micro.nextD0PickIds,
+    ["SP_1", "SP_2", traceId],
+    "d0MaxPlotSparks=2 must retain 2 plot sparks + 1 trace and trim the 3rd plot spark"
+  );
+  assert.deepEqual(pick3Result.trimmedPickIds, ["SP_3"]);
+
+  const pickAll3 = applySyncResult(
+    baseBox,
+    {
+      consumed_spark_ids: [],
+      intensity: "friction",
+      fact_line: "测试3切口上限",
+      next_stage_mode: "play_picks",
+      d0_pick_ids: ["SP_1", "SP_2", "SP_3", traceId],
+    },
+    6,
+    0,
+    5,
+    { d0MaxPlotSparks: 3 }
+  );
+  assert.deepEqual(pickAll3.state.micro.nextD0PickIds, ["SP_1", "SP_2", "SP_3", traceId]);
+
+  // Subtle header wording fix: BOTH when d0MaxPlotSparks>=2 AND when manual multi-pick yields 2 sparks under cap=1!
+  const manualTwoPickCompass = compileAdvisoryCompass(pick3Result.state, {
+    d0PressureMode: "subtle",
+    d0MaxPlotSparks: 1,
+  });
+  assert.equal(manualTwoPickCompass.selectedSparkIds.length, 3);
+  assert.ok(
+    !manualTwoPickCompass.d0Text.includes("单轮最多择一轻融"),
+    "When 2 plot sparks are staged (even manually under subtle cap=1), header must NOT contradict with 单轮最多择一轻融"
+  );
+  assert.ok(manualTwoPickCompass.d0Text.includes("可顺势自然串联共融"));
+
+  // Sync prompt reflects configured d0MaxPlotSparks
+  const syncHarvestStub = {
+    chatId: "c98",
+    charName: "苏晚",
+    charHash: "h98",
+    userName: "玩家",
+    chatBindingKey: "p98_rhythm::1",
+    totalFloors: 6,
+    lastFloor: 5,
+    lastIsUser: false,
+    latestUserText: "继续",
+    hasExplicitDirectorNote: false,
+    isBypassMode: false,
+    charCardBio: "苏晚设定",
+    activeWorldbookLore: "",
+    staticWorldbookLore: "常驻背景设定",
+    dynamicWorldbookLore: "",
+    activeWorldbookKeys: [],
+    mvuSnapshot: "",
+    historicalSummaries: [],
+    recentTurns: [
+      { floor: 5, role: "assistant" as const, summary: "", proseExcerpt: "灯花轻爆。", rawLength: 10, swipeId: 0 },
+    ],
+    latestAssistantTurn: { floor: 5, role: "assistant" as const, summary: "", proseExcerpt: "灯花轻爆。", rawLength: 10, swipeId: 0 },
+    assistantTurnCount: 2,
+    isBlankOrMinimalCard: false,
+  };
+  const syncPromptCap2 = buildSyncPrompt(syncHarvestStub, baseBox, { d0MaxPlotSparks: 2 });
+  assert.ok(syncPromptCap2.systemPrompt.includes("最多挑 1~2 张主台前切口卡"));
+  assert.ok(syncPromptCap2.systemPrompt.includes("decelerate_lens"));
+  assert.ok(syncPromptCap2.systemPrompt.includes("tension_mood"));
+
+  // === 4) Three-Dimension Rhythm Preferences (Zero Overhead on Default, Full Propagation When Custom) ===
+  const defaultRhythm = createDefaultRhythmProfile();
+  assert.equal(formatRhythmProfileSummary(defaultRhythm), "默认均衡");
+  assert.equal(sanitizeD0MaxPlotSparks(99), 1);
+  assert.equal(sanitizeD0MaxPlotSparks(2), 2);
+  assert.equal(sanitizeD0MaxPlotSparks(3), 3);
+
+  const defaultBrainTick = buildBrainTickPrompt(syncHarvestStub, baseBox, "例行", {
+    rhythmProfile: defaultRhythm,
+  });
+  assert.ok(
+    !defaultBrainTick.userPrompt.includes("玩家三维度节奏偏好"),
+    "Default balanced rhythm profile must add zero extra tokens to Brain prompt"
+  );
+
+  const customRhythm = {
+    longArcPace: "slow_burn" as const,
+    scenePace: "linger" as const,
+    turnBeatLength: "leave_space" as const,
+  };
+  const mergedCfg = mergeApiSettings(
+    { d0MaxPlotSparks: 2, rhythmProfile: customRhythm },
+    createDefaultApiSettings()
+  );
+  assert.equal(mergedCfg.d0MaxPlotSparks, 2);
+  assert.deepEqual(mergedCfg.rhythmProfile, customRhythm);
+
+  const customBrainTick = buildBrainTickPrompt(syncHarvestStub, baseBox, "例行", {
+    rhythmProfile: customRhythm,
+  });
+  const idxStaticWb = customBrainTick.userPrompt.indexOf("常驻世界观设定");
+  const idxRhythm = customBrainTick.userPrompt.indexOf("玩家三维度节奏偏好");
+  assert.ok(idxRhythm > idxStaticWb && idxStaticWb > 0, "Rhythm line must sit below KV-cacheable static prefix");
+
+  const customSyncPrompt = buildSyncPrompt(syncHarvestStub, baseBox, {
+    rhythmProfile: customRhythm,
+  });
+  assert.ok(customSyncPrompt.userPrompt.includes("长篇慢热 · 场景细品 · 单轮留白接球"));
+
+  const customD0 = compileAdvisoryCompass(baseBox, { rhythmProfile: customRhythm });
+  assert.ok(customD0.d0HeaderText?.includes("⏱️【节奏偏好】"));
+  assert.ok(customD0.d0HeaderText?.includes("单轮提早停笔留白"));
+  assert.ok(!customD0.d0CuesText?.includes("节奏偏好"), "Rhythm line must stay strictly in should_scan: false header");
+
+  const diagCustom = buildDiagnosticReportMarkdown({
+    state: decelApplied,
+    apiSettings: mergedCfg,
+    lastD0Text: decelACompass.d0Text,
+    charName: "苏晚",
+  });
+  assert.ok(diagCustom.includes("单轮主切口上限=`2张`"));
+  assert.ok(diagCustom.includes("长篇慢热 · 场景细品 · 单轮留白接球"));
+  assert.ok(diagCustom.includes("空气余波(A轨)"));
+
+  // === 5) End-to-End Orchestrator GENERATION_STARTED Tier-2 Preemption & Live Recompile on Settings Change ===
+  const evMap = new Map<string, Array<(...args: any[]) => any>>();
+  const chatLog: any[] = [
+    { is_user: false, mes: "开场白", swipe_id: 0 },
+    { is_user: true, mes: "我直接拔出长剑冲向窗外黑影！", swipe_id: 0 },
+  ];
+  const chatMeta: Record<string, any> = {};
+  const orch = new NdeV5Orchestrator({
+    topWindow: {} as any,
+    getSTContext: () => ({
+      chatId: "p98_orch",
+      characterId: 0,
+      characters: [{ name: "苏晚", avatar: "sw.png", description: "设定" }],
+      chat: chatLog,
+      chatMetadata: chatMeta,
+      saveMetadataDebounced: () => {},
+    }),
+    eventOn: (ev: string, fn: (...args: any[]) => any) => {
+      if (!evMap.has(ev)) evMap.set(ev, []);
+      evMap.get(ev)!.push(fn);
+    },
+    eventOff: () => {},
+    tavernEvents: { GENERATION_STARTED: "generation_started" },
+    injectPrompts: () => {},
+    uninjectPrompts: () => {},
+  });
+  orch.bindTavernEvents();
+  orch.ensureActiveChatSynced();
+  orch.state.enabled = true;
+  orch.state.macro = JSON.parse(JSON.stringify(decelApplied.macro));
+  orch.state.micro = JSON.parse(JSON.stringify(decelApplied.micro));
+  orch.state.macro.initialized = true;
+  orch.state.macro.initializedAtFloor = 0;
+  orch.state.macro.lastBrainFloor = 0;
+  orch.state.micro.lastSyncedFloor = 0;
+  orch.state.micro.lastTurnCountedFloor = 0;
+  // Fire GENERATION_STARTED with strong-action user message -> Tier-2 preemption logged in d0AuditTrail!
+  for (const fn of evMap.get("generation_started") || []) fn("normal", {}, false);
+  assert.equal(orch.state.d0AuditTrail?.[0]?.stageMode, "decelerate_preempted");
+  assert.ok(
+    orch.state.d0AuditTrail?.[0]?.suppressionReasons.includes("decelerate_preempted_by_strong_action")
+  );
+  // Manual spark toggle immediately clears decelerate state & updates @D0
+  orch.toggleManualPickSpark("SP_1");
+  assert.equal(orch.state.micro.nextD0Action, "pick");
+  assert.equal(orch.state.micro.nextDecelerateLens, undefined);
+  assert.equal(orch.state.micro.nextNonEventAnchor, "");
+  // Updating rhythmProfile immediately recompiles lastD0Text
+  orch.updateApiSettings({ ...orch.apiSettings, rhythmProfile: customRhythm, d0MaxPlotSparks: 2 });
+  assert.ok(orch.lastD0Text.includes("⏱️【节奏偏好】"));
+  assert.ok(orch.lastD0Text.includes("可顺势自然串联共融"));
+  orch.destroy();
+});
+
+test("99. V5.3.0 Step 3: Directive Freeze of Stale Sparks, Manual Decelerate Exit, Writers Room On-Demand L3 Hint, and Companion Style Snippet", () => {
+  // 1) Adding or enabling a directive on an initialized board freezes stale pre-staged picks/decelerate immediately
+  const chatMeta: Record<string, any> = {};
+  const orch = new NdeV5Orchestrator({
+    topWindow: {} as Window,
+    getSTContext: () => ({
+      chatId: "v530_step3_dir_freeze",
+      name1: "玩家",
+      name2: "沈清秋",
+      chat: [
+        { is_user: false, mes: "开场雨夜。" },
+        { is_user: true, mes: "我递过茶盏。" },
+        { is_user: false, mes: "她静静接过茶盏。" },
+      ],
+      chatMetadata: chatMeta,
+    }),
+    injectPrompts: () => {},
+    uninjectPrompts: () => {},
+  });
+  orch.ensureActiveChatSynced();
+  orch.state.enabled = true;
+  orch.state.macro.initialized = true;
+  orch.state.macro.onstageDirection = "雨夜账房试探";
+  orch.state.macro.arcWave.nonSpoilerGuard = "体面克制、不轻易翻脸";
+  orch.state.macro.sparks = [
+    {
+      id: "SP_OLD_1",
+      sourceType: "thread",
+      sourceId: "old_thread",
+      createdFloor: 1,
+      onstage_spark: "门外突然传来官差拍门声",
+      trigger_hint: "对话停顿时",
+      urgency: "ready",
+      status: "available",
+      shownCount: 0,
+    },
+  ];
+  orch.state.micro.nextD0Action = "pick";
+  orch.state.micro.nextD0PickIds = ["SP_OLD_1"];
+  orch.state.micro.nextD0PickId = "SP_OLD_1";
+  orch.apiSettings.d0RespectClimaxBlank = false; // even with climax blank disabled, directive freeze must hold!
+
+  const dirId = orch.addDirective("接下来转入轻松养病日常，先不要安排官差上门冲突");
+  assert.ok(dirId);
+  assert.equal(orch.state.micro.nextD0Action, "keep_blank");
+  assert.deepEqual(orch.state.micro.nextD0PickIds, []);
+  const frozenKb = getKeepBlankState(orch.state, { d0RespectClimaxBlank: false });
+  assert.equal(frozenKb.isDirectiveFreezeBlank, true);
+  assert.equal(frozenKb.isKeepBlank, true);
+  const frozenCompass = compileAdvisoryCompass(orch.state, { d0RespectClimaxBlank: false });
+  assert.equal(frozenCompass.stageMode, "directive_freeze_blank");
+  assert.ok(frozenCompass.suppressionReasons.includes("directive_freeze_blank"));
+  assert.deepEqual(frozenCompass.selectedSparkIds, []);
+  assert.equal(frozenCompass.d0Text.includes("官差拍门"), false);
+  assert.ok(frozenCompass.d0Text.includes("体面克制"));
+
+  // Disabling a directive does NOT re-freeze an active pick, while re-enabling DOES freeze stale picks
+  orch.toggleManualPickSpark("SP_OLD_1");
+  assert.equal(orch.state.micro.nextD0Action, "pick");
+  orch.toggleDirective(dirId); // disable
+  assert.equal(orch.state.micro.nextD0Action, "pick", "Disabling a directive should not freeze an active manual pick");
+  orch.toggleDirective(dirId); // re-enable
+  assert.equal(orch.state.micro.nextD0Action, "keep_blank", "Re-enabling a directive must freeze stale picks");
+  assert.deepEqual(orch.state.micro.nextD0PickIds, []);
+
+  // 2) clearDecelerateMode cleanly exits decelerate state and restores normal routing
+  orch.state.micro.nextD0Action = "decelerate";
+  orch.state.micro.nextDecelerateLens = "tabletop_profile";
+  orch.state.micro.nextNonEventAnchor = "她顺手抹平桌角茶渍";
+  orch.state.micro.nextDecelerateReason = "风波暂歇，留一拍安静整顿";
+  assert.equal(orch.clearDecelerateMode(), true);
+  assert.equal(orch.state.micro.nextD0Action, "auto");
+  assert.equal(orch.state.micro.nextDecelerateLens, undefined);
+  assert.equal(orch.state.micro.nextNonEventAnchor, undefined);
+  assert.equal(orch.clearDecelerateMode(), false, "Second call when not in decelerate should return false");
+
+  // 3) Writers' Room prompt includes on-demand inactive L3 suggestion guidance and excludes already-active modules
+  const wrCtx = harvestContext({
+    chatId: "v530_wr_l3_hint",
+    charName: "沈清秋",
+    userName: "玩家",
+    charDescription: "沈清秋，青霜茶庄掌柜。",
+    chat: [
+      { is_user: false, mes: "开场白：茶庄雨声潺潺。" },
+      { is_user: true, mes: "我和她并肩坐在廊下喝茶。" },
+      { is_user: false, mes: "她轻轻抿了口热茶，没再追问旧事。" },
+    ],
+  });
+  const wrState = createDefaultState("v530_wr_l3_hint");
+  wrState.macro.initialized = true;
+  wrState.narrativeProfileOverride = {
+    tone: "slow_healing",
+    focuses: ["intimacy"],
+    customNote: "",
+  };
+  const wrPrompt = buildWritersRoomPrompt(wrCtx, wrState, "后面我想多加点权谋交锋和悬疑反转可以吗？");
+  assert.ok(wrPrompt.systemPrompt.includes("按需提及 L3 模块开关"));
+  assert.ok(wrPrompt.systemPrompt.includes("暗黑高压"));
+  assert.ok(wrPrompt.userPrompt.includes("【当前未启用的 L3 可选开关】"));
+  assert.ok(wrPrompt.userPrompt.includes("权谋交锋与硬核智斗"));
+  assert.ok(wrPrompt.userPrompt.includes("悬疑回环与线索拆解"));
+  const inactiveLine =
+    wrPrompt.userPrompt.split("\n").find((l) => l.startsWith("【当前未启用的 L3 可选开关】")) || "";
+  assert.equal(inactiveLine.includes("慢热治愈"), false, "Already-active tone must not be listed as inactive");
+  assert.equal(inactiveLine.includes("暧昧与亲密推进"), false, "Already-active focus must not be listed as inactive");
+  assert.ok(inactiveLine.includes("暗黑高压（仅玩家主动求暗黑高压时提及）"));
+
+  // 4) Companion prose style snippet & UI wiring guards
+  assert.ok(COMPANION_PROSE_STYLE_SNIPPET.includes("NDE V5.3"));
+  assert.ok(COMPANION_PROSE_STYLE_SNIPPET.includes("<director_guidance>"));
+  assert.ok(COMPANION_PROSE_STYLE_SNIPPET.length >= 100 && COMPANION_PROSE_STYLE_SNIPPET.length <= 360);
+  const uiSrc = readFileSync(new URL("./ui.ts", import.meta.url), "utf8");
+  assert.ok(uiSrc.includes('data-act="clear-decelerate"'));
+  assert.ok(uiSrc.includes('data-act="copy-companion-style"'));
+  assert.ok(uiSrc.includes("本轮降速留韵"));
+  assert.ok(uiSrc.includes("新钉板待重编 · 已暂缓旧切口"));
+  assert.ok(uiSrc.includes("强势档已压制 A 轨降速 · 自动续推切口"));
+  assert.ok(uiSrc.includes("clearTimeout(this.companionCopyTimer)"));
+
+  // 5) evaluateBrainWakeup must NEVER misclassify directive_freeze_blank as climax_blank
+  orch.state.micro.nextD0Action = "keep_blank";
+  orch.state.micro.nextD0Reason = "新钉板方向待重编，暂缓旧切口";
+  orch.state.micro.lastPartnerWakeDecision = "no";
+  orch.state.micro.turnsSinceBrain = 6;
+  orch.state.macro.sparks = []; // empty box -> should wake immediately, never blocked by climax_blank!
+  const dirFreezeWake = evaluateBrainWakeup(
+    orch.state,
+    { ...createDefaultApiSettings(), brainTriggerMode: "auto", d0RespectClimaxBlank: true },
+    12,
+    false
+  );
+  assert.equal(dirFreezeWake.shouldWake, true, "directive_freeze_blank must not be blocked as climax_blank");
+  assert.equal(dirFreezeWake.reason.includes("climax_blank"), false);
+
+  // 6) isDecelerateASuppressedByAssertive parity across firewall & orchestrator toggleManualPickSpark
+  orch.state.macro.sparks = [
+    {
+      id: "SP_DECEL_1",
+      sourceType: "thread",
+      sourceId: "t1",
+      createdFloor: 1,
+      onstage_spark: "门房送来一封急信",
+      trigger_hint: "静默时",
+      urgency: "ready",
+      status: "available",
+      shownCount: 0,
+    },
+  ];
+  orch.state.micro.turnsSinceBrain = 2;
+  orch.state.micro.nextD0Action = "decelerate";
+  orch.state.micro.nextD0PickIds = [];
+  orch.state.micro.nextD0PickId = "";
+  orch.state.micro.nextDecelerateLens = "air_aftermath";
+  assert.equal(isDecelerateASuppressedByAssertive(orch.state, "assertive"), true);
+  assert.equal(isDecelerateASuppressedByAssertive(orch.state, "subtle"), false);
+  orch.state.micro.nextDecelerateLens = "tabletop_profile";
+  assert.equal(isDecelerateASuppressedByAssertive(orch.state, "assertive"), false);
+  orch.state.micro.nextDecelerateLens = "air_aftermath";
+  orch.apiSettings.d0PressureMode = "assertive";
+  // Clicking the auto-pushed card #1 while assertive suppresses A-track should unpick it cleanly (not double-add)
+  orch.toggleManualPickSpark("SP_DECEL_1");
+  assert.equal(orch.state.micro.nextD0Action, "auto");
+  assert.deepEqual(orch.state.micro.nextD0PickIds, []);
+  assert.equal(orch.state.micro.nextDecelerateLens, undefined);
+
+  // 7) Sync failure downgrade clears residual decelerate metadata cleanly
+  const orchSrc = readFileSync(new URL("./orchestrator.ts", import.meta.url), "utf8");
+  assert.ok(orchSrc.includes('this.state.micro.nextD0Action === "decelerate"'));
+  assert.ok(orchSrc.includes("this.state.micro.nextDecelerateReason = undefined;"));
+
+  orch.destroy();
+});
+
 
 
 

@@ -30,6 +30,7 @@ export type PromptEntryGroup = "production" | "experimental";
 export type D0ScenarioId =
   | "normal_picks"
   | "with_trace"
+  | "decelerate"
   | "keep_blank"
   | "breathing_dip"
   | "explicit_note";
@@ -399,6 +400,12 @@ function buildSampleState(opts?: {
   } else if (d0Scenario === "with_trace") {
     state.micro.nextD0Action = "pick";
     state.micro.nextD0PickIds = ["SP_4_1", "TR_4_1"];
+  } else if (d0Scenario === "decelerate") {
+    state.micro.nextD0Action = "decelerate";
+    state.micro.nextD0PickIds = [];
+    state.micro.nextDecelerateLens = "air_aftermath";
+    state.micro.nextNonEventAnchor = "炭盆里半截松枝发出轻响，茶水刚好落回微温";
+    state.micro.nextDecelerateReason = "连场试探刚过，给室内空气与双方反应留一拍回甘";
   } else if (d0Scenario === "keep_blank") {
     state.micro.nextD0Action = "keep_blank";
     state.micro.nextD0PickIds = [];
@@ -406,9 +413,9 @@ function buildSampleState(opts?: {
     state.micro.nextD0Action = "pick";
     state.micro.nextD0PickIds = ["SP_4_1"];
     state.micro.tensionHistory = [
-      { floor: 4, level: "friction" },
-      { floor: 5, level: "peak" },
-      { floor: 6, level: "friction" },
+      { floor: 4, level: "friction", mood: "conflict" },
+      { floor: 5, level: "peak", mood: "conflict" },
+      { floor: 6, level: "friction", mood: "conflict" },
     ];
   } else if (d0Scenario === "explicit_note") {
     state.micro.nextD0Action = "pick";
@@ -427,9 +434,9 @@ export function buildD0PreviewText(scenario: D0ScenarioId): string {
 }
 
 /**
- * Generates live snapshots of all 7 production NDE V5.2.3 prompts directly from
+ * Generates live snapshots of all 7 production NDE V5.3.0 prompts directly from
  * `nde-v5/prompts.ts` & `nde-v5/firewall.ts`, plus preview-only experimental Brain drafts
- * isolated in `src/utils/experimentalBrainPrompts.ts` (never bundled into `NDE-V5.2.3.json`).
+ * isolated in `src/utils/experimentalBrainPrompts.ts` (never bundled into `NDE-V5.3.0.json`).
  */
 export function buildLivePromptCatalog(d0Scenario: D0ScenarioId = "normal_picks"): PromptEntrySnapshot[] {
   const ctx = buildSampleHarvestContext();
@@ -481,7 +488,7 @@ export function buildLivePromptCatalog(d0Scenario: D0ScenarioId = "normal_picks"
     "【物理防剧透边界】",
     "- 物理上永不读取 `backstageVault`（后台底牌）、`latestBrainNotes`（编剧手记）、`secret_truth`。",
     "- 自动过滤所有“严禁剧透/不要提前透露”类反向白熊禁令句。",
-    "- 受 Sync 场记的 `next_stage_mode`（`play_picks` / `climax_blank`）与 `scene_shifted` 开关控制。",
+    "- 受 Sync 场记的三轨路由（`play_picks` / `decelerate` / `climax_blank`）、新钉板暂缓护栏与 `scene_shifted` 开关控制。",
   ].join("\n");
 
   const expVNext4Tick = buildExperimentalVNext4TickPrompt(ctx, expBaseState, "周期刷新与顺势续脉");
@@ -514,12 +521,12 @@ export function buildLivePromptCatalog(d0Scenario: D0ScenarioId = "normal_picks"
     makeEntry({
       id: "brain_tick",
       group: "production",
-      stageLabel: "线上 V5.2.8 · 核心主循环",
+      stageLabel: "线上 V5.3.0 · 核心主循环",
       title: "总编剧 · 顺势续脉（Tick）",
       shortTitle: "总编剧 · 顺势续脉",
       sourceFile: "nde-v5/prompts.ts",
       functionName: "buildBrainTickPrompt()",
-      roleBoundary: "常驻 M01/M02/M03 对称深挖提问 + L3 基调短追问×加强开放工具箱（尾部挂载）+ 五区高保真底牌 + 前缀缓存友好排序",
+      roleBoundary: "常驻 M01/M02/M03 对称深挖提问 + L3 基调×加强工具箱 + 三维度节奏偏好（静态前缀下方挂载）+ 五区高保真底牌",
       triggerSummary: "每 N 轮自动唤醒 / 场记触发 replan_now / 玩家手动唤醒",
       systemPrompt: brainTick.systemPrompt,
       userPrompt: brainTick.userPrompt,
@@ -527,12 +534,12 @@ export function buildLivePromptCatalog(d0Scenario: D0ScenarioId = "normal_picks"
     makeEntry({
       id: "brain_init",
       group: "production",
-      stageLabel: "线上 V5.2.8 · 开卷",
+      stageLabel: "线上 V5.3.0 · 开卷",
       title: "总编剧 · 开卷建盘（Init）",
       shortTitle: "总编剧 · 开卷建盘",
       sourceFile: "nde-v5/prompts.ts",
       functionName: "buildBrainInitPrompt()",
-      roleBoundary: "纯净开卷入口：定题材配重、立五区底牌与首盒 3~5 轮活引子（零中盘旧账/永久锚点串台）",
+      roleBoundary: "纯净开卷入口：定题材配重、顺应三维度节奏偏好、立五区底牌与首盒活引子（零中盘旧账串台）",
       triggerSummary: "新聊天首次开卷初始化时触发一次",
       systemPrompt: brainInit.systemPrompt,
       userPrompt: brainInit.userPrompt,
@@ -540,7 +547,7 @@ export function buildLivePromptCatalog(d0Scenario: D0ScenarioId = "normal_picks"
     makeEntry({
       id: "brain_init_replan",
       group: "production",
-      stageLabel: "线上 V5.2.8 · 开卷打回",
+      stageLabel: "线上 V5.3.0 · 开卷打回",
       title: "总编剧 · 开卷改道重编（Init+Replan）",
       shortTitle: "总编剧 · 开卷打回",
       sourceFile: "nde-v5/prompts.ts",
@@ -553,7 +560,7 @@ export function buildLivePromptCatalog(d0Scenario: D0ScenarioId = "normal_picks"
     makeEntry({
       id: "brain_replan",
       group: "production",
-      stageLabel: "线上 V5.2.8 · 中盘打回",
+      stageLabel: "线上 V5.3.0 · 中盘打回",
       title: "总编剧 · 中盘改道重编（Tick+Replan）",
       shortTitle: "总编剧 · 中盘打回",
       sourceFile: "nde-v5/prompts.ts",
@@ -566,25 +573,25 @@ export function buildLivePromptCatalog(d0Scenario: D0ScenarioId = "normal_picks"
     makeEntry({
       id: "partner_sync",
       group: "production",
-      stageLabel: "线上 V5.2.8 · 每轮路由",
-      title: "副导演兼场记 · 每轮核销与路由",
+      stageLabel: "线上 V5.3.0 · 每轮路由",
+      title: "副导演兼场记 · 每轮核销与三轨路由",
       shortTitle: "场记 · 每轮核销",
       sourceFile: "nde-v5/prompts.ts",
       functionName: "buildSyncPrompt()",
-      roleBoundary: "零后台剧透 · 核销卡片、漏跑跨楼补核销、判断下轮递牌/温存高潮让戏/换盒、记录客观事实（auto 档结合 L3 基调动态判定 @D0 侵入度）",
-      triggerSummary: "每轮正文生成结束后由小模型执行（Continue 续写自动补跑），固定档输出 9 字段 JSON，auto 档扩为 11 字段",
+      roleBoundary: "零后台剧透 · 核销卡片与漏跑补核销、按单轮切口上限(1/2/3)路由递牌/降速留韵(A·B·C)/高潮让戏、区分冲突与情感高潮张力",
+      triggerSummary: "每轮正文生成结束后由小模型执行（Continue 续写自动补跑），固定档输出 12 字段 JSON，auto 档扩为 14 字段",
       systemPrompt: partnerSync.systemPrompt,
       userPrompt: partnerSync.userPrompt,
     }),
     makeEntry({
       id: "writers_room",
       group: "production",
-      stageLabel: "线上 V5.2.8 · 玩家共创",
+      stageLabel: "线上 V5.3.0 · 玩家共创",
       title: "编剧圆桌 · 同行对谈",
       shortTitle: "编剧圆桌 · 对谈",
       sourceFile: "nde-v5/prompts.ts",
       functionName: "buildWritersRoomPrompt()",
-      roleBoundary: "与玩家直聊剧作构思，感知当前 L3 基调与 MVU 变量，按需摊牌防主动剧透，给出弹性钉板提案",
+      roleBoundary: "与玩家直聊剧作构思，感知当前 L3 基调与 MVU 变量，按需轻提未启用 L3 开关且不主动剧透，给出弹性钉板提案",
       triggerSummary: "玩家在「编剧圆桌」标签页主动发消息时触发",
       systemPrompt: writersRoom.systemPrompt,
       userPrompt: writersRoom.userPrompt,
@@ -592,12 +599,12 @@ export function buildLivePromptCatalog(d0Scenario: D0ScenarioId = "normal_picks"
     makeEntry({
       id: "d0_compass",
       group: "production",
-      stageLabel: "线上 V5.2.8 · 零剧透注入",
+      stageLabel: "线上 V5.3.0 · 零剧透注入",
       title: "台前灵感罗盘 · @D0 注入文本",
       shortTitle: "台前 · @D0 注入",
       sourceFile: "nde-v5/firewall.ts",
       functionName: "compileAdvisoryCompass()",
-      roleBoundary: "物理剥离底牌与反向禁令 + 4 档侵入度协议 + 统一高潮/温存熔断让戏 + 切口段绿灯扫描隔离",
+      roleBoundary: "物理剥离底牌与反向禁令 + 三轨舞台协议（递牌/正向降速留韵/让戏）+ 三维度节奏头 + 玩家强动作反抢占与逐轮审计",
       triggerSummary: "每次状态更新后实时编译并同步至酒馆 @D0 注入槽",
       systemPrompt: d0Text,
       userPrompt: d0UserContext,
@@ -605,56 +612,56 @@ export function buildLivePromptCatalog(d0Scenario: D0ScenarioId = "normal_picks"
     makeEntry({
       id: "exp_vnext4_tick",
       group: "experimental",
-      experimentalNote: "隔离实验沙盒 · 未写入 NDE-V5.2.8.json 成品（已同步至 V5.2.8 基线，供后续 V5.3+ 草案预研）",
+      experimentalNote: "隔离实验沙盒 · 未写入 NDE-V5.3.0.json 成品（供后续 V5.3.1+ 战略骨架草案预研）",
       stageLabel: "实验沙盒 · 续脉",
       title: "实验沙盒 · 常规续脉（Tick）",
       shortTitle: "沙盒 · 续脉",
       sourceFile: "src/utils/experimentalBrainPrompts.ts",
       functionName: "sandbox(hasPrior=true, isRejected=false)",
-      roleBoundary: "隔离预研沙盒：与 V5.2.8 基线对齐，后续改动可先在此处对比审阅再合入正式包",
-      triggerSummary: "仅在 Prompt 预览工坊对比审阅，不影响线上 5.2.8 脚本运行",
+      roleBoundary: "隔离预研沙盒：后续 V5.3.1+ 改动可先在此处对比审阅再合入正式包",
+      triggerSummary: "仅在 Prompt 预览工坊对比审阅，不影响线上 5.3.0 脚本运行",
       systemPrompt: expVNext4Tick.systemPrompt,
       userPrompt: expVNext4Tick.userPrompt,
     }),
     makeEntry({
       id: "exp_vnext4_init",
       group: "experimental",
-      experimentalNote: "隔离实验沙盒 · 未写入 NDE-V5.2.8.json 成品（已同步至 V5.2.8 基线，供后续 V5.3+ 草案预研）",
+      experimentalNote: "隔离实验沙盒 · 未写入 NDE-V5.3.0.json 成品（供后续 V5.3.1+ 草案预研）",
       stageLabel: "实验沙盒 · 开卷",
       title: "实验沙盒 · 开卷建盘（Init）",
       shortTitle: "沙盒 · 开卷",
       sourceFile: "src/utils/experimentalBrainPrompts.ts",
       functionName: "sandbox(hasPrior=false, isRejected=false)",
       roleBoundary: "隔离预研沙盒：纯净开卷入口，供后续草案对比审阅",
-      triggerSummary: "仅在 Prompt 预览工坊对比审阅，不影响线上 5.2.8 脚本运行",
+      triggerSummary: "仅在 Prompt 预览工坊对比审阅，不影响线上 5.3.0 脚本运行",
       systemPrompt: expVNext4Init.systemPrompt,
       userPrompt: expVNext4Init.userPrompt,
     }),
     makeEntry({
       id: "exp_vnext4_init_replan",
       group: "experimental",
-      experimentalNote: "隔离实验沙盒 · 未写入 NDE-V5.2.8.json 成品（开卷打回正交态）",
+      experimentalNote: "隔离实验沙盒 · 未写入 NDE-V5.3.0.json 成品（开卷打回正交态）",
       stageLabel: "实验沙盒 · 开卷打回",
       title: "实验沙盒 · 开卷打回（Init+Replan）",
       shortTitle: "沙盒 · 开卷打回",
       sourceFile: "src/utils/experimentalBrainPrompts.ts",
       functionName: "sandbox(hasPrior=false, isRejected=true)",
       roleBoundary: "隔离预研沙盒：开卷首稿打回态",
-      triggerSummary: "仅在 Prompt 预览工坊对比审阅，不影响线上 5.2.8 脚本运行",
+      triggerSummary: "仅在 Prompt 预览工坊对比审阅，不影响线上 5.3.0 脚本运行",
       systemPrompt: expVNext4InitReplan.systemPrompt,
       userPrompt: expVNext4InitReplan.userPrompt,
     }),
     makeEntry({
       id: "exp_vnext4_replan",
       group: "experimental",
-      experimentalNote: "隔离实验沙盒 · 未写入 NDE-V5.2.8.json 成品（中盘打回正交态）",
+      experimentalNote: "隔离实验沙盒 · 未写入 NDE-V5.3.0.json 成品（中盘打回正交态）",
       stageLabel: "实验沙盒 · 中盘打回",
       title: "实验沙盒 · 中盘打回（Tick+Replan）",
       shortTitle: "沙盒 · 中盘打回",
       sourceFile: "src/utils/experimentalBrainPrompts.ts",
       functionName: "sandbox(hasPrior=true, isRejected=true)",
       roleBoundary: "隔离预研沙盒：中盘改道重编态",
-      triggerSummary: "仅在 Prompt 预览工坊对比审阅，不影响线上 5.2.8 脚本运行",
+      triggerSummary: "仅在 Prompt 预览工坊对比审阅，不影响线上 5.3.0 脚本运行",
       systemPrompt: expVNext4Replan.systemPrompt,
       userPrompt: expVNext4Replan.userPrompt,
     }),

@@ -4,8 +4,13 @@ import {
 } from "./harvester";
 import {
   formatNarrativeProfileSummary,
+  formatRhythmProfileSummary,
   hasActiveNarrativeModules,
+  hasCustomRhythmProfile,
+  NARRATIVE_FOCUS_LABELS,
+  NARRATIVE_TONE_LABELS,
   resolveEffectiveNarrativeProfile,
+  sanitizeD0MaxPlotSparks,
   sanitizeNarrativeProfile,
   SLOT_CAPS,
 } from "./state";
@@ -16,7 +21,13 @@ import type {
   NarrativeProfile,
   NarrativeToneId,
   NdeV5State,
+  RhythmProfile,
 } from "./types";
+
+function formatRhythmPromptLine(rhythmProfile?: RhythmProfile | null): string {
+  if (!hasCustomRhythmProfile(rhythmProfile)) return "";
+  return `【🎚️ 玩家三维度节奏偏好】${formatRhythmProfileSummary(rhythmProfile)}（请顺应该节奏排布推进疏密与候选切口体量，勿违背玩家偏好的慢热/紧凑或留白停笔习惯）`;
+}
 
 const NARRATIVE_TONE_PROMPTS: Record<Exclude<NarrativeToneId, "auto">, string> = {
   light_humor:
@@ -289,7 +300,7 @@ export function buildBrainInitPrompt(
   ctx: HarvestedContext,
   state: NdeV5State,
   wakeReason = "",
-  options?: { narrativeProfile?: NarrativeProfile }
+  options?: { narrativeProfile?: NarrativeProfile; rhythmProfile?: RhythmProfile }
 ): {
   systemPrompt: string;
   userPrompt: string;
@@ -297,6 +308,7 @@ export function buildBrainInitPrompt(
   const effectiveNarrativeProfile =
     options?.narrativeProfile ?? resolveEffectiveNarrativeProfile(state, null).profile;
   const narrativeModulesSection = formatActiveNarrativeModulesSection(effectiveNarrativeProfile);
+  const rhythmPromptLine = formatRhythmPromptLine(options?.rhythmProfile);
 
   const directivesText = state.directives
     .filter((d) => d.enabled)
@@ -352,6 +364,7 @@ export function buildBrainInitPrompt(
     historyText ? `\n【早年剧情编年史（历史摘要）】\n${historyText}` : "",
     wakeReason.trim() ? `\n【📡 本次编排触发说明】${wakeReason.trim()}` : "",
     directivesText ? `\n【📌 玩家场外愿望与红线钉板（方向罗盘与护栏，非即时点菜）】\n${directivesText}` : "",
+    rhythmPromptLine ? `\n${rhythmPromptLine}` : "",
     rejectedText ? `\n【⚠️ 废案禁区（玩家已打回，严禁换汤不换药复刻）】\n${rejectedText}` : "",
     dynamicWbText
       ? `\n【当前动态触发世界书${ctx.controllerActiveTitles?.length ? `（含动态生效：${ctx.controllerActiveTitles.join("、")}）` : "（绿灯触发/动态控制器）"}】\n${dynamicWbText}`
@@ -375,7 +388,7 @@ export function buildBrainTickPrompt(
   ctx: HarvestedContext,
   state: NdeV5State,
   wakeReason = "",
-  options?: { narrativeProfile?: NarrativeProfile }
+  options?: { narrativeProfile?: NarrativeProfile; rhythmProfile?: RhythmProfile }
 ): {
   systemPrompt: string;
   userPrompt: string;
@@ -383,6 +396,7 @@ export function buildBrainTickPrompt(
   const effectiveNarrativeProfile =
     options?.narrativeProfile ?? resolveEffectiveNarrativeProfile(state, null).profile;
   const narrativeModulesSection = formatActiveNarrativeModulesSection(effectiveNarrativeProfile);
+  const rhythmPromptLine = formatRhythmPromptLine(options?.rhythmProfile);
   const directivesText = state.directives
     .filter((d) => d.enabled)
     .map((d, i) => `${i + 1}. ${d.text}`)
@@ -573,6 +587,7 @@ export function buildBrainTickPrompt(
     directivesText ? `\n【📌 玩家场外愿望与红线钉板（方向罗盘与护栏，非即时点菜）】\n${directivesText}` : "",
     `\n【当前楼层】F${ctx.lastFloor} | 【当前卷】第${state.macro.arcWave.volumeNumber}卷「${state.macro.arcWave.volumeTitle}」`,
     metronomeLine,
+    rhythmPromptLine,
     priorSection,
     dynamicWbText
       ? `\n【当前动态触发世界书${ctx.controllerActiveTitles?.length ? `（含动态生效：${ctx.controllerActiveTitles.join("、")}）` : "（绿灯触发/动态控制器）"}】\n${dynamicWbText}`
@@ -660,6 +675,8 @@ export function buildSyncPrompt(
   options: {
     d0PressureMode?: D0PressureMode;
     d0RespectClimaxBlank?: boolean;
+    d0MaxPlotSparks?: 1 | 2 | 3;
+    rhythmProfile?: RhythmProfile;
     narrativeProfile?: NarrativeProfile;
     missedAssistantFloors?: number[];
   } = {}
@@ -669,9 +686,13 @@ export function buildSyncPrompt(
 } {
   const isAutoPressure = options.d0PressureMode === "auto";
   const respectClimaxBlank = options.d0RespectClimaxBlank !== false;
+  const maxPlotSparks = sanitizeD0MaxPlotSparks(options.d0MaxPlotSparks);
   const effectiveNarrativeProfile =
     options.narrativeProfile ?? resolveEffectiveNarrativeProfile(state, null).profile;
   const syncToneHint = isAutoPressure ? formatSyncToneHint(effectiveNarrativeProfile) : "";
+  const syncRhythmHint = hasCustomRhythmProfile(options.rhythmProfile)
+    ? `【玩家三维度节奏偏好】${formatRhythmProfileSummary(options.rhythmProfile)}`
+    : "";
   const latest = ctx.latestAssistantTurn;
   const assistantTurns = (ctx.recentTurns || []).filter((t) => t.role === "assistant");
   const {
@@ -730,8 +751,13 @@ export function buildSyncPrompt(
     .map((f) => `F${f.floor}: ${f.fact}`)
     .join("；");
 
+  const plotPickRule =
+    maxPlotSparks === 1
+      ? `并在 d0_pick_ids 里【只挑 1 张最合拍的主台前切口卡】（可按需额外搭配 1 张满足载体条件且未处 d0_cooldown 的 trace 微痕卡，单轮合计最多 2 张；切勿把多张主切口一股脑全塞进去）。`
+      : `并在 d0_pick_ids 里【最多挑 1~${maxPlotSparks} 张主台前切口卡】（仅当多张切口同属下一轮同一拍交互且绝不替玩家越过中途决策节点时才并选，能 1 张讲清就不必硬凑；可按需额外搭配 1 张满足载体条件且未处 d0_cooldown 的 trace 微痕卡）。`;
+
   const systemPrompt = [
-    `你是故事总编剧的【副导演兼场记】。每轮正文结束后站在台侧巡场，手头拿着总编剧留下的一盒卡片（切口与微痕闲棋），只做 ${isAutoPressure ? "4" : "3"} 件事：① 记账与撕掉已演完/过时的卡；② 决定下一轮 @D0 路由（递哪几张卡 vs 静默留白让戏 vs 立即叫醒总编剧换盒）；③ 标注当轮张力与旧风向是否翻篇${isAutoPressure ? "；④ 判断下一轮台前推力档位（d0_pressure）" : ""}。`,
+    `你是故事总编剧的【副导演兼场记】。每轮正文结束后站在台侧巡场，手头拿着总编剧留下的一盒卡片（切口与微痕闲棋），只做 ${isAutoPressure ? "4" : "3"} 件事：① 记账与撕掉已演完/过时的卡；② 决定下一轮 @D0 路由（递牌推进 / 降速留韵 / 静默让戏 / 立即叫醒总编剧换盒）；③ 标注当轮张力、情绪性质与旧风向是否翻篇${isAutoPressure ? "；④ 判断下一轮台前推力档位（d0_pressure）" : ""}。`,
     "",
     `【${isAutoPressure ? "4" : "3"} 项职责准则】`,
     "1. 记账与核销（向后看刚结束的这一轮正文）：",
@@ -739,8 +765,9 @@ export function buildSyncPrompt(
     "   - consumed_spark_ids：盒子里在本轮正文【已经演完落定阶段结果】的切口卡 ID，或本轮正文【已顺手落笔带过（哪怕半句话）】的 trace(微痕闲棋) 卡 ID（系统会将已核销的微痕卡自动归档进长线伏笔台账）。对于单轮氛围/环境喘息、停步盘点、NPC 借物回忆余波、生活肌理或试探类切口，只要本轮正文已借该意象展开并自然消化，即刻填入核销勿反复重推；仅当持续推进型事件切口刚抛出起手话头、双方仍在半途拉扯尚未落定结果时，暂不填入（在下方 play_picks 继续递上台）。",
     "   - expired_spark_ids：因时间段推进或场景/地点已经翻篇，导致其前提彻底过时作废的卡片 ID（直接从盒子里撕掉清场，不进伏笔台账）。",
     "   - improv_seed：仅当本轮正文自己即兴抖出了卡片盒外、明显有后续潜力的具体新物件/新人物/谎言/小约定时记一句话，无则留空 \"\"。",
-    "2. 下一轮台前 @D0 路由与摇人（向前看下一轮，next_stage_mode 互斥四选一）：",
-    "   - \"play_picks\"（正常递牌，不唤醒总编剧）：当下一轮适合自然承接推进，且盒子里至少有 1 张卡能无违和接上本轮收尾后的场面时（含半途未演完需继续推进的卡、契合结尾场面的候选卡，或处于温存/日常/交心时盒里恰有贴合当下互动的情绪拉扯/贴身细节/日常延续卡），选 \"play_picks\"，并在 d0_pick_ids 里【只挑 1 张最合拍的主台前切口卡】（可按需额外搭配 1 张满足载体条件且未处 d0_cooldown 的 trace 微痕卡，单轮合计最多 2 张；切勿把多张主切口一股脑全塞进去）。",
+    "2. 下一轮台前 @D0 路由与摇人（向前看下一轮，next_stage_mode 互斥五选一）：",
+    `   - "play_picks"（正常递牌推进，不唤醒总编剧）：当下一轮适合自然承接推进，且盒子里至少有 1 张卡能无违和接上本轮收尾后的场面时（含半途未演完需继续推进的卡、契合结尾场面的候选卡，或处于温存/日常/交心时盒里恰有贴合当下互动的情绪拉扯/贴身细节/日常延续卡），选 "play_picks"，${plotPickRule}`,
+    "   - \"decelerate\"（降速留韵，不唤醒总编剧）：当场面刚经重要节点需要留出空气与余波消化（decelerate_lens=\"air_aftermath\"）、需要贴近人物内在反刍或旧痕余响（\"inward_trace\"）、或适合放慢做实手头盘点/桌面临场侧写（\"tabletop_profile\"），且此时更需要正向授权正文“不必推进新剧情”而非硬塞新事件时选此项（d0_pick_ids 填 []，盒内卡暂留不作废；可按需在 non_event_anchor 填 1 句贴合当下实景的非事件锚点，无则留空 \"\"，严禁写千篇一律的倒茶/看窗套话）。",
     "   - \"climax_blank\"（高潮/沉浸静默，不唤醒总编剧）：仅在两种情况选此项（d0_pick_ids 填 []，盒子里的卡暂留不作废）：① 本轮正文正停在激烈决裂、核心摊牌或亲密高潮的白热化兴头上；② 正处在温存亲密、深度交心、独处余波或自然日常沉浸中，且盒内剩余卡片都是会打断眼前气氛的外部事件/转场切口（没有贴合当下互动的贴身/情绪细节卡）。",
     ...(respectClimaxBlank
       ? []
@@ -749,8 +776,9 @@ export function buildSyncPrompt(
         ]),
     "   - \"replan_now\"（常规换盒，唤醒总编剧）：盒子里已无可用切口卡，或本幕核心事件/当前阶段戏眼已自然落定需要换一盒新卡顺势续脉时选此项，d0_pick_ids 填 []，并在 brief_for_brain 用 1~2 句大白话汇报当前场面与换盒诉求。",
     "   - \"replan_urgent\"（紧急硬换盒，击穿冷静期立刻改道）：仅当玩家大跨度转场/掀桌/彻底改道导致盒内剩余切口卡【全部】与当前场面脱节，或对比上一轮与本轮正文发现连续两轮原地车轱辘话复读死循环时，才选 \"replan_urgent\"，d0_pick_ids 填 []，并在 brief_for_brain 说明脱节或死循环实况。",
-    "3. 节拍器张力与旧风向开关：",
+    "3. 节拍器张力、情绪性质与旧风向开关：",
     "   - intensity：平缓日常/余波温存填 \"calm\"；言行试探/筹码推拉/暗流拉扯填 \"friction\"；正面决裂/底牌摊牌/亲密高潮填 \"peak\"。",
+    "   - tension_mood：区分高张力的情绪性质——对抗交锋/博弈僵持填 \"conflict\"；亲密暧昧/温存走心填 \"intimate\"；大事刚落的余波喘息填 \"aftermath\"；常规日常/过渡填 \"neutral\"。",
     "   - scene_shifted：当本轮时间段或主场景已明显翻篇，导致上方【当前无剧透风向】里描述的旧时间/旧地点已过时，填 true（@D0 将自动静音旧风向），否则 false。",
     ...(isAutoPressure
       ? [
@@ -770,9 +798,12 @@ export function buildSyncPrompt(
       `  "expired_spark_ids": [],`,
       `  "improv_seed": "",`,
       `  "intensity": "calm|friction|peak",`,
+      `  "tension_mood": "conflict|intimate|aftermath|neutral",`,
       `  "scene_shifted": false,`,
-      `  "next_stage_mode": "play_picks|climax_blank|replan_now|replan_urgent",`,
+      `  "next_stage_mode": "play_picks|climax_blank|replan_now|replan_urgent|decelerate",`,
       `  "d0_pick_ids": [],`,
+      `  "decelerate_lens": "仅 decelerate 时填 air_aftermath|inward_trace|tabletop_profile，否则留空",`,
+      `  "non_event_anchor": "仅 decelerate 时按需填一句贴合当下实景的非事件锚点，无则留空",`,
       `  "brief_for_brain": "仅 next_stage_mode 为 replan_now 或 replan_urgent 时汇报 1~2 句台前实况，否则留空"${isAutoPressure ? "," : ""}`,
       ...(isAutoPressure
         ? [
@@ -790,6 +821,7 @@ export function buildSyncPrompt(
       ? `【当前潮汐阶段】${state.macro.arcWave.tidalPhase || "seeding"}`
       : "",
     syncToneHint,
+    syncRhythmHint,
     recentFactsBrief
       ? `【近几轮客观事实流水（仅作连续性参考，严禁重复核销旧事）】${recentFactsBrief}`
       : "",
@@ -807,7 +839,7 @@ export function buildSyncPrompt(
       : "",
     `\n【当前卡片盒（含台前切口与微痕闲棋，无剧透）】`,
     JSON.stringify(activeSparks),
-    `\n请仅返回 ${isAutoPressure ? "11" : "9"} 字段严格 JSON：`,
+    `\n请仅返回 ${isAutoPressure ? "14" : "12"} 字段严格 JSON：`,
   ]
     .filter(Boolean)
     .join("\n");
@@ -826,6 +858,31 @@ export function buildWritersRoomPrompt(
   const wrNarrativeLine = hasActiveNarrativeModules(effectiveNarrativeProfile)
     ? `【当前激活的叙事基调与重点加强 (L3)】${formatNarrativeProfileSummary(effectiveNarrativeProfile)}${effectiveNarrativeProfile.customNote ? `｜自定义附注：${effectiveNarrativeProfile.customNote}` : ""}`
     : "";
+  const inactiveTones = (
+    ["light_humor", "slow_healing", "grounded_deep", "dark_pressure"] as const
+  )
+    .filter((id) => effectiveNarrativeProfile.tone !== id)
+    .map((id) =>
+      id === "dark_pressure"
+        ? `${NARRATIVE_TONE_LABELS[id]}（仅玩家主动求暗黑高压时提及）`
+        : NARRATIVE_TONE_LABELS[id]
+    );
+  const inactiveFocuses = (
+    ["intimacy", "social_depth", "scheme_tactics", "mystery_loop"] as const
+  )
+    .filter((id) => !effectiveNarrativeProfile.focuses.includes(id))
+    .map((id) => NARRATIVE_FOCUS_LABELS[id]);
+  const wrInactiveL3Parts: string[] = [];
+  if (inactiveTones.length > 0) {
+    wrInactiveL3Parts.push(`基调：${inactiveTones.join(" / ")}`);
+  }
+  if (inactiveFocuses.length > 0) {
+    wrInactiveL3Parts.push(`重点加强：${inactiveFocuses.join(" / ")}`);
+  }
+  const wrInactiveL3Line =
+    wrInactiveL3Parts.length > 0
+      ? `【当前未启用的 L3 可选开关】${wrInactiveL3Parts.join("｜")}`
+      : "";
 
   const systemPrompt = [
     "你是《NDE V5 动态故事生态引擎》的幕后总编剧，正在「编剧圆桌」里和玩家直接交流剧情构思。",
@@ -833,6 +890,7 @@ export function buildWritersRoomPrompt(
     "【坦诚同行编剧立场（拒绝廉价讨好）】你是懂戏剧张力的同行编剧，不是无条件附和的应声虫。若玩家的想法会提前泄气、毁掉正在积蓄的张力，或让角色脱离立场无代价滑跪 OOC，请先坦诚点明戏剧代价与更好玩的火候，再并行给出「保张力慢火版」与「直给推进版」供玩家权衡（绝不替玩家做决定，也绝不无脑顺着拍马屁）。",
     "【按需摊牌，不主动剧透】围绕玩家当前提问按需推演与回答，绝不主动把玩家未问及的后台暗线、伏笔真相与远期反转全盘抖落剧透（仅当玩家明确要求剧透或追问该暗线时才照实展开）。",
     "若世界书目录中存在与话题相关但尚未展开全文的词条，可结合标题参考并提醒玩家点名展开，切勿脱离原设定胡编冲突组织或人物。",
+    "【按需提及 L3 模块开关（不主动推销）】仅当玩家明确提出想长期切换某类叙事基调或玩法侧重，且下方【当前未启用的 L3 可选开关】恰好有对应模块时，可在回复末尾顺带一句提醒玩家去「叙事基调与重点加强」手动开启对应模块（高度契合才提一次，绝不每轮推销；「暗黑高压」仅在玩家明确要求暗黑或强压路线时才提及）。",
     "【可采纳钉板提案铁律】如果你给出了明确的可落地调整建议，请在回复最末尾另起一行附带可采纳钉板提案（最多 3 条，没有则不写），格式严格为：`[PROPOSAL] 可执行方向、禁令或阶段路线`（单点红线/偏好保持一句精炼约 50 字；若涉及多阶段角色攻略或长线路线规划，可放宽至 150~250 字结构化摘要，如「【角色名路线】一阶段破冰…｜二阶段转折…｜雷区…」）：",
     "1. 方案与按钮严格一一对应：若正文给出了多个不同方案/分支（如方案一、方案二或折中方案），必须为每个主要方案各自提供 1 条独立 `[PROPOSAL]` 并在开头标明对应方案（如 `[PROPOSAL] [方案一] ...`、`[PROPOSAL] [方案二] ...`），严禁只把你个人最推荐的那一个方案拆成 2 条按钮而吞掉其他备选方案。",
     "2. 避免愿望板自相矛盾：区分长期基调禁令与一次性节点（一次性节点写清触发窗口）；若某条新提案明显取代或推翻了上方【📌 玩家场外愿望与红线钉板】里的某条旧规则，可在该行开头加 `[替换钉板#序号]`（例如 `[PROPOSAL] [替换钉板#1] [方案一] ...`），玩家一键采纳时系统会自动停用被取代的旧条目。",
@@ -945,6 +1003,7 @@ export function buildWritersRoomPrompt(
       ? `【世界书其余未展开词条目录（含角色/聊天书简短预览，共 ${wbFunnel.catalogCount} 条，点名即可展开全文）】\n${wbFunnel.catalogText}`
       : "",
     wrNarrativeLine,
+    wrInactiveL3Line,
     directivesText ? `【📌 玩家场外愿望与红线钉板】\n${directivesText}` : "",
     state.macro.directorPitch ? `【导演便签】${state.macro.directorPitch}` : "",
     state.macro.onstageDirection ? `【当期场域气压】${state.macro.onstageDirection}` : "",

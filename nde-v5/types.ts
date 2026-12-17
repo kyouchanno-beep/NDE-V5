@@ -18,7 +18,24 @@ export type DramaCeiling = "cozy" | "moderate" | "high_stakes";
 
 export type PartnerWakeSignal = "no" | "soft" | "urgent";
 
-export type D0ActionMode = "auto" | "keep_blank" | "pick";
+export type D0ActionMode = "auto" | "keep_blank" | "pick" | "decelerate";
+
+export type DecelerateLens = "air_aftermath" | "inward_trace" | "tabletop_profile";
+
+export type TensionMood = "conflict" | "intimate" | "aftermath" | "neutral";
+
+export type LongArcPace = "slow_burn" | "balanced" | "brisk";
+export type ScenePace = "linger" | "balanced" | "crisp";
+export type TurnBeatLength = "leave_space" | "standard" | "full_beat";
+
+export interface RhythmProfile {
+  /** Overall multi-volume story progression pace. Default "balanced". */
+  longArcPace: LongArcPace;
+  /** Pacing inside the current scene/exchange. Default "balanced". */
+  scenePace: ScenePace;
+  /** Where each single assistant turn should stop and hand control back to the player. Default "standard". */
+  turnBeatLength: TurnBeatLength;
+}
 
 export type D0PressureLevel = "subtle" | "guided" | "assertive";
 
@@ -75,6 +92,10 @@ export interface ApiSettings {
   injectRole?: "system" | "user";
   /** @D0 pressure level (fixed subtle/guided/assertive or dynamic auto decided by Sync). Default "subtle". */
   d0PressureMode?: D0PressureMode;
+  /** Maximum plot sparks Sync may co-stage in a single same-beat turn (excluding optional 1 trace). Default 1. */
+  d0MaxPlotSparks?: 1 | 2 | 3;
+  /** Decoupled 3-dimension user rhythm preferences (long-arc x scene x single-turn beat length). */
+  rhythmProfile?: RhythmProfile;
   /** Whether high-tension/warmth climax_blank mutes @D0 plot sparks across all 4 pressure modes. Default true. */
   d0RespectClimaxBlank?: boolean;
   /** Whether active @D0 stage cues (isolated from policy boilerplate) trigger SillyTavern worldbook keyword scan. Default true. */
@@ -276,6 +297,8 @@ export interface PlayerDirective {
 export interface TensionSample {
   floor: number;
   level: TensionLevel;
+  /** Distinguishes confrontational deadlock from intimate warmth or post-event aftermath. */
+  mood?: TensionMood;
 }
 
 export interface MicroLedger {
@@ -302,11 +325,17 @@ export interface MicroLedger {
   improvSeeds: ImprovSeedItem[];
   lastPartnerWakeDecision: PartnerWakeSignal;
   lastPartnerWakeReason: string;
-  /** Partner's @D0 routing for the next turn: keep blank, pick exact spark ID(s), or auto. */
+  /** Partner's @D0 routing for the next turn: keep blank, pick exact spark ID(s), decelerate, or auto. */
   nextD0Action: D0ActionMode;
   nextD0PickId: string;
   nextD0PickIds?: string[];
   nextD0Reason: string;
+  /** Active lens when nextD0Action === "decelerate" (A: air/aftermath, B: inward/old-trace, C: tabletop/side-profile). */
+  nextDecelerateLens?: DecelerateLens;
+  /** Optional elastic non-event ambient anchor for decelerate turns (never mechanical boilerplate). */
+  nextNonEventAnchor?: string;
+  /** Short UI/diagnostic reason for decelerate selection (never injected into @D0). */
+  nextDecelerateReason?: string;
   /** Latest dynamic @D0 pressure level chosen by Sync when d0PressureMode === "auto". */
   lastD0Pressure?: D0PressureLevel;
   /** Short UI/diagnostic-only reason for lastD0Pressure (never injected into @D0). */
@@ -380,6 +409,44 @@ export interface DebugRunRecord {
   parsedSummary?: string;
 }
 
+export interface D0AuditEntry {
+  /** Unique generation attempt ID minted on GENERATION_STARTED (distinguishes retries/swipes on same floor). */
+  generationId: string;
+  /** Target assistant floor for this generation attempt (updated to exact floor when Sync links back). */
+  floor: number;
+  /** SillyTavern generation trigger type ("normal" | "swipe" | "regenerate" | "continue" | etc.). */
+  genType: string;
+  timestamp: number;
+  /** Active stage routing mode at injection time. */
+  stageMode: string;
+  /** Effective @D0 pressure actually injected ("subtle" | "guided" | "assertive"). */
+  effectivePressure: D0PressureLevel;
+  /** Whether explicit <<<...>>> director note was detected on user input at GENERATION_STARTED. */
+  hasExplicitDirectorNote: boolean;
+  /** Card IDs planned by Sync / manual picker BEFORE @D0 firewall filtering. */
+  plannedIds: string[];
+  /** Card IDs ACTUALLY rendered & injected into @D0 AFTER firewall filtering. */
+  injectedIds: string[];
+  /** Structured reasons when planned cues, pressure, or header were suppressed or altered. */
+  suppressionReasons: string[];
+  /** Whether cues were split into scannable green-light worldbook prompt (`should_scan: true`). */
+  scopedWorldbookScan: boolean;
+  /** Concise 1-line summary of the @D0 payload actually injected into the main model. */
+  injectedD0Summary: string;
+  /** Back-linked outcome recorded once Sync completes (or fails) for this floor. */
+  syncOutcome?: {
+    ok: boolean;
+    floor: number;
+    swipeId: number;
+    consumedIds: string[];
+    expiredIds: string[];
+    nextStageMode?: string;
+    factLine?: string;
+    errorKind?: LlmErrorKind;
+    error?: string;
+  };
+}
+
 export interface WritersRoomMessage {
   id: string;
   role: "user" | "assistant";
@@ -418,6 +485,8 @@ export interface NdeV5State {
   writersRoom: WritersRoomMessage[];
   usage: UsageStats;
   debugLogs: DebugRunRecord[];
+  /** V5.3.0 lightweight per-turn @D0 injection & Sync outcome audit trail (newest first). */
+  d0AuditTrail?: D0AuditEntry[];
 }
 
 export interface HarvestedTurn {
@@ -573,7 +642,12 @@ export interface HarvestedContext {
   isBlankOrMinimalCard: boolean;
 }
 
-export type SyncStageMode = "play_picks" | "climax_blank" | "replan_now" | "replan_urgent";
+export type SyncStageMode =
+  | "play_picks"
+  | "decelerate"
+  | "climax_blank"
+  | "replan_now"
+  | "replan_urgent";
 
 export interface SyncCheckResult {
   consumed_spark_ids: string[];
@@ -590,14 +664,20 @@ export interface SyncCheckResult {
   anchored_seed_ids?: string[];
   clock_ticks?: Array<{ id: string; delta: number }>;
   intensity: TensionLevel;
+  /** Optional mood distinguishing conflict deadlock vs intimate warmth or aftermath. */
+  tension_mood?: TensionMood;
   in_world_time?: string;
   fact_line: string;
   /** Fresh improvised detail/object/lie/NPC spotted in recent prose worth turning into a future hook. */
   improv_seed?: string;
   /** True when time/location jumped clearly past the current onstageDirection premise. */
   scene_shifted?: boolean;
-  /** Mutually exclusive V5.2.2 next-turn stage routing & wakeup mode. */
+  /** Mutually exclusive next-turn stage routing & wakeup mode. */
   next_stage_mode?: SyncStageMode;
+  /** Sub-track lens when next_stage_mode === "decelerate". */
+  decelerate_lens?: DecelerateLens;
+  /** Optional elastic non-event sensory/tabletop anchor when next_stage_mode === "decelerate". */
+  non_event_anchor?: string;
   /** Optional legacy wake_brain field tolerated from older prompts/tests. */
   wake_brain?: PartnerWakeSignal | boolean;
   wake_reason?: string;

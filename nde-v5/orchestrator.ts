@@ -2,6 +2,7 @@ import {
   compileAdvisoryCompass,
   createScopedBridgePayload,
   getKeepBlankState,
+  isDecelerateASuppressedByAssertive,
   selectDefaultFirstTurnSparks,
 } from "./firewall";
 import {
@@ -167,6 +168,7 @@ export class NdeV5Orchestrator {
     chatBindingKey: string;
     msgIdx?: number;
   } | null = null;
+  private activeGenerationAuditId = "";
   private activeBrainFloor: number | null = null;
   public lastContextSnapshot: ContextTokenSnapshot | null = null;
   public measuringContext = false;
@@ -565,6 +567,9 @@ export class NdeV5Orchestrator {
       this.apiSettings.injectDepth !== next.injectDepth ||
       this.apiSettings.injectRole !== next.injectRole ||
       (this.apiSettings.d0PressureMode || "subtle") !== (next.d0PressureMode || "subtle") ||
+      (this.apiSettings.d0MaxPlotSparks || 1) !== (next.d0MaxPlotSparks || 1) ||
+      JSON.stringify(this.apiSettings.rhythmProfile || null) !==
+        JSON.stringify(next.rhythmProfile || null) ||
       (this.apiSettings.d0RespectClimaxBlank !== false) !== (next.d0RespectClimaxBlank !== false) ||
       (this.apiSettings.d0WorldbookScan !== false) !== (next.d0WorldbookScan !== false);
     const stamped: ApiSettings = {
@@ -948,6 +953,7 @@ export class NdeV5Orchestrator {
     isBypassMode: boolean;
     hasCharCardBio: boolean;
     hasExplicitDirectorNote: boolean;
+    latestUserText: string;
     assistantTurnCount: number;
     latestAssistant: {
       floor: number;
@@ -1001,11 +1007,12 @@ export class NdeV5Orchestrator {
     }
 
     let hasExplicitDirectorNote = false;
+    let latestUserText = "";
     if (options.checkExplicitDirectorNote) {
       const stripTags = parseTagList(this.apiSettings.customStripTags);
       for (let i = lastFloor; i >= 0; i--) {
         if (chat[i]?.is_user) {
-          const latestUserText = stripNoiseTagsFromUserText(String(chat[i].mes || ""), stripTags);
+          latestUserText = stripNoiseTagsFromUserText(String(chat[i].mes || ""), stripTags);
           hasExplicitDirectorNote = detectExplicitDirectorNote(latestUserText);
           break;
         }
@@ -1027,6 +1034,7 @@ export class NdeV5Orchestrator {
       isBypassMode,
       hasCharCardBio,
       hasExplicitDirectorNote,
+      latestUserText,
       assistantTurnCount,
       latestAssistant,
     };
@@ -1467,6 +1475,7 @@ export class NdeV5Orchestrator {
     this.lastFailedSyncSignature = "";
     this.lastFailedSyncSnap = null;
     this.pendingContinueRefresh = null;
+    this.activeGenerationAuditId = "";
     this.lastSyncedProseByFloor.clear();
     const tideZh: Record<string, string> = {
       seeding: "蓄水铺垫",
@@ -1536,15 +1545,63 @@ export class NdeV5Orchestrator {
 
   public syncBridgeToTavern(
     hasExplicitDirectorNote: boolean,
-    _opts?: { fromGenerationStarted?: boolean; currentLastFloor?: number }
+    opts?: {
+      fromGenerationStarted?: boolean;
+      currentLastFloor?: number;
+      targetFloor?: number;
+      genType?: string;
+      latestUserInput?: string;
+    }
   ): void {
-    const { d0Text, d0HeaderText, d0CuesText, selectedSparkIds } = compileAdvisoryCompass(this.state, {
+    const compiled = compileAdvisoryCompass(this.state, {
       hasExplicitDirectorNote,
       d0PressureMode: this.apiSettings.d0PressureMode,
       d0RespectClimaxBlank: this.apiSettings.d0RespectClimaxBlank,
+      d0MaxPlotSparks: this.apiSettings.d0MaxPlotSparks,
+      rhythmProfile: this.apiSettings.rhythmProfile,
+      latestUserInput: opts?.latestUserInput,
+      narrativeProfile: this.getEffectiveNarrativeProfile().profile,
     });
+    const { d0Text, d0HeaderText, d0CuesText, selectedSparkIds } = compiled;
     this.lastD0Text = d0Text;
     this.lastShownSparkIds = selectedSparkIds;
+
+    const enableScopedScan =
+      this.apiSettings.d0WorldbookScan !== false &&
+      Boolean(d0HeaderText) &&
+      Boolean(d0CuesText);
+
+    if (opts?.fromGenerationStarted) {
+      const generationId = `gen_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
+      const genType = (opts.genType || "normal").trim() || "normal";
+      const targetFloor =
+        typeof opts.targetFloor === "number" && opts.targetFloor >= 0
+          ? opts.targetFloor
+          : typeof opts.currentLastFloor === "number" && opts.currentLastFloor >= 0
+            ? opts.currentLastFloor + 1
+            : 0;
+      if (!Array.isArray(this.state.d0AuditTrail)) {
+        this.state.d0AuditTrail = [];
+      }
+      this.state.d0AuditTrail.unshift({
+        generationId,
+        floor: targetFloor,
+        genType,
+        timestamp: Date.now(),
+        stageMode: compiled.stageMode,
+        effectivePressure: compiled.effectivePressure,
+        hasExplicitDirectorNote,
+        plannedIds: compiled.plannedSparkIds,
+        injectedIds: [...selectedSparkIds],
+        suppressionReasons: compiled.suppressionReasons,
+        scopedWorldbookScan: Boolean(d0Text && enableScopedScan),
+        injectedD0Summary: compiled.injectedD0Summary,
+      });
+      if (this.state.d0AuditTrail.length > SLOT_CAPS.MAX_D0_AUDIT_ENTRIES) {
+        this.state.d0AuditTrail = this.state.d0AuditTrail.slice(0, SLOT_CAPS.MAX_D0_AUDIT_ENTRIES);
+      }
+      this.activeGenerationAuditId = generationId;
+    }
 
     const payload = createScopedBridgePayload(this.state, d0Text);
     const w = this.host.topWindow;
@@ -1576,10 +1633,6 @@ export class NdeV5Orchestrator {
             ? this.apiSettings.injectDepth
             : 0;
         const role = this.apiSettings.injectRole === "user" ? "user" : "system";
-        const enableScopedScan =
-          this.apiSettings.d0WorldbookScan !== false &&
-          Boolean(d0HeaderText) &&
-          Boolean(d0CuesText);
         if (enableScopedScan) {
           this.host.injectPrompts([
             {
@@ -1627,6 +1680,33 @@ export class NdeV5Orchestrator {
     this.emit();
   }
 
+  private freezeStaleStageForNewDirective(): boolean {
+    if (!this.state.macro.initialized) return false;
+    const micro = this.state.micro;
+    micro.nextD0Action = "keep_blank";
+    micro.nextD0PickIds = [];
+    micro.nextD0PickId = "";
+    micro.nextDecelerateLens = undefined;
+    micro.nextNonEventAnchor = undefined;
+    micro.nextDecelerateReason = undefined;
+    micro.nextD0Reason = "新钉板方向待重编，暂缓旧切口";
+    return true;
+  }
+
+  public clearDecelerateMode(): boolean {
+    if (this.state.micro.nextD0Action !== "decelerate") return false;
+    this.state.micro.nextD0Action = "auto";
+    this.state.micro.nextDecelerateLens = undefined;
+    this.state.micro.nextNonEventAnchor = undefined;
+    this.state.micro.nextDecelerateReason = undefined;
+    this.state.micro.nextD0Reason = "玩家手动退出降速留韵";
+    this.statusBanner = "已退出降速留韵，恢复常规台前路由";
+    this.persistState();
+    this.syncBridgeToTavern(false);
+    this.emit();
+    return true;
+  }
+
   public addDirective(text: string): string {
     const clean = text.trim();
     if (!clean) return "";
@@ -1637,7 +1717,11 @@ export class NdeV5Orchestrator {
       enabled: true,
       createdAt: Date.now(),
     });
+    const frozeStage = this.freezeStaleStageForNewDirective();
     this.persistState();
+    if (frozeStage) {
+      this.syncBridgeToTavern(false);
+    }
     this.emit();
     return id;
   }
@@ -1646,7 +1730,11 @@ export class NdeV5Orchestrator {
     const item = this.state.directives.find((d) => d.id === id);
     if (item) {
       item.enabled = !item.enabled;
+      const frozeStage = item.enabled ? this.freezeStaleStageForNewDirective() : false;
       this.persistState();
+      if (frozeStage) {
+        this.syncBridgeToTavern(false);
+      }
       this.emit();
     }
   }
@@ -1657,7 +1745,11 @@ export class NdeV5Orchestrator {
     const item = this.state.directives.find((d) => d.id === id);
     if (!item || item.text === clean) return false;
     item.text = clean;
+    const frozeStage = item.enabled ? this.freezeStaleStageForNewDirective() : false;
     this.persistState();
+    if (frozeStage) {
+      this.syncBridgeToTavern(false);
+    }
     if (!silent) this.emit();
     return true;
   }
@@ -1811,10 +1903,16 @@ export class NdeV5Orchestrator {
     const hasExplicitPicks =
       (Array.isArray(micro.nextD0PickIds) && micro.nextD0PickIds.length > 0) ||
       Boolean(micro.nextD0PickId);
+    const isDecelASuppressed = isDecelerateASuppressedByAssertive(
+      this.state,
+      this.apiSettings.d0PressureMode
+    );
+    const isActiveDecelerate = micro.nextD0Action === "decelerate" && !isDecelASuppressed;
     const isAutoFallback =
       !hasExplicitPicks &&
+      !isActiveDecelerate &&
       !keepBlankState.isKeepBlank &&
-      ((micro.turnsSinceBrain || 0) === 0 || keepBlankState.isClimaxBlank);
+      ((micro.turnsSinceBrain || 0) === 0 || keepBlankState.isClimaxBlank || isDecelASuppressed);
     const curPicks = hasExplicitPicks
       ? Array.isArray(micro.nextD0PickIds) && micro.nextD0PickIds.length > 0
         ? [...micro.nextD0PickIds]
@@ -1823,6 +1921,9 @@ export class NdeV5Orchestrator {
         ? selectDefaultFirstTurnSparks(this.state).map((s) => s.id)
         : [];
 
+    micro.nextDecelerateLens = undefined;
+    micro.nextNonEventAnchor = "";
+    micro.nextDecelerateReason = "";
     if (curPicks.includes(sparkId)) {
       const nextPicks = curPicks.filter((x) => x !== sparkId);
       micro.nextD0PickIds = nextPicks;
@@ -1892,6 +1993,7 @@ export class NdeV5Orchestrator {
     this.lastFailedSyncSignature = "";
     this.lastFailedSyncSnap = null;
     this.pendingContinueRefresh = null;
+    this.activeGenerationAuditId = "";
     this.lastSyncedProseByFloor.clear();
     this.lastShownSparkIds = [];
 
@@ -2170,9 +2272,11 @@ export class NdeV5Orchestrator {
         kind === "brain_init"
           ? buildBrainInitPrompt(hCtx, this.state, wakeReason, {
               narrativeProfile: effectiveNarrative,
+              rhythmProfile: this.apiSettings.rhythmProfile,
             })
           : buildBrainTickPrompt(hCtx, this.state, resolvedWakeReason, {
               narrativeProfile: effectiveNarrative,
+              rhythmProfile: this.apiSettings.rhythmProfile,
             }));
 
       res = await callLlmApi({
@@ -2595,6 +2699,8 @@ export class NdeV5Orchestrator {
       ({ systemPrompt, userPrompt } = buildSyncPrompt(hCtx, promptState, {
         d0PressureMode: this.apiSettings.d0PressureMode,
         d0RespectClimaxBlank: this.apiSettings.d0RespectClimaxBlank,
+        d0MaxPlotSparks: this.apiSettings.d0MaxPlotSparks,
+        rhythmProfile: this.apiSettings.rhythmProfile,
         narrativeProfile: this.getEffectiveNarrativeProfile().profile,
         missedAssistantFloors,
       }));
@@ -2690,7 +2796,9 @@ export class NdeV5Orchestrator {
 
     let syncLogErrorKind: DebugRunRecord["errorKind"];
     let syncLogErrorDetail: string | undefined = res.error;
-    const knownSparkIds = (this.state.macro.sparks || []).map((s) => s.id);
+    const knownSparkIds = (this.state.macro.sparks || [])
+      .filter((s) => s.status === "available")
+      .map((s) => s.id);
     const syncValidation =
       res.ok && res.parsedJson
         ? validateAndSanitizeSyncResult(res.parsedJson, {
@@ -2711,6 +2819,7 @@ export class NdeV5Orchestrator {
         {
           d0PressureMode: this.apiSettings.d0PressureMode,
           d0RespectClimaxBlank: this.apiSettings.d0RespectClimaxBlank,
+          d0MaxPlotSparks: this.apiSettings.d0MaxPlotSparks,
         }
       );
       this.lastSyncedSignature = sig;
@@ -2757,6 +2866,27 @@ export class NdeV5Orchestrator {
         }
       }
       this.state = saveFloorCheckpoint(applied.state, latest.floor, latest.swipeId);
+      if (Array.isArray(this.state.d0AuditTrail) && this.state.d0AuditTrail.length > 0) {
+        const linkedAudit =
+          (this.activeGenerationAuditId
+            ? this.state.d0AuditTrail.find((e) => e.generationId === this.activeGenerationAuditId)
+            : undefined) ||
+          this.state.d0AuditTrail.find((e) => e.floor === latest.floor && !e.syncOutcome) ||
+          this.state.d0AuditTrail.find((e) => e.floor === latest.floor);
+        if (linkedAudit) {
+          linkedAudit.floor = latest.floor;
+          linkedAudit.syncOutcome = {
+            ok: true,
+            floor: latest.floor,
+            swipeId: latest.swipeId,
+            consumedIds: Array.isArray(syncObj.consumed_spark_ids) ? [...syncObj.consumed_spark_ids] : [],
+            expiredIds: Array.isArray(syncObj.expired_spark_ids) ? [...syncObj.expired_spark_ids] : [],
+            nextStageMode: syncObj.next_stage_mode,
+            factLine: typeof syncObj.fact_line === "string" ? syncObj.fact_line : "",
+          };
+        }
+        this.activeGenerationAuditId = "";
+      }
       const retiredNote =
         applied.retiredColdIds.length > 0
           ? `（已清理过窗切口 ${applied.retiredColdIds.length} 条）`
@@ -2786,11 +2916,18 @@ export class NdeV5Orchestrator {
         this.state.micro.turnsSinceBrain += 1;
         this.state.micro.lastTurnCountedFloor = latest.floor;
       }
-      if (isNewAssistantFloor || this.state.micro.nextD0Action === "pick") {
+      if (
+        isNewAssistantFloor ||
+        this.state.micro.nextD0Action === "pick" ||
+        this.state.micro.nextD0Action === "decelerate"
+      ) {
         this.state.micro.nextD0Action = "auto";
         this.state.micro.nextD0PickIds = [];
         this.state.micro.nextD0PickId = "";
         this.state.micro.nextD0Reason = "";
+        this.state.micro.nextDecelerateLens = undefined;
+        this.state.micro.nextNonEventAnchor = undefined;
+        this.state.micro.nextDecelerateReason = undefined;
       }
       this.state.micro.lastD0Pressure = "subtle";
       this.state.micro.lastD0PressureReason = "";
@@ -2807,6 +2944,27 @@ export class NdeV5Orchestrator {
           parsedJson: res.parsedJson,
         }) ||
         "parse_failed";
+      if (Array.isArray(this.state.d0AuditTrail) && this.state.d0AuditTrail.length > 0) {
+        const linkedAudit =
+          (this.activeGenerationAuditId
+            ? this.state.d0AuditTrail.find((e) => e.generationId === this.activeGenerationAuditId)
+            : undefined) ||
+          this.state.d0AuditTrail.find((e) => e.floor === latest.floor && !e.syncOutcome) ||
+          this.state.d0AuditTrail.find((e) => e.floor === latest.floor);
+        if (linkedAudit) {
+          linkedAudit.floor = latest.floor;
+          linkedAudit.syncOutcome = {
+            ok: false,
+            floor: latest.floor,
+            swipeId: latest.swipeId,
+            consumedIds: [],
+            expiredIds: [],
+            errorKind: syncLogErrorKind,
+            error: syncLogErrorDetail,
+          };
+        }
+        this.activeGenerationAuditId = "";
+      }
       this.statusBanner =
         syncLogErrorKind === "safety_refusal"
           ? "🛡️ 核销触发安全审查拒绝，已降级放行不影响正文继续"
@@ -3405,9 +3563,21 @@ export class NdeV5Orchestrator {
             this.persistState();
           }
         }
+        const isSameFloorGen =
+          genStr === "swipe" || genStr === "regenerate" || genStr === "continue";
+        const targetFloor = isSameFloorGen
+          ? probe.latestAssistant
+            ? probe.latestAssistant.floor
+            : Math.max(0, probe.lastFloor)
+          : probe.lastFloor >= 0
+            ? probe.lastFloor + 1
+            : 0;
         this.syncBridgeToTavern(probe.hasExplicitDirectorNote, {
           fromGenerationStarted: true,
           currentLastFloor: probe.lastFloor,
+          targetFloor,
+          genType: genStr || "normal",
+          latestUserInput: probe.latestUserText,
         });
         this.emit();
       }

@@ -48,12 +48,12 @@ const DIFF_PAIRS: Array<{
   leftId: PromptEntryId;
   rightId: PromptEntryId;
 }> = [
-  { id: "init_vs_tick", label: "V5.2.8 开卷 vs 续脉", leftId: "brain_init", rightId: "brain_tick" },
-  { id: "tick_vs_replan", label: "V5.2.8 续脉 vs 中盘打回", leftId: "brain_tick", rightId: "brain_replan" },
-  { id: "prod_vs_vnext4", label: "V5.2.8 开卷 vs 开卷打回", leftId: "brain_init", rightId: "brain_init_replan" },
+  { id: "init_vs_tick", label: "V5.3.0 开卷 vs 续脉", leftId: "brain_init", rightId: "brain_tick" },
+  { id: "tick_vs_replan", label: "V5.3.0 续脉 vs 中盘打回", leftId: "brain_tick", rightId: "brain_replan" },
+  { id: "prod_vs_vnext4", label: "V5.3.0 开卷 vs 开卷打回", leftId: "brain_init", rightId: "brain_init_replan" },
   {
     id: "vnext4_init_vs_tick",
-    label: "V5.2.8 vs 实验沙盒",
+    label: "V5.3.0 vs 实验沙盒",
     leftId: "brain_tick",
     rightId: "exp_vnext4_tick",
   },
@@ -79,6 +79,7 @@ const BRAIN_DIFF_IDS = new Set<PromptEntryId>([
 const D0_SCENARIOS: Array<{ id: D0ScenarioId; label: string }> = [
   { id: "normal_picks", label: "正常递牌" },
   { id: "with_trace", label: "附带微痕" },
+  { id: "decelerate", label: "降速留韵" },
   { id: "keep_blank", label: "高潮让戏" },
   { id: "breathing_dip", label: "连续高压喘息" },
   { id: "explicit_note", label: "玩家显式指令" },
@@ -273,7 +274,7 @@ export function PromptPreviewStudio({ theme: t }: PromptPreviewStudioProps) {
           </div>
         </div>
 
-        {/* Prompt Entry List: Production V5.2.8 + Experimental Preview-Only Sandbox */}
+        {/* Prompt Entry List: Production V5.3.0 + Experimental Preview-Only Sandbox */}
         <nav
           aria-label="全部提示词模块"
           className="flex lg:flex-col overflow-x-auto lg:overflow-x-visible lg:overflow-y-auto p-2 lg:p-3 gap-1"
@@ -282,7 +283,7 @@ export function PromptPreviewStudio({ theme: t }: PromptPreviewStudioProps) {
             className="hidden lg:flex items-center justify-between px-3 pt-0.5 pb-1.5 text-[11px] font-medium tracking-wide"
             style={{ color: t.inkMuted }}
           >
-            <span>线上运行版 · V5.2.8</span>
+            <span>线上运行版 · V5.3.0</span>
             <span className="font-mono-code tabular-nums">{productionCatalog.length}</span>
           </div>
           {productionCatalog.map((item) => {
@@ -410,7 +411,7 @@ export function PromptPreviewStudio({ theme: t }: PromptPreviewStudioProps) {
           <p className="leading-relaxed pt-1">
             线上 {productionCatalog.length} 套直连 <span className="font-mono-code">nde-v5/prompts.ts</span> 与{" "}
             <span className="font-mono-code">firewall.ts</span>；实验沙盒仅存预览工坊，不打入{" "}
-            <span className="font-mono-code">NDE-V5.2.8.json</span>。
+            <span className="font-mono-code">NDE-V5.3.0.json</span>。
           </p>
         </div>
       </aside>

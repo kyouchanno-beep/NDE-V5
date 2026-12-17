@@ -1,14 +1,21 @@
-import { normalizeVolumeTitle, sanitizeNarrativeProfile } from "./state";
+import {
+  normalizeVolumeTitle,
+  sanitizeD0MaxPlotSparks,
+  sanitizeNarrativeProfile,
+  sanitizeRhythmProfile,
+} from "./state";
 import type {
   ApiProfile,
   ApiSettings,
   BrainUpdatePayload,
   D0PressureMode,
+  DecelerateLens,
   IsolationAxis,
   LlmErrorKind,
   ProxyTransportMode,
   SparkItem,
   SyncCheckResult,
+  TensionMood,
   TidalPhase,
 } from "./types";
 
@@ -98,6 +105,12 @@ export function mergeApiSettings(raw: unknown, fallback: ApiSettings): ApiSettin
     parsed.d0PressureMode === "auto"
       ? parsed.d0PressureMode
       : fallback.d0PressureMode || "subtle";
+  const mergedMaxPlotSparks = sanitizeD0MaxPlotSparks(
+    parsed.d0MaxPlotSparks ?? fallback.d0MaxPlotSparks
+  );
+  const mergedRhythmProfile = sanitizeRhythmProfile(
+    parsed.rhythmProfile ?? fallback.rhythmProfile
+  );
   const mergedRespectClimaxBlank =
     typeof parsed.d0RespectClimaxBlank === "boolean"
       ? parsed.d0RespectClimaxBlank
@@ -138,6 +151,8 @@ export function mergeApiSettings(raw: unknown, fallback: ApiSettings): ApiSettin
     injectDepth: mergedDepth,
     injectRole: mergedRole,
     d0PressureMode: mergedPressureMode,
+    d0MaxPlotSparks: mergedMaxPlotSparks,
+    rhythmProfile: mergedRhythmProfile,
     d0RespectClimaxBlank: mergedRespectClimaxBlank,
     d0WorldbookScan: mergedD0WorldbookScan,
     defaultNarrativeProfile: mergedDefaultNarrativeProfile,
@@ -3249,12 +3264,15 @@ export interface SyncValidationResult {
 
 const VALID_SYNC_STAGE_MODES = new Set([
   "play_picks",
+  "decelerate",
   "climax_blank",
   "replan_now",
   "replan_urgent",
 ]);
 const VALID_SYNC_INTENSITIES = new Set(["calm", "friction", "peak"]);
 const VALID_SYNC_PRESSURES = new Set(["subtle", "guided", "assertive"]);
+const VALID_DECELERATE_LENSES = new Set(["air_aftermath", "inward_trace", "tabletop_profile"]);
+const VALID_TENSION_MOODS = new Set(["conflict", "intimate", "aftermath", "neutral"]);
 
 /**
  * Business-schema integrity gate for Sync JSON responses:
@@ -3427,9 +3445,10 @@ export function validateAndSanitizeSyncResult(
     hasEffectiveIdIn(sanitizedArrays.d0_pick_ids) ||
     Boolean(sanitizedPickId && (!knownSparkIdSet || knownSparkIdSet.has(sanitizedPickId)));
 
-  // Standalone stage routing decisions (climax_blank / replan_now / replan_urgent) are valid on their own,
+  // Standalone stage routing decisions (decelerate / climax_blank / replan_now / replan_urgent) are valid on their own,
   // whereas default steady-state play_picks must be backed by a real fact_line, actionable wake, or valid spark ID.
   const hasStandaloneStageMode =
+    normalizedStageMode === "decelerate" ||
     normalizedStageMode === "climax_blank" ||
     normalizedStageMode === "replan_now" ||
     normalizedStageMode === "replan_urgent";
@@ -3480,6 +3499,22 @@ export function validateAndSanitizeSyncResult(
     delete sanitized.wake_brain;
   }
 
+  const rawDecelLensLower =
+    typeof obj.decelerate_lens === "string" ? obj.decelerate_lens.trim().toLowerCase() : "";
+  if (VALID_DECELERATE_LENSES.has(rawDecelLensLower)) {
+    sanitized.decelerate_lens = rawDecelLensLower as DecelerateLens;
+  } else {
+    delete sanitized.decelerate_lens;
+  }
+
+  const rawMoodLower =
+    typeof obj.tension_mood === "string" ? obj.tension_mood.trim().toLowerCase() : "";
+  if (VALID_TENSION_MOODS.has(rawMoodLower)) {
+    sanitized.tension_mood = rawMoodLower as TensionMood;
+  } else {
+    delete sanitized.tension_mood;
+  }
+
   // Coerce all optional string fields so non-string LLM drift (e.g. array/object) degrades cleanly to empty
   const optionalStringFields = [
     "in_world_time",
@@ -3488,6 +3523,7 @@ export function validateAndSanitizeSyncResult(
     "wake_reason",
     "d0_pressure_reason",
     "d0_pick_id",
+    "non_event_anchor",
   ] as const;
   for (const field of optionalStringFields) {
     const cleanStr = sanitizeOptionalString(obj[field]);

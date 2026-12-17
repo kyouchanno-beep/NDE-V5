@@ -1,9 +1,18 @@
-import { normalizeVolumeTitle } from "./state";
+import {
+  hasCustomRhythmProfile,
+  isDirectiveFreezeBlankReason,
+  normalizeVolumeTitle,
+  sanitizeD0MaxPlotSparks,
+  sanitizeRhythmProfile,
+} from "./state";
 import type {
   BridgePayload,
   D0PressureLevel,
   D0PressureMode,
+  DecelerateLens,
+  NarrativeProfile,
   NdeV5State,
+  RhythmProfile,
   SparkItem,
   TidalPhase,
 } from "./types";
@@ -15,10 +24,60 @@ const TIDAL_LABELS: Record<TidalPhase, string> = {
   aftermath: "退潮余波（大事或交锋刚落，切忌仓促抛新危机；放慢呼吸写透善后余温、互露软肋、沉淀新关系常态，让情绪与变化自然落定）",
 };
 
+const DECELERATE_LENS_PRINCIPLES: Record<DecelerateLens, string> = {
+  air_aftermath:
+    `🧭【使用原则】本轮为「降速留韵 · 空气与余波」轨道（幕后便签与符号勿在正文回显）：已明确授权本轮【不必推进新剧情、不必制造外部变故或转场】；放心把篇幅留在眼前的余温、沉默质感、呼吸停顿与生活肌理上，让情绪与当下处境自然沉淀。`,
+  inward_trace:
+    `🧭【使用原则】本轮为「降速留韵 · 内在反刍与旧痕」轨道（幕后便签与符号勿在正文回显）：已明确授权本轮【不必推进新事件或外部变故】；可将镜头贴近人物微妙的情绪褶皱、未出口的顾虑或旧日细节的自然余响，稳稳写出表里分寸。`,
+  tabletop_profile:
+    `🧭【使用原则】本轮为「降速留韵 · 桌面临场与侧写」轨道（幕后便签与符号勿在正文回显）：已明确授权本轮【不必急于拉爆主事件】；可专注写实手头的盘点、准备动作、站位筹码或对手/环境侧写，把下一步的实感铺垫做厚。`,
+};
+
+const HIGH_CONFIDENCE_STRONG_ACTION_RE =
+  /(?:拔出(?:武器|长剑|长刀|佩刀|佩剑|短刀|刀|剑|枪|匕首)|抽出(?:武器|长剑|长刀|佩刀|佩剑|匕首|短刀)|举枪|拔刀|拔剑|亮出武器|扣动扳机|挥刀|出剑|一拳砸|踹开门|踹开大门|掀翻(?:桌子|茶几)|掀桌|直接开打|动手开打|开枪射击|一刀刺向|扑上去打|摔门而出|头也不回地离开|立刻出发前往|连夜撤离|快进到(?:第二天|次日|几天后|一周后|下个场景)|直接跳到(?:第二天|次日|下个场景)|立刻推进主线|直接推进剧情|别慢了直接|现在就摊牌)/;
+
+/**
+ * Tier-2 precision-first detector for unmistakable strong actions, hard scene jumps,
+ * or explicit OOC pacing overrides in natural-language user input.
+ * Used at GENERATION_STARTED to pre-downgrade a pre-compiled `decelerate` brake without
+ * false-triggering on normal conversation, warmth, or mild hesitation.
+ */
+export function detectHighConfidenceStrongAction(userInput: string | undefined | null): boolean {
+  const clean = String(userInput || "").trim();
+  if (!clean) return false;
+  return HIGH_CONFIDENCE_STRONG_ACTION_RE.test(clean);
+}
+
+function formatRhythmD0Line(profile: RhythmProfile | null | undefined): string {
+  if (!hasCustomRhythmProfile(profile)) return "";
+  const safe = sanitizeRhythmProfile(profile);
+  const parts: string[] = [];
+  if (safe.longArcPace === "slow_burn") {
+    parts.push("长线慢热铺陈（重积累忌急进）");
+  } else if (safe.longArcPace === "brisk") {
+    parts.push("长线节奏紧凑（少空转直切关键）");
+  }
+  if (safe.scenePace === "linger") {
+    parts.push("当前场景细品慢流（留足互动质感与反应层次）");
+  } else if (safe.scenePace === "crisp") {
+    parts.push("当前场景推进利落（少客套直入实质交互）");
+  }
+  if (safe.turnBeatLength === "leave_space") {
+    parts.push("单轮提早停笔留白（演到关键接球处即自然收住交还玩家，勿代跨多拍）");
+  } else if (safe.turnBeatLength === "full_beat") {
+    parts.push("单轮可把当前一拍的动作、反应与小落点完整演透（仍严禁替玩家代做决定）");
+  }
+  return parts.length > 0 ? `⏱️【节奏偏好】${parts.join("；")}` : "";
+}
+
 export interface CompileCompassOptions {
   hasExplicitDirectorNote?: boolean;
   d0PressureMode?: D0PressureMode;
   d0RespectClimaxBlank?: boolean;
+  d0MaxPlotSparks?: 1 | 2 | 3;
+  rhythmProfile?: RhythmProfile;
+  latestUserInput?: string;
+  narrativeProfile?: NarrativeProfile;
 }
 
 export interface CompiledCompass {
@@ -30,6 +89,14 @@ export interface CompiledCompass {
   selectedSparkIds: string[];
   stagedTraceId?: string | null;
   effectivePressure: D0PressureLevel;
+  /** Card IDs planned by Sync/manual picker before @D0 firewall filtering. */
+  plannedSparkIds: string[];
+  /** Active stage routing mode resolved by @D0 firewall. */
+  stageMode: string;
+  /** Structured suppression/alteration reasons for per-turn @D0 audit diagnostics. */
+  suppressionReasons: string[];
+  /** Concise 1-line summary of what was actually injected into @D0. */
+  injectedD0Summary: string;
 }
 
 export function getKeepBlankState(
@@ -37,6 +104,7 @@ export function getKeepBlankState(
   options: { d0RespectClimaxBlank?: boolean } = {}
 ): {
   isManualKeepBlank: boolean;
+  isDirectiveFreezeBlank: boolean;
   isReplanKeepBlank: boolean;
   isClimaxBlank: boolean;
   isKeepBlank: boolean;
@@ -44,20 +112,43 @@ export function getKeepBlankState(
   const rawKeepBlank = state.micro.nextD0Action === "keep_blank";
   const isManualKeepBlank =
     rawKeepBlank && Boolean(state.micro.nextD0Reason?.includes("手动"));
+  const isDirectiveFreezeBlank =
+    rawKeepBlank &&
+    !isManualKeepBlank &&
+    isDirectiveFreezeBlankReason(state.micro.nextD0Reason);
   const isReplanKeepBlank =
-    rawKeepBlank && state.micro.lastPartnerWakeDecision !== "no";
+    rawKeepBlank &&
+    !isManualKeepBlank &&
+    !isDirectiveFreezeBlank &&
+    state.micro.lastPartnerWakeDecision !== "no";
   const isClimaxBlank =
-    rawKeepBlank && !isManualKeepBlank && !isReplanKeepBlank;
+    rawKeepBlank && !isManualKeepBlank && !isDirectiveFreezeBlank && !isReplanKeepBlank;
   const respectClimaxBlank = options.d0RespectClimaxBlank !== false;
   const isKeepBlank =
     rawKeepBlank &&
-    (respectClimaxBlank || isManualKeepBlank || isReplanKeepBlank);
+    (respectClimaxBlank || isManualKeepBlank || isDirectiveFreezeBlank || isReplanKeepBlank);
   return {
     isManualKeepBlank,
+    isDirectiveFreezeBlank,
     isReplanKeepBlank,
     isClimaxBlank,
     isKeepBlank,
   };
+}
+
+/**
+ * Shared arbitration predicate: manual `assertive` pressure suppresses non-essential
+ * pure air/aftermath brake (A-track), while preserving B-track (`inward_trace`) and
+ * C-track (`tabletop_profile`). Reused by firewall, Play tab UI, and manual pick toggles.
+ */
+export function isDecelerateASuppressedByAssertive(
+  state: NdeV5State,
+  d0PressureMode?: D0PressureMode
+): boolean {
+  if (state.micro.nextD0Action !== "decelerate") return false;
+  if (d0PressureMode !== "assertive") return false;
+  const lens = state.micro.nextDecelerateLens;
+  return lens !== "inward_trace" && lens !== "tabletop_profile";
 }
 
 export function resolveEffectiveD0Pressure(
@@ -155,6 +246,7 @@ export function compileAdvisoryCompass(
   options: CompileCompassOptions = {}
 ): CompiledCompass {
   if (!state.enabled || !state.macro.initialized) {
+    const reason = !state.enabled ? "disabled" : "uninitialized";
     return {
       d0Text: "",
       d0HeaderText: "",
@@ -162,18 +254,159 @@ export function compileAdvisoryCompass(
       selectedSparkIds: [],
       stagedTraceId: null,
       effectivePressure: "subtle",
+      plannedSparkIds: [],
+      stageMode: reason,
+      suppressionReasons: [reason],
+      injectedD0Summary: !state.enabled ? "未注入（引擎已停用）" : "未注入（尚未开卷初始化）",
     };
   }
 
-  const { isClimaxBlank, isKeepBlank } = getKeepBlankState(state, options);
-  const effectivePressure = resolveEffectiveD0Pressure(state, options);
+  const {
+    isManualKeepBlank,
+    isDirectiveFreezeBlank,
+    isReplanKeepBlank,
+    isClimaxBlank,
+    isKeepBlank,
+  } = getKeepBlankState(state, options);
+  const isRawDecelerate = state.micro.nextD0Action === "decelerate";
+  const rawDecelLens: DecelerateLens =
+    state.micro.nextDecelerateLens === "inward_trace" ||
+    state.micro.nextDecelerateLens === "tabletop_profile"
+      ? state.micro.nextDecelerateLens
+      : "air_aftermath";
+  const decelPreemptedByNote = isRawDecelerate && Boolean(options.hasExplicitDirectorNote);
+  // Manual `assertive` lock suppresses non-essential pure air/aftermath brake (A-track),
+  // while preserving tabletop/tactical prep (C-track) and inward/old-trace reflection (B-track).
+  const decelASuppressedByAssertive =
+    !decelPreemptedByNote &&
+    isDecelerateASuppressedByAssertive(state, options.d0PressureMode);
+  const decelPreemptedByAction =
+    isRawDecelerate &&
+    !decelPreemptedByNote &&
+    !decelASuppressedByAssertive &&
+    detectHighConfidenceStrongAction(options.latestUserInput);
+  const isDecelPreempted = decelPreemptedByNote || decelPreemptedByAction;
+  const isActiveDecelerate = isRawDecelerate && !isDecelPreempted && !decelASuppressedByAssertive;
+
+  const baseEffectivePressure = resolveEffectiveD0Pressure(state, options);
+  const effectivePressure: D0PressureLevel =
+    isActiveDecelerate || isDecelPreempted ? "subtle" : baseEffectivePressure;
   const protocolPressure: D0PressureLevel = isKeepBlank ? "subtle" : effectivePressure;
 
   const { arcWave, sparks, clocks, pacingNote, onstageDirection } = state.macro;
+  const safeGuard = stripNegativeSpoilerBans(arcWave.nonSpoilerGuard);
+  const rhythmLine = formatRhythmD0Line(options.rhythmProfile);
+
+  // Track 2: Mutually exclusive `decelerate` track (positive non-advancement authorization + elastic non-event anchor)
+  if (isActiveDecelerate) {
+    const lensStageMode =
+      rawDecelLens === "inward_trace"
+        ? "decelerate_b"
+        : rawDecelLens === "tabletop_profile"
+          ? "decelerate_c"
+          : "decelerate_a";
+    const cleanNonEventAnchor = stripNegativeSpoilerBans(state.micro.nextNonEventAnchor);
+
+    const headerLines: string[] = [
+      `<director_guidance version="5.0" mode="decelerate">`,
+      DECELERATE_LENS_PRINCIPLES[rawDecelLens],
+      `【⚡ 玩家抢占最高优先】若玩家本轮输入已主动抛出明确大动作、直接发难、硬切场景或显式指令，本条降速建议立即自动失效，100% 顺着玩家的推进节奏回应。`,
+    ];
+    if (rhythmLine) {
+      headerLines.push(rhythmLine);
+    }
+    if (safeGuard) {
+      headerLines.push(`⚖️【关系与分寸】${safeGuard}`);
+    }
+
+    const cueLines: string[] = [];
+    const scanCueLines: string[] = [];
+    if (cleanNonEventAnchor) {
+      const anchorHeader = `🍃【可选临场锚点（非事件 · 用不用皆可）】`;
+      const anchorRow = `  · ${cleanNonEventAnchor}`;
+      cueLines.push(anchorHeader, anchorRow);
+      scanCueLines.push(anchorHeader, anchorRow);
+    }
+
+    const d0Text = [...headerLines, ...cueLines, `</director_guidance>`].join("\n");
+    const d0HeaderText = [...headerLines, `</director_guidance>`].join("\n");
+    const d0CuesText =
+      scanCueLines.length > 0
+        ? [`<director_stage_cues>`, ...scanCueLines, `</director_stage_cues>`].join("\n")
+        : "";
+    const injectedD0Summary = `mode=decelerate(${lensStageMode}), ${d0Text.length}字${
+      cleanNonEventAnchor
+        ? ` | 临场锚点:${cleanNonEventAnchor.slice(0, 24)}${cleanNonEventAnchor.length > 24 ? "…" : ""}`
+        : " | 纯正向降速授权"
+    }`;
+
+    return {
+      d0Text,
+      d0HeaderText,
+      d0CuesText,
+      selectedSparkIds: [],
+      stagedTraceId: null,
+      effectivePressure: "subtle",
+      plannedSparkIds: [],
+      stageMode: lensStageMode,
+      suppressionReasons: [],
+      injectedD0Summary,
+    };
+  }
+
+  // Tier-1 / Tier-2 Preempted Decelerate: immediately yield to player's explicit note or strong action
+  // with zero contradictory brake wording and zero stale plot sparks dumped blindly.
+  if (isDecelPreempted) {
+    const headerLines: string[] = [
+      `<director_guidance version="5.0" mode="advisory_compass">`,
+      `🧭【使用原则】以下为幕后场记提供的当轮关系底线参考（幕后便签与符号勿在正文回显）：已检测到玩家本轮主动发力或显式指令，原降速建议已自动退让失效；请 100% 顺应玩家本轮行动与推进节奏自然展开，仅守住下方关系与分寸底线。`,
+    ];
+    if (options.hasExplicitDirectorNote) {
+      headerLines.push(
+        `【⚡ 玩家本轮显式指令最高优先】若玩家本轮输入或小纸条已有明确剧情要求，100% 顺从玩家，以下素材全部可跳过不用。`
+      );
+    }
+    if (rhythmLine) {
+      headerLines.push(rhythmLine);
+    }
+    if (safeGuard) {
+      headerLines.push(`⚖️【关系与分寸】${safeGuard}`);
+    }
+    const d0Text = [...headerLines, `</director_guidance>`].join("\n");
+    const preemptionReason = decelPreemptedByNote
+      ? "decelerate_preempted_by_explicit_note"
+      : "decelerate_preempted_by_strong_action";
+    return {
+      d0Text,
+      d0HeaderText: d0Text,
+      d0CuesText: "",
+      selectedSparkIds: [],
+      stagedTraceId: null,
+      effectivePressure: "subtle",
+      plannedSparkIds: [],
+      stageMode: "decelerate_preempted",
+      suppressionReasons: [preemptionReason],
+      injectedD0Summary: `mode=advisory_compass, ${d0Text.length}字, 降速已被玩家抢占退让 | 无台前切口`,
+    };
+  }
+
   const ecg = state.micro.tensionHistory || [];
   const lastThree = ecg.slice(-3);
-  const needsBreathingDip =
+  const isSustainedHighTension =
     lastThree.length === 3 && lastThree.every((x) => x.level === "peak" || x.level === "friction");
+  const recentMoods = lastThree.map((x) => x.mood).filter(Boolean);
+  const hasIntimateOrAftermathMood = recentMoods.some(
+    (m) => m === "intimate" || m === "aftermath"
+  );
+  const hasExplicitConflictMood = recentMoods.some((m) => m === "conflict");
+  const isEmotionalImmersionContext =
+    hasIntimateOrAftermathMood ||
+    arcWave.tidalPhase === "aftermath" ||
+    (!hasExplicitConflictMood &&
+      (options.narrativeProfile?.tone === "slow_healing" ||
+        Boolean(options.narrativeProfile?.focuses?.includes("intimacy"))));
+  const needsConflictBreathingDip = isSustainedHighTension && !isEmotionalImmersionContext;
+  const needsEmotionalImmersionDip = isSustainedHighTension && isEmotionalImmersionContext;
 
   const candidates = getEligibleSortedCards(sparks);
 
@@ -198,7 +431,11 @@ export function compileAdvisoryCompass(
           selectedCards.push(found);
         }
       }
-    } else if ((state.micro.turnsSinceBrain || 0) === 0 || isClimaxBlank) {
+    } else if (
+      (state.micro.turnsSinceBrain || 0) === 0 ||
+      isClimaxBlank ||
+      decelASuppressedByAssertive
+    ) {
       selectedCards = selectDefaultFirstTurnSparks(state);
     }
   }
@@ -222,6 +459,12 @@ export function compileAdvisoryCompass(
     ...(stagedTraceId ? [stagedTraceId] : []),
   ];
   const hasStageCues = selectedSparks.length > 0 || willRenderClock || Boolean(stagedTraceId);
+  const allowMultiSparkBeat =
+    sanitizeD0MaxPlotSparks(options.d0MaxPlotSparks) >= 2 || selectedSparks.length >= 2;
+  const multiBeatClause =
+    selectedSparks.length >= 2
+      ? "（多切口仅限同节拍顺势串联，严禁替玩家越过中途决策节点）"
+      : "";
 
   const protocolMode =
     protocolPressure === "assertive"
@@ -235,11 +478,15 @@ export function compileAdvisoryCompass(
   if (hasStageCues) {
     if (protocolPressure === "assertive") {
       lines.push(
-        `🧭【使用原则】以下为幕后导演拍板的当轮核心切口推进（幕后便签与符号勿在正文回显）：仅增强世界运转与 NPC 主动性，严禁替玩家做决定、代写台词或剥夺操控权；除非玩家本轮直接反向掀桌或给出显式指令，请围绕下方核心切口在本轮正文实质落地推进或让 NPC 主动出招破局，确保本轮产生清晰可见的局势、情绪或关系进展。`
+        `🧭【使用原则】以下为幕后导演拍板的当轮核心切口推进（幕后便签与符号勿在正文回显）：仅增强世界运转与 NPC 主动性，严禁替玩家做决定、代写台词或剥夺操控权；除非玩家本轮直接反向掀桌或给出显式指令，请围绕下方核心切口在本轮正文实质落地推进或让 NPC 主动出招破局，确保本轮产生清晰可见的局势、情绪或关系进展${multiBeatClause}。`
       );
     } else if (protocolPressure === "guided") {
       lines.push(
-        `🧭【使用原则】以下为幕后场记提供的当轮推进风向（幕后便签与符号勿在正文回显）：玩家意图与显式指令最高优先，绝不替玩家做决定或代写台词；只要不与玩家本轮明确走向冲突，请优先将下方推荐切口自然编织进本轮正文，借世界或 NPC 的合理动作推进至少一拍实质变化（若玩家本轮正转向亲密温存、深度交心或自选日常，可放轻力度顺势承接或跳过冲突类外事）。`
+        `🧭【使用原则】以下为幕后场记提供的当轮推进风向（幕后便签与符号勿在正文回显）：玩家意图与显式指令最高优先，绝不替玩家做决定或代写台词；只要不与玩家本轮明确走向冲突，请优先将下方推荐切口自然编织进本轮正文，借世界或 NPC 的合理动作推进至少一拍实质变化（若玩家本轮正转向亲密温存、深度交心或自选日常，可放轻力度顺势承接或跳过冲突类外事）${multiBeatClause}。`
+      );
+    } else if (allowMultiSparkBeat) {
+      lines.push(
+        `🧭【使用原则】以下为幕后场记提供的当轮行文风向参考（幕后便签与符号勿在正文回显）：玩家意图绝对优先；若玩家本轮输入正转向亲密互动、独处交心或自选日常，请直接跳过任何会打断气氛的外部事件或转场切口，100% 顺着玩家演；若下方多张切口同属眼前同一拍交互，可顺势自然串联共融，但绝不替玩家越过中途决策节点（不契合或正处高潮兴头时，少用或0条采用完全正常）。`
       );
     } else {
       lines.push(
@@ -262,12 +509,18 @@ export function compileAdvisoryCompass(
     );
   }
 
+  if (rhythmLine) {
+    lines.push(rhythmLine);
+  }
+
   // 1. Macro Field Pressure (muted completely during keep_blank silence windows so intimate/climax/immersion turns stay uncluttered)
   if (!isKeepBlank) {
     const tideDesc = TIDAL_LABELS[arcWave.tidalPhase] || TIDAL_LABELS.seeding;
-    const breathingTag = needsBreathingDip
+    const breathingTag = needsConflictBreathingDip
       ? "（近期连续高张力：若前事已落定阶段结果，建议本轮插一拍喘息波谷，放慢消化余温、生活肌理或关系新常态；若交锋正酣仍在中途，请转换切入角度或摩擦层面推进新进展，避免原地重复同一争执）"
-      : "";
+      : needsEmotionalImmersionDip
+        ? "（近期连续高浓度情绪投入：顺应当下情绪自然沉淀、余温流动与细腻停顿，切勿强行抛出外部新变故或转场打断氛围）"
+        : "";
     const rawFieldNote = state.micro.staleOnstageDirection
       ? ""
       : onstageDirection?.trim() || pacingNote?.trim() || "";
@@ -281,7 +534,6 @@ export function compileAdvisoryCompass(
   }
 
   // 1b. Top-level Relationship Waterline & Stance Guard (always kept even in keep_blank)
-  const safeGuard = stripNegativeSpoilerBans(arcWave.nonSpoilerGuard);
   if (safeGuard) {
     lines.push(`⚖️【关系与分寸】${safeGuard}`);
   }
@@ -350,19 +602,108 @@ export function compileAdvisoryCompass(
   lines.push(...cueLines);
   lines.push(`</director_guidance>`);
 
+  const d0Text = lines.join("\n");
   const d0HeaderText = [...headerLines, `</director_guidance>`].join("\n");
   const d0CuesText =
     scanCueLines.length > 0
       ? [`<director_stage_cues>`, ...scanCueLines, `</director_stage_cues>`].join("\n")
       : "";
 
+  const stageMode = isManualKeepBlank
+    ? "manual_keep_blank"
+    : isDirectiveFreezeBlank
+      ? "directive_freeze_blank"
+      : isReplanKeepBlank
+        ? "replan_keep_blank"
+        : isKeepBlank && isClimaxBlank
+          ? "climax_blank"
+          : isClimaxBlank && !isKeepBlank
+            ? "climax_override"
+            : decelASuppressedByAssertive
+              ? "decelerate_assertive_override"
+              : state.micro.nextD0Action === "pick"
+                ? "play_picks"
+                : "auto";
+
+  const suppressionReasons: string[] = [];
+  if (isManualKeepBlank) {
+    suppressionReasons.push("manual_keep_blank");
+  } else if (isDirectiveFreezeBlank) {
+    suppressionReasons.push("directive_freeze_blank");
+  } else if (isReplanKeepBlank) {
+    suppressionReasons.push("replan_keep_blank");
+  } else if (isKeepBlank && isClimaxBlank) {
+    suppressionReasons.push("climax_blank");
+  }
+  if (decelASuppressedByAssertive) {
+    suppressionReasons.push("decelerate_a_suppressed_by_assertive");
+  }
+
+  if (options.hasExplicitDirectorNote) {
+    const requestedHighPressure =
+      options.d0PressureMode === "guided" ||
+      options.d0PressureMode === "assertive" ||
+      (options.d0PressureMode === "auto" &&
+        (state.micro.lastD0Pressure === "guided" || state.micro.lastD0Pressure === "assertive"));
+    if (requestedHighPressure) {
+      suppressionReasons.push("explicit_note_pressure_yield");
+    }
+    if (selectedTraces.length > 0 && !stagedTraceId) {
+      suppressionReasons.push("explicit_note_trace_suppressed");
+    }
+  }
+
+  if (!isKeepBlank && explicitPickIds.length > 0) {
+    const traceSuppressedIds = new Set(
+      options.hasExplicitDirectorNote && !stagedTraceId ? selectedTraces.map((t) => t.id) : []
+    );
+    const unavailablePlanned = explicitPickIds.filter(
+      (pid) => !selectedSparkIds.includes(pid) && !traceSuppressedIds.has(pid)
+    );
+    if (unavailablePlanned.length > 0) {
+      suppressionReasons.push(`planned_ids_unavailable:${unavailablePlanned.join(",")}`);
+    }
+  }
+
+  if (!isKeepBlank && state.micro.staleOnstageDirection) {
+    suppressionReasons.push("stale_onstage_muted");
+  }
+  if (!isKeepBlank && !hasStageCues) {
+    suppressionReasons.push("no_eligible_cues");
+  }
+
+  const cuePreviewParts: string[] = [];
+  for (const sp of selectedSparks) {
+    const clean = stripNegativeSpoilerBans(sp.onstage_spark);
+    if (clean) cuePreviewParts.push(`${sp.id}:${clean.slice(0, 24)}${clean.length > 24 ? "…" : ""}`);
+  }
+  if (stagedTraceId && cleanTraceMotif) {
+    cuePreviewParts.push(
+      `${stagedTraceId}(微痕):${cleanTraceMotif.slice(0, 20)}${cleanTraceMotif.length > 20 ? "…" : ""}`
+    );
+  }
+  if (willRenderClock && readyClocks[0]) {
+    cuePreviewParts.push(`clock:${readyClocks[0].title || readyClocks[0].id}`);
+  }
+  const injectedD0Summary = `mode=${protocolMode}, ${d0Text.length}字${
+    isDirectiveFreezeBlank
+      ? ", 新钉板暂缓旧切口仅保底线"
+      : isKeepBlank
+        ? ", 留白仅保底线"
+        : ""
+  }${cuePreviewParts.length > 0 ? ` | ${cuePreviewParts.join(" ; ")}` : " | 无台前切口"}`;
+
   return {
-    d0Text: lines.join("\n"),
+    d0Text,
     d0HeaderText,
     d0CuesText,
     selectedSparkIds,
     stagedTraceId,
     effectivePressure,
+    plannedSparkIds: [...explicitPickIds],
+    stageMode,
+    suppressionReasons,
+    injectedD0Summary,
   };
 }
 

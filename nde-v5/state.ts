@@ -4,16 +4,22 @@ import type {
   ContextTokenSnapshot,
   D0PressureLevel,
   D0PressureMode,
+  DecelerateLens,
   FloorCheckpoint,
+  LongArcPace,
   MacroBoard,
   MicroLedger,
   NarrativeFocusId,
   NarrativeProfile,
   NarrativeToneId,
   NdeV5State,
+  RhythmProfile,
+  ScenePace,
   SparkItem,
   SyncCheckResult,
+  TensionMood,
   TidalPhase,
+  TurnBeatLength,
   UiConfig,
 } from "./types";
 
@@ -21,7 +27,7 @@ declare const __NDE_BUILD_VERSION__: string | undefined;
 const NDE_DISPLAY_VERSION =
   typeof __NDE_BUILD_VERSION__ === "string" && __NDE_BUILD_VERSION__.trim()
     ? __NDE_BUILD_VERSION__.trim()
-    : "5.2.8";
+    : "5.3.0";
 
 export const NARRATIVE_TONE_LABELS: Record<NarrativeToneId, string> = {
   auto: "跟随原卡",
@@ -130,6 +136,74 @@ export function formatNarrativeProfileSummary(profile: NarrativeProfile | null |
   return parts.join(" · ");
 }
 
+export const LONG_ARC_PACE_LABELS: Record<LongArcPace, string> = {
+  slow_burn: "慢热",
+  balanced: "适中",
+  brisk: "紧凑",
+};
+
+export const SCENE_PACE_LABELS: Record<ScenePace, string> = {
+  linger: "细品",
+  balanced: "适中",
+  crisp: "利落",
+};
+
+export const TURN_BEAT_LENGTH_LABELS: Record<TurnBeatLength, string> = {
+  leave_space: "留白接球",
+  standard: "常规一拍",
+  full_beat: "完整落定",
+};
+
+export const DECELERATE_LENS_LABELS: Record<DecelerateLens, string> = {
+  air_aftermath: "空气余波(A轨)",
+  inward_trace: "内在旧痕(B轨)",
+  tabletop_profile: "桌面侧写(C轨)",
+};
+
+export function createDefaultRhythmProfile(): RhythmProfile {
+  return {
+    longArcPace: "balanced",
+    scenePace: "balanced",
+    turnBeatLength: "standard",
+  };
+}
+
+export function sanitizeRhythmProfile(raw: unknown): RhythmProfile {
+  const def = createDefaultRhythmProfile();
+  if (!raw || typeof raw !== "object") return def;
+  const obj = raw as Partial<RhythmProfile>;
+  const longArcPace: LongArcPace =
+    obj.longArcPace === "slow_burn" || obj.longArcPace === "brisk" ? obj.longArcPace : "balanced";
+  const scenePace: ScenePace =
+    obj.scenePace === "linger" || obj.scenePace === "crisp" ? obj.scenePace : "balanced";
+  const turnBeatLength: TurnBeatLength =
+    obj.turnBeatLength === "leave_space" || obj.turnBeatLength === "full_beat"
+      ? obj.turnBeatLength
+      : "standard";
+  return { longArcPace, scenePace, turnBeatLength };
+}
+
+export function hasCustomRhythmProfile(profile: RhythmProfile | null | undefined): boolean {
+  const safe = sanitizeRhythmProfile(profile);
+  return (
+    safe.longArcPace !== "balanced" ||
+    safe.scenePace !== "balanced" ||
+    safe.turnBeatLength !== "standard"
+  );
+}
+
+export function formatRhythmProfileSummary(profile: RhythmProfile | null | undefined): string {
+  const safe = sanitizeRhythmProfile(profile);
+  if (!hasCustomRhythmProfile(safe)) return "默认均衡";
+  return `长篇${LONG_ARC_PACE_LABELS[safe.longArcPace]} · 场景${SCENE_PACE_LABELS[safe.scenePace]} · 单轮${TURN_BEAT_LENGTH_LABELS[safe.turnBeatLength]}`;
+}
+
+export function sanitizeD0MaxPlotSparks(raw: unknown): 1 | 2 | 3 {
+  if (raw === 2 || raw === "2") return 2;
+  if (raw === 3 || raw === "3") return 3;
+  return 1;
+}
+
 export const SLOT_CAPS = {
   MAX_THREADS: 3,
   MAX_CHARACTER_ARCS: 4,
@@ -144,6 +218,7 @@ export const SLOT_CAPS = {
   MAX_RECENT_FACTS: 48,
   MAX_CHECKPOINTS: 20,
   MAX_DEBUG_LOGS: 16,
+  MAX_D0_AUDIT_ENTRIES: 32,
   MAX_WRITERS_MESSAGES: 24,
   MAX_REJECTED_DRAFTS: 6,
   MAX_IMPROV_SEEDS: 10,
@@ -184,6 +259,8 @@ export function createDefaultApiSettings(): ApiSettings {
     injectDepth: 0,
     injectRole: "system",
     d0PressureMode: "subtle",
+    d0MaxPlotSparks: 1,
+    rhythmProfile: createDefaultRhythmProfile(),
     d0RespectClimaxBlank: true,
     d0WorldbookScan: true,
     defaultNarrativeProfile: createDefaultNarrativeProfile(),
@@ -311,6 +388,9 @@ export function createDefaultMicroLedger(): MicroLedger {
     nextD0PickId: "",
     nextD0PickIds: [],
     nextD0Reason: "",
+    nextDecelerateLens: undefined,
+    nextNonEventAnchor: "",
+    nextDecelerateReason: "",
     lastD0Pressure: "subtle",
     lastD0PressureReason: "",
     lastControllerRenderSig: "",
@@ -380,6 +460,7 @@ export function createDefaultState(chatBindingKey = ""): NdeV5State {
       recentCallTimestamps: [],
     },
     debugLogs: [],
+    d0AuditTrail: [],
   };
 }
 
@@ -452,6 +533,7 @@ export function buildSlimBackupState(state: NdeV5State): NdeV5State {
     checkpoints: [],
     cpVaults: {},
     debugLogs: [],
+    d0AuditTrail: [],
   });
 }
 
@@ -570,6 +652,9 @@ export function selectBestLoadedStateCandidate(params: {
     if ((!winner.debugLogs || winner.debugLogs.length === 0) && Array.isArray(validMeta.debugLogs)) {
       winner.debugLogs = clonePlain(validMeta.debugLogs);
     }
+    if ((!winner.d0AuditTrail || winner.d0AuditTrail.length === 0) && Array.isArray(validMeta.d0AuditTrail)) {
+      winner.d0AuditTrail = clonePlain(validMeta.d0AuditTrail);
+    }
     if (
       winner.macro &&
       !winner.macro.latestBrainNotes &&
@@ -646,6 +731,7 @@ export function applySyncResult(
   options: {
     d0PressureMode?: D0PressureMode;
     d0RespectClimaxBlank?: boolean;
+    d0MaxPlotSparks?: 1 | 2 | 3;
   } = {}
 ): { state: NdeV5State; retiredColdIds: string[]; trimmedPickIds: string[] } {
   const next = clonePlain(state);
@@ -677,7 +763,7 @@ export function applySyncResult(
   for (const sp of next.macro.sparks) {
     sp.engagement = "neutral";
     sp.engagedTurns = 0;
-    if (consumedSet.has(sp.id)) {
+    if (consumedSet.has(sp.id) && sp.status === "available") {
       sp.status = "consumed";
       if (sp.sourceType === "trace") {
         if (!Array.isArray(next.macro.plantedTraces)) next.macro.plantedTraces = [];
@@ -810,11 +896,18 @@ export function applySyncResult(
       : [];
 
   const level = sync.intensity === "peak" || sync.intensity === "friction" ? sync.intensity : "calm";
+  const rawMood = typeof sync.tension_mood === "string" ? sync.tension_mood.trim().toLowerCase() : "";
+  const tensionMood: TensionMood | undefined =
+    rawMood === "conflict" || rawMood === "intimate" || rawMood === "aftermath" || rawMood === "neutral"
+      ? rawMood
+      : undefined;
   const lastTension = next.micro.tensionHistory[next.micro.tensionHistory.length - 1];
   if (isSameFloorRerun && lastTension && lastTension.floor === floor) {
     lastTension.level = level;
+    if (tensionMood) lastTension.mood = tensionMood;
+    else delete lastTension.mood;
   } else {
-    next.micro.tensionHistory.push({ floor, level });
+    next.micro.tensionHistory.push(tensionMood ? { floor, level, mood: tensionMood } : { floor, level });
   }
   if (next.micro.tensionHistory.length > SLOT_CAPS.MAX_TENSION_HISTORY) {
     next.micro.tensionHistory = next.micro.tensionHistory.slice(-SLOT_CAPS.MAX_TENSION_HISTORY);
@@ -828,6 +921,7 @@ export function applySyncResult(
   const traceInLandedCooldown =
     lastTraceLanded >= 0 && floor - lastTraceLanded < SLOT_CAPS.TRACE_COOLDOWN_FLOORS;
 
+  const maxPlotPicks = sanitizeD0MaxPlotSparks(options.d0MaxPlotSparks);
   const validPickIds: string[] = [];
   const trimmedPickIds: string[] = [];
   let suppressedTraceOnlyPick = false;
@@ -853,8 +947,8 @@ export function applySyncResult(
       }
       pickedTraceCount += 1;
     } else {
-      // Unify single-turn @D0 contract across Brain/Sync/Firewall: at most 1 plot spark (+ optional 1 trace)
-      if (pickedPlotCount >= 1) {
+      // Respect user-configurable single-turn plot spark cap (default 1, configurable 1/2/3 + optional 1 trace)
+      if (pickedPlotCount >= maxPlotPicks) {
         trimmedPickIds.push(id);
         continue;
       }
@@ -885,8 +979,8 @@ export function applySyncResult(
   const briefText = typeof sync.brief_for_brain === "string" ? sync.brief_for_brain.trim() : "";
   const isUrgentReplan =
     rawMode === "replan_urgent" || (!rawMode && sync.wake_brain === "urgent");
-  let stageMode: "play_picks" | "climax_blank" | "replan_now" | "" =
-    rawMode === "play_picks" || rawMode === "climax_blank"
+  let stageMode: "play_picks" | "decelerate" | "climax_blank" | "replan_now" | "" =
+    rawMode === "play_picks" || rawMode === "decelerate" || rawMode === "climax_blank"
       ? rawMode
       : rawMode === "replan_now" || rawMode === "replan_urgent"
         ? "replan_now"
@@ -932,6 +1026,10 @@ export function applySyncResult(
     next.micro.lastD0Pressure = "subtle";
     next.micro.lastD0PressureReason = "";
   }
+
+  next.micro.nextDecelerateLens = undefined;
+  next.micro.nextNonEventAnchor = "";
+  next.micro.nextDecelerateReason = "";
 
   if (stageMode === "replan_now") {
     const safeWakeReason = typeof sync.wake_reason === "string" ? sync.wake_reason.trim() : "";
@@ -988,6 +1086,27 @@ export function applySyncResult(
       next.micro.nextD0PickId = "";
       next.micro.nextD0Action = "keep_blank";
     }
+  } else if (stageMode === "decelerate") {
+    const rawLens = typeof sync.decelerate_lens === "string" ? sync.decelerate_lens.trim().toLowerCase() : "";
+    const normalizedLens: DecelerateLens =
+      rawLens === "inward_trace" || rawLens === "tabletop_profile" ? rawLens : "air_aftermath";
+    const cleanAnchor =
+      typeof sync.non_event_anchor === "string" ? sync.non_event_anchor.trim().slice(0, 180) : "";
+    const cleanDecelReason = (
+      normalizedSyncPressureReason ||
+      briefText ||
+      ""
+    ).slice(0, 80);
+    next.micro.lastPartnerWakeDecision = "no";
+    next.micro.lastPartnerWakeReason = "";
+    next.micro.pendingTopologyChange = false;
+    next.micro.topologyChangeReason = "";
+    next.micro.nextD0PickIds = [];
+    next.micro.nextD0PickId = "";
+    next.micro.nextD0Action = "decelerate";
+    next.micro.nextDecelerateLens = normalizedLens;
+    next.micro.nextNonEventAnchor = cleanAnchor;
+    next.micro.nextDecelerateReason = cleanDecelReason;
   } else if (stageMode === "climax_blank") {
     if (!respectClimaxBlank && remainingPlotSparks.length > 0) {
       next.micro.lastPartnerWakeDecision = "no";
@@ -1028,7 +1147,7 @@ export function applySyncResult(
     next.micro.lastPartnerWakeReason = "";
     next.micro.pendingTopologyChange = false;
     next.micro.topologyChangeReason = "";
-    next.micro.nextD0PickIds = validPickIds.slice(0, 2);
+    next.micro.nextD0PickIds = validPickIds.slice(0, maxPlotPicks + 1);
     next.micro.nextD0PickId = next.micro.nextD0PickIds[0] || "";
     next.micro.nextD0Action = "pick";
   }
@@ -1120,6 +1239,9 @@ export function mergeBrainPayload(
   next.micro.nextD0PickId = "";
   next.micro.nextD0PickIds = [];
   next.micro.nextD0Reason = "";
+  next.micro.nextDecelerateLens = undefined;
+  next.micro.nextNonEventAnchor = "";
+  next.micro.nextDecelerateReason = "";
   next.micro.lastD0Pressure = "subtle";
   next.micro.lastD0PressureReason = "";
 
@@ -1526,6 +1648,9 @@ export function rollbackToFloor(
     next.debugLogs = (next.debugLogs || []).filter(
       (lg) => typeof lg.floor !== "number" || lg.floor <= maxValidFloor
     );
+    next.d0AuditTrail = (next.d0AuditTrail || []).filter(
+      (entry) => typeof entry.floor !== "number" || entry.floor <= maxValidFloor
+    );
   }
   const maxRecordedFloor = Math.max(
     next.macro.initializedAtFloor,
@@ -1750,8 +1875,9 @@ export function reconcileLoadedChatState(
       chatSessionId: expectedSessionId,
       directives: Array.isArray(raw.directives) ? clonePlain(raw.directives) : [],
       narrativeProfileOverride: sanitizedOverride,
-      // Parent chat's debugLogs, usage, and writersRoom belong to the parent chat, never the new branch
+      // Parent chat's debugLogs, d0AuditTrail, usage, and writersRoom belong to the parent chat, never the new branch
       debugLogs: [],
+      d0AuditTrail: [],
       writersRoom: [],
       usage: def.usage,
       checkpoints: Array.isArray(raw.checkpoints)
@@ -1809,6 +1935,15 @@ export function reconcileLoadedChatState(
     needsPersist = true;
   }
 
+  const rawAudit = Array.isArray(raw.d0AuditTrail) ? clonePlain(raw.d0AuditTrail) : [];
+  const filteredAudit =
+    currentLastFloor >= 0
+      ? rawAudit.filter((entry) => typeof entry.floor !== "number" || entry.floor <= currentLastFloor)
+      : rawAudit;
+  if (filteredAudit.length !== rawAudit.length) {
+    needsPersist = true;
+  }
+
   let merged: NdeV5State = {
     ...def,
     ...raw,
@@ -1820,6 +1955,7 @@ export function reconcileLoadedChatState(
     micro: rawMicro,
     usage: { ...def.usage, ...(raw.usage || {}) },
     debugLogs: filteredLogs,
+    d0AuditTrail: filteredAudit,
   };
 
   if (hasFutureFloor) {
@@ -1870,6 +2006,11 @@ export interface BrainWakeupOptions {
  *   (>= min(3, cooldown) turns) to wake.
  * - Uses prose-loop stagnation (NEVER player message brevity!) to detect true stalls.
  */
+export function isDirectiveFreezeBlankReason(reason?: string | null): boolean {
+  const r = String(reason || "");
+  return r.includes("新钉板") || r.includes("暂缓旧切口");
+}
+
 export function evaluateBrainWakeup(
   state: NdeV5State,
   apiSettings: ApiSettings,
@@ -1931,14 +2072,20 @@ export function evaluateBrainWakeup(
   const maxLifespan = Math.max(cooldownTurns, SLOT_CAPS.BLUEPRINT_MAX_LIFESPAN);
 
   // Only genuine climax/immersion silence (`lastPartnerWakeDecision === "no"`) holds the stage lock;
-  // soft replan requests (`"soft"`) must pass through so empty-ammo or post-cooldown wakeups never deadlock.
+  // soft replan requests (`"soft"`) and new-directive stale-spark freezes must pass through so
+  // empty-ammo, directive-update, or post-cooldown wakeups never deadlock.
   // When user disabled `d0RespectClimaxBlank`, only Sync climax_blank is bypassed; explicit manual empty still holds.
   const isManualKeepBlank =
     state.micro.nextD0Action === "keep_blank" &&
     Boolean(state.micro.nextD0Reason?.includes("手动"));
+  const isDirectiveFreezeBlank =
+    state.micro.nextD0Action === "keep_blank" &&
+    !isManualKeepBlank &&
+    isDirectiveFreezeBlankReason(state.micro.nextD0Reason);
   if (
     state.micro.nextD0Action === "keep_blank" &&
     state.micro.lastPartnerWakeDecision === "no" &&
+    !isDirectiveFreezeBlank &&
     (apiSettings.d0RespectClimaxBlank !== false || isManualKeepBlank)
   ) {
     const latestTension =
@@ -2250,11 +2397,11 @@ export function buildDiagnosticReportMarkdown(params: {
     ...(factGaps.length > 0
       ? [`- **事实流水楼层跳跨检测**: ${factGaps.join("、")}`]
       : []),
-    `- **搭档唤醒判断**: \`${micro.lastPartnerWakeDecision || "no"}\`${micro.lastPartnerWakeReason ? `（${micro.lastPartnerWakeReason}）` : ""} | **下轮 @D0 路由**: \`${micro.nextD0Action || "auto"}\`${Array.isArray(micro.nextD0PickIds) && micro.nextD0PickIds.length > 0 ? ` (${micro.nextD0PickIds.join("、")})` : micro.nextD0PickId ? ` (${micro.nextD0PickId})` : ""}${micro.nextD0Reason ? ` — ${micro.nextD0Reason}` : ""}`,
+    `- **搭档唤醒判断**: \`${micro.lastPartnerWakeDecision || "no"}\`${micro.lastPartnerWakeReason ? `（${micro.lastPartnerWakeReason}）` : ""} | **下轮 @D0 路由**: \`${micro.nextD0Action || "auto"}\`${micro.nextD0Action === "decelerate" ? ` (${DECELERATE_LENS_LABELS[micro.nextDecelerateLens || "air_aftermath"]}${micro.nextNonEventAnchor ? ` · 锚点:${micro.nextNonEventAnchor}` : ""})` : Array.isArray(micro.nextD0PickIds) && micro.nextD0PickIds.length > 0 ? ` (${micro.nextD0PickIds.join("、")})` : micro.nextD0PickId ? ` (${micro.nextD0PickId})` : ""}${micro.nextD0Reason ? ` — ${micro.nextD0Reason}` : ""}`,
     ...(Array.isArray(micro.lastTrimmedPickIds) && micro.lastTrimmedPickIds.length > 0
-      ? [`- **单轮切口上限裁剪记录**: 已按单轮至多 1 主切口 + 1 微痕裁剪多余推荐：${micro.lastTrimmedPickIds.join("、")}`]
+      ? [`- **单轮切口上限裁剪记录**: 已按单轮至多 ${sanitizeD0MaxPlotSparks(apiSettings.d0MaxPlotSparks)} 主切口 + 1 微痕裁剪多余推荐：${micro.lastTrimmedPickIds.join("、")}`]
       : []),
-    `- **@D0 侵入度**: 模式=\`${apiSettings.d0PressureMode || "subtle"}\` | 高潮/温存自动让戏=${apiSettings.d0RespectClimaxBlank !== false ? "开启" : "关闭"} | 世界书绿灯扫描=${apiSettings.d0WorldbookScan !== false ? "开启" : "关闭"}${(apiSettings.d0PressureMode || "subtle") === "auto" ? ` | 场记当前判定=\`${micro.lastD0Pressure || "subtle"}\`${micro.lastD0PressureReason ? `（${micro.lastD0PressureReason}）` : ""}` : ""}`,
+    `- **@D0 侵入度与节奏**: 模式=\`${apiSettings.d0PressureMode || "subtle"}\` | 单轮主切口上限=\`${sanitizeD0MaxPlotSparks(apiSettings.d0MaxPlotSparks)}张\` | 节奏偏好=${formatRhythmProfileSummary(apiSettings.rhythmProfile)} | 高潮/温存自动让戏=${apiSettings.d0RespectClimaxBlank !== false ? "开启" : "关闭"} | 世界书绿灯扫描=${apiSettings.d0WorldbookScan !== false ? "开启" : "关闭"}${(apiSettings.d0PressureMode || "subtle") === "auto" ? ` | 场记当前判定=\`${micro.lastD0Pressure || "subtle"}\`${micro.lastD0PressureReason ? `（${micro.lastD0PressureReason}）` : ""}` : ""}`,
     (() => {
       const eff = resolveEffectiveNarrativeProfile(state, apiSettings);
       return `- **叙事基调与重点加强 (L3)**: ${formatNarrativeProfileSummary(eff.profile)}（${eff.isChatOverride ? "当前聊天独立设定" : "默认"}）${eff.profile.customNote ? ` | 附注：${eff.profile.customNote}` : ""}`;
@@ -2292,6 +2439,22 @@ export function buildDiagnosticReportMarkdown(params: {
     "```xml",
     lastD0Text || "（当前未注入 @D0 灵感罗盘 / 本轮留白）",
     "```",
+    ``,
+    `### 4.1 逐轮 @D0 注入与核销审计流水 (d0AuditTrail，共 ${(state.d0AuditTrail || []).length} 条)`,
+    ...(Array.isArray(state.d0AuditTrail) && state.d0AuditTrail.length > 0
+      ? state.d0AuditTrail.map((entry) => {
+          const planned = entry.plannedIds.length > 0 ? entry.plannedIds.join("、") : "（无）";
+          const injected = entry.injectedIds.length > 0 ? entry.injectedIds.join("、") : "（无）";
+          const supp =
+            entry.suppressionReasons.length > 0 ? entry.suppressionReasons.join(", ") : "无";
+          const outcome = entry.syncOutcome
+            ? entry.syncOutcome.ok
+              ? `OK(F${entry.syncOutcome.floor}·S${entry.syncOutcome.swipeId}, 核销:${entry.syncOutcome.consumedIds.join("、") || "无"}, 过期:${entry.syncOutcome.expiredIds.join("、") || "无"}, 下轮:${entry.syncOutcome.nextStageMode || "auto"}${entry.syncOutcome.factLine ? `, 实绩:${entry.syncOutcome.factLine}` : ""})`
+              : `FAIL(${entry.syncOutcome.errorKind || "error"}: ${entry.syncOutcome.error || "未知"})`
+            : "待 Sync 核销";
+          return `- **F${entry.floor} · \`${entry.generationId}\`** (${entry.genType}) | stageMode=\`${entry.stageMode}\` | 推力=\`${entry.effectivePressure}\`${entry.hasExplicitDirectorNote ? " (含显式指令)" : ""} | 计划:\`${planned}\` → 实注:\`${injected}\` | 抑制:\`${supp}\` | 绿灯分块=${entry.scopedWorldbookScan ? "是" : "否"}\n  - **实注摘要**: ${entry.injectedD0Summary}\n  - **Sync 回执**: ${outcome}`;
+        })
+      : [`- （暂无逐轮 @D0 审计流水，下次正文生成后自动记录）`]),
     ``,
     `---`,
     `## 五、编剧圆桌讨论记录 (共 ${state.writersRoom.length} 条)`,

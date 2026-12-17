@@ -1,5 +1,6 @@
 import {
   getKeepBlankState,
+  isDecelerateASuppressedByAssertive,
   resolveEffectiveD0Pressure,
   selectDefaultFirstTurnSparks,
 } from "./firewall";
@@ -8,11 +9,17 @@ import { parseCustomHeaders, previewResolvedEndpoint } from "./llm";
 import type { NdeV5Orchestrator } from "./orchestrator";
 import {
   computeDirectivesSig,
+  DECELERATE_LENS_LABELS,
   formatNarrativeProfileSummary,
   hasActiveNarrativeModules,
+  LONG_ARC_PACE_LABELS,
   NARRATIVE_FOCUS_LABELS,
   NARRATIVE_TONE_LABELS,
+  sanitizeD0MaxPlotSparks,
   sanitizeNarrativeProfile,
+  sanitizeRhythmProfile,
+  SCENE_PACE_LABELS,
+  TURN_BEAT_LENGTH_LABELS,
 } from "./state";
 import type {
   AntiRefusalMode,
@@ -21,12 +28,15 @@ import type {
   BrainTriggerMode,
   D0PressureLevel,
   D0PressureMode,
+  LongArcPace,
   NarrativeFocusId,
   NarrativeProfile,
   NarrativeToneId,
   ProxyTransportMode,
+  ScenePace,
   TensionLevel,
   TidalPhase,
+  TurnBeatLength,
   UiThemeId,
 } from "./types";
 
@@ -40,6 +50,12 @@ const IOS_SERIF_FONT_HREFS = [
   "https://fonts.googleapis.cn/css2?family=Noto+Serif+SC:wght@400;500;600&display=swap",
   "https://fonts.googleapis.com/css2?family=Noto+Serif+SC:wght@400;500;600&display=swap",
 ];
+
+export const COMPANION_PROSE_STYLE_SNIPPET = [
+  "【NDE V5.3 伴侣文风建议（可选粘贴至酒馆主预设末尾）】",
+  "- 节奏与停笔：允许场景留白、停顿与生活细节自然呼吸，不必每轮强行制造冲突或一口气演完结局；推进到情绪落点或留给对方接球的瞬间即可自然收笔。",
+  "- 导演便签配合：若上下文出现 <director_guidance> / <director_stage_cues>，请将其视作低侵入幕后参考——优先100%顺应玩家本轮输入与情感流向，契合时自然化用台前切口或降速留韵，绝不照搬提示原文、不生硬转场、不提前点破未落地悬念。",
+].join("\n");
 
 export function isIOSUserAgent(ua: string, platform = "", maxTouchPoints = 0): boolean {
   if (/iPad|iPhone|iPod/i.test(ua)) return true;
@@ -3718,6 +3734,8 @@ export class NdeV5PanelUI {
   private expandedDebugId = "";
   private showExportDrawer = false;
   private exportNotice = "";
+  private companionStyleCopied = false;
+  private companionCopyTimer: ReturnType<typeof setTimeout> | null = null;
   private confirmResetArmed = false;
   private vaultOpen = false;
   private steerOpen = false;
@@ -3804,6 +3822,10 @@ export class NdeV5PanelUI {
     if (this.toastTimer) {
       clearTimeout(this.toastTimer);
       this.toastTimer = null;
+    }
+    if (this.companionCopyTimer) {
+      clearTimeout(this.companionCopyTimer);
+      this.companionCopyTimer = null;
     }
     if (this.viewportSyncRaf !== null) {
       try {
@@ -5111,6 +5133,49 @@ export class NdeV5PanelUI {
     }
   }
 
+  private copyCompanionStyleSnippet(): void {
+    const text = COMPANION_PROSE_STYLE_SNIPPET;
+    let copied = false;
+    try {
+      const ta = this.doc.createElement("textarea");
+      ta.value = text;
+      ta.setAttribute("readonly", "readonly");
+      ta.style.position = "fixed";
+      ta.style.opacity = "0";
+      ta.style.pointerEvents = "none";
+      this.doc.body.appendChild(ta);
+      ta.focus();
+      ta.select();
+      try {
+        ta.setSelectionRange(0, text.length);
+      } catch {
+        // ignore
+      }
+      copied = Boolean(this.doc.execCommand && this.doc.execCommand("copy"));
+      this.doc.body.removeChild(ta);
+    } catch {
+      copied = false;
+    }
+    const nav = this.doc.defaultView?.navigator;
+    if (!copied && nav?.clipboard?.writeText) {
+      nav.clipboard.writeText(text).catch(() => {});
+      copied = true;
+    }
+    this.companionStyleCopied = true;
+    if (this.companionCopyTimer) {
+      clearTimeout(this.companionCopyTimer);
+    }
+    this.companionCopyTimer = setTimeout(() => {
+      this.companionStyleCopied = false;
+      this.companionCopyTimer = null;
+      this.render();
+    }, 2200);
+    this.orch.statusBanner = copied
+      ? "已复制伴侣文风条，可直接粘贴至酒馆主预设末尾"
+      : "已尝试复制伴侣文风条";
+    this.render();
+  }
+
   private downloadExportMarkdown(): void {
     const md = this.orch.exportDiagnosticMarkdown();
     try {
@@ -5175,28 +5240,65 @@ export class NdeV5PanelUI {
         ? d0PressureReason || "自动模式：待场记按当前潮汐与僵局动态切档"
         : `当前固定档位：${D0_PRESSURE_MODE_LABEL[d0PressureMode]}`;
 
-    const d0RouteLabel =
-      keepBlankState.isKeepBlank
-        ? "暂不递弹"
-        : pickedList.length > 0
-          ? `场记选弹 ${pickedList.join("、")}`
-          : keepBlankState.isClimaxBlank
-            ? "高潮续弹"
-            : (micro.turnsSinceBrain || 0) === 0
-              ? "首轮待选"
-              : "自动留白";
+    const isDecelASuppressed = isDecelerateASuppressedByAssertive(st, d0PressureMode);
+    const isActiveDecelerateUi = micro.nextD0Action === "decelerate" && !isDecelASuppressed;
+
+    const d0RouteLabel = isActiveDecelerateUi
+      ? `降速留韵 · ${DECELERATE_LENS_LABELS[micro.nextDecelerateLens || "air_aftermath"]}`
+      : isDecelASuppressed
+        ? "强势压制降速 · 自动续推"
+        : keepBlankState.isDirectiveFreezeBlank
+          ? "新钉板待重编 · 暂缓旧切口"
+          : keepBlankState.isKeepBlank
+            ? "暂不递弹"
+            : pickedList.length > 0
+              ? `场记选弹 ${pickedList.join("、")}`
+              : keepBlankState.isClimaxBlank
+                ? "高潮续弹"
+                : (micro.turnsSinceBrain || 0) === 0
+                  ? "首轮待选"
+                  : "自动留白";
 
     const d0View = this.getD0ViewMode();
     const activeSparks = m.sparks.filter((s) => s.status === "available");
     const isAutoFallback =
       pickedList.length === 0 &&
+      !isActiveDecelerateUi &&
       !keepBlankState.isKeepBlank &&
-      ((micro.turnsSinceBrain || 0) === 0 || keepBlankState.isClimaxBlank);
+      ((micro.turnsSinceBrain || 0) === 0 || keepBlankState.isClimaxBlank || isDecelASuppressed);
     const autoFirstTurnIds = new Set(
       isAutoFallback ? selectDefaultFirstTurnSparks(st).map((s) => s.id) : []
     );
 
+    const decelerateLensLabel =
+      DECELERATE_LENS_LABELS[micro.nextDecelerateLens || "air_aftermath"];
     const readableD0Html = `
+      ${
+        isActiveDecelerateUi
+          ? `<div class="nde5-pressure-line" style="margin-bottom:8px;border-left:2px solid var(--nde5-accent);padding-left:10px;">
+              <div class="nde5-row" style="justify-content:space-between;align-items:center;gap:8px;margin-bottom:4px;">
+                <span class="nde5-kicker" style="color:var(--nde5-accent);">本轮降速留韵 · ${esc(decelerateLensLabel)}</span>
+                <button type="button" class="nde5-btn nde5-btn-text" data-act="clear-decelerate" ${busy ? "disabled" : ""} style="padding:0 4px;font-size:11px;">退出降速</button>
+              </div>
+              <div>${esc(
+                micro.nextNonEventAnchor
+                  ? `可选无事件抓手：${micro.nextNonEventAnchor}`
+                  : micro.nextDecelerateReason ||
+                      "本轮以正向降速沉淀余波与细节，若玩家发出强推进动作将自动退让。"
+              )}</div>
+            </div>`
+          : isDecelASuppressed
+            ? `<div class="nde5-pressure-line" style="margin-bottom:8px;border-left:2px solid var(--nde5-accent);padding-left:10px;">
+                <span class="nde5-kicker" style="display:block;margin-bottom:4px;color:var(--nde5-accent);">强势档已压制 A 轨降速 · 自动续推切口</span>
+                当前手动锁定「强力推进」，已自动压制场记的空气余波降速（A 轨）并续推首顺位切口（B/C 轨降速不受影响）。
+              </div>`
+            : keepBlankState.isDirectiveFreezeBlank
+              ? `<div class="nde5-pressure-line" style="margin-bottom:8px;border-left:2px solid var(--nde5-accent);padding-left:10px;">
+                  <span class="nde5-kicker" style="display:block;margin-bottom:4px;color:var(--nde5-accent);">新钉板待重编 · 已暂缓旧切口</span>
+                  已自动暂缓旧盒切口避免与新愿望撞车；可先按新想法自然推进，或点上方「总编剧刷新」按新方向重编。
+                </div>`
+              : ""
+      }
       ${
         m.onstageDirection
           ? `<div class="nde5-pressure-line"><span class="nde5-kicker" style="display:block;margin-bottom:4px;">场域气压${micro.staleOnstageDirection ? " · 场景已翻篇（@D0 已自动静音旧风向待刷新）" : ""}</span>${esc(m.onstageDirection)}</div>`
@@ -6550,6 +6652,66 @@ export class NdeV5PanelUI {
           </div>
           <div class="nde5-pref-row">
             <div class="nde5-pref-meta">
+              <div class="nde5-pref-title">单轮主切口上限</div>
+              <div class="nde5-pref-desc">控制场记单轮最多并推几张同节拍主切口（不含微痕）；多张仅限同一拍串联，绝不越过玩家决策点</div>
+            </div>
+            <div class="nde5-seg-track">
+              ${([1, 2, 3] as const)
+                .map(
+                  (cap) =>
+                    `<button type="button" class="nde5-seg-opt ${sanitizeD0MaxPlotSparks(cfg.d0MaxPlotSparks) === cap ? "nde5-seg-opt-active" : ""}" data-pick-max-plot-sparks="${cap}">${cap === 1 ? "1张（默认）" : `${cap}张`}</button>`
+                )
+                .join("")}
+            </div>
+          </div>
+          ${(() => {
+            const rp = sanitizeRhythmProfile(cfg.rhythmProfile);
+            return `
+          <div class="nde5-pref-row">
+            <div class="nde5-pref-meta">
+              <div class="nde5-pref-title">长篇剧情进度</div>
+              <div class="nde5-pref-desc">控制跨卷与主线的整体发酵速度，与当前场景及单轮长度相互独立</div>
+            </div>
+            <div class="nde5-seg-track">
+              ${(["slow_burn", "balanced", "brisk"] as const)
+                .map(
+                  (v) =>
+                    `<button type="button" class="nde5-seg-opt ${rp.longArcPace === v ? "nde5-seg-opt-active" : ""}" data-pick-rhythm-long="${v}">${LONG_ARC_PACE_LABELS[v]}</button>`
+                )
+                .join("")}
+            </div>
+          </div>
+          <div class="nde5-pref-row">
+            <div class="nde5-pref-meta">
+              <div class="nde5-pref-title">当前场景流速</div>
+              <div class="nde5-pref-desc">控制眼前这一场戏是细品互动质感还是利落切入实质变化</div>
+            </div>
+            <div class="nde5-seg-track">
+              ${(["linger", "balanced", "crisp"] as const)
+                .map(
+                  (v) =>
+                    `<button type="button" class="nde5-seg-opt ${rp.scenePace === v ? "nde5-seg-opt-active" : ""}" data-pick-rhythm-scene="${v}">${SCENE_PACE_LABELS[v]}</button>`
+                )
+                .join("")}
+            </div>
+          </div>
+          <div class="nde5-pref-row">
+            <div class="nde5-pref-meta">
+              <div class="nde5-pref-title">单轮正文停笔点</div>
+              <div class="nde5-pref-desc">控制正文每轮在关键接球处早停留白，还是把当前一拍完整落定</div>
+            </div>
+            <div class="nde5-seg-track">
+              ${(["leave_space", "standard", "full_beat"] as const)
+                .map(
+                  (v) =>
+                    `<button type="button" class="nde5-seg-opt ${rp.turnBeatLength === v ? "nde5-seg-opt-active" : ""}" data-pick-rhythm-turn="${v}">${TURN_BEAT_LENGTH_LABELS[v]}</button>`
+                )
+                .join("")}
+            </div>
+          </div>`;
+          })()}
+          <div class="nde5-pref-row">
+            <div class="nde5-pref-meta">
               <div class="nde5-pref-title">台前切口触发酒馆世界书扫描</div>
               <div class="nde5-pref-desc">仅扫描当前投放切口中的关键词，帮助正文读取未出场人物或地点设定</div>
             </div>
@@ -6592,6 +6754,16 @@ export class NdeV5PanelUI {
             <div class="nde5-seg-track">
               <button type="button" class="nde5-seg-opt ${cfg.externalMemoryBridge !== false ? "nde5-seg-opt-active" : ""}" data-pick-extmem="on">自动探测</button>
               <button type="button" class="nde5-seg-opt ${cfg.externalMemoryBridge === false ? "nde5-seg-opt-active" : ""}" data-pick-extmem="off">关闭</button>
+            </div>
+          </div>
+
+          <div class="nde5-pref-row">
+            <div class="nde5-pref-meta">
+              <div class="nde5-pref-title">伴侣文风建议条（可选）</div>
+              <div class="nde5-pref-desc">若主预设习惯每轮急推事件或抢戏收尾，可一键复制精简配合条粘贴到酒馆主预设末尾，增强停笔留白与三轨节奏手感</div>
+            </div>
+            <div class="nde5-row" style="gap:6px;">
+              <button type="button" class="nde5-btn" data-act="copy-companion-style">${this.companionStyleCopied ? "已复制 ✓" : "一键复制"}</button>
             </div>
           </div>
         </section>
@@ -7533,6 +7705,60 @@ export class NdeV5PanelUI {
       });
     });
 
+    panel.querySelectorAll<HTMLButtonElement>("[data-pick-max-plot-sparks]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const d0MaxPlotSparks = sanitizeD0MaxPlotSparks(
+          btn.getAttribute("data-pick-max-plot-sparks")
+        );
+        if (panel.querySelector("#nde5-trigger-mode")) {
+          this.readApiForm(panel);
+        }
+        this.orch.updateApiSettings({ ...this.orch.apiSettings, d0MaxPlotSparks });
+      });
+    });
+
+    panel.querySelectorAll<HTMLButtonElement>("[data-pick-rhythm-long]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const val = btn.getAttribute("data-pick-rhythm-long") as LongArcPace;
+        if (panel.querySelector("#nde5-trigger-mode")) {
+          this.readApiForm(panel);
+        }
+        const cur = sanitizeRhythmProfile(this.orch.apiSettings.rhythmProfile);
+        this.orch.updateApiSettings({
+          ...this.orch.apiSettings,
+          rhythmProfile: sanitizeRhythmProfile({ ...cur, longArcPace: val }),
+        });
+      });
+    });
+
+    panel.querySelectorAll<HTMLButtonElement>("[data-pick-rhythm-scene]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const val = btn.getAttribute("data-pick-rhythm-scene") as ScenePace;
+        if (panel.querySelector("#nde5-trigger-mode")) {
+          this.readApiForm(panel);
+        }
+        const cur = sanitizeRhythmProfile(this.orch.apiSettings.rhythmProfile);
+        this.orch.updateApiSettings({
+          ...this.orch.apiSettings,
+          rhythmProfile: sanitizeRhythmProfile({ ...cur, scenePace: val }),
+        });
+      });
+    });
+
+    panel.querySelectorAll<HTMLButtonElement>("[data-pick-rhythm-turn]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const val = btn.getAttribute("data-pick-rhythm-turn") as TurnBeatLength;
+        if (panel.querySelector("#nde5-trigger-mode")) {
+          this.readApiForm(panel);
+        }
+        const cur = sanitizeRhythmProfile(this.orch.apiSettings.rhythmProfile);
+        this.orch.updateApiSettings({
+          ...this.orch.apiSettings,
+          rhythmProfile: sanitizeRhythmProfile({ ...cur, turnBeatLength: val }),
+        });
+      });
+    });
+
     const readCurrentChatProfile = (): NarrativeProfile => {
       const base = this.orch.getEffectiveNarrativeProfile().profile;
       const noteInput = panel.querySelector(
@@ -8254,6 +8480,10 @@ export class NdeV5PanelUI {
         } else if (act === "rescan-worldbooks") {
           this.readApiForm(panel, true);
           void this.orch.rescanDetectedWorldbooks();
+        } else if (act === "clear-decelerate") {
+          this.orch.clearDecelerateMode();
+        } else if (act === "copy-companion-style") {
+          this.copyCompanionStyleSnippet();
         } else if (act === "close-export") {
           this.showExportDrawer = false;
           this.exportNotice = "";
