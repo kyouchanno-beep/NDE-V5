@@ -131,74 +131,63 @@ export function sanitizeFunnelState(raw: unknown): NarrativeFunnelState {
 }
 
 /**
- * Normalizes a focus or text into compact matchable tokens (CJK 2-grams/phrases + alphanumerics).
- * Used ONLY for lightweight deterministic overlap checks inside the Sync-local funnel debounce buffer,
- * never for destructive semantic dedup or hard route locking.
+ * Checks whether two entity-stripped text spans share a substantive contiguous topic phrase
+ * (either an alphanumeric identifier >= 4 chars or a contiguous CJK run >= `minCjkLen` chars)
+ * after stripping pronoun+preposition scaffolds and splitting on core Chinese grammatical particles
+ * (`的/了/着/过/得`). Avoids brittle stopword lists and prevents repeated sentence frames like
+ * "玩家向XX询问..." or "XX点了点头，..." from causing false convergence.
  */
-function extractMatchTerms(text: string): string[] {
-  const clean = String(text || "")
-    .replace(/[，。！？、：；“”"'（）()【】\[\]—…·\-《》|｜\s]+/g, " ")
-    .trim()
-    .toLowerCase();
-  if (!clean) return [];
-  const rawTokens = clean.split(/\s+/).filter(Boolean);
-  const terms = new Set<string>();
-  const STOP = new Set([
-    "玩家",
-    "主角",
-    "角色",
-    "目前",
-    "本轮",
-    "继续",
-    "开始",
-    "尝试",
-    "进行",
-    "发现",
-    "对方",
-    "他们",
-    "自己",
-    "然后",
-    "这个",
-    "那个",
-    "一些",
-    "一下",
-    "气氛",
-    "自然",
-    "契合",
-  ]);
-  const MAX_TOTAL_TERMS = 48;
-  const MAX_PER_CLAUSE = 16;
-  for (const tok of rawTokens) {
-    if (terms.size >= MAX_TOTAL_TERMS) break;
-    if (tok.length < 2 || STOP.has(tok)) continue;
-    if (/^[a-z0-9_]+$/.test(tok)) {
-      if (tok.length >= 3) terms.add(tok);
-      continue;
-    }
-    if (tok.length <= 6) {
-      terms.add(tok);
-    } else {
-      // Sample 2-char windows across both head and tail of longer CJK clauses so tail nouns are never starved
-      const totalWin = tok.length - 1;
-      if (totalWin <= MAX_PER_CLAUSE) {
-        for (let i = 0; i < totalWin && terms.size < MAX_TOTAL_TERMS; i++) {
-          const sub = tok.slice(i, i + 2);
-          if (!STOP.has(sub)) terms.add(sub);
-        }
-      } else {
-        const half = Math.floor(MAX_PER_CLAUSE / 2);
-        for (let i = 0; i < half && terms.size < MAX_TOTAL_TERMS; i++) {
-          const sub = tok.slice(i, i + 2);
-          if (!STOP.has(sub)) terms.add(sub);
-        }
-        for (let i = totalWin - half; i < totalWin && terms.size < MAX_TOTAL_TERMS; i++) {
-          const sub = tok.slice(i, i + 2);
-          if (!STOP.has(sub)) terms.add(sub);
-        }
+function hasSharedContiguousTopic(aText: string, bText: string, minCjkLen = 4): boolean {
+  const normalize = (s: string): string =>
+    String(s || "")
+      .toLowerCase()
+      .replace(
+        /(?:玩家|主角|角色|对方|自己|彼此|双方|众人|大家|他|她|它|你|我)[向对朝给把将请与和跟同]?/g,
+        " "
+      )
+      .replace(/[，。！？、：；“”"'（）()【】\[\]—…·\-《》|｜\s的了着过得]+/g, " ")
+      .trim();
+
+  const segsA = normalize(aText).split(/\s+/).filter(Boolean);
+  const segsB = normalize(bText).split(/\s+/).filter(Boolean);
+  if (segsA.length === 0 || segsB.length === 0) return false;
+
+  // 1. Shared alphanumeric identifier (>= 4 chars)
+  const alphaA = new Set<string>();
+  for (const seg of segsA) {
+    for (const m of seg.matchAll(/[a-z0-9_]{4,}/g)) alphaA.add(m[0]);
+  }
+  if (alphaA.size > 0) {
+    for (const seg of segsB) {
+      for (const m of seg.matchAll(/[a-z0-9_]{4,}/g)) {
+        if (alphaA.has(m[0])) return true;
       }
     }
   }
-  return Array.from(terms);
+
+  // 2. Shared contiguous CJK topic phrase of length >= minCjkLen
+  const cjkGramsA = new Set<string>();
+  for (const seg of segsA) {
+    for (const m of seg.matchAll(/[\u4e00-\u9fff]+/g)) {
+      const run = m[0];
+      if (run.length < minCjkLen) continue;
+      for (let i = 0; i <= run.length - minCjkLen; i++) {
+        cjkGramsA.add(run.slice(i, i + minCjkLen));
+      }
+    }
+  }
+  if (cjkGramsA.size === 0) return false;
+
+  for (const seg of segsB) {
+    for (const m of seg.matchAll(/[\u4e00-\u9fff]+/g)) {
+      const run = m[0];
+      if (run.length < minCjkLen) continue;
+      for (let i = 0; i <= run.length - minCjkLen; i++) {
+        if (cjkGramsA.has(run.slice(i, i + minCjkLen))) return true;
+      }
+    }
+  }
+  return false;
 }
 
 function stripMentions(text: string, tokens: string[]): string {
@@ -214,16 +203,18 @@ function stripMentions(text: string, tokens: string[]): string {
 
 /**
  * Checks substantive topic/object/event continuity between a focus and a turn/spark.
- * Character/participant entity overlap (`aEntities` / `bEntities`) is NEVER sufficient on its own,
- * preventing single-NPC / daily-companion chats from falsely converging when switching topics
- * while talking to the same character.
+ * - Character/participant entity overlap (`aEntities` / `bEntities`) is NEVER sufficient on its own.
+ * - Sentence-scaffold repetition ("玩家向X询问...", "X点了点头...") is NEVER sufficient on its own.
+ * - Prefers deterministic clean focus tags; falls back to contiguous non-entity topic phrase match
+ *   (`minCjkLen`: 4 for free-text turns, 3 when backed by structured spark/improv evidence).
  */
 function hasSemanticOverlap(
   aFocus: string,
   aEntities: string[],
   bText: string,
   bEntities: string[],
-  aExtraContexts: string[] = []
+  aExtraContexts: string[] = [],
+  minCjkLen = 4
 ): boolean {
   const normEntitiesA = aEntities.map((e) => e.trim().toLowerCase()).filter((e) => e.length >= 2);
   const normEntitiesB = bEntities.map((e) => e.trim().toLowerCase()).filter((e) => e.length >= 2);
@@ -247,20 +238,27 @@ function hasSemanticOverlap(
     }
   }
 
-  // Only strip entities that are NOT identical to the explicit short topic focus itself
+  // Only strip entities that are NOT identical to an explicit short topic focus itself
   // (e.g. if focusTag is "盐税账本" and Sync also listed it in fact_involved, keep it as topic).
   const entitiesToStrip = sharedEntities.filter((e) => e !== lowerA);
   const topicFocusA = stripMentions(lowerA, entitiesToStrip).trim();
   const topicB = stripMentions(lowerB, entitiesToStrip).trim();
   if (!topicB) return false;
 
-  // 1. Direct non-entity focus phrase match (covers 2-char explicit focusTags like "玉佩" / "盐税账本")
+  // 1. Clean short non-sentence focus tag verbatim match (e.g. "玉佩", "盐税账本", "青铜徽记")
+  // Explicitly excludes clauses containing punctuation or aspect/structural particles ("点了点头", etc.)
   const focusIsPureEntity = normEntitiesA.includes(lowerA) && aExtraContexts.length === 0;
-  if (topicFocusA.length >= 2 && !focusIsPureEntity && topicB.includes(topicFocusA)) {
+  const isCleanShortTag =
+    topicFocusA.length >= 2 &&
+    topicFocusA.length <= 10 &&
+    !focusIsPureEntity &&
+    !/[，。！？、：；\s的了着过得]/.test(topicFocusA) &&
+    !/^(?:玩家|主角|对方|自己)/.test(topicFocusA);
+  if (isCleanShortTag && topicB.includes(topicFocusA)) {
     return true;
   }
 
-  // 2. Shared non-entity domain/object/event terms across focus + optional prior evidence excerpts
+  // 2. Contiguous non-entity topic phrase match across focus + optional prior evidence excerpts
   const combinedSourceA = [
     topicFocusA,
     ...aExtraContexts.map((c) => stripMentions(c.replace(/^F\d+:\s*/i, ""), entitiesToStrip)),
@@ -268,17 +266,7 @@ function hasSemanticOverlap(
     .filter(Boolean)
     .join(" ");
 
-  const termsA = extractMatchTerms(combinedSourceA);
-  if (termsA.length === 0) return false;
-  const termsB = new Set(extractMatchTerms(topicB));
-  let hits = 0;
-  for (const t of termsA) {
-    if (termsB.has(t) || topicB.includes(t)) {
-      hits += 1;
-      if (hits >= 2 || (t.length >= 3 && hits >= 1)) return true;
-    }
-  }
-  return false;
+  return hasSharedContiguousTopic(combinedSourceA, topicB, minCjkLen);
 }
 
 /**
@@ -571,19 +559,25 @@ export function advanceFunnelOnSync(input: AdvanceFunnelSyncInput): AdvanceFunne
       };
     }
 
+    // Deterministic structured evidence takes priority over free-text overlap:
+    // - Structured continuity (consumed related spark or explicit focusTag) allows 3-char object match.
+    // - Pure free-text continuity requires a contiguous >= 4-char non-entity topic phrase.
+    const hasStructuredSignal =
+      cand.sourceSparkIds.length > 0 || consumedPlotSparks.length > 0 || Boolean(improvSeed);
     const overlapsCandidate =
+      consumedPlotSparks.some(
+        (s) =>
+          cand.sourceSparkIds.includes(s.id) ||
+          (s.focusTag &&
+            hasSemanticOverlap(cand.focus, cand.entities, s.focusTag, [], cand.evidenceExcerpts, 3))
+      ) ||
       hasSemanticOverlap(
         cand.focus,
         cand.entities,
         turnSignalText,
         factInvolved,
-        cand.evidenceExcerpts
-      ) ||
-      consumedPlotSparks.some(
-        (s) =>
-          (s.focusTag &&
-            hasSemanticOverlap(cand.focus, cand.entities, s.focusTag, [], cand.evidenceExcerpts)) ||
-          cand.sourceSparkIds.includes(s.id)
+        cand.evidenceExcerpts,
+        hasStructuredSignal ? 3 : 4
       );
 
     if (overlapsCandidate && input.floor > cand.lastActiveFloor) {
@@ -731,11 +725,17 @@ export function advanceFunnelOnSync(input: AdvanceFunnelSyncInput): AdvanceFunne
  *   to `Spread` and logs `outcome: "aborted"`.
  * - Marks `pierceConsumed = true` once Brain responds to the convergence wake.
  */
+export interface ReconcileFunnelEvidence {
+  recentFacts?: Array<{ floor: number; fact: string }>;
+  consumedSparks?: SparkItem[];
+}
+
 export function reconcileFunnelOnBrainMerge(
   currentFunnel: NarrativeFunnelState | undefined,
   directive: BrainUpdatePayload["funnel_directive"],
   floor: number,
-  isInit: boolean
+  isInit: boolean,
+  evidence?: ReconcileFunnelEvidence
 ): NarrativeFunnelState {
   const cur = sanitizeFunnelState(currentFunnel);
   const pushClosed = (rec: FunnelClosedRecord): FunnelClosedRecord[] => {
@@ -793,7 +793,8 @@ export function reconcileFunnelOnBrainMerge(
               cur.converged.entities,
               focusName,
               [],
-              cur.converged.landedL0Summary ? [cur.converged.landedL0Summary] : []
+              cur.converged.landedL0Summary ? [cur.converged.landedL0Summary] : [],
+              3
             ))
       );
       if (keepSame && cur.converged) {
@@ -823,6 +824,38 @@ export function reconcileFunnelOnBrainMerge(
         cv.engagedInCurrentBox = false;
         return { ...cur, mode: "converged", converged: cv };
       }
+
+      // P1-3: Prevent Brain from unilaterally re-activating a recently aborted/pivoted focus
+      // when there is NO fresh post-exit player engagement evidence (no fixed lockout turns,
+      // and never permanently bans genuine player return).
+      if (cur.mode === "spread") {
+        const closedMatch = [...(cur.recentClosedFocuses || [])]
+          .reverse()
+          .find(
+            (rec) =>
+              (rec.outcome === "aborted" || rec.outcome === "pivoted") &&
+              (rec.focus.trim().toLowerCase() === focusName.toLowerCase() ||
+                hasSemanticOverlap(rec.focus, [], focusName, [], [], 3))
+          );
+        if (closedMatch) {
+          const hasPostExitFact = (evidence?.recentFacts || []).some(
+            (f) =>
+              typeof f.floor === "number" &&
+              f.floor > closedMatch.floor &&
+              hasSemanticOverlap(focusName, [], f.fact || "", [], [], 3)
+          );
+          const hasPostExitSpark = (evidence?.consumedSparks || []).some(
+            (sp) =>
+              sp.status === "consumed" &&
+              (sp.createdFloor || 0) > closedMatch.floor &&
+              isSparkBoundToFocus(sp, focusName, [])
+          );
+          if (!hasPostExitFact && !hasPostExitSpark) {
+            return cur;
+          }
+        }
+      }
+
       return {
         mode: "converged",
         candidate: null,

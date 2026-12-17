@@ -5812,7 +5812,7 @@ export class NdeV5PanelUI {
       : null;
 
     const readPreviewTriggerHtml = `
-      <div class="nde5-read-toggle-row">
+      <div class="nde5-read-toggle-row" data-read-preview-root>
         <button type="button" class="nde5-read-toggle-btn" data-act="toggle-read-preview" aria-expanded="${this.readPreviewOpen}">
           <span>查看 NDE 读取的内容</span>
           <span class="nde5-muted" style="font-size:11px;">${this.readPreviewOpen ? "收起 ▴" : "展开 ›"}</span>
@@ -7426,6 +7426,7 @@ export class NdeV5PanelUI {
               ? `<button type="button" class="nde5-link-accent" data-act="strip-all-detected-tags">一键剔除 (${info.unstripped.length})</button>`
               : ""
           }
+          <button type="button" class="nde5-meter-btn" data-act="goto-read-preview">查看读取内容</button>
           <button type="button" class="nde5-meter-btn" data-act="goto-tag-radar">查看</button>
           <button type="button" class="nde5-icon-btn" style="width:22px;height:22px;font-size:13px;" data-act="dismiss-tag-alert" data-alert-sig="${escAttr(info.alertSig)}" aria-label="忽略此提醒">×</button>
         </span>
@@ -9162,6 +9163,15 @@ export class NdeV5PanelUI {
         } else if (act === "strip-all-detected-tags") {
           this.readApiForm(panel, true);
           this.orch.stripAllDetectedChatTags();
+        } else if (act === "goto-read-preview") {
+          this.cadenceAdvancedOpen = true;
+          this.readPreviewOpen = true;
+          this.orch.saveUiConfig({ activeTab: "lab", settingsSection: "cadence" });
+          this.render();
+          const previewEl = panel.querySelector("[data-read-preview-root]") as HTMLElement | null;
+          if (previewEl) {
+            previewEl.scrollIntoView({ behavior: "smooth", block: "nearest" });
+          }
         } else if (act === "goto-tag-radar") {
           this.cadenceAdvancedOpen = true;
           this.orch.saveUiConfig({ activeTab: "lab", settingsSection: "cadence" });

@@ -254,8 +254,11 @@ export function detectChatXmlTags(
       tag: string;
       count: number;
       totalChars: number;
+      leakedCount: number;
+      leakedChars: number;
       roles: Set<"user" | "assistant">;
       samplePreview: string;
+      sampleFromLeak: boolean;
       hasLiveLeak: boolean;
       autoStrippedReason?: "builtin" | "root_match" | "content_fingerprint" | "outside_prose_tag";
     }
@@ -305,8 +308,11 @@ export function detectChatXmlTags(
             tag: rawName,
             count: 0,
             totalChars: 0,
+            leakedCount: 0,
+            leakedChars: 0,
             roles: new Set(),
             samplePreview: "",
+            sampleFromLeak: false,
             hasLiveLeak: isLiveLeak,
             ...(autoReason ? { autoStrippedReason: autoReason } : {}),
           };
@@ -323,8 +329,12 @@ export function detectChatXmlTags(
         }
         entry.count += 1;
         entry.totalChars += fullMatch.length;
+        if (isLiveLeak) {
+          entry.leakedCount += 1;
+          entry.leakedChars += fullMatch.length;
+        }
         entry.roles.add(role);
-        if (!entry.samplePreview && inner) {
+        if (inner && (!entry.samplePreview || (isLiveLeak && !entry.sampleFromLeak))) {
           const cleanSample = inner
             .replace(/<[^>]+>/g, " ")
             .replace(/\s+/g, " ")
@@ -332,6 +342,7 @@ export function detectChatXmlTags(
           if (cleanSample) {
             entry.samplePreview =
               cleanSample.length > 68 ? `${cleanSample.slice(0, 68)}…` : cleanSample;
+            entry.sampleFromLeak = isLiveLeak;
           }
         }
       }
@@ -377,11 +388,16 @@ export function detectChatXmlTags(
 
   const out: DetectedChatTag[] = Array.from(acc.values()).map((e) => {
     const autoStripped = !e.hasLiveLeak;
+    // P2: When a tag appears both outside <game> (already stripped) and bare inside prose (leaked),
+    // count ONLY the live-leaked footprint toward unstripped token stats so already-stripped blocks
+    // never inflate heavy-preset alerts.
+    const effectiveChars = e.hasLiveLeak ? e.leakedChars : e.totalChars;
+    const effectiveCount = e.hasLiveLeak ? e.leakedCount : e.count;
     return {
       tag: e.tag,
-      count: e.count,
-      totalChars: e.totalChars,
-      estTokens: Math.max(1, Math.round(e.totalChars / 1.45)),
+      count: effectiveCount,
+      totalChars: effectiveChars,
+      estTokens: Math.max(1, Math.round(effectiveChars / 1.45)),
       roles: Array.from(e.roles),
       samplePreview: e.samplePreview,
       isBuiltinStripped: autoStripped,
@@ -2661,28 +2677,33 @@ export function buildContextTokenBreakdown(
 }
 
 const PURE_JSON_API_ERROR_RE =
-  /^\s*\{\s*"(?:error|detail|message|status|code)"\s*:[\s\S]{0,2200}\}\s*$/i;
+  /^\s*\{\s*"(?:error|detail|message|status|code|type)"\s*:[\s\S]{0,2200}\}\s*$/i;
 const PURE_JSON_ERROR_SIGNAL_RE =
-  /"(?:error|code|status|type)"\s*:\s*(?:\{|"|\d{3})|RESOURCE_EXHAUSTED|PROHIBITED_CONTENT|SERVICE_UNAVAILABLE|OVERLOADED|rate_limit|insufficient_quota|invalid_api_key|bad_gateway|gateway_timeout/i;
+  /"error"\s*:\s*(?:\{|"(?:[^"\\]|\\.){2,}"|true)|"(?:code|status|status_code|statusCode)"\s*:\s*[45]\d{2}\b|"(?:code|status|type)"\s*:\s*"(?:error|failed|fail|RESOURCE_EXHAUSTED|PROHIBITED_CONTENT|SERVICE_UNAVAILABLE|INTERNAL_ERROR|OVERLOADED|MODEL_OVERLOADED|RATE_LIMIT_EXCEEDED|INSUFFICIENT_QUOTA|rate_limit(?:_error)?|insufficient_quota|invalid_api_key|bad_gateway|gateway_timeout|authentication_error|permission_error|invalid_request_error|api_error|not_found_error|too_many_requests|unauthorized|forbidden|internal_server_error|model_not_found|context_length_exceeded|content_filter)"|RESOURCE_EXHAUSTED|PROHIBITED_CONTENT|SERVICE_UNAVAILABLE|MODEL_OVERLOADED|RATE_LIMIT_EXCEEDED|INSUFFICIENT_QUOTA|rate_limit|insufficient_quota|invalid_api_key|bad_gateway|gateway_timeout|authentication_error|invalid_request_error/i;
+const BRACKETED_API_ERROR_HEADER_RE =
+  /^[\[【]\s*(?:(?:API|HTTP|Proxy|OpenAI|Gemini|GoogleGenerativeAI|Anthropic|Claude|DeepSeek|SillyTavern|Server|Network|Upstream|Gateway|Completion|Generate)\s*(?:Error|Exception|Warning|Failed|Timeout|Busy|Overloaded|错误|报错|失败|异常|超时)|(?:接口|代理|网络|请求|生成|模型|上游|服务器)\s*(?:错误|报错|失败|异常|超时))\s*[\]】](?:[\s:：\n]|$)/i;
+const BRACKETED_API_ERROR_BODY_CLUE_RE =
+  /(?:请求地址|自定义接口地址|接口地址|安全连接|证书校验|系统时间|代理拦截|网络环境|检查网络|网络连接|VPN|代理|重试|状态码|错误代码|超时|连接被拒绝|无法连接|密钥无效|余额不足|额度不足|配额|限流|频率限制|模型不可用|模型过载|服务器繁忙|返回为空|安全策略|https?:\/\/|HTTP\s*[45]\d{2}|\b(?:429|500|502|503|504)\b|Error|Exception|Failed|Timeout|ECONN|ETIMEDOUT|RESOURCE_EXHAUSTED|PROHIBITED_CONTENT|SERVICE_UNAVAILABLE)/i;
 const API_ERROR_START_RE =
-  /^(?:\[?(?:API|HTTP|Proxy|OpenAI|Gemini|GoogleGenerativeAI|Anthropic|Claude|DeepSeek|SillyTavern|Server|Network|Upstream|Gateway|Completion|Generate)\s*(?:Error|Exception|Warning|Failed|Timeout|Busy|Overloaded)\]?[\s:：-]|Error\s*[:：]\s*(?:HTTP\s*)?[45]\d{2}|Error\s*[:：]\s*(?:Request failed|Failed to fetch|NetworkError|ECONN|ETIMEDOUT|socket hang up|No response|Empty response|Could not extract|PROHIBITED_CONTENT|SAFETY|RECITATION|RESOURCE_EXHAUSTED|Rate limit|Quota|Service Unavailable|Internal Server Error|Bad Gateway|Gateway Timeout|Model overloaded)|HTTP\s*[45]\d{2}\b|(?:429|500|502|503|504)\s+(?:Too Many Requests|Internal Server Error|Bad Gateway|Service Unavailable|Gateway Timeout)|(?:请求失败|接口异常|接口报错|生成失败|模型响应失败|模型返回空|上游错误|代理错误|触发频率限制|配额不足|服务器繁忙|服务暂不可用|内容被安全策略拦截|无法提取文本|API\s*错误|API\s*请求失败)[：:（(\s])/i;
+  /^(?:[\[【]?(?:API|HTTP|Proxy|OpenAI|Gemini|GoogleGenerativeAI|Anthropic|Claude|DeepSeek|SillyTavern|Server|Network|Upstream|Gateway|Completion|Generate)\s*(?:Error|Exception|Warning|Failed|Timeout|Busy|Overloaded|错误|报错|失败|异常|超时)[\]】]?[\s:：-]|Error\s*[:：]\s*(?:HTTP\s*)?[45]\d{2}|Error\s*[:：]\s*(?:Request failed|Failed to fetch|NetworkError|ECONN|ETIMEDOUT|socket hang up|No response|Empty response|Could not extract|PROHIBITED_CONTENT|SAFETY|RECITATION|RESOURCE_EXHAUSTED|Rate limit|Quota|Service Unavailable|Internal Server Error|Bad Gateway|Gateway Timeout|Model overloaded)|HTTP\s*[45]\d{2}\b|(?:429|500|502|503|504)\s+(?:Too Many Requests|Internal Server Error|Bad Gateway|Service Unavailable|Gateway Timeout)|[\[【]?(?:请求失败|接口异常|接口报错|接口错误|生成失败|模型响应失败|模型返回空|上游错误|代理错误|网络错误|安全连接失败|触发频率限制|配额不足|服务器繁忙|服务暂不可用|内容被安全策略拦截|无法提取文本|API\s*错误|API\s*请求失败)[\]】]?[：:（(\s\n])/i;
 const BARE_API_ERROR_TOKEN_RE =
   /(?:RESOURCE_EXHAUSTED|PROHIBITED_CONTENT|IMAGE_SAFETY|RECITATION|SERVICE_UNAVAILABLE|INTERNAL_ERROR|MODEL_OVERLOADED|RATE_LIMIT_EXCEEDED|INSUFFICIENT_QUOTA|ECONNRESET|ETIMEDOUT|ECONNREFUSED|Could not extract text|Empty response from|No candidates returned|Failed to fetch|NetworkError when attempting to fetch|503\s+Service\s+Unavailable|429\s+Too\s+Many\s+Requests|502\s+Bad\s+Gateway|504\s+Gateway\s+Timeout|500\s+Internal\s+Server\s+Error)/i;
 
 /**
  * Detects pure API/proxy error placeholder messages (e.g. HTTP 429/500/502/503/504, JSON error
- * payloads, empty/shell-only replies, or SillyTavern generation failure dumps) so NDE does not
- * waste Sync/Brain calls or advance `lastSyncedFloor` on broken error turns.
+ * payloads, empty/shell-only replies, or SillyTavern/Chinese proxy `[API 错误]` failure dumps)
+ * so NDE does not waste Sync/Brain calls or advance `lastSyncedFloor` on broken error turns.
  *
  * Strictly guarded against false positives on normal RP prose (even modern/tech stories mentioning
- * "报错" or "503"): rejects messages with dialogue quotes or substantial CJK narrative prose.
+ * "报错" or "503") and non-error JSON objects (e.g. `{"status":"健康","name":"小明"}`):
+ * rejects messages with dialogue quotes or substantial CJK narrative prose.
  */
 export function isPureApiErrorPlaceholder(rawMes: string, cleanedProse?: string): boolean {
   const raw = String(rawMes || "").trim();
   const clean = String(cleanedProse ?? raw).trim();
   if (!raw || !clean) return true;
 
-  // 1. Pure JSON error object dump
+  // 1. Pure JSON API error object dump (tightened to avoid matching RPG status JSON like {"status":"健康"})
   if (
     clean.length <= 2400 &&
     PURE_JSON_API_ERROR_RE.test(clean) &&
@@ -2696,21 +2717,29 @@ export function isPureApiErrorPlaceholder(rawMes: string, cleanedProse?: string)
   // Dialogue quotes are a strong story-prose indicator
   if (/[「」『』“”]/.test(clean)) return false;
 
+  // 2. Explicit bracketed technical error header (e.g. "[API 错误]\n安全连接失败：...\n请求地址: ...")
+  if (
+    BRACKETED_API_ERROR_HEADER_RE.test(clean) &&
+    BRACKETED_API_ERROR_BODY_CLUE_RE.test(clean)
+  ) {
+    return true;
+  }
+
   // Strip common technical error Chinese phrases before counting narrative CJK characters
   const strippedErrZh = clean
     .replace(
-      /(?:请求失败|接口异常|接口报错|生成失败|模型响应失败|模型返回空|上游错误|代理错误|触发频率限制|配额不足|服务器繁忙|服务暂不可用|内容被安全策略拦截|无法提取文本|请稍后重试|请检查网络|网络连接失败|超时|错误代码|状态码|返回为空|未知错误)/g,
+      /(?:请求失败|接口异常|接口报错|接口错误|生成失败|模型响应失败|模型返回空|上游错误|代理错误|网络错误|安全连接失败|证书校验|系统时间|代理拦截|网络环境|可能异常|自定义接口地址|请求地址|触发频率限制|配额不足|余额不足|额度不足|密钥无效|服务器繁忙|服务暂不可用|模型不可用|模型过载|内容被安全策略拦截|无法提取文本|请检查网络连接|请检查网络|网络连接失败|连接超时|连接被拒绝|无法连接|请稍后重试|然后重试|超时|错误代码|状态码|返回为空|未知错误|或|、|，|。|：|:)/g,
       ""
     )
     .replace(/https?:\/\/\S+/gi, "");
   const nonErrorCjkCount = (strippedErrZh.match(/[\u4e00-\u9fff]/g) || []).length;
 
-  // 2. Explicit start-anchored API/HTTP/proxy error header with minimal non-error Chinese prose
+  // 3. Explicit start-anchored API/HTTP/proxy error header with minimal non-error Chinese prose
   if (API_ERROR_START_RE.test(clean) && nonErrorCjkCount <= 28) {
     return true;
   }
 
-  // 3. Short bare error-code / failure dump (e.g. "503 Service Unavailable", "RESOURCE_EXHAUSTED: ...")
+  // 4. Short bare error-code / failure dump (e.g. "503 Service Unavailable", "RESOURCE_EXHAUSTED: ...")
   if (clean.length <= 240 && BARE_API_ERROR_TOKEN_RE.test(clean) && nonErrorCjkCount <= 16) {
     return true;
   }

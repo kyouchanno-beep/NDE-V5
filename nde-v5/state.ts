@@ -1369,31 +1369,45 @@ export function applySyncResult(
   } else if (funnelOutcome.softExitTriggered) {
     next.micro.pendingConvergePierce = false;
     next.micro.convergePierceReason = "";
-    // P1-2: Retire obsolete depth sparks belonging to the exited converged focus so they never
-    // immediately resurrect via auto-pick, empty-pick fallback, or the next Sync candidate pool.
-    // Historical ledger facts and planted traces remain 100% intact for future natural reconnection.
-    const exitedFocus = funnelOutcome.exitedFocus || "";
-    const exitedEntities = funnelOutcome.exitedEntities || [];
-    const retiredFocusIds = new Set<string>();
-    for (const sp of next.macro.sparks) {
-      if (sp.status !== "available") continue;
-      if (isSparkBoundToFocus(sp, exitedFocus, exitedEntities)) {
-        sp.status = "expired";
-        retiredFocusIds.add(sp.id);
-      }
-    }
-    if (retiredFocusIds.size > 0 && Array.isArray(next.micro.nextD0PickIds)) {
-      const keptPicks = next.micro.nextD0PickIds.filter((id) => !retiredFocusIds.has(id));
-      next.micro.nextD0PickIds = keptPicks;
-      next.micro.nextD0PickId = keptPicks[0] || "";
-      if (next.micro.nextD0Action === "pick" && keptPicks.length === 0) {
-        next.micro.nextD0Action = "keep_blank";
-        next.micro.nextD0Reason = "玩家已取道退路离开旧焦点，暂留白承接当前转向";
-      }
-    }
+    retireExitedFocusSparks(
+      next,
+      funnelOutcome.exitedFocus || "",
+      funnelOutcome.exitedEntities || [],
+      "玩家已取道退路离开旧焦点，暂留白承接当前转向"
+    );
   }
 
   return { state: next, retiredColdIds, trimmedPickIds };
+}
+
+/**
+ * Retires obsolete depth/focus sparks belonging to an exited or auto-aborted converged focus so
+ * they never resurrect via @D0 auto-pick, empty-pick fallback, or the next Sync candidate pool.
+ * Historical ledger facts and planted traces remain 100% intact for future natural reconnection.
+ */
+function retireExitedFocusSparks(
+  next: NdeV5State,
+  exitedFocus: string,
+  exitedEntities: string[],
+  blankReason: string
+): void {
+  const retiredFocusIds = new Set<string>();
+  for (const sp of next.macro.sparks) {
+    if (sp.status !== "available") continue;
+    if (isSparkBoundToFocus(sp, exitedFocus, exitedEntities)) {
+      sp.status = "expired";
+      retiredFocusIds.add(sp.id);
+    }
+  }
+  if (retiredFocusIds.size > 0 && Array.isArray(next.micro.nextD0PickIds)) {
+    const keptPicks = next.micro.nextD0PickIds.filter((id) => !retiredFocusIds.has(id));
+    next.micro.nextD0PickIds = keptPicks;
+    next.micro.nextD0PickId = keptPicks[0] || "";
+    if (next.micro.nextD0Action === "pick" && keptPicks.length === 0) {
+      next.micro.nextD0Action = "keep_blank";
+      next.micro.nextD0Reason = blankReason;
+    }
+  }
 }
 
 export function incrementShownSparks(
@@ -1889,12 +1903,41 @@ export function mergeBrainPayload(
     next.macro.sparks = [...freshSparks, ...retainedConsumed];
   }
 
+  const prevFunnel = next.macro.funnel;
+  const prevConverged = prevFunnel?.mode === "converged" ? prevFunnel.converged : null;
   next.macro.funnel = reconcileFunnelOnBrainMerge(
-    next.macro.funnel,
+    prevFunnel,
     payload.funnel_directive,
     floorNow,
-    isInit
+    isInit,
+    {
+      recentFacts: next.micro.recentFacts,
+      consumedSparks: next.macro.sparks.filter((s) => s.status === "consumed"),
+    }
   );
+  // P1-3: Apply the exact same exited-focus spark cleanup on Brain cold-abort/exit AND on
+  // rejected ungrounded self-reactivation so stale depth cards never leak into @D0 or Sync pools.
+  if (prevConverged && next.macro.funnel.mode === "spread") {
+    retireExitedFocusSparks(
+      next,
+      prevConverged.focus,
+      prevConverged.entities || [],
+      "旧焦点已自动放手退出收束，暂留白承接铺开节奏"
+    );
+  } else if (
+    !isInit &&
+    prevFunnel?.mode === "spread" &&
+    payload.funnel_directive?.action === "converge" &&
+    payload.funnel_directive.focus?.trim() &&
+    next.macro.funnel.mode === "spread"
+  ) {
+    retireExitedFocusSparks(
+      next,
+      payload.funnel_directive.focus.trim(),
+      [],
+      "已拦截无新玩家投入证据的旧焦点重启，暂留白保持铺开"
+    );
+  }
   next.micro.pendingConvergePierce = false;
   next.micro.convergePierceReason = "";
 
