@@ -162,6 +162,57 @@ export interface ForeshadowSeed {
   lastEchoFloor: number | null;
 }
 
+export type EpistemicType = "fact" | "belief" | "hypothesis" | "plan";
+
+export type FactCertainty = "confirmed" | "uncertain";
+
+export type VaultOp = "keep" | "replace";
+
+/**
+ * Forward-compatible event/fact ledger record (V5.3.1):
+ * - Preserves `{ floor, fact }` baseline for 100% backward compatibility with V5.0–V5.3.0 saves.
+ * - Explicitly separates `involvedEntities` (characters/factions/items in the event) from
+ *   `holders` (epistemic knowers/believers) so future V5.3.2 & physically-isolated World Chronicle
+ *   can reuse clean source anchors (`id`, `floor`, `swipeId`, `branchSig`, `epistemicType`, `relatedIds`).
+ */
+export interface LedgerFactRecord {
+  /** Unique deterministic or minted event ID (e.g. `EV_F12_1`). */
+  id?: string;
+  floor: number;
+  swipeId?: number;
+  branchSig?: string;
+  fact: string;
+  /** Strict 4-way epistemic typing: objective fact vs subjective belief vs unconfirmed hypothesis vs unexecuted plan. */
+  epistemicType?: EpistemicType;
+  /** Anti-distortion certainty flag: "uncertain" items are surfaced to Brain for single-point audit. */
+  certainty?: FactCertainty;
+  /** Characters/factions/items involved in the event (distinct from epistemic holders). */
+  involvedEntities?: string[];
+  /** Characters/factions who hold/know this fact, belief, hypothesis, or plan. */
+  holders?: string[];
+  /** Concise prose evidence anchor (never verbose copies). */
+  evidence?: string;
+  /** Cross-event reference IDs for causal linkage & isolated World Chronicle reuse. */
+  relatedIds?: string[];
+  source?: "sync" | "catchup" | "brain" | "legacy";
+  /** Floor where this fact was archived into the lossless dormant vault. */
+  archivedAtFloor?: number;
+  /** Optional ID of a later record that superseded/corrected this entry. */
+  supersededById?: string;
+}
+
+/**
+ * A04 Non-Offsetting Behavioral & Permission Note (strictly non-numeric, observable boundaries:
+ * keys, titles, seating distance, taboos, routines).
+ */
+export interface RelationBoundaryNote {
+  id: string;
+  subject: string;
+  note: string;
+  floor: number;
+  status: "active" | "superseded";
+}
+
 export interface WorldClock {
   id: string;
   title: string;
@@ -170,7 +221,43 @@ export interface WorldClock {
   onstage_sign: string;
   trigger_hint: string;
   secret_consequence: string;
-  status: "ticking" | "ready" | "resolved";
+  /** V5.3.1 adds "dormant" so inactive regional/branch clocks coexist without deletion. */
+  status: "ticking" | "ready" | "dormant" | "resolved";
+  /** Optional spillover hint when progress fills (non-railroading background shift, never forcing player choice). */
+  spilloverHint?: string;
+  lastTickedFloor?: number;
+  lastTickReason?: string;
+}
+
+export interface SessionAvoidanceAnchor {
+  id: string;
+  floor: number;
+  branchSig?: string;
+  reason: string;
+  summary?: string;
+  confidence: "strong" | "medium";
+  createdAt: number;
+  ttlTurns: number;
+  turnsElapsed: number;
+}
+
+/**
+ * Session-Scoped metadata (immune to Timeline-Scoped `rollbackToFloor`):
+ * captures 3-tier negative feedback (single swipe filtered as noise) and lightweight input cadence telemetry.
+ */
+export interface SessionMeta {
+  swipeStreak?: {
+    floor: number;
+    count: number;
+    lastSwipeId: number;
+    updatedAt: number;
+  };
+  lastDeletedFloor?: number;
+  lastDeletedAt?: number;
+  lastDeletedSummary?: string;
+  avoidanceAnchors: SessionAvoidanceAnchor[];
+  /** Rolling last-12 player input char lengths (zero-LLM telemetry for future rhythm adaptation). */
+  recentUserInputLengths?: number[];
 }
 
 export interface SparkItem {
@@ -285,6 +372,12 @@ export interface MacroBoard {
   plantedTraces?: PlantedTraceRecord[];
   /** Floor where the current volume began (enforces opening/new-volume anchor grace before ambient traces fire). */
   volumeStartFloor?: number;
+  /** V5.3.1 Review Valve counter: consecutive `{ op: "keep" }` Brain ticks without full skeleton review/rewrite. */
+  consecutiveVaultKeeps?: number;
+  /** V5.3.1 Lossless cold vault of archived long-term facts, promises, scars, and offstage records (never FIFO-evicted). */
+  dormantFacts?: LedgerFactRecord[];
+  /** V5.3.1 A04 non-offsetting observable behavioral & permission boundary notes (non-numeric). */
+  relationNotes?: RelationBoundaryNote[];
 }
 
 export interface PlayerDirective {
@@ -308,7 +401,7 @@ export interface MicroLedger {
   inWorldTimeAnchor: string;
   mvuSnapshot: string;
   tensionHistory: TensionSample[];
-  recentFacts: Array<{ floor: number; fact: string }>;
+  recentFacts: LedgerFactRecord[];
   pendingTopologyChange: boolean;
   topologyChangeReason: string;
   /** Latest assistant floor where Sync detected a topology drift (prevents older in-flight Brain drafts from overwriting a drift). */
@@ -358,6 +451,10 @@ export interface MicroLedger {
   unrecoveredMissedFloors?: number[];
   /** Highest assistant floor already counted toward turnsSinceBrain (prevents double counting on fail -> retry). */
   lastTurnCountedFloor?: number;
+  /** V5.3.1 A03 idempotency lock: `${floor}:${swipeId}:${branchSig}` -> clock IDs already ticked on that turn. */
+  clockTickedKeys?: Record<string, string[]>;
+  /** Latest computed timeline branch signature for branch-safe ledger anchoring. */
+  lastBranchSig?: string;
 }
 
 export interface FloorCheckpoint {
@@ -477,6 +574,8 @@ export interface WritersRoomMessage {
 
 export interface NdeV5State {
   version: "5.0";
+  /** Additive schema revision (e.g. 531 for V5.3.1) while keeping `version: "5.0"` for safe rollback & compatibility. */
+  schemaRevision?: number;
   enabled: boolean;
   chatBindingKey: string;
   chatSessionId: string;
@@ -493,6 +592,8 @@ export interface NdeV5State {
   checkpoints: FloorCheckpoint[];
   /** Deduplicated backstageVault pool referenced by FloorCheckpoint macro.backstageVaultRef. */
   cpVaults?: Record<string, string>;
+  /** V5.3.1 Session-Scoped negative feedback & telemetry (immune to Timeline-Scoped rollbackToFloor). */
+  sessionMeta?: SessionMeta;
   writersRoom: WritersRoomMessage[];
   usage: UsageStats;
   debugLogs: DebugRunRecord[];
@@ -673,12 +774,32 @@ export interface SyncCheckResult {
   planted_seed_ids?: string[];
   echoed_seed_ids?: string[];
   anchored_seed_ids?: string[];
-  clock_ticks?: Array<{ id: string; delta: number }>;
+  clock_ticks?: Array<{ id: string; delta: number; reason?: string }>;
   intensity: TensionLevel;
   /** Optional mood distinguishing conflict deadlock vs intimate warmth or aftermath. */
   tension_mood?: TensionMood;
   in_world_time?: string;
   fact_line: string;
+  /** V5.3.1 optional epistemic classification for fact_line (defaults to "fact"). */
+  fact_epistemic?: EpistemicType;
+  /** V5.3.1 optional certainty flag ("uncertain" triggers Brain single-point audit). */
+  fact_certainty?: FactCertainty;
+  /** V5.3.1 optional characters/factions/items involved in fact_line. */
+  fact_involved?: string[];
+  /** V5.3.1 optional epistemic holders/knowers when belief/hypothesis/plan (or private fact). */
+  fact_holders?: string[];
+  /** V5.3.1 optional concise evidence quote from prose. */
+  fact_evidence?: string;
+  /** V5.3.1 on-demand multi-floor catch-up facts (only activated when missed assistant floors exist). */
+  recovered_facts?: Array<{
+    floor: number;
+    fact: string;
+    epistemic_type?: EpistemicType;
+    certainty?: FactCertainty;
+    involved?: string[];
+    holders?: string[];
+    evidence?: string;
+  }>;
   /** Fresh improvised detail/object/lie/NPC spotted in recent prose worth turning into a future hook. */
   improv_seed?: string;
   /** True when time/location jumped clearly past the current onstageDirection premise. */
@@ -707,6 +828,10 @@ export interface BrainUpdatePayload {
   director_pitch?: string;
   onstage_direction?: string;
   backstage_vault?: string;
+  /** V5.3.1 elastic strategic skeleton operation: "keep" preserves byte-identical vault; "replace" writes new vault. */
+  vault_op?: VaultOp;
+  /** V5.3.1 Review Valve confirmation: true when Brain explicitly confirmed keep after reviewing (`[沿用并已复核]`). */
+  vault_reviewed?: boolean;
   brain_notes?: string;
   isolation_axis?: IsolationAxis;
   genre_dna?: Partial<GenreDNA>;
@@ -715,6 +840,44 @@ export interface BrainUpdatePayload {
   advance_volume?: boolean;
   pacing_note?: string;
   new_milestones?: Array<{ inscription: string }>;
+  /** V5.3.1 facts explicitly archived by Brain into the lossless dormantFacts vault. */
+  archived_facts?: Array<{
+    floor?: number;
+    fact: string;
+    epistemicType?: EpistemicType;
+    certainty?: FactCertainty;
+    involvedEntities?: string[];
+    holders?: string[];
+    relatedIds?: string[];
+    evidence?: string;
+  }>;
+  /** V5.3.1 Brain legislative updates for A03 non-railroading situation clocks. */
+  clock_updates?: Array<{
+    id?: string;
+    title: string;
+    progress?: number;
+    maxSteps?: number;
+    status?: WorldClock["status"];
+    onstage_sign?: string;
+    trigger_hint?: string;
+    secret_consequence?: string;
+    spilloverHint?: string;
+  }>;
+  /** V5.3.1 Brain legislative updates for A04 observable behavioral/permission boundary notes (non-numeric). */
+  relation_notes?: Array<{
+    subject: string;
+    note: string;
+  }>;
+  /** V5.3.1 Brain single-point corrections for Sync-flagged uncertain/distorted facts. */
+  fact_corrections?: Array<{
+    id?: string;
+    floor?: number;
+    fact: string;
+    epistemicType?: EpistemicType;
+    certainty?: FactCertainty;
+    involvedEntities?: string[];
+    holders?: string[];
+  }>;
   threads?: StoryThread[];
   character_arcs?: CharacterArc[];
   seeds?: ForeshadowSeed[];

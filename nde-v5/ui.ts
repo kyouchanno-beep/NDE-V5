@@ -21,6 +21,7 @@ import {
   SCENE_PACE_LABELS,
   TURN_BEAT_LENGTH_LABELS,
 } from "./state";
+import { CLOCK_STATUS_LABELS, EPISTEMIC_SHORT_BADGE } from "./ledger";
 import type {
   AntiRefusalMode,
   ApiProvider,
@@ -5888,13 +5889,37 @@ export class NdeV5PanelUI {
         ? micro.recentFacts
             .slice(-8)
             .reverse()
-            .map(
-              (f) => `
+            .map((f) => {
+              const badges: string[] = [];
+              if (f.epistemicType && f.epistemicType !== "fact") {
+                badges.push(EPISTEMIC_SHORT_BADGE[f.epistemicType] || f.epistemicType);
+              }
+              if (f.certainty === "uncertain") {
+                badges.push("待复核");
+              }
+              const badgeHtml = badges.length
+                ? `<span class="nde5-tag-inline" style="margin-right:4px;">${esc(badges.join("·"))}</span>`
+                : "";
+              const metaParts: string[] = [];
+              if (f.involvedEntities && f.involvedEntities.length > 0) {
+                metaParts.push(`涉及：${f.involvedEntities.join("、")}`);
+              }
+              if (f.holders && f.holders.length > 0) {
+                metaParts.push(`知情：${f.holders.join("、")}`);
+              }
+              const metaHtml =
+                metaParts.length > 0
+                  ? `<div class="nde5-muted" style="font-size:11px;margin-top:2px;">${esc(metaParts.join(" ｜ "))}</div>`
+                  : "";
+              return `
             <div class="nde5-ledger-row">
-              <span class="nde5-kicker" style="color:var(--nde5-accent);">F${f.floor}</span>
-              <span class="nde5-ledger-body">${esc(f.fact)}</span>
-            </div>`
-            )
+              <div style="display:flex;align-items:baseline;gap:6px;flex-wrap:wrap;">
+                <span class="nde5-kicker" style="color:var(--nde5-accent);">F${f.floor}</span>
+                ${badgeHtml}<span class="nde5-ledger-body">${esc(f.fact)}</span>
+              </div>
+              ${metaHtml}
+            </div>`;
+            })
             .join("")
         : `<div class="nde5-muted">暂无既成事实记录。</div>`;
 
@@ -6026,17 +6051,102 @@ export class NdeV5PanelUI {
             .join("")
         : `<div class="nde5-muted">重大转折发生后，此处将镌刻跨百轮常驻的永久锚点。</div>`;
 
+    const liveClocks = (m.clocks || []).filter((c) => c.status !== "resolved");
+    const activeRelNotes = (m.relationNotes || []).filter((n) => n.status === "active");
+    const dormantFactsList = Array.isArray(m.dormantFacts) ? m.dormantFacts : [];
+
+    const v531LiveLedgerHtml =
+      liveClocks.length > 0 || activeRelNotes.length > 0
+        ? `
+      <div class="nde5-board-grid">
+        ${
+          liveClocks.length > 0
+            ? `
+        <div class="nde5-board-cell">
+          <div class="nde5-section-head">
+            <h3 class="nde5-section-title">态势时钟</h3>
+            <span class="nde5-muted">${liveClocks.length} 条</span>
+          </div>
+          ${liveClocks
+            .map(
+              (c) => `
+            <div class="nde5-ledger-row">
+              <div class="nde5-ledger-head">
+                <div class="nde5-row" style="gap:6px;min-width:0;">
+                  <span style="font-weight:500;">${esc(c.title)}</span>
+                  <span class="nde5-tag-inline">${esc(`${c.progress}/${c.maxSteps} · ${CLOCK_STATUS_LABELS[c.status] || c.status}`)}</span>
+                </div>
+                <button type="button" class="nde5-icon-btn" data-del-board-col="clocks" data-del-board-id="${escAttr(c.id)}" aria-label="删除时钟">${iconTrash()}</button>
+              </div>
+              <div class="nde5-muted">${esc(c.onstage_sign || c.trigger_hint || "后台持续演进中")}</div>
+            </div>`
+            )
+            .join("")}
+        </div>`
+            : ""
+        }
+        ${
+          activeRelNotes.length > 0
+            ? `
+        <div class="nde5-board-cell">
+          <div class="nde5-section-head">
+            <h3 class="nde5-section-title">人物权限与分寸备注</h3>
+            <span class="nde5-muted">${activeRelNotes.length} 条</span>
+          </div>
+          ${activeRelNotes
+            .slice(-6)
+            .reverse()
+            .map(
+              (n) => `
+            <div class="nde5-ledger-row">
+              <div class="nde5-ledger-head">
+                <span style="font-weight:500;">${esc(n.subject)}</span>
+                <span class="nde5-muted" style="font-size:11px;">F${n.floor}</span>
+              </div>
+              <div class="nde5-ledger-body">${esc(n.note)}</div>
+            </div>`
+            )
+            .join("")}
+        </div>`
+            : ""
+        }
+      </div>`
+        : "";
+
+    const dormantVaultHtml =
+      dormantFactsList.length > 0
+        ? `
+      <details class="nde5-adv-details" style="margin-top:10px;">
+        <summary class="nde5-adv-summary">
+          <span>休眠事实冷库（无损长期归档）</span>
+          <span class="nde5-muted">${dormantFactsList.length} 条 · 按人物/关键词自动召回</span>
+        </summary>
+        <div class="nde5-adv-body">
+          ${dormantFactsList
+            .slice(-12)
+            .reverse()
+            .map(
+              (df) => `
+            <div class="nde5-ledger-row">
+              <span class="nde5-kicker" style="color:var(--nde5-muted);">F${df.floor}${df.epistemicType && df.epistemicType !== "fact" ? ` · ${esc(EPISTEMIC_SHORT_BADGE[df.epistemicType])}` : ""}</span>
+              <span class="nde5-ledger-body">${esc(df.fact)}</span>
+            </div>`
+            )
+            .join("")}
+        </div>
+      </details>`
+        : "";
+
     const hasLegacyStructured =
       m.threads.length > 0 ||
       m.characterArcs.length > 0 ||
-      m.seeds.length > 0 ||
-      m.clocks.length > 0;
+      m.seeds.length > 0;
 
     const legacyStructuredHtml = hasLegacyStructured
       ? `
       <div class="nde5-board-grid">
         <div class="nde5-board-cell">
-          <div class="nde5-section-head"><h3 class="nde5-section-title">故事线与后台时钟</h3></div>
+          <div class="nde5-section-head"><h3 class="nde5-section-title">故事线</h3></div>
           ${
             m.threads.length > 0
               ? m.threads
@@ -6048,22 +6158,6 @@ export class NdeV5PanelUI {
                     <button type="button" class="nde5-icon-btn" data-del-board-col="threads" data-del-board-id="${escAttr(t.id)}" aria-label="删除故事线">${iconTrash()}</button>
                   </div>
                   <div class="nde5-muted">${esc(t.summary)}</div>
-                </div>`
-                  )
-                  .join("")
-              : ""
-          }
-          ${
-            m.clocks.length > 0
-              ? m.clocks
-                  .map(
-                    (c) => `
-                <div class="nde5-ledger-row">
-                  <div class="nde5-ledger-head">
-                    <span style="font-weight:500;">${esc(c.title)} · ${c.progress}/${c.maxSteps}</span>
-                    <button type="button" class="nde5-icon-btn" data-del-board-col="clocks" data-del-board-id="${escAttr(c.id)}" aria-label="删除时钟">${iconTrash()}</button>
-                  </div>
-                  <div class="nde5-muted">${esc(c.onstage_sign)}</div>
                 </div>`
                   )
                   .join("")
@@ -6170,10 +6264,12 @@ export class NdeV5PanelUI {
 
       ${traceSectionHtml}
 
+      ${v531LiveLedgerHtml}
+
       <div class="nde5-board-grid">
         <div class="nde5-board-cell">
           <div class="nde5-section-head">
-            <h3 class="nde5-section-title">近期既成事实流水</h3>
+            <h3 class="nde5-section-title">近期认知与事实流水</h3>
             <span class="nde5-muted">${micro.recentFacts.length} 条</span>
           </div>
           ${factsHtml}
@@ -6193,6 +6289,7 @@ export class NdeV5PanelUI {
           <span class="nde5-muted">${m.coldMilestones.length} 条</span>
         </div>
         ${coldHtml}
+        ${dormantVaultHtml}
       </section>
 
       ${legacyStructuredHtml}

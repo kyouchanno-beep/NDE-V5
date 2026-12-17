@@ -15,6 +15,12 @@ import {
   sanitizeNarrativeProfile,
   SLOT_CAPS,
 } from "./state";
+import {
+  CLOCK_STATUS_LABELS,
+  formatLedgerFactLine,
+  selectLocalAvoidanceAnchors,
+  selectRelevantDormantFacts,
+} from "./ledger";
 import type {
   D0PressureMode,
   HarvestedContext,
@@ -24,6 +30,68 @@ import type {
   NdeV5State,
   RhythmProfile,
 } from "./types";
+
+interface PromptBudgetSection {
+  key: string;
+  text: string;
+  /** 0 = protected core, 1 = high priority, 2 = medium, 3 = trim-first bulk */
+  priority: 0 | 1 | 2 | 3;
+  /** Trim from start (keep tail) for chronological logs/history; default keeps head */
+  keepTail?: boolean;
+  minChars?: number;
+}
+
+/**
+ * Deterministic hard input budget governance (V5.3.1):
+ * - Zero mutation when total prompt length is within `maxTotalChars` (preserves KV cache byte-for-byte).
+ * - On mega-chats (300K–500K chars), trims lower-priority bulk blocks first (catalog, external chronicle,
+ *   early history, oversized lore) while protecting recent prose, directives, and strategic skeleton.
+ */
+export function enforcePromptSectionBudget(
+  sections: PromptBudgetSection[],
+  maxTotalChars: number
+): string {
+  const active = sections
+    .filter((s) => Boolean(s.text))
+    .map((s) => ({ ...s }));
+  const totalLen = () => active.reduce((sum, s) => sum + s.text.length + 1, 0);
+  if (totalLen() <= maxTotalChars) {
+    return active.map((s) => s.text).join("\n");
+  }
+
+  for (const prio of [3, 2, 1] as const) {
+    let overflow = totalLen() - maxTotalChars;
+    if (overflow <= 0) break;
+    const candidates = active.filter((s) => s.priority === prio);
+    const totalSpare = candidates.reduce((sum, s) => {
+      const floorLen = Math.min(s.text.length, s.minChars ?? 400);
+      return sum + Math.max(0, s.text.length - floorLen);
+    }, 0);
+    if (totalSpare <= 0) continue;
+    const cutRatio = Math.min(1, overflow / totalSpare);
+    for (const s of candidates) {
+      const floorLen = Math.min(s.text.length, s.minChars ?? 400);
+      const spare = Math.max(0, s.text.length - floorLen);
+      if (spare <= 0) continue;
+      const cut = Math.min(spare, Math.ceil(spare * cutRatio));
+      const targetLen = Math.max(floorLen, s.text.length - cut);
+      if (targetLen < s.text.length) {
+        const notice = "\n…[已按输入预算自动压缩旧段，近期正文与核心底牌完整保留]…\n";
+        if (s.keepTail) {
+          const headLineEnd = s.text.indexOf("\n");
+          const header = headLineEnd > 0 && headLineEnd < 120 ? s.text.slice(0, headLineEnd + 1) : "";
+          const tailBudget = Math.max(120, targetLen - header.length - notice.length);
+          s.text = `${header}${notice}${s.text.slice(-tailBudget)}`;
+        } else {
+          const headBudget = Math.max(120, targetLen - notice.length);
+          s.text = `${s.text.slice(0, headBudget)}${notice}`;
+        }
+      }
+    }
+  }
+
+  return active.map((s) => s.text).join("\n");
+}
 
 function formatRhythmPromptLine(rhythmProfile?: RhythmProfile | null): string {
   if (!hasCustomRhythmProfile(rhythmProfile)) {
@@ -158,7 +226,7 @@ function buildBrainCoreGuidelines(hasPrior: boolean): string[] {
   const lines = [
     `1. 事实与素材口径：${priorityChain}（冲突以正文为准）。玩家钉板是方向罗盘非即时点菜单——红线立即守，远期愿望留后台经阻力与火候挣得，近期节点自然融入、不贴元标签；静态世界书作背景土壤不打卡，动态词条终局留后台、当下只剥离合拍一小步，极简/空白卡顺正文自然生长。`,
     "2. 玩家握方向盘，世界不硬闯：各方后台照常发酵，绝不预设玩家答应、追查或迎合；玩家专注亲密、独处或自选日常时，外线只在后台沉淀，台前只留“敞开的门”而非“催命闹钟”。",
-    "3. 角色各守视野：角色仅凭亲历见闻或合理渠道起意，绝不把玩家独知秘密、未出口心声或异地隐情塞进不知情角色。",
+    "3. 角色各守视野与四类认知分账：严格区分「既定事实 (fact)」「主观认知/误判 (belief)」「未证实推测/传闻 (hypothesis)」「未执行计划 (plan)」，并把【事件涉及人物】与【实际知情/持有者】分开记——绝不把角色主观猜想、未执行计划或异地隐情当成既定客观事实塞给不知情角色。",
     "4. 两层尺度分开管：后台底牌管中与远；台前引子管未来 3~5 轮彼此独立的活切口，不写死连续剧步骤，也不替双方演完结局。",
   ];
   if (hasPrior) {
@@ -271,7 +339,13 @@ function buildBrainSystemPrompt(opts: { isInit: boolean; isRejected: boolean }):
       : []),
     "",
     "===【后台底牌与后手】===",
-    `（仅你自己下次可见，分五区归档；④热账与⑤休眠仓内具体人名、物件、数字、承诺、时间线与认知错位未结清前原样保留，绝不为赶写台前而概括缩水${hasPrior ? "，已结清或失效的果断核销移出" : ""}）`,
+    ...(hasPrior
+      ? [
+          "（仅你自己下次可见；**支持增量减负**：若上期后台底牌的远景骨架与核心暗线仍完全有效、仅需刷新台前风向/切口或微调下方台账条目，可直接在此区首行写 `[沿用]`（或达到复核阀值并确认无须重写时写 `[沿用并已复核]`），系统将原样零损耗保留旧底牌；仅当发生换幕、大转折、核心热账结清或底牌失真时才完整改写以下五区骨架。切勿为了赶写台前把具体人名、物件、数字、承诺与认知错位概括缩水。）",
+        ]
+      : [
+          "（仅你自己下次可见，分五区建立弹性战略骨架；④热账与⑤休眠仓内具体人名、物件、数字、承诺、时间线与认知错位保留实料，勿抄未进场设定）",
+        ]),
     `①【题材底色与红线】：体验重心（人物线/世界线配重）、世界规则重力、已确认路线与钉板红线${hasPrior ? "（区分阶段性日常喘息与玩家长期转向）" : ""}。`,
     `②【远景主轴与长期关系】：1~2 条长程主轴与长期关系弧线${hasPrior ? "（换幕/换卷时写清新舞台的新规矩、新代价与更深难题）" : ""}。`,
     "③【当前中观一幕】：本幕核心课题或相处体验、自然收束与代价/情绪结算条件（不设死板轮次倒计时），以及防支线抢戏边界。",
@@ -279,6 +353,15 @@ function buildBrainSystemPrompt(opts: { isInit: boolean; isRejected: boolean }):
     hasPrior
       ? "⑤【休眠闲笔仓】：暂未动用的小人情、物件来历、旧印象与人物伏线，按「- 名称：具体细节与出处」单行增量维护；穿当下自洽的日常外壳、只作高弹性隐患绝不暗中拉轨，原样保留有效旧条、按需追加新条、仅删已兑现或彻底失效旧条。"
       : "⑤【休眠闲笔仓】：开局暂未展开、日后境遇变化时可自然回响的小人情、物件来历、旧印象与人物伏线，按「- 名称：具体细节与出处」单行保存（穿日常自洽外壳、只作高弹性隐患，勿抄无关背景设定）。",
+    "【可选结构化台账指令（可附于本区末尾，即使 `[沿用]` 底牌亦可独立输出；无变更请整行省略，严禁硬凑）】",
+    "- [态势时钟] ID｜短标题｜当前/满格｜推进中/休眠/已结算｜条件：具体推进条件｜溢出：满格后果（仅用于持续逼近的后台局势/期限/调查，纯日常本留空）",
+    "- [权限与分寸] 角色名：一句可观测的当前行为边界或已开放权限（禁用数值好感打分）",
+    "- [归档事实] [F楼层] 需长期记住的冷事实｜类型：事实/主观/推测/计划｜涉及：人物A、人物B｜知情：角色A（热账退场沉淀至无损冷库时使用）",
+    ...(hasPrior
+      ? [
+          "- [事实勘误] EV_ID或F楼层：修正后的准确陈述｜类型：事实/主观/推测/计划｜涉及：...｜知情：...（仅当下方存在 `[待复核]` 存疑记录需单点纠偏时使用）",
+        ]
+      : []),
     "",
     "===【当期台前风向与引子】===",
     "（照第 3 步提纲骨架一次写成完整精炼句，不含任何后台秘密与反向剧透禁令）",
@@ -355,34 +438,91 @@ export function buildBrainInitPrompt(
   // 2) Slow append-only layer (external chronicle + early history)
   // 3) Periodic / volatile layer (directives / rejected / dynamic green-light+EJS worldbook + catalog / MVU / recent prose)
   // 4) Tail recency slot (<active_narrative_modules> right after recent prose, maximizing Recency Bias while keeping the entire prefix cache intact)
-  const userPrompt = [
-    `【主角/角色名】${ctx.charName} | 【玩家名】${ctx.userName}${blankCardHint}`,
-    ctx.charCardBio ? `\n${ctx.charCardBio}` : "",
-    staticWbText
-      ? `\n【常驻世界观设定（蓝灯静态·已过滤第三方自动总结）】\n${staticWbText}`
-      : !hasAnyWb
-        ? "\n【世界书】无已激活词条（按极简设定处理，贴近正文自然展开）"
-        : "",
-    formatExternalMemoryChronicleSection(ctx),
-    historyText ? `\n【早年剧情编年史（历史摘要）】\n${historyText}` : "",
-    wakeReason.trim() ? `\n【📡 本次编排触发说明】${wakeReason.trim()}` : "",
-    directivesText ? `\n【📌 玩家场外愿望与红线钉板（方向罗盘与护栏，非即时点菜）】\n${directivesText}` : "",
-    rhythmPromptLine ? `\n${rhythmPromptLine}` : "",
-    rejectedText ? `\n【⚠️ 废案禁区（玩家已打回，严禁换汤不换药复刻）】\n${rejectedText}` : "",
-    dynamicWbText
-      ? `\n【当前动态触发世界书${ctx.controllerActiveTitles?.length ? `（含动态生效：${ctx.controllerActiveTitles.join("、")}）` : "（绿灯触发/动态控制器）"}】\n${dynamicWbText}`
-      : "",
-    ctx.worldbookCatalogText
-      ? `\n【世界书其余未展开词条目录（含角色/聊天书简短预览，共 ${ctx.worldbookCatalogCount || 0} 条，供识别潜在线索与宏观排布远线参考，勿凭空自造冲突设定）】\n${ctx.worldbookCatalogText}`
-      : "",
-    formatMvuPromptSection(ctx),
-    formatExternalMemoryLedgerSection(ctx),
-    `\n【近轮真实正文（最高事实基准）】\n${recentText || "（尚无正文）"}`,
-    narrativeModulesSection,
-    `\n请先写《幕后编剧手记》推演，再按三段自然分隔符精炼落盘：`,
-  ]
-    .filter(Boolean)
-    .join("\n");
+  const initBudgetCap = Math.max(24_000, Math.round((ctx.budgets?.totalChars || 145_000) * 1.15));
+  const userPrompt = enforcePromptSectionBudget(
+    [
+      {
+        key: "header",
+        priority: 0,
+        text: `【主角/角色名】${ctx.charName} | 【玩家名】${ctx.userName}${blankCardHint}`,
+      },
+      { key: "charBio", priority: 1, minChars: 1600, text: ctx.charCardBio ? `\n${ctx.charCardBio}` : "" },
+      {
+        key: "staticWb",
+        priority: 2,
+        minChars: 1600,
+        text: staticWbText
+          ? `\n【常驻世界观设定（蓝灯静态·已过滤第三方自动总结）】\n${staticWbText}`
+          : !hasAnyWb
+            ? "\n【世界书】无已激活词条（按极简设定处理，贴近正文自然展开）"
+            : "",
+      },
+      {
+        key: "extChronicle",
+        priority: 3,
+        keepTail: true,
+        minChars: 800,
+        text: formatExternalMemoryChronicleSection(ctx),
+      },
+      {
+        key: "history",
+        priority: 3,
+        keepTail: true,
+        minChars: 800,
+        text: historyText ? `\n【早年剧情编年史（历史摘要）】\n${historyText}` : "",
+      },
+      {
+        key: "wakeReason",
+        priority: 0,
+        text: wakeReason.trim() ? `\n【📡 本次编排触发说明】${wakeReason.trim()}` : "",
+      },
+      {
+        key: "directives",
+        priority: 0,
+        text: directivesText
+          ? `\n【📌 玩家场外愿望与红线钉板（方向罗盘与护栏，非即时点菜）】\n${directivesText}`
+          : "",
+      },
+      { key: "rhythm", priority: 0, text: rhythmPromptLine ? `\n${rhythmPromptLine}` : "" },
+      {
+        key: "rejected",
+        priority: 1,
+        text: rejectedText
+          ? `\n【⚠️ 废案禁区（玩家已打回，严禁换汤不换药复刻）】\n${rejectedText}`
+          : "",
+      },
+      {
+        key: "dynamicWb",
+        priority: 2,
+        minChars: 1600,
+        text: dynamicWbText
+          ? `\n【当前动态触发世界书${ctx.controllerActiveTitles?.length ? `（含动态生效：${ctx.controllerActiveTitles.join("、")}）` : "（绿灯触发/动态控制器）"}】\n${dynamicWbText}`
+          : "",
+      },
+      {
+        key: "wbCatalog",
+        priority: 3,
+        minChars: 600,
+        text: ctx.worldbookCatalogText
+          ? `\n【世界书其余未展开词条目录（含角色/聊天书简短预览，共 ${ctx.worldbookCatalogCount || 0} 条，供识别潜在线索与宏观排布远线参考，勿凭空自造冲突设定）】\n${ctx.worldbookCatalogText}`
+          : "",
+      },
+      { key: "mvu", priority: 2, minChars: 600, text: formatMvuPromptSection(ctx) },
+      { key: "extLedger", priority: 2, minChars: 800, text: formatExternalMemoryLedgerSection(ctx) },
+      {
+        key: "recentProse",
+        priority: 0,
+        text: `\n【近轮真实正文（最高事实基准）】\n${recentText || "（尚无正文）"}`,
+      },
+      { key: "narrativeModules", priority: 0, text: narrativeModulesSection },
+      {
+        key: "tail",
+        priority: 0,
+        text: `\n请先写《幕后编剧手记》推演，再按三段自然分隔符精炼落盘：`,
+      },
+    ],
+    initBudgetCap
+  );
 
   return { systemPrompt, userPrompt };
 }
@@ -499,9 +639,77 @@ export function buildBrainTickPrompt(
 
   const factsTimeline =
     state.micro.recentFacts
-      .slice(-6)
-      .map((f) => `- F${f.floor}: ${f.fact}`)
+      .slice(-8)
+      .map((f) => formatLedgerFactLine(f))
       .join("\n") || "（本阶段暂无场记流水，请直接以近轮正文为准）";
+
+  // V5.3.1 Hot-Window Dormant Facts Recall (lossless cold store stays intact)
+  const dormantScanText = [
+    ctx.recentScanText || "",
+    recentText.slice(-3000),
+    directivesText,
+  ].join("\n");
+  const recalledDormantFacts = selectRelevantDormantFacts(
+    state.macro.dormantFacts,
+    dormantScanText,
+    12
+  );
+  const dormantFactsSection =
+    recalledDormantFacts.length > 0
+      ? `\n【休眠事实冷库 · 当期关联召回（共存档 ${(state.macro.dormantFacts || []).length} 条，按人物/关键词唤起相关冷事实）】\n${recalledDormantFacts.map((df) => formatLedgerFactLine(df)).join("\n")}`
+      : "";
+
+  // V5.3.1 Live Battlefield Ledger (A03 Clocks + A04 Behavioral/Permission Notes + Uncertain Fact Audit Queue)
+  const liveClocks = (state.macro.clocks || []).filter((c) => c.status !== "resolved");
+  const liveClocksText =
+    liveClocks.length > 0
+      ? liveClocks
+          .map(
+            (c) =>
+              `- [${c.id}｜${CLOCK_STATUS_LABELS[c.status] || c.status}｜${c.progress}/${c.maxSteps}] ${c.title}｜条件：${c.trigger_hint}${c.spilloverHint || c.secret_consequence ? `｜溢出：${c.spilloverHint || c.secret_consequence}` : ""}${c.status === "ready" ? "（⚠️ 已达满格临界，请决定本轮溢出落地或结算关闭）" : ""}`
+          )
+          .join("\n")
+      : "";
+  const activeRelationNotes = (state.macro.relationNotes || []).filter((n) => n.status === "active");
+  const relationNotesText =
+    activeRelationNotes.length > 0
+      ? activeRelationNotes.map((n) => `- [F${n.floor}] ${n.subject}：${n.note}`).join("\n")
+      : "";
+  const uncertainFacts = (state.micro.recentFacts || []).filter((f) => f.certainty === "uncertain").slice(-5);
+  const uncertainAuditText =
+    uncertainFacts.length > 0
+      ? uncertainFacts.map((f) => formatLedgerFactLine(f)).join("\n")
+      : "";
+  const liveLedgerBundle = [
+    liveClocksText ? `【⏱️ 活跃/休眠态势时钟 (A03)】\n${liveClocksText}` : "",
+    relationNotesText ? `【🧭 人物权限与分寸备注 (A04)】\n${relationNotesText}` : "",
+    uncertainAuditText
+      ? `【🔎 待复核存疑记录（如正文已澄清，可用 - [事实勘误] 单点修正）】\n${uncertainAuditText}`
+      : "",
+  ]
+    .filter(Boolean)
+    .join("\n");
+
+  // V5.3.1 3-Box Review Valve reminder (prompts Brain to audit vault if kept >= 3 times consecutively)
+  const consecutiveKeeps =
+    typeof state.macro.consecutiveVaultKeeps === "number" ? state.macro.consecutiveVaultKeeps : 0;
+  const reviewValveNote =
+    !isRejectedReplan &&
+    state.macro.backstageVault.trim() &&
+    (consecutiveKeeps >= 3 || directiveChangePending || state.micro.pendingTopologyChange)
+      ? `\n【🔔 后台底牌复核阀已亮（已连续沿用 ${consecutiveKeeps} 盒${directiveChangePending ? " / 钉板有新变更" : ""}${state.micro.pendingTopologyChange ? " / 检测到重大转折" : ""}）】请仔细核查上期后台底牌是否仍有过时热账或偏移；若确实无须改写，请在后台底牌区首行写 \`[沿用并已复核]\` 重置复核计数，否则请完整更新五区骨架。`
+      : "";
+
+  // V5.3.1 Dual-Timeline Local Session Avoidance Anchors (within +-10 floors only)
+  const localAvoidanceAnchors = selectLocalAvoidanceAnchors(
+    state.sessionMeta,
+    ctx.lastFloor,
+    0
+  ).localAnchors;
+  const localAvoidanceSection =
+    localAvoidanceAnchors.length > 0
+      ? `\n【🛑 本场局部避雷锚点（仅针对当前楼层邻域，勿复刻近期被连刷/删改/否决的同类走向）】\n${localAvoidanceAnchors.map((a) => `- [F${a.floor}] ${a.reason}${a.summary ? `（原走向：${a.summary}）` : ""}`).join("\n")}`
+      : "";
 
   const plantedTraces = Array.isArray(state.macro.plantedTraces) ? state.macro.plantedTraces : [];
   const plantedTracesText = plantedTraces
@@ -571,46 +779,116 @@ export function buildBrainTickPrompt(
     ? String(ctx.dynamicWorldbookLore || "").trim()
     : String(ctx.activeWorldbookLore || "").trim();
 
-  // Prefix-cache friendly ordering:
-  // 1) Pure static prefix: charCardBio + constant blue-light worldbook (fixed title, NO volatile controllerActiveTitles)
-  // 2) Slow append-only layer: external chronicle + early history + cold milestones
-  // 3) Periodic change layer: rejected / directives / floor header / metronome / prior backstage vault
-  // 4) High-volatility per-tick layer: dynamic green-light & EJS worldbook (with controllerActiveTitles) + catalog / MVU / ledger / handoff / recent prose
-  // 5) Tail recency slot: <active_narrative_modules> right after recent prose (maximum Recency Bias, zero Prefix Cache invalidation)
-  const userPrompt = [
-    ctx.charCardBio ? ctx.charCardBio : "",
-    staticWbText
-      ? `\n【常驻世界观设定（蓝灯静态·已过滤第三方总结）】\n${staticWbText}`
-      : "",
-    formatExternalMemoryChronicleSection(ctx),
-    historyText ? `\n【早年剧情编年史（历史摘要）】\n${historyText}` : "",
-    state.macro.coldMilestones.length
-      ? `\n【冷层永久锚点碑】\n${state.macro.coldMilestones.map((m) => `[V${m.volume}·F${m.floor}] ${m.inscription}`).join("\n")}`
-      : "",
-    rejectedText ? `\n【⚠️ 废案禁区（玩家已打回，严禁复刻）】\n${rejectedText}` : "",
-    directivesText ? `\n【📌 玩家场外愿望与红线钉板（方向罗盘与护栏，非即时点菜）】\n${directivesText}` : "",
-    directiveChangePending
-      ? `\n⚠️【钉板已变更 · 必须重审切口盒】玩家刚调整了场外钉板方向，本轮严禁返回 NO-OP；请重新审视旧盒中所有台前切口，淘汰一切与最新钉板冲突的旧卡，并在台前区显式输出更新后的引子列表（若旧卡全部作废且当前宜暂缓递卡，请在台前区写一行「- 暂无新切口」以完成旧盒清理）。`
-      : "",
-    `\n【当前楼层】F${ctx.lastFloor} | 【当前卷】第${state.macro.arcWave.volumeNumber}卷「${state.macro.arcWave.volumeTitle}」`,
-    metronomeLine,
-    rhythmPromptLine,
-    priorSection,
-    dynamicWbText
-      ? `\n【当前动态触发世界书${ctx.controllerActiveTitles?.length ? `（含动态生效：${ctx.controllerActiveTitles.join("、")}）` : "（绿灯触发/动态控制器）"}】\n${dynamicWbText}`
-      : "",
-    ctx.worldbookCatalogText
-      ? `\n【世界书其余未展开词条目录（含角色/聊天书简短预览，共 ${ctx.worldbookCatalogCount || 0} 条，供识别潜在线索与宏观排布远线参考，勿凭空自造冲突设定）】\n${ctx.worldbookCatalogText}`
-      : "",
-    formatMvuPromptSection(ctx),
-    formatExternalMemoryLedgerSection(ctx),
-    `\n${handoffBundle}`,
-    `\n【近轮真实正文（最高事实基准）】\n${recentText}`,
-    narrativeModulesSection,
-    `\n请先写《幕后编剧手记》推演，再按三段自然分隔符精炼落盘：`,
-  ]
-    .filter(Boolean)
-    .join("\n");
+  // V5.3.1 5-Segment KV-Cache-Friendly Layout:
+  // 1) Pure static prefix: charCardBio + constant blue-light worldbook
+  // 2) Slow append-only layer: external chronicle + early history + cold milestones + recalled dormant facts
+  // 3) Low-frequency stable strategic layer: prior backstageVault (byte-stable across `[沿用]`) + rejected drafts + directives
+  // 4) High-frequency volatile per-tick layer: floor/metronome + rhythm + review valve + dynamic WB + catalog + MVU + extLedger + live battlefield ledger + handoff + recent prose
+  // 5) Tail recency slot: <active_narrative_modules> + local Session avoidance anchors
+  const tickBudgetCap = Math.max(24_000, Math.round((ctx.budgets?.totalChars || 145_000) * 1.15));
+  const userPrompt = enforcePromptSectionBudget(
+    [
+      // Segment 1: Static Prefix
+      { key: "charBio", priority: 1, minChars: 1600, text: ctx.charCardBio ? ctx.charCardBio : "" },
+      {
+        key: "staticWb",
+        priority: 2,
+        minChars: 1600,
+        text: staticWbText
+          ? `\n【常驻世界观设定（蓝灯静态·已过滤第三方总结）】\n${staticWbText}`
+          : "",
+      },
+      // Segment 2: Slow Append-Only Layer
+      {
+        key: "extChronicle",
+        priority: 3,
+        keepTail: true,
+        minChars: 800,
+        text: formatExternalMemoryChronicleSection(ctx),
+      },
+      {
+        key: "history",
+        priority: 3,
+        keepTail: true,
+        minChars: 800,
+        text: historyText ? `\n【早年剧情编年史（历史摘要）】\n${historyText}` : "",
+      },
+      {
+        key: "coldMilestones",
+        priority: 2,
+        keepTail: true,
+        minChars: 600,
+        text: state.macro.coldMilestones.length
+          ? `\n【冷层永久锚点碑】\n${state.macro.coldMilestones.map((m) => `[V${m.volume}·F${m.floor}] ${m.inscription}`).join("\n")}`
+          : "",
+      },
+      { key: "dormantFacts", priority: 2, minChars: 600, text: dormantFactsSection },
+      // Segment 3: Low-Frequency Stable Strategic Layer
+      { key: "priorSection", priority: 1, minChars: 2400, text: priorSection },
+      {
+        key: "rejected",
+        priority: 1,
+        text: rejectedText ? `\n【⚠️ 废案禁区（玩家已打回，严禁复刻）】\n${rejectedText}` : "",
+      },
+      {
+        key: "directives",
+        priority: 0,
+        text: directivesText
+          ? `\n【📌 玩家场外愿望与红线钉板（方向罗盘与护栏，非即时点菜）】\n${directivesText}`
+          : "",
+      },
+      // Segment 4: High-Frequency Dynamic Layer
+      {
+        key: "directiveReplanWarn",
+        priority: 0,
+        text: directiveChangePending
+          ? `\n⚠️【钉板已变更 · 必须重审切口盒】玩家刚调整了场外钉板方向，本轮严禁返回 NO-OP；请重新审视旧盒中所有台前切口，淘汰一切与最新钉板冲突的旧卡，并在台前区显式输出更新后的引子列表（若旧卡全部作废且当前宜暂缓递卡，请在台前区写一行「- 暂无新切口」以完成旧盒清理）。`
+          : "",
+      },
+      {
+        key: "floorHeader",
+        priority: 0,
+        text: `\n【当前楼层】F${ctx.lastFloor} | 【当前卷】第${state.macro.arcWave.volumeNumber}卷「${state.macro.arcWave.volumeTitle}」`,
+      },
+      { key: "metronome", priority: 0, text: metronomeLine },
+      { key: "rhythm", priority: 0, text: rhythmPromptLine },
+      { key: "reviewValve", priority: 0, text: reviewValveNote },
+      {
+        key: "dynamicWb",
+        priority: 2,
+        minChars: 1600,
+        text: dynamicWbText
+          ? `\n【当前动态触发世界书${ctx.controllerActiveTitles?.length ? `（含动态生效：${ctx.controllerActiveTitles.join("、")}）` : "（绿灯触发/动态控制器）"}】\n${dynamicWbText}`
+          : "",
+      },
+      {
+        key: "wbCatalog",
+        priority: 3,
+        minChars: 600,
+        text: ctx.worldbookCatalogText
+          ? `\n【世界书其余未展开词条目录（含角色/聊天书简短预览，共 ${ctx.worldbookCatalogCount || 0} 条，供识别潜在线索与宏观排布远线参考，勿凭空自造冲突设定）】\n${ctx.worldbookCatalogText}`
+          : "",
+      },
+      { key: "mvu", priority: 2, minChars: 600, text: formatMvuPromptSection(ctx) },
+      { key: "extLedger", priority: 2, minChars: 800, text: formatExternalMemoryLedgerSection(ctx) },
+      { key: "liveLedger", priority: 1, minChars: 800, text: liveLedgerBundle ? `\n${liveLedgerBundle}` : "" },
+      { key: "handoff", priority: 1, minChars: 1200, text: `\n${handoffBundle}` },
+      {
+        key: "recentProse",
+        priority: 0,
+        text: `\n【近轮真实正文（最高事实基准）】\n${recentText}`,
+      },
+      // Segment 5: Tail Recency Slot
+      { key: "narrativeModules", priority: 0, text: narrativeModulesSection },
+      { key: "localAvoidance", priority: 0, text: localAvoidanceSection },
+      {
+        key: "tail",
+        priority: 0,
+        text: `\n请先写《幕后编剧手记》推演，再按三段自然分隔符精炼落盘：`,
+      },
+    ],
+    tickBudgetCap
+  );
 
   return { systemPrompt, userPrompt };
 }
@@ -762,19 +1040,79 @@ export function buildSyncPrompt(
     .map((f) => `F${f.floor}: ${f.fact}`)
     .join("；");
 
+  // V5.3.1 Sparse L0 Gating:
+  // Only illuminate `clock_ticks` when active ticking clocks > 0, and `recovered_facts` when missed floors > 0.
+  const activeTickingClocks = (state.macro.clocks || [])
+    .filter((c) => c && c.status === "ticking")
+    .map((c) => ({
+      id: c.id,
+      title: c.title,
+      progress: `${c.progress}/${c.maxSteps}`,
+      trigger_hint: c.trigger_hint || "",
+    }));
+  const hasTickingClocks = activeTickingClocks.length > 0;
+  const hasMissedFloors = missedFloors.length > 0;
+
   const plotPickRule =
     maxPlotSparks === 1
       ? `并在 d0_pick_ids 里【只挑 1 张最合拍的主台前切口卡】（可按需额外搭配 1 张满足载体条件且未处 d0_cooldown 的 trace 微痕卡，单轮合计最多 2 张；切勿把多张主切口一股脑全塞进去）。`
       : `并在 d0_pick_ids 里【最多挑 1~${maxPlotSparks} 张主台前切口卡】（仅当多张切口同属下一轮同一拍交互且绝不替玩家越过中途决策节点时才并选，能 1 张讲清就不必硬凑；可按需额外搭配 1 张满足载体条件且未处 d0_cooldown 的 trace 微痕卡）。`;
 
+  const jsonSchemaLines: string[] = [
+    "{",
+    `  "fact_line": "客观本轮实绩（常规简明一句，复杂转折可适当展开）",`,
+    `  "fact_epistemic": "fact|belief|hypothesis|plan（默认 fact；仅当本轮核心只是角色主观判断/未证实传闻/未执行计划时改标）",`,
+    `  "fact_certainty": "confirmed|uncertain（默认 confirmed；仅当正文表述模糊、存疑待核验时填 uncertain，绝不硬编坐实）",`,
+    `  "fact_involved": ["可选：事件涉及的人物名，无明显信息差可留空数组"],`,
+    `  "fact_holders": ["可选：实际知情/持有该认知的角色名，与 involved 区分，默认在场者均知可留空数组"],`,
+    `  "consumed_spark_ids": [],`,
+    `  "expired_spark_ids": [],`,
+    ...(hasTickingClocks
+      ? [
+          `  "clock_ticks": [{"id": "仅限下方列出的时钟ID", "delta": 1, "reason": "本轮推进依据（无推进填 []）"}],`,
+        ]
+      : []),
+    ...(hasMissedFloors
+      ? [
+          `  "recovered_facts": [{"floor": 0, "fact": "漏跑楼层的客观实绩（精准锚定原楼层号）", "epistemic_type": "fact", "certainty": "confirmed"}],`,
+        ]
+      : []),
+    `  "improv_seed": "",`,
+    `  "intensity": "calm|friction|peak",`,
+    `  "tension_mood": "conflict|intimate|aftermath|neutral",`,
+    `  "scene_shifted": false,`,
+    `  "next_stage_mode": "play_picks|climax_blank|replan_now|replan_urgent|decelerate",`,
+    `  "d0_pick_ids": [],`,
+    `  "decelerate_lens": "仅 decelerate 时填 air_aftermath|inward_trace|tabletop_profile，否则留空",`,
+    `  "non_event_anchor": "仅 decelerate 时按需填一句贴合当下实景的非事件锚点，无则留空",`,
+    `  "brief_for_brain": "仅 next_stage_mode 为 replan_now 或 replan_urgent 时汇报 1~2 句台前实况，否则留空"${isAutoPressure ? "," : ""}`,
+    ...(isAutoPressure
+      ? [
+          `  "d0_pressure": "subtle|guided|assertive",`,
+          `  "d0_pressure_reason": "15字内短理由（仅面板与日志展示）"`,
+        ]
+      : []),
+    "}",
+  ];
+
   const systemPrompt = [
     `你是故事总编剧的【副导演兼场记】。每轮正文结束后站在台侧巡场，手头拿着总编剧留下的一盒卡片（切口与微痕闲棋），只做 ${isAutoPressure ? "4" : "3"} 件事：① 记账与撕掉已演完/过时的卡；② 决定下一轮 @D0 路由（递牌推进 / 降速留韵 / 静默让戏 / 立即叫醒总编剧换盒）；③ 标注当轮张力、情绪性质与旧风向是否翻篇${isAutoPressure ? "；④ 判断下一轮台前推力档位（d0_pressure）" : ""}。`,
     "",
     `【${isAutoPressure ? "4" : "3"} 项职责准则】`,
-    "1. 记账与核销（向后看刚结束的这一轮正文）：",
-    "   - fact_line：常规简明一句（约 35~50 字），遇复杂多方转折楼层可适当展开，客观记下本轮不可逆的事实推进（兼顾物理行动与已落定的台面态度/筹码交割/关系防线位移，不脑补未写出的心理）。",
+    "1. 记账与核销（向后看刚结束的这一轮正文；反失真守则：拿不准或只是角色口头猜测/未执行计划时，绝不硬编成坐实事实）：",
+    "   - fact_line：常规简明一句（约 35~50 字），遇复杂多方转折楼层可适当展开，客观记下本轮不可逆的事实推进（兼顾物理行动与已落定的台面态度/筹码交割/关系防线位移，不脑补未写出的心理）；配合 fact_epistemic（fact/belief/hypothesis/plan）与 fact_certainty（confirmed/uncertain）区分事实与主观猜测，必要时用 fact_involved / fact_holders 区分涉及人物与实际知情者。",
     "   - consumed_spark_ids：盒子里在本轮正文【已经演完落定阶段结果】的切口卡 ID，或本轮正文【已顺手落笔带过（哪怕半句话）】的 trace(微痕闲棋) 卡 ID（系统会将已核销的微痕卡自动归档进长线伏笔台账）。对于单轮氛围/环境喘息、停步盘点、NPC 借物回忆余波、生活肌理或试探类切口，只要本轮正文已借该意象展开并自然消化，即刻填入核销勿反复重推；仅当持续推进型事件切口刚抛出起手话头、双方仍在半途拉扯尚未落定结果时，暂不填入（在下方 play_picks 继续递上台）。",
     "   - expired_spark_ids：因时间段推进或场景/地点已经翻篇，导致其前提彻底过时作废的卡片 ID（直接从盒子里撕掉清场，不进伏笔台账）。",
+    ...(hasTickingClocks
+      ? [
+          "   - clock_ticks（仅对下方列出的活跃态势时钟生效，严禁自造新时钟）：仅当本轮正文确实触发了某条时钟的推进条件时填入 `{id, delta: 1或2, reason}`，无推进填 `[]`。",
+        ]
+      : []),
+    ...(hasMissedFloors
+      ? [
+          "   - recovered_facts（漏跑楼层补记）：为上方标注曾漏跑场记的旧楼层各补记 1 条客观实绩，务必填准对应原楼层号 `floor`，无实质进展可留 `[]`。",
+        ]
+      : []),
     "   - improv_seed：仅当本轮正文自己即兴抖出了卡片盒外、明显有后续潜力的具体新物件/新人物/谎言/小约定时记一句话，无则留空 \"\"。",
     "2. 下一轮台前 @D0 路由与摇人（向前看下一轮，next_stage_mode 互斥五选一）：",
     `   - "play_picks"（正常递牌推进，不唤醒总编剧）：当下一轮适合自然承接推进，且盒子里至少有 1 张卡能无违和接上本轮收尾后的场面时（含半途未演完需继续推进的卡、契合结尾场面的候选卡，或处于温存/日常/交心时盒里恰有贴合当下互动的情绪拉扯/贴身细节/日常延续卡），选 "play_picks"，${plotPickRule}`,
@@ -802,28 +1140,7 @@ export function buildSyncPrompt(
       : []),
     "",
     "仅输出严格合法 JSON（不要多余解释）：",
-    [
-      "{",
-      `  "fact_line": "客观本轮实绩（常规简明一句，复杂转折可适当展开）",`,
-      `  "consumed_spark_ids": [],`,
-      `  "expired_spark_ids": [],`,
-      `  "improv_seed": "",`,
-      `  "intensity": "calm|friction|peak",`,
-      `  "tension_mood": "conflict|intimate|aftermath|neutral",`,
-      `  "scene_shifted": false,`,
-      `  "next_stage_mode": "play_picks|climax_blank|replan_now|replan_urgent|decelerate",`,
-      `  "d0_pick_ids": [],`,
-      `  "decelerate_lens": "仅 decelerate 时填 air_aftermath|inward_trace|tabletop_profile，否则留空",`,
-      `  "non_event_anchor": "仅 decelerate 时按需填一句贴合当下实景的非事件锚点，无则留空",`,
-      `  "brief_for_brain": "仅 next_stage_mode 为 replan_now 或 replan_urgent 时汇报 1~2 句台前实况，否则留空"${isAutoPressure ? "," : ""}`,
-      ...(isAutoPressure
-        ? [
-            `  "d0_pressure": "subtle|guided|assertive",`,
-            `  "d0_pressure_reason": "15字内短理由（仅面板与日志展示）"`,
-          ]
-        : []),
-      "}",
-    ].join("\n"),
+    jsonSchemaLines.join("\n"),
   ].join("\n");
 
   const userPrompt = [
@@ -842,18 +1159,24 @@ export function buildSyncPrompt(
     earlierMissedBlock,
     prevProseFull
       ? prevWasMissed
-        ? `【上一轮正文原文（⚠️ 检测到 F${prevAssistant!.floor} 曾漏跑场记：请一并核对本段与本轮正文，凡已演完的盒内切口/微痕请正常列入 consumed_spark_ids 补核销，勿因跨楼误判为 expired）】\n${prevProseFull}`
+        ? `【上一轮正文原文（⚠️ 检测到 F${prevAssistant!.floor} 曾漏跑场记：请一并核对本段与本轮正文，凡已演完的盒内切口/微痕请正常列入 consumed_spark_ids 补核销，并在 recovered_facts 补记该楼层实绩，勿因跨楼误判为 expired）】\n${prevProseFull}`
         : `【上一轮正文原文（仅用于对照是否原地复读死循环，严禁把上一轮旧事重复核销到本轮）】\n${prevProseFull}`
       : "",
     `【本轮玩家输入】${ctx.latestUserText.slice(0, 3000) || "无"}`,
     `【本轮正文原文】\n${latest?.proseExcerpt || "无"}`,
     latest?.summary ? `【本轮 <summary> 补充参考】\n${latest.summary}` : "",
-    missedFloors.length > 0
-      ? `\n⚠️【漏跑补核销提示】系统检测到 ${missedFloors.map((f) => `F${f}`).join("、")} 曾因故障漏跑场记。若上方漏跑正文、【上一轮正文原文】或【本轮正文原文】已实际演完盒内某张 available 切口或微痕，请一并列入 consumed_spark_ids 补核销，切勿仅因“发生在前序漏跑楼层”而误判为 expired！`
+    hasMissedFloors
+      ? `\n⚠️【漏跑补核销提示】系统检测到 ${missedFloors.map((f) => `F${f}`).join("、")} 曾因故障漏跑场记。若上方漏跑正文、【上一轮正文原文】或【本轮正文原文】已实际演完盒内某张 available 切口或微痕，请一并列入 consumed_spark_ids 补核销，并在 recovered_facts 补记漏跑楼层实绩，切勿仅因“发生在前序漏跑楼层”而误判为 expired！`
       : "",
+    ...(hasTickingClocks
+      ? [
+          `\n【⏱️ 当前活跃态势时钟（仅限对下列 ID 按实情记步，无推进填 []）】`,
+          JSON.stringify(activeTickingClocks),
+        ]
+      : []),
     `\n【当前卡片盒（含台前切口与微痕闲棋，无剧透）】`,
     JSON.stringify(activeSparks),
-    `\n请仅返回 ${isAutoPressure ? "14" : "12"} 字段严格 JSON：`,
+    `\n请仅返回严格合法 JSON：`,
   ]
     .filter(Boolean)
     .join("\n");
@@ -1008,39 +1331,186 @@ export function buildWritersRoomPrompt(
     .map((p) => `- [F${p.floor} · 焦点：${p.focus}] 已埋伏笔：${p.echo}`)
     .join("\n");
 
-  const userPrompt = [
-    `【角色】${ctx.charName} | 【当前卷】第${state.macro.arcWave.volumeNumber}卷「${state.macro.arcWave.volumeTitle || "待开卷"}」`,
-    charBioBrief ? `【角色卡核心设定】\n${charBioBrief}` : "",
-    wbFunnel.queryLoreText ? `【本轮圆桌提问命中的世界书全文（高优先）】\n${wbFunnel.queryLoreText}` : "",
-    wbFunnel.storyLoreText ? `【当前已激活世界书（常驻/近文命中/底牌焦点召回）】\n${wbFunnel.storyLoreText}` : "",
-    wbFunnel.catalogText
-      ? `【世界书其余未展开词条目录（含角色/聊天书简短预览，共 ${wbFunnel.catalogCount} 条，点名即可展开全文）】\n${wbFunnel.catalogText}`
-      : "",
-    wrNarrativeLine,
-    wrInactiveL3Line,
-    directivesText ? `【📌 玩家场外愿望与红线钉板】\n${directivesText}` : "",
-    state.macro.directorPitch ? `【导演便签】${state.macro.directorPitch}` : "",
-    state.macro.onstageDirection ? `【当期场域气压】${state.macro.onstageDirection}` : "",
-    state.macro.arcWave.nonSpoilerGuard ? `【当前关系与分寸】${state.macro.arcWave.nonSpoilerGuard}` : "",
-    state.macro.arcWave.worldGravity ? `【当前规则与成长重力】${state.macro.arcWave.worldGravity}` : "",
-    activeSparksText ? `【当前台前引子】\n${activeSparksText}` : "",
-    wrActiveTrace ? `【当前盒内待埋伏笔】\n${wrActiveTrace}` : "",
-    wrPlantedTracesText ? `【已埋伏笔台账（已真写进正文）】\n${wrPlantedTracesText}` : "",
-    state.macro.backstageVault ? `【后台底牌与后手】\n${state.macro.backstageVault}` : "",
-    formatMvuPromptSection(ctx),
-    formatExternalMemoryLedgerSection(ctx),
-    milestonesText ? `【永久锚点碑】\n${milestonesText}` : "",
-    isPartnerFieldNoteFresh(ctx, state) ? `【搭档最新场记】${state.micro.partnerFieldNote}` : "",
-    improvText ? `【近期即兴苗头】\n${improvText}` : "",
-    `【近期真实事实】\n${state.micro.recentFacts.slice(-8).map((f) => `F${f.floor}: ${f.fact}`).join("\n") || "暂无"}`,
-    formatExternalMemoryChronicleSection(ctx),
-    wrChronicle ? `\n【早年剧情编年史（历史摘要）】\n${wrChronicle}` : "",
-    recentBrief ? `\n【近轮完整正文实况】\n${recentBrief}` : "",
-    history ? `\n【圆桌近期对话】\n${history}` : "",
-    `\n【玩家当前提问】\n${userQuestion}`,
-  ]
-    .filter(Boolean)
+  const wrClocksText = (state.macro.clocks || [])
+    .filter((c) => c.status !== "resolved")
+    .map((c) => `- [${c.id}｜${CLOCK_STATUS_LABELS[c.status] || c.status}｜${c.progress}/${c.maxSteps}] ${c.title}`)
     .join("\n");
+  const wrRelationNotesText = (state.macro.relationNotes || [])
+    .filter((n) => n.status === "active")
+    .map((n) => `- [F${n.floor}] ${n.subject}：${n.note}`)
+    .join("\n");
+  const wrDormantFacts = selectRelevantDormantFacts(
+    state.macro.dormantFacts,
+    `${userQuestion}\n${historyWithDirectives}`,
+    8
+  );
+  const wrDormantText =
+    wrDormantFacts.length > 0
+      ? wrDormantFacts.map((df) => formatLedgerFactLine(df)).join("\n")
+      : "";
+
+  const wrBudgetCap = Math.max(20_000, Math.min(ctx.budgets?.totalChars || 145_000, 140_000));
+  const userPrompt = enforcePromptSectionBudget(
+    [
+      {
+        key: "header",
+        priority: 0,
+        text: `【角色】${ctx.charName} | 【当前卷】第${state.macro.arcWave.volumeNumber}卷「${state.macro.arcWave.volumeTitle || "待开卷"}」`,
+      },
+      {
+        key: "charBio",
+        priority: 1,
+        minChars: 1600,
+        text: charBioBrief ? `【角色卡核心设定】\n${charBioBrief}` : "",
+      },
+      {
+        key: "queryLore",
+        priority: 1,
+        minChars: 1600,
+        text: wbFunnel.queryLoreText
+          ? `【本轮圆桌提问命中的世界书全文（高优先）】\n${wbFunnel.queryLoreText}`
+          : "",
+      },
+      {
+        key: "storyLore",
+        priority: 2,
+        minChars: 1400,
+        text: wbFunnel.storyLoreText
+          ? `【当前已激活世界书（常驻/近文命中/底牌焦点召回）】\n${wbFunnel.storyLoreText}`
+          : "",
+      },
+      {
+        key: "wbCatalog",
+        priority: 3,
+        minChars: 600,
+        text: wbFunnel.catalogText
+          ? `【世界书其余未展开词条目录（含角色/聊天书简短预览，共 ${wbFunnel.catalogCount} 条，点名即可展开全文）】\n${wbFunnel.catalogText}`
+          : "",
+      },
+      { key: "wrNarrative", priority: 0, text: wrNarrativeLine },
+      { key: "wrInactiveL3", priority: 2, text: wrInactiveL3Line },
+      {
+        key: "directives",
+        priority: 0,
+        text: directivesText ? `【📌 玩家场外愿望与红线钉板】\n${directivesText}` : "",
+      },
+      {
+        key: "directorPitch",
+        priority: 1,
+        text: state.macro.directorPitch ? `【导演便签】${state.macro.directorPitch}` : "",
+      },
+      {
+        key: "onstageDirection",
+        priority: 1,
+        text: state.macro.onstageDirection ? `【当期场域气压】${state.macro.onstageDirection}` : "",
+      },
+      {
+        key: "nonSpoilerGuard",
+        priority: 1,
+        text: state.macro.arcWave.nonSpoilerGuard
+          ? `【当前关系与分寸】${state.macro.arcWave.nonSpoilerGuard}`
+          : "",
+      },
+      {
+        key: "worldGravity",
+        priority: 1,
+        text: state.macro.arcWave.worldGravity
+          ? `【当前规则与成长重力】${state.macro.arcWave.worldGravity}`
+          : "",
+      },
+      {
+        key: "clocks",
+        priority: 1,
+        text: wrClocksText ? `【当前态势时钟】\n${wrClocksText}` : "",
+      },
+      {
+        key: "relationNotes",
+        priority: 1,
+        text: wrRelationNotesText ? `【当前人物权限与分寸备注】\n${wrRelationNotesText}` : "",
+      },
+      {
+        key: "activeSparks",
+        priority: 1,
+        text: activeSparksText ? `【当前台前引子】\n${activeSparksText}` : "",
+      },
+      {
+        key: "wrActiveTrace",
+        priority: 2,
+        text: wrActiveTrace ? `【当前盒内待埋伏笔】\n${wrActiveTrace}` : "",
+      },
+      {
+        key: "wrPlantedTraces",
+        priority: 2,
+        text: wrPlantedTracesText ? `【已埋伏笔台账（已真写进正文）】\n${wrPlantedTracesText}` : "",
+      },
+      {
+        key: "backstageVault",
+        priority: 1,
+        minChars: 2400,
+        text: state.macro.backstageVault ? `【后台底牌与后手】\n${state.macro.backstageVault}` : "",
+      },
+      { key: "mvu", priority: 2, minChars: 600, text: formatMvuPromptSection(ctx) },
+      { key: "extLedger", priority: 2, minChars: 800, text: formatExternalMemoryLedgerSection(ctx) },
+      {
+        key: "milestones",
+        priority: 2,
+        keepTail: true,
+        text: milestonesText ? `【永久锚点碑】\n${milestonesText}` : "",
+      },
+      {
+        key: "dormantFacts",
+        priority: 2,
+        text: wrDormantText ? `【休眠事实冷库 · 关联召回】\n${wrDormantText}` : "",
+      },
+      {
+        key: "partnerNote",
+        priority: 1,
+        text: isPartnerFieldNoteFresh(ctx, state) ? `【搭档最新场记】${state.micro.partnerFieldNote}` : "",
+      },
+      {
+        key: "improv",
+        priority: 2,
+        text: improvText ? `【近期即兴苗头】\n${improvText}` : "",
+      },
+      {
+        key: "recentFacts",
+        priority: 1,
+        text: `【近期真实事实】\n${state.micro.recentFacts.slice(-8).map((f) => formatLedgerFactLine(f)).join("\n") || "暂无"}`,
+      },
+      {
+        key: "extChronicle",
+        priority: 3,
+        keepTail: true,
+        minChars: 800,
+        text: formatExternalMemoryChronicleSection(ctx),
+      },
+      {
+        key: "wrChronicle",
+        priority: 3,
+        keepTail: true,
+        minChars: 800,
+        text: wrChronicle ? `\n【早年剧情编年史（历史摘要）】\n${wrChronicle}` : "",
+      },
+      {
+        key: "recentBrief",
+        priority: 0,
+        text: recentBrief ? `\n【近轮完整正文实况】\n${recentBrief}` : "",
+      },
+      {
+        key: "wrHistory",
+        priority: 2,
+        keepTail: true,
+        minChars: 1200,
+        text: history ? `\n【圆桌近期对话】\n${history}` : "",
+      },
+      {
+        key: "userQuestion",
+        priority: 0,
+        text: `\n【玩家当前提问】\n${userQuestion}`,
+      },
+    ],
+    wrBudgetCap
+  );
 
   return { systemPrompt, userPrompt };
 }

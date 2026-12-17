@@ -22,12 +22,29 @@ import type {
   TurnBeatLength,
   UiConfig,
 } from "./types";
+import {
+  CLOCK_STATUS_LABELS,
+  V531_SCHEMA_REVISION,
+  appendDormantFacts,
+  applyIdempotentClockTicks,
+  computeBranchSig,
+  createDefaultSessionMeta,
+  formatLedgerFactLine,
+  mergeBrainClocks,
+  mergeBrainRelationNotes,
+  migrateV531StateFields,
+  sanitizeEpistemicType,
+  sanitizeFactCertainty,
+  sanitizeStringList,
+  selectLocalAvoidanceAnchors,
+  upsertLedgerFact,
+} from "./ledger";
 
 declare const __NDE_BUILD_VERSION__: string | undefined;
 const NDE_DISPLAY_VERSION =
   typeof __NDE_BUILD_VERSION__ === "string" && __NDE_BUILD_VERSION__.trim()
     ? __NDE_BUILD_VERSION__.trim()
-    : "5.3.0";
+    : "5.3.1";
 
 export const NARRATIVE_TONE_LABELS: Record<NarrativeToneId, string> = {
   auto: "跟随原卡",
@@ -259,7 +276,7 @@ export const SLOT_CAPS = {
   MAX_THREADS: 3,
   MAX_CHARACTER_ARCS: 4,
   MAX_ACTIVE_SEEDS: 4,
-  MAX_ACTIVE_CLOCKS: 3,
+  MAX_ACTIVE_CLOCKS: 4,
   /** Separate caps so plot sparks (max 6) and the single portable trace card (max 1) never evict each other. */
   MAX_AVAILABLE_PLOT_SPARKS: 6,
   MAX_AVAILABLE_TRACE_SPARKS: 1,
@@ -396,6 +413,9 @@ export function createDefaultMacroBoard(): MacroBoard {
     directorPitch: "",
     onstageDirection: "",
     backstageVault: "",
+    consecutiveVaultKeeps: 0,
+    dormantFacts: [],
+    relationNotes: [],
     latestBrainNotes: "",
     isolationAxis: "spatial",
     rejectedDrafts: [],
@@ -463,6 +483,8 @@ export function createDefaultMicroLedger(): MicroLedger {
     externalMemorySources: [],
     lastTraceLandedFloor: -1,
     lastTurnCountedFloor: -1,
+    clockTickedKeys: {},
+    lastBranchSig: "",
   };
 }
 
@@ -504,12 +526,14 @@ export function normalizeVolumeTitle(raw: string): string {
 export function createDefaultState(chatBindingKey = ""): NdeV5State {
   return {
     version: "5.0",
+    schemaRevision: V531_SCHEMA_REVISION,
     enabled: true,
     chatBindingKey,
     chatSessionId: deriveChatSessionId(chatBindingKey),
     updatedAt: 0,
     macro: createDefaultMacroBoard(),
     micro: createDefaultMicroLedger(),
+    sessionMeta: createDefaultSessionMeta(),
     directives: [],
     narrativeProfileOverride: null,
     checkpoints: [],
@@ -749,9 +773,13 @@ export function enforceSlotCaps(macro: MacroBoard): MacroBoard {
   const liveSeeds = next.seeds.filter((s) => s.stage !== "retired" && s.stage !== "anchored");
   next.seeds = liveSeeds.slice(0, SLOT_CAPS.MAX_ACTIVE_SEEDS);
 
-  // Active (non-resolved) clocks capped
-  const liveClocks = next.clocks.filter((c) => c.status !== "resolved");
-  next.clocks = liveClocks.slice(0, SLOT_CAPS.MAX_ACTIVE_CLOCKS);
+  // A03 Situation Clocks: keep up to MAX_ACTIVE_CLOCKS active (ticking/ready) clocks,
+  // while preserving dormant clocks cleanly alongside them (never silently delete dormant clocks).
+  const activeClocks = next.clocks
+    .filter((c) => c.status === "ticking" || c.status === "ready")
+    .slice(0, SLOT_CAPS.MAX_ACTIVE_CLOCKS);
+  const dormantClocks = next.clocks.filter((c) => c.status === "dormant");
+  next.clocks = [...activeClocks, ...dormantClocks];
 
   // Available sparks capped separately: up to 6 plot sparks + up to 1 portable trace card
   // so an extra plot spark can never silently evict the trace card.
@@ -796,11 +824,16 @@ export function applySyncResult(
     d0PressureMode?: D0PressureMode;
     d0RespectClimaxBlank?: boolean;
     d0MaxPlotSparks?: 1 | 2 | 3;
+    branchSig?: string;
   } = {}
 ): { state: NdeV5State; retiredColdIds: string[]; trimmedPickIds: string[] } {
   const next = clonePlain(state);
   const effectiveCooldown = Math.max(2, Math.min(20, Math.round(cooldownTurns || 5)));
   const isSameFloorRerun = floor >= 0 && floor === state.micro.lastSyncedFloor;
+  const effectiveBranchSig =
+    typeof options.branchSig === "string" && options.branchSig.trim()
+      ? options.branchSig.trim().slice(0, 48)
+      : computeBranchSig({ chatBindingKey: next.chatBindingKey, floor, swipeId });
   const toSafeStringArray = (val: unknown): string[] =>
     Array.isArray(val)
       ? val.filter((x): x is string => typeof x === "string" && x.trim().length > 0).map((x) => x.trim())
@@ -888,49 +921,82 @@ export function applySyncResult(
     }
   }
 
-  // 3. @legacy V5.0 background clocks (no-op when macro.clocks is empty in V5.1+)
-  const tickMap = new Map<string, number>();
-  for (const t of sync.clock_ticks || []) {
-    if (t && t.id && typeof t.delta === "number" && t.delta > 0) {
-      tickMap.set(t.id, Math.min(3, Math.round(t.delta)));
-    }
-  }
-  for (const clk of next.macro.clocks) {
-    const d = tickMap.get(clk.id);
-    if (d && clk.status === "ticking") {
-      clk.progress = Math.min(clk.maxSteps, clk.progress + d);
-      if (clk.progress >= clk.maxSteps) {
-        clk.status = "ready";
-      }
-    }
-  }
+  // 3. A03 Idempotent Situation Clocks (Write-Scope ACL + floor:swipe:branch lock)
+  const tickKey = `${floor}:${swipeId}:${effectiveBranchSig}`;
+  const clockOutcome = applyIdempotentClockTicks(
+    Array.isArray(next.macro.clocks) ? next.macro.clocks : [],
+    sync.clock_ticks,
+    tickKey,
+    next.micro.clockTickedKeys,
+    floor
+  );
+  next.macro.clocks = clockOutcome.clocks;
+  next.micro.clockTickedKeys = clockOutcome.clockTickedKeys;
 
   // 4. Micro ledger & Partner floor observations
   const prevTurnCountedFloor =
     typeof state.micro.lastTurnCountedFloor === "number"
       ? state.micro.lastTurnCountedFloor
       : state.micro.lastSyncedFloor;
+  const isNewFloorAdvance = !isSameFloorRerun && floor > prevTurnCountedFloor;
   next.micro.lastSyncedFloor = floor;
-  if (!isSameFloorRerun && floor > prevTurnCountedFloor) {
+  next.micro.lastBranchSig = effectiveBranchSig;
+  if (isNewFloorAdvance) {
     next.micro.turnsSinceBrain += 1;
+    // Advance Session-Scoped avoidance anchor TTL on genuinely new assistant turns
+    const ttlStep = selectLocalAvoidanceAnchors(next.sessionMeta, floor, 1);
+    next.sessionMeta = ttlStep.sessionMeta;
   }
   next.micro.lastTurnCountedFloor = Math.max(prevTurnCountedFloor, floor);
   if (typeof sync.in_world_time === "string" && sync.in_world_time.trim()) {
     next.micro.inWorldTimeAnchor = sync.in_world_time.trim().slice(0, 80);
   }
+  // Multi-floor catch-up facts (strictly anchored to their source missed floor)
+  if (Array.isArray(sync.recovered_facts) && sync.recovered_facts.length > 0) {
+    for (const rf of sync.recovered_facts) {
+      if (!rf || typeof rf.fact !== "string" || !rf.fact.trim()) continue;
+      const srcFloor =
+        typeof rf.floor === "number" && Number.isFinite(rf.floor) && rf.floor >= 0
+          ? Math.round(rf.floor)
+          : floor;
+      next.micro.recentFacts = upsertLedgerFact(
+        next.micro.recentFacts,
+        {
+          floor: srcFloor,
+          fact: rf.fact.trim(),
+          epistemicType: sanitizeEpistemicType(rf.epistemic_type, "fact"),
+          certainty: sanitizeFactCertainty(rf.certainty, "confirmed"),
+          involvedEntities: sanitizeStringList(rf.involved, 6, 32),
+          holders: sanitizeStringList(rf.holders, 6, 32),
+          ...(typeof rf.evidence === "string" && rf.evidence.trim()
+            ? { evidence: rf.evidence.trim().slice(0, 120) }
+            : {}),
+          branchSig: effectiveBranchSig,
+          source: "catchup",
+        },
+        { replaceSameFloorSync: false, maxItems: SLOT_CAPS.MAX_RECENT_FACTS }
+      );
+    }
+  }
   if (typeof sync.fact_line === "string" && sync.fact_line.trim()) {
-    const cleanFact = sync.fact_line.trim().slice(0, 140);
-    const existingFactIdx = isSameFloorRerun
-      ? next.micro.recentFacts.findIndex((f) => f.floor === floor)
-      : -1;
-    if (existingFactIdx >= 0) {
-      next.micro.recentFacts[existingFactIdx] = { floor, fact: cleanFact };
-    } else {
-      next.micro.recentFacts.push({ floor, fact: cleanFact });
-    }
-    if (next.micro.recentFacts.length > SLOT_CAPS.MAX_RECENT_FACTS) {
-      next.micro.recentFacts = next.micro.recentFacts.slice(-SLOT_CAPS.MAX_RECENT_FACTS);
-    }
+    next.micro.recentFacts = upsertLedgerFact(
+      next.micro.recentFacts,
+      {
+        floor,
+        swipeId,
+        branchSig: effectiveBranchSig,
+        fact: sync.fact_line.trim().slice(0, 180),
+        epistemicType: sanitizeEpistemicType(sync.fact_epistemic, "fact"),
+        certainty: sanitizeFactCertainty(sync.fact_certainty, "confirmed"),
+        involvedEntities: sanitizeStringList(sync.fact_involved, 6, 32),
+        holders: sanitizeStringList(sync.fact_holders, 6, 32),
+        ...(typeof sync.fact_evidence === "string" && sync.fact_evidence.trim()
+          ? { evidence: sync.fact_evidence.trim().slice(0, 120) }
+          : {}),
+        source: "sync",
+      },
+      { replaceSameFloorSync: isSameFloorRerun, maxItems: SLOT_CAPS.MAX_RECENT_FACTS }
+    );
   }
   if (typeof sync.improv_seed === "string" && sync.improv_seed.trim()) {
     const list = (Array.isArray(next.micro.improvSeeds) ? next.micro.improvSeeds : []).filter(
@@ -1029,7 +1095,7 @@ export function applySyncResult(
         (SPARK_URGENCY_WEIGHT[b.urgency] || 2) - (SPARK_URGENCY_WEIGHT[a.urgency] || 2) ||
         (a.shownCount || 0) - (b.shownCount || 0)
     );
-  const pressureMode: D0PressureMode = options.d0PressureMode || "subtle";
+  const pressureMode: D0PressureMode = options.d0PressureMode || "auto";
   const respectClimaxBlank = options.d0RespectClimaxBlank !== false;
   const rawPressure = typeof sync.d0_pressure === "string" ? sync.d0_pressure.trim() : "";
   const normalizedSyncPressure: D0PressureLevel =
@@ -1446,8 +1512,15 @@ export function mergeBrainPayload(
   if (typeof payload.onstage_direction === "string" && payload.onstage_direction.trim()) {
     next.macro.onstageDirection = payload.onstage_direction.trim().slice(0, 1000);
   }
-  if (typeof payload.backstage_vault === "string" && payload.backstage_vault.trim()) {
+  const hasExistingVault = Boolean(String(next.macro.backstageVault || "").trim());
+  if (payload.vault_op === "keep" && !isInit && hasExistingVault) {
+    // Byte-identical preservation for KV-cache prefix stability; update 3-box Review Valve counter
+    next.macro.consecutiveVaultKeeps = payload.vault_reviewed
+      ? 0
+      : (typeof next.macro.consecutiveVaultKeeps === "number" ? next.macro.consecutiveVaultKeeps : 0) + 1;
+  } else if (typeof payload.backstage_vault === "string" && payload.backstage_vault.trim()) {
     next.macro.backstageVault = payload.backstage_vault.trim();
+    next.macro.consecutiveVaultKeeps = 0;
   }
   if (typeof payload.brain_notes === "string" && payload.brain_notes.trim()) {
     next.macro.latestBrainNotes = payload.brain_notes.trim();
@@ -1547,6 +1620,74 @@ export function mergeBrainPayload(
   }
   if (Array.isArray(payload.clocks)) {
     next.macro.clocks = payload.clocks.filter((c) => c && c.id && c.title);
+  }
+  if (Array.isArray(payload.clock_updates) && payload.clock_updates.length > 0) {
+    next.macro.clocks = mergeBrainClocks(next.macro.clocks, payload.clock_updates, floorNow);
+  }
+  if (Array.isArray(payload.relation_notes) && payload.relation_notes.length > 0) {
+    next.macro.relationNotes = mergeBrainRelationNotes(
+      next.macro.relationNotes,
+      payload.relation_notes,
+      floorNow
+    );
+  }
+  if (Array.isArray(payload.archived_facts) && payload.archived_facts.length > 0) {
+    const incomingDormant = payload.archived_facts
+      .filter((af) => af && typeof af.fact === "string" && af.fact.trim())
+      .map((af) => ({
+        id: "",
+        floor:
+          typeof af.floor === "number" && Number.isFinite(af.floor) && af.floor >= 0
+            ? Math.round(af.floor)
+            : floorNow,
+        fact: af.fact.trim(),
+        epistemicType: sanitizeEpistemicType(af.epistemicType, "fact"),
+        certainty: sanitizeFactCertainty(af.certainty, "confirmed"),
+        ...(af.involvedEntities && af.involvedEntities.length > 0
+          ? { involvedEntities: sanitizeStringList(af.involvedEntities, 6, 32) }
+          : {}),
+        ...(af.holders && af.holders.length > 0
+          ? { holders: sanitizeStringList(af.holders, 6, 32) }
+          : {}),
+        ...(af.relatedIds && af.relatedIds.length > 0
+          ? { relatedIds: sanitizeStringList(af.relatedIds, 6, 48) }
+          : {}),
+        ...(typeof af.evidence === "string" && af.evidence.trim()
+          ? { evidence: af.evidence.trim().slice(0, 120) }
+          : {}),
+        source: "brain" as const,
+        archivedAtFloor: floorNow,
+      }));
+    next.macro.dormantFacts = appendDormantFacts(next.macro.dormantFacts, incomingDormant);
+  }
+  if (Array.isArray(payload.fact_corrections) && payload.fact_corrections.length > 0) {
+    for (const corr of payload.fact_corrections) {
+      if (!corr || typeof corr.fact !== "string" || !corr.fact.trim()) continue;
+      const targetId = typeof corr.id === "string" ? corr.id.trim().toLowerCase() : "";
+      const targetFloor = typeof corr.floor === "number" ? corr.floor : -1;
+      const idx = next.micro.recentFacts.findIndex(
+        (f) =>
+          (targetId && f.id && f.id.toLowerCase() === targetId) ||
+          (!targetId && targetFloor >= 0 && f.floor === targetFloor)
+      );
+      if (idx >= 0) {
+        const prev = next.micro.recentFacts[idx];
+        next.micro.recentFacts[idx] = {
+          ...prev,
+          fact: corr.fact.trim().slice(0, 220),
+          epistemicType: corr.epistemicType
+            ? sanitizeEpistemicType(corr.epistemicType, prev.epistemicType || "fact")
+            : prev.epistemicType || "fact",
+          certainty: sanitizeFactCertainty(corr.certainty, "confirmed"),
+          ...(corr.involvedEntities && corr.involvedEntities.length > 0
+            ? { involvedEntities: sanitizeStringList(corr.involvedEntities, 6, 32) }
+            : {}),
+          ...(corr.holders && corr.holders.length > 0
+            ? { holders: sanitizeStringList(corr.holders, 6, 32) }
+            : {}),
+        };
+      }
+    }
   }
 
   const existingConsumed = next.macro.sparks.filter((s) => s.status === "consumed");
@@ -1818,6 +1959,10 @@ export function rollbackToFloor(
   preferredSwipeFloor?: number
 ): { state: NdeV5State; rolledBack: boolean; restoredFloor: number } {
   const next = clonePlain(state);
+  // Dual-Timeline Preservation: Session-Scoped feedback metadata MUST survive Timeline-Scoped rollback.
+  const preservedSessionMeta = state.sessionMeta
+    ? clonePlain(state.sessionMeta)
+    : createDefaultSessionMeta();
   const prevLiveNotes = typeof state.macro?.latestBrainNotes === "string" ? state.macro.latestBrainNotes : "";
   const prevLastBrainFloor = state.macro?.lastBrainFloor;
   const rawCheckpoints = Array.isArray(next.checkpoints) ? next.checkpoints : [];
@@ -1844,15 +1989,18 @@ export function rollbackToFloor(
     ) {
       next.macro = createDefaultMacroBoard();
       next.micro = createDefaultMicroLedger();
+      next.sessionMeta = preservedSessionMeta;
       next.checkpoints = [];
       next.cpVaults = {};
       return { state: next, rolledBack: true, restoredFloor: -1 };
     }
     if (prunedFutureCps) {
+      next.sessionMeta = preservedSessionMeta;
       next.checkpoints = [];
       next.cpVaults = {};
       return { state: next, rolledBack: true, restoredFloor: next.micro.lastSyncedFloor };
     }
+    next.sessionMeta = preservedSessionMeta;
     return { state: next, rolledBack: false, restoredFloor: next.micro.lastSyncedFloor };
   }
 
@@ -1886,6 +2034,7 @@ export function rollbackToFloor(
         } else {
           next.macro = createDefaultMacroBoard();
           next.micro = createDefaultMicroLedger();
+          next.sessionMeta = preservedSessionMeta;
           next.checkpoints = valid;
           gcCheckpointVaults(next);
           return { state: next, rolledBack: true, restoredFloor: -1 };
@@ -1920,6 +2069,7 @@ export function rollbackToFloor(
   }
   next.macro = restoredMacro;
   next.micro = clonePlain(target.micro);
+  next.sessionMeta = preservedSessionMeta;
   next.checkpoints = keptCheckpoints;
   gcCheckpointVaults(next);
   return { state: next, rolledBack: true, restoredFloor: target.floor };
@@ -2058,7 +2208,7 @@ export function reconcileLoadedChatState(
       : null;
 
   if (branchDetected) {
-    const forked: NdeV5State = {
+    let forked: NdeV5State = {
       ...def,
       enabled: typeof raw.enabled === "boolean" ? raw.enabled : true,
       chatBindingKey: bindingKey,
@@ -2067,7 +2217,8 @@ export function reconcileLoadedChatState(
       narrativeProfileOverride: sanitizedOverride,
       rhythmProfileOverride: sanitizedRhythmOverride,
       d0PressureModeOverride: sanitizedPressureOverride,
-      // Parent chat's debugLogs, d0AuditTrail, usage, and writersRoom belong to the parent chat, never the new branch
+      // Parent chat's debugLogs, d0AuditTrail, usage, writersRoom, and Session feedback belong to the parent chat
+      sessionMeta: createDefaultSessionMeta(),
       debugLogs: [],
       d0AuditTrail: [],
       writersRoom: [],
@@ -2081,6 +2232,7 @@ export function reconcileLoadedChatState(
       macro: clonePlain(rawMacro),
       micro: clonePlain(rawMicro),
     };
+    forked = migrateV531StateFields(forked).state;
     gcCheckpointVaults(forked);
 
     if (hasFutureFloor) {
@@ -2151,6 +2303,11 @@ export function reconcileLoadedChatState(
     debugLogs: filteredLogs,
     d0AuditTrail: filteredAudit,
   };
+  const migratedOutcome = migrateV531StateFields(merged);
+  merged = migratedOutcome.state;
+  if (migratedOutcome.migrated) {
+    needsPersist = true;
+  }
 
   if (hasFutureFloor) {
     const rb = rollbackToFloor(merged, currentLastFloor, preferredSwipeId, preferredSwipeFloor);
@@ -2543,11 +2700,18 @@ export function buildDiagnosticReportMarkdown(params: {
       : []),
     ...(m.clocks.length > 0
       ? [
-          `### 兼容结构 · 后台时钟 (clocks，共 ${m.clocks.length} 条)`,
+          `### 2.1c 态势时钟台账 (A03 clocks，共 ${m.clocks.length} 条)`,
           ...m.clocks.map(
             (c) =>
-              `- **[${c.id} · ${c.progress}/${c.maxSteps} · ${c.status}] ${c.title}**：台前迹象「${c.onstage_sign}」｜语境「${c.trigger_hint}」｜🔒幕后后果「${c.secret_consequence}」`
+              `- **[${c.id} · ${c.progress}/${c.maxSteps} · ${CLOCK_STATUS_LABELS[c.status] || c.status}] ${c.title}**：${c.onstage_sign ? `台前迹象「${c.onstage_sign}」｜` : ""}推进条件「${c.trigger_hint}」${c.spilloverHint || c.secret_consequence ? `｜溢出后果「${c.spilloverHint || c.secret_consequence}」` : ""}${typeof c.lastTickedFloor === "number" ? `（最近记步：F${c.lastTickedFloor}${c.lastTickReason ? ` · ${c.lastTickReason}` : ""}）` : ""}`
           ),
+          ``,
+        ]
+      : []),
+    ...(Array.isArray(m.relationNotes) && m.relationNotes.length > 0
+      ? [
+          `### 2.1d 人物权限与分寸备注 (A04 relationNotes，共 ${m.relationNotes.length} 条)`,
+          ...m.relationNotes.map((n) => `- **[F${n.floor}] ${n.subject}**：${n.note}`),
           ``,
         ]
       : []),
@@ -2572,7 +2736,9 @@ export function buildDiagnosticReportMarkdown(params: {
     ...(m.arcWave.nonSpoilerGuard ? [`- **关系与分寸**: ${m.arcWave.nonSpoilerGuard}`] : []),
     ...(m.arcWave.worldGravity ? [`- **规则与成长重力**: ${m.arcWave.worldGravity}`] : []),
     ...(m.backstageVault
-      ? [`- **🔒 后台底牌与后手**:\n\`\`\`text\n${m.backstageVault}\n\`\`\``]
+      ? [
+          `- **🔒 后台底牌与后手（连续沿用 ${m.consecutiveVaultKeeps || 0} 盒）**:\n\`\`\`text\n${m.backstageVault}\n\`\`\``,
+        ]
       : [`- **🔒 后台底牌与后手**: （暂无）`]),
     ...(m.latestBrainNotes
       ? [`- **📝 贵模型编剧手记原文**:\n\`\`\`text\n${m.latestBrainNotes}\n\`\`\``]
@@ -2584,10 +2750,17 @@ export function buildDiagnosticReportMarkdown(params: {
         ]
       : []),
     ``,
-    `### 2.4 冷层 · 永久锚点碑 (coldMilestones，共 ${m.coldMilestones.length} 条)`,
+    `### 2.4 冷层 · 永久锚点碑与无损休眠事实库 (coldMilestones=${m.coldMilestones.length} / dormantFacts=${(m.dormantFacts || []).length})`,
     ...(m.coldMilestones.length > 0
       ? m.coldMilestones.map((ms) => `- **[V${ms.volume} · F${ms.floor}]** ${ms.inscription}`)
       : [`- （暂无永久锚点）`]),
+    ...(Array.isArray(m.dormantFacts) && m.dormantFacts.length > 0
+      ? [
+          ``,
+          `#### 休眠事实库最近条目（总计 ${m.dormantFacts.length} 条，冷存储无损不裁切）`,
+          ...m.dormantFacts.slice(-16).map((df) => formatLedgerFactLine(df)),
+        ]
+      : []),
     ``,
     `---`,
     `## 三、微观记账、搭档反馈与玩家钉板`,
@@ -2626,6 +2799,15 @@ export function buildDiagnosticReportMarkdown(params: {
     `- **近 8 轮张力心电图**: ${ecgStr}`,
     `- **已激活世界书 Key (${micro.activatedWorldbookKeys.length})**: ${micro.activatedWorldbookKeys.join("、") || "（无）"}`,
     ...(micro.mvuSnapshot ? [`- **MVU 变量快照**: ${micro.mvuSnapshot}`] : []),
+    ...(() => {
+      const anchors = state.sessionMeta?.avoidanceAnchors || [];
+      if (anchors.length === 0) return [];
+      return [
+        `- **Session 局部避雷锚点 (${anchors.length})**: ${anchors
+          .map((a) => `[F${a.floor}/${a.confidence}/TTL:${a.turnsElapsed}/${a.ttlTurns}] ${a.reason}`)
+          .join("；")}`,
+      ];
+    })(),
     ``,
     `### 3.1 玩家愿望与禁令钉板 (directives，共 ${state.directives.length} 条)`,
     ...(state.directives.length > 0
@@ -2637,9 +2819,9 @@ export function buildDiagnosticReportMarkdown(params: {
       ? micro.improvSeeds.map((item) => `- **F${item.floor}**: ${item.detail}`)
       : [`- （暂无）`]),
     ``,
-    `### 3.3 近期客观事实流水 (recentFacts，共 ${micro.recentFacts.length} 条)`,
+    `### 3.3 近期轻量认知事实账本 (recentFacts，共 ${micro.recentFacts.length} 条)`,
     ...(micro.recentFacts.length > 0
-      ? micro.recentFacts.map((f) => `- **F${f.floor}**: ${f.fact}`)
+      ? micro.recentFacts.map((f) => formatLedgerFactLine(f))
       : [`- （暂无）`]),
     ``,
     `---`,

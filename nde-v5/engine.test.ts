@@ -98,9 +98,26 @@ import {
   buildBrainTickPrompt,
   buildSyncPrompt,
   buildWritersRoomPrompt,
+  enforcePromptSectionBudget,
   formatActiveNarrativeModulesSection,
   selectCatchupMissedFloors,
 } from "./prompts";
+import {
+  appendDormantFacts,
+  applyIdempotentClockTicks,
+  computeBranchSig,
+  mergeBrainClocks,
+  mergeBrainRelationNotes,
+  migrateV531StateFields,
+  recordSessionDelete,
+  recordSessionSwipe,
+  recordSessionUserTurn,
+  recordStrongAvoidance,
+  selectLocalAvoidanceAnchors,
+  selectRelevantDormantFacts,
+  upsertLedgerFact,
+  V531_SCHEMA_REVISION,
+} from "./ledger";
 import {
   computeTextBigramSimilarity,
   readVarByPath,
@@ -5831,7 +5848,7 @@ test("V5.1.1 External Memory Bridge: reads ST-BaiBai-Book, ACU, and native Summa
     charName: "林雪",
     userName: "玩家",
   });
-  assert.ok(diagMd.includes("NDE V5.3.0"), "Diagnostic report must report NDE V5.3.0");
+  assert.ok(diagMd.includes("NDE V5.3.1"), "Diagnostic report must report NDE V5.3.1");
   assert.ok(diagMd.includes("外部记忆只读桥接"), "Diagnostic report must include external memory bridge status");
   assert.ok(diagMd.includes("柏宝书"));
 
@@ -8807,7 +8824,7 @@ test("65. V5.2.2 Audit Fixes & UX-vs-LLM Naming Split: floor-stamped drift guard
     apiSettings: createDefaultApiSettings(),
     lastD0Text: normalCompass.d0Text,
   });
-  assert.ok(diag.includes("NDE V5.3.0"));
+  assert.ok(diag.includes("NDE V5.3.1"));
   assert.ok(diag.includes("伏笔埋线"));
   assert.ok(diag.includes("已埋伏笔台账"));
 
@@ -13281,7 +13298,7 @@ test("Proposal 2: @D0 pressure levels, auto escalation, unified d0RespectClimaxB
     []
   );
 
-  // 4) buildSyncPrompt physical gating (12 vs 14 fields + climax note)
+  // 4) buildSyncPrompt physical gating (auto d0_pressure + climax note + V5.3.1 sparse L0 gating)
   const syncFixedPrompt = buildSyncPrompt(hCtx, st, {
     d0PressureMode: "subtle",
     d0RespectClimaxBlank: true,
@@ -13290,7 +13307,9 @@ test("Proposal 2: @D0 pressure levels, auto escalation, unified d0RespectClimaxB
   assert.ok(!syncFixedPrompt.systemPrompt.includes("d0_pressure_reason"));
   assert.ok(!syncFixedPrompt.systemPrompt.includes("已关闭「高潮/温存自动让戏」"));
   assert.ok(!syncFixedPrompt.userPrompt.includes("【当前潮汐阶段】"));
-  assert.ok(syncFixedPrompt.userPrompt.includes("12 字段"));
+  assert.ok(!syncFixedPrompt.systemPrompt.includes("clock_ticks"));
+  assert.ok(!syncFixedPrompt.systemPrompt.includes("recovered_facts"));
+  assert.ok(syncFixedPrompt.userPrompt.includes("请仅返回严格合法 JSON"));
 
   const syncFixedNoClimaxPrompt = buildSyncPrompt(hCtx, st, {
     d0PressureMode: "guided",
@@ -13298,7 +13317,7 @@ test("Proposal 2: @D0 pressure levels, auto escalation, unified d0RespectClimaxB
   });
   assert.ok(syncFixedNoClimaxPrompt.systemPrompt.includes("已关闭「高潮/温存自动让戏」"));
   assert.ok(!syncFixedNoClimaxPrompt.systemPrompt.includes("d0_pressure"));
-  assert.ok(syncFixedNoClimaxPrompt.userPrompt.includes("12 字段"));
+  assert.ok(syncFixedNoClimaxPrompt.userPrompt.includes("请仅返回严格合法 JSON"));
 
   const syncAutoPrompt = buildSyncPrompt(hCtx, st, {
     d0PressureMode: "auto",
@@ -13307,7 +13326,7 @@ test("Proposal 2: @D0 pressure levels, auto escalation, unified d0RespectClimaxB
   assert.ok(syncAutoPrompt.systemPrompt.includes("d0_pressure"));
   assert.ok(syncAutoPrompt.systemPrompt.includes("d0_pressure_reason"));
   assert.ok(syncAutoPrompt.userPrompt.includes("【当前潮汐阶段】"));
-  assert.ok(syncAutoPrompt.userPrompt.includes("14 字段"));
+  assert.ok(syncAutoPrompt.userPrompt.includes("请仅返回严格合法 JSON"));
 
   // 5) applySyncResult auto d0_pressure + mergeBrainPayload reset + diagnostic markdown
   const autoApplied = applySyncResult(
@@ -14846,7 +14865,7 @@ test("V5.2.6 Upgrades: Chinese-comma worldbook key splitting, pure-WB blankCardH
     apiSettings: mergedSettings,
     lastD0Text: "",
   });
-  assert.ok(diagL3.includes("NDE V5.3.0"));
+  assert.ok(diagL3.includes("NDE V5.3.1"));
   assert.ok(diagL3.includes("叙事基调与重点加强 (L3)"));
   assert.ok(diagL3.includes("写实深沉 · 权谋交锋与硬核智斗"));
   assert.ok(diagL3.includes("当前聊天独立设定"));
@@ -15557,7 +15576,7 @@ test("91. V5.2.8 Error Taxonomy (safety_refusal vs parse_failed), Zombie Consume
       truncatedFloors: [152, 156],
     },
   });
-  assert.ok(diagMd.includes("NDE V5.3.0"));
+  assert.ok(diagMd.includes("NDE V5.3.1"));
   assert.ok(diagMd.includes("未剔除标签 1 个（~5400 tok）"));
   assert.ok(diagMd.includes("触发单楼截断上限 2 轮（F152、F156）"));
   assert.ok(diagMd.includes("曾送检补核销卡片/微痕的漏跑楼层**: F154"));
@@ -18144,6 +18163,476 @@ test("101. V5.3.0 Final Release Seal: Atomic Incomplete Replan Preservation (P1-
 
   orchP13.destroy();
 });
+
+test("102. V5.3.1 Core Architecture: Safe Save Migration, Brain Offload & 3-Box Review Valve, Epistemic Ledger, Lossless Dormant Vault, Idempotent Clocks, Sparse Sync Gating, Dual-Timeline Persistence & Input Budgets", async () => {
+  const fs = await import("node:fs");
+  const path = await import("node:path");
+
+  // === 1) Legacy V5.0–V5.3.0 Save Migration & Corruption Resilience ===
+  const legacyV530Save: any = createDefaultState("v531_migration_chat::1");
+  delete legacyV530Save.schemaRevision;
+  delete legacyV530Save.sessionMeta;
+  delete legacyV530Save.macro.dormantFacts;
+  delete legacyV530Save.macro.relationNotes;
+  delete legacyV530Save.macro.consecutiveVaultKeeps;
+  delete legacyV530Save.micro.clockTickedKeys;
+  delete legacyV530Save.micro.lastBranchSig;
+  legacyV530Save.macro.initialized = true;
+  legacyV530Save.macro.backstageVault = "旧档既有700字战略底牌，必须一字不差地无损迁移。".repeat(8);
+  legacyV530Save.micro.recentFacts = [
+    { floor: 2, swipeId: 0, text: "沈知微在茶楼交出半块虎符" },
+    null, // corrupted entry must be safely ignored without throwing
+    { floor: "bad_floor", text: "" },
+  ];
+  legacyV530Save.macro.clocks = [
+    {
+      id: "CK_LEGACY",
+      title: "城防戒严",
+      progress: 1,
+      maxSteps: 4,
+      onstage_sign: "巷口巡逻灯笼增多",
+      trigger_hint: "夜幕降临时",
+      secret_consequence: "内城封锁",
+      status: "ticking",
+    },
+    "corrupted_clock_entry",
+  ];
+  const migrated = reconcileLoadedChatState(legacyV530Save, "v531_migration_chat::1", 4);
+  assert.equal(migrated.needsPersist, true, "Upgrading V5.3.0 save to V5.3.1 must flag needsPersist");
+  assert.equal(migrated.state.version, "5.0", "Must keep version='5.0' for rollback compatibility");
+  assert.equal(migrated.state.schemaRevision, V531_SCHEMA_REVISION);
+  assert.equal(migrated.state.macro.backstageVault, legacyV530Save.macro.backstageVault);
+  assert.equal(migrated.state.micro.recentFacts.length, 1);
+  assert.ok(migrated.state.micro.recentFacts[0].id?.startsWith("EV_"));
+  assert.equal(migrated.state.micro.recentFacts[0].epistemicType, "fact");
+  assert.equal(migrated.state.micro.recentFacts[0].certainty, "confirmed");
+  assert.equal(migrated.state.macro.clocks.length, 1);
+  assert.deepEqual(migrated.state.macro.dormantFacts, []);
+  assert.deepEqual(migrated.state.macro.relationNotes, []);
+  assert.ok(Array.isArray(migrated.state.sessionMeta?.avoidanceAnchors));
+
+  // Idempotent second pass on already-migrated state does not report migrated=true
+  const secondPass = migrateV531StateFields(migrated.state);
+  assert.equal(secondPass.migrated, false);
+
+  // === 2) Brain Offload ({ op: "keep" } / [沿用] / [沿用并已复核]) + 3-Box Review Valve ===
+  const existingVault =
+    "一、世界与人物底账：沈知微暗中替大理寺查盐税旧案，顾长风表面是镖局掌柜实则掌握漕运暗账。\n" +
+    "二、当前战略主轴：三日后码头封港前，两方都想先拿到账册。\n" +
+    "三、长期伏笔池：旧茶楼掌柜曾是十年前盐案的唯一幸存证人。";
+
+  const parsedKeep = parseBrainProseOutput(
+    [
+      "===【后台底牌与后手】===",
+      "[沿用]",
+      "- [态势时钟] CK_PORT | 码头封港倒计时 | 1/4 | 推进中 | 推进条件: 涉及出城或码头消息时 | 台前迹象: 码头栈桥开始加派税吏查验货箱 | 溢出后果: 暗线彻底封港",
+      "- [权限与分寸] 沈知微：已允许玩家查看茶楼外堂账目，仍警惕内库暗格",
+      "- [归档事实] F2 沈知微在茶楼私下交出半块青铜虎符 | 认知类型: fact | 涉及: 沈知微,玩家 | 知情: 沈知微,玩家 | 依据: F2正文明示",
+      "===【当期台前风向与引子】===",
+      "细雨绵绵，茶楼二层静谧试探。",
+      "1. [就绪] 窗外传来一声短促的竹哨声。（时机：对话微停时）",
+    ].join("\n")
+  );
+  assert.ok(parsedKeep, "Canonical Brain [沿用] prose output must parse cleanly");
+  assert.equal(parsedKeep.vault_op, "keep");
+  assert.equal(Boolean(parsedKeep.vault_reviewed), false);
+  assert.equal(parsedKeep.clock_updates?.length, 1);
+  assert.equal(parsedKeep.clock_updates?.[0].id, "CK_PORT");
+  assert.equal(parsedKeep.relation_notes?.length, 1);
+  assert.equal(parsedKeep.relation_notes?.[0].subject, "沈知微");
+  assert.equal(parsedKeep.archived_facts?.length, 1);
+  assert.deepEqual(parsedKeep.archived_facts?.[0].involvedEntities, ["沈知微", "玩家"]);
+  assert.deepEqual(parsedKeep.archived_facts?.[0].holders, ["沈知微", "玩家"]);
+
+  // Validation: keep is allowed on Tick when existing vault is non-empty, rejected on Init or empty vault
+  assert.equal(
+    validateBrainCommitPayload(parsedKeep, {
+      isInit: false,
+      existingBackstageVault: existingVault,
+      finishReason: "stop",
+    }).ok,
+    true
+  );
+  assert.equal(
+    validateBrainCommitPayload(parsedKeep, {
+      isInit: true,
+      existingBackstageVault: "",
+      finishReason: "stop",
+    }).ok,
+    false
+  );
+  assert.equal(
+    validateBrainCommitPayload(parsedKeep, {
+      isInit: false,
+      existingBackstageVault: "",
+      finishReason: "stop",
+    }).ok,
+    false
+  );
+
+  // Merge keep payload: byte-identical backstageVault + consecutiveVaultKeeps increments
+  let st = createDefaultState("v531_core::1");
+  st.macro.initialized = true;
+  st.macro.backstageVault = existingVault;
+  st.macro.consecutiveVaultKeeps = 0;
+
+  for (let i = 1; i <= 3; i++) {
+    const mergedKeep = mergeBrainPayload(st, parsedKeep, 4 + i * 2, false);
+    assert.equal(mergedKeep.accepted, true);
+    st = mergedKeep.state;
+    assert.equal(st.macro.backstageVault, existingVault, "vault_op=keep must preserve backstageVault byte-identically");
+    assert.equal(st.macro.consecutiveVaultKeeps, i);
+  }
+  // Verify 3-box Review Valve reminder appears in Brain Tick prompt once consecutiveVaultKeeps >= 3
+  const sampleHarvest = harvestContext({
+    chatId: "v531_core",
+    charName: "沈知微",
+    userName: "玩家",
+    charDescription: "沈知微是江南大理寺暗探，擅长辨识古籍与盐引暗记。",
+    chat: [
+      { is_user: false, mes: "茶楼檐角滴雨，茶烟袅袅。" },
+      { is_user: true, mes: "我低声问她半块青铜虎符的来历。" },
+      { is_user: false, mes: "她指尖停在盏沿，目光掠过楼下码头方向。" },
+    ],
+  });
+  const tickWithValve = buildBrainTickPrompt(sampleHarvest, st, "常规换盒");
+  assert.ok(
+    tickWithValve.userPrompt.includes("后台底牌复核阀已亮") && tickWithValve.userPrompt.includes("[沿用并已复核]"),
+    "Brain Tick prompt must trigger 3-box Review Valve reminder when consecutiveVaultKeeps >= 3"
+  );
+  // Confirm KV-cache 5-segment ordering: static char bio -> stable vault -> volatile dynamic floor -> tail
+  const idxBio = tickWithValve.userPrompt.indexOf("沈知微是江南大理寺暗探");
+  const idxVault = tickWithValve.userPrompt.indexOf("一、世界与人物底账");
+  const idxLiveFloor = tickWithValve.userPrompt.indexOf("【当前楼层】");
+  assert.ok(idxBio >= 0 && idxVault > idxBio && idxLiveFloor > idxVault, "Brain Tick must preserve 5-segment KV-cache prefix ordering");
+
+  // [沿用并已复核] resets consecutiveVaultKeeps to 0 while keeping backstageVault byte-identical
+  const parsedReviewed = parseBrainProseOutput(
+    "===【后台底牌与后手】===\n[沿用并已复核]\n===【当期台前风向与引子】===\n局面平稳推进。\n1. [就绪] 伙计端来一壶新茶。（时机：闲聊间）"
+  );
+  assert.ok(parsedReviewed);
+  assert.equal(parsedReviewed.vault_op, "keep");
+  assert.equal(parsedReviewed.vault_reviewed, true);
+  const mergedReviewed = mergeBrainPayload(st, parsedReviewed, 12, false);
+  assert.equal(mergedReviewed.accepted, true);
+  st = mergedReviewed.state;
+  assert.equal(st.macro.backstageVault, existingVault);
+  assert.equal(st.macro.consecutiveVaultKeeps, 0);
+
+  // === 3) Lossless Dormant Facts Cold Vault (>50 never evicted) + Relevant Hot Recall ===
+  let dormantVault = st.macro.dormantFacts;
+  const bulkArchive = Array.from({ length: 65 }, (_, idx) => ({
+    id: `DM_BULK_${idx + 1}`,
+    floor: idx + 1,
+    swipeId: 0,
+    fact: idx === 12
+      ? "百楼前在城西药铺救下孤女阿青，她记住玩家的青色玉佩"
+      : `历史归档事件第${idx + 1}条：城中商队在节气变更时途经驿站${idx + 1}`,
+    epistemicType: "fact" as const,
+    certainty: "confirmed" as const,
+    involvedEntities: idx === 12 ? ["阿青", "玩家"] : [`商队${idx + 1}`],
+    holders: idx === 12 ? ["阿青", "玩家"] : ["路人"],
+    source: "brain" as const,
+  }));
+  dormantVault = appendDormantFacts(dormantVault, bulkArchive);
+  assert.equal(dormantVault.length, 66, "Dormant vault must be strictly lossless (never FIFO-evicted beyond 50)");
+  const recalled = selectRelevantDormantFacts(
+    dormantVault,
+    "城西茶摊偶遇一名提着药篮的少女阿青，她盯着腰间玉佩愣住了",
+    5
+  );
+  assert.ok(
+    recalled.some((r) => r.fact.includes("阿青") && r.fact.includes("青色玉佩")),
+    "Hot recall window must surface matching dormant facts by entity/keyword"
+  );
+
+  // === 4) 4-Class Epistemic Typing, Involved vs Holders, Uncertain Audit Queue & Non-Collision ===
+  const branchA = computeBranchSig({
+    chatBindingKey: "v531_core::1",
+    floor: 14,
+    swipeId: 0,
+    proseAnchor: "沈知微怀疑顾长风偷换了码头账本",
+  });
+  let facts = upsertLedgerFact([], {
+    floor: 14,
+    swipeId: 0,
+    branchSig: branchA,
+    fact: "沈知微怀疑顾长风偷换了码头账本",
+    epistemicType: "belief",
+    certainty: "uncertain",
+    involvedEntities: ["顾长风", "沈知微"],
+    holders: ["沈知微"],
+    evidence: "仅凭沈知微单方面推测，未见实证",
+    relatedIds: ["EV_F2_ROOT"],
+    source: "sync",
+  });
+  assert.equal(facts.length, 1);
+  assert.deepEqual(facts[0].involvedEntities, ["顾长风", "沈知微"]);
+  assert.deepEqual(facts[0].holders, ["沈知微"]);
+  assert.deepEqual(facts[0].relatedIds, ["EV_F2_ROOT"]);
+  assert.equal(facts[0].epistemicType, "belief");
+  assert.equal(facts[0].certainty, "uncertain");
+
+  // Opposite-polarity facts MUST NOT be fuzzy-deduplicated away
+  facts = upsertLedgerFact(facts, {
+    floor: 15,
+    swipeId: 0,
+    fact: "尚未交出密室钥匙",
+    epistemicType: "fact",
+    certainty: "confirmed",
+  });
+  facts = upsertLedgerFact(facts, {
+    floor: 16,
+    swipeId: 0,
+    fact: "已经交出密室钥匙",
+    epistemicType: "fact",
+    certainty: "confirmed",
+  });
+  assert.equal(facts.length, 3, "Opposite-polarity facts must never collide under exact dedupe");
+
+  // Uncertain facts enter Brain Tick audit queue and can be single-point corrected via [事实勘误]
+  st.micro.recentFacts = facts;
+  const tickWithUncertain = buildBrainTickPrompt(sampleHarvest, st, "复核待证");
+  assert.ok(
+    tickWithUncertain.userPrompt.includes("待复核存疑记录") &&
+      tickWithUncertain.userPrompt.includes(facts[0].id!),
+    "Brain Tick must expose uncertain facts for single-point correction"
+  );
+  const parsedCorrection = parseBrainProseOutput(
+    [
+      "===【后台底牌与后手】===",
+      "[沿用]",
+      `- [事实勘误] ${facts[0].id} 改为 顾长风并未偷换账本，是税吏私自篡改 | 认知类型: fact`,
+      "===【当期台前风向与引子】===",
+      "账册疑云查明。",
+      "1. [就绪] 堂外传来马蹄急停声。（时机：静默时）",
+    ].join("\n")
+  );
+  assert.ok(parsedCorrection);
+  assert.equal(parsedCorrection.fact_corrections?.length, 1);
+  const mergedCorr = mergeBrainPayload(st, parsedCorrection, 18, false);
+  assert.equal(mergedCorr.accepted, true);
+  st = mergedCorr.state;
+  const corrected = st.micro.recentFacts.find((f) => f.id === facts[0].id);
+  assert.equal(corrected?.fact, "顾长风并未偷换账本，是税吏私自篡改");
+  assert.equal(corrected?.epistemicType, "fact");
+  assert.equal(corrected?.certainty, "confirmed");
+
+  // === 5) A03 Idempotent Situation Clocks, Write-Scope ACL & Dormant Coexistence ===
+  const dormantClock = {
+    id: "CK_DORMANT",
+    title: "远方北境军报",
+    progress: 0,
+    maxSteps: 5,
+    onstage_sign: "驿道快马传闻",
+    trigger_hint: "议论边关时",
+    secret_consequence: "北境增兵",
+    status: "dormant" as const,
+  };
+  st.macro.clocks = mergeBrainClocks(st.macro.clocks, [
+    dormantClock,
+    { id: "CK_A2", title: "雨夜暗桩", progress: 0, maxSteps: 3, onstage_sign: "檐下黑影", trigger_hint: "夜深时", secret_consequence: "暗桩接应", status: "ticking" },
+    { id: "CK_A3", title: "盐商撤资", progress: 0, maxSteps: 3, onstage_sign: "票号提前打烊", trigger_hint: "街市议论时", secret_consequence: "银根收紧", status: "ticking" },
+    { id: "CK_A4", title: "府衙传唤", progress: 0, maxSteps: 3, onstage_sign: "差役贴告示", trigger_hint: "白日出门时", secret_consequence: "公开传讯", status: "ticking" },
+  ], 18);
+  st.macro = enforceSlotCaps(st.macro);
+  assert.equal(st.macro.clocks.filter((c) => c.status === "ticking" || c.status === "ready").length, 4);
+  assert.ok(st.macro.clocks.some((c) => c.id === "CK_DORMANT" && c.status === "dormant"), "Dormant clocks must coexist alongside up to 4 active clocks");
+
+  // Sync cannot tick unknown, dormant, or resolved clocks (Write-Scope ACL) and cannot double-tick same floor:swipe:branch
+  const tickKey20 = "F20:S0:br_sync_20";
+  const tick1 = applyIdempotentClockTicks(
+    st.macro.clocks,
+    [
+      { id: "CK_PORT", delta: 1, reason: "税吏开始在栈桥立牌封查" },
+      { id: "CK_DORMANT", delta: 1, reason: "越权尝试推进休眠时钟" },
+      { id: "CK_NONEXISTENT", delta: 1, reason: "越权尝试新建时钟" },
+    ],
+    tickKey20,
+    st.micro.clockTickedKeys,
+    20
+  );
+  assert.equal(tick1.appliedIds.length, 1);
+  assert.equal(tick1.clocks.find((c) => c.id === "CK_PORT")?.progress, 2);
+  assert.equal(tick1.clocks.find((c) => c.id === "CK_DORMANT")?.progress, 0, "ACL must block ticking dormant clocks");
+  assert.equal(tick1.clocks.some((c) => c.id === "CK_NONEXISTENT"), false, "ACL must block creating unknown clocks");
+
+  // Retry/Continue on exact same floor:swipe:branch is idempotent (0 double-tick!)
+  const tickRepeat = applyIdempotentClockTicks(
+    tick1.clocks,
+    [{ id: "CK_PORT", delta: 1, reason: "同楼续写重试" }],
+    tickKey20,
+    tick1.clockTickedKeys,
+    20
+  );
+  assert.equal(tickRepeat.appliedIds.length, 0, "Idempotency lock must prevent double-ticking same clock on same floor:swipe:branch");
+  assert.equal(tickRepeat.clocks.find((c) => c.id === "CK_PORT")?.progress, 2);
+
+  // === 6) A04 Observable Relation Notes Merge (coexistence + exact dedupe) ===
+  const mergedNotes = mergeBrainRelationNotes(
+    st.macro.relationNotes,
+    [{ subject: "沈知微", note: "允许玩家共阅盐案抄本，但仍未透露幕后主使名讳" }],
+    20
+  );
+  assert.equal(mergedNotes.length, 2);
+  assert.ok(mergedNotes.some((n) => n.note.includes("共阅盐案抄本")));
+  const dedupedNotes = mergeBrainRelationNotes(
+    mergedNotes,
+    [{ subject: "沈知微", note: "允许玩家共阅盐案抄本，但仍未透露幕后主使名讳" }],
+    21
+  );
+  assert.equal(dedupedNotes.length, 2);
+
+  // === 7) Sync Sparse L0 Gating + Multi-Floor Catch-up recovered_facts ===
+  const idleSyncState = createDefaultState("v531_sparse_sync::1");
+  idleSyncState.macro.initialized = true;
+  idleSyncState.macro.clocks = [dormantClock]; // dormant only -> 0 active ticking clocks
+  const syncSparseOff = buildSyncPrompt(sampleHarvest, idleSyncState, { missedAssistantFloors: [] });
+  assert.ok(!syncSparseOff.systemPrompt.includes("clock_ticks"), "0 active ticking clocks must keep clock_ticks gated off");
+  assert.ok(!syncSparseOff.systemPrompt.includes("recovered_facts"), "0 missed floors must keep recovered_facts gated off");
+
+  const catchupHarvest = harvestContext({
+    chatId: "v531_core",
+    charName: "沈知微",
+    userName: "玩家",
+    chat: [
+      { is_user: false, mes: "茶楼檐角滴雨，茶烟袅袅。" },
+      { is_user: true, mes: "我低声问她半块青铜虎符的来历。" },
+      { is_user: false, mes: "她取出旧信笺，提及城西药铺的孤女阿青曾留过口信。" },
+      { is_user: true, mes: "我起身走到窗边眺望码头方向。" },
+      { is_user: false, mes: "楼下码头栈桥拉起铁链，税吏正挨个查验货箱。" },
+    ],
+  });
+  const syncSparseOn = buildSyncPrompt(catchupHarvest, st, { missedAssistantFloors: [2] });
+  assert.ok(syncSparseOn.systemPrompt.includes("clock_ticks"), "Active ticking clocks must illuminate clock_ticks");
+  assert.ok(syncSparseOn.systemPrompt.includes("recovered_facts"), "Missed floors must illuminate recovered_facts");
+  assert.ok(syncSparseOn.userPrompt.includes("CK_PORT"));
+
+  const sanitizedSync = validateAndSanitizeSyncResult(
+    {
+      fact_line: "码头栈桥拉起铁链封查",
+      fact_epistemic: "fact",
+      fact_certainty: "confirmed",
+      fact_involved: ["税吏", "玩家"],
+      fact_holders: ["玩家", "沈知微"],
+      consumed_spark_ids: [],
+      expired_spark_ids: [],
+      improv_seed: "",
+      intensity: "friction",
+      scene_shifted: false,
+      next_stage_mode: "play_picks",
+      d0_pick_ids: [],
+      brief_for_brain: "",
+      clock_ticks: [{ id: "CK_PORT", delta: 1, reason: "铁链封锁码头入口" }],
+      recovered_facts: [
+        { floor: 19, fact: "漏跑楼层F19：阿青在巷口塞给玩家一张褶皱纸条", epistemic: "fact", involved: ["阿青", "玩家"], holders: ["玩家"] },
+      ],
+    },
+    { knownSparkIds: [] }
+  );
+  assert.equal(sanitizedSync.ok, true);
+  assert.equal(sanitizedSync.value?.clock_ticks?.length, 1);
+  assert.equal(sanitizedSync.value?.recovered_facts?.length, 1);
+
+  const appliedCatchup = applySyncResult(st, sanitizedSync.value!, 21, 0, 5, { branchSig: "br_21" });
+  const recoveredEntry = appliedCatchup.state.micro.recentFacts.find((f) => f.floor === 19 && f.source === "catchup");
+  assert.ok(recoveredEntry, "recovered_facts must be merged anchored to exact source floor with source='catchup'");
+  assert.deepEqual(recoveredEntry?.involvedEntities, ["阿青", "玩家"]);
+  assert.equal(appliedCatchup.state.macro.clocks.find((c) => c.id === "CK_PORT")?.progress, 2);
+
+  // === 8) Dual-Timeline Persistence (Timeline-Scoped vs Session-Scoped) ===
+  let dtState = createDefaultState("v531_dual_timeline::1");
+  dtState.macro.initialized = true;
+  dtState.macro.backstageVault = "F2底牌";
+  dtState.macro.dormantFacts = appendDormantFacts([], [{ id: "DM_F2_1", floor: 2, fact: "F2归档事实" }]);
+  dtState = saveFloorCheckpoint(dtState, 2);
+
+  // Advance to F4 with new Timeline-Scoped facts & dormant facts
+  dtState.macro.backstageVault = "F4底牌";
+  dtState.macro.dormantFacts = appendDormantFacts(dtState.macro.dormantFacts, [{ id: "DM_F4_1", floor: 4, fact: "F4未来分支事实" }]);
+  dtState.micro.recentFacts = upsertLedgerFact(dtState.micro.recentFacts, { floor: 4, fact: "F4未保留事实" });
+
+  // Single & double swipe = noise (no anchor); 3rd swipe on same floor = medium avoidance anchor
+  const sw1 = recordSessionSwipe(dtState.sessionMeta, 4, 1, "旧分支切口");
+  assert.equal(sw1.triggeredAnchor, null);
+  const sw2 = recordSessionSwipe(sw1.sessionMeta, 4, 2, "旧分支切口");
+  assert.equal(sw2.triggeredAnchor, null);
+  const sw3 = recordSessionSwipe(sw2.sessionMeta, 4, 3, "旧分支切口");
+  assert.ok(sw3.triggeredAnchor && sw3.triggeredAnchor.confidence === "medium");
+  dtState.sessionMeta = sw3.sessionMeta;
+
+  // Delete + substantive rewrite (>=12 chars) -> medium anchor; strong rejection -> strong anchor
+  dtState.sessionMeta = recordSessionDelete(dtState.sessionMeta, 2, "被删掉的旧发展");
+  const rwRes = recordSessionUserTurn(dtState.sessionMeta, 3, "我转身离开茶楼，改为先去城西药铺找阿青打听消息");
+  assert.ok(rwRes.triggeredAnchor && rwRes.triggeredAnchor.confidence === "medium");
+  dtState.sessionMeta = recordStrongAvoidance(rwRes.sessionMeta, 3, "不要走强制冲突戏码", "拒绝官差强行破门");
+
+  // Roll back to F2: Timeline-Scoped macro/micro revert to F2, Session-Scoped sessionMeta SURVIVES!
+  const rollbackRes = rollbackToFloor(dtState, 2);
+  const rolledBack = rollbackRes.state;
+  assert.equal(rolledBack.macro.backstageVault, "F2底牌");
+  assert.equal(rolledBack.macro.dormantFacts?.length, 1, "Timeline-Scoped dormantFacts must roll back cleanly");
+  assert.equal(rolledBack.micro.recentFacts.some((f) => f.floor > 2), false);
+  assert.equal(rolledBack.sessionMeta?.avoidanceAnchors.length, 3, "Session-Scoped avoidance anchors must survive rollbackToFloor");
+
+  // Locality (+-10 floors) & TTL decay
+  const localNear = selectLocalAvoidanceAnchors(rolledBack.sessionMeta, 6, 0);
+  assert.equal(localNear.localAnchors.length, 3);
+  const localFar = selectLocalAvoidanceAnchors(rolledBack.sessionMeta, 40, 0);
+  assert.equal(localFar.localAnchors.length, 0, "Distant floors (>10 floors away) must not receive unrelated local avoidance anchors");
+  const decayed = selectLocalAvoidanceAnchors(rolledBack.sessionMeta, 6, 6);
+  assert.equal(decayed.sessionMeta.avoidanceAnchors.length, 1, "Medium anchors (TTL=6) must expire after 6 turns while strong anchor (TTL=10) persists");
+
+  // Branch fork resets Session-Scoped sessionMeta so unrelated fork is never polluted
+  const forked = reconcileLoadedChatState(rolledBack, "v531_dual_timeline_fork::99", 2);
+  assert.equal(forked.branchDetected, true);
+  assert.equal(forked.state.sessionMeta?.avoidanceAnchors.length, 0, "Branch fork must clear prior session avoidance anchors");
+
+  // === 9) Hard Input Budget Governance (Brain & Writers' Room) ===
+  const budgeted = enforcePromptSectionBudget(
+    [
+      { key: "static_bio", text: "核心角色卡设定".repeat(20), priority: 1, minChars: 120 },
+      { key: "huge_archive", text: "超长历史编年史文本".repeat(5000), priority: 3, minChars: 200 },
+      { key: "recent_prose", text: "最新两轮正文必须完整保留".repeat(30), priority: 0 },
+    ],
+    2000
+  );
+  assert.ok(budgeted.length <= 2150, `Budgeted prompt must stay tightly bounded (got ${budgeted.length})`);
+  assert.ok(budgeted.includes("最新两轮正文必须完整保留"), "Priority-0 recent prose must never be truncated");
+  assert.ok(budgeted.includes("已按输入预算自动压缩旧段"), "Overflow trimming must insert clear compression marker");
+
+  // Writers' Room hard 140K char cap on mega-chat
+  const megaHarvest = {
+    ...sampleHarvest,
+    worldbookLore: "超长世界书设定条目".repeat(25_000),
+    externalMemory: {
+      sources: ["baibai"],
+      chronicleText: "超长外部历史编年史".repeat(20_000),
+      npcLedgerText: "",
+      summaryText: "",
+    },
+  };
+  const wrMega = buildWritersRoomPrompt(megaHarvest, st, "帮我盘一下接下来三轮的推进方向");
+  assert.ok(wrMega.userPrompt.length <= 145_000, `Writers Room prompt must obey hard input budget (got ${wrMega.userPrompt.length})`);
+  assert.ok(wrMega.userPrompt.includes("帮我盘一下接下来三轮的推进方向"));
+
+  // === 10) Standalone NDE-V5.3.1.json Integrity & NDE-V5.3.0.json Rollback Baseline Intact ===
+  const v530BaselinePath = path.resolve(process.cwd(), "NDE-V5.3.0.json");
+  const v531StandalonePath = path.resolve(process.cwd(), "NDE-V5.3.1.json");
+  assert.ok(fs.existsSync(v530BaselinePath), "NDE-V5.3.0.json rollback baseline must remain untouched on disk");
+  assert.ok(fs.existsSync(v531StandalonePath), "NDE-V5.3.1.json standalone bundle must exist");
+  const v531Bundle = JSON.parse(fs.readFileSync(v531StandalonePath, "utf8"));
+  assert.equal(v531Bundle.id, "nde_v5_story_ecology_engine");
+  assert.equal(v531Bundle.enabled, true);
+  assert.ok(String(v531Bundle.info).includes("NDE V5.3.1"));
+  assert.ok(String(v531Bundle.content).startsWith("/* NDE V5.3.1"));
+  assert.ok(String(v531Bundle.content).includes("migrateV531StateFields"));
+  assert.ok(String(v531Bundle.content).includes("applyIdempotentClockTicks"));
+  assert.ok(String(v531Bundle.content).includes("selectRelevantDormantFacts"));
+  assert.ok(String(v531Bundle.content).includes("enforcePromptSectionBudget"));
+  assert.ok(String(v531Bundle.content).includes("selectLocalAvoidanceAnchors"));
+});
+
 
 
 

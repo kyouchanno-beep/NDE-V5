@@ -17,7 +17,14 @@ import type {
   SyncCheckResult,
   TensionMood,
   TidalPhase,
+  VaultOp,
+  WorldClock,
 } from "./types";
+import {
+  sanitizeEpistemicType,
+  sanitizeFactCertainty,
+  sanitizeStringList,
+} from "./ledger";
 
 export const LOCAL_API_STORAGE_KEY = "NDE_V5_LOCAL_API_SECRETS_DO_NOT_EXPORT";
 
@@ -2701,12 +2708,278 @@ export function parseBrainProseOutput(
   }
 
   const pitchBlock = sections.pitch.join("\n").trim();
-  const backstageVault = sections.backstage.join("\n\n").trim();
+  const rawBackstageVault = sections.backstage.join("\n\n").trim();
   const onstageBlock = sections.onstage.join("\n\n").trim();
 
-  if (!pitchBlock && !backstageVault && !onstageBlock) {
+  if (!pitchBlock && !rawBackstageVault && !onstageBlock) {
     return null;
   }
+
+  // V5.3.1 Legislative Ledger Lines & Vault `{ op: "keep" | "replace" }` parsing
+  const parsedClockUpdates: NonNullable<BrainUpdatePayload["clock_updates"]> = [];
+  const parsedRelationNotes: NonNullable<BrainUpdatePayload["relation_notes"]> = [];
+  const parsedArchivedFacts: NonNullable<BrainUpdatePayload["archived_facts"]> = [];
+  const parsedFactCorrections: NonNullable<BrainUpdatePayload["fact_corrections"]> = [];
+
+  const CLOCK_LINE_RE =
+    /^(?:[-*•]\s*)?(?:\*\*)?[\[【]\s*(?:态势时钟|时钟|clock)\s*[\]】](?:\*\*)?\s*[:：]?\s*(.+)$/i;
+  const REL_NOTE_LINE_RE =
+    /^(?:[-*•]\s*)?(?:\*\*)?[\[【]\s*(?:权限与分寸|权限备注|关系分寸|行为备注|relation_note)\s*[\]】](?:\*\*)?\s*[:：]?\s*(.+)$/i;
+  const ARCHIVE_FACT_LINE_RE =
+    /^(?:[-*•]\s*)?(?:\*\*)?[\[【]\s*(?:归档事实|休眠事实|远期事实|archive_fact)\s*[\]】](?:\*\*)?\s*[:：]?\s*(.+)$/i;
+  const FACT_CORR_LINE_RE =
+    /^(?:[-*•]\s*)?(?:\*\*)?[\[【]\s*(?:事实勘误|核验纠偏|事实修正|fact_fix)\s*[\]】](?:\*\*)?\s*[:：]?\s*(.+)$/i;
+
+  const tryParseLegislativeLine = (rawLine: string): boolean => {
+    const t = rawLine.trim();
+    if (!t) return false;
+
+    const clkM = t.match(CLOCK_LINE_RE);
+    if (clkM) {
+      const rest = clkM[1].trim();
+      if (!rest || /^[（(]?(?:无|暂无|留空|none)[）)]?$/i.test(rest)) return true;
+      const segs = rest.split(/\s*[|｜]\s*/).map((s) => s.trim()).filter(Boolean);
+      let id: string | undefined;
+      let title = "";
+      let progress: number | undefined;
+      let maxSteps: number | undefined;
+      let status: WorldClock["status"] | undefined;
+      let trigger_hint: string | undefined;
+      let spilloverHint: string | undefined;
+      let onstage_sign: string | undefined;
+      for (const seg of segs) {
+        const progM = seg.match(/^(?:进度\s*[:：]\s*)?(\d+)\s*\/\s*(\d+)$/);
+        if (progM) {
+          progress = Number(progM[1]);
+          maxSteps = Number(progM[2]);
+          continue;
+        }
+        const stM = seg.match(/^(?:状态\s*[:：]\s*)?(推进中|ticking|休眠待机|休眠|暂停|dormant|临界溢出|临界|就绪|ready|已结算|结算|关闭|resolved)$/i);
+        if (stM) {
+          const v = stM[1].toLowerCase();
+          if (/休眠|暂停|dormant/.test(v)) status = "dormant";
+          else if (/结算|关闭|resolved/.test(v)) status = "resolved";
+          else if (/临界|就绪|ready/.test(v)) status = "ready";
+          else status = "ticking";
+          continue;
+        }
+        const trigM = seg.match(/^(?:推进条件|触发条件|条件|trigger)\s*[:：]\s*(.+)$/i);
+        if (trigM) {
+          trigger_hint = trigM[1].trim();
+          continue;
+        }
+        const spillM = seg.match(/^(?:溢出后果|满格后果|溢出|后果|spillover)\s*[:：]\s*(.+)$/i);
+        if (spillM) {
+          spilloverHint = spillM[1].trim();
+          continue;
+        }
+        const signM = seg.match(/^(?:台前迹象|迹象|sign)\s*[:：]\s*(.+)$/i);
+        if (signM) {
+          onstage_sign = signM[1].trim();
+          continue;
+        }
+        if (!id && !title && /^[A-Za-z][A-Za-z0-9_-]{1,31}$/.test(seg)) {
+          id = seg;
+          continue;
+        }
+        if (!title) {
+          const inlineProg = seg.match(/^(.+?)\s*[（(]?\s*(\d+)\s*\/\s*(\d+)\s*[）)]?$/);
+          if (inlineProg) {
+            title = inlineProg[1].trim();
+            progress = Number(inlineProg[2]);
+            maxSteps = Number(inlineProg[3]);
+          } else {
+            title = seg;
+          }
+        }
+      }
+      if (title) {
+        parsedClockUpdates.push({
+          ...(id ? { id } : {}),
+          title,
+          ...(progress !== undefined ? { progress } : {}),
+          ...(maxSteps !== undefined ? { maxSteps } : {}),
+          ...(status ? { status } : {}),
+          ...(trigger_hint ? { trigger_hint } : {}),
+          ...(spilloverHint ? { spilloverHint } : {}),
+          ...(onstage_sign ? { onstage_sign } : {}),
+        });
+      }
+      return true;
+    }
+
+    const relM = t.match(REL_NOTE_LINE_RE);
+    if (relM) {
+      const rest = relM[1].trim();
+      if (!rest || /^[（(]?(?:无|暂无|留空|none)[）)]?$/i.test(rest)) return true;
+      const splitM = rest.match(/^([^：:|｜]{1,40})\s*(?:[:：]|[|｜])\s*(.+)$/);
+      if (splitM && splitM[1].trim() && splitM[2].trim()) {
+        parsedRelationNotes.push({
+          subject: splitM[1].trim().slice(0, 40),
+          note: splitM[2].trim().slice(0, 140),
+        });
+      }
+      return true;
+    }
+
+    const archM = t.match(ARCHIVE_FACT_LINE_RE);
+    if (archM) {
+      const rest = archM[1].trim();
+      if (!rest || /^[（(]?(?:无|暂无|留空|none)[）)]?$/i.test(rest)) return true;
+      const segs = rest.split(/\s*[|｜]\s*/).map((s) => s.trim()).filter(Boolean);
+      const coreParts: string[] = [];
+      let floor: number | undefined;
+      let epistemicType = sanitizeEpistemicType("fact", "fact");
+      let certainty = sanitizeFactCertainty("confirmed", "confirmed");
+      let involvedEntities: string[] = [];
+      let holders: string[] = [];
+      let relatedIds: string[] = [];
+      let evidence: string | undefined;
+      for (const seg of segs) {
+        const typeM = seg.match(/^(?:认知类型|类型|epistemic)\s*[:：]\s*(.+)$/i);
+        if (typeM) {
+          epistemicType = sanitizeEpistemicType(typeM[1], "fact");
+          continue;
+        }
+        const certM = seg.match(/^(?:确信度|状态|certainty)\s*[:：]\s*(.+)$/i);
+        if (certM) {
+          certainty = sanitizeFactCertainty(certM[1], "confirmed");
+          continue;
+        }
+        const invM = seg.match(/^(?:涉及人物|涉及|人物|实体|involved)\s*[:：]\s*(.+)$/i);
+        if (invM) {
+          involvedEntities = sanitizeStringList(invM[1], 6, 32);
+          continue;
+        }
+        const holdM = seg.match(/^(?:知情者|知情|持有者|认知持有者|holders)\s*[:：]\s*(.+)$/i);
+        if (holdM) {
+          holders = sanitizeStringList(holdM[1], 6, 32);
+          continue;
+        }
+        const relIdsM = seg.match(/^(?:关联|引用|related)\s*[:：]\s*(.+)$/i);
+        if (relIdsM) {
+          relatedIds = sanitizeStringList(relIdsM[1], 6, 48);
+          continue;
+        }
+        const evM = seg.match(/^(?:依据|出处|证据|evidence)\s*[:：]\s*(.+)$/i);
+        if (evM) {
+          evidence = evM[1].trim().slice(0, 120);
+          continue;
+        }
+        const flM = seg.match(/^[\[【]?F(\d+)[\]】]?\s*(.*)$/i);
+        if (flM && floor === undefined) {
+          floor = Number(flM[1]);
+          if (flM[2].trim()) coreParts.push(flM[2].trim());
+          continue;
+        }
+        coreParts.push(seg);
+      }
+      const factText = coreParts.join("｜").trim();
+      if (factText) {
+        parsedArchivedFacts.push({
+          ...(floor !== undefined ? { floor } : {}),
+          fact: factText,
+          epistemicType,
+          certainty,
+          ...(involvedEntities.length > 0 ? { involvedEntities } : {}),
+          ...(holders.length > 0 ? { holders } : {}),
+          ...(relatedIds.length > 0 ? { relatedIds } : {}),
+          ...(evidence ? { evidence } : {}),
+        });
+      }
+      return true;
+    }
+
+    const corrM = t.match(FACT_CORR_LINE_RE);
+    if (corrM) {
+      const rest = corrM[1].trim();
+      if (!rest || /^[（(]?(?:无|暂无|留空|none)[）)]?$/i.test(rest)) return true;
+      const segs = rest.split(/\s*[|｜]\s*/).map((s) => s.trim()).filter(Boolean);
+      const first = segs[0] || "";
+      let id: string | undefined;
+      let floor: number | undefined;
+      let factText = "";
+      const idPrefixM = first.match(/^([A-Za-z]{2,4}_F\d+_[A-Za-z0-9]+)\s*(?:[:：]|->|=>|改为|修正为)\s*(.+)$/);
+      const floorPrefixM = first.match(/^[\[【]?F(\d+)[\]】]?\s*(?:[:：]|->|=>|改为|修正为)\s*(.+)$/i);
+      if (idPrefixM) {
+        id = idPrefixM[1].trim();
+        factText = idPrefixM[2].trim();
+      } else if (floorPrefixM) {
+        floor = Number(floorPrefixM[1]);
+        factText = floorPrefixM[2].trim();
+      }
+      let epistemicType: ReturnType<typeof sanitizeEpistemicType> | undefined;
+      let involvedEntities: string[] = [];
+      let holders: string[] = [];
+      for (const seg of segs.slice(1)) {
+        const typeM = seg.match(/^(?:认知类型|类型|epistemic)\s*[:：]\s*(.+)$/i);
+        if (typeM) {
+          epistemicType = sanitizeEpistemicType(typeM[1], "fact");
+          continue;
+        }
+        const invM = seg.match(/^(?:涉及人物|涉及|involved)\s*[:：]\s*(.+)$/i);
+        if (invM) {
+          involvedEntities = sanitizeStringList(invM[1], 6, 32);
+          continue;
+        }
+        const holdM = seg.match(/^(?:知情者|知情|持有者|holders)\s*[:：]\s*(.+)$/i);
+        if (holdM) {
+          holders = sanitizeStringList(holdM[1], 6, 32);
+          continue;
+        }
+      }
+      if (factText && (id || floor !== undefined)) {
+        parsedFactCorrections.push({
+          ...(id ? { id } : {}),
+          ...(floor !== undefined ? { floor } : {}),
+          fact: factText,
+          ...(epistemicType ? { epistemicType } : {}),
+          certainty: "confirmed",
+          ...(involvedEntities.length > 0 ? { involvedEntities } : {}),
+          ...(holders.length > 0 ? { holders } : {}),
+        });
+      }
+      return true;
+    }
+
+    return false;
+  };
+
+  // Extract legislative lines & vault keep/replace directive from backstage section
+  const VAULT_KEEP_REVIEWED_RE =
+    /^(?:[-*•]\s*)?(?:\*\*)?(?:[\[【]\s*(?:沿用并已复核|沿用[·・\s]*已复核|已复核沿用|keep_reviewed)\s*[\]】]|(?:沿用并已复核|已复核沿用))(?:\*\*)?(?:[：:。.\s（(][^\n]*)?$/i;
+  const VAULT_KEEP_RE =
+    /^(?:[-*•]\s*)?(?:\*\*)?(?:[\[【]\s*(?:沿用旧底牌|沿用上期底牌|沿用底牌|沿用|keep)\s*[\]】]|(?:沿用旧底牌|沿用上期底牌|沿用底牌))(?:\*\*)?(?:[：:。.\s（(][^\n]*)?$/i;
+
+  let vaultKeepFlag = false;
+  let vaultReviewedFlag = false;
+  const keptBackstageLines: string[] = [];
+  if (rawBackstageVault) {
+    for (const rawLine of rawBackstageVault.split(/\r?\n/)) {
+      const trimmed = rawLine.trim();
+      if (tryParseLegislativeLine(trimmed)) {
+        continue;
+      }
+      if (VAULT_KEEP_REVIEWED_RE.test(trimmed)) {
+        vaultKeepFlag = true;
+        vaultReviewedFlag = true;
+        continue;
+      }
+      if (VAULT_KEEP_RE.test(trimmed)) {
+        vaultKeepFlag = true;
+        continue;
+      }
+      keptBackstageLines.push(rawLine);
+    }
+  }
+  const cleanedBackstageVault = keptBackstageLines.join("\n").trim();
+  const vaultOp: VaultOp | undefined =
+    vaultKeepFlag && cleanedBackstageVault.length < 40
+      ? "keep"
+      : cleanedBackstageVault
+        ? "replace"
+        : undefined;
+  const backstageVault = vaultOp === "keep" ? "" : cleanedBackstageVault;
 
   // Parse lightweight metadata from pitchBlock (optional volume title / tidal phase / isolation axis)
   let directorPitch = "";
@@ -2758,6 +3031,7 @@ export function parseBrainProseOutput(
     /^(?:[-*•]\s*)?(?:\*\*)?(?:世界重力|规则重力|成长与规则重力|规则与成长重力|现实与成长重力|现实重力|阻力底线)(?:\*\*)?\s*[:：]\s*(.*)$/;
 
   for (const rawLine of pitchBlock.split(/\r?\n/)) {
+    if (tryParseLegislativeLine(rawLine)) continue;
     const line = rawLine.replace(/^\s*(?:[-•]\s*|\*(?!\*)\s*)/, "").trim();
     if (!line) continue;
     const newVolM = line.match(/^(?:\*\*)?(?:新卷|新卷名|开启新卷|跨卷)(?:\*\*)?\s*[:：]\s*(.+)$/);
@@ -3160,6 +3434,12 @@ export function parseBrainProseOutput(
     director_pitch: (directorPitch || onstageDirection.slice(0, 120)).slice(0, 400),
     onstage_direction: onstageDirection,
     backstage_vault: backstageVault,
+    ...(vaultOp ? { vault_op: vaultOp } : {}),
+    ...(vaultOp === "keep" && vaultReviewedFlag ? { vault_reviewed: true } : {}),
+    ...(parsedClockUpdates.length > 0 ? { clock_updates: parsedClockUpdates } : {}),
+    ...(parsedRelationNotes.length > 0 ? { relation_notes: parsedRelationNotes } : {}),
+    ...(parsedArchivedFacts.length > 0 ? { archived_facts: parsedArchivedFacts } : {}),
+    ...(parsedFactCorrections.length > 0 ? { fact_corrections: parsedFactCorrections } : {}),
     brain_notes: fullNotes,
     isolation_axis: isolationAxis || "spatial",
     pacing_note: (pacingNote || onstageDirection).slice(0, 400),
@@ -3241,6 +3521,17 @@ export function validateBrainCommitPayload(
   const sparkCount = Array.isArray(payload.sparks) ? payload.sparks.length : 0;
   const hasExistingVault = existingVaultLen > 0;
 
+  const isExplicitVaultKeep = payload.vault_op === "keep";
+
+  // V5.3.1 Vault `{ op: "keep" }` guard: only allowed on Tick when an established vault already exists
+  if (isExplicitVaultKeep && (opts.isInit || !hasExistingVault)) {
+    return {
+      ok: false,
+      errorKind: "parse_failed",
+      reason: "开卷或尚无旧底牌时不可使用 [沿用]，须完整建立后台底牌",
+    };
+  }
+
   // Opening init must deliver usable stage output AND at least a vault or spark (never accept an empty board)
   if (opts.isInit && (!hasOnstage || (!hasBackstage && sparkCount === 0))) {
     return {
@@ -3254,7 +3545,7 @@ export function validateBrainCommitPayload(
 
   // If Brain emitted a backstage section (or we already have an established vault) but failed to reach
   // ===【当期台前风向与引子】===, the output was cut off mid-stream — refuse to overwrite the vault!
-  if (!hasOnstage && (hasBackstage || hasExistingVault)) {
+  if (!hasOnstage && (hasBackstage || isExplicitVaultKeep || hasExistingVault)) {
     return {
       ok: false,
       errorKind: "truncated_output",
@@ -3262,14 +3553,13 @@ export function validateBrainCommitPayload(
     };
   }
 
-  // Guard against extreme vault collapse where an established 5-zone vault (>=400 chars)
-  // shrinks into a tiny broken stub (<80 chars), regardless of whether Brain also emitted sparks.
-  // (To be re-evaluated in V5.3.1 if the strategic skeleton structure changes.)
-  if (!opts.isInit && existingVaultLen >= 400 && hasBackstage && newVaultLen < 80) {
+  // Guard against extreme vault collapse where an established vault (>=400 chars)
+  // shrinks into a tiny broken stub (<80 chars) on replace (explicit `vault_op: "keep"` bypasses safely).
+  if (!opts.isInit && !isExplicitVaultKeep && existingVaultLen >= 400 && hasBackstage && newVaultLen < 80) {
     return {
       ok: false,
       errorKind: "truncated_output",
-      reason: "大脑新底牌异常严重缩水（不足五区最小骨架），疑似中途残缺，已拒绝覆盖上一版完整底牌",
+      reason: "大脑新底牌异常严重缩水（不足最小骨架），疑似中途残缺，已拒绝覆盖上一版完整底牌",
     };
   }
   return { ok: true };
@@ -3473,10 +3763,71 @@ export function validateAndSanitizeSyncResult(
     normalizedStageMode === "replan_now" ||
     normalizedStageMode === "replan_urgent";
 
+  // V5.3.1 optional clock_ticks sanitization (gracefully drop malformed items; clamp delta to 1..2)
+  const sanitizedClockTicks: NonNullable<SyncCheckResult["clock_ticks"]> = [];
+  if (Array.isArray(obj.clock_ticks)) {
+    for (const item of obj.clock_ticks) {
+      if (!item || typeof item !== "object") continue;
+      const rec = item as Record<string, unknown>;
+      const id = typeof rec.id === "string" ? rec.id.trim() : "";
+      const rawDelta =
+        typeof rec.delta === "number" && Number.isFinite(rec.delta)
+          ? Math.round(rec.delta)
+          : typeof rec.delta === "string" && /^\d+$/.test(rec.delta.trim())
+            ? Number(rec.delta.trim())
+            : 0;
+      if (!id || rawDelta <= 0) continue;
+      const reason =
+        typeof rec.reason === "string" && rec.reason.trim()
+          ? rec.reason.trim().slice(0, 100)
+          : undefined;
+      sanitizedClockTicks.push({
+        id,
+        delta: Math.max(1, Math.min(2, rawDelta)),
+        ...(reason ? { reason } : {}),
+      });
+    }
+  }
+
+  // V5.3.1 optional multi-floor catch-up recovered_facts sanitization
+  const sanitizedRecoveredFacts: NonNullable<SyncCheckResult["recovered_facts"]> = [];
+  if (Array.isArray(obj.recovered_facts)) {
+    for (const item of obj.recovered_facts) {
+      if (!item || typeof item !== "object") continue;
+      const rec = item as Record<string, unknown>;
+      const fact = typeof rec.fact === "string" ? rec.fact.trim() : "";
+      const rawFloor =
+        typeof rec.floor === "number" && Number.isFinite(rec.floor)
+          ? Math.round(rec.floor)
+          : typeof rec.floor === "string" && /^F?(\d+)$/i.test(rec.floor.trim())
+            ? Number(rec.floor.trim().replace(/^F/i, ""))
+            : -1;
+      if (!fact || rawFloor < 0) continue;
+      const involved = sanitizeStringList(rec.involved ?? rec.involvedEntities, 6, 32);
+      const holders = sanitizeStringList(rec.holders, 6, 32);
+      const evidence =
+        typeof rec.evidence === "string" && rec.evidence.trim()
+          ? rec.evidence.trim().slice(0, 120)
+          : undefined;
+      sanitizedRecoveredFacts.push({
+        floor: rawFloor,
+        fact: fact.slice(0, 200),
+        epistemic_type: sanitizeEpistemicType(rec.epistemic_type ?? rec.epistemicType, "fact"),
+        certainty: sanitizeFactCertainty(rec.certainty, "confirmed"),
+        ...(involved.length > 0 ? { involved } : {}),
+        ...(holders.length > 0 ? { holders } : {}),
+        ...(evidence ? { evidence } : {}),
+      });
+    }
+  }
+
   // Auxiliary fields (intensity/d0_pressure) may degrade gracefully, while core business
-  // validity must be backed by a real fact, standalone routing mode, actionable wake signal, or valid spark IDs.
+  // validity must be backed by a real fact, recovered catch-up facts, standalone routing mode,
+  // actionable wake signal, or valid spark/clock actions.
   const hasBusinessContent =
     (typeof obj.fact_line === "string" && obj.fact_line.trim().length > 0) ||
+    sanitizedRecoveredFacts.length > 0 ||
+    sanitizedClockTicks.length > 0 ||
     hasStandaloneStageMode ||
     hasActionableWakeBrain ||
     hasEffectiveActionId;
@@ -3500,9 +3851,46 @@ export function validateAndSanitizeSyncResult(
     ...(sanitizedArrays.echoed_seed_ids ? { echoed_seed_ids: sanitizedArrays.echoed_seed_ids } : {}),
     ...(sanitizedArrays.anchored_seed_ids ? { anchored_seed_ids: sanitizedArrays.anchored_seed_ids } : {}),
     ...(sanitizedArrays.d0_pick_ids ? { d0_pick_ids: sanitizedArrays.d0_pick_ids } : {}),
+    ...(sanitizedClockTicks.length > 0 ? { clock_ticks: sanitizedClockTicks } : { clock_ticks: undefined }),
+    ...(sanitizedRecoveredFacts.length > 0 ? { recovered_facts: sanitizedRecoveredFacts } : {}),
     fact_line: typeof obj.fact_line === "string" ? obj.fact_line : "",
     intensity: normalizedIntensity,
   };
+  if (sanitizedClockTicks.length === 0) {
+    delete sanitized.clock_ticks;
+  }
+  if (sanitizedRecoveredFacts.length === 0) {
+    delete sanitized.recovered_facts;
+  }
+  if (obj.fact_epistemic !== undefined && obj.fact_epistemic !== null && String(obj.fact_epistemic).trim()) {
+    sanitized.fact_epistemic = sanitizeEpistemicType(obj.fact_epistemic, "fact");
+  } else {
+    delete sanitized.fact_epistemic;
+  }
+  if (obj.fact_certainty !== undefined && obj.fact_certainty !== null && String(obj.fact_certainty).trim()) {
+    sanitized.fact_certainty = sanitizeFactCertainty(obj.fact_certainty, "confirmed");
+  } else {
+    delete sanitized.fact_certainty;
+  }
+  const cleanFactInvolved = sanitizeStringList(obj.fact_involved, 6, 32);
+  if (cleanFactInvolved.length > 0) {
+    sanitized.fact_involved = cleanFactInvolved;
+  } else {
+    delete sanitized.fact_involved;
+  }
+  const cleanFactHolders = sanitizeStringList(obj.fact_holders, 6, 32);
+  if (cleanFactHolders.length > 0) {
+    sanitized.fact_holders = cleanFactHolders;
+  } else {
+    delete sanitized.fact_holders;
+  }
+  const cleanFactEvidence = sanitizeOptionalString(obj.fact_evidence);
+  if (cleanFactEvidence) {
+    sanitized.fact_evidence = cleanFactEvidence.slice(0, 120);
+  } else {
+    delete sanitized.fact_evidence;
+  }
+
   if (normalizedStageMode) {
     sanitized.next_stage_mode = normalizedStageMode;
   } else {

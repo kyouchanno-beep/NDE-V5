@@ -87,6 +87,13 @@ import {
   selectBestLoadedStateCandidate,
   SLOT_CAPS,
 } from "./state";
+import {
+  computeBranchSig,
+  recordSessionDelete,
+  recordSessionSwipe,
+  recordSessionUserTurn,
+  recordStrongAvoidance,
+} from "./ledger";
 import type {
   ApiProfile,
   ApiSettings,
@@ -2667,7 +2674,14 @@ export class NdeV5Orchestrator {
       JSON.stringify(this.state.macro)
     ) as NdeV5State["macro"];
 
+    const prevPitchForAvoidance = this.state.macro.directorPitch || "";
     this.state = recordRejectedDraft(this.state, reason, floor);
+    this.state.sessionMeta = recordStrongAvoidance(
+      this.state.sessionMeta,
+      floor,
+      reason,
+      prevPitchForAvoidance
+    );
     const recordedDrafts = JSON.parse(
       JSON.stringify(this.state.macro.rejectedDrafts || [])
     ) as NdeV5State["macro"]["rejectedDrafts"];
@@ -2741,6 +2755,7 @@ export class NdeV5Orchestrator {
     let hCtx: Awaited<ReturnType<typeof this.harvestCurrentContext>>;
     let latest: NonNullable<HarvestedContext["latestAssistantTurn"]>;
     let sig = "";
+    let normProse = "";
     let normProseLen = 0;
     let baseFloor = 0;
     let baseAssistantSnap: AssistantTurnTimelineSnapshot | null = null;
@@ -2781,7 +2796,7 @@ export class NdeV5Orchestrator {
       if (!hCtx.latestAssistantTurn) return false;
       latest = hCtx.latestAssistantTurn;
 
-      const normProse = normalizeProseForTimelineGuard(latest.proseExcerpt);
+      normProse = normalizeProseForTimelineGuard(latest.proseExcerpt);
       normProseLen =
         typeof latest.cleanProseLength === "number" ? latest.cleanProseLength : normProse.length;
       const proseHash = hashSimple(normProse);
@@ -2996,6 +3011,12 @@ export class NdeV5Orchestrator {
 
     if (syncCommitted && syncValidation.value) {
       const syncObj = syncValidation.value;
+      const branchSig = computeBranchSig({
+        chatBindingKey: hCtx.chatBindingKey,
+        floor: latest.floor,
+        swipeId: latest.swipeId,
+        proseAnchor: normProse,
+      });
       const applied = applySyncResult(
         this.state,
         syncObj,
@@ -3006,6 +3027,7 @@ export class NdeV5Orchestrator {
           d0PressureMode: this.getEffectiveD0PressureMode().mode,
           d0RespectClimaxBlank: this.apiSettings.d0RespectClimaxBlank,
           d0MaxPlotSparks: this.apiSettings.d0MaxPlotSparks,
+          branchSig,
         }
       );
       this.lastSyncedSignature = sig;
@@ -3848,6 +3870,17 @@ export class NdeV5Orchestrator {
         }
         const isSameFloorGen =
           genStr === "swipe" || genStr === "regenerate" || genStr === "continue";
+        if (!isSameFloorGen && probe.latestUserText.trim()) {
+          const userTurnMeta = recordSessionUserTurn(
+            this.state.sessionMeta,
+            Math.max(0, probe.lastFloor),
+            probe.latestUserText
+          );
+          this.state.sessionMeta = userTurnMeta.sessionMeta;
+          if (userTurnMeta.triggeredAnchor) {
+            this.persistState();
+          }
+        }
         const targetFloor = isSameFloorGen
           ? probe.latestAssistant
             ? probe.latestAssistant.floor
@@ -3935,6 +3968,8 @@ export class NdeV5Orchestrator {
         typeof targetMsg?.swipe_id === "number"
           ? targetMsg.swipe_id
           : probe.latestAssistant?.swipeId ?? 0;
+      const prevSwipeFact =
+        (this.state.micro.recentFacts || []).find((f) => f.floor === targetFloor)?.fact || "";
       const rb = rollbackToFloor(this.state, targetFloor, swipeId, targetFloor);
       if (rb.rolledBack) {
         this.state = rb.state;
@@ -3944,6 +3979,16 @@ export class NdeV5Orchestrator {
           this.lastFailedSyncSnap = null;
         }
         this.lastSyncedProseByFloor.delete(targetFloor);
+      }
+      // Session-Scoped swipe feedback (1-2 swipes ignored as noise; >= 3 swipes on same floor creates medium avoidance anchor)
+      const swipeRes = recordSessionSwipe(
+        this.state.sessionMeta,
+        targetFloor,
+        swipeId,
+        prevSwipeFact
+      );
+      this.state.sessionMeta = swipeRes.sessionMeta;
+      if (rb.rolledBack || swipeRes.triggeredAnchor) {
         this.persistState();
       }
       if (aborted) {
@@ -3958,6 +4003,11 @@ export class NdeV5Orchestrator {
       this.ensureActiveChatSynced();
       const probe = this.probeLiveChatTimeline();
       if (this.disposed) return;
+      const deletedFacts = (this.state.micro.recentFacts || [])
+        .filter((f) => f.floor > probe.lastFloor)
+        .slice(-2)
+        .map((f) => f.fact)
+        .join(" / ");
       const asst = probe.latestAssistant;
       const rb = rollbackToFloor(
         this.state,
@@ -3975,8 +4025,14 @@ export class NdeV5Orchestrator {
         for (const f of Array.from(this.lastSyncedProseByFloor.keys())) {
           if (f > probe.lastFloor) this.lastSyncedProseByFloor.delete(f);
         }
-        this.persistState();
       }
+      // Session-Scoped delete marker (paired with subsequent substantive user rewrite >= 12 chars)
+      this.state.sessionMeta = recordSessionDelete(
+        this.state.sessionMeta,
+        Math.max(0, probe.lastFloor),
+        deletedFacts
+      );
+      this.persistState();
       if (aborted) {
         this.statusBanner = "🛡️ 检测到删楼，已自动中止旧分支后台运行";
       }
