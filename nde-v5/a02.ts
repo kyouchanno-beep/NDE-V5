@@ -99,6 +99,7 @@ export function sanitizeHardLedgers(raw: unknown): HardLedgerRecord[] {
       ...(typeof r.backstageVerdict === "string" && r.backstageVerdict.trim()
         ? { backstageVerdict: r.backstageVerdict.trim().slice(0, 240) }
         : {}),
+      ...(r.onstageMuted === true ? { onstageMuted: true } : {}),
       status,
       createdFloor:
         typeof r.createdFloor === "number" && Number.isFinite(r.createdFloor)
@@ -243,6 +244,7 @@ export function mergeBrainHardLedgers(
             ? sanitizeList(u.invalidation_triggers, 4, 100)
             : prev.invalidationTriggers,
           onstageBoundary: nextBoundary,
+          onstageMuted: false,
           status: "active",
           lastUpdatedFloor: floor,
           staleBoxes: 0,
@@ -339,6 +341,8 @@ export function applySyncA02Updates(
         ? (upd.outcome as A02VerdictOutcome)
         : "unchanged";
 
+    const hasRawBoundaryStr =
+      typeof upd.onstage_boundary === "string" && upd.onstage_boundary.trim().length > 0;
     let nextStatus: HardLedgerStatus = prev.status;
     if (
       typeof upd.status === "string" &&
@@ -349,7 +353,7 @@ export function applySyncA02Updates(
       nextStatus = "invalidated";
     } else if (outcome === "breakthrough" || outcome === "creative_bypass") {
       // If Sync didn't provide an ongoing next-turn boundary for a breakthrough/bypass, resolve it cleanly
-      nextStatus = upd.onstage_boundary && upd.onstage_boundary.trim() ? "active" : "resolved";
+      nextStatus = hasRawBoundaryStr ? "active" : "resolved";
     }
 
     const nextChips = [...prev.chipsAndLeverage];
@@ -370,10 +374,9 @@ export function applySyncA02Updates(
       }
     }
 
-    const scrubbedBoundary =
-      typeof upd.onstage_boundary === "string" && upd.onstage_boundary.trim()
-        ? sanitizeA02OnstageBoundary(upd.onstage_boundary)
-        : "";
+    const scrubbedBoundary = hasRawBoundaryStr
+      ? sanitizeA02OnstageBoundary(upd.onstage_boundary)
+      : "";
     // Weak-model / spoiler-leak safety: if the incoming boundary was scrubbed empty because it
     // leaked backstage secrets, fall back to the previous safe boundary rather than injecting a leak.
     const nextBoundary = scrubbedBoundary || prev.onstageBoundary;
@@ -389,6 +392,7 @@ export function applySyncA02Updates(
       chipsAndLeverage: nextChips,
       redLines: nextRedLines,
       onstageBoundary: nextBoundary,
+      onstageMuted: false,
       ...(verdictText ? { backstageVerdict: verdictText } : {}),
       lastUpdatedFloor: floor,
       staleBoxes: 0,
@@ -397,6 +401,108 @@ export function applySyncA02Updates(
   }
 
   return { ledgers: enforceHardLedgerCaps(list), appliedIds, ignoredIds };
+}
+
+const GENERIC_PARTY_STOPWORDS = new Set<string>([
+  "玩家",
+  "主角",
+  "用户",
+  "双方",
+  "各方",
+  "众人",
+  "自己",
+  "对方",
+  "我方",
+  "敌方",
+  "他人",
+  "player",
+  "user",
+]);
+
+function extractConcretePartyTokens(ledger: HardLedgerRecord): string[] {
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const rawParty of ledger.parties || []) {
+    const clean = String(rawParty || "")
+      .replace(/[（(][^（）()]*[）)]/g, "")
+      .trim();
+    if (!clean) continue;
+    const pieces = clean.split(/[、,，/＆&\s]+/).filter(Boolean);
+    for (const p of pieces) {
+      const norm = p.toLowerCase();
+      if (p.length < 2 || GENERIC_PARTY_STOPWORDS.has(norm) || seen.has(norm)) continue;
+      seen.add(norm);
+      out.push(p);
+    }
+  }
+  return out;
+}
+
+/**
+ * Separates backstage continuity (`status === "active"`) from onstage camera applicability (`onstageMuted`):
+ * - When the scene shifts or the player explicitly withdraws/disengages without touching an active ledger's
+ *   concrete participants, pause @D0 injection (`onstageMuted = true`) while keeping the backstage ledger intact.
+ * - When the player later re-encounters a muted ledger's participant (or Sync updates that ledger), automatically
+ *   resume `@D0` injection (`onstageMuted = false`).
+ */
+export function reconcileA02StagePresence(
+  existing: HardLedgerRecord[] | undefined,
+  ctx: {
+    sceneShifted?: boolean;
+    playerStance?: "investing" | "observing" | "withdrawing" | "uninvolved";
+    updatedIds?: string[];
+    recentText?: string;
+    factInvolved?: string[];
+    floorNow?: number;
+  }
+): HardLedgerRecord[] {
+  if (!Array.isArray(existing) || existing.length === 0) return [];
+  const updatedSet = new Set((ctx.updatedIds || []).map((id) => id.toLowerCase()));
+  const haystack = [String(ctx.recentText || ""), ...(ctx.factInvolved || [])]
+    .join(" ")
+    .toLowerCase();
+  const isLeavingScene = Boolean(ctx.sceneShifted) || ctx.playerStance === "withdrawing";
+  const floor =
+    typeof ctx.floorNow === "number" && Number.isFinite(ctx.floorNow)
+      ? Math.max(0, Math.round(ctx.floorNow))
+      : undefined;
+
+  const unmute = (ledger: HardLedgerRecord): HardLedgerRecord => ({
+    ...ledger,
+    onstageMuted: false,
+    ...(floor !== undefined ? { lastUpdatedFloor: Math.max(ledger.lastUpdatedFloor, floor) } : {}),
+  });
+
+  return existing.map((ledger) => {
+    if (!ledger || ledger.status !== "active") return ledger;
+    if (updatedSet.has(ledger.id.toLowerCase())) {
+      return ledger.onstageMuted ? unmute(ledger) : ledger;
+    }
+
+    const partyTokens = extractConcretePartyTokens(ledger);
+    const partyVisibleNow =
+      partyTokens.length > 0 &&
+      partyTokens.some((tok) => haystack.includes(tok.toLowerCase()));
+
+    if (isLeavingScene) {
+      // Scene shifted or player withdrew: mute unless this ledger's participant is clearly in the new scene
+      if (!partyVisibleNow) {
+        return ledger.onstageMuted ? ledger : { ...ledger, onstageMuted: true };
+      }
+      return ledger.onstageMuted ? unmute(ledger) : ledger;
+    }
+
+    if (ctx.playerStance === "uninvolved" && !partyVisibleNow) {
+      return ledger.onstageMuted ? ledger : { ...ledger, onstageMuted: true };
+    }
+
+    // Re-encounter auto-resume: if a previously muted active ledger's party re-enters the camera, unmute cleanly
+    if (ledger.onstageMuted && partyVisibleNow) {
+      return unmute(ledger);
+    }
+
+    return ledger;
+  });
 }
 
 /**
@@ -425,6 +531,8 @@ export function formatA02SyncBrief(ledgers: HardLedgerRecord[] | null | undefine
 
 /**
  * Formats Tier B camera-visible, zero-spoiler behavioral boundaries for @D0 (0 bytes if none active).
+ * SECURITY: NEVER prepends backstage `ledger.title` (which may name hidden culprits/secrets),
+ * and skips active ledgers currently marked `onstageMuted` (offstage camera).
  */
 export function formatA02D0Boundaries(
   ledgers: HardLedgerRecord[] | null | undefined,
@@ -434,9 +542,10 @@ export function formatA02D0Boundaries(
   if (active.length === 0) return [];
   const out: string[] = [];
   for (const l of active) {
+    if (l.onstageMuted) continue;
     const clean = sanitizeA02OnstageBoundary(l.onstageBoundary);
     if (!clean) continue;
-    out.push(`${l.title}：${clean}`);
+    out.push(clean);
     if (out.length >= maxLines) break;
   }
   return out;

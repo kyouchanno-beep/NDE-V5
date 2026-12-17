@@ -113,6 +113,9 @@ export function sanitizeDirectedState(raw: unknown): DirectedSequenceState | nul
       typeof obj.deferCount === "number" && Number.isFinite(obj.deferCount)
         ? Math.max(0, Math.round(obj.deferCount))
         : 0,
+    ...(typeof obj.lastDeferFloor === "number" && Number.isFinite(obj.lastDeferFloor)
+      ? { lastDeferFloor: Math.max(0, Math.round(obj.lastDeferFloor)) }
+      : {}),
     ...(typeof obj.lastTransitionFloor === "number" && Number.isFinite(obj.lastTransitionFloor)
       ? { lastTransitionFloor: Math.max(0, Math.round(obj.lastTransitionFloor)) }
       : {}),
@@ -411,6 +414,7 @@ export function resumeDirectedSequence(
       currentBeatIndex: targetIdx,
       status: "active",
       deferCount: 0,
+      lastDeferFloor: undefined,
       lastUpdatedFloor: Math.max(0, Math.round(floorNow)),
       statusReason: undefined,
     },
@@ -469,6 +473,7 @@ export function editDirectedRemainingBeats(
       currentBeatIndex: nextIdx,
       status: nextStatus,
       deferCount: 0,
+      lastDeferFloor: undefined,
       lastUpdatedFloor: Math.max(0, Math.round(floorNow)),
     },
   };
@@ -608,6 +613,8 @@ export function applyDirectedSyncStep(
         directed: {
           ...prev,
           beats,
+          deferCount: 0,
+          lastDeferFloor: undefined,
           lastUpdatedFloor: floor,
         },
       },
@@ -616,6 +623,20 @@ export function applyDirectedSyncStep(
   }
 
   if (action === "mild_detour") {
+    // Idempotency guard: Continue / repeated Sync on the same floor must NEVER double-count detour turns
+    if (prev.lastDeferFloor === floor) {
+      return {
+        funnel: {
+          ...funnel,
+          directed: {
+            ...prev,
+            beats,
+            lastUpdatedFloor: floor,
+          },
+        },
+        transition: "idempotent_same_floor_defer",
+      };
+    }
     const nextDefer = (prev.deferCount || 0) + 1;
     if (nextDefer > MAX_DIRECTED_DEFER_TURNS) {
       return {
@@ -634,6 +655,7 @@ export function applyDirectedSyncStep(
           ...prev,
           beats,
           deferCount: nextDefer,
+          lastDeferFloor: floor,
           lastUpdatedFloor: floor,
         },
       },
@@ -660,6 +682,7 @@ export function applyDirectedSyncStep(
             currentBeatIndex: curIdx,
             status: "completed",
             deferCount: 0,
+            lastDeferFloor: undefined,
             lastUpdatedFloor: floor,
             lastTransitionFloor: floor,
             statusReason: note || "全部节拍已自然落地，回归自由生态",
@@ -684,6 +707,7 @@ export function applyDirectedSyncStep(
           currentBeatIndex: nextIdx,
           status: "active",
           deferCount: 0,
+          lastDeferFloor: undefined,
           lastUpdatedFloor: floor,
           lastTransitionFloor: floor,
         },
@@ -718,6 +742,7 @@ export function applyDirectedSyncStep(
             currentBeatIndex: beats.length - 1,
             status: "completed",
             deferCount: 0,
+            lastDeferFloor: undefined,
             lastUpdatedFloor: floor,
             lastTransitionFloor: floor,
             statusReason: note || "玩家提前跨越并收束全部节拍，回归自由生态",
@@ -767,6 +792,7 @@ export function applyDirectedSyncStep(
           currentBeatIndex: targetIdx,
           status: "active",
           deferCount: 0,
+          lastDeferFloor: undefined,
           lastUpdatedFloor: floor,
           lastTransitionFloor: floor,
         },
@@ -780,12 +806,15 @@ export function applyDirectedSyncStep(
 
 /**
  * Formats compact Sync context ONLY when a Directed sequence is active (0 bytes otherwise).
+ * Completed / skipped beats are compressed to single-line goals without repeating old onstage cues;
+ * active / pending beats omit redundant cue suffixes when cue equals goal.
  */
 export function formatDirectedSyncBrief(funnel: NarrativeFunnelState | null | undefined): string {
   const active = getActiveDirectedBeat(funnel);
   if (!active) return "";
   const { sequence, beat } = active;
   const beatLines = sequence.beats.map((b, idx) => {
+    const isDone = b.status === "completed" || b.status === "skipped_satisfied";
     const tag =
       b.status === "completed"
         ? "已完成"
@@ -794,7 +823,14 @@ export function formatDirectedSyncBrief(funnel: NarrativeFunnelState | null | un
           : idx === sequence.currentBeatIndex
             ? "当前拍"
             : "待演";
-    return `  ${idx + 1}. [${tag}] ${b.goal}（台前切口：${b.onstageCue}）`;
+    if (isDone) {
+      return `  ${idx + 1}. [${tag}] ${b.goal}`;
+    }
+    const cueSuffix =
+      b.onstageCue && b.onstageCue.trim() && b.onstageCue.trim() !== b.goal.trim()
+        ? `（台前切口：${b.onstageCue}）`
+        : "";
+    return `  ${idx + 1}. [${tag}] ${b.goal}${cueSuffix}`;
   });
   return [
     `【玩家已确认的圆桌授权序列（Directed · 仅作轻轨道，玩家最新行为绝对优先）】`,

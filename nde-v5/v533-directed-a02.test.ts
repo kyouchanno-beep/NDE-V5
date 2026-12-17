@@ -6,9 +6,9 @@ import {
   mergeBrainHardLedgers,
   sanitizeA02OnstageBoundary,
 } from "./a02";
-import { parseDirectedDraftFromWritersRoom } from "./directed";
+import { formatDirectedSyncBrief, parseDirectedDraftFromWritersRoom } from "./directed";
 import { compileAdvisoryCompass } from "./firewall";
-import { parseBrainProseOutput } from "./llm";
+import { parseBrainProseOutput, validateAndSanitizeSyncResult } from "./llm";
 import { buildBrainTickPrompt, buildSyncPrompt, buildWritersRoomPrompt } from "./prompts";
 import {
   abortDirectedState,
@@ -901,3 +901,347 @@ test("CF-6 (Offstage World Evolution Without Hijacking): Abandoned event evolves
   const wrPrompt = buildWritersRoomPrompt(makeCtx(), st, "帮我把下一段拆成三拍推进");
   assert.ok(wrPrompt.systemPrompt.includes("[DIRECTED_SEQ]"));
 });
+
+// =============================================================================
+// V5.3.3 Hardening Regressions (P1-1..P1-4 & P2-1..P2-2)
+// =============================================================================
+
+test("P1-1 (Zero Backstage Title Leak): @D0 never leaks A02 ledger.title or Directed sequence.title", () => {
+  let st = initState();
+  st.macro.hardLedgers = mergeBrainHardLedgers(
+    [],
+    [
+      {
+        id: "HL_CULPRIT",
+        op: "upsert",
+        title: "掌柜就是灭门案真凶",
+        parties: ["掌柜", "玩家"],
+        red_lines: ["不得暴露旧案"],
+        chips_and_leverage: ["地窖密信"],
+        onstage_boundary: "掌柜只肯隔着柜台验货，手始终压在账簿上。",
+      },
+    ],
+    10
+  );
+  st = adoptDirectedDraftState(
+    st,
+    {
+      id: "DRAFT_SECRET_TITLE",
+      title: "揭穿真凶并救出人质",
+      beats: [
+        { goal: "借买茶观察柜台后的暗格位置", onstageCue: "茶盏轻敲桌面，顺势打量柜台后方" },
+        { goal: "引掌柜离柜后查验地窖钥匙", onstageCue: "借口查看后院货箱引开注意力" },
+      ],
+    },
+    10
+  );
+
+  const d0 = compileAdvisoryCompass(st);
+  assert.ok(d0.d0Text.includes("掌柜只肯隔着柜台验货"), "camera-visible A02 boundary must still reach @D0");
+  assert.ok(d0.d0Text.includes("茶盏轻敲桌面"), "Directed beat onstage cue must still reach @D0");
+  assert.ok(!d0.d0Text.includes("掌柜就是灭门案真凶"), "A02 backstage title MUST NOT leak into @D0");
+  assert.ok(!d0.d0Text.includes("揭穿真凶并救出人质"), "Directed sequence title MUST NOT leak into @D0");
+});
+
+test("P1-2 (Offstage A02 Muting & Re-Encounter Auto-Resume): Scene shift pauses @D0 cross-talk while preserving backstage continuity", () => {
+  let st = initState();
+  st.macro.hardLedgers = mergeBrainHardLedgers(
+    [],
+    [
+      {
+        id: "HL_TEASHOP",
+        op: "upsert",
+        title: "茶庄旧账试探",
+        parties: ["茶庄掌柜", "玩家"],
+        red_lines: ["绝不离开柜台半步"],
+        chips_and_leverage: ["半页旧银票"],
+        onstage_boundary: "茶庄掌柜只肯隔着柜台验货，神情客气却滴水不漏。",
+      },
+    ],
+    10
+  );
+
+  // Initially onstage at floor 10
+  const d0AtShop = compileAdvisoryCompass(st);
+  assert.ok(d0AtShop.d0Text.includes("茶庄掌柜只肯隔着柜台验货"));
+
+  // Floor 11: Player leaves tea shop to go home with sister (scene_shifted + withdrawing)
+  st = applySyncResult(
+    st,
+    makeBaseSync({
+      scene_shifted: true,
+      player_stance: "withdrawing",
+      fact_line: "玩家转身离开茶庄，回到自家院中与妹妹商议家事。",
+      fact_involved: ["妹妹"],
+    }),
+    11,
+    0,
+    4
+  ).state;
+
+  // Backstage continuity preserved, but onstage muted!
+  assert.equal(st.macro.hardLedgers?.[0].status, "active", "backstage ledger must stay active, NOT deleted");
+  assert.equal(st.macro.hardLedgers?.[0].onstageMuted, true, "offstage ledger must be muted from @D0");
+  const d0AtHome1 = compileAdvisoryCompass(st);
+  assert.ok(!d0AtHome1.d0Text.includes("茶庄掌柜只肯隔着柜台验货"), "tea-shop boundary must NOT cross-talk into home scene");
+
+  // Floor 12: Still at home investigating silver cup with sister
+  st = applySyncResult(
+    st,
+    makeBaseSync({
+      scene_shifted: false,
+      fact_line: "妹妹翻出银杯旧账本，两人对照着查核日期。",
+      fact_involved: ["妹妹"],
+    }),
+    12,
+    0,
+    4
+  ).state;
+  const d0AtHome2 = compileAdvisoryCompass(st);
+  assert.ok(!d0AtHome2.d0Text.includes("茶庄掌柜只肯隔着柜台验货"), "muted ledger must remain quiet while player stays away");
+
+  // Floor 14: Player walks back into tea shop (even with scene_shifted: true!) and meets 茶庄掌柜
+  st = applySyncResult(
+    st,
+    makeBaseSync({
+      scene_shifted: true,
+      fact_line: "玩家带着银杯重返茶庄，茶庄掌柜正站在柜台后拭茶盏。",
+      fact_involved: ["茶庄掌柜"],
+    }),
+    14,
+    0,
+    4
+  ).state;
+
+  assert.equal(st.macro.hardLedgers?.[0].onstageMuted, false, "re-encountering party must automatically unmute ledger");
+  const d0BackAtShop = compileAdvisoryCompass(st);
+  assert.ok(d0BackAtShop.d0Text.includes("茶庄掌柜只肯隔着柜台验货"), "boundary must cleanly resume upon re-encounter");
+});
+
+test("P1-3 (Directed Manual Actions Checkpoint Sync): Adopting/editing/pausing Directed survives Swipe/Re-roll of next floor", () => {
+  let st = initState();
+  st.micro.lastSyncedFloor = 9;
+  st = saveFloorCheckpoint(st, 9, 2); // anchor floor 9 on swipe branch #2
+
+  // Player adopts Directed draft at floor 9 WITHOUT manually calling saveFloorCheckpoint
+  st = adoptDirectedDraftState(
+    st,
+    {
+      id: "DRAFT_SILVER_CUP",
+      title: "失窃的银杯",
+      beats: [
+        { goal: "在茶楼核对银杯刻痕", onstageCue: "翻看杯底印记" },
+        { goal: "追踪当铺掌柜问清来路", onstageCue: "出示拓印试探当铺" },
+        { goal: "在城门截住私运马车", onstageCue: "借官道盘查拦车" },
+      ],
+    },
+    9
+  );
+
+  // Floor 10 generates & completes Beat 1
+  st = applySyncResult(
+    st,
+    makeBaseSync({ directed_step: { action: "completed", reason: "核对完毕" } }),
+    10,
+    0,
+    4
+  ).state;
+  st = saveFloorCheckpoint(st, 10, 0);
+  assert.equal(st.macro.funnel?.directed?.currentBeatIndex, 1);
+
+  // Player swipes / re-rolls floor 10 -> rolls back to anchor floor 9 (swipeId 2)
+  const rb = rollbackToFloor(st, 9, 2, 9);
+  assert.equal(rb.rolledBack, true);
+  assert.equal(rb.state.macro.funnel?.mode, "directed", "adopted Directed sequence MUST survive floor 10 re-roll!");
+  assert.equal(rb.state.macro.funnel?.directed?.title, "失窃的银杯");
+  assert.equal(rb.state.macro.funnel?.directed?.currentBeatIndex, 0, "rolled back cleanly to Beat 1");
+
+  // Also verify edit / pause / resume / abort persist to anchor floor checkpoint cleanly
+  let st2 = editDirectedBeatsState(
+    rb.state,
+    [
+      { goal: "改去钱庄查汇票", onstageCue: "借兑银试探钱庄账房" },
+      { goal: "夜间拦下信使", onstageCue: "在长巷口截住马蹄声" },
+    ],
+    9,
+    "钱庄追查"
+  );
+  st2 = applySyncResult(st2, makeBaseSync({ directed_step: { action: "in_progress" } }), 10, 0, 4).state;
+  st2 = saveFloorCheckpoint(st2, 10, 0);
+  const rbEdit = rollbackToFloor(st2, 9, 2, 9);
+  assert.equal(rbEdit.state.macro.funnel?.directed?.title, "钱庄追查", "edited Directed sequence must survive re-roll");
+
+  let st3 = pauseDirectedState(rbEdit.state, 9);
+  st3 = applySyncResult(st3, makeBaseSync(), 10, 0, 4).state;
+  st3 = saveFloorCheckpoint(st3, 10, 0);
+  const rbPause = rollbackToFloor(st3, 9, 2, 9);
+  assert.equal(rbPause.state.macro.funnel?.directed?.status, "paused", "paused state must survive re-roll");
+});
+
+test("P1-4 (Weak-Model Malformed Sync Fields): Non-string a02_updates / directed_step / player_stance degrade cleanly without throwing", () => {
+  // 1) Through validateAndSanitizeSyncResult
+  const rawMalformed = {
+    consumed_spark_ids: [],
+    intensity: "friction",
+    fact_line: "双方完成一轮暗中试探。",
+    scene_shifted: false,
+    player_stance: ["withdrawing"],
+    directed_step: "completed",
+    a02_updates: [
+      {
+        id: "HL_WEAK",
+        outcome: "gray_success",
+        backstage_verdict: ["bad", "array"],
+        onstage_boundary: [],
+        chips_note: 12345,
+        redline_note: { nested: true },
+      },
+      "garbage_entry",
+      { id: 999, outcome: "breakthrough" },
+    ],
+  };
+
+  const validated = validateAndSanitizeSyncResult(rawMalformed);
+  assert.equal(validated.ok, true, "malformed sparse fields must degrade cleanly instead of rejecting Sync");
+  assert.equal(validated.value?.player_stance, undefined);
+  assert.equal(validated.value?.directed_step, undefined);
+  assert.equal(validated.value?.a02_updates?.length, 1);
+  assert.equal(validated.value?.a02_updates?.[0].id, "HL_WEAK");
+  assert.equal(validated.value?.a02_updates?.[0].outcome, "gray_success");
+  assert.equal(validated.value?.a02_updates?.[0].onstage_boundary, undefined);
+
+  // 2) Direct call to applySyncA02Updates & applySyncResult with raw unvalidated malformed fields must NOT throw
+  let st = initState();
+  st.macro.hardLedgers = mergeBrainHardLedgers(
+    [],
+    [
+      {
+        id: "HL_WEAK",
+        op: "upsert",
+        title: "弱模型兜底测试",
+        parties: ["掌柜", "玩家"],
+        red_lines: ["绝不松口"],
+        chips_and_leverage: ["旧玉佩"],
+        onstage_boundary: "掌柜垂眼拨弄算盘，不接茬。",
+      },
+    ],
+    10
+  );
+
+  const directA02 = applySyncA02Updates(
+    st.macro.hardLedgers,
+    [
+      {
+        id: "HL_WEAK",
+        outcome: "breakthrough",
+        backstage_verdict: "",
+        onstage_boundary: [] as unknown as string,
+        chips_note: 42 as unknown as string,
+      },
+    ],
+    11
+  );
+  assert.equal(directA02.appliedIds.length, 1);
+  assert.equal(directA02.ledgers[0].status, "resolved");
+
+  // Full applySyncResult with unvalidated malformed fields must settle fact_line cleanly
+  const syncRes = applySyncResult(
+    st,
+    makeBaseSync({
+      fact_line: "玩家拿到关键凭据，账本正常落账。",
+      a02_updates: [
+        {
+          id: "HL_WEAK",
+          outcome: "gray_success",
+          backstage_verdict: "灰度推进",
+          onstage_boundary: { bad: 1 } as unknown as string,
+        },
+      ],
+    }),
+    11,
+    0,
+    4
+  );
+  assert.ok(
+    syncRes.state.micro.recentFacts.some((f) => f.fact.includes("玩家拿到关键凭据")),
+    "fact_line settlement must succeed even when a02_updates contains malformed values"
+  );
+  assert.equal(
+    syncRes.state.macro.hardLedgers?.[0].onstageBoundary,
+    "掌柜垂眼拨弄算盘，不接茬。",
+    "previous safe boundary must be preserved when malformed onstage_boundary is ignored"
+  );
+});
+
+test("P2-1 (Directed mild_detour Idempotency & Reset): Same-floor Continue does not double-count, and in_progress resets deferCount", () => {
+  let st = initState();
+  st = adoptDirectedDraftState(
+    st,
+    {
+      id: "DRAFT_DETOUR",
+      title: "夜探书房",
+      beats: [
+        { goal: "支开守院家丁", onstageCue: "借声东击西引开院门灯笼" },
+        { goal: "查验书架暗格", onstageCue: "顺手拂过最底层旧卷轴" },
+      ],
+    },
+    10
+  );
+
+  // Same floor 11 runs mild_detour 3 times (e.g. Continue re-runs) -> must stay deferCount = 1, active!
+  for (let i = 0; i < 3; i++) {
+    st = applySyncResult(st, makeBaseSync({ directed_step: { action: "mild_detour" } }), 11, 0, 4).state;
+  }
+  assert.equal(st.macro.funnel?.directed?.status, "active", "same-floor Continue re-runs must NOT auto-pause");
+  assert.equal(st.macro.funnel?.directed?.deferCount, 1, "same-floor mild_detour must deduplicate to 1");
+
+  // Floor 12 returns on track (`in_progress`) -> resets deferCount back to 0!
+  st = applySyncResult(st, makeBaseSync({ directed_step: { action: "in_progress" } }), 12, 0, 4).state;
+  assert.equal(st.macro.funnel?.directed?.deferCount, 0, "in_progress must reset accumulated deferCount");
+
+  // Floor 13 & 14 mild_detour -> deferCount goes 1 -> 2 (still active, not prematurely paused)
+  st = applySyncResult(st, makeBaseSync({ directed_step: { action: "mild_detour" } }), 13, 0, 4).state;
+  assert.equal(st.macro.funnel?.directed?.deferCount, 1);
+  st = applySyncResult(st, makeBaseSync({ directed_step: { action: "mild_detour" } }), 14, 0, 4).state;
+  assert.equal(st.macro.funnel?.directed?.deferCount, 2);
+  assert.equal(st.macro.funnel?.directed?.status, "active");
+
+  // 3rd consecutive distinct floor (floor 15) -> silently pauses
+  st = applySyncResult(st, makeBaseSync({ directed_step: { action: "mild_detour" } }), 15, 0, 4).state;
+  assert.equal(st.macro.funnel?.directed?.status, "paused");
+});
+
+test("P2-2 (Compact Directed Sync Brief): Completed/skipped beats omit old onstage cues and identical cues are not duplicated", () => {
+  let st = initState();
+  st = adoptDirectedDraftState(
+    st,
+    {
+      id: "DRAFT_4BEATS",
+      title: "港城暗线追踪",
+      beats: [
+        { goal: "在码头茶棚打听货船班次", onstageCue: "借续茶顺口问起夜班驳船" },
+        { goal: "查验仓库封条真伪", onstageCue: "借煤油灯光比对封条印泥" },
+        { goal: "截留转运密匣", onstageCue: "截留转运密匣" },
+        { goal: "带着证物约见督察", onstageCue: "在旧钟楼下递出封存账册" },
+      ],
+    },
+    10
+  );
+  // Jump straight from Beat 1 to Beat 3 (Beat 1 completed, Beat 2 skipped_satisfied)
+  st = applySyncResult(
+    st,
+    makeBaseSync({ directed_step: { action: "jumped_to", next_beat: 3 } }),
+    11,
+    0,
+    4
+  ).state;
+
+  const brief = formatDirectedSyncBrief(st.macro.funnel);
+  assert.ok(brief.includes("[已完成] 在码头茶棚打听货船班次"));
+  assert.ok(!brief.includes("借续茶顺口问起夜班驳船"), "completed beat must omit old onstageCue");
+  assert.ok(!brief.includes("借煤油灯光比对封条印泥"), "skipped beat must omit old onstageCue");
+  assert.ok(brief.includes("[当前拍] 截留转运密匣"), "active beat goal preserved");
+  assert.ok(!brief.includes("截留转运密匣（台前切口：截留转运密匣）"), "redundant identical cue must not duplicate goal");
+  assert.ok(brief.includes("在旧钟楼下递出封存账册"), "pending beat distinct cue preserved");
+});
+

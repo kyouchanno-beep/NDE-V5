@@ -333,6 +333,8 @@ export interface DirectedSequenceState {
   deferCount: number;
   /** Last floor where Sync already transitioned a beat (prevents double-advancing on Continue). */
   lastTransitionFloor?: number;
+  /** Last floor where Sync counted a mild_detour (prevents same-floor Continue multi-counting). */
+  lastDeferFloor?: number;
   /** Lightweight reason displayed on the panel status strip when paused/completed/aborted. */
   statusReason?: string;
   /** Writers' Room message ID that originated this sequence. */
@@ -368,6 +370,8 @@ export interface HardLedgerRecord {
   onstageBoundary: string;
   /** Backstage-only adjudication rationale (0-byte across @D0 firewall). */
   backstageVerdict?: string;
+  /** True when backstage ledger remains active, but current scene/camera has left its participants (pauses @D0 injection until re-encounter). */
+  onstageMuted?: boolean;
   status: HardLedgerStatus;
   createdFloor: number;
   lastUpdatedFloor: number;

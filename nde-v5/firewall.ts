@@ -516,11 +516,19 @@ export function compileAdvisoryCompass(
     ...selectedSparks.map((s) => s.id),
     ...(stagedTraceId ? [stagedTraceId] : []),
   ];
-  // V5.3.3 A02 Tier B zero-spoiler behavioral boundaries (0 bytes when no active ledgers; max 1 line alongside Directed)
+  // V5.3.3 A02 Tier B zero-spoiler behavioral boundaries (0 bytes when no active ledgers; max 1 line alongside Directed).
+  // When the scene has shifted (`staleOnstageDirection`), pause un-re-engaged ledgers from before the drift floor
+  // while keeping them intact in backstage state.
+  const driftFloor = state.micro.topologyDriftFloor ?? -1;
+  const stageEligibleLedgers = state.micro.staleOnstageDirection
+    ? (state.macro.hardLedgers || []).filter(
+        (l) => !l.onstageMuted && l.lastUpdatedFloor >= driftFloor
+      )
+    : state.macro.hardLedgers;
   const a02Boundaries =
     isClimaxBlank || isManualKeepBlank
       ? []
-      : formatA02D0Boundaries(state.macro.hardLedgers, effectiveDirectedActive ? 1 : 2)
+      : formatA02D0Boundaries(stageEligibleLedgers, effectiveDirectedActive ? 1 : 2)
           .map((line) => stripNegativeSpoilerBans(line))
           .filter(Boolean);
 
@@ -624,7 +632,7 @@ export function compileAdvisoryCompass(
   if (effectiveDirectedActive && activeDirected) {
     const seq = activeDirected.sequence;
     const beat = activeDirected.beat;
-    const beatTitle = `🎬【玩家已确认当前节拍 · 「${seq.title}」第 ${beat.index + 1}/${seq.beats.length} 拍】`;
+    const beatTitle = `🎬【玩家已确认当前节拍 · 第 ${beat.index + 1}/${seq.beats.length} 拍】`;
     const beatRow = `  · ${cleanDirectedCue || cleanDirectedGoal}${
       cleanDirectedGoal && cleanDirectedCue && cleanDirectedGoal !== cleanDirectedCue
         ? `（本拍落点：${cleanDirectedGoal}）`

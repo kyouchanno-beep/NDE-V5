@@ -69,6 +69,7 @@ import {
 import {
   applySyncA02Updates,
   mergeBrainHardLedgers,
+  reconcileA02StagePresence,
   sanitizeHardLedgers,
 } from "./a02";
 import type { DirectedSequenceDraft } from "./types";
@@ -1406,10 +1407,28 @@ export function applySyncResult(
     );
   }
 
-  // V5.3.3 L0 Sparse A02 Two-Column Adjudication (0-cost no-op when no active hard ledgers exist)
+  // V5.3.3 L0 Sparse A02 Two-Column Adjudication + Onstage Camera Presence Reconciliation
+  let appliedA02Ids: string[] = [];
   if (Array.isArray(sync.a02_updates) && sync.a02_updates.length > 0) {
     const a02Res = applySyncA02Updates(next.macro.hardLedgers, sync.a02_updates, floor);
     next.macro.hardLedgers = a02Res.ledgers;
+    appliedA02Ids = a02Res.appliedIds;
+  }
+  if (Array.isArray(next.macro.hardLedgers) && next.macro.hardLedgers.length > 0) {
+    next.macro.hardLedgers = reconcileA02StagePresence(next.macro.hardLedgers, {
+      sceneShifted: sync.scene_shifted === true,
+      playerStance: sanitizePlayerStance(sync.player_stance),
+      updatedIds: appliedA02Ids,
+      recentText: [
+        typeof sync.fact_line === "string" ? sync.fact_line : "",
+        typeof sync.improv_seed === "string" ? sync.improv_seed : "",
+        typeof sync.brief_for_brain === "string" ? sync.brief_for_brain : "",
+      ]
+        .filter(Boolean)
+        .join(" "),
+      factInvolved: sanitizeStringList(sync.fact_involved, 6, 32),
+      floorNow: floor,
+    });
   }
 
   return { state: next, retiredColdIds, trimmedPickIds };
@@ -3233,6 +3252,25 @@ export function buildDiagnosticReportMarkdown(params: {
 
 // === V5.3.3 Pure Directed Sequence State Controls (Timeline-Scoped) ===
 
+/**
+ * Refreshes ONLY the anchor floor's checkpoint (preserving its latest active swipeId and leaving
+ * all earlier floor checkpoints untouched) so player-confirmed Directed changes (adopt / pause /
+ * resume / edit / abort) survive subsequent Swipe/Re-roll of the next floor.
+ */
+function refreshAnchorFloorCheckpoint(state: NdeV5State, floorNow: number): NdeV5State {
+  const floor = Math.max(0, Math.round(floorNow));
+  const cps = Array.isArray(state.checkpoints) ? state.checkpoints : [];
+  let swipeId = 0;
+  let latestSavedAt = -1;
+  for (const c of cps) {
+    if (c.floor === floor && (c.savedAt || 0) >= latestSavedAt) {
+      latestSavedAt = c.savedAt || 0;
+      swipeId = typeof c.swipeId === "number" ? c.swipeId : 0;
+    }
+  }
+  return saveFloorCheckpoint(state, floor, swipeId);
+}
+
 export function adoptDirectedDraftState(
   state: NdeV5State,
   draft: DirectedSequenceDraft,
@@ -3255,7 +3293,7 @@ export function adoptDirectedDraftState(
       msg.directedDraft.adoptedSequenceId = next.macro.funnel.directed?.id;
     }
   }
-  return next;
+  return refreshAnchorFloorCheckpoint(next, floorNow);
 }
 
 export function pauseDirectedState(
@@ -3265,7 +3303,7 @@ export function pauseDirectedState(
 ): NdeV5State {
   const next = clonePlain(state);
   next.macro.funnel = pauseDirectedSequence(next.macro.funnel, floorNow, reason);
-  return next;
+  return refreshAnchorFloorCheckpoint(next, floorNow);
 }
 
 export function resumeDirectedState(
@@ -3275,7 +3313,7 @@ export function resumeDirectedState(
 ): NdeV5State {
   const next = clonePlain(state);
   next.macro.funnel = resumeDirectedSequence(next.macro.funnel, floorNow, beatIndex);
-  return next;
+  return refreshAnchorFloorCheckpoint(next, floorNow);
 }
 
 export function editDirectedBeatsState(
@@ -3286,7 +3324,7 @@ export function editDirectedBeatsState(
 ): NdeV5State {
   const next = clonePlain(state);
   next.macro.funnel = editDirectedRemainingBeats(next.macro.funnel, remainingBeats, floorNow, newTitle);
-  return next;
+  return refreshAnchorFloorCheckpoint(next, floorNow);
 }
 
 export function abortDirectedState(
@@ -3296,7 +3334,7 @@ export function abortDirectedState(
 ): NdeV5State {
   const next = clonePlain(state);
   next.macro.funnel = abortDirectedSequence(next.macro.funnel, floorNow, reason);
-  return next;
+  return refreshAnchorFloorCheckpoint(next, floorNow);
 }
 
 export { sanitizeHardLedgers };

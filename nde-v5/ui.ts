@@ -6672,6 +6672,7 @@ export class NdeV5PanelUI {
               <div class="nde5-row" style="gap:6px;min-width:0;flex-wrap:wrap;">
                 <span style="font-weight:500;">${esc(hl.title)}</span>
                 <span class="nde5-tag-inline">${esc(hardLedgerStatusLabel[hl.status] || hl.status)}</span>
+                ${hl.status === "active" && hl.onstageMuted ? `<span class="nde5-tag-inline">台前暂隐</span>` : ""}
                 <span class="nde5-muted" style="font-size:11px;">${esc(hl.id)}</span>
               </div>
             </div>

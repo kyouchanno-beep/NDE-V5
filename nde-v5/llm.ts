@@ -4178,6 +4178,89 @@ export function validateAndSanitizeSyncResult(
     }
   }
 
+  // V5.3.3 weak-model hardening: sanitize sparse player_stance / directed_step / a02_updates
+  // so non-string drift (e.g. "onstage_boundary": [], numbers, objects) degrades cleanly without crashing settlement.
+  const VALID_STANCES = new Set(["investing", "observing", "withdrawing", "uninvolved"]);
+  const rawStance = typeof obj.player_stance === "string" ? obj.player_stance.trim().toLowerCase() : "";
+  if (VALID_STANCES.has(rawStance)) {
+    sanitized.player_stance = rawStance as SyncCheckResult["player_stance"];
+  } else {
+    delete sanitized.player_stance;
+  }
+
+  const VALID_DIRECTED_ACTIONS = new Set([
+    "in_progress",
+    "completed",
+    "jumped_to",
+    "mild_detour",
+    "off_track",
+  ]);
+  if (obj.directed_step && typeof obj.directed_step === "object" && !Array.isArray(obj.directed_step)) {
+    const ds = obj.directed_step as Record<string, unknown>;
+    const rawAct = typeof ds.action === "string" ? ds.action.trim().toLowerCase() : "";
+    if (VALID_DIRECTED_ACTIONS.has(rawAct)) {
+      const cleanStep: NonNullable<SyncCheckResult["directed_step"]> = {
+        action: rawAct as NonNullable<SyncCheckResult["directed_step"]>["action"],
+      };
+      if (typeof ds.next_beat === "number" && Number.isFinite(ds.next_beat)) {
+        cleanStep.next_beat = Math.round(ds.next_beat);
+      }
+      const cleanReason = sanitizeOptionalString(ds.reason);
+      if (cleanReason) cleanStep.reason = cleanReason.slice(0, 140);
+      sanitized.directed_step = cleanStep;
+    } else {
+      delete sanitized.directed_step;
+    }
+  } else {
+    delete sanitized.directed_step;
+  }
+
+  const VALID_A02_OUTCOMES_SYNC = new Set([
+    "unchanged",
+    "blocked",
+    "gray_success",
+    "breakthrough",
+    "creative_bypass",
+    "invalidated",
+    "npc_pivot",
+  ]);
+  const VALID_A02_STATUSES_SYNC = new Set(["active", "dormant", "resolved", "invalidated"]);
+  if (Array.isArray(obj.a02_updates)) {
+    const cleanA02: NonNullable<SyncCheckResult["a02_updates"]> = [];
+    for (const item of obj.a02_updates) {
+      if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+      const rec = item as Record<string, unknown>;
+      const id = sanitizeOptionalString(rec.id);
+      if (!id) continue;
+      const rawOut = typeof rec.outcome === "string" ? rec.outcome.trim().toLowerCase() : "";
+      const rawStatus = typeof rec.status === "string" ? rec.status.trim().toLowerCase() : "";
+      const cleanVerdict = sanitizeOptionalString(rec.backstage_verdict);
+      const cleanBoundary = sanitizeOptionalString(rec.onstage_boundary);
+      const cleanChip = sanitizeOptionalString(rec.chips_note);
+      const cleanRedline = sanitizeOptionalString(rec.redline_note);
+      cleanA02.push({
+        id: id.slice(0, 48),
+        outcome: (VALID_A02_OUTCOMES_SYNC.has(rawOut)
+          ? rawOut
+          : "unchanged") as NonNullable<SyncCheckResult["a02_updates"]>[number]["outcome"],
+        ...(VALID_A02_STATUSES_SYNC.has(rawStatus)
+          ? { status: rawStatus as NonNullable<SyncCheckResult["a02_updates"]>[number]["status"] }
+          : {}),
+        backstage_verdict: (cleanVerdict || "").slice(0, 240),
+        ...(cleanBoundary ? { onstage_boundary: cleanBoundary.slice(0, 240) } : {}),
+        ...(cleanChip ? { chips_note: cleanChip.slice(0, 100) } : {}),
+        ...(cleanRedline ? { redline_note: cleanRedline.slice(0, 100) } : {}),
+      });
+    }
+    if (cleanA02.length > 0) {
+      sanitized.a02_updates = cleanA02;
+    } else {
+      delete sanitized.a02_updates;
+    }
+  } else {
+    delete sanitized.a02_updates;
+  }
+
   return { ok: true, value: sanitized };
 }
 
