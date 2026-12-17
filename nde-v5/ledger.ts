@@ -120,9 +120,67 @@ export function computeBranchSig(input: {
   return `${bindingPart}_${floorPart}${swipePart}${prosePart}`;
 }
 
-export function mintLedgerFactId(prefix: "EV" | "DM" | "RC", floor: number, seedText: string): string {
+/**
+ * Computes a Continue-safe idempotency key for A03 Situation Clocks.
+ * Anchored strictly to (chatBindingKey, floor, swipeId) so in-place prose extensions via
+ * SillyTavern Continue NEVER double-tick clocks, while Swipes, Deleted+Rewritten floors
+ * (via rollbackToFloor pruning), and chat forks still tick independently.
+ */
+export function computeClockTickKey(
+  chatBindingKey: string | undefined,
+  floor: number,
+  swipeId = 0
+): string {
+  const bindingPart = hashFnv1a(String(chatBindingKey || "chat")).slice(0, 6);
   const safeFloor = Math.max(0, Math.round(Number.isFinite(floor) ? floor : 0));
-  return `${prefix}_F${safeFloor}_${hashFnv1a(`${safeFloor}:${seedText}`).slice(0, 6)}`;
+  const safeSwipe = Math.max(0, Math.round(Number.isFinite(swipeId) ? swipeId : 0));
+  return `${bindingPart}:F${safeFloor}:S${safeSwipe}`;
+}
+
+/**
+ * Prunes any clock idempotency lock entries whose floor exceeds `maxValidFloor`
+ * (used during Timeline-Scoped rollback so deleted/rewritten floors start clean).
+ */
+export function pruneClockTickedKeysAboveFloor(
+  clockTickedKeys: Record<string, string[]> | undefined,
+  maxValidFloor: number
+): Record<string, string[]> {
+  const out: Record<string, string[]> = {};
+  if (!clockTickedKeys || typeof clockTickedKeys !== "object") return out;
+  for (const [k, v] of Object.entries(clockTickedKeys)) {
+    if (!Array.isArray(v)) continue;
+    const newFmt = k.match(/:F(\d+):S\d+/);
+    const legacyFmt = !newFmt ? k.match(/^(\d+):/) : null;
+    const keyFloor = newFmt ? Number(newFmt[1]) : legacyFmt ? Number(legacyFmt[1]) : NaN;
+    if (Number.isFinite(keyFloor) && keyFloor > maxValidFloor) continue;
+    out[k] = v.filter((x) => typeof x === "string");
+  }
+  return out;
+}
+
+function normalizeHoldersSignature(holders: string[] | undefined): string {
+  if (!Array.isArray(holders) || holders.length === 0) return "";
+  return Array.from(new Set(holders.map((h) => h.trim().toLowerCase()).filter(Boolean)))
+    .sort()
+    .join(",");
+}
+
+export function mintLedgerFactId(
+  prefix: "EV" | "DM" | "RC",
+  floor: number,
+  seedText: string,
+  identity?: {
+    epistemicType?: EpistemicType;
+    branchSig?: string;
+    holders?: string[];
+  }
+): string {
+  const safeFloor = Math.max(0, Math.round(Number.isFinite(floor) ? floor : 0));
+  const ep = identity?.epistemicType || "fact";
+  const br = String(identity?.branchSig || "").trim();
+  const holdersSig = ep === "fact" ? "" : normalizeHoldersSignature(identity?.holders);
+  const hashInput = `${safeFloor}|${ep}|${br}|${holdersSig}|${seedText}`;
+  return `${prefix}_F${safeFloor}_${hashFnv1a(hashInput).slice(0, 6)}`;
 }
 
 export function sanitizeLedgerFactRecord(
@@ -142,10 +200,6 @@ export function sanitizeLedgerFactRecord(
 
   const rawFloor = typeof obj.floor === "number" && Number.isFinite(obj.floor) ? Math.max(0, Math.round(obj.floor)) : Math.max(0, Math.round(fallbackFloor));
   const cleanFact = factText.slice(0, 220);
-  const id =
-    typeof obj.id === "string" && obj.id.trim()
-      ? obj.id.trim().slice(0, 48)
-      : mintLedgerFactId(prefix, rawFloor, cleanFact);
   const epistemicType = sanitizeEpistemicType(
     obj.epistemicType ?? obj.epistemic_type,
     "fact"
@@ -170,6 +224,14 @@ export function sanitizeLedgerFactRecord(
     typeof obj.branchSig === "string" && obj.branchSig.trim()
       ? obj.branchSig.trim().slice(0, 48)
       : undefined;
+  const id =
+    typeof obj.id === "string" && obj.id.trim()
+      ? obj.id.trim().slice(0, 48)
+      : mintLedgerFactId(prefix, rawFloor, cleanFact, {
+          epistemicType,
+          branchSig,
+          holders,
+        });
   const source: LedgerFactRecord["source"] =
     obj.source === "sync" ||
     obj.source === "catchup" ||
@@ -205,8 +267,33 @@ export function sanitizeLedgerFactRecord(
 }
 
 /**
+ * Checks whether two ledger records are epistemically and branch-wise compatible for in-place dedupe.
+ * P1-1 Guard:
+ * - NEVER merge records with different `epistemicType` (e.g. a character's `belief` vs objective `fact`).
+ * - NEVER merge records from different non-empty branches (`branchSig`).
+ * - For non-objective records (`belief` / `hypothesis` / `plan`), NEVER merge distinct holder sets
+ *   so separate characters' private beliefs or plans stay cleanly isolated.
+ */
+function areLedgerRecordsMergeCompatible(
+  a: LedgerFactRecord,
+  b: LedgerFactRecord
+): boolean {
+  const epA = a.epistemicType || "fact";
+  const epB = b.epistemicType || "fact";
+  if (epA !== epB) return false;
+  if (a.branchSig && b.branchSig && a.branchSig !== b.branchSig) return false;
+  if (epA !== "fact") {
+    const hA = normalizeHoldersSignature(a.holders);
+    const hB = normalizeHoldersSignature(b.holders);
+    if (hA && hB && hA !== hB) return false;
+  }
+  return true;
+}
+
+/**
  * Inserts or updates a fact in `recentFacts` (or catch-up facts).
- * Never uses fuzzy text similarity that could conflate opposite-polarity facts ("尚未交出钥匙" vs "已经交出钥匙").
+ * Never uses fuzzy text similarity that could conflate opposite-polarity facts ("尚未交出钥匙" vs "已经交出钥匙"),
+ * and never merges records across different epistemic types, branches, or distinct subjective holders.
  */
 export function upsertLedgerFact(
   list: LedgerFactRecord[],
@@ -233,10 +320,11 @@ export function upsertLedgerFact(
     }
   }
 
-  // Exact same floor + exact normalized fact text -> update metadata in place instead of duplicating
+  // Exact same floor + epistemically/branch/holder compatible + exact ID or exact normalized text
   const dupIdx = next.findIndex(
     (f) =>
       f.floor === sanitized.floor &&
+      areLedgerRecordsMergeCompatible(f, sanitized) &&
       (f.id === sanitized.id ||
         (normIncoming.length > 0 && stripPunctForExactDedupe(f.fact) === normIncoming))
   );
@@ -247,7 +335,23 @@ export function upsertLedgerFact(
       id: next[dupIdx].id || sanitized.id,
     };
   } else {
-    next.push(sanitized);
+    const idCollision = next.some((f) => f.id === sanitized.id);
+    const finalItem = idCollision
+      ? {
+          ...sanitized,
+          id: mintLedgerFactId(
+            sanitized.source === "catchup" ? "RC" : "EV",
+            sanitized.floor,
+            `${sanitized.fact}#${next.length}`,
+            {
+              epistemicType: sanitized.epistemicType,
+              branchSig: sanitized.branchSig,
+              holders: sanitized.holders,
+            }
+          ),
+        }
+      : sanitized;
+    next.push(finalItem);
     next.sort((a, b) => a.floor - b.floor);
   }
 
@@ -259,7 +363,8 @@ export function upsertLedgerFact(
 
 /**
  * Lossless append-only Dormant Facts Vault (Narrative Freedom Principle: never silently evicted by FIFO cap).
- * Deduplicates strictly on exact normalized text + epistemicType so opposite polarities & distinct beliefs never collide.
+ * Deduplicates strictly on epistemically/branch/holder-compatible exact matches so opposite polarities,
+ * subjective beliefs vs objective facts, and distinct epistemic holders NEVER collide or cross-merge.
  */
 export function appendDormantFacts(
   existing: LedgerFactRecord[] | undefined,
@@ -272,10 +377,9 @@ export function appendDormantFacts(
     const norm = stripPunctForExactDedupe(item.fact);
     const dupIdx = base.findIndex(
       (b) =>
-        (b.id && item.id && b.id === item.id) ||
-        (norm.length > 0 &&
-          stripPunctForExactDedupe(b.fact) === norm &&
-          (b.epistemicType || "fact") === (item.epistemicType || "fact"))
+        areLedgerRecordsMergeCompatible(b, item) &&
+        ((b.id && item.id && b.id === item.id) ||
+          (norm.length > 0 && stripPunctForExactDedupe(b.fact) === norm))
     );
     if (dupIdx >= 0) {
       const mergedEntities = sanitizeStringList(
@@ -302,7 +406,18 @@ export function appendDormantFacts(
         ...(mergedRelated.length > 0 ? { relatedIds: mergedRelated } : {}),
       };
     } else {
-      base.push(item);
+      const idCollision = base.some((b) => b.id && item.id && b.id === item.id);
+      const finalItem = idCollision
+        ? {
+            ...item,
+            id: mintLedgerFactId("DM", item.floor, `${item.fact}#${base.length}`, {
+              epistemicType: item.epistemicType,
+              branchSig: item.branchSig,
+              holders: item.holders,
+            }),
+          }
+        : item;
+      base.push(finalItem);
     }
   }
   return base;
@@ -786,7 +901,7 @@ export function migrateV531StateFields(state: NdeV5State): {
   try {
     const next: NdeV5State = JSON.parse(JSON.stringify(state));
 
-    if (next.schemaRevision !== V531_SCHEMA_REVISION) {
+    if ((next.schemaRevision || 0) < V531_SCHEMA_REVISION) {
       next.schemaRevision = V531_SCHEMA_REVISION;
       migrated = true;
     }

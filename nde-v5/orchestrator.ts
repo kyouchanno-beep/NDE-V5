@@ -3017,6 +3017,34 @@ export class NdeV5Orchestrator {
         swipeId: latest.swipeId,
         proseAnchor: normProse,
       });
+      let coveredMissedFloors: number[] = [];
+      let uncoveredMissedFloors: number[] = [];
+      const allowedCatchupFloors: Array<{ floor: number; swipeId: number; branchSig: string }> = [];
+      if (missedAssistantFloors.length > 0) {
+        const assistantTurns = (hCtx.recentTurns || []).filter((t) => t.role === "assistant");
+        const catchup = selectCatchupMissedFloors(
+          assistantTurns,
+          missedAssistantFloors,
+          latest.floor
+        );
+        coveredMissedFloors = catchup.coveredFloors;
+        uncoveredMissedFloors = catchup.uncoveredFloors;
+        const turnByFloor = new Map(assistantTurns.map((t) => [t.floor, t]));
+        for (const mf of catchup.coveredFloors) {
+          const turn = turnByFloor.get(mf);
+          if (!turn) continue;
+          allowedCatchupFloors.push({
+            floor: turn.floor,
+            swipeId: turn.swipeId,
+            branchSig: computeBranchSig({
+              chatBindingKey: hCtx.chatBindingKey,
+              floor: turn.floor,
+              swipeId: turn.swipeId,
+              proseAnchor: normalizeProseForTimelineGuard(turn.proseExcerpt),
+            }),
+          });
+        }
+      }
       const applied = applySyncResult(
         this.state,
         syncObj,
@@ -3028,6 +3056,7 @@ export class NdeV5Orchestrator {
           d0RespectClimaxBlank: this.apiSettings.d0RespectClimaxBlank,
           d0MaxPlotSparks: this.apiSettings.d0MaxPlotSparks,
           branchSig,
+          allowedCatchupFloors,
         }
       );
       this.lastSyncedSignature = sig;
@@ -3046,32 +3075,22 @@ export class NdeV5Orchestrator {
         const oldestKey = this.lastSyncedProseByFloor.keys().next().value;
         if (typeof oldestKey === "number") this.lastSyncedProseByFloor.delete(oldestKey);
       }
-      let coveredMissedFloors: number[] = [];
-      if (missedAssistantFloors.length > 0) {
-        const assistantTurns = (hCtx.recentTurns || []).filter((t) => t.role === "assistant");
-        const catchup = selectCatchupMissedFloors(
-          assistantTurns,
-          missedAssistantFloors,
-          latest.floor
-        );
-        coveredMissedFloors = catchup.coveredFloors;
-        if (catchup.coveredFloors.length > 0) {
-          applied.state.micro.missedSyncFloors = Array.from(
-            new Set([...(applied.state.micro.missedSyncFloors || []), ...catchup.coveredFloors])
-          )
-            .sort((a, b) => a - b)
-            .slice(-8);
-        }
-        if (catchup.uncoveredFloors.length > 0) {
-          applied.state.micro.unrecoveredMissedFloors = Array.from(
-            new Set([
-              ...(applied.state.micro.unrecoveredMissedFloors || []),
-              ...catchup.uncoveredFloors,
-            ])
-          )
-            .sort((a, b) => a - b)
-            .slice(-8);
-        }
+      if (coveredMissedFloors.length > 0) {
+        applied.state.micro.missedSyncFloors = Array.from(
+          new Set([...(applied.state.micro.missedSyncFloors || []), ...coveredMissedFloors])
+        )
+          .sort((a, b) => a - b)
+          .slice(-8);
+      }
+      if (uncoveredMissedFloors.length > 0) {
+        applied.state.micro.unrecoveredMissedFloors = Array.from(
+          new Set([
+            ...(applied.state.micro.unrecoveredMissedFloors || []),
+            ...uncoveredMissedFloors,
+          ])
+        )
+          .sort((a, b) => a - b)
+          .slice(-8);
       }
       this.state = saveFloorCheckpoint(applied.state, latest.floor, latest.swipeId);
       if (Array.isArray(this.state.d0AuditTrail) && this.state.d0AuditTrail.length > 0) {

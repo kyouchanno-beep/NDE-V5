@@ -28,11 +28,13 @@ import {
   appendDormantFacts,
   applyIdempotentClockTicks,
   computeBranchSig,
+  computeClockTickKey,
   createDefaultSessionMeta,
   formatLedgerFactLine,
   mergeBrainClocks,
   mergeBrainRelationNotes,
   migrateV531StateFields,
+  pruneClockTickedKeysAboveFloor,
   sanitizeEpistemicType,
   sanitizeFactCertainty,
   sanitizeStringList,
@@ -40,11 +42,24 @@ import {
   upsertLedgerFact,
 } from "./ledger";
 
+import {
+  V532_SCHEMA_REVISION,
+  advanceFunnelOnSync,
+  applyTracePayoffs,
+  createDefaultFunnelState,
+  filterEligibleSparksByPrerequisites,
+  formatFunnelBoardSummary,
+  isSparkPrerequisiteMet,
+  migrateV532StateFields,
+  reconcileFunnelOnBrainMerge,
+  sanitizeFunnelLayer,
+} from "./funnel";
+
 declare const __NDE_BUILD_VERSION__: string | undefined;
 const NDE_DISPLAY_VERSION =
   typeof __NDE_BUILD_VERSION__ === "string" && __NDE_BUILD_VERSION__.trim()
     ? __NDE_BUILD_VERSION__.trim()
-    : "5.3.1";
+    : "5.3.2";
 
 export const NARRATIVE_TONE_LABELS: Record<NarrativeToneId, string> = {
   auto: "跟随原卡",
@@ -416,6 +431,7 @@ export function createDefaultMacroBoard(): MacroBoard {
     consecutiveVaultKeeps: 0,
     dormantFacts: [],
     relationNotes: [],
+    funnel: createDefaultFunnelState(),
     latestBrainNotes: "",
     isolationAxis: "spatial",
     rejectedDrafts: [],
@@ -485,6 +501,8 @@ export function createDefaultMicroLedger(): MicroLedger {
     lastTurnCountedFloor: -1,
     clockTickedKeys: {},
     lastBranchSig: "",
+    pendingConvergePierce: false,
+    convergePierceReason: "",
   };
 }
 
@@ -526,7 +544,7 @@ export function normalizeVolumeTitle(raw: string): string {
 export function createDefaultState(chatBindingKey = ""): NdeV5State {
   return {
     version: "5.0",
-    schemaRevision: V531_SCHEMA_REVISION,
+    schemaRevision: V532_SCHEMA_REVISION,
     enabled: true,
     chatBindingKey,
     chatSessionId: deriveChatSessionId(chatBindingKey),
@@ -773,13 +791,18 @@ export function enforceSlotCaps(macro: MacroBoard): MacroBoard {
   const liveSeeds = next.seeds.filter((s) => s.stage !== "retired" && s.stage !== "anchored");
   next.seeds = liveSeeds.slice(0, SLOT_CAPS.MAX_ACTIVE_SEEDS);
 
-  // A03 Situation Clocks: keep up to MAX_ACTIVE_CLOCKS active (ticking/ready) clocks,
-  // while preserving dormant clocks cleanly alongside them (never silently delete dormant clocks).
-  const activeClocks = next.clocks
-    .filter((c) => c.status === "ticking" || c.status === "ready")
-    .slice(0, SLOT_CAPS.MAX_ACTIVE_CLOCKS);
+  // A03 Situation Clocks (P1-4): keep up to MAX_ACTIVE_CLOCKS active (ticking/ready) clocks,
+  // and automatically downgrade any overflow active clocks to `dormant` instead of silently deleting them
+  // so long-running threads can naturally wake back up later.
+  const allActiveClocks = next.clocks.filter(
+    (c) => c.status === "ticking" || c.status === "ready"
+  );
+  const keptActiveClocks = allActiveClocks.slice(0, SLOT_CAPS.MAX_ACTIVE_CLOCKS);
+  const overflowToDormant = allActiveClocks
+    .slice(SLOT_CAPS.MAX_ACTIVE_CLOCKS)
+    .map((c) => ({ ...c, status: "dormant" as const }));
   const dormantClocks = next.clocks.filter((c) => c.status === "dormant");
-  next.clocks = [...activeClocks, ...dormantClocks];
+  next.clocks = [...keptActiveClocks, ...dormantClocks, ...overflowToDormant];
 
   // Available sparks capped separately: up to 6 plot sparks + up to 1 portable trace card
   // so an extra plot spark can never silently evict the trace card.
@@ -825,6 +848,8 @@ export function applySyncResult(
     d0RespectClimaxBlank?: boolean;
     d0MaxPlotSparks?: 1 | 2 | 3;
     branchSig?: string;
+    /** P1-3: Strict allowlist of missed assistant floors actually inspected in this Sync call, with their own provenance. */
+    allowedCatchupFloors?: Array<{ floor: number; swipeId?: number; branchSig?: string }>;
   } = {}
 ): { state: NdeV5State; retiredColdIds: string[]; trimmedPickIds: string[] } {
   const next = clonePlain(state);
@@ -921,8 +946,8 @@ export function applySyncResult(
     }
   }
 
-  // 3. A03 Idempotent Situation Clocks (Write-Scope ACL + floor:swipe:branch lock)
-  const tickKey = `${floor}:${swipeId}:${effectiveBranchSig}`;
+  // 3. A03 Idempotent Situation Clocks (Write-Scope ACL + Continue-safe binding:floor:swipe lock)
+  const tickKey = computeClockTickKey(next.chatBindingKey, floor, swipeId);
   const clockOutcome = applyIdempotentClockTicks(
     Array.isArray(next.macro.clocks) ? next.macro.clocks : [],
     sync.clock_ticks,
@@ -951,18 +976,42 @@ export function applySyncResult(
   if (typeof sync.in_world_time === "string" && sync.in_world_time.trim()) {
     next.micro.inWorldTimeAnchor = sync.in_world_time.trim().slice(0, 80);
   }
-  // Multi-floor catch-up facts (strictly anchored to their source missed floor)
-  if (Array.isArray(sync.recovered_facts) && sync.recovered_facts.length > 0) {
+  // Multi-floor catch-up facts (P1-3: strictly validated against inspected missed assistant floors + bound to each source floor's own provenance)
+  const allowedCatchupMap = new Map<number, { floor: number; swipeId: number; branchSig: string }>();
+  if (Array.isArray(options.allowedCatchupFloors)) {
+    for (const meta of options.allowedCatchupFloors) {
+      if (
+        !meta ||
+        typeof meta.floor !== "number" ||
+        !Number.isFinite(meta.floor) ||
+        meta.floor < 0 ||
+        meta.floor >= floor
+      ) {
+        continue;
+      }
+      const fNum = Math.round(meta.floor);
+      const sNum =
+        typeof meta.swipeId === "number" && Number.isFinite(meta.swipeId) && meta.swipeId >= 0
+          ? Math.round(meta.swipeId)
+          : 0;
+      const bSig =
+        typeof meta.branchSig === "string" && meta.branchSig.trim()
+          ? meta.branchSig.trim().slice(0, 48)
+          : computeBranchSig({ chatBindingKey: next.chatBindingKey, floor: fNum, swipeId: sNum });
+      allowedCatchupMap.set(fNum, { floor: fNum, swipeId: sNum, branchSig: bSig });
+    }
+  }
+  if (Array.isArray(sync.recovered_facts) && sync.recovered_facts.length > 0 && allowedCatchupMap.size > 0) {
     for (const rf of sync.recovered_facts) {
       if (!rf || typeof rf.fact !== "string" || !rf.fact.trim()) continue;
-      const srcFloor =
-        typeof rf.floor === "number" && Number.isFinite(rf.floor) && rf.floor >= 0
-          ? Math.round(rf.floor)
-          : floor;
+      if (typeof rf.floor !== "number" || !Number.isFinite(rf.floor)) continue;
+      const srcMeta = allowedCatchupMap.get(Math.round(rf.floor));
+      if (!srcMeta) continue;
       next.micro.recentFacts = upsertLedgerFact(
         next.micro.recentFacts,
         {
-          floor: srcFloor,
+          floor: srcMeta.floor,
+          swipeId: srcMeta.swipeId,
           fact: rf.fact.trim(),
           epistemicType: sanitizeEpistemicType(rf.epistemic_type, "fact"),
           certainty: sanitizeFactCertainty(rf.certainty, "confirmed"),
@@ -971,7 +1020,7 @@ export function applySyncResult(
           ...(typeof rf.evidence === "string" && rf.evidence.trim()
             ? { evidence: rf.evidence.trim().slice(0, 120) }
             : {}),
-          branchSig: effectiveBranchSig,
+          branchSig: srcMeta.branchSig,
           source: "catchup",
         },
         { replaceSameFloorSync: false, maxItems: SLOT_CAPS.MAX_RECENT_FACTS }
@@ -1062,6 +1111,9 @@ export function applySyncResult(
       (sp) => sp.id === id && sp.status === "available" && !sp.blockedLeak
     );
     if (!candidate || validPickIds.includes(id)) continue;
+    if (!isSparkPrerequisiteMet(candidate, next.macro.sparks)) {
+      continue;
+    }
     if (candidate.sourceType === "trace") {
       if (
         (candidate.shownCount || 0) >= 2 ||
@@ -1088,8 +1140,8 @@ export function applySyncResult(
   }
   next.micro.lastTrimmedPickIds = trimmedPickIds;
 
-  const remainingPlotSparks = next.macro.sparks
-    .filter((sp) => sp.status === "available" && !sp.blockedLeak && sp.sourceType !== "trace")
+  const remainingPlotSparks = filterEligibleSparksByPrerequisites(next.macro.sparks)
+    .filter((sp) => sp.sourceType !== "trace")
     .sort(
       (a, b) =>
         (SPARK_URGENCY_WEIGHT[b.urgency] || 2) - (SPARK_URGENCY_WEIGHT[a.urgency] || 2) ||
@@ -1294,6 +1346,28 @@ export function applySyncResult(
     next.micro.nextNonEventAnchor = "";
     next.micro.nextDecelerateReason = "";
     next.micro.nextD0Reason = "新钉板方向待重编，暂缓旧切口";
+  }
+
+  // V5.3.2 Natural Convergence Funnel (Zero new routine Sync fields: reuses existing Sync outputs)
+  const funnelOutcome = advanceFunnelOnSync({
+    funnel: next.macro.funnel,
+    sparks: next.macro.sparks,
+    consumedIds: Array.from(consumedSet),
+    factLine: typeof sync.fact_line === "string" ? sync.fact_line : "",
+    factInvolved: sanitizeStringList(sync.fact_involved, 6, 32),
+    improvSeed: typeof sync.improv_seed === "string" ? sync.improv_seed : "",
+    sceneShifted: sync.scene_shifted === true,
+    nextStageMode: stageMode || rawMode || "play_picks",
+    floor,
+    isNewFloorAdvance,
+  });
+  next.macro.funnel = funnelOutcome.funnel;
+  if (funnelOutcome.convergePierceTriggered) {
+    next.micro.pendingConvergePierce = true;
+    next.micro.convergePierceReason = funnelOutcome.convergePierceReason;
+  } else if (funnelOutcome.softExitTriggered) {
+    next.micro.pendingConvergePierce = false;
+    next.micro.convergePierceReason = "";
   }
 
   return { state: next, retiredColdIds, trimmedPickIds };
@@ -1690,6 +1764,14 @@ export function mergeBrainPayload(
     }
   }
 
+  if (Array.isArray(payload.trace_payoffs) && payload.trace_payoffs.length > 0) {
+    next.macro.plantedTraces = applyTracePayoffs(
+      next.macro.plantedTraces,
+      payload.trace_payoffs,
+      floorNow
+    );
+  }
+
   const existingConsumed = next.macro.sparks.filter((s) => s.status === "consumed");
   const consumedLower = new Set(
     existingConsumed.map((s) => s.id.trim().toLowerCase()).filter(Boolean)
@@ -1698,6 +1780,8 @@ export function mergeBrainPayload(
 
   if (Array.isArray(payload.sparks)) {
     const freshSparks: SparkItem[] = [];
+    const indexToMintedId = new Map<number, string>();
+    const layerToMintedId = new Map<string, string>();
     for (let idx = 0; idx < payload.sparks.length; idx++) {
       const s = payload.sparks[idx];
       if (!s || typeof s.onstage_spark !== "string" || !s.onstage_spark.trim()) continue;
@@ -1713,6 +1797,38 @@ export function mergeBrainPayload(
         }
       }
       usedIds.add(id);
+      indexToMintedId.set(idx + 1, id);
+
+      const funnelLayer = sanitizeFunnelLayer(s.funnel_layer);
+      if (funnelLayer && !layerToMintedId.has(funnelLayer)) {
+        layerToMintedId.set(funnelLayer, id);
+      }
+      const resolvedRequires: string[] = [];
+      if (Array.isArray(s.requires_spark_ids)) {
+        for (const rawReq of s.requires_spark_ids) {
+          const tok = String(rawReq || "").trim();
+          if (!tok) continue;
+          const idxM = tok.match(/^#?(\d+)$/);
+          if (idxM) {
+            const mapped = indexToMintedId.get(Number(idxM[1]));
+            if (mapped && mapped !== id) resolvedRequires.push(mapped);
+            continue;
+          }
+          const layerTok = sanitizeFunnelLayer(tok);
+          if (layerTok) {
+            const mapped = layerToMintedId.get(layerTok);
+            if (mapped && mapped !== id) resolvedRequires.push(mapped);
+            continue;
+          }
+          if (tok !== id) resolvedRequires.push(tok);
+        }
+      }
+      const focusTag =
+        typeof s.focus_tag === "string" && s.focus_tag.trim()
+          ? s.focus_tag.trim().slice(0, 48)
+          : !s.is_safe_exit && funnelLayer && next.macro.funnel?.converged?.focus
+            ? next.macro.funnel.converged.focus.slice(0, 48)
+            : undefined;
 
       freshSparks.push({
         id,
@@ -1724,6 +1840,12 @@ export function mergeBrainPayload(
         ...(s.character_stance?.trim()
           ? { characterStance: s.character_stance.trim().slice(0, 800) }
           : {}),
+        ...(funnelLayer ? { funnelLayer } : {}),
+        ...(resolvedRequires.length > 0
+          ? { requiresSparkIds: Array.from(new Set(resolvedRequires)).slice(0, 4) }
+          : {}),
+        ...(focusTag ? { focusTag } : {}),
+        ...(s.is_safe_exit ? { isSafeExit: true } : {}),
         engagement: "neutral",
         engagedTurns: 0,
         shownCount: 0,
@@ -1743,6 +1865,15 @@ export function mergeBrainPayload(
             .slice(0, 6);
     next.macro.sparks = [...freshSparks, ...retainedConsumed];
   }
+
+  next.macro.funnel = reconcileFunnelOnBrainMerge(
+    next.macro.funnel,
+    payload.funnel_directive,
+    floorNow,
+    isInit
+  );
+  next.micro.pendingConvergePierce = false;
+  next.micro.convergePierceReason = "";
 
   if (payload.ambient_trace === null) {
     next.macro.sparks = next.macro.sparks.filter(
@@ -1995,11 +2126,19 @@ export function rollbackToFloor(
       return { state: next, rolledBack: true, restoredFloor: -1 };
     }
     if (prunedFutureCps) {
+      next.micro.clockTickedKeys = pruneClockTickedKeysAboveFloor(
+        next.micro.clockTickedKeys,
+        maxValidFloor
+      );
       next.sessionMeta = preservedSessionMeta;
       next.checkpoints = [];
       next.cpVaults = {};
       return { state: next, rolledBack: true, restoredFloor: next.micro.lastSyncedFloor };
     }
+    next.micro.clockTickedKeys = pruneClockTickedKeysAboveFloor(
+      next.micro.clockTickedKeys,
+      maxValidFloor
+    );
     next.sessionMeta = preservedSessionMeta;
     return { state: next, rolledBack: false, restoredFloor: next.micro.lastSyncedFloor };
   }
@@ -2233,6 +2372,7 @@ export function reconcileLoadedChatState(
       micro: clonePlain(rawMicro),
     };
     forked = migrateV531StateFields(forked).state;
+    forked = migrateV532StateFields(forked).state;
     gcCheckpointVaults(forked);
 
     if (hasFutureFloor) {
@@ -2305,7 +2445,9 @@ export function reconcileLoadedChatState(
   };
   const migratedOutcome = migrateV531StateFields(merged);
   merged = migratedOutcome.state;
-  if (migratedOutcome.migrated) {
+  const migrated532 = migrateV532StateFields(merged);
+  merged = migrated532.state;
+  if (migratedOutcome.migrated || migrated532.migrated) {
     needsPersist = true;
   }
 
@@ -2465,8 +2607,19 @@ export function evaluateBrainWakeup(
     };
   }
 
-  const availableSparks = state.macro.sparks.filter(
-    (s) => s.status === "available" && !s.blockedLeak && s.sourceType !== "trace"
+  // V5.3.2 One-Shot First-Convergence Cooldown Pierce (never triggers on 1-turn Candidate; respects climax_blank)
+  if (state.micro.pendingConvergePierce) {
+    return {
+      shouldWake: true,
+      kind: "brain_tick",
+      reason:
+        state.micro.convergePierceReason ||
+        "玩家已持续实质投入当前焦点，自然收束纵深并首次穿盾唤醒总编剧",
+    };
+  }
+
+  const availableSparks = filterEligibleSparksByPrerequisites(state.macro.sparks).filter(
+    (s) => s.sourceType !== "trace"
   );
   const usableSparks = availableSparks.length;
   if (usableSparks === 0 && state.micro.turnsSinceBrain >= 1) {
@@ -2654,6 +2807,10 @@ export function buildDiagnosticReportMarkdown(params: {
     ...(wave.readinessNotes ? [`- **成熟度笔记**: ${wave.readinessNotes}`] : []),
     ...(wave.nextHorizonHint ? [`- **下一视野线索**: ${wave.nextHorizonHint}`] : []),
     ...(wave.nonSpoilerGuard ? [`- **远景留白护栏**: ${wave.nonSpoilerGuard}`] : []),
+    ...(() => {
+      const fs = formatFunnelBoardSummary(m.funnel);
+      return [`- **自然收束漏斗状态 (V5.3.2)**: ${fs.modeLabel} — ${fs.detail}`];
+    })(),
     ...(m.pacingNote && m.pacingNote !== m.onstageDirection
       ? [`- **当下宏观气压微调 (pacingNote)**: ${m.pacingNote}`]
       : []),

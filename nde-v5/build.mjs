@@ -33,10 +33,10 @@ if (IS_BETA && !/^[0-9A-Za-z._-]+$/.test(BETA_TAG)) {
   throw new Error(`Invalid --beta tag "${BETA_TAG}". Allowed chars: 0-9 A-Z a-z . _ -`);
 }
 
-const STABLE_VERSION = "5.3.1";
+const STABLE_VERSION = "5.3.2";
 const VERSION = IS_BETA ? BETA_TAG : STABLE_VERSION;
 const TARGET_STANDALONE = path.join(rootDir, `NDE-V${VERSION}.json`);
-const LEGACY_STANDALONE = path.join(rootDir, "NDE-V5.3.0.json");
+const LEGACY_STANDALONE = path.join(rootDir, "NDE-V5.3.1.json");
 const BUNDLE_OUT = path.join(
   __dirname,
   "dist",
@@ -44,8 +44,8 @@ const BUNDLE_OUT = path.join(
 );
 
 const STANDALONE_INFO = IS_BETA
-  ? `NDE V${VERSION} 动态故事生态引擎（实测版）：内置底牌增量减负、五段 KV-Cache 布局、四类认知轻量账本、无损休眠事实库、幂等态势时钟与双时间线防污染持久化。⚠️ 实测前请先在酒馆助手脚本库关闭正式版「NDE 故事生态」开关，再启用本测试版，避免双开重挂；API 设置与现有聊天存档会自动沿用。`
-  : `NDE V${VERSION} 动态故事生态引擎（独立通用版）：无需依赖特定预设，可直接导入酒馆助手脚本配合任意预设使用。V5.3.1 底牌改革、长期记忆与认知分离升级：支持大脑底牌增量沿用（[沿用] / [沿用并已复核] 三盒复核阀）、五段 KV-Cache 友好排版与大脑/编剧圆桌输入预算硬治理、四类认知轻量账本（既定事实 / 主观认知 / 未证实推测 / 未执行计划，区分涉及人物与认知持有者，保留唯一事件 ID、来源楼层、Swipe 与分支签名）、无损休眠事实冷库与相关性热召回、幂等 A03 态势时钟（稀疏门控零空耗 + 写入隔离）、A04 可观测权限与分寸备注、Sync 漏跑楼层结构化事实补记与反失真校验，以及 Timeline-Scoped / Session-Scoped 双时间线持久化与旧存档无损安全迁移；同时完整保留 V5.3.0 三维度节奏偏好、三轨降速留韵、逐轮 @D0 审计闭环与独立双模型 API。`;
+  ? `NDE V${VERSION} 动态故事生态引擎（实测版）：内置自然收束漏斗（Spread→Candidate→Converged）、前置依赖门控、L0 防倒带与无痛流产退路、伏笔回收台账与尾段条件算子透镜。⚠️ 实测前请先在酒馆助手脚本库关闭正式版「NDE 故事生态」开关，再启用本测试版，避免双开重挂；API 设置与现有聊天存档会自动沿用。`
+  : `NDE V${VERSION} 动态故事生态引擎（独立通用版）：无需依赖特定预设，可直接导入酒馆助手脚本配合任意预设使用。V5.3.2 剧情纵深、自然收束与伏笔因果升级：新增自然收束状态机（Spread 多向铺开 → Sync 局部防抖兴趣缓冲 Candidate → Converged 纵深聚焦，首次聚焦穿盾唤醒大脑，绝不机械锁线或强扭恋爱/阴谋）、切口前置依赖门控（后台 L1→L2→L3 递进不剧透跳阶、台前 @D0 零术语泄露）、L0 防倒带与低重力 [退路] 平滑转向、连续两盒冷处理自动无痛流产防沉没成本、已埋伏笔自然回收台账（- [伏笔回收]）、以及大脑尾段 Recency 条件算子槽（单轮最多 2 枚，不破坏 KV-Cache 前缀缓存）；零新增常规 Sync 字段与零新增用户设置项，完整继承 V5.3.1 四类认知账本/无损冷库/态势时钟与 V5.3.0 三维节奏/审计闭环，并支持旧存档无损迁移。`;
 
 async function main() {
   fs.mkdirSync(path.dirname(BUNDLE_OUT), { recursive: true });

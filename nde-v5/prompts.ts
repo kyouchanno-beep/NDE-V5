@@ -21,6 +21,11 @@ import {
   selectLocalAvoidanceAnchors,
   selectRelevantDormantFacts,
 } from "./ledger";
+import {
+  filterEligibleSparksByPrerequisites,
+  formatTailConditionalOperatorsSection,
+  sanitizeFunnelState,
+} from "./funnel";
 import type {
   D0PressureMode,
   HarvestedContext,
@@ -360,11 +365,13 @@ function buildBrainSystemPrompt(opts: { isInit: boolean; isRejected: boolean }):
     ...(hasPrior
       ? [
           "- [事实勘误] EV_ID或F楼层：修正后的准确陈述｜类型：事实/主观/推测/计划｜涉及：...｜知情：...（仅当下方存在 `[待复核]` 存疑记录需单点纠偏时使用）",
+          "- [伏笔回收] 焦点或TR_ID｜本轮在正文自然兑现或回响的实质结果（仅当已落草蛇灰线真被回收时使用）",
+          "- [聚焦状态] 铺开/收束/流产｜焦点名｜简短原因（可选；当聚焦焦点自然落幕或冷处理需无痛散回多向铺开时使用）",
         ]
       : []),
     "",
     "===【当期台前风向与引子】===",
-    "（照第 3 步提纲骨架一次写成完整精炼句，不含任何后台秘密与反向剧透禁令）",
+    "（照第 3 步提纲骨架一次写成完整精炼句，不含任何后台秘密与反向剧透禁令；系统会自动剥离行首 [L1]/[L2]/[L3]/[退路] 与 `｜前置：L1` 等后台调度标签，绝不会露给正文写手）",
     "场域气压：一句话无剧透的未来 3~5 轮整体气氛基调与节奏松紧（若激活了故事基调或风味附注，将对应气质自然折入此句）",
     hasPrior
       ? "关系与分寸：一句话正向锚定核心角色紧贴最新正文的具象行为水位——守哪条线、刚松哪半寸（或改了哪个旧习惯/称谓），以及升温或转折后仍保留的性格、职业惯性与生活毛边"
@@ -372,10 +379,10 @@ function buildBrainSystemPrompt(opts: { isInit: boolean; isRejected: boolean }):
     hasPrior
       ? "世界重力：（可选，沿用上期请照写或改写，无需或纯日常/情感本直接留空即撤下；含修炼进阶、资源消耗、硬核规则或钉板成长红线时，用 1 句公开常识标明阻力与时间成本，零剧透）"
       : "世界重力：（可选，纯日常/情感本直接留空不写；含修炼进阶、资源消耗、硬核规则或钉板成长红线时，用 1 句公开常识标明阻力与时间成本，零剧透）",
-    "1. 首选引子（照第 3 步写成 1~2 句实心敞开门：落到具体物件、动作、对话落差、盘点契机、NPC 旧忆触发物或氛围切口，点到玩家接球前即止，禁空气句，不替玩家写决定或心理）｜适用时机：具体对话、情绪或节奏空档｜角色当下态度：写此刻可见习惯壳/毛边、外显的态度倾向、主动念头或顾忌表现（真实私心、误读原因与深层松口前提全留④区），以及被触碰底线时的具体动作反应（禁抽象心理八股；无在场角色则写处境压力）",
-    "2. 候选引子二（按第 3 步提纲展开，互不依赖先后顺序）｜适用时机：具体对话或场面契机｜角色当下态度：...",
-    "3. 候选引子三（按第 3 步提纲展开，互不依赖先后顺序）｜适用时机：具体对话或场面契机｜角色当下态度：...",
-    "4. 候选引子四（按需延展至第 4~6 条；按第 3 步节拍配牌收口）｜适用时机：具体契机或换气空档｜角色当下态度：...",
+    "1. 首选引子（照第 3 步写成 1~2 句实心敞开门：落到具体物件、动作、对话落差、盘点契机、NPC 旧忆触发物或氛围切口，点到玩家接球前即止，禁空气句，不替玩家写决定或心理；若当前处于「纵深聚焦」，首 3~4 条可用 [L1]/[L2]/[L3] 标清递进层次并按需写 `｜前置：L1`，每层带来实质新维度不倒带重演）｜适用时机：具体对话、情绪或节奏空档｜角色当下态度：写此刻可见习惯壳/毛边、外显的态度倾向、主动念头或顾忌表现（真实私心、误读原因与深层松口前提全留④区），以及被触碰底线时的具体动作反应（禁抽象心理八股；无在场角色则写处境压力）",
+    "2. 候选引子二（铺开期互不依赖先后顺序；纵深聚焦期可标 [L2]｜前置：L1 承接上一拍递进）｜适用时机：具体对话或场面契机｜角色当下态度：...",
+    "3. 候选引子三（按第 3 步提纲展开）｜适用时机：具体对话或场面契机｜角色当下态度：...",
+    "4. 候选引子四（按需延展至第 4~6 条；纵深聚焦期请保留 1~2 条标 [退路] 的低重力换气/转场切口，方便玩家随时无痛转向）｜适用时机：具体契机或换气空档｜角色当下态度：...",
     hasPrior
       ? "- [微痕] （可选，留空或写「无」即撤下；沿用上期请完整照写或改写）焦点：人物或暗线名｜意象：30~60字不含底牌的具体表象、器物、风声或在场角色细微反应｜载体：该细节自然浮现所需的场景或人物前提"
       : "- [微痕] （可选，不合适则不写）焦点：人物或暗线名｜意象：30~60字不含底牌的具体表象、器物、风声或在场角色细微反应｜载体：该细节自然浮现所需的场景或人物前提",
@@ -714,7 +721,14 @@ export function buildBrainTickPrompt(
   const plantedTraces = Array.isArray(state.macro.plantedTraces) ? state.macro.plantedTraces : [];
   const plantedTracesText = plantedTraces
     .slice(-24)
-    .map((p) => `- [F${p.floor} · 焦点：${p.focus}] 已落笔微痕：${p.echo}`)
+    .map((p) => {
+      if (p.status === "paid_off") {
+        return `- [F${p.floor} · 焦点：${p.focus} · 已回收@F${p.payoffFloor ?? p.floor}] ${p.echo}${p.payoffNote ? ` → ${p.payoffNote}` : ""}`;
+      }
+      const age = Math.max(0, ctx.lastFloor - (p.floor || 0));
+      const matureTag = age >= 6 ? ` · 已沉淀${age}楼待自然回响` : "";
+      return `- [${p.id}｜F${p.floor} · 焦点：${p.focus}${matureTag}] 已落笔微痕：${p.echo}`;
+    })
     .join("\n");
   const pendingTraceSpark = state.macro.sparks.find(
     (s) => s.sourceType === "trace" && (s.status === "available" || s.status === "expired")
@@ -756,6 +770,30 @@ export function buildBrainTickPrompt(
     )
     .join("\n");
 
+  const funnelState = sanitizeFunnelState(state.macro.funnel);
+  const funnelHandoffLine =
+    funnelState.mode === "converged" && funnelState.converged
+      ? `⑦ 自然收束焦点（纵深模式）：当前聚焦「${funnelState.converged.focus}」（F${funnelState.converged.enteredFloor} 起；已落地 L0：${funnelState.converged.landedL0Summary || "前两轮已实质推进"}；请直接从 L1→L2→L3 往下挖深一层并保留 1~2 枚 [退路] 切口，切忌倒带重演 L0 或强行锁死恋爱/阴谋线${
+          funnelState.converged.unengagedBoxes > 0
+            ? `；⚠️ 已连续 ${funnelState.converged.unengagedBoxes} 盒未见玩家继续碰此焦点，若本盒仍冷请无痛放手`
+            : ""
+        }）`
+      : (funnelState.recentClosedFocuses || []).length > 0
+        ? (() => {
+            const latestClosed = funnelState.recentClosedFocuses![funnelState.recentClosedFocuses!.length - 1];
+            if (ctx.lastFloor - latestClosed.floor <= 8) {
+              return `⑦ 近期焦点松手记录：「${latestClosed.focus}」已于 F${latestClosed.floor} ${
+                latestClosed.outcome === "aborted"
+                  ? "因玩家无意深挖而无痛放手（勿再反复推销）"
+                  : latestClosed.outcome === "pivoted"
+                    ? "经玩家主动转向安全退回多向铺开"
+                    : "自然收束落幕"
+              }`;
+            }
+            return "";
+          })()
+        : "";
+
   const handoffBundle = [
     "【📡 搭档场记交接包】",
     `① 本次唤醒原因：${wakeReasonLine}`,
@@ -768,9 +806,12 @@ export function buildBrainTickPrompt(
     repeatedlyUnadoptedSparks
       ? `⑥ 多次登台未落笔切口（供判断是被明显绕开应止损，或仅暂未腾出手可留后手/换切角）：\n${repeatedlyUnadoptedSparks}`
       : "",
+    funnelHandoffLine,
   ]
     .filter(Boolean)
     .join("\n");
+
+  const tailConditionalOperatorsSection = formatTailConditionalOperatorsSection(state, ctx.lastFloor);
 
   const hasSplitWorldbook =
     ctx.staticWorldbookLore !== undefined || ctx.dynamicWorldbookLore !== undefined;
@@ -878,7 +919,8 @@ export function buildBrainTickPrompt(
         priority: 0,
         text: `\n【近轮真实正文（最高事实基准）】\n${recentText}`,
       },
-      // Segment 5: Tail Recency Slot
+      // Segment 5: Tail Recency Slot (mounted strictly AFTER volatile dynamic layer so Segments 1-3 KV cache stays byte-identical)
+      { key: "conditionalOperators", priority: 0, text: tailConditionalOperatorsSection },
       { key: "narrativeModules", priority: 0, text: narrativeModulesSection },
       { key: "localAvoidance", priority: 0, text: localAvoidanceSection },
       {
@@ -1011,8 +1053,9 @@ export function buildSyncPrompt(
     typeof latest?.floor === "number" &&
     latest.floor - lastTraceLanded < SLOT_CAPS.TRACE_COOLDOWN_FLOORS;
 
-  const activeSparks = state.macro.sparks
-    .filter((s) => s.status === "available" && !s.blockedLeak)
+  // V5.3.2 Prerequisite Gating: Sync only sees sparks whose prerequisites are already met,
+  // preventing premature L2/L3 picks or spoilers while adding zero extra tokens in Spread mode.
+  const activeSparks = filterEligibleSparksByPrerequisites(state.macro.sparks)
     .map((s) => {
       const isTrace = s.sourceType === "trace";
       const traceJustShownOrMaxed =
@@ -1026,7 +1069,11 @@ export function buildSyncPrompt(
       }
       return {
         id: s.id,
-        type: isTrace ? "trace(微痕闲棋·仅顺手点染一笔)" : "spark(台前切口)",
+        type: isTrace
+          ? "trace(微痕闲棋·仅顺手点染一笔)"
+          : s.isSafeExit
+            ? "spark(低重力退路/换气切口)"
+            : "spark(台前切口)",
         trigger_hint: s.trigger_hint || "",
         text: s.onstage_spark,
         ...(isTrace && s.sourceId ? { focus: s.sourceId } : {}),
@@ -1034,6 +1081,12 @@ export function buildSyncPrompt(
         ...(cooldownMsg ? { d0_cooldown: cooldownMsg } : {}),
       };
     });
+
+  const syncFunnel = sanitizeFunnelState(state.macro.funnel);
+  const syncConvergedHint =
+    syncFunnel.mode === "converged" && syncFunnel.converged
+      ? `【当前聚焦焦点】「${syncFunnel.converged.focus}」（若玩家已明显抽身或转向别处，请优先选标有「低重力退路/换气切口」的卡平滑过渡，不必动辄 replan_urgent）`
+      : "";
 
   const recentFactsBrief = (state.micro.recentFacts || [])
     .slice(-3)
@@ -1150,6 +1203,7 @@ export function buildSyncPrompt(
       : "",
     syncToneHint,
     syncRhythmHint,
+    syncConvergedHint,
     activeDirectivesBrief
       ? `【📌 玩家场外愿望与禁令（硬约束参考：若盒内旧切口与以下禁令/方向明显冲突，请勿选入 d0_pick_ids 并列入 expired_spark_ids）】${activeDirectivesBrief}`
       : "",

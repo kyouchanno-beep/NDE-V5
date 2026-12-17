@@ -119,6 +119,13 @@ import {
   V531_SCHEMA_REVISION,
 } from "./ledger";
 import {
+  filterEligibleSparksByPrerequisites,
+  isSparkPrerequisiteMet,
+  migrateV532StateFields,
+  selectTailConditionalOperators,
+  V532_SCHEMA_REVISION,
+} from "./funnel";
+import {
   computeTextBigramSimilarity,
   readVarByPath,
   resolveWorldbookControllers,
@@ -5848,7 +5855,7 @@ test("V5.1.1 External Memory Bridge: reads ST-BaiBai-Book, ACU, and native Summa
     charName: "林雪",
     userName: "玩家",
   });
-  assert.ok(diagMd.includes("NDE V5.3.1"), "Diagnostic report must report NDE V5.3.1");
+  assert.ok(diagMd.includes("NDE V5.3.2"), "Diagnostic report must report NDE V5.3.2");
   assert.ok(diagMd.includes("外部记忆只读桥接"), "Diagnostic report must include external memory bridge status");
   assert.ok(diagMd.includes("柏宝书"));
 
@@ -8824,7 +8831,7 @@ test("65. V5.2.2 Audit Fixes & UX-vs-LLM Naming Split: floor-stamped drift guard
     apiSettings: createDefaultApiSettings(),
     lastD0Text: normalCompass.d0Text,
   });
-  assert.ok(diag.includes("NDE V5.3.1"));
+  assert.ok(diag.includes("NDE V5.3.2"));
   assert.ok(diag.includes("伏笔埋线"));
   assert.ok(diag.includes("已埋伏笔台账"));
 
@@ -14865,7 +14872,7 @@ test("V5.2.6 Upgrades: Chinese-comma worldbook key splitting, pure-WB blankCardH
     apiSettings: mergedSettings,
     lastD0Text: "",
   });
-  assert.ok(diagL3.includes("NDE V5.3.1"));
+  assert.ok(diagL3.includes("NDE V5.3.2"));
   assert.ok(diagL3.includes("叙事基调与重点加强 (L3)"));
   assert.ok(diagL3.includes("写实深沉 · 权谋交锋与硬核智斗"));
   assert.ok(diagL3.includes("当前聊天独立设定"));
@@ -15576,7 +15583,7 @@ test("91. V5.2.8 Error Taxonomy (safety_refusal vs parse_failed), Zombie Consume
       truncatedFloors: [152, 156],
     },
   });
-  assert.ok(diagMd.includes("NDE V5.3.1"));
+  assert.ok(diagMd.includes("NDE V5.3.2"));
   assert.ok(diagMd.includes("未剔除标签 1 个（~5400 tok）"));
   assert.ok(diagMd.includes("触发单楼截断上限 2 轮（F152、F156）"));
   assert.ok(diagMd.includes("曾送检补核销卡片/微痕的漏跑楼层**: F154"));
@@ -18200,7 +18207,7 @@ test("102. V5.3.1 Core Architecture: Safe Save Migration, Brain Offload & 3-Box 
   const migrated = reconcileLoadedChatState(legacyV530Save, "v531_migration_chat::1", 4);
   assert.equal(migrated.needsPersist, true, "Upgrading V5.3.0 save to V5.3.1 must flag needsPersist");
   assert.equal(migrated.state.version, "5.0", "Must keep version='5.0' for rollback compatibility");
-  assert.equal(migrated.state.schemaRevision, V531_SCHEMA_REVISION);
+  assert.ok((migrated.state.schemaRevision || 0) >= V531_SCHEMA_REVISION);
   assert.equal(migrated.state.macro.backstageVault, legacyV530Save.macro.backstageVault);
   assert.equal(migrated.state.micro.recentFacts.length, 1);
   assert.ok(migrated.state.micro.recentFacts[0].id?.startsWith("EV_"));
@@ -18534,9 +18541,13 @@ test("102. V5.3.1 Core Architecture: Safe Save Migration, Brain Offload & 3-Box 
   assert.equal(sanitizedSync.value?.clock_ticks?.length, 1);
   assert.equal(sanitizedSync.value?.recovered_facts?.length, 1);
 
-  const appliedCatchup = applySyncResult(st, sanitizedSync.value!, 21, 0, 5, { branchSig: "br_21" });
+  const appliedCatchup = applySyncResult(st, sanitizedSync.value!, 21, 0, 5, {
+    branchSig: "br_21",
+    allowedCatchupFloors: [{ floor: 19, swipeId: 0, branchSig: "br_19" }],
+  });
   const recoveredEntry = appliedCatchup.state.micro.recentFacts.find((f) => f.floor === 19 && f.source === "catchup");
   assert.ok(recoveredEntry, "recovered_facts must be merged anchored to exact source floor with source='catchup'");
+  assert.equal(recoveredEntry?.branchSig, "br_19", "recovered_facts must carry source floor's own branchSig");
   assert.deepEqual(recoveredEntry?.involvedEntities, ["阿青", "玩家"]);
   assert.equal(appliedCatchup.state.macro.clocks.find((c) => c.id === "CK_PORT")?.progress, 2);
 
@@ -18632,6 +18643,515 @@ test("102. V5.3.1 Core Architecture: Safe Save Migration, Brain Offload & 3-Box 
   assert.ok(String(v531Bundle.content).includes("enforcePromptSectionBudget"));
   assert.ok(String(v531Bundle.content).includes("selectLocalAvoidanceAnchors"));
 });
+
+test("103. V5.3.1 Ledger P1 Fixes: P1-1 Epistemic & Holder Isolation, P1-2 Continue Clock Idempotency, P1-3 Strict Catch-Up Provenance Validation, P1-4 Overflow Active Clocks Downgraded to Dormant", () => {
+  // === P1-1: Subjective belief vs objective fact with identical text & floor MUST NEVER merge ===
+  const brainEpistemic = parseBrainProseOutput(
+    [
+      "===【后台底牌与后手】===",
+      "[沿用]",
+      "- [归档事实] F8 国王已死 | 认知类型: belief | 知情: 公主",
+      "- [归档事实] F8 国王已死 | 认知类型: fact | 知情: 宰相",
+      "- [归档事实] F8 国王已死 | 认知类型: belief | 知情: 侍卫",
+      "===【当期台前风向与引子】===",
+      "宫廷暗流涌动。",
+      "1. [就绪] 廊下灯笼晃动。（时机：安静时）",
+    ].join("\n")
+  );
+  assert.ok(brainEpistemic);
+  assert.equal(brainEpistemic.archived_facts?.length, 3);
+  let p1State = createDefaultState("p1_epistemic::1");
+  p1State.macro.initialized = true;
+  p1State.macro.backstageVault = "既有王室旧案底牌，保持足够长度以通过沿用校验。".repeat(4);
+  const mergedEp = mergeBrainPayload(p1State, brainEpistemic, 8, false);
+  assert.equal(mergedEp.accepted, true);
+  p1State = mergedEp.state;
+  const dormant = p1State.macro.dormantFacts || [];
+  assert.equal(dormant.length, 3, "Same text across different epistemicType/subjective holders must remain 3 distinct records");
+  const princessBelief = dormant.find((d) => d.epistemicType === "belief" && d.holders?.includes("公主"));
+  const chancellorFact = dormant.find((d) => d.epistemicType === "fact" && d.holders?.includes("宰相"));
+  const guardBelief = dormant.find((d) => d.epistemicType === "belief" && d.holders?.includes("侍卫"));
+  assert.ok(princessBelief && chancellorFact && guardBelief);
+  assert.deepEqual(princessBelief.holders, ["公主"], "Princess's belief must not be polluted by chancellor or guard");
+  assert.deepEqual(chancellorFact.holders, ["宰相"], "Chancellor's objective fact must not absorb princess's belief");
+  assert.notEqual(princessBelief.id, chancellorFact.id);
+  assert.notEqual(princessBelief.id, guardBelief.id);
+
+  // Even if two records from different branches or epistemic types somehow share an explicit ID, appendDormantFacts disambiguates instead of merging
+  const collidingDormant = appendDormantFacts(
+    [{ id: "DM_SAME", floor: 8, fact: "密室已被开启", epistemicType: "belief", holders: ["公主"], branchSig: "br_A" }],
+    [{ id: "DM_SAME", floor: 8, fact: "密室已被开启", epistemicType: "fact", holders: ["宰相"], branchSig: "br_A" }]
+  );
+  assert.equal(collidingDormant.length, 2);
+  assert.notEqual(collidingDormant[0].id, collidingDormant[1].id);
+
+  // === P1-2: Continue on short prose changes prose hash (branchSig) but MUST NOT double-tick clock ===
+  let ckState = createDefaultState("p1_continue_clock::1");
+  ckState.macro.initialized = true;
+  ckState.macro.clocks = [
+    {
+      id: "CK_NORTH",
+      title: "北门封锁",
+      progress: 0,
+      maxSteps: 6,
+      onstage_sign: "守军加固拒马",
+      trigger_hint: "戒严命令下达时",
+      secret_consequence: "全城闭门",
+      status: "ticking",
+    },
+  ];
+  const shortSig = computeBranchSig({
+    chatBindingKey: "p1_continue_clock::1",
+    floor: 2,
+    swipeId: 0,
+    proseAnchor: "守军接到了一道新的戒严令。",
+  });
+  const extendedSig = computeBranchSig({
+    chatBindingKey: "p1_continue_clock::1",
+    floor: 2,
+    swipeId: 0,
+    proseAnchor: "守军接到了一道新的戒严令。随后士兵们只是站在原地的冷雨里安静等待换防，没有进一步行动。",
+  });
+  assert.notEqual(shortSig, extendedSig, "Test precondition: Continue on short prose alters prose-hash branchSig");
+  const syncTickPayload = {
+    fact_line: "守军接到新戒严令",
+    consumed_spark_ids: [],
+    expired_spark_ids: [],
+    improv_seed: "",
+    intensity: "calm" as const,
+    scene_shifted: false,
+    next_stage_mode: "play_picks" as const,
+    d0_pick_ids: [],
+    brief_for_brain: "",
+    clock_ticks: [{ id: "CK_NORTH", delta: 1, reason: "守军接到戒严令" }],
+  };
+  const firstTick = applySyncResult(ckState, syncTickPayload, 2, 0, 5, { branchSig: shortSig });
+  assert.equal(firstTick.state.macro.clocks[0].progress, 1);
+  // Same floor (F2) + same swipe (S0) Continue with grown prose -> MUST stay 1/6 (0 double-tick!)
+  const continueTick = applySyncResult(firstTick.state, syncTickPayload, 2, 0, 5, { branchSig: extendedSig });
+  assert.equal(continueTick.state.macro.clocks[0].progress, 1, "Continue on F2 S0 must NEVER double-tick the same clock");
+  // Real Swipe to S1 (after rolling back to F0 checkpoint) ticks cleanly to 1/6 on S1
+  const swipeTick = applySyncResult(ckState, syncTickPayload, 2, 1, 5, { branchSig: extendedSig });
+  assert.equal(swipeTick.state.macro.clocks[0].progress, 1);
+
+  // === P1-3: recovered_facts strictly validated against inspected missed assistant floors + bound to each source floor ===
+  let rfState = createDefaultState("p1_recovered_guard::1");
+  rfState.macro.initialized = true;
+  const pollutedSyncPayload = {
+    fact_line: "当前F4正文正常推进",
+    consumed_spark_ids: [],
+    expired_spark_ids: [],
+    improv_seed: "",
+    intensity: "calm" as const,
+    scene_shifted: false,
+    next_stage_mode: "play_picks" as const,
+    d0_pick_ids: [],
+    brief_for_brain: "",
+    recovered_facts: [
+      { floor: 2, fact: "合法漏跑AI楼层F2：掌柜递来密信", epistemic_type: "fact" as const },
+      { floor: 3, fact: "非法玩家输入楼层F3：玩家内心想法", epistemic_type: "fact" as const },
+      { floor: 6, fact: "非法未来楼层F6：尚未发生的事件", epistemic_type: "fact" as const },
+      { floor: 999, fact: "非法幻觉楼层F999：凭空编造", epistemic_type: "fact" as const },
+    ],
+  };
+  // Case A: No missed floors sent at all -> ALL recovered_facts rejected
+  const noMissedRes = applySyncResult(rfState, pollutedSyncPayload, 4, 0, 5, { branchSig: "br_F4" });
+  assert.equal(
+    noMissedRes.state.micro.recentFacts.some((f) => f.source === "catchup"),
+    false,
+    "When no missed floors were sent, all recovered_facts (including F999) must be rejected"
+  );
+  // Case B: Only F2 (swipeId=2, branchSig='br_F2_s2') was actually sent -> ONLY F2 written with F2's own provenance!
+  const withAllowedRes = applySyncResult(rfState, pollutedSyncPayload, 4, 0, 5, {
+    branchSig: "br_F4",
+    allowedCatchupFloors: [{ floor: 2, swipeId: 2, branchSig: "br_F2_s2" }],
+  });
+  const catchupWritten = withAllowedRes.state.micro.recentFacts.filter((f) => f.source === "catchup");
+  assert.equal(catchupWritten.length, 1, "Only inspected missed assistant floor F2 may be written");
+  assert.equal(catchupWritten[0].floor, 2);
+  assert.equal(catchupWritten[0].swipeId, 2);
+  assert.equal(catchupWritten[0].branchSig, "br_F2_s2", "Recovered fact must bind source floor's branchSig, not F4's");
+
+  // === P1-4: 5th+ active clock downgraded to dormant instead of silently deleted ===
+  let fiveClockState = createDefaultState("p1_five_clocks::1");
+  fiveClockState.macro.initialized = true;
+  fiveClockState.macro.clocks = Array.from({ length: 5 }, (_, i) => ({
+    id: `CK_${i + 1}`,
+    title: `活跃态势时钟${i + 1}`,
+    progress: i,
+    maxSteps: 6,
+    onstage_sign: `征兆${i + 1}`,
+    trigger_hint: `触发${i + 1}`,
+    secret_consequence: `后果${i + 1}`,
+    status: "ticking" as const,
+  }));
+  const cappedMacro = enforceSlotCaps(fiveClockState.macro);
+  assert.equal(cappedMacro.clocks.length, 5, "5th active clock must NEVER be silently deleted");
+  assert.equal(
+    cappedMacro.clocks.filter((c) => c.status === "ticking" || c.status === "ready").length,
+    SLOT_CAPS.MAX_ACTIVE_CLOCKS,
+    "Active budget stays capped at MAX_ACTIVE_CLOCKS (4)"
+  );
+  const downgraded = cappedMacro.clocks.find((c) => c.id === "CK_5");
+  assert.equal(downgraded?.status, "dormant", "Overflow 5th active clock must automatically transition to dormant");
+  assert.equal(downgraded?.progress, 4, "Downgraded clock must retain its full progress");
+});
+
+test("104. V5.3.2 Natural Convergence Funnel, Prerequisite Gating, Anti-Rewind L0, Soft Exit & Painless Abortion, Foreshadowing Payoff, Tail Conditional Operators & Zero Routine Sync Field Growth", async () => {
+  const fs = await import("node:fs");
+  const path = await import("node:path");
+  const apiCfg = createDefaultApiSettings();
+  apiCfg.brainCooldownTurns = 5;
+
+  // === 1) Spread -> Candidate Debounce (ZERO Brain wake on 1-turn casual curiosity; instant silent decay on shift) ===
+  let st = createDefaultState("v532_funnel_chat::1");
+  st.macro.initialized = true;
+  st.macro.initializedAtFloor = 2;
+  st.macro.lastBrainFloor = 2;
+  st.micro.lastSyncedFloor = 2;
+  st.micro.lastTurnCountedFloor = 2;
+  st.micro.turnsSinceBrain = 1;
+  st.macro.sparks = [
+    {
+      id: "SP_2_1",
+      sourceType: "thread",
+      sourceId: "",
+      urgency: "ready",
+      onstage_spark: "老茶楼柜台下露出半截带盐印的账本",
+      trigger_hint: "聊起码头旧案时",
+      focusTag: "盐税账本",
+      shownCount: 1,
+      status: "available",
+      createdFloor: 2,
+    },
+    {
+      id: "SP_2_2",
+      sourceType: "daily",
+      sourceId: "",
+      urgency: "brewing",
+      onstage_spark: "巷口糖画摊主招呼尝一口新熬的桂花糖",
+      trigger_hint: "散步换气时",
+      shownCount: 0,
+      status: "available",
+      createdFloor: 2,
+    },
+    {
+      id: "SP_2_3",
+      sourceType: "thread",
+      sourceId: "",
+      urgency: "brewing",
+      onstage_spark: "沈知微顺口提起旧年灯会",
+      trigger_hint: "闲谈空档",
+      shownCount: 0,
+      status: "available",
+      createdFloor: 2,
+    },
+  ];
+
+  // Turn 1 (F4): Casual curiosity in 盐税账本 -> enters Candidate, MUST NOT pierce cooldown!
+  const stepCand = applySyncResult(
+    st,
+    {
+      consumed_spark_ids: ["SP_2_1"],
+      intensity: "calm",
+      fact_line: "玩家顺手瞄了一眼老茶楼柜台下的盐印账本。",
+      fact_involved: ["掌柜", "盐税账本"],
+      next_stage_mode: "play_picks",
+      d0_pick_ids: ["SP_2_2"],
+    },
+    4,
+    0,
+    5,
+    { d0PressureMode: "auto" }
+  );
+  st = stepCand.state;
+  assert.equal(st.macro.funnel?.mode, "candidate", "1-turn engagement enters Sync-local Candidate buffer");
+  assert.equal(st.macro.funnel?.candidate?.focus, "盐税账本");
+  assert.equal(st.micro.pendingConvergePierce, false, "Candidate MUST NOT pierce Brain cooldown");
+  assert.equal(
+    evaluateBrainWakeup(st, apiCfg, 4, false).shouldWake,
+    false,
+    "1-turn casual curiosity inside cooldown must NOT wake Brain"
+  );
+
+  // Turn 2 (F6): Player shifts away with zero overlap -> silent decay back to Spread (ZERO route locking!)
+  const stepDecay = applySyncResult(
+    st,
+    {
+      consumed_spark_ids: [],
+      intensity: "calm",
+      fact_line: "玩家买完热茶便回到客栈屋顶看云。",
+      fact_involved: [],
+      next_stage_mode: "play_picks",
+      d0_pick_ids: ["SP_2_2"],
+    },
+    6,
+    0,
+    5,
+    { d0PressureMode: "auto" }
+  );
+  st = stepDecay.state;
+  assert.equal(st.macro.funnel?.mode, "spread", "Shifting away next turn silently decays Candidate back to Spread");
+  assert.equal(st.macro.funnel?.candidate, null);
+  assert.equal(st.micro.pendingConvergePierce, false);
+
+  // === 2) Candidate -> Converged Promotion on 2-Turn Substantive Investment + One-Shot Cooldown Pierce + Anti-Rewind L0 ===
+  // Re-enter Candidate on F8 via improv_seed
+  st = applySyncResult(
+    st,
+    {
+      consumed_spark_ids: [],
+      intensity: "friction",
+      fact_line: "玩家主动向沈知微追问旧年灯会丢失的那枚青铜徽记。",
+      fact_involved: ["沈知微", "青铜徽记"],
+      improv_seed: "沈知微听见青铜徽记时指节微微一紧",
+      next_stage_mode: "play_picks",
+      d0_pick_ids: ["SP_2_3"],
+    },
+    8,
+    0,
+    5,
+    { d0PressureMode: "auto" }
+  ).state;
+  assert.equal(st.macro.funnel?.mode, "candidate");
+  assert.equal(st.micro.pendingConvergePierce, false);
+
+  // F10: Continued substantive investment on same entity/topic -> Promotes to Converged!
+  st.micro.turnsSinceBrain = 2; // Strictly inside 5-turn cooldown!
+  st = applySyncResult(
+    st,
+    {
+      consumed_spark_ids: ["SP_2_3"],
+      intensity: "friction",
+      fact_line: "玩家当场取出仿制拓片与沈知微对质青铜徽记的来历。",
+      fact_involved: ["沈知微", "青铜徽记"],
+      next_stage_mode: "play_picks",
+      d0_pick_ids: ["SP_2_2"],
+    },
+    10,
+    0,
+    5,
+    { d0PressureMode: "auto" }
+  ).state;
+  assert.equal(st.macro.funnel?.mode, "converged", "2-turn sustained investment promotes Candidate -> Converged");
+  assert.ok(st.macro.funnel?.converged?.landedL0Summary.includes("F8"));
+  assert.ok(st.macro.funnel?.converged?.landedL0Summary.includes("F10"));
+  assert.equal(st.micro.pendingConvergePierce, true, "First convergence grants one-shot cooldown pierce");
+  const wakePierce = evaluateBrainWakeup(st, apiCfg, 10, false);
+  assert.equal(wakePierce.shouldWake, true, "First convergence pierces Brain cooldown ONCE");
+  assert.ok(wakePierce.reason.includes("自然收束"));
+
+  // === 3) Brain Parses [L1]/[L2]/[L3] + ｜前置：L1 + [退路] + [伏笔回收] and Strips All Backend Tags from @D0 ===
+  st.macro.plantedTraces = [
+    {
+      id: "TR_2_1",
+      focus: "青铜徽记",
+      motif: "灯笼穗上刻着残缺纹样",
+      echo: "茶楼檐下红灯笼铜环上闪过半道残缺云雷纹。",
+      floor: 2,
+      swipeId: 0,
+      status: "planted",
+    },
+  ];
+  const parsedConverged = parseBrainProseOutput(
+    [
+      "===【导演便签】===",
+      "卷名：烟雨盐案",
+      "潮汐：涨潮发酵",
+      "当前主调：青铜徽记的旧账顺着沈知微的克制回应逐步摊开。",
+      "===【后台底牌与后手】===",
+      "[沿用]",
+      "- [伏笔回收] TR_2_1｜红灯笼铜环的云雷纹与玩家拓片严丝合缝，确认旧年物主正是沈家旧部",
+      "===【当期台前风向与引子】===",
+      "场域气压：茶楼里雨声渐密，旧事话头正顺势往下走深一层。",
+      "关系与分寸：沈知微仍守着客气称谓，但不再刻意避开关于旧年灯会的追问。",
+      "1. [L1] 沈知微抬手把拓片按在桌角，点出背面少了一道工部暗记｜适用时机：追问拓片真伪时｜角色当下态度：克制坦诚，只放半步实话",
+      "2. [L2] 门外雨棚下传来熟悉鞋步声，昔日铸徽匠人的学徒来送热炭｜前置：L1｜适用时机：确认暗记缺失后｜角色当下态度：沈知微神色微敛，示意由玩家决定是否开口",
+      "3. [退路] 楼下小二端来刚出笼的蟹粉汤包，提醒雨势渐小可随时移步街市｜适用时机：玩家想暂缓旧事换气时｜角色当下态度：沈知微顺势递过茶盏不追逼",
+    ].join("\n")
+  );
+  assert.ok(parsedConverged, "parseBrainProseOutput must parse V5.3.2 converged box");
+  assert.equal(parsedConverged!.sparks?.length, 3);
+  assert.equal(parsedConverged!.sparks?.[0].funnel_layer, "L1");
+  assert.equal(parsedConverged!.sparks?.[1].funnel_layer, "L2");
+  assert.deepEqual(parsedConverged!.sparks?.[1].requires_spark_ids, ["L1"]);
+  assert.equal(parsedConverged!.sparks?.[2].is_safe_exit, true);
+  assert.equal(parsedConverged!.trace_payoffs?.length, 1);
+  // Zero backend markers leak into onstage_spark
+  assert.ok(!parsedConverged!.sparks![0].onstage_spark.includes("[L1]"));
+  assert.ok(!parsedConverged!.sparks![1].onstage_spark.includes("[L2]"));
+  assert.ok(!parsedConverged!.sparks![1].onstage_spark.includes("前置"));
+  assert.ok(!parsedConverged!.sparks![2].onstage_spark.includes("[退路]"));
+
+  const mergedConv = mergeBrainPayload(st, parsedConverged!, 10, false);
+  assert.equal(mergedConv.accepted, true);
+  st = mergedConv.state;
+  assert.equal(st.micro.pendingConvergePierce, false, "Brain merge clears one-shot pierce flag");
+  assert.equal(st.macro.funnel?.converged?.pierceConsumed, true);
+  assert.equal(st.macro.plantedTraces?.[0].status, "paid_off", "Foreshadowing payoff marks plantedTrace as paid_off");
+  assert.equal(st.macro.plantedTraces?.[0].payoffFloor, 10);
+  assert.ok(st.macro.plantedTraces?.[0].payoffNote?.includes("云雷纹"));
+
+  // Prerequisite gating: L2 MUST be blocked from Sync eligible sparks & @D0 auto-pick until L1 is consumed!
+  const l1Spark = st.macro.sparks.find((s) => s.funnelLayer === "L1")!;
+  const l2Spark = st.macro.sparks.find((s) => s.funnelLayer === "L2")!;
+  const exitSpark = st.macro.sparks.find((s) => s.isSafeExit)!;
+  assert.deepEqual(l2Spark.requiresSparkIds, [l1Spark.id], "Index/layer prerequisite resolves to minted L1 ID");
+  assert.equal(isSparkPrerequisiteMet(l1Spark, st.macro.sparks), true);
+  assert.equal(isSparkPrerequisiteMet(l2Spark, st.macro.sparks), false, "L2 blocked while L1 unconsumed");
+  assert.equal(isSparkPrerequisiteMet(exitSpark, st.macro.sparks), true, "Safe exit is never blocked");
+  assert.equal(
+    filterEligibleSparksByPrerequisites(st.macro.sparks).some((s) => s.id === l2Spark.id),
+    false
+  );
+
+  // Even if Sync hallucinates picking L2 early, applySyncResult & firewall MUST block it!
+  const blockedPickState = applySyncResult(
+    st,
+    {
+      consumed_spark_ids: [],
+      intensity: "calm",
+      fact_line: "茶楼内静听雨声。",
+      next_stage_mode: "play_picks",
+      d0_pick_ids: [l2Spark.id],
+    },
+    12,
+    0,
+    5,
+    { d0PressureMode: "auto" }
+  ).state;
+  assert.ok(
+    !(blockedPickState.micro.nextD0PickIds || []).includes(l2Spark.id),
+    "applySyncResult blocks unmet-prerequisite L2 from being staged"
+  );
+  const d0BeforeUnlock = compileAdvisoryCompass(blockedPickState, { d0PressureMode: "auto" });
+  assert.ok(!d0BeforeUnlock.selectedSparkIds.includes(l2Spark.id));
+  assert.ok(!d0BeforeUnlock.d0Text.includes("[L1]") && !d0BeforeUnlock.d0Text.includes("[L2]") && !d0BeforeUnlock.d0Text.includes("[退路]"));
+
+  // Consume L1 -> L2 immediately unlocks!
+  st = applySyncResult(
+    st,
+    {
+      consumed_spark_ids: [l1Spark.id],
+      intensity: "friction",
+      fact_line: "沈知微点出拓片背面缺失工部暗记。",
+      fact_involved: ["沈知微", "青铜徽记"],
+      next_stage_mode: "play_picks",
+      d0_pick_ids: [l2Spark.id],
+    },
+    12,
+    0,
+    5,
+    { d0PressureMode: "auto" }
+  ).state;
+  assert.ok(
+    (st.micro.nextD0PickIds || []).includes(l2Spark.id),
+    "Consuming L1 immediately unlocks L2 for Sync and @D0"
+  );
+  const d0Unlocked = compileAdvisoryCompass(st, { d0PressureMode: "auto" });
+  assert.ok(d0Unlocked.selectedSparkIds.includes(l2Spark.id));
+  assert.ok(!d0Unlocked.d0Text.includes("[L2]") && !d0Unlocked.d0Text.includes("前置"));
+
+  // === 4) Tail Recency Conditional Operator Slot (Max 2 Lenses, Strictly After Volatile Layer, Preserves KV Prefix) ===
+  const ctxMock: Parameters<typeof buildBrainTickPrompt>[0] = {
+    chatId: "v532_funnel_chat",
+    charName: "沈知微",
+    charHash: "h532",
+    userName: "玩家",
+    chatBindingKey: "v532_funnel_chat::1",
+    totalFloors: 13,
+    lastFloor: 12,
+    lastIsUser: false,
+    latestUserText: "继续看拓片",
+    hasExplicitDirectorNote: false,
+    isBypassMode: false,
+    charCardBio: "沈知微，表面清雅茶客，暗查盐案。",
+    staticWorldbookLore: "蓝灯静态设定：江南漕运规矩。",
+    dynamicWorldbookLore: "绿灯动态设定：码头夜巡。",
+    activeWorldbookLore: "",
+    activeWorldbookKeys: [],
+    mvuSnapshot: "",
+    historicalSummaries: [],
+    recentTurns: [
+      { floor: 11, role: "user", summary: "", proseExcerpt: "我仔细对照拓片背面。", rawLength: 12, swipeId: 0 },
+      { floor: 12, role: "assistant", summary: "", proseExcerpt: "沈知微指尖点向拓片缺口。", rawLength: 14, swipeId: 0 },
+    ],
+    latestAssistantTurn: {
+      floor: 12,
+      role: "assistant",
+      summary: "",
+      proseExcerpt: "沈知微指尖点向拓片缺口。",
+      rawLength: 14,
+      swipeId: 0,
+    },
+    assistantTurnCount: 6,
+    isBlankOrMinimalCard: false,
+  };
+  const ops = selectTailConditionalOperators(st, 12);
+  assert.ok(ops.length >= 1 && ops.length <= 2, "Tail conditional operator slot mounts at most 2 lenses");
+  assert.equal(ops[0].id, "A09_CONVERGE_DEPTH", "Converged mode prioritizes A09 depth & anti-rewind lens");
+
+  const tickPrompt = buildBrainTickPrompt(ctxMock, st, "常规刷新");
+  const recentIdx = tickPrompt.userPrompt.indexOf("【近轮真实正文");
+  const lensIdx = tickPrompt.userPrompt.indexOf("<conditional_director_lenses>");
+  assert.ok(recentIdx >= 0 && lensIdx > recentIdx, "Conditional operator lenses MUST mount in Segment-5 tail after recent prose to protect KV prefix cache");
+
+  // === 5) Soft Exit via Safe-Exit Spark AND Anti-Sunk-Cost Painless Abortion After 2 Cold Boxes ===
+  // 5a) Soft exit via safe-exit spark returns cleanly to Spread without urgent replan
+  const softExitState = applySyncResult(
+    st,
+    {
+      consumed_spark_ids: [exitSpark.id],
+      intensity: "calm",
+      fact_line: "玩家点点头收起拓片，顺手尝了蟹粉汤包起身去街市转转。",
+      next_stage_mode: "play_picks",
+      d0_pick_ids: [],
+    },
+    14,
+    0,
+    5,
+    { d0PressureMode: "auto" }
+  ).state;
+  assert.equal(softExitState.macro.funnel?.mode, "spread", "Consuming [退路] spark smoothly pivots Converged -> Spread");
+  assert.equal(softExitState.macro.funnel?.recentClosedFocuses?.at(-1)?.outcome, "pivoted");
+
+  // 5b) Routine Sync prompt in Spread mode adds ZERO new routine JSON fields
+  const syncSpreadPrompt = buildSyncPrompt(ctxMock, softExitState, { d0PressureMode: "auto" });
+  assert.ok(!syncSpreadPrompt.userPrompt.includes("【当前聚焦焦点】"), "Spread mode adds zero converged note to Sync");
+  assert.ok(!syncSpreadPrompt.systemPrompt.includes("funnel_signal"), "Zero new routine Sync JSON fields");
+
+  // 5c) Painless Abortion Valve after 2 consecutive unengaged Brain boxes in Converged
+  let coldConvState = JSON.parse(JSON.stringify(st)) as typeof st;
+  coldConvState.macro.funnel!.converged!.engagedInCurrentBox = false;
+  coldConvState.macro.funnel!.converged!.unengagedBoxes = 0;
+  coldConvState = mergeBrainPayload(coldConvState, { backstage_vault: "", vault_op: "keep", sparks: [{ onstage_spark: "切口A", trigger_hint: "时机" }] }, 16, false).state;
+  assert.equal(coldConvState.macro.funnel?.mode, "converged");
+  assert.equal(coldConvState.macro.funnel?.converged?.unengagedBoxes, 1);
+  // 2nd consecutive cold box -> automatic painless abortion back to Spread!
+  coldConvState = mergeBrainPayload(coldConvState, { backstage_vault: "", vault_op: "keep", sparks: [{ onstage_spark: "切口B", trigger_hint: "时机" }] }, 22, false).state;
+  assert.equal(coldConvState.macro.funnel?.mode, "spread", "2 consecutive unengaged boxes auto-abort Converged cleanly to Spread");
+  assert.equal(coldConvState.macro.funnel?.recentClosedFocuses?.at(-1)?.outcome, "aborted");
+
+  // === 6) Lossless V5.3.1 -> V5.3.2 Migration & All Three Standalone Bundles Intact ===
+  const legacy531 = createDefaultState("v531_to_v532::1");
+  legacy531.schemaRevision = V531_SCHEMA_REVISION;
+  delete legacy531.macro.funnel;
+  delete legacy531.micro.pendingConvergePierce;
+  const mig532 = migrateV532StateFields(legacy531);
+  assert.equal(mig532.migrated, true);
+  assert.equal(mig532.state.version, "5.0");
+  assert.equal(mig532.state.schemaRevision, V532_SCHEMA_REVISION);
+  assert.equal(mig532.state.macro.funnel?.mode, "spread");
+  assert.equal(migrateV532StateFields(mig532.state).migrated, false, "V5.3.2 migration is idempotent");
+
+  for (const ver of ["5.3.0", "5.3.1", "5.3.2"] as const) {
+    const p = path.resolve(process.cwd(), `NDE-V${ver}.json`);
+    assert.ok(fs.existsSync(p), `NDE-V${ver}.json must exist intact`);
+    const parsed = JSON.parse(fs.readFileSync(p, "utf8"));
+    assert.ok(String(parsed.content).startsWith(`/* NDE V${ver}`), `NDE-V${ver}.json header must match ${ver}`);
+  }
+});
+
 
 
 

@@ -1,0 +1,975 @@
+import type {
+  BrainUpdatePayload,
+  ConditionalOperatorId,
+  FunnelClosedRecord,
+  FunnelLayer,
+  FunnelMode,
+  LedgerFactRecord,
+  NarrativeFunnelState,
+  NdeV5State,
+  PlantedTraceRecord,
+  SparkItem,
+} from "./types";
+
+export const V532_SCHEMA_REVISION = 532;
+
+const VALID_FUNNEL_MODES = new Set<FunnelMode>(["spread", "candidate", "converged", "directed"]);
+const VALID_FUNNEL_LAYERS = new Set<FunnelLayer>(["L1", "L2", "L3"]);
+
+const LAYER_ORDER: Record<FunnelLayer, number> = {
+  L1: 1,
+  L2: 2,
+  L3: 3,
+};
+
+export function createDefaultFunnelState(): NarrativeFunnelState {
+  return {
+    mode: "spread",
+    candidate: null,
+    converged: null,
+    recentClosedFocuses: [],
+  };
+}
+
+export function sanitizeFunnelLayer(raw: unknown): FunnelLayer | undefined {
+  if (typeof raw !== "string") return undefined;
+  const upper = raw.trim().toUpperCase() as FunnelLayer;
+  return VALID_FUNNEL_LAYERS.has(upper) ? upper : undefined;
+}
+
+export function sanitizeFunnelState(raw: unknown): NarrativeFunnelState {
+  const def = createDefaultFunnelState();
+  if (!raw || typeof raw !== "object") return def;
+  const obj = raw as Record<string, unknown>;
+  const rawMode = typeof obj.mode === "string" ? (obj.mode.trim().toLowerCase() as FunnelMode) : "spread";
+  let mode: FunnelMode = VALID_FUNNEL_MODES.has(rawMode) ? rawMode : "spread";
+
+  let candidate: NarrativeFunnelState["candidate"] = null;
+  if (obj.candidate && typeof obj.candidate === "object") {
+    const c = obj.candidate as Record<string, unknown>;
+    const focus = typeof c.focus === "string" ? c.focus.trim().slice(0, 80) : "";
+    if (focus) {
+      candidate = {
+        focus,
+        entities: Array.isArray(c.entities)
+          ? c.entities.map((x) => String(x || "").trim().slice(0, 32)).filter(Boolean).slice(0, 6)
+          : [],
+        originFloor: typeof c.originFloor === "number" && Number.isFinite(c.originFloor) ? Math.max(0, Math.round(c.originFloor)) : 0,
+        lastActiveFloor:
+          typeof c.lastActiveFloor === "number" && Number.isFinite(c.lastActiveFloor)
+            ? Math.max(0, Math.round(c.lastActiveFloor))
+            : 0,
+        engagedTurns:
+          typeof c.engagedTurns === "number" && Number.isFinite(c.engagedTurns)
+            ? Math.max(1, Math.round(c.engagedTurns))
+            : 1,
+        evidenceExcerpts: Array.isArray(c.evidenceExcerpts)
+          ? c.evidenceExcerpts.map((x) => String(x || "").trim().slice(0, 140)).filter(Boolean).slice(-4)
+          : [],
+        sourceSparkIds: Array.isArray(c.sourceSparkIds)
+          ? c.sourceSparkIds.map((x) => String(x || "").trim()).filter(Boolean).slice(-4)
+          : [],
+      };
+    }
+  }
+
+  let converged: NarrativeFunnelState["converged"] = null;
+  if (obj.converged && typeof obj.converged === "object") {
+    const cv = obj.converged as Record<string, unknown>;
+    const focus = typeof cv.focus === "string" ? cv.focus.trim().slice(0, 80) : "";
+    if (focus) {
+      converged = {
+        focus,
+        entities: Array.isArray(cv.entities)
+          ? cv.entities.map((x) => String(x || "").trim().slice(0, 32)).filter(Boolean).slice(0, 6)
+          : [],
+        enteredFloor:
+          typeof cv.enteredFloor === "number" && Number.isFinite(cv.enteredFloor)
+            ? Math.max(0, Math.round(cv.enteredFloor))
+            : 0,
+        lastActiveFloor:
+          typeof cv.lastActiveFloor === "number" && Number.isFinite(cv.lastActiveFloor)
+            ? Math.max(0, Math.round(cv.lastActiveFloor))
+            : 0,
+        landedL0Summary: typeof cv.landedL0Summary === "string" ? cv.landedL0Summary.trim().slice(0, 260) : "",
+        landedL0Floors: Array.isArray(cv.landedL0Floors)
+          ? cv.landedL0Floors
+              .filter((f): f is number => typeof f === "number" && Number.isFinite(f) && f >= 0)
+              .map((f) => Math.round(f))
+              .slice(-4)
+          : [],
+        unengagedBoxes:
+          typeof cv.unengagedBoxes === "number" && Number.isFinite(cv.unengagedBoxes)
+            ? Math.max(0, Math.round(cv.unengagedBoxes))
+            : 0,
+        engagedInCurrentBox: Boolean(cv.engagedInCurrentBox),
+        pierceConsumed: Boolean(cv.pierceConsumed),
+      };
+    }
+  }
+
+  if (mode === "candidate" && !candidate) mode = "spread";
+  if (mode === "converged" && !converged) mode = candidate ? "candidate" : "spread";
+
+  const recentClosedFocuses: FunnelClosedRecord[] = Array.isArray(obj.recentClosedFocuses)
+    ? obj.recentClosedFocuses
+        .filter((it): it is FunnelClosedRecord => Boolean(it && typeof it === "object"))
+        .map((it) => {
+          const rec = it as unknown as Record<string, unknown>;
+          const focus = typeof rec.focus === "string" ? rec.focus.trim().slice(0, 80) : "";
+          const floor = typeof rec.floor === "number" && Number.isFinite(rec.floor) ? Math.max(0, Math.round(rec.floor)) : 0;
+          const rawOut = typeof rec.outcome === "string" ? rec.outcome.trim() : "pivoted";
+          const outcome: FunnelClosedRecord["outcome"] =
+            rawOut === "paid_off" || rawOut === "aborted" ? rawOut : "pivoted";
+          return { focus, floor, outcome };
+        })
+        .filter((it) => Boolean(it.focus))
+        .slice(-8)
+    : [];
+
+  return { mode, candidate, converged, recentClosedFocuses };
+}
+
+/**
+ * Normalizes a focus or text into compact matchable tokens (CJK 2-grams/phrases + alphanumerics).
+ * Used ONLY for lightweight deterministic overlap checks inside the Sync-local funnel debounce buffer,
+ * never for destructive semantic dedup or hard route locking.
+ */
+function extractMatchTerms(text: string): string[] {
+  const clean = String(text || "")
+    .replace(/[，。！？、：；“”"'（）()【】\[\]—…·\-《》|｜\s]+/g, " ")
+    .trim()
+    .toLowerCase();
+  if (!clean) return [];
+  const rawTokens = clean.split(/\s+/).filter(Boolean);
+  const terms = new Set<string>();
+  const STOP = new Set([
+    "玩家",
+    "主角",
+    "角色",
+    "目前",
+    "本轮",
+    "继续",
+    "开始",
+    "尝试",
+    "进行",
+    "发现",
+    "对方",
+    "他们",
+    "自己",
+    "然后",
+    "这个",
+    "那个",
+    "一些",
+    "一下",
+    "气氛",
+    "自然",
+    "契合",
+  ]);
+  for (const tok of rawTokens) {
+    if (tok.length < 2 || STOP.has(tok)) continue;
+    if (/^[a-z0-9_]+$/.test(tok)) {
+      if (tok.length >= 3) terms.add(tok);
+      continue;
+    }
+    if (tok.length <= 6) {
+      terms.add(tok);
+    } else {
+      // Extract 2-char and 3-char sliding windows from longer CJK clauses
+      for (let i = 0; i <= tok.length - 2 && terms.size < 28; i++) {
+        const sub = tok.slice(i, i + 2);
+        if (!STOP.has(sub)) terms.add(sub);
+      }
+    }
+  }
+  return Array.from(terms);
+}
+
+function hasSemanticOverlap(
+  aFocus: string,
+  aEntities: string[],
+  bText: string,
+  bEntities: string[]
+): boolean {
+  const normEntitiesA = aEntities.map((e) => e.trim().toLowerCase()).filter((e) => e.length >= 2);
+  const normEntitiesB = bEntities.map((e) => e.trim().toLowerCase()).filter((e) => e.length >= 2);
+  const lowerB = String(bText || "").toLowerCase();
+  const lowerA = String(aFocus || "").toLowerCase();
+
+  // 1. Direct entity intersection or entity mentioned in prose fact
+  for (const ea of normEntitiesA) {
+    if (normEntitiesB.some((eb) => eb === ea || eb.includes(ea) || ea.includes(eb))) {
+      return true;
+    }
+    if (lowerB.includes(ea)) return true;
+  }
+  for (const eb of normEntitiesB) {
+    if (lowerA.includes(eb)) return true;
+  }
+
+  // 2. Focus phrase or shared domain terms
+  if (lowerA.length >= 2 && lowerB.includes(lowerA)) return true;
+  const termsA = extractMatchTerms(aFocus);
+  if (termsA.length === 0) return false;
+  const termsB = new Set(extractMatchTerms(bText));
+  let hits = 0;
+  for (const t of termsA) {
+    if (termsB.has(t) || lowerB.includes(t)) {
+      hits += 1;
+      if (hits >= 2 || (t.length >= 3 && hits >= 1)) return true;
+    }
+  }
+  return false;
+}
+
+function deriveFocusLabel(
+  consumedPlotSparks: SparkItem[],
+  factInvolved: string[],
+  improvSeed: string,
+  factLine: string
+): string {
+  for (const sp of consumedPlotSparks) {
+    if (sp.focusTag && sp.focusTag.trim()) {
+      return sp.focusTag.trim().slice(0, 48);
+    }
+  }
+  if (consumedPlotSparks.length > 0) {
+    const raw = consumedPlotSparks[0].onstage_spark
+      .replace(/[（(][^）)]{0,30}[）)]/g, "")
+      .split(/[，。；！？、]/)[0]
+      .trim();
+    if (raw.length >= 2) return raw.slice(0, 36);
+  }
+  if (improvSeed.trim()) {
+    const seg = improvSeed.trim().split(/[，。；！？]/)[0].trim();
+    if (seg.length >= 2) return seg.slice(0, 36);
+  }
+  if (factInvolved.length > 0) {
+    return factInvolved.slice(0, 2).join("·").slice(0, 36);
+  }
+  return factLine.trim().split(/[，。；！？]/)[0].trim().slice(0, 36);
+}
+
+/**
+ * Enforces explicit prerequisite dependencies (`requiresSparkIds`) and backend `L1 -> L2 -> L3`
+ * layer ordering so deeper convergence beats never spoil or skip prerequisite beats.
+ * - Safe-exit / breather sparks (`isSafeExit: true`) and ambient trace cards are NEVER blocked.
+ * - Explicit `requiresSparkIds` must have `status === "consumed"` if still present in `allSparks`.
+ * - Implicit layer gating: an `L2` (or `L3`) spark is gated while any unconsumed `available`
+ *   earlier-layer spark (`L1` for `L2`, or `L1`/`L2` for `L3`) shares the same `focusTag`
+ *   (or both are untagged in the same box).
+ */
+export function isSparkPrerequisiteMet(spark: SparkItem, allSparks: SparkItem[]): boolean {
+  if (!spark || spark.status !== "available" || spark.blockedLeak) return false;
+  if (spark.isSafeExit || spark.sourceType === "trace") return true;
+
+  const byId = new Map<string, SparkItem>();
+  for (const s of allSparks) {
+    if (s && s.id) byId.set(s.id.toLowerCase(), s);
+  }
+
+  if (Array.isArray(spark.requiresSparkIds) && spark.requiresSparkIds.length > 0) {
+    for (const reqId of spark.requiresSparkIds) {
+      const cleanReq = String(reqId || "").trim().toLowerCase();
+      if (!cleanReq) continue;
+      const target = byId.get(cleanReq);
+      // If prerequisite spark exists in box, it MUST be consumed before unlocking this spark
+      if (target && target.status !== "consumed") {
+        return false;
+      }
+    }
+  }
+
+  const myLayer = sanitizeFunnelLayer(spark.funnelLayer);
+  if (myLayer && LAYER_ORDER[myLayer] > 1) {
+    const myRank = LAYER_ORDER[myLayer];
+    const myFocus = (spark.focusTag || "").trim().toLowerCase();
+    for (const other of allSparks) {
+      if (!other || other.id === spark.id || other.sourceType === "trace" || other.isSafeExit) {
+        continue;
+      }
+      if (other.status !== "available" || other.blockedLeak) continue;
+      const otherLayer = sanitizeFunnelLayer(other.funnelLayer);
+      if (!otherLayer || LAYER_ORDER[otherLayer] >= myRank) continue;
+      const otherFocus = (other.focusTag || "").trim().toLowerCase();
+      if (!myFocus || !otherFocus || myFocus === otherFocus) {
+        return false;
+      }
+    }
+  }
+
+  return true;
+}
+
+export function filterEligibleSparksByPrerequisites(sparks: SparkItem[]): SparkItem[] {
+  const list = Array.isArray(sparks) ? sparks : [];
+  return list.filter((s) => isSparkPrerequisiteMet(s, list));
+}
+
+export interface AdvanceFunnelSyncInput {
+  funnel: NarrativeFunnelState | undefined;
+  sparks: SparkItem[];
+  consumedIds: string[];
+  factLine: string;
+  factInvolved: string[];
+  improvSeed: string;
+  sceneShifted: boolean;
+  nextStageMode: string;
+  floor: number;
+  isNewFloorAdvance: boolean;
+}
+
+export interface AdvanceFunnelSyncOutcome {
+  funnel: NarrativeFunnelState;
+  /** True ONLY on the single turn where Candidate promotes to Converged (one-shot cooldown pierce). */
+  convergePierceTriggered: boolean;
+  convergePierceReason: string;
+  /** True when the player cleanly exited a Converged focus via a safe-exit spark or scene pivot. */
+  softExitTriggered: boolean;
+}
+
+/**
+ * Pure deterministic V5.3.2 funnel transition executed on Sync without adding ANY new routine
+ * Sync JSON fields:
+ * - Spread -> Candidate (Sync-local debounce buffer; ZERO Brain wakeup on 1-turn casual curiosity)
+ * - Candidate -> Spread (instant silent decay if next turn shifts away; ZERO route-locking)
+ * - Candidate -> Converged (sustained 2-turn substantive investment -> grants ONE-SHOT cooldown pierce
+ *   + captures `landedL0Summary` for Anti-Rewind)
+ * - Converged -> Spread (soft pivot when player consumes a `isSafeExit` spark or shifts scene away)
+ */
+export function advanceFunnelOnSync(input: AdvanceFunnelSyncInput): AdvanceFunnelSyncOutcome {
+  const cur = sanitizeFunnelState(input.funnel);
+  const consumedSet = new Set(input.consumedIds.map((x) => String(x || "").trim().toLowerCase()));
+  const consumedSparks = (input.sparks || []).filter((s) => consumedSet.has(s.id.toLowerCase()));
+  const consumedSafeExit = consumedSparks.some((s) => Boolean(s.isSafeExit));
+  const consumedPlotSparks = consumedSparks.filter(
+    (s) => s.sourceType !== "trace" && !s.isSafeExit
+  );
+
+  const factLine = String(input.factLine || "").trim();
+  const improvSeed = String(input.improvSeed || "").trim();
+  const factInvolved = Array.isArray(input.factInvolved)
+    ? input.factInvolved.map((x) => String(x || "").trim()).filter(Boolean)
+    : [];
+
+  const turnSignalText = [
+    factLine,
+    improvSeed,
+    ...consumedPlotSparks.map((s) => `${s.focusTag || ""} ${s.onstage_spark}`),
+  ]
+    .filter(Boolean)
+    .join(" ");
+
+  const pushClosed = (
+    list: FunnelClosedRecord[] | undefined,
+    rec: FunnelClosedRecord
+  ): FunnelClosedRecord[] => {
+    const next = Array.isArray(list) ? [...list] : [];
+    next.push(rec);
+    return next.slice(-8);
+  };
+
+  // Same-floor Continue/re-run: do not artificially double-increment debounce turns
+  if (!input.isNewFloorAdvance) {
+    return {
+      funnel: cur,
+      convergePierceTriggered: false,
+      convergePierceReason: "",
+      softExitTriggered: false,
+    };
+  }
+
+  // Case 1: Currently in Converged depth-first exploration
+  if (cur.mode === "converged" && cur.converged) {
+    const cv = { ...cur.converged };
+    const matchedConvergedSpark = consumedPlotSparks.some(
+      (s) =>
+        Boolean(s.funnelLayer) ||
+        (s.focusTag &&
+          hasSemanticOverlap(cv.focus, cv.entities, s.focusTag, [])) ||
+        hasSemanticOverlap(cv.focus, cv.entities, s.onstage_spark, [])
+    );
+    const matchedTurnProse = hasSemanticOverlap(
+      cv.focus,
+      cv.entities,
+      turnSignalText,
+      factInvolved
+    );
+
+    // Player took a safe-exit / breather spark -> smooth soft rebound back to Spread!
+    if (consumedSafeExit && !matchedConvergedSpark) {
+      return {
+        funnel: {
+          mode: "spread",
+          candidate: null,
+          converged: null,
+          recentClosedFocuses: pushClosed(cur.recentClosedFocuses, {
+            focus: cv.focus,
+            floor: input.floor,
+            outcome: "pivoted",
+          }),
+        },
+        convergePierceTriggered: false,
+        convergePierceReason: "",
+        softExitTriggered: true,
+      };
+    }
+
+    // Player shifted scene/location completely away from the converged focus -> smooth return to Spread
+    if (input.sceneShifted && !matchedConvergedSpark && !matchedTurnProse) {
+      return {
+        funnel: {
+          mode: "spread",
+          candidate: null,
+          converged: null,
+          recentClosedFocuses: pushClosed(cur.recentClosedFocuses, {
+            focus: cv.focus,
+            floor: input.floor,
+            outcome: "pivoted",
+          }),
+        },
+        convergePierceTriggered: false,
+        convergePierceReason: "",
+        softExitTriggered: true,
+      };
+    }
+
+    if (matchedConvergedSpark || matchedTurnProse) {
+      cv.lastActiveFloor = input.floor;
+      cv.engagedInCurrentBox = true;
+      cv.unengagedBoxes = 0;
+      if (factInvolved.length > 0) {
+        cv.entities = Array.from(new Set([...cv.entities, ...factInvolved])).slice(0, 6);
+      }
+    }
+
+    return {
+      funnel: {
+        ...cur,
+        mode: "converged",
+        converged: cv,
+      },
+      convergePierceTriggered: false,
+      convergePierceReason: "",
+      softExitTriggered: false,
+    };
+  }
+
+  // Case 2: Currently in Sync-local Candidate debounce buffer
+  if (cur.mode === "candidate" && cur.candidate) {
+    const cand = cur.candidate;
+    if (input.sceneShifted || consumedSafeExit) {
+      return {
+        funnel: {
+          ...cur,
+          mode: "spread",
+          candidate: null,
+        },
+        convergePierceTriggered: false,
+        convergePierceReason: "",
+        softExitTriggered: false,
+      };
+    }
+
+    const overlapsCandidate =
+      hasSemanticOverlap(cand.focus, cand.entities, turnSignalText, factInvolved) ||
+      consumedPlotSparks.some(
+        (s) =>
+          (s.focusTag && hasSemanticOverlap(cand.focus, cand.entities, s.focusTag, [])) ||
+          cand.sourceSparkIds.includes(s.id)
+      );
+
+    if (overlapsCandidate && input.floor > cand.lastActiveFloor) {
+      const nextTurns = cand.engagedTurns + 1;
+      const mergedEntities = Array.from(new Set([...cand.entities, ...factInvolved])).slice(0, 6);
+      const mergedExcerpts = [
+        ...cand.evidenceExcerpts,
+        ...(factLine ? [`F${input.floor}: ${factLine.slice(0, 110)}`] : []),
+      ].slice(-4);
+
+      if (nextTurns >= 2) {
+        // Promote Candidate -> Converged with Anti-Rewind L0 acknowledgment + one-shot pierce!
+        const landedSummary = mergedExcerpts.join("；").slice(0, 260) || `已围绕「${cand.focus}」连续实质推进两轮`;
+        const landedFloors = Array.from(new Set([cand.originFloor, input.floor])).sort((a, b) => a - b);
+        return {
+          funnel: {
+            mode: "converged",
+            candidate: null,
+            converged: {
+              focus: cand.focus,
+              entities: mergedEntities,
+              enteredFloor: input.floor,
+              lastActiveFloor: input.floor,
+              landedL0Summary: landedSummary,
+              landedL0Floors: landedFloors,
+              unengagedBoxes: 0,
+              engagedInCurrentBox: true,
+              pierceConsumed: false,
+            },
+            recentClosedFocuses: cur.recentClosedFocuses || [],
+          },
+          convergePierceTriggered: true,
+          convergePierceReason: `玩家已围绕「${cand.focus}」连续实质投入（F${cand.originFloor}→F${input.floor}），自然收束纵深并首次穿盾唤醒总编剧`,
+          softExitTriggered: false,
+        };
+      }
+
+      return {
+        funnel: {
+          ...cur,
+          mode: "candidate",
+          candidate: {
+            ...cand,
+            entities: mergedEntities,
+            lastActiveFloor: input.floor,
+            engagedTurns: nextTurns,
+            evidenceExcerpts: mergedExcerpts,
+            sourceSparkIds: Array.from(
+              new Set([...cand.sourceSparkIds, ...consumedPlotSparks.map((s) => s.id)])
+            ).slice(-4),
+          },
+        },
+        convergePierceTriggered: false,
+        convergePierceReason: "",
+        softExitTriggered: false,
+      };
+    }
+
+    // Player shifted away on the next turn -> silent decay to Spread (ZERO Brain cost, ZERO lock-in!)
+    // If they actively engaged a DIFFERENT plot spark or improv seed, start a fresh Candidate for that instead.
+    if (consumedPlotSparks.length > 0 || Boolean(improvSeed)) {
+      const nextFocus = deriveFocusLabel(consumedPlotSparks, factInvolved, improvSeed, factLine);
+      if (nextFocus) {
+        return {
+          funnel: {
+            ...cur,
+            mode: "candidate",
+            candidate: {
+              focus: nextFocus,
+              entities: factInvolved.slice(0, 6),
+              originFloor: input.floor,
+              lastActiveFloor: input.floor,
+              engagedTurns: 1,
+              evidenceExcerpts: factLine ? [`F${input.floor}: ${factLine.slice(0, 110)}`] : [],
+              sourceSparkIds: consumedPlotSparks.map((s) => s.id).slice(-4),
+            },
+          },
+          convergePierceTriggered: false,
+          convergePierceReason: "",
+          softExitTriggered: false,
+        };
+      }
+    }
+
+    return {
+      funnel: {
+        ...cur,
+        mode: "spread",
+        candidate: null,
+      },
+      convergePierceTriggered: false,
+      convergePierceReason: "",
+      softExitTriggered: false,
+    };
+  }
+
+  // Case 3: Currently in Spread (breadth-first opening)
+  if (cur.mode === "spread" && !input.sceneShifted && !consumedSafeExit) {
+    const hasSubstantiveHook =
+      consumedPlotSparks.length > 0 ||
+      Boolean(improvSeed) ||
+      (factInvolved.length > 0 &&
+        factLine.length >= 12 &&
+        input.nextStageMode !== "climax_blank" &&
+        input.nextStageMode !== "decelerate");
+
+    if (hasSubstantiveHook) {
+      const nextFocus = deriveFocusLabel(consumedPlotSparks, factInvolved, improvSeed, factLine);
+      if (nextFocus) {
+        return {
+          funnel: {
+            ...cur,
+            mode: "candidate",
+            candidate: {
+              focus: nextFocus,
+              entities: factInvolved.slice(0, 6),
+              originFloor: input.floor,
+              lastActiveFloor: input.floor,
+              engagedTurns: 1,
+              evidenceExcerpts: factLine ? [`F${input.floor}: ${factLine.slice(0, 110)}`] : [],
+              sourceSparkIds: consumedPlotSparks.map((s) => s.id).slice(-4),
+            },
+          },
+          convergePierceTriggered: false,
+          convergePierceReason: "",
+          softExitTriggered: false,
+        };
+      }
+    }
+  }
+
+  return {
+    funnel: cur,
+    convergePierceTriggered: false,
+    convergePierceReason: "",
+    softExitTriggered: false,
+  };
+}
+
+/**
+ * Reconciles funnel state when Brain merges a new box:
+ * - Honors Brain's explicit `- [聚焦状态]` directive (`spread` / `abort` / `converge`).
+ * - Enforces the Anti-Sunk-Cost Painless Abortion Valve: if 2 consecutive Brain boxes pass in
+ *   `Converged` without player engagement (`unengagedBoxes >= 2`), automatically dissolves back
+ *   to `Spread` and logs `outcome: "aborted"`.
+ * - Marks `pierceConsumed = true` once Brain responds to the convergence wake.
+ */
+export function reconcileFunnelOnBrainMerge(
+  currentFunnel: NarrativeFunnelState | undefined,
+  directive: BrainUpdatePayload["funnel_directive"],
+  floor: number,
+  isInit: boolean
+): NarrativeFunnelState {
+  const cur = sanitizeFunnelState(currentFunnel);
+  const pushClosed = (rec: FunnelClosedRecord): FunnelClosedRecord[] => {
+    const next = Array.isArray(cur.recentClosedFocuses) ? [...cur.recentClosedFocuses] : [];
+    next.push(rec);
+    return next.slice(-8);
+  };
+
+  if (isInit) {
+    if (directive && directive.action === "converge" && directive.focus?.trim()) {
+      return {
+        mode: "converged",
+        candidate: null,
+        converged: {
+          focus: directive.focus.trim().slice(0, 80),
+          entities: [],
+          enteredFloor: floor,
+          lastActiveFloor: floor,
+          landedL0Summary: directive.reason?.trim().slice(0, 260) || "",
+          landedL0Floors: [floor],
+          unengagedBoxes: 0,
+          engagedInCurrentBox: false,
+          pierceConsumed: true,
+        },
+        recentClosedFocuses: cur.recentClosedFocuses || [],
+      };
+    }
+    return createDefaultFunnelState();
+  }
+
+  if (directive) {
+    if (directive.action === "spread" || directive.action === "abort") {
+      const closedFocus =
+        cur.converged?.focus || directive.focus?.trim() || cur.candidate?.focus || "";
+      return {
+        mode: "spread",
+        candidate: null,
+        converged: null,
+        recentClosedFocuses: closedFocus
+          ? pushClosed({
+              focus: closedFocus,
+              floor,
+              outcome: directive.action === "abort" ? "aborted" : "paid_off",
+            })
+          : cur.recentClosedFocuses || [],
+      };
+    }
+    if (directive.action === "converge" && directive.focus?.trim()) {
+      const focusName = directive.focus.trim().slice(0, 80);
+      const keepSame = cur.converged && cur.converged.focus === focusName;
+      return {
+        mode: "converged",
+        candidate: null,
+        converged: {
+          focus: focusName,
+          entities: keepSame ? cur.converged!.entities : [],
+          enteredFloor: keepSame ? cur.converged!.enteredFloor : floor,
+          lastActiveFloor: floor,
+          landedL0Summary:
+            keepSame && cur.converged!.landedL0Summary
+              ? cur.converged!.landedL0Summary
+              : directive.reason?.trim().slice(0, 260) || "",
+          landedL0Floors: keepSame ? cur.converged!.landedL0Floors : [floor],
+          unengagedBoxes: 0,
+          engagedInCurrentBox: false,
+          pierceConsumed: true,
+        },
+        recentClosedFocuses: cur.recentClosedFocuses || [],
+      };
+    }
+  }
+
+  // Automatic Anti-Sunk-Cost Painless Abortion check on Brain Tick while in Converged
+  if (cur.mode === "converged" && cur.converged) {
+    const cv = { ...cur.converged };
+    if (!cv.pierceConsumed) {
+      // First Brain box built right after Candidate -> Converged promotion
+      cv.pierceConsumed = true;
+      cv.engagedInCurrentBox = false;
+      cv.unengagedBoxes = 0;
+      return { ...cur, mode: "converged", converged: cv };
+    }
+    const nextUnengaged = cv.engagedInCurrentBox ? 0 : cv.unengagedBoxes + 1;
+    if (nextUnengaged >= 2) {
+      return {
+        mode: "spread",
+        candidate: null,
+        converged: null,
+        recentClosedFocuses: pushClosed({
+          focus: cv.focus,
+          floor,
+          outcome: "aborted",
+        }),
+      };
+    }
+    cv.unengagedBoxes = nextUnengaged;
+    cv.engagedInCurrentBox = false;
+    return { ...cur, mode: "converged", converged: cv };
+  }
+
+  return cur;
+}
+
+/**
+ * Applies Brain's legislative `- [伏笔回收]` directives to `plantedTraces`,
+ * transitioning matched traces to `status: "paid_off"` while preserving complete history.
+ */
+export function applyTracePayoffs(
+  plantedTraces: PlantedTraceRecord[] | undefined,
+  payoffs: BrainUpdatePayload["trace_payoffs"],
+  floor: number
+): PlantedTraceRecord[] {
+  const list = Array.isArray(plantedTraces) ? plantedTraces.map((p) => ({ ...p })) : [];
+  if (!Array.isArray(payoffs) || payoffs.length === 0 || list.length === 0) return list;
+
+  for (const po of payoffs) {
+    if (!po || typeof po.note !== "string" || !po.note.trim()) continue;
+    const targetId = typeof po.id === "string" ? po.id.trim().toLowerCase() : "";
+    const targetFocus = typeof po.focus === "string" ? po.focus.trim().toLowerCase() : "";
+    const note = po.note.trim().slice(0, 160);
+
+    let matched = false;
+    for (const tr of list) {
+      if (tr.status === "paid_off" || tr.status === "retired") continue;
+      const idMatch = Boolean(targetId && tr.id.trim().toLowerCase() === targetId);
+      const focusMatch = Boolean(
+        !targetId &&
+          targetFocus &&
+          (tr.focus.trim().toLowerCase() === targetFocus ||
+            tr.focus.trim().toLowerCase().includes(targetFocus) ||
+            targetFocus.includes(tr.focus.trim().toLowerCase()) ||
+            tr.echo.trim().toLowerCase().includes(targetFocus))
+      );
+      if (idMatch || focusMatch) {
+        tr.status = "paid_off";
+        tr.payoffFloor = floor;
+        tr.payoffNote = note;
+        matched = true;
+        if (idMatch) break;
+      }
+    }
+    if (!matched && targetId) {
+      // Fallback: match by focus substring if Brain put a focus name in the first column
+      for (const tr of list) {
+        if (tr.status === "paid_off" || tr.status === "retired") continue;
+        if (
+          tr.focus.trim().toLowerCase().includes(targetId) ||
+          tr.echo.trim().toLowerCase().includes(targetId)
+        ) {
+          tr.status = "paid_off";
+          tr.payoffFloor = floor;
+          tr.payoffNote = note;
+          break;
+        }
+      }
+    }
+  }
+  return list;
+}
+
+export interface TailConditionalOperatorLens {
+  id: ConditionalOperatorId;
+  title: string;
+  prompt: string;
+}
+
+/**
+ * V5.3.2 Brain Tail Recency Conditional Operator Slot:
+ * Deterministically selects AT MOST 2 compact, plain-language actionable director lenses
+ * to mount in Segment 5 (after recent prose) without busting Segments 1-3 KV prefix cache.
+ * Strictly obeys DOC Red Line 6: zero abstract jargon, zero Table-B trope lists.
+ */
+export function selectTailConditionalOperators(
+  state: NdeV5State,
+  currentFloor: number
+): TailConditionalOperatorLens[] {
+  const lenses: TailConditionalOperatorLens[] = [];
+  const funnel = sanitizeFunnelState(state.macro.funnel);
+  const phase = state.macro.arcWave.tidalPhase;
+  const plantedTraces = Array.isArray(state.macro.plantedTraces) ? state.macro.plantedTraces : [];
+  const matureUnpaidTraces = plantedTraces.filter(
+    (p) =>
+      p.status !== "paid_off" &&
+      p.status !== "retired" &&
+      currentFloor - (p.floor || 0) >= 6
+  );
+  const readyClocks = (state.macro.clocks || []).filter((c) => c.status === "ready");
+  const activeClocks = (state.macro.clocks || []).filter(
+    (c) => c.status === "ticking" || c.status === "ready"
+  );
+  const activeRelNotes = (state.macro.relationNotes || []).filter((n) => n.status === "active");
+  const dormantFacts: LedgerFactRecord[] = Array.isArray(state.macro.dormantFacts)
+    ? state.macro.dormantFacts
+    : [];
+  const volStart =
+    typeof state.macro.volumeStartFloor === "number" && state.macro.volumeStartFloor >= 0
+      ? state.macro.volumeStartFloor
+      : Math.max(0, state.macro.initializedAtFloor);
+  const volElapsed = Math.max(0, currentFloor - volStart);
+
+  // 1. Converged Depth & Anti-Rewind Lens (highest priority whenever actively converged)
+  if (funnel.mode === "converged" && funnel.converged) {
+    const cv = funnel.converged;
+    lenses.push({
+      id: "A09_CONVERGE_DEPTH",
+      title: `纵深展开与防倒带（当前聚焦：${cv.focus}）`,
+      prompt: `玩家已围绕「${cv.focus}」连续实质推进（已落地 L0：${cv.landedL0Summary || "前两轮已演完"}），切忌重演已发生的铺垫或原地试探。请顺着该焦点原本的题材气质往下挖深一层（日常相处就写更细的相处质感，悬疑/博弈就推进实质新维度，绝不把普通互动强行扭成恋爱锁线或大阴谋）：盒内给 3~4 枚分层递增切口（用 [L1]/[L2]/[L3] 标注先后层次，确保后层较前层有情境维度跃迁），并保留 1~2 枚标 [退路] 的低重力换气/转场切口，方便玩家随时无痛抽身。`,
+    });
+  }
+
+  // 2. Aftermath & Mature Foreshadowing Payoff Lens
+  if (
+    lenses.length < 2 &&
+    (phase === "aftermath" ||
+      phase === "peak" ||
+      matureUnpaidTraces.length > 0 ||
+      readyClocks.length > 0)
+  ) {
+    const matureHint =
+      matureUnpaidTraces.length > 0
+        ? `当前已有 ${matureUnpaidTraces.length} 条早年落笔微痕（如 F${matureUnpaidTraces[0].floor}「${matureUnpaidTraces[0].focus}」）进入自然回响窗；若与眼下局势顺路，请借具体物件、来客或言行反差自然回收并在后台写 \`- [伏笔回收] 焦点｜回收结果\`。`
+        : "大节点前后请留出实在的代价回响与余波沉淀，勿仓促跳进毫无关联的新危机。";
+    lenses.push({
+      id: "A03_AFTERMATH_PAYOFF",
+      title: "因果余波与旧痕回收",
+      prompt: `${matureHint}每场实质风波落幕都要在关系分寸、手头筹码或冷库事实里留下真实痕迹，让旧决定在后文真正作数。`,
+    });
+  }
+
+  // 3. Non-Offsetting Behavioral Boundary & Scar Continuity Lens
+  if (lenses.length < 2 && (activeRelNotes.length > 0 || volElapsed >= 8)) {
+    lenses.push({
+      id: "A04_SCAR_BOUNDARY",
+      title: "行为分寸与旧痕留存",
+      prompt:
+        "关系拉近或风波翻篇后，过往刻下的戒心、代价与称谓/权限变化不会凭空清零；请用具体可观测的日常细节（如留哪扇门、交什么钥匙、避讳什么话题）体现角色真实演变，而非抽象态度突变。",
+    });
+  }
+
+  // 4. Delayed Offstage Group Echo Lens
+  if (lenses.length < 2 && (dormantFacts.length >= 3 || activeClocks.length >= 2)) {
+    lenses.push({
+      id: "A06_GROUP_ECHO",
+      title: "场外群像与延迟回响",
+      prompt:
+        "检查休眠冷库与活跃态势时钟：按各角色/势力各自真正知情的拼图（切勿把异地秘密当公开情报）推演他们的延迟反应，让早期埋下的冷事实或小人情在当下自然传回一丝余波。",
+    });
+  }
+
+  return lenses.slice(0, 2);
+}
+
+export function formatTailConditionalOperatorsSection(
+  state: NdeV5State,
+  currentFloor: number
+): string {
+  const lenses = selectTailConditionalOperators(state, currentFloor);
+  if (lenses.length === 0) return "";
+  const lines = [
+    "<conditional_director_lenses>",
+    "（按当前盘面自动挂载的 1~2 枚局内聚焦透镜；贴合时自然借力，不合则略，绝不强行打卡）",
+    ...lenses.map((l) => `- 【${l.title}】${l.prompt}`),
+    "</conditional_director_lenses>",
+  ];
+  return `\n${lines.join("\n")}`;
+}
+
+export function formatFunnelBoardSummary(funnel: NarrativeFunnelState | undefined): {
+  modeLabel: string;
+  detail: string;
+} {
+  const safe = sanitizeFunnelState(funnel);
+  if (safe.mode === "converged" && safe.converged) {
+    return {
+      modeLabel: "纵深聚焦",
+      detail: `聚焦「${safe.converged.focus}」（F${safe.converged.enteredFloor} 起${
+        safe.converged.unengagedBoxes > 0
+          ? ` · 连续 ${safe.converged.unengagedBoxes} 盒冷处理，达 2 盒自动无痛退回铺开`
+          : " · 含低重力退路切口"
+      }）`,
+    };
+  }
+  if (safe.mode === "candidate" && safe.candidate) {
+    return {
+      modeLabel: "兴趣观察中",
+      detail: `观察「${safe.candidate.focus}」（已投入 ${safe.candidate.engagedTurns}/2 轮，转移即自然散开不锁线）`,
+    };
+  }
+  return {
+    modeLabel: "自然铺开",
+    detail: "多向平行探索中，随玩家兴趣自然收束与松开",
+  };
+}
+
+/**
+ * Lossless, idempotent V5.3.2 schema migration:
+ * - Preserves `version: "5.0"` for safe rollback to V5.3.0 / V5.3.1.
+ * - Initializes `macro.funnel` and `micro.pendingConvergePierce` without losing any prior data.
+ * - Stamps `schemaRevision: 532`.
+ */
+export function migrateV532StateFields(state: NdeV5State): {
+  state: NdeV5State;
+  migrated: boolean;
+} {
+  let migrated = false;
+  const next: NdeV5State = JSON.parse(JSON.stringify(state));
+
+  try {
+    if ((next.schemaRevision || 0) < V532_SCHEMA_REVISION) {
+      next.schemaRevision = V532_SCHEMA_REVISION;
+      migrated = true;
+    }
+    if (!next.macro.funnel || typeof next.macro.funnel !== "object") {
+      next.macro.funnel = createDefaultFunnelState();
+      migrated = true;
+    } else {
+      const sanitized = sanitizeFunnelState(next.macro.funnel);
+      if (JSON.stringify(sanitized) !== JSON.stringify(next.macro.funnel)) {
+        next.macro.funnel = sanitized;
+        migrated = true;
+      }
+    }
+    if (typeof next.micro.pendingConvergePierce !== "boolean") {
+      next.micro.pendingConvergePierce = false;
+      migrated = true;
+    }
+    if (typeof next.micro.convergePierceReason !== "string") {
+      next.micro.convergePierceReason = "";
+      migrated = true;
+    }
+    if (Array.isArray(next.macro.plantedTraces)) {
+      for (const tr of next.macro.plantedTraces) {
+        if (tr && !tr.status) {
+          tr.status = "planted";
+          migrated = true;
+        }
+      }
+    }
+    return { state: next, migrated };
+  } catch {
+    return { state, migrated: false };
+  }
+}
+

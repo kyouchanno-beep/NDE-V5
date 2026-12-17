@@ -6,6 +6,7 @@ import {
   sanitizeD0MaxPlotSparks,
   sanitizeRhythmProfile,
 } from "./state";
+import { isSparkPrerequisiteMet } from "./funnel";
 import type {
   BridgePayload,
   D0PressureLevel,
@@ -209,14 +210,18 @@ export function stripNegativeSpoilerBans(raw: string | undefined | null): string
 
 const URGENCY_WEIGHT: Record<SparkItem["urgency"], number> = { ready: 3, brewing: 2, casual: 1 };
 
-function getEligibleSortedCards(sparks: SparkItem[]): SparkItem[] {
+function getEligibleSortedCards(
+  sparks: SparkItem[],
+  opts: { ignorePrerequisites?: boolean } = {}
+): SparkItem[] {
   return sparks
     .filter(
       (s) =>
         s.status === "available" &&
         !s.blockedLeak &&
         s.onstage_spark &&
-        stripNegativeSpoilerBans(s.onstage_spark)
+        stripNegativeSpoilerBans(s.onstage_spark) &&
+        (opts.ignorePrerequisites || isSparkPrerequisiteMet(s, sparks))
     )
     .sort(
       (a, b) =>
@@ -435,6 +440,9 @@ export function compileAdvisoryCompass(
   const isManualPick =
     state.micro.nextD0Action === "pick" &&
     Boolean(state.micro.nextD0Reason?.includes("手动"));
+  const manualCandidates = isManualPick
+    ? getEligibleSortedCards(sparks, { ignorePrerequisites: true })
+    : candidates;
   const hasExplicitPlotCap = options.d0MaxPlotSparks !== undefined;
   const maxPlotCap = sanitizeD0MaxPlotSparks(options.d0MaxPlotSparks);
 
@@ -444,7 +452,7 @@ export function compileAdvisoryCompass(
     if (explicitPickIds.length > 0) {
       let autoPlotCount = 0;
       for (const pid of explicitPickIds) {
-        const found = candidates.find((s) => s.id === pid);
+        const found = manualCandidates.find((s) => s.id === pid);
         if (!found || selectedCards.includes(found)) continue;
         if (hasExplicitPlotCap && !isManualPick && found.sourceType !== "trace") {
           if (autoPlotCount >= maxPlotCap) {

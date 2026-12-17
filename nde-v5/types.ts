@@ -260,6 +260,55 @@ export interface SessionMeta {
   recentUserInputLengths?: number[];
 }
 
+export type FunnelMode = "spread" | "candidate" | "converged" | "directed";
+
+export type FunnelLayer = "L1" | "L2" | "L3";
+
+export type ConditionalOperatorId =
+  | "A03_AFTERMATH_PAYOFF"
+  | "A04_SCAR_BOUNDARY"
+  | "A06_GROUP_ECHO"
+  | "A09_CONVERGE_DEPTH";
+
+export interface FunnelCandidateState {
+  focus: string;
+  entities: string[];
+  originFloor: number;
+  lastActiveFloor: number;
+  engagedTurns: number;
+  evidenceExcerpts: string[];
+  sourceSparkIds: string[];
+}
+
+export interface FunnelFocusState {
+  focus: string;
+  entities: string[];
+  enteredFloor: number;
+  lastActiveFloor: number;
+  /** Anti-rewind L0 anchor: concrete beats from the turns that triggered convergence. */
+  landedL0Summary: string;
+  landedL0Floors: number[];
+  /** Consecutive Brain boxes without player engagement on this focus (>= 2 triggers painless abortion). */
+  unengagedBoxes: number;
+  /** Tracks whether the player engaged this focus during the current Brain box. */
+  engagedInCurrentBox: boolean;
+  /** True once the one-shot first-convergence cooldown-pierce Brain wake has been handled. */
+  pierceConsumed: boolean;
+}
+
+export interface FunnelClosedRecord {
+  focus: string;
+  floor: number;
+  outcome: "paid_off" | "aborted" | "pivoted";
+}
+
+export interface NarrativeFunnelState {
+  mode: FunnelMode;
+  candidate: FunnelCandidateState | null;
+  converged: FunnelFocusState | null;
+  recentClosedFocuses?: FunnelClosedRecord[];
+}
+
 export interface SparkItem {
   id: string;
   sourceType: "thread" | "seed" | "clock" | "arc" | "daily" | "trace";
@@ -269,6 +318,14 @@ export interface SparkItem {
   trigger_hint: string;
   /** Optional in-scene character attitude/motivation pointer (What, never acting instructions How). */
   characterStance?: string;
+  /** V5.3.2 backend-only convergence layer (NEVER rendered into @D0). */
+  funnelLayer?: FunnelLayer;
+  /** V5.3.2 backend-only prerequisite spark IDs that must be consumed before this spark unlocks. */
+  requiresSparkIds?: string[];
+  /** V5.3.2 backend-only focus label linking a spark to a convergence topic/entity. */
+  focusTag?: string;
+  /** V5.3.2 low-gravity safe exit / breather spark inside a Converged box enabling painless player pivot. */
+  isSafeExit?: boolean;
   /** @legacy V5.2.1 load-bearing state (kept neutral in V5.2.2+ unified card-box architecture). */
   engagement?: SparkEngagement;
   /** @legacy V5.2.1 engaged turns counter (kept 0 in V5.2.2+). */
@@ -333,6 +390,14 @@ export interface PlantedTraceRecord {
   echo: string;
   floor: number;
   swipeId: number;
+  /** V5.3.2 foreshadowing lifecycle status (defaults to "planted" for legacy records). */
+  status?: "planted" | "echoed" | "paid_off" | "retired";
+  /** Floor where this planted trace was naturally paid off / recycled. */
+  payoffFloor?: number;
+  /** Concise note of how this trace paid off in prose. */
+  payoffNote?: string;
+  /** Optional linked ledger fact IDs for causal traceability. */
+  relatedFactIds?: string[];
 }
 
 export interface MacroBoard {
@@ -378,6 +443,8 @@ export interface MacroBoard {
   dormantFacts?: LedgerFactRecord[];
   /** V5.3.1 A04 non-offsetting observable behavioral & permission boundary notes (non-numeric). */
   relationNotes?: RelationBoundaryNote[];
+  /** V5.3.2 Natural convergence funnel state (Spread -> Candidate -> Converged, with Directed reserved). */
+  funnel?: NarrativeFunnelState;
 }
 
 export interface PlayerDirective {
@@ -455,6 +522,10 @@ export interface MicroLedger {
   clockTickedKeys?: Record<string, string[]>;
   /** Latest computed timeline branch signature for branch-safe ledger anchoring. */
   lastBranchSig?: string;
+  /** V5.3.2 one-shot cooldown-piercing Brain wake granted on first Candidate -> Converged promotion. */
+  pendingConvergePierce?: boolean;
+  /** Human-readable reason for the pending convergence pierce wake. */
+  convergePierceReason?: string;
 }
 
 export interface FloorCheckpoint {
@@ -890,7 +961,23 @@ export interface BrainUpdatePayload {
     onstage_spark: string;
     trigger_hint: string;
     character_stance?: string;
+    funnel_layer?: FunnelLayer;
+    requires_spark_ids?: string[];
+    focus_tag?: string;
+    is_safe_exit?: boolean;
   }>;
+  /** V5.3.2 Brain legislative foreshadowing payoff / recycling records (`- [伏笔回收]`). */
+  trace_payoffs?: Array<{
+    id?: string;
+    focus?: string;
+    note: string;
+  }>;
+  /** V5.3.2 optional Brain funnel transition directive (`- [聚焦状态]`). */
+  funnel_directive?: {
+    action: "keep" | "converge" | "spread" | "abort";
+    focus?: string;
+    reason?: string;
+  };
   /** Optional portable ambient trace candidate parsed from `[微痕]` in onstage output. */
   ambient_trace?: {
     focus: string;

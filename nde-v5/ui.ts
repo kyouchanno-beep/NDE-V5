@@ -22,6 +22,7 @@ import {
   TURN_BEAT_LENGTH_LABELS,
 } from "./state";
 import { CLOCK_STATUS_LABELS, EPISTEMIC_SHORT_BADGE } from "./ledger";
+import { formatFunnelBoardSummary, isSparkPrerequisiteMet } from "./funnel";
 import type {
   AntiRefusalMode,
   ApiProvider,
@@ -5985,6 +5986,19 @@ export class NdeV5PanelUI {
               if (sp.sourceType === "trace") {
                 tags.push("🍃 伏笔埋线");
               }
+              if (sp.funnelLayer) {
+                tags.push(sp.funnelLayer);
+              }
+              if (sp.isSafeExit) {
+                tags.push("退路");
+              }
+              if (
+                sp.status === "available" &&
+                !sp.blockedLeak &&
+                !isSparkPrerequisiteMet(sp, m.sparks)
+              ) {
+                tags.push("待前置解锁");
+              }
               if (sp.status === "consumed") {
                 tags.push(sp.sourceType === "trace" ? "已埋入正文" : "已核销");
                 dim = true;
@@ -6233,16 +6247,28 @@ export class NdeV5PanelUI {
                   (pt) => `
           <div class="nde5-ledger-row">
             <div class="nde5-ledger-head">
-              <span class="nde5-kicker" style="color:var(--nde5-muted);">F${pt.floor} 已埋伏笔 · ${esc(pt.focus)}</span>
+              <div class="nde5-row" style="gap:6px;min-width:0;">
+                <span class="nde5-kicker" style="color:var(--nde5-muted);">F${pt.floor} 已埋伏笔 · ${esc(pt.focus)}</span>
+                ${pt.status === "paid_off" ? `<span class="nde5-tag-inline">已回收${typeof pt.payoffFloor === "number" ? ` @F${pt.payoffFloor}` : ""}</span>` : ""}
+              </div>
               <button type="button" class="nde5-icon-btn" data-del-board-col="plantedTraces" data-del-board-id="${escAttr(`${pt.id}@${pt.floor}`)}" aria-label="删除已埋伏笔">${iconTrash()}</button>
             </div>
             <div class="nde5-ledger-body">${esc(pt.echo)}</div>
+            ${pt.payoffNote ? `<div class="nde5-muted" style="font-size:11px;margin-top:2px;">回收：${esc(pt.payoffNote)}</div>` : ""}
           </div>`
                 )
                 .join("")
             : ""
         }
       </section>`
+        : "";
+
+    const funnelInfo = formatFunnelBoardSummary(m.funnel);
+    const funnelBannerHtml =
+      m.funnel && m.funnel.mode !== "spread"
+        ? `<div class="nde5-muted" style="font-size:12px;margin:-4px 0 10px;line-height:1.5;">
+            <span class="nde5-tag-inline" style="margin-right:6px;">${esc(funnelInfo.modeLabel)}</span>${esc(funnelInfo.detail)}
+          </div>`
         : "";
 
     return `
@@ -6259,6 +6285,7 @@ export class NdeV5PanelUI {
           <h3 class="nde5-section-title">当期台前切口与伏笔卡盒</h3>
           <span class="nde5-muted">${m.sparks.length} 条</span>
         </div>
+        ${funnelBannerHtml}
         ${sparksHtml}
       </section>
 

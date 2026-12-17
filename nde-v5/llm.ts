@@ -10,6 +10,7 @@ import type {
   BrainUpdatePayload,
   D0PressureMode,
   DecelerateLens,
+  FunnelLayer,
   IsolationAxis,
   LlmErrorKind,
   ProxyTransportMode,
@@ -25,6 +26,7 @@ import {
   sanitizeFactCertainty,
   sanitizeStringList,
 } from "./ledger";
+import { sanitizeFunnelLayer } from "./funnel";
 
 export const LOCAL_API_STORAGE_KEY = "NDE_V5_LOCAL_API_SECRETS_DO_NOT_EXPORT";
 
@@ -2715,11 +2717,13 @@ export function parseBrainProseOutput(
     return null;
   }
 
-  // V5.3.1 Legislative Ledger Lines & Vault `{ op: "keep" | "replace" }` parsing
+  // V5.3.1 / V5.3.2 Legislative Ledger Lines & Vault `{ op: "keep" | "replace" }` parsing
   const parsedClockUpdates: NonNullable<BrainUpdatePayload["clock_updates"]> = [];
   const parsedRelationNotes: NonNullable<BrainUpdatePayload["relation_notes"]> = [];
   const parsedArchivedFacts: NonNullable<BrainUpdatePayload["archived_facts"]> = [];
   const parsedFactCorrections: NonNullable<BrainUpdatePayload["fact_corrections"]> = [];
+  const parsedTracePayoffs: NonNullable<BrainUpdatePayload["trace_payoffs"]> = [];
+  let parsedFunnelDirective: BrainUpdatePayload["funnel_directive"] | undefined;
 
   const CLOCK_LINE_RE =
     /^(?:[-*•]\s*)?(?:\*\*)?[\[【]\s*(?:态势时钟|时钟|clock)\s*[\]】](?:\*\*)?\s*[:：]?\s*(.+)$/i;
@@ -2729,6 +2733,10 @@ export function parseBrainProseOutput(
     /^(?:[-*•]\s*)?(?:\*\*)?[\[【]\s*(?:归档事实|休眠事实|远期事实|archive_fact)\s*[\]】](?:\*\*)?\s*[:：]?\s*(.+)$/i;
   const FACT_CORR_LINE_RE =
     /^(?:[-*•]\s*)?(?:\*\*)?[\[【]\s*(?:事实勘误|核验纠偏|事实修正|fact_fix)\s*[\]】](?:\*\*)?\s*[:：]?\s*(.+)$/i;
+  const TRACE_PAYOFF_LINE_RE =
+    /^(?:[-*•]\s*)?(?:\*\*)?[\[【]\s*(?:伏笔回收|微痕回收|旧痕回收|回收伏笔|trace_payoff)\s*[\]】](?:\*\*)?\s*[:：]?\s*(.+)$/i;
+  const FUNNEL_DIR_LINE_RE =
+    /^(?:[-*•]\s*)?(?:\*\*)?[\[【]\s*(?:聚焦状态|漏斗状态|收束状态|funnel)\s*[\]】](?:\*\*)?\s*[:：]?\s*(.+)$/i;
 
   const tryParseLegislativeLine = (rawLine: string): boolean => {
     const t = rawLine.trim();
@@ -2939,6 +2947,68 @@ export function parseBrainProseOutput(
           ...(holders.length > 0 ? { holders } : {}),
         });
       }
+      return true;
+    }
+
+    const payoffM = t.match(TRACE_PAYOFF_LINE_RE);
+    if (payoffM) {
+      const rest = payoffM[1].trim();
+      if (!rest || /^[（(]?(?:无|暂无|留空|none)[）)]?$/i.test(rest)) return true;
+      const segs = rest.split(/\s*[|｜]\s*/).map((s) => s.trim()).filter(Boolean);
+      let id: string | undefined;
+      let focus: string | undefined;
+      let note = "";
+      if (segs.length >= 2) {
+        const first = segs[0];
+        if (/^[A-Za-z]{2,4}_[A-Za-z0-9_-]+$/.test(first)) {
+          id = first;
+        } else {
+          focus = first.replace(/^(?:焦点|对象)\s*[:：]\s*/, "").trim().slice(0, 48);
+        }
+        note = segs
+          .slice(1)
+          .join("｜")
+          .replace(/^(?:回收说明|回收结果|说明|结果)\s*[:：]\s*/, "")
+          .trim();
+      } else {
+        const colonSplit = rest.match(/^([^：:]{1,40})\s*[:：]\s*(.+)$/);
+        if (colonSplit) {
+          const left = colonSplit[1].trim();
+          if (/^[A-Za-z]{2,4}_[A-Za-z0-9_-]+$/.test(left)) id = left;
+          else focus = left.slice(0, 48);
+          note = colonSplit[2].trim();
+        } else {
+          focus = rest.slice(0, 48);
+          note = rest;
+        }
+      }
+      if (note && (id || focus)) {
+        parsedTracePayoffs.push({
+          ...(id ? { id } : {}),
+          ...(focus ? { focus } : {}),
+          note: note.slice(0, 160),
+        });
+      }
+      return true;
+    }
+
+    const funnelM = t.match(FUNNEL_DIR_LINE_RE);
+    if (funnelM) {
+      const rest = funnelM[1].trim();
+      if (!rest || /^[（(]?(?:无|暂无|留空|none)[）)]?$/i.test(rest)) return true;
+      const segs = rest.split(/\s*[|｜]\s*/).map((s) => s.trim()).filter(Boolean);
+      const head = (segs[0] || "").toLowerCase();
+      let action: "keep" | "converge" | "spread" | "abort" = "keep";
+      if (/流产|放弃|止损|abort/.test(head)) action = "abort";
+      else if (/铺开|散开|松开|收束完毕|完结|spread/.test(head)) action = "spread";
+      else if (/收束|聚焦|纵深|converge/.test(head)) action = "converge";
+      const focusSeg = segs[1]?.replace(/^(?:焦点|主题)\s*[:：]\s*/, "").trim();
+      const reasonSeg = segs[2]?.replace(/^(?:原因|说明)\s*[:：]\s*/, "").trim();
+      parsedFunnelDirective = {
+        action,
+        ...(focusSeg ? { focus: focusSeg.slice(0, 80) } : {}),
+        ...(reasonSeg ? { reason: reasonSeg.slice(0, 180) } : {}),
+      };
       return true;
     }
 
@@ -3284,10 +3354,14 @@ export function parseBrainProseOutput(
       activeGravityTarget = false;
       let body = itemM[1].trim();
       let urgency: SparkItem["urgency"] = "brewing";
+      let funnelLayer: FunnelLayer | undefined;
+      let isSafeExit = false;
+      const requiresSparkIds: string[] = [];
+      let focusTag = "";
 
-      // Consume leading bracket tags in any order: [就绪] / [备用] / stray [续写:...]
-      // Also defensively strip any accidental OOC meta-tags (e.g. [钉板]) so they never leak into onstage prose.
-      for (let pass = 0; pass < 4; pass++) {
+      // Consume leading bracket tags in any order: [就绪] / [备用] / [L1] / [L2] / [L3] / [退路] / stray [续写:...]
+      // Defensively strips all backend/OOC meta-tags so ZERO layer/mechanics jargon ever leaks into @D0 prose.
+      for (let pass = 0; pass < 6; pass++) {
         const contM = body.match(/^[\[【(（]\s*(?:续写|承重墙|承接|延续)\s*[:：]\s*([A-Za-z0-9_-]+)\s*[\]】)）]\s*/i);
         if (contM) {
           body = body.slice(contM[0].length).trim();
@@ -3296,6 +3370,26 @@ export function parseBrainProseOutput(
         const oocTagM = body.match(/^[\[【(（]\s*(?:钉板|玩家钉板|高优|愿望|pinned|priority)\s*[\]】)）]\s*/i);
         if (oocTagM) {
           body = body.slice(oocTagM[0].length).trim();
+          continue;
+        }
+        const layerTagM = body.match(/^[\[【(（]\s*(L[123])\s*[\]】)）]\s*/i);
+        if (layerTagM) {
+          funnelLayer = sanitizeFunnelLayer(layerTagM[1]);
+          body = body.slice(layerTagM[0].length).trim();
+          continue;
+        }
+        const exitTagM = body.match(/^[\[【(（]\s*(?:退路|安全退路|换气退路|换气|喘息退路|脱身退路|safe_exit|exit)\s*[\]】)）]\s*/i);
+        if (exitTagM) {
+          isSafeExit = true;
+          body = body.slice(exitTagM[0].length).trim();
+          continue;
+        }
+        const prereqLeadM = body.match(/^[\[【(（]\s*(?:前置|依赖|前置依赖|需先完成|requires?)\s*[:：]\s*([^\]】)）]{1,40})\s*[\]】)）]\s*/i);
+        if (prereqLeadM) {
+          for (const tok of prereqLeadM[1].split(/[,，、\s+]+/).map((x) => x.trim()).filter(Boolean)) {
+            requiresSparkIds.push(tok);
+          }
+          body = body.slice(prereqLeadM[0].length).trim();
           continue;
         }
         const urgM = body.match(/^[\[【(（]\s*(就绪|立即可用|迫近|ready|发酵|发酵中|brewing|随缘|备用|错峰|转场|外围|casual)\s*[\]】)）]\s*/i);
@@ -3312,7 +3406,12 @@ export function parseBrainProseOutput(
       let characterStance = "";
       let triggerHint = "";
 
-      // Extract inline pipe segments like "xxx｜姿态：yyy｜适用时机：zzz"
+      const PREREQ_PIPE_RE =
+        /^(?:\*\*)?(?:前置|前置依赖|依赖|需先完成|requires?)(?:\*\*)?\s*[:：]\s*(.+)$/i;
+      const FOCUS_PIPE_RE =
+        /^(?:\*\*)?(?:聚焦|焦点|归属焦点|focus)(?:\*\*)?\s*[:：]\s*(.+)$/i;
+
+      // Extract inline pipe segments like "xxx｜姿态：yyy｜适用时机：zzz｜前置：L1"
       const pipeParts = body.split(/\s*[|｜]\s*/);
       const coreParts: string[] = [];
       for (const part of pipeParts) {
@@ -3328,10 +3427,26 @@ export function parseBrainProseOutput(
           triggerHint = hm[1].trim().slice(0, 240);
           continue;
         }
+        const pm = p.match(PREREQ_PIPE_RE);
+        if (pm) {
+          for (const tok of pm[1].split(/[,，、\s+]+/).map((x) => x.trim()).filter(Boolean)) {
+            requiresSparkIds.push(tok);
+          }
+          continue;
+        }
+        const fm = p.match(FOCUS_PIPE_RE);
+        if (fm) {
+          focusTag = fm[1].trim().slice(0, 48);
+          continue;
+        }
         coreParts.push(p);
       }
 
-      const sparkText = coreParts.join("｜").trim();
+      const sparkText = coreParts
+        .join("｜")
+        .replace(/[（(\[【]\s*(?:前置|依赖|requires?)\s*[:：]\s*[^）)\]】]{1,36}\s*[）)\]】]/gi, "")
+        .replace(/[\[【]\s*(?:L[123]|退路|安全退路|换气退路)\s*[\]】]/gi, "")
+        .trim();
       const explicitClearSentinelRe =
         /^(?:\*\*)?(?:暂无新切口|无新切口|清空旧切口|无需新切口|本轮暂不递卡|暂不新增切口|无切口)(?:\*\*)?(?:\s*[（(][^）)\n]{0,40}[）)])?[。.]?$/;
       if (sparkText && explicitClearSentinelRe.test(sparkText)) {
@@ -3347,6 +3462,12 @@ export function parseBrainProseOutput(
           onstage_spark: sparkText.slice(0, 1000),
           trigger_hint: triggerHint || "气氛自然契合时",
           ...(characterStance ? { character_stance: characterStance } : {}),
+          ...(funnelLayer ? { funnel_layer: funnelLayer } : {}),
+          ...(requiresSparkIds.length > 0
+            ? { requires_spark_ids: Array.from(new Set(requiresSparkIds)).slice(0, 4) }
+            : {}),
+          ...(focusTag ? { focus_tag: focusTag } : {}),
+          ...(isSafeExit ? { is_safe_exit: true } : {}),
         };
         parsedSparks.push(sp);
         currentSpark = sp;
@@ -3440,6 +3561,8 @@ export function parseBrainProseOutput(
     ...(parsedRelationNotes.length > 0 ? { relation_notes: parsedRelationNotes } : {}),
     ...(parsedArchivedFacts.length > 0 ? { archived_facts: parsedArchivedFacts } : {}),
     ...(parsedFactCorrections.length > 0 ? { fact_corrections: parsedFactCorrections } : {}),
+    ...(parsedTracePayoffs.length > 0 ? { trace_payoffs: parsedTracePayoffs } : {}),
+    ...(parsedFunnelDirective ? { funnel_directive: parsedFunnelDirective } : {}),
     brain_notes: fullNotes,
     isolation_axis: isolationAxis || "spatial",
     pacing_note: (pacingNote || onstageDirection).slice(0, 400),
