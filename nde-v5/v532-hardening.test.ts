@@ -7,7 +7,7 @@ import {
   mergeBrainPayload,
 } from "./state";
 import { compileAdvisoryCompass } from "./firewall";
-import { detectChatXmlTags, isPureApiErrorPlaceholder } from "./harvester";
+import { detectChatXmlTags, extractGameProse, isPureApiErrorPlaceholder } from "./harvester";
 import { NdeV5Orchestrator } from "./orchestrator";
 import { buildSyncPrompt } from "./prompts";
 
@@ -341,8 +341,137 @@ test("P1-3: Brain 2-box cold abort retires obsolete focus depth cards from @D0 a
   }
   assert.ok(!d0F32.d0Text.includes("青铜徽记"), "Rejected depth card text MUST NOT leak into @D0");
 
-  // F34: Player genuinely returns to "青铜徽记" on their own -> F36 Brain converge IS allowed again!
-  st.micro.recentFacts.push({ floor: 34, fact: "玩家重新拿出青铜徽记仔细端详，决定去查明它的来历。" });
+  // F33a: NPC unconfirmed rumor about old focus MUST NOT seed Candidate or unlock reactivation
+  st = applySyncResult(
+    st,
+    {
+      consumed_spark_ids: [],
+      intensity: "calm",
+      fact_line: "极阴听说青铜徽记背后藏着旧盐库线索，消息未证实",
+      fact_epistemic: "hypothesis",
+      fact_certainty: "uncertain",
+      fact_involved: ["极阴", "青铜徽记"],
+      fact_holders: ["极阴"],
+      next_stage_mode: "play_picks",
+      d0_pick_ids: [],
+    },
+    33,
+    0,
+    5,
+    { d0PressureMode: "auto" }
+  ).state;
+  assert.equal(st.macro.funnel?.mode, "spread", "Unconfirmed NPC rumor MUST NOT seed Candidate");
+  st = mergeBrainPayload(
+    st,
+    {
+      backstage_vault: "后台底牌记录",
+      vault_op: "keep",
+      funnel_directive: { action: "converge", focus: "青铜徽记", reason: "借NPC传闻强行重启" },
+      sparks: [
+        { onstage_spark: "顺着极阴传闻重提青铜徽记", trigger_hint: "追问", funnel_layer: "L1", focus_tag: "青铜徽记" },
+      ],
+    },
+    34,
+    false
+  ).state;
+  assert.equal(st.macro.funnel?.mode, "spread", "NPC rumor MUST NOT reactivate aborted focus");
+
+  // F35: Player explicitly destroys/abandons item -> MUST NOT unlock reactivation (even if fact mentions focus)
+  st = applySyncResult(
+    st,
+    {
+      consumed_spark_ids: [],
+      intensity: "calm",
+      fact_line: "玩家把青铜徽记扔进炉中，明确放弃继续调查",
+      fact_epistemic: "fact",
+      fact_certainty: "confirmed",
+      fact_involved: ["玩家"],
+      scene_shifted: false,
+      next_stage_mode: "play_picks",
+      d0_pick_ids: [],
+    },
+    35,
+    0,
+    5,
+    { d0PressureMode: "auto" }
+  ).state;
+  st = mergeBrainPayload(
+    st,
+    {
+      backstage_vault: "后台底牌记录",
+      vault_op: "keep",
+      funnel_directive: { action: "converge", focus: "青铜徽记", reason: "误把销毁放弃当重提" },
+      sparks: [
+        { onstage_spark: "炉灰里仍留着青铜徽记残片", trigger_hint: "查验", funnel_layer: "L1", focus_tag: "青铜徽记" },
+      ],
+    },
+    36,
+    false
+  ).state;
+  assert.notEqual(st.macro.funnel?.mode, "converged", "1-turn item destruction/abandonment MUST NOT reactivate focus");
+
+  // F37: Unrelated daily Candidate (chatting with family) MUST NOT bypass aborted-focus guard!
+  st = applySyncResult(
+    st,
+    {
+      consumed_spark_ids: [],
+      intensity: "calm",
+      fact_line: "玩家回到老宅陪妹妹一起包饺子聊起家常琐事",
+      fact_involved: ["玩家", "妹妹"],
+      improv_seed: "陪妹妹包饺子聊家常",
+      next_stage_mode: "play_picks",
+      d0_pick_ids: [],
+    },
+    37,
+    0,
+    5,
+    { d0PressureMode: "auto" }
+  ).state;
+  assert.equal(st.macro.funnel?.mode, "candidate", "Unrelated daily interaction enters its own Candidate");
+  st = mergeBrainPayload(
+    st,
+    {
+      backstage_vault: "后台底牌记录",
+      vault_op: "keep",
+      funnel_directive: { action: "converge", focus: "青铜徽记", reason: "借无关Candidate绕过保护" },
+      sparks: [
+        { onstage_spark: "强行在餐桌上重提青铜徽记", trigger_hint: "闲聊时", funnel_layer: "L1", focus_tag: "青铜徽记" },
+        { onstage_spark: "妹妹端来一盘刚出锅的热饺子", trigger_hint: "用餐时" },
+      ],
+    },
+    38,
+    false
+  ).state;
+  assert.equal(
+    st.macro.funnel?.mode,
+    "candidate",
+    "Unrelated Candidate MUST NOT allow Brain to resurrect aborted old focus"
+  );
+  const f38Depth = st.macro.sparks.find((s) => s.funnelLayer === "L1");
+  assert.ok(
+    !f38Depth || f38Depth.status === "expired",
+    "Stale depth card from rejected reactivation during unrelated Candidate MUST also be retired"
+  );
+  const d0F38 = compileAdvisoryCompass(st, { d0PressureMode: "auto" });
+  assert.ok(!d0F38.d0Text.includes("青铜徽记"), "Rejected depth card MUST NOT leak into @D0 during unrelated Candidate");
+
+  // F40: Player genuinely returns to "青铜徽记" on their own (structured hook) -> F42 Brain converge IS allowed again!
+  st = applySyncResult(
+    st,
+    {
+      consumed_spark_ids: [],
+      intensity: "calm",
+      fact_line: "玩家重新拿出青铜徽记拓片仔细端详，决定去查明它的来历。",
+      fact_involved: ["玩家"],
+      improv_seed: "重查青铜徽记来历",
+      next_stage_mode: "play_picks",
+      d0_pick_ids: [],
+    },
+    40,
+    0,
+    5,
+    { d0PressureMode: "auto" }
+  ).state;
   st = mergeBrainPayload(
     st,
     {
@@ -353,7 +482,7 @@ test("P1-3: Brain 2-box cold abort retires obsolete focus depth cards from @D0 a
         { onstage_spark: "顺着玩家重提的青铜徽记展开新线索", trigger_hint: "查验时", funnel_layer: "L1", focus_tag: "青铜徽记" },
       ],
     },
-    36,
+    42,
     false
   ).state;
   assert.equal(
@@ -603,4 +732,147 @@ test("P1-B: Counterfactual observation-then-withdrawal NEVER falsely converges o
   assert.equal(st3.macro.funnel?.mode, "spread", "Decelerate breather without new hook MUST decay Candidate to Spread");
   assert.equal(st3.micro.pendingConvergePierce, false);
 });
+
+test("P1-C: Converged focus cleanly exits on scene_shifted abandonment even when prose mentions old focus, while preserving intra-arc room shift", () => {
+  const buildConvergedState = (key: string) => {
+    let st = createDefaultState(key);
+    st.macro.initialized = true;
+    st.macro.lastBrainFloor = 10;
+    st = mergeBrainPayload(
+      st,
+      {
+        backstage_vault: "虚天殿外围博弈底牌",
+        vault_op: "keep",
+        funnel_directive: { action: "converge", focus: "虚天殿", reason: "连续观察入殿局势" },
+        sparks: [
+          { onstage_spark: "借隐匿阵观察进入虚天殿的结丹修士动向", trigger_hint: "继续潜伏", funnel_layer: "L1", focus_tag: "虚天殿" },
+          { onstage_spark: "趁乱混入虚天殿内殿寒冰长廊", trigger_hint: "入殿后", funnel_layer: "L2", focus_tag: "虚天殿", requires_spark_ids: ["L1"] },
+          { onstage_spark: "转身折返坊市添置炼丹灵草", trigger_hint: "随时退场", is_safe_exit: true },
+        ],
+      },
+      10,
+      false
+    ).state;
+    assert.equal(st.macro.funnel?.mode, "converged");
+    return st;
+  };
+
+  // Subcase 1: Explicit abandonment with scene_shifted=true mentioning "虚天殿" & "隐匿阵" -> MUST exit Converged & retire stale cards
+  let stAbort = buildConvergedState("p1c_converged_abandon::1");
+  stAbort = applySyncResult(
+    stAbort,
+    {
+      consumed_spark_ids: [],
+      intensity: "calm",
+      fact_line: "韩立撤去虚天殿外的隐匿阵，放弃入殿，准备回洞府。",
+      fact_involved: ["韩立"],
+      scene_shifted: true,
+      next_stage_mode: "play_picks",
+      d0_pick_ids: stAbort.macro.sparks.filter((s) => s.funnelLayer === "L1").map((s) => s.id),
+    },
+    12,
+    0,
+    5,
+    { d0PressureMode: "auto" }
+  ).state;
+  assert.equal(stAbort.macro.funnel?.mode, "spread", "Explicit abandonment with scene_shifted=true MUST exit Converged");
+  assert.equal(stAbort.macro.funnel?.converged, null);
+  const retiredL1 = stAbort.macro.sparks.find((s) => s.funnelLayer === "L1");
+  assert.equal(retiredL1?.status, "expired", "Obsolete Converged L1 depth card MUST retire immediately on abandonment");
+  const d0AfterAbort = compileAdvisoryCompass(stAbort, { d0PressureMode: "auto" });
+  assert.ok(!d0AfterAbort.d0Text.includes("结丹修士动向"), "Retired Converged card MUST NOT enter @D0");
+
+  // Subcase 2: Intra-arc scene shift (outside hall -> inside hall) WITH consumed converged spark -> MUST stay Converged!
+  let stAdvance = buildConvergedState("p1c_converged_intra_arc::1");
+  const l1Id = stAdvance.macro.sparks.find((s) => s.funnelLayer === "L1")!.id;
+  stAdvance = applySyncResult(
+    stAdvance,
+    {
+      consumed_spark_ids: [l1Id],
+      intensity: "friction",
+      fact_line: "韩立收起外围隐匿阵，随散修队伍踏入虚天殿内殿。",
+      fact_involved: ["韩立"],
+      scene_shifted: true,
+      next_stage_mode: "play_picks",
+      d0_pick_ids: [],
+    },
+    12,
+    0,
+    5,
+    { d0PressureMode: "auto" }
+  ).state;
+  assert.equal(
+    stAdvance.macro.funnel?.mode,
+    "converged",
+    "Intra-arc scene shift consuming a converged spark MUST stay Converged"
+  );
+  assert.equal(stAdvance.macro.funnel?.converged?.engagedInCurrentBox, true);
+
+  // Subcase 3: Intra-arc scene shift WITH related improv_seed (even without consuming a spark) -> MUST stay Converged!
+  let stImprov = buildConvergedState("p1c_converged_improv_shift::1");
+  stImprov = applySyncResult(
+    stImprov,
+    {
+      consumed_spark_ids: [],
+      intensity: "friction",
+      fact_line: "韩立绕开正门禁制，从侧翼裂隙潜入虚天殿内殿。",
+      fact_involved: ["韩立"],
+      improv_seed: "从侧翼裂隙潜入虚天殿内殿",
+      scene_shifted: true,
+      next_stage_mode: "play_picks",
+      d0_pick_ids: [],
+    },
+    12,
+    0,
+    5,
+    { d0PressureMode: "auto" }
+  ).state;
+  assert.equal(
+    stImprov.macro.funnel?.mode,
+    "converged",
+    "Intra-arc scene shift with matching improv_seed MUST stay Converged"
+  );
+});
+
+test("P2-Continue: Real story prose appended via Continue after [API 错误] recovers cleanly while pure [API 错误] stays blocked", () => {
+  const pureErr = [
+    "[API 错误]",
+    "安全连接失败……",
+    "请检查网络连接……",
+  ].join("\n");
+  const mixedContinue = [
+    "[API 错误]",
+    "安全连接失败……",
+    "请检查网络连接……",
+    "",
+    "韩立撤去隐匿阵，沿着原路返回洞府。",
+    "天色已经暗了，洞门旁却多了几行脚印，",
+    "一直通向山腰的松林。",
+  ].join("\n");
+
+  assert.equal(
+    isPureApiErrorPlaceholder(pureErr, extractGameProse(pureErr)),
+    true,
+    "Pure [API 错误] message MUST remain blocked"
+  );
+  const extractedMixed = extractGameProse(mixedContinue);
+  assert.equal(
+    isPureApiErrorPlaceholder(mixedContinue, extractedMixed),
+    false,
+    "Mixed [API 错误] + Continue story prose MUST NOT be blocked as pure API error"
+  );
+  assert.equal(
+    isPureApiErrorPlaceholder(mixedContinue),
+    false,
+    "Raw mixed [API 错误] + Continue story prose MUST also pass placeholder guard"
+  );
+  assert.ok(
+    !extractedMixed.includes("[API 错误]") &&
+      !extractedMixed.includes("安全连接失败") &&
+      extractedMixed.includes("韩立撤去隐匿阵") &&
+      extractedMixed.includes("一直通向山腰的松林"),
+    `extractGameProse MUST strip leading [API 错误] prefix and keep clean Continue prose (got: ${extractedMixed})`
+  );
+});
+
 

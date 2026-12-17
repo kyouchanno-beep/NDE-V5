@@ -1,6 +1,8 @@
 import type {
   BrainUpdatePayload,
   ConditionalOperatorId,
+  EpistemicType,
+  FactCertainty,
   FunnelClosedRecord,
   FunnelLayer,
   FunnelMode,
@@ -396,6 +398,8 @@ export interface AdvanceFunnelSyncInput {
   consumedIds: string[];
   factLine: string;
   factInvolved: string[];
+  factEpistemic?: EpistemicType;
+  factCertainty?: FactCertainty;
   improvSeed: string;
   sceneShifted: boolean;
   nextStageMode: string;
@@ -476,6 +480,16 @@ export function advanceFunnelOnSync(input: AdvanceFunnelSyncInput): AdvanceFunne
           hasSemanticOverlap(cv.focus, cv.entities, s.focusTag, [])) ||
         hasSemanticOverlap(cv.focus, cv.entities, s.onstage_spark, [])
     );
+    const matchedConvergedImprov =
+      Boolean(improvSeed) &&
+      hasSemanticOverlap(
+        cv.focus,
+        cv.entities,
+        improvSeed,
+        factInvolved,
+        cv.landedL0Summary ? [cv.landedL0Summary] : [],
+        3
+      );
     const matchedTurnProse = hasSemanticOverlap(
       cv.focus,
       cv.entities,
@@ -505,8 +519,12 @@ export function advanceFunnelOnSync(input: AdvanceFunnelSyncInput): AdvanceFunne
       };
     }
 
-    // Player shifted scene/location completely away from the converged focus -> smooth return to Spread
-    if (input.sceneShifted && !matchedConvergedSpark && !matchedTurnProse) {
+    // Player shifted scene or explicitly abandoned the converged focus (`scene_shifted: true`):
+    // Stay Converged ONLY if this turn produced structured forward continuation on the SAME focus
+    // (consumed a converged plot spark or a matching improv_seed — e.g. moving from hall exterior
+    // into hall interior while pursuing the arc). Otherwise honor `scene_shifted: true` cleanly
+    // even if withdrawal prose still mentions the abandoned location/object ("撤去虚天殿外的隐匿阵，放弃入殿").
+    if (input.sceneShifted && !matchedConvergedSpark && !matchedConvergedImprov) {
       return {
         funnel: {
           mode: "spread",
@@ -692,10 +710,16 @@ export function advanceFunnelOnSync(input: AdvanceFunnelSyncInput): AdvanceFunne
 
   // Case 3: Currently in Spread (breadth-first opening)
   if (cur.mode === "spread" && !input.sceneShifted && !consumedSafeExit) {
+    // Unconfirmed rumors, speculations, or unexecuted plans MUST NOT seed a free-text Candidate
+    // without an explicit player spark or improv_seed (world activity != player participation).
+    const isConfirmedGroundedTurn =
+      (!input.factEpistemic || input.factEpistemic === "fact" || input.factEpistemic === "belief") &&
+      input.factCertainty !== "uncertain";
     const hasSubstantiveHook =
       consumedPlotSparks.length > 0 ||
       Boolean(improvSeed) ||
-      (factInvolved.length > 0 &&
+      (isConfirmedGroundedTurn &&
+        factInvolved.length > 0 &&
         factLine.length >= 12 &&
         input.nextStageMode !== "climax_blank" &&
         input.nextStageMode !== "decelerate");
@@ -743,7 +767,7 @@ export function advanceFunnelOnSync(input: AdvanceFunnelSyncInput): AdvanceFunne
  * - Marks `pierceConsumed = true` once Brain responds to the convergence wake.
  */
 export interface ReconcileFunnelEvidence {
-  recentFacts?: Array<{ floor: number; fact: string }>;
+  recentFacts?: LedgerFactRecord[];
   consumedSparks?: SparkItem[];
 }
 
@@ -842,34 +866,55 @@ export function reconcileFunnelOnBrainMerge(
         return { ...cur, mode: "converged", converged: cv };
       }
 
-      // P1-3: Prevent Brain from unilaterally re-activating a recently aborted/pivoted focus
-      // when there is NO fresh post-exit player engagement evidence (no fixed lockout turns,
-      // and never permanently bans genuine player return).
-      if (cur.mode === "spread") {
-        const closedMatch = [...(cur.recentClosedFocuses || [])]
-          .reverse()
-          .find(
-            (rec) =>
-              (rec.outcome === "aborted" || rec.outcome === "pivoted") &&
-              (rec.focus.trim().toLowerCase() === focusName.toLowerCase() ||
-                hasSemanticOverlap(rec.focus, [], focusName, [], [], 3))
-          );
-        if (closedMatch) {
-          const hasPostExitFact = (evidence?.recentFacts || []).some(
-            (f) =>
-              typeof f.floor === "number" &&
-              f.floor > closedMatch.floor &&
-              hasSemanticOverlap(focusName, [], f.fact || "", [], [], 3)
-          );
-          const hasPostExitSpark = (evidence?.consumedSparks || []).some(
-            (sp) =>
-              sp.status === "consumed" &&
-              (sp.createdFloor || 0) > closedMatch.floor &&
-              isSparkBoundToFocus(sp, focusName, [])
-          );
-          if (!hasPostExitFact && !hasPostExitSpark) {
-            return cur;
-          }
+      // P1-3 (V5.3.2 Final Seal): Decouple world activity from player participation.
+      // Prevent Brain from unilaterally re-activating a recently aborted/pivoted focus across ALL
+      // non-same-focus states (both `spread` AND unrelated `candidate`, e.g. chatting with family).
+      // NPC rumors/hypotheses, offstage world facts, or 1-turn abandonment/destruction facts MUST NOT
+      // count as player re-engagement. Only positive post-exit player funnel evidence unlocks return:
+      // 1) a consumed plot spark bound to `focusName` minted after exit, OR
+      // 2) a post-exit `candidate` matching `focusName` backed by a structured hook or >= 2 engaged turns.
+      const latestClosedMatch = [...(cur.recentClosedFocuses || [])]
+        .reverse()
+        .find(
+          (rec) =>
+            rec.focus.trim().toLowerCase() === focusName.toLowerCase() ||
+            hasSemanticOverlap(rec.focus, [], focusName, [], [], 3)
+        );
+      if (
+        latestClosedMatch &&
+        (latestClosedMatch.outcome === "aborted" || latestClosedMatch.outcome === "pivoted")
+      ) {
+        const hasPostExitSpark = (evidence?.consumedSparks || []).some(
+          (sp) =>
+            sp.status === "consumed" &&
+            (sp.createdFloor || 0) > latestClosedMatch.floor &&
+            isSparkBoundToFocus(sp, focusName, [])
+        );
+        const hasPostExitMatchingCandidate = Boolean(
+          cur.mode === "candidate" &&
+            cur.candidate &&
+            cur.candidate.originFloor > latestClosedMatch.floor &&
+            (Boolean(cur.candidate.hasStructuredHook) || cur.candidate.engagedTurns >= 2) &&
+            (cur.candidate.focus.trim().toLowerCase() === focusName.toLowerCase() ||
+              hasSemanticOverlap(
+                focusName,
+                [],
+                cur.candidate.focus,
+                cur.candidate.entities,
+                [],
+                3
+              ) ||
+              hasSemanticOverlap(
+                focusName,
+                [],
+                cur.candidate.evidenceExcerpts.join(" "),
+                cur.candidate.entities,
+                [],
+                3
+              ))
+        );
+        if (!hasPostExitSpark && !hasPostExitMatchingCandidate) {
+          return cur;
         }
       }
 

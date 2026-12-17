@@ -584,7 +584,7 @@ export function extractGameProse(mes: string, opts: ProseExtractOptions = {}): s
     .replace(/\n{3,}/g, "\n\n")
     .trim();
 
-  if (cleaned) return cleaned;
+  if (cleaned) return stripLeadingApiErrorPrefix(cleaned);
   // Safety fallback if entire reply lived inside a styled wrapper (uses afterNoiseStrip so stripped CoT never resurrects)
   const fallback = afterNoiseStrip
     .replace(/<(figure|picture|svg)\b[^>]*>[\s\S]*?<\/\1>/gi, " ")
@@ -2689,14 +2689,60 @@ const API_ERROR_START_RE =
 const BARE_API_ERROR_TOKEN_RE =
   /(?:RESOURCE_EXHAUSTED|PROHIBITED_CONTENT|IMAGE_SAFETY|RECITATION|SERVICE_UNAVAILABLE|INTERNAL_ERROR|MODEL_OVERLOADED|RATE_LIMIT_EXCEEDED|INSUFFICIENT_QUOTA|ECONNRESET|ETIMEDOUT|ECONNREFUSED|Could not extract text|Empty response from|No candidates returned|Failed to fetch|NetworkError when attempting to fetch|503\s+Service\s+Unavailable|429\s+Too\s+Many\s+Requests|502\s+Bad\s+Gateway|504\s+Gateway\s+Timeout|500\s+Internal\s+Server\s+Error)/i;
 
+function countNonErrorCjk(text: string): number {
+  const strippedErrZh = String(text || "")
+    .replace(
+      /(?:请求失败|接口异常|接口报错|接口错误|生成失败|模型响应失败|模型返回空|上游错误|代理错误|网络错误|安全连接失败|证书校验|系统时间|代理拦截|网络环境|可能异常|自定义接口地址|请求地址|触发频率限制|配额不足|余额不足|额度不足|密钥无效|服务器繁忙|服务暂不可用|模型不可用|模型过载|内容被安全策略拦截|无法提取文本|请检查网络连接|请检查网络|网络连接失败|连接超时|连接被拒绝|无法连接|请稍后重试|然后重试|超时|错误代码|状态码|返回为空|未知错误|或|、|，|。|：|:)/g,
+      ""
+    )
+    .replace(/https?:\/\/\S+/gi, "");
+  return (strippedErrZh.match(/[\u4e00-\u9fff]/g) || []).length;
+}
+
+/**
+ * Strips a leading bracketed technical API error template (e.g. `[API 错误]\n安全连接失败……`)
+ * ONLY when real narrative prose follows after a blank line (such as same-floor Continue recovery).
+ * Pure API error messages with no following story prose are returned untouched so
+ * `isPureApiErrorPlaceholder` still blocks them completely.
+ */
+function stripLeadingApiErrorPrefix(text: string): string {
+  const src = String(text || "").trim();
+  if (!src || !BRACKETED_API_ERROR_HEADER_RE.test(src) || !/\n\s*\n/.test(src)) {
+    return src;
+  }
+  const paragraphs = src
+    .split(/\n\s*\n+/)
+    .map((p) => p.trim())
+    .filter(Boolean);
+  if (paragraphs.length < 2) return src;
+
+  let idx = 0;
+  while (idx < paragraphs.length) {
+    const p = paragraphs[idx];
+    const looksLikeTechErr =
+      (idx === 0 && BRACKETED_API_ERROR_HEADER_RE.test(p)) ||
+      (BRACKETED_API_ERROR_BODY_CLUE_RE.test(p) &&
+        !/[「」『』“”]/.test(p) &&
+        countNonErrorCjk(p) <= 18);
+    if (!looksLikeTechErr) break;
+    idx += 1;
+  }
+  if (idx === 0 || idx >= paragraphs.length) return src;
+
+  const rest = paragraphs.slice(idx).join("\n\n").trim();
+  const hasRealProse =
+    rest.length >= 12 && (/[「」『』“”]/.test(rest) || countNonErrorCjk(rest) >= 12);
+  return hasRealProse ? rest : src;
+}
+
 /**
  * Detects pure API/proxy error placeholder messages (e.g. HTTP 429/500/502/503/504, JSON error
  * payloads, empty/shell-only replies, or SillyTavern/Chinese proxy `[API 错误]` failure dumps)
  * so NDE does not waste Sync/Brain calls or advance `lastSyncedFloor` on broken error turns.
  *
  * Strictly guarded against false positives on normal RP prose (even modern/tech stories mentioning
- * "报错" or "503") and non-error JSON objects (e.g. `{"status":"健康","name":"小明"}`):
- * rejects messages with dialogue quotes or substantial CJK narrative prose.
+ * "报错" or "503"), non-error JSON objects (e.g. `{"status":"健康","name":"小明"}`), and mixed
+ * Continue messages where real narrative prose was appended after an `[API 错误]` header.
  */
 export function isPureApiErrorPlaceholder(rawMes: string, cleanedProse?: string): boolean {
   const raw = String(rawMes || "").trim();
@@ -2717,22 +2763,18 @@ export function isPureApiErrorPlaceholder(rawMes: string, cleanedProse?: string)
   // Dialogue quotes are a strong story-prose indicator
   if (/[「」『』“”]/.test(clean)) return false;
 
+  // Count non-error narrative CJK chars BEFORE checking bracketed/start-anchored error headers
+  // so Continue prose appended after an `[API 错误]` template is NEVER falsely blocked.
+  const nonErrorCjkCount = countNonErrorCjk(clean);
+
   // 2. Explicit bracketed technical error header (e.g. "[API 错误]\n安全连接失败：...\n请求地址: ...")
   if (
     BRACKETED_API_ERROR_HEADER_RE.test(clean) &&
-    BRACKETED_API_ERROR_BODY_CLUE_RE.test(clean)
+    BRACKETED_API_ERROR_BODY_CLUE_RE.test(clean) &&
+    nonErrorCjkCount <= 28
   ) {
     return true;
   }
-
-  // Strip common technical error Chinese phrases before counting narrative CJK characters
-  const strippedErrZh = clean
-    .replace(
-      /(?:请求失败|接口异常|接口报错|接口错误|生成失败|模型响应失败|模型返回空|上游错误|代理错误|网络错误|安全连接失败|证书校验|系统时间|代理拦截|网络环境|可能异常|自定义接口地址|请求地址|触发频率限制|配额不足|余额不足|额度不足|密钥无效|服务器繁忙|服务暂不可用|模型不可用|模型过载|内容被安全策略拦截|无法提取文本|请检查网络连接|请检查网络|网络连接失败|连接超时|连接被拒绝|无法连接|请稍后重试|然后重试|超时|错误代码|状态码|返回为空|未知错误|或|、|，|。|：|:)/g,
-      ""
-    )
-    .replace(/https?:\/\/\S+/gi, "");
-  const nonErrorCjkCount = (strippedErrZh.match(/[\u4e00-\u9fff]/g) || []).length;
 
   // 3. Explicit start-anchored API/HTTP/proxy error header with minimal non-error Chinese prose
   if (API_ERROR_START_RE.test(clean) && nonErrorCjkCount <= 28) {

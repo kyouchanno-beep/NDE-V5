@@ -1356,6 +1356,8 @@ export function applySyncResult(
     consumedIds: Array.from(consumedSet),
     factLine: typeof sync.fact_line === "string" ? sync.fact_line : "",
     factInvolved: sanitizeStringList(sync.fact_involved, 6, 32),
+    factEpistemic: sanitizeEpistemicType(sync.fact_epistemic, "fact"),
+    factCertainty: sanitizeFactCertainty(sync.fact_certainty, "confirmed"),
     improvSeed: typeof sync.improv_seed === "string" ? sync.improv_seed : "",
     sceneShifted: sync.scene_shifted === true,
     nextStageMode: stageMode || rawMode || "play_picks",
@@ -1916,7 +1918,8 @@ export function mergeBrainPayload(
     }
   );
   // P1-3: Apply the exact same exited-focus spark cleanup on Brain cold-abort/exit AND on
-  // rejected ungrounded self-reactivation so stale depth cards never leak into @D0 or Sync pools.
+  // rejected ungrounded self-reactivation (whether in `spread` OR an unrelated `candidate`)
+  // so stale depth cards never leak into @D0 or Sync pools.
   if (prevConverged && next.macro.funnel.mode === "spread") {
     retireExitedFocusSparks(
       next,
@@ -1926,16 +1929,17 @@ export function mergeBrainPayload(
     );
   } else if (
     !isInit &&
-    prevFunnel?.mode === "spread" &&
     payload.funnel_directive?.action === "converge" &&
     payload.funnel_directive.focus?.trim() &&
-    next.macro.funnel.mode === "spread"
+    (next.macro.funnel.mode !== "converged" ||
+      next.macro.funnel.converged?.focus.trim().toLowerCase() !==
+        payload.funnel_directive.focus.trim().toLowerCase())
   ) {
     retireExitedFocusSparks(
       next,
       payload.funnel_directive.focus.trim(),
       [],
-      "已拦截无新玩家投入证据的旧焦点重启，暂留白保持铺开"
+      "已拦截无新玩家投入证据的旧焦点重启，保持当前节奏"
     );
   }
   next.micro.pendingConvergePierce = false;
