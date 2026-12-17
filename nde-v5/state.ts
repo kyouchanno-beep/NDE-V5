@@ -47,6 +47,7 @@ import {
   advanceFunnelOnSync,
   applyTracePayoffs,
   createDefaultFunnelState,
+  doesFocusMatch,
   filterEligibleSparksByPrerequisites,
   formatFunnelBoardSummary,
   isSparkBoundToFocus,
@@ -1817,6 +1818,41 @@ export function mergeBrainPayload(
   );
   const usedIds = new Set<string>(next.macro.sparks.map((s) => s.id).filter(Boolean));
 
+  // Adjudicate funnel state FIRST (before minting fresh sparks) so that if Brain tries to
+  // unilaterally resurrect an aborted/pivoted focus while the player is already focused on a
+  // DIFFERENT active converged arc, untagged [L1]/[L2]/[L3] depth cards are NEVER wrongly
+  // stamped with the unrelated active focus and leaked into Sync / @D0.
+  const prevFunnel = next.macro.funnel;
+  const prevConverged = prevFunnel?.mode === "converged" ? prevFunnel.converged : null;
+  const nextFunnel = reconcileFunnelOnBrainMerge(
+    prevFunnel,
+    payload.funnel_directive,
+    floorNow,
+    isInit,
+    {
+      recentFacts: next.micro.recentFacts,
+      consumedSparks: existingConsumed,
+    }
+  );
+  next.macro.funnel = nextFunnel;
+
+  const requestedConvergeFocus =
+    !isInit && payload.funnel_directive?.action === "converge"
+      ? (payload.funnel_directive.focus || "").trim()
+      : "";
+  const convergeDirectiveAccepted = Boolean(
+    requestedConvergeFocus &&
+      nextFunnel.mode === "converged" &&
+      nextFunnel.converged &&
+      doesFocusMatch(
+        nextFunnel.converged.focus,
+        nextFunnel.converged.entities || [],
+        requestedConvergeFocus,
+        nextFunnel.converged.landedL0Summary ? [nextFunnel.converged.landedL0Summary] : []
+      )
+  );
+  const convergeDirectiveRejected = Boolean(requestedConvergeFocus) && !convergeDirectiveAccepted;
+
   if (Array.isArray(payload.sparks)) {
     const freshSparks: SparkItem[] = [];
     const indexToMintedId = new Map<number, string>();
@@ -1862,12 +1898,19 @@ export function mergeBrainPayload(
           if (tok !== id) resolvedRequires.push(tok);
         }
       }
-      const focusTag =
+      const explicitFocusTag =
         typeof s.focus_tag === "string" && s.focus_tag.trim()
           ? s.focus_tag.trim().slice(0, 48)
-          : !s.is_safe_exit && funnelLayer && next.macro.funnel?.converged?.focus
-            ? next.macro.funnel.converged.focus.slice(0, 48)
-            : undefined;
+          : "";
+      const focusTag = explicitFocusTag
+        ? explicitFocusTag
+        : !s.is_safe_exit && funnelLayer
+          ? convergeDirectiveRejected
+            ? requestedConvergeFocus.slice(0, 48)
+            : nextFunnel.converged?.focus
+              ? nextFunnel.converged.focus.slice(0, 48)
+              : undefined
+          : undefined;
 
       freshSparks.push({
         id,
@@ -1905,39 +1948,20 @@ export function mergeBrainPayload(
     next.macro.sparks = [...freshSparks, ...retainedConsumed];
   }
 
-  const prevFunnel = next.macro.funnel;
-  const prevConverged = prevFunnel?.mode === "converged" ? prevFunnel.converged : null;
-  next.macro.funnel = reconcileFunnelOnBrainMerge(
-    prevFunnel,
-    payload.funnel_directive,
-    floorNow,
-    isInit,
-    {
-      recentFacts: next.micro.recentFacts,
-      consumedSparks: next.macro.sparks.filter((s) => s.status === "consumed"),
-    }
-  );
-  // P1-3: Apply the exact same exited-focus spark cleanup on Brain cold-abort/exit AND on
-  // rejected ungrounded self-reactivation (whether in `spread` OR an unrelated `candidate`)
-  // so stale depth cards never leak into @D0 or Sync pools.
-  if (prevConverged && next.macro.funnel.mode === "spread") {
+  // P1-3: Apply exited-focus spark cleanup on Brain cold-abort/exit AND on rejected
+  // ungrounded self-reactivation (whether in `spread`, unrelated `candidate`, or another
+  // active `converged` focus) so stale depth cards never leak into @D0 or Sync pools.
+  if (prevConverged && nextFunnel.mode === "spread") {
     retireExitedFocusSparks(
       next,
       prevConverged.focus,
       prevConverged.entities || [],
       "旧焦点已自动放手退出收束，暂留白承接铺开节奏"
     );
-  } else if (
-    !isInit &&
-    payload.funnel_directive?.action === "converge" &&
-    payload.funnel_directive.focus?.trim() &&
-    (next.macro.funnel.mode !== "converged" ||
-      next.macro.funnel.converged?.focus.trim().toLowerCase() !==
-        payload.funnel_directive.focus.trim().toLowerCase())
-  ) {
+  } else if (convergeDirectiveRejected) {
     retireExitedFocusSparks(
       next,
-      payload.funnel_directive.focus.trim(),
+      requestedConvergeFocus,
       [],
       "已拦截无新玩家投入证据的旧焦点重启，保持当前节奏"
     );

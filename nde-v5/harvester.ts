@@ -2683,16 +2683,91 @@ const PURE_JSON_ERROR_SIGNAL_RE =
 const BRACKETED_API_ERROR_HEADER_RE =
   /^[\[【]\s*(?:(?:API|HTTP|Proxy|OpenAI|Gemini|GoogleGenerativeAI|Anthropic|Claude|DeepSeek|SillyTavern|Server|Network|Upstream|Gateway|Completion|Generate)\s*(?:Error|Exception|Warning|Failed|Timeout|Busy|Overloaded|错误|报错|失败|异常|超时)|(?:接口|代理|网络|请求|生成|模型|上游|服务器)\s*(?:错误|报错|失败|异常|超时))\s*[\]】](?:[\s:：\n]|$)/i;
 const BRACKETED_API_ERROR_BODY_CLUE_RE =
-  /(?:请求地址|自定义接口地址|接口地址|安全连接|证书校验|系统时间|代理拦截|网络环境|检查网络|网络连接|VPN|代理|重试|状态码|错误代码|超时|连接被拒绝|无法连接|密钥无效|余额不足|额度不足|配额|限流|频率限制|模型不可用|模型过载|服务器繁忙|返回为空|安全策略|https?:\/\/|HTTP\s*[45]\d{2}|\b(?:429|500|502|503|504)\b|Error|Exception|Failed|Timeout|ECONN|ETIMEDOUT|RESOURCE_EXHAUSTED|PROHIBITED_CONTENT|SERVICE_UNAVAILABLE)/i;
+  /(?:请求地址|自定义接口地址|接口地址|安全连接|证书校验|系统时间|代理拦截|网络环境|检查网络|网络连接|响应读取|读取中断|连接中断|提前断开|断开了连接|目标服务|不稳定|VPN|代理|重试|状态码|错误代码|超时|连接被拒绝|无法连接|密钥无效|余额不足|额度不足|配额|限流|频率限制|模型不可用|模型过载|服务器繁忙|服务暂不可用|返回为空|安全策略|https?:\/\/|HTTP\s*[45]\d{2}|\b(?:429|500|502|503|504)\b|Error|Exception|Failed|Timeout|ECONN|ETIMEDOUT|RESOURCE_EXHAUSTED|PROHIBITED_CONTENT|SERVICE_UNAVAILABLE)/i;
 const API_ERROR_START_RE =
   /^(?:[\[【]?(?:API|HTTP|Proxy|OpenAI|Gemini|GoogleGenerativeAI|Anthropic|Claude|DeepSeek|SillyTavern|Server|Network|Upstream|Gateway|Completion|Generate)\s*(?:Error|Exception|Warning|Failed|Timeout|Busy|Overloaded|错误|报错|失败|异常|超时)[\]】]?[\s:：-]|Error\s*[:：]\s*(?:HTTP\s*)?[45]\d{2}|Error\s*[:：]\s*(?:Request failed|Failed to fetch|NetworkError|ECONN|ETIMEDOUT|socket hang up|No response|Empty response|Could not extract|PROHIBITED_CONTENT|SAFETY|RECITATION|RESOURCE_EXHAUSTED|Rate limit|Quota|Service Unavailable|Internal Server Error|Bad Gateway|Gateway Timeout|Model overloaded)|HTTP\s*[45]\d{2}\b|(?:429|500|502|503|504)\s+(?:Too Many Requests|Internal Server Error|Bad Gateway|Service Unavailable|Gateway Timeout)|[\[【]?(?:请求失败|接口异常|接口报错|接口错误|生成失败|模型响应失败|模型返回空|上游错误|代理错误|网络错误|安全连接失败|触发频率限制|配额不足|服务器繁忙|服务暂不可用|内容被安全策略拦截|无法提取文本|API\s*错误|API\s*请求失败)[\]】]?[：:（(\s\n])/i;
 const BARE_API_ERROR_TOKEN_RE =
   /(?:RESOURCE_EXHAUSTED|PROHIBITED_CONTENT|IMAGE_SAFETY|RECITATION|SERVICE_UNAVAILABLE|INTERNAL_ERROR|MODEL_OVERLOADED|RATE_LIMIT_EXCEEDED|INSUFFICIENT_QUOTA|ECONNRESET|ETIMEDOUT|ECONNREFUSED|Could not extract text|Empty response from|No candidates returned|Failed to fetch|NetworkError when attempting to fetch|503\s+Service\s+Unavailable|429\s+Too\s+Many\s+Requests|502\s+Bad\s+Gateway|504\s+Gateway\s+Timeout|500\s+Internal\s+Server\s+Error)/i;
 
+const TECH_ERROR_META_LINE_RE =
+  /^\s*(?:https?:\/\/\S+|at\s+\S+\s*\([^)]+\)|(?:status|code|error|detail|message|url|endpoint|request[\s_-]?id|trace[\s_-]?id)\s*[:：]\s*\S+)/i;
+
+function isTechnicalErrorLine(line: string): boolean {
+  const trimmed = String(line || "").trim();
+  if (!trimmed) return false;
+  // Story dialogue quotes are never part of a technical API error template
+  if (/[「」『』“”]/.test(trimmed)) return false;
+  return (
+    BRACKETED_API_ERROR_HEADER_RE.test(trimmed) ||
+    BRACKETED_API_ERROR_BODY_CLUE_RE.test(trimmed) ||
+    BARE_API_ERROR_TOKEN_RE.test(trimmed) ||
+    TECH_ERROR_META_LINE_RE.test(trimmed)
+  );
+}
+
+/**
+ * Structurally splits a message starting with a bracketed API error header (e.g. `[API 错误]`,
+ * `【API 错误】`, `[Proxy Error]`) into its leading technical error block vs. any trailing
+ * non-error narrative prose (such as same-floor Continue output—whether separated by a blank
+ * line or a single newline, short Chinese, or English).
+ *
+ * Avoids brittle CJK character-count thresholds for standard error templates so newly seen
+ * proxy error wordings (e.g. "响应读取中断：网络连接可能不稳定，或目标服务提前断开了连接。")
+ * are reliably recognized as pure errors when no story prose follows.
+ */
+function splitLeadingBracketedApiError(text: string): {
+  isBracketedError: boolean;
+  hasErrorClue: boolean;
+  trailingProse: string;
+} {
+  const src = String(text || "").replace(/\r\n/g, "\n").trim();
+  if (!src || !BRACKETED_API_ERROR_HEADER_RE.test(src)) {
+    return { isBracketedError: false, hasErrorClue: false, trailingProse: src };
+  }
+
+  const lines = src.split("\n");
+  let hasErrorClue =
+    BRACKETED_API_ERROR_BODY_CLUE_RE.test(lines[0]) ||
+    BARE_API_ERROR_TOKEN_RE.test(lines[0]) ||
+    TECH_ERROR_META_LINE_RE.test(lines[0]);
+
+  let idx = 1;
+  while (idx < lines.length) {
+    const trimmed = lines[idx].trim();
+    if (!trimmed) {
+      // Peek ahead to next non-empty line: only consume blank separator if more tech error lines follow
+      let nextNonEmpty = idx + 1;
+      while (nextNonEmpty < lines.length && !lines[nextNonEmpty].trim()) {
+        nextNonEmpty += 1;
+      }
+      if (nextNonEmpty < lines.length && isTechnicalErrorLine(lines[nextNonEmpty])) {
+        idx += 1;
+        continue;
+      }
+      // Blank line terminates the technical error block (either end-of-message or trailing prose follows)
+      idx = nextNonEmpty;
+      break;
+    }
+    if (isTechnicalErrorLine(trimmed)) {
+      hasErrorClue = true;
+      idx += 1;
+      continue;
+    }
+    break;
+  }
+
+  const trailingProse = lines.slice(idx).join("\n").trim();
+  return {
+    isBracketedError: true,
+    hasErrorClue,
+    trailingProse,
+  };
+}
+
 function countNonErrorCjk(text: string): number {
   const strippedErrZh = String(text || "")
     .replace(
-      /(?:请求失败|接口异常|接口报错|接口错误|生成失败|模型响应失败|模型返回空|上游错误|代理错误|网络错误|安全连接失败|证书校验|系统时间|代理拦截|网络环境|可能异常|自定义接口地址|请求地址|触发频率限制|配额不足|余额不足|额度不足|密钥无效|服务器繁忙|服务暂不可用|模型不可用|模型过载|内容被安全策略拦截|无法提取文本|请检查网络连接|请检查网络|网络连接失败|连接超时|连接被拒绝|无法连接|请稍后重试|然后重试|超时|错误代码|状态码|返回为空|未知错误|或|、|，|。|：|:)/g,
+      /(?:请求失败|接口异常|接口报错|接口错误|生成失败|模型响应失败|模型返回空|上游错误|代理错误|网络错误|安全连接失败|响应读取中断|证书校验|系统时间|代理拦截|网络环境|可能异常|可能不稳定|目标服务|提前断开了连接|自定义接口地址|请求地址|触发频率限制|配额不足|余额不足|额度不足|密钥无效|服务器繁忙|服务暂不可用|模型不可用|模型过载|内容被安全策略拦截|无法提取文本|请检查网络连接|请检查网络|网络连接失败|连接超时|连接被拒绝|无法连接|请稍后重试|然后重试|超时|错误代码|状态码|返回为空|未知错误|或|、|，|。|：|:)/g,
       ""
     )
     .replace(/https?:\/\/\S+/gi, "");
@@ -2701,38 +2776,17 @@ function countNonErrorCjk(text: string): number {
 
 /**
  * Strips a leading bracketed technical API error template (e.g. `[API 错误]\n安全连接失败……`)
- * ONLY when real narrative prose follows after a blank line (such as same-floor Continue recovery).
- * Pure API error messages with no following story prose are returned untouched so
- * `isPureApiErrorPlaceholder` still blocks them completely.
+ * ONLY when real narrative prose follows (whether after a blank line or single newline, short
+ * Chinese, or English). Pure API error messages with no following story prose are returned
+ * untouched so `isPureApiErrorPlaceholder` still blocks them completely.
  */
 function stripLeadingApiErrorPrefix(text: string): string {
   const src = String(text || "").trim();
-  if (!src || !BRACKETED_API_ERROR_HEADER_RE.test(src) || !/\n\s*\n/.test(src)) {
-    return src;
+  const split = splitLeadingBracketedApiError(src);
+  if (split.isBracketedError && split.hasErrorClue && split.trailingProse) {
+    return split.trailingProse;
   }
-  const paragraphs = src
-    .split(/\n\s*\n+/)
-    .map((p) => p.trim())
-    .filter(Boolean);
-  if (paragraphs.length < 2) return src;
-
-  let idx = 0;
-  while (idx < paragraphs.length) {
-    const p = paragraphs[idx];
-    const looksLikeTechErr =
-      (idx === 0 && BRACKETED_API_ERROR_HEADER_RE.test(p)) ||
-      (BRACKETED_API_ERROR_BODY_CLUE_RE.test(p) &&
-        !/[「」『』“”]/.test(p) &&
-        countNonErrorCjk(p) <= 18);
-    if (!looksLikeTechErr) break;
-    idx += 1;
-  }
-  if (idx === 0 || idx >= paragraphs.length) return src;
-
-  const rest = paragraphs.slice(idx).join("\n\n").trim();
-  const hasRealProse =
-    rest.length >= 12 && (/[「」『』“”]/.test(rest) || countNonErrorCjk(rest) >= 12);
-  return hasRealProse ? rest : src;
+  return src;
 }
 
 /**
@@ -2742,7 +2796,8 @@ function stripLeadingApiErrorPrefix(text: string): string {
  *
  * Strictly guarded against false positives on normal RP prose (even modern/tech stories mentioning
  * "报错" or "503"), non-error JSON objects (e.g. `{"status":"健康","name":"小明"}`), and mixed
- * Continue messages where real narrative prose was appended after an `[API 错误]` header.
+ * Continue messages where real narrative prose (Chinese, short sentence, or English) was appended
+ * after an `[API 错误]` header.
  */
 export function isPureApiErrorPlaceholder(rawMes: string, cleanedProse?: string): boolean {
   const raw = String(rawMes || "").trim();
@@ -2758,23 +2813,20 @@ export function isPureApiErrorPlaceholder(rawMes: string, cleanedProse?: string)
     return true;
   }
 
+  // 2. Explicit bracketed technical error header (e.g. "[API 错误]\n响应读取中断：...\n请求地址: ...")
+  // Structurally separates technical error lines from any trailing narrative prose without
+  // relying on fragile CJK character-count thresholds.
+  const bracketSplit = splitLeadingBracketedApiError(clean);
+  if (bracketSplit.isBracketedError && bracketSplit.hasErrorClue) {
+    return bracketSplit.trailingProse.length === 0;
+  }
+
   // Real narrative paragraphs are never pure API error placeholders
   if (clean.length > 900) return false;
   // Dialogue quotes are a strong story-prose indicator
   if (/[「」『』“”]/.test(clean)) return false;
 
-  // Count non-error narrative CJK chars BEFORE checking bracketed/start-anchored error headers
-  // so Continue prose appended after an `[API 错误]` template is NEVER falsely blocked.
   const nonErrorCjkCount = countNonErrorCjk(clean);
-
-  // 2. Explicit bracketed technical error header (e.g. "[API 错误]\n安全连接失败：...\n请求地址: ...")
-  if (
-    BRACKETED_API_ERROR_HEADER_RE.test(clean) &&
-    BRACKETED_API_ERROR_BODY_CLUE_RE.test(clean) &&
-    nonErrorCjkCount <= 28
-  ) {
-    return true;
-  }
 
   // 3. Explicit start-anchored API/HTTP/proxy error header with minimal non-error Chinese prose
   if (API_ERROR_START_RE.test(clean) && nonErrorCjkCount <= 28) {

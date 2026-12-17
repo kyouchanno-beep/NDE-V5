@@ -26,9 +26,22 @@ test("P1-1: Real Chinese [API 错误] templates are blocked on MESSAGE_RECEIVED 
     "连接超时：上游服务器长时间未返回响应，请检查网络代理或稍后重试。",
     "请求地址: https://api.example.invalid/v1/messages",
   ].join("\n");
+  const realStreamAbortErr = [
+    "[API 错误]",
+    "响应读取中断：网络连接可能不稳定，或目标服务提前断开了连接。",
+    "",
+    "请检查网络连接、VPN、代理或自定义接口地址，然后重试。",
+    "",
+    "请求地址: https://proxy.example.invalid/v1/chat/completions",
+  ].join("\n");
 
   assert.equal(isPureApiErrorPlaceholder(realTlsErr), true, "Real Chinese [API 错误] TLS sample MUST be detected");
   assert.equal(isPureApiErrorPlaceholder(realTimeoutErr), true, "Real Chinese 【API 错误】 timeout sample MUST be detected");
+  assert.equal(
+    isPureApiErrorPlaceholder(realStreamAbortErr, extractGameProse(realStreamAbortErr)),
+    true,
+    "Real Chinese [API 错误] 响应读取中断 (>28 CJK chars) MUST be detected without brittle char thresholds"
+  );
 
   // Tightened JSON error check: plain status/character JSON MUST NOT be falsely flagged
   assert.equal(
@@ -123,8 +136,20 @@ test("P1-1: Real Chinese [API 错误] templates are blocked on MESSAGE_RECEIVED 
   await orch.runMicroSync(false);
   await orch.runBrain("brain_tick", false, "auto_check");
 
-  assert.equal(llmCalls, 0, "Real Chinese [API 错误] MUST trigger ZERO Sync/Brain LLM calls");
-  assert.equal(orch.state.micro.lastSyncedFloor, 0, "Real Chinese [API 错误] MUST NOT advance lastSyncedFloor");
+  assert.equal(llmCalls, 0, "Real Chinese [API 错误] TLS MUST trigger ZERO Sync/Brain LLM calls");
+  assert.equal(orch.state.micro.lastSyncedFloor, 0, "Real Chinese [API 错误] TLS MUST NOT advance lastSyncedFloor");
+
+  // Also test real 响应读取中断 sample end-to-end on MESSAGE_RECEIVED
+  chatLog.push({ mes: "继续推进下一轮测试。", is_user: true, swipe_id: 0 });
+  chatLog.push({ mes: realStreamAbortErr, is_user: false, swipe_id: 0 });
+  for (const fn of evMap.get("message_received") || []) {
+    fn();
+  }
+  await new Promise((r) => setTimeout(r, 40));
+  await orch.runMicroSync(false);
+  await orch.runBrain("brain_tick", false, "auto_check");
+  assert.equal(llmCalls, 0, "Real Chinese [API 错误] 响应读取中断 MUST trigger ZERO Sync/Brain LLM calls");
+  assert.equal(orch.state.micro.lastSyncedFloor, 0, "Real Chinese [API 错误] 响应读取中断 MUST NOT advance lastSyncedFloor");
   orch.destroy();
 });
 
@@ -873,6 +898,143 @@ test("P2-Continue: Real story prose appended via Continue after [API 错误] rec
       extractedMixed.includes("一直通向山腰的松林"),
     `extractGameProse MUST strip leading [API 错误] prefix and keep clean Continue prose (got: ${extractedMixed})`
   );
+
+  // Subcase 2: Single-newline Continue prose
+  const singleNewlineContinue = [
+    "[API 错误]",
+    "安全连接失败……",
+    "请检查网络连接……",
+    "韩立撤去隐匿阵，沿着原路返回洞府。",
+  ].join("\n");
+  const extSingle = extractGameProse(singleNewlineContinue);
+  assert.equal(isPureApiErrorPlaceholder(singleNewlineContinue, extSingle), false);
+  assert.equal(isPureApiErrorPlaceholder(singleNewlineContinue), false);
+  assert.equal(extSingle, "韩立撤去隐匿阵，沿着原路返回洞府。");
+
+  // Subcase 3: Short Chinese Continue sentence after blank line ("她转过身。")
+  const shortChineseContinue = [
+    "[API 错误]",
+    "响应读取中断：网络连接可能不稳定，或目标服务提前断开了连接。",
+    "",
+    "她转过身。",
+  ].join("\n");
+  const extShort = extractGameProse(shortChineseContinue);
+  assert.equal(isPureApiErrorPlaceholder(shortChineseContinue, extShort), false);
+  assert.equal(isPureApiErrorPlaceholder(shortChineseContinue), false);
+  assert.equal(extShort, "她转过身。");
+
+  // Subcase 4: English Continue prose after blank line
+  const englishContinue = [
+    "[API 错误]",
+    "安全连接失败：证书校验异常。",
+    "",
+    "She turned around and stepped quietly into the rain.",
+  ].join("\n");
+  const extEnglish = extractGameProse(englishContinue);
+  assert.equal(isPureApiErrorPlaceholder(englishContinue, extEnglish), false);
+  assert.equal(isPureApiErrorPlaceholder(englishContinue), false);
+  assert.equal(extEnglish, "She turned around and stepped quietly into the rain.");
 });
+
+test("P1-D: Rejected old-focus converge cards NEVER inherit another active converged focus or leak into Sync/@D0", () => {
+  let st = createDefaultState("p1d_cross_focus_hijack::1");
+  st.macro.initialized = true;
+  st.macro.lastBrainFloor = 20;
+
+  // Stage 1: "虚天殿" was already aborted at F14, and player is now legitimately converged on "家宴失窃"
+  st.macro.funnel = {
+    mode: "converged",
+    candidate: null,
+    converged: {
+      focus: "家宴失窃",
+      entities: ["玩家", "妹妹"],
+      enteredFloor: 18,
+      lastActiveFloor: 20,
+      landedL0Summary: "F18: 查验家宴银器失窃线索；F20: 盘问厨房帮工",
+      landedL0Floors: [18, 20],
+      unengagedBoxes: 0,
+      engagedInCurrentBox: true,
+      pierceConsumed: true,
+    },
+    recentClosedFocuses: [{ focus: "虚天殿", floor: 14, outcome: "aborted" }],
+  };
+
+  // Stage 2: Brain tries to hijack back to "虚天殿" with UNTAGGED [L1]/[L2] cards + normal daily & safe-exit cards
+  st = mergeBrainPayload(
+    st,
+    {
+      backstage_vault: "后台底牌记录",
+      vault_op: "keep",
+      funnel_directive: { action: "converge", focus: "虚天殿", reason: "入殿探查" },
+      sparks: [
+        { onstage_spark: "一名修士在虚天殿门前举起残图。", trigger_hint: "路过时", funnel_layer: "L1" },
+        { onstage_spark: "又一名同门迈入殿门。", trigger_hint: "L1之后", funnel_layer: "L2", requires_spark_ids: ["L1"] },
+        { onstage_spark: "妹妹端来一壶热茶，低声说起家宴账房的异样。", trigger_hint: "回房后" },
+        { onstage_spark: "庭院桂树下传来晚风拂叶的沙沙声。", trigger_hint: "换气", is_safe_exit: true },
+      ],
+    },
+    22,
+    false
+  ).state;
+
+  assert.equal(st.macro.funnel?.mode, "converged", "Active unrelated converged focus MUST stay intact");
+  assert.equal(st.macro.funnel?.converged?.focus, "家宴失窃", "Rejected old focus MUST NOT overwrite 家宴失窃");
+
+  const l1 = st.macro.sparks.find((s) => s.funnelLayer === "L1");
+  const l2 = st.macro.sparks.find((s) => s.funnelLayer === "L2");
+  const daily = st.macro.sparks.find((s) => s.onstage_spark.includes("家宴账房"));
+  const safeExit = st.macro.sparks.find((s) => s.isSafeExit);
+
+  assert.ok(!l1 || (l1.focusTag !== "家宴失窃" && l1.status === "expired"), "Rejected [L1] MUST NOT inherit 家宴失窃 and MUST expire");
+  assert.ok(!l2 || (l2.focusTag !== "家宴失窃" && l2.status === "expired"), "Rejected [L2] MUST NOT inherit 家宴失窃 and MUST expire");
+  assert.equal(daily?.status, "available", "Normal unrelated card MUST remain available");
+  assert.equal(safeExit?.status, "available", "Safe-exit card MUST remain available");
+
+  const d0 = compileAdvisoryCompass(st, { d0PressureMode: "auto" });
+  assert.ok(!d0.d0Text.includes("虚天殿") && !d0.d0Text.includes("迈入殿门"), "Rejected old-focus cards MUST NOT leak into @D0");
+
+  const latestTurn = {
+    floor: 22,
+    role: "assistant" as const,
+    proseExcerpt: "厨房帮工吞吞吐吐地交出了一枚沾着油渍的铜钥匙。",
+    summary: "",
+    rawLength: 24,
+    swipeId: 0,
+  };
+  const syncPrompt = buildSyncPrompt(
+    {
+      chatId: "p1d_cross_focus_hijack",
+      charName: "妹妹",
+      charHash: "sister_hash",
+      userName: "玩家",
+      chatBindingKey: "p1d_cross_focus_hijack::1",
+      totalFloors: 23,
+      lastFloor: 22,
+      lastIsUser: false,
+      latestUserText: "我接过铜钥匙，继续追问是谁交给他保管的。",
+      hasExplicitDirectorNote: false,
+      isBypassMode: false,
+      charCardBio: "",
+      activeWorldbookLore: "",
+      activeWorldbookKeys: [],
+      mvuSnapshot: "",
+      historicalSummaries: [],
+      recentTurns: [latestTurn],
+      latestAssistantTurn: latestTurn,
+      assistantTurnCount: 11,
+      isBlankOrMinimalCard: false,
+    },
+    st
+  );
+  assert.ok(
+    !syncPrompt.userPrompt.includes("虚天殿门前举起残图") && !syncPrompt.userPrompt.includes("又一名同门迈入殿门"),
+    "Rejected old-focus depth cards MUST NOT enter Sync candidate pool"
+  );
+  assert.ok(
+    syncPrompt.userPrompt.includes("家宴账房的异样"),
+    "Valid unrelated card MUST remain visible in Sync candidate pool"
+  );
+});
+
 
 

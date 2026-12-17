@@ -276,6 +276,24 @@ function hasSemanticOverlap(
 }
 
 /**
+ * Checks whether two focus labels represent the same narrative focus (exact match or
+ * structured 3-char non-entity topic overlap). Shared by `reconcileFunnelOnBrainMerge`
+ * and `mergeBrainPayload` so accepted vs. rejected converge directives use identical semantics.
+ */
+export function doesFocusMatch(
+  aFocus: string,
+  aEntities: string[],
+  bFocus: string,
+  aExtraContexts: string[] = []
+): boolean {
+  const cleanA = String(aFocus || "").trim().toLowerCase();
+  const cleanB = String(bFocus || "").trim().toLowerCase();
+  if (!cleanA || !cleanB) return false;
+  if (cleanA === cleanB) return true;
+  return hasSemanticOverlap(cleanA, aEntities, cleanB, [], aExtraContexts, 3);
+}
+
+/**
  * Returns true if a plot spark belongs to a converged focus (used on soft-exit to retire
  * obsolete depth cards from auto-pick / fallback / next Sync candidate pool while preserving
  * ledger facts and planted traces).
