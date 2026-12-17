@@ -202,7 +202,59 @@ export class NdeV5Orchestrator {
   private cachedDetectedTags: DetectedChatTag[] = [];
   private disposed = false;
   private writersRoomEpoch = 0;
-  private directiveAutoReplanFailures = new Map<string, number>();
+  private directiveAutoReplanFailures = new Map<
+    string,
+    {
+      count: number;
+      lastAttemptFloor: number;
+      lastAttemptTurnsSinceBrain: number;
+      lastAttemptAt: number;
+    }
+  >();
+
+  private getDirectiveReplanBackoffState(
+    currentFloor: number,
+    directiveRetryKey?: string
+  ): {
+    inBackoff: boolean;
+    count: number;
+    backoffTurns: number;
+    turnsRemaining: number;
+    elapsedTurns: number;
+    lastAttemptFloor: number;
+  } {
+    const key =
+      directiveRetryKey ||
+      `${this.state.chatBindingKey}::${computeDirectivesSig(this.state.directives)}`;
+    const rec = this.directiveAutoReplanFailures.get(key);
+    if (!rec || rec.count < 2) {
+      return {
+        inBackoff: false,
+        count: rec?.count || 0,
+        backoffTurns: 0,
+        turnsRemaining: 0,
+        elapsedTurns: 0,
+        lastAttemptFloor: rec?.lastAttemptFloor ?? -1,
+      };
+    }
+    const backoffTurns = Math.min(12, 3 * Math.pow(2, rec.count - 2));
+    const floorAdvance = Math.max(0, currentFloor - rec.lastAttemptFloor);
+    const turnsByFloor = Math.floor(floorAdvance / 2);
+    const turnsByCounter = Math.max(
+      0,
+      (this.state.micro.turnsSinceBrain || 0) - rec.lastAttemptTurnsSinceBrain
+    );
+    const elapsedTurns = Math.max(turnsByFloor, turnsByCounter);
+    const turnsRemaining = Math.max(0, backoffTurns - elapsedTurns);
+    return {
+      inBackoff: elapsedTurns < backoffTurns,
+      count: rec.count,
+      backoffTurns,
+      turnsRemaining,
+      elapsedTurns,
+      lastAttemptFloor: rec.lastAttemptFloor,
+    };
+  }
   private boundEvents: Array<{ event: string; fn: (...args: any[]) => void }> = [];
   private activeControllers = new Map<"brain" | "sync" | "writers" | "test", AbortController>();
 
@@ -580,7 +632,7 @@ export class NdeV5Orchestrator {
     const injectChanged =
       this.apiSettings.injectDepth !== next.injectDepth ||
       this.apiSettings.injectRole !== next.injectRole ||
-      (this.apiSettings.d0PressureMode || "subtle") !== (next.d0PressureMode || "subtle") ||
+      (this.apiSettings.d0PressureMode || "auto") !== (next.d0PressureMode || "auto") ||
       (this.apiSettings.d0MaxPlotSparks || 1) !== (next.d0MaxPlotSparks || 1) ||
       JSON.stringify(this.apiSettings.rhythmProfile || null) !==
         JSON.stringify(next.rhythmProfile || null) ||
@@ -2316,16 +2368,27 @@ export class NdeV5Orchestrator {
     const directivesSigSnapshot = computeDirectivesSig(this.state.directives);
     const isAutoDirectiveReplan = !manual && hasUnappliedDirectiveChange(this.state);
     const directiveRetryKey = `${startBindingKey}::${directivesSigSnapshot}`;
+    const liveFloorNow = Math.max(
+      this.state.micro.lastSyncedFloor || 0,
+      this.state.macro.lastBrainFloor || 0,
+      Math.max(0, this.probeLiveChatTimeline().lastFloor)
+    );
     if (manual) {
       this.directiveAutoReplanFailures.delete(directiveRetryKey);
-    } else if (
-      isAutoDirectiveReplan &&
-      (this.directiveAutoReplanFailures.get(directiveRetryKey) || 0) >= 2
-    ) {
-      this.statusBanner =
-        "🛡️ 新钉板自动重编已连续两次未完成，已暂停自动重试（旧切口保持冻结，可点手动刷新重试）";
-      this.emit();
-      return false;
+    } else if (isAutoDirectiveReplan) {
+      const backoff = this.getDirectiveReplanBackoffState(liveFloorNow, directiveRetryKey);
+      const isMajorWake =
+        Boolean(this.state.micro.pendingTopologyChange) ||
+        this.state.micro.lastPartnerWakeDecision === "urgent" ||
+        wakeReason.includes("动态世界书");
+      const progressedSinceLastFail =
+        liveFloorNow > backoff.lastAttemptFloor || backoff.elapsedTurns >= 1;
+      const allowMajorBypass = isMajorWake && progressedSinceLastFail;
+      if (backoff.inBackoff && !allowMajorBypass) {
+        this.statusBanner = `🛡️ 新钉板自动重编已连续 ${backoff.count} 次未完成，暂停密集重试（约 ${backoff.turnsRemaining} 轮后或遇重大转折自动重试，也可点手动刷新立即重试）`;
+        this.emit();
+        return false;
+      }
     }
 
     const ctrl = this.createTaskController("brain");
@@ -2507,10 +2570,13 @@ export class NdeV5Orchestrator {
         thinkingPreview: res.thinking.slice(0, 1200),
       });
       if (isAutoDirectiveReplan) {
-        this.directiveAutoReplanFailures.set(
-          directiveRetryKey,
-          (this.directiveAutoReplanFailures.get(directiveRetryKey) || 0) + 1
-        );
+        const prev = this.directiveAutoReplanFailures.get(directiveRetryKey);
+        this.directiveAutoReplanFailures.set(directiveRetryKey, {
+          count: (prev?.count || 0) + 1,
+          lastAttemptFloor: Math.max(baseFloor, liveFloorNow),
+          lastAttemptTurnsSinceBrain: this.state.micro.turnsSinceBrain || 0,
+          lastAttemptAt: Date.now(),
+        });
       }
       this.persistState();
       this.emit();
@@ -2541,10 +2607,13 @@ export class NdeV5Orchestrator {
         hCtx.latestAssistantTurn?.swipeId || 0
       );
     } else if (isAutoDirectiveReplan) {
-      this.directiveAutoReplanFailures.set(
-        directiveRetryKey,
-        (this.directiveAutoReplanFailures.get(directiveRetryKey) || 0) + 1
-      );
+      const prev = this.directiveAutoReplanFailures.get(directiveRetryKey);
+      this.directiveAutoReplanFailures.set(directiveRetryKey, {
+        count: (prev?.count || 0) + 1,
+        lastAttemptFloor: Math.max(baseFloor, liveFloorNow),
+        lastAttemptTurnsSinceBrain: this.state.micro.turnsSinceBrain || 0,
+        lastAttemptAt: Date.now(),
+      });
     }
 
     this.statusBanner = outcome.accepted ? `✅ ${outcome.reason}` : `🛡️ ${outcome.reason}`;
@@ -3126,7 +3195,11 @@ export class NdeV5Orchestrator {
     this.syncBridgeToTavern(false);
     this.emit();
 
-    const wake = evaluateBrainWakeup(this.state, this.apiSettings, latest.floor, hasNewWb, wakeupOpts);
+    const directiveBackoff = this.getDirectiveReplanBackoffState(latest.floor);
+    const wake = evaluateBrainWakeup(this.state, this.apiSettings, latest.floor, hasNewWb, {
+      ...wakeupOpts,
+      directiveAutoRetryInBackoff: directiveBackoff.inBackoff,
+    });
     if (wake.shouldWake && wake.kind !== "none") {
       void this.runBrain(wake.kind, false, wake.reason);
     }

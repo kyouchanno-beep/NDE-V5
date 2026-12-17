@@ -5,7 +5,7 @@ import {
   buildSyncPrompt,
   buildWritersRoomPrompt,
 } from "../../nde-v5/prompts";
-import { createDefaultState } from "../../nde-v5/state";
+import { computeDirectivesSig, createDefaultState } from "../../nde-v5/state";
 import type { HarvestedContext, NdeV5State, TidalPhase } from "../../nde-v5/types";
 import {
   buildExperimentalVNext4InitPrompt,
@@ -360,6 +360,7 @@ function buildSampleState(opts?: {
       createdAt: 1,
     },
   ];
+  state.macro.appliedDirectivesSig = computeDirectivesSig(state.directives);
   state.micro.turnsSinceBrain = 2;
   state.micro.lastSyncedFloor = 6;
   state.micro.partnerFieldNote = "双方正借对账来回试探，尚未挑明库房之事";

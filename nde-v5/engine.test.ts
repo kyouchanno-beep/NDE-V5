@@ -12984,8 +12984,14 @@ test("81. Post-Receive Backoff & Media Edge Cases: base64 Markdown image strippe
 test("Proposal 2: @D0 pressure levels, auto escalation, unified d0RespectClimaxBlank, Sync physical gating, and orchestrator live recompile", async () => {
   // 1) Defaults & mergeApiSettings validation
   const defApi = createDefaultApiSettings();
-  assert.equal(defApi.d0PressureMode, "subtle");
+  assert.equal(defApi.d0PressureMode, "auto");
   assert.equal(defApi.d0RespectClimaxBlank, true);
+
+  const subtlePreserved = mergeApiSettings(
+    { ...defApi, d0PressureMode: "subtle" },
+    defApi
+  );
+  assert.equal(subtlePreserved.d0PressureMode, "subtle");
 
   const validMerged = mergeApiSettings(
     { ...defApi, d0PressureMode: "assertive", d0RespectClimaxBlank: false },
@@ -13004,7 +13010,7 @@ test("Proposal 2: @D0 pressure levels, auto escalation, unified d0RespectClimaxB
     { ...defApi, d0PressureMode: "force_hijack" as any },
     defApi
   );
-  assert.equal(invalidMerged.d0PressureMode, "subtle");
+  assert.equal(invalidMerged.d0PressureMode, "auto");
 
   // 2) compileAdvisoryCompass across 3 pressure modes + auto + invariants
   let st = createDefaultState("proposal2_compass::1");
@@ -17460,6 +17466,7 @@ test("99. V5.3.0 Step 3: Directive Freeze of Stale Sparks, Manual Decelerate Exi
   assert.equal(dirFreezeWake.reason.includes("climax_blank"), false);
 
   // 6) isDecelerateASuppressedByAssertive parity across firewall & orchestrator toggleManualPickSpark
+  orch.state.macro.appliedDirectivesSig = computeDirectivesSig(orch.state.directives);
   orch.state.macro.sparks = [
     {
       id: "SP_DECEL_1",
@@ -17818,6 +17825,326 @@ test("100. V5.3.0 Usability Convergence & P1/P2 Hardening: Directive Auto-Replan
 
   orch.destroy();
 });
+
+test("101. V5.3.0 Final Release Seal: Atomic Incomplete Replan Preservation (P1-1), Unified @D0 Directive Freeze on Rollback/Init (P1-2), Progressive Backoff Recovery (P1-3), and Auto Default + Global Scope Clarity (P2)", async () => {
+  // === P1-1: incompleteDirectiveReplan must abort BEFORE overwriting existing macro board ===
+  const st1 = createDefaultState("p1_1_atomic::1");
+  st1.macro.initialized = true;
+  st1.macro.lastBrainFloor = 2;
+  const origVault = "①【远景主轴与长期关系弧线】：" + "青霜茶庄十年盐引旧案与主客互试的厚重底牌规划。".repeat(30);
+  const origGuard = "沈清秋保持表面礼数，未到时机绝不拆穿对方底细。";
+  const origGravity = "茶行商道规矩森严，无官府盐引不得私运。";
+  const origOnstage = "雨夜炭火微弱，主客借对账试探深浅。";
+  st1.macro.backstageVault = origVault;
+  st1.macro.arcWave.nonSpoilerGuard = origGuard;
+  st1.macro.arcWave.worldGravity = origGravity;
+  st1.macro.onstageDirection = origOnstage;
+  st1.macro.appliedDirectivesSig = "";
+  st1.macro.sparks = [
+    {
+      id: "SP_GUARD_1",
+      sourceType: "thread",
+      sourceId: "t1",
+      createdFloor: 2,
+      onstage_spark: "官差突然重重拍响茶庄大门",
+      trigger_hint: "夜深时",
+      urgency: "ready",
+      status: "available",
+      shownCount: 0,
+    },
+  ];
+  st1.directives = [
+    { id: "d_no_guard", text: "别让官差来打扰", enabled: true, createdAt: 10 },
+  ];
+  const incompleteOutcome = mergeBrainPayload(
+    st1,
+    {
+      backstage_vault: "被截断的150字短底牌覆盖尝试",
+      onstage_direction: "被局部改写的新台前风向",
+      director_pitch: "被局部改写的新摘要",
+      brain_notes: "仅写了风向忘记重写切口卡盒",
+    },
+    4,
+    false,
+    computeDirectivesSig(st1.directives)
+  );
+  assert.equal(incompleteOutcome.accepted, false, "Incomplete directive replan must be rejected");
+  assert.equal(
+    incompleteOutcome.state.macro.backstageVault,
+    origVault,
+    "Original 700-char backstageVault must NOT be overwritten on incomplete directive replan"
+  );
+  assert.equal(
+    incompleteOutcome.state.macro.arcWave.nonSpoilerGuard,
+    origGuard,
+    "Original nonSpoilerGuard must NOT be wiped on incomplete directive replan"
+  );
+  assert.equal(
+    incompleteOutcome.state.macro.arcWave.worldGravity,
+    origGravity,
+    "Original worldGravity must NOT be wiped on incomplete directive replan"
+  );
+  assert.equal(
+    incompleteOutcome.state.macro.onstageDirection,
+    origOnstage,
+    "Original onstageDirection must NOT be overwritten on incomplete directive replan"
+  );
+  assert.equal(hasUnappliedDirectiveChange(incompleteOutcome.state), true);
+  assert.equal(incompleteOutcome.state.micro.nextD0Action, "keep_blank");
+
+  // === P1-2: Unified @D0 compile-layer freeze survives floor rollback, decelerate checkpoints, and first-init mid-flight directive addition ===
+  let st2 = createDefaultState("p1_2_rollback::1");
+  st2.macro.initialized = true;
+  st2.macro.lastBrainFloor = 2;
+  st2.macro.appliedDirectivesSig = "";
+  st2.macro.sparks = [
+    {
+      id: "SP_OFFICER_F2",
+      sourceType: "thread",
+      sourceId: "t1",
+      createdFloor: 2,
+      onstage_spark: "官差拍门高喊盘查账册",
+      trigger_hint: "任何空档",
+      urgency: "ready",
+      status: "available",
+      shownCount: 0,
+    },
+  ];
+  st2.micro.turnsSinceBrain = 0;
+  st2.micro.nextD0Action = "pick";
+  st2.micro.nextD0PickIds = ["SP_OFFICER_F2"];
+  st2.micro.nextD0PickId = "SP_OFFICER_F2";
+  st2.micro.nextD0Reason = "场记自动选弹";
+  st2 = saveFloorCheckpoint(st2, 2, 0);
+
+  // Advance to F4 and add directive freezing old card
+  st2.micro.lastSyncedFloor = 4;
+  st2.directives = [{ id: "d_f4", text: "别让官差来打扰", enabled: true, createdAt: 20 }];
+  st2.micro.nextD0Action = "keep_blank";
+  st2.micro.nextD0Reason = "新钉板方向待重编，暂缓旧切口";
+
+  // Roll back to F2 (restores F2 checkpoint where nextD0Action was Sync "pick", NOT "keep_blank")
+  const rb = rollbackToFloor(st2, 2, 0, 2);
+  assert.equal(rb.rolledBack, true);
+  assert.equal(hasUnappliedDirectiveChange(rb.state), true);
+  assert.equal(getKeepBlankState(rb.state).isDirectiveFreezeBlank, true);
+  const rbCompiled = compileAdvisoryCompass(rb.state, { d0PressureMode: "assertive" });
+  assert.deepEqual(
+    rbCompiled.selectedSparkIds,
+    [],
+    "Old spark must NOT resurrect into @D0 after deleting floors / rolling back to an earlier checkpoint"
+  );
+  assert.equal(rbCompiled.stageMode, "directive_freeze_blank");
+  assert.equal(rbCompiled.d0Text.includes("官差拍门"), false);
+
+  // Also test rolled-back decelerate checkpoint under assertive pressure
+  rb.state.micro.nextD0Action = "decelerate";
+  rb.state.micro.nextDecelerateLens = "air_aftermath";
+  assert.equal(isDecelerateASuppressedByAssertive(rb.state, "assertive"), false);
+  const rbDecelCompiled = compileAdvisoryCompass(rb.state, { d0PressureMode: "assertive" });
+  assert.deepEqual(rbDecelCompiled.selectedSparkIds, []);
+  assert.equal(rbDecelCompiled.stageMode, "directive_freeze_blank");
+
+  // Explicit player manual pick MUST still override the directive freeze
+  rb.state.micro.nextD0Action = "pick";
+  rb.state.micro.nextD0PickIds = ["SP_OFFICER_F2"];
+  rb.state.micro.nextD0PickId = "SP_OFFICER_F2";
+  rb.state.micro.nextD0Reason = "玩家手动下轮预推";
+  const manualOverrideCompiled = compileAdvisoryCompass(rb.state, { d0PressureMode: "auto" });
+  assert.deepEqual(
+    manualOverrideCompiled.selectedSparkIds,
+    ["SP_OFFICER_F2"],
+    "Explicit player manual pick must still be honored even while a directive awaits replan"
+  );
+
+  // First brain_init mid-flight directive addition must also freeze unvetted opening sparks
+  const stInit = createDefaultState("p1_2_init_midflight::1");
+  const initSnapshotSig = computeDirectivesSig(stInit.directives); // ""
+  stInit.directives = [{ id: "d_init_mid", text: "不要出现官差冲突", enabled: true, createdAt: 30 }];
+  const initOutcome = mergeBrainPayload(
+    stInit,
+    {
+      director_pitch: "雨夜初见",
+      onstage_direction: "静谧雨夜",
+      backstage_vault: "首卷远景规划底牌完整落盘。",
+      sparks: [
+        {
+          id: "SP_INIT_1",
+          sourceType: "thread",
+          sourceId: "t1",
+          urgency: "ready",
+          onstage_spark: "官差破门闯入客栈",
+          trigger_hint: "开局",
+        },
+      ],
+    },
+    2,
+    true,
+    initSnapshotSig
+  );
+  assert.equal(initOutcome.accepted, true);
+  assert.equal(hasUnappliedDirectiveChange(initOutcome.state), true);
+  assert.equal(initOutcome.state.micro.nextD0Action, "keep_blank");
+  const initMidCompiled = compileAdvisoryCompass(initOutcome.state, { d0PressureMode: "auto" });
+  assert.deepEqual(
+    initMidCompiled.selectedSparkIds,
+    [],
+    "Opening sparks generated before a mid-flight init directive must stay frozen until replan"
+  );
+  assert.equal(initMidCompiled.stageMode, "directive_freeze_blank");
+
+  // === P1-3: Progressive backoff pauses per-turn 502 spam, yet automatically recovers after backoff turns or major topology shift ===
+  let currentChat: Array<{ is_user: boolean; mes: string; swipe_id?: number }> = [
+    { is_user: false, mes: "开场白" },
+    { is_user: true, mes: "走进茶馆坐下" },
+    { is_user: false, mes: "伙计提着铜壶斟上热茶，窗外细雨蒙蒙。" },
+    { is_user: true, mes: "安静喝茶" },
+    { is_user: false, mes: "茶香袅袅，街市人声隐约传来。" },
+  ];
+  let apiShouldSucceed = false;
+  let brainCalls = 0;
+  const chatMetaP13: Record<string, any> = {};
+  const orchP13 = new NdeV5Orchestrator({
+    topWindow: {} as Window,
+    getSTContext: () => ({
+      chatId: "v530_p1_3_backoff",
+      characterId: 0,
+      characters: [{ name: "沈清秋", avatar: "sqq.png", description: "青霜茶庄掌柜" }],
+      chat: currentChat,
+      chatMetadata: chatMetaP13,
+      saveMetadataDebounced: () => {},
+    }),
+    fetchImpl: (async () => {
+      brainCalls += 1;
+      if (!apiShouldSucceed) {
+        return {
+          ok: false,
+          status: 502,
+          text: async () => "Bad Gateway",
+          json: async () => ({}),
+        } as any;
+      }
+      return {
+        ok: true,
+        status: 200,
+        text: async () =>
+          JSON.stringify({
+            choices: [
+              {
+                message: {
+                  content: [
+                    "===【导演便签】===\n顺应新愿望保持安静日常。",
+                    "===【后台底牌与后手】===\n保持安静日常线，不安排官差骚扰，让两人在茶庄慢慢熟悉。",
+                    "===【当期台前风向与引子】===\n场域气压：雨声轻落，茶馆一片安宁。\n关系与分寸：自然平和，留足余温。\n- [时机：茶歇空档时] 掌柜顺手端来一碟温热桂花糕。",
+                  ].join("\n\n"),
+                },
+              },
+            ],
+          }),
+      } as any;
+    }) as any,
+  });
+  orchP13.updateApiSettings({
+    ...createDefaultApiSettings(),
+    brainTriggerMode: "auto",
+    brainCooldownTurns: 5,
+    brain: {
+      ...createDefaultApiSettings().brain,
+      proxyMode: "direct",
+      antiRefusalMode: "off",
+      apiKey: "test-key",
+      model: "gpt-test",
+    },
+  });
+  orchP13.state.macro.initialized = true;
+  orchP13.state.macro.lastBrainFloor = 2;
+  orchP13.state.macro.appliedDirectivesSig = "";
+  orchP13.state.micro.lastSyncedFloor = 4;
+  orchP13.state.micro.turnsSinceBrain = 1;
+  orchP13.state.macro.sparks = [
+    {
+      id: "SP_OLD_P13",
+      sourceType: "thread",
+      sourceId: "t1",
+      createdFloor: 2,
+      onstage_spark: "官差拍门查问",
+      trigger_hint: "空档时",
+      urgency: "ready",
+      status: "available",
+      shownCount: 0,
+    },
+  ];
+  orchP13.addDirective("别让官差来打扰");
+
+  // 2 consecutive 502 failures at F4 -> enters progressive backoff (3 turns)
+  assert.equal(await orchP13.runBrain("brain_tick", false), false);
+  assert.equal(await orchP13.runBrain("brain_tick", false), false);
+  assert.equal(brainCalls, 2);
+
+  // Immediate next attempt (same turn / 1 turn later) must be paused in backoff (no API spam)
+  currentChat.push(
+    { is_user: true, mes: "继续坐着看雨" },
+    { is_user: false, mes: "檐下水珠滴落石阶，静谧安稳。" }
+  );
+  orchP13.state.micro.lastSyncedFloor = 6;
+  orchP13.state.micro.turnsSinceBrain = 2;
+  assert.equal(await orchP13.runBrain("brain_tick", false), false);
+  assert.equal(brainCalls, 2, "Must pause dense retries during progressive backoff");
+
+  // Advance 3 turns (F10, turnsSinceBrain=4) and restore API -> must self-heal automatically!
+  currentChat.push(
+    { is_user: true, mes: "问掌柜今天有什么点心" },
+    { is_user: false, mes: "掌柜笑着介绍新出炉的桂花糕。" },
+    { is_user: true, mes: "点一盘桂花糕" },
+    { is_user: false, mes: "热气腾腾的糕点端上桌来。" }
+  );
+  orchP13.state.micro.lastSyncedFloor = 10;
+  orchP13.state.micro.turnsSinceBrain = 4;
+  apiShouldSucceed = true;
+  assert.equal(
+    await orchP13.runBrain("brain_tick", false),
+    true,
+    "After progressive backoff elapses and API recovers, Brain must self-heal automatically without manual refresh"
+  );
+  assert.equal(brainCalls, 3);
+  assert.equal(hasUnappliedDirectiveChange(orchP13.state), false);
+  assert.equal(orchP13.state.micro.nextD0Action, "auto");
+
+  // Major topology change bypass during backoff (after 2 new failures on a second directive)
+  apiShouldSucceed = false;
+  orchP13.addDirective("改走轻松游历路线");
+  assert.equal(await orchP13.runBrain("brain_tick", false), false);
+  assert.equal(await orchP13.runBrain("brain_tick", false), false);
+  assert.equal(brainCalls, 5);
+  // 1 turn later with a major topology shift -> bypasses backoff and self-heals immediately
+  currentChat.push(
+    { is_user: true, mes: "我结账起身，直接坐船离开江南去往塞北" },
+    { is_user: false, mes: "渡口长笛鸣响，船只驶离码头，江南水乡渐行渐远。" }
+  );
+  orchP13.state.micro.lastSyncedFloor = 12;
+  orchP13.state.micro.turnsSinceBrain = 2;
+  orchP13.state.micro.pendingTopologyChange = true;
+  orchP13.state.micro.topologyChangeReason = "离开江南前往塞北";
+  apiShouldSucceed = true;
+  assert.equal(
+    await orchP13.runBrain("brain_tick", false, "触发重大拓扑变化：离开江南前往塞北"),
+    true,
+    "Major topology change on a newer floor must bypass directive retry backoff and self-heal"
+  );
+  assert.equal(brainCalls, 6);
+  assert.equal(hasUnappliedDirectiveChange(orchP13.state), false);
+
+  // === P2-1 & P2-2: Default pressure mode is auto & advanced global settings are clearly demarcated ===
+  assert.equal(createDefaultApiSettings().d0PressureMode, "auto");
+  const uiSrcP2 = readFileSync(new URL("./ui.ts", import.meta.url), "utf8");
+  assert.ok(
+    uiSrcP2.includes("全局通用参数 · 跨存档生效"),
+    "Advanced settings must clearly demarcate global-only parameters from per-chat overrides"
+  );
+
+  orchP13.destroy();
+});
+
 
 
 

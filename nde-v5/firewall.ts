@@ -1,5 +1,6 @@
 import {
   hasCustomRhythmProfile,
+  hasUnappliedDirectiveChange,
   isDirectiveFreezeBlankReason,
   normalizeVolumeTitle,
   sanitizeD0MaxPlotSparks,
@@ -113,10 +114,16 @@ export function getKeepBlankState(
   const rawKeepBlank = state.micro.nextD0Action === "keep_blank";
   const isManualKeepBlank =
     rawKeepBlank && Boolean(state.micro.nextD0Reason?.includes("手动"));
+  const isManualPick =
+    state.micro.nextD0Action === "pick" &&
+    Boolean(state.micro.nextD0Reason?.includes("手动"));
+  const hasPendingDirectiveFreeze =
+    hasUnappliedDirectiveChange(state) && !isManualKeepBlank && !isManualPick;
   const isDirectiveFreezeBlank =
-    rawKeepBlank &&
-    !isManualKeepBlank &&
-    isDirectiveFreezeBlankReason(state.micro.nextD0Reason);
+    hasPendingDirectiveFreeze ||
+    (rawKeepBlank &&
+      !isManualKeepBlank &&
+      isDirectiveFreezeBlankReason(state.micro.nextD0Reason));
   const isReplanKeepBlank =
     rawKeepBlank &&
     !isManualKeepBlank &&
@@ -126,8 +133,8 @@ export function getKeepBlankState(
     rawKeepBlank && !isManualKeepBlank && !isDirectiveFreezeBlank && !isReplanKeepBlank;
   const respectClimaxBlank = options.d0RespectClimaxBlank !== false;
   const isKeepBlank =
-    rawKeepBlank &&
-    (respectClimaxBlank || isManualKeepBlank || isDirectiveFreezeBlank || isReplanKeepBlank);
+    isDirectiveFreezeBlank ||
+    (rawKeepBlank && (respectClimaxBlank || isManualKeepBlank || isReplanKeepBlank));
   return {
     isManualKeepBlank,
     isDirectiveFreezeBlank,
@@ -146,6 +153,7 @@ export function isDecelerateASuppressedByAssertive(
   state: NdeV5State,
   d0PressureMode?: D0PressureMode
 ): boolean {
+  if (hasUnappliedDirectiveChange(state)) return false;
   if (state.micro.nextD0Action !== "decelerate") return false;
   if (d0PressureMode !== "assertive") return false;
   const lens = state.micro.nextDecelerateLens;
@@ -269,7 +277,7 @@ export function compileAdvisoryCompass(
     isClimaxBlank,
     isKeepBlank,
   } = getKeepBlankState(state, options);
-  const isRawDecelerate = state.micro.nextD0Action === "decelerate";
+  const isRawDecelerate = !isDirectiveFreezeBlank && state.micro.nextD0Action === "decelerate";
   const rawDecelLens: DecelerateLens =
     state.micro.nextDecelerateLens === "inward_trace" ||
     state.micro.nextDecelerateLens === "tabletop_profile"
@@ -279,6 +287,7 @@ export function compileAdvisoryCompass(
   // Manual `assertive` lock suppresses non-essential pure air/aftermath brake (A-track),
   // while preserving tabletop/tactical prep (C-track) and inward/old-trace reflection (B-track).
   const decelASuppressedByAssertive =
+    !isDirectiveFreezeBlank &&
     !decelPreemptedByNote &&
     isDecelerateASuppressedByAssertive(state, options.d0PressureMode);
   const decelPreemptedByAction =

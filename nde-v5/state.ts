@@ -224,7 +224,7 @@ export function sanitizeD0PressureMode(raw: unknown): D0PressureMode {
   if (raw === "subtle" || raw === "guided" || raw === "assertive" || raw === "auto") {
     return raw;
   }
-  return "subtle";
+  return "auto";
 }
 
 export function resolveEffectiveD0PressureMode(
@@ -309,7 +309,7 @@ export function createDefaultApiSettings(): ApiSettings {
     brainContextTokenBudget: 100_000,
     injectDepth: 0,
     injectRole: "system",
-    d0PressureMode: "subtle",
+    d0PressureMode: "auto",
     d0MaxPlotSparks: 1,
     rhythmProfile: createDefaultRhythmProfile(),
     d0RespectClimaxBlank: true,
@@ -1297,7 +1297,7 @@ export function mergeBrainPayload(
       : computeDirectivesSig(next.directives);
   const liveSigNow = computeDirectivesSig(next.directives);
   const isDirectiveReplanRun = !isInit && snapshotSig !== prevAppliedSig;
-  const directivesChangedMidFlight = !isInit && liveSigNow !== snapshotSig;
+  const directivesChangedMidFlight = liveSigNow !== snapshotSig;
   const hadExistingAvailableSparks = (currentState.macro.sparks || []).some(
     (s) => s.status === "available" && !s.blockedLeak
   );
@@ -1368,6 +1368,30 @@ export function mergeBrainPayload(
   const incompleteDirectiveReplan =
     isDirectiveReplanRun && !brainDisposedSparks && hadExistingAvailableSparks;
 
+  // Atomic rejection: if a directive replan failed to review/replace the spark box,
+  // abort BEFORE mutating any existing macro planning fields (backstageVault, nonSpoilerGuard,
+  // onstageDirection, threads, seeds, clocks, etc.), keeping only the freeze & diagnostic note.
+  if (incompleteDirectiveReplan) {
+    next.macro.lastBrainFloor = floorNow;
+    next.macro.appliedDirectivesSig = prevAppliedSig;
+    if (typeof payload.brain_notes === "string" && payload.brain_notes.trim()) {
+      next.macro.latestBrainNotes = payload.brain_notes.trim();
+    }
+    next.micro.turnsSinceBrain = Math.max(1, currentState.micro.turnsSinceBrain || 1);
+    next.micro.nextD0Action = "keep_blank";
+    next.micro.nextD0PickId = "";
+    next.micro.nextD0PickIds = [];
+    next.micro.nextD0Reason = "新钉板方向待重编，暂缓旧切口";
+    next.micro.nextDecelerateLens = undefined;
+    next.micro.nextNonEventAnchor = "";
+    next.micro.nextDecelerateReason = "";
+    return {
+      accepted: false,
+      reason: "新钉板重编未返回重审后的切口卡盒，已保留原有宏观规划并继续冻结旧切口防冲突复活",
+      state: next,
+    };
+  }
+
   if (isInit) {
     next.macro.initialized = true;
     next.macro.initializedAtFloor = floorNow;
@@ -1375,11 +1399,10 @@ export function mergeBrainPayload(
   }
 
   next.macro.lastBrainFloor = floorNow;
-  next.macro.appliedDirectivesSig = incompleteDirectiveReplan ? prevAppliedSig : snapshotSig;
-  next.micro.turnsSinceBrain =
-    incompleteDirectiveReplan || directivesChangedMidFlight
-      ? Math.max(1, currentState.micro.turnsSinceBrain || 1)
-      : 0;
+  next.macro.appliedDirectivesSig = snapshotSig;
+  next.micro.turnsSinceBrain = directivesChangedMidFlight
+    ? Math.max(1, currentState.micro.turnsSinceBrain || 1)
+    : 0;
   next.micro.lastTurnCountedFloor = Math.max(
     floorNow,
     typeof next.micro.lastTurnCountedFloor === "number" ? next.micro.lastTurnCountedFloor : -1
@@ -1392,7 +1415,7 @@ export function mergeBrainPayload(
   next.micro.lastPartnerWakeReason = "";
   next.micro.partnerFieldNote = "";
   next.micro.partnerFieldNoteFloor = -1;
-  if (incompleteDirectiveReplan || directivesChangedMidFlight) {
+  if (directivesChangedMidFlight) {
     next.micro.nextD0Action = "keep_blank";
     next.micro.nextD0PickId = "";
     next.micro.nextD0PickIds = [];
@@ -1638,17 +1661,12 @@ export function mergeBrainPayload(
   }
 
   next.macro = enforceSlotCaps(next.macro);
-  if (incompleteDirectiveReplan) {
-    return {
-      accepted: false,
-      reason: "新钉板重编未返回重审后的切口卡盒，未确认生效并已继续冻结旧切口防冲突复活",
-      state: next,
-    };
-  }
   return {
     accepted: true,
     reason: isInit
-      ? "开卷编排已完成并建立导演便签与生态板"
+      ? directivesChangedMidFlight
+        ? "开卷编排已完成（推演期间检测到新钉板变更，已暂缓旧切口待下轮重编）"
+        : "开卷编排已完成并建立导演便签与生态板"
       : directivesChangedMidFlight
         ? "宏观编排已落盘（推演期间检测到新钉板变更，已保持旧切口冻结待下轮重编）"
         : "宏观动态重编已安全合入生态板",
@@ -2171,6 +2189,8 @@ export interface BrainWakeupOptions {
   controllerChanged?: boolean;
   /** Human-readable diff describing the dynamic worldbook switch. */
   controllerChangeReason?: string;
+  /** True when repeated directive auto-replan attempts are currently in progressive backoff. */
+  directiveAutoRetryInBackoff?: boolean;
 }
 
 /**
@@ -2243,7 +2263,7 @@ export function evaluateBrainWakeup(
       reason: `场记紧急硬换盒（replan_urgent）：${state.micro.lastPartnerWakeReason || "当前局面大跨度转场或陷入复读，立即唤醒总编剧改道"}`,
     };
   }
-  if (hasUnappliedDirectiveChange(state)) {
+  if (hasUnappliedDirectiveChange(state) && !options.directiveAutoRetryInBackoff) {
     return {
       shouldWake: true,
       kind: "brain_tick",
@@ -2262,9 +2282,10 @@ export function evaluateBrainWakeup(
     state.micro.nextD0Action === "keep_blank" &&
     Boolean(state.micro.nextD0Reason?.includes("手动"));
   const isDirectiveFreezeBlank =
-    state.micro.nextD0Action === "keep_blank" &&
-    !isManualKeepBlank &&
-    isDirectiveFreezeBlankReason(state.micro.nextD0Reason);
+    (hasUnappliedDirectiveChange(state) && !isManualKeepBlank) ||
+    (state.micro.nextD0Action === "keep_blank" &&
+      !isManualKeepBlank &&
+      isDirectiveFreezeBlankReason(state.micro.nextD0Reason));
   if (
     state.micro.nextD0Action === "keep_blank" &&
     state.micro.lastPartnerWakeDecision === "no" &&

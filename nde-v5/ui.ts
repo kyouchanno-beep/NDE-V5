@@ -5289,8 +5289,13 @@ export class NdeV5PanelUI {
         ? d0PressureReason || "自适应模式：由场记按当前潮汐与僵局动态切档"
         : `当前档位：${D0_PRESSURE_MODE_LABEL[d0PressureMode]}${effPressureInfo.isChatOverride ? "（当前存档独立）" : ""}`;
 
-    const isDecelASuppressed = isDecelerateASuppressedByAssertive(st, d0PressureMode);
-    const isActiveDecelerateUi = micro.nextD0Action === "decelerate" && !isDecelASuppressed;
+    const isDecelASuppressed =
+      !keepBlankState.isDirectiveFreezeBlank &&
+      isDecelerateASuppressedByAssertive(st, d0PressureMode);
+    const isActiveDecelerateUi =
+      !keepBlankState.isDirectiveFreezeBlank &&
+      micro.nextD0Action === "decelerate" &&
+      !isDecelASuppressed;
     const deceleratePlayLabel =
       DECELERATE_LENS_PLAY_LABELS[micro.nextDecelerateLens || "air_aftermath"];
 
@@ -5912,12 +5917,13 @@ export class NdeV5PanelUI {
       d0RespectClimaxBlank: this.orch.apiSettings.d0RespectClimaxBlank,
     });
     const boardPressureMode = this.orch.getEffectiveD0PressureMode().mode;
-    const boardDecelASuppressed = isDecelerateASuppressedByAssertive(
-      this.orch.state,
-      boardPressureMode
-    );
+    const boardDecelASuppressed =
+      !boardKeepBlankState.isDirectiveFreezeBlank &&
+      isDecelerateASuppressedByAssertive(this.orch.state, boardPressureMode);
     const boardActiveDecelerate =
-      micro.nextD0Action === "decelerate" && !boardDecelASuppressed;
+      !boardKeepBlankState.isDirectiveFreezeBlank &&
+      micro.nextD0Action === "decelerate" &&
+      !boardDecelASuppressed;
     const boardPickedIds =
       Array.isArray(micro.nextD0PickIds) && micro.nextD0PickIds.length > 0
         ? micro.nextD0PickIds
@@ -6632,7 +6638,7 @@ export class NdeV5PanelUI {
       : sanitizeRhythmProfile(cfg.rhythmProfile);
     const displayPressure: D0PressureMode = isChatScope
       ? effPressureInfo.mode
-      : cfg.d0PressureMode || "subtle";
+      : cfg.d0PressureMode || "auto";
     const scopeAttr = isChatScope ? "chat" : "global";
     const copyLabel =
       this.companionCopyState === "copied"
@@ -6758,10 +6764,17 @@ export class NdeV5PanelUI {
                   .join("")}
               </div>
             </div>
+          </section>
 
+          <div class="nde5-row" style="justify-content:space-between;align-items:center;padding-top:8px;border-top:1px solid var(--nde5-hairline);">
+            <span class="nde5-kicker">全局通用参数 · 跨存档生效</span>
+            ${isChatScope ? `<span class="nde5-muted" style="font-size:11px;">以下选项作用于所有存档，不受上方「当前存档」范围限制</span>` : ""}
+          </div>
+
+          <section class="nde5-pref-list nde5-pref-flush">
             <div class="nde5-pref-row">
               <div class="nde5-pref-meta">
-                <div class="nde5-pref-title">单轮自动主切口上限</div>
+                <div class="nde5-pref-title">单轮自动主切口上限 <span class="nde5-muted" style="font-size:11px;font-weight:400;">· 全局</span></div>
                 <div class="nde5-pref-desc">约束场记自动调度时单轮最多并推几张主切口（不含微痕）；玩家主动手选不受此限制</div>
               </div>
               <div class="nde5-seg-track">

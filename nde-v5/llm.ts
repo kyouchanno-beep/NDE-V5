@@ -104,7 +104,7 @@ export function mergeApiSettings(raw: unknown, fallback: ApiSettings): ApiSettin
     parsed.d0PressureMode === "assertive" ||
     parsed.d0PressureMode === "auto"
       ? parsed.d0PressureMode
-      : fallback.d0PressureMode || "subtle";
+      : fallback.d0PressureMode || "auto";
   const mergedMaxPlotSparks = sanitizeD0MaxPlotSparks(
     parsed.d0MaxPlotSparks ?? fallback.d0MaxPlotSparks
   );
