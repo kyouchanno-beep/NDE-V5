@@ -435,9 +435,9 @@ export function buildD0PreviewText(scenario: D0ScenarioId): string {
 }
 
 /**
- * Generates live snapshots of all 7 production NDE V5.3.0 prompts directly from
+ * Generates live snapshots of all 7 production NDE V5.3.2 prompts directly from
  * `nde-v5/prompts.ts` & `nde-v5/firewall.ts`, plus preview-only experimental Brain drafts
- * isolated in `src/utils/experimentalBrainPrompts.ts` (never bundled into `NDE-V5.3.0.json`).
+ * isolated in `src/utils/experimentalBrainPrompts.ts` (never bundled into `NDE-V5.3.2.json`).
  */
 export function buildLivePromptCatalog(d0Scenario: D0ScenarioId = "normal_picks"): PromptEntrySnapshot[] {
   const ctx = buildSampleHarvestContext();
@@ -522,7 +522,7 @@ export function buildLivePromptCatalog(d0Scenario: D0ScenarioId = "normal_picks"
     makeEntry({
       id: "brain_tick",
       group: "production",
-      stageLabel: "线上 V5.3.0 · 核心主循环",
+      stageLabel: "线上 V5.3.2 · 核心主循环",
       title: "总编剧 · 顺势续脉（Tick）",
       shortTitle: "总编剧 · 顺势续脉",
       sourceFile: "nde-v5/prompts.ts",
@@ -535,7 +535,7 @@ export function buildLivePromptCatalog(d0Scenario: D0ScenarioId = "normal_picks"
     makeEntry({
       id: "brain_init",
       group: "production",
-      stageLabel: "线上 V5.3.0 · 开卷",
+      stageLabel: "线上 V5.3.2 · 开卷",
       title: "总编剧 · 开卷建盘（Init）",
       shortTitle: "总编剧 · 开卷建盘",
       sourceFile: "nde-v5/prompts.ts",
@@ -548,7 +548,7 @@ export function buildLivePromptCatalog(d0Scenario: D0ScenarioId = "normal_picks"
     makeEntry({
       id: "brain_init_replan",
       group: "production",
-      stageLabel: "线上 V5.3.0 · 开卷打回",
+      stageLabel: "线上 V5.3.2 · 开卷打回",
       title: "总编剧 · 开卷改道重编（Init+Replan）",
       shortTitle: "总编剧 · 开卷打回",
       sourceFile: "nde-v5/prompts.ts",
@@ -561,7 +561,7 @@ export function buildLivePromptCatalog(d0Scenario: D0ScenarioId = "normal_picks"
     makeEntry({
       id: "brain_replan",
       group: "production",
-      stageLabel: "线上 V5.3.0 · 中盘打回",
+      stageLabel: "线上 V5.3.2 · 中盘打回",
       title: "总编剧 · 中盘改道重编（Tick+Replan）",
       shortTitle: "总编剧 · 中盘打回",
       sourceFile: "nde-v5/prompts.ts",
@@ -574,7 +574,7 @@ export function buildLivePromptCatalog(d0Scenario: D0ScenarioId = "normal_picks"
     makeEntry({
       id: "partner_sync",
       group: "production",
-      stageLabel: "线上 V5.3.0 · 每轮路由",
+      stageLabel: "线上 V5.3.2 · 每轮路由",
       title: "副导演兼场记 · 每轮核销与三轨路由",
       shortTitle: "场记 · 每轮核销",
       sourceFile: "nde-v5/prompts.ts",
@@ -587,7 +587,7 @@ export function buildLivePromptCatalog(d0Scenario: D0ScenarioId = "normal_picks"
     makeEntry({
       id: "writers_room",
       group: "production",
-      stageLabel: "线上 V5.3.0 · 玩家共创",
+      stageLabel: "线上 V5.3.2 · 玩家共创",
       title: "编剧圆桌 · 同行对谈",
       shortTitle: "编剧圆桌 · 对谈",
       sourceFile: "nde-v5/prompts.ts",
@@ -600,7 +600,7 @@ export function buildLivePromptCatalog(d0Scenario: D0ScenarioId = "normal_picks"
     makeEntry({
       id: "d0_compass",
       group: "production",
-      stageLabel: "线上 V5.3.0 · 零剧透注入",
+      stageLabel: "线上 V5.3.2 · 零剧透注入",
       title: "台前灵感罗盘 · @D0 注入文本",
       shortTitle: "台前 · @D0 注入",
       sourceFile: "nde-v5/firewall.ts",
@@ -613,56 +613,56 @@ export function buildLivePromptCatalog(d0Scenario: D0ScenarioId = "normal_picks"
     makeEntry({
       id: "exp_vnext4_tick",
       group: "experimental",
-      experimentalNote: "隔离实验沙盒 · 未写入 NDE-V5.3.0.json 成品（供后续 V5.3.1+ 战略骨架草案预研）",
+      experimentalNote: "隔离实验沙盒 · 未写入 NDE-V5.3.2.json 成品（供后续 V5.3.1+ 战略骨架草案预研）",
       stageLabel: "实验沙盒 · 续脉",
       title: "实验沙盒 · 常规续脉（Tick）",
       shortTitle: "沙盒 · 续脉",
       sourceFile: "src/utils/experimentalBrainPrompts.ts",
       functionName: "sandbox(hasPrior=true, isRejected=false)",
       roleBoundary: "隔离预研沙盒：后续 V5.3.1+ 改动可先在此处对比审阅再合入正式包",
-      triggerSummary: "仅在 Prompt 预览工坊对比审阅，不影响线上 5.3.0 脚本运行",
+      triggerSummary: "仅在 Prompt 预览工坊对比审阅，不影响线上 5.3.2 脚本运行",
       systemPrompt: expVNext4Tick.systemPrompt,
       userPrompt: expVNext4Tick.userPrompt,
     }),
     makeEntry({
       id: "exp_vnext4_init",
       group: "experimental",
-      experimentalNote: "隔离实验沙盒 · 未写入 NDE-V5.3.0.json 成品（供后续 V5.3.1+ 草案预研）",
+      experimentalNote: "隔离实验沙盒 · 未写入 NDE-V5.3.2.json 成品（供后续 V5.3.1+ 草案预研）",
       stageLabel: "实验沙盒 · 开卷",
       title: "实验沙盒 · 开卷建盘（Init）",
       shortTitle: "沙盒 · 开卷",
       sourceFile: "src/utils/experimentalBrainPrompts.ts",
       functionName: "sandbox(hasPrior=false, isRejected=false)",
       roleBoundary: "隔离预研沙盒：纯净开卷入口，供后续草案对比审阅",
-      triggerSummary: "仅在 Prompt 预览工坊对比审阅，不影响线上 5.3.0 脚本运行",
+      triggerSummary: "仅在 Prompt 预览工坊对比审阅，不影响线上 5.3.2 脚本运行",
       systemPrompt: expVNext4Init.systemPrompt,
       userPrompt: expVNext4Init.userPrompt,
     }),
     makeEntry({
       id: "exp_vnext4_init_replan",
       group: "experimental",
-      experimentalNote: "隔离实验沙盒 · 未写入 NDE-V5.3.0.json 成品（开卷打回正交态）",
+      experimentalNote: "隔离实验沙盒 · 未写入 NDE-V5.3.2.json 成品（开卷打回正交态）",
       stageLabel: "实验沙盒 · 开卷打回",
       title: "实验沙盒 · 开卷打回（Init+Replan）",
       shortTitle: "沙盒 · 开卷打回",
       sourceFile: "src/utils/experimentalBrainPrompts.ts",
       functionName: "sandbox(hasPrior=false, isRejected=true)",
       roleBoundary: "隔离预研沙盒：开卷首稿打回态",
-      triggerSummary: "仅在 Prompt 预览工坊对比审阅，不影响线上 5.3.0 脚本运行",
+      triggerSummary: "仅在 Prompt 预览工坊对比审阅，不影响线上 5.3.2 脚本运行",
       systemPrompt: expVNext4InitReplan.systemPrompt,
       userPrompt: expVNext4InitReplan.userPrompt,
     }),
     makeEntry({
       id: "exp_vnext4_replan",
       group: "experimental",
-      experimentalNote: "隔离实验沙盒 · 未写入 NDE-V5.3.0.json 成品（中盘打回正交态）",
+      experimentalNote: "隔离实验沙盒 · 未写入 NDE-V5.3.2.json 成品（中盘打回正交态）",
       stageLabel: "实验沙盒 · 中盘打回",
       title: "实验沙盒 · 中盘打回（Tick+Replan）",
       shortTitle: "沙盒 · 中盘打回",
       sourceFile: "src/utils/experimentalBrainPrompts.ts",
       functionName: "sandbox(hasPrior=true, isRejected=true)",
       roleBoundary: "隔离预研沙盒：中盘改道重编态",
-      triggerSummary: "仅在 Prompt 预览工坊对比审阅，不影响线上 5.3.0 脚本运行",
+      triggerSummary: "仅在 Prompt 预览工坊对比审阅，不影响线上 5.3.2 脚本运行",
       systemPrompt: expVNext4Replan.systemPrompt,
       userPrompt: expVNext4Replan.userPrompt,
     }),

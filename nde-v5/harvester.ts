@@ -4,6 +4,7 @@ import type {
   HarvestBudgetAllocation,
   HarvestedContext,
   HarvestedTurn,
+  ReadContentPreviewTurn,
   WorldbookEntryLike,
 } from "./types";
 import { computeTextBigramSimilarity, stripResidualEjsTags } from "./ejs-controller";
@@ -242,11 +243,10 @@ export function detectChatXmlTags(
   if (!Array.isArray(chat) || chat.length === 0) return [];
   const maxMsgs = Math.max(4, opts.maxMessages ?? 24);
   const startIdx = Math.max(0, chat.length - maxMsgs);
-  const proseTagSet = new Set(
-    ["game", ...(opts.customProseTags || [])]
-      .map((s) => String(s || "").trim().toLowerCase())
-      .filter(Boolean)
+  const proseTagCandidates = Array.from(
+    new Set([...(opts.customProseTags || []), "game"].filter((s) => /^[a-zA-Z_][\w-]{0,31}$/.test(s)))
   );
+  const proseTagSet = new Set(proseTagCandidates.map((s) => s.toLowerCase()));
 
   const acc = new Map<
     string,
@@ -256,26 +256,21 @@ export function detectChatXmlTags(
       totalChars: number;
       roles: Set<"user" | "assistant">;
       samplePreview: string;
-      isBuiltinStripped: boolean;
-      autoStrippedReason?: "builtin" | "root_match" | "content_fingerprint";
+      hasLiveLeak: boolean;
+      autoStrippedReason?: "builtin" | "root_match" | "content_fingerprint" | "outside_prose_tag";
     }
   >();
 
-  for (let i = startIdx; i < chat.length; i++) {
-    const m = chat[i];
-    if (!m || m.is_system || !m.mes) continue;
-    const role: "user" | "assistant" = m.is_user ? "user" : "assistant";
-    const text = String(m.mes)
-      .replace(/<!--[\s\S]*?-->/g, "")
-      .replace(/<(figure|picture|svg)\b[^>]*>[\s\S]*?<\/\1>/gi, "")
-      .replace(/!\[[^\]]*\]\((?:data:image\/[^)]+|[^)\n]*)\)/gi, "")
-      .replace(/data:image\/[^\s"'<>)]+/gi, "");
-    if (!text.includes("<") || !text.includes("</")) continue;
-
+  const scanRegion = (
+    regionText: string,
+    role: "user" | "assistant",
+    outsideMatchedProseTag: boolean
+  ) => {
+    if (!regionText.includes("<") || !regionText.includes("</")) return;
     const closingNames = new Map<string, string>();
     const closeRe = /<\/([a-zA-Z_][\w-]{0,31})\s*>/g;
     let cm: RegExpExecArray | null;
-    while ((cm = closeRe.exec(text)) !== null) {
+    while ((cm = closeRe.exec(regionText)) !== null) {
       const rawName = cm[1];
       const lower = rawName.toLowerCase();
       if (STANDARD_HTML_IGNORE_TAGS.has(lower) || proseTagSet.has(lower)) continue;
@@ -290,16 +285,20 @@ export function detectChatXmlTags(
         "gi"
       );
       let bm: RegExpExecArray | null;
-      while ((bm = blockRe.exec(text)) !== null) {
+      while ((bm = blockRe.exec(regionText)) !== null) {
         const fullMatch = bm[0];
         const inner = (bm[1] || "").trim();
-        const outsideLen = Math.max(0, text.length - fullMatch.length);
-        const autoReason =
+        const outsideLen = Math.max(0, regionText.length - fullMatch.length);
+        const directReason =
           classifyAutoNoiseTag(
             rawName,
             outsideLen >= AUTO_FINGERPRINT_MIN_OUTSIDE_CHARS ? inner : "",
             proseTagSet
           ) || undefined;
+        const autoReason =
+          directReason || (outsideMatchedProseTag ? "outside_prose_tag" : undefined);
+        const isLiveLeak = !autoReason;
+
         let entry = acc.get(lower);
         if (!entry) {
           entry = {
@@ -308,13 +307,19 @@ export function detectChatXmlTags(
             totalChars: 0,
             roles: new Set(),
             samplePreview: "",
-            isBuiltinStripped: Boolean(autoReason),
+            hasLiveLeak: isLiveLeak,
             ...(autoReason ? { autoStrippedReason: autoReason } : {}),
           };
           acc.set(lower, entry);
-        } else if (autoReason && !entry.isBuiltinStripped) {
-          entry.isBuiltinStripped = true;
-          entry.autoStrippedReason = autoReason;
+        } else {
+          if (isLiveLeak) {
+            entry.hasLiveLeak = true;
+          } else if (
+            autoReason &&
+            (!entry.autoStrippedReason || entry.autoStrippedReason === "outside_prose_tag")
+          ) {
+            entry.autoStrippedReason = autoReason;
+          }
         }
         entry.count += 1;
         entry.totalChars += fullMatch.length;
@@ -331,18 +336,58 @@ export function detectChatXmlTags(
         }
       }
     }
+  };
+
+  for (let i = startIdx; i < chat.length; i++) {
+    const m = chat[i];
+    if (!m || m.is_system || !m.mes) continue;
+    const role: "user" | "assistant" = m.is_user ? "user" : "assistant";
+    const text = String(m.mes)
+      .replace(/<!--[\s\S]*?-->/g, "")
+      .replace(/<(figure|picture|svg)\b[^>]*>[\s\S]*?<\/\1>/gi, "")
+      .replace(/!\[[^\]]*\]\((?:data:image\/[^)]+|[^)\n]*)\)/gi, "")
+      .replace(/data:image\/[^\s"'<>)]+/gi, "");
+    if (!text.includes("<") || !text.includes("</")) continue;
+
+    let matchedProseInner = "";
+    let outsideProseText = "";
+    if (role === "assistant") {
+      for (const pTag of proseTagCandidates) {
+        const re = new RegExp(
+          `<${escapeRegexLiteral(pTag)}\\b[^>]*>([\\s\\S]*?)<\\/${escapeRegexLiteral(pTag)}>`,
+          "i"
+        );
+        const pm = re.exec(text);
+        if (pm && pm[1] && pm[1].trim()) {
+          matchedProseInner = pm[1];
+          outsideProseText =
+            text.slice(0, pm.index) + "\n" + text.slice(pm.index + pm[0].length);
+          break;
+        }
+      }
+    }
+
+    if (matchedProseInner) {
+      scanRegion(matchedProseInner, role, false);
+      scanRegion(outsideProseText, role, true);
+    } else {
+      scanRegion(text, role, false);
+    }
   }
 
-  const out: DetectedChatTag[] = Array.from(acc.values()).map((e) => ({
-    tag: e.tag,
-    count: e.count,
-    totalChars: e.totalChars,
-    estTokens: Math.max(1, Math.round(e.totalChars / 1.45)),
-    roles: Array.from(e.roles),
-    samplePreview: e.samplePreview,
-    isBuiltinStripped: e.isBuiltinStripped,
-    ...(e.autoStrippedReason ? { autoStrippedReason: e.autoStrippedReason } : {}),
-  }));
+  const out: DetectedChatTag[] = Array.from(acc.values()).map((e) => {
+    const autoStripped = !e.hasLiveLeak;
+    return {
+      tag: e.tag,
+      count: e.count,
+      totalChars: e.totalChars,
+      estTokens: Math.max(1, Math.round(e.totalChars / 1.45)),
+      roles: Array.from(e.roles),
+      samplePreview: e.samplePreview,
+      isBuiltinStripped: autoStripped,
+      ...(autoStripped && e.autoStrippedReason ? { autoStrippedReason: e.autoStrippedReason } : {}),
+    };
+  });
 
   out.sort((a, b) => {
     if (a.isBuiltinStripped !== b.isBuiltinStripped) {
@@ -418,11 +463,11 @@ export function extractGameProse(mes: string, opts: ProseExtractOptions = {}): s
 
   // Unambiguous CoT/thinking tag names (never legitimate story containers even when outside prose is empty)
   const STRICT_COT_ONLY_TAG_RE =
-    /(?:^|[_-])(?:think|thinking|thought|cot|reasoning|scratchpad)(?:$|[_-])|(?:(?:rain|thought|think|reason|logic|mind|cot)chain$)/i;
+    /(?:^|[_-])(?:think|thinking|thought|cot|reasoning|scratchpad)(?:$|[_-])|(?:(?:b?rain|thought|think|reason|logic|mind|cot)chain$)/i;
 
   // Adaptive root-word & content-fingerprint stripping for unknown future preset shells (e.g. <rainchain>, <Analysis>, <xyz_cot>)
   // Protected by a two-tier anti-false-positive safety valve:
-  // - High-confidence `root_match` strips whenever real outside prose exists (>=2 chars), or when outside is empty
+  // - High-confidence `root_match` strips whenever real outside prose exists (>=2 chars), or when outside is empty/1 stray punctuation char
   //   and the tag is unambiguously a CoT shell (strict CoT tag name or CoT fingerprint inside).
   // - Unknown non-root `content_fingerprint` tags require >=30 chars of outside prose so story wrappers are never wiped.
   if (t.includes("<") && t.includes("</")) {
@@ -471,7 +516,7 @@ export function extractGameProse(mes: string, opts: ProseExtractOptions = {}): s
           const isStrictCotShell =
             STRICT_COT_ONLY_TAG_RE.test(rawName) ||
             COT_META_FINGERPRINT_PATTERNS.some((re) => re.test(combinedInner));
-          if (afterPlain.length >= 2 || (afterPlain.length === 0 && isStrictCotShell)) {
+          if (afterPlain.length >= 2 || (afterPlain.length < 2 && isStrictCotShell)) {
             t = afterStrip;
             if (!strippedExplicitNoiseTag) strippedExplicitNoiseTag = rawName;
           }
@@ -499,7 +544,10 @@ export function extractGameProse(mes: string, opts: ProseExtractOptions = {}): s
   // Pure noise/CoT shell guard: if stripping explicit built-in/CoT tags left zero narrative text,
   // NEVER fall back to raw tag stripping (which would leak internal CoT back into prose!).
   const afterNoiseStrip = t;
-  if (strippedExplicitNoiseTag && !afterNoiseStrip.replace(/<[^>]+>/g, "").trim()) {
+  const remainingContent = afterNoiseStrip
+    .replace(/<[^>]+>/g, "")
+    .replace(/[\s，。！？、：；,.!?;:~—…\-'"`·•]+/g, "");
+  if (strippedExplicitNoiseTag && !remainingContent) {
     return `[本轮正文未产出：仅含 <${strippedExplicitNoiseTag}> 外壳提纲]`;
   }
 
@@ -2611,3 +2659,221 @@ export function buildContextTokenBreakdown(
     segments,
   };
 }
+
+const PURE_JSON_API_ERROR_RE =
+  /^\s*\{\s*"(?:error|detail|message|status|code)"\s*:[\s\S]{0,2200}\}\s*$/i;
+const PURE_JSON_ERROR_SIGNAL_RE =
+  /"(?:error|code|status|type)"\s*:\s*(?:\{|"|\d{3})|RESOURCE_EXHAUSTED|PROHIBITED_CONTENT|SERVICE_UNAVAILABLE|OVERLOADED|rate_limit|insufficient_quota|invalid_api_key|bad_gateway|gateway_timeout/i;
+const API_ERROR_START_RE =
+  /^(?:\[?(?:API|HTTP|Proxy|OpenAI|Gemini|GoogleGenerativeAI|Anthropic|Claude|DeepSeek|SillyTavern|Server|Network|Upstream|Gateway|Completion|Generate)\s*(?:Error|Exception|Warning|Failed|Timeout|Busy|Overloaded)\]?[\s:：-]|Error\s*[:：]\s*(?:HTTP\s*)?[45]\d{2}|Error\s*[:：]\s*(?:Request failed|Failed to fetch|NetworkError|ECONN|ETIMEDOUT|socket hang up|No response|Empty response|Could not extract|PROHIBITED_CONTENT|SAFETY|RECITATION|RESOURCE_EXHAUSTED|Rate limit|Quota|Service Unavailable|Internal Server Error|Bad Gateway|Gateway Timeout|Model overloaded)|HTTP\s*[45]\d{2}\b|(?:429|500|502|503|504)\s+(?:Too Many Requests|Internal Server Error|Bad Gateway|Service Unavailable|Gateway Timeout)|(?:请求失败|接口异常|接口报错|生成失败|模型响应失败|模型返回空|上游错误|代理错误|触发频率限制|配额不足|服务器繁忙|服务暂不可用|内容被安全策略拦截|无法提取文本|API\s*错误|API\s*请求失败)[：:（(\s])/i;
+const BARE_API_ERROR_TOKEN_RE =
+  /(?:RESOURCE_EXHAUSTED|PROHIBITED_CONTENT|IMAGE_SAFETY|RECITATION|SERVICE_UNAVAILABLE|INTERNAL_ERROR|MODEL_OVERLOADED|RATE_LIMIT_EXCEEDED|INSUFFICIENT_QUOTA|ECONNRESET|ETIMEDOUT|ECONNREFUSED|Could not extract text|Empty response from|No candidates returned|Failed to fetch|NetworkError when attempting to fetch|503\s+Service\s+Unavailable|429\s+Too\s+Many\s+Requests|502\s+Bad\s+Gateway|504\s+Gateway\s+Timeout|500\s+Internal\s+Server\s+Error)/i;
+
+/**
+ * Detects pure API/proxy error placeholder messages (e.g. HTTP 429/500/502/503/504, JSON error
+ * payloads, empty/shell-only replies, or SillyTavern generation failure dumps) so NDE does not
+ * waste Sync/Brain calls or advance `lastSyncedFloor` on broken error turns.
+ *
+ * Strictly guarded against false positives on normal RP prose (even modern/tech stories mentioning
+ * "报错" or "503"): rejects messages with dialogue quotes or substantial CJK narrative prose.
+ */
+export function isPureApiErrorPlaceholder(rawMes: string, cleanedProse?: string): boolean {
+  const raw = String(rawMes || "").trim();
+  const clean = String(cleanedProse ?? raw).trim();
+  if (!raw || !clean) return true;
+
+  // 1. Pure JSON error object dump
+  if (
+    clean.length <= 2400 &&
+    PURE_JSON_API_ERROR_RE.test(clean) &&
+    PURE_JSON_ERROR_SIGNAL_RE.test(clean)
+  ) {
+    return true;
+  }
+
+  // Real narrative paragraphs are never pure API error placeholders
+  if (clean.length > 900) return false;
+  // Dialogue quotes are a strong story-prose indicator
+  if (/[「」『』“”]/.test(clean)) return false;
+
+  // Strip common technical error Chinese phrases before counting narrative CJK characters
+  const strippedErrZh = clean
+    .replace(
+      /(?:请求失败|接口异常|接口报错|生成失败|模型响应失败|模型返回空|上游错误|代理错误|触发频率限制|配额不足|服务器繁忙|服务暂不可用|内容被安全策略拦截|无法提取文本|请稍后重试|请检查网络|网络连接失败|超时|错误代码|状态码|返回为空|未知错误)/g,
+      ""
+    )
+    .replace(/https?:\/\/\S+/gi, "");
+  const nonErrorCjkCount = (strippedErrZh.match(/[\u4e00-\u9fff]/g) || []).length;
+
+  // 2. Explicit start-anchored API/HTTP/proxy error header with minimal non-error Chinese prose
+  if (API_ERROR_START_RE.test(clean) && nonErrorCjkCount <= 28) {
+    return true;
+  }
+
+  // 3. Short bare error-code / failure dump (e.g. "503 Service Unavailable", "RESOURCE_EXHAUSTED: ...")
+  if (clean.length <= 240 && BARE_API_ERROR_TOKEN_RE.test(clean) && nonErrorCjkCount <= 16) {
+    return true;
+  }
+
+  return false;
+}
+
+/**
+ * Builds an on-demand, zero-LLM, zero-persistence preview of what NDE actually reads from recent
+ * chat messages (using the exact same `extractGameProse` / `stripNoiseTagsFromUserText` pipeline
+ * as `harvestContext`), along with human-readable filter reasons per turn.
+ */
+export function buildReadContentPreview(
+  chat: RawChatMessage[],
+  opts: {
+    customProseTags?: string[];
+    customStripTags?: string[];
+    contextTokenBudget?: number;
+    maxTurns?: number;
+  } = {}
+): ReadContentPreviewTurn[] {
+  if (!Array.isArray(chat) || chat.length === 0) return [];
+  const budgets = computeHarvestBudgets(opts.contextTokenBudget ?? 100_000);
+  const proseOpts: ProseExtractOptions = {
+    proseTags: opts.customProseTags,
+    stripTags: opts.customStripTags,
+  };
+  const proseTagCandidates = Array.from(
+    new Set([...(opts.customProseTags || []), "game"].filter((s) => /^[a-zA-Z_][\w-]{0,31}$/.test(s)))
+  );
+  const proseTagSet = new Set(proseTagCandidates.map((s) => s.toLowerCase()));
+  const customStripSet = new Set(
+    (opts.customStripTags || [])
+      .map((s) => String(s || "").trim().toLowerCase())
+      .filter((s) => /^[a-zA-Z_][\w-]{0,31}$/.test(s))
+  );
+  const maxTurns = Math.max(4, Math.min(opts.maxTurns ?? 12, budgets.recentTurnLimit));
+  const MAX_RAW_PREVIEW_CHARS = 12_000;
+
+  const out: ReadContentPreviewTurn[] = [];
+  for (let i = chat.length - 1; i >= 0 && out.length < maxTurns; i--) {
+    const m = chat[i];
+    if (!m || m.is_system) continue;
+    const raw = String(m.mes || "");
+    const role: "user" | "assistant" = m.is_user ? "user" : "assistant";
+    const prose =
+      role === "assistant"
+        ? extractGameProse(raw, proseOpts)
+        : stripNoiseTagsFromUserText(raw, proseOpts.stripTags);
+    const readText =
+      role === "assistant"
+        ? buildProseFallbackExcerpt(prose, budgets.assistantProseChars)
+        : prose.slice(0, budgets.userProseChars);
+    const wasTruncated =
+      role === "assistant"
+        ? prose.trim().length > budgets.assistantProseChars
+        : prose.length > budgets.userProseChars;
+    const cleanProseLength = normalizeProseForTimelineGuard(prose).length;
+    const isApiErr = role === "assistant" && isPureApiErrorPlaceholder(raw, prose);
+
+    // Inspect what filters actually fired on this specific floor
+    const filteredLabels: string[] = [];
+    let activeRegion = raw;
+    if (role === "assistant") {
+      for (const pTag of proseTagCandidates) {
+        const re = new RegExp(
+          `<${escapeRegexLiteral(pTag)}\\b[^>]*>([\\s\\S]*?)<\\/${escapeRegexLiteral(pTag)}>`,
+          "i"
+        );
+        const pm = re.exec(raw);
+        if (pm && pm[1] && pm[1].trim()) {
+          activeRegion = pm[1];
+          const outsideLen = raw.length - pm[0].length;
+          if (outsideLen > 6) {
+            filteredLabels.push(`已提取 <${pTag}> 正文（外部标签已忽略）`);
+          }
+          break;
+        }
+      }
+    }
+
+    // Detect stripped tags inside active region
+    const strippedCot: string[] = [];
+    const strippedStatus: string[] = [];
+    const strippedCustom: string[] = [];
+    const strippedOther: string[] = [];
+    if (activeRegion.includes("<") && activeRegion.includes("</")) {
+      const seenTag = new Set<string>();
+      const closeRe = /<\/([a-zA-Z_][\w-]{0,31})\s*>/g;
+      let cm: RegExpExecArray | null;
+      while ((cm = closeRe.exec(activeRegion)) !== null) {
+        const rawName = cm[1];
+        const lower = rawName.toLowerCase();
+        if (seenTag.has(lower) || STANDARD_HTML_IGNORE_TAGS.has(lower) || proseTagSet.has(lower)) {
+          continue;
+        }
+        seenTag.add(lower);
+        if (customStripSet.has(lower)) {
+          strippedCustom.push(`<${rawName}>`);
+          continue;
+        }
+        if (role === "assistant") {
+          const reason = classifyAutoNoiseTag(rawName, "", proseTagSet);
+          if (reason) {
+            if (/think|thought|cot|reason|chain|scratch|analysis|plan|draft|reflect|meta/i.test(lower)) {
+              strippedCot.push(`<${rawName}>`);
+            } else if (/status|hud|state|stat|mvu|panel|card|detail|summary|update|var/i.test(lower)) {
+              strippedStatus.push(`<${rawName}>`);
+            } else {
+              strippedOther.push(`<${rawName}>`);
+            }
+          }
+        } else if (DEFAULT_STRIP_TAG_SET.has(lower)) {
+          strippedOther.push(`<${rawName}>`);
+        }
+      }
+    }
+    if (strippedCot.length > 0) {
+      filteredLabels.push(`思考过程 ${strippedCot.slice(0, 3).join(" ")}`);
+    }
+    if (strippedStatus.length > 0) {
+      filteredLabels.push(`状态栏/面板 ${strippedStatus.slice(0, 3).join(" ")}`);
+    }
+    if (strippedCustom.length > 0) {
+      filteredLabels.push(`自定义排除 ${strippedCustom.slice(0, 3).join(" ")}`);
+    }
+    if (strippedOther.length > 0) {
+      filteredLabels.push(`其他外壳 ${strippedOther.slice(0, 3).join(" ")}`);
+    }
+    if (/<!--[\s\S]*?-->/.test(activeRegion)) {
+      filteredLabels.push("HTML 注释");
+    }
+    if (
+      /<(figure|picture|svg)\b[^>]*>[\s\S]*?<\/\1>/i.test(activeRegion) ||
+      /data:image\//i.test(activeRegion)
+    ) {
+      filteredLabels.push("内嵌图片/SVG");
+    }
+    if (role === "assistant" && /```(?:html|css|json|yaml|yml|xml|status|hud)\b/i.test(activeRegion)) {
+      filteredLabels.push("状态代码块");
+    }
+    if (wasTruncated) {
+      filteredLabels.push("单楼超长已裁剪");
+    }
+    if (isApiErr) {
+      filteredLabels.push("纯 API 报错占位（不触发推演）");
+    }
+
+    const rawTrimmed = raw.length > MAX_RAW_PREVIEW_CHARS;
+    out.push({
+      floor: i,
+      role,
+      rawLength: raw.length,
+      cleanProseLength,
+      readLength: readText.length,
+      wasTruncated,
+      readText,
+      rawText: rawTrimmed ? raw.slice(0, MAX_RAW_PREVIEW_CHARS) : raw,
+      ...(rawTrimmed ? { rawTrimmed: true } : {}),
+      filteredLabels,
+      ...(isApiErr ? { isApiErrorPlaceholder: true } : {}),
+    });
+  }
+  return out;
+}
+

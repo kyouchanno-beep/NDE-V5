@@ -9,7 +9,7 @@ import {
   searchAcrossPrompts,
 } from "./promptInspector";
 
-test("buildLivePromptCatalog returns 7 live V5.3.0 prompts + 4 isolated experimental sandbox drafts", () => {
+test("buildLivePromptCatalog returns 7 live V5.3.2 prompts + 4 isolated experimental sandbox drafts", () => {
   const catalog = buildLivePromptCatalog();
   assert.equal(catalog.length, 11);
 
@@ -93,10 +93,10 @@ test("buildLivePromptCatalog returns 7 live V5.3.0 prompts + 4 isolated experime
 
   // Isolated sandbox check
   const expTick = catalog.find((c) => c.id === "exp_vnext4_tick")!;
-  assert.ok(expTick.experimentalNote?.includes("未写入 NDE-V5.3.0.json"));
+  assert.ok(expTick.experimentalNote?.includes("未写入 NDE-V5.3.2.json"));
 });
 
-test("buildD0PreviewText reflects each @D0 scenario accurately in V5.3.0", () => {
+test("buildD0PreviewText reflects each @D0 scenario accurately in V5.3.2", () => {
   const normal = buildD0PreviewText("normal_picks");
   const withTrace = buildD0PreviewText("with_trace");
   const decelerate = buildD0PreviewText("decelerate");
@@ -155,7 +155,7 @@ test("searchAcrossPrompts finds real occurrences across production and experimen
   assert.ok(d0Hits.userHits >= 1, "d0_compass boundary note should mention '底牌'");
 });
 
-test("computeLineDiff identifies clear differences between V5.3.0 Init and Tick modes", () => {
+test("computeLineDiff identifies clear differences between V5.3.2 Init and Tick modes", () => {
   const catalog = buildLivePromptCatalog();
   const prodInit = catalog.find((c) => c.id === "brain_init")!;
   const prodTick = catalog.find((c) => c.id === "brain_tick")!;
@@ -163,5 +163,5 @@ test("computeLineDiff identifies clear differences between V5.3.0 Init and Tick 
 
   const added = diff.filter((d) => d.kind === "added").length;
   const removed = diff.filter((d) => d.kind === "removed").length;
-  assert.ok(added >= 5 && removed >= 5, "V5.3.0 Init and Tick should produce meaningful diff");
+  assert.ok(added >= 5 && removed >= 5, "V5.3.2 Init and Tick should produce meaningful diff");
 });

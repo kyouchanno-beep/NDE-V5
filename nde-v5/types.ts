@@ -726,10 +726,39 @@ export interface DetectedChatTag {
   roles: Array<"user" | "assistant">;
   /** Short 1-line preview of inner content so user can identify what the tag contains. */
   samplePreview: string;
-  /** True when automatically covered by built-in list, root-word heuristic, or content fingerprint. */
+  /** True when automatically covered by built-in list, root-word heuristic, content fingerprint, or outside an active prose tag. */
   isBuiltinStripped: boolean;
   /** Reason this tag was auto-stripped (omitted for unstripped custom tags). */
-  autoStrippedReason?: "builtin" | "root_match" | "content_fingerprint";
+  autoStrippedReason?: "builtin" | "root_match" | "content_fingerprint" | "outside_prose_tag";
+}
+
+export interface ReadContentPreviewTurn {
+  floor: number;
+  role: "user" | "assistant";
+  rawLength: number;
+  cleanProseLength: number;
+  readLength: number;
+  wasTruncated: boolean;
+  readText: string;
+  rawText: string;
+  rawTrimmed?: boolean;
+  filteredLabels: string[];
+  isApiErrorPlaceholder?: boolean;
+}
+
+export interface ReadContentPreviewSnapshot {
+  generatedAt: number;
+  budgetTokens: number;
+  recentTurns: ReadContentPreviewTurn[];
+  worldbookEntries: Array<{
+    title: string;
+    source: string;
+    chars: number;
+    preview: string;
+  }>;
+  worldbookTotalCount: number;
+  externalMemorySummary: string;
+  externalMemoryChars: number;
 }
 
 export interface ContextTokenSnapshot {

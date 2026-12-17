@@ -14,6 +14,7 @@ import { harvestExternalMemory } from "./external-memory";
 import {
   buildAssistantTimelineSnapshot,
   buildProseFallbackExcerpt,
+  buildReadContentPreview,
   computeHarvestBudgets,
   detectChatXmlTags,
   detectExplicitDirectorNote,
@@ -21,6 +22,7 @@ import {
   harvestContext,
   hasAssistantTimelineRewritten,
   hashSimple,
+  isPureApiErrorPlaceholder,
   normalizeProseForTimelineGuard,
   parseTagList,
   sanitizeMvuVariables,
@@ -107,6 +109,7 @@ import type {
   NarrativeProfile,
   NarrativeToneId,
   NdeV5State,
+  ReadContentPreviewSnapshot,
   RhythmProfile,
   SyncCheckResult,
   UiConfig,
@@ -263,6 +266,13 @@ export class NdeV5Orchestrator {
     };
   }
   private boundEvents: Array<{ event: string; fn: (...args: any[]) => void }> = [];
+  private lastPreviewContextCache: {
+    chatBindingKey: string;
+    worldbookEntries: Array<{ title: string; source: string; chars: number; preview: string }>;
+    worldbookTotalCount: number;
+    externalMemorySummary: string;
+    externalMemoryChars: number;
+  } | null = null;
   private activeControllers = new Map<"brain" | "sync" | "writers" | "test", AbortController>();
 
   private refreshBusyKind(): void {
@@ -1020,6 +1030,7 @@ export class NdeV5Orchestrator {
       extractLatestAssistantProse?: boolean;
       countAssistantTurns?: boolean;
       checkExplicitDirectorNote?: boolean;
+      checkApiErrorPlaceholder?: boolean;
     } = {}
   ): {
     lastFloor: number;
@@ -1033,6 +1044,7 @@ export class NdeV5Orchestrator {
       swipeId: number;
       proseExcerpt: string;
       cleanProseLength: number;
+      isApiErrorPlaceholder?: boolean;
     } | null;
   } {
     const ctx = this.host.getSTContext() || {};
@@ -1055,26 +1067,35 @@ export class NdeV5Orchestrator {
       swipeId: number;
       proseExcerpt: string;
       cleanProseLength: number;
+      isApiErrorPlaceholder?: boolean;
     } | null = null;
     for (let i = lastFloor; i >= 0; i--) {
       const m = chat[i];
       if (!m || m.is_system || m.is_user) continue;
+      const rawMes = String(m.mes || "");
       let proseExcerpt = "";
       let cleanProseLength = 0;
-      if (options.extractLatestAssistantProse) {
+      let isApiErrorPlaceholder = false;
+      if (options.extractLatestAssistantProse || options.checkApiErrorPlaceholder) {
         const budgets = computeHarvestBudgets(this.apiSettings.brainContextTokenBudget || 100_000);
-        const prose = extractGameProse(String(m.mes || ""), {
+        const prose = extractGameProse(rawMes, {
           proseTags: parseTagList(this.apiSettings.customProseTags),
           stripTags: parseTagList(this.apiSettings.customStripTags),
         });
-        cleanProseLength = normalizeProseForTimelineGuard(prose).length;
-        proseExcerpt = buildProseFallbackExcerpt(prose, budgets.assistantProseChars);
+        if (options.checkApiErrorPlaceholder) {
+          isApiErrorPlaceholder = isPureApiErrorPlaceholder(rawMes, prose);
+        }
+        if (options.extractLatestAssistantProse) {
+          cleanProseLength = normalizeProseForTimelineGuard(prose).length;
+          proseExcerpt = buildProseFallbackExcerpt(prose, budgets.assistantProseChars);
+        }
       }
       latestAssistant = {
         floor: i,
         swipeId: typeof m.swipe_id === "number" ? m.swipe_id : 0,
         proseExcerpt,
         cleanProseLength,
+        ...(options.checkApiErrorPlaceholder ? { isApiErrorPlaceholder } : {}),
       };
       break;
     }
@@ -1286,8 +1307,80 @@ export class NdeV5Orchestrator {
       identity.bindingKey === this.resolveLiveChatIdentity().bindingKey
     ) {
       this.lastContextSnapshot = harvested.tokenSnapshot;
+      const wbPreviewLines: Array<{ title: string; source: string; chars: number; preview: string }> = [];
+      const activeLoreBlocks = String(harvested.activeWorldbookLore || "")
+        .split(/\n{2,}(?=\[|【)/)
+        .map((s) => s.trim())
+        .filter(Boolean);
+      const keys = harvested.activeWorldbookKeys || [];
+      for (let idx = 0; idx < activeLoreBlocks.length && wbPreviewLines.length < 18; idx++) {
+        const blk = activeLoreBlocks[idx];
+        const firstLine = blk.split("\n")[0]?.trim() || keys[idx] || `条目 #${idx + 1}`;
+        const title = firstLine.replace(/^[\[#【\s]+|[\]】\s]+$/g, "").slice(0, 48) || `条目 #${idx + 1}`;
+        const body = blk.length > firstLine.length ? blk.slice(firstLine.length).trim() : blk;
+        wbPreviewLines.push({
+          title,
+          source: keys[idx] ? "已激活世界书" : "世界书正文",
+          chars: blk.length,
+          preview: body.slice(0, 320),
+        });
+      }
+      const extParts = [
+        harvested.externalMemorySources?.length
+          ? `已接入来源：${harvested.externalMemorySources.join("、")}`
+          : "",
+        harvested.externalMemoryChronicle
+          ? `【早段编年摘要】\n${harvested.externalMemoryChronicle.slice(0, 1200)}`
+          : "",
+        harvested.externalMemoryLedger
+          ? `【外部记忆账本】\n${harvested.externalMemoryLedger.slice(0, 1200)}`
+          : "",
+      ].filter(Boolean);
+      this.lastPreviewContextCache = {
+        chatBindingKey: identity.bindingKey,
+        worldbookEntries: wbPreviewLines,
+        worldbookTotalCount: harvested.tokenSnapshot.worldbookActiveCount || wbPreviewLines.length,
+        externalMemorySummary: extParts.join("\n\n"),
+        externalMemoryChars:
+          (harvested.externalMemoryChronicle?.length || 0) +
+          (harvested.externalMemoryLedger?.length || 0),
+      };
     }
     return harvested;
+  }
+
+  /**
+   * Builds an on-demand preview of what NDE reads from recent messages, plus cached worldbook &
+   * external-memory excerpts. Zero LLM calls, zero persistence, and NEVER runs live EJS/worldbook scans.
+   */
+  public getReadContentPreview(): ReadContentPreviewSnapshot {
+    const ctx = this.host.getSTContext();
+    const chat = Array.isArray(ctx?.chat) ? (ctx.chat as RawChatMessage[]) : [];
+    const budget = this.apiSettings.brainContextTokenBudget || 100_000;
+    const recentTurns = buildReadContentPreview(chat, {
+      customProseTags: parseTagList(this.apiSettings.customProseTags),
+      customStripTags: parseTagList(this.apiSettings.customStripTags),
+      contextTokenBudget: budget,
+      maxTurns: 12,
+    });
+    const curKey = this.state.chatBindingKey;
+    const cached =
+      this.lastPreviewContextCache && this.lastPreviewContextCache.chatBindingKey === curKey
+        ? this.lastPreviewContextCache
+        : null;
+    return {
+      generatedAt: Date.now(),
+      budgetTokens: budget,
+      recentTurns,
+      worldbookEntries: cached ? cached.worldbookEntries : [],
+      worldbookTotalCount: cached
+        ? cached.worldbookTotalCount
+        : this.lastContextSnapshot?.chatBindingKey === curKey
+          ? this.lastContextSnapshot.worldbookActiveCount || 0
+          : 0,
+      externalMemorySummary: cached ? cached.externalMemorySummary : "",
+      externalMemoryChars: cached ? cached.externalMemoryChars : 0,
+    };
   }
 
   public async measureContextBudget(): Promise<ContextTokenSnapshot | null> {
@@ -2432,6 +2525,19 @@ export class NdeV5Orchestrator {
         earlyReturnEmit = true;
         return false;
       }
+      if (!manual && hCtx.latestAssistantTurn) {
+        const liveChat = this.host.getSTContext()?.chat;
+        const rawLatest =
+          Array.isArray(liveChat) && hCtx.latestAssistantTurn.floor >= 0
+            ? String((liveChat[hCtx.latestAssistantTurn.floor] as RawChatMessage | undefined)?.mes || "")
+            : hCtx.latestAssistantTurn.proseExcerpt;
+        if (isPureApiErrorPlaceholder(rawLatest, hCtx.latestAssistantTurn.proseExcerpt)) {
+          this.statusBanner =
+            "🛡️ 检测到最新回复为纯 API 报错/空占位，已跳过本次自动总编剧推演（重Roll或续写后恢复）";
+          earlyReturnEmit = true;
+          return false;
+        }
+      }
 
       baseFloor = Math.max(0, hCtx.lastFloor);
       baseAssistantSnap = buildAssistantTimelineSnapshot(hCtx.latestAssistantTurn);
@@ -2795,6 +2901,19 @@ export class NdeV5Orchestrator {
       if (hCtx.isBypassMode && !manual) return false;
       if (!hCtx.latestAssistantTurn) return false;
       latest = hCtx.latestAssistantTurn;
+      if (!manual) {
+        const liveChat = this.host.getSTContext()?.chat;
+        const rawLatest =
+          Array.isArray(liveChat) && latest.floor >= 0
+            ? String((liveChat[latest.floor] as RawChatMessage | undefined)?.mes || "")
+            : latest.proseExcerpt;
+        if (isPureApiErrorPlaceholder(rawLatest, latest.proseExcerpt)) {
+          this.statusBanner =
+            "🛡️ 检测到最新回复为纯 API 报错/空占位，已自动跳过核销并保留原楼层进度";
+          earlyReturnEmit = true;
+          return false;
+        }
+      }
 
       normProse = normalizeProseForTimelineGuard(latest.proseExcerpt);
       normProseLen =
@@ -3923,8 +4042,15 @@ export class NdeV5Orchestrator {
       if (!this.state.enabled) return;
       const probe = this.probeLiveChatTimeline({
         countAssistantTurns: !this.state.macro.initialized,
+        checkApiErrorPlaceholder: true,
       });
       if (this.disposed || probe.isBypassMode || !probe.latestAssistant) return;
+      if (probe.latestAssistant.isApiErrorPlaceholder) {
+        this.statusBanner =
+          "🛡️ 检测到最新回复为纯 API 报错/空占位，已自动跳过核销与大脑唤醒（重Roll后恢复）";
+        this.emit();
+        return;
+      }
 
       // Turn 0 & Blank-Card 1~2 turn protection
       if (!this.state.macro.initialized) {

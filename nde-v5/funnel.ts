@@ -166,7 +166,10 @@ function extractMatchTerms(text: string): string[] {
     "自然",
     "契合",
   ]);
+  const MAX_TOTAL_TERMS = 48;
+  const MAX_PER_CLAUSE = 16;
   for (const tok of rawTokens) {
+    if (terms.size >= MAX_TOTAL_TERMS) break;
     if (tok.length < 2 || STOP.has(tok)) continue;
     if (/^[a-z0-9_]+$/.test(tok)) {
       if (tok.length >= 3) terms.add(tok);
@@ -175,51 +178,136 @@ function extractMatchTerms(text: string): string[] {
     if (tok.length <= 6) {
       terms.add(tok);
     } else {
-      // Extract 2-char and 3-char sliding windows from longer CJK clauses
-      for (let i = 0; i <= tok.length - 2 && terms.size < 28; i++) {
-        const sub = tok.slice(i, i + 2);
-        if (!STOP.has(sub)) terms.add(sub);
+      // Sample 2-char windows across both head and tail of longer CJK clauses so tail nouns are never starved
+      const totalWin = tok.length - 1;
+      if (totalWin <= MAX_PER_CLAUSE) {
+        for (let i = 0; i < totalWin && terms.size < MAX_TOTAL_TERMS; i++) {
+          const sub = tok.slice(i, i + 2);
+          if (!STOP.has(sub)) terms.add(sub);
+        }
+      } else {
+        const half = Math.floor(MAX_PER_CLAUSE / 2);
+        for (let i = 0; i < half && terms.size < MAX_TOTAL_TERMS; i++) {
+          const sub = tok.slice(i, i + 2);
+          if (!STOP.has(sub)) terms.add(sub);
+        }
+        for (let i = totalWin - half; i < totalWin && terms.size < MAX_TOTAL_TERMS; i++) {
+          const sub = tok.slice(i, i + 2);
+          if (!STOP.has(sub)) terms.add(sub);
+        }
       }
     }
   }
   return Array.from(terms);
 }
 
+function stripMentions(text: string, tokens: string[]): string {
+  let out = String(text || "").toLowerCase();
+  const sorted = [...tokens].sort((a, b) => b.length - a.length);
+  for (const tok of sorted) {
+    if (tok.length >= 2) {
+      out = out.split(tok).join(" ");
+    }
+  }
+  return out;
+}
+
+/**
+ * Checks substantive topic/object/event continuity between a focus and a turn/spark.
+ * Character/participant entity overlap (`aEntities` / `bEntities`) is NEVER sufficient on its own,
+ * preventing single-NPC / daily-companion chats from falsely converging when switching topics
+ * while talking to the same character.
+ */
 function hasSemanticOverlap(
   aFocus: string,
   aEntities: string[],
   bText: string,
-  bEntities: string[]
+  bEntities: string[],
+  aExtraContexts: string[] = []
 ): boolean {
   const normEntitiesA = aEntities.map((e) => e.trim().toLowerCase()).filter((e) => e.length >= 2);
   const normEntitiesB = bEntities.map((e) => e.trim().toLowerCase()).filter((e) => e.length >= 2);
-  const lowerB = String(bText || "").toLowerCase();
-  const lowerA = String(aFocus || "").toLowerCase();
+  const lowerA = String(aFocus || "").trim().toLowerCase();
+  const lowerB = String(bText || "").trim().toLowerCase();
+  if (!lowerA || !lowerB) return false;
 
-  // 1. Direct entity intersection or entity mentioned in prose fact
+  // Identify shared participant entities (to exclude from standalone topic matching)
+  const sharedEntities: string[] = [];
   for (const ea of normEntitiesA) {
-    if (normEntitiesB.some((eb) => eb === ea || eb.includes(ea) || ea.includes(eb))) {
-      return true;
+    if (
+      normEntitiesB.some((eb) => eb === ea || eb.includes(ea) || ea.includes(eb)) ||
+      lowerB.includes(ea)
+    ) {
+      sharedEntities.push(ea);
     }
-    if (lowerB.includes(ea)) return true;
   }
   for (const eb of normEntitiesB) {
-    if (lowerA.includes(eb)) return true;
+    if (lowerA.includes(eb) && !sharedEntities.includes(eb)) {
+      sharedEntities.push(eb);
+    }
   }
 
-  // 2. Focus phrase or shared domain terms
-  if (lowerA.length >= 2 && lowerB.includes(lowerA)) return true;
-  const termsA = extractMatchTerms(aFocus);
+  // Only strip entities that are NOT identical to the explicit short topic focus itself
+  // (e.g. if focusTag is "盐税账本" and Sync also listed it in fact_involved, keep it as topic).
+  const entitiesToStrip = sharedEntities.filter((e) => e !== lowerA);
+  const topicFocusA = stripMentions(lowerA, entitiesToStrip).trim();
+  const topicB = stripMentions(lowerB, entitiesToStrip).trim();
+  if (!topicB) return false;
+
+  // 1. Direct non-entity focus phrase match (covers 2-char explicit focusTags like "玉佩" / "盐税账本")
+  const focusIsPureEntity = normEntitiesA.includes(lowerA) && aExtraContexts.length === 0;
+  if (topicFocusA.length >= 2 && !focusIsPureEntity && topicB.includes(topicFocusA)) {
+    return true;
+  }
+
+  // 2. Shared non-entity domain/object/event terms across focus + optional prior evidence excerpts
+  const combinedSourceA = [
+    topicFocusA,
+    ...aExtraContexts.map((c) => stripMentions(c.replace(/^F\d+:\s*/i, ""), entitiesToStrip)),
+  ]
+    .filter(Boolean)
+    .join(" ");
+
+  const termsA = extractMatchTerms(combinedSourceA);
   if (termsA.length === 0) return false;
-  const termsB = new Set(extractMatchTerms(bText));
+  const termsB = new Set(extractMatchTerms(topicB));
   let hits = 0;
   for (const t of termsA) {
-    if (termsB.has(t) || lowerB.includes(t)) {
+    if (termsB.has(t) || topicB.includes(t)) {
       hits += 1;
       if (hits >= 2 || (t.length >= 3 && hits >= 1)) return true;
     }
   }
   return false;
+}
+
+/**
+ * Returns true if a plot spark belongs to a converged focus (used on soft-exit to retire
+ * obsolete depth cards from auto-pick / fallback / next Sync candidate pool while preserving
+ * ledger facts and planted traces).
+ */
+export function isSparkBoundToFocus(
+  spark: SparkItem,
+  focus: string,
+  entities: string[] = []
+): boolean {
+  if (!spark || spark.sourceType === "trace" || spark.isSafeExit) return false;
+  const cleanFocus = String(focus || "").trim();
+  const hasLayer = Boolean(sanitizeFunnelLayer(spark.funnelLayer));
+  if (!cleanFocus) return hasLayer;
+  const focusLow = cleanFocus.toLowerCase();
+  const tagLow = (spark.focusTag || "").trim().toLowerCase();
+
+  if (hasLayer) {
+    if (!tagLow) return true;
+    return tagLow === focusLow || hasSemanticOverlap(cleanFocus, entities, tagLow, []);
+  }
+  if (tagLow) {
+    if (tagLow === focusLow || hasSemanticOverlap(cleanFocus, entities, tagLow, [])) {
+      return true;
+    }
+  }
+  return hasSemanticOverlap(cleanFocus, entities, spark.onstage_spark || "", []);
 }
 
 function deriveFocusLabel(
@@ -244,10 +332,14 @@ function deriveFocusLabel(
     const seg = improvSeed.trim().split(/[，。；！？]/)[0].trim();
     if (seg.length >= 2) return seg.slice(0, 36);
   }
+  const factSeg = factLine.trim().split(/[，。；！？]/)[0].trim();
+  if (factSeg.length >= 4) {
+    return factSeg.slice(0, 36);
+  }
   if (factInvolved.length > 0) {
     return factInvolved.slice(0, 2).join("·").slice(0, 36);
   }
-  return factLine.trim().split(/[，。；！？]/)[0].trim().slice(0, 36);
+  return factSeg.slice(0, 36);
 }
 
 /**
@@ -326,6 +418,9 @@ export interface AdvanceFunnelSyncOutcome {
   convergePierceReason: string;
   /** True when the player cleanly exited a Converged focus via a safe-exit spark or scene pivot. */
   softExitTriggered: boolean;
+  /** Focus label that was exited when `softExitTriggered` is true (used to retire obsolete depth cards). */
+  exitedFocus?: string;
+  exitedEntities?: string[];
 }
 
 /**
@@ -393,7 +488,8 @@ export function advanceFunnelOnSync(input: AdvanceFunnelSyncInput): AdvanceFunne
       cv.focus,
       cv.entities,
       turnSignalText,
-      factInvolved
+      factInvolved,
+      cv.landedL0Summary ? [cv.landedL0Summary] : []
     );
 
     // Player took a safe-exit / breather spark -> smooth soft rebound back to Spread!
@@ -412,6 +508,8 @@ export function advanceFunnelOnSync(input: AdvanceFunnelSyncInput): AdvanceFunne
         convergePierceTriggered: false,
         convergePierceReason: "",
         softExitTriggered: true,
+        exitedFocus: cv.focus,
+        exitedEntities: [...cv.entities],
       };
     }
 
@@ -431,6 +529,8 @@ export function advanceFunnelOnSync(input: AdvanceFunnelSyncInput): AdvanceFunne
         convergePierceTriggered: false,
         convergePierceReason: "",
         softExitTriggered: true,
+        exitedFocus: cv.focus,
+        exitedEntities: [...cv.entities],
       };
     }
 
@@ -472,10 +572,17 @@ export function advanceFunnelOnSync(input: AdvanceFunnelSyncInput): AdvanceFunne
     }
 
     const overlapsCandidate =
-      hasSemanticOverlap(cand.focus, cand.entities, turnSignalText, factInvolved) ||
+      hasSemanticOverlap(
+        cand.focus,
+        cand.entities,
+        turnSignalText,
+        factInvolved,
+        cand.evidenceExcerpts
+      ) ||
       consumedPlotSparks.some(
         (s) =>
-          (s.focusTag && hasSemanticOverlap(cand.focus, cand.entities, s.focusTag, [])) ||
+          (s.focusTag &&
+            hasSemanticOverlap(cand.focus, cand.entities, s.focusTag, [], cand.evidenceExcerpts)) ||
           cand.sourceSparkIds.includes(s.id)
       );
 
@@ -678,20 +785,54 @@ export function reconcileFunnelOnBrainMerge(
     }
     if (directive.action === "converge" && directive.focus?.trim()) {
       const focusName = directive.focus.trim().slice(0, 80);
-      const keepSame = cur.converged && cur.converged.focus === focusName;
+      const keepSame = Boolean(
+        cur.converged &&
+          (cur.converged.focus.trim().toLowerCase() === focusName.toLowerCase() ||
+            hasSemanticOverlap(
+              cur.converged.focus,
+              cur.converged.entities,
+              focusName,
+              [],
+              cur.converged.landedL0Summary ? [cur.converged.landedL0Summary] : []
+            ))
+      );
+      if (keepSame && cur.converged) {
+        // Brain repeating `- [聚焦状态] 收束｜原焦点` MUST NOT bypass TS-authoritative player engagement tracking
+        // or reset `unengagedBoxes` (prevents sunk-cost lock-in when the player is ignoring the arc).
+        const cv = { ...cur.converged };
+        if (!cv.pierceConsumed) {
+          cv.pierceConsumed = true;
+          cv.engagedInCurrentBox = false;
+          cv.unengagedBoxes = 0;
+          return { ...cur, mode: "converged", converged: cv };
+        }
+        const nextUnengaged = cv.engagedInCurrentBox ? 0 : cv.unengagedBoxes + 1;
+        if (nextUnengaged >= 2) {
+          return {
+            mode: "spread",
+            candidate: null,
+            converged: null,
+            recentClosedFocuses: pushClosed({
+              focus: cv.focus,
+              floor,
+              outcome: "aborted",
+            }),
+          };
+        }
+        cv.unengagedBoxes = nextUnengaged;
+        cv.engagedInCurrentBox = false;
+        return { ...cur, mode: "converged", converged: cv };
+      }
       return {
         mode: "converged",
         candidate: null,
         converged: {
           focus: focusName,
-          entities: keepSame ? cur.converged!.entities : [],
-          enteredFloor: keepSame ? cur.converged!.enteredFloor : floor,
+          entities: [],
+          enteredFloor: floor,
           lastActiveFloor: floor,
-          landedL0Summary:
-            keepSame && cur.converged!.landedL0Summary
-              ? cur.converged!.landedL0Summary
-              : directive.reason?.trim().slice(0, 260) || "",
-          landedL0Floors: keepSame ? cur.converged!.landedL0Floors : [floor],
+          landedL0Summary: directive.reason?.trim().slice(0, 260) || "",
+          landedL0Floors: [floor],
           unengagedBoxes: 0,
           engagedInCurrentBox: false,
           pierceConsumed: true,
@@ -735,6 +876,8 @@ export function reconcileFunnelOnBrainMerge(
 /**
  * Applies Brain's legislative `- [伏笔回收]` directives to `plantedTraces`,
  * transitioning matched traces to `status: "paid_off"` while preserving complete history.
+ * Uses strict disambiguation: unique TR_ID > unique exact focus > unique fuzzy match.
+ * Ambiguous fuzzy queries (>1 candidate) are intentionally skipped to prevent false multi-payoffs.
  */
 export function applyTracePayoffs(
   plantedTraces: PlantedTraceRecord[] | undefined,
@@ -749,41 +892,43 @@ export function applyTracePayoffs(
     const targetId = typeof po.id === "string" ? po.id.trim().toLowerCase() : "";
     const targetFocus = typeof po.focus === "string" ? po.focus.trim().toLowerCase() : "";
     const note = po.note.trim().slice(0, 160);
+    const activeTraces = list.filter((tr) => tr.status !== "paid_off" && tr.status !== "retired");
+    if (activeTraces.length === 0) break;
 
-    let matched = false;
-    for (const tr of list) {
-      if (tr.status === "paid_off" || tr.status === "retired") continue;
-      const idMatch = Boolean(targetId && tr.id.trim().toLowerCase() === targetId);
-      const focusMatch = Boolean(
-        !targetId &&
-          targetFocus &&
-          (tr.focus.trim().toLowerCase() === targetFocus ||
-            tr.focus.trim().toLowerCase().includes(targetFocus) ||
-            targetFocus.includes(tr.focus.trim().toLowerCase()) ||
-            tr.echo.trim().toLowerCase().includes(targetFocus))
-      );
-      if (idMatch || focusMatch) {
-        tr.status = "paid_off";
-        tr.payoffFloor = floor;
-        tr.payoffNote = note;
-        matched = true;
-        if (idMatch) break;
-      }
+    let chosen: PlantedTraceRecord | null = null;
+
+    // Priority 1: Unique TR_ID exact match
+    if (targetId) {
+      chosen = activeTraces.find((tr) => tr.id.trim().toLowerCase() === targetId) || null;
     }
-    if (!matched && targetId) {
-      // Fallback: match by focus substring if Brain put a focus name in the first column
-      for (const tr of list) {
-        if (tr.status === "paid_off" || tr.status === "retired") continue;
-        if (
-          tr.focus.trim().toLowerCase().includes(targetId) ||
-          tr.echo.trim().toLowerCase().includes(targetId)
-        ) {
-          tr.status = "paid_off";
-          tr.payoffFloor = floor;
-          tr.payoffNote = note;
-          break;
+
+    // Priority 2: Unique exact focus match; Priority 3: Fuzzy substring ONLY when uniquely matching 1 trace
+    const query = targetFocus || targetId;
+    if (!chosen && query) {
+      const exactMatches = activeTraces.filter(
+        (tr) => tr.focus.trim().toLowerCase() === query
+      );
+      if (exactMatches.length === 1) {
+        chosen = exactMatches[0];
+      } else if (exactMatches.length === 0) {
+        const fuzzyMatches = activeTraces.filter((tr) => {
+          const f = tr.focus.trim().toLowerCase();
+          const e = tr.echo.trim().toLowerCase();
+          return (
+            (f.length >= 2 && (f.includes(query) || query.includes(f))) ||
+            (query.length >= 2 && e.includes(query))
+          );
+        });
+        if (fuzzyMatches.length === 1) {
+          chosen = fuzzyMatches[0];
         }
       }
+    }
+
+    if (chosen) {
+      chosen.status = "paid_off";
+      chosen.payoffFloor = floor;
+      chosen.payoffNote = note;
     }
   }
   return list;

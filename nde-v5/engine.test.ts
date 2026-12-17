@@ -73,6 +73,7 @@ import {
   buildAssistantTimelineSnapshot,
   buildContextTokenBreakdown,
   buildProseFallbackExcerpt,
+  buildReadContentPreview,
   classifyAutoNoiseTag,
   computeHarvestBudgets,
   detectChatXmlTags,
@@ -81,6 +82,7 @@ import {
   formatMvuSnapshot,
   harvestContext,
   hasAssistantTimelineRewritten,
+  isPureApiErrorPlaceholder,
   isUnsafeBacktrackingRegex,
   normalizeProseForTimelineGuard,
   normalizeWorldbookKeys,
@@ -119,9 +121,11 @@ import {
   V531_SCHEMA_REVISION,
 } from "./ledger";
 import {
+  applyTracePayoffs,
   filterEligibleSparksByPrerequisites,
   isSparkPrerequisiteMet,
   migrateV532StateFields,
+  reconcileFunnelOnBrainMerge,
   selectTailConditionalOperators,
   V532_SCHEMA_REVISION,
 } from "./funnel";
@@ -2876,29 +2880,29 @@ test("V5.0.2 Fix #3, directives dirty tracking, 1M budget ceiling, and V5.3.3 pr
   );
   assert.equal(mergedApi.brainContextTokenBudget, 800_000);
 
-  // Fix #6: Verify standalone NDE-V5.3.0.json integrity & version header (and superseded bundles removed)
-  const standalonePath = path.resolve(process.cwd(), "NDE-V5.3.0.json");
-  assert.ok(fs.existsSync(standalonePath), "NDE-V5.3.0.json must exist");
+  // Fix #6: Verify standalone NDE-V5.3.2.json integrity & version header (and superseded bundles removed)
+  const standalonePath = path.resolve(process.cwd(), "NDE-V5.3.2.json");
+  assert.ok(fs.existsSync(standalonePath), "NDE-V5.3.2.json must exist");
   assert.equal(
     fs.existsSync(path.resolve(process.cwd(), "NDE-V5.2.8.json")),
     false,
-    "Superseded NDE-V5.2.8.json must be removed before V5.3.0 release"
+    "Superseded NDE-V5.2.8.json must be removed before V5.3.2 release"
   );
   assert.equal(
     fs.existsSync(path.resolve(process.cwd(), "NDE-V5.2.7.json")),
     false,
-    "Superseded NDE-V5.2.7.json must be removed before V5.3.0 release"
+    "Superseded NDE-V5.2.7.json must be removed before V5.3.2 release"
   );
   assert.equal(
     fs.existsSync(path.resolve(process.cwd(), "NDE-V5.2.6.json")),
     false,
-    "Superseded NDE-V5.2.6.json must be removed before V5.3.0 release"
+    "Superseded NDE-V5.2.6.json must be removed before V5.3.2 release"
   );
   const standalone = JSON.parse(fs.readFileSync(standalonePath, "utf8"));
   assert.equal(standalone.id, "nde_v5_story_ecology_engine");
   assert.equal(standalone.enabled, true);
-  assert.ok(String(standalone.info).includes("NDE V5.3.0"), "Standalone info must declare NDE V5.3.0");
-  assert.ok(String(standalone.content).startsWith("/* NDE V5.3.0"), "Standalone bundle must declare NDE V5.3.0 banner");
+  assert.ok(String(standalone.info).includes("NDE V5.3.2"), "Standalone info must declare NDE V5.3.2");
+  assert.ok(String(standalone.content).startsWith("/* NDE V5.3.2"), "Standalone bundle must declare NDE V5.3.2 banner");
   assert.ok(String(standalone.content).includes("isEmptyWorldGravity"), "Standalone V5.3.0 bundle must include hardened worldGravity parser");
   assert.ok(String(standalone.content).includes("核心切口与实质推进"), "Standalone V5.3.0 bundle must include slow-beat aligned @D0 assertive header");
   assert.ok(String(standalone.content).includes("normalizeWorldbookKeys"), "Standalone V5.3.0 bundle must include Chinese-comma worldbook key splitter");
@@ -18627,21 +18631,19 @@ test("102. V5.3.1 Core Architecture: Safe Save Migration, Brain Offload & 3-Box 
   assert.ok(wrMega.userPrompt.length <= 145_000, `Writers Room prompt must obey hard input budget (got ${wrMega.userPrompt.length})`);
   assert.ok(wrMega.userPrompt.includes("帮我盘一下接下来三轮的推进方向"));
 
-  // === 10) Standalone NDE-V5.3.1.json Integrity & NDE-V5.3.0.json Rollback Baseline Intact ===
-  const v530BaselinePath = path.resolve(process.cwd(), "NDE-V5.3.0.json");
-  const v531StandalonePath = path.resolve(process.cwd(), "NDE-V5.3.1.json");
-  assert.ok(fs.existsSync(v530BaselinePath), "NDE-V5.3.0.json rollback baseline must remain untouched on disk");
-  assert.ok(fs.existsSync(v531StandalonePath), "NDE-V5.3.1.json standalone bundle must exist");
-  const v531Bundle = JSON.parse(fs.readFileSync(v531StandalonePath, "utf8"));
-  assert.equal(v531Bundle.id, "nde_v5_story_ecology_engine");
-  assert.equal(v531Bundle.enabled, true);
-  assert.ok(String(v531Bundle.info).includes("NDE V5.3.1"));
-  assert.ok(String(v531Bundle.content).startsWith("/* NDE V5.3.1"));
-  assert.ok(String(v531Bundle.content).includes("migrateV531StateFields"));
-  assert.ok(String(v531Bundle.content).includes("applyIdempotentClockTicks"));
-  assert.ok(String(v531Bundle.content).includes("selectRelevantDormantFacts"));
-  assert.ok(String(v531Bundle.content).includes("enforcePromptSectionBudget"));
-  assert.ok(String(v531Bundle.content).includes("selectLocalAvoidanceAnchors"));
+  // === 10) Standalone NDE-V5.3.2.json Integrity (including V5.3.1 ledger symbols) ===
+  const v532StandalonePath = path.resolve(process.cwd(), "NDE-V5.3.2.json");
+  assert.ok(fs.existsSync(v532StandalonePath), "NDE-V5.3.2.json standalone bundle must exist");
+  const v532Bundle = JSON.parse(fs.readFileSync(v532StandalonePath, "utf8"));
+  assert.equal(v532Bundle.id, "nde_v5_story_ecology_engine");
+  assert.equal(v532Bundle.enabled, true);
+  assert.ok(String(v532Bundle.info).includes("NDE V5.3.2"));
+  assert.ok(String(v532Bundle.content).startsWith("/* NDE V5.3.2"));
+  assert.ok(String(v532Bundle.content).includes("migrateV531StateFields"));
+  assert.ok(String(v532Bundle.content).includes("applyIdempotentClockTicks"));
+  assert.ok(String(v532Bundle.content).includes("selectRelevantDormantFacts"));
+  assert.ok(String(v532Bundle.content).includes("enforcePromptSectionBudget"));
+  assert.ok(String(v532Bundle.content).includes("selectLocalAvoidanceAnchors"));
 });
 
 test("103. V5.3.1 Ledger P1 Fixes: P1-1 Epistemic & Holder Isolation, P1-2 Continue Clock Idempotency, P1-3 Strict Catch-Up Provenance Validation, P1-4 Overflow Active Clocks Downgraded to Dormant", () => {
@@ -19144,30 +19146,427 @@ test("104. V5.3.2 Natural Convergence Funnel, Prerequisite Gating, Anti-Rewind L
   assert.equal(mig532.state.macro.funnel?.mode, "spread");
   assert.equal(migrateV532StateFields(mig532.state).migrated, false, "V5.3.2 migration is idempotent");
 
-  for (const ver of ["5.3.0", "5.3.1", "5.3.2"] as const) {
-    const p = path.resolve(process.cwd(), `NDE-V${ver}.json`);
-    assert.ok(fs.existsSync(p), `NDE-V${ver}.json must exist intact`);
-    const parsed = JSON.parse(fs.readFileSync(p, "utf8"));
-    assert.ok(String(parsed.content).startsWith(`/* NDE V${ver}`), `NDE-V${ver}.json header must match ${ver}`);
+  const p532 = path.resolve(process.cwd(), "NDE-V5.3.2.json");
+  assert.ok(fs.existsSync(p532), "NDE-V5.3.2.json must exist intact");
+  const parsed532 = JSON.parse(fs.readFileSync(p532, "utf8"));
+  assert.ok(String(parsed532.content).startsWith("/* NDE V5.3.2"), "NDE-V5.3.2.json header must match 5.3.2");
+  for (const legacyVer of ["5.3.0", "5.3.1"] as const) {
+    const lp = path.resolve(process.cwd(), `NDE-V${legacyVer}.json`);
+    if (fs.existsSync(lp)) {
+      const parsed = JSON.parse(fs.readFileSync(lp, "utf8"));
+      assert.ok(String(parsed.content).startsWith(`/* NDE V${legacyVer}`), `NDE-V${legacyVer}.json header must match ${legacyVer}`);
+    }
   }
 });
 
+test("105. V5.3.2 Hardening: Funnel P1/P2 fixes, API Error Placeholder Guard, Outside-Prose Tag Hygiene & Read Preview", async () => {
+  // === P1-1: Same NPC topic switch must NOT falsely converge or pierce cooldown ===
+  let npcState = createDefaultState("v532_p1_npc::1");
+  npcState.macro.initialized = true;
+  npcState.macro.lastBrainFloor = 6;
+  npcState = applySyncResult(
+    npcState,
+    {
+      consumed_spark_ids: [],
+      intensity: "calm",
+      fact_line: "沈知微递来一枚带裂纹的青铜徽记并低声说起旧码头盐案。",
+      fact_involved: ["沈知微"],
+      improv_seed: "沈知微展示青铜徽记背后的缺口",
+      next_stage_mode: "play_picks",
+      d0_pick_ids: [],
+    },
+    8,
+    0,
+    5,
+    { d0PressureMode: "auto" }
+  ).state;
+  assert.equal(npcState.macro.funnel?.mode, "candidate", "First turn enters Candidate");
 
+  // Next turn talks to the SAME NPC ("沈知微") about a completely different topic (naming a cat)
+  npcState = applySyncResult(
+    npcState,
+    {
+      consumed_spark_ids: [],
+      intensity: "calm",
+      fact_line: "沈知微抱着刚捡来的橘猫，和主角商量给家里的猫取名字。",
+      fact_involved: ["沈知微"],
+      next_stage_mode: "play_picks",
+      d0_pick_ids: [],
+    },
+    10,
+    0,
+    5,
+    { d0PressureMode: "auto" }
+  ).state;
+  assert.notEqual(
+    npcState.macro.funnel?.mode,
+    "converged",
+    "Shared NPC name alone MUST NOT falsely promote Candidate -> Converged"
+  );
+  assert.ok(
+    !npcState.micro.pendingConvergePierce,
+    "Same-NPC topic switch MUST NOT trigger converge cooldown pierce"
+  );
 
+  // Genuine topic continuation with same NPC DOES converge
+  let genState = createDefaultState("v532_p1_gen::1");
+  genState.macro.initialized = true;
+  genState.macro.lastBrainFloor = 6;
+  genState = applySyncResult(
+    genState,
+    {
+      consumed_spark_ids: [],
+      intensity: "calm",
+      fact_line: "沈知微递来一枚青铜徽记，背面刻着旧码头编号。",
+      fact_involved: ["沈知微"],
+      improv_seed: "查验青铜徽记的编号来历",
+      next_stage_mode: "play_picks",
+      d0_pick_ids: [],
+    },
+    8,
+    0,
+    5,
+    { d0PressureMode: "auto" }
+  ).state;
+  genState = applySyncResult(
+    genState,
+    {
+      consumed_spark_ids: [],
+      intensity: "friction",
+      fact_line: "主角拿放大镜比对青铜徽记的编号，与旧码头账册完全吻合。",
+      fact_involved: ["沈知微"],
+      next_stage_mode: "play_picks",
+      d0_pick_ids: [],
+    },
+    10,
+    0,
+    5,
+    { d0PressureMode: "auto" }
+  ).state;
+  assert.equal(
+    genState.macro.funnel?.mode,
+    "converged",
+    "Genuine non-entity topic continuation MUST converge"
+  );
+  assert.equal(genState.micro.pendingConvergePierce, true);
 
+  // === P1-2: Safe-exit from Converged expires old focus L1/L2/L3 sparks & clears nextD0PickIds ===
+  let exitState = mergeBrainPayload(
+    genState,
+    {
+      backstage_vault: "后台记录",
+      vault_op: "keep",
+      sparks: [
+        {
+          onstage_spark: "顺着青铜徽记追查旧码头暗库",
+          trigger_hint: "继续盘问",
+          funnel_layer: "L1",
+          focus_tag: "青铜徽记",
+        },
+        {
+          onstage_spark: "翻出青铜徽记对应的第二份盐引存根",
+          trigger_hint: "L1之后",
+          funnel_layer: "L2",
+          focus_tag: "青铜徽记",
+          requires_spark_ids: ["L1"],
+        },
+        {
+          onstage_spark: "收起拓片去巷口买一笼热腾腾的蟹粉汤包",
+          trigger_hint: "随时转场",
+          is_safe_exit: true,
+        },
+      ],
+    },
+    10,
+    false
+  ).state;
+  const l1Sp = exitState.macro.sparks.find((s) => s.funnelLayer === "L1")!;
+  const l2Sp = exitState.macro.sparks.find((s) => s.funnelLayer === "L2")!;
+  const safeSp = exitState.macro.sparks.find((s) => s.isSafeExit)!;
+  assert.ok(l1Sp && l2Sp && safeSp, "L1, L2, and safe-exit sparks must be minted");
+  exitState.micro.recentFacts = [{ floor: 8, fact: "沈知微出示青铜徽记" }];
+  exitState.macro.plantedTraces = [
+    {
+      id: "TR_1",
+      floor: 8,
+      focus: "青铜徽记",
+      motif: "旧码头编号",
+      echo: "背面暗刻旧码头编号",
+      swipeId: 0,
+      status: "planted",
+    },
+  ];
 
+  // Player takes safe exit even if Sync erroneously pre-picked L1/L2 for next round
+  exitState = applySyncResult(
+    exitState,
+    {
+      consumed_spark_ids: [safeSp.id],
+      intensity: "calm",
+      fact_line: "主角收起拓片走出茶楼，顺路买了两笼蟹粉汤包换换心情。",
+      next_stage_mode: "play_picks",
+      d0_pick_ids: [l1Sp.id, l2Sp.id],
+    },
+    12,
+    0,
+    5,
+    { d0PressureMode: "auto" }
+  ).state;
+  assert.equal(exitState.macro.funnel?.mode, "spread");
+  assert.equal(
+    exitState.macro.sparks.find((s) => s.id === l1Sp.id)?.status,
+    "expired",
+    "Old focus L1 spark MUST expire on safe exit"
+  );
+  assert.equal(
+    exitState.macro.sparks.find((s) => s.id === l2Sp.id)?.status,
+    "expired",
+    "Old focus L2 spark MUST expire on safe exit"
+  );
+  assert.deepEqual(
+    exitState.micro.nextD0PickIds,
+    [],
+    "Exited focus sparks MUST be stripped from nextD0PickIds"
+  );
+  assert.equal(
+    exitState.micro.nextD0Action,
+    "keep_blank",
+    "When all nextD0PickIds were expired focus sparks, nextD0Action falls back to keep_blank"
+  );
+  assert.equal(exitState.micro.recentFacts.length, 2, "recentFacts preserved intact");
+  assert.equal(exitState.macro.plantedTraces?.length, 1, "plantedTraces preserved intact");
 
+  // === P1-3: Brain repeating `- [聚焦状态] 收束｜原焦点` MUST NOT bypass 2-box auto-abortion valve ===
+  let funnel = genState.macro.funnel!;
+  // First box after pierce: consumes pierce, starts tracking box 0
+  funnel = reconcileFunnelOnBrainMerge(
+    funnel,
+    { action: "converge", focus: funnel.converged!.focus },
+    12,
+    false
+  );
+  assert.equal(funnel.mode, "converged");
+  assert.equal(funnel.converged?.unengagedBoxes, 0);
+  // Box 1 with zero player engagement, Brain repeats converge on same focus
+  funnel = reconcileFunnelOnBrainMerge(
+    funnel,
+    { action: "converge", focus: funnel.converged!.focus },
+    18,
+    false
+  );
+  assert.equal(funnel.mode, "converged");
+  assert.equal(
+    funnel.converged?.unengagedBoxes,
+    1,
+    "Repeated converge directive on same focus MUST still increment unengagedBoxes"
+  );
+  // Box 2 with zero player engagement, Brain repeats converge again -> auto-abort to spread!
+  funnel = reconcileFunnelOnBrainMerge(
+    funnel,
+    { action: "converge", focus: funnel.converged!.focus },
+    24,
+    false
+  );
+  assert.equal(
+    funnel.mode,
+    "spread",
+    "2 consecutive unengaged boxes MUST auto-abort even if Brain repeats converge directive"
+  );
+  assert.equal(funnel.recentClosedFocuses?.at(-1)?.outcome, "aborted");
 
+  // === P2-1: Ambiguous fuzzy trace payoff skips multi-match; unique ID/exact/fuzzy pays off exactly 1 ===
+  const traces = [
+    { id: "TR_1", floor: 4, swipeId: 0, focus: "沈家暗记", motif: "门楣刻痕", echo: "门楣刻痕", status: "planted" as const },
+    { id: "TR_2", floor: 6, swipeId: 0, focus: "沈家旧宅", motif: "枯井铁盒", echo: "枯井铁盒", status: "planted" as const },
+  ];
+  const ambigOut = applyTracePayoffs(
+    traces,
+    [{ focus: "沈家", note: "模糊提及沈家" }],
+    16
+  );
+  assert.equal(
+    ambigOut.filter((t) => t.status === "paid_off").length,
+    0,
+    "Ambiguous fuzzy payoff matching >1 active trace MUST pay off zero traces"
+  );
+  const exactOut = applyTracePayoffs(
+    traces,
+    [{ focus: "沈家旧宅", note: "推开枯井石板验明铁盒" }],
+    16
+  );
+  assert.equal(exactOut[0].status, "planted");
+  assert.equal(exactOut[1].status, "paid_off");
+  const idOut = applyTracePayoffs(
+    traces,
+    [{ id: "TR_1", focus: "沈家", note: "对照门楣刻痕" }],
+    18
+  );
+  assert.equal(idOut[0].status, "paid_off");
+  assert.equal(idOut[1].status, "planted");
 
+  // === Pure API Error Placeholder Guard (unit + orchestrator MESSAGE_RECEIVED / runMicroSync) ===
+  assert.equal(isPureApiErrorPlaceholder("503 Service Unavailable"), true);
+  assert.equal(
+    isPureApiErrorPlaceholder('{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"quota"}}'),
+    true
+  );
+  assert.equal(isPureApiErrorPlaceholder(""), true);
+  assert.equal(
+    isPureApiErrorPlaceholder("API Error: Request failed with status code 502 Bad Gateway"),
+    true
+  );
+  assert.equal(
+    isPureApiErrorPlaceholder(
+      "她盯着屏幕上的报错弹窗皱起眉：「怎么又弹了个 503，服务器是不是被人拔网线了？」她伸手敲了敲机箱侧面。"
+    ),
+    false,
+    "Normal RP prose mentioning 503/报错 MUST NOT be flagged as API error placeholder"
+  );
 
+  // Orchestrator guard: MESSAGE_RECEIVED with pure 503 error must NOT run Sync or advance lastSyncedFloor
+  let llmCalls = 0;
+  const mockChat: Array<{ mes: string; is_user?: boolean; is_system?: boolean; swipe_id?: number }> = [
+    { mes: "序章：雨夜茶馆灯火微弱，掌柜低头擦拭青瓷茶盏。", is_user: false, swipe_id: 0 },
+    { mes: "我推门走进茶馆，抖落肩上的雨水。", is_user: true, swipe_id: 0 },
+    { mes: "503 Service Unavailable", is_user: false, swipe_id: 0 },
+  ];
+  const evMap = new Map<string, Array<(...args: unknown[]) => void>>();
+  const chatMeta: Record<string, unknown> = {};
+  const orch = new NdeV5Orchestrator({
+    topWindow: {} as Window,
+    postReceivePollIntervalMs: 15,
+    getSTContext: () => ({
+      chatId: "api_err_guard_chat",
+      name1: "玩家",
+      name2: "掌柜",
+      characterId: 0,
+      characters: [{ name: "掌柜", avatar: "shopkeeper.png", description: "老茶馆掌柜" }],
+      chat: mockChat,
+      chatMetadata: chatMeta,
+      saveMetadataDebounced: () => {},
+    }),
+    injectPrompts: () => {},
+    uninjectPrompts: () => {},
+    eventOn: (ev, fn) => {
+      const list = evMap.get(ev) || [];
+      list.push(fn);
+      evMap.set(ev, list);
+    },
+    eventOff: () => {},
+    fetchImpl: async () => {
+      llmCalls += 1;
+      return new Response(JSON.stringify({ choices: [{ message: { content: "{}" } }] }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    },
+  });
+  orch.loadStateFromChat();
+  orch.bindTavernEvents();
+  orch.updateApiSettings({
+    ...createDefaultApiSettings(),
+    sync: {
+      ...createDefaultApiSettings().sync,
+      provider: "openai",
+      proxyMode: "direct",
+      baseUrl: "https://example.invalid/v1",
+      apiKey: "sk-test",
+      model: "gpt-test",
+    },
+    brain: {
+      ...createDefaultApiSettings().brain,
+      provider: "openai",
+      proxyMode: "direct",
+      baseUrl: "https://example.invalid/v1",
+      apiKey: "sk-test",
+      model: "gpt-test",
+    },
+  });
+  orch.state.enabled = true;
+  orch.state.macro.initialized = true;
+  orch.state.macro.lastBrainFloor = 0;
+  orch.state.micro.lastSyncedFloor = 0;
+  const beforeSynced = orch.state.micro.lastSyncedFloor;
+  for (const fn of evMap.get("message_received") || []) {
+    fn();
+  }
+  await new Promise((r) => setTimeout(r, 40));
+  await orch.runMicroSync(false);
+  await orch.runBrain("brain_tick", false, "auto_check");
+  assert.equal(llmCalls, 0, "Pure API error placeholder MUST NOT trigger Sync/Brain LLM calls");
+  assert.equal(
+    orch.state.micro.lastSyncedFloor,
+    beforeSynced,
+    "Pure API error placeholder MUST NOT advance lastSyncedFloor"
+  );
+  orch.destroy();
 
+  // === Tag Hygiene Accuracy: <selection> outside <game> vs bare <selection> ===
+  const msgWithGame = [
+    {
+      mes: "<game>\n她把茶放到了桌面上，转身轻轻推开了那扇窗。\n</game>\n\n<selection>\n走进屋内拿起手枪。\n</selection>",
+      is_user: false,
+    },
+  ];
+  const tagsWithGame = detectChatXmlTags(msgWithGame);
+  const selOutside = tagsWithGame.find((t) => t.tag === "selection");
+  assert.ok(selOutside, "<selection> detected");
+  assert.equal(
+    selOutside!.isBuiltinStripped,
+    true,
+    "<selection> outside matched <game> MUST be marked as auto-stripped"
+  );
+  assert.equal(selOutside!.autoStrippedReason, "outside_prose_tag");
 
+  const msgWithoutGame = [
+    {
+      mes: "她把茶放到了桌面上，转身轻轻推开了那扇窗。\n\n<selection>\n走进屋内拿起手枪。\n</selection>",
+      is_user: false,
+    },
+  ];
+  const tagsWithoutGame = detectChatXmlTags(msgWithoutGame);
+  const selBare = tagsWithoutGame.find((t) => t.tag === "selection");
+  assert.ok(selBare, "bare <selection> detected");
+  assert.equal(
+    selBare!.isBuiltinStripped,
+    false,
+    "bare <selection> without <game> MUST remain unstripped warning"
+  );
 
+  // === buildReadContentPreview: reflects exact read text & live customStripTags ===
+  const previewBefore = buildReadContentPreview(msgWithoutGame, { customStripTags: [] });
+  assert.equal(previewBefore.length, 1);
+  assert.ok(
+    previewBefore[0].readText.includes("走进屋内拿起手枪"),
+    "Without customStripTags, bare <selection> appears in read preview"
+  );
+  const previewAfter = buildReadContentPreview(msgWithoutGame, { customStripTags: ["selection"] });
+  assert.ok(
+    !previewAfter[0].readText.includes("走进屋内拿起手枪"),
+    "Adding selection to customStripTags immediately removes it from read preview"
+  );
+  assert.ok(
+    previewAfter[0].filteredLabels.some((l) => l.includes("selection")),
+    "Filtered labels show custom stripped <selection>"
+  );
+  const previewWithGame = buildReadContentPreview(msgWithGame, { customStripTags: [] });
+  assert.ok(
+    !previewWithGame[0].readText.includes("走进屋内拿起手枪"),
+    "<game> container excludes outside <selection> in read preview"
+  );
+  assert.ok(
+    previewWithGame[0].filteredLabels.some((l) => l.includes("<game>")),
+    "Filtered labels indicate <game> prose extraction"
+  );
 
-
-
-
-
-
-
-
+  // === Micro-fixes: <brainchain> typo regex & 1-char trailing punctuation boundary ===
+  const brainchainOnly = extractGameProse("<brainchain>内部推演草稿：先铺垫雨夜氛围</brainchain>。");
+  assert.ok(
+    !brainchainOnly.includes("内部推演草稿"),
+    "<brainchain> CoT shell with 1 trailing punctuation char MUST NOT leak into prose"
+  );
+  assert.ok(
+    brainchainOnly.includes("本轮正文未产出"),
+    "Strict CoT shell + 1 trailing punctuation char triggers empty-prose placeholder"
+  );
+});

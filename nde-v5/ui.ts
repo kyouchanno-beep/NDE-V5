@@ -1461,6 +1461,170 @@ const NDE5_CSS = `
   line-height: 1.55;
   color: var(--nde5-muted);
 }
+.nde5-read-toggle-row {
+  margin-top: 8px;
+  padding-top: 8px;
+  border-top: 1px dashed var(--nde5-hairline);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.nde5-read-toggle-btn {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  border: 0;
+  background: transparent;
+  padding: 2px 0;
+  font-family: inherit;
+  font-size: 11.5px;
+  font-weight: 500;
+  color: var(--nde5-ink-2);
+  cursor: pointer;
+  text-align: left;
+  transition: color 0.15s ease;
+}
+.nde5-read-toggle-btn:hover {
+  color: var(--nde5-ink);
+}
+.nde5-read-drawer {
+  margin-top: 10px;
+  padding: 10px 11px;
+  border-radius: 10px;
+  border: 1px solid var(--nde5-hairline);
+  background: var(--nde5-bg);
+}
+.nde5-read-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-bottom: 8px;
+}
+.nde5-read-tabs {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px;
+  border-radius: 7px;
+  border: 1px solid var(--nde5-hairline);
+  background: var(--nde5-surface);
+}
+.nde5-read-tab {
+  border: 0;
+  background: transparent;
+  color: var(--nde5-muted);
+  font-family: inherit;
+  font-size: 11px;
+  padding: 3px 8px;
+  border-radius: 5px;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background-color 0.15s ease, color 0.15s ease;
+}
+.nde5-read-tab.is-active {
+  background: var(--nde5-surface-hover);
+  color: var(--nde5-ink);
+  font-weight: 500;
+}
+.nde5-read-note {
+  font-size: 10.5px;
+  line-height: 1.5;
+  color: var(--nde5-muted);
+  margin-bottom: 8px;
+}
+.nde5-read-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.nde5-read-item {
+  border: 1px solid var(--nde5-hairline);
+  border-radius: 8px;
+  background: var(--nde5-surface);
+  overflow: hidden;
+}
+.nde5-read-item-head {
+  width: 100%;
+  border: 0;
+  background: transparent;
+  padding: 7px 9px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  cursor: pointer;
+  font-family: inherit;
+  text-align: left;
+  color: var(--nde5-ink);
+}
+.nde5-read-item-head:hover {
+  background: var(--nde5-surface-hover);
+}
+.nde5-read-item-title {
+  font-size: 11.5px;
+  font-weight: 500;
+  color: var(--nde5-ink);
+  white-space: nowrap;
+}
+.nde5-read-item-meta {
+  font-size: 10.5px;
+  font-family: var(--nde5-font-mono);
+  font-variant-numeric: tabular-nums;
+  color: var(--nde5-muted);
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+}
+.nde5-read-item-body {
+  padding: 0 9px 9px;
+  border-top: 1px solid var(--nde5-hairline);
+}
+.nde5-read-mode-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 7px 0 6px;
+  flex-wrap: wrap;
+}
+.nde5-read-pre {
+  margin: 0;
+  padding: 8px 9px;
+  border-radius: 7px;
+  border: 1px solid var(--nde5-hairline);
+  background: var(--nde5-bg);
+  color: var(--nde5-ink-2);
+  font-family: var(--nde5-font-mono);
+  font-size: 11px;
+  line-height: 1.55;
+  white-space: pre-wrap;
+  word-break: break-word;
+  max-height: 210px;
+  overflow-y: auto;
+}
+.nde5-read-filter-row {
+  margin-top: 7px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  font-size: 10.5px;
+  color: var(--nde5-muted);
+}
+.nde5-read-empty {
+  padding: 10px 6px;
+  font-size: 11px;
+  line-height: 1.55;
+  color: var(--nde5-muted);
+}
 .nde5-tag-radar {
   border-radius: 9px;
   border: 1px solid var(--nde5-hairline);
@@ -3802,6 +3966,10 @@ export class NdeV5PanelUI {
   private lastRenderChatKey = "";
   private lastWritersCount = 0;
   private selectedMeterSeg: string | null = null;
+  private readPreviewOpen = false;
+  private readPreviewTab: "turns" | "worldbook" | "memory" = "turns";
+  private readPreviewExpandedFloor: number | null = null;
+  private readPreviewFloorMode = new Map<number, "read" | "raw">();
   private writersDrafts = new Map<string, string>();
   private wrComposing = false;
   private pendingDeferredRender = false;
@@ -5643,6 +5811,16 @@ export class NdeV5PanelUI {
       ? breakdown.segments.find((s) => s.key === this.selectedMeterSeg) || null
       : null;
 
+    const readPreviewTriggerHtml = `
+      <div class="nde5-read-toggle-row">
+        <button type="button" class="nde5-read-toggle-btn" data-act="toggle-read-preview" aria-expanded="${this.readPreviewOpen}">
+          <span>查看 NDE 读取的内容</span>
+          <span class="nde5-muted" style="font-size:11px;">${this.readPreviewOpen ? "收起 ▴" : "展开 ›"}</span>
+        </button>
+      </div>
+      ${this.readPreviewOpen ? this.renderReadContentPreviewDrawer() : ""}
+    `;
+
     if (breakdown.status === "empty") {
       return `
         <div class="nde5-meter" data-meter-root>
@@ -5657,6 +5835,7 @@ export class NdeV5PanelUI {
           </div>
           <div class="nde5-meter-track" role="img" aria-label="尚未测算上下文占用"></div>
           <div class="nde5-meter-empty-note">总编剧首次推演后会自动记录实测分项；点右上角「测算当前对话」可按当前世界书与正文立即估算，零写入、不消耗 API。</div>
+          ${readPreviewTriggerHtml}
         </div>
       `;
     }
@@ -5732,6 +5911,139 @@ export class NdeV5PanelUI {
         </div>
         <div class="nde5-meter-foot ${footCls}" data-meter-foot data-default-cls="nde5-meter-foot ${defaultFootCls}">${activeFootHtml}</div>
         <template data-meter-default-foot>${defaultFootHtml}</template>
+        ${readPreviewTriggerHtml}
+      </div>
+    `;
+  }
+
+  private renderReadContentPreviewDrawer(): string {
+    const preview =
+      typeof this.orch.getReadContentPreview === "function"
+        ? this.orch.getReadContentPreview()
+        : {
+            generatedAt: Date.now(),
+            budgetTokens: this.orch.apiSettings.brainContextTokenBudget || 100_000,
+            recentTurns: [],
+            worldbookEntries: [],
+            worldbookTotalCount: 0,
+            externalMemorySummary: "",
+            externalMemoryChars: 0,
+          };
+
+    const tab = this.readPreviewTab;
+    const defaultExpanded =
+      this.readPreviewExpandedFloor !== null &&
+      preview.recentTurns.some((t) => t.floor === this.readPreviewExpandedFloor)
+        ? this.readPreviewExpandedFloor
+        : preview.recentTurns[0]?.floor ?? null;
+
+    let bodyHtml = "";
+    if (tab === "turns") {
+      if (preview.recentTurns.length === 0) {
+        bodyHtml = `<div class="nde5-read-empty">当前对话尚无可预览的近轮消息。</div>`;
+      } else {
+        bodyHtml = `
+          <div class="nde5-read-note">纯文本展示清洗结果（不渲染预设 HTML），方便核对正文是否被误删、思考链或选项是否混入；最终发往场记/总编剧时还会再按各自预算拼装。</div>
+          <div class="nde5-read-list">
+            ${preview.recentTurns
+              .map((turn) => {
+                const isOpen = defaultExpanded === turn.floor;
+                const mode = this.readPreviewFloorMode.get(turn.floor) || "read";
+                const roleText = turn.role === "user" ? "玩家输入" : "角色回复";
+                const statusBadge = turn.isApiErrorPlaceholder
+                  ? `<span style="color:var(--nde5-danger);">报错占位</span>`
+                  : turn.wasTruncated
+                    ? `<span style="color:var(--nde5-accent);">已裁剪</span>`
+                    : "";
+                const shownText =
+                  mode === "raw"
+                    ? turn.rawText + (turn.rawTrimmed ? "\n\n…（原始消息较长，预览仅截取前 12,000 字）" : "")
+                    : turn.readText || "（清洗后为空）";
+                const filterSummary =
+                  turn.filteredLabels.length > 0
+                    ? `已过滤：${turn.filteredLabels.join(" · ")}`
+                    : "未触发额外标签剥离";
+                return `
+                  <div class="nde5-read-item" data-read-floor="${turn.floor}">
+                    <button type="button" class="nde5-read-item-head" data-read-toggle-floor="${turn.floor}" aria-expanded="${isOpen}">
+                      <span class="nde5-read-item-title">F${turn.floor} · ${roleText}</span>
+                      <span class="nde5-read-item-meta">
+                        <span>原始 ${turn.rawLength.toLocaleString()} 字 → 读取 ${turn.readLength.toLocaleString()} 字</span>
+                        ${statusBadge}
+                        <span>${isOpen ? "▾" : "›"}</span>
+                      </span>
+                    </button>
+                    ${
+                      isOpen
+                        ? `
+                          <div class="nde5-read-item-body">
+                            <div class="nde5-read-mode-bar">
+                              <div class="nde5-read-tabs" role="tablist">
+                                <button type="button" class="nde5-read-tab ${mode === "read" ? "is-active" : ""}" data-read-floor-mode="${turn.floor}:read">读取结果</button>
+                                <button type="button" class="nde5-read-tab ${mode === "raw" ? "is-active" : ""}" data-read-floor-mode="${turn.floor}:raw">原始消息</button>
+                              </div>
+                              <button type="button" class="nde5-link-accent" data-act="focus-filter-rules">调整过滤规则</button>
+                            </div>
+                            <pre class="nde5-read-pre">${esc(shownText)}</pre>
+                            <div class="nde5-read-filter-row">
+                              <span>${esc(filterSummary)}</span>
+                            </div>
+                          </div>
+                        `
+                        : ""
+                    }
+                  </div>
+                `;
+              })
+              .join("")}
+          </div>
+        `;
+      }
+    } else if (tab === "worldbook") {
+      if (preview.worldbookEntries.length === 0) {
+        bodyHtml = `<div class="nde5-read-empty">暂无世界书读取缓存（展开预览不会触发世界书重扫）。点上方「测算当前对话」或运行一次总编剧后即可在此查看已激活条目摘要。</div>`;
+      } else {
+        bodyHtml = `
+          <div class="nde5-read-note">仅读取最近一次测算/推演缓存的已激活世界书条目（共 ${preview.worldbookTotalCount} 条，此处展示前 ${preview.worldbookEntries.length} 条摘要，零额外扫描）。</div>
+          <div class="nde5-read-list">
+            ${preview.worldbookEntries
+              .map(
+                (wb) => `
+                  <div class="nde5-read-item">
+                    <div class="nde5-read-item-head" style="cursor:default;">
+                      <span class="nde5-read-item-title">${esc(wb.title)}</span>
+                      <span class="nde5-read-item-meta">${wb.chars.toLocaleString()} 字</span>
+                    </div>
+                    <div class="nde5-read-item-body" style="padding-top:6px;">
+                      <pre class="nde5-read-pre" style="max-height:110px;">${esc(wb.preview)}</pre>
+                    </div>
+                  </div>
+                `
+              )
+              .join("")}
+          </div>
+        `;
+      }
+    } else {
+      bodyHtml = preview.externalMemorySummary
+        ? `
+          <div class="nde5-read-note">仅读取最近一次测算/推演缓存的外部记忆摘要（约 ${preview.externalMemoryChars.toLocaleString()} 字，零额外扫描）。</div>
+          <pre class="nde5-read-pre">${esc(preview.externalMemorySummary)}</pre>
+        `
+        : `<div class="nde5-read-empty">当前未探测到已缓存的外部记忆摘要（点上方「测算当前对话」后若已安装外部记忆插件将显示摘要）。</div>`;
+    }
+
+    return `
+      <div class="nde5-read-drawer" data-read-preview-drawer>
+        <div class="nde5-read-head">
+          <div class="nde5-read-tabs" role="tablist" aria-label="NDE 读取内容分类">
+            <button type="button" class="nde5-read-tab ${tab === "turns" ? "is-active" : ""}" data-read-tab="turns">近轮正文 (${preview.recentTurns.length})</button>
+            <button type="button" class="nde5-read-tab ${tab === "worldbook" ? "is-active" : ""}" data-read-tab="worldbook">世界书${preview.worldbookTotalCount > 0 ? ` (${preview.worldbookTotalCount})` : ""}</button>
+            <button type="button" class="nde5-read-tab ${tab === "memory" ? "is-active" : ""}" data-read-tab="memory">外部记忆</button>
+          </div>
+          <button type="button" class="nde5-meter-btn" data-act="refresh-read-preview">按当前规则刷新</button>
+        </div>
+        ${bodyHtml}
       </div>
     `;
   }
@@ -7159,10 +7471,10 @@ export class NdeV5PanelUI {
 
     const headTextHtml =
       unstripped.length > 0
-        ? `当前对话检测到 <strong>${unstripped.length} 个未剔除注入标签</strong>（约占 ~${formatCompactTokenCount(unstrippedTok)} tok · 点击标签即可一键剔除/恢复）`
+        ? `检测到 <strong>${unstripped.length} 个进入正文的未过滤标签</strong>（约 ~${formatCompactTokenCount(unstrippedTok)} tok · 点击一键剔除）`
         : customTags.length > 0
-          ? `当前对话检测到的 <strong>${customTags.length} 个扩展注入标签均已剔除</strong>（再次点击标签可取消剔除）`
-          : `当前对话未发现额外未过滤标签（内置与自适应规则已自动拦截常见噪音块）`;
+          ? `检测到的 <strong>${customTags.length} 个扩展标签均已剔除</strong>（点击可恢复）`
+          : `当前未发现漏入正文的额外噪音标签`;
 
     const chipsHtml =
       customTags.length > 0
@@ -7174,8 +7486,8 @@ export class NdeV5PanelUI {
               const roleNote = isBothRoles ? "双向消息" : isUserOnly ? "用户消息侧注入" : "助手回复内注入";
               const previewPart = d.samplePreview ? `｜内容预览：${d.samplePreview}` : "";
               const actionPart = isStripped
-                ? "当前已加入额外剔除标签（点击取消剔除）"
-                : "当前未剔除，正随上下文发给模型（点击一键加入剔除）";
+                ? "已加入额外剔除标签（点击取消）"
+                : "当前会进入 NDE 正文读取（点击一键剔除）";
               const tooltip = `<${d.tag}> · 近轮共 ${d.count} 处（${roleNote}，约 ~${formatCompactTokenCount(d.estTokens)} tok）${previewPart}｜${actionPart}`;
               return `<button type="button" class="nde5-tag-chip-btn ${isStripped ? "is-stripped" : "is-leaking"}" data-toggle-strip-tag="${escAttr(d.tag)}" title="${escAttr(tooltip)}"><span class="nde5-tag-chip-ico">${isStripped ? "✓" : "+"}</span><span class="nde5-mono">&lt;${esc(d.tag)}&gt;</span><span class="nde5-tag-chip-tok">${isUserOnly ? "用户侧·" : ""}~${formatCompactTokenCount(d.estTokens)}</span></button>`;
             })
@@ -7184,14 +7496,16 @@ export class NdeV5PanelUI {
 
     const footHtml =
       builtinTags.length > 0
-        ? `<div class="nde5-tag-radar-foot">已由内置/自适应规则自动剥离：${builtinTags
+        ? `<div class="nde5-tag-radar-foot">已自动忽略/剥离：${builtinTags
             .map((b) => {
               const reasonHint =
-                b.autoStrippedReason === "root_match"
-                  ? "词根自动识别"
-                  : b.autoStrippedReason === "content_fingerprint"
-                    ? "提纲指纹自动识别"
-                    : "内置默认规则";
+                b.autoStrippedReason === "outside_prose_tag"
+                  ? "位于正文标签外，NDE 已自动忽略"
+                  : b.autoStrippedReason === "root_match"
+                    ? "词根自动识别"
+                    : b.autoStrippedReason === "content_fingerprint"
+                      ? "提纲指纹自动识别"
+                      : "内置默认规则";
               return `<span class="nde5-mono" title="${escAttr(reasonHint)}">&lt;${esc(b.tag)}&gt;</span> (~${formatCompactTokenCount(b.estTokens)})`;
             })
             .join("、")}</div>`
@@ -8497,6 +8811,37 @@ export class NdeV5PanelUI {
         this.orch.toggleIgnoredWorldbook(bookName);
       });
     });
+
+    panel.querySelectorAll<HTMLButtonElement>("[data-read-tab]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const nextTab = btn.getAttribute("data-read-tab");
+        if (nextTab === "turns" || nextTab === "worldbook" || nextTab === "memory") {
+          this.readPreviewTab = nextTab;
+          this.render();
+        }
+      });
+    });
+
+    panel.querySelectorAll<HTMLButtonElement>("[data-read-toggle-floor]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const fl = Number(btn.getAttribute("data-read-toggle-floor"));
+        if (!Number.isFinite(fl)) return;
+        this.readPreviewExpandedFloor = this.readPreviewExpandedFloor === fl ? -1 : fl;
+        this.render();
+      });
+    });
+
+    panel.querySelectorAll<HTMLButtonElement>("[data-read-floor-mode]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const raw = btn.getAttribute("data-read-floor-mode") || "";
+        const [flStr, mode] = raw.split(":");
+        const fl = Number(flStr);
+        if (!Number.isFinite(fl) || (mode !== "read" && mode !== "raw")) return;
+        this.readPreviewFloorMode.set(fl, mode);
+        this.readPreviewExpandedFloor = fl;
+        this.render();
+      });
+    });
   }
 
   private bindSteerSubEvents(scope: HTMLElement): void {
@@ -8801,6 +9146,19 @@ export class NdeV5PanelUI {
           this.readApiForm(panel, true);
           this.selectedMeterSeg = null;
           void this.orch.measureContextBudget();
+        } else if (act === "toggle-read-preview") {
+          this.readApiForm(panel, true);
+          this.readPreviewOpen = !this.readPreviewOpen;
+          this.render();
+        } else if (act === "refresh-read-preview") {
+          this.readApiForm(panel, true);
+          this.render();
+        } else if (act === "focus-filter-rules") {
+          const stripInp = panel.querySelector("#nde5-strip-tags") as HTMLInputElement | null;
+          if (stripInp) {
+            stripInp.scrollIntoView({ behavior: "smooth", block: "center" });
+            stripInp.focus();
+          }
         } else if (act === "strip-all-detected-tags") {
           this.readApiForm(panel, true);
           this.orch.stripAllDetectedChatTags();

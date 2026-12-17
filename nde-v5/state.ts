@@ -49,6 +49,7 @@ import {
   createDefaultFunnelState,
   filterEligibleSparksByPrerequisites,
   formatFunnelBoardSummary,
+  isSparkBoundToFocus,
   isSparkPrerequisiteMet,
   migrateV532StateFields,
   reconcileFunnelOnBrainMerge,
@@ -1368,6 +1369,28 @@ export function applySyncResult(
   } else if (funnelOutcome.softExitTriggered) {
     next.micro.pendingConvergePierce = false;
     next.micro.convergePierceReason = "";
+    // P1-2: Retire obsolete depth sparks belonging to the exited converged focus so they never
+    // immediately resurrect via auto-pick, empty-pick fallback, or the next Sync candidate pool.
+    // Historical ledger facts and planted traces remain 100% intact for future natural reconnection.
+    const exitedFocus = funnelOutcome.exitedFocus || "";
+    const exitedEntities = funnelOutcome.exitedEntities || [];
+    const retiredFocusIds = new Set<string>();
+    for (const sp of next.macro.sparks) {
+      if (sp.status !== "available") continue;
+      if (isSparkBoundToFocus(sp, exitedFocus, exitedEntities)) {
+        sp.status = "expired";
+        retiredFocusIds.add(sp.id);
+      }
+    }
+    if (retiredFocusIds.size > 0 && Array.isArray(next.micro.nextD0PickIds)) {
+      const keptPicks = next.micro.nextD0PickIds.filter((id) => !retiredFocusIds.has(id));
+      next.micro.nextD0PickIds = keptPicks;
+      next.micro.nextD0PickId = keptPicks[0] || "";
+      if (next.micro.nextD0Action === "pick" && keptPicks.length === 0) {
+        next.micro.nextD0Action = "keep_blank";
+        next.micro.nextD0Reason = "玩家已取道退路离开旧焦点，暂留白承接当前转向";
+      }
+    }
   }
 
   return { state: next, retiredColdIds, trimmedPickIds };
