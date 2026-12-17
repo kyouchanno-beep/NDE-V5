@@ -466,9 +466,10 @@ export function compileAdvisoryCompass(
         selectedCards.push(found);
       }
     } else if (
-      (state.micro.turnsSinceBrain || 0) === 0 ||
-      isClimaxBlank ||
-      decelASuppressedByAssertive
+      !state.micro.staleOnstageDirection &&
+      ((state.micro.turnsSinceBrain || 0) === 0 ||
+        isClimaxBlank ||
+        decelASuppressedByAssertive)
     ) {
       selectedCards = selectDefaultFirstTurnSparks(state);
     }

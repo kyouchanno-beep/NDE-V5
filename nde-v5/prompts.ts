@@ -702,7 +702,7 @@ export function buildBrainTickPrompt(
     .filter((l) => l && (l.status === "active" || l.status === "dormant"))
     .map(
       (l) =>
-        `- [${l.id}｜${l.status === "active" ? "活跃" : "休眠"}] ${l.title}${l.parties.length ? `（${l.parties.join("、")}）` : ""} | 底线：${l.redLines.join("；") || "无"} | 筹码：${l.chipsAndLeverage.join("；") || "无"}${l.backstageVerdict ? ` | 最新核验：${l.backstageVerdict}` : ""}`
+        `- [${l.id}｜${l.status === "active" ? (l.onstageMuted ? "活跃·台前暂隐" : "活跃") : "休眠"}] ${l.title}${l.parties.length ? `（${l.parties.join("、")}）` : ""} | 底线：${l.redLines.join("；") || "无"} | 筹码：${l.chipsAndLeverage.join("；") || "无"}${l.backstageVerdict ? ` | 最新核验：${l.backstageVerdict}` : ""}`
     )
     .join("\n");
   const liveLedgerBundle = [
@@ -1166,7 +1166,7 @@ export function buildSyncPrompt(
   }
   if (hasActiveHardLedgers) {
     trailingSparseFields.push(
-      `  "a02_updates": [{"id": "仅限下方活跃硬底账ID", "outcome": "unchanged|blocked|gray_success|breakthrough|creative_bypass|invalidated|npc_pivot", "status": "active|resolved|invalidated", "backstage_verdict": "后台裁定理由（0字节跨墙）", "onstage_boundary": "下轮台前摄影机可见零剧透行为边界（无变更可留空）", "chips_note": "可选筹码变动", "redline_note": "可选底线变动"}]`
+      `  "a02_updates": [{"id": "仅限下方活跃硬底账ID", "outcome": "unchanged|blocked|gray_success|breakthrough|creative_bypass|invalidated|npc_pivot", "status": "active|resolved|invalidated", "onstage_present": false, "backstage_verdict": "后台裁定理由（0字节跨墙）", "onstage_boundary": "下轮台前摄影机可见零剧透行为边界（无变更可留空）", "chips_note": "可选筹码变动", "redline_note": "可选底线变动"}]`
     );
   }
   const hasTrailingFields = trailingSparseFields.length > 0;
@@ -1260,7 +1260,7 @@ export function buildSyncPrompt(
       : []),
     ...(hasActiveHardLedgers
       ? [
-          "【条件性硬底账事后核验（a02_updates · 严守反回溯铁律）】100% 承认本轮正文已经发生的既成事实为不可逆真相！若正文出现意外成功/提前松口（breakthrough）、带代价的灰度成功（gray_success）、玩家自创解法绕过旧限制（creative_bypass）、局势变天致底线失效（invalidated）、NPC 按自身利益与知情边界主动反水止损（npc_pivot）或合理受阻（blocked），请严格双栏输出：backstage_verdict 只写后台裁定依据（0 字节跨墙），onstage_boundary 只写下轮摄影机可见、绝不含幕后密辛与白熊禁令的行为边界；严禁后台反悔否认已落地成功，严禁为了护旧方案强加报复性惩罚！无实质变动可填 []。",
+          "【条件性硬底账事后核验（a02_updates · 严守反回溯铁律）】100% 承认本轮正文已经发生的既成事实为不可逆真相！若正文出现意外成功/提前松口（breakthrough）、带代价的灰度成功（gray_success）、玩家自创解法绕过旧限制（creative_bypass）、局势变天致底线失效（invalidated）、NPC 按自身利益与知情边界主动反水止损（npc_pivot）或合理受阻（blocked），请严格双栏输出：backstage_verdict 只写后台裁定依据（0 字节跨墙），onstage_boundary 只写下轮摄影机可见、绝不含幕后密辛与白熊禁令的行为边界；严禁后台反悔否认已落地成功，严禁为了护旧方案强加报复性惩罚！onstage_present 仅当关联方本轮与玩家真实同场面对面接触时填 true，仅被回忆/讨论/猜测/计划提及或纯后台变动填 false（未在场勿恢复台前边界）。无实质变动可填 []。",
         ]
       : []),
     "",

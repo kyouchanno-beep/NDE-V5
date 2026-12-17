@@ -2880,29 +2880,29 @@ test("V5.0.2 Fix #3, directives dirty tracking, 1M budget ceiling, and V5.3.3 pr
   );
   assert.equal(mergedApi.brainContextTokenBudget, 800_000);
 
-  // Fix #6: Verify standalone NDE-V5.3.2.json integrity & version header (and superseded bundles removed)
-  const standalonePath = path.resolve(process.cwd(), "NDE-V5.3.2.json");
-  assert.ok(fs.existsSync(standalonePath), "NDE-V5.3.2.json must exist");
+  // Fix #6: Verify standalone NDE-V5.3.3.json integrity & version header (and superseded bundles removed)
+  const standalonePath = path.resolve(process.cwd(), "NDE-V5.3.3.json");
+  assert.ok(fs.existsSync(standalonePath), "NDE-V5.3.3.json must exist");
   assert.equal(
     fs.existsSync(path.resolve(process.cwd(), "NDE-V5.2.8.json")),
     false,
-    "Superseded NDE-V5.2.8.json must be removed before V5.3.2 release"
+    "Superseded NDE-V5.2.8.json must be removed before release"
   );
   assert.equal(
     fs.existsSync(path.resolve(process.cwd(), "NDE-V5.2.7.json")),
     false,
-    "Superseded NDE-V5.2.7.json must be removed before V5.3.2 release"
+    "Superseded NDE-V5.2.7.json must be removed before release"
   );
   assert.equal(
     fs.existsSync(path.resolve(process.cwd(), "NDE-V5.2.6.json")),
     false,
-    "Superseded NDE-V5.2.6.json must be removed before V5.3.2 release"
+    "Superseded NDE-V5.2.6.json must be removed before release"
   );
   const standalone = JSON.parse(fs.readFileSync(standalonePath, "utf8"));
   assert.equal(standalone.id, "nde_v5_story_ecology_engine");
   assert.equal(standalone.enabled, true);
-  assert.ok(String(standalone.info).includes("NDE V5.3.2"), "Standalone info must declare NDE V5.3.2");
-  assert.ok(String(standalone.content).startsWith("/* NDE V5.3.2"), "Standalone bundle must declare NDE V5.3.2 banner");
+  assert.ok(String(standalone.info).includes("NDE V5.3.3"), "Standalone info must declare NDE V5.3.3");
+  assert.ok(String(standalone.content).startsWith("/* NDE V5.3.3"), "Standalone bundle must declare NDE V5.3.3 banner");
   assert.ok(String(standalone.content).includes("isEmptyWorldGravity"), "Standalone V5.3.0 bundle must include hardened worldGravity parser");
   assert.ok(String(standalone.content).includes("核心切口与实质推进"), "Standalone V5.3.0 bundle must include slow-beat aligned @D0 assertive header");
   assert.ok(String(standalone.content).includes("normalizeWorldbookKeys"), "Standalone V5.3.0 bundle must include Chinese-comma worldbook key splitter");
@@ -18631,19 +18631,19 @@ test("102. V5.3.1 Core Architecture: Safe Save Migration, Brain Offload & 3-Box 
   assert.ok(wrMega.userPrompt.length <= 145_000, `Writers Room prompt must obey hard input budget (got ${wrMega.userPrompt.length})`);
   assert.ok(wrMega.userPrompt.includes("帮我盘一下接下来三轮的推进方向"));
 
-  // === 10) Standalone NDE-V5.3.2.json Integrity (including V5.3.1 ledger symbols) ===
-  const v532StandalonePath = path.resolve(process.cwd(), "NDE-V5.3.2.json");
-  assert.ok(fs.existsSync(v532StandalonePath), "NDE-V5.3.2.json standalone bundle must exist");
-  const v532Bundle = JSON.parse(fs.readFileSync(v532StandalonePath, "utf8"));
-  assert.equal(v532Bundle.id, "nde_v5_story_ecology_engine");
-  assert.equal(v532Bundle.enabled, true);
-  assert.ok(String(v532Bundle.info).includes("NDE V5.3.2"));
-  assert.ok(String(v532Bundle.content).startsWith("/* NDE V5.3.2"));
-  assert.ok(String(v532Bundle.content).includes("migrateV531StateFields"));
-  assert.ok(String(v532Bundle.content).includes("applyIdempotentClockTicks"));
-  assert.ok(String(v532Bundle.content).includes("selectRelevantDormantFacts"));
-  assert.ok(String(v532Bundle.content).includes("enforcePromptSectionBudget"));
-  assert.ok(String(v532Bundle.content).includes("selectLocalAvoidanceAnchors"));
+  // === 10) Standalone NDE-V5.3.3.json Integrity (including V5.3.1 ledger symbols) ===
+  const v533StandalonePath = path.resolve(process.cwd(), "NDE-V5.3.3.json");
+  assert.ok(fs.existsSync(v533StandalonePath), "NDE-V5.3.3.json standalone bundle must exist");
+  const v533Bundle = JSON.parse(fs.readFileSync(v533StandalonePath, "utf8"));
+  assert.equal(v533Bundle.id, "nde_v5_story_ecology_engine");
+  assert.equal(v533Bundle.enabled, true);
+  assert.ok(String(v533Bundle.info).includes("NDE V5.3.3"));
+  assert.ok(String(v533Bundle.content).startsWith("/* NDE V5.3.3"));
+  assert.ok(String(v533Bundle.content).includes("migrateV531StateFields"));
+  assert.ok(String(v533Bundle.content).includes("applyIdempotentClockTicks"));
+  assert.ok(String(v533Bundle.content).includes("selectRelevantDormantFacts"));
+  assert.ok(String(v533Bundle.content).includes("enforcePromptSectionBudget"));
+  assert.ok(String(v533Bundle.content).includes("selectLocalAvoidanceAnchors"));
 });
 
 test("103. V5.3.1 Ledger P1 Fixes: P1-1 Epistemic & Holder Isolation, P1-2 Continue Clock Idempotency, P1-3 Strict Catch-Up Provenance Validation, P1-4 Overflow Active Clocks Downgraded to Dormant", () => {
@@ -19146,11 +19146,11 @@ test("104. V5.3.2 Natural Convergence Funnel, Prerequisite Gating, Anti-Rewind L
   assert.equal(mig532.state.macro.funnel?.mode, "spread");
   assert.equal(migrateV532StateFields(mig532.state).migrated, false, "V5.3.2 migration is idempotent");
 
-  const p532 = path.resolve(process.cwd(), "NDE-V5.3.2.json");
-  assert.ok(fs.existsSync(p532), "NDE-V5.3.2.json must exist intact");
-  const parsed532 = JSON.parse(fs.readFileSync(p532, "utf8"));
-  assert.ok(String(parsed532.content).startsWith("/* NDE V5.3.2"), "NDE-V5.3.2.json header must match 5.3.2");
-  for (const legacyVer of ["5.3.0", "5.3.1"] as const) {
+  const p533 = path.resolve(process.cwd(), "NDE-V5.3.3.json");
+  assert.ok(fs.existsSync(p533), "NDE-V5.3.3.json must exist intact");
+  const parsed533 = JSON.parse(fs.readFileSync(p533, "utf8"));
+  assert.ok(String(parsed533.content).startsWith("/* NDE V5.3.3"), "NDE-V5.3.3.json header must match 5.3.3");
+  for (const legacyVer of ["5.3.0", "5.3.1", "5.3.2"] as const) {
     const lp = path.resolve(process.cwd(), `NDE-V${legacyVer}.json`);
     if (fs.existsSync(lp)) {
       const parsed = JSON.parse(fs.readFileSync(lp, "utf8"));

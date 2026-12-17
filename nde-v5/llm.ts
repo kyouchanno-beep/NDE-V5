@@ -3055,6 +3055,7 @@ export function parseBrainProseOutput(
       let exchangeTerms: string[] | undefined;
       let invalidationTriggers: string[] | undefined;
       let onstageBoundary: string | undefined;
+      let onstagePresent: boolean | undefined;
       const splitItems = (val: string) =>
         val
           .split(/[；;、,，]/)
@@ -3101,6 +3102,24 @@ export function parseBrainProseOutput(
           onstageBoundary = bndM[1].trim();
           continue;
         }
+        const presM = seg.match(/^(?:台前状态|在场状态|onstage_present)\s*[:：=]\s*(.+)$/i);
+        if (presM) {
+          const val = presM[1].trim().toLowerCase();
+          if (/^(?:false|offstage|muted|暂隐|未在场|离场|台前暂隐)$/.test(val)) {
+            onstagePresent = false;
+          } else if (/^(?:true|onstage|在场|台前在场)$/.test(val)) {
+            onstagePresent = true;
+          }
+          continue;
+        }
+        if (/^(?:台前暂隐|未在场|离场)$/.test(seg)) {
+          onstagePresent = false;
+          continue;
+        }
+        if (/^(?:台前在场|在场)$/.test(seg)) {
+          onstagePresent = true;
+          continue;
+        }
         if (!id && /^[A-Za-z]{2,4}_[A-Za-z0-9_-]+$/.test(seg)) {
           id = seg;
         } else if (!title) {
@@ -3119,6 +3138,7 @@ export function parseBrainProseOutput(
           ...(exchangeTerms?.length ? { exchange_terms: exchangeTerms } : {}),
           ...(invalidationTriggers?.length ? { invalidation_triggers: invalidationTriggers } : {}),
           ...(onstageBoundary ? { onstage_boundary: onstageBoundary } : {}),
+          ...(typeof onstagePresent === "boolean" ? { onstage_present: onstagePresent } : {}),
         });
       }
       return true;
@@ -4238,6 +4258,8 @@ export function validateAndSanitizeSyncResult(
       const cleanBoundary = sanitizeOptionalString(rec.onstage_boundary);
       const cleanChip = sanitizeOptionalString(rec.chips_note);
       const cleanRedline = sanitizeOptionalString(rec.redline_note);
+      const rawPresent =
+        typeof rec.onstage_present === "boolean" ? rec.onstage_present : undefined;
       cleanA02.push({
         id: id.slice(0, 48),
         outcome: (VALID_A02_OUTCOMES_SYNC.has(rawOut)
@@ -4248,6 +4270,7 @@ export function validateAndSanitizeSyncResult(
           : {}),
         backstage_verdict: (cleanVerdict || "").slice(0, 240),
         ...(cleanBoundary ? { onstage_boundary: cleanBoundary.slice(0, 240) } : {}),
+        ...(typeof rawPresent === "boolean" ? { onstage_present: rawPresent } : {}),
         ...(cleanChip ? { chips_note: cleanChip.slice(0, 100) } : {}),
         ...(cleanRedline ? { redline_note: cleanRedline.slice(0, 100) } : {}),
       });

@@ -1,8 +1,10 @@
 import type {
   A02VerdictOutcome,
   BrainUpdatePayload,
+  EpistemicType,
   HardLedgerRecord,
   HardLedgerStatus,
+  PlayerStance,
   SyncCheckResult,
 } from "./types";
 
@@ -226,6 +228,14 @@ export function mergeBrainHardLedgers(
           typeof u.onstage_boundary === "string" && u.onstage_boundary.trim()
             ? sanitizeA02OnstageBoundary(u.onstage_boundary)
             : prev.onstageBoundary;
+        // Preserve offstage muting while Brain maintains an active background ledger;
+        // only flip onstageMuted when Brain explicitly specifies onstage_present or revives a non-active ledger.
+        const nextMuted =
+          typeof u.onstage_present === "boolean"
+            ? !u.onstage_present
+            : prev.status === "active"
+              ? Boolean(prev.onstageMuted)
+              : false;
         list[idx] = {
           ...prev,
           title: rawTitle || prev.title,
@@ -244,7 +254,7 @@ export function mergeBrainHardLedgers(
             ? sanitizeList(u.invalidation_triggers, 4, 100)
             : prev.invalidationTriggers,
           onstageBoundary: nextBoundary,
-          onstageMuted: false,
+          onstageMuted: nextMuted,
           status: "active",
           lastUpdatedFloor: floor,
           staleBoxes: 0,
@@ -268,6 +278,7 @@ export function mergeBrainHardLedgers(
           exchangeTerms: sanitizeList(u.exchange_terms, 4, 100),
           invalidationTriggers: sanitizeList(u.invalidation_triggers, 4, 100),
           onstageBoundary: boundary,
+          ...(u.onstage_present === false ? { onstageMuted: true } : {}),
           status: "active",
           createdFloor: floor,
           lastUpdatedFloor: floor,
@@ -305,7 +316,13 @@ export function applySyncA02Updates(
   existing: HardLedgerRecord[] | undefined,
   updates: SyncCheckResult["a02_updates"] | undefined,
   floorNow: number
-): { ledgers: HardLedgerRecord[]; appliedIds: string[]; ignoredIds: string[] } {
+): {
+  ledgers: HardLedgerRecord[];
+  appliedIds: string[];
+  ignoredIds: string[];
+  confirmedOnstageIds: string[];
+  confirmedOffstageIds: string[];
+} {
   const list: HardLedgerRecord[] = Array.isArray(existing)
     ? existing.map((l) => ({
         ...l,
@@ -319,8 +336,10 @@ export function applySyncA02Updates(
     : [];
   const appliedIds: string[] = [];
   const ignoredIds: string[] = [];
+  const confirmedOnstageIds: string[] = [];
+  const confirmedOffstageIds: string[] = [];
   if (!Array.isArray(updates) || updates.length === 0) {
-    return { ledgers: list, appliedIds, ignoredIds };
+    return { ledgers: list, appliedIds, ignoredIds, confirmedOnstageIds, confirmedOffstageIds };
   }
 
   const floor = Math.max(0, Math.round(floorNow));
@@ -386,13 +405,41 @@ export function applySyncA02Updates(
         ? `[${outcome}] ${upd.backstage_verdict.trim()}`.slice(0, 240)
         : prev.backstageVerdict;
 
+    // Presence preservation:
+    // - Explicit `onstage_present` boolean is authoritative (true = live contact, false = offstage/recall/plan).
+    // - Direct live confrontation outcomes (blocked / gray_success / active breakthrough / active creative_bypass)
+    //   indicate confirmed onstage interaction when `onstage_present` is omitted.
+    // - `unchanged`, `npc_pivot`, and pure backstage chips/redline updates preserve existing `onstageMuted`
+    //   so offstage ledgers are never falsely unmuted by backstage bookkeeping.
+    const isDirectConfrontation =
+      outcome === "blocked" ||
+      outcome === "gray_success" ||
+      ((outcome === "breakthrough" || outcome === "creative_bypass") && nextStatus === "active");
+
+    let nextMuted: boolean;
+    if (nextStatus !== "active") {
+      nextMuted = false;
+    } else if (typeof upd.onstage_present === "boolean") {
+      nextMuted = !upd.onstage_present;
+      if (upd.onstage_present) {
+        confirmedOnstageIds.push(prev.id);
+      } else {
+        confirmedOffstageIds.push(prev.id);
+      }
+    } else if (isDirectConfrontation) {
+      nextMuted = false;
+      confirmedOnstageIds.push(prev.id);
+    } else {
+      nextMuted = Boolean(prev.onstageMuted);
+    }
+
     list[idx] = {
       ...prev,
       status: nextStatus,
       chipsAndLeverage: nextChips,
       redLines: nextRedLines,
       onstageBoundary: nextBoundary,
-      onstageMuted: false,
+      onstageMuted: nextMuted,
       ...(verdictText ? { backstageVerdict: verdictText } : {}),
       lastUpdatedFloor: floor,
       staleBoxes: 0,
@@ -400,7 +447,13 @@ export function applySyncA02Updates(
     appliedIds.push(prev.id);
   }
 
-  return { ledgers: enforceHardLedgerCaps(list), appliedIds, ignoredIds };
+  return {
+    ledgers: enforceHardLedgerCaps(list),
+    appliedIds,
+    ignoredIds,
+    confirmedOnstageIds,
+    confirmedOffstageIds,
+  };
 }
 
 const GENERIC_PARTY_STOPWORDS = new Set<string>([
@@ -440,28 +493,38 @@ function extractConcretePartyTokens(ledger: HardLedgerRecord): string[] {
 
 /**
  * Separates backstage continuity (`status === "active"`) from onstage camera applicability (`onstageMuted`):
- * - When the scene shifts or the player explicitly withdraws/disengages without touching an active ledger's
- *   concrete participants, pause @D0 injection (`onstageMuted = true`) while keeping the backstage ledger intact.
- * - When the player later re-encounters a muted ledger's participant (or Sync updates that ledger), automatically
- *   resume `@D0` injection (`onstageMuted = false`).
+ * - Party name matching is strictly auxiliary evidence and NEVER inspects improv_seed / brief_for_brain.
+ * - Recall / speculation / future plans (`factEpistemic !== "fact"`) and non-shifted offstage mentions
+ *   NEVER unmute an already offstage ledger.
+ * - `playerStance === "withdrawing"` always mutes unless Sync explicitly confirmed onstage presence.
+ * - Re-entry unmutes ONLY upon confirmed live contact (explicit `confirmedOnstageIds`, or a corroborated
+ *   scene shift into an objective fact involving the party while the player is not withdrawing/uninvolved).
  */
 export function reconcileA02StagePresence(
   existing: HardLedgerRecord[] | undefined,
   ctx: {
     sceneShifted?: boolean;
-    playerStance?: "investing" | "observing" | "withdrawing" | "uninvolved";
-    updatedIds?: string[];
-    recentText?: string;
+    playerStance?: PlayerStance;
+    factEpistemic?: EpistemicType;
+    confirmedOnstageIds?: string[];
+    confirmedOffstageIds?: string[];
+    factLine?: string;
     factInvolved?: string[];
     floorNow?: number;
   }
 ): HardLedgerRecord[] {
   if (!Array.isArray(existing) || existing.length === 0) return [];
-  const updatedSet = new Set((ctx.updatedIds || []).map((id) => id.toLowerCase()));
-  const haystack = [String(ctx.recentText || ""), ...(ctx.factInvolved || [])]
-    .join(" ")
-    .toLowerCase();
-  const isLeavingScene = Boolean(ctx.sceneShifted) || ctx.playerStance === "withdrawing";
+  const confirmedOnstageSet = new Set(
+    (ctx.confirmedOnstageIds || []).map((id) => id.toLowerCase())
+  );
+  const confirmedOffstageSet = new Set(
+    (ctx.confirmedOffstageIds || []).map((id) => id.toLowerCase())
+  );
+  const isObjectiveFact = (ctx.factEpistemic || "fact") === "fact";
+  const involvedList = (ctx.factInvolved || []).map((s) => String(s || "").trim()).filter(Boolean);
+  const auxiliaryHaystack = (
+    involvedList.length > 0 ? involvedList.join(" ") : String(ctx.factLine || "")
+  ).toLowerCase();
   const floor =
     typeof ctx.floorNow === "number" && Number.isFinite(ctx.floorNow)
       ? Math.max(0, Math.round(ctx.floorNow))
@@ -472,33 +535,53 @@ export function reconcileA02StagePresence(
     onstageMuted: false,
     ...(floor !== undefined ? { lastUpdatedFloor: Math.max(ledger.lastUpdatedFloor, floor) } : {}),
   });
+  const mute = (ledger: HardLedgerRecord): HardLedgerRecord =>
+    ledger.onstageMuted ? ledger : { ...ledger, onstageMuted: true };
 
   return existing.map((ledger) => {
     if (!ledger || ledger.status !== "active") return ledger;
-    if (updatedSet.has(ledger.id.toLowerCase())) {
+    const idKey = ledger.id.toLowerCase();
+
+    // 1) Explicit Sync presence confirmation takes precedence
+    if (confirmedOnstageSet.has(idKey)) {
       return ledger.onstageMuted ? unmute(ledger) : ledger;
     }
+    if (confirmedOffstageSet.has(idKey)) {
+      return mute(ledger);
+    }
 
+    // 2) Player explicitly withdrawing from the current confrontation always mutes onstage boundary
+    //    (even if the farewell sentence mentions the NPC's name)
+    if (ctx.playerStance === "withdrawing") {
+      return mute(ledger);
+    }
+
+    // 3) Auxiliary party match — ONLY meaningful on objective facts (`fact_epistemic === "fact"`)
     const partyTokens = extractConcretePartyTokens(ledger);
-    const partyVisibleNow =
+    const partyMatched =
       partyTokens.length > 0 &&
-      partyTokens.some((tok) => haystack.includes(tok.toLowerCase()));
+      partyTokens.some((tok) => auxiliaryHaystack.includes(tok.toLowerCase()));
+    const partyInObjectiveFact = isObjectiveFact && partyMatched;
 
-    if (isLeavingScene) {
-      // Scene shifted or player withdrew: mute unless this ledger's participant is clearly in the new scene
-      if (!partyVisibleNow) {
-        return ledger.onstageMuted ? ledger : { ...ledger, onstageMuted: true };
+    // 4) Already muted (offstage): require corroborated scene-transition re-encounter into an objective fact
+    //    (mere mention/recall/plan in the current scene without scene shift or Sync confirmation stays muted)
+    if (ledger.onstageMuted) {
+      if (
+        ctx.sceneShifted === true &&
+        partyInObjectiveFact &&
+        ctx.playerStance !== "uninvolved"
+      ) {
+        return unmute(ledger);
       }
-      return ledger.onstageMuted ? unmute(ledger) : ledger;
+      return ledger;
     }
 
-    if (ctx.playerStance === "uninvolved" && !partyVisibleNow) {
-      return ledger.onstageMuted ? ledger : { ...ledger, onstageMuted: true };
+    // 5) Currently onstage: mute when scene shifts away or player disengages without party in objective fact
+    if (ctx.sceneShifted === true && !partyInObjectiveFact) {
+      return mute(ledger);
     }
-
-    // Re-encounter auto-resume: if a previously muted active ledger's party re-enters the camera, unmute cleanly
-    if (ledger.onstageMuted && partyVisibleNow) {
-      return unmute(ledger);
+    if (ctx.playerStance === "uninvolved" && !partyInObjectiveFact) {
+      return mute(ledger);
     }
 
     return ledger;
@@ -512,8 +595,9 @@ export function formatA02SyncBrief(ledgers: HardLedgerRecord[] | null | undefine
   const active = getActiveHardLedgers(ledgers);
   if (active.length === 0) return "";
   const lines = active.map((l) => {
+    const stageTag = l.onstageMuted ? "台前暂隐·未在场" : "台前在场";
     const parts = [
-      `[${l.id}] ${l.title}${l.parties.length ? `（关联方：${l.parties.join("、")}）` : ""}`,
+      `[${l.id}｜${stageTag}] ${l.title}${l.parties.length ? `（关联方：${l.parties.join("、")}）` : ""}`,
       l.coreInterests.length ? `诉求：${l.coreInterests.join("；")}` : "",
       l.redLines.length ? `底线/顾忌：${l.redLines.join("；")}` : "",
       l.chipsAndLeverage.length ? `筹码：${l.chipsAndLeverage.join("；")}` : "",

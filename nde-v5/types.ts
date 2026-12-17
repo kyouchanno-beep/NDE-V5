@@ -1027,6 +1027,7 @@ export interface SyncCheckResult {
     status?: HardLedgerStatus;
     backstage_verdict: string;
     onstage_boundary?: string;
+    onstage_present?: boolean;
     chips_note?: string;
     redline_note?: string;
   }>;
@@ -1135,6 +1136,7 @@ export interface BrainUpdatePayload {
     exchange_terms?: string[];
     invalidation_triggers?: string[];
     onstage_boundary?: string;
+    onstage_present?: boolean;
     reason?: string;
   }>;
 }

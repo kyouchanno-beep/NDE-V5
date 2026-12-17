@@ -1200,22 +1200,37 @@ export function applySyncResult(
     }
   }
 
+  // Once a scene shift or replan invalidated the current card box (`staleOnstageDirection === true`),
+  // forbid ungrounded auto-fallback grabbing remaining sparks from the obsolete box while awaiting Brain.
+  const isStaleBoxPendingReplan = Boolean(next.micro.staleOnstageDirection);
+
   // Only fall back from soft replan_now to play_picks when Sync selected a real non-trace plot spark
-  // and did not signal a scene shift or explicit urgent replan.
+  // and did not signal a scene shift, stale pending replan, or explicit urgent replan.
   const hasNonTracePick = validPickIds.some((id) => {
     const sp = next.macro.sparks.find((s) => s.id === id);
     return Boolean(sp && sp.sourceType !== "trace");
   });
-  if (stageMode === "replan_now" && !isUrgentReplan && hasNonTracePick && !sync.scene_shifted) {
+  if (
+    stageMode === "replan_now" &&
+    !isUrgentReplan &&
+    hasNonTracePick &&
+    !sync.scene_shifted &&
+    !isStaleBoxPendingReplan
+  ) {
     stageMode = "play_picks";
   }
 
   // When play_picks yields zero valid IDs (e.g. only a cooled-down trace or stale ID was chosen),
-  // directly pick 1 eligible plot spark into `pick` mode instead of emitting a silent 0-card `auto` turn.
+  // directly pick 1 eligible plot spark into `pick` mode ONLY when the current box is still fresh
+  // (never auto-grab an old card from a stale pre-drift box awaiting Brain replan).
   if (stageMode === "play_picks" && validPickIds.length === 0) {
     if (level === "peak" && respectClimaxBlank) {
       stageMode = "climax_blank";
-    } else if (remainingPlotSparks.length > 0 && (suppressedTraceOnlyPick || !sync.scene_shifted)) {
+    } else if (
+      remainingPlotSparks.length > 0 &&
+      !isStaleBoxPendingReplan &&
+      (suppressedTraceOnlyPick || !sync.scene_shifted)
+    ) {
       validPickIds.push(remainingPlotSparks[0].id);
     } else {
       stageMode = "replan_now";
@@ -1245,6 +1260,7 @@ export function applySyncResult(
     const softHeldByCooldown =
       !isUrgentReplan &&
       !sync.scene_shifted &&
+      !isStaleBoxPendingReplan &&
       next.micro.turnsSinceBrain < effectiveCooldown &&
       remainingPlotSparks.length > 0;
 
@@ -1312,7 +1328,7 @@ export function applySyncResult(
     next.micro.nextNonEventAnchor = cleanAnchor;
     next.micro.nextDecelerateReason = cleanDecelReason;
   } else if (stageMode === "climax_blank") {
-    if (!respectClimaxBlank && remainingPlotSparks.length > 0) {
+    if (!respectClimaxBlank && !isStaleBoxPendingReplan && remainingPlotSparks.length > 0) {
       next.micro.lastPartnerWakeDecision = "no";
       next.micro.lastPartnerWakeReason = "";
       next.micro.pendingTopologyChange = false;
@@ -1408,24 +1424,22 @@ export function applySyncResult(
   }
 
   // V5.3.3 L0 Sparse A02 Two-Column Adjudication + Onstage Camera Presence Reconciliation
-  let appliedA02Ids: string[] = [];
+  let confirmedOnstageA02Ids: string[] = [];
+  let confirmedOffstageA02Ids: string[] = [];
   if (Array.isArray(sync.a02_updates) && sync.a02_updates.length > 0) {
     const a02Res = applySyncA02Updates(next.macro.hardLedgers, sync.a02_updates, floor);
     next.macro.hardLedgers = a02Res.ledgers;
-    appliedA02Ids = a02Res.appliedIds;
+    confirmedOnstageA02Ids = a02Res.confirmedOnstageIds;
+    confirmedOffstageA02Ids = a02Res.confirmedOffstageIds;
   }
   if (Array.isArray(next.macro.hardLedgers) && next.macro.hardLedgers.length > 0) {
     next.macro.hardLedgers = reconcileA02StagePresence(next.macro.hardLedgers, {
       sceneShifted: sync.scene_shifted === true,
       playerStance: sanitizePlayerStance(sync.player_stance),
-      updatedIds: appliedA02Ids,
-      recentText: [
-        typeof sync.fact_line === "string" ? sync.fact_line : "",
-        typeof sync.improv_seed === "string" ? sync.improv_seed : "",
-        typeof sync.brief_for_brain === "string" ? sync.brief_for_brain : "",
-      ]
-        .filter(Boolean)
-        .join(" "),
+      factEpistemic: sanitizeEpistemicType(sync.fact_epistemic, "fact"),
+      confirmedOnstageIds: confirmedOnstageA02Ids,
+      confirmedOffstageIds: confirmedOffstageA02Ids,
+      factLine: typeof sync.fact_line === "string" ? sync.fact_line : "",
       factInvolved: sanitizeStringList(sync.fact_involved, 6, 32),
       floorNow: floor,
     });
