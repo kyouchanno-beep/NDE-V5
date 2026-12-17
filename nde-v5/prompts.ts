@@ -26,6 +26,14 @@ import {
   formatTailConditionalOperatorsSection,
   sanitizeFunnelState,
 } from "./funnel";
+import {
+  formatDirectedSyncBrief,
+  getActiveDirectedBeat,
+} from "./directed";
+import {
+  formatA02SyncBrief,
+  getActiveHardLedgers,
+} from "./a02";
 import type {
   D0PressureMode,
   HarvestedContext,
@@ -361,11 +369,13 @@ function buildBrainSystemPrompt(opts: { isInit: boolean; isRejected: boolean }):
     "【可选结构化台账指令（可附于本区末尾，即使 `[沿用]` 底牌亦可独立输出；无变更请整行省略，严禁硬凑）】",
     "- [态势时钟] ID｜短标题｜当前/满格｜推进中/休眠/已结算｜条件：具体推进条件｜溢出：满格后果（仅用于持续逼近的后台局势/期限/调查，纯日常本留空）",
     "- [权限与分寸] 角色名：一句可观测的当前行为边界或已开放权限（禁用数值好感打分）",
+    "- [硬底账] ID｜局势标题｜关联方：甲、乙｜诉求：...｜底线：...｜筹码：...｜交换口：...｜失效条件：...｜台前边界：一句摄影机可见零剧透行为边界（仅用于存在明确博弈/筹码交换/阳谋对峙或关键底线约束的局势，最多 1~2 条；纯日常/温情戏严禁硬凑，严禁发明通用好感度/成功率数值表）",
     "- [归档事实] [F楼层] 需长期记住的冷事实｜类型：事实/主观/推测/计划｜涉及：人物A、人物B｜知情：角色A（热账退场沉淀至无损冷库时使用）",
     ...(hasPrior
       ? [
           "- [事实勘误] EV_ID或F楼层：修正后的准确陈述｜类型：事实/主观/推测/计划｜涉及：...｜知情：...（仅当下方存在 `[待复核]` 存疑记录需单点纠偏时使用）",
           "- [伏笔回收] 焦点或TR_ID｜本轮在正文自然兑现或回响的实质结果（仅当已落草蛇灰线真被回收时使用）",
+          "- [硬底账退场] ID或标题｜已解决/已失效｜原因（当某条硬底账已破局、绕过、失效或玩家彻底脱离时及时退场）",
           "- [聚焦状态] 铺开/收束/流产｜焦点名｜简短原因（可选；当聚焦焦点自然落幕或冷处理需无痛散回多向铺开时使用）",
         ]
       : []),
@@ -687,7 +697,19 @@ export function buildBrainTickPrompt(
     uncertainFacts.length > 0
       ? uncertainFacts.map((f) => formatLedgerFactLine(f)).join("\n")
       : "";
+  const brainDirectedBrief = formatDirectedSyncBrief(state.macro.funnel);
+  const brainHardLedgers = (state.macro.hardLedgers || [])
+    .filter((l) => l && (l.status === "active" || l.status === "dormant"))
+    .map(
+      (l) =>
+        `- [${l.id}｜${l.status === "active" ? "活跃" : "休眠"}] ${l.title}${l.parties.length ? `（${l.parties.join("、")}）` : ""} | 底线：${l.redLines.join("；") || "无"} | 筹码：${l.chipsAndLeverage.join("；") || "无"}${l.backstageVerdict ? ` | 最新核验：${l.backstageVerdict}` : ""}`
+    )
+    .join("\n");
   const liveLedgerBundle = [
+    brainDirectedBrief
+      ? `${brainDirectedBrief}\n（⚠️ 此为玩家在圆桌显式确认的授权序列，换盒时请尊重其节拍安排，严禁擅自删除或推翻；新普通卡盒可作日常/旁支备选共存）`
+      : "",
+    brainHardLedgers ? `【⚔️ 当前局势硬底账 (A02 · 仅定性维护，破局或局势变天时请用 - [硬底账退场] 及时卸下)】\n${brainHardLedgers}` : "",
     liveClocksText ? `【⏱️ 活跃/休眠态势时钟 (A03)】\n${liveClocksText}` : "",
     relationNotesText ? `【🧭 人物权限与分寸备注 (A04)】\n${relationNotesText}` : "",
     uncertainAuditText
@@ -1083,10 +1105,24 @@ export function buildSyncPrompt(
     });
 
   const syncFunnel = sanitizeFunnelState(state.macro.funnel);
+  const activeDirected = getActiveDirectedBeat(syncFunnel);
+  const activeHardLedgers = getActiveHardLedgers(state.macro.hardLedgers);
+  const hasActiveDirected = Boolean(activeDirected);
+  const hasActiveHardLedgers = activeHardLedgers.length > 0;
+  // V5.3.3 Strict L0 Sparse Gating:
+  // Ordinary Spread RP with 0 active hard ledgers mounts ZERO extra fields and ZERO extra prompt bytes.
+  const needsPlayerStance =
+    hasActiveDirected ||
+    syncFunnel.mode === "candidate" ||
+    syncFunnel.mode === "converged" ||
+    hasActiveHardLedgers;
+
   const syncConvergedHint =
     syncFunnel.mode === "converged" && syncFunnel.converged
       ? `【当前聚焦焦点】「${syncFunnel.converged.focus}」（若玩家已明显抽身或转向别处，请优先选标有「低重力退路/换气切口」的卡平滑过渡，不必动辄 replan_urgent）`
       : "";
+  const syncDirectedBrief = hasActiveDirected ? formatDirectedSyncBrief(syncFunnel) : "";
+  const syncA02Brief = hasActiveHardLedgers ? formatA02SyncBrief(state.macro.hardLedgers) : "";
 
   const recentFactsBrief = (state.micro.recentFacts || [])
     .slice(-3)
@@ -1110,6 +1146,30 @@ export function buildSyncPrompt(
     maxPlotSparks === 1
       ? `并在 d0_pick_ids 里【只挑 1 张最合拍的主台前切口卡】（可按需额外搭配 1 张满足载体条件且未处 d0_cooldown 的 trace 微痕卡，单轮合计最多 2 张；切勿把多张主切口一股脑全塞进去）。`
       : `并在 d0_pick_ids 里【最多挑 1~${maxPlotSparks} 张主台前切口卡】（仅当多张切口同属下一轮同一拍交互且绝不替玩家越过中途决策节点时才并选，能 1 张讲清就不必硬凑；可按需额外搭配 1 张满足载体条件且未处 d0_cooldown 的 trace 微痕卡）。`;
+
+  const trailingSparseFields: string[] = [];
+  if (isAutoPressure) {
+    trailingSparseFields.push(
+      `  "d0_pressure": "subtle|guided|assertive"`,
+      `  "d0_pressure_reason": "15字内短理由（仅面板与日志展示）"`
+    );
+  }
+  if (needsPlayerStance) {
+    trailingSparseFields.push(
+      `  "player_stance": "investing|observing|withdrawing|uninvolved（仅针对当前焦点/底账的玩家真实态度，勿把NPC自顾自推进算作玩家投入）"`
+    );
+  }
+  if (hasActiveDirected) {
+    trailingSparseFields.push(
+      `  "directed_step": {"action": "in_progress|completed|jumped_to|mild_detour|off_track", "next_beat": 0, "reason": "15字内短依据（仅 jumped_to 填目标1起始拍号，提前全完成填总拍数+1）"}`
+    );
+  }
+  if (hasActiveHardLedgers) {
+    trailingSparseFields.push(
+      `  "a02_updates": [{"id": "仅限下方活跃硬底账ID", "outcome": "unchanged|blocked|gray_success|breakthrough|creative_bypass|invalidated|npc_pivot", "status": "active|resolved|invalidated", "backstage_verdict": "后台裁定理由（0字节跨墙）", "onstage_boundary": "下轮台前摄影机可见零剧透行为边界（无变更可留空）", "chips_note": "可选筹码变动", "redline_note": "可选底线变动"}]`
+    );
+  }
+  const hasTrailingFields = trailingSparseFields.length > 0;
 
   const jsonSchemaLines: string[] = [
     "{",
@@ -1138,13 +1198,10 @@ export function buildSyncPrompt(
     `  "d0_pick_ids": [],`,
     `  "decelerate_lens": "仅 decelerate 时填 air_aftermath|inward_trace|tabletop_profile，否则留空",`,
     `  "non_event_anchor": "仅 decelerate 时按需填一句贴合当下实景的非事件锚点，无则留空",`,
-    `  "brief_for_brain": "仅 next_stage_mode 为 replan_now 或 replan_urgent 时汇报 1~2 句台前实况，否则留空"${isAutoPressure ? "," : ""}`,
-    ...(isAutoPressure
-      ? [
-          `  "d0_pressure": "subtle|guided|assertive",`,
-          `  "d0_pressure_reason": "15字内短理由（仅面板与日志展示）"`,
-        ]
-      : []),
+    `  "brief_for_brain": "仅 next_stage_mode 为 replan_now 或 replan_urgent 时汇报 1~2 句台前实况，否则留空"${hasTrailingFields ? "," : ""}`,
+    ...trailingSparseFields.map((line, idx) =>
+      idx < trailingSparseFields.length - 1 ? `${line},` : line
+    ),
     "}",
   ];
 
@@ -1191,6 +1248,21 @@ export function buildSyncPrompt(
           "   - 显式指令退让：只要本轮玩家输入含明确小纸条/导演指令，d0_pressure 强制填 \"subtle\"。d0_pressure_reason 写 15 字以内短理由（仅面板悬停与日志展示）。",
         ]
       : []),
+    ...(needsPlayerStance
+      ? [
+          "【条件性立场核验（player_stance）】严格区分“世界/NPC 自己在演”与“玩家本人意愿”：玩家主动投入行动/追问/决策填 \"investing\"；仅在旁打量观望尚未表态填 \"observing\"；明确拒绝/撤离/转向别处填 \"withdrawing\"；仅 NPC 独立活动而玩家未掺和填 \"uninvolved\"。",
+        ]
+      : []),
+    ...(hasActiveDirected
+      ? [
+          "【条件性圆桌序列翻拍（directed_step）】对照下方【玩家已确认的圆桌授权序列】核验本轮正文：当前拍刚展开未落定填 \"in_progress\"；当前拍已落地填 \"completed\"；玩家一轮提前跨越多拍或直达后续拍填 \"jumped_to\" 并在 next_beat 填下一未演拍的 1 起始序号（若已全拍提前达成填总拍数+1，绝不倒带）；玩家插叙/细品情绪等可自然消化的轻插曲填 \"mild_detour\"；玩家明确改道或拒绝本序列填 \"off_track\"（系统将静默暂停回归自由生态）。",
+        ]
+      : []),
+    ...(hasActiveHardLedgers
+      ? [
+          "【条件性硬底账事后核验（a02_updates · 严守反回溯铁律）】100% 承认本轮正文已经发生的既成事实为不可逆真相！若正文出现意外成功/提前松口（breakthrough）、带代价的灰度成功（gray_success）、玩家自创解法绕过旧限制（creative_bypass）、局势变天致底线失效（invalidated）、NPC 按自身利益与知情边界主动反水止损（npc_pivot）或合理受阻（blocked），请严格双栏输出：backstage_verdict 只写后台裁定依据（0 字节跨墙），onstage_boundary 只写下轮摄影机可见、绝不含幕后密辛与白熊禁令的行为边界；严禁后台反悔否认已落地成功，严禁为了护旧方案强加报复性惩罚！无实质变动可填 []。",
+        ]
+      : []),
     "",
     "仅输出严格合法 JSON（不要多余解释）：",
     jsonSchemaLines.join("\n"),
@@ -1204,6 +1276,8 @@ export function buildSyncPrompt(
     syncToneHint,
     syncRhythmHint,
     syncConvergedHint,
+    syncDirectedBrief,
+    syncA02Brief,
     activeDirectivesBrief
       ? `【📌 玩家场外愿望与禁令（硬约束参考：若盒内旧切口与以下禁令/方向明显冲突，请勿选入 d0_pick_ids 并列入 expired_spark_ids）】${activeDirectivesBrief}`
       : "",
@@ -1285,6 +1359,11 @@ export function buildWritersRoomPrompt(
     "【可采纳钉板提案铁律】如果你给出了明确的可落地调整建议，请在回复最末尾另起一行附带可采纳钉板提案（最多 3 条，没有则不写），格式严格为：`[PROPOSAL] 可执行方向、禁令或阶段路线`（单点红线/偏好保持一句精炼约 50 字；若涉及多阶段角色攻略或长线路线规划，可放宽至 150~250 字结构化摘要，如「【角色名路线】一阶段破冰…｜二阶段转折…｜雷区…」）：",
     "1. 方案与按钮严格一一对应：若正文给出了多个不同方案/分支（如方案一、方案二或折中方案），必须为每个主要方案各自提供 1 条独立 `[PROPOSAL]` 并在开头标明对应方案（如 `[PROPOSAL] [方案一] ...`、`[PROPOSAL] [方案二] ...`），严禁只把你个人最推荐的那一个方案拆成 2 条按钮而吞掉其他备选方案。",
     "2. 避免愿望板自相矛盾：区分长期基调禁令与一次性节点（一次性节点写清触发窗口）；若某条新提案明显取代或推翻了上方【📌 玩家场外愿望与红线钉板】里的某条旧规则，可在该行开头加 `[替换钉板#序号]`（例如 `[PROPOSAL] [替换钉板#1] [方案一] ...`），玩家一键采纳时系统会自动停用被取代的旧条目。",
+    "【可选圆桌 2~4 拍推进序列草案（Directed · 仅按需附带）】仅当玩家明确希望把接下来 2~4 轮排成一段有序小节拍（如试探→交锋→收口、或约会三拍），而非普通单点红线/偏好时，可在回复末尾额外附带 1 组结构化草案，格式严格为：",
+    "`[DIRECTED_SEQ] 序列短标题`",
+    "`1. 第一拍阶段目标｜台前自然切口（点到玩家接球前即止，绝不替玩家写决定）`",
+    "`2. 第二拍阶段目标｜台前自然切口`",
+    "（共 2~4 拍；未获玩家点击采纳前不会生效，日常闲聊或单点建议请勿滥用。）",
   ].join("\n");
 
   const historyMsgs = state.writersRoom.slice(-8);
@@ -1471,6 +1550,11 @@ export function buildWritersRoomPrompt(
         text: state.macro.arcWave.worldGravity
           ? `【当前规则与成长重力】${state.macro.arcWave.worldGravity}`
           : "",
+      },
+      {
+        key: "directedStatus",
+        priority: 1,
+        text: formatDirectedSyncBrief(state.macro.funnel),
       },
       {
         key: "clocks",

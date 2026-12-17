@@ -7,6 +7,8 @@ import {
   sanitizeRhythmProfile,
 } from "./state";
 import { isSparkPrerequisiteMet } from "./funnel";
+import { getActiveDirectedBeat } from "./directed";
+import { formatA02D0Boundaries } from "./a02";
 import type {
   BridgePayload,
   D0PressureLevel,
@@ -472,9 +474,33 @@ export function compileAdvisoryCompass(
     }
   }
 
-  const selectedSparks = selectedCards.filter((s) => s.sourceType !== "trace");
-  const selectedTraces = selectedCards.filter((s) => s.sourceType === "trace");
+  // V5.3.3 Active Directed Sequence & A02 Tier B Boundaries
+  // Priority order: Explicit Director Note > Manual Pick / Manual Keep-Blank > Climax/Replan Keep-Blank / Decelerate > Active Directed Beat > Ordinary Sparks
+  const activeDirected = getActiveDirectedBeat(state.macro.funnel);
+  const useDirectedBeat = Boolean(
+    activeDirected &&
+      !isKeepBlank &&
+      !isManualPick &&
+      !options.hasExplicitDirectorNote
+  );
+  const cleanDirectedCue = useDirectedBeat
+    ? stripNegativeSpoilerBans(activeDirected!.beat.onstageCue || activeDirected!.beat.goal)
+    : "";
+  const cleanDirectedGoal = useDirectedBeat
+    ? stripNegativeSpoilerBans(activeDirected!.beat.goal)
+    : "";
+  const effectiveDirectedActive = Boolean(useDirectedBeat && (cleanDirectedCue || cleanDirectedGoal));
+
+  // When an active Directed beat owns this turn's core onstage intent, suppress unconfirmed random sparks
+  // so @D0 strictly honors single-core-intent (zero competing plot cards).
+  const selectedSparks = effectiveDirectedActive
+    ? []
+    : selectedCards.filter((s) => s.sourceType !== "trace");
+  const selectedTraces = effectiveDirectedActive
+    ? []
+    : selectedCards.filter((s) => s.sourceType === "trace");
   const willRenderClock =
+    !effectiveDirectedActive &&
     selectedSparks.length < 2 &&
     state.micro.nextD0Action !== "pick" &&
     !isClimaxBlank &&
@@ -490,7 +516,19 @@ export function compileAdvisoryCompass(
     ...selectedSparks.map((s) => s.id),
     ...(stagedTraceId ? [stagedTraceId] : []),
   ];
-  const hasStageCues = selectedSparks.length > 0 || willRenderClock || Boolean(stagedTraceId);
+  // V5.3.3 A02 Tier B zero-spoiler behavioral boundaries (0 bytes when no active ledgers; max 1 line alongside Directed)
+  const a02Boundaries =
+    isClimaxBlank || isManualKeepBlank
+      ? []
+      : formatA02D0Boundaries(state.macro.hardLedgers, effectiveDirectedActive ? 1 : 2)
+          .map((line) => stripNegativeSpoilerBans(line))
+          .filter(Boolean);
+
+  const hasStageCues =
+    effectiveDirectedActive ||
+    selectedSparks.length > 0 ||
+    willRenderClock ||
+    Boolean(stagedTraceId);
   const allowMultiSparkBeat = maxPlotCap >= 2 || selectedSparks.length >= 2;
   const multiBeatClause =
     selectedSparks.length >= 2
@@ -573,13 +611,29 @@ export function compileAdvisoryCompass(
   if (!isKeepBlank && safeGravity) {
     lines.push(`⛰️【规则与成长重力】${safeGravity}`);
   }
+  // 1d. V5.3.3 A02 Tier B Camera-Visible Behavioral Boundaries (0 bytes on ordinary RP; ZERO backstage secrets/verdicts)
+  if (a02Boundaries.length > 0) {
+    lines.push(`⚔️【局内行为边界】${a02Boundaries.join("；")}`);
+  }
 
   const headerLines = [...lines];
 
-  // 2. Advisory Sparks (onstage_spark verbatim + optional in-scene characterStance, ZERO backstage secrets)
+  // 2. Advisory Sparks OR Active Directed Beat (zero backstage secrets)
   const cueLines: string[] = [];
   const scanCueLines: string[] = [];
-  if (selectedSparks.length > 0 || willRenderClock) {
+  if (effectiveDirectedActive && activeDirected) {
+    const seq = activeDirected.sequence;
+    const beat = activeDirected.beat;
+    const beatTitle = `🎬【玩家已确认当前节拍 · 「${seq.title}」第 ${beat.index + 1}/${seq.beats.length} 拍】`;
+    const beatRow = `  · ${cleanDirectedCue || cleanDirectedGoal}${
+      cleanDirectedGoal && cleanDirectedCue && cleanDirectedGoal !== cleanDirectedCue
+        ? `（本拍落点：${cleanDirectedGoal}）`
+        : ""
+    }`;
+    const beatGuard = `    （玩家最新输入拥有绝对优先权：顺着玩家当下行为自然展开本拍并在交还给玩家的接球处收笔，严禁替玩家代做决定；若玩家本轮明确改道或跳过本拍，完全顺应玩家即可）`;
+    cueLines.push(beatTitle, beatRow, beatGuard);
+    scanCueLines.push(beatTitle, beatRow);
+  } else if (selectedSparks.length > 0 || willRenderClock) {
     const sparkHeading =
       protocolPressure === "assertive"
         ? `💡【本轮核心切口与实质推进（实质落地·仅推世界与NPC主动性）】`
@@ -648,13 +702,15 @@ export function compileAdvisoryCompass(
         ? "replan_keep_blank"
         : isKeepBlank && isClimaxBlank
           ? "climax_blank"
-          : isClimaxBlank && !isKeepBlank
-            ? "climax_override"
-            : decelASuppressedByAssertive
-              ? "decelerate_assertive_override"
-              : state.micro.nextD0Action === "pick"
-                ? "play_picks"
-                : "auto";
+          : effectiveDirectedActive
+            ? "directed_beat"
+            : isClimaxBlank && !isKeepBlank
+              ? "climax_override"
+              : decelASuppressedByAssertive
+                ? "decelerate_assertive_override"
+                : state.micro.nextD0Action === "pick"
+                  ? "play_picks"
+                  : "auto";
 
   const suppressionReasons: string[] = [];
   if (isManualKeepBlank) {
@@ -712,6 +768,14 @@ export function compileAdvisoryCompass(
   }
 
   const cuePreviewParts: string[] = [];
+  if (effectiveDirectedActive && activeDirected) {
+    const seq = activeDirected.sequence;
+    const beat = activeDirected.beat;
+    const label = cleanDirectedCue || cleanDirectedGoal;
+    cuePreviewParts.push(
+      `directed[${beat.index + 1}/${seq.beats.length}]:${label.slice(0, 24)}${label.length > 24 ? "…" : ""}`
+    );
+  }
   for (const sp of selectedSparks) {
     const clean = stripNegativeSpoilerBans(sp.onstage_spark);
     if (clean) cuePreviewParts.push(`${sp.id}:${clean.slice(0, 24)}${clean.length > 24 ? "…" : ""}`);
@@ -723,6 +787,9 @@ export function compileAdvisoryCompass(
   }
   if (willRenderClock && readyClocks[0]) {
     cuePreviewParts.push(`clock:${readyClocks[0].title || readyClocks[0].id}`);
+  }
+  if (a02Boundaries.length > 0) {
+    cuePreviewParts.push(`A02边界(${a02Boundaries.length})`);
   }
   const injectedD0Summary = `mode=${protocolMode}, ${d0Text.length}字${
     isDirectiveFreezeBlank

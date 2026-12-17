@@ -304,10 +304,92 @@ export interface FunnelClosedRecord {
   outcome: "paid_off" | "aborted" | "pivoted";
 }
 
+export type PlayerStance = "investing" | "observing" | "withdrawing" | "uninvolved";
+
+export type DirectedBeatStatus = "pending" | "active" | "completed" | "skipped_satisfied";
+
+export interface DirectedBeat {
+  id: string;
+  index: number;
+  goal: string;
+  onstageCue: string;
+  status: DirectedBeatStatus;
+  landedFloor?: number;
+  note?: string;
+}
+
+export type DirectedSequenceStatus = "active" | "paused" | "completed" | "aborted";
+
+export interface DirectedSequenceState {
+  id: string;
+  title: string;
+  beats: DirectedBeat[];
+  currentBeatIndex: number;
+  status: DirectedSequenceStatus;
+  createdFloor: number;
+  activatedFloor: number;
+  lastUpdatedFloor: number;
+  /** Consecutive mild-detour turns on the current beat (>2 auto-pauses cleanly into Spread). */
+  deferCount: number;
+  /** Last floor where Sync already transitioned a beat (prevents double-advancing on Continue). */
+  lastTransitionFloor?: number;
+  /** Lightweight reason displayed on the panel status strip when paused/completed/aborted. */
+  statusReason?: string;
+  /** Writers' Room message ID that originated this sequence. */
+  sourceMessageId?: string;
+}
+
+export interface DirectedSequenceDraft {
+  id: string;
+  title: string;
+  beats: Array<{ goal: string; onstageCue: string }>;
+  adopted?: boolean;
+  adoptedSequenceId?: string;
+}
+
+export type HardLedgerStatus = "active" | "resolved" | "invalidated" | "dormant";
+
+export interface HardLedgerRecord {
+  id: string;
+  title: string;
+  /** Associated characters / factions / forces. */
+  parties: string[];
+  /** Qualitative core interests & overt goals (never generic numeric tables). */
+  coreInterests: string[];
+  /** Qualitative red lines, taboos & concerns. */
+  redLines: string[];
+  /** Concrete chips, leverage, or information asymmetries held by parties. */
+  chipsAndLeverage: string[];
+  /** Qualitative acceptable exchange terms or concession conditions. */
+  exchangeTerms: string[];
+  /** Situational triggers that invalidate or retire this ledger. */
+  invalidationTriggers: string[];
+  /** Tier B camera-visible, zero-spoiler behavioral boundary for @D0 (never leaks secrets). */
+  onstageBoundary: string;
+  /** Backstage-only adjudication rationale (0-byte across @D0 firewall). */
+  backstageVerdict?: string;
+  status: HardLedgerStatus;
+  createdFloor: number;
+  lastUpdatedFloor: number;
+  /** Consecutive Brain boxes without activity (auto-demotes to dormant to avoid zombie sparse tax). */
+  staleBoxes: number;
+}
+
+export type A02VerdictOutcome =
+  | "unchanged"
+  | "blocked"
+  | "gray_success"
+  | "breakthrough"
+  | "creative_bypass"
+  | "invalidated"
+  | "npc_pivot";
+
 export interface NarrativeFunnelState {
   mode: FunnelMode;
   candidate: FunnelCandidateState | null;
   converged: FunnelFocusState | null;
+  /** V5.3.3 unified Directed authorized 2~4 beat sequence (Timeline-Scoped). */
+  directed?: DirectedSequenceState | null;
   recentClosedFocuses?: FunnelClosedRecord[];
 }
 
@@ -445,8 +527,10 @@ export interface MacroBoard {
   dormantFacts?: LedgerFactRecord[];
   /** V5.3.1 A04 non-offsetting observable behavioral & permission boundary notes (non-numeric). */
   relationNotes?: RelationBoundaryNote[];
-  /** V5.3.2 Natural convergence funnel state (Spread -> Candidate -> Converged, with Directed reserved). */
+  /** V5.3.2/V5.3.3 unified narrative funnel state (Spread -> Candidate -> Converged / Directed). */
   funnel?: NarrativeFunnelState;
+  /** V5.3.3 A02 qualitative hard ledgers for high-stakes open-conspiracy/negotiation mechanics (0~2 active). */
+  hardLedgers?: HardLedgerRecord[];
 }
 
 export interface PlayerDirective {
@@ -642,6 +726,8 @@ export interface WritersRoomMessage {
     label: string;
     applied?: boolean;
   }>;
+  /** V5.3.3 optional 2~4 beat Directed sequence draft proposed by Writers' Room (unconfirmed until player adopts). */
+  directedDraft?: DirectedSequenceDraft;
   timestamp: number;
 }
 
@@ -922,6 +1008,24 @@ export interface SyncCheckResult {
   d0_pressure?: D0PressureLevel;
   /** Concise reason for UI hover & diagnostic log only (never injected into @D0). */
   d0_pressure_reason?: string;
+  /** V5.3.3 L0 sparse-gated semantic player stance (only requested when an active focus or A02 ledger exists). */
+  player_stance?: PlayerStance;
+  /** V5.3.3 L0 sparse-gated Directed beat evaluation (only requested when Directed sequence is active). */
+  directed_step?: {
+    action: "in_progress" | "completed" | "jumped_to" | "mild_detour" | "off_track";
+    next_beat?: number;
+    reason?: string;
+  };
+  /** V5.3.3 L0 sparse-gated A02 two-column adjudication updates (only requested when activeHardLedgers > 0). */
+  a02_updates?: Array<{
+    id: string;
+    outcome?: A02VerdictOutcome;
+    status?: HardLedgerStatus;
+    backstage_verdict: string;
+    onstage_boundary?: string;
+    chips_note?: string;
+    redline_note?: string;
+  }>;
 }
 
 export interface BrainUpdatePayload {
@@ -1015,6 +1119,20 @@ export interface BrainUpdatePayload {
     motif: string;
     carrier: string;
   } | null;
+  /** V5.3.3 Brain on-demand legislative updates for A02 qualitative hard ledgers (0 entries on ordinary RP). */
+  hard_ledger_updates?: Array<{
+    id?: string;
+    op?: "upsert" | "retire" | "invalidate";
+    title?: string;
+    parties?: string[];
+    core_interests?: string[];
+    red_lines?: string[];
+    chips_and_leverage?: string[];
+    exchange_terms?: string[];
+    invalidation_triggers?: string[];
+    onstage_boundary?: string;
+    reason?: string;
+  }>;
 }
 
 export interface BridgePayload {

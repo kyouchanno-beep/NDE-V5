@@ -10,10 +10,16 @@ import type {
   NarrativeFunnelState,
   NdeV5State,
   PlantedTraceRecord,
+  PlayerStance,
   SparkItem,
+  SyncCheckResult,
+  SyncStageMode,
 } from "./types";
+import { applyDirectedSyncStep, sanitizeDirectedState } from "./directed";
+import { sanitizeHardLedgers } from "./a02";
 
 export const V532_SCHEMA_REVISION = 532;
+export const V533_SCHEMA_REVISION = 533;
 
 const VALID_FUNNEL_MODES = new Set<FunnelMode>(["spread", "candidate", "converged", "directed"]);
 const VALID_FUNNEL_LAYERS = new Set<FunnelLayer>(["L1", "L2", "L3"]);
@@ -29,6 +35,7 @@ export function createDefaultFunnelState(): NarrativeFunnelState {
     mode: "spread",
     candidate: null,
     converged: null,
+    directed: null,
     recentClosedFocuses: [],
   };
 }
@@ -114,6 +121,11 @@ export function sanitizeFunnelState(raw: unknown): NarrativeFunnelState {
     }
   }
 
+  const directed = sanitizeDirectedState(obj.directed);
+
+  if (mode === "directed" && (!directed || directed.status !== "active")) {
+    mode = converged ? "converged" : candidate ? "candidate" : "spread";
+  }
   if (mode === "candidate" && !candidate) mode = "spread";
   if (mode === "converged" && !converged) mode = candidate ? "candidate" : "spread";
 
@@ -133,7 +145,7 @@ export function sanitizeFunnelState(raw: unknown): NarrativeFunnelState {
         .slice(-8)
     : [];
 
-  return { mode, candidate, converged, recentClosedFocuses };
+  return { mode, candidate, converged, ...(directed ? { directed } : { directed: null }), recentClosedFocuses };
 }
 
 /**
@@ -423,6 +435,12 @@ export interface AdvanceFunnelSyncInput {
   nextStageMode: string;
   floor: number;
   isNewFloorAdvance: boolean;
+  /** V5.3.3 sparse semantic player stance (investing / observing / withdrawing / uninvolved). */
+  playerStance?: PlayerStance;
+  /** V5.3.3 sparse Directed step verdict when mode === "directed". */
+  directedStep?: SyncCheckResult["directed_step"];
+  hasExplicitDirectorNote?: boolean;
+  isManualOverride?: boolean;
 }
 
 export interface AdvanceFunnelSyncOutcome {
@@ -435,19 +453,39 @@ export interface AdvanceFunnelSyncOutcome {
   /** Focus label that was exited when `softExitTriggered` is true (used to retire obsolete depth cards). */
   exitedFocus?: string;
   exitedEntities?: string[];
+  /** Diagnostic label when a Directed sequence transitioned on this Sync turn. */
+  directedTransition?: string;
 }
 
 /**
- * Pure deterministic V5.3.2 funnel transition executed on Sync without adding ANY new routine
- * Sync JSON fields:
- * - Spread -> Candidate (Sync-local debounce buffer; ZERO Brain wakeup on 1-turn casual curiosity)
- * - Candidate -> Spread (instant silent decay if next turn shifts away; ZERO route-locking)
- * - Candidate -> Converged (sustained 2-turn substantive investment -> grants ONE-SHOT cooldown pierce
- *   + captures `landedL0Summary` for Anti-Rewind)
- * - Converged -> Spread (soft pivot when player consumes a `isSafeExit` spark or shifts scene away)
+ * Pure deterministic V5.3.2/V5.3.3 funnel transition executed on Sync:
+ * - Directed (V5.3.3): runs player-confirmed 2~4 beat lifecycle & autonomous drift governance
+ *   (including same-floor Continue idempotency via `lastTransitionFloor`).
+ * - Spread -> Candidate -> Converged -> Spread: honors sparse semantic `playerStance` when present.
  */
 export function advanceFunnelOnSync(input: AdvanceFunnelSyncInput): AdvanceFunnelSyncOutcome {
   const cur = sanitizeFunnelState(input.funnel);
+
+  // Case 0 (V5.3.3): Active player-confirmed Directed sequence owns the funnel.
+  // Evaluated even on same-floor Continue (guarded by `lastTransitionFloor` idempotency inside applyDirectedSyncStep).
+  if (cur.mode === "directed" && cur.directed?.status === "active") {
+    const dirRes = applyDirectedSyncStep(cur, input.directedStep, {
+      floorNow: input.floor,
+      hasExplicitDirectorNote: input.hasExplicitDirectorNote,
+      nextStageMode: input.nextStageMode as SyncStageMode,
+      isManualOverride: input.isManualOverride,
+      playerStance: input.playerStance,
+      sceneShifted: input.sceneShifted,
+    });
+    return {
+      funnel: dirRes.funnel,
+      convergePierceTriggered: false,
+      convergePierceReason: "",
+      softExitTriggered: false,
+      directedTransition: dirRes.transition,
+    };
+  }
+
   const consumedSet = new Set(input.consumedIds.map((x) => String(x || "").trim().toLowerCase()));
   const consumedSparks = (input.sparks || []).filter((s) => consumedSet.has(s.id.toLowerCase()));
   const consumedSafeExit = consumedSparks.some((s) => Boolean(s.isSafeExit));
@@ -491,6 +529,28 @@ export function advanceFunnelOnSync(input: AdvanceFunnelSyncInput): AdvanceFunne
   // Case 1: Currently in Converged depth-first exploration
   if (cur.mode === "converged" && cur.converged) {
     const cv = { ...cur.converged };
+    // Semantic player stance override (V5.3.3): explicit withdrawal immediately releases Converged
+    // without waiting for regex heuristics or 2-box timeout.
+    if (input.playerStance === "withdrawing") {
+      return {
+        funnel: {
+          mode: "spread",
+          candidate: null,
+          converged: null,
+          directed: cur.directed ?? null,
+          recentClosedFocuses: pushClosed(cur.recentClosedFocuses, {
+            focus: cv.focus,
+            floor: input.floor,
+            outcome: "pivoted",
+          }),
+        },
+        convergePierceTriggered: false,
+        convergePierceReason: "",
+        softExitTriggered: true,
+        exitedFocus: cv.focus,
+        exitedEntities: [...cv.entities],
+      };
+    }
     const matchedConvergedSpark = consumedPlotSparks.some(
       (s) =>
         Boolean(s.funnelLayer) ||
@@ -562,7 +622,8 @@ export function advanceFunnelOnSync(input: AdvanceFunnelSyncInput): AdvanceFunne
       };
     }
 
-    if (matchedConvergedSpark || matchedTurnProse) {
+    // Do NOT count NPC/world activity as player engagement when Sync explicitly reports `uninvolved`.
+    if ((matchedConvergedSpark || matchedTurnProse) && input.playerStance !== "uninvolved") {
       cv.lastActiveFloor = input.floor;
       cv.engagedInCurrentBox = true;
       cv.unengagedBoxes = 0;
@@ -590,7 +651,13 @@ export function advanceFunnelOnSync(input: AdvanceFunnelSyncInput): AdvanceFunne
       (input.nextStageMode === "decelerate" || input.nextStageMode === "climax_blank") &&
       consumedPlotSparks.length === 0 &&
       !improvSeed;
-    if (input.sceneShifted || consumedSafeExit || isBreatherWithoutHook) {
+    if (
+      input.sceneShifted ||
+      consumedSafeExit ||
+      isBreatherWithoutHook ||
+      input.playerStance === "withdrawing" ||
+      input.playerStance === "uninvolved"
+    ) {
       return {
         funnel: {
           ...cur,
@@ -638,7 +705,8 @@ export function advanceFunnelOnSync(input: AdvanceFunnelSyncInput): AdvanceFunne
         ...(factLine ? [`F${input.floor}: ${factLine.slice(0, 110)}`] : []),
       ].slice(-4);
 
-      if (nextTurns >= 2 && hasStructuredSignal) {
+      // Semantic guard: pure passive `observing` never promotes Candidate -> Converged or pierces Brain cooldown
+      if (nextTurns >= 2 && hasStructuredSignal && input.playerStance !== "observing") {
         // Promote Candidate -> Converged with Anti-Rewind L0 acknowledgment + one-shot pierce!
         const landedSummary = mergedExcerpts.join("；").slice(0, 260) || `已围绕「${cand.focus}」连续实质推进两轮`;
         const landedFloors = Array.from(new Set([cand.originFloor, input.floor])).sort((a, b) => a - b);
@@ -657,6 +725,7 @@ export function advanceFunnelOnSync(input: AdvanceFunnelSyncInput): AdvanceFunne
               engagedInCurrentBox: true,
               pierceConsumed: false,
             },
+            directed: cur.directed ?? null,
             recentClosedFocuses: cur.recentClosedFocuses || [],
           },
           convergePierceTriggered: true,
@@ -819,10 +888,17 @@ export function reconcileFunnelOnBrainMerge(
           engagedInCurrentBox: false,
           pierceConsumed: true,
         },
+        directed: null,
         recentClosedFocuses: cur.recentClosedFocuses || [],
       };
     }
     return createDefaultFunnelState();
+  }
+
+  // V5.3.3 protection: Brain periodic box refresh MUST NEVER delete, overwrite, or hijack an
+  // active player-confirmed Directed sequence.
+  if (cur.mode === "directed" && cur.directed?.status === "active") {
+    return cur;
   }
 
   if (directive) {
@@ -833,6 +909,7 @@ export function reconcileFunnelOnBrainMerge(
         mode: "spread",
         candidate: null,
         converged: null,
+        directed: cur.directed ?? null,
         recentClosedFocuses: closedFocus
           ? pushClosed({
               focus: closedFocus,
@@ -1159,6 +1236,16 @@ export function formatFunnelBoardSummary(funnel: NarrativeFunnelState | undefine
   detail: string;
 } {
   const safe = sanitizeFunnelState(funnel);
+  if (safe.mode === "directed" && safe.directed && safe.directed.status === "active") {
+    const beatNum = Math.min(safe.directed.beats.length, safe.directed.currentBeatIndex + 1);
+    const curBeat = safe.directed.beats[safe.directed.currentBeatIndex];
+    return {
+      modeLabel: "圆桌授权序列",
+      detail: `「${safe.directed.title}」第 ${beatNum}/${safe.directed.beats.length} 拍：${
+        curBeat?.goal || "推进中"
+      }${safe.directed.deferCount > 0 ? `（顺延 ${safe.directed.deferCount}/2）` : ""}`,
+    };
+  }
   if (safe.mode === "converged" && safe.converged) {
     return {
       modeLabel: "纵深聚焦",
@@ -1173,6 +1260,12 @@ export function formatFunnelBoardSummary(funnel: NarrativeFunnelState | undefine
     return {
       modeLabel: "兴趣观察中",
       detail: `观察「${safe.candidate.focus}」（已投入 ${safe.candidate.engagedTurns}/2 轮，转移即自然散开不锁线）`,
+    };
+  }
+  if (safe.directed && safe.directed.status === "paused") {
+    return {
+      modeLabel: "自然铺开",
+      detail: `圆桌序列「${safe.directed.title}」已暂停，当前自由生态接管（可随时恢复或结束）`,
     };
   }
   return {
@@ -1228,6 +1321,40 @@ export function migrateV532StateFields(state: NdeV5State): {
     return { state: next, migrated };
   } catch {
     return { state, migrated: false };
+  }
+}
+
+/**
+ * Lossless, idempotent V5.3.3 additive migration:
+ * - Preserves `version: "5.0"` for safe rollback.
+ * - Ensures `macro.hardLedgers` and `macro.funnel.directed` are initialized cleanly.
+ */
+export function migrateV533StateFields(state: NdeV5State): {
+  state: NdeV5State;
+  migrated: boolean;
+} {
+  const base = migrateV532StateFields(state);
+  let migrated = base.migrated;
+  const next: NdeV5State = base.state;
+
+  try {
+    if ((next.schemaRevision || 0) < V533_SCHEMA_REVISION) {
+      next.schemaRevision = V533_SCHEMA_REVISION;
+      migrated = true;
+    }
+    if (!Array.isArray(next.macro.hardLedgers)) {
+      next.macro.hardLedgers = [];
+      migrated = true;
+    } else {
+      const cleanLedgers = sanitizeHardLedgers(next.macro.hardLedgers);
+      if (JSON.stringify(cleanLedgers) !== JSON.stringify(next.macro.hardLedgers)) {
+        next.macro.hardLedgers = cleanLedgers;
+        migrated = true;
+      }
+    }
+    return { state: next, migrated };
+  } catch {
+    return { state: base.state, migrated: base.migrated };
   }
 }
 

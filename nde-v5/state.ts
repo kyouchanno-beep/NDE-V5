@@ -44,6 +44,7 @@ import {
 
 import {
   V532_SCHEMA_REVISION,
+  V533_SCHEMA_REVISION,
   advanceFunnelOnSync,
   applyTracePayoffs,
   createDefaultFunnelState,
@@ -53,15 +54,30 @@ import {
   isSparkBoundToFocus,
   isSparkPrerequisiteMet,
   migrateV532StateFields,
+  migrateV533StateFields,
   reconcileFunnelOnBrainMerge,
   sanitizeFunnelLayer,
 } from "./funnel";
+import {
+  abortDirectedSequence,
+  activateDirectedSequence,
+  editDirectedRemainingBeats,
+  pauseDirectedSequence,
+  resumeDirectedSequence,
+  sanitizePlayerStance,
+} from "./directed";
+import {
+  applySyncA02Updates,
+  mergeBrainHardLedgers,
+  sanitizeHardLedgers,
+} from "./a02";
+import type { DirectedSequenceDraft } from "./types";
 
 declare const __NDE_BUILD_VERSION__: string | undefined;
 const NDE_DISPLAY_VERSION =
   typeof __NDE_BUILD_VERSION__ === "string" && __NDE_BUILD_VERSION__.trim()
     ? __NDE_BUILD_VERSION__.trim()
-    : "5.3.2";
+    : "5.3.3";
 
 export const NARRATIVE_TONE_LABELS: Record<NarrativeToneId, string> = {
   auto: "跟随原卡",
@@ -434,6 +450,7 @@ export function createDefaultMacroBoard(): MacroBoard {
     dormantFacts: [],
     relationNotes: [],
     funnel: createDefaultFunnelState(),
+    hardLedgers: [],
     latestBrainNotes: "",
     isolationAxis: "spatial",
     rejectedDrafts: [],
@@ -546,7 +563,7 @@ export function normalizeVolumeTitle(raw: string): string {
 export function createDefaultState(chatBindingKey = ""): NdeV5State {
   return {
     version: "5.0",
-    schemaRevision: V532_SCHEMA_REVISION,
+    schemaRevision: V533_SCHEMA_REVISION,
     enabled: true,
     chatBindingKey,
     chatSessionId: deriveChatSessionId(chatBindingKey),
@@ -852,6 +869,8 @@ export function applySyncResult(
     branchSig?: string;
     /** P1-3: Strict allowlist of missed assistant floors actually inspected in this Sync call, with their own provenance. */
     allowedCatchupFloors?: Array<{ floor: number; swipeId?: number; branchSig?: string }>;
+    /** V5.3.3 true when the user turn had an explicit <<<...>>> director note (Directed yields gracefully). */
+    hasExplicitDirectorNote?: boolean;
   } = {}
 ): { state: NdeV5State; retiredColdIds: string[]; trimmedPickIds: string[] } {
   const next = clonePlain(state);
@@ -1350,7 +1369,10 @@ export function applySyncResult(
     next.micro.nextD0Reason = "新钉板方向待重编，暂缓旧切口";
   }
 
-  // V5.3.2 Natural Convergence Funnel (Zero new routine Sync fields: reuses existing Sync outputs)
+  // V5.3.2/V5.3.3 Unified Narrative Funnel (Spread / Candidate / Converged / Directed + sparse player_stance)
+  const wasManualPickOrBlank =
+    (state.micro.nextD0Action === "pick" || state.micro.nextD0Action === "keep_blank") &&
+    Boolean(state.micro.nextD0Reason?.includes("手动"));
   const funnelOutcome = advanceFunnelOnSync({
     funnel: next.macro.funnel,
     sparks: next.macro.sparks,
@@ -1364,6 +1386,10 @@ export function applySyncResult(
     nextStageMode: stageMode || rawMode || "play_picks",
     floor,
     isNewFloorAdvance,
+    playerStance: sanitizePlayerStance(sync.player_stance),
+    directedStep: sync.directed_step,
+    hasExplicitDirectorNote: options.hasExplicitDirectorNote,
+    isManualOverride: wasManualPickOrBlank,
   });
   next.macro.funnel = funnelOutcome.funnel;
   if (funnelOutcome.convergePierceTriggered) {
@@ -1378,6 +1404,12 @@ export function applySyncResult(
       funnelOutcome.exitedEntities || [],
       "玩家已取道退路离开旧焦点，暂留白承接当前转向"
     );
+  }
+
+  // V5.3.3 L0 Sparse A02 Two-Column Adjudication (0-cost no-op when no active hard ledgers exist)
+  if (Array.isArray(sync.a02_updates) && sync.a02_updates.length > 0) {
+    const a02Res = applySyncA02Updates(next.macro.hardLedgers, sync.a02_updates, floor);
+    next.macro.hardLedgers = a02Res.ledgers;
   }
 
   return { state: next, retiredColdIds, trimmedPickIds };
@@ -1612,19 +1644,84 @@ export function mergeBrainPayload(
   next.micro.lastD0Pressure = "subtle";
   next.micro.lastD0PressureReason = "";
 
-  next.micro.staleOnstageDirection = false;
+  const existingConsumed = next.macro.sparks.filter((s) => s.status === "consumed");
+  const consumedLower = new Set(
+    existingConsumed.map((s) => s.id.trim().toLowerCase()).filter(Boolean)
+  );
+  const usedIds = new Set<string>(next.macro.sparks.map((s) => s.id).filter(Boolean));
+
+  // Unify focus adjudication BEFORE merging onstage framing or minting sparks so a rejected
+  // old-focus reactivation NEVER leaks rejected-focus onstage pressure/posture/guardrails or
+  // untagged depth cards into Sync / @D0 while still allowing backstage world state to evolve.
+  const prevFunnel = next.macro.funnel;
+  const prevConverged = prevFunnel?.mode === "converged" ? prevFunnel.converged : null;
+  const nextFunnel = reconcileFunnelOnBrainMerge(
+    prevFunnel,
+    payload.funnel_directive,
+    floorNow,
+    isInit,
+    {
+      recentFacts: next.micro.recentFacts,
+      consumedSparks: existingConsumed,
+    }
+  );
+  next.macro.funnel = nextFunnel;
+
+  const requestedConvergeFocus =
+    !isInit && payload.funnel_directive?.action === "converge"
+      ? (payload.funnel_directive.focus || "").trim()
+      : "";
+  const convergeDirectiveAccepted = Boolean(
+    requestedConvergeFocus &&
+      nextFunnel.mode === "converged" &&
+      nextFunnel.converged &&
+      doesFocusMatch(
+        nextFunnel.converged.focus,
+        nextFunnel.converged.entities || [],
+        requestedConvergeFocus,
+        nextFunnel.converged.landedL0Summary ? [nextFunnel.converged.landedL0Summary] : []
+      )
+  );
+  const convergeDirectiveRejected = Boolean(requestedConvergeFocus) && !convergeDirectiveAccepted;
+
+  const keepNonRejectedPrevOnstage = (prevText: string): string => {
+    const clean = String(prevText || "").trim();
+    if (!clean) return "";
+    if (requestedConvergeFocus && doesFocusMatch(requestedConvergeFocus, [], clean, [])) {
+      return "";
+    }
+    return clean;
+  };
+
   next.macro.pendingRejectedReplan = false;
-  next.macro.arcWave.nonSpoilerGuard = "";
-  next.macro.arcWave.worldGravity = "";
   const prevVolumeTitle = normalizeVolumeTitle(next.macro.arcWave.volumeTitle || "");
   const prevVolumeNumber = next.macro.arcWave.volumeNumber || 1;
   const prevDirectorPitch = (next.macro.directorPitch || "").trim();
+  const prevOnstageDirection = (next.macro.onstageDirection || "").trim();
+  const prevPacingNote = (next.macro.pacingNote || "").trim();
+  const prevNonSpoilerGuard = (next.macro.arcWave.nonSpoilerGuard || "").trim();
+  const prevWorldGravity = (next.macro.arcWave.worldGravity || "").trim();
+  const prevStaleOnstage = Boolean(next.micro.staleOnstageDirection);
 
-  if (typeof payload.director_pitch === "string" && payload.director_pitch.trim()) {
-    next.macro.directorPitch = payload.director_pitch.trim().slice(0, 400);
-  }
-  if (typeof payload.onstage_direction === "string" && payload.onstage_direction.trim()) {
-    next.macro.onstageDirection = payload.onstage_direction.trim().slice(0, 1000);
+  if (convergeDirectiveRejected) {
+    // Keep existing onstage presentation (if unrelated to the rejected focus) and preserve
+    // staleOnstageDirection so rejected-focus atmosphere/posture never overrides the live scene.
+    next.macro.directorPitch = keepNonRejectedPrevOnstage(prevDirectorPitch);
+    next.macro.onstageDirection = keepNonRejectedPrevOnstage(prevOnstageDirection);
+    next.macro.pacingNote = keepNonRejectedPrevOnstage(prevPacingNote);
+    next.macro.arcWave.nonSpoilerGuard = keepNonRejectedPrevOnstage(prevNonSpoilerGuard);
+    next.macro.arcWave.worldGravity = keepNonRejectedPrevOnstage(prevWorldGravity);
+    next.micro.staleOnstageDirection = prevStaleOnstage;
+  } else {
+    next.micro.staleOnstageDirection = false;
+    next.macro.arcWave.nonSpoilerGuard = "";
+    next.macro.arcWave.worldGravity = "";
+    if (typeof payload.director_pitch === "string" && payload.director_pitch.trim()) {
+      next.macro.directorPitch = payload.director_pitch.trim().slice(0, 400);
+    }
+    if (typeof payload.onstage_direction === "string" && payload.onstage_direction.trim()) {
+      next.macro.onstageDirection = payload.onstage_direction.trim().slice(0, 1000);
+    }
   }
   const hasExistingVault = Boolean(String(next.macro.backstageVault || "").trim());
   if (payload.vault_op === "keep" && !isInit && hasExistingVault) {
@@ -1646,7 +1743,7 @@ export function mergeBrainPayload(
   if (payload.genre_dna) {
     next.macro.genreDNA = { ...next.macro.genreDNA, ...payload.genre_dna };
   }
-  if (payload.arc_wave) {
+  if (payload.arc_wave && !convergeDirectiveRejected) {
     const patch = sanitizeArcWavePatch(payload.arc_wave);
     const nextTitle = typeof patch.volumeTitle === "string" ? patch.volumeTitle.trim() : "";
     // Only advance volumeNumber & auto-inscribe a chapter milestone when the Brain EXPLICITLY
@@ -1686,7 +1783,7 @@ export function mergeBrainPayload(
       .map((it) => (it.floor <= floorNow ? { ...it, digested: true, digestedAtFloor: floorNow } : it));
   }
 
-  if (typeof payload.pacing_note === "string" && payload.pacing_note.trim()) {
+  if (!convergeDirectiveRejected && typeof payload.pacing_note === "string" && payload.pacing_note.trim()) {
     next.macro.pacingNote = payload.pacing_note.trim().slice(0, 400);
   }
 
@@ -1812,46 +1909,23 @@ export function mergeBrainPayload(
     );
   }
 
-  const existingConsumed = next.macro.sparks.filter((s) => s.status === "consumed");
-  const consumedLower = new Set(
-    existingConsumed.map((s) => s.id.trim().toLowerCase()).filter(Boolean)
-  );
-  const usedIds = new Set<string>(next.macro.sparks.map((s) => s.id).filter(Boolean));
-
-  // Adjudicate funnel state FIRST (before minting fresh sparks) so that if Brain tries to
-  // unilaterally resurrect an aborted/pivoted focus while the player is already focused on a
-  // DIFFERENT active converged arc, untagged [L1]/[L2]/[L3] depth cards are NEVER wrongly
-  // stamped with the unrelated active focus and leaked into Sync / @D0.
-  const prevFunnel = next.macro.funnel;
-  const prevConverged = prevFunnel?.mode === "converged" ? prevFunnel.converged : null;
-  const nextFunnel = reconcileFunnelOnBrainMerge(
-    prevFunnel,
-    payload.funnel_directive,
-    floorNow,
-    isInit,
-    {
-      recentFacts: next.micro.recentFacts,
-      consumedSparks: existingConsumed,
-    }
-  );
-  next.macro.funnel = nextFunnel;
-
-  const requestedConvergeFocus =
-    !isInit && payload.funnel_directive?.action === "converge"
-      ? (payload.funnel_directive.focus || "").trim()
-      : "";
-  const convergeDirectiveAccepted = Boolean(
-    requestedConvergeFocus &&
-      nextFunnel.mode === "converged" &&
-      nextFunnel.converged &&
-      doesFocusMatch(
-        nextFunnel.converged.focus,
-        nextFunnel.converged.entities || [],
-        requestedConvergeFocus,
-        nextFunnel.converged.landedL0Summary ? [nextFunnel.converged.landedL0Summary] : []
-      )
-  );
-  const convergeDirectiveRejected = Boolean(requestedConvergeFocus) && !convergeDirectiveAccepted;
+  // V5.3.3 Brain on-demand legislation for A02 qualitative hard ledgers (also tracks staleBoxes for auto-dormant)
+  if (
+    (Array.isArray(payload.hard_ledger_updates) && payload.hard_ledger_updates.length > 0) ||
+    (Array.isArray(next.macro.hardLedgers) && next.macro.hardLedgers.length > 0)
+  ) {
+    next.macro.hardLedgers = mergeBrainHardLedgers(
+      next.macro.hardLedgers,
+      payload.hard_ledger_updates,
+      floorNow,
+      convergeDirectiveRejected
+        ? {
+            rejectedFocus: requestedConvergeFocus,
+            focusMatcher: (f, t) => doesFocusMatch(f, [], t, []),
+          }
+        : undefined
+    );
+  }
 
   if (Array.isArray(payload.sparks)) {
     const freshSparks: SparkItem[] = [];
@@ -1976,7 +2050,16 @@ export function mergeBrainPayload(
   } else if (
     payload.ambient_trace &&
     typeof payload.ambient_trace.motif === "string" &&
-    payload.ambient_trace.motif.trim()
+    payload.ambient_trace.motif.trim() &&
+    !(
+      convergeDirectiveRejected &&
+      doesFocusMatch(
+        requestedConvergeFocus,
+        [],
+        `${payload.ambient_trace.focus || ""} ${payload.ambient_trace.motif}`,
+        []
+      )
+    )
   ) {
     next.macro.sparks = next.macro.sparks.filter(
       (s) => !(s.sourceType === "trace" && s.status === "available")
@@ -2467,6 +2550,7 @@ export function reconcileLoadedChatState(
     };
     forked = migrateV531StateFields(forked).state;
     forked = migrateV532StateFields(forked).state;
+    forked = migrateV533StateFields(forked).state;
     gcCheckpointVaults(forked);
 
     if (hasFutureFloor) {
@@ -2541,7 +2625,9 @@ export function reconcileLoadedChatState(
   merged = migratedOutcome.state;
   const migrated532 = migrateV532StateFields(merged);
   merged = migrated532.state;
-  if (migratedOutcome.migrated || migrated532.migrated) {
+  const migrated533 = migrateV533StateFields(merged);
+  merged = migrated533.state;
+  if (migratedOutcome.migrated || migrated532.migrated || migrated533.migrated) {
     needsPersist = true;
   }
 
@@ -3144,4 +3230,74 @@ export function buildDiagnosticReportMarkdown(params: {
 
   return lines.join("\n");
 }
+
+// === V5.3.3 Pure Directed Sequence State Controls (Timeline-Scoped) ===
+
+export function adoptDirectedDraftState(
+  state: NdeV5State,
+  draft: DirectedSequenceDraft,
+  floorNow: number,
+  sourceMessageId?: string
+): NdeV5State {
+  const next = clonePlain(state);
+  next.macro.funnel = activateDirectedSequence(next.macro.funnel, draft, floorNow, sourceMessageId);
+  // Immediately suspend conflicting old auto-picked natural sparks so the confirmed Directed beat takes over cleanly
+  next.micro.nextD0Action = "auto";
+  next.micro.nextD0PickId = "";
+  next.micro.nextD0PickIds = [];
+  next.micro.nextD0Reason = "已采纳圆桌授权序列，即时切换至第 1 拍";
+  next.micro.pendingConvergePierce = false;
+  next.micro.convergePierceReason = "";
+  if (sourceMessageId && Array.isArray(next.writersRoom)) {
+    const msg = next.writersRoom.find((m) => m.id === sourceMessageId);
+    if (msg?.directedDraft) {
+      msg.directedDraft.adopted = true;
+      msg.directedDraft.adoptedSequenceId = next.macro.funnel.directed?.id;
+    }
+  }
+  return next;
+}
+
+export function pauseDirectedState(
+  state: NdeV5State,
+  floorNow: number,
+  reason = "玩家手动暂停，已回归自然生态"
+): NdeV5State {
+  const next = clonePlain(state);
+  next.macro.funnel = pauseDirectedSequence(next.macro.funnel, floorNow, reason);
+  return next;
+}
+
+export function resumeDirectedState(
+  state: NdeV5State,
+  floorNow: number,
+  beatIndex?: number
+): NdeV5State {
+  const next = clonePlain(state);
+  next.macro.funnel = resumeDirectedSequence(next.macro.funnel, floorNow, beatIndex);
+  return next;
+}
+
+export function editDirectedBeatsState(
+  state: NdeV5State,
+  remainingBeats: Array<{ goal: string; onstageCue?: string }>,
+  floorNow: number,
+  newTitle?: string
+): NdeV5State {
+  const next = clonePlain(state);
+  next.macro.funnel = editDirectedRemainingBeats(next.macro.funnel, remainingBeats, floorNow, newTitle);
+  return next;
+}
+
+export function abortDirectedState(
+  state: NdeV5State,
+  floorNow: number,
+  reason = "玩家中止序列，已回归自然生态"
+): NdeV5State {
+  const next = clonePlain(state);
+  next.macro.funnel = abortDirectedSequence(next.macro.funnel, floorNow, reason);
+  return next;
+}
+
+export { sanitizeHardLedgers };
 

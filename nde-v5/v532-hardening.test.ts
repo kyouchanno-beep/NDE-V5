@@ -1036,5 +1036,144 @@ test("P1-D: Rejected old-focus converge cards NEVER inherit another active conve
   );
 });
 
+test("P1-E: Rejected old-focus reactivation NEVER leaks onstageDirection/nonSpoilerGuard/worldGravity/ambientTrace while backstage world continues evolving", () => {
+  let st = createDefaultState("p1e_onstage_boundary::1");
+  st.macro.initialized = true;
+  st.macro.lastBrainFloor = 20;
+  st.macro.directorPitch = "家宴银器失窃案暗流涌动";
+  st.macro.onstageDirection = "家宴后院灯火微暗，宾客各自试探口风。";
+  st.macro.pacingNote = "家宴查案保持低声试探与慢热留白";
+  st.macro.arcWave.nonSpoilerGuard = "妹妹对账房管事仍存戒心，未见实证前不会当面发难";
+  st.macro.arcWave.worldGravity = "家宅之内不便动武，需凭人证物证周旋";
+  st.macro.funnel = {
+    mode: "converged",
+    candidate: null,
+    converged: {
+      focus: "家宴失窃",
+      entities: ["玩家", "妹妹"],
+      enteredFloor: 18,
+      lastActiveFloor: 20,
+      landedL0Summary: "F18: 查验家宴银器失窃线索",
+      landedL0Floors: [18],
+      unengagedBoxes: 0,
+      engagedInCurrentBox: true,
+      pierceConsumed: true,
+    },
+    recentClosedFocuses: [{ focus: "虚天殿", floor: 14, outcome: "aborted" }],
+  };
+
+  st = mergeBrainPayload(
+    st,
+    {
+      backstage_vault: "后台世界演进：极阴与玄骨已在虚天殿内殿爆发暗战，与玩家当前家宴并行。",
+      vault_op: "replace",
+      director_pitch: "虚天殿冰火道夺宝白热化",
+      onstage_direction: "虚天殿寒气压顶，各路元婴修士杀气暗涌。",
+      pacing_note: "虚天殿气氛骤紧，随时爆发夺宝混战",
+      arc_wave: {
+        tidalPhase: "peak",
+        nonSpoilerGuard: "玄骨对玩家保持杀意与虚与委蛇，随时在虚天殿背后发难",
+        worldGravity: "虚天殿内禁制重重，元婴威压不可硬抗",
+      },
+      clocks: [
+        {
+          id: "CLK_XUTIAN",
+          title: "虚天殿内殿开启",
+          progress: 3,
+          maxSteps: 4,
+          onstage_sign: "远方传闻乱星海异象频生",
+          secret_consequence: "内殿禁制将彻底松动",
+          trigger_hint: "自然听闻风声时",
+          status: "ticking",
+        },
+      ],
+      funnel_directive: { action: "converge", focus: "虚天殿", reason: "继续虚天殿夺宝" },
+      ambient_trace: {
+        focus: "虚天殿",
+        motif: "远空掠过一道属于虚天殿传讯符的寒光。",
+        carrier: "抬头时",
+      },
+      sparks: [
+        { onstage_spark: "虚天殿寒雾漫过石阶。", trigger_hint: "入殿时", funnel_layer: "L1" },
+        { onstage_spark: "妹妹端来热茶，轻声汇报账房查到的银器账目。", trigger_hint: "室内交谈时" },
+      ],
+    },
+    22,
+    false
+  ).state;
+
+  assert.ok(
+    st.macro.backstageVault.includes("极阴与玄骨已在虚天殿内殿爆发暗战"),
+    "Backstage vault MUST preserve independent world evolution"
+  );
+  assert.equal(st.macro.clocks.length, 1, "Backstage world clock MUST still update normally");
+  assert.equal(st.macro.clocks[0].id, "CLK_XUTIAN");
+
+  assert.equal(st.macro.onstageDirection, "家宴后院灯火微暗，宾客各自试探口风。");
+  assert.equal(st.macro.pacingNote, "家宴查案保持低声试探与慢热留白");
+  assert.equal(st.macro.arcWave.nonSpoilerGuard, "妹妹对账房管事仍存戒心，未见实证前不会当面发难");
+  assert.equal(st.macro.arcWave.worldGravity, "家宅之内不便动武，需凭人证物证周旋");
+
+  const d0 = compileAdvisoryCompass(st, { d0PressureMode: "auto" });
+  assert.ok(
+    !d0.d0Text.includes("虚天殿") && !d0.d0Text.includes("玄骨") && !d0.d0Text.includes("元婴"),
+    `Rejected focus onstage atmosphere/posture/trace MUST NOT appear in @D0:\n${d0.d0Text}`
+  );
+  assert.ok(
+    d0.d0Text.includes("家宴") && d0.d0Text.includes("妹妹对账房管事仍存戒心"),
+    "Live 家宴 onstage framing MUST remain intact in @D0"
+  );
+});
+
+test("P1-F: Continue prose after [API 错误] containing everyday words like 不稳定/重试/代理/超时 is NEVER swallowed as a technical error line", () => {
+  const errThenProse = [
+    "[API 错误]",
+    "响应读取中断：网络连接可能不稳定，或目标服务提前断开了连接。",
+    "",
+    "请检查网络连接、VPN、代理或自定义接口地址，然后重试。",
+    "",
+    "请求地址: https://proxy.example.com/v1/chat/completions",
+    "",
+    "他体内的灵力气息仍极不稳定，按住发痛的胸口打算明日再重试一次破阵。",
+  ].join("\n");
+
+  const extracted = extractGameProse(errThenProse);
+  assert.equal(
+    isPureApiErrorPlaceholder(errThenProse, extracted),
+    false,
+    "Continue prose with 不稳定/重试 after API error MUST NOT be misclassified as pure API error"
+  );
+  assert.ok(
+    extracted.includes("他体内的灵力气息仍极不稳定") && extracted.includes("重试一次破阵"),
+    `Continue prose with 不稳定/重试 MUST survive extraction intact (got: ${extracted})`
+  );
+  assert.ok(
+    !extracted.includes("请求地址") && !extracted.includes("响应读取中断"),
+    "Leading API error template MUST still be stripped cleanly"
+  );
+
+  const singleNlVariant = [
+    "[API 错误]",
+    "响应读取中断：网络连接可能不稳定，或目标服务提前断开了连接。",
+    "那位代理管事看着已经超时的沙漏，摇了摇头决定明日重试。",
+  ].join("\n");
+  const extractedSingle = extractGameProse(singleNlVariant);
+  assert.equal(isPureApiErrorPlaceholder(singleNlVariant, extractedSingle), false);
+  assert.ok(
+    extractedSingle.includes("那位代理管事看着已经超时的沙漏"),
+    `Single-newline prose containing 代理/超时/重试 MUST survive extraction (got: ${extractedSingle})`
+  );
+
+  const pureErr = [
+    "[API 错误]",
+    "响应读取中断：网络连接可能不稳定，或目标服务提前断开了连接。",
+    "",
+    "请检查网络连接、VPN、代理或自定义接口地址，然后重试。",
+    "",
+    "请求地址: https://proxy.example.com/v1/chat/completions",
+  ].join("\n");
+  assert.equal(isPureApiErrorPlaceholder(pureErr, extractGameProse(pureErr)), true);
+});
+
 
 

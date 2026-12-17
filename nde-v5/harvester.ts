@@ -2683,14 +2683,17 @@ const PURE_JSON_ERROR_SIGNAL_RE =
 const BRACKETED_API_ERROR_HEADER_RE =
   /^[\[【]\s*(?:(?:API|HTTP|Proxy|OpenAI|Gemini|GoogleGenerativeAI|Anthropic|Claude|DeepSeek|SillyTavern|Server|Network|Upstream|Gateway|Completion|Generate)\s*(?:Error|Exception|Warning|Failed|Timeout|Busy|Overloaded|错误|报错|失败|异常|超时)|(?:接口|代理|网络|请求|生成|模型|上游|服务器)\s*(?:错误|报错|失败|异常|超时))\s*[\]】](?:[\s:：\n]|$)/i;
 const BRACKETED_API_ERROR_BODY_CLUE_RE =
-  /(?:请求地址|自定义接口地址|接口地址|安全连接|证书校验|系统时间|代理拦截|网络环境|检查网络|网络连接|响应读取|读取中断|连接中断|提前断开|断开了连接|目标服务|不稳定|VPN|代理|重试|状态码|错误代码|超时|连接被拒绝|无法连接|密钥无效|余额不足|额度不足|配额|限流|频率限制|模型不可用|模型过载|服务器繁忙|服务暂不可用|返回为空|安全策略|https?:\/\/|HTTP\s*[45]\d{2}|\b(?:429|500|502|503|504)\b|Error|Exception|Failed|Timeout|ECONN|ETIMEDOUT|RESOURCE_EXHAUSTED|PROHIBITED_CONTENT|SERVICE_UNAVAILABLE)/i;
+  /(?:请求地址|自定义接口地址|接口地址|安全连接|证书校验|系统时间|代理拦截|代理错误|代理设置|网络环境|检查网络|网络连接|网络不稳定|连接可能不稳定|响应读取|读取中断|连接中断|提前断开|断开了连接|目标服务|VPN|请稍后重试|然后重试|状态码|错误代码|连接超时|请求超时|响应超时|连接被拒绝|无法连接|密钥无效|余额不足|额度不足|配额不足|触发频率限制|频率限制|模型不可用|模型过载|服务器繁忙|服务暂不可用|返回为空|安全策略|https?:\/\/|HTTP\s*[45]\d{2}|\b(?:429|500|502|503|504)\b|Error|Exception|Failed|Timeout|ECONN|ETIMEDOUT|RESOURCE_EXHAUSTED|PROHIBITED_CONTENT|SERVICE_UNAVAILABLE)/i;
 const API_ERROR_START_RE =
   /^(?:[\[【]?(?:API|HTTP|Proxy|OpenAI|Gemini|GoogleGenerativeAI|Anthropic|Claude|DeepSeek|SillyTavern|Server|Network|Upstream|Gateway|Completion|Generate)\s*(?:Error|Exception|Warning|Failed|Timeout|Busy|Overloaded|错误|报错|失败|异常|超时)[\]】]?[\s:：-]|Error\s*[:：]\s*(?:HTTP\s*)?[45]\d{2}|Error\s*[:：]\s*(?:Request failed|Failed to fetch|NetworkError|ECONN|ETIMEDOUT|socket hang up|No response|Empty response|Could not extract|PROHIBITED_CONTENT|SAFETY|RECITATION|RESOURCE_EXHAUSTED|Rate limit|Quota|Service Unavailable|Internal Server Error|Bad Gateway|Gateway Timeout|Model overloaded)|HTTP\s*[45]\d{2}\b|(?:429|500|502|503|504)\s+(?:Too Many Requests|Internal Server Error|Bad Gateway|Service Unavailable|Gateway Timeout)|[\[【]?(?:请求失败|接口异常|接口报错|接口错误|生成失败|模型响应失败|模型返回空|上游错误|代理错误|网络错误|安全连接失败|触发频率限制|配额不足|服务器繁忙|服务暂不可用|内容被安全策略拦截|无法提取文本|API\s*错误|API\s*请求失败)[\]】]?[：:（(\s\n])/i;
 const BARE_API_ERROR_TOKEN_RE =
   /(?:RESOURCE_EXHAUSTED|PROHIBITED_CONTENT|IMAGE_SAFETY|RECITATION|SERVICE_UNAVAILABLE|INTERNAL_ERROR|MODEL_OVERLOADED|RATE_LIMIT_EXCEEDED|INSUFFICIENT_QUOTA|ECONNRESET|ETIMEDOUT|ECONNREFUSED|Could not extract text|Empty response from|No candidates returned|Failed to fetch|NetworkError when attempting to fetch|503\s+Service\s+Unavailable|429\s+Too\s+Many\s+Requests|502\s+Bad\s+Gateway|504\s+Gateway\s+Timeout|500\s+Internal\s+Server\s+Error)/i;
 
 const TECH_ERROR_META_LINE_RE =
-  /^\s*(?:https?:\/\/\S+|at\s+\S+\s*\([^)]+\)|(?:status|code|error|detail|message|url|endpoint|request[\s_-]?id|trace[\s_-]?id)\s*[:：]\s*\S+)/i;
+  /^\s*(?:https?:\/\/\S+|at\s+\S+\s*\([^)]+\)|(?:请求地址|自定义接口地址|接口地址|错误代码|状态码|status|code|error|detail|message|url|endpoint|request[\s_-]?id|trace[\s_-]?id)\s*[:：]\s*\S+)/i;
+
+const TERMINAL_ERROR_FOOTER_RE =
+  /^\s*(?:请求地址|自定义接口地址|接口地址|url|endpoint|request[\s_-]?id|trace[\s_-]?id)\s*[:：]\s*\S+|^\s*https?:\/\/\S+\s*$/i;
 
 function isTechnicalErrorLine(line: string): boolean {
   const trimmed = String(line || "").trim();
@@ -2731,6 +2734,7 @@ function splitLeadingBracketedApiError(text: string): {
     BARE_API_ERROR_TOKEN_RE.test(lines[0]) ||
     TECH_ERROR_META_LINE_RE.test(lines[0]);
 
+  let sawTerminalFooter = TERMINAL_ERROR_FOOTER_RE.test(lines[0].trim());
   let idx = 1;
   while (idx < lines.length) {
     const trimmed = lines[idx].trim();
@@ -2740,9 +2744,17 @@ function splitLeadingBracketedApiError(text: string): {
       while (nextNonEmpty < lines.length && !lines[nextNonEmpty].trim()) {
         nextNonEmpty += 1;
       }
-      if (nextNonEmpty < lines.length && isTechnicalErrorLine(lines[nextNonEmpty])) {
-        idx += 1;
-        continue;
+      if (nextNonEmpty < lines.length) {
+        const peek = lines[nextNonEmpty].trim();
+        const isStrictContinuation = sawTerminalFooter
+          ? BRACKETED_API_ERROR_HEADER_RE.test(peek) ||
+            TECH_ERROR_META_LINE_RE.test(peek) ||
+            BARE_API_ERROR_TOKEN_RE.test(peek)
+          : isTechnicalErrorLine(peek);
+        if (isStrictContinuation) {
+          idx += 1;
+          continue;
+        }
       }
       // Blank line terminates the technical error block (either end-of-message or trailing prose follows)
       idx = nextNonEmpty;
@@ -2750,6 +2762,7 @@ function splitLeadingBracketedApiError(text: string): {
     }
     if (isTechnicalErrorLine(trimmed)) {
       hasErrorClue = true;
+      if (TERMINAL_ERROR_FOOTER_RE.test(trimmed)) sawTerminalFooter = true;
       idx += 1;
       continue;
     }

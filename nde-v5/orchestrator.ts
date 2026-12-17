@@ -55,7 +55,10 @@ import {
   buildWritersRoomPrompt,
   selectCatchupMissedFloors,
 } from "./prompts";
+import { parseDirectedDraftFromWritersRoom } from "./directed";
 import {
+  abortDirectedState,
+  adoptDirectedDraftState,
   applySyncResult,
   buildDiagnosticReportMarkdown,
   buildSlimBackupState,
@@ -64,6 +67,7 @@ import {
   createDefaultApiSettings,
   createDefaultState,
   createDefaultUiConfig,
+  editDirectedBeatsState,
   evaluateBrainWakeup,
   formatNarrativeProfileSummary,
   formatRhythmProfileSummary,
@@ -75,12 +79,14 @@ import {
   mergeBrainPayload,
   NARRATIVE_FOCUS_LABELS,
   NARRATIVE_TONE_LABELS,
+  pauseDirectedState,
   reconcileLoadedChatState,
   recordApiUsage,
   recordRejectedDraft,
   resolveEffectiveD0PressureMode,
   resolveEffectiveNarrativeProfile,
   resolveEffectiveRhythmProfile,
+  resumeDirectedState,
   rollbackToFloor,
   sanitizeD0PressureMode,
   sanitizeNarrativeProfile,
@@ -3176,6 +3182,7 @@ export class NdeV5Orchestrator {
           d0MaxPlotSparks: this.apiSettings.d0MaxPlotSparks,
           branchSig,
           allowedCatchupFloors,
+          hasExplicitDirectorNote: hCtx.hasExplicitDirectorNote,
         }
       );
       this.lastSyncedSignature = sig;
@@ -3462,8 +3469,9 @@ export class NdeV5Orchestrator {
         "scheme_tactics",
         "mystery_loop",
       ]);
+      const parsedDirected = parseDirectedDraftFromWritersRoom(res.cleanText);
       const bodyLines: string[] = [];
-      for (const line of res.cleanText.split("\n")) {
+      for (const line of parsedDirected.bodyText.split("\n")) {
         const l3m = line.match(/^\s*\[SUGGEST_L3\]\s*([a-z_]+)/i);
         if (l3m && l3m[1]) {
           const rawId = l3m[1].trim().toLowerCase();
@@ -3547,6 +3555,7 @@ export class NdeV5Orchestrator {
         thinking: res.thinking,
         proposals,
         ...(l3Suggestions.length > 0 ? { l3Suggestions } : {}),
+        ...(parsedDirected.draft ? { directedDraft: parsedDirected.draft } : {}),
         timestamp: Date.now(),
       });
       if (this.state.writersRoom.length > SLOT_CAPS.MAX_WRITERS_MESSAGES) {
@@ -3728,6 +3737,95 @@ export class NdeV5Orchestrator {
     sug.applied = true;
     this.updateChatNarrativeProfile(nextProfile, false, true);
     this.statusBanner = `✅ 已为当前存档启用 ${sug.label}`;
+    this.persistState();
+    this.syncBridgeToTavern(false);
+    this.emit();
+    return true;
+  }
+
+  /**
+   * V5.3.3: Adopt a Writers' Room `[DIRECTED_SEQ]` draft into active Directed mode.
+   */
+  public adoptWritersDirectedDraft(
+    msgId: string,
+    overrideTitle?: string,
+    overrideBeats?: Array<{ goal: string; onstageCue?: string }>
+  ): boolean {
+    this.ensureActiveChatSynced();
+    const msg = this.state.writersRoom.find((m) => m.id === msgId);
+    const rawDraft = msg?.directedDraft;
+    if (!rawDraft || !Array.isArray(rawDraft.beats) || rawDraft.beats.length < 2) {
+      return false;
+    }
+    const effectiveDraft = {
+      ...rawDraft,
+      title: String(overrideTitle || rawDraft.title || "圆桌推进序列").trim().slice(0, 48),
+      beats:
+        Array.isArray(overrideBeats) && overrideBeats.length >= 2
+          ? overrideBeats.map((b) => ({
+              goal: b.goal,
+              onstageCue: String(b.onstageCue || b.goal || "").trim(),
+            }))
+          : rawDraft.beats,
+    };
+    const floorNow = Math.max(0, this.state.micro.lastSyncedFloor || 0);
+    this.state = adoptDirectedDraftState(this.state, effectiveDraft, floorNow, msgId);
+    this.statusBanner = `🎬 已启用推进序列「${effectiveDraft.title}」（共 ${this.state.macro.funnel?.directed?.beats.length || effectiveDraft.beats.length} 拍）`;
+    this.persistState();
+    this.syncBridgeToTavern(false);
+    this.emit();
+    return true;
+  }
+
+  public pauseDirectedSequence(): boolean {
+    this.ensureActiveChatSynced();
+    const cur = this.state.macro.funnel?.directed;
+    if (!cur || cur.status !== "active") return false;
+    const floorNow = Math.max(0, this.state.micro.lastSyncedFloor || 0);
+    this.state = pauseDirectedState(this.state, floorNow);
+    this.statusBanner = `⏸️ 已暂停「${cur.title}」，回归自然生态`;
+    this.persistState();
+    this.syncBridgeToTavern(false);
+    this.emit();
+    return true;
+  }
+
+  public resumeDirectedSequence(beatIndex?: number): boolean {
+    this.ensureActiveChatSynced();
+    const cur = this.state.macro.funnel?.directed;
+    if (!cur || cur.status !== "paused") return false;
+    const floorNow = Math.max(0, this.state.micro.lastSyncedFloor || 0);
+    this.state = resumeDirectedState(this.state, floorNow, beatIndex);
+    this.statusBanner = `▶️ 已继续「${cur.title}」`;
+    this.persistState();
+    this.syncBridgeToTavern(false);
+    this.emit();
+    return true;
+  }
+
+  public editDirectedRemainingBeats(
+    remainingBeats: Array<{ goal: string; onstageCue?: string }>,
+    title?: string
+  ): boolean {
+    this.ensureActiveChatSynced();
+    const cur = this.state.macro.funnel?.directed;
+    if (!cur || (cur.status !== "active" && cur.status !== "paused")) return false;
+    const floorNow = Math.max(0, this.state.micro.lastSyncedFloor || 0);
+    this.state = editDirectedBeatsState(this.state, remainingBeats, floorNow, title);
+    this.statusBanner = `✏️ 已更新「${this.state.macro.funnel?.directed?.title || cur.title}」剩余节拍`;
+    this.persistState();
+    this.syncBridgeToTavern(false);
+    this.emit();
+    return true;
+  }
+
+  public abortDirectedSequence(): boolean {
+    this.ensureActiveChatSynced();
+    const cur = this.state.macro.funnel?.directed;
+    if (!cur || (cur.status !== "active" && cur.status !== "paused")) return false;
+    const floorNow = Math.max(0, this.state.micro.lastSyncedFloor || 0);
+    this.state = abortDirectedState(this.state, floorNow);
+    this.statusBanner = `⏹️ 已结束「${cur.title}」，恢复自然生态`;
     this.persistState();
     this.syncBridgeToTavern(false);
     this.emit();

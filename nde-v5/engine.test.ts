@@ -5859,7 +5859,7 @@ test("V5.1.1 External Memory Bridge: reads ST-BaiBai-Book, ACU, and native Summa
     charName: "林雪",
     userName: "玩家",
   });
-  assert.ok(diagMd.includes("NDE V5.3.2"), "Diagnostic report must report NDE V5.3.2");
+  assert.ok(diagMd.includes("NDE V5.3.3"), "Diagnostic report must report NDE V5.3.3");
   assert.ok(diagMd.includes("外部记忆只读桥接"), "Diagnostic report must include external memory bridge status");
   assert.ok(diagMd.includes("柏宝书"));
 
@@ -8835,7 +8835,7 @@ test("65. V5.2.2 Audit Fixes & UX-vs-LLM Naming Split: floor-stamped drift guard
     apiSettings: createDefaultApiSettings(),
     lastD0Text: normalCompass.d0Text,
   });
-  assert.ok(diag.includes("NDE V5.3.2"));
+  assert.ok(diag.includes("NDE V5.3.3"));
   assert.ok(diag.includes("伏笔埋线"));
   assert.ok(diag.includes("已埋伏笔台账"));
 
@@ -14876,7 +14876,7 @@ test("V5.2.6 Upgrades: Chinese-comma worldbook key splitting, pure-WB blankCardH
     apiSettings: mergedSettings,
     lastD0Text: "",
   });
-  assert.ok(diagL3.includes("NDE V5.3.2"));
+  assert.ok(diagL3.includes("NDE V5.3.3"));
   assert.ok(diagL3.includes("叙事基调与重点加强 (L3)"));
   assert.ok(diagL3.includes("写实深沉 · 权谋交锋与硬核智斗"));
   assert.ok(diagL3.includes("当前聊天独立设定"));
@@ -15587,7 +15587,7 @@ test("91. V5.2.8 Error Taxonomy (safety_refusal vs parse_failed), Zombie Consume
       truncatedFloors: [152, 156],
     },
   });
-  assert.ok(diagMd.includes("NDE V5.3.2"));
+  assert.ok(diagMd.includes("NDE V5.3.3"));
   assert.ok(diagMd.includes("未剔除标签 1 个（~5400 tok）"));
   assert.ok(diagMd.includes("触发单楼截断上限 2 轮（F152、F156）"));
   assert.ok(diagMd.includes("曾送检补核销卡片/微痕的漏跑楼层**: F154"));

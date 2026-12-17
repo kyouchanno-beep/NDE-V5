@@ -93,16 +93,18 @@ test("buildLivePromptCatalog returns 7 live V5.3.2 prompts + 4 isolated experime
 
   // Isolated sandbox check
   const expTick = catalog.find((c) => c.id === "exp_vnext4_tick")!;
-  assert.ok(expTick.experimentalNote?.includes("未写入 NDE-V5.3.2.json"));
+  assert.ok(expTick.experimentalNote?.includes("未写入 NDE-V5.3.3.json"));
 });
 
-test("buildD0PreviewText reflects each @D0 scenario accurately in V5.3.2", () => {
+test("buildD0PreviewText reflects each @D0 scenario accurately in V5.3.3", () => {
   const normal = buildD0PreviewText("normal_picks");
   const withTrace = buildD0PreviewText("with_trace");
   const decelerate = buildD0PreviewText("decelerate");
   const keepBlank = buildD0PreviewText("keep_blank");
   const breathing = buildD0PreviewText("breathing_dip");
   const explicitNote = buildD0PreviewText("explicit_note");
+  const directedBeat = buildD0PreviewText("directed_beat");
+  const a02Boundary = buildD0PreviewText("a02_boundary");
 
   assert.ok(normal.includes("💡【台前当轮切口"));
   assert.ok(normal.includes("🧭【使用原则】"));
@@ -119,6 +121,10 @@ test("buildD0PreviewText reflects each @D0 scenario accurately in V5.3.2", () =>
   assert.ok(!keepBlank.includes("💡【台前当轮切口"));
   assert.ok(breathing.includes("近期连续高张力"));
   assert.ok(explicitNote.includes("玩家本轮显式指令最高优先"));
+  assert.ok(directedBeat.includes("🎬【玩家已确认当前节拍"));
+  assert.ok(!directedBeat.includes("💡【台前当轮切口"));
+  assert.ok(a02Boundary.includes("⚔️【局内行为边界】"));
+  assert.ok(a02Boundary.includes("四两拨千斤转移话头"));
 });
 
 test("parsePromptSections preserves headings and computes accurate section metrics", () => {

@@ -1,0 +1,443 @@
+import type {
+  A02VerdictOutcome,
+  BrainUpdatePayload,
+  HardLedgerRecord,
+  HardLedgerStatus,
+  SyncCheckResult,
+} from "./types";
+
+export const MAX_ACTIVE_HARD_LEDGERS = 2;
+export const MAX_STORED_HARD_LEDGERS = 8;
+/** Auto-demote untouched active ledgers to dormant after N Brain boxes to avoid permanent sparse Sync tax. */
+export const STALE_LEDGER_BOXES_AUTO_DORMANT = 3;
+
+const VALID_LEDGER_STATUSES = new Set<HardLedgerStatus>([
+  "active",
+  "resolved",
+  "invalidated",
+  "dormant",
+]);
+const VALID_A02_OUTCOMES = new Set<A02VerdictOutcome>([
+  "unchanged",
+  "blocked",
+  "gray_success",
+  "breakthrough",
+  "creative_bypass",
+  "invalidated",
+  "npc_pivot",
+]);
+
+const WHITE_BEAR_SPOILER_RE =
+  /(?:严禁|不可|不要|切忌|切勿|禁止|绝不|不得|不能|尚未到|勿在台前).{0,14}(?:点破|剧透|揭穿|揭露|揭开|透露|说出|暴露|挑明|拆穿|道出|戳破|知晓)/;
+const BACKSTAGE_TAG_LEAK_RE = /(?:幕后真相|后台底牌|隐藏阴谋|真正目的是|实则暗中|secret_truth|backstage)/i;
+
+function sanitizeList(raw: unknown, maxItems = 5, maxLen = 90): string[] {
+  if (!Array.isArray(raw)) return [];
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const item of raw) {
+    const clean = String(item || "").trim().slice(0, maxLen);
+    if (!clean) continue;
+    const key = clean.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(clean);
+    if (out.length >= maxItems) break;
+  }
+  return out;
+}
+
+/**
+ * Scrubs Tier B onstage behavioral boundary strings so backstage spoilers or White-Bear
+ * negative prohibitions ("严禁透露XX秘密") never cross the @D0 firewall.
+ */
+export function sanitizeA02OnstageBoundary(raw: unknown): string {
+  const src = String(raw || "").trim();
+  if (!src) return "";
+  let cleaned = src.replace(/[（(][^（）()]*[）)]/g, (m) =>
+    WHITE_BEAR_SPOILER_RE.test(m) || BACKSTAGE_TAG_LEAK_RE.test(m) ? "" : m
+  );
+  if (WHITE_BEAR_SPOILER_RE.test(cleaned) || BACKSTAGE_TAG_LEAK_RE.test(cleaned)) {
+    const clauses = cleaned
+      .split(/(?<=[。；;！!？?，,])\s*/)
+      .map((c) => c.trim())
+      .filter((c) => c && !WHITE_BEAR_SPOILER_RE.test(c) && !BACKSTAGE_TAG_LEAK_RE.test(c));
+    cleaned = clauses.join("");
+  }
+  return cleaned.replace(/[，,；;、\s]+$/, "").trim().slice(0, 220);
+}
+
+export function sanitizeHardLedgers(raw: unknown): HardLedgerRecord[] {
+  if (!Array.isArray(raw)) return [];
+  const out: HardLedgerRecord[] = [];
+  const seenIds = new Set<string>();
+  for (const item of raw) {
+    if (!item || typeof item !== "object") continue;
+    const r = item as Record<string, unknown>;
+    const title = typeof r.title === "string" ? r.title.trim().slice(0, 72) : "";
+    if (!title) continue;
+    let id =
+      typeof r.id === "string" && r.id.trim()
+        ? r.id.trim().slice(0, 32)
+        : `HL_${out.length + 1}`;
+    if (seenIds.has(id.toLowerCase())) continue;
+    seenIds.add(id.toLowerCase());
+
+    const rawStatus =
+      typeof r.status === "string" ? (r.status.trim().toLowerCase() as HardLedgerStatus) : "active";
+    const status: HardLedgerStatus = VALID_LEDGER_STATUSES.has(rawStatus) ? rawStatus : "active";
+    out.push({
+      id,
+      title,
+      parties: sanitizeList(r.parties, 6, 36),
+      coreInterests: sanitizeList(r.coreInterests, 4, 100),
+      redLines: sanitizeList(r.redLines, 4, 100),
+      chipsAndLeverage: sanitizeList(r.chipsAndLeverage, 5, 100),
+      exchangeTerms: sanitizeList(r.exchangeTerms, 4, 100),
+      invalidationTriggers: sanitizeList(r.invalidationTriggers, 4, 100),
+      onstageBoundary: sanitizeA02OnstageBoundary(r.onstageBoundary),
+      ...(typeof r.backstageVerdict === "string" && r.backstageVerdict.trim()
+        ? { backstageVerdict: r.backstageVerdict.trim().slice(0, 240) }
+        : {}),
+      status,
+      createdFloor:
+        typeof r.createdFloor === "number" && Number.isFinite(r.createdFloor)
+          ? Math.max(0, Math.round(r.createdFloor))
+          : 0,
+      lastUpdatedFloor:
+        typeof r.lastUpdatedFloor === "number" && Number.isFinite(r.lastUpdatedFloor)
+          ? Math.max(0, Math.round(r.lastUpdatedFloor))
+          : 0,
+      staleBoxes:
+        typeof r.staleBoxes === "number" && Number.isFinite(r.staleBoxes)
+          ? Math.max(0, Math.round(r.staleBoxes))
+          : 0,
+    });
+    if (out.length >= MAX_STORED_HARD_LEDGERS) break;
+  }
+  return enforceHardLedgerCaps(out);
+}
+
+/**
+ * Keeps at most MAX_ACTIVE_HARD_LEDGERS active at once; any overflow active ledgers are
+ * cleanly demoted to `dormant` (never silently deleted) to honor L0 sparse gating.
+ */
+export function enforceHardLedgerCaps(ledgers: HardLedgerRecord[]): HardLedgerRecord[] {
+  const active: HardLedgerRecord[] = [];
+  const others: HardLedgerRecord[] = [];
+  for (const item of ledgers) {
+    if (item.status === "active") {
+      active.push({ ...item });
+    } else {
+      others.push({ ...item });
+    }
+  }
+  active.sort((a, b) => b.lastUpdatedFloor - a.lastUpdatedFloor);
+  const keptActive = active.slice(0, MAX_ACTIVE_HARD_LEDGERS);
+  const overflowDormant = active
+    .slice(MAX_ACTIVE_HARD_LEDGERS)
+    .map((item) => ({ ...item, status: "dormant" as const }));
+  const combined = [...keptActive, ...overflowDormant, ...others];
+  return combined.slice(0, MAX_STORED_HARD_LEDGERS);
+}
+
+export function getActiveHardLedgers(
+  ledgers: HardLedgerRecord[] | null | undefined
+): HardLedgerRecord[] {
+  if (!Array.isArray(ledgers) || ledgers.length === 0) return [];
+  return ledgers.filter((l) => l && l.status === "active").slice(0, MAX_ACTIVE_HARD_LEDGERS);
+}
+
+/**
+ * Brain legislative merge for A02 qualitative hard ledgers:
+ * - Supports upsert / retire / invalidate.
+ * - Preserves untouched ledgers and increments `staleBoxes`, auto-demoting stale untouched ledgers
+ *   after STALE_LEDGER_BOXES_AUTO_DORMANT boxes so obsolete ledgers never hold permanent Sync tax.
+ * - Rejects new active onstage ledgers belonging to a rejected old-focus reactivation.
+ */
+export function mergeBrainHardLedgers(
+  existing: HardLedgerRecord[] | undefined,
+  updates: BrainUpdatePayload["hard_ledger_updates"] | undefined,
+  floorNow: number,
+  opts?: { rejectedFocus?: string; focusMatcher?: (focus: string, text: string) => boolean }
+): HardLedgerRecord[] {
+  const floor = Math.max(0, Math.round(floorNow));
+  const list: HardLedgerRecord[] = Array.isArray(existing)
+    ? existing.map((l) => ({
+        ...l,
+        parties: [...l.parties],
+        coreInterests: [...l.coreInterests],
+        redLines: [...l.redLines],
+        chipsAndLeverage: [...l.chipsAndLeverage],
+        exchangeTerms: [...l.exchangeTerms],
+        invalidationTriggers: [...l.invalidationTriggers],
+      }))
+    : [];
+  const touchedIds = new Set<string>();
+
+  if (Array.isArray(updates) && updates.length > 0) {
+    for (let i = 0; i < updates.length; i++) {
+      const u = updates[i];
+      if (!u || typeof u !== "object") continue;
+      const op = (u.op || "upsert").toLowerCase();
+      const rawId = typeof u.id === "string" ? u.id.trim() : "";
+      const rawTitle = typeof u.title === "string" ? u.title.trim().slice(0, 72) : "";
+
+      const idx = list.findIndex(
+        (l) =>
+          (rawId && l.id.toLowerCase() === rawId.toLowerCase()) ||
+          (!rawId && rawTitle && l.title.toLowerCase() === rawTitle.toLowerCase())
+      );
+
+      if (op === "retire" || op === "invalidate") {
+        if (idx >= 0) {
+          list[idx] = {
+            ...list[idx],
+            status: op === "invalidate" ? "invalidated" : "resolved",
+            lastUpdatedFloor: floor,
+            staleBoxes: 0,
+            ...(typeof u.reason === "string" && u.reason.trim()
+              ? { backstageVerdict: u.reason.trim().slice(0, 240) }
+              : {}),
+          };
+          touchedIds.add(list[idx].id.toLowerCase());
+        }
+        continue;
+      }
+
+      // Guard: if Brain's converge directive for a rejected old focus was blocked, do NOT mount a
+      // brand-new active onstage hard ledger for that rejected focus.
+      if (
+        opts?.rejectedFocus &&
+        opts.focusMatcher &&
+        idx < 0 &&
+        opts.focusMatcher(
+          opts.rejectedFocus,
+          `${rawTitle} ${(u.parties || []).join(" ")} ${u.onstage_boundary || ""}`
+        )
+      ) {
+        continue;
+      }
+
+      if (idx >= 0) {
+        const prev = list[idx];
+        const nextBoundary =
+          typeof u.onstage_boundary === "string" && u.onstage_boundary.trim()
+            ? sanitizeA02OnstageBoundary(u.onstage_boundary)
+            : prev.onstageBoundary;
+        list[idx] = {
+          ...prev,
+          title: rawTitle || prev.title,
+          parties: u.parties ? sanitizeList(u.parties, 6, 36) : prev.parties,
+          coreInterests: u.core_interests
+            ? sanitizeList(u.core_interests, 4, 100)
+            : prev.coreInterests,
+          redLines: u.red_lines ? sanitizeList(u.red_lines, 4, 100) : prev.redLines,
+          chipsAndLeverage: u.chips_and_leverage
+            ? sanitizeList(u.chips_and_leverage, 5, 100)
+            : prev.chipsAndLeverage,
+          exchangeTerms: u.exchange_terms
+            ? sanitizeList(u.exchange_terms, 4, 100)
+            : prev.exchangeTerms,
+          invalidationTriggers: u.invalidation_triggers
+            ? sanitizeList(u.invalidation_triggers, 4, 100)
+            : prev.invalidationTriggers,
+          onstageBoundary: nextBoundary,
+          status: "active",
+          lastUpdatedFloor: floor,
+          staleBoxes: 0,
+        };
+        touchedIds.add(list[idx].id.toLowerCase());
+      } else if (rawTitle) {
+        const usedIds = new Set(list.map((l) => l.id.toLowerCase()));
+        let mintedId = rawId || `HL_${floor}_${i + 1}`;
+        let rev = 2;
+        while (usedIds.has(mintedId.toLowerCase())) {
+          mintedId = `HL_${floor}r${rev++}_${i + 1}`;
+        }
+        const boundary = sanitizeA02OnstageBoundary(u.onstage_boundary);
+        list.push({
+          id: mintedId,
+          title: rawTitle,
+          parties: sanitizeList(u.parties, 6, 36),
+          coreInterests: sanitizeList(u.core_interests, 4, 100),
+          redLines: sanitizeList(u.red_lines, 4, 100),
+          chipsAndLeverage: sanitizeList(u.chips_and_leverage, 5, 100),
+          exchangeTerms: sanitizeList(u.exchange_terms, 4, 100),
+          invalidationTriggers: sanitizeList(u.invalidation_triggers, 4, 100),
+          onstageBoundary: boundary,
+          status: "active",
+          createdFloor: floor,
+          lastUpdatedFloor: floor,
+          staleBoxes: 0,
+        });
+        touchedIds.add(mintedId.toLowerCase());
+      }
+    }
+  }
+
+  // Increment staleBoxes for untouched active ledgers and auto-demote zombie ledgers to dormant
+  for (let i = 0; i < list.length; i++) {
+    const l = list[i];
+    if (l.status === "active" && !touchedIds.has(l.id.toLowerCase())) {
+      const nextStale = (l.staleBoxes || 0) + 1;
+      if (nextStale >= STALE_LEDGER_BOXES_AUTO_DORMANT) {
+        list[i] = { ...l, status: "dormant", staleBoxes: nextStale };
+      } else {
+        list[i] = { ...l, staleBoxes: nextStale };
+      }
+    }
+  }
+
+  return enforceHardLedgerCaps(list);
+}
+
+/**
+ * Applies Sync's conditional two-column A02 adjudication updates deterministically:
+ * - Strict ACL: ONLY modifies existing active ledger IDs (hallucinated IDs are ignored & reported).
+ * - Anti-Retcon: honors landed prose facts (breakthrough / creative_bypass / invalidated / gray_success / npc_pivot).
+ * - Two-column isolation: `backstage_verdict` stays strictly in backstage state (0-byte across @D0),
+ *   while `onstage_boundary` is scrubbed via `sanitizeA02OnstageBoundary` before saving.
+ */
+export function applySyncA02Updates(
+  existing: HardLedgerRecord[] | undefined,
+  updates: SyncCheckResult["a02_updates"] | undefined,
+  floorNow: number
+): { ledgers: HardLedgerRecord[]; appliedIds: string[]; ignoredIds: string[] } {
+  const list: HardLedgerRecord[] = Array.isArray(existing)
+    ? existing.map((l) => ({
+        ...l,
+        parties: [...l.parties],
+        coreInterests: [...l.coreInterests],
+        redLines: [...l.redLines],
+        chipsAndLeverage: [...l.chipsAndLeverage],
+        exchangeTerms: [...l.exchangeTerms],
+        invalidationTriggers: [...l.invalidationTriggers],
+      }))
+    : [];
+  const appliedIds: string[] = [];
+  const ignoredIds: string[] = [];
+  if (!Array.isArray(updates) || updates.length === 0) {
+    return { ledgers: list, appliedIds, ignoredIds };
+  }
+
+  const floor = Math.max(0, Math.round(floorNow));
+  for (const upd of updates) {
+    if (!upd || typeof upd !== "object" || typeof upd.id !== "string" || !upd.id.trim()) {
+      continue;
+    }
+    const targetId = upd.id.trim();
+    const idx = list.findIndex((l) => l.id.toLowerCase() === targetId.toLowerCase());
+    if (idx < 0 || list[idx].status !== "active") {
+      ignoredIds.push(targetId);
+      continue;
+    }
+
+    const prev = list[idx];
+    const outcome: A02VerdictOutcome =
+      typeof upd.outcome === "string" && VALID_A02_OUTCOMES.has(upd.outcome as A02VerdictOutcome)
+        ? (upd.outcome as A02VerdictOutcome)
+        : "unchanged";
+
+    let nextStatus: HardLedgerStatus = prev.status;
+    if (
+      typeof upd.status === "string" &&
+      VALID_LEDGER_STATUSES.has(upd.status as HardLedgerStatus)
+    ) {
+      nextStatus = upd.status as HardLedgerStatus;
+    } else if (outcome === "invalidated") {
+      nextStatus = "invalidated";
+    } else if (outcome === "breakthrough" || outcome === "creative_bypass") {
+      // If Sync didn't provide an ongoing next-turn boundary for a breakthrough/bypass, resolve it cleanly
+      nextStatus = upd.onstage_boundary && upd.onstage_boundary.trim() ? "active" : "resolved";
+    }
+
+    const nextChips = [...prev.chipsAndLeverage];
+    if (typeof upd.chips_note === "string" && upd.chips_note.trim()) {
+      const cleanChip = upd.chips_note.trim().slice(0, 100);
+      if (!nextChips.includes(cleanChip)) {
+        nextChips.push(cleanChip);
+        if (nextChips.length > 5) nextChips.shift();
+      }
+    }
+
+    const nextRedLines = [...prev.redLines];
+    if (typeof upd.redline_note === "string" && upd.redline_note.trim()) {
+      const cleanRed = upd.redline_note.trim().slice(0, 100);
+      if (!nextRedLines.includes(cleanRed)) {
+        nextRedLines.push(cleanRed);
+        if (nextRedLines.length > 4) nextRedLines.shift();
+      }
+    }
+
+    const scrubbedBoundary =
+      typeof upd.onstage_boundary === "string" && upd.onstage_boundary.trim()
+        ? sanitizeA02OnstageBoundary(upd.onstage_boundary)
+        : "";
+    // Weak-model / spoiler-leak safety: if the incoming boundary was scrubbed empty because it
+    // leaked backstage secrets, fall back to the previous safe boundary rather than injecting a leak.
+    const nextBoundary = scrubbedBoundary || prev.onstageBoundary;
+
+    const verdictText =
+      typeof upd.backstage_verdict === "string" && upd.backstage_verdict.trim()
+        ? `[${outcome}] ${upd.backstage_verdict.trim()}`.slice(0, 240)
+        : prev.backstageVerdict;
+
+    list[idx] = {
+      ...prev,
+      status: nextStatus,
+      chipsAndLeverage: nextChips,
+      redLines: nextRedLines,
+      onstageBoundary: nextBoundary,
+      ...(verdictText ? { backstageVerdict: verdictText } : {}),
+      lastUpdatedFloor: floor,
+      staleBoxes: 0,
+    };
+    appliedIds.push(prev.id);
+  }
+
+  return { ledgers: enforceHardLedgerCaps(list), appliedIds, ignoredIds };
+}
+
+/**
+ * Formats compact Sync context ONLY when active hard ledgers exist (0 bytes otherwise).
+ */
+export function formatA02SyncBrief(ledgers: HardLedgerRecord[] | null | undefined): string {
+  const active = getActiveHardLedgers(ledgers);
+  if (active.length === 0) return "";
+  const lines = active.map((l) => {
+    const parts = [
+      `[${l.id}] ${l.title}${l.parties.length ? `（关联方：${l.parties.join("、")}）` : ""}`,
+      l.coreInterests.length ? `诉求：${l.coreInterests.join("；")}` : "",
+      l.redLines.length ? `底线/顾忌：${l.redLines.join("；")}` : "",
+      l.chipsAndLeverage.length ? `筹码：${l.chipsAndLeverage.join("；")}` : "",
+      l.exchangeTerms.length ? `可交换口：${l.exchangeTerms.join("；")}` : "",
+      l.invalidationTriggers.length ? `失效条件：${l.invalidationTriggers.join("；")}` : "",
+      l.onstageBoundary ? `当前台前边界：${l.onstageBoundary}` : "",
+    ].filter(Boolean);
+    return `- ${parts.join(" | ")}`;
+  });
+  return [
+    `【当前活跃局势硬底账（A02 · 仅事后核验已落地事实，绝不反悔推翻正文）】`,
+    ...lines,
+  ].join("\n");
+}
+
+/**
+ * Formats Tier B camera-visible, zero-spoiler behavioral boundaries for @D0 (0 bytes if none active).
+ */
+export function formatA02D0Boundaries(
+  ledgers: HardLedgerRecord[] | null | undefined,
+  maxLines = 2
+): string[] {
+  const active = getActiveHardLedgers(ledgers);
+  if (active.length === 0) return [];
+  const out: string[] = [];
+  for (const l of active) {
+    const clean = sanitizeA02OnstageBoundary(l.onstageBoundary);
+    if (!clean) continue;
+    out.push(`${l.title}：${clean}`);
+    if (out.length >= maxLines) break;
+  }
+  return out;
+}

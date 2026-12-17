@@ -1,0 +1,903 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import {
+  applySyncA02Updates,
+  getActiveHardLedgers,
+  mergeBrainHardLedgers,
+  sanitizeA02OnstageBoundary,
+} from "./a02";
+import { parseDirectedDraftFromWritersRoom } from "./directed";
+import { compileAdvisoryCompass } from "./firewall";
+import { parseBrainProseOutput } from "./llm";
+import { buildBrainTickPrompt, buildSyncPrompt, buildWritersRoomPrompt } from "./prompts";
+import {
+  abortDirectedState,
+  adoptDirectedDraftState,
+  applySyncResult,
+  createDefaultState,
+  editDirectedBeatsState,
+  mergeBrainPayload,
+  pauseDirectedState,
+  resumeDirectedState,
+  rollbackToFloor,
+  saveFloorCheckpoint,
+} from "./state";
+import type { HarvestedContext, NdeV5State, SyncCheckResult } from "./types";
+
+function makeCtx(overrides: Partial<HarvestedContext> = {}): HarvestedContext {
+  return {
+    chatId: "v533_test_chat",
+    charName: "韩立",
+    charHash: "char_hash_v533",
+    userName: "道友",
+    chatBindingKey: "char_hash_v533::v533_test_chat",
+    totalFloors: 10,
+    lastIsUser: false,
+    assistantTurnCount: 5,
+    isBlankOrMinimalCard: false,
+    charCardBio: "修仙界散修与多方势力博弈。",
+    activeWorldbookLore: "",
+    activeWorldbookKeys: [],
+    worldbookCatalogText: "",
+    worldbookCatalogCount: 0,
+    rawWorldbookEntries: [],
+    controllerActiveTitles: [],
+    mvuSnapshot: "",
+    mvuSourceFloor: 0,
+    recentTurns: [
+      {
+        floor: 9,
+        role: "user",
+        proseExcerpt: "我收起玉简，静静看着殿内各方反应。",
+        summary: "玩家观望殿内各方",
+        rawLength: 20,
+        swipeId: 0,
+      },
+      {
+        floor: 10,
+        role: "assistant",
+        proseExcerpt: "星宫长老与极阴祖师各自按剑不动，殿中寒气逼人。",
+        summary: "各方僵持",
+        rawLength: 24,
+        swipeId: 0,
+      },
+    ],
+    historicalSummaries: [],
+    latestAssistantTurn: {
+      floor: 10,
+      role: "assistant",
+      proseExcerpt: "星宫长老与极阴祖师各自按剑不动，殿中寒气逼人。",
+      summary: "各方僵持",
+      rawLength: 24,
+      swipeId: 0,
+    },
+    latestUserText: "我收起玉简，静静看着殿内各方反应。",
+    recentScanText: "虚天殿 寒气 星宫",
+    lastFloor: 10,
+    isBypassMode: false,
+    hasExplicitDirectorNote: false,
+    ...overrides,
+  };
+}
+
+function makeBaseSync(overrides: Partial<SyncCheckResult> = {}): SyncCheckResult {
+  return {
+    consumed_spark_ids: [],
+    intensity: "friction",
+    tension_mood: "conflict",
+    fact_line: "双方完成一轮试探。",
+    fact_epistemic: "fact",
+    scene_shifted: false,
+    next_stage_mode: "play_picks",
+    d0_pick_ids: [],
+    ...overrides,
+  };
+}
+
+function initState(): NdeV5State {
+  const st = createDefaultState("v533_test_chat");
+  st.macro.initialized = true;
+  st.macro.lastBrainFloor = 8;
+  st.macro.onstageDirection = "青霜茶庄雨夜灯影微暖。";
+  st.macro.sparks = [
+    {
+      id: "SP_8_1",
+      sourceType: "thread",
+      sourceId: "虚天殿取宝",
+      urgency: "ready",
+      onstage_spark: "玄骨传音催促趁乱靠近冰火道。",
+      trigger_hint: "玩家表露出探查冰火道意图时",
+      characterStance: "玄骨语带试探，留三分余地。",
+      status: "available",
+      shownCount: 0,
+      createdFloor: 8,
+    },
+  ];
+  st.micro.lastSyncedFloor = 9;
+  return st;
+}
+
+// =========================================================================
+// STAGE 1: Directed Sequence Lifecycle & L0 Sparse Gating
+// =========================================================================
+
+test("S1-1: parseDirectedDraftFromWritersRoom parses multi-line & inline drafts and preserves [PROPOSAL]", () => {
+  const raw = [
+    "我们可以按三拍走这段夜谈：",
+    "[DIRECTED_SEQ] 雨夜摊牌",
+    "1. 先借旧账墨迹逼沈清秋承认库房有人动过 | 提示：借添茶或翻页的自然停顿带出",
+    "2. 趁她试探时亮出半张盐引残角换取口风",
+    "3. 敲定暂时的合作底线后各自退回体面",
+    "[/DIRECTED_SEQ]",
+    "[PROPOSAL] 保持克制体面，不要突然撕破脸",
+  ].join("\n");
+
+  const parsed = parseDirectedDraftFromWritersRoom(raw);
+  assert.ok(parsed.draft, "should parse multi-line [DIRECTED_SEQ]");
+  assert.equal(parsed.draft!.title, "雨夜摊牌");
+  assert.equal(parsed.draft!.beats.length, 3);
+  assert.equal(parsed.draft!.beats[0].onstageCue, "借添茶或翻页的自然停顿带出");
+  assert.ok(!parsed.bodyText.includes("[DIRECTED_SEQ]"));
+  assert.ok(parsed.bodyText.includes("[PROPOSAL] 保持克制体面"));
+
+  // Inline single-line form + >4 beats clamped to 4
+  const inlineRaw =
+    "好主意。\n[DIRECTED_SEQ] 五拍测试 | 1. 一拍 2. 二拍 3. 三拍 4. 四拍 5. 五拍";
+  const parsedInline = parseDirectedDraftFromWritersRoom(inlineRaw);
+  assert.ok(parsedInline.draft);
+  assert.equal(parsedInline.draft!.beats.length, 4, "must clamp to max 4 beats");
+
+  // Single-beat draft is rejected (2~4 beats required)
+  const oneBeat = "[DIRECTED_SEQ] 单拍\n1. 只有一拍\n[/DIRECTED_SEQ]";
+  assert.equal(parseDirectedDraftFromWritersRoom(oneBeat).draft, null);
+});
+
+test("S1-2: L0 sparse gating imposes ZERO extra Sync fields/bytes on ordinary Spread RP", () => {
+  const st = initState();
+  const ctx = makeCtx();
+  assert.equal(st.macro.funnel?.mode, "spread");
+  assert.equal(getActiveHardLedgers(st.macro.hardLedgers).length, 0);
+
+  const syncPrompt = buildSyncPrompt(ctx, st);
+  assert.ok(!syncPrompt.systemPrompt.includes("player_stance"), "Spread RP must not mount player_stance");
+  assert.ok(!syncPrompt.systemPrompt.includes("directed_step"), "Spread RP must not mount directed_step");
+  assert.ok(!syncPrompt.systemPrompt.includes("a02_updates"), "0 active ledgers must not mount a02_updates");
+  assert.ok(!syncPrompt.userPrompt.includes("【玩家已确认的圆桌授权序列"));
+  assert.ok(!syncPrompt.userPrompt.includes("【当前活跃局势硬底账"));
+
+  // @D0 also has zero Directed / A02 blocks in ordinary Spread RP
+  const d0 = compileAdvisoryCompass(st);
+  assert.ok(!d0.d0Text.includes("🎬【玩家已确认当前节拍"));
+  assert.ok(!d0.d0Text.includes("⚔️【局内行为边界】"));
+});
+
+test("S1-3: Directed activation, @D0 single-core-intent, auto-advance, early jump & natural return", () => {
+  let st = initState();
+  const ctx = makeCtx();
+  st = adoptDirectedDraftState(
+    st,
+    {
+      id: "DRAFT_1",
+      title: "夜审旧账",
+      beats: [
+        { goal: "借松烟墨迹试探沈清秋反应", onstageCue: "借翻页停顿自然点出" },
+        { goal: "亮出半张盐引残角试探她的底线", onstageCue: "借烛影微晃递出残角" },
+        { goal: "敲定雨夜合作约定并各自收锋", onstageCue: "以续茶收束对话" },
+      ],
+    },
+    10,
+    "WR_A_1"
+  );
+
+  assert.equal(st.macro.funnel?.mode, "directed");
+  assert.equal(st.macro.funnel?.directed?.currentBeatIndex, 0);
+
+  // Sync prompt now mounts directed_step + player_stance (sparse gated ON)
+  const syncPrompt = buildSyncPrompt(ctx, st);
+  assert.ok(syncPrompt.systemPrompt.includes("directed_step"));
+  assert.ok(syncPrompt.systemPrompt.includes("player_stance"));
+  assert.ok(syncPrompt.userPrompt.includes("【玩家已确认的圆桌授权序列"));
+
+  // @D0 injects active Directed beat and suppresses unconfirmed random sparks
+  const d0 = compileAdvisoryCompass(st);
+  assert.equal(d0.stageMode, "directed_beat");
+  assert.ok(d0.d0Text.includes("🎬【玩家已确认当前节拍"));
+  assert.ok(d0.d0Text.includes("借松烟墨迹试探沈清秋反应"));
+  assert.ok(!d0.d0Text.includes("💡【台前当轮切口"));
+  assert.ok(!d0.d0Text.includes("玄骨传音催促"));
+
+  // Beat 1 completed -> auto-advance to Beat 2
+  st = applySyncResult(
+    st,
+    makeBaseSync({
+      directed_step: { action: "completed", reason: "沈清秋神色微顿，已承认墨迹出处" },
+    }),
+    11,
+    0,
+    4
+  ).state;
+  assert.equal(st.macro.funnel?.directed?.currentBeatIndex, 1);
+  assert.equal(st.macro.funnel?.directed?.beats[0].status, "completed");
+  assert.equal(st.macro.funnel?.directed?.beats[1].status, "active");
+
+  // Continue on SAME floor (floor 11) is idempotent -> must NOT double-advance
+  st = applySyncResult(
+    st,
+    makeBaseSync({
+      directed_step: { action: "completed", reason: "续写补全细节" },
+    }),
+    11,
+    0,
+    4
+  ).state;
+  assert.equal(st.macro.funnel?.directed?.currentBeatIndex, 1, "same-floor Continue must not double-advance");
+
+  // Early breakthrough on floor 12 jumps past Beat 2 & Beat 3 (next_beat = 4 > length 3) -> completes & returns to spread
+  st = applySyncResult(
+    st,
+    makeBaseSync({
+      directed_step: {
+        action: "jumped_to",
+        next_beat: 4,
+        reason: "玩家一口气拿实证谈妥合作，直接提前走完全程",
+      },
+    }),
+    12,
+    0,
+    4
+  ).state;
+  assert.equal(st.macro.funnel?.mode, "spread");
+  assert.equal(st.macro.funnel?.directed?.status, "completed");
+  assert.ok(
+    st.macro.funnel?.recentClosedFocuses?.some((c) => c.focus === "夜审旧账"),
+    "completed Directed sequence must be recorded in recentClosedFocuses"
+  );
+});
+
+test("S1-4: Priority yield (explicit note, decelerate, climax_blank) & mild_detour auto-pause", () => {
+  let st = initState();
+  st = adoptDirectedDraftState(
+    st,
+    {
+      id: "DRAFT_2",
+      title: "天台坦白",
+      beats: [
+        { goal: "午休天台递出热饮打开话匣", onstageCue: "借风声递出罐装热饮" },
+        { goal: "正面回应上周躲避的真实原因", onstageCue: "靠在栏杆边开口" },
+      ],
+    },
+    10
+  );
+
+  // 1) Explicit director note yields Directed cleanly in @D0
+  const d0Explicit = compileAdvisoryCompass(st, { hasExplicitDirectorNote: true });
+  assert.notEqual(d0Explicit.stageMode, "directed_beat");
+  assert.ok(!d0Explicit.d0Text.includes("🎬【玩家已确认当前节拍"));
+
+  // Explicit director note on Sync carries over with zero detour penalty
+  st = applySyncResult(
+    st,
+    makeBaseSync({ directed_step: { action: "mild_detour" } }),
+    11,
+    0,
+    4,
+    { hasExplicitDirectorNote: true }
+  ).state;
+  assert.equal(st.macro.funnel?.directed?.deferCount, 0, "explicit note must not increment detour count");
+  assert.equal(st.macro.funnel?.directed?.status, "active");
+
+  // 2) Decelerate yields Directed in @D0
+  const decelSt = structuredClone(st);
+  decelSt.micro.nextD0Action = "decelerate";
+  decelSt.micro.nextDecelerateLens = "air_aftermath";
+  const d0Decel = compileAdvisoryCompass(decelSt);
+  assert.equal(d0Decel.stageMode, "decelerate_a");
+  assert.ok(!d0Decel.d0Text.includes("🎬【玩家已确认当前节拍"));
+
+  // 3) Climax blank yields Directed in @D0
+  const climaxSt = structuredClone(st);
+  climaxSt.micro.nextD0Action = "keep_blank";
+  climaxSt.micro.nextD0Reason = "情绪高潮留白让戏";
+  climaxSt.micro.lastPartnerWakeDecision = "no";
+  const d0Climax = compileAdvisoryCompass(climaxSt);
+  assert.equal(d0Climax.stageMode, "climax_blank");
+  assert.ok(!d0Climax.d0Text.includes("🎬【玩家已确认当前节拍"));
+
+  // 4) Mild detour tolerance: 2 carry-overs allowed, 3rd silently auto-pauses into spread
+  st = applySyncResult(st, makeBaseSync({ directed_step: { action: "mild_detour" } }), 12, 0, 4).state;
+  assert.equal(st.macro.funnel?.directed?.status, "active");
+  assert.equal(st.macro.funnel?.directed?.deferCount, 1);
+
+  st = applySyncResult(st, makeBaseSync({ directed_step: { action: "mild_detour" } }), 13, 0, 4).state;
+  assert.equal(st.macro.funnel?.directed?.status, "active");
+  assert.equal(st.macro.funnel?.directed?.deferCount, 2);
+
+  st = applySyncResult(st, makeBaseSync({ directed_step: { action: "mild_detour" } }), 14, 0, 4).state;
+  assert.equal(st.macro.funnel?.directed?.status, "paused", "3rd consecutive mild detour must silently auto-pause");
+  assert.equal(st.macro.funnel?.mode, "spread");
+
+  // Manual resume restores active Directed cleanly
+  st = resumeDirectedState(st, 15);
+  assert.equal(st.macro.funnel?.mode, "directed");
+  assert.equal(st.macro.funnel?.directed?.status, "active");
+  assert.equal(st.macro.funnel?.directed?.deferCount, 0);
+
+  // Manual pause returns to spread
+  st = pauseDirectedState(st, 16);
+  assert.equal(st.macro.funnel?.mode, "spread");
+  assert.equal(st.macro.funnel?.directed?.status, "paused");
+});
+
+test("S1-5: Edit remaining beats keeps completed beats immutable, Brain protects Directed, and Swipe/Delete rolls back atomically", () => {
+  let st = initState();
+  st = adoptDirectedDraftState(
+    st,
+    {
+      id: "DRAFT_3",
+      title: "冰火道潜行",
+      beats: [
+        { goal: "借雾气遮掩摸近寒气通道", onstageCue: "借寒雾隐匿身形" },
+        { goal: "观察极阴与星宫先行探路", onstageCue: "静观两派人马落脚点" },
+        { goal: "择机取走边缘灵草后撤退", onstageCue: "顺手收走冰壁寒髓" },
+      ],
+    },
+    10
+  );
+  st = saveFloorCheckpoint(st, 10, 0);
+
+  // Advance Beat 1 on floor 11
+  st = applySyncResult(
+    st,
+    makeBaseSync({ directed_step: { action: "completed" } }),
+    11,
+    0,
+    4
+  ).state;
+  st = saveFloorCheckpoint(st, 11, 0);
+  assert.equal(st.macro.funnel?.directed?.currentBeatIndex, 1);
+
+  // Edit remaining beats: Beat 1 (completed) must remain immutable!
+  st = editDirectedBeatsState(
+    st,
+    [{ goal: "改道直接潜往侧殿石门" }],
+    11,
+    "侧殿改道"
+  );
+  assert.equal(st.macro.funnel?.directed?.title, "侧殿改道");
+  assert.equal(st.macro.funnel?.directed?.beats[0].goal, "借雾气遮掩摸近寒气通道");
+  assert.equal(st.macro.funnel?.directed?.beats[0].status, "completed");
+  assert.equal(st.macro.funnel?.directed?.beats[1].goal, "改道直接潜往侧殿石门");
+  assert.equal(st.macro.funnel?.directed?.beats[1].status, "active");
+
+  // Brain refresh while Directed is active must NOT overwrite mode back to spread/converged
+  const merged = mergeBrainPayload(
+    st,
+    {
+      arc_wave: { volumeTitle: "虚天外殿", tidalPhase: "rising" },
+      onstage_direction: "殿内气氛紧张",
+      funnel_directive: { action: "spread", focus: "", reason: "自然铺开" },
+      sparks: [],
+    },
+    11,
+    false
+  );
+  assert.equal(merged.state.macro.funnel?.mode, "directed", "Brain merge must protect active Directed");
+  assert.equal(merged.state.macro.funnel?.directed?.beats[1].goal, "改道直接潜往侧殿石门");
+
+  // Rollback to floor 10 (Swipe / floor deletion) atomically restores Beat 1 active!
+  const rolled = rollbackToFloor(st, 10, 0);
+  assert.ok(rolled.rolledBack);
+  assert.equal(rolled.state.macro.funnel?.directed?.currentBeatIndex, 0);
+  assert.equal(rolled.state.macro.funnel?.directed?.title, "冰火道潜行");
+  assert.equal(rolled.state.macro.funnel?.directed?.beats[0].status, "active");
+
+  // Weak-model fallback: omitted directed_step & invalid rewind next_beat
+  const weakOmitted = applySyncResult(st, makeBaseSync({}), 12, 0, 4).state;
+  assert.equal(weakOmitted.macro.funnel?.directed?.currentBeatIndex, 1, "omitted directed_step carries over");
+  const weakRewind = applySyncResult(
+    st,
+    makeBaseSync({ directed_step: { action: "jumped_to", next_beat: 1 } }),
+    13,
+    0,
+    4
+  ).state;
+  assert.equal(weakRewind.macro.funnel?.directed?.currentBeatIndex, 1, "invalid rewind next_beat must be ignored");
+});
+
+// =========================================================================
+// STAGE 2: A02 Qualitative Hard Ledgers, ACL, Two-Column Isolation & Anti-Retcon
+// =========================================================================
+
+test("S2-1: Brain parses - [硬底账] & - [硬底账退场], enforces max-2 active cap & 3-box stale decay", () => {
+  const brainText = [
+    "===【导演便签】===",
+    "卷名：虚天博弈",
+    "潮汐：rising",
+    "===【后台底牌与后手】===",
+    "① 格局：多方入殿各自心怀鬼胎。",
+    "- [硬底账] HL_XUTIAN | 标题：虚天鼎争夺暗线 | 各方：极阴祖师、星宫长老、玄骨 | 底线：未确认虚天鼎禁制底细前，元婴修士绝不亲自以身犯险 | 筹码：玄骨知晓古禁制残缺处；星宫手握外殿封锁阵盘 | 交换条件：需要有人先踏入寒气通道探明机关 | 台前边界：几位元婴前辈言辞客气却步步留后手，绝不主动替晚辈挡第一道禁制",
+    "- [硬底账] HL_YANG | 标题：蛮胡子试探 | 各方：蛮胡子、玩家 | 底线：未见真本事前不肯平分灵药 | 筹码：蛮胡子肉身强横可破外层冰壁 | 台前边界：蛮胡子豪爽大笑，却始终把最前排的险位让给同行者先试",
+    "- [硬底账] HL_THIRD | 标题：第三条超上限 | 各方：散修甲、散修乙 | 底线：见势不妙立刻退走 | 筹码：外殿退路密图 | 台前边界：两名散修神色游移，随时准备抽身离场",
+    "===【当期台前风向与引子】===",
+    "场域气压：殿内寒气翻涌。",
+    "关系与分寸：各方客套之下皆藏算计。",
+  ].join("\n");
+
+  const parsed = parseBrainProseOutput(brainText);
+  assert.ok(parsed);
+  assert.equal(parsed!.hard_ledger_updates?.length, 3);
+
+  let st = initState();
+  st = mergeBrainPayload(st, parsed!, 10, false).state;
+  const active = getActiveHardLedgers(st.macro.hardLedgers);
+  assert.equal(active.length, 2, "must cap active hard ledgers to max 2");
+  const third = st.macro.hardLedgers?.find((l) => l.id === "HL_THIRD");
+  assert.equal(third?.status, "dormant", "3rd active ledger must be demoted to dormant");
+
+  // Prompt contains zero numeric affection/hostility/DC tables
+  const brainPrompt = buildBrainTickPrompt(makeCtx(), st, "常规刷新");
+  assert.ok(!/好感度\s*\d+|敌意值\s*\d+|DC\s*\d+|检定骰/i.test(brainPrompt.systemPrompt));
+
+  // 3 consecutive Brain refreshes without touching HL_YANG auto-demotes it to dormant
+  const emptyTick = {
+    arc_wave: { volumeTitle: "虚天博弈", tidalPhase: "rising" as const },
+    onstage_direction: "寒气渐散",
+    sparks: [],
+  };
+  st = mergeBrainPayload(st, emptyTick, 14, false).state;
+  st = mergeBrainPayload(st, emptyTick, 18, false).state;
+  st = mergeBrainPayload(st, emptyTick, 22, false).state;
+  assert.equal(
+    st.macro.hardLedgers?.find((l) => l.id === "HL_YANG")?.status,
+    "dormant",
+    "3 untouched Brain boxes must auto-demote ledger to dormant"
+  );
+
+  // Explicit retire line works (supporting both colon and equals format)
+  const retireParsed = parseBrainProseOutput(
+    "===【后台底牌与后手】===\n- [硬底账退场] id=HL_XUTIAN | 状态=invalidated | 原因=外殿禁制提前崩塌\n===【当期台前风向与引子】===\n场域气压：禁制已碎。"
+  );
+  assert.ok(retireParsed);
+  st = mergeBrainPayload(st, retireParsed!, 24, false).state;
+  assert.equal(st.macro.hardLedgers?.find((l) => l.id === "HL_XUTIAN")?.status, "invalidated");
+});
+
+test("S2-2: Sync A02 strict ACL, two-column isolation, white-bear scrubber & @D0 Tier B rendering", () => {
+  let st = initState();
+  st.macro.hardLedgers = mergeBrainHardLedgers(
+    [],
+    [
+      {
+        id: "HL_TEA",
+        op: "upsert",
+        title: "青霜茶庄暗账",
+        parties: ["沈清秋", "陆尘"],
+        red_lines: ["未见盐引实证前绝不松口"],
+        chips_and_leverage: ["松烟墨账页"],
+        exchange_terms: ["以真账换实情"],
+        onstage_boundary: "沈清秋神色温和，未见实证前对所有试探皆四两拨千斤。",
+      },
+    ],
+    10
+  );
+
+  // Sync prompt mounts a02_updates when active ledger exists
+  const syncPrompt = buildSyncPrompt(makeCtx(), st);
+  assert.ok(syncPrompt.systemPrompt.includes("a02_updates"));
+  assert.ok(syncPrompt.userPrompt.includes("HL_TEA"));
+
+  // Apply Sync updates: unknown ID must be ignored; leaky onstage_boundary must be scrubbed
+  const res = applySyncA02Updates(
+    st.macro.hardLedgers,
+    [
+      {
+        id: "HL_UNKNOWN_FAKE",
+        outcome: "blocked",
+        backstage_verdict: "尝试伪造账本",
+        onstage_boundary: "不应被写入",
+      },
+      {
+        id: "HL_TEA",
+        outcome: "gray_success",
+        backstage_verdict: "后台绝密：沈清秋其实认出了盐政司暗记，但决定先拖延两日再灭口",
+        onstage_boundary: "绝对不要剧透她其实认出了暗记，严禁提前揭示幕后真相。",
+      },
+    ],
+    11
+  );
+
+  assert.equal(res.ledgers.length, 1, "ACL must ignore unknown ledger ID");
+  assert.deepEqual(res.ignoredIds, ["HL_UNKNOWN_FAKE"]);
+  assert.equal(res.ledgers[0].backstageVerdict?.includes("拖延两日"), true);
+  assert.ok(
+    !res.ledgers[0].onstageBoundary.includes("绝对不要剧透"),
+    "white-bear phrase must be scrubbed from onstageBoundary"
+  );
+
+  // @D0 must have 0 bytes of backstage_verdict and cleanly show Tier B boundary
+  st.macro.hardLedgers = res.ledgers;
+  const d0 = compileAdvisoryCompass(st);
+  assert.ok(d0.d0Text.includes("⚔️【局内行为边界】"));
+  assert.ok(!d0.d0Text.includes("拖延两日"), "backstage_verdict must have 0 bytes in @D0");
+  assert.ok(!d0.d0Text.includes("严禁提前揭示"), "white-bear text must never reach @D0");
+
+  // White-bear scrubber directly preserves clean behavioral line
+  assert.equal(
+    sanitizeA02OnstageBoundary("她笑意未减，但手始终按在账本封皮上不肯松开。"),
+    "她笑意未减，但手始终按在账本封皮上不肯松开。"
+  );
+});
+
+// =========================================================================
+// STAGE 3: Cross-Genre 6-Scenario Counterfactual Acceptance
+// (Both Mortal's Journey Xutian Hall Ep.95-96 AND GAL Romance / Slice-of-Life)
+// =========================================================================
+
+test("CF-1 (Refusal / Uninvolved): World event active with NPCs acting does NOT hijack player focus in Xianxia & GAL", () => {
+  // Xianxia: Xutian Hall NPCs fight over treasure while player stays uninvolved at tea house
+  let xianxia = initState();
+  xianxia.macro.funnel = {
+    mode: "candidate",
+    candidate: {
+      focus: "虚天殿取宝",
+      entities: ["虚天殿", "玄骨"],
+      originFloor: 9,
+      lastActiveFloor: 9,
+      engagedTurns: 1,
+      evidenceExcerpts: ["初听冰火道传闻"],
+      sourceSparkIds: ["SP_8_1"],
+      hasStructuredHook: true,
+    },
+    converged: null,
+    directed: null,
+    recentClosedFocuses: [],
+  };
+  xianxia = applySyncResult(
+    xianxia,
+    makeBaseSync({
+      consumed_spark_ids: ["SP_8_1"], // NPC triggered spark on their own
+      fact_line: "玄骨与极阴在殿外互相试探，玩家端茶旁观未接茬。",
+      player_stance: "uninvolved",
+    }),
+    10,
+    0,
+    4
+  ).state;
+  assert.notEqual(
+    xianxia.macro.funnel?.mode,
+    "converged",
+    "Xianxia: NPC spark consumption with player_stance=uninvolved must NOT promote Candidate -> Converged"
+  );
+  assert.equal(
+    xianxia.macro.funnel?.mode,
+    "spread",
+    "Xianxia: uninvolved stance decays Candidate back to Spread"
+  );
+
+  // GAL: Active Directed rooftop confession, player clearly withdraws to go home alone
+  let gal = initState();
+  gal = adoptDirectedDraftState(
+    gal,
+    {
+      id: "GAL_1",
+      title: "放学天台告白",
+      beats: [
+        { goal: "夕阳下递出社团钥匙引出心事", onstageCue: "天台微风递钥匙" },
+        { goal: "在风停时把压了半学期的心意说出口", onstageCue: "目光停在对方肩头" },
+      ],
+    },
+    10
+  );
+  gal = applySyncResult(
+    gal,
+    makeBaseSync({
+      fact_line: "玩家礼貌道别，背起书包直接走下楼梯回家。",
+      player_stance: "withdrawing",
+      directed_step: { action: "in_progress" },
+    }),
+    11,
+    0,
+    4
+  ).state;
+  assert.equal(gal.macro.funnel?.mode, "spread", "GAL: withdrawing stance must immediately release Directed to Spread");
+  assert.equal(gal.macro.funnel?.directed?.status, "paused");
+});
+
+test("CF-2 (Mid-Sequence Pivot): Player pivots mid-sequence in Xianxia & GAL -> silent auto-pause, zero nagging", () => {
+  for (const scenario of [
+    {
+      name: "Xianxia Xutian Hall pivot",
+      title: "冰火道探路",
+      beats: [
+        { goal: "假意配合星宫探查冰道", onstageCue: "借寒雾放慢脚步" },
+        { goal: "趁机暗中截取万年灵乳", onstageCue: "留意石台凹槽" },
+      ],
+      fact: "玩家半途改变主意，转身退回外殿偏阁翻看古碑。",
+    },
+    {
+      name: "GAL slice-of-life pivot",
+      title: "学园祭摊位约定",
+      beats: [
+        { goal: "一起去采购可丽饼原料", onstageCue: "顺路穿过商店街" },
+        { goal: "傍晚趁人少在后操场聊天", onstageCue: "靠着器材室长椅坐下" },
+      ],
+      fact: "玩家中途改去保健室照顾发烧的同桌，把采购托付给了班长。",
+    },
+  ]) {
+    let st = initState();
+    st = adoptDirectedDraftState(st, { id: "PIVOT_1", title: scenario.title, beats: scenario.beats }, 10);
+    st = applySyncResult(
+      st,
+      makeBaseSync({
+        fact_line: scenario.fact,
+        directed_step: { action: "off_track", reason: "玩家已自然转向新情境" },
+      }),
+      11,
+      0,
+      4
+    ).state;
+    assert.equal(st.macro.funnel?.mode, "spread", `${scenario.name}: off_track must return to Spread`);
+    assert.equal(st.macro.funnel?.directed?.status, "paused", `${scenario.name}: must silently pause`);
+    const d0 = compileAdvisoryCompass(st);
+    assert.ok(!d0.d0Text.includes("🎬【玩家已确认当前节拍"), `${scenario.name}: paused sequence must not push beat`);
+  }
+});
+
+test("CF-3 (Creative Bypass): Unpredicted player solution retires old A02 constraint cleanly in Xianxia & GAL", () => {
+  // Xianxia: Player bypasses Xutian Hall trap using puppet + spatial crack instead of trading with Xuegu
+  let xianxia = initState();
+  xianxia.macro.hardLedgers = mergeBrainHardLedgers(
+    [],
+    [
+      {
+        id: "HL_ICE_PASS",
+        op: "upsert",
+        title: "寒气通道过关条件",
+        parties: ["玄骨", "星宫", "玩家"],
+        red_lines: ["不交出古阵残图，玄骨绝不透露冰道安全落脚点"],
+        chips_and_leverage: ["古阵残图"],
+        onstage_boundary: "玄骨笑而不语，未见残图前绝不松口指路。",
+      },
+    ],
+    10
+  );
+
+  xianxia = applySyncResult(
+    xianxia,
+    makeBaseSync({
+      fact_line: "玩家放出傀儡试探冰气并用辟邪神雷硬开侧道，根本没找玄骨换情报。",
+      a02_updates: [
+        {
+          id: "HL_ICE_PASS",
+          outcome: "creative_bypass",
+          backstage_verdict: "玩家以傀儡与雷法绕开情报垄断，玄骨原本的筹码失效。",
+          onstage_boundary: "",
+        },
+      ],
+    }),
+    11,
+    0,
+    4
+  ).state;
+  assert.equal(xianxia.macro.hardLedgers?.[0].status, "resolved");
+  assert.equal(getActiveHardLedgers(xianxia.macro.hardLedgers).length, 0);
+
+  // GAL: Player turns school-council rule into a public vote, bypassing rival's secret veto
+  let gal = initState();
+  gal.macro.hardLedgers = mergeBrainHardLedgers(
+    [],
+    [
+      {
+        id: "HL_CLUB_BUDGET",
+        op: "upsert",
+        title: "社团预算审批博弈",
+        parties: ["学生会副会长", "玩家"],
+        red_lines: ["副会长坚持必须凑齐五人实名联署才肯签字"],
+        chips_and_leverage: ["审批印章"],
+        onstage_boundary: "副会长公事公办地推了推眼镜，在凑齐五人前绝不破例盖章。",
+      },
+    ],
+    10
+  );
+
+  gal = applySyncResult(
+    gal,
+    makeBaseSync({
+      fact_line: "玩家直接申请将旧活动室转为跨社团公用茶室，走了总务老师特批渠道跳过学生会审批。",
+      a02_updates: [
+        {
+          id: "HL_CLUB_BUDGET",
+          outcome: "creative_bypass",
+          backstage_verdict: "玩家绕过审批瓶颈，旧限制已成过去式。",
+          onstage_boundary: "",
+        },
+      ],
+    }),
+    11,
+    0,
+    4
+  ).state;
+  assert.equal(gal.macro.hardLedgers?.[0].status, "resolved");
+  const d0Gal = compileAdvisoryCompass(gal);
+  assert.ok(!d0Gal.d0Text.includes("绝不破例盖章"), "retired A02 boundary must disappear immediately from @D0");
+});
+
+test("CF-4 (Early Breakthrough / Anti-Retcon): Unexpected prose success advances Directed & resolves A02 without punishment", () => {
+  let st = initState();
+  st = adoptDirectedDraftState(
+    st,
+    {
+      id: "DRAFT_CF4",
+      title: "古宝鉴真",
+      beats: [
+        { goal: "借茶局试探掌柜口风", onstageCue: "借茶盏试探" },
+        { goal: "夜探后院寻找印泥匣", onstageCue: "绕过后院枯井" },
+        { goal: "凭实证谈成同盟", onstageCue: "摆出实证谈条件" },
+      ],
+    },
+    10
+  );
+  st.macro.hardLedgers = mergeBrainHardLedgers(
+    [],
+    [
+      {
+        id: "HL_TRUST",
+        op: "upsert",
+        title: "东家信任门槛",
+        parties: ["沈清秋", "陆尘"],
+        red_lines: ["未见真凭实据前不肯摊牌合作"],
+        chips_and_leverage: ["旧盐引暗记"],
+        onstage_boundary: "沈清秋言语留有三分退路，不主动交底。",
+      },
+    ],
+    10
+  );
+
+  // Prose achieves unexpected early breakthrough on floor 11 (skips Beat 2 straight to Beat 3)
+  st = applySyncResult(
+    st,
+    makeBaseSync({
+      fact_line: "陆尘一眼点破茶罐暗格并道出十年前旧案细节，沈清秋当场松口愿谈合作。",
+      directed_step: { action: "jumped_to", next_beat: 3, reason: "提前突破，直入第 3 拍谈同盟" },
+      a02_updates: [
+        {
+          id: "HL_TRUST",
+          outcome: "breakthrough",
+          backstage_verdict: "正文已实现破局，承认既成事实，转入同盟谈判。",
+          onstage_boundary: "",
+        },
+      ],
+    }),
+    11,
+    0,
+    4
+  ).state;
+
+  assert.equal(st.macro.funnel?.directed?.currentBeatIndex, 2);
+  assert.equal(st.macro.funnel?.directed?.beats[0].status, "completed");
+  assert.equal(st.macro.funnel?.directed?.beats[1].status, "skipped_satisfied");
+  assert.equal(st.macro.funnel?.directed?.beats[2].status, "active");
+  assert.equal(st.macro.hardLedgers?.[0].status, "resolved", "Anti-Retcon: breakthrough resolves old gate cleanly");
+});
+
+test("CF-5 (NPC Autonomous Pivot / Betrayal): NPC stops losses or betrays within epistemic bounds with zero spoiler leak", () => {
+  let st = initState();
+  st.macro.hardLedgers = mergeBrainHardLedgers(
+    [],
+    [
+      {
+        id: "HL_ALLY",
+        op: "upsert",
+        title: "临时同盟底线",
+        parties: ["极阴门弟子", "玩家"],
+        red_lines: ["一旦发现己方处于劣势便会果断断尾求生"],
+        chips_and_leverage: ["血玉蜘蛛"],
+        onstage_boundary: "对方神色警觉，始终与你隔着三步距离。",
+      },
+    ],
+    10
+  );
+
+  st = applySyncResult(
+    st,
+    makeBaseSync({
+      fact_line: "察觉星宫援军将至，对方假意引路实则悄悄收回血玉蜘蛛准备随时反水。",
+      a02_updates: [
+        {
+          id: "HL_ALLY",
+          outcome: "npc_pivot",
+          backstage_verdict: "后台策略切换：对方因星宫援军情报决定三回合内倒戈自保",
+          onstage_boundary: "对方嘴上仍应承着并肩前行，脚步却不动声色地退到了通道退路一侧。",
+        },
+      ],
+    }),
+    11,
+    0,
+    4
+  ).state;
+
+  assert.equal(st.macro.hardLedgers?.[0].status, "active");
+  assert.ok(st.macro.hardLedgers?.[0].onstageBoundary.includes("退到了通道退路一侧"));
+  const d0 = compileAdvisoryCompass(st);
+  assert.ok(d0.d0Text.includes("退到了通道退路一侧"), "Tier B visible behavior must reach @D0");
+  assert.ok(!d0.d0Text.includes("三回合内倒戈自保"), "backstage betrayal plan must NOT leak to @D0");
+});
+
+test("CF-6 (Offstage World Evolution Without Hijacking): Abandoned event evolves in clocks/vault while onstage stays on player's new focus", () => {
+  let st = initState();
+  st = adoptDirectedDraftState(
+    st,
+    {
+      id: "DRAFT_CF6",
+      title: "虚天殿取宝",
+      beats: [
+        { goal: "入内殿争鼎", onstageCue: "借寒雾进入主殿" },
+        { goal: "带宝脱身", onstageCue: "寻找传送阵出口" },
+      ],
+    },
+    10
+  );
+  // Player explicitly aborts Xutian Hall sequence to attend quiet clan dinner
+  st = abortDirectedState(st, 11, "玩家放弃入殿，转回坊市静修");
+  assert.equal(st.macro.funnel?.mode, "spread");
+  assert.ok(st.macro.funnel?.recentClosedFocuses?.some((c) => c.focus === "虚天殿取宝"));
+
+  st.macro.onstageDirection = "坊市小院药香袅袅，玩家正安心整理丹方。";
+
+  // Brain updates backstage vault & offstage clock for Xutian Hall, AND mistakenly tries to re-converge & inject Xutian Hall ledger
+  const merged = mergeBrainPayload(
+    st,
+    {
+      arc_wave: { volumeTitle: "坊市静修", tidalPhase: "seeding" },
+      backstage_vault: "①【后台暗线】：虚天殿内极阴与万天明已大打出手，外殿封锁将在十日后解除。",
+      onstage_direction: "虚天殿内寒气呼啸，众人剑拔弩张。",
+      funnel_directive: { action: "converge", focus: "虚天殿取宝", reason: "旧事件升级" },
+      clocks: [
+        {
+          id: "CLK_XUTIAN",
+          title: "虚天殿内殿混战",
+          progress: 2,
+          maxSteps: 4,
+          status: "ticking",
+          onstage_sign: "坊市偶有流言传出外海异象",
+          secret_consequence: "内殿混战升级并引发外海传闻",
+          trigger_hint: "后台自然推进",
+        },
+      ],
+      hard_ledger_updates: [
+        {
+          id: "HL_XUTIAN_REVIVE",
+          op: "upsert",
+          title: "虚天殿取宝残局",
+          parties: ["极阴", "星宫"],
+          red_lines: ["见人就抢"],
+          chips_and_leverage: ["虚天鼎"],
+          onstage_boundary: "虚天殿寒气逼人。",
+        },
+      ],
+      sparks: [],
+    },
+    12,
+    false
+  );
+
+  // Backstage world evolution IS preserved
+  assert.ok(merged.state.macro.backstageVault.includes("极阴与万天明已大打出手"));
+  assert.equal(merged.state.macro.clocks.length, 1);
+  // Onstage focus is NOT hijacked back to abandoned Xutian Hall
+  assert.equal(merged.state.macro.funnel?.mode, "spread");
+  assert.equal(
+    merged.state.macro.onstageDirection,
+    "坊市小院药香袅袅，玩家正安心整理丹方。",
+    "rejected old focus must NOT overwrite player's onstage atmosphere"
+  );
+  assert.equal(
+    getActiveHardLedgers(merged.state.macro.hardLedgers).length,
+    0,
+    "rejected old focus must NOT reactivate an active onstage A02 hard ledger"
+  );
+
+  // Writers' Room prompt also stays clean and aware of Directed format
+  const wrPrompt = buildWritersRoomPrompt(makeCtx(), st, "帮我把下一段拆成三拍推进");
+  assert.ok(wrPrompt.systemPrompt.includes("[DIRECTED_SEQ]"));
+});

@@ -22,6 +22,7 @@ import {
   TURN_BEAT_LENGTH_LABELS,
 } from "./state";
 import { CLOCK_STATUS_LABELS, EPISTEMIC_SHORT_BADGE } from "./ledger";
+import { getActiveDirectedBeat } from "./directed";
 import { formatFunnelBoardSummary, isSparkPrerequisiteMet } from "./funnel";
 import type {
   AntiRefusalMode,
@@ -3967,6 +3968,7 @@ export class NdeV5PanelUI {
   private lastWritersCount = 0;
   private selectedMeterSeg: string | null = null;
   private readPreviewOpen = false;
+  private directedEditorOpen = false;
   private readPreviewTab: "turns" | "worldbook" | "memory" = "turns";
   private readPreviewExpandedFloor: number | null = null;
   private readPreviewFloorMode = new Map<number, "read" | "raw">();
@@ -5469,6 +5471,12 @@ export class NdeV5PanelUI {
     const deceleratePlayLabel =
       DECELERATE_LENS_PLAY_LABELS[micro.nextDecelerateLens || "air_aftermath"];
 
+    const directedSeq = m.funnel?.directed || null;
+    const isDirectedActive =
+      m.funnel?.mode === "directed" && directedSeq?.status === "active";
+    const isDirectedPaused = directedSeq?.status === "paused";
+    const activeDirectedBeat = isDirectedActive ? getActiveDirectedBeat(m.funnel) : null;
+
     const d0RouteLabel = isActiveDecelerateUi
       ? `降速留韵 · ${deceleratePlayLabel}`
       : isDecelASuppressed
@@ -5477,17 +5485,20 @@ export class NdeV5PanelUI {
           ? "新钉板待重编 · 暂缓旧切口"
           : keepBlankState.isKeepBlank
             ? "暂不递弹"
-            : pickedList.length > 0
-              ? `场记选弹 ${pickedList.join("、")}`
-              : keepBlankState.isClimaxBlank
-                ? "高潮续弹"
-                : (micro.turnsSinceBrain || 0) === 0
-                  ? "首轮待选"
-                  : "自然节奏";
+            : isDirectedActive && directedSeq
+              ? `圆桌推进 · 第 ${Math.min(directedSeq.currentBeatIndex + 1, directedSeq.beats.length)}/${directedSeq.beats.length} 拍`
+              : pickedList.length > 0
+                ? `场记选弹 ${pickedList.join("、")}`
+                : keepBlankState.isClimaxBlank
+                  ? "高潮续弹"
+                  : (micro.turnsSinceBrain || 0) === 0
+                    ? "首轮待选"
+                    : "自然节奏";
 
     const d0View = this.getD0ViewMode();
     const activeSparks = m.sparks.filter((s) => s.status === "available");
     const isAutoFallback =
+      !isDirectedActive &&
       pickedList.length === 0 &&
       !isActiveDecelerateUi &&
       !keepBlankState.isKeepBlank &&
@@ -5496,7 +5507,62 @@ export class NdeV5PanelUI {
       isAutoFallback ? selectDefaultFirstTurnSparks(st).map((s) => s.id) : []
     );
 
+    const directedStripHtml =
+      directedSeq && (isDirectedActive || isDirectedPaused)
+        ? (() => {
+            const totalBeats = directedSeq.beats.length;
+            const curIdx = Math.min(Math.max(0, directedSeq.currentBeatIndex), Math.max(0, totalBeats - 1));
+            const curBeat = activeDirectedBeat?.beat || directedSeq.beats[curIdx] || null;
+            const editorHtml = this.directedEditorOpen
+              ? `<div style="margin-top:8px;padding-top:8px;border-top:1px dashed var(--nde5-line);display:flex;flex-direction:column;gap:6px;">
+                  <div class="nde5-muted" style="font-size:11px;">已完成节拍不可改写；仅可调整当前及后续未完成节拍（留空将自动略过）。</div>
+                  ${directedSeq.beats
+                    .map((b, bIdx) => {
+                      const locked = b.status === "completed" || b.status === "skipped_satisfied";
+                      if (locked) {
+                        return `<div class="nde5-muted" style="font-size:12px;">✓ 第 ${bIdx + 1} 拍（${b.status === "skipped_satisfied" ? "已跳过" : "已完成"}）：${esc(b.goal)}</div>`;
+                      }
+                      return `<div style="display:flex;flex-direction:column;gap:4px;">
+                        <input type="text" class="nde5-input" data-directed-edit-goal="${bIdx}" value="${escAttr(b.goal)}" placeholder="第 ${bIdx + 1} 拍目标" />
+                        <input type="text" class="nde5-input" data-directed-edit-cue="${bIdx}" value="${escAttr(b.onstageCue || "")}" placeholder="可选台前提示（零剧透）" style="font-size:11px;opacity:0.88;" />
+                      </div>`;
+                    })
+                    .join("")}
+                  <div class="nde5-row" style="gap:6px;justify-content:flex-end;margin-top:2px;">
+                    <button type="button" class="nde5-btn nde5-btn-text" data-act="cancel-edit-directed" style="font-size:11px;">取消</button>
+                    <button type="button" class="nde5-btn nde5-btn-primary" data-act="save-edit-directed" ${busy ? "disabled" : ""} style="font-size:11px;padding:3px 10px;">保存剩余节拍</button>
+                  </div>
+                </div>`
+              : "";
+            return `<div class="nde5-pressure-line" data-directed-strip style="margin-bottom:8px;border-left:2px solid var(--nde5-accent);padding-left:10px;">
+              <div class="nde5-row" style="justify-content:space-between;align-items:center;gap:8px;margin-bottom:4px;flex-wrap:wrap;">
+                <span class="nde5-kicker" style="color:var(--nde5-accent);">
+                  ${isDirectedActive ? `🎬 圆桌推进 · ${esc(directedSeq.title)}（${curIdx + 1}/${totalBeats}）` : `⏸️ 圆桌推进已暂停 · ${esc(directedSeq.title)}`}
+                </span>
+                <div class="nde5-row" style="gap:6px;">
+                  ${
+                    isDirectedActive
+                      ? `<button type="button" class="nde5-btn nde5-btn-text" data-act="pause-directed" ${busy ? "disabled" : ""} style="padding:0 4px;font-size:11px;">暂停</button>`
+                      : `<button type="button" class="nde5-btn nde5-btn-text" data-act="resume-directed" ${busy ? "disabled" : ""} style="padding:0 4px;font-size:11px;">继续</button>`
+                  }
+                  <button type="button" class="nde5-btn nde5-btn-text" data-act="toggle-edit-directed" ${busy ? "disabled" : ""} style="padding:0 4px;font-size:11px;">${this.directedEditorOpen ? "收起编辑" : "改写剩余拍"}</button>
+                  <button type="button" class="nde5-btn nde5-btn-text" data-act="abort-directed" ${busy ? "disabled" : ""} style="padding:0 4px;font-size:11px;">结束</button>
+                </div>
+              </div>
+              <div style="font-size:12px;line-height:1.5;">
+                ${
+                  isDirectedActive && curBeat
+                    ? `当前第 ${curIdx + 1} 拍：${esc(curBeat.goal)}${curBeat.onstageCue && curBeat.onstageCue !== curBeat.goal ? `<span class="nde5-muted"> · ${esc(curBeat.onstageCue)}</span>` : ""}`
+                    : `${esc(directedSeq.statusReason || "已回归自然生态；随时可点「继续」或「结束」。")}`
+                }
+              </div>
+              ${editorHtml}
+            </div>`;
+          })()
+        : "";
+
     const readableD0Html = `
+      ${directedStripHtml}
       ${
         isActiveDecelerateUi
           ? `<div class="nde5-pressure-line" style="margin-bottom:8px;border-left:2px solid var(--nde5-accent);padding-left:10px;">
@@ -6583,6 +6649,52 @@ export class NdeV5PanelUI {
           </div>`
         : "";
 
+    const hardLedgers = Array.isArray(m.hardLedgers) ? m.hardLedgers : [];
+    const hardLedgerStatusLabel: Record<string, string> = {
+      active: "生效中",
+      dormant: "休眠",
+      resolved: "已兑现",
+      invalidated: "已失效",
+    };
+    const hardLedgerSectionHtml =
+      hardLedgers.length > 0
+        ? `
+      <section class="nde5-board-section" data-hard-ledgers-section>
+        <div class="nde5-section-head" style="margin-bottom:10px;">
+          <h3 class="nde5-section-title">局势硬底账（定性底线与筹码）</h3>
+          <span class="nde5-muted">${hardLedgers.filter((l) => l.status === "active").length} 条生效 · 共 ${hardLedgers.length} 条</span>
+        </div>
+        ${hardLedgers
+          .map(
+            (hl) => `
+          <div class="nde5-ledger-row">
+            <div class="nde5-ledger-head">
+              <div class="nde5-row" style="gap:6px;min-width:0;flex-wrap:wrap;">
+                <span style="font-weight:500;">${esc(hl.title)}</span>
+                <span class="nde5-tag-inline">${esc(hardLedgerStatusLabel[hl.status] || hl.status)}</span>
+                <span class="nde5-muted" style="font-size:11px;">${esc(hl.id)}</span>
+              </div>
+            </div>
+            <div class="nde5-muted" style="font-size:12px;line-height:1.5;margin-top:2px;">
+              各方：${esc((hl.parties || []).join("、") || "—")} ｜ 底线：${esc((hl.redLines || []).join("；") || "—")} ｜ 筹码：${esc((hl.chipsAndLeverage || []).join("；") || "—")}
+              ${hl.exchangeTerms && hl.exchangeTerms.length > 0 ? ` ｜ 交换条件：${esc(hl.exchangeTerms.join("；"))}` : ""}
+            </div>
+            ${
+              hl.onstageBoundary
+                ? `<div class="nde5-ledger-body" style="margin-top:4px;font-size:12px;">台前边界：${esc(hl.onstageBoundary)}</div>`
+                : ""
+            }
+            ${
+              hl.backstageVerdict
+                ? `<details style="margin-top:4px;"><summary class="nde5-muted" style="font-size:11px;cursor:pointer;">查看后台最近裁决（剧透折叠）</summary><div class="nde5-muted" style="font-size:11px;margin-top:2px;">${esc(hl.backstageVerdict)}</div></details>`
+                : ""
+            }
+          </div>`
+          )
+          .join("")}
+      </section>`
+        : "";
+
     return `
       <section class="nde5-board-top">
         <div class="nde5-section-head" style="margin-bottom:12px;">
@@ -6600,6 +6712,8 @@ export class NdeV5PanelUI {
         ${funnelBannerHtml}
         ${sparksHtml}
       </section>
+
+      ${hardLedgerSectionHtml}
 
       ${traceSectionHtml}
 
@@ -6709,6 +6823,26 @@ export class NdeV5PanelUI {
                       )
                       .join("")}</div>`
                   : "";
+              const directedDraft = m.directedDraft;
+              const directedDraftHtml =
+                directedDraft && Array.isArray(directedDraft.beats) && directedDraft.beats.length >= 2
+                  ? `<div class="nde5-pressure-line" data-directed-draft-card="${escAttr(m.id)}" style="margin-top:8px;border-left:2px solid var(--nde5-accent);padding-left:10px;">
+                      <div class="nde5-row" style="justify-content:space-between;align-items:center;gap:8px;margin-bottom:4px;flex-wrap:wrap;">
+                        <span class="nde5-kicker" style="color:var(--nde5-accent);">🎬 推进序列草案 · ${esc(directedDraft.title)}（${directedDraft.beats.length} 拍）</span>
+                        <button type="button" class="nde5-btn nde5-chat-prop-btn ${directedDraft.adopted ? "is-adopted" : ""}" data-adopt-directed-msg="${escAttr(m.id)}" ${busy ? "disabled" : ""} style="padding:3px 10px;">
+                          <span class="nde5-chat-prop-badge">${directedDraft.adopted ? `${iconCheck()}<span>已采纳</span>` : `<span>采纳为推进序列</span>`}</span>
+                        </button>
+                      </div>
+                      <div style="display:flex;flex-direction:column;gap:3px;font-size:12px;line-height:1.5;">
+                        ${directedDraft.beats
+                          .map(
+                            (b, bIdx) =>
+                              `<div><span class="nde5-muted">第 ${bIdx + 1} 拍：</span>${esc(b.goal)}${b.onstageCue ? `<span class="nde5-muted">（提示：${esc(b.onstageCue)}）</span>` : ""}</div>`
+                          )
+                          .join("")}
+                      </div>
+                    </div>`
+                  : "";
               const bodyHtml =
                 m.role === "user"
                   ? `<div class="nde5-chat-text"><p class="nde5-chat-p">${esc(m.content).replace(/\r?\n/g, "<br/>")}</p></div>`
@@ -6734,7 +6868,7 @@ export class NdeV5PanelUI {
                 : replanBtnHtml
                   ? `<div class="nde5-chat-actions">${replanBtnHtml}</div>`
                   : "";
-              return `<div class="nde5-chat-bubble ${m.role === "user" ? "nde5-chat-user" : "nde5-chat-ai"}">${bodyHtml}${propsHtml}${l3SugsHtml}${actionsHtml}</div>`;
+              return `<div class="nde5-chat-bubble ${m.role === "user" ? "nde5-chat-user" : "nde5-chat-ai"}">${bodyHtml}${propsHtml}${l3SugsHtml}${directedDraftHtml}${actionsHtml}</div>`;
             })
             .join("")
         : `<div class="nde5-muted" style="padding:28px 0;text-align:center;line-height:1.8;">
@@ -8795,6 +8929,16 @@ export class NdeV5PanelUI {
       });
     });
 
+    panel.querySelectorAll<HTMLButtonElement>("[data-adopt-directed-msg]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const mId = btn.getAttribute("data-adopt-directed-msg") || "";
+        if (mId) {
+          this.directedEditorOpen = false;
+          this.orch.adoptWritersDirectedDraft(mId);
+        }
+      });
+    });
+
     panel.querySelectorAll<HTMLButtonElement>("[data-toggle-strip-tag]").forEach((btn) => {
       btn.addEventListener("click", () => {
         const tag = btn.getAttribute("data-toggle-strip-tag") || "";
@@ -9188,6 +9332,40 @@ export class NdeV5PanelUI {
           void this.orch.rescanDetectedWorldbooks();
         } else if (act === "clear-decelerate") {
           this.orch.clearDecelerateMode();
+        } else if (act === "pause-directed") {
+          this.directedEditorOpen = false;
+          this.orch.pauseDirectedSequence();
+        } else if (act === "resume-directed") {
+          this.directedEditorOpen = false;
+          this.orch.resumeDirectedSequence();
+        } else if (act === "toggle-edit-directed") {
+          this.directedEditorOpen = !this.directedEditorOpen;
+          this.render();
+        } else if (act === "cancel-edit-directed") {
+          this.directedEditorOpen = false;
+          this.render();
+        } else if (act === "save-edit-directed") {
+          const goalInputs = Array.from(
+            panel.querySelectorAll<HTMLInputElement>("[data-directed-edit-goal]")
+          );
+          const editedBeats: Array<{ goal: string; onstageCue?: string }> = [];
+          for (const gInp of goalInputs) {
+            const idxAttr = gInp.getAttribute("data-directed-edit-goal") || "";
+            const cInp = panel.querySelector(
+              `[data-directed-edit-cue="${idxAttr}"]`
+            ) as HTMLInputElement | null;
+            const goal = gInp.value.trim();
+            if (!goal) continue;
+            const onstageCue = (cInp?.value || "").trim();
+            editedBeats.push({ goal, ...(onstageCue ? { onstageCue } : {}) });
+          }
+          if (editedBeats.length > 0) {
+            this.directedEditorOpen = false;
+            this.orch.editDirectedRemainingBeats(editedBeats);
+          }
+        } else if (act === "abort-directed") {
+          this.directedEditorOpen = false;
+          this.orch.abortDirectedSequence();
         } else if (act === "reset-chat-pacing") {
           this.orch.resetChatPacingOverrides();
         } else if (act === "copy-companion-style") {

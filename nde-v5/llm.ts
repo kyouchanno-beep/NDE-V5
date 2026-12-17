@@ -2723,6 +2723,7 @@ export function parseBrainProseOutput(
   const parsedArchivedFacts: NonNullable<BrainUpdatePayload["archived_facts"]> = [];
   const parsedFactCorrections: NonNullable<BrainUpdatePayload["fact_corrections"]> = [];
   const parsedTracePayoffs: NonNullable<BrainUpdatePayload["trace_payoffs"]> = [];
+  const parsedHardLedgerUpdates: NonNullable<BrainUpdatePayload["hard_ledger_updates"]> = [];
   let parsedFunnelDirective: BrainUpdatePayload["funnel_directive"] | undefined;
 
   const CLOCK_LINE_RE =
@@ -2737,6 +2738,10 @@ export function parseBrainProseOutput(
     /^(?:[-*•]\s*)?(?:\*\*)?[\[【]\s*(?:伏笔回收|微痕回收|旧痕回收|回收伏笔|trace_payoff)\s*[\]】](?:\*\*)?\s*[:：]?\s*(.+)$/i;
   const FUNNEL_DIR_LINE_RE =
     /^(?:[-*•]\s*)?(?:\*\*)?[\[【]\s*(?:聚焦状态|漏斗状态|收束状态|funnel)\s*[\]】](?:\*\*)?\s*[:：]?\s*(.+)$/i;
+  const HARD_LEDGER_LINE_RE =
+    /^(?:[-*•]\s*)?(?:\*\*)?[\[【]\s*(?:硬底账|博弈底账|局势底账|hard_ledger|a02)\s*[\]】](?:\*\*)?\s*[:：]?\s*(.+)$/i;
+  const HARD_LEDGER_RETIRE_RE =
+    /^(?:[-*•]\s*)?(?:\*\*)?[\[【]\s*(?:硬底账退场|底账退场|底账失效|hard_ledger_retire)\s*[\]】](?:\*\*)?\s*[:：]?\s*(.+)$/i;
 
   const tryParseLegislativeLine = (rawLine: string): boolean => {
     const t = rawLine.trim();
@@ -3009,6 +3014,113 @@ export function parseBrainProseOutput(
         ...(focusSeg ? { focus: focusSeg.slice(0, 80) } : {}),
         ...(reasonSeg ? { reason: reasonSeg.slice(0, 180) } : {}),
       };
+      return true;
+    }
+
+    const hlRetireM = t.match(HARD_LEDGER_RETIRE_RE);
+    if (hlRetireM) {
+      const rest = hlRetireM[1].trim();
+      if (!rest || /^[（(]?(?:无|暂无|留空|none)[）)]?$/i.test(rest)) return true;
+      const segs = rest.split(/\s*[|｜]\s*/).map((s) => s.trim()).filter(Boolean);
+      const firstRaw = segs[0] || "";
+      const first = firstRaw.replace(/^id\s*[:：=]\s*/i, "").trim();
+      const isId = /^[A-Za-z]{2,4}_[A-Za-z0-9_-]+$/.test(first);
+      const statusSeg = (segs[1] || "").replace(/^(?:状态|status)\s*[:：=]\s*/i, "").toLowerCase();
+      const op: "retire" | "invalidate" = /失效|作废|破局|绕过|invalid/.test(statusSeg)
+        ? "invalidate"
+        : "retire";
+      const reasonRaw = segs.slice(2).join("｜") || (segs.length === 2 ? segs[1] : "");
+      const reason = reasonRaw.replace(/^(?:原因|理由|reason)\s*[:：=]\s*/i, "").trim();
+      if (first) {
+        parsedHardLedgerUpdates.push({
+          op,
+          ...(isId ? { id: first } : { title: first.slice(0, 72) }),
+          ...(reason ? { reason: reason.slice(0, 200) } : {}),
+        });
+      }
+      return true;
+    }
+
+    const hlM = t.match(HARD_LEDGER_LINE_RE);
+    if (hlM) {
+      const rest = hlM[1].trim();
+      if (!rest || /^[（(]?(?:无|暂无|留空|none)[）)]?$/i.test(rest)) return true;
+      const segs = rest.split(/\s*[|｜]\s*/).map((s) => s.trim()).filter(Boolean);
+      let id: string | undefined;
+      let title = "";
+      let parties: string[] | undefined;
+      let coreInterests: string[] | undefined;
+      let redLines: string[] | undefined;
+      let chipsAndLeverage: string[] | undefined;
+      let exchangeTerms: string[] | undefined;
+      let invalidationTriggers: string[] | undefined;
+      let onstageBoundary: string | undefined;
+      const splitItems = (val: string) =>
+        val
+          .split(/[；;、,，]/)
+          .map((x) => x.trim())
+          .filter(Boolean);
+      for (const seg of segs) {
+        const idM = seg.match(/^id\s*[:：=]\s*([A-Za-z]{2,4}_[A-Za-z0-9_-]+)$/i);
+        if (idM) {
+          id = idM[1].trim();
+          continue;
+        }
+        const partyM = seg.match(/^(?:关联方|各方|阵营|人物|parties)\s*[:：=]\s*(.+)$/i);
+        if (partyM) {
+          parties = splitItems(partyM[1]);
+          continue;
+        }
+        const intM = seg.match(/^(?:诉求|目标|核心诉求|利益|interests?)\s*[:：=]\s*(.+)$/i);
+        if (intM) {
+          coreInterests = splitItems(intM[1]);
+          continue;
+        }
+        const redM = seg.match(/^(?:底线|红线|顾忌|底线与顾忌|red[_\s]?lines?)\s*[:：=]\s*(.+)$/i);
+        if (redM) {
+          redLines = splitItems(redM[1]);
+          continue;
+        }
+        const chipM = seg.match(/^(?:筹码|凭仗|杠杆|筹码与信息差|chips?)\s*[:：=]\s*(.+)$/i);
+        if (chipM) {
+          chipsAndLeverage = splitItems(chipM[1]);
+          continue;
+        }
+        const exM = seg.match(/^(?:交换口|可交换条件|交换条件|松口条件|交易条件|exchange)\s*[:：=]\s*(.+)$/i);
+        if (exM) {
+          exchangeTerms = splitItems(exM[1]);
+          continue;
+        }
+        const invM = seg.match(/^(?:失效条件|退役条件|破局条件|invalidation)\s*[:：=]\s*(.+)$/i);
+        if (invM) {
+          invalidationTriggers = splitItems(invM[1]);
+          continue;
+        }
+        const bndM = seg.match(/^(?:台前边界|行为边界|可见边界|boundary|onstage)\s*[:：=]\s*(.+)$/i);
+        if (bndM) {
+          onstageBoundary = bndM[1].trim();
+          continue;
+        }
+        if (!id && /^[A-Za-z]{2,4}_[A-Za-z0-9_-]+$/.test(seg)) {
+          id = seg;
+        } else if (!title) {
+          title = seg.replace(/^(?:标题|议题)\s*[:：=]\s*/, "").trim().slice(0, 72);
+        }
+      }
+      if (title || id) {
+        parsedHardLedgerUpdates.push({
+          op: "upsert",
+          ...(id ? { id } : {}),
+          ...(title ? { title } : {}),
+          ...(parties?.length ? { parties } : {}),
+          ...(coreInterests?.length ? { core_interests: coreInterests } : {}),
+          ...(redLines?.length ? { red_lines: redLines } : {}),
+          ...(chipsAndLeverage?.length ? { chips_and_leverage: chipsAndLeverage } : {}),
+          ...(exchangeTerms?.length ? { exchange_terms: exchangeTerms } : {}),
+          ...(invalidationTriggers?.length ? { invalidation_triggers: invalidationTriggers } : {}),
+          ...(onstageBoundary ? { onstage_boundary: onstageBoundary } : {}),
+        });
+      }
       return true;
     }
 
@@ -3563,6 +3675,7 @@ export function parseBrainProseOutput(
     ...(parsedFactCorrections.length > 0 ? { fact_corrections: parsedFactCorrections } : {}),
     ...(parsedTracePayoffs.length > 0 ? { trace_payoffs: parsedTracePayoffs } : {}),
     ...(parsedFunnelDirective ? { funnel_directive: parsedFunnelDirective } : {}),
+    ...(parsedHardLedgerUpdates.length > 0 ? { hard_ledger_updates: parsedHardLedgerUpdates } : {}),
     brain_notes: fullNotes,
     isolation_axis: isolationAxis || "spatial",
     pacing_note: (pacingNote || onstageDirection).slice(0, 400),

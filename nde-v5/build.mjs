@@ -33,10 +33,10 @@ if (IS_BETA && !/^[0-9A-Za-z._-]+$/.test(BETA_TAG)) {
   throw new Error(`Invalid --beta tag "${BETA_TAG}". Allowed chars: 0-9 A-Z a-z . _ -`);
 }
 
-const STABLE_VERSION = "5.3.2";
+const STABLE_VERSION = "5.3.3";
 const VERSION = IS_BETA ? BETA_TAG : STABLE_VERSION;
 const TARGET_STANDALONE = path.join(rootDir, `NDE-V${VERSION}.json`);
-const LEGACY_STANDALONE = path.join(rootDir, "NDE-V5.3.1.json");
+const LEGACY_STANDALONE = path.join(rootDir, "NDE-V5.3.2.json");
 const BUNDLE_OUT = path.join(
   __dirname,
   "dist",
@@ -44,8 +44,8 @@ const BUNDLE_OUT = path.join(
 );
 
 const STANDALONE_INFO = IS_BETA
-  ? `NDE V${VERSION} 动态故事生态引擎（实测版）：内置自然收束漏斗（Spread→Candidate→Converged）、前置依赖门控、L0 防倒带与无痛流产退路、伏笔回收台账与尾段条件算子透镜。⚠️ 实测前请先在酒馆助手脚本库关闭正式版「NDE 故事生态」开关，再启用本测试版，避免双开重挂；API 设置与现有聊天存档会自动沿用。`
-  : `NDE V${VERSION} 动态故事生态引擎（独立通用版）：无需依赖特定预设，可直接导入酒馆助手脚本配合任意预设使用。V5.3.2 剧情纵深、自然收束与伏笔因果升级：新增自然收束状态机（Spread 多向铺开 → Sync 局部防抖兴趣缓冲 Candidate → Converged 纵深聚焦，首次聚焦穿盾唤醒大脑，绝不机械锁线或强扭恋爱/阴谋）、切口前置依赖门控（后台 L1→L2→L3 递进不剧透跳阶、台前 @D0 零术语泄露）、L0 防倒带与低重力 [退路] 平滑转向、连续两盒冷处理自动无痛流产防沉没成本、已埋伏笔自然回收台账（- [伏笔回收]）、以及大脑尾段 Recency 条件算子槽（单轮最多 2 枚，不破坏 KV-Cache 前缀缓存）；零新增常规 Sync 字段与零新增用户设置项，完整继承 V5.3.1 四类认知账本/无损冷库/态势时钟与 V5.3.0 三维节奏/审计闭环，并支持旧存档无损迁移。`;
+  ? `NDE V${VERSION} 动态故事生态引擎（实测版）：内置 Directed 编剧圆桌授权推进序列、A02 定性局势硬底账、L0 稀疏门控与 Anti-Retcon 事实承接。⚠️ 实测前请先在酒馆助手脚本库关闭正式版「NDE 故事生态」开关，再启用本测试版，避免双开重挂；API 设置与现有聊天存档会自动沿用。`
+  : `NDE V${VERSION} 动态故事生态引擎（独立通用版）：无需依赖特定预设，可直接导入酒馆助手脚本配合任意预设使用。V5.3.3 圆桌授权推进（Directed）与定性局势硬底账（A02）升级：新增圆桌 2～4 拍显式授权推进序列（采纳/自动翻拍/偏航无痛静默暂停回归自然生态/改写剩余拍/Swipe 与删楼原子回滚）、L0 稀疏门控（普通日常 Spread 回合 0 新增 Sync 字段与 0 额外 @D0 负担）、玩家参与姿态解耦（世界独立运转但不误认 NPC 活动为玩家参与）、以及跨题材定性局势硬底账（Brain 按需立底线与筹码、Sync 异步双栏核验、严格 Anti-Retcon 承接意外成功/灰度成功/创造性绕过、@D0 零剧透行为边界）；完整继承 V5.3.2 稳定基线并支持旧存档无损迁移。`;
 
 async function main() {
   fs.mkdirSync(path.dirname(BUNDLE_OUT), { recursive: true });
