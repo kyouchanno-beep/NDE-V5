@@ -6396,7 +6396,7 @@ test("V5.1.2 Backstage/Stage Firewall, Anti-Sycophancy, Lean Sync, Manual One-Sh
     "Sync prompt must use V5.2.2 mutually-exclusive next_stage_mode"
   );
   assert.ok(
-    syncPrompt.userPrompt.includes("近几轮客观事实流水") &&
+    syncPrompt.userPrompt.includes("近几轮事件与认知流水") &&
       syncPrompt.userPrompt.includes("天已大亮，主角直接来到渡口码头"),
     "Sync user prompt must include compact zero-spoiler recentFacts window"
   );

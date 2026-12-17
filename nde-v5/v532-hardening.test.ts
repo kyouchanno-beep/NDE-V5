@@ -9,6 +9,7 @@ import {
 import { compileAdvisoryCompass } from "./firewall";
 import { detectChatXmlTags, isPureApiErrorPlaceholder } from "./harvester";
 import { NdeV5Orchestrator } from "./orchestrator";
+import { buildSyncPrompt } from "./prompts";
 
 test("P1-1: Real Chinese [API 错误] templates are blocked on MESSAGE_RECEIVED while status JSON is NOT falsely blocked", async () => {
   // Real sanitized user diagnostic samples
@@ -180,10 +181,63 @@ test("P1-2: Sentence-scaffold repetition does NOT falsely converge, while genuin
   assert.notEqual(c3.macro.funnel?.mode, "converged", "Repeated '点了点头' gesture frame must NOT converge");
   assert.ok(!c3.micro.pendingConvergePierce);
 
-  // Case 4: Genuine shared 4-char object "青铜徽记" across different verbs -> MUST converge
-  const c4 = runPair("玩家请沈知微鉴定青铜徽记", "玩家向沈知微追问青铜徽记的来历");
-  assert.equal(c4.macro.funnel?.mode, "converged", "Genuine continuation on 青铜徽记 MUST converge");
-  assert.equal(c4.micro.pendingConvergePierce, true);
+  const runPairWithOpts = (
+    turn1Fact: string,
+    turn2Fact: string,
+    opts?: { turn1Improv?: string; turn2SceneShifted?: boolean; turn2StageMode?: "play_picks" | "decelerate" | "climax_blank" }
+  ) => {
+    let st = createDefaultState("p12_pair_opts::1");
+    st.macro.initialized = true;
+    st.macro.lastBrainFloor = 4;
+    st = applySyncResult(
+      st,
+      {
+        consumed_spark_ids: [],
+        intensity: "calm",
+        fact_line: turn1Fact,
+        fact_involved: ["沈知微"],
+        improv_seed: opts?.turn1Improv || "",
+        next_stage_mode: "play_picks",
+        d0_pick_ids: [],
+      },
+      6,
+      0,
+      5,
+      { d0PressureMode: "auto" }
+    ).state;
+    st = applySyncResult(
+      st,
+      {
+        consumed_spark_ids: [],
+        intensity: "calm",
+        fact_line: turn2Fact,
+        fact_involved: ["沈知微"],
+        scene_shifted: Boolean(opts?.turn2SceneShifted),
+        next_stage_mode: opts?.turn2StageMode || "play_picks",
+        d0_pick_ids: [],
+      },
+      8,
+      0,
+      5,
+      { d0PressureMode: "auto" }
+    ).state;
+    return st;
+  };
+
+  // Case 4a: Genuine structured hook (improv_seed) + shared 4-char object "青铜徽记" -> MUST converge & pierce
+  const c4Structured = runPairWithOpts(
+    "玩家请沈知微鉴定青铜徽记",
+    "玩家向沈知微追问青铜徽记的来历",
+    { turn1Improv: "鉴定青铜徽记来历" }
+  );
+  assert.equal(c4Structured.macro.funnel?.mode, "converged", "Structured hook + 青铜徽记 continuation MUST converge");
+  assert.equal(c4Structured.micro.pendingConvergePierce, true);
+
+  // Case 4b: Pure free-text overlap without spark or improv_seed -> observes in Candidate, NEVER pierces cooldown unilaterally
+  const c4FreeText = runPair("玩家请沈知微鉴定青铜徽记", "玩家向沈知微追问青铜徽记的来历");
+  assert.equal(c4FreeText.macro.funnel?.mode, "candidate", "Pure free-text overlap stays in Candidate observation");
+  assert.equal(c4FreeText.macro.funnel?.candidate?.engagedTurns, 2);
+  assert.equal(c4FreeText.micro.pendingConvergePierce, false, "Pure free-text overlap MUST NOT pierce Brain cooldown");
 });
 
 test("P1-3: Brain 2-box cold abort retires obsolete focus depth cards from @D0 and blocks ungrounded F32 reactivation until player re-engages", () => {
@@ -341,3 +395,212 @@ test("P2: Mixed-floor tag stats count ONLY live-leaked footprint and never infla
     "Sample preview should prioritize the actual live-leaked content"
   );
 });
+
+test("P1-A: Sync recentFactsBrief preserves epistemic tags, uncertainty, and holders via formatLedgerFactLine", () => {
+  const st = createDefaultState("p1a_sync_epistemic::1");
+  st.macro.initialized = true;
+  st.macro.lastBrainFloor = 10;
+  st.micro.recentFacts = [
+    {
+      id: "EV_F10_hyp",
+      floor: 10,
+      fact: "星宫双圣已无法离开元磁神山",
+      epistemicType: "hypothesis",
+      certainty: "uncertain",
+      involvedEntities: ["星宫双圣"],
+      holders: ["极阴"],
+      source: "sync",
+    },
+    {
+      id: "EV_F12_bel",
+      floor: 12,
+      fact: "青易居士怀疑玄骨另有后手",
+      epistemicType: "belief",
+      certainty: "confirmed",
+      involvedEntities: ["青易居士", "玄骨"],
+      holders: ["青易居士"],
+      source: "sync",
+    },
+  ];
+  const latestTurn = {
+    floor: 14,
+    role: "assistant" as const,
+    proseExcerpt: "殿外寒风呼啸，众人各自戒备，未再多言。",
+    summary: "",
+    rawLength: 18,
+    swipeId: 0,
+  };
+  const prompt = buildSyncPrompt(
+    {
+      chatId: "p1a_sync_epistemic",
+      charName: "极阴",
+      charHash: "jiyin_hash",
+      userName: "玩家",
+      chatBindingKey: "p1a_sync_epistemic::1",
+      totalFloors: 15,
+      lastFloor: 14,
+      lastIsUser: false,
+      latestUserText: "我按兵不动，继续观察殿门动静。",
+      hasExplicitDirectorNote: false,
+      isBypassMode: false,
+      charCardBio: "",
+      activeWorldbookLore: "",
+      activeWorldbookKeys: [],
+      mvuSnapshot: "",
+      historicalSummaries: [],
+      recentTurns: [latestTurn],
+      latestAssistantTurn: latestTurn,
+      assistantTurnCount: 7,
+      isBlankOrMinimalCard: false,
+    },
+    st
+  );
+
+  assert.ok(
+    prompt.userPrompt.includes("近几轮事件与认知流水") &&
+      prompt.userPrompt.includes("勿当客观定论"),
+    "Sync prompt heading must distinguish epistemic records from objective facts"
+  );
+  assert.ok(
+    prompt.userPrompt.includes("[推测][待复核]") &&
+      prompt.userPrompt.includes("（知情/持有者：极阴）"),
+    "Sync recentFactsBrief MUST preserve [推测][待复核] and holder attribution"
+  );
+  assert.ok(
+    prompt.userPrompt.includes("[主观]") &&
+      prompt.userPrompt.includes("（知情/持有者：青易居士）"),
+    "Sync recentFactsBrief MUST preserve [主观] belief badge and holder attribution"
+  );
+  assert.ok(
+    prompt.systemPrompt.includes("明确放弃、撤离当前目标"),
+    "Sync systemPrompt scene_shifted guidance must cover explicit player withdrawal"
+  );
+});
+
+test("P1-B: Counterfactual observation-then-withdrawal NEVER falsely converges or pierces Brain cooldown", () => {
+  // Subcase 1: Pure free-text observation -> explicit withdrawal (even when scene_shifted=false & sharing "隐匿阵")
+  let st1 = createDefaultState("p1b_withdraw_freetext::1");
+  st1.macro.initialized = true;
+  st1.macro.lastBrainFloor = 4;
+  st1 = applySyncResult(
+    st1,
+    {
+      consumed_spark_ids: [],
+      intensity: "calm",
+      fact_line: "玩家在虚天殿外围布下隐匿阵，观察入殿修士",
+      fact_involved: ["玩家"],
+      next_stage_mode: "play_picks",
+      d0_pick_ids: [],
+    },
+    6,
+    0,
+    5,
+    { d0PressureMode: "auto" }
+  ).state;
+  st1 = applySyncResult(
+    st1,
+    {
+      consumed_spark_ids: [],
+      intensity: "calm",
+      fact_line: "玩家撤去隐匿阵，明确放弃入殿，准备返回洞府",
+      fact_involved: ["玩家"],
+      scene_shifted: false,
+      next_stage_mode: "play_picks",
+      d0_pick_ids: [],
+    },
+    8,
+    0,
+    5,
+    { d0PressureMode: "auto" }
+  ).state;
+  assert.notEqual(
+    st1.macro.funnel?.mode,
+    "converged",
+    "Counterfactual withdrawal sharing '隐匿阵' MUST NOT promote to Converged"
+  );
+  assert.equal(
+    st1.micro.pendingConvergePierce,
+    false,
+    "Counterfactual withdrawal MUST NOT pierce Brain cooldown"
+  );
+
+  // Subcase 2: Structured Turn 1 -> explicit withdrawal with scene_shifted=true -> cleanly decays to Spread
+  let st2 = createDefaultState("p1b_withdraw_shifted::1");
+  st2.macro.initialized = true;
+  st2.macro.lastBrainFloor = 4;
+  st2 = applySyncResult(
+    st2,
+    {
+      consumed_spark_ids: [],
+      intensity: "calm",
+      fact_line: "玩家在虚天殿外围布下隐匿阵，观察入殿修士",
+      fact_involved: ["玩家"],
+      improv_seed: "外围隐匿阵观察虚天殿",
+      next_stage_mode: "play_picks",
+      d0_pick_ids: [],
+    },
+    6,
+    0,
+    5,
+    { d0PressureMode: "auto" }
+  ).state;
+  st2 = applySyncResult(
+    st2,
+    {
+      consumed_spark_ids: [],
+      intensity: "calm",
+      fact_line: "玩家撤去隐匿阵，明确放弃入殿，准备返回洞府",
+      fact_involved: ["玩家"],
+      scene_shifted: true,
+      next_stage_mode: "play_picks",
+      d0_pick_ids: [],
+    },
+    8,
+    0,
+    5,
+    { d0PressureMode: "auto" }
+  ).state;
+  assert.equal(st2.macro.funnel?.mode, "spread", "Explicit withdrawal with scene_shifted=true MUST return to Spread");
+  assert.equal(st2.macro.funnel?.candidate, null);
+  assert.equal(st2.micro.pendingConvergePierce, false);
+
+  // Subcase 3: Structured Turn 1 -> Turn 2 decelerate breather without new spark/improv -> cleanly decays to Spread
+  let st3 = createDefaultState("p1b_withdraw_decelerate::1");
+  st3.macro.initialized = true;
+  st3.macro.lastBrainFloor = 4;
+  st3 = applySyncResult(
+    st3,
+    {
+      consumed_spark_ids: [],
+      intensity: "calm",
+      fact_line: "玩家在虚天殿外围布下隐匿阵，观察入殿修士",
+      fact_involved: ["玩家"],
+      improv_seed: "外围隐匿阵观察虚天殿",
+      next_stage_mode: "play_picks",
+      d0_pick_ids: [],
+    },
+    6,
+    0,
+    5,
+    { d0PressureMode: "auto" }
+  ).state;
+  st3 = applySyncResult(
+    st3,
+    {
+      consumed_spark_ids: [],
+      intensity: "calm",
+      fact_line: "玩家撤去隐匿阵，独自盘膝调息暂缓行动",
+      fact_involved: ["玩家"],
+      scene_shifted: false,
+      next_stage_mode: "decelerate",
+      d0_pick_ids: [],
+    },
+    8,
+    0,
+    5,
+    { d0PressureMode: "auto" }
+  ).state;
+  assert.equal(st3.macro.funnel?.mode, "spread", "Decelerate breather without new hook MUST decay Candidate to Spread");
+  assert.equal(st3.micro.pendingConvergePierce, false);
+});
+

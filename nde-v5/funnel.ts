@@ -69,6 +69,10 @@ export function sanitizeFunnelState(raw: unknown): NarrativeFunnelState {
         sourceSparkIds: Array.isArray(c.sourceSparkIds)
           ? c.sourceSparkIds.map((x) => String(x || "").trim()).filter(Boolean).slice(-4)
           : [],
+        hasStructuredHook:
+          typeof c.hasStructuredHook === "boolean"
+            ? c.hasStructuredHook
+            : Array.isArray(c.sourceSparkIds) && c.sourceSparkIds.filter(Boolean).length > 0,
       };
     }
   }
@@ -546,7 +550,11 @@ export function advanceFunnelOnSync(input: AdvanceFunnelSyncInput): AdvanceFunne
   // Case 2: Currently in Sync-local Candidate debounce buffer
   if (cur.mode === "candidate" && cur.candidate) {
     const cand = cur.candidate;
-    if (input.sceneShifted || consumedSafeExit) {
+    const isBreatherWithoutHook =
+      (input.nextStageMode === "decelerate" || input.nextStageMode === "climax_blank") &&
+      consumedPlotSparks.length === 0 &&
+      !improvSeed;
+    if (input.sceneShifted || consumedSafeExit || isBreatherWithoutHook) {
       return {
         funnel: {
           ...cur,
@@ -560,10 +568,16 @@ export function advanceFunnelOnSync(input: AdvanceFunnelSyncInput): AdvanceFunne
     }
 
     // Deterministic structured evidence takes priority over free-text overlap:
-    // - Structured continuity (consumed related spark or explicit focusTag) allows 3-char object match.
-    // - Pure free-text continuity requires a contiguous >= 4-char non-entity topic phrase.
+    // - Structured continuity (consumed plot spark or improv_seed hook) allows 3-char object match
+    //   and is eligible to promote Candidate -> Converged & pierce Brain cooldown.
+    // - Pure free-text overlap (no plot spark & no improv_seed on either turn) ONLY keeps observing
+    //   in Candidate so scheduled Brain ticks judge semantically (never unilaterally piercing cooldown
+    //   on counterfactual withdrawal like "布隐匿阵观察 → 撤隐匿阵明确放弃").
     const hasStructuredSignal =
-      cand.sourceSparkIds.length > 0 || consumedPlotSparks.length > 0 || Boolean(improvSeed);
+      cand.sourceSparkIds.length > 0 ||
+      Boolean(cand.hasStructuredHook) ||
+      consumedPlotSparks.length > 0 ||
+      Boolean(improvSeed);
     const overlapsCandidate =
       consumedPlotSparks.some(
         (s) =>
@@ -588,7 +602,7 @@ export function advanceFunnelOnSync(input: AdvanceFunnelSyncInput): AdvanceFunne
         ...(factLine ? [`F${input.floor}: ${factLine.slice(0, 110)}`] : []),
       ].slice(-4);
 
-      if (nextTurns >= 2) {
+      if (nextTurns >= 2 && hasStructuredSignal) {
         // Promote Candidate -> Converged with Anti-Rewind L0 acknowledgment + one-shot pierce!
         const landedSummary = mergedExcerpts.join("；").slice(0, 260) || `已围绕「${cand.focus}」连续实质推进两轮`;
         const landedFloors = Array.from(new Set([cand.originFloor, input.floor])).sort((a, b) => a - b);
@@ -628,6 +642,7 @@ export function advanceFunnelOnSync(input: AdvanceFunnelSyncInput): AdvanceFunne
             sourceSparkIds: Array.from(
               new Set([...cand.sourceSparkIds, ...consumedPlotSparks.map((s) => s.id)])
             ).slice(-4),
+            hasStructuredHook: hasStructuredSignal,
           },
         },
         convergePierceTriggered: false,
@@ -653,6 +668,7 @@ export function advanceFunnelOnSync(input: AdvanceFunnelSyncInput): AdvanceFunne
               engagedTurns: 1,
               evidenceExcerpts: factLine ? [`F${input.floor}: ${factLine.slice(0, 110)}`] : [],
               sourceSparkIds: consumedPlotSparks.map((s) => s.id).slice(-4),
+              hasStructuredHook: true,
             },
           },
           convergePierceTriggered: false,
@@ -699,6 +715,7 @@ export function advanceFunnelOnSync(input: AdvanceFunnelSyncInput): AdvanceFunne
               engagedTurns: 1,
               evidenceExcerpts: factLine ? [`F${input.floor}: ${factLine.slice(0, 110)}`] : [],
               sourceSparkIds: consumedPlotSparks.map((s) => s.id).slice(-4),
+              hasStructuredHook: consumedPlotSparks.length > 0 || Boolean(improvSeed),
             },
           },
           convergePierceTriggered: false,

@@ -1090,8 +1090,8 @@ export function buildSyncPrompt(
 
   const recentFactsBrief = (state.micro.recentFacts || [])
     .slice(-3)
-    .map((f) => `F${f.floor}: ${f.fact}`)
-    .join("；");
+    .map((f) => formatLedgerFactLine(f))
+    .join("\n");
 
   // V5.3.1 Sparse L0 Gating:
   // Only illuminate `clock_ticks` when active ticking clocks > 0, and `recovered_facts` when missed floors > 0.
@@ -1181,7 +1181,7 @@ export function buildSyncPrompt(
     "3. 节拍器张力、情绪性质与旧风向开关：",
     "   - intensity：平缓日常/余波温存填 \"calm\"；言行试探/筹码推拉/暗流拉扯填 \"friction\"；正面决裂/底牌摊牌/亲密高潮填 \"peak\"。",
     "   - tension_mood：区分高张力的情绪性质——对抗交锋/博弈僵持填 \"conflict\"；亲密暧昧/温存走心填 \"intimate\"；大事刚落的余波喘息填 \"aftermath\"；常规日常/过渡填 \"neutral\"。",
-    "   - scene_shifted：当本轮时间段或主场景已明显翻篇，导致上方【当前无剧透风向】里描述的旧时间/旧地点已过时，填 true（@D0 将自动静音旧风向），否则 false。",
+    "   - scene_shifted：当本轮时间段或主场景已明显翻篇，或玩家已明确放弃、撤离当前目标准备转向他处，导致上方【当前无剧透风向】里的旧时间/旧地点或当前聚焦已过时，填 true（@D0 将自动静音旧风向并退出当前聚焦），否则 false。",
     ...(isAutoPressure
       ? [
           "4. 下轮台前推力档位（d0_pressure 与 d0_pressure_reason；仅 next_stage_mode 为 \"play_picks\" 时按以下 4 维判断，其余模式填 \"subtle\"）：",
@@ -1208,7 +1208,7 @@ export function buildSyncPrompt(
       ? `【📌 玩家场外愿望与禁令（硬约束参考：若盒内旧切口与以下禁令/方向明显冲突，请勿选入 d0_pick_ids 并列入 expired_spark_ids）】${activeDirectivesBrief}`
       : "",
     recentFactsBrief
-      ? `【近几轮客观事实流水（仅作连续性参考，严禁重复核销旧事）】${recentFactsBrief}`
+      ? `【近几轮事件与认知流水（仅作连续性参考，严禁重复核销旧事；标有[主观]/[推测]/[计划]/[待复核]者勿当客观定论）】\n${recentFactsBrief}`
       : "",
     earlierMissedBlock,
     prevProseFull

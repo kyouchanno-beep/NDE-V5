@@ -278,6 +278,8 @@ export interface FunnelCandidateState {
   engagedTurns: number;
   evidenceExcerpts: string[];
   sourceSparkIds: string[];
+  /** True when seeded or reinforced by a structured plot spark or improv_seed (required to pierce Brain cooldown). */
+  hasStructuredHook?: boolean;
 }
 
 export interface FunnelFocusState {
