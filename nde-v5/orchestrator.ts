@@ -3183,6 +3183,7 @@ export class NdeV5Orchestrator {
           branchSig,
           allowedCatchupFloors,
           hasExplicitDirectorNote: hCtx.hasExplicitDirectorNote,
+          playerName: hCtx.userName,
         }
       );
       this.lastSyncedSignature = sig;

@@ -320,8 +320,9 @@ export function applySyncA02Updates(
   ledgers: HardLedgerRecord[];
   appliedIds: string[];
   ignoredIds: string[];
-  confirmedOnstageIds: string[];
-  confirmedOffstageIds: string[];
+  explicitOnstageIds: string[];
+  explicitOffstageIds: string[];
+  implicitConfrontationIds: string[];
 } {
   const list: HardLedgerRecord[] = Array.isArray(existing)
     ? existing.map((l) => ({
@@ -336,10 +337,18 @@ export function applySyncA02Updates(
     : [];
   const appliedIds: string[] = [];
   const ignoredIds: string[] = [];
-  const confirmedOnstageIds: string[] = [];
-  const confirmedOffstageIds: string[] = [];
+  const explicitOnstageIds: string[] = [];
+  const explicitOffstageIds: string[] = [];
+  const implicitConfrontationIds: string[] = [];
   if (!Array.isArray(updates) || updates.length === 0) {
-    return { ledgers: list, appliedIds, ignoredIds, confirmedOnstageIds, confirmedOffstageIds };
+    return {
+      ledgers: list,
+      appliedIds,
+      ignoredIds,
+      explicitOnstageIds,
+      explicitOffstageIds,
+      implicitConfrontationIds,
+    };
   }
 
   const floor = Math.max(0, Math.round(floorNow));
@@ -405,12 +414,12 @@ export function applySyncA02Updates(
         ? `[${outcome}] ${upd.backstage_verdict.trim()}`.slice(0, 240)
         : prev.backstageVerdict;
 
-    // Presence preservation:
-    // - Explicit `onstage_present` boolean is authoritative (true = live contact, false = offstage/recall/plan).
-    // - Direct live confrontation outcomes (blocked / gray_success / active breakthrough / active creative_bypass)
-    //   indicate confirmed onstage interaction when `onstage_present` is omitted.
-    // - `unchanged`, `npc_pivot`, and pure backstage chips/redline updates preserve existing `onstageMuted`
-    //   so offstage ledgers are never falsely unmuted by backstage bookkeeping.
+    // End-of-turn presence discipline:
+    // - Explicit `onstage_present` boolean is authoritative (reflects whether this ledger still directly
+    //   constrains the current scene or an ongoing live channel like phone/telepathy at end of turn).
+    // - When `onstage_present` is omitted, NEVER pre-unmute here! Preserve `prev.onstageMuted` and pass
+    //   direct confrontation outcomes (`blocked`/`gray_success`/active `breakthrough`/`creative_bypass`)
+    //   as `implicitConfrontationIds` so `reconcileA02StagePresence` can yield to same-turn departures.
     const isDirectConfrontation =
       outcome === "blocked" ||
       outcome === "gray_success" ||
@@ -422,15 +431,15 @@ export function applySyncA02Updates(
     } else if (typeof upd.onstage_present === "boolean") {
       nextMuted = !upd.onstage_present;
       if (upd.onstage_present) {
-        confirmedOnstageIds.push(prev.id);
+        explicitOnstageIds.push(prev.id);
       } else {
-        confirmedOffstageIds.push(prev.id);
+        explicitOffstageIds.push(prev.id);
       }
-    } else if (isDirectConfrontation) {
-      nextMuted = false;
-      confirmedOnstageIds.push(prev.id);
     } else {
       nextMuted = Boolean(prev.onstageMuted);
+      if (isDirectConfrontation) {
+        implicitConfrontationIds.push(prev.id);
+      }
     }
 
     list[idx] = {
@@ -451,8 +460,9 @@ export function applySyncA02Updates(
     ledgers: enforceHardLedgerCaps(list),
     appliedIds,
     ignoredIds,
-    confirmedOnstageIds,
-    confirmedOffstageIds,
+    explicitOnstageIds,
+    explicitOffstageIds,
+    implicitConfrontationIds,
   };
 }
 
@@ -472,7 +482,24 @@ const GENERIC_PARTY_STOPWORDS = new Set<string>([
   "user",
 ]);
 
-function extractConcretePartyTokens(ledger: HardLedgerRecord): string[] {
+function buildExcludedPartyTokens(playerName?: string): Set<string> {
+  const excluded = new Set<string>(GENERIC_PARTY_STOPWORDS);
+  const raw = String(playerName || "").trim();
+  if (!raw) return excluded;
+  const fullNorm = raw.toLowerCase();
+  excluded.add(fullNorm);
+  const stripped = raw.replace(/[（(][^（）()]*[）)]/g, "").trim();
+  if (stripped) {
+    excluded.add(stripped.toLowerCase());
+    for (const part of stripped.split(/[、,，/＆&\s·・]+/).filter(Boolean)) {
+      if (part.length >= 2) excluded.add(part.toLowerCase());
+    }
+  }
+  return excluded;
+}
+
+function extractConcretePartyTokens(ledger: HardLedgerRecord, playerName?: string): string[] {
+  const excluded = buildExcludedPartyTokens(playerName);
   const out: string[] = [];
   const seen = new Set<string>();
   for (const rawParty of ledger.parties || []) {
@@ -483,7 +510,7 @@ function extractConcretePartyTokens(ledger: HardLedgerRecord): string[] {
     const pieces = clean.split(/[、,，/＆&\s]+/).filter(Boolean);
     for (const p of pieces) {
       const norm = p.toLowerCase();
-      if (p.length < 2 || GENERIC_PARTY_STOPWORDS.has(norm) || seen.has(norm)) continue;
+      if (p.length < 2 || excluded.has(norm) || seen.has(norm)) continue;
       seen.add(norm);
       out.push(p);
     }
@@ -493,12 +520,14 @@ function extractConcretePartyTokens(ledger: HardLedgerRecord): string[] {
 
 /**
  * Separates backstage continuity (`status === "active"`) from onstage camera applicability (`onstageMuted`):
- * - Party name matching is strictly auxiliary evidence and NEVER inspects improv_seed / brief_for_brain.
- * - Recall / speculation / future plans (`factEpistemic !== "fact"`) and non-shifted offstage mentions
- *   NEVER unmute an already offstage ledger.
- * - `playerStance === "withdrawing"` always mutes unless Sync explicitly confirmed onstage presence.
- * - Re-entry unmutes ONLY upon confirmed live contact (explicit `confirmedOnstageIds`, or a corroborated
- *   scene shift into an objective fact involving the party while the player is not withdrawing/uninvolved).
+ * - `explicitOnstageIds` / `explicitOffstageIds` (Sync's `onstage_present` boolean) represent whether the
+ *   ledger still directly constrains the current scene or an ongoing live channel (face-to-face, phone,
+ *   telepathy/传音, remote standoff) at the END of the turn, and always take top precedence.
+ * - Same-turn negotiate-then-depart (`playerStance === "withdrawing"` or `sceneShifted === true` without
+ *   explicit `onstage_present: true`) NEVER keeps or auto-restores an old boundary from `blocked` etc.
+ * - Party name matching is strictly auxiliary evidence: the player's own name (`playerName`) is excluded,
+ *   `improv_seed` / `brief_for_brain` are never scanned, and name hits alone (even on `sceneShifted: true`)
+ *   NEVER unmute an already-offstage ledger.
  */
 export function reconcileA02StagePresence(
   existing: HardLedgerRecord[] | undefined,
@@ -506,19 +535,24 @@ export function reconcileA02StagePresence(
     sceneShifted?: boolean;
     playerStance?: PlayerStance;
     factEpistemic?: EpistemicType;
-    confirmedOnstageIds?: string[];
-    confirmedOffstageIds?: string[];
+    explicitOnstageIds?: string[];
+    explicitOffstageIds?: string[];
+    implicitConfrontationIds?: string[];
     factLine?: string;
     factInvolved?: string[];
+    playerName?: string;
     floorNow?: number;
   }
 ): HardLedgerRecord[] {
   if (!Array.isArray(existing) || existing.length === 0) return [];
-  const confirmedOnstageSet = new Set(
-    (ctx.confirmedOnstageIds || []).map((id) => id.toLowerCase())
+  const explicitOnstageSet = new Set(
+    (ctx.explicitOnstageIds || []).map((id) => id.toLowerCase())
   );
-  const confirmedOffstageSet = new Set(
-    (ctx.confirmedOffstageIds || []).map((id) => id.toLowerCase())
+  const explicitOffstageSet = new Set(
+    (ctx.explicitOffstageIds || []).map((id) => id.toLowerCase())
+  );
+  const implicitConfrontationSet = new Set(
+    (ctx.implicitConfrontationIds || []).map((id) => id.toLowerCase())
   );
   const isObjectiveFact = (ctx.factEpistemic || "fact") === "fact";
   const involvedList = (ctx.factInvolved || []).map((s) => String(s || "").trim()).filter(Boolean);
@@ -542,42 +576,50 @@ export function reconcileA02StagePresence(
     if (!ledger || ledger.status !== "active") return ledger;
     const idKey = ledger.id.toLowerCase();
 
-    // 1) Explicit Sync presence confirmation takes precedence
-    if (confirmedOnstageSet.has(idKey)) {
+    // 1) Explicit end-of-turn `onstage_present` boolean from Sync takes absolute precedence
+    if (explicitOnstageSet.has(idKey)) {
       return ledger.onstageMuted ? unmute(ledger) : ledger;
     }
-    if (confirmedOffstageSet.has(idKey)) {
+    if (explicitOffstageSet.has(idKey)) {
       return mute(ledger);
     }
 
-    // 2) Player explicitly withdrawing from the current confrontation always mutes onstage boundary
-    //    (even if the farewell sentence mentions the NPC's name)
+    // 2) Same-turn withdrawal ALWAYS mutes (even if `blocked` / `gray_success` happened earlier in the turn)
     if (ctx.playerStance === "withdrawing") {
       return mute(ledger);
     }
 
-    // 3) Auxiliary party match — ONLY meaningful on objective facts (`fact_epistemic === "fact"`)
-    const partyTokens = extractConcretePartyTokens(ledger);
+    // 3) Auxiliary non-player party match (player's real name & generic stopwords excluded)
+    const partyTokens = extractConcretePartyTokens(ledger, ctx.playerName);
     const partyMatched =
       partyTokens.length > 0 &&
       partyTokens.some((tok) => auxiliaryHaystack.includes(tok.toLowerCase()));
     const partyInObjectiveFact = isObjectiveFact && partyMatched;
 
-    // 4) Already muted (offstage): require corroborated scene-transition re-encounter into an objective fact
-    //    (mere mention/recall/plan in the current scene without scene shift or Sync confirmation stays muted)
+    // 4) Already muted (offstage):
+    //    - Name matching alone (even on `sceneShifted: true`) NEVER unmutes (prevents casual mention on
+    //      scene transition and player-name false positives without keyword lists).
+    //    - Only unmute when Sync omitted `onstage_present` yet adjudicated a live confrontation on the
+    //      current non-shifted scene (`!sceneShifted`, objective fact, player not uninvolved, and not
+    //      contradicted by concrete non-player party tokens).
     if (ledger.onstageMuted) {
       if (
-        ctx.sceneShifted === true &&
-        partyInObjectiveFact &&
-        ctx.playerStance !== "uninvolved"
+        implicitConfrontationSet.has(idKey) &&
+        ctx.sceneShifted !== true &&
+        ctx.playerStance !== "uninvolved" &&
+        isObjectiveFact &&
+        (partyTokens.length === 0 || involvedList.length === 0 || partyMatched)
       ) {
         return unmute(ledger);
       }
       return ledger;
     }
 
-    // 5) Currently onstage: mute when scene shifts away or player disengages without party in objective fact
-    if (ctx.sceneShifted === true && !partyInObjectiveFact) {
+    // 5) Currently onstage:
+    //    - `sceneShifted === true` without explicit `onstage_present: true` mutes the old boundary
+    //      (covers both leaving the scene and same-turn negotiate-then-depart even if withdrawing was omitted).
+    //    - `playerStance === "uninvolved"` without non-player party in objective fact also mutes.
+    if (ctx.sceneShifted === true) {
       return mute(ledger);
     }
     if (ctx.playerStance === "uninvolved" && !partyInObjectiveFact) {

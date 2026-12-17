@@ -872,6 +872,8 @@ export function applySyncResult(
     allowedCatchupFloors?: Array<{ floor: number; swipeId?: number; branchSig?: string }>;
     /** V5.3.3 true when the user turn had an explicit <<<...>>> director note (Directed yields gracefully). */
     hasExplicitDirectorNote?: boolean;
+    /** V5.3.3 player's real character name (excluded from A02 auxiliary party name matching). */
+    playerName?: string;
   } = {}
 ): { state: NdeV5State; retiredColdIds: string[]; trimmedPickIds: string[] } {
   const next = clonePlain(state);
@@ -1122,6 +1124,11 @@ export function applySyncResult(
   const traceInLandedCooldown =
     lastTraceLanded >= 0 && floor - lastTraceLanded < SLOT_CAPS.TRACE_COOLDOWN_FLOORS;
 
+  // Once a scene shift or replan invalidated the current card box (`staleOnstageDirection === true`),
+  // forbid Sync from reviving obsolete plot spark IDs from that box while awaiting Brain replan
+  // (valid portable `trace` sparks remain eligible, and player manual picks are handled separately).
+  const isStaleBoxPendingReplan = Boolean(next.micro.staleOnstageDirection);
+
   const maxPlotPicks = sanitizeD0MaxPlotSparks(options.d0MaxPlotSparks);
   const validPickIds: string[] = [];
   const trimmedPickIds: string[] = [];
@@ -1151,6 +1158,10 @@ export function applySyncResult(
       }
       pickedTraceCount += 1;
     } else {
+      if (isStaleBoxPendingReplan) {
+        trimmedPickIds.push(id);
+        continue;
+      }
       // Respect user-configurable single-turn plot spark cap (default 1, configurable 1/2/3 + optional 1 trace)
       if (pickedPlotCount >= maxPlotPicks) {
         trimmedPickIds.push(id);
@@ -1199,10 +1210,6 @@ export function applySyncResult(
       stageMode = "play_picks";
     }
   }
-
-  // Once a scene shift or replan invalidated the current card box (`staleOnstageDirection === true`),
-  // forbid ungrounded auto-fallback grabbing remaining sparks from the obsolete box while awaiting Brain.
-  const isStaleBoxPendingReplan = Boolean(next.micro.staleOnstageDirection);
 
   // Only fall back from soft replan_now to play_picks when Sync selected a real non-trace plot spark
   // and did not signal a scene shift, stale pending replan, or explicit urgent replan.
@@ -1293,8 +1300,10 @@ export function applySyncResult(
         }
       }
     } else {
-      next.micro.lastPartnerWakeDecision = isUrgentReplan ? "urgent" : "soft";
-      next.micro.lastPartnerWakeReason = wakeReasonText;
+      const prevWakeWasUrgent = state.micro.lastPartnerWakeDecision === "urgent";
+      next.micro.lastPartnerWakeDecision = isUrgentReplan || prevWakeWasUrgent ? "urgent" : "soft";
+      next.micro.lastPartnerWakeReason =
+        wakeReasonText || state.micro.lastPartnerWakeReason || "当前卡片盒已失效，待总编剧换盒";
       next.micro.staleOnstageDirection = true;
       if (sync.scene_shifted === true || isUrgentReplan) {
         next.micro.pendingTopologyChange = true;
@@ -1317,10 +1326,16 @@ export function applySyncResult(
       briefText ||
       ""
     ).slice(0, 80);
-    next.micro.lastPartnerWakeDecision = "no";
-    next.micro.lastPartnerWakeReason = "";
-    next.micro.pendingTopologyChange = false;
-    next.micro.topologyChangeReason = "";
+    if (!isStaleBoxPendingReplan) {
+      next.micro.lastPartnerWakeDecision = "no";
+      next.micro.lastPartnerWakeReason = "";
+      next.micro.pendingTopologyChange = false;
+      next.micro.topologyChangeReason = "";
+    } else if (next.micro.lastPartnerWakeDecision === "no") {
+      next.micro.lastPartnerWakeDecision = "soft";
+      next.micro.lastPartnerWakeReason =
+        next.micro.lastPartnerWakeReason || next.micro.topologyDriftReason || "旧卡盒待总编剧重编";
+    }
     next.micro.nextD0PickIds = [];
     next.micro.nextD0PickId = "";
     next.micro.nextD0Action = "decelerate";
@@ -1345,28 +1360,47 @@ export function applySyncResult(
       }
     } else if (!respectClimaxBlank) {
       // User disabled climax silence yielding AND no plot sparks remain: hand off to Brain replenishment
-      next.micro.lastPartnerWakeDecision = "soft";
+      next.micro.lastPartnerWakeDecision =
+        state.micro.lastPartnerWakeDecision === "urgent" ? "urgent" : "soft";
       next.micro.lastPartnerWakeReason =
-        briefText || "高潮/温存让戏已关闭且盒内无可用切口，唤醒总编剧补卡";
-      next.micro.pendingTopologyChange = false;
-      next.micro.topologyChangeReason = "";
+        briefText ||
+        next.micro.lastPartnerWakeReason ||
+        "高潮/温存让戏已关闭且盒内无可用切口，唤醒总编剧补卡";
+      if (!isStaleBoxPendingReplan) {
+        next.micro.pendingTopologyChange = false;
+        next.micro.topologyChangeReason = "";
+      }
       next.micro.nextD0PickIds = [];
       next.micro.nextD0PickId = "";
       next.micro.nextD0Action = "keep_blank";
     } else {
-      next.micro.lastPartnerWakeDecision = "no";
-      next.micro.lastPartnerWakeReason = "";
-      next.micro.pendingTopologyChange = false;
-      next.micro.topologyChangeReason = "";
+      if (!isStaleBoxPendingReplan) {
+        next.micro.lastPartnerWakeDecision = "no";
+        next.micro.lastPartnerWakeReason = "";
+        next.micro.pendingTopologyChange = false;
+        next.micro.topologyChangeReason = "";
+      } else if (next.micro.lastPartnerWakeDecision === "no") {
+        next.micro.lastPartnerWakeDecision = "soft";
+        next.micro.lastPartnerWakeReason =
+          next.micro.lastPartnerWakeReason || next.micro.topologyDriftReason || "旧卡盒待总编剧重编";
+      }
       next.micro.nextD0PickIds = [];
       next.micro.nextD0PickId = "";
       next.micro.nextD0Action = "keep_blank";
     }
   } else {
-    next.micro.lastPartnerWakeDecision = "no";
-    next.micro.lastPartnerWakeReason = "";
-    next.micro.pendingTopologyChange = false;
-    next.micro.topologyChangeReason = "";
+    if (!isStaleBoxPendingReplan) {
+      next.micro.lastPartnerWakeDecision = "no";
+      next.micro.lastPartnerWakeReason = "";
+      next.micro.pendingTopologyChange = false;
+      next.micro.topologyChangeReason = "";
+    } else if (next.micro.lastPartnerWakeDecision === "no") {
+      // Stale box still awaiting Brain replan (only valid trace sparks can reach this branch):
+      // keep pending replan signals intact so Brain still refreshes the obsolete box.
+      next.micro.lastPartnerWakeDecision = "soft";
+      next.micro.lastPartnerWakeReason =
+        next.micro.lastPartnerWakeReason || next.micro.topologyDriftReason || "旧卡盒待总编剧重编";
+    }
     next.micro.nextD0PickIds = validPickIds.slice(0, maxPlotPicks + 1);
     next.micro.nextD0PickId = next.micro.nextD0PickIds[0] || "";
     next.micro.nextD0Action = "pick";
@@ -1424,23 +1458,27 @@ export function applySyncResult(
   }
 
   // V5.3.3 L0 Sparse A02 Two-Column Adjudication + Onstage Camera Presence Reconciliation
-  let confirmedOnstageA02Ids: string[] = [];
-  let confirmedOffstageA02Ids: string[] = [];
+  let explicitOnstageA02Ids: string[] = [];
+  let explicitOffstageA02Ids: string[] = [];
+  let implicitConfrontationA02Ids: string[] = [];
   if (Array.isArray(sync.a02_updates) && sync.a02_updates.length > 0) {
     const a02Res = applySyncA02Updates(next.macro.hardLedgers, sync.a02_updates, floor);
     next.macro.hardLedgers = a02Res.ledgers;
-    confirmedOnstageA02Ids = a02Res.confirmedOnstageIds;
-    confirmedOffstageA02Ids = a02Res.confirmedOffstageIds;
+    explicitOnstageA02Ids = a02Res.explicitOnstageIds;
+    explicitOffstageA02Ids = a02Res.explicitOffstageIds;
+    implicitConfrontationA02Ids = a02Res.implicitConfrontationIds;
   }
   if (Array.isArray(next.macro.hardLedgers) && next.macro.hardLedgers.length > 0) {
     next.macro.hardLedgers = reconcileA02StagePresence(next.macro.hardLedgers, {
       sceneShifted: sync.scene_shifted === true,
       playerStance: sanitizePlayerStance(sync.player_stance),
       factEpistemic: sanitizeEpistemicType(sync.fact_epistemic, "fact"),
-      confirmedOnstageIds: confirmedOnstageA02Ids,
-      confirmedOffstageIds: confirmedOffstageA02Ids,
+      explicitOnstageIds: explicitOnstageA02Ids,
+      explicitOffstageIds: explicitOffstageA02Ids,
+      implicitConfrontationIds: implicitConfrontationA02Ids,
       factLine: typeof sync.fact_line === "string" ? sync.fact_line : "",
       factInvolved: sanitizeStringList(sync.fact_involved, 6, 32),
+      playerName: options.playerName,
       floorNow: floor,
     });
   }

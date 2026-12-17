@@ -456,6 +456,10 @@ export function compileAdvisoryCompass(
       for (const pid of explicitPickIds) {
         const found = manualCandidates.find((s) => s.id === pid);
         if (!found || selectedCards.includes(found)) continue;
+        if (!isManualPick && state.micro.staleOnstageDirection && found.sourceType !== "trace") {
+          trimmedAutoPickIds.add(pid);
+          continue;
+        }
         if (hasExplicitPlotCap && !isManualPick && found.sourceType !== "trace") {
           if (autoPlotCount >= maxPlotCap) {
             trimmedAutoPickIds.add(pid);

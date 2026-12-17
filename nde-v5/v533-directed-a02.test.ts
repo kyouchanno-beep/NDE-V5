@@ -1000,20 +1000,28 @@ test("P1-2 (Offstage A02 Muting & Re-Encounter Auto-Resume): Scene shift pauses 
   const d0AtHome2 = compileAdvisoryCompass(st);
   assert.ok(!d0AtHome2.d0Text.includes("茶庄掌柜只肯隔着柜台验货"), "muted ledger must remain quiet while player stays away");
 
-  // Floor 14: Player walks back into tea shop (even with scene_shifted: true!) and meets 茶庄掌柜
+  // Floor 14: Player walks back into tea shop and Sync confirms onstage_present=true
   st = applySyncResult(
     st,
     makeBaseSync({
       scene_shifted: true,
       fact_line: "玩家带着银杯重返茶庄，茶庄掌柜正站在柜台后拭茶盏。",
       fact_involved: ["茶庄掌柜"],
+      a02_updates: [
+        {
+          id: "HL_TEASHOP",
+          outcome: "unchanged",
+          onstage_present: true,
+          backstage_verdict: "玩家重返茶庄与掌柜再次面对面照面，旧博弈恢复台前约束",
+        },
+      ],
     }),
     14,
     0,
     4
   ).state;
 
-  assert.equal(st.macro.hardLedgers?.[0].onstageMuted, false, "re-encountering party must automatically unmute ledger");
+  assert.equal(st.macro.hardLedgers?.[0].onstageMuted, false, "confirmed re-encounter must automatically unmute ledger");
   const d0BackAtShop = compileAdvisoryCompass(st);
   assert.ok(d0BackAtShop.d0Text.includes("茶庄掌柜只肯隔着柜台验货"), "boundary must cleanly resume upon re-encounter");
 });
@@ -1432,7 +1440,7 @@ test("P1-5 (A02 Presence Discipline): Offstage recall, speculation, future plan,
   assert.ok(d0HomeAfterBrain.includes("妹妹拿出旧账本"), "new home spark renders cleanly");
   assert.ok(!d0HomeAfterBrain.includes("掌柜只肯隔着柜台验货"), "offstage tea-shop boundary MUST stay hidden after Brain refresh");
 
-  // 7a) Confirmed re-encounter via scene transition back to tea shop (objective fact)
+  // 7a) Confirmed re-encounter via scene transition back to tea shop (Sync confirms onstage_present=true)
   st = applySyncResult(
     st,
     makeBaseSync({
@@ -1441,6 +1449,14 @@ test("P1-5 (A02 Presence Discipline): Offstage recall, speculation, future plan,
       fact_epistemic: "fact",
       fact_line: "次日清晨，玩家带着银杯重返茶庄，与掌柜隔着柜台碰面。",
       fact_involved: ["掌柜"],
+      a02_updates: [
+        {
+          id: "HL_SHOP",
+          outcome: "unchanged",
+          onstage_present: true,
+          backstage_verdict: "玩家次日重返茶庄与掌柜当面照面，旧博弈恢复当前约束",
+        },
+      ],
     }),
     18,
     0,
@@ -1616,5 +1632,343 @@ test("P1-6 (Stale Pre-Drift Box Guard): Empty Sync picks after scene shift NEVER
   assert.ok(d0Fresh.includes("妹妹拿出旧账本"));
   assert.ok(!d0Fresh.includes("店伙计捧来木匣"));
 });
+
+test("P1-7 (End-of-Turn Presence, Remote Channels, Same-Turn Negotiate-Then-Leave, Player Real Name & Casual Scene-Shift Mention)", () => {
+  let st = initState();
+  st.macro.hardLedgers = mergeBrainHardLedgers(
+    [],
+    [
+      {
+        id: "HL_CALL",
+        op: "upsert",
+        title: "茶庄验货博弈",
+        parties: ["茶庄掌柜", "林晚"],
+        red_lines: ["绝不松口真账本去向"],
+        chips_and_leverage: ["旧银票残页"],
+        onstage_boundary: "茶庄掌柜话里留三分余地，绝不先交实底。",
+      },
+    ],
+    10
+  );
+
+  // 1) Same-turn negotiate (blocked) then withdraw -> MUST mute even if Sync omits onstage_present
+  st = applySyncResult(
+    st,
+    makeBaseSync({
+      scene_shifted: false,
+      player_stance: "withdrawing",
+      fact_line: "林晚向茶庄掌柜追问旧账受阻，转身告辞离去。",
+      fact_involved: ["林晚", "茶庄掌柜"],
+      a02_updates: [
+        {
+          id: "HL_CALL",
+          outcome: "blocked",
+          backstage_verdict: "掌柜拒不松口，林晚当场抽身离去",
+        },
+      ],
+    }),
+    11,
+    0,
+    4,
+    { playerName: "林晚" }
+  ).state;
+  assert.equal(st.macro.hardLedgers?.[0].onstageMuted, true, "same-turn blocked + withdrawing MUST mute");
+  assert.ok(!compileAdvisoryCompass(st).d0Text.includes("茶庄掌柜话里留三分余地"));
+
+  // 2) Casual mention during scene shift (market stroll) + player real name hit -> MUST NOT unmute!
+  st = applySyncResult(
+    st,
+    makeBaseSync({
+      scene_shifted: true,
+      player_stance: "investing",
+      fact_epistemic: "fact",
+      fact_line: "林晚陪妹妹来到长街集市，路上顺口聊起茶庄掌柜昨天的反常。",
+      fact_involved: ["林晚", "妹妹", "茶庄掌柜"],
+    }),
+    12,
+    0,
+    4,
+    { playerName: "林晚" }
+  ).state;
+  assert.equal(
+    st.macro.hardLedgers?.[0].onstageMuted,
+    true,
+    "casual mention of old NPC during scene shift + player real name MUST NOT unmute"
+  );
+
+  // 3) Non-face-to-face live interaction (phone call / 传音玉简) still active at end of turn -> unmutes via onstage_present=true!
+  st = applySyncResult(
+    st,
+    makeBaseSync({
+      scene_shifted: false,
+      player_stance: "investing",
+      fact_epistemic: "fact",
+      fact_line: "林晚袖中传音玉简亮起，茶庄掌柜隔空传音试探银杯下落。",
+      fact_involved: ["林晚", "茶庄掌柜"],
+      a02_updates: [
+        {
+          id: "HL_CALL",
+          outcome: "unchanged",
+          onstage_present: true,
+          backstage_verdict: "传音玉简实时接通，收笔时仍在隔空博弈中",
+        },
+      ],
+    }),
+    13,
+    0,
+    4,
+    { playerName: "林晚" }
+  ).state;
+  assert.equal(
+    st.macro.hardLedgers?.[0].onstageMuted,
+    false,
+    "remote live interaction (phone/传音) with onstage_present=true MUST resume @D0 boundary"
+  );
+  assert.ok(compileAdvisoryCompass(st).d0Text.includes("茶庄掌柜话里留三分余地"));
+
+  // 4) Same-turn negotiate (blocked) then shift scene away WITHOUT withdrawing -> MUST mute (not kept by blocked!)
+  st = applySyncResult(
+    st,
+    makeBaseSync({
+      scene_shifted: true,
+      player_stance: "observing",
+      fact_line: "传音中茶庄掌柜拒绝交出底册，林晚收起玉简转去城南药铺。",
+      fact_involved: ["林晚", "茶庄掌柜"],
+      a02_updates: [
+        {
+          id: "HL_CALL",
+          outcome: "blocked",
+          backstage_verdict: "隔空交涉受阻后结束传音并转场",
+        },
+      ],
+    }),
+    14,
+    0,
+    4,
+    { playerName: "林晚" }
+  ).state;
+  assert.equal(
+    st.macro.hardLedgers?.[0].onstageMuted,
+    true,
+    "same-turn blocked + scene_shifted without explicit onstage_present=true MUST mute"
+  );
+
+  // 5) Offstage ledger + same-turn blocked with explicit onstage_present=false -> MUST stay muted!
+  st = applySyncResult(
+    st,
+    makeBaseSync({
+      scene_shifted: false,
+      player_stance: "investing",
+      fact_line: "林晚拨通电话试探一句遭到敷衍，随手挂断继续和妹妹吃饭。",
+      fact_involved: ["林晚", "茶庄掌柜", "妹妹"],
+      a02_updates: [
+        {
+          id: "HL_CALL",
+          outcome: "blocked",
+          onstage_present: false,
+          backstage_verdict: "电话试探受阻后已挂断，收笔时不再约束当前场面",
+        },
+      ],
+    }),
+    15,
+    0,
+    4,
+    { playerName: "林晚" }
+  ).state;
+  assert.equal(
+    st.macro.hardLedgers?.[0].onstageMuted,
+    true,
+    "same-turn blocked + hang-up (onstage_present=false) MUST NOT restore old boundary"
+  );
+
+  // 6) Player real name exclusion on onstage uninvolved turn:
+  //    Bring back onstage via onstage_present=true, then set player_stance="uninvolved" with ONLY player's real name in fact_involved
+  st = applySyncResult(
+    st,
+    makeBaseSync({
+      scene_shifted: false,
+      a02_updates: [{ id: "HL_CALL", outcome: "unchanged", onstage_present: true, backstage_verdict: "重新接通" }],
+    }),
+    16,
+    0,
+    4,
+    { playerName: "林晚" }
+  ).state;
+  assert.equal(st.macro.hardLedgers?.[0].onstageMuted, false);
+
+  st = applySyncResult(
+    st,
+    makeBaseSync({
+      scene_shifted: false,
+      player_stance: "uninvolved",
+      fact_line: "林晚在一旁安静喝茶，未再理会茶庄风波。",
+      fact_involved: ["林晚", "妹妹"],
+    }),
+    17,
+    0,
+    4,
+    { playerName: "林晚" }
+  ).state;
+  assert.equal(
+    st.macro.hardLedgers?.[0].onstageMuted,
+    true,
+    "player real name matching ledger.parties must NOT count as NPC presence on uninvolved turn"
+  );
+});
+
+test("P1-8 (Stale Box Rejects Sync Active Plot Pick, Preserves Pending Replan / Valid Traces / Manual Picks & Brain Stage Contract)", () => {
+  let st = initState();
+  st = mergeBrainPayload(
+    st,
+    {
+      director_pitch: "茶庄试探与验货。",
+      onstage_direction: "茶庄大堂围绕木匣试探。",
+      sparks: [
+        { id: "SP_SHOP_1", onstage_spark: "店伙计捧来木匣。", trigger_hint: "茶庄大堂" },
+        { id: "SP_SHOP_2", onstage_spark: "柜台后算盘轻响。", trigger_hint: "茶庄对峙" },
+        {
+          id: "TR_SILVER_MARK",
+          sourceType: "trace",
+          onstage_spark: "银杯底座的冷月纹在灯光下若隐若现。",
+          trigger_hint: "任何灯光细看旧物时",
+        },
+      ],
+    },
+    10,
+    false
+  ).state;
+
+  // Floor 11: Scene shifts home -> urgent replan requested, staleOnstageDirection & pendingTopologyChange armed
+  st = applySyncResult(
+    st,
+    makeBaseSync({
+      scene_shifted: true,
+      next_stage_mode: "replan_urgent",
+      d0_pick_ids: [],
+      fact_line: "玩家彻底离开茶庄回到家中。",
+      brief_for_brain: "玩家已回家，旧茶庄卡盒失效需紧急重编",
+    }),
+    11,
+    0,
+    4
+  ).state;
+  assert.equal(st.micro.staleOnstageDirection, true);
+  assert.equal(st.micro.pendingTopologyChange, true);
+  assert.equal(st.micro.lastPartnerWakeDecision, "urgent");
+
+  // Floor 12 (Brain not yet refreshed): Sync actively tries to pick obsolete plot ID "SP_SHOP_1"!
+  // MUST reject SP_SHOP_1, keep @D0 blank, AND preserve staleOnstageDirection / pendingTopologyChange / urgent wake!
+  st = applySyncResult(
+    st,
+    makeBaseSync({
+      scene_shifted: false,
+      next_stage_mode: "play_picks",
+      d0_pick_ids: ["SP_SHOP_1"],
+      fact_line: "兄妹俩在家中灯下吃晚饭。",
+    }),
+    12,
+    0,
+    4
+  ).state;
+  assert.equal(st.micro.staleOnstageDirection, true, "staleOnstageDirection must stay true until Brain refreshes");
+  assert.equal(st.micro.pendingTopologyChange, true, "pendingTopologyChange must NOT be cleared by stale Sync pick");
+  assert.equal(st.micro.lastPartnerWakeDecision, "urgent", "urgent wake decision must NOT be downgraded or cleared");
+  assert.equal(st.micro.nextD0Action, "keep_blank");
+  assert.deepEqual(st.micro.nextD0PickIds, []);
+  assert.ok(!compileAdvisoryCompass(st).d0Text.includes("店伙计捧来木匣"));
+
+  // Floor 13 (still stale): Sync picks BOTH obsolete plot SP_SHOP_1 AND valid portable trace TR_SILVER_MARK!
+  // MUST drop SP_SHOP_1, ALLOW valid trace TR_SILVER_MARK onto @D0, AND STILL preserve pending replan flags!
+  st = applySyncResult(
+    st,
+    makeBaseSync({
+      scene_shifted: false,
+      next_stage_mode: "play_picks",
+      d0_pick_ids: ["SP_SHOP_1", "TR_SILVER_MARK"],
+      fact_line: "饭后妹妹把银杯擦拭干净放到桌灯下。",
+    }),
+    13,
+    0,
+    4
+  ).state;
+  assert.equal(st.micro.staleOnstageDirection, true);
+  assert.equal(st.micro.pendingTopologyChange, true, "valid trace pick must NOT clear pendingTopologyChange");
+  assert.equal(st.micro.lastPartnerWakeDecision, "urgent", "valid trace pick must NOT clear pending Brain wake");
+  assert.deepEqual(st.micro.nextD0PickIds, ["TR_SILVER_MARK"]);
+  const d0WithTrace = compileAdvisoryCompass(st).d0Text;
+  assert.ok(d0WithTrace.includes("银杯底座的冷月纹"), "valid portable trace spark must still stage cleanly");
+  assert.ok(!d0WithTrace.includes("店伙计捧来木匣"), "obsolete plot spark must remain blocked");
+
+  // Defense-in-depth: even if non-manual stale state had SP_SHOP_1 in nextD0PickIds, firewall drops it
+  const leakedAutoPickState: NdeV5State = {
+    ...st,
+    micro: {
+      ...st.micro,
+      nextD0Action: "pick",
+      nextD0PickIds: ["SP_SHOP_1"],
+      nextD0PickId: "SP_SHOP_1",
+      nextD0Reason: "",
+    },
+  };
+  assert.ok(
+    !compileAdvisoryCompass(leakedAutoPickState).d0Text.includes("店伙计捧来木匣"),
+    "@D0 firewall must reject non-manual stale plot spark"
+  );
+
+  // Player manual pick MUST still be respected even while staleOnstageDirection=true!
+  const manualPickState: NdeV5State = {
+    ...st,
+    micro: {
+      ...st.micro,
+      nextD0Action: "pick",
+      nextD0PickIds: ["SP_SHOP_1"],
+      nextD0PickId: "SP_SHOP_1",
+      nextD0Reason: "玩家手动下轮预推",
+    },
+  };
+  assert.ok(
+    compileAdvisoryCompass(manualPickState).d0Text.includes("店伙计捧来木匣"),
+    "player manual pick from panel MUST still be honored"
+  );
+
+  // Brain prompt output contract & parser round-trip for `台前状态：暂隐` / `台前状态：在场`
+  const brainTickPrompt = buildBrainTickPrompt(makeCtx({ totalFloors: 13 }), st, "换盒");
+  assert.ok(
+    brainTickPrompt.systemPrompt.includes("台前状态：在场/暂隐"),
+    "Brain system prompt must declare the optional 台前状态：在场/暂隐 output contract"
+  );
+  const parsedMutedLedger = parseBrainProseOutput(
+    [
+      "===【后台底牌与后手】===",
+      "[沿用]",
+      "- [硬底账] HL_BG｜茶庄旧账｜关联方：茶庄掌柜、林晚｜诉求：保住密账｜底线：不离柜台｜筹码：半页银票｜台前边界：茶庄掌柜只肯隔着柜台验货。｜台前状态：暂隐",
+      "===【当期台前风向与引子】===",
+      "场域气压：家中灯下平静温和。",
+      "关系与分寸：妹妹放松下来。",
+      "1. 妹妹拿出旧账本。｜适用时机：饭后闲谈｜角色当下态度：妹妹神情柔和",
+    ].join("\n")
+  );
+  assert.equal(parsedMutedLedger?.hard_ledger_updates?.[0].onstage_present, false);
+  const stAfterBrainMuted = mergeBrainPayload(st, parsedMutedLedger!, 14, false).state;
+  assert.equal(stAfterBrainMuted.macro.hardLedgers?.[0].onstageMuted, true);
+  assert.ok(!compileAdvisoryCompass(stAfterBrainMuted).d0Text.includes("茶庄掌柜只肯隔着柜台验货"));
+
+  const parsedOnstageLedger = parseBrainProseOutput(
+    [
+      "===【后台底牌与后手】===",
+      "[沿用]",
+      "- [硬底账] HL_BG｜茶庄旧账｜台前状态：在场",
+      "===【当期台前风向与引子】===",
+      "场域气压：茶庄重新剑拔弩张。",
+      "关系与分寸：掌柜重新戒备。",
+      "1. 柜台后传来算盘声。｜适用时机：进门照面｜角色当下态度：掌柜目光审视",
+    ].join("\n")
+  );
+  assert.equal(parsedOnstageLedger?.hard_ledger_updates?.[0].onstage_present, true);
+  const stAfterBrainOnstage = mergeBrainPayload(stAfterBrainMuted, parsedOnstageLedger!, 15, false).state;
+  assert.equal(stAfterBrainOnstage.macro.hardLedgers?.[0].onstageMuted, false);
+  assert.ok(compileAdvisoryCompass(stAfterBrainOnstage).d0Text.includes("茶庄掌柜只肯隔着柜台验货"));
+});
+
 
 
