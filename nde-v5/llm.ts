@@ -4003,9 +4003,22 @@ export function validateAndSanitizeSyncResult(
       : null;
   const hasEffectiveIdIn = (arr?: string[]): boolean =>
     Boolean(arr && arr.some((id) => !knownSparkIdSet || knownSparkIdSet.has(id)));
+  // V5.3.3+ P1: Soft-sanitize optional `in_progress_spark_ids` so missing or malformed values preserve unknown state
+  // without failing the entire Sync turn.
+  const sanitizedInProgressIds: string[] | undefined = Array.isArray(obj.in_progress_spark_ids)
+    ? Array.from(
+        new Set(
+          obj.in_progress_spark_ids
+            .filter((x): x is string => typeof x === "string" && x.trim().length > 0)
+            .map((x) => x.trim())
+        )
+      )
+    : undefined;
+
   const hasEffectiveActionId =
     hasEffectiveIdIn(sanitizedArrays.consumed_spark_ids) ||
     hasEffectiveIdIn(sanitizedArrays.consumed_ids) ||
+    hasEffectiveIdIn(sanitizedInProgressIds) ||
     hasEffectiveIdIn(sanitizedArrays.expired_spark_ids) ||
     hasEffectiveIdIn(sanitizedArrays.expired_ids) ||
     hasEffectiveIdIn(sanitizedArrays.d0_pick_ids) ||
@@ -4100,6 +4113,7 @@ export function validateAndSanitizeSyncResult(
     ...(obj as unknown as SyncCheckResult),
     consumed_spark_ids: sanitizedArrays.consumed_spark_ids ?? sanitizedArrays.consumed_ids ?? [],
     ...(sanitizedArrays.consumed_ids ? { consumed_ids: sanitizedArrays.consumed_ids } : {}),
+    ...(sanitizedInProgressIds !== undefined ? { in_progress_spark_ids: sanitizedInProgressIds } : {}),
     ...(sanitizedArrays.expired_spark_ids ? { expired_spark_ids: sanitizedArrays.expired_spark_ids } : {}),
     ...(sanitizedArrays.expired_ids ? { expired_ids: sanitizedArrays.expired_ids } : {}),
     ...(sanitizedArrays.leaked_spark_ids ? { leaked_spark_ids: sanitizedArrays.leaked_spark_ids } : {}),
@@ -4112,6 +4126,9 @@ export function validateAndSanitizeSyncResult(
     fact_line: typeof obj.fact_line === "string" ? obj.fact_line : "",
     intensity: normalizedIntensity,
   };
+  if (sanitizedInProgressIds === undefined) {
+    delete sanitized.in_progress_spark_ids;
+  }
   if (sanitizedClockTicks.length === 0) {
     delete sanitized.clock_ticks;
   }

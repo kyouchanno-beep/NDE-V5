@@ -28,6 +28,13 @@ import {
   L2_PROPAGATION_CASES,
 } from "../../eval/datasets/l1-brain-snapshots";
 import { HOLDOUT_BRAIN_CASES, HOLDOUT_SYNC_CASES } from "../../eval/datasets/holdout";
+import {
+  computePreP1VsCurrentDiff,
+  FN_FUNNEL_SCENARIOS,
+  type FnScenarioSpec,
+  type FnTurnSettlementStep,
+  type PreVsCurrentDiffRow,
+} from "../../eval/datasets/fn-funnel-scenarios";
 import type {
   BrainCotVariantId,
   EvalSnapshot,
@@ -253,6 +260,48 @@ export function runBrowserL0Checks(): BrowserL0Record[] {
     severity: check.severity,
     outcome: check.run(),
   }));
+}
+
+export interface BrowserFnScenarioView {
+  spec: FnScenarioSpec;
+  replay: {
+    passed: boolean;
+    summary: string;
+    turns: FnTurnSettlementStep[];
+  };
+  livePrompt: {
+    role: "sync" | "brain" | "prose";
+    systemPrompt: string;
+    userPrompt: string;
+    expectedHint: string;
+  };
+}
+
+export interface BrowserPreVsCurrentDiff {
+  baselineVersion: string;
+  capturedAt: string;
+  rows: PreVsCurrentDiffRow[];
+  loadTierDiffs: Array<{
+    id: string;
+    tierLabel: string;
+    beforeSysChars: number;
+    afterSysChars: number;
+    deltaSysChars: number;
+    beforeFields: number;
+    afterFields: number;
+  }>;
+}
+
+export function runBrowserFnScenarios(): BrowserFnScenarioView[] {
+  return FN_FUNNEL_SCENARIOS.map((spec) => ({
+    spec,
+    replay: spec.runContinuousReplay(),
+    livePrompt: spec.buildLivePrompt(),
+  }));
+}
+
+export function getBrowserPreVsCurrentDiff(): BrowserPreVsCurrentDiff {
+  return computePreP1VsCurrentDiff();
 }
 
 export function buildBrowserSyncCases(includeHoldout: boolean): BrowserSyncCaseView[] {
@@ -1044,6 +1093,12 @@ export function exportBrowserMarkdownReport(params: {
     ...params.l2Audits.map(
       (x) =>
         `- **${x.record.caseId}** (${x.record.passed ? "PASS" : "FAIL"}): ${x.record.title} — stageMode=${x.stageMode}`
+    ),
+    "",
+    "## FN-01~FN-15 大小漏斗与披萨模型连续状态结算",
+    ...runBrowserFnScenarios().map(
+      (x) =>
+        `- **${x.spec.id}** (${x.replay.passed ? "离线结算 PASS" : "FAIL"} · 文学效果：待真模型实测): ${x.spec.title} — ${x.replay.summary}`
     ),
   ];
 

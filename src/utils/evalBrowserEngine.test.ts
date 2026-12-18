@@ -15,14 +15,16 @@ import {
 } from "./evalBrowserEngine";
 
 describe("evalBrowserEngine — browser-pure eval workbench logic", () => {
-  it("runs all L0 checks with 7/7 hard invariants passing and L0-01B diagnostic gap surfaced", () => {
+  it("runs all L0 checks with 12/12 hard invariants passing (including fixed L0-01B and L0-08~11)", () => {
     const l0 = runBrowserL0Checks();
-    assert.equal(l0.length, 9);
+    assert.equal(l0.length, 13);
     const invariants = l0.filter((x) => x.severity === "invariant");
-    assert.equal(invariants.length, 7);
+    assert.equal(invariants.length, 12);
     assert.ok(invariants.every((x) => x.outcome.passed));
-    const tailGap = l0.find((x) => x.id === "L0-01B");
-    assert.ok(tailGap && tailGap.outcome.passed === false);
+    const fixedTail = l0.find((x) => x.id === "L0-01B");
+    assert.ok(fixedTail && fixedTail.severity === "invariant" && fixedTail.outcome.passed === true);
+    const remainingGap = l0.find((x) => x.id === "L0-02B");
+    assert.ok(remainingGap && remainingGap.severity === "diagnostic_gap" && remainingGap.outcome.passed === false);
   });
 
   it("builds Sync counterfactual cases and separates Format Validity from Semantic Accuracy in manual grader", () => {
@@ -117,7 +119,7 @@ describe("evalBrowserEngine — browser-pure eval workbench logic", () => {
       manualSyncGrades: {},
       includeHoldout: false,
     });
-    assert.ok(md.includes("7/7 PASS"));
+    assert.ok(md.includes("12/12 PASS"));
     assert.ok(md.includes("LOAD-A"));
   });
 });

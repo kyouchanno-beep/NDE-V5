@@ -423,6 +423,12 @@ export interface SparkItem {
   shownCount: number;
   /** Last assistant floor where this card was injected into @D0 (used for 1-turn trace restage cooldown). */
   lastShownFloor?: number;
+  /** V5.3.3+ P1: true when Sync confirms prose has opened/initiated this regular spark mid-interaction (not yet settled). */
+  inProgress?: boolean;
+  /** Floor where this spark was last marked in-progress by Sync. */
+  inProgressFloor?: number;
+  /** Latest public progress summary captured when this spark was marked in-progress (safe for @D0 continuation). */
+  inProgressSummary?: string;
   status: "available" | "consumed" | "cold" | "expired";
   createdFloor: number;
 }
@@ -957,6 +963,8 @@ export interface SyncCheckResult {
   consumed_spark_ids: string[];
   /** Optional short alias tolerated from weaker Sync models. */
   consumed_ids?: string[];
+  /** V5.3.3+ P1 conditional sparse field: regular sparks opened in prose and currently mid-interaction (not yet settled). */
+  in_progress_spark_ids?: string[];
   /** Sparks whose time/location/premise window has clearly passed (retires even unshown reserves). */
   expired_spark_ids?: string[];
   /** Optional short alias tolerated from weaker Sync models. */

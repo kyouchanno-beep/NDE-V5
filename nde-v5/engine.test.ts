@@ -10628,8 +10628,9 @@ test("V5.2.2 Step-1 Foundation: shared Brain SSOT + Init reject routing, unadopt
     stUnadopted,
     "定期巡检"
   );
-  assert.ok(tickPrompt.userPrompt.includes("⑥ 多次登台未落笔切口"), "Tick handoff bundle must report repeatedly unadopted sparks");
-  assert.ok(tickPrompt.userPrompt.includes("门外递来一封加急密报") && tickPrompt.userPrompt.includes("已登台 3 轮未落笔"));
+  assert.ok(tickPrompt.userPrompt.includes("⑥ 上盒切口状态与未落地候场简目"), "Tick handoff bundle must report repeatedly shown unsettled sparks");
+  assert.ok(tickPrompt.userPrompt.includes("门外递来一封加急密报") && tickPrompt.userPrompt.includes("曾获 3 轮台前注入机会尚未核销"));
+  assert.ok(!tickPrompt.userPrompt.includes("未落笔"), "Must never falsely label unconsumed sparks as 未落笔");
 
   // 5) V5.2.3 production Brain prompt invariants + Prefix-Cache ordering + @D0 live intimacy circuit breaker
   const v523Ctx = harvestContext({

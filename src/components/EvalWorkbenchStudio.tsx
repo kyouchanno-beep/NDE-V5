@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from "react";
+import React, { useEffect, useMemo, useState } from "react";
 import { Check, Download } from "lucide-react";
 import type { PromptStudioTheme } from "./PromptPreviewStudio";
 import {
@@ -6,17 +6,24 @@ import {
   buildBrowserLoadCases,
   buildBrowserSyncCases,
   exportBrowserMarkdownReport,
+  getBrowserPreVsCurrentDiff,
+  runBrowserFnScenarios,
   runBrowserL0Checks,
   runBrowserL2Audits,
   type BrowserL0Record,
   type ManualSyncGradeResult,
 } from "../utils/evalBrowserEngine";
+import {
+  fetchEvalServerStatus,
+  type EvalServerStatus,
+} from "../utils/evalServerClient";
 import { EvalL0Panel } from "./eval/EvalL0Panel";
 import { EvalSyncAndLoadPanel } from "./eval/EvalSyncAndLoadPanel";
 import { EvalBrainAndL2Panel } from "./eval/EvalBrainAndL2Panel";
 import { EvalCliHelperPanel } from "./eval/EvalCliHelperPanel";
+import { EvalPizzaFunnelPanel } from "./eval/EvalPizzaFunnelPanel";
 
-type EvalTabId = "l0" | "l1-sync" | "l1-load" | "l1-brain" | "l2" | "cli";
+type EvalTabId = "l0" | "fn-pizza" | "l1-sync" | "l1-load" | "l1-brain" | "l2" | "cli";
 
 interface EvalWorkbenchStudioProps {
   theme: PromptStudioTheme;
@@ -24,6 +31,7 @@ interface EvalWorkbenchStudioProps {
 
 const EVAL_TABS: Array<{ id: EvalTabId; label: string }> = [
   { id: "l0", label: "L0 工程回放" },
+  { id: "fn-pizza", label: "漏斗与披萨 (FN-01~15)" },
   { id: "l1-sync", label: "L1-Sync 语义" },
   { id: "l1-load", label: "L1-Load 负载" },
   { id: "l1-brain", label: "L1-Brain 方案与盲评" },
@@ -42,7 +50,18 @@ export function EvalWorkbenchStudio({ theme: t }: EvalWorkbenchStudioProps) {
     Record<string, ManualSyncGradeResult>
   >({});
   const [exportedFlag, setExportedFlag] = useState(false);
+  const [serverStatus, setServerStatus] = useState<EvalServerStatus | null>(null);
 
+  const refreshServerStatus = () => {
+    void fetchEvalServerStatus().then(setServerStatus);
+  };
+
+  useEffect(() => {
+    refreshServerStatus();
+  }, []);
+
+  const fnScenarios = useMemo(() => runBrowserFnScenarios(), []);
+  const preVsCurrentDiff = useMemo(() => getBrowserPreVsCurrentDiff(), []);
   const syncCases = useMemo(
     () => buildBrowserSyncCases(includeHoldout),
     [includeHoldout]
@@ -59,6 +78,7 @@ export function EvalWorkbenchStudio({ theme: t }: EvalWorkbenchStudioProps) {
   const l0Gaps = l0Records.filter(
     (x) => x.severity === "diagnostic_gap" && !x.outcome.passed
   ).length;
+  const fnPass = fnScenarios.filter((x) => x.replay.passed).length;
   const l2Pass = l2Audits.filter((x) => x.record.passed).length;
 
   const gradedValues = Object.values(manualSyncGrades);
@@ -122,6 +142,15 @@ export function EvalWorkbenchStudio({ theme: t }: EvalWorkbenchStudioProps) {
           </span>
           <span style={{ color: t.inkSecondary }}>
             诊断缺口 <strong style={{ color: t.accent }}>{l0Gaps}</strong>
+          </span>
+          <span aria-hidden="true" style={{ color: t.inkMuted }}>
+            ·
+          </span>
+          <span style={{ color: t.inkSecondary }}>
+            FN 连续结算{" "}
+            <strong style={{ color: fnPass === fnScenarios.length ? t.success : t.danger }}>
+              {fnPass}/{fnScenarios.length}
+            </strong>
           </span>
           <span aria-hidden="true" style={{ color: t.inkMuted }}>
             ·
@@ -206,6 +235,15 @@ export function EvalWorkbenchStudio({ theme: t }: EvalWorkbenchStudioProps) {
             records={l0Records}
             lastRunLabel={l0RunTime}
             onRerun={handleRerunL0}
+          />
+        )}
+        {activeTab === "fn-pizza" && (
+          <EvalPizzaFunnelPanel
+            theme={t}
+            scenarios={fnScenarios}
+            diff={preVsCurrentDiff}
+            serverStatus={serverStatus}
+            onRefreshServerStatus={refreshServerStatus}
           />
         )}
         {activeTab === "l1-sync" && (

@@ -903,14 +903,26 @@ export function applySyncResult(
   const echoedSet = new Set(toSafeStringArray(sync.echoed_seed_ids));
   const anchoredSet = new Set(toSafeStringArray(sync.anchored_seed_ids));
 
+  // Capture which sparks were ALREADY prerequisite-eligible before this turn's consumption
+  // so TS never blindly auto-picks a newly unlocked dependent spark (e.g. L2) that Sync never saw or reviewed.
+  const preTurnEligibleSparkIds = new Set(
+    filterEligibleSparksByPrerequisites(state.macro.sparks).map((s) => s.id)
+  );
+  const inProgressSet = new Set(toSafeStringArray(sync.in_progress_spark_ids));
+  const safeSyncFactForProgress =
+    typeof sync.fact_line === "string" ? sync.fact_line.trim().slice(0, 140) : "";
+
   const retiredColdIds: string[] = [];
 
-  // 1. Unified card-box reconciliation: consumed (archiving trace cards into plantedTraces) or expired
+  // 1. Unified card-box reconciliation: consumed (archiving trace cards into plantedTraces), expired, or in-progress
   for (const sp of next.macro.sparks) {
     sp.engagement = "neutral";
     sp.engagedTurns = 0;
     if (consumedSet.has(sp.id) && sp.status === "available") {
       sp.status = "consumed";
+      delete sp.inProgress;
+      delete sp.inProgressFloor;
+      delete sp.inProgressSummary;
       if (sp.sourceType === "trace") {
         if (!Array.isArray(next.macro.plantedTraces)) next.macro.plantedTraces = [];
         const alreadyLogged = next.macro.plantedTraces.some((p) => p.id === sp.id && p.floor === floor);
@@ -942,8 +954,18 @@ export function applySyncResult(
     if (expiredSet.has(sp.id) && sp.status === "available") {
       sp.status = "expired";
       sp.engagement = "cold";
+      delete sp.inProgress;
+      delete sp.inProgressFloor;
+      delete sp.inProgressSummary;
       retiredColdIds.push(sp.id);
       continue;
+    }
+    if (inProgressSet.has(sp.id) && sp.status === "available" && sp.sourceType !== "trace") {
+      sp.inProgress = true;
+      sp.inProgressFloor = floor;
+      if (safeSyncFactForProgress) {
+        sp.inProgressSummary = safeSyncFactForProgress;
+      }
     }
     if (leakedSet.has(sp.id)) {
       sp.blockedLeak = true;
@@ -1180,6 +1202,11 @@ export function applySyncResult(
         (SPARK_URGENCY_WEIGHT[b.urgency] || 2) - (SPARK_URGENCY_WEIGHT[a.urgency] || 2) ||
         (a.shownCount || 0) - (b.shownCount || 0)
     );
+  // V5.3.3+ P1 Branch-B Guard: TS auto-fallback may ONLY pick plot sparks that were already prerequisite-met
+  // BEFORE this turn's consumption (preventing blind auto-injection of a newly unlocked L2/L3 card Sync never reviewed).
+  const autoFallbackPlotSparks = remainingPlotSparks.filter((sp) =>
+    preTurnEligibleSparkIds.has(sp.id)
+  );
   const pressureMode: D0PressureMode = options.d0PressureMode || "auto";
   const respectClimaxBlank = options.d0RespectClimaxBlank !== false;
   const rawPressure = typeof sync.d0_pressure === "string" ? sync.d0_pressure.trim() : "";
@@ -1229,16 +1256,16 @@ export function applySyncResult(
 
   // When play_picks yields zero valid IDs (e.g. only a cooled-down trace or stale ID was chosen),
   // directly pick 1 eligible plot spark into `pick` mode ONLY when the current box is still fresh
-  // (never auto-grab an old card from a stale pre-drift box awaiting Brain replan).
+  // AND the spark was already reviewed by Sync this turn (never blindly auto-grab newly unlocked L2/L3 cards).
   if (stageMode === "play_picks" && validPickIds.length === 0) {
     if (level === "peak" && respectClimaxBlank) {
       stageMode = "climax_blank";
     } else if (
-      remainingPlotSparks.length > 0 &&
+      autoFallbackPlotSparks.length > 0 &&
       !isStaleBoxPendingReplan &&
       (suppressedTraceOnlyPick || !sync.scene_shifted)
     ) {
-      validPickIds.push(remainingPlotSparks[0].id);
+      validPickIds.push(autoFallbackPlotSparks[0].id);
     } else {
       stageMode = "replan_now";
     }
@@ -1269,7 +1296,7 @@ export function applySyncResult(
       !sync.scene_shifted &&
       !isStaleBoxPendingReplan &&
       next.micro.turnsSinceBrain < effectiveCooldown &&
-      remainingPlotSparks.length > 0;
+      autoFallbackPlotSparks.length > 0;
 
     if (softHeldByCooldown) {
       if (level === "peak" && respectClimaxBlank) {
@@ -1283,13 +1310,13 @@ export function applySyncResult(
         next.micro.nextD0Action = "keep_blank";
       } else {
         // Soft replan inside cooldown with ammo remaining: record "soft" (deferred until cooldown elapses
-        // or ammo empties) and stage 1 remaining plot spark so the next turn never goes blank prematurely.
+        // or ammo empties) and stage 1 already-reviewed remaining plot spark so the next turn never goes blank prematurely.
         next.micro.lastPartnerWakeDecision = "soft";
         next.micro.lastPartnerWakeReason = wakeReasonText;
         next.micro.pendingTopologyChange = false;
         next.micro.topologyChangeReason = "";
-        next.micro.nextD0PickIds = [remainingPlotSparks[0].id];
-        next.micro.nextD0PickId = remainingPlotSparks[0].id;
+        next.micro.nextD0PickIds = [autoFallbackPlotSparks[0].id];
+        next.micro.nextD0PickId = autoFallbackPlotSparks[0].id;
         next.micro.nextD0Action = "pick";
         if (level === "peak" && pressureMode === "auto") {
           next.micro.lastD0Pressure = "subtle";
@@ -1428,6 +1455,7 @@ export function applySyncResult(
     funnel: next.macro.funnel,
     sparks: next.macro.sparks,
     consumedIds: Array.from(consumedSet),
+    inProgressIds: Array.from(inProgressSet),
     factLine: typeof sync.fact_line === "string" ? sync.fact_line : "",
     factInvolved: sanitizeStringList(sync.fact_involved, 6, 32),
     factEpistemic: sanitizeEpistemicType(sync.fact_epistemic, "fact"),

@@ -680,6 +680,51 @@ export function detectExplicitDirectorNote(userText: string): boolean {
   );
 }
 
+/**
+ * Excerpts long user inputs without silently dropping trailing or middle explicit OOC/director notes.
+ * - Short inputs (`<= maxChars`) return untouched.
+ * - Long inputs preserve head + tail segments AND explicitly retain any OOC / `<<<...>>>` / `【导演...】` blocks
+ *   that would otherwise fall inside the omitted slice.
+ */
+export function buildUserTextExcerpt(userText: string, maxChars = 3000): string {
+  const clean = String(userText || "").trim();
+  if (!clean || clean.length <= maxChars) return clean;
+
+  const noteMatches: string[] = [];
+  const tripleAngleRe = /<<<[\s\S]+?>>>/g;
+  let m: RegExpExecArray | null;
+  while ((m = tripleAngleRe.exec(clean)) !== null) {
+    const snippet = m[0].trim();
+    if (snippet && !noteMatches.includes(snippet)) noteMatches.push(snippet);
+  }
+  const lineNoteRe = /(?:^|\n)(\s*(?:\(|（|\[|【)\s*(?:OOC|导演|小纸条|系统指示|幕后)[^\n]*)/gi;
+  while ((m = lineNoteRe.exec(clean)) !== null) {
+    const snippet = m[1].trim();
+    if (snippet && !noteMatches.includes(snippet)) noteMatches.push(snippet);
+  }
+
+  const marker = "\n…[中段省略]…\n";
+  const usable = Math.max(200, maxChars - marker.length);
+  const headLen = Math.floor(usable * 0.55);
+  const tailLen = usable - headLen;
+  const headPart = clean.slice(0, headLen);
+  const tailPart = clean.slice(-tailLen);
+
+  // Preserve any explicit director note that landed solely inside the omitted middle slice
+  const missedNotes = noteMatches.filter(
+    (note) => !headPart.includes(note) && !tailPart.includes(note)
+  );
+  if (missedNotes.length === 0) {
+    return `${headPart}${marker}${tailPart}`;
+  }
+
+  const middleNotesBlock = `\n…[中段显式指令保留]…\n${missedNotes.join("\n").slice(0, Math.floor(maxChars * 0.3))}\n…[中段省略]…\n`;
+  const remain = Math.max(160, maxChars - middleNotesBlock.length);
+  const adjHead = Math.floor(remain * 0.55);
+  const adjTail = remain - adjHead;
+  return `${clean.slice(0, adjHead)}${middleNotesBlock}${clean.slice(-adjTail)}`;
+}
+
 const WORLDBOOK_NOISE_TITLE_RE =
   /(?:^\[mvu_update\]|^TavernDB-ACU-|^ACU[-_]|变量更新规则|变量输出格式|变量列表|-(?:开始|结束|表头|索引)$|Wrapper(?:Start|End)$|包裹-(?:上|下)$|内容指导控制器|癖好指导控制器|NPC生成规则|NSFW元数据|自动(?:剧情)?总结|第三方总结)/i;
 
@@ -2241,11 +2286,11 @@ export function harvestContext(input: HarvestInput): HarvestedContext {
     const excerpt =
       role === "assistant"
         ? buildProseFallbackExcerpt(prose, budgets.assistantProseChars)
-        : prose.slice(0, budgets.userProseChars);
+        : buildUserTextExcerpt(prose, budgets.userProseChars);
     const wasTruncated =
       role === "assistant"
         ? prose.trim().length > budgets.assistantProseChars
-        : prose.length > budgets.userProseChars;
+        : prose.trim().length > budgets.userProseChars;
     const cleanProseLength = normalizeProseForTimelineGuard(prose).length;
 
     candidateRecentTurns.push({

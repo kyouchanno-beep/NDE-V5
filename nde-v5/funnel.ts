@@ -426,6 +426,8 @@ export interface AdvanceFunnelSyncInput {
   funnel: NarrativeFunnelState | undefined;
   sparks: SparkItem[];
   consumedIds: string[];
+  /** V5.3.3+ P1: regular sparks confirmed in-progress by Sync (prose started ≠ player invested). */
+  inProgressIds?: string[];
   factLine: string;
   factInvolved: string[];
   factEpistemic?: EpistemicType;
@@ -491,6 +493,15 @@ export function advanceFunnelOnSync(input: AdvanceFunnelSyncInput): AdvanceFunne
   const consumedSafeExit = consumedSparks.some((s) => Boolean(s.isSafeExit));
   const consumedPlotSparks = consumedSparks.filter(
     (s) => s.sourceType !== "trace" && !s.isSafeExit
+  );
+  const inProgressSet = new Set(
+    (input.inProgressIds || []).map((x) => String(x || "").trim().toLowerCase())
+  );
+  const inProgressPlotSparks = (input.sparks || []).filter(
+    (s) =>
+      s.sourceType !== "trace" &&
+      !s.isSafeExit &&
+      (inProgressSet.has(s.id.toLowerCase()) || Boolean(s.inProgress))
   );
 
   const factLine = String(input.factLine || "").trim();
@@ -622,8 +633,20 @@ export function advanceFunnelOnSync(input: AdvanceFunnelSyncInput): AdvanceFunne
       };
     }
 
+    const matchedConvergedInProgress =
+      input.playerStance === "investing" &&
+      inProgressPlotSparks.some(
+        (s) =>
+          Boolean(s.funnelLayer) ||
+          (s.focusTag && hasSemanticOverlap(cv.focus, cv.entities, s.focusTag, [])) ||
+          hasSemanticOverlap(cv.focus, cv.entities, s.onstage_spark, [])
+      );
+
     // Do NOT count NPC/world activity as player engagement when Sync explicitly reports `uninvolved`.
-    if ((matchedConvergedSpark || matchedTurnProse) && input.playerStance !== "uninvolved") {
+    if (
+      (matchedConvergedSpark || matchedConvergedInProgress || matchedTurnProse) &&
+      input.playerStance !== "uninvolved"
+    ) {
       cv.lastActiveFloor = input.floor;
       cv.engagedInCurrentBox = true;
       cv.unengagedBoxes = 0;
@@ -676,10 +699,26 @@ export function advanceFunnelOnSync(input: AdvanceFunnelSyncInput): AdvanceFunne
     // - Pure free-text overlap (no plot spark & no improv_seed on either turn) ONLY keeps observing
     //   in Candidate so scheduled Brain ticks judge semantically (never unilaterally piercing cooldown
     //   on counterfactual withdrawal like "布隐匿阵观察 → 撤隐匿阵明确放弃").
+    const inProgressMatchesCandidate = inProgressPlotSparks.some(
+      (s) =>
+        cand.sourceSparkIds.includes(s.id) ||
+        (s.focusTag &&
+          hasSemanticOverlap(cand.focus, cand.entities, s.focusTag, [], cand.evidenceExcerpts, 3)) ||
+        hasSemanticOverlap(cand.focus, cand.entities, s.onstage_spark, [], cand.evidenceExcerpts, 3)
+    );
+    // CRITICAL INVARIANT: prose performing an in-progress spark is NEVER equivalent to player investment.
+    // Only when Sync ALSO confirms `playerStance === "investing"` can an in-progress match advance/promote Candidate;
+    // when `playerStance` is omitted or `"observing"`, an in-progress match merely prevents premature drop back to Spread.
+    const inProgressWithPlayerInvesting =
+      inProgressMatchesCandidate && input.playerStance === "investing";
+    const inProgressHoldWithoutInvesting =
+      inProgressMatchesCandidate && input.playerStance !== "investing";
+
     const hasStructuredSignal =
       cand.sourceSparkIds.length > 0 ||
       Boolean(cand.hasStructuredHook) ||
       consumedPlotSparks.length > 0 ||
+      inProgressWithPlayerInvesting ||
       Boolean(improvSeed);
     const overlapsCandidate =
       consumedPlotSparks.some(
@@ -688,6 +727,7 @@ export function advanceFunnelOnSync(input: AdvanceFunnelSyncInput): AdvanceFunne
           (s.focusTag &&
             hasSemanticOverlap(cand.focus, cand.entities, s.focusTag, [], cand.evidenceExcerpts, 3))
       ) ||
+      inProgressWithPlayerInvesting ||
       hasSemanticOverlap(
         cand.focus,
         cand.entities,
@@ -705,8 +745,16 @@ export function advanceFunnelOnSync(input: AdvanceFunnelSyncInput): AdvanceFunne
         ...(factLine ? [`F${input.floor}: ${factLine.slice(0, 110)}`] : []),
       ].slice(-4);
 
-      // Semantic guard: pure passive `observing` never promotes Candidate -> Converged or pierces Brain cooldown
-      if (nextTurns >= 2 && hasStructuredSignal && input.playerStance !== "observing") {
+      // Semantic guard: pure passive `observing` never promotes Candidate -> Converged or pierces Brain cooldown;
+      // similarly, if the ONLY structured signal this turn is `in_progress`, require explicit `playerStance === "investing"`.
+      const promotedByInProgressOnly =
+        consumedPlotSparks.length === 0 && !improvSeed && inProgressMatchesCandidate;
+      const canPromote =
+        nextTurns >= 2 &&
+        hasStructuredSignal &&
+        input.playerStance !== "observing" &&
+        (!promotedByInProgressOnly || input.playerStance === "investing");
+      if (canPromote) {
         // Promote Candidate -> Converged with Anti-Rewind L0 acknowledgment + one-shot pierce!
         const landedSummary = mergedExcerpts.join("；").slice(0, 260) || `已围绕「${cand.focus}」连续实质推进两轮`;
         const landedFloors = Array.from(new Set([cand.originFloor, input.floor])).sort((a, b) => a - b);
@@ -745,9 +793,31 @@ export function advanceFunnelOnSync(input: AdvanceFunnelSyncInput): AdvanceFunne
             engagedTurns: nextTurns,
             evidenceExcerpts: mergedExcerpts,
             sourceSparkIds: Array.from(
-              new Set([...cand.sourceSparkIds, ...consumedPlotSparks.map((s) => s.id)])
+              new Set([
+                ...cand.sourceSparkIds,
+                ...consumedPlotSparks.map((s) => s.id),
+                ...(inProgressWithPlayerInvesting ? inProgressPlotSparks.map((s) => s.id) : []),
+              ])
             ).slice(-4),
             hasStructuredHook: hasStructuredSignal,
+          },
+        },
+        convergePierceTriggered: false,
+        convergePierceReason: "",
+        softExitTriggered: false,
+      };
+    }
+
+    // Hold Candidate without incrementing engagedTurns or promoting when the card is merely in-progress
+    // without confirmed player investment (prevents Case B oscillation while honoring prose != player invested).
+    if (inProgressHoldWithoutInvesting && input.floor > cand.lastActiveFloor) {
+      return {
+        funnel: {
+          ...cur,
+          mode: "candidate",
+          candidate: {
+            ...cand,
+            lastActiveFloor: input.floor,
           },
         },
         convergePierceTriggered: false,

@@ -1,0 +1,84 @@
+export interface EvalServerStatus {
+  deepseekConfigured: boolean;
+  geminiConfigured: boolean;
+  defaultDeepseekModel: string;
+  defaultGeminiModel: string;
+  reachable: boolean;
+}
+
+export interface LiveEvalRunResponse {
+  ok: boolean;
+  provider?: "deepseek" | "gemini";
+  model?: string;
+  durationMs?: number;
+  rawText?: string;
+  usage?: {
+    promptTokens?: number;
+    completionTokens?: number;
+    totalTokens?: number;
+  };
+  errorCode?: string;
+  error?: string;
+}
+
+export async function fetchEvalServerStatus(): Promise<EvalServerStatus> {
+  try {
+    const res = await fetch("/api/eval/status");
+    if (!res.ok) {
+      return {
+        deepseekConfigured: false,
+        geminiConfigured: false,
+        defaultDeepseekModel: "deepseek-chat",
+        defaultGeminiModel: "gemini-4-hydrogen",
+        reachable: false,
+      };
+    }
+    const data = (await res.json()) as Omit<EvalServerStatus, "reachable">;
+    return {
+      deepseekConfigured: Boolean(data.deepseekConfigured),
+      geminiConfigured: Boolean(data.geminiConfigured),
+      defaultDeepseekModel: data.defaultDeepseekModel || "deepseek-chat",
+      defaultGeminiModel: data.defaultGeminiModel || "gemini-4-hydrogen",
+      reachable: true,
+    };
+  } catch {
+    return {
+      deepseekConfigured: false,
+      geminiConfigured: false,
+      defaultDeepseekModel: "deepseek-chat",
+      defaultGeminiModel: "gemini-4-hydrogen",
+      reachable: false,
+    };
+  }
+}
+
+export async function runLiveEvalViaServer(params: {
+  provider: "deepseek" | "gemini";
+  systemPrompt: string;
+  userPrompt: string;
+  expectJson?: boolean;
+  model?: string;
+}): Promise<LiveEvalRunResponse> {
+  try {
+    const res = await fetch("/api/eval/run", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(params),
+    });
+    const data = (await res.json().catch(() => null)) as LiveEvalRunResponse | null;
+    if (!data) {
+      return {
+        ok: false,
+        errorCode: "INVALID_RESPONSE",
+        error: `服务端返回非 JSON 响应（HTTP ${res.status}）。`,
+      };
+    }
+    return data;
+  } catch (err) {
+    return {
+      ok: false,
+      errorCode: "NETWORK_ERROR",
+      error: err instanceof Error ? err.message : "无法连接本地评测服务端。",
+    };
+  }
+}

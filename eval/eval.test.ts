@@ -3,6 +3,10 @@ import assert from "node:assert/strict";
 import { buildBrainTickPrompt } from "../nde-v5/prompts";
 import { L0_REPLAY_CHECKS } from "./datasets/l0-replay";
 import {
+  computePreP1VsCurrentDiff,
+  FN_FUNNEL_SCENARIOS,
+} from "./datasets/fn-funnel-scenarios";
+import {
   buildL1LoadStressCases,
   L1_SYNC_COUNTERFACTUAL_CASES,
 } from "./datasets/l1-sync-pairs";
@@ -26,13 +30,13 @@ import {
 } from "./runner";
 import type { SyncCheckResult } from "../nde-v5/types";
 
-describe("NDE Eval System — L0 Engineering Replay & Diagnostics", () => {
-  it("passes all hard engineering invariants and transparently surfaces tracked >3520-char OOC diagnostic gap", () => {
+describe("NDE Eval System — L0 Engineering Replay & FN-01~15 Continuous Replays", () => {
+  it("passes all hard engineering invariants including fixed L0-01B and new L0-08~L0-11 P1 invariants", () => {
     const results = runL0Layer({ moduleFilter: "", caseFilter: "" });
-    assert.ok(results.length >= 9, "Should run at least 9 L0 checks");
+    assert.ok(results.length >= 13, "Should run at least 13 L0 checks (L0-01A..L0-11)");
 
     const invariants = results.filter((r) => r.severity === "invariant");
-    assert.ok(invariants.length >= 7, "Should have at least 7 hard invariants");
+    assert.ok(invariants.length >= 12, "Should have at least 12 hard invariants");
     for (const inv of invariants) {
       assert.equal(
         inv.outcome.passed,
@@ -42,13 +46,25 @@ describe("NDE Eval System — L0 Engineering Replay & Diagnostics", () => {
     }
 
     const tailOoc = results.find((r) => r.id === "L0-01B");
-    assert.ok(tailOoc, "L0-01B tail OOC diagnostic probe must exist");
-    assert.equal(tailOoc.severity, "diagnostic_gap");
-    assert.equal(
-      tailOoc.outcome.passed,
-      false,
-      "L0-01B should faithfully detect current >3000-char tail OOC truncation gap without hiding it"
-    );
+    assert.ok(tailOoc, "L0-01B tail OOC invariant must exist");
+    assert.equal(tailOoc.severity, "invariant");
+    assert.equal(tailOoc.outcome.passed, true, "L0-01B must now PASS after P1 buildUserTextExcerpt fix");
+  });
+
+  it("passes all 15 FN-01~FN-15 multi-turn continuous state-settlement replays and computes Pre-P1 vs Current P1 diff", () => {
+    assert.equal(FN_FUNNEL_SCENARIOS.length, 15, "Must include FN-01 through FN-15");
+    for (const sc of FN_FUNNEL_SCENARIOS) {
+      const res = sc.runContinuousReplay();
+      assert.equal(res.passed, true, `${sc.id} (${sc.title}) failed: ${res.summary}`);
+      assert.ok(res.turns.length >= 1, `${sc.id} should produce at least 1 settled turn trace`);
+      const livePrompt = sc.buildLivePrompt();
+      assert.ok(livePrompt.systemPrompt.length > 50 && livePrompt.userPrompt.length > 20);
+      assert.equal(sc.literaryOutcomeStatus, "pending_live_eval");
+    }
+
+    const diff = computePreP1VsCurrentDiff();
+    assert.equal(diff.baselineVersion, "V5.3.3-pre-P1");
+    assert.ok(diff.rows.every((r) => r.improved), "All tracked P1 rows should show verified improvement");
   });
 });
 

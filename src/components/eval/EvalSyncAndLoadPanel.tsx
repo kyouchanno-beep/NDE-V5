@@ -1,5 +1,5 @@
 import React, { useMemo, useState } from "react";
-import { Check, Copy, Search, X } from "lucide-react";
+import { Check, Copy, Play, Search, X } from "lucide-react";
 import type { PromptStudioTheme } from "../PromptPreviewStudio";
 import {
   buildDemoSyncSampleJson,
@@ -8,6 +8,7 @@ import {
   type BrowserSyncCaseView,
   type ManualSyncGradeResult,
 } from "../../utils/evalBrowserEngine";
+import { runLiveEvalViaServer } from "../../utils/evalServerClient";
 import type { SyncSemanticExpectation } from "../../../eval/types";
 
 interface EvalSyncAndLoadPanelProps {
@@ -35,6 +36,8 @@ export function EvalSyncAndLoadPanel({
   const [promptTab, setPromptTab] = useState<"user" | "system" | "grader">("user");
   const [pastedByCase, setPastedByCase] = useState<Record<string, string>>({});
   const [copiedTag, setCopiedTag] = useState<string | null>(null);
+  const [liveRunning, setLiveRunning] = useState(false);
+  const [liveNotice, setLiveNotice] = useState<{ ok: boolean; text: string } | null>(null);
 
   const modules = useMemo(() => {
     const set = new Set<string>();
@@ -97,6 +100,37 @@ export function EvalSyncAndLoadPanel({
     const targetText = overrideText !== undefined ? overrideText : pastedText;
     const res = gradePastedSyncJson(targetText, currentExpected);
     onSaveGrade(currentId, res);
+  };
+
+  const handleRunLiveSync = async () => {
+    if (!currentItem || !currentExpected || !currentId || liveRunning) return;
+    setLiveRunning(true);
+    setLiveNotice(null);
+    setPromptTab("grader");
+    try {
+      const resp = await runLiveEvalViaServer({
+        provider: "deepseek",
+        systemPrompt: currentItem.systemPrompt,
+        userPrompt: currentItem.userPrompt,
+        expectJson: true,
+      });
+      if (!resp.ok) {
+        setLiveNotice({
+          ok: false,
+          text: resp.error || "服务端 DeepSeek 调用失败。",
+        });
+        return;
+      }
+      const raw = resp.rawText || "";
+      setPastedByCase((prev) => ({ ...prev, [currentId]: raw }));
+      handleGrade(raw);
+      setLiveNotice({
+        ok: true,
+        text: `服务端 DeepSeek (${resp.model}) 实测完成，耗时 ${resp.durationMs ?? 0}ms，已自动判卷。`,
+      });
+    } finally {
+      setLiveRunning(false);
+    }
   };
 
   const maxLoadSys = Math.max(...loadCases.map((x) => x.systemChars), 1);
@@ -340,7 +374,20 @@ export function EvalSyncAndLoadPanel({
                 })}
               </div>
 
-              <div className="flex items-center gap-2">
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  disabled={liveRunning}
+                  onClick={handleRunLiveSync}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-md transition-colors cursor-pointer whitespace-nowrap disabled:opacity-50"
+                  style={{
+                    backgroundColor: t.accent,
+                    color: t.accentTextOnSolid,
+                  }}
+                >
+                  <Play className="w-3.5 h-3.5" />
+                  {liveRunning ? "DeepSeek 调用中…" : "服务端 DeepSeek 实测并判卷"}
+                </button>
                 <button
                   type="button"
                   onClick={() =>
@@ -361,6 +408,19 @@ export function EvalSyncAndLoadPanel({
                 </button>
               </div>
             </div>
+
+            {liveNotice && (
+              <div
+                className="px-3.5 py-2.5 rounded-md border text-xs leading-relaxed"
+                style={{
+                  borderColor: liveNotice.ok ? t.hairline : t.danger,
+                  backgroundColor: t.surfaceSubtle,
+                  color: liveNotice.ok ? t.success : t.danger,
+                }}
+              >
+                {liveNotice.text}
+              </div>
+            )}
 
             {promptTab === "user" && (
               <pre

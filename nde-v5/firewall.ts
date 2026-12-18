@@ -668,12 +668,24 @@ export function compileAdvisoryCompass(
     cueLines.push(sparkHeading);
     scanCueLines.push(scanSparkHeading);
     selectedSparks.forEach((sp, i) => {
-      const tag = `[${sparkLabel} | 适用时机:${sp.trigger_hint}]`;
-      const cleanSparkText = stripNegativeSpoilerBans(sp.onstage_spark);
       const cleanStance = stripNegativeSpoilerBans(sp.characterStance);
       const stancePart = cleanStance
         ? `\n     ↳ 角色局内姿态指向：${cleanStance}`
         : "";
+      if (sp.inProgress && sp.sourceType !== "trace") {
+        const cleanProgress = stripNegativeSpoilerBans(sp.inProgressSummary || "");
+        const topicLabel = stripNegativeSpoilerBans(sp.focusTag || sp.sourceId || "当前交互");
+        const contTag = `[进行中承接 | 顺势续演或自然收尾]`;
+        const contBody = cleanProgress
+          ? `沿前文已展开互动继续推进一步（最新公开进展：${cleanProgress}）；只演眼前一拍，若双方已告一段落可直接顺势收束让戏，勿倒带重演开场起手。`
+          : `沿前文已起手的「${topicLabel}」互动继续顺势推进一步或自然收尾；只演眼前一拍，勿倒带重演开场起手。`;
+        const row = `  ${i + 1}. ${contTag} ${contBody}${stancePart}`;
+        cueLines.push(row);
+        scanCueLines.push(row);
+        return;
+      }
+      const tag = `[${sparkLabel} | 适用时机:${sp.trigger_hint}]`;
+      const cleanSparkText = stripNegativeSpoilerBans(sp.onstage_spark);
       const row = `  ${i + 1}. ${tag} ${cleanSparkText}${stancePart}`;
       cueLines.push(row);
       scanCueLines.push(row);

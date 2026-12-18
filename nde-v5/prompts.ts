@@ -1,4 +1,5 @@
 import {
+  buildUserTextExcerpt,
   selectWritersRoomWorldbookFunnel,
   stripDormantVaultForWorldbookScan,
 } from "./harvester";
@@ -311,12 +312,13 @@ function buildBrainSystemPrompt(opts: { isInit: boolean; isRejected: boolean }):
     "  · 推演依据：克制或别扭角色按本色行事、凭有限拼图解读，本身就能撞出反差、误读或拉近，与直球坦诚同样成立；背负深层心结或高戒心的角色，防线松动靠消化时间、具体行动承接、能力尊严被认可或对方先露短板，单次强事件先刻进记忆，交心靠后续相处慢慢对齐。相处方式攒长期后果：坦诚共担生默契，敷衍隐瞒耗信用，威逼算计埋反噬。",
     outerTrackLine,
     dualTrackLine,
+    "- 披萨式演化与三层边界（叙事思考原则，不增状态标签）：玩家咬住某一点后，以玩家实际选择为新起点再展开横向/纵深可能性（不止直线 L1→L2→L3）；其余平行方向依新局面自然融合进主轴、暂时让步、潜伏入④⑤、独立演化、仅在窗口真逼近时自然介入，或因前提失效直接淘汰。后台严格区分「已发生事实」「仍成立的后台条件/人物意图」「尚未发生的假设性未来」，严禁把未落地卡片或未来推演混作既成事实。",
     step2Tail,
     "- 若文末附带 `<active_narrative_modules>`，以其中的故事基调与附注作整盒底色，并从重点加强模块按当下最贴盘面的 1~2 处把账算实。",
   ].join("\n");
 
   const step3 = [
-    "3. 把推演折成台前可演的抓手（常规/冲突期承接第 2 步最硬的 1~2 个切点，温存/日常沉浸期则直接贴近轮互动与人物毛边取切面；剥去底牌真相，只留台面可感知的表象、阻力、反差或动作门槛，落盘时照提纲一次写成，勿提前写两遍）：",
+    "3. 把推演折成台前可演的抓手（后台敢想几步，台前只演眼前一拍——绝不在单张切口里替玩家演穿多个决策节点；常规/冲突期承接第 2 步最硬的 1~2 个切点，温存/日常沉浸期则直接贴近轮互动与人物毛边取切面；剥去底牌真相，只留台面可感知的表象、阻力、反差或动作门槛，落盘时照提纲一次写成，勿提前写两遍）：",
     `- 气压、水位与重力决策：各半句定未来 3~5 轮气氛（若激活了故事基调或自定义附注，把对应气质直接折进「场域气压」与选材）、核心角色当下行为水位锚点，以及是否需要${hasPrior ? "立/沿用" : "立"}公开「世界重力」（填写细则见下方落盘格式）。`,
     "- 节拍呼吸与 4~6 枚引子提纲（每条 15~25 字关键词，标「抓手词 / 时机词 / 当下姿态」，彼此独立）：结合近轮密度，此刻最缺哪几拍呼吸？主切口优先把第 2 步最成立的反差、认知落差、关系水位或新近余波，与人物毛边自然拧进同一具体物件、动作或话头，让玩家无论顺着接、试探、装傻还是反向将一军，NPC 都有顺理成章且好看的接招；其余按当下气氛按需选用以下切口类型，不必凑齐：行动与局势推进、贴身互动与亲密阶梯、停步盘点与抉择、借具体物/旧痕勾起 NPC 回忆与余波、生活肌理/环境喘息或舞台摆盘（多人同场异响、并发小事立人设、无害路人/敲门释压）。",
     "  · 首枚紧贴当下氛围作敞开门；其余优先挂在眼前人、随身物或当下议题上，少焊死在单一静态摆设；",
@@ -777,44 +779,86 @@ export function buildBrainTickPrompt(
       .join(" → ") || "calm";
   const metronomeLine = `【⏱️ 系统节拍器】本卷已持续 ${volElapsedFloors} 楼（距上次换盒已推进 ${state.micro.turnsSinceBrain || 0} 轮）｜近 6 轮张力轨迹：${recentEcg}`;
 
-  const repeatedlyUnadoptedSparks = (state.macro.sparks || [])
-    .filter(
+  const regularAvailableSparks = (state.macro.sparks || []).filter(
+    (s) => s.sourceType !== "trace" && s.status === "available" && !s.blockedLeak
+  );
+
+  const inProgressSparksText = regularAvailableSparks
+    .filter((s) => Boolean(s.inProgress))
+    .slice(0, 3)
+    .map(
       (s) =>
-        s.sourceType !== "trace" &&
-        s.status === "available" &&
-        !s.blockedLeak &&
-        (s.shownCount || 0) >= 2
+        `- ${s.onstage_spark.slice(0, 60)}（正文已起手进行中${
+          s.inProgressSummary ? `·最新公开进展：${s.inProgressSummary.slice(0, 48)}` : ""
+        }）`
     )
+    .join("\n");
+
+  const repeatedlyShownUnsettledSparks = regularAvailableSparks
+    .filter((s) => !s.inProgress && (s.shownCount || 0) >= 2)
     .slice(0, 4)
     .map(
       (s) =>
-        `- ${s.onstage_spark.slice(0, 60)}（已登台 ${s.shownCount} 轮未落笔${s.engagement === "cold" ? "·场记标冷" : ""}）`
+        `- ${s.onstage_spark.slice(0, 60)}（曾获 ${s.shownCount} 轮台前注入机会尚未核销，不代表正文一定未写或玩家拒绝${
+          s.engagement === "cold" ? "·场记标冷" : ""
+        }）`
     )
+    .join("\n");
+
+  // Q4 fix: compact capped list of unlanded upstream sparks (shownCount 0/1) so still-valid underlying
+  // conditions are not silently lost across box refresh — strictly marked as UNHAPPENED possibilities (never facts).
+  const unlandedUpstreamBrief = regularAvailableSparks
+    .filter((s) => !s.inProgress && (s.shownCount || 0) < 2)
+    .slice(0, 4)
+    .map(
+      (s) =>
+        `- [${(s.shownCount || 0) === 0 ? "尚未获注入机会" : "曾获1次注入机会"}] ${s.onstage_spark.slice(0, 60)}`
+    )
+    .join("\n");
+
+  const sparkFeedbackBlocks = [
+    inProgressSparksText
+      ? `  · 进行中切口（正文已起手未完结，续编请顺势承接或自然收束，勿倒带重演起手）：\n${inProgressSparksText}`
+      : "",
+    repeatedlyShownUnsettledSparks
+      ? `  · 多次获台前注入机会但尚未核销（结合正文判断是暂未腾出手、换切角融入，或应止损）：\n${repeatedlyShownUnsettledSparks}`
+      : "",
+    unlandedUpstreamBrief
+      ? `  · 上盒尚未落地的候场简目（⚠️ 均尚未在正文发生，严禁当作既成事实；不要求保留旧卡，仅判断其背后条件/人物意图是否仍有效——可融入新主轴、沉入④热账/⑤休眠仓或直接淘汰）：\n${unlandedUpstreamBrief}`
+      : "",
+  ]
+    .filter(Boolean)
     .join("\n");
 
   const funnelState = sanitizeFunnelState(state.macro.funnel);
   const funnelHandoffLine =
     funnelState.mode === "converged" && funnelState.converged
-      ? `⑦ 自然收束焦点（纵深模式）：当前聚焦「${funnelState.converged.focus}」（F${funnelState.converged.enteredFloor} 起；已落地 L0：${funnelState.converged.landedL0Summary || "前两轮已实质推进"}；请直接从 L1→L2→L3 往下挖深一层并保留 1~2 枚 [退路] 切口，切忌倒带重演 L0 或强行锁死恋爱/阴谋线${
+      ? `⑦ 自然收束焦点（大披萨纵深模式）：当前聚焦「${funnelState.converged.focus}」（F${funnelState.converged.enteredFloor} 起；已落地 L0：${funnelState.converged.landedL0Summary || "前两轮已实质推进"}；请以玩家真实选择为起点向下深挖并兼顾横向衍生，保留少量有价值的平行方向与 1~2 枚 [退路] 切口，切忌倒带重演 L0 或强行锁死恋爱/阴谋线${
           funnelState.converged.unengagedBoxes > 0
             ? `；⚠️ 已连续 ${funnelState.converged.unengagedBoxes} 盒未见玩家继续碰此焦点，若本盒仍冷请无痛放手`
             : ""
         }）`
-      : (funnelState.recentClosedFocuses || []).length > 0
-        ? (() => {
-            const latestClosed = funnelState.recentClosedFocuses![funnelState.recentClosedFocuses!.length - 1];
-            if (ctx.lastFloor - latestClosed.floor <= 8) {
-              return `⑦ 近期焦点松手记录：「${latestClosed.focus}」已于 F${latestClosed.floor} ${
-                latestClosed.outcome === "aborted"
-                  ? "因玩家无意深挖而无痛放手（勿再反复推销）"
-                  : latestClosed.outcome === "pivoted"
-                    ? "经玩家主动转向安全退回多向铺开"
-                    : "自然收束落幕"
-              }`;
-            }
-            return "";
-          })()
-        : "";
+      : funnelState.mode === "candidate" && funnelState.candidate
+        ? `⑦ 当前观察焦点（尚未收束）：正在观察玩家对「${funnelState.candidate.focus}」的兴趣（已见 ${funnelState.candidate.engagedTurns} 轮信号${
+            funnelState.candidate.evidenceExcerpts?.length
+              ? `：${funnelState.candidate.evidenceExcerpts.slice(-1)[0]}`
+              : ""
+          }）；保持多向铺开，同时保留自然二次接触机会，切忌提前锁线`
+        : (funnelState.recentClosedFocuses || []).length > 0
+          ? (() => {
+              const latestClosed = funnelState.recentClosedFocuses![funnelState.recentClosedFocuses!.length - 1];
+              if (ctx.lastFloor - latestClosed.floor <= 8) {
+                return `⑦ 近期焦点松手记录：「${latestClosed.focus}」已于 F${latestClosed.floor} ${
+                  latestClosed.outcome === "aborted"
+                    ? "因玩家无意深挖而无痛放手（勿再反复推销）"
+                    : latestClosed.outcome === "pivoted"
+                      ? "经玩家主动转向安全退回多向铺开"
+                      : "自然收束落幕"
+                }`;
+              }
+              return "";
+            })()
+          : "";
 
   const handoffBundle = [
     "【📡 搭档场记交接包】",
@@ -825,9 +869,7 @@ export function buildBrainTickPrompt(
       ? `④ 已落草蛇灰线实录台账（以下微痕经场记确认已在对应楼层真写进正文，后续呼应或回收须贴合实录；尚处⑤待命回执中未落地的当期微痕则不可预设正文已写）：\n${plantedTracesText}`
       : "",
     pendingTraceNote ? `⑤ 微痕待命回执：${pendingTraceNote}` : "",
-    repeatedlyUnadoptedSparks
-      ? `⑥ 多次登台未落笔切口（供判断是被明显绕开应止损，或仅暂未腾出手可留后手/换切角）：\n${repeatedlyUnadoptedSparks}`
-      : "",
+    sparkFeedbackBlocks ? `⑥ 上盒切口状态与未落地候场简目：\n${sparkFeedbackBlocks}` : "",
     funnelHandoffLine,
   ]
     .filter(Boolean)
@@ -1075,34 +1117,43 @@ export function buildSyncPrompt(
     typeof latest?.floor === "number" &&
     latest.floor - lastTraceLanded < SLOT_CAPS.TRACE_COOLDOWN_FLOORS;
 
-  // V5.3.2 Prerequisite Gating: Sync only sees sparks whose prerequisites are already met,
-  // preventing premature L2/L3 picks or spoilers while adding zero extra tokens in Spread mode.
-  const activeSparks = filterEligibleSparksByPrerequisites(state.macro.sparks)
-    .map((s) => {
-      const isTrace = s.sourceType === "trace";
-      const traceJustShownOrMaxed =
-        isTrace && ((s.shownCount || 0) >= 2 || s.lastShownFloor === latest?.floor);
-      let cooldownMsg = "";
-      if (traceJustShownOrMaxed) {
-        cooldownMsg =
-          "该微痕刚登台未采用或已满2次登台上限，本轮仅做consumed/expired核销，勿选入d0_pick_ids";
-      } else if (isTrace && traceInLandedCooldown) {
-        cooldownMsg = `距上一条伏笔落地不足 ${SLOT_CAPS.TRACE_COOLDOWN_FLOORS} 楼冷却窗口，本轮请勿选入 d0_pick_ids`;
-      }
-      return {
-        id: s.id,
-        type: isTrace
-          ? "trace(微痕闲棋·仅顺手点染一笔)"
-          : s.isSafeExit
-            ? "spark(低重力退路/换气切口)"
-            : "spark(台前切口)",
-        trigger_hint: s.trigger_hint || "",
-        text: s.onstage_spark,
-        ...(isTrace && s.sourceId ? { focus: s.sourceId } : {}),
-        shownCount: s.shownCount || 0,
-        ...(cooldownMsg ? { d0_cooldown: cooldownMsg } : {}),
-      };
-    });
+  // V5.3.2 Prerequisite Gating + V5.3.3+ P1 Stale Box Exclusion:
+  // Sync only sees sparks whose prerequisites are already met, AND when the box is already stale
+  // awaiting Brain replan (`staleOnstageDirection === true`), hide obsolete regular plot sparks
+  // from Sync's candidate pool (preserving portable trace sparks only).
+  const isStaleBoxAwaitingReplan = Boolean(state.micro.staleOnstageDirection);
+  const eligibleSparksForSync = filterEligibleSparksByPrerequisites(state.macro.sparks).filter(
+    (s) => !isStaleBoxAwaitingReplan || s.sourceType === "trace"
+  );
+  const hasEligibleRegularSparks = eligibleSparksForSync.some((s) => s.sourceType !== "trace");
+
+  const activeSparks = eligibleSparksForSync.map((s) => {
+    const isTrace = s.sourceType === "trace";
+    const traceJustShownOrMaxed =
+      isTrace && ((s.shownCount || 0) >= 2 || s.lastShownFloor === latest?.floor);
+    let cooldownMsg = "";
+    if (traceJustShownOrMaxed) {
+      cooldownMsg =
+        "该微痕刚登台未采用或已满2次登台上限，本轮仅做consumed/expired核销，勿选入d0_pick_ids";
+    } else if (isTrace && traceInLandedCooldown) {
+      cooldownMsg = `距上一条伏笔落地不足 ${SLOT_CAPS.TRACE_COOLDOWN_FLOORS} 楼冷却窗口，本轮请勿选入 d0_pick_ids`;
+    }
+    return {
+      id: s.id,
+      type: isTrace
+        ? "trace(微痕闲棋·仅顺手点染一笔)"
+        : s.isSafeExit
+          ? "spark(低重力退路/换气切口)"
+          : "spark(台前切口)",
+      trigger_hint: s.trigger_hint || "",
+      text: s.onstage_spark,
+      ...(isTrace && s.sourceId ? { focus: s.sourceId } : {}),
+      shownCount: s.shownCount || 0,
+      ...(s.inProgress ? { inProgress: true } : {}),
+      ...(s.inProgress && s.inProgressSummary ? { lastProgress: s.inProgressSummary } : {}),
+      ...(cooldownMsg ? { d0_cooldown: cooldownMsg } : {}),
+    };
+  });
 
   const syncFunnel = sanitizeFunnelState(state.macro.funnel);
   const activeDirected = getActiveDirectedBeat(syncFunnel);
@@ -1120,7 +1171,16 @@ export function buildSyncPrompt(
   const syncConvergedHint =
     syncFunnel.mode === "converged" && syncFunnel.converged
       ? `【当前聚焦焦点】「${syncFunnel.converged.focus}」（若玩家已明显抽身或转向别处，请优先选标有「低重力退路/换气切口」的卡平滑过渡，不必动辄 replan_urgent）`
-      : "";
+      : syncFunnel.mode === "candidate" && syncFunnel.candidate
+        ? `【当前观察焦点（未收束）】正在观察玩家是否对「${syncFunnel.candidate.focus}」产生持续兴趣${
+            syncFunnel.candidate.evidenceExcerpts?.length
+              ? `（前序线索：${syncFunnel.candidate.evidenceExcerpts.slice(-1)[0]}）`
+              : ""
+          }；若气氛合适可顺手提供自然二次接触机会，但严禁强行推卡或替玩家锁线（正文已起手不等于玩家已投入，player_stance 仍须严格按玩家本轮真实言行判断）`
+        : "";
+  const syncStaleBoxHint = isStaleBoxAwaitingReplan
+    ? "【旧盒待重编提示】上一盒主切口已因局势/场景变化标记待重编，旧盒常规主切口已自动屏蔽，请勿复活旧主线切口。"
+    : "";
   const syncDirectedBrief = hasActiveDirected ? formatDirectedSyncBrief(syncFunnel) : "";
   const syncA02Brief = hasActiveHardLedgers ? formatA02SyncBrief(state.macro.hardLedgers) : "";
 
@@ -1179,6 +1239,9 @@ export function buildSyncPrompt(
     `  "fact_involved": ["可选：事件涉及的人物名，无明显信息差可留空数组"],`,
     `  "fact_holders": ["可选：实际知情/持有该认知的角色名，与 involved 区分，默认在场者均知可留空数组"],`,
     `  "consumed_spark_ids": [],`,
+    ...(hasEligibleRegularSparks
+      ? [`  "in_progress_spark_ids": [],`]
+      : []),
     `  "expired_spark_ids": [],`,
     ...(hasTickingClocks
       ? [
@@ -1206,12 +1269,17 @@ export function buildSyncPrompt(
   ];
 
   const systemPrompt = [
-    `你是故事总编剧的【副导演兼场记】。每轮正文结束后站在台侧巡场，手头拿着总编剧留下的一盒卡片（切口与微痕闲棋），只做 ${isAutoPressure ? "4" : "3"} 件事：① 记账与撕掉已演完/过时的卡；② 决定下一轮 @D0 路由（递牌推进 / 降速留韵 / 静默让戏 / 立即叫醒总编剧换盒）；③ 标注当轮张力、情绪性质与旧风向是否翻篇${isAutoPressure ? "；④ 判断下一轮台前推力档位（d0_pressure）" : ""}。`,
+    `你是故事总编剧的【副导演兼场记】。每轮正文结束后站在台侧巡场，手头拿着总编剧留下的一盒卡片（切口与微痕闲棋），只做 ${isAutoPressure ? "4" : "3"} 件事：① 记账与核销/标定卡片进展；② 决定下一轮 @D0 路由（递牌推进 / 降速留韵 / 静默让戏 / 立即叫醒总编剧换盒）；③ 标注当轮张力、情绪性质与旧风向是否翻篇${isAutoPressure ? "；④ 判断下一轮台前推力档位（d0_pressure）" : ""}。`,
     "",
     `【${isAutoPressure ? "4" : "3"} 项职责准则】`,
-    "1. 记账与核销（向后看刚结束的这一轮正文；反失真守则：拿不准或只是角色口头猜测/未执行计划时，绝不硬编成坐实事实）：",
+    "1. 记账与核销（向后看刚结束的这一轮正文；反失真守则：拿不准或只是角色口头猜测/未执行计划时，绝不硬编成坐实事实；注意卡片 shownCount 仅表示曾获台前注入机会次数，绝不代表正文已写或玩家拒绝）：",
     "   - fact_line：常规简明一句（约 35~50 字），遇复杂多方转折楼层可适当展开，客观记下本轮不可逆的事实推进（兼顾物理行动与已落定的台面态度/筹码交割/关系防线位移，不脑补未写出的心理）；配合 fact_epistemic（fact/belief/hypothesis/plan）与 fact_certainty（confirmed/uncertain）区分事实与主观猜测，必要时用 fact_involved / fact_holders 区分涉及人物与实际知情者。",
     "   - consumed_spark_ids：盒子里在本轮正文【已经演完落定阶段结果】的切口卡 ID，或本轮正文【已顺手落笔带过（哪怕半句话）】的 trace(微痕闲棋) 卡 ID（系统会将已核销的微痕卡自动归档进长线伏笔台账）。对于单轮氛围/环境喘息、停步盘点、NPC 借物回忆余波、生活肌理或试探类切口，只要本轮正文已借该意象展开并自然消化，即刻填入核销勿反复重推；仅当持续推进型事件切口刚抛出起手话头、双方仍在半途拉扯尚未落定结果时，暂不填入（在下方 play_picks 继续递上台）。",
+    ...(hasEligibleRegularSparks
+      ? [
+          "   - in_progress_spark_ids：盒内已在本轮正文【明确起手开演、双方尚在半途拉扯未落定阶段结果】的普通切口卡 ID（与正文根本未采用区分；拿不准留空 []，绝不硬猜；正文已起手不等于玩家已投入）。",
+        ]
+      : []),
     "   - expired_spark_ids：因时间段推进或场景/地点已经翻篇，导致其前提彻底过时作废的卡片 ID（直接从盒子里撕掉清场，不进伏笔台账）。",
     ...(hasTickingClocks
       ? [
@@ -1276,6 +1344,7 @@ export function buildSyncPrompt(
     syncToneHint,
     syncRhythmHint,
     syncConvergedHint,
+    syncStaleBoxHint,
     syncDirectedBrief,
     syncA02Brief,
     activeDirectivesBrief
@@ -1290,7 +1359,7 @@ export function buildSyncPrompt(
         ? `【上一轮正文原文（⚠️ 检测到 F${prevAssistant!.floor} 曾漏跑场记：请一并核对本段与本轮正文，凡已演完的盒内切口/微痕请正常列入 consumed_spark_ids 补核销，并在 recovered_facts 补记该楼层实绩，勿因跨楼误判为 expired）】\n${prevProseFull}`
         : `【上一轮正文原文（仅用于对照是否原地复读死循环，严禁把上一轮旧事重复核销到本轮）】\n${prevProseFull}`
       : "",
-    `【本轮玩家输入】${ctx.latestUserText.slice(0, 3000) || "无"}`,
+    `【本轮玩家输入】${buildUserTextExcerpt(ctx.latestUserText, 3000) || "无"}`,
     `【本轮正文原文】\n${latest?.proseExcerpt || "无"}`,
     latest?.summary ? `【本轮 <summary> 补充参考】\n${latest.summary}` : "",
     hasMissedFloors
