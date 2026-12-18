@@ -31,6 +31,27 @@ export type EvalVerificationSource =
   | "live_model"
   | "cached_live_model";
 
+export type EvalCachePolicy =
+  | "reuse_all"
+  | "retest_resample_failed"
+  | "force_resample";
+
+export interface EvalCodeFingerprint {
+  gitCommit: string;
+  gitDirty: boolean;
+  promptContentHash: string;
+  engineSourceHash: string;
+  datasetContentHash: string;
+  combinedHash: string;
+}
+
+export interface EvalVerificationBreakdown {
+  offlineReplayPassed?: boolean;
+  liveFormatValid?: boolean;
+  liveSemanticPassed?: boolean;
+  literaryReviewStatus: "not_applicable" | "pending_manual_review" | "ai_assisted_only";
+}
+
 export interface EvalRolePublicConfig {
   provider: EvalProviderType;
   baseUrl: string;
@@ -38,6 +59,7 @@ export interface EvalRolePublicConfig {
   temperature: number;
   maxTokens: number;
   useArmor: boolean;
+  allowAuthlessLocal?: boolean;
   timeoutMs: number;
   inputUsdPer1M: number | null;
   outputUsdPer1M: number | null;
@@ -68,6 +90,7 @@ export interface EvalServerRuntimeInfo {
   isLocalRequest: boolean;
   port: number;
   host: string;
+  bindHost?: string;
   accessTokenRequired: boolean;
 }
 
@@ -80,6 +103,7 @@ export interface EvalRolePatch {
   temperature?: number;
   maxTokens?: number;
   useArmor?: boolean;
+  allowAuthlessLocal?: boolean;
   timeoutMs?: number;
   inputUsdPer1M?: number | null;
   outputUsdPer1M?: number | null;
@@ -129,10 +153,13 @@ export interface BatchPlanRequestPayload {
   preset: EvalRunPreset;
   includeHoldout?: boolean;
   useCache?: boolean;
+  cachePolicy?: EvalCachePolicy;
   enableLiteraryJudge?: boolean;
   retestSourceRunId?: string;
   maxCalls?: number;
   maxBudgetUsd?: number;
+  addCallsBudget?: number;
+  addUsdBudget?: number;
   delayMsBetweenCalls?: number;
 }
 
@@ -141,6 +168,7 @@ export interface BatchPlanEstimate {
   presetLabel: string;
   includeHoldout: boolean;
   useCache: boolean;
+  cachePolicy: EvalCachePolicy;
   enableLiteraryJudge: boolean;
   totalItems: number;
   totalPlannedCalls: number;
@@ -153,6 +181,7 @@ export interface BatchPlanEstimate {
   effectiveMaxCalls: number;
   effectiveMaxBudgetUsd: number;
   willHitCallLimit: boolean;
+  budgetWarnings: string[];
   retestBreakdown?: {
     sourceRunId: string;
     failedCount: number;
@@ -170,8 +199,10 @@ export interface EvalBatchItemResult {
   pairId?: string;
   title: string;
   role: EvalRoleKey | "engine";
+  variant?: string;
   status: EvalItemStatus;
   verificationSource: EvalVerificationSource;
+  verificationBreakdown?: EvalVerificationBreakdown;
   failureCategory?: EvalFailureCategory;
   summary: string;
   durationMs: number;
@@ -182,6 +213,9 @@ export interface EvalBatchItemResult {
   completionTokens?: number;
   estCostUsd?: number | null;
   cached?: boolean;
+  carriedOverFromRunId?: string;
+  segmentModelFingerprintHash?: string;
+  coveredSamples?: string[];
   checks?: Array<{ name: string; passed: boolean; expected: string; actual: string }>;
   diagnosticContext?: {
     inputExcerpt?: string;
@@ -205,6 +239,9 @@ export interface EvalStageSummary {
   failedCapability: number;
   incompleteOrChannel: number;
   pending: number;
+  literaryPending?: number;
+  liveCalls?: number;
+  cacheHits?: number;
   failureBreakdown: Record<EvalFailureCategory, number>;
 }
 
@@ -220,6 +257,9 @@ export interface EvalRunMetrics {
   capabilityFailureCount: number;
   channelOrQuotaCount: number;
   incompleteCount: number;
+  unexecutedCount?: number;
+  literaryPendingCount?: number;
+  isPureCacheReplay?: boolean;
 }
 
 export interface EvalRunRecord {
@@ -233,10 +273,14 @@ export interface EvalRunRecord {
   presetLabel: string;
   includeHoldout: boolean;
   useCache: boolean;
+  cachePolicy?: EvalCachePolicy;
   enableLiteraryJudge: boolean;
   retestSourceRunId?: string;
+  parentRunId?: string;
+  driftNotice?: string;
   engineVersion: string;
   datasetVersion: string;
+  codeFingerprint?: EvalCodeFingerprint;
   modelFingerprintHash: string;
   modelFingerprint: Record<EvalRoleKey, RoleModelFingerprint>;
   isBaseline: boolean;
@@ -266,14 +310,19 @@ export interface EvalRunIndexEntry {
   presetLabel: string;
   includeHoldout: boolean;
   useCache: boolean;
+  cachePolicy?: EvalCachePolicy;
+  parentRunId?: string;
   engineVersion: string;
   datasetVersion: string;
+  codeFingerprint?: EvalCodeFingerprint;
   modelFingerprintHash: string;
   syncModel: string;
   brainModel: string;
   proseModel: string;
   isBaseline: boolean;
   baselineLabel?: string;
+  baselineEligible?: boolean;
+  baselineIneligibleReason?: string;
   metrics: EvalRunMetrics;
   stages: EvalStageSummary[];
 }
@@ -300,9 +349,16 @@ export interface EvalRunComparison {
   newIssues: EvalRunDiffItem[];
   incomplete: EvalRunDiffItem[];
   modelChanged: boolean;
+  codeChanged?: boolean;
 }
 
 export const KEEP_STORED_KEY_SENTINEL = "__KEEP__";
+
+export const CACHE_POLICY_LABELS: Record<EvalCachePolicy, string> = {
+  reuse_all: "复用缓存（验证工程逻辑）",
+  retest_resample_failed: "目标问题重采样 + 相邻回归复用缓存",
+  force_resample: "重新采样（验证模型能力）",
+};
 
 export const FAILURE_CATEGORY_LABELS: Record<EvalFailureCategory, string> = {
   network_or_channel: "网络或渠道异常",
@@ -454,7 +510,14 @@ export async function stopEvalBatchRun(
 
 export async function resumeEvalBatchRun(
   runId: string,
-  overrides?: { useCache?: boolean; maxCalls?: number; maxBudgetUsd?: number },
+  overrides?: {
+    useCache?: boolean;
+    cachePolicy?: EvalCachePolicy;
+    maxCalls?: number;
+    maxBudgetUsd?: number;
+    addCallsBudget?: number;
+    addUsdBudget?: number;
+  },
   accessToken?: string
 ): Promise<{ ok: boolean; run: EvalRunRecord }> {
   return fetchJson(`/api/eval/runs/${encodeURIComponent(runId)}/resume`, {
@@ -466,7 +529,14 @@ export async function resumeEvalBatchRun(
 
 export async function retryEvalBatchRun(
   runId: string,
-  overrides?: { useCache?: boolean; maxCalls?: number; maxBudgetUsd?: number },
+  overrides?: {
+    useCache?: boolean;
+    cachePolicy?: EvalCachePolicy;
+    maxCalls?: number;
+    maxBudgetUsd?: number;
+    addCallsBudget?: number;
+    addUsdBudget?: number;
+  },
   accessToken?: string
 ): Promise<{ ok: boolean; run: EvalRunRecord }> {
   return fetchJson(`/api/eval/runs/${encodeURIComponent(runId)}/retry`, {

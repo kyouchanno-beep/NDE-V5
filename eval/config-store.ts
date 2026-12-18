@@ -1,6 +1,8 @@
+import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { dirname, join } from "node:path";
+import os from "node:os";
+import { dirname, join, resolve } from "node:path";
 import {
   buildAnthropicEndpoint,
   buildGeminiModelsEndpoint,
@@ -32,6 +34,8 @@ export interface EvalRoleModelConfig {
   /** Optional pricing per 1M tokens in USD. Null means unknown (never fabricated). */
   inputUsdPer1M: number | null;
   outputUsdPer1M: number | null;
+  /** Explicitly allows blank API key ONLY for loopback OpenAI-compatible proxies (e.g. local aistudio2api). */
+  allowAuthlessLocal?: boolean;
 }
 
 export interface EvalRolePublicConfig extends Omit<EvalRoleModelConfig, "apiKey"> {
@@ -80,6 +84,7 @@ export interface EvalRolePatch {
   timeoutMs?: number;
   inputUsdPer1M?: number | null;
   outputUsdPer1M?: number | null;
+  allowAuthlessLocal?: boolean;
   reuseBrain?: boolean;
   enabled?: boolean;
 }
@@ -93,13 +98,60 @@ export interface EvalWorkbenchConfigPatch {
 }
 
 export const KEEP_STORED_KEY_SENTINEL = "__KEEP__";
+export const LOCAL_AUTHLESS_SENTINEL = "__NDE_LOCAL_AUTHLESS_PROXY__";
 
-export function getEvalLocalDir(rootDir = process.cwd()): string {
-  return join(rootDir, ".eval-local");
+/**
+ * Resolves the private data directory for Eval configs, cache, and run history.
+ * - When an explicit `rootDir` is supplied (e.g. isolated unit tests), uses `<rootDir>/.eval-local`.
+ * - When `NDE_EVAL_DATA_DIR` is configured, uses that directory directly.
+ * - Otherwise, physically isolates secrets OUTSIDE the project/Vite web root under `~/.nde-eval-workbench/<projectHash>`.
+ */
+export function getEvalLocalDir(rootDir?: string): string {
+  if (rootDir) {
+    return join(rootDir, ".eval-local");
+  }
+  const envDir = (process.env.NDE_EVAL_DATA_DIR || "").trim();
+  if (envDir) {
+    return resolve(envDir);
+  }
+  const projectHash = createHash("sha256")
+    .update(resolve(process.cwd()))
+    .digest("hex")
+    .slice(0, 12);
+  const isolatedDir = join(os.homedir(), ".nde-eval-workbench", projectHash);
+
+  // One-time transparent migration from legacy ./.eval-local/config.json if present
+  const legacyCfg = join(process.cwd(), ".eval-local", "config.json");
+  const targetCfg = join(isolatedDir, "config.json");
+  if (existsSync(legacyCfg) && !existsSync(targetCfg)) {
+    try {
+      mkdirSync(isolatedDir, { recursive: true });
+      const raw = readFileSync(legacyCfg, "utf-8");
+      writeFileSync(targetCfg, raw, { encoding: "utf-8", mode: 0o600 });
+      try {
+        chmodSync(targetCfg, 0o600);
+      } catch {
+        // ignore chmod failures on Windows
+      }
+    } catch {
+      // fallback safely without failing startup
+    }
+  }
+  return isolatedDir;
 }
 
-export function getEvalConfigPath(rootDir = process.cwd()): string {
+export function getEvalConfigPath(rootDir?: string): string {
   return join(getEvalLocalDir(rootDir), "config.json");
+}
+
+export function formatEvalConfigDisplayPath(rootDir?: string): string {
+  if (rootDir) return ".eval-local/config.json";
+  const cfgPath = getEvalConfigPath();
+  const home = os.homedir();
+  if (home && cfgPath.startsWith(home)) {
+    return `~${cfgPath.slice(home.length).replace(/\\/g, "/")}`;
+  }
+  return cfgPath;
 }
 
 export function maskSecret(raw: string): string {
@@ -178,6 +230,7 @@ export function createDefaultEvalConfig(): EvalWorkbenchStoredConfig {
     timeoutMs: 60_000,
     inputUsdPer1M: null,
     outputUsdPer1M: null,
+    allowAuthlessLocal: false,
   };
 
   const defaultBrain: EvalRoleModelConfig = {
@@ -191,6 +244,7 @@ export function createDefaultEvalConfig(): EvalWorkbenchStoredConfig {
     timeoutMs: 120_000,
     inputUsdPer1M: null,
     outputUsdPer1M: null,
+    allowAuthlessLocal: true,
   };
 
   return {
@@ -262,10 +316,14 @@ function mergeRoleConfig(
     timeoutMs: Math.round(sanitizeNumber(patch.timeoutMs, current.timeoutMs, 5_000, 300_000)),
     inputUsdPer1M: sanitizeNullablePrice(patch.inputUsdPer1M, current.inputUsdPer1M),
     outputUsdPer1M: sanitizeNullablePrice(patch.outputUsdPer1M, current.outputUsdPer1M),
+    allowAuthlessLocal:
+      typeof patch.allowAuthlessLocal === "boolean"
+        ? patch.allowAuthlessLocal
+        : current.allowAuthlessLocal ?? true,
   };
 }
 
-export function loadEvalConfig(rootDir = process.cwd()): EvalWorkbenchStoredConfig {
+export function loadEvalConfig(rootDir?: string): EvalWorkbenchStoredConfig {
   const defaults = createDefaultEvalConfig();
   const cfgPath = getEvalConfigPath(rootDir);
   if (!existsSync(cfgPath)) return defaults;
@@ -314,7 +372,7 @@ export function loadEvalConfig(rootDir = process.cwd()): EvalWorkbenchStoredConf
 
 export function saveEvalConfig(
   patch: EvalWorkbenchConfigPatch,
-  rootDir = process.cwd()
+  rootDir?: string
 ): { ok: true; config: EvalWorkbenchStoredConfig } | { ok: false; error: string } {
   const current = loadEvalConfig(rootDir);
   const next: EvalWorkbenchStoredConfig = {
@@ -425,6 +483,7 @@ function toPublicRole(cfg: EvalRoleModelConfig): EvalRolePublicConfig {
     timeoutMs: cfg.timeoutMs,
     inputUsdPer1M: cfg.inputUsdPer1M,
     outputUsdPer1M: cfg.outputUsdPer1M,
+    allowAuthlessLocal: cfg.allowAuthlessLocal ?? true,
     hasApiKey: Boolean(cfg.apiKey && cfg.apiKey.trim().length > 0),
     apiKeyMasked: maskSecret(cfg.apiKey),
   };
@@ -432,7 +491,7 @@ function toPublicRole(cfg: EvalRoleModelConfig): EvalRolePublicConfig {
 
 export function toPublicEvalConfig(
   cfg: EvalWorkbenchStoredConfig,
-  rootDir = process.cwd()
+  rootDir?: string
 ): EvalWorkbenchPublicConfig {
   return {
     version: 1,
@@ -446,7 +505,7 @@ export function toPublicEvalConfig(
       reuseBrain: cfg.judge.reuseBrain,
     },
     execution: { ...cfg.execution },
-    configFilePath: ".eval-local/config.json",
+    configFilePath: formatEvalConfigDisplayPath(rootDir),
   };
 }
 
@@ -546,6 +605,185 @@ export function toProductionApiProfile(roleCfg: EvalRoleModelConfig): ApiProfile
   };
 }
 
+/**
+ * Prepares a production ApiProfile + fetch wrapper for Eval model calls.
+ * - Remote endpoints MUST provide a real API key (strictly rejected before any network call).
+ * - Loopback OpenAI-compatible proxies (127.0.0.1 / localhost / ::1) with `allowAuthlessLocal !== false`
+ *   and blank API key pass a synthetic sentinel through `callLlmApi` and strip `Authorization` on the wire,
+ *   so local authless `aistudio2api` works cleanly without relaxing remote auth or altering production NDE logic.
+ */
+export function prepareRoleCallProfileAndFetch(
+  roleCfg: EvalRoleModelConfig,
+  fetchImpl: typeof fetch = fetch
+):
+  | {
+      ok: true;
+      normalizedBaseUrl: string;
+      isLocal: boolean;
+      usingAuthlessLocal: boolean;
+      profile: ApiProfile;
+      wrappedFetch: typeof fetch;
+    }
+  | {
+      ok: false;
+      errorKind: "auth_error" | "network_error";
+      error: string;
+    } {
+  const urlCheck = validateModelBaseUrl(roleCfg.baseUrl);
+  if (!urlCheck.ok) {
+    return { ok: false, errorKind: "network_error", error: urlCheck.error };
+  }
+  if (!roleCfg.model.trim()) {
+    return {
+      ok: false,
+      errorKind: "network_error",
+      error: "尚未填写模型 ID，请先在「模型配置」中拉取或填入模型名称。",
+    };
+  }
+  const hasKey = Boolean(roleCfg.apiKey && roleCfg.apiKey.trim().length > 0);
+  if (!hasKey) {
+    if (!urlCheck.isLocal) {
+      return {
+        ok: false,
+        errorKind: "auth_error",
+        error: "远程模型接口未填写 API Key（仅本机 127.0.0.1 / localhost 代理支持无鉴权模式）。",
+      };
+    }
+    if (roleCfg.provider !== "openai") {
+      return {
+        ok: false,
+        errorKind: "auth_error",
+        error: "本机无鉴权模式仅支持 OpenAI 兼容协议，请填写 API Key 或切换为 OpenAI 兼容协议。",
+      };
+    }
+    if (roleCfg.allowAuthlessLocal === false) {
+      return {
+        ok: false,
+        errorKind: "auth_error",
+        error: "本机接口未填写 API Key 且未开启「允许本机无鉴权代理」。",
+      };
+    }
+    const profile = toProductionApiProfile({
+      ...roleCfg,
+      baseUrl: urlCheck.normalized,
+      apiKey: LOCAL_AUTHLESS_SENTINEL,
+    });
+    const wrappedFetch: typeof fetch = async (input, init) => {
+      if (init && init.headers) {
+        const nextHeaders = new Headers(init.headers);
+        const auth = nextHeaders.get("authorization") || "";
+        if (auth.includes(LOCAL_AUTHLESS_SENTINEL)) {
+          nextHeaders.delete("authorization");
+        }
+        return fetchImpl(input, { ...init, headers: nextHeaders });
+      }
+      return fetchImpl(input, init);
+    };
+    return {
+      ok: true,
+      normalizedBaseUrl: urlCheck.normalized,
+      isLocal: true,
+      usingAuthlessLocal: true,
+      profile,
+      wrappedFetch,
+    };
+  }
+
+  return {
+    ok: true,
+    normalizedBaseUrl: urlCheck.normalized,
+    isLocal: urlCheck.isLocal,
+    usingAuthlessLocal: false,
+    profile: toProductionApiProfile({ ...roleCfg, baseUrl: urlCheck.normalized }),
+    wrappedFetch: fetchImpl,
+  };
+}
+
+export interface EvalCodeFingerprint {
+  gitCommit: string;
+  gitDirty: boolean;
+  promptContentHash: string;
+  engineSourceHash: string;
+  datasetContentHash: string;
+  combinedHash: string;
+}
+
+function hashFilesRelative(repoDir: string, relPaths: string[]): string {
+  const h = createHash("sha256");
+  for (const rel of relPaths) {
+    const abs = join(repoDir, rel);
+    h.update(`FILE:${rel}\n`);
+    if (existsSync(abs)) {
+      try {
+        h.update(readFileSync(abs));
+      } catch {
+        h.update("<unreadable>");
+      }
+    } else {
+      h.update("<missing>");
+    }
+    h.update("\n");
+  }
+  return h.digest("hex").slice(0, 12);
+}
+
+/**
+ * Computes verifiable code & dataset fingerprints (Git commit when available + real SHA-256 hashes of
+ * production prompts, engine core files, and eval datasets) so history diffs never rely on static strings alone.
+ */
+export function computeCodeFingerprint(repoDir = process.cwd()): EvalCodeFingerprint {
+  let gitCommit = "no-git";
+  let gitDirty = false;
+  try {
+    gitCommit = execFileSync("git", ["rev-parse", "--short=10", "HEAD"], {
+      cwd: repoDir,
+      encoding: "utf-8",
+      stdio: ["ignore", "pipe", "ignore"],
+      timeout: 2000,
+    }).trim();
+    const porcelain = execFileSync("git", ["status", "--porcelain"], {
+      cwd: repoDir,
+      encoding: "utf-8",
+      stdio: ["ignore", "pipe", "ignore"],
+      timeout: 2000,
+    }).trim();
+    gitDirty = porcelain.length > 0;
+  } catch {
+    // Non-git environment (e.g. exported tarball or sandbox container)
+  }
+
+  const promptContentHash = hashFilesRelative(repoDir, ["nde-v5/prompts.ts"]);
+  const engineSourceHash = hashFilesRelative(repoDir, [
+    "nde-v5/state.ts",
+    "nde-v5/firewall.ts",
+    "nde-v5/funnel.ts",
+    "nde-v5/harvester.ts",
+    "nde-v5/llm.ts",
+    "nde-v5/a02.ts",
+  ]);
+  const datasetContentHash = hashFilesRelative(repoDir, [
+    "eval/datasets/l0-replay.ts",
+    "eval/datasets/l1-sync-pairs.ts",
+    "eval/datasets/l1-brain-snapshots.ts",
+    "eval/datasets/fn-funnel-scenarios.ts",
+    "eval/datasets/holdout.ts",
+    "eval/datasets/multi-turn-chains.ts",
+  ]);
+  const combinedHash = createHash("sha256")
+    .update(`${gitCommit}:${gitDirty}:${promptContentHash}:${engineSourceHash}:${datasetContentHash}`)
+    .digest("hex")
+    .slice(0, 12);
+
+  return {
+    gitCommit,
+    gitDirty,
+    promptContentHash,
+    engineSourceHash,
+    datasetContentHash,
+    combinedHash,
+  };
+}
+
 export async function fetchRoleModelList(
   roleCfg: EvalRoleModelConfig,
   fetchImpl: typeof fetch = fetch
@@ -641,8 +879,14 @@ export async function testRoleModelConnection(
   error?: string;
   errorKind?: string;
 }> {
-  const urlCheck = validateModelBaseUrl(roleCfg.baseUrl);
-  if (!urlCheck.ok) {
+  const prepared = prepareRoleCallProfileAndFetch(
+    {
+      ...roleCfg,
+      maxTokens: roleCfg.maxTokens > 0 ? Math.min(roleCfg.maxTokens, 256) : 128,
+    },
+    fetchImpl
+  );
+  if (!prepared.ok) {
     return {
       ok: false,
       requestedModel: roleCfg.model,
@@ -650,24 +894,14 @@ export async function testRoleModelConnection(
       actualModelKnown: false,
       durationMs: 0,
       endpoint: roleCfg.baseUrl,
-      error: urlCheck.error,
-    };
-  }
-  if (!roleCfg.model.trim()) {
-    return {
-      ok: false,
-      requestedModel: "",
-      actualModel: "unknown",
-      actualModelKnown: false,
-      durationMs: 0,
-      endpoint: urlCheck.normalized,
-      error: "请先填写或拉取并选择一个模型 ID。",
+      error: prepared.error,
+      errorKind: prepared.errorKind,
     };
   }
 
   let capturedActualModel = "";
   const spyFetch: typeof fetch = async (input, init) => {
-    const res = await fetchImpl(input, init);
+    const res = await prepared.wrappedFetch(input, init);
     try {
       const txt = await res.clone().text();
       const parsed = JSON.parse(txt) as { model?: unknown; modelVersion?: unknown };
@@ -682,15 +916,9 @@ export async function testRoleModelConnection(
     return res;
   };
 
-  const profile = toProductionApiProfile({
-    ...roleCfg,
-    baseUrl: urlCheck.normalized,
-    maxTokens: roleCfg.maxTokens > 0 ? Math.min(roleCfg.maxTokens, 256) : 128,
-  });
-
   const startedAt = Date.now();
   const callRes = await callLlmApi({
-    profile,
+    profile: prepared.profile,
     systemPrompt: "你是连接连通性检测助手。请仅回复 JSON：{\"pong\":true}",
     userPrompt: "ping",
     expectJson: true,
@@ -701,10 +929,10 @@ export async function testRoleModelConnection(
   const actualModel = resolveUpstreamActualModel(capturedActualModel);
   const endpoint =
     roleCfg.provider === "openai"
-      ? buildOpenAiEndpoint(urlCheck.normalized)
+      ? buildOpenAiEndpoint(prepared.normalizedBaseUrl)
       : roleCfg.provider === "anthropic"
-        ? buildAnthropicEndpoint(urlCheck.normalized)
-        : urlCheck.normalized;
+        ? buildAnthropicEndpoint(prepared.normalizedBaseUrl)
+        : prepared.normalizedBaseUrl;
 
   return {
     ok: callRes.ok,

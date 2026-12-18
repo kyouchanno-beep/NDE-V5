@@ -17,9 +17,25 @@ interface EvalHistoryComparePanelProps {
   accessToken: string;
   onSelectRun: (runId: string) => void;
   onRefreshRuns: () => void;
-  onResumeRun: (runId: string) => void;
-  onRetryRun: (runId: string) => void;
+  onResumeRun: (runId: string, opts?: { addCallsBudget?: number; addUsdBudget?: number }) => void;
+  onRetryRun: (runId: string, opts?: { addCallsBudget?: number; addUsdBudget?: number }) => void;
   onStartRetestFromRun: (runId: string) => void;
+}
+
+function getRunBaselineEligibility(run: EvalRunRecord): { eligible: boolean; reason?: string } {
+  if (run.status !== "completed") {
+    return { eligible: false, reason: "仅完整完成的轮次可设为稳定基线。" };
+  }
+  if ((run.metrics.incompleteCount || 0) > 0 || (run.metrics.unexecutedCount || 0) > 0) {
+    return { eligible: false, reason: "存在未执行或未完成项，禁止设为稳定基线。" };
+  }
+  if ((run.metrics.channelOrQuotaCount || 0) > 0) {
+    return { eligible: false, reason: "存在渠道或预算异常项，禁止设为稳定基线。" };
+  }
+  if (run.metrics.isPureCacheReplay) {
+    return { eligible: false, reason: "纯缓存回放（0 次真实新增采样）不可设为稳定基线。" };
+  }
+  return { eligible: true };
 }
 
 function formatRunStatus(status: EvalRunRecord["status"]): string {
@@ -245,6 +261,15 @@ export function EvalHistoryComparePanel({
                             ★ {r.baselineLabel || "稳定基线"}
                           </span>
                         )}
+                        {r.metrics.isPureCacheReplay && (
+                          <span style={{ color: t.accent }}>[纯缓存回放]</span>
+                        )}
+                        {r.codeFingerprint && (
+                          <span>
+                            git:{r.codeFingerprint.gitCommit}
+                            {r.codeFingerprint.gitDirty ? "*" : ""}
+                          </span>
+                        )}
                         <span className="truncate">
                           Sync:{r.syncModel || "-"} · Brain:{r.brainModel || "-"}
                         </span>
@@ -294,35 +319,74 @@ export function EvalHistoryComparePanel({
                           <span>题库 {detail.run.datasetVersion}</span>
                           <span>·</span>
                           <span>
-                            实时调用 {detail.run.metrics.liveApiCalls} / 缓存{" "}
+                            真实新增采样 {detail.run.metrics.liveApiCalls} / 缓存复用{" "}
                             {detail.run.metrics.cacheHits}
                           </span>
+                          {(detail.run.metrics.unexecutedCount || 0) > 0 && (
+                            <>
+                              <span>·</span>
+                              <span style={{ color: t.danger }}>
+                                未执行 {detail.run.metrics.unexecutedCount}
+                              </span>
+                            </>
+                          )}
                           <span>·</span>
                           <span>
                             费用：
                             {detail.run.metrics.liveApiCalls === 0
-                              ? "$0（零调用）"
+                              ? "$0（零新增调用）"
                               : detail.run.metrics.costKnown &&
                                   detail.run.metrics.estCostUsd !== null
                                 ? `约 $${detail.run.metrics.estCostUsd.toFixed(4)}`
                                 : "费用未知"}
                           </span>
                         </div>
+                        {detail.run.codeFingerprint && (
+                          <div
+                            className="mt-1 text-[11px] font-mono-code flex flex-wrap gap-x-2.5 gap-y-0.5"
+                            style={{ color: t.inkMuted }}
+                          >
+                            <span>
+                              代码指纹 git:{detail.run.codeFingerprint.gitCommit}
+                              {detail.run.codeFingerprint.gitDirty ? "(dirty)" : ""}
+                            </span>
+                            <span>prompt:{detail.run.codeFingerprint.promptContentHash}</span>
+                            <span>engine:{detail.run.codeFingerprint.engineSourceHash}</span>
+                            <span>dataset:{detail.run.codeFingerprint.datasetContentHash}</span>
+                          </div>
+                        )}
+                        {detail.run.metrics.isPureCacheReplay && (
+                          <div className="mt-1 text-[11px]" style={{ color: t.accent }}>
+                            注意：本轮为纯缓存回放（0 次真实新增采样），仅可验证工程逻辑，不可设为稳定基线。
+                          </div>
+                        )}
+                        {detail.run.driftNotice && (
+                          <div className="mt-1 text-[11px]" style={{ color: t.inkSecondary }}>
+                            续跑溯源：{detail.run.driftNotice}
+                          </div>
+                        )}
                       </div>
 
-                      <button
-                        type="button"
-                        onClick={() => handleToggleBaseline(detail.run)}
-                        className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs rounded border cursor-pointer"
-                        style={{
-                          borderColor: detail.run.isBaseline ? t.accent : t.hairline,
-                          backgroundColor: t.panelBg,
-                          color: detail.run.isBaseline ? t.accent : t.inkPrimary,
-                        }}
-                      >
-                        <Bookmark className="w-3.5 h-3.5" />
-                        {detail.run.isBaseline ? "取消基线标记" : "设为稳定基线"}
-                      </button>
+                      {(() => {
+                        const elig = getRunBaselineEligibility(detail.run);
+                        return (
+                          <button
+                            type="button"
+                            disabled={!detail.run.isBaseline && !elig.eligible}
+                            title={!detail.run.isBaseline ? elig.reason : undefined}
+                            onClick={() => handleToggleBaseline(detail.run)}
+                            className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs rounded border cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
+                            style={{
+                              borderColor: detail.run.isBaseline ? t.accent : t.hairline,
+                              backgroundColor: t.panelBg,
+                              color: detail.run.isBaseline ? t.accent : t.inkPrimary,
+                            }}
+                          >
+                            <Bookmark className="w-3.5 h-3.5" />
+                            {detail.run.isBaseline ? "取消基线标记" : "设为稳定基线"}
+                          </button>
+                        );
+                      })()}
                     </div>
 
                     <div className="flex flex-wrap items-center gap-2 pt-1">
@@ -462,9 +526,16 @@ export function EvalHistoryComparePanel({
                           <span>无变化 {activeComparison.unchangedCount}</span>
                         </div>
 
-                        {activeComparison.modelChanged && (
+                        {(activeComparison.modelChanged || activeComparison.codeChanged) && (
                           <div className="text-[11px]" style={{ color: t.accent }}>
-                            提示：两轮使用的模型或关键生成参数存在差异，请结合模型指纹综合判断。
+                            提示：两轮存在
+                            {[
+                              activeComparison.modelChanged ? "模型/参数" : null,
+                              activeComparison.codeChanged ? "代码/Prompt/题库指纹" : null,
+                            ]
+                              .filter(Boolean)
+                              .join("与")}
+                            差异，请结合指纹综合判断。
                           </div>
                         )}
 

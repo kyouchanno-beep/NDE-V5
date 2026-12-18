@@ -13,12 +13,15 @@ import {
 } from "lucide-react";
 import type { PromptStudioTheme } from "../PromptPreviewStudio";
 import {
+  CACHE_POLICY_LABELS,
   FAILURE_CATEGORY_LABELS,
   fetchBatchPlanEstimate,
   fetchEvalRunReportMarkdown,
   pinEvalRunAsBaseline,
   type BatchPlanEstimate,
+  type BatchPlanRequestPayload,
   type EvalBatchItemResult,
+  type EvalCachePolicy,
   type EvalRunComparison,
   type EvalRunIndexEntry,
   type EvalRunPreset,
@@ -40,18 +43,10 @@ interface EvalHomePanelProps {
     baseline: EvalRunComparison | null;
   };
   errorMessage: string | null;
-  onStartPreset: (params: {
-    preset: EvalRunPreset;
-    includeHoldout: boolean;
-    useCache: boolean;
-    enableLiteraryJudge: boolean;
-    retestSourceRunId?: string;
-    maxCalls?: number;
-    maxBudgetUsd?: number;
-  }) => void;
+  onStartPreset: (params: BatchPlanRequestPayload) => void;
   onStopRun: (runId: string) => void;
-  onResumeRun: (runId: string) => void;
-  onRetryRun: (runId: string) => void;
+  onResumeRun: (runId: string, opts?: { addCallsBudget?: number; addUsdBudget?: number }) => void;
+  onRetryRun: (runId: string, opts?: { addCallsBudget?: number; addUsdBudget?: number }) => void;
   onOpenConfig: () => void;
   onOpenHistory: () => void;
   onBaselineUpdated: (run: EvalRunRecord) => void;
@@ -71,6 +66,22 @@ function downloadMarkdown(filename: string, content: string) {
 
 function isChannelCategory(cat?: EvalBatchItemResult["failureCategory"]): boolean {
   return cat === "network_or_channel" || cat === "quota_or_budget";
+}
+
+function getBaselineEligibility(run: EvalRunRecord): { eligible: boolean; reason?: string } {
+  if (run.status !== "completed") {
+    return { eligible: false, reason: "仅完整完成的轮次可设为稳定基线。" };
+  }
+  if ((run.metrics.incompleteCount || 0) > 0 || (run.metrics.unexecutedCount || 0) > 0) {
+    return { eligible: false, reason: "存在未执行或未完成项，禁止设为稳定基线。" };
+  }
+  if ((run.metrics.channelOrQuotaCount || 0) > 0) {
+    return { eligible: false, reason: "存在渠道或预算异常项，禁止设为稳定基线。" };
+  }
+  if (run.metrics.isPureCacheReplay) {
+    return { eligible: false, reason: "纯缓存回放（0 次真实新增采样）不可设为稳定基线。" };
+  }
+  return { eligible: true };
 }
 
 export function EvalHomePanel({
@@ -93,7 +104,7 @@ export function EvalHomePanel({
 }: EvalHomePanelProps) {
   const [selectedPreset, setSelectedPreset] = useState<EvalRunPreset>("quick");
   const [includeHoldout, setIncludeHoldout] = useState(false);
-  const [useCache, setUseCache] = useState(true);
+  const [regularCacheMode, setRegularCacheMode] = useState<"reuse_all" | "force_resample">("reuse_all");
   const [enableLiteraryJudge, setEnableLiteraryJudge] = useState(false);
   const [customMaxCalls, setCustomMaxCalls] = useState<string>("");
   const [customMaxBudget, setCustomMaxBudget] = useState<string>("");
@@ -104,13 +115,16 @@ export function EvalHomePanel({
 
   useEffect(() => {
     if (config) {
-      setUseCache(config.execution.defaultUseCache);
+      setRegularCacheMode(config.execution.defaultUseCache ? "reuse_all" : "force_resample");
     }
   }, [config]);
 
   const latestIssueRun = runs.find(
     (r) => r.metrics.capabilityFailureCount > 0 || r.metrics.incompleteCount > 0
   );
+
+  const resolveEffectiveCachePolicy = (preset: EvalRunPreset): EvalCachePolicy =>
+    preset === "retest" ? "retest_resample_failed" : regularCacheMode;
 
   // Refresh pre-flight estimate whenever preset or options change
   useEffect(() => {
@@ -123,12 +137,14 @@ export function EvalHomePanel({
       customMaxBudget.trim() !== "" && Number(customMaxBudget) > 0
         ? Number(customMaxBudget)
         : undefined;
+    const effectivePolicy =
+      selectedPreset === "retest" ? "retest_resample_failed" : regularCacheMode;
 
     fetchBatchPlanEstimate(
       {
         preset: selectedPreset,
         includeHoldout,
-        useCache,
+        cachePolicy: effectivePolicy,
         enableLiteraryJudge,
         retestSourceRunId: selectedPreset === "retest" ? latestIssueRun?.runId : undefined,
         maxCalls: maxCallsNum,
@@ -149,7 +165,7 @@ export function EvalHomePanel({
   }, [
     selectedPreset,
     includeHoldout,
-    useCache,
+    regularCacheMode,
     enableLiteraryJudge,
     latestIssueRun?.runId,
     customMaxCalls,
@@ -177,7 +193,7 @@ export function EvalHomePanel({
     onStartPreset({
       preset,
       includeHoldout,
-      useCache,
+      cachePolicy: resolveEffectiveCachePolicy(preset),
       enableLiteraryJudge,
       retestSourceRunId: preset === "retest" ? latestIssueRun?.runId : undefined,
       maxCalls: maxCallsNum,
@@ -240,6 +256,13 @@ export function EvalHomePanel({
   const proseModelLabel = config?.prose.reuseBrain
     ? `复用 Brain (${config.brain.model || "未设"})`
     : config?.prose.model || "未设";
+  const baselineCheck = currentRun ? getBaselineEligibility(currentRun) : { eligible: false };
+  const stoppedByBudget = Boolean(
+    currentRun &&
+      currentRun.status === "partial_incomplete" &&
+      currentRun.stopReason &&
+      (currentRun.stopReason.includes("调用") || currentRun.stopReason.includes("预算"))
+  );
 
   return (
     <div className="flex-1 overflow-y-auto px-4 sm:px-6 py-5">
@@ -431,13 +454,19 @@ export function EvalHomePanel({
             className="pt-3 border-t flex flex-wrap items-center gap-x-5 gap-y-2 text-xs"
             style={{ borderColor: t.hairline, color: t.inkSecondary }}
           >
-            <label className="inline-flex items-center gap-1.5 cursor-pointer">
-              <input
-                type="checkbox"
-                checked={useCache}
-                onChange={(e) => setUseCache(e.target.checked)}
-              />
-              {useCache ? "复用同配置缓存（省时省费）" : "强制重新采样（忽略缓存）"}
+            <label className="inline-flex items-center gap-1.5">
+              <span>常规采样策略</span>
+              <select
+                value={regularCacheMode}
+                onChange={(e) =>
+                  setRegularCacheMode(e.target.value as "reuse_all" | "force_resample")
+                }
+                className="px-2 py-0.5 rounded border text-xs"
+                style={{ borderColor: t.hairline, backgroundColor: t.inputBg, color: t.inkPrimary }}
+              >
+                <option value="reuse_all">{CACHE_POLICY_LABELS.reuse_all}</option>
+                <option value="force_resample">{CACHE_POLICY_LABELS.force_resample}</option>
+              </select>
             </label>
 
             <label className="inline-flex items-center gap-1.5 cursor-pointer">
@@ -466,7 +495,7 @@ export function EvalHomePanel({
                 max="1000"
                 value={customMaxCalls}
                 onChange={(e) => setCustomMaxCalls(e.target.value)}
-                placeholder={estimate ? String(estimate.recommendedMaxCalls) : "自动"}
+                placeholder={config ? String(config.execution.maxCallsPerRun) : "120"}
                 className="w-16 px-2 py-0.5 rounded border text-right tabular-nums"
                 style={{ borderColor: t.hairline, backgroundColor: t.inputBg, color: t.inkPrimary }}
               />
@@ -501,8 +530,9 @@ export function EvalHomePanel({
                 <span>共 {estimate.totalItems} 项</span>
                 <span aria-hidden="true">·</span>
                 <span>
-                  预计调用 {estimate.totalPlannedCalls} 次（Sync {estimate.callsByRole.sync} / Brain{" "}
-                  {estimate.callsByRole.brain} / 正文 {estimate.callsByRole.prose}
+                  计划调用 {estimate.totalPlannedCalls} 次 / 授权上限 {estimate.effectiveMaxCalls} 次
+                  （Sync {estimate.callsByRole.sync} / Brain {estimate.callsByRole.brain} / 正文{" "}
+                  {estimate.callsByRole.prose}
                   {estimate.callsByRole.judge > 0 ? ` / 评审 ${estimate.callsByRole.judge}` : ""}）
                 </span>
                 <span aria-hidden="true">·</span>
@@ -521,18 +551,26 @@ export function EvalHomePanel({
                 </span>
               </div>
 
+              <div className="text-[11px]" style={{ color: t.inkMuted }}>
+                采样策略：{CACHE_POLICY_LABELS[estimate.cachePolicy]}
+                {estimate.preset === "retest"
+                  ? "（复测默认强制重采样目标问题项，相邻回归项可复用缓存）"
+                  : ""}
+              </div>
+
               {estimate.retestBreakdown && (
                 <div className="text-[11px]" style={{ color: t.inkSecondary }}>
                   基于上轮 <code className="font-mono-code">{estimate.retestBreakdown.sourceRunId}</code>
-                  ：将复测 {estimate.retestBreakdown.failedCount} 项问题，并自动带出{" "}
+                  ：将重新采样 {estimate.retestBreakdown.failedCount} 项问题，并带出{" "}
                   {estimate.retestBreakdown.adjacentRegressionCount} 项同模块/对照组相邻回归用例。
                 </div>
               )}
 
-              {estimate.willHitCallLimit && (
-                <div className="text-[11px]" style={{ color: t.danger }}>
-                  注意：当前调用上限（{estimate.effectiveMaxCalls} 次）低于本档预计调用数（
-                  {estimate.totalPlannedCalls} 次），运行将在上限处停止并标记为“部分未完成”（可后续断点续跑）。
+              {estimate.budgetWarnings && estimate.budgetWarnings.length > 0 && (
+                <div className="space-y-0.5 text-[11px]" style={{ color: t.danger }}>
+                  {estimate.budgetWarnings.map((w, idx) => (
+                    <div key={idx}>{w}</div>
+                  ))}
                 </div>
               )}
 
@@ -591,16 +629,32 @@ export function EvalHomePanel({
                   </span>
                   <span>·</span>
                   <span>
-                    实时采样 {currentRun.metrics.liveApiCalls} 次 / 缓存复用{" "}
+                    真实新增采样 {currentRun.metrics.liveApiCalls} 次 / 缓存复用{" "}
                     {currentRun.metrics.cacheHits} 次
                   </span>
+                  {(currentRun.metrics.unexecutedCount || 0) > 0 && (
+                    <>
+                      <span>·</span>
+                      <span style={{ color: t.danger }}>
+                        未执行 {currentRun.metrics.unexecutedCount} 项
+                      </span>
+                    </>
+                  )}
+                  {(currentRun.metrics.literaryPendingCount || 0) > 0 && (
+                    <>
+                      <span>·</span>
+                      <span style={{ color: t.accent }}>
+                        文学待人工评审 {currentRun.metrics.literaryPendingCount} 项
+                      </span>
+                    </>
+                  )}
                   <span>·</span>
                   <span>耗时 {(currentRun.metrics.totalDurationMs / 1000).toFixed(1)}s</span>
                   <span>·</span>
                   <span>
                     费用：
                     {currentRun.metrics.liveApiCalls === 0
-                      ? "$0（零调用）"
+                      ? "$0（零新增调用）"
                       : currentRun.metrics.costKnown && currentRun.metrics.estCostUsd !== null
                         ? `约 $${currentRun.metrics.estCostUsd.toFixed(4)}`
                         : "费用未知"}
@@ -623,22 +677,43 @@ export function EvalHomePanel({
                   <>
                     {currentRun.status !== "completed" && (
                       <>
+                        {stoppedByBudget ? (
+                          <button
+                            type="button"
+                            onClick={() => onResumeRun(currentRun.runId, { addCallsBudget: 20 })}
+                            className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs rounded border cursor-pointer"
+                            style={{
+                              borderColor: t.accent,
+                              backgroundColor: t.panelBg,
+                              color: t.accent,
+                            }}
+                          >
+                            <Play className="w-3.5 h-3.5" />
+                            追加 +20 次预算并续跑
+                          </button>
+                        ) : (
+                          <button
+                            type="button"
+                            onClick={() => onResumeRun(currentRun.runId)}
+                            className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs rounded border cursor-pointer"
+                            style={{
+                              borderColor: t.accent,
+                              backgroundColor: t.panelBg,
+                              color: t.accent,
+                            }}
+                          >
+                            <Play className="w-3.5 h-3.5" />
+                            断点续跑
+                          </button>
+                        )}
                         <button
                           type="button"
-                          onClick={() => onResumeRun(currentRun.runId)}
-                          className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs rounded border cursor-pointer"
-                          style={{
-                            borderColor: t.accent,
-                            backgroundColor: t.panelBg,
-                            color: t.accent,
-                          }}
-                        >
-                          <Play className="w-3.5 h-3.5" />
-                          断点续跑
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => onRetryRun(currentRun.runId)}
+                          onClick={() =>
+                            onRetryRun(
+                              currentRun.runId,
+                              stoppedByBudget ? { addCallsBudget: 20 } : undefined
+                            )
+                          }
                           className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs rounded border cursor-pointer"
                           style={{
                             borderColor: t.hairline,
@@ -654,8 +729,10 @@ export function EvalHomePanel({
 
                     <button
                       type="button"
+                      disabled={!currentRun.isBaseline && !baselineCheck.eligible}
                       onClick={handlePinBaseline}
-                      className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs rounded border cursor-pointer"
+                      title={!currentRun.isBaseline ? baselineCheck.reason : undefined}
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs rounded border cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
                       style={{
                         borderColor: currentRun.isBaseline ? t.accent : t.hairline,
                         backgroundColor: t.panelBg,
@@ -696,6 +773,33 @@ export function EvalHomePanel({
                 <div className="text-xs flex items-center gap-1.5" style={{ color: t.danger }}>
                   <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
                   <span>{currentRun.stopReason}</span>
+                </div>
+              )}
+              {!isRunning && currentRun.metrics.isPureCacheReplay && (
+                <div
+                  className="mt-1 px-3 py-2 rounded border text-xs flex items-center gap-2"
+                  style={{
+                    borderColor: t.accent,
+                    backgroundColor: t.panelBg,
+                    color: t.accent,
+                  }}
+                >
+                  <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+                  <span>
+                    本轮为纯缓存回放（真实新增采样 0 次，缓存复用 {currentRun.metrics.cacheHits} 次），仅用于验证工程逻辑，不可视为新一轮模型能力验证，也不可设为稳定基线。
+                  </span>
+                </div>
+              )}
+              {!isRunning && currentRun.driftNotice && (
+                <div
+                  className="mt-1 px-3 py-2 rounded border text-xs"
+                  style={{
+                    borderColor: t.hairline,
+                    backgroundColor: t.panelBg,
+                    color: t.inkSecondary,
+                  }}
+                >
+                  续跑溯源：{currentRun.driftNotice}
                 </div>
               )}
             </div>
@@ -775,9 +879,10 @@ export function EvalHomePanel({
                   >
                     <th className="py-2 px-3 font-medium">评测维度</th>
                     <th className="py-2 px-3 font-medium">验证来源</th>
-                    <th className="py-2 px-3 font-medium text-right">通过</th>
+                    <th className="py-2 px-3 font-medium text-right">规则/语义通过</th>
                     <th className="py-2 px-3 font-medium text-right">能力待改进</th>
-                    <th className="py-2 px-3 font-medium text-right">渠道 / 预算异常</th>
+                    <th className="py-2 px-3 font-medium text-right">文学待评审</th>
+                    <th className="py-2 px-3 font-medium text-right">渠道 / 未执行</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y" style={{ borderColor: t.hairline }}>
@@ -812,6 +917,14 @@ export function EvalHomePanel({
                         }}
                       >
                         {st.failedCapability}
+                      </td>
+                      <td
+                        className="py-2 px-3 text-right font-mono-code tabular-nums"
+                        style={{
+                          color: (st.literaryPending || 0) > 0 ? t.accent : t.inkMuted,
+                        }}
+                      >
+                        {st.literaryPending || 0}
                       </td>
                       <td
                         className="py-2 px-3 text-right font-mono-code tabular-nums"

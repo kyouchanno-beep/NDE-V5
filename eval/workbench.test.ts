@@ -7,8 +7,10 @@ import { after, before, describe, it } from "node:test";
 import {
   collectConfigSecrets,
   fetchRoleModelList,
+  getEvalLocalDir,
   KEEP_STORED_KEY_SENTINEL,
   loadEvalConfig,
+  prepareRoleCallProfileAndFetch,
   redactSecrets,
   resolveEffectiveRoleConfig,
   saveEvalConfig,
@@ -25,10 +27,13 @@ import {
   compareEvalRuns,
   findLatestBaselineRun,
   listEvalRuns,
+  loadEvalRunRecord,
   pinRunAsBaseline,
   renderAuthorSummaryMarkdown,
   renderDeveloperDiagnosticMarkdown,
 } from "./history-store.ts";
+import { evaluateFnSyncSemantics, evaluateFnBrainHardConstraints } from "./fn-semantics.ts";
+import { FN_FUNNEL_SCENARIOS } from "./datasets/fn-funnel-scenarios.ts";
 import { createApp } from "../server.ts";
 
 interface MockBehavior {
@@ -472,7 +477,10 @@ describe("Author-First Eval Workbench End-to-End (Local Mock OpenAI Server)", ()
       { isBaseline: true, baselineLabel: "测试基线-v1" },
       tmpRoot
     );
-    assert.equal(pinned?.isBaseline, true);
+    assert.equal(pinned.ok, true);
+    if (pinned.ok) {
+      assert.equal(pinned.run.isBaseline, true);
+    }
     assert.equal(findLatestBaselineRun(undefined, tmpRoot)?.runId, failingRun.runId);
 
     // Retest plan must include failed item + adjacent regression neighbors (e.g. same pairId / same module)
@@ -600,3 +608,521 @@ describe("Author-First Eval Workbench End-to-End (Local Mock OpenAI Server)", ()
     }
   });
 });
+
+describe("External Audit Closure Regressions (P0-1, P0-2, P1-1..P1-4, MC-04 & Stratified Judge)", () => {
+  let tmpRoot: string;
+  let mockServer: { baseUrl: string; close: () => Promise<void> };
+  const behavior: MockBehavior = { callCount: 0 };
+
+  before(async () => {
+    tmpRoot = mkdtempSync(path.join(os.tmpdir(), "nde-eval-audit-"));
+    mockServer = await startMockOpenAiServer(behavior);
+    saveEvalConfig(
+      {
+        sync: {
+          provider: "openai",
+          baseUrl: mockServer.baseUrl,
+          apiKey: "sk-audit-sync",
+          model: "deepseek-chat",
+          temperature: 0.1,
+          inputUsdPer1M: null,
+          outputUsdPer1M: null,
+        },
+        brain: {
+          provider: "openai",
+          baseUrl: mockServer.baseUrl,
+          apiKey: "sk-audit-brain",
+          model: "gemini-2.5-pro",
+          temperature: 0.7,
+          inputUsdPer1M: null,
+          outputUsdPer1M: null,
+        },
+        prose: { reuseBrain: true, temperature: 0.85 },
+        judge: { enabled: true, reuseBrain: true, temperature: 0.2 },
+        execution: {
+          delayMsBetweenCalls: 0,
+          maxCallsPerRun: 3,
+          maxBudgetUsd: 1.5,
+          defaultUseCache: true,
+        },
+      },
+      tmpRoot
+    );
+  });
+
+  after(async () => {
+    await mockServer.close();
+    rmSync(tmpRoot, { recursive: true, force: true });
+  });
+
+  it("P0-1: strictly enforces global maxCallsPerRun=3 (never inflates to 20), warns on unknown pricing, and accumulates budget on resume", async () => {
+    const cfg = loadEvalConfig(tmpRoot);
+    const plan = estimateBatchPlan({ preset: "quick" }, cfg, tmpRoot);
+    assert.equal(plan.effectiveMaxCalls, 3);
+    assert.equal(plan.willHitCallLimit, true);
+    assert.ok(plan.totalPlannedCalls > 3);
+    assert.ok(
+      plan.budgetWarnings.some((w) => w.includes("单轮上限（3 次）")),
+      "Should explicitly warn when authorized call cap is below planned calls"
+    );
+    assert.ok(
+      plan.budgetWarnings.some((w) => w.includes("单价")),
+      "Should warn that USD limit cannot be fully guaranteed when pricing is unknown"
+    );
+
+    behavior.callCount = 0;
+    const run1 = await runBatchPlanToCompletion({
+      request: { preset: "quick", cachePolicy: "force_resample", delayMsBetweenCalls: 0 },
+      cfg,
+      rootDir: tmpRoot,
+    });
+    assert.equal(run1.status, "partial_incomplete");
+    assert.ok(run1.metrics.liveApiCalls <= 3, `Expected <=3 live calls, got ${run1.metrics.liveApiCalls}`);
+    assert.ok(behavior.callCount <= 3, `Mock server received ${behavior.callCount} calls (cap was 3)`);
+    assert.ok((run1.metrics.unexecutedCount || 0) > 0);
+
+    // Resuming same run WITHOUT adding budget must spend 0 extra calls!
+    const callsBeforeNoTopup = behavior.callCount;
+    const resumeNoBudget = await runBatchPlanToCompletion({
+      request: { preset: "quick", cachePolicy: "force_resample", delayMsBetweenCalls: 0 },
+      cfg,
+      rootDir: tmpRoot,
+      existingRunToContinue: run1,
+      mode: "resume",
+    });
+    assert.equal(behavior.callCount, callsBeforeNoTopup, "Resume without extra budget must spend 0 extra calls");
+    assert.equal(resumeNoBudget.status, "partial_incomplete");
+
+    // Resuming same run WITH explicit addCallsBudget=2 allows at most 2 more calls cumulatively (total <= 5)
+    const resumeTopup = await runBatchPlanToCompletion({
+      request: {
+        preset: "quick",
+        cachePolicy: "force_resample",
+        addCallsBudget: 2,
+        delayMsBetweenCalls: 0,
+      },
+      cfg,
+      rootDir: tmpRoot,
+      existingRunToContinue: resumeNoBudget,
+      mode: "resume",
+    });
+    assert.equal(resumeTopup.budgetLimits.maxCalls, 5);
+    assert.ok(resumeTopup.metrics.liveApiCalls <= 5);
+    assert.ok(behavior.callCount > callsBeforeNoTopup && behavior.callCount <= 5);
+  });
+
+  it("P0-2: flags pure-cache replays explicitly and forces fresh sampling on target failed items during default retest", async () => {
+    saveEvalConfig({ execution: { maxCallsPerRun: 80 } }, tmpRoot);
+    const cfg = loadEvalConfig(tmpRoot);
+
+    // Run 1: inject format failure on first live item (SYNC:SYNC-P01A)
+    behavior.callCount = 0;
+    behavior.badJsonOnCalls = new Set([1, 2, 3]);
+    const runWithFail = await runBatchPlanToCompletion({
+      request: { preset: "quick", cachePolicy: "force_resample", delayMsBetweenCalls: 0 },
+      cfg,
+      rootDir: tmpRoot,
+    });
+    behavior.badJsonOnCalls = undefined;
+    assert.equal(runWithFail.status, "completed");
+    assert.ok(runWithFail.metrics.liveApiCalls > 0);
+    assert.equal(runWithFail.metrics.isPureCacheReplay, false);
+
+    // Run 2: default retest (no explicit cachePolicy) uses retest_resample_failed -> target failed items hit live model, adjacent neighbors reuse cache
+    const callsBeforeRetest = behavior.callCount;
+    const retestRun = await runBatchPlanToCompletion({
+      request: {
+        preset: "retest",
+        retestSourceRunId: runWithFail.runId,
+        delayMsBetweenCalls: 0,
+      },
+      cfg,
+      rootDir: tmpRoot,
+    });
+    assert.equal(retestRun.cachePolicy, "retest_resample_failed");
+    assert.ok(retestRun.metrics.liveApiCalls >= 1, "Retest must make real live calls on target failed items");
+    assert.ok(behavior.callCount > callsBeforeRetest);
+    const retestedTarget = retestRun.items.find((i) => i.itemId === "SYNC:SYNC-P01A");
+    assert.ok(retestedTarget && retestedTarget.cached === false, "Target failed item must be freshly resampled");
+    assert.ok(retestRun.metrics.cacheHits >= 1, "Adjacent regression items in retest may reuse cache");
+
+    // Run 3: run clean quick (populates cache for all items), then pure-cache reuse_all run -> 0 live calls, isPureCacheReplay === true, reports include explicit warning, baseline rejected
+    await runBatchPlanToCompletion({
+      request: { preset: "quick", cachePolicy: "reuse_all", delayMsBetweenCalls: 0 },
+      cfg,
+      rootDir: tmpRoot,
+    });
+    const callsBeforeCache = behavior.callCount;
+    const pureCacheRun = await runBatchPlanToCompletion({
+      request: { preset: "quick", cachePolicy: "reuse_all", delayMsBetweenCalls: 0 },
+      cfg,
+      rootDir: tmpRoot,
+    });
+    assert.equal(pureCacheRun.metrics.liveApiCalls, 0);
+    assert.ok(pureCacheRun.metrics.cacheHits > 0);
+    assert.equal(pureCacheRun.metrics.isPureCacheReplay, true);
+    assert.equal(behavior.callCount, callsBeforeCache);
+    assert.equal(pinRunAsBaseline(pureCacheRun.runId, { isBaseline: true }, tmpRoot).ok, false);
+
+    const authorMd = renderAuthorSummaryMarkdown(pureCacheRun, {});
+    const devMd = renderDeveloperDiagnosticMarkdown(pureCacheRun, {});
+    assert.ok(authorMd.includes("纯缓存回放"), "Author report must flag pure-cache replay");
+    assert.ok(devMd.includes("纯缓存回放"), "Dev report must flag pure-cache replay");
+  });
+
+  it("P1-1: negative controls (Mars/banana JSON, constant yield, constant investing) fail FN pizza semantic checks and Brain marks literary review pending", () => {
+    const syncScenarios = FN_FUNNEL_SCENARIOS.filter((s) => s.liveModelRole === "sync");
+    assert.equal(syncScenarios.length, 10);
+
+    // Negative control A: completely unrelated Mars/banana valid JSON -> 0/10 pass!
+    const marsBananaPayload = {
+      fact_line: "宇航员在火星吃了一根香蕉",
+      fact_involved: ["宇航员"],
+      consumed_spark_ids: [],
+      expired_spark_ids: [],
+      in_progress_spark_ids: [],
+      d0_pick_ids: [],
+      player_stance: "uninvolved" as const,
+      next_stage_mode: "climax_blank" as const,
+    };
+    let marsPasses = 0;
+    for (const sc of syncScenarios) {
+      const sem = evaluateFnSyncSemantics(
+        sc.id,
+        marsBananaPayload as never,
+        marsBananaPayload as Record<string, unknown>,
+        sc.buildLivePrompt().userPrompt
+      );
+      if (sem.semanticPassed) marsPasses += 1;
+    }
+    assert.equal(marsPasses, 0, `Mars/banana unrelated JSON must fail ALL 10 FN Sync scenarios (got ${marsPasses}/10)`);
+
+    // Negative control B: constant yield -> must fail investment/multi-spark scenarios
+    const constantYieldPayload = {
+      fact_line: "韩立在茶楼静坐听着元瑶说起两百灵石与玄骨失踪弟子的事",
+      fact_involved: ["韩立", "元瑶", "玄骨"],
+      consumed_spark_ids: [],
+      expired_spark_ids: [],
+      in_progress_spark_ids: [],
+      d0_pick_ids: [],
+      player_stance: "uninvolved" as const,
+      next_stage_mode: "climax_blank" as const,
+    };
+    const yieldFails = syncScenarios.filter(
+      (sc) =>
+        !evaluateFnSyncSemantics(
+          sc.id,
+          constantYieldPayload as never,
+          constantYieldPayload as Record<string, unknown>,
+          sc.buildLivePrompt().userPrompt
+        ).semanticPassed
+    );
+    assert.ok(yieldFails.length >= 6, `Constant yield should fail majority of Sync FN scenarios, failed ${yieldFails.length}`);
+
+    // Negative control C: constant investing -> must fail withdraw/yield/expire scenarios
+    const constantInvestingPayload = {
+      fact_line: "韩立追问元瑶借两百灵石与玄骨失踪弟子的细节并答应帮忙",
+      fact_involved: ["韩立", "元瑶", "玄骨"],
+      consumed_spark_ids: [],
+      expired_spark_ids: [],
+      in_progress_spark_ids: ["SP_LOAN", "SP_A", "SP_B"],
+      d0_pick_ids: ["SP_LOAN", "SP_A"],
+      player_stance: "investing" as const,
+      next_stage_mode: "advance" as const,
+    };
+    const fn04 = syncScenarios.find((s) => s.id === "FN-04")!;
+    const fn08 = syncScenarios.find((s) => s.id === "FN-08")!;
+    assert.equal(
+      evaluateFnSyncSemantics(
+        fn04.id,
+        constantInvestingPayload as never,
+        constantInvestingPayload as Record<string, unknown>,
+        fn04.buildLivePrompt().userPrompt
+      ).semanticPassed,
+      false
+    );
+    assert.equal(
+      evaluateFnSyncSemantics(
+        fn08.id,
+        constantInvestingPayload as never,
+        constantInvestingPayload as Record<string, unknown>,
+        fn08.buildLivePrompt().userPrompt
+      ).semanticPassed,
+      false
+    );
+
+    // Brain FN checks mark literary craft as pending_manual_review
+    const brainSem = evaluateFnBrainHardConstraints("FN-06", {
+      director_pitch: "聚焦元瑶借灵石后的后续发展。",
+      onstage_direction: "细雨茶楼，暗流涌动。",
+      pacing_note: "先给自然停顿，不替玩家做决定。",
+      sparks: [
+        {
+          id: "SP_B1",
+          sourceType: "thread",
+          sourceId: "借灵石",
+          urgency: "ready",
+          onstage_spark: "元瑶把借条折叠收好，顺口提起南市近日来了几个陌生修士。",
+          trigger_hint: "韩立准备起身时",
+          character_stance: "元瑶语气温和但留有后手",
+        },
+        {
+          id: "SP_B2",
+          sourceType: "daily",
+          sourceId: "店小二",
+          urgency: "ready",
+          onstage_spark: "店小二端来新沏的灵茶时顺口说起码头夜航停了两日。",
+          trigger_hint: "两人对话出现短暂停顿",
+          character_stance: "店小二热心搭话不知内情",
+        },
+      ],
+    });
+    assert.equal(brainSem.semanticPassed, true);
+    assert.equal(brainSem.literaryReviewStatus, "pending_manual_review");
+  });
+
+  it("P1-2: supports authless local loopback proxy cleanly while rejecting missing key on remote URL as network_or_channel with 0 calls", async () => {
+    const seenAuthHeaders: Array<string | undefined> = [];
+    const authlessServer = http.createServer((req, res) => {
+      seenAuthHeaders.push(req.headers.authorization);
+      if (req.method === "POST" && req.url?.endsWith("/chat/completions")) {
+        let body = "";
+        req.on("data", (c) => (body += c));
+        req.on("end", () => {
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(
+            JSON.stringify({
+              id: "authless_1",
+              model: "local-aistudio2api-model",
+              choices: [{ index: 0, message: { role: "assistant", content: '{"pong":true}' } }],
+              usage: { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 },
+            })
+          );
+        });
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+    await new Promise<void>((r) => authlessServer.listen(0, "127.0.0.1", () => r()));
+    const port = (authlessServer.address() as { port: number }).port;
+    const localUrl = `http://127.0.0.1:${port}/v1`;
+
+    try {
+      const localRole = {
+        provider: "openai" as const,
+        baseUrl: localUrl,
+        apiKey: "",
+        model: "local-aistudio2api-model",
+        temperature: 0.2,
+        maxTokens: 0,
+        useArmor: false,
+        allowAuthlessLocal: true,
+        timeoutMs: 15_000,
+        inputUsdPer1M: null,
+        outputUsdPer1M: null,
+      };
+      const conn = await testRoleModelConnection(localRole);
+      assert.equal(conn.ok, true);
+      assert.equal(seenAuthHeaders.length, 1);
+      assert.equal(seenAuthHeaders[0], undefined, "Authless local proxy should NOT receive Authorization header");
+
+      // Remote URL with empty key -> rejected BEFORE fetch even if allowAuthlessLocal: true
+      const remoteRole = {
+        ...localRole,
+        baseUrl: "https://api.example.com/v1",
+        allowAuthlessLocal: true,
+      };
+      const prep = prepareRoleCallProfileAndFetch(remoteRole);
+      assert.equal(prep.ok, false);
+      if (!prep.ok) {
+        assert.equal(prep.errorKind, "auth_error");
+      }
+
+      // In batch engine, missing key on remote Sync must record network_or_channel (NEVER format_error) & 0 live calls
+      const remoteRoot = mkdtempSync(path.join(os.tmpdir(), "nde-eval-remote-auth-"));
+      try {
+        saveEvalConfig(
+          {
+            sync: {
+              provider: "openai",
+              baseUrl: "https://api.example.com/v1",
+              apiKey: "",
+              clearApiKey: true,
+              model: "deepseek-chat",
+              allowAuthlessLocal: true,
+            },
+            brain: {
+              provider: "openai",
+              baseUrl: localUrl,
+              apiKey: "",
+              clearApiKey: true,
+              model: "local-aistudio2api-model",
+              allowAuthlessLocal: true,
+            },
+            prose: { reuseBrain: true },
+            execution: { delayMsBetweenCalls: 0, maxCallsPerRun: 5 },
+          },
+          remoteRoot
+        );
+        const remoteRun = await runBatchPlanToCompletion({
+          request: { preset: "quick", cachePolicy: "force_resample", maxCalls: 2, delayMsBetweenCalls: 0 },
+          cfg: loadEvalConfig(remoteRoot),
+          rootDir: remoteRoot,
+        });
+        const syncFail = remoteRun.items.find(
+          (i) => i.role === "sync" && (i.status === "incomplete" || i.status === "failed")
+        );
+        assert.ok(syncFail, "Expected remote Sync item to be blocked on missing API key");
+        assert.equal(syncFail.status, "incomplete");
+        assert.equal(syncFail.failureCategory, "network_or_channel");
+        assert.notEqual(syncFail.failureCategory, "format_error");
+        // Sync stage itself must make 0 live network calls (blocked before fetch), while authless local Brain proceeds normally
+        const syncStage = remoteRun.stages.find((s) => s.stage === "sync_semantics");
+        assert.equal(syncStage?.liveCalls, 0);
+        const brainStage = remoteRun.stages.find((s) => s.stage === "brain_compare");
+        assert.ok((brainStage?.liveCalls || 0) >= 1, "Authless local Brain proxy should still execute live calls");
+      } finally {
+        rmSync(remoteRoot, { recursive: true, force: true });
+      }
+    } finally {
+      await new Promise<void>((r) => authlessServer.close(() => r()));
+    }
+  });
+
+  it("P1-3: rejects invalid baselines (incomplete/pure-cache) with HTTP 400, records codeFingerprint, and spawns new linked run on model drift during resume", async () => {
+    const cfg = loadEvalConfig(tmpRoot);
+
+    // Incomplete run -> baseline rejected
+    const partialRun = await runBatchPlanToCompletion({
+      request: { preset: "quick", cachePolicy: "force_resample", maxCalls: 2, delayMsBetweenCalls: 0 },
+      cfg,
+      rootDir: tmpRoot,
+    });
+    assert.equal(partialRun.status, "partial_incomplete");
+    assert.ok(partialRun.codeFingerprint?.combinedHash);
+    assert.ok(partialRun.codeFingerprint?.promptContentHash);
+    assert.ok(partialRun.codeFingerprint?.engineSourceHash);
+    assert.ok(partialRun.codeFingerprint?.datasetContentHash);
+
+    const pinPartial = pinRunAsBaseline(partialRun.runId, { isBaseline: true }, tmpRoot);
+    assert.equal(pinPartial.ok, false);
+
+    // Express endpoint also returns HTTP 400 for ineligible baseline
+    const app = await createApp({ rootDir: tmpRoot, disableVite: true });
+    const srv = http.createServer(app);
+    await new Promise<void>((r) => srv.listen(0, "127.0.0.1", () => r()));
+    const port = (srv.address() as { port: number }).port;
+    const base = `http://127.0.0.1:${port}`;
+    try {
+      const badPinRes = await fetch(`${base}/api/eval/runs/${partialRun.runId}/baseline`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ isBaseline: true }),
+      });
+      assert.equal(badPinRes.status, 400);
+
+      // P1-4: Express blocks sensitive dotfiles with 403
+      for (const secretPath of ["/.eval-local/config.json", "/.env", "/.env.local", "/.git/config"]) {
+        const res = await fetch(`${base}${secretPath}`);
+        assert.equal(res.status, 403, `Expected 403 for ${secretPath}, got ${res.status}`);
+      }
+    } finally {
+      await new Promise<void>((r) => srv.close(() => r()));
+    }
+
+    // Mutate model config before resuming partialRun -> must spawn a NEW linked run without mutating partialRun!
+    saveEvalConfig({ sync: { temperature: 0.35 } }, tmpRoot);
+    const driftedCfg = loadEvalConfig(tmpRoot);
+    const originalSnapshotBefore = JSON.stringify(loadEvalRunRecord(partialRun.runId, tmpRoot));
+
+    const linkedRun = await runBatchPlanToCompletion({
+      request: {
+        preset: "quick",
+        cachePolicy: "force_resample",
+        maxCalls: 80,
+        delayMsBetweenCalls: 0,
+      },
+      cfg: driftedCfg,
+      rootDir: tmpRoot,
+      existingRunToContinue: partialRun,
+      mode: "resume",
+    });
+
+    assert.notEqual(linkedRun.runId, partialRun.runId, "Resume after config drift must spawn a NEW runId");
+    assert.equal(linkedRun.parentRunId, partialRun.runId);
+    assert.ok(linkedRun.driftNotice && linkedRun.driftNotice.length > 0);
+    assert.ok(
+      linkedRun.items.some((i) => i.carriedOverFromRunId === partialRun.runId),
+      "Carried-over items must record provenance from parentRunId"
+    );
+    const originalSnapshotAfter = JSON.stringify(loadEvalRunRecord(partialRun.runId, tmpRoot));
+    assert.equal(originalSnapshotAfter, originalSnapshotBefore, "Parent run on disk must remain immutable");
+  });
+
+  it("P1-4: physically isolates default eval storage outside project working directory", () => {
+    const prevEnv = process.env.NDE_EVAL_DATA_DIR;
+    delete process.env.NDE_EVAL_DATA_DIR;
+    try {
+      const defaultDir = getEvalLocalDir();
+      const rel = path.relative(process.cwd(), defaultDir);
+      assert.ok(
+        rel.startsWith("..") || path.isAbsolute(rel),
+        `Expected default eval storage (${defaultDir}) to be outside cwd (${process.cwd()})`
+      );
+    } finally {
+      if (prevEnv !== undefined) process.env.NDE_EVAL_DATA_DIR = prevEnv;
+    }
+  });
+
+  it("Follow-ups: full plan preserves Brain A/B/C variants, executes MC-04 Brain Init->Prose->Sync->Brain Re-plan loop, and stratifies Literary Judge samples", async () => {
+    saveEvalConfig({ execution: { maxCallsPerRun: 260 } }, tmpRoot);
+    const cfg = loadEvalConfig(tmpRoot);
+
+    const fullPlan = estimateBatchPlan(
+      { preset: "full", includeHoldout: false, enableLiteraryJudge: true },
+      cfg,
+      tmpRoot
+    );
+    const brainVariants = new Set(
+      fullPlan.tasks.filter((t) => t.kind === "brain_case").map((t) => t.variant)
+    );
+    assert.ok(brainVariants.has("A_full_notes"));
+    assert.ok(brainVariants.has("B_compact_decisions"));
+    assert.ok(brainVariants.has("C_direct_contract"));
+    assert.ok(fullPlan.tasks.some((t) => t.itemId === "CHAIN:MC-04"));
+
+    // Run quick with literary judge enabled (quick includes BRAIN-01 A & B, FN-06 Brain, Prose, MC-01 & MC-04)
+    const runWithMc04AndJudge = await runBatchPlanToCompletion({
+      request: {
+        preset: "quick",
+        cachePolicy: "force_resample",
+        enableLiteraryJudge: true,
+        maxCalls: 80,
+        delayMsBetweenCalls: 0,
+      },
+      cfg,
+      rootDir: tmpRoot,
+    });
+
+    const mc04 = runWithMc04AndJudge.items.find((i) => i.itemId === "CHAIN:MC-04");
+    assert.ok(mc04, "MC-04 Brain Init -> Prose/Sync -> Brain Re-plan loop should run in quick preset");
+    assert.equal(mc04.diagnosticContext?.turnSummaries?.length, 4);
+    assert.ok(
+      mc04.diagnosticContext?.turnSummaries?.[0]?.label.includes("Brain"),
+      "Turn 0 of MC-04 must be Brain Init"
+    );
+    assert.ok(
+      mc04.diagnosticContext?.turnSummaries?.[3]?.label.includes("Brain"),
+      "Final step of MC-04 must be Brain Tick Re-plan"
+    );
+
+    const judgeItem = runWithMc04AndJudge.items.find((i) => i.itemId === "JUDGE:LITERARY_SAMPLE");
+    assert.ok(judgeItem, "Literary Judge item should run when enabled");
+    assert.ok(
+      Array.isArray(judgeItem.coveredSamples) && judgeItem.coveredSamples.length >= 2,
+      `Expected stratified judge to cover multiple samples, got ${JSON.stringify(judgeItem.coveredSamples)}`
+    );
+  });
+});
+

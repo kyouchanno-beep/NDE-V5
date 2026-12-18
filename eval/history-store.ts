@@ -3,6 +3,7 @@ import { join } from "node:path";
 import {
   getEvalLocalDir,
   redactSecrets,
+  type EvalCodeFingerprint,
   type EvalRoleKey,
   type RoleModelFingerprint,
 } from "./config-store.ts";
@@ -30,6 +31,21 @@ export type EvalItemStatus = "pending" | "running" | "passed" | "failed" | "inco
 
 export type EvalVerificationSource = "offline_replay" | "live_model" | "cached_live_model";
 
+export type EvalCachePolicy = "reuse_all" | "retest_resample_failed" | "force_resample";
+
+export const CACHE_POLICY_LABELS: Record<EvalCachePolicy, string> = {
+  reuse_all: "复用旧答案（验证工程逻辑）",
+  retest_resample_failed: "目标失败项重新采样 + 相邻回归复用缓存",
+  force_resample: "全部重新采样（验证模型能力）",
+};
+
+export interface EvalVerificationBreakdown {
+  offlineReplayPassed?: boolean;
+  liveFormatValid?: boolean;
+  liveSemanticPassed?: boolean | "manual_review";
+  literaryReviewStatus?: "not_applicable" | "pending_manual_review" | "auto_checked" | "reviewed";
+}
+
 export interface EvalBatchItemResult {
   itemId: string;
   stage: EvalBatchStageId;
@@ -37,10 +53,12 @@ export interface EvalBatchItemResult {
   suite: EvalDatasetSuite;
   module: string;
   pairId?: string;
+  variant?: string;
   title: string;
   role: EvalRoleKey | "engine";
   status: EvalItemStatus;
   verificationSource: EvalVerificationSource;
+  verificationBreakdown?: EvalVerificationBreakdown;
   failureCategory?: EvalFailureCategory;
   summary: string;
   durationMs: number;
@@ -51,6 +69,9 @@ export interface EvalBatchItemResult {
   completionTokens?: number;
   estCostUsd?: number | null;
   cached?: boolean;
+  carriedOverFromRunId?: string;
+  segmentModelFingerprintHash?: string;
+  coveredSamples?: Array<{ itemId: string; stage: string; variant?: string }>;
   checks?: Array<{ name: string; passed: boolean; expected: string; actual: string }>;
   /** Redacted diagnostic context strictly for developer iteration reports. */
   diagnosticContext?: {
@@ -75,6 +96,9 @@ export interface EvalStageSummary {
   failedCapability: number;
   incompleteOrChannel: number;
   pending: number;
+  literaryPending: number;
+  liveCalls: number;
+  cacheHits: number;
   failureBreakdown: Record<EvalFailureCategory, number>;
 }
 
@@ -89,10 +113,14 @@ export interface EvalRunRecord {
   presetLabel: string;
   includeHoldout: boolean;
   useCache: boolean;
+  cachePolicy?: EvalCachePolicy;
   enableLiteraryJudge: boolean;
   retestSourceRunId?: string;
+  parentRunId?: string;
+  driftNotice?: string;
   engineVersion: string;
   datasetVersion: string;
+  codeFingerprint?: EvalCodeFingerprint;
   modelFingerprintHash: string;
   modelFingerprint: Record<EvalRoleKey, RoleModelFingerprint>;
   isBaseline: boolean;
@@ -121,6 +149,9 @@ export interface EvalRunRecord {
     capabilityFailureCount: number;
     channelOrQuotaCount: number;
     incompleteCount: number;
+    unexecutedCount: number;
+    literaryPendingCount: number;
+    isPureCacheReplay: boolean;
   };
   stages: EvalStageSummary[];
   items: EvalBatchItemResult[];
@@ -135,14 +166,20 @@ export interface EvalRunIndexEntry {
   presetLabel: string;
   includeHoldout: boolean;
   useCache: boolean;
+  cachePolicy?: EvalCachePolicy;
   engineVersion: string;
   datasetVersion: string;
+  codeFingerprint?: EvalCodeFingerprint;
   modelFingerprintHash: string;
+  parentRunId?: string;
+  driftNotice?: string;
   syncModel: string;
   brainModel: string;
   proseModel: string;
   isBaseline: boolean;
   baselineLabel?: string;
+  baselineEligible: boolean;
+  baselineIneligibleReason?: string;
   metrics: EvalRunRecord["metrics"];
   stages: EvalStageSummary[];
 }
@@ -169,6 +206,7 @@ export interface EvalRunComparison {
   newIssues: EvalRunDiffItem[];
   incomplete: EvalRunDiffItem[];
   modelChanged: boolean;
+  codeChanged: boolean;
 }
 
 export const STAGE_LABELS: Record<EvalBatchStageId, string> = {
@@ -178,7 +216,7 @@ export const STAGE_LABELS: Record<EvalBatchStageId, string> = {
   brain_compare: "编剧构思与方案对照（Brain）",
   pizza_special: "披萨与漏斗专项（FN-01~15）",
   prose_propagation: "正文落地与零剧透传导",
-  multi_turn_chain: "多轮真实连续传导（3~4 轮）",
+  multi_turn_chain: "多轮真实连续传导（含 Brain 闭环）",
   literary_judge: "独立模型匿名文学评审",
 };
 
@@ -205,6 +243,36 @@ export function isChannelOrQuotaIssue(item: EvalBatchItemResult): boolean {
     item.failureCategory === "network_or_channel" ||
     item.failureCategory === "quota_or_budget"
   );
+}
+
+export function evaluateBaselineEligibility(
+  run: Pick<EvalRunRecord, "status" | "metrics" | "preset">
+): { eligible: boolean; reason?: string } {
+  if (run.status !== "completed") {
+    return {
+      eligible: false,
+      reason: "仅允许将「全部完成」的评测轮次封存为稳定基线（当前状态未完成或已停止）。",
+    };
+  }
+  if ((run.metrics.incompleteCount || 0) > 0 || (run.metrics.unexecutedCount || 0) > 0) {
+    return {
+      eligible: false,
+      reason: "本轮存在未完成或未执行项，不可封存为稳定基线。",
+    };
+  }
+  if ((run.metrics.channelOrQuotaCount || 0) > 0) {
+    return {
+      eligible: false,
+      reason: "本轮存在网络/渠道或预算上限异常，不可封存为稳定基线。",
+    };
+  }
+  if (run.metrics.isPureCacheReplay) {
+    return {
+      eligible: false,
+      reason: "本轮为纯缓存回放（未新增真实模型采样），不可封存为稳定基线。",
+    };
+  }
+  return { eligible: true };
 }
 
 export function summarizeStagesAndMetrics(
@@ -248,12 +316,32 @@ export function summarizeStagesAndMetrics(
     let failedCap = 0;
     let incOrChan = 0;
     let pending = 0;
+    let literaryPending = 0;
+    let stageLive = 0;
+    let stageCache = 0;
     let hasOffline = false;
     let hasLive = false;
 
     for (const it of group) {
       if (it.verificationSource === "offline_replay") hasOffline = true;
       else hasLive = true;
+      if (it.verificationSource === "cached_live_model" || it.cached) stageCache += 1;
+      else if (
+        it.role !== "engine" &&
+        it.status !== "pending" &&
+        it.status !== "running" &&
+        !(
+          it.status === "incomplete" &&
+          (it.promptTokens || 0) === 0 &&
+          (it.completionTokens || 0) === 0
+        )
+      ) {
+        stageLive += 1;
+      }
+
+      if (it.verificationBreakdown?.literaryReviewStatus === "pending_manual_review") {
+        literaryPending += 1;
+      }
       if (it.failureCategory) breakdown[it.failureCategory] += 1;
       if (it.status === "passed") passed += 1;
       else if (it.status === "pending" || it.status === "running") pending += 1;
@@ -270,6 +358,9 @@ export function summarizeStagesAndMetrics(
       failedCapability: failedCap,
       incompleteOrChannel: incOrChan,
       pending,
+      literaryPending,
+      liveCalls: stageLive,
+      cacheHits: stageCache,
       failureBreakdown: breakdown,
     });
   }
@@ -283,11 +374,16 @@ export function summarizeStagesAndMetrics(
   let capabilityFailureCount = 0;
   let channelOrQuotaCount = 0;
   let incompleteCount = 0;
+  let unexecutedCount = 0;
+  let literaryPendingCount = 0;
 
   for (const it of items) {
     totalPromptTokens += it.promptTokens || 0;
     totalCompletionTokens += it.completionTokens || 0;
-    if (it.role !== "engine" && it.status !== "pending" && !it.cached) {
+    if (it.verificationBreakdown?.literaryReviewStatus === "pending_manual_review") {
+      literaryPendingCount += 1;
+    }
+    if (it.role !== "engine" && it.status !== "pending" && it.status !== "incomplete" && !it.cached) {
       hasAnyLivePricedOrUnpriced = true;
       if (typeof it.estCostUsd === "number" && Number.isFinite(it.estCostUsd)) {
         estCostSum += it.estCostUsd;
@@ -296,14 +392,19 @@ export function summarizeStagesAndMetrics(
       }
     }
     if (it.status === "passed") passedCount += 1;
-    else if (it.status === "pending" || it.status === "running") incompleteCount += 1;
-    else if (isChannelOrQuotaIssue(it) || it.status === "incomplete") {
+    else if (it.status === "pending" || it.status === "running") {
+      incompleteCount += 1;
+      unexecutedCount += 1;
+    } else if (isChannelOrQuotaIssue(it) || it.status === "incomplete") {
       channelOrQuotaCount += isChannelOrQuotaIssue(it) ? 1 : 0;
       incompleteCount += 1;
+      unexecutedCount += 1;
     } else {
       capabilityFailureCount += 1;
     }
   }
+
+  const isPureCacheReplay = extra.liveApiCalls === 0 && extra.cacheHits > 0;
 
   return {
     stages,
@@ -319,19 +420,23 @@ export function summarizeStagesAndMetrics(
       capabilityFailureCount,
       channelOrQuotaCount,
       incompleteCount,
+      unexecutedCount,
+      literaryPendingCount,
+      isPureCacheReplay,
     },
   };
 }
 
-function getRunsDir(rootDir = process.cwd()): string {
+function getRunsDir(rootDir?: string): string {
   return join(getEvalLocalDir(rootDir), "runs");
 }
 
-function getIndexPath(rootDir = process.cwd()): string {
+function getIndexPath(rootDir?: string): string {
   return join(getEvalLocalDir(rootDir), "runs-index.json");
 }
 
 function toIndexEntry(run: EvalRunRecord): EvalRunIndexEntry {
+  const elig = evaluateBaselineEligibility(run);
   return {
     runId: run.runId,
     createdAt: run.createdAt,
@@ -341,9 +446,13 @@ function toIndexEntry(run: EvalRunRecord): EvalRunIndexEntry {
     presetLabel: run.presetLabel,
     includeHoldout: run.includeHoldout,
     useCache: run.useCache,
+    cachePolicy: run.cachePolicy,
     engineVersion: run.engineVersion,
     datasetVersion: run.datasetVersion,
+    codeFingerprint: run.codeFingerprint,
     modelFingerprintHash: run.modelFingerprintHash,
+    parentRunId: run.parentRunId,
+    driftNotice: run.driftNotice,
     syncModel: run.modelFingerprint.sync?.model || "(未配置)",
     brainModel: run.modelFingerprint.brain?.model || "(未配置)",
     proseModel: run.modelFingerprint.prose?.reusedBrain
@@ -351,6 +460,8 @@ function toIndexEntry(run: EvalRunRecord): EvalRunIndexEntry {
       : run.modelFingerprint.prose?.model || "(未配置)",
     isBaseline: run.isBaseline,
     baselineLabel: run.baselineLabel,
+    baselineEligible: elig.eligible,
+    baselineIneligibleReason: elig.reason,
     metrics: run.metrics,
     stages: run.stages,
   };
@@ -359,7 +470,7 @@ function toIndexEntry(run: EvalRunRecord): EvalRunIndexEntry {
 export function saveEvalRunRecord(
   run: EvalRunRecord,
   knownSecrets: string[] = [],
-  rootDir = process.cwd()
+  rootDir?: string
 ): void {
   const runsDir = getRunsDir(rootDir);
   mkdirSync(runsDir, { recursive: true });
@@ -372,24 +483,57 @@ export function saveEvalRunRecord(
   writeFileSync(getIndexPath(rootDir), JSON.stringify(index.slice(0, 100), null, 2), "utf-8");
 }
 
-export function listEvalRuns(rootDir = process.cwd()): EvalRunIndexEntry[] {
+export function listEvalRuns(rootDir?: string): EvalRunIndexEntry[] {
   const indexPath = getIndexPath(rootDir);
   if (!existsSync(indexPath)) return [];
   try {
     const raw = JSON.parse(readFileSync(indexPath, "utf-8"));
-    return Array.isArray(raw) ? (raw as EvalRunIndexEntry[]) : [];
+    if (!Array.isArray(raw)) return [];
+    return (raw as EvalRunIndexEntry[]).map((entry) => {
+      if (typeof entry.baselineEligible === "boolean") return entry;
+      const elig = evaluateBaselineEligibility({
+        status: entry.status,
+        preset: entry.preset,
+        metrics: {
+          ...entry.metrics,
+          unexecutedCount: entry.metrics.unexecutedCount ?? entry.metrics.incompleteCount ?? 0,
+          literaryPendingCount: entry.metrics.literaryPendingCount ?? 0,
+          isPureCacheReplay:
+            entry.metrics.isPureCacheReplay ??
+            (entry.metrics.liveApiCalls === 0 && entry.metrics.cacheHits > 0),
+        },
+      });
+      return {
+        ...entry,
+        baselineEligible: elig.eligible,
+        baselineIneligibleReason: elig.reason,
+      };
+    });
   } catch {
     return [];
   }
 }
 
-export function loadEvalRunRecord(runId: string, rootDir = process.cwd()): EvalRunRecord | null {
+export function loadEvalRunRecord(runId: string, rootDir?: string): EvalRunRecord | null {
   const safeId = String(runId || "").replace(/[^a-zA-Z0-9_-]/g, "");
   if (!safeId) return null;
   const filePath = join(getRunsDir(rootDir), `${safeId}.json`);
   if (!existsSync(filePath)) return null;
   try {
-    return JSON.parse(readFileSync(filePath, "utf-8")) as EvalRunRecord;
+    const parsed = JSON.parse(readFileSync(filePath, "utf-8")) as EvalRunRecord;
+    if (parsed.metrics) {
+      if (typeof parsed.metrics.unexecutedCount !== "number") {
+        parsed.metrics.unexecutedCount = parsed.metrics.incompleteCount || 0;
+      }
+      if (typeof parsed.metrics.literaryPendingCount !== "number") {
+        parsed.metrics.literaryPendingCount = 0;
+      }
+      if (typeof parsed.metrics.isPureCacheReplay !== "boolean") {
+        parsed.metrics.isPureCacheReplay =
+          parsed.metrics.liveApiCalls === 0 && parsed.metrics.cacheHits > 0;
+      }
+    }
+    return parsed;
   } catch {
     return null;
   }
@@ -398,13 +542,23 @@ export function loadEvalRunRecord(runId: string, rootDir = process.cwd()): EvalR
 export function pinRunAsBaseline(
   runId: string,
   opts: { isBaseline: boolean; baselineLabel?: string },
-  rootDir = process.cwd()
-): EvalRunRecord | null {
+  rootDir?: string
+): { ok: true; run: EvalRunRecord } | { ok: false; error: string; notFound?: boolean } {
   const target = loadEvalRunRecord(runId, rootDir);
-  if (!target) return null;
+  if (!target) {
+    return { ok: false, error: "未找到对应评测记录", notFound: true };
+  }
 
-  // When pinning a new stable baseline, keep at most one active default baseline by unpinning prior ones
   if (opts.isBaseline) {
+    const elig = evaluateBaselineEligibility(target);
+    if (!elig.eligible) {
+      return {
+        ok: false,
+        error: elig.reason || "当前评测轮次不满足稳定基线封存条件",
+      };
+    }
+
+    // Keep at most one active default baseline by unpinning prior ones
     const all = listEvalRuns(rootDir);
     for (const entry of all) {
       if (entry.isBaseline && entry.runId !== target.runId) {
@@ -423,19 +577,19 @@ export function pinRunAsBaseline(
     : undefined;
   target.updatedAt = new Date().toISOString();
   saveEvalRunRecord(target, [], rootDir);
-  return target;
+  return { ok: true, run: target };
 }
 
 export function findLatestBaselineRun(
   excludeRunId?: string,
-  rootDir = process.cwd()
+  rootDir?: string
 ): EvalRunRecord | null {
   const all = listEvalRuns(rootDir);
   const hit = all.find((r) => r.isBaseline && r.runId !== excludeRunId);
   return hit ? loadEvalRunRecord(hit.runId, rootDir) : null;
 }
 
-export function findPreviousRun(currentRunId: string, rootDir = process.cwd()): EvalRunRecord | null {
+export function findPreviousRun(currentRunId: string, rootDir?: string): EvalRunRecord | null {
   const all = listEvalRuns(rootDir);
   const idx = all.findIndex((r) => r.runId === currentRunId);
   if (idx >= 0 && idx + 1 < all.length) {
@@ -543,6 +697,12 @@ export function compareEvalRuns(
     }
   }
 
+  const codeChanged = Boolean(
+    current.codeFingerprint?.combinedHash &&
+      reference.codeFingerprint?.combinedHash &&
+      current.codeFingerprint.combinedHash !== reference.codeFingerprint.combinedHash
+  );
+
   return {
     referenceRunId: reference.runId,
     referenceLabel:
@@ -555,6 +715,7 @@ export function compareEvalRuns(
     newIssues,
     incomplete,
     modelChanged: current.modelFingerprintHash !== reference.modelFingerprintHash,
+    codeChanged,
   };
 }
 
@@ -566,19 +727,47 @@ function formatCost(metrics: EvalRunRecord["metrics"]): string {
   return `约 $${metrics.estCostUsd.toFixed(4)}`;
 }
 
+function formatCodeFingerprintLine(fp?: EvalCodeFingerprint): string {
+  if (!fp) return "未采集";
+  const gitStr = fp.gitCommit === "no-git" ? "no-git" : `${fp.gitCommit}${fp.gitDirty ? "*" : ""}`;
+  return `git=\`${gitStr}\` ｜ prompt=\`${fp.promptContentHash}\` ｜ engine=\`${fp.engineSourceHash}\` ｜ dataset=\`${fp.datasetContentHash}\``;
+}
+
 /**
  * Plain-Chinese author-readable summary report.
- * Deliberately avoids a single vanity composite score and separates channel/budget anomalies from capability defects.
+ * Deliberately avoids a single vanity composite score and separates channel/budget anomalies,
+ * pure-cache replays, and literary-pending items from capability defects.
  */
 export function renderAuthorSummaryMarkdown(
   run: EvalRunRecord,
   comparisons?: { previous?: EvalRunComparison | null; baseline?: EvalRunComparison | null },
   knownSecrets: string[] = []
 ): string {
+  const cachePolicyLabel = run.cachePolicy
+    ? CACHE_POLICY_LABELS[run.cachePolicy]
+    : run.useCache
+      ? CACHE_POLICY_LABELS.reuse_all
+      : CACHE_POLICY_LABELS.force_resample;
+
   const lines: string[] = [
     `# NDE 评测结论摘要（${run.presetLabel}）`,
     "",
-    `- **评测编号**：\`${run.runId}\`（${run.createdAt.replace("T", " ").slice(0, 19)}）`,
+  ];
+
+  if (run.metrics.isPureCacheReplay) {
+    lines.push(
+      `> ⚠️ **重要提示：本轮为纯缓存回放（真实新增采样 0 次，复用缓存 ${run.metrics.cacheHits} 次）**。本次结果仅用于验证工程逻辑与报告链路，**不可视为新一轮真实模型能力验证**。`
+    );
+    lines.push("");
+  }
+
+  if (run.driftNotice) {
+    lines.push(`> ℹ️ **关联轮次说明**：${run.driftNotice}`);
+    lines.push("");
+  }
+
+  lines.push(
+    `- **评测编号**：\`${run.runId}\`（${run.createdAt.replace("T", " ").slice(0, 19)}）${run.parentRunId ? ` ｜ 承接自 \`${run.parentRunId}\`` : ""}`,
     `- **完成状态**：${
       run.status === "completed"
         ? "全部完成"
@@ -588,30 +777,35 @@ export function renderAuthorSummaryMarkdown(
             ? `部分未完成（${run.stopReason || "存在渠道异常或预算上限拦截"}）`
             : "运行中"
     }`,
-    `- **版本与题库**：引擎 \`${run.engineVersion}\` ｜ 题库 \`${run.datasetVersion}\` ｜ 隐藏验收集：${run.includeHoldout ? "已包含" : "已隔离"}`,
+    `- **采样策略**：${cachePolicyLabel}`,
+    `- **版本与代码指纹**：引擎 \`${run.engineVersion}\` ｜ 题库 \`${run.datasetVersion}\` ｜ 隐藏验收集：${run.includeHoldout ? "已包含" : "已隔离"}`,
+    `  - 代码摘要：${formatCodeFingerprintLine(run.codeFingerprint)}`,
     `- **模型指纹**（\`${run.modelFingerprintHash}\`）：`,
     `  - Sync：\`${run.modelFingerprint.sync.model}\` @ ${run.modelFingerprint.sync.endpointHost}`,
     `  - Brain：\`${run.modelFingerprint.brain.model}\` @ ${run.modelFingerprint.brain.endpointHost}`,
     `  - 正文：${run.modelFingerprint.prose.reusedBrain ? "复用 Brain 配置" : `\`${run.modelFingerprint.prose.model}\` @ ${run.modelFingerprint.prose.endpointHost}`}`,
-    `- **调用与成本**：真实采样 ${run.metrics.liveApiCalls} 次 ｜ 复用缓存 ${run.metrics.cacheHits} 次 ｜ Token（输入 ${run.metrics.totalPromptTokens} / 输出 ${run.metrics.totalCompletionTokens}）｜ 费用：${formatCost(run.metrics)} ｜ 总耗时 ${(run.metrics.totalDurationMs / 1000).toFixed(1)}s`,
+    `- **执行统计**：真实新增采样 **${run.metrics.liveApiCalls}** 次 ｜ 缓存复用 **${run.metrics.cacheHits}** 次 ｜ 未执行/未完成 **${run.metrics.unexecutedCount}** 项 ｜ 文学待评审 **${run.metrics.literaryPendingCount}** 项`,
+    `- **耗时与费用**：Token（输入 ${run.metrics.totalPromptTokens} / 输出 ${run.metrics.totalCompletionTokens}）｜ 费用：${formatCost(run.metrics)} ｜ 总耗时 ${(run.metrics.totalDurationMs / 1000).toFixed(1)}s`,
     "",
-    "> 说明：本报告不以“切口采用率”或单一综合分评价 RP 质量；渠道/额度异常已单独隔离，不计入模型能力失分。",
+    "> 说明：本报告不以“切口采用率”或单一综合分评价，严格区分「离线工程回放通过」「真实模型格式有效」「真实语义硬约束通过」「文学效果待人工/匿名评审」四层状态；渠道与预算拦截已单独隔离，不计入模型能力失分。",
     "",
     "## 一、分维度表现",
     "",
-    "| 评测维度 | 验证来源 | 通过 | 能力待改进 | 未完成 / 渠道异常 |",
-    "|---|---|---:|---:|---:|",
-  ];
+    "| 评测维度 | 验证来源 | 硬约束通过 | 能力待改进 | 未执行 / 渠道异常 | 文学待评审 |",
+    "|---|---|---:|---:|---:|---:|"
+  );
 
   for (const st of run.stages) {
     const srcLabel =
       st.verificationSource === "offline_replay"
         ? "本地工程回放（零模型）"
         : st.verificationSource === "live_model"
-          ? "真实模型验证"
+          ? st.cacheHits > 0 && st.liveCalls === 0
+            ? "纯缓存复用"
+            : "真实模型验证"
           : "工程 + 真模型混合";
     lines.push(
-      `| ${st.label} | ${srcLabel} | ${st.passed}/${st.total} | ${st.failedCapability} | ${st.incompleteOrChannel + st.pending} |`
+      `| ${st.label} | ${srcLabel} | ${st.passed}/${st.total} | ${st.failedCapability} | ${st.incompleteOrChannel + st.pending} | ${st.literaryPending || 0} |`
     );
   }
   lines.push("");
@@ -619,7 +813,10 @@ export function renderAuthorSummaryMarkdown(
   const renderDiffBlock = (title: string, diff: EvalRunComparison) => {
     lines.push(`### ${title}（对比 \`${diff.referenceRunId}\` · ${diff.referenceLabel}）`);
     if (diff.modelChanged) {
-      lines.push("- 注意：本轮与对照轮次的**模型或参数指纹不同**，对比结果同时反映配置变化。");
+      lines.push("- 注意：本轮与对照轮次的**模型或参数指纹不同**，对比结果同时反映模型配置变化。");
+    }
+    if (diff.codeChanged) {
+      lines.push("- 注意：本轮与对照轮次的**Prompt / 引擎或题库代码指纹不同**。");
     }
     lines.push(
       `- 改善 **${diff.improved.length}** 项 ｜ 退步 **${diff.regressed.length}** 项 ｜ 新增问题 **${diff.newIssues.length}** 项 ｜ 未完成/渠道异常 **${diff.incomplete.length}** 项 ｜ 持平 ${diff.unchangedCount} 项`
@@ -647,12 +844,18 @@ export function renderAuthorSummaryMarkdown(
   }
 
   const capFailures = run.items.filter((i) => isCapabilityFailure(i));
-  const channelIssues = run.items.filter((i) => isChannelOrQuotaIssue(i) || i.status === "incomplete");
+  const channelIssues = run.items.filter(
+    (i) => isChannelOrQuotaIssue(i) || i.status === "incomplete" || i.status === "pending"
+  );
 
   lines.push("## 三、需要关注的问题清单");
   lines.push("");
   if (capFailures.length === 0 && channelIssues.length === 0) {
-    lines.push("- 本轮所有已执行项目均通过，未发现能力问题或渠道异常。");
+    lines.push(
+      run.metrics.literaryPendingCount > 0
+        ? `- 本轮所有自动化规则与语义断言均已通过；另有 ${run.metrics.literaryPendingCount} 项 Brain/正文样本的文学表现待人工盲评或匿名评审确认。`
+        : "- 本轮所有已执行项目均通过，未发现能力问题或渠道异常。"
+    );
   } else {
     if (capFailures.length > 0) {
       lines.push(`### 模型能力 / 工程问题（${capFailures.length} 项）`);
@@ -665,11 +868,11 @@ export function renderAuthorSummaryMarkdown(
       lines.push("");
     }
     if (channelIssues.length > 0) {
-      lines.push(`### 渠道 / 额度 / 未完成项（${channelIssues.length} 项，不计入能力失分）`);
+      lines.push(`### 渠道 / 额度 / 未执行项（${channelIssues.length} 项，不计入能力失分）`);
       for (const item of channelIssues) {
         const cat = item.failureCategory
           ? FAILURE_CATEGORY_LABELS[item.failureCategory]
-          : "未完成";
+          : "未执行";
         lines.push(`- **[${item.itemId}] ${item.title}**（${cat}）：${item.summary}`);
       }
       lines.push("");
@@ -692,24 +895,36 @@ export function renderDeveloperDiagnosticMarkdown(
     "",
     "> 已执行自动脱敏：不含任何 API Key、Bearer Token 或本机私密凭据。",
     "",
+  ];
+
+  if (run.metrics.isPureCacheReplay) {
+    lines.push(
+      `> ⚠️ **纯缓存回放（PURE_CACHE_REPLAY）**：liveApiCalls=0, cacheHits=${run.metrics.cacheHits}。本轮仅复用缓存用于工程验证，不可视为新一轮真实模型能力评测。`
+    );
+    lines.push("");
+  }
+
+  lines.push(
     "## 1. 运行指纹与范围",
-    `- runId: \`${run.runId}\``,
+    `- runId: \`${run.runId}\`${run.parentRunId ? ` | parentRunId: \`${run.parentRunId}\`` : ""}`,
     `- status: \`${run.status}\`${run.stopReason ? ` (${run.stopReason})` : ""}`,
-    `- preset: \`${run.preset}\` | includeHoldout: \`${run.includeHoldout}\` | useCache: \`${run.useCache}\``,
+    `- preset: \`${run.preset}\` | includeHoldout: \`${run.includeHoldout}\` | cachePolicy: \`${run.cachePolicy || (run.useCache ? "reuse_all" : "force_resample")}\``,
     `- engineVersion: \`${run.engineVersion}\` | datasetVersion: \`${run.datasetVersion}\``,
+    `- codeFingerprint: ${formatCodeFingerprintLine(run.codeFingerprint)}`,
     `- modelFingerprintHash: \`${run.modelFingerprintHash}\``,
+    ...(run.driftNotice ? [`- driftNotice: ${run.driftNotice}`] : []),
     `- roles:`,
     `  - sync: provider=\`${run.modelFingerprint.sync.provider}\`, model=\`${run.modelFingerprint.sync.model}\`, temp=\`${run.modelFingerprint.sync.temperature}\`, maxTokens=\`${run.modelFingerprint.sync.maxTokens}\`, armor=\`${run.modelFingerprint.sync.useArmor}\`, endpoint=\`${run.modelFingerprint.sync.endpointHost}\``,
     `  - brain: provider=\`${run.modelFingerprint.brain.provider}\`, model=\`${run.modelFingerprint.brain.model}\`, temp=\`${run.modelFingerprint.brain.temperature}\`, maxTokens=\`${run.modelFingerprint.brain.maxTokens}\`, armor=\`${run.modelFingerprint.brain.useArmor}\`, endpoint=\`${run.modelFingerprint.brain.endpointHost}\``,
     `  - prose: ${run.modelFingerprint.prose.reusedBrain ? "reuses brain" : `provider=\`${run.modelFingerprint.prose.provider}\`, model=\`${run.modelFingerprint.prose.model}\`, temp=\`${run.modelFingerprint.prose.temperature}\``}`,
-    `- calls: live=${run.metrics.liveApiCalls}, cacheHits=${run.metrics.cacheHits}, tokens=${run.metrics.totalPromptTokens}/${run.metrics.totalCompletionTokens}, cost=${formatCost(run.metrics)}`,
-    "",
-  ];
+    `- calls: live=${run.metrics.liveApiCalls}, cacheHits=${run.metrics.cacheHits}, unexecuted=${run.metrics.unexecutedCount}, literaryPending=${run.metrics.literaryPendingCount}, tokens=${run.metrics.totalPromptTokens}/${run.metrics.totalCompletionTokens}, cost=${formatCost(run.metrics)}`,
+    ""
+  );
 
   if (comparisons?.previous) {
     lines.push("## 2. 相对上一轮回归变化");
     lines.push(
-      `- 对比 \`${comparisons.previous.referenceRunId}\`：improved=${comparisons.previous.improved.length}, regressed=${comparisons.previous.regressed.length}, newIssues=${comparisons.previous.newIssues.length}, incomplete=${comparisons.previous.incomplete.length}`
+      `- 对比 \`${comparisons.previous.referenceRunId}\`：improved=${comparisons.previous.improved.length}, regressed=${comparisons.previous.regressed.length}, newIssues=${comparisons.previous.newIssues.length}, incomplete=${comparisons.previous.incomplete.length}, modelChanged=${comparisons.previous.modelChanged}, codeChanged=${comparisons.previous.codeChanged}`
     );
     for (const r of comparisons.previous.regressed) {
       lines.push(`- [REGRESSED] \`${r.itemId}\` (${r.module}): ${r.note}`);
@@ -720,7 +935,7 @@ export function renderDeveloperDiagnosticMarkdown(
   if (comparisons?.baseline) {
     lines.push("## 3. 相对稳定基线变化");
     lines.push(
-      `- 对比基线 \`${comparisons.baseline.referenceRunId}\` (${comparisons.baseline.referenceLabel})：improved=${comparisons.baseline.improved.length}, regressed=${comparisons.baseline.regressed.length}, newIssues=${comparisons.baseline.newIssues.length}, incomplete=${comparisons.baseline.incomplete.length}`
+      `- 对比基线 \`${comparisons.baseline.referenceRunId}\` (${comparisons.baseline.referenceLabel})：improved=${comparisons.baseline.improved.length}, regressed=${comparisons.baseline.regressed.length}, newIssues=${comparisons.baseline.newIssues.length}, incomplete=${comparisons.baseline.incomplete.length}, modelChanged=${comparisons.baseline.modelChanged}, codeChanged=${comparisons.baseline.codeChanged}`
     );
     for (const r of comparisons.baseline.regressed) {
       lines.push(`- [BASE_REGRESSED] \`${r.itemId}\` (${r.module}): ${r.note}`);
@@ -728,7 +943,9 @@ export function renderDeveloperDiagnosticMarkdown(
     lines.push("");
   }
 
-  const actionable = run.items.filter((i) => i.status === "failed" || i.status === "incomplete");
+  const actionable = run.items.filter(
+    (i) => i.status === "failed" || i.status === "incomplete" || i.status === "pending"
+  );
   lines.push(`## 4. 失败与异常用例复现明细（共 ${actionable.length} 项）`);
   lines.push("");
 
@@ -738,11 +955,17 @@ export function renderDeveloperDiagnosticMarkdown(
     for (const item of actionable) {
       lines.push(`### [${item.itemId}] ${item.title}`);
       lines.push(
-        `- 阶段：\`${item.stage}\` ｜ 题库：\`${item.suite}\` ｜ 模块：\`${item.module}\`${item.pairId ? ` ｜ 对照组：\`${item.pairId}\`` : ""}`
+        `- 阶段：\`${item.stage}\` ｜ 题库：\`${item.suite}\` ｜ 模块：\`${item.module}\`${item.pairId ? ` ｜ 对照组：\`${item.pairId}\`` : ""}${item.variant ? ` ｜ 变体：\`${item.variant}\`` : ""}`
       );
       lines.push(
         `- 判定：\`${item.status}\` ｜ 分类：\`${item.failureCategory || "unknown"}\` ｜ 来源：\`${item.verificationSource}\``
       );
+      if (item.verificationBreakdown) {
+        const vb = item.verificationBreakdown;
+        lines.push(
+          `- 分层校验：offlineReplay=${vb.offlineReplayPassed ?? "-"}, liveFormat=${vb.liveFormatValid ?? "-"}, liveSemantic=${vb.liveSemanticPassed ?? "-"}, literary=${vb.literaryReviewStatus ?? "-"}`
+        );
+      }
       if (item.requestedModel || item.actualModel) {
         lines.push(
           `- 模型：requested=\`${item.requestedModel || "-"}\` ｜ actual=\`${item.actualModelKnown === false ? "unknown（上游未返回）" : item.actualModel || "-"}\``
@@ -785,7 +1008,7 @@ export function renderDeveloperDiagnosticMarkdown(
 
   lines.push("## 5. 迭代修复后的复测建议");
   lines.push(
-    "1. 修复完成后，在 Eval 工作台点击「复测上轮问题」，系统将自动复测上述失败项及同模块/同对照组相邻回归用例。"
+    "1. 修复完成后，在 Eval 工作台点击「复测上轮问题」，系统默认会对失败项强制重新采样，同时复用相邻回归项缓存以节省额度。"
   );
   lines.push("2. 请同时运行 `npx --yes tsx --test nde-v5/engine.test.ts nde-v5/v533-p1-pizza.test.ts` 确保工程单测零退步。");
   lines.push("");

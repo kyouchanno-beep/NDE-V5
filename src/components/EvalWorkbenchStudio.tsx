@@ -185,10 +185,13 @@ export function EvalWorkbenchStudio({ theme: t }: EvalWorkbenchStudioProps) {
     }
   };
 
-  const handleResumeRun = async (runId: string) => {
+  const handleResumeRun = async (
+    runId: string,
+    opts?: { addCallsBudget?: number; addUsdBudget?: number }
+  ) => {
     setWorkbenchError(null);
     try {
-      const res = await resumeEvalBatchRun(runId, undefined, accessToken);
+      const res = await resumeEvalBatchRun(runId, opts, accessToken);
       setCurrentRun(res.run);
       setSelectedHistoryRunId(res.run.runId);
       setPrimaryView("home");
@@ -197,10 +200,17 @@ export function EvalWorkbenchStudio({ theme: t }: EvalWorkbenchStudioProps) {
     }
   };
 
-  const handleRetryRun = async (runId: string) => {
+  const handleRetryRun = async (
+    runId: string,
+    opts?: { addCallsBudget?: number; addUsdBudget?: number }
+  ) => {
     setWorkbenchError(null);
     try {
-      const res = await retryEvalBatchRun(runId, { useCache: false }, accessToken);
+      const res = await retryEvalBatchRun(
+        runId,
+        { cachePolicy: "retest_resample_failed", ...opts },
+        accessToken
+      );
       setCurrentRun(res.run);
       setSelectedHistoryRunId(res.run.runId);
       setPrimaryView("home");
@@ -213,7 +223,7 @@ export function EvalWorkbenchStudio({ theme: t }: EvalWorkbenchStudioProps) {
     void handleStartPreset({
       preset: "retest",
       retestSourceRunId: sourceRunId,
-      useCache: false,
+      cachePolicy: "retest_resample_failed",
       includeHoldout: false,
       enableLiteraryJudge: false,
     });

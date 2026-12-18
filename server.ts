@@ -19,6 +19,14 @@ const __dirname = path.dirname(__filename);
 
 const PORT = Number(process.env.PORT) || 3000;
 const IS_PROD = process.env.NODE_ENV === "production";
+const IS_CLOUD_RUNTIME = Boolean(
+  process.env.K_SERVICE ||
+    process.env.CLOUD_RUN_TIMEOUT_SECONDS ||
+    process.env.NDE_WORKBENCH_REMOTE === "true"
+);
+const BIND_HOST =
+  (process.env.HOST || "").trim() ||
+  (process.argv.includes("--remote") || IS_CLOUD_RUNTIME ? "0.0.0.0" : "127.0.0.1");
 
 const DEFAULT_DEEPSEEK_MODEL = (process.env.NDE_EVAL_DEEPSEEK_MODEL || "deepseek-chat").trim();
 const DEFAULT_GEMINI_MODEL = (process.env.NDE_EVAL_GEMINI_MODEL || "gemini-4-hydrogen").trim();
@@ -201,6 +209,11 @@ async function loadEvalBackendModules(): Promise<EvalBackendModules> {
 
 const VALID_ROLES = new Set(["sync", "brain", "prose", "judge"]);
 const VALID_PRESETS = new Set(["quick", "full", "retest", "offline_only"]);
+const VALID_CACHE_POLICIES = new Set([
+  "reuse_all",
+  "retest_resample_failed",
+  "force_resample",
+]);
 const SAFE_RUN_ID_RE = /^[A-Za-z0-9_-]{4,80}$/;
 
 function isLocalHostHeader(hostHeader: string | undefined): boolean {
@@ -242,8 +255,22 @@ function requireEvalAccess(req: Request, res: Response): boolean {
 
 export async function createApp(options?: { rootDir?: string; disableVite?: boolean }) {
   const app = express();
-  const rootDir = options?.rootDir || process.cwd();
+  // Keep rootDir undefined by default so config/runs physically isolate outside project root (~/.nde-eval-workbench/<hash>)
+  const rootDir = options?.rootDir;
   app.disable("x-powered-by");
+  app.use((req: Request, res: Response, next) => {
+    let decodedPath = req.path || "/";
+    try {
+      decodedPath = decodeURIComponent(decodedPath);
+    } catch {
+      // malformed encoding
+    }
+    if (/(?:^|\/)(\.eval-local|\.env(?:\.[^/]+)?|\.git)(?:\/|$)/i.test(decodedPath)) {
+      res.status(403).json({ ok: false, error: "禁止访问本机敏感配置文件或目录。" });
+      return;
+    }
+    next();
+  });
   app.use(express.json({ limit: "512kb" }));
 
   app.get("/api/eval/status", (_req: Request, res: Response) => {
@@ -273,6 +300,7 @@ export async function createApp(options?: { rootDir?: string; disableVite?: bool
           isLocalRequest: isLocalHostHeader(host),
           port: PORT,
           host,
+          bindHost: BIND_HOST,
           accessTokenRequired: Boolean((process.env.NDE_EVAL_ACCESS_TOKEN || "").trim()),
         },
       });
@@ -372,6 +400,10 @@ export async function createApp(options?: { rootDir?: string; disableVite?: bool
           ? Math.max(0, Math.min(200_000, Math.round(override.maxTokens)))
           : base.maxTokens,
       useArmor: typeof override.useArmor === "boolean" ? override.useArmor : base.useArmor,
+      allowAuthlessLocal:
+        typeof override.allowAuthlessLocal === "boolean" && !wantsReuseBrain
+          ? override.allowAuthlessLocal
+          : base.allowAuthlessLocal,
       timeoutMs:
         typeof override.timeoutMs === "number" && Number.isFinite(override.timeoutMs)
           ? Math.max(5_000, Math.min(300_000, Math.round(override.timeoutMs)))
@@ -439,14 +471,16 @@ export async function createApp(options?: { rootDir?: string; disableVite?: bool
       }
       const { configStore, batchEngine } = await loadEvalBackendModules();
       const cfg = configStore.loadEvalConfig(rootDir);
+      const rawCachePolicy =
+        typeof req.body?.cachePolicy === "string" && VALID_CACHE_POLICIES.has(req.body.cachePolicy)
+          ? (req.body.cachePolicy as import("./eval/history-store.ts").EvalCachePolicy)
+          : undefined;
       const plan = batchEngine.estimateBatchPlan(
         {
           preset: preset as import("./eval/batch-engine.ts").EvalRunPreset,
           includeHoldout: Boolean(req.body?.includeHoldout),
-          useCache:
-            typeof req.body?.useCache === "boolean"
-              ? req.body.useCache
-              : cfg.execution.defaultUseCache,
+          useCache: typeof req.body?.useCache === "boolean" ? req.body.useCache : undefined,
+          cachePolicy: rawCachePolicy,
           enableLiteraryJudge: Boolean(req.body?.enableLiteraryJudge),
           retestSourceRunId:
             typeof req.body?.retestSourceRunId === "string"
@@ -483,7 +517,7 @@ export async function createApp(options?: { rootDir?: string; disableVite?: bool
         res.status(400).json({ ok: false, error: "无效的评测档位参数。" });
         return;
       }
-      const { configStore, batchEngine } = await loadEvalBackendModules();
+      const { batchEngine } = await loadEvalBackendModules();
       const activeIds = batchEngine.getActiveRunIds();
       if (activeIds.length > 0) {
         res.status(409).json({
@@ -494,15 +528,16 @@ export async function createApp(options?: { rootDir?: string; disableVite?: bool
         });
         return;
       }
-      const cfg = configStore.loadEvalConfig(rootDir);
+      const rawCachePolicy =
+        typeof req.body?.cachePolicy === "string" && VALID_CACHE_POLICIES.has(req.body.cachePolicy)
+          ? (req.body.cachePolicy as import("./eval/history-store.ts").EvalCachePolicy)
+          : undefined;
       const run = batchEngine.startBatchRunAsync({
         request: {
           preset: preset as import("./eval/batch-engine.ts").EvalRunPreset,
           includeHoldout: Boolean(req.body?.includeHoldout),
-          useCache:
-            typeof req.body?.useCache === "boolean"
-              ? req.body.useCache
-              : cfg.execution.defaultUseCache,
+          useCache: typeof req.body?.useCache === "boolean" ? req.body.useCache : undefined,
+          cachePolicy: rawCachePolicy,
           enableLiteraryJudge: Boolean(req.body?.enableLiteraryJudge),
           retestSourceRunId:
             typeof req.body?.retestSourceRunId === "string"
@@ -653,26 +688,38 @@ export async function createApp(options?: { rootDir?: string; disableVite?: bool
         res.status(404).json({ ok: false, error: "未找到指定的评测记录。" });
         return;
       }
+      const rawCachePolicy =
+        typeof req.body?.cachePolicy === "string" && VALID_CACHE_POLICIES.has(req.body.cachePolicy)
+          ? (req.body.cachePolicy as import("./eval/history-store.ts").EvalCachePolicy)
+          : mode === "retry_failed"
+            ? "retest_resample_failed"
+            : existing.cachePolicy;
+      const addCallsBudget =
+        typeof req.body?.addCallsBudget === "number" &&
+        Number.isFinite(req.body.addCallsBudget) &&
+        req.body.addCallsBudget > 0
+          ? Math.round(req.body.addCallsBudget)
+          : undefined;
+      const addUsdBudget =
+        typeof req.body?.addUsdBudget === "number" &&
+        Number.isFinite(req.body.addUsdBudget) &&
+        req.body.addUsdBudget > 0
+          ? req.body.addUsdBudget
+          : undefined;
       const run = batchEngine.startBatchRunAsync({
         request: {
           preset: existing.preset,
           includeHoldout: existing.includeHoldout,
-          useCache:
-            typeof req.body?.useCache === "boolean"
-              ? req.body.useCache
-              : mode === "retry_failed"
-                ? false
-                : existing.useCache,
+          useCache: typeof req.body?.useCache === "boolean" ? req.body.useCache : undefined,
+          cachePolicy: rawCachePolicy,
           enableLiteraryJudge: existing.enableLiteraryJudge,
           retestSourceRunId: existing.retestSourceRunId,
           maxCalls:
-            typeof req.body?.maxCalls === "number"
-              ? req.body.maxCalls
-              : existing.budgetLimits.maxCalls,
+            typeof req.body?.maxCalls === "number" ? req.body.maxCalls : undefined,
           maxBudgetUsd:
-            typeof req.body?.maxBudgetUsd === "number"
-              ? req.body.maxBudgetUsd
-              : existing.budgetLimits.maxBudgetUsd,
+            typeof req.body?.maxBudgetUsd === "number" ? req.body.maxBudgetUsd : undefined,
+          addCallsBudget,
+          addUsdBudget,
           delayMsBetweenCalls: existing.budgetLimits.delayMsBetweenCalls,
         },
         existingRunToContinue: existing,
@@ -710,16 +757,16 @@ export async function createApp(options?: { rootDir?: string; disableVite?: bool
         typeof req.body?.baselineLabel === "string"
           ? req.body.baselineLabel.slice(0, 60)
           : undefined;
-      const updated = historyStore.pinRunAsBaseline(
+      const result = historyStore.pinRunAsBaseline(
         runId,
         { isBaseline, baselineLabel },
         rootDir
       );
-      if (!updated) {
-        res.status(404).json({ ok: false, error: "未找到指定的评测记录。" });
+      if (!result.ok) {
+        res.status(result.notFound ? 404 : 400).json({ ok: false, error: result.error });
         return;
       }
-      res.json({ ok: true, run: updated });
+      res.json({ ok: true, run: result.run });
     } catch (err) {
       res.status(500).json({
         ok: false,
@@ -879,8 +926,10 @@ const isMainModule =
 if (isMainModule) {
   createApp()
     .then((app) => {
-      app.listen(PORT, "0.0.0.0", () => {
-        console.log(`[nde-workbench] listening on http://0.0.0.0:${PORT} (${IS_PROD ? "prod" : "dev"})`);
+      app.listen(PORT, BIND_HOST, () => {
+        console.log(
+          `[nde-workbench] listening on http://${BIND_HOST}:${PORT} (${IS_PROD ? "prod" : "dev"})`
+        );
       });
     })
     .catch((err) => {

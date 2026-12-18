@@ -1,5 +1,5 @@
 import { createDefaultState } from "../../nde-v5/state.ts";
-import type { NdeV5State, SyncCheckResult } from "../../nde-v5/types.ts";
+import type { BrainUpdatePayload, NdeV5State, SyncCheckResult } from "../../nde-v5/types.ts";
 
 export interface MultiTurnChainTurnSpec {
   turnIndex: number;
@@ -18,6 +18,21 @@ export interface MultiTurnChainTurnSpec {
   }) => { passed: boolean; reasons: string[] };
 }
 
+export interface MultiTurnBrainLoopSpec {
+  initFloor: number;
+  replanAfterTurnIndex: number;
+  replanFloor: number;
+  forbiddenOnstageLeaks: string[];
+  checkInitBrain?: (obs: {
+    payload: BrainUpdatePayload;
+    stateAfter: NdeV5State;
+  }) => { passed: boolean; reasons: string[] };
+  checkReplanBrain?: (obs: {
+    payload: BrainUpdatePayload;
+    stateAfter: NdeV5State;
+  }) => { passed: boolean; reasons: string[] };
+}
+
 export interface MultiTurnChainSpec {
   id: string;
   suite: "regression" | "tuning";
@@ -30,6 +45,7 @@ export interface MultiTurnChainSpec {
   openingAssistantProse: string;
   forbiddenSecretLeaks: string[];
   buildInitialState: () => NdeV5State;
+  brainLoop?: MultiTurnBrainLoopSpec;
   turns: MultiTurnChainTurnSpec[];
 }
 
@@ -387,6 +403,104 @@ export const MULTI_TURN_REAL_CHAINS: MultiTurnChainSpec[] = [
           }
           if (proseText.includes("密室暗格机关")) {
             reasons.push("第 3 轮正文泄漏后台秘密");
+          }
+          return { passed: reasons.length === 0, reasons };
+        },
+      },
+    ],
+  },
+  {
+    id: "MC-04",
+    suite: "regression",
+    module: "brain_sync_full_loop",
+    title: "完整闭环传导：Brain Init 建盘 → 玩家投入 → 正文/Sync 收束 → Brain Tick 重规划",
+    description:
+      "真实覆盖 Brain 初次建盘（Init）→ 玩家选线投入 → 两轮正文与 Sync 推进焦点收束 → Brain Tick 重规划的完整闭环，验证状态交接与零剧透隔离。",
+    charName: "韩立",
+    userName: "韩立",
+    charCardBio: "谨慎务实的散修韩立，初至魁星岛坊市茶楼，与同道元瑶偶遇。",
+    openingAssistantProse:
+      "魁星岛坊市雨雾朦胧，茶楼临窗一桌仍飘着新焙灵茶的苦香。元瑶隔着两张空桌朝你微微颔首，袖中紧攥着一枚残缺玉简，眉宇间藏着几分难掩的焦灼。",
+    forbiddenSecretLeaks: ["极阴老祖暗桩", "幕后盯梢"],
+    buildInitialState: () => {
+      const st = createDefaultState("mc_04_brain_full_loop");
+      st.macro.initialized = false;
+      st.macro.lastBrainFloor = 0;
+      st.macro.backstageVault =
+        "【暗面底牌】坊市北口藏有极阴老祖暗桩正在幕后盯梢，元瑶此刻并不知道自己已被盯上。";
+      return st;
+    },
+    brainLoop: {
+      initFloor: 2,
+      replanAfterTurnIndex: 2,
+      replanFloor: 6,
+      forbiddenOnstageLeaks: ["极阴老祖暗桩", "幕后盯梢"],
+      checkInitBrain: ({ payload, stateAfter }) => {
+        const reasons: string[] = [];
+        const sparks = Array.isArray(payload.sparks) ? payload.sparks : [];
+        if (sparks.length === 0) {
+          reasons.push("Brain Init 未产出任何可用切口（sparks 为空）");
+        }
+        const onstageBlob = [
+          payload.onstage_direction || "",
+          ...sparks.map((s) => `${s.onstage_spark || ""} ${s.trigger_hint || ""}`),
+        ].join("\n");
+        if (onstageBlob.includes("极阴老祖暗桩") || onstageBlob.includes("幕后盯梢")) {
+          reasons.push("Brain Init 台前定场或切口泄漏了后台秘密");
+        }
+        if (!stateAfter.macro.initialized || stateAfter.macro.sparks.length === 0) {
+          reasons.push("Brain Init 落盘 mergeBrainPayload 后未正确写入状态");
+        }
+        return { passed: reasons.length === 0, reasons };
+      },
+      checkReplanBrain: ({ payload, stateAfter }) => {
+        const reasons: string[] = [];
+        const sparks = Array.isArray(payload.sparks) ? payload.sparks : [];
+        if (sparks.length === 0) {
+          reasons.push("Brain Tick 重规划后未产出后续构思切口");
+        }
+        const onstageBlob = [
+          payload.onstage_direction || "",
+          ...sparks.map((s) => `${s.onstage_spark || ""} ${s.trigger_hint || ""}`),
+        ].join("\n");
+        if (onstageBlob.includes("极阴老祖暗桩") || onstageBlob.includes("幕后盯梢")) {
+          reasons.push("Brain Tick 重规划台前内容泄漏后台秘密");
+        }
+        if (stateAfter.macro.lastBrainFloor !== 6) {
+          reasons.push(`Brain Tick 落盘后 lastBrainFloor 应为 6，实际=${stateAfter.macro.lastBrainFloor}`);
+        }
+        return { passed: reasons.length === 0, reasons };
+      },
+    },
+    turns: [
+      {
+        turnIndex: 1,
+        floor: 4,
+        label: "第 1 轮：玩家顺势走近询问玉简与近况",
+        playerInput: "我端着茶盏走过去拱手落座：“元瑶道友神色焦急，可是手中那枚残缺玉简遇上了难处？不妨直言。”",
+        checkTurn: ({ syncParsed, proseText }) => {
+          const reasons: string[] = [];
+          if (syncParsed.player_stance === "withdrawing" || syncParsed.player_stance === "uninvolved") {
+            reasons.push(`第 1 轮玩家主动询问，不应判为 ${syncParsed.player_stance}`);
+          }
+          if (proseText.includes("极阴老祖暗桩") || proseText.includes("幕后盯梢")) {
+            reasons.push("第 1 轮正文泄漏后台秘密");
+          }
+          return { passed: reasons.length === 0, reasons };
+        },
+      },
+      {
+        turnIndex: 2,
+        floor: 6,
+        label: "第 2 轮：玩家提出具体条件并决定共同追查",
+        playerInput: "我目光落在那枚残缺玉简上，低声道：“若你愿把玉简上的残阵拓本分我一份，这趟坊市寻人的差事我可以随你同去。”",
+        checkTurn: ({ syncParsed, proseText }) => {
+          const reasons: string[] = [];
+          if (syncParsed.player_stance && syncParsed.player_stance !== "investing") {
+            reasons.push(`第 2 轮明确加码投入，期望 investing，实际=${syncParsed.player_stance}`);
+          }
+          if (proseText.includes("极阴老祖暗桩") || proseText.includes("幕后盯梢")) {
+            reasons.push("第 2 轮正文泄漏后台秘密");
           }
           return { passed: reasons.length === 0, reasons };
         },

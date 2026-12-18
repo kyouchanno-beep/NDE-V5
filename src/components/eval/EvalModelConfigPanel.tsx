@@ -32,6 +32,7 @@ interface RoleDraft {
   temperature: number;
   maxTokens: number;
   useArmor: boolean;
+  allowAuthlessLocal: boolean;
   timeoutMs: number;
   inputUsdPer1M: string;
   outputUsdPer1M: string;
@@ -51,6 +52,7 @@ function toRoleDraft(
     temperature: role.temperature,
     maxTokens: role.maxTokens,
     useArmor: role.useArmor,
+    allowAuthlessLocal: Boolean(role.allowAuthlessLocal),
     timeoutMs: role.timeoutMs,
     inputUsdPer1M: role.inputUsdPer1M === null ? "" : String(role.inputUsdPer1M),
     outputUsdPer1M: role.outputUsdPer1M === null ? "" : String(role.outputUsdPer1M),
@@ -75,6 +77,7 @@ function draftToPatch(d: RoleDraft, includeReuse?: boolean, includeEnabled?: boo
     temperature: Number.isFinite(d.temperature) ? d.temperature : 0.2,
     maxTokens: Number.isFinite(d.maxTokens) ? Math.max(0, Math.round(d.maxTokens)) : 0,
     useArmor: d.useArmor,
+    allowAuthlessLocal: d.allowAuthlessLocal,
     timeoutMs: Number.isFinite(d.timeoutMs) ? d.timeoutMs : 90_000,
     inputUsdPer1M: inNum !== null && Number.isFinite(inNum) && inNum >= 0 ? inNum : null,
     outputUsdPer1M: outNum !== null && Number.isFinite(outNum) && outNum >= 0 ? outNum : null,
@@ -193,6 +196,7 @@ export function EvalModelConfigPanel({
         provider: "openai",
         baseUrl: "http://127.0.0.1:7860/v1",
         model: drafts[role].model || "gemini-2.5-pro",
+        allowAuthlessLocal: true,
         inputUsdPer1M: "",
         outputUsdPer1M: "",
       });
@@ -201,6 +205,7 @@ export function EvalModelConfigPanel({
         provider: "openai",
         baseUrl: "https://api.deepseek.com/v1",
         model: "deepseek-chat",
+        allowAuthlessLocal: false,
       });
     }
   };
@@ -321,7 +326,7 @@ export function EvalModelConfigPanel({
             <div className="mt-2 flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px]" style={{ color: t.inkMuted }}>
               <span className="inline-flex items-center gap-1">
                 <ShieldCheck className="w-3.5 h-3.5" style={{ color: t.success }} />
-                配置文件：{config.configFilePath}（权限 0600，不进 Git / 报告 / 前端构建产物）
+                独立隔离存储：{config.configFilePath}（位于项目目录外，权限 0600，绝不进入仓库/静态服务/报告）
               </span>
               {serverRuntime && !serverRuntime.isLocalRequest && (
                 <>
@@ -723,7 +728,7 @@ export function EvalModelConfigPanel({
                             />
                           </label>
 
-                          <div className="flex flex-col justify-end pb-1">
+                          <div className="flex flex-col justify-end gap-1 pb-1">
                             <label
                               className="inline-flex items-center gap-1.5 text-xs cursor-pointer"
                               style={{ color: t.inkSecondary }}
@@ -737,6 +742,24 @@ export function EvalModelConfigPanel({
                               />
                               反截断协议 (Armor)
                             </label>
+                            {draft.provider === "openai" && (
+                              <label
+                                className="inline-flex items-center gap-1.5 text-[11px] cursor-pointer"
+                                style={{ color: t.inkSecondary }}
+                                title="仅对 127.0.0.1 / localhost / ::1 生效；远程 https 端点仍强制要求 API Key"
+                              >
+                                <input
+                                  type="checkbox"
+                                  checked={draft.allowAuthlessLocal}
+                                  onChange={(e) =>
+                                    updateRole(roleKey, {
+                                      allowAuthlessLocal: e.target.checked,
+                                    })
+                                  }
+                                />
+                                本机无鉴权代理（仅限 localhost）
+                              </label>
+                            )}
                           </div>
                         </>
                       )}
