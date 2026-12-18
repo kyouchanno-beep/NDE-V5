@@ -639,32 +639,34 @@ export function EvalSingleBrainPanel({
                 onClick={() => void handleExportReport("compact_redacted", "copy")}
                 className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs rounded border cursor-pointer"
                 style={{ borderColor: t.hairline, backgroundColor: t.surfaceSubtle, color: t.inkPrimary }}
+                title="默认外发版：无剧情结构报告，仅保留结构统计与诊断指标，不含剧情/底牌/玩家输入/原始回复"
               >
                 {copiedKey === "compact_redacted:copy" ? (
                   <Check className="w-3.5 h-3.5" />
                 ) : (
                   <Copy className="w-3.5 h-3.5" />
                 )}
-                {copiedKey === "compact_redacted:copy" ? "已复制精简版" : "复制精简外发版"}
+                {copiedKey === "compact_redacted:copy" ? "已复制无剧情结构版" : "复制无剧情结构版"}
               </button>
               <button
                 type="button"
                 onClick={() => void handleExportReport("compact_redacted", "download")}
                 className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs rounded border cursor-pointer"
                 style={{ borderColor: t.hairline, backgroundColor: t.surfaceSubtle, color: t.inkPrimary }}
+                title="默认外发版：无剧情结构报告（不含任何剧情正文与密钥）"
               >
                 <Download className="w-3.5 h-3.5" />
-                下载精简版 (.md)
+                下载无剧情结构版 (.md)
               </button>
               <button
                 type="button"
                 onClick={() => void handleExportReport("full_story", "download")}
                 className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs rounded border cursor-pointer"
                 style={{ borderColor: t.hairline, backgroundColor: t.panelBg, color: t.inkSecondary }}
-                title="包含完整剧情上下文、Prompt 与原始输出，仍自动脱敏所有 API Key"
+                title="完整研究版：包含完整剧情上下文、底牌、切口、@D0、Prompt 与原始输出，仍自动脱敏所有 API Key"
               >
                 <Download className="w-3.5 h-3.5" />
-                完整剧情版 (.md)
+                完整研究版 (.md)
               </button>
             </div>
           </div>

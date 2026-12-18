@@ -985,8 +985,15 @@ export async function createApp(options?: { rootDir?: string; disableVite?: bool
         });
         return;
       }
-      const playerInput =
-        typeof req.body?.playerInput === "string" ? req.body.playerInput.slice(0, 8000) : "";
+      if (
+        req.body?.playerInput !== undefined &&
+        req.body?.playerInput !== null &&
+        typeof req.body.playerInput !== "string"
+      ) {
+        res.status(400).json({ ok: false, error: "playerInput 必须为字符串。" });
+        return;
+      }
+      const playerInput = typeof req.body?.playerInput === "string" ? req.body.playerInput : "";
       const preview = singleBrain.previewD0BranchFromMergedState(
         record.stateAfter,
         record.effectiveOptions,

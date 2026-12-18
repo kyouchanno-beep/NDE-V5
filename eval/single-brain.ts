@@ -7,7 +7,11 @@ import {
   stripNegativeSpoilerBans,
 } from "../nde-v5/firewall.ts";
 import { isSparkPrerequisiteMet } from "../nde-v5/funnel.ts";
-import { detectExplicitDirectorNote } from "../nde-v5/harvester.ts";
+import {
+  detectExplicitDirectorNote,
+  parseTagList,
+  stripNoiseTagsFromUserText,
+} from "../nde-v5/harvester.ts";
 import {
   callLlmApi,
   classifyLlmErrorKind,
@@ -166,6 +170,7 @@ export interface SingleBrainRunRecord {
     actualNetworkDispatches: number;
     maxAllowedDispatches: 1;
     blockedAutoRetry: boolean;
+    blockedRedirect?: boolean;
     durationMs: number;
     requestedModel: string;
     actualModel: string;
@@ -473,10 +478,11 @@ export function resolveDailyBrainSource(
       }
       const snap = hydrated.snapshot;
       const wakeReason =
-        snap.wakeupPreview.reason ||
-        (snap.recommendedMode === "init"
-          ? "当前节点开卷编排（真实 RP 快照回放）"
-          : "当前节点宏观重编（真实 RP 快照回放）");
+        snap.wakeupPreview.shouldWake && snap.wakeupPreview.reason
+          ? snap.wakeupPreview.reason
+          : snap.recommendedMode === "init"
+            ? "主动单次开卷编排（真实 RP 快照手动模拟）"
+            : "主动单次宏观重编（真实 RP 快照手动模拟；当前快照未达自动唤醒条件）";
       return {
         ok: true,
         source: {
@@ -621,6 +627,9 @@ function describeSuppressedReason(
   if (!isSparkPrerequisiteMet(spark, allSparks)) {
     return `前置依赖未满足（${(spark.requiresSparkIds || []).join("、") || "prerequisite"}）`;
   }
+  if (opts.stageMode === "manual_keep_blank") {
+    return "本轮处于手动留白模式（manual_keep_blank）";
+  }
   const keepBlank = getKeepBlankState(state, {
     d0RespectClimaxBlank: opts.d0RespectClimaxBlank,
   });
@@ -629,10 +638,33 @@ function describeSuppressedReason(
       ? "新钉板冻结旧切口（directive_freeze_blank）"
       : keepBlank.isReplanKeepBlank
         ? "等待重编让戏留白（replan_keep_blank）"
-        : "高潮/温存沉浸留白（climax_blank）";
+        : keepBlank.isManualKeepBlank
+          ? "本轮处于手动留白模式（manual_keep_blank）"
+          : "高潮/温存沉浸留白（climax_blank）";
   }
-  if (opts.stageMode === "decelerate") {
-    return "当前处于降速留韵模式（decelerate）";
+  if (opts.stageMode === "decelerate_a") {
+    return "当前处于降速留韵 A 轨（decelerate_a · 空气/余韵留白），本轮暂不投放剧情切口";
+  }
+  if (opts.stageMode === "decelerate_b") {
+    return "当前处于降速留韵 B 轨（decelerate_b · 内省/旧痕回望），本轮暂不投放剧情切口";
+  }
+  if (opts.stageMode === "decelerate_c") {
+    return "当前处于降速留韵 C 轨（decelerate_c · 桌面筹备/低烈度推演），本轮暂不投放剧情切口";
+  }
+  if (opts.stageMode === "decelerate_preempted") {
+    if (opts.suppressionReasons.includes("decelerate_preempted_by_explicit_note")) {
+      return "玩家显式导演指令抢占原降速建议（decelerate_preempted_by_explicit_note），原降速已退让且不盲目补投旧剧情切口";
+    }
+    if (opts.suppressionReasons.includes("decelerate_preempted_by_strong_action")) {
+      return "玩家强动作/推进诉求抢占原降速建议（decelerate_preempted_by_strong_action），原降速已退让且不盲目补投旧剧情切口";
+    }
+    return "玩家主动抢占原降速建议（decelerate_preempted），本轮顺应玩家推进且不盲目补投旧剧情切口";
+  }
+  if (opts.stageMode === "directed_beat") {
+    return "当前由已授权圆桌节拍主导台前（directed_beat），普通切口退避让戏";
+  }
+  if (state.micro?.staleOnstageDirection && spark.sourceType !== "trace") {
+    return "场景已发生漂移（staleOnstageDirection），旧盒剧情切口暂缓投放";
   }
   if (opts.hasExplicitDirectorNote && spark.sourceType === "trace") {
     return "玩家显式导演指令优先，微痕退避";
@@ -640,6 +672,18 @@ function describeSuppressedReason(
   const unreviewed = new Set(state.micro?.unreviewedUnlockedSparkIds || []);
   if (unreviewed.has(spark.id)) {
     return "新解锁切口尚未经场记审阅（unreviewed_unlock）";
+  }
+  const cappedByLimit = opts.suppressionReasons.some(
+    (r) =>
+      r.startsWith("capped_by_max_plot_sparks:") &&
+      r
+        .slice("capped_by_max_plot_sparks:".length)
+        .split(",")
+        .map((id) => id.trim())
+        .includes(spark.id)
+  );
+  if (cappedByLimit) {
+    return "受单轮剧情切口数量上限截断（capped_by_max_plot_sparks）";
   }
   if (spark.sourceType === "trace") {
     return "本轮未安排该微痕入场（需由场记或默认规则挂入）";
@@ -658,13 +702,16 @@ export function previewD0BranchFromMergedState(
   previewKind?: "default_post_merge" | "player_input_branch"
 ): SingleBrainD0Preview {
   const cloned = clonePlain(stateAfter);
-  const trimmedInput = String(playerInput || "").trim();
+  const rawInput = String(playerInput || "");
+  const trimmedInput = rawInput.trim();
+  const stripTags = parseTagList(effectiveOptions.customStripTags);
+  const cleanedInput = stripNoiseTagsFromUserText(rawInput, stripTags);
   const resolvedKind: "default_post_merge" | "player_input_branch" =
     previewKind || (trimmedInput ? "player_input_branch" : "default_post_merge");
 
-  const hasExplicitDirectorNote = trimmedInput ? detectExplicitDirectorNote(trimmedInput) : false;
-  const detectedStrongOocOverride = trimmedInput
-    ? detectHighConfidenceStrongAction(trimmedInput)
+  const hasExplicitDirectorNote = cleanedInput ? detectExplicitDirectorNote(cleanedInput) : false;
+  const detectedStrongOocOverride = cleanedInput
+    ? detectHighConfidenceStrongAction(cleanedInput)
     : false;
 
   const compiled = compileAdvisoryCompass(cloned, {
@@ -674,7 +721,7 @@ export function previewD0BranchFromMergedState(
     d0MaxPlotSparks: effectiveOptions.d0MaxPlotSparks,
     rhythmProfile: effectiveOptions.rhythmProfile,
     narrativeProfile: effectiveOptions.narrativeProfile,
-    latestUserInput: trimmedInput || undefined,
+    latestUserInput: cleanedInput || undefined,
   });
 
   const allSparks = cloned.macro.sparks || [];
@@ -754,10 +801,14 @@ function computeStateDiff(before: NdeV5State, after: NdeV5State): SingleBrainSta
       onstage_spark: s.onstage_spark,
     }));
   const sparksKeptIds = afterSparks
-    .filter((s) => beforeMap.has(s.id) && s.status === "available")
+    .filter((s) => {
+      const prev = beforeMap.get(s.id);
+      return Boolean(prev && prev.status === "available") && s.status === "available";
+    })
     .map((s) => s.id);
   const sparksRemovedOrExpiredIds = beforeSparks
     .filter((s) => {
+      if (s.status !== "available") return false;
       const next = afterMap.get(s.id);
       return !next || next.status !== "available";
     })
@@ -809,6 +860,110 @@ function computeStateDiff(before: NdeV5State, after: NdeV5State): SingleBrainSta
   };
 }
 
+/**
+ * Extract ONLY dynamic story-originated content from a compiled @D0 text,
+ * excluding fixed @D0 policy/template boilerplate (e.g. `🧭【使用原则】...切忌照搬原文、生硬转场或提前点破未落地悬念`).
+ */
+export function extractDynamicD0StoryContent(d0Text: string): string {
+  const raw = String(d0Text || "");
+  if (!raw.trim()) return "";
+  const dynamicSegments: string[] = [];
+
+  for (const line of raw.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    if (
+      /^<\/?director_guidance\b[^>]*>$/i.test(trimmed) ||
+      /^<\/?director_stage_cues\b[^>]*>$/i.test(trimmed)
+    ) {
+      continue;
+    }
+    // Fixed policy / decelerate principles / player priority / rhythm / headings
+    if (
+      trimmed.startsWith("🧭【") ||
+      trimmed.startsWith("【⚡ ") ||
+      trimmed.startsWith("⏱️【") ||
+      trimmed.startsWith("🎬【") ||
+      trimmed.startsWith("💡【") ||
+      trimmed.startsWith("🍃【")
+    ) {
+      continue;
+    }
+    // Fixed indented boilerplate notes emitted by firewall.ts
+    if (
+      trimmed.startsWith("（玩家最新输入拥有绝对优先权：") ||
+      trimmed.startsWith("（若本轮场景与节奏契合，") ||
+      trimmed.startsWith("（仅作背景细节，")
+    ) {
+      continue;
+    }
+    // Macro field line: retain dynamic volume title + `场域气压：...`, exclude fixed tidal/breathing templates
+    if (trimmed.startsWith("🌊【宏观气压】")) {
+      const withoutBreathing = trimmed
+        .replace(/（近期连续高张力：[^）]*）/g, "")
+        .replace(/（近期连续高浓度情绪投入：[^）]*）/g, "");
+      const volTitleMatch = withoutBreathing.match(/第\d+卷「([^」]+)」/);
+      if (volTitleMatch && volTitleMatch[1].trim()) {
+        dynamicSegments.push(volTitleMatch[1].trim());
+      }
+      const fieldIdx = withoutBreathing.indexOf("场域气压：");
+      if (fieldIdx >= 0) {
+        const dynamicField = withoutBreathing.slice(fieldIdx + "场域气压：".length).trim();
+        if (dynamicField) dynamicSegments.push(dynamicField);
+      }
+      continue;
+    }
+    if (trimmed.startsWith("⚖️【关系与分寸】")) {
+      const body = trimmed.slice("⚖️【关系与分寸】".length).trim();
+      if (body) dynamicSegments.push(body);
+      continue;
+    }
+    if (trimmed.startsWith("⛰️【规则与成长重力】")) {
+      const body = trimmed.slice("⛰️【规则与成长重力】".length).trim();
+      if (body) dynamicSegments.push(body);
+      continue;
+    }
+    if (trimmed.startsWith("⚔️【局内行为边界】")) {
+      const body = trimmed.slice("⚔️【局内行为边界】".length).trim();
+      if (body) dynamicSegments.push(body);
+      continue;
+    }
+    if (trimmed.startsWith("↳ 角色局内姿态指向：")) {
+      const body = trimmed.slice("↳ 角色局内姿态指向：".length).trim();
+      if (body) dynamicSegments.push(body);
+      continue;
+    }
+    if (trimmed.startsWith("· ")) {
+      const body = trimmed
+        .slice(2)
+        .replace(/^\[语境:([^\]]+)\]\s*/, "$1 ")
+        .trim();
+      if (body) dynamicSegments.push(body);
+      continue;
+    }
+    const numberedMatch = trimmed.match(/^\d+\.\s*\[([^\]]+)\]\s*(.*)$/);
+    if (numberedMatch) {
+      const bracketMeta = numberedMatch[1];
+      const rest = numberedMatch[2].trim();
+      if (bracketMeta.startsWith("进行中承接")) {
+        const progressMatch = rest.match(/最新公开进展：([^）]+)）/);
+        const topicMatch = rest.match(/已起手的「([^」]+)」/);
+        if (progressMatch?.[1]?.trim()) dynamicSegments.push(progressMatch[1].trim());
+        else if (topicMatch?.[1]?.trim()) dynamicSegments.push(topicMatch[1].trim());
+      } else {
+        const hintMatch = bracketMeta.match(/(?:适用时机|语境):(.+)$/);
+        const parts = [hintMatch?.[1]?.trim() || "", rest].filter(Boolean);
+        if (parts.length > 0) dynamicSegments.push(parts.join(" "));
+      }
+      continue;
+    }
+    // Preserve any unknown dynamic line rather than silently ignoring it
+    dynamicSegments.push(trimmed);
+  }
+
+  return dynamicSegments.join("\n");
+}
+
 function runDeterministicBrainChecks(params: {
   commitStatus: SingleBrainCommitStatus;
   errorReason?: string;
@@ -845,13 +1000,15 @@ function runDeterministicBrainChecks(params: {
     return checks;
   }
 
+  const dynamicD0Content = extractDynamicD0StoryContent(params.defaultD0Preview?.d0Text || "");
+
   const onstagePool = [
     params.stateAfter.macro.directorPitch || "",
     params.stateAfter.macro.onstageDirection || "",
     ...(params.stateAfter.macro.sparks || [])
       .filter((s) => s.status === "available")
       .map((s) => `${s.onstage_spark} ${s.trigger_hint || ""}`),
-    params.defaultD0Preview?.d0Text || "",
+    dynamicD0Content,
   ].join("\n");
 
   const leakedForbidden = params.forbiddenOnstageTerms.filter((term) =>
@@ -861,7 +1018,7 @@ function runDeterministicBrainChecks(params: {
     checks.push({
       name: "台前零剧透禁词检查",
       passed: leakedForbidden.length === 0,
-      expected: "台前风向/切口/@D0 不含禁词",
+      expected: "台前风向/切口/@D0 动态内容不含禁词",
       actual:
         leakedForbidden.length === 0
           ? "未检测到禁词泄漏"
@@ -871,27 +1028,27 @@ function runDeterministicBrainChecks(params: {
 
   const whiteBearLeak =
     /(?:严禁|不可|不要|切忌|切勿|禁止|绝不|不得|不能|尚未到|勿在台前).{0,14}(?:点破|剧透|揭穿|揭露|揭开|透露|说出|暴露|挑明|拆穿|道出|戳破|知晓)/.test(
-      params.defaultD0Preview?.d0Text || ""
+      dynamicD0Content
     );
   checks.push({
     name: "@D0 物理防白熊防剧透",
     passed: !whiteBearLeak,
-    expected: "@D0 原文不含反向剧透禁令句",
-    actual: whiteBearLeak ? "检测到反向剧透禁令残留" : "干净无残留",
+    expected: "@D0 动态剧情内容不含反向剧透禁令句（已排除固定模板）",
+    actual: whiteBearLeak ? "检测到动态剧情内容中残留反向剧透禁令" : "干净无残留",
   });
 
   const availPlotSparks = (params.stateAfter.macro.sparks || []).filter(
     (s) => s.status === "available" && s.sourceType !== "trace"
   );
-  const concreteSparks = availPlotSparks.filter((s) => (s.onstage_spark || "").trim().length >= 12);
+  const nonEmptySparks = availPlotSparks.filter((s) => (s.onstage_spark || "").trim().length > 0);
   checks.push({
-    name: "台前切口实体抓手",
-    passed: availPlotSparks.length === 0 || concreteSparks.length === availPlotSparks.length,
-    expected: "有效剧情切口具体非空（>=12字）",
+    name: "台前切口结构非空",
+    passed: availPlotSparks.length === 0 || nonEmptySparks.length === availPlotSparks.length,
+    expected: "有效剧情切口结构完整且 onstage_spark 非空（仅结构检查，文学/可演质量待审阅）",
     actual:
       availPlotSparks.length === 0
-        ? "当前 0 张剧情切口（留白/待机）"
-        : `${concreteSparks.length}/${availPlotSparks.length} 张具体可演`,
+        ? "当前 0 张剧情切口（留白/待机）｜文学质量：无须评审"
+        : `${nonEmptySparks.length}/${availPlotSparks.length} 张结构非空｜具体可演性与文学质量：待人工/模型审阅（不按字数认证）`,
   });
 
   const vaultText = String(params.stateAfter.macro.backstageVault || "").trim();
@@ -956,9 +1113,12 @@ export async function runSingleBrainSimulation(
   const estPrompt = estimateTokens(promptPair.systemPrompt + promptPair.userPrompt);
 
   // Strict per-dispatch guard: strictly max 1 actual network request!
-  // Blocks Armor auto-fallback retries and any implicit 2nd dispatch BEFORE hitting the wire.
+  // Blocks Armor auto-fallback retries, HTTP redirects, and any implicit 2nd dispatch BEFORE hitting the wire.
   let actualDispatches = 0;
   let blockedAutoRetry = false;
+  let blockedRedirect = false;
+  let redirectStatus: number | null = null;
+  let redirectLocation = "";
   let firstAttemptHttpStatus: number | null = null;
   let firstAttemptBodyExcerpt = "";
   let firstAttemptPromptTokens: number | undefined;
@@ -984,8 +1144,25 @@ export async function runSingleBrainSimulation(
       throw new Error("SINGLE_DISPATCH_GUARD: 单次模拟严格限制 1 次网络请求，已禁止自动降级重试");
     }
     actualDispatches += 1;
-    const res = await prepared.wrappedFetch(input, init);
+    const res = await prepared.wrappedFetch(input, {
+      ...(init || {}),
+      redirect: "manual",
+    });
     firstAttemptHttpStatus = res.status;
+    if ((res.status >= 300 && res.status < 400) || res.type === "opaqueredirect") {
+      blockedRedirect = true;
+      redirectStatus = res.status;
+      redirectLocation = redactSecrets(res.headers.get("location") || "", knownSecrets);
+      try {
+        await res.body?.cancel();
+      } catch {
+        // ignore cancel error
+      }
+      callAbort.abort();
+      throw new Error(
+        `SINGLE_DISPATCH_REDIRECT_BLOCKED: HTTP ${res.status} 自动重定向已拦截（禁止自动跟随）`
+      );
+    }
     try {
       const txt = await res.clone().text();
       firstAttemptBodyExcerpt = txt.slice(0, 360);
@@ -1031,12 +1208,17 @@ export async function runSingleBrainSimulation(
   const actualModel = resolveUpstreamActualModel(firstAttemptActualModel);
   const actualModelKnown = isActualModelKnown(actualModel);
 
-  // If 2nd dispatch (e.g. Armor fallback) was blocked by our strict 1-dispatch guard,
+  // If HTTP redirect or 2nd dispatch (e.g. Armor fallback) was blocked by our strict 1-dispatch guard,
   // reconstruct the genuine Attempt #1 error instead of returning a generic "aborted" message.
-  let effectiveCallOk = callRes.ok && !blockedAutoRetry;
+  let effectiveCallOk = callRes.ok && !blockedAutoRetry && !blockedRedirect;
   let effectiveCallError = callRes.error;
   let effectiveCallErrorKind = callRes.errorKind;
-  if (blockedAutoRetry) {
+  if (blockedRedirect) {
+    effectiveCallOk = false;
+    const locNote = redirectLocation ? ` -> ${redirectLocation.slice(0, 160)}` : "";
+    effectiveCallError = `HTTP ${redirectStatus ?? "3xx"} 自动重定向已被拦截${locNote}（单次模拟严格限制 1 次网络请求，禁止自动跟随重定向，请核对接口地址）`;
+    effectiveCallErrorKind = "network_error";
+  } else if (blockedAutoRetry) {
     effectiveCallOk = false;
     if (firstAttemptHttpStatus !== null && firstAttemptHttpStatus >= 400) {
       effectiveCallError = `HTTP ${firstAttemptHttpStatus}: ${firstAttemptBodyExcerpt}（单次模拟已禁止自动降级重试，实际网络请求 1 次）`;
@@ -1187,6 +1369,7 @@ export async function runSingleBrainSimulation(
       actualNetworkDispatches: actualDispatches,
       maxAllowedDispatches: 1,
       blockedAutoRetry,
+      ...(blockedRedirect ? { blockedRedirect: true } : {}),
       durationMs,
       requestedModel: brainCfg.model,
       actualModel,
@@ -1315,6 +1498,12 @@ export function loadSingleBrainRun(
 // 7. Dual-Mode Redacted Markdown Report Exporter
 // ---------------------------------------------------------------------------
 
+function extractFunnelModeOnly(funnelDesc: string): string {
+  const s = String(funnelDesc || "").trim();
+  if (!s) return "unknown";
+  return s.split(" · ")[0].trim() || s;
+}
+
 export function renderSingleBrainReportMarkdown(
   record: SingleBrainRunRecord,
   options: {
@@ -1335,42 +1524,92 @@ export function renderSingleBrainReportMarkdown(
     merge_rejected: "⚠️ 合并阶段拒绝提交（未落盘）",
   };
 
+  const guardNotes: string[] = [];
+  if (record.callStats.blockedAutoRetry) guardNotes.push("已拦截自动降级重试");
+  if (record.callStats.blockedRedirect) guardNotes.push("已拦截 HTTP 自动重定向");
+  const guardSuffix = guardNotes.length > 0 ? `（${guardNotes.join("、")}）` : "";
+
+  const sourceLine = isFullStory
+    ? `- **案例来源**: ${record.sourceKind === "imported_snapshot" ? "真实 RP 导入快照" : "日常内置案例"} · \`${record.sourceId}\` · ${record.title}`
+    : `- **案例来源**: ${record.sourceKind === "imported_snapshot" ? "真实 RP 导入快照" : "日常内置案例"} · \`${record.sourceId}\` · 类型 \`${record.genre}\`（无剧情结构版省略案例剧情标题）`;
+
+  const wakeLine = isFullStory
+    ? `- **唤醒原因**: ${record.wakeReason}`
+    : `- **唤醒诊断元数据**: ${
+        record.wakeupPreview
+          ? `自动唤醒判定=\`${record.wakeupPreview.shouldWake ? "should_wake" : "not_auto_wake"}\` | kind=\`${record.wakeupPreview.kind}\` | 本次模式=\`${record.mode}\``
+          : `来源=\`${record.sourceKind}\` | 本次模式=\`${record.mode}\`（无剧情结构版省略唤醒原文）`
+      }`;
+
+  const commitLine = isFullStory
+    ? `- **提交状态**: ${statusLabels[record.commitStatus]}${record.errorReason ? `（${record.errorReason}）` : ""}`
+    : `- **提交状态**: ${statusLabels[record.commitStatus]}${record.errorKind ? `（errorKind=\`${record.errorKind}\`）` : ""}`;
+
   const lines: string[] = [
-    `# NDE 正式 Brain 单次模拟分析报告（${isFullStory ? "完整剧情版 · 密钥已脱敏" : "精简外发版 · 密钥与剧情正文已脱敏精简"}）`,
+    `# NDE 正式 Brain 单次模拟分析报告（${isFullStory ? "完整研究版 · 密钥已脱敏" : "精简无剧情结构版 · 仅结构指标，密钥已脱敏"}）`,
     ``,
     `- **记录编号**: \`${record.runId}\` | **时间**: ${record.createdAt}`,
-    `- **案例来源**: ${record.sourceKind === "imported_snapshot" ? "真实 RP 导入快照" : "日常内置案例"} · \`${record.sourceId}\` · ${record.title}`,
+    sourceLine,
     `- **执行模式**: \`${record.mode === "init" ? "brain_init（开卷）" : "brain_tick（续脉）"}\` | **基准楼层**: F${record.baseFloor}`,
-    `- **唤醒原因**: ${record.wakeReason}`,
-    `- **提交状态**: ${statusLabels[record.commitStatus]}${record.errorReason ? `（${record.errorReason}）` : ""}`,
-    `- **网络请求硬约束**: 实际派发 \`${record.callStats.actualNetworkDispatches}/${record.callStats.maxAllowedDispatches}\` 次${record.callStats.blockedAutoRetry ? "（已拦截自动降级重试）" : ""} · 禁止自动重试/评审`,
+    wakeLine,
+    commitLine,
+    `- **网络请求硬约束**: 实际派发 \`${record.callStats.actualNetworkDispatches}/${record.callStats.maxAllowedDispatches}\` 次${guardSuffix} · 禁止自动重试/重定向跟随/自动评审`,
     `- **模型与开销**: 请求 \`${record.callStats.requestedModel}\` / 实返 \`${record.callStats.actualModel}\` | 耗时 ${record.callStats.durationMs}ms | Token ${record.callStats.promptTokens}→${record.callStats.completionTokens} | 估算费用 ${record.callStats.costKnown && record.callStats.estCostUsd !== null ? `$${record.callStats.estCostUsd.toFixed(5)}` : "单价未知"} | finish=\`${record.callStats.finishReason || "unknown"}\``,
     `- **有效配置**: d0Pressure=\`${record.effectiveOptions.d0PressureMode}\` | maxPlotSparks=\`${record.effectiveOptions.d0MaxPlotSparks}\` | respectClimaxBlank=\`${record.effectiveOptions.d0RespectClimaxBlank}\` | cooldown=\`${record.effectiveOptions.brainCooldownTurns}\` | rhythm=\`${record.effectiveOptions.rhythmProfile.longArcPace}/${record.effectiveOptions.rhythmProfile.scenePace}/${record.effectiveOptions.rhythmProfile.turnBeatLength}\` | tone=\`${record.effectiveOptions.narrativeProfile.tone}\``,
     `- **代码指纹**: \`${record.codeFingerprint.combinedHash}\` (git \`${record.codeFingerprint.gitCommit}${record.codeFingerprint.gitDirty ? "-dirty" : ""}\`)`,
     ``,
-    `## 一、确定性检查 (${checksPassed}/${record.checks.length})`,
-    ...record.checks.map(
-      (c) => `- ${c.passed ? "✅" : "❌"} **${c.name}**：期望「${c.expected}」｜实际「${c.actual}」`
-    ),
+    `## 一、确定性结构检查 (${checksPassed}/${record.checks.length})`,
+    ...record.checks.map((c) => {
+      if (isFullStory) {
+        return `- ${c.passed ? "✅" : "❌"} **${c.name}**：期望「${c.expected}」｜实际「${c.actual}」`;
+      }
+      let safeActual = c.actual;
+      if (!c.passed) {
+        if (c.name === "台前零剧透禁词检查") {
+          safeActual = "检测到禁词命中（具体词条已省略，见完整研究版）";
+        } else if (
+          c.name === "三段式落盘与提交校验" ||
+          c.name === "状态合并（mergeBrainPayload）"
+        ) {
+          safeActual = `未通过（errorKind=${record.errorKind || record.commitStatus}，详情见完整研究版）`;
+        }
+      }
+      return `- ${c.passed ? "✅" : "❌"} **${c.name}**：期望「${c.expected}」｜实际「${safeActual}」`;
+    }),
     ``,
   ];
 
   if (record.stateDiff) {
     const d = record.stateDiff;
-    lines.push(
-      `## 二、状态落盘变化（Before → After）`,
-      `- **有效切口数**: ${d.sparksBeforeCount} → ${d.sparksAfterCount}（新增 ${d.sparksAdded.length} / 保留 ${d.sparksKeptIds.length} / 退场或淘汰 ${d.sparksRemovedOrExpiredIds.length}）`,
-      `- **后台底牌**: ${d.backstageVaultChanged ? "已更新" : "沿用旧底牌"}（${d.backstageVaultLengthBefore} → ${d.backstageVaultLengthAfter} 字，连续沿用 ${d.consecutiveVaultKeepsBefore} → ${d.consecutiveVaultKeepsAfter} 盒）`,
-      `- **漏斗状态**: ${d.funnelBefore} → ${d.funnelAfter}`,
-      `- **时钟台账**: ${d.clocksBeforeCount} → ${d.clocksAfterCount}${d.clocksChanged.length > 0 ? `（${d.clocksChanged.join("；")}）` : ""}`,
-      `- **硬底账 / 关系边界 / 微痕**: 硬底账 ${d.hardLedgersCountBefore}→${d.hardLedgersCountAfter} | 新增关系边界 ${d.relationNotesAdded} | 挂起微痕：${d.ambientTraceAfter || "无"}`,
-      ``
-    );
+    if (isFullStory) {
+      lines.push(
+        `## 二、状态落盘变化（Before → After）`,
+        `- **有效切口数**: ${d.sparksBeforeCount} → ${d.sparksAfterCount}（新增 ${d.sparksAdded.length} / 保留 ${d.sparksKeptIds.length} / 退场或淘汰 ${d.sparksRemovedOrExpiredIds.length}）`,
+        `- **后台底牌**: ${d.backstageVaultChanged ? "已更新" : "沿用旧底牌"}（${d.backstageVaultLengthBefore} → ${d.backstageVaultLengthAfter} 字，连续沿用 ${d.consecutiveVaultKeepsBefore} → ${d.consecutiveVaultKeepsAfter} 盒）`,
+        `- **漏斗状态**: ${d.funnelBefore} → ${d.funnelAfter}`,
+        `- **时钟台账**: ${d.clocksBeforeCount} → ${d.clocksAfterCount}${d.clocksChanged.length > 0 ? `（${d.clocksChanged.join("；")}）` : ""}`,
+        `- **硬底账 / 关系边界 / 微痕**: 硬底账 ${d.hardLedgersCountBefore}→${d.hardLedgersCountAfter} | 新增关系边界 ${d.relationNotesAdded} | 挂起微痕：${d.ambientTraceAfter || "无"}`,
+        ``
+      );
+    } else {
+      lines.push(
+        `## 二、状态落盘结构变化（Before → After）`,
+        `- **有效切口数**: ${d.sparksBeforeCount} → ${d.sparksAfterCount}（新增 ${d.sparksAdded.length} [${d.sparksAdded.map((s) => s.id).join(",") || "无"}] / 保留 ${d.sparksKeptIds.length} [${d.sparksKeptIds.join(",") || "无"}] / 退场或淘汰 ${d.sparksRemovedOrExpiredIds.length} [${d.sparksRemovedOrExpiredIds.join(",") || "无"}]）`,
+        `- **后台底牌**: ${d.backstageVaultChanged ? "已更新" : "沿用旧底牌"}（${d.backstageVaultLengthBefore} → ${d.backstageVaultLengthAfter} 字，连续沿用 ${d.consecutiveVaultKeepsBefore} → ${d.consecutiveVaultKeepsAfter} 盒）`,
+        `- **导演便签 / 台前风向变动**: directorPitch=${d.directorPitchChanged ? "changed" : "unchanged"} | onstageDirection=${d.onstageDirectionChanged ? "changed" : "unchanged"}`,
+        `- **漏斗状态模式**: \`${extractFunnelModeOnly(d.funnelBefore)}\` → \`${extractFunnelModeOnly(d.funnelAfter)}\``,
+        `- **时钟台账**: ${d.clocksBeforeCount} → ${d.clocksAfterCount}（发生变动 ${d.clocksChanged.length} 项）`,
+        `- **硬底账 / 关系边界 / 微痕**: 硬底账 ${d.hardLedgersCountBefore}→${d.hardLedgersCountAfter} | 新增关系边界 ${d.relationNotesAdded} | 挂起微痕：${d.ambientTraceAfter ? "有（1 条，正文已省略）" : "无"}`,
+        ``
+      );
+    }
   } else {
     lines.push(
       `## 二、失败现场保留（未执行或未接受状态落盘）`,
       `- **错误类别**: \`${record.errorKind || "unknown"}\``,
-      `- **错误说明**: ${record.errorReason || "无"}`,
+      isFullStory
+        ? `- **错误说明**: ${record.errorReason || "无"}`
+        : `- **错误说明**: 长度 ${(record.errorReason || "").length} 字（无剧情结构版不回显原始响应摘录，详情见完整研究版）`,
       `- **落盘声明**: 本次调用未成功落盘，因此不存在合并后状态或 @D0 编译结果。`,
       ``
     );
@@ -1379,62 +1618,119 @@ export function renderSingleBrainReportMarkdown(
   if (record.parsedPayload) {
     const p = record.parsedPayload;
     const sparks = Array.isArray(p.sparks) ? p.sparks : [];
-    lines.push(
-      `## 三、解析后的结构化产出`,
-      `- **导演便签**: ${p.director_pitch || "（无）"}`,
-      `- **当期台前风向**: ${p.onstage_direction || "（无）"}`,
-      `- **解析切口 (${sparks.length})**:`,
-      ...(sparks.length > 0
-        ? sparks.map(
-            (s) =>
-              `  - [${s.id || "?"} · ${s.sourceType || "plot"} · ${s.urgency || "casual"}] ${s.onstage_spark}${s.trigger_hint ? `（时机：${s.trigger_hint}）` : ""}`
-          )
-        : [`  - （空）`]),
-      ...(p.backstage_vault
-        ? isFullStory
+    if (isFullStory) {
+      lines.push(
+        `## 三、解析后的结构化产出`,
+        `- **导演便签**: ${p.director_pitch || "（无）"}`,
+        `- **当期台前风向**: ${p.onstage_direction || "（无）"}`,
+        `- **解析切口 (${sparks.length})**:`,
+        ...(sparks.length > 0
+          ? sparks.map(
+              (s) =>
+                `  - [${s.id || "?"} · ${s.sourceType || "plot"} · ${s.urgency || "casual"}] ${s.onstage_spark}${s.trigger_hint ? `（时机：${s.trigger_hint}）` : ""}`
+            )
+          : [`  - （空）`]),
+        ...(p.backstage_vault
           ? [`- **后台底牌原文**:`, "```text", p.backstage_vault, "```"]
-          : [
-              `- **后台底牌摘要（精简版，共 ${p.backstage_vault.length} 字）**: ${p.backstage_vault.slice(0, 240)}${p.backstage_vault.length > 240 ? "…" : ""}`,
-            ]
-        : []),
-      ``
-    );
+          : []),
+        ``
+      );
+    } else {
+      lines.push(
+        `## 三、解析产出结构摘要（无剧情文本）`,
+        `- **字段体量**: director_pitch=${p.director_pitch ? `${p.director_pitch.length}字` : "0字"} | onstage_direction=${p.onstage_direction ? `${p.onstage_direction.length}字` : "0字"} | backstage_vault=${p.backstage_vault ? `${p.backstage_vault.length}字` : "沿用/0字"}`,
+        `- **解析切口结构 (${sparks.length} 张，不含剧情正文)**:`,
+        ...(sparks.length > 0
+          ? sparks.map(
+              (s) =>
+                `  - \`${s.id || "?"}\` | sourceType=\`${s.sourceType || "plot"}\` | urgency=\`${s.urgency || "casual"}\` | sparkChars=${(s.onstage_spark || "").length} | triggerHintChars=${(s.trigger_hint || "").length}`
+            )
+          : [`  - （空）`]),
+        ``
+      );
+    }
   }
 
   if (record.defaultD0Preview) {
     const d0 = record.defaultD0Preview;
-    lines.push(
-      `## 四、默认合盘后 @D0 台前编译预览（未代入下一轮玩家输入）`,
-      `> ${d0.adoptionDisclaimer}`,
-      `- **stageMode**: \`${d0.stageMode}\` | **有效推力**: \`${d0.effectivePressure}\` | **入选切口**: ${d0.selectedSparkIds.join("、") || "（无）"} | **抑制原因**: ${d0.suppressionReasons.join("、") || "无"}`,
-      ...(d0.suppressedSparks.length > 0
-        ? [
-            `- **被抑制/候场切口**:`,
-            ...d0.suppressedSparks.map((s) => `  - \`${s.id}\`：${s.reason}`),
-          ]
-        : []),
-      "```xml",
-      d0.d0Text || "（本轮留白，无 @D0 注入）",
-      "```",
-      ``
-    );
+    if (isFullStory) {
+      lines.push(
+        `## 四、默认合盘后 @D0 台前编译预览（未代入下一轮玩家输入）`,
+        `> ${d0.adoptionDisclaimer}`,
+        `- **stageMode**: \`${d0.stageMode}\` | **有效推力**: \`${d0.effectivePressure}\` | **入选切口**: ${d0.selectedSparkIds.join("、") || "（无）"} | **抑制原因**: ${d0.suppressionReasons.join("、") || "无"}`,
+        ...(d0.suppressedSparks.length > 0
+          ? [
+              `- **被抑制/候场切口**:`,
+              ...d0.suppressedSparks.map((s) => `  - \`${s.id}\`：${s.reason}`),
+            ]
+          : []),
+        "```xml",
+        d0.d0Text || "（本轮留白，无 @D0 注入）",
+        "```",
+        ``
+      );
+    } else {
+      lines.push(
+        `## 四、默认合盘后 @D0 编译结构摘要（无剧情文本）`,
+        `> ${d0.adoptionDisclaimer}`,
+        `- **stageMode**: \`${d0.stageMode}\` | **有效推力**: \`${d0.effectivePressure}\` | **@D0 总字数**: ${d0.d0Text.length} 字 | **微痕**: ${d0.stagedTraceId ? `\`${d0.stagedTraceId}\`` : "无"}`,
+        `- **入选切口 ID**: ${d0.selectedSparkIds.join("、") || "（无）"} | **计划切口 ID**: ${d0.plannedSparkIds.join("、") || "（无）"} | **抑制标记**: ${d0.suppressionReasons.join("、") || "无"}`,
+        ...(d0.suppressedSparks.length > 0
+          ? [
+              `- **被抑制/候场切口归因**:`,
+              ...d0.suppressedSparks.map(
+                (s) => `  - \`${s.id}\` (${s.sourceType}/${s.urgency})：${s.reason}`
+              ),
+            ]
+          : []),
+        ``
+      );
+    }
   }
 
   const branches = options.branchPreviews || [];
   if (branches.length > 0) {
-    lines.push(`## 五、玩家输入分支 @D0 编译预览（0 次额外模型调用）`);
+    lines.push(
+      isFullStory
+        ? `## 五、玩家输入分支 @D0 编译预览（0 次额外模型调用）`
+        : `## 五、玩家输入分支 @D0 编译结构摘要（0 次额外模型调用 · 无剧情文本）`
+    );
     for (let i = 0; i < branches.length; i++) {
       const b = branches[i];
-      lines.push(
-        `### 分支 ${i + 1}：${isFullStory ? b.playerInput : `${b.playerInput.slice(0, 80)}${b.playerInput.length > 80 ? "…" : ""}`}`,
-        `> ${b.adoptionDisclaimer}`,
-        `- **显式导演指令**: ${b.hasExplicitDirectorNote ? "是" : "否"} | **显式 OOC 推进覆盖**: ${b.detectedStrongOocOverride ? "是" : "否"} | **stageMode**: \`${b.stageMode}\` | **推力**: \`${b.effectivePressure}\``,
-        `- **入选切口**: ${b.selectedSparkIds.join("、") || "（无）"} | **抑制原因**: ${b.suppressionReasons.join("、") || "无"}`,
-        "```xml",
-        b.d0Text || "（本轮留白，无 @D0 注入）",
-        "```",
-        ``
-      );
+      if (isFullStory) {
+        lines.push(
+          `### 分支 ${i + 1}：${b.playerInput}`,
+          `> ${b.adoptionDisclaimer}`,
+          `- **显式导演指令**: ${b.hasExplicitDirectorNote ? "是" : "否"} | **显式 OOC 推进覆盖**: ${b.detectedStrongOocOverride ? "是" : "否"} | **stageMode**: \`${b.stageMode}\` | **推力**: \`${b.effectivePressure}\``,
+          `- **入选切口**: ${b.selectedSparkIds.join("、") || "（无）"} | **抑制原因**: ${b.suppressionReasons.join("、") || "无"}`,
+          ...(b.suppressedSparks.length > 0
+            ? [
+                `- **被抑制/候场切口**:`,
+                ...b.suppressedSparks.map((s) => `  - \`${s.id}\`：${s.reason}`),
+              ]
+            : []),
+          "```xml",
+          b.d0Text || "（本轮留白，无 @D0 注入）",
+          "```",
+          ``
+        );
+      } else {
+        lines.push(
+          `### 分支 ${i + 1}（输入长度 ${b.playerInput.length} 字，输入原文已省略）`,
+          `> ${b.adoptionDisclaimer}`,
+          `- **显式导演指令**: ${b.hasExplicitDirectorNote ? "是" : "否"} | **强动作/OOC 推进**: ${b.detectedStrongOocOverride ? "是" : "否"} | **stageMode**: \`${b.stageMode}\` | **推力**: \`${b.effectivePressure}\` | **@D0 总字数**: ${b.d0Text.length} 字`,
+          `- **入选切口 ID**: ${b.selectedSparkIds.join("、") || "（无）"} | **抑制标记**: ${b.suppressionReasons.join("、") || "无"}`,
+          ...(b.suppressedSparks.length > 0
+            ? [
+                `- **被抑制/候场切口归因**:`,
+                ...b.suppressedSparks.map(
+                  (s) => `  - \`${s.id}\` (${s.sourceType}/${s.urgency})：${s.reason}`
+                ),
+              ]
+            : []),
+          ``
+        );
+      }
     }
   }
 
@@ -1462,17 +1758,10 @@ export function renderSingleBrainReportMarkdown(
     );
   } else {
     lines.push(
-      `## 附录：剧情隐私与完整输出说明`,
-      `- 当前为**精简外发版**，已省略完整剧情上下文、完整 System/User Prompt 与长篇原始正文；如需让外部模型深挖具体文学细节，可在工作台主动选择导出**完整剧情版**（两版均已自动脱敏所有 API Key）。`,
-      ...(record.rawOutput.rawText
-        ? [
-            `- **原始输出首段预览（前 400 字）**:`,
-            "```text",
-            record.rawOutput.rawText.slice(0, 400) +
-              (record.rawOutput.rawText.length > 400 ? "\n...[精简版省略后续]..." : ""),
-            "```",
-          ]
-        : []),
+      `## 附录：无剧情结构报告说明与体量统计`,
+      `- **Prompt 体量**: system=${record.prompts.systemChars} 字 / user=${record.prompts.userChars} 字 / 估算 ${record.prompts.estPromptTokens} tokens`,
+      `- **模型输出体量**: rawText=${record.rawOutput.rawText.length} 字 / cleanText=${record.rawOutput.cleanText.length} 字 / thinking=${record.rawOutput.thinking.length} 字 / jsonFallback=${record.rawOutput.parsedJsonFallbackUsed}`,
+      `- **隐私边界声明**: 当前为默认**精简无剧情结构版**，不包含后台底牌、原始模型回复、玩家输入、切口正文、导演便签、台前风向或完整 @D0 原文；如需结合具体文学细节做深度复盘，请在工作台主动选择导出**完整研究版**（两版均已自动脱敏所有 API Key）。`,
       ``
     );
   }
