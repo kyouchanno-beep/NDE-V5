@@ -25,8 +25,9 @@ import {
 } from "lucide-react";
 import { TokenBudgetMeter } from "./components/TokenBudgetMeter";
 import { PromptPreviewStudio } from "./components/PromptPreviewStudio";
+import { EvalWorkbenchStudio } from "./components/EvalWorkbenchStudio";
 
-type WorkspaceMode = "prompts" | "ui_draft";
+type WorkspaceMode = "eval" | "prompts" | "ui_draft";
 type ThemeId = "obsidian" | "velvet" | "slate" | "parchment";
 type TabId = "stage" | "board" | "room" | "settings";
 type SettingsSectionId = "appearance" | "models" | "cadence" | "telemetry";
@@ -269,7 +270,7 @@ const RAW_D0_SAMPLE = `<director_guidance version="5.0" mode="advisory_compass">
 </director_guidance>`;
 
 export default function App() {
-  const [workspaceMode, setWorkspaceMode] = useState<WorkspaceMode>("prompts");
+  const [workspaceMode, setWorkspaceMode] = useState<WorkspaceMode>("eval");
   const [themeId, setThemeId] = useState<ThemeId>("obsidian");
   const [viewport, setViewport] = useState<"desktop" | "mobile">("desktop");
   const [activeTab, setActiveTab] = useState<TabId>("stage");
@@ -455,6 +456,7 @@ export default function App() {
           <nav aria-label="工坊模式" className="flex items-center gap-5 text-[13px] font-medium">
             {(
               [
+                ["eval", "评测台"],
                 ["prompts", "Prompt 预览"],
                 ["ui_draft", "UI 草案"],
               ] as [WorkspaceMode, string][]
@@ -547,7 +549,11 @@ export default function App() {
         )}
       </header>
 
-      {workspaceMode === "prompts" ? (
+      {workspaceMode === "eval" ? (
+        <main className="flex-1 flex flex-col min-h-0">
+          <EvalWorkbenchStudio theme={t} />
+        </main>
+      ) : workspaceMode === "prompts" ? (
         <main className="flex-1 flex flex-col min-h-0">
           <PromptPreviewStudio theme={t} />
         </main>

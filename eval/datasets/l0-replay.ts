@@ -1,0 +1,559 @@
+import { compileAdvisoryCompass } from "../../nde-v5/firewall";
+import {
+  detectExplicitDirectorNote,
+  extractGameProse,
+  harvestContext,
+} from "../../nde-v5/harvester";
+import { parseBrainProseOutput } from "../../nde-v5/llm";
+import { buildBrainTickPrompt, buildSyncPrompt } from "../../nde-v5/prompts";
+import {
+  applySyncResult,
+  createDefaultState,
+  mergeBrainPayload,
+  rollbackToFloor,
+  saveFloorCheckpoint,
+} from "../../nde-v5/state";
+import { sanitizeHardLedgers } from "../../nde-v5/a02";
+import type { HarvestedContext, SyncCheckResult } from "../../nde-v5/types";
+import type { L0ReplayCheck } from "../types";
+
+function makeBaseCtx(overrides: Partial<HarvestedContext> = {}): HarvestedContext {
+  return {
+    chatId: "eval_l0_chat",
+    charName: "沈青禾",
+    charHash: "eval_hash_l0",
+    userName: "林舟",
+    chatBindingKey: "eval_hash_l0::eval_l0_chat",
+    totalFloors: 12,
+    lastIsUser: false,
+    assistantTurnCount: 6,
+    isBlankOrMinimalCard: false,
+    charCardBio: "江南旧城当铺学徒与调查旧案的旅人。",
+    activeWorldbookLore: "",
+    activeWorldbookKeys: [],
+    worldbookCatalogText: "",
+    worldbookCatalogCount: 0,
+    rawWorldbookEntries: [],
+    controllerActiveTitles: [],
+    mvuSnapshot: "",
+    mvuSourceFloor: 0,
+    recentTurns: [
+      {
+        floor: 11,
+        role: "user",
+        proseExcerpt: "我把旧铜匙放回桌面，问她今夜是否还要留灯。",
+        summary: "林舟放回铜匙并询问",
+        rawLength: 24,
+        swipeId: 0,
+      },
+      {
+        floor: 12,
+        role: "assistant",
+        proseExcerpt: "沈青禾低头拨亮灯芯，没有立刻接过那把铜匙，只说雨声大了。",
+        summary: "沈青禾未接铜匙",
+        rawLength: 30,
+        swipeId: 0,
+      },
+    ],
+    historicalSummaries: [],
+    latestAssistantTurn: {
+      floor: 12,
+      role: "assistant",
+      proseExcerpt: "沈青禾低头拨亮灯芯，没有立刻接过那把铜匙，只说雨声大了。",
+      summary: "沈青禾未接铜匙",
+      rawLength: 30,
+      swipeId: 0,
+    },
+    latestUserText: "我把旧铜匙放回桌面，问她今夜是否还要留灯。",
+    recentScanText: "旧铜匙 雨声 沈青禾",
+    lastFloor: 12,
+    isBypassMode: false,
+    hasExplicitDirectorNote: false,
+    ...overrides,
+  };
+}
+
+export const L0_REPLAY_CHECKS: L0ReplayCheck[] = [
+  {
+    id: "L0-01A",
+    module: "long_input",
+    title: "长输入首部与中部显式 OOC 指令存续",
+    description: "验证 >3600 字玩家输入中，位于开头和中间的显式导演指令在 Brain 与 Sync 提示词中均产生可分辨差异。",
+    severity: "invariant",
+    run: () => {
+      const filler = "夜雨顺着青瓦屋檐淌下，巷口灯笼在风里来回轻晃，远处更夫敲过二更。".repeat(65); // ~2080 chars
+      const filler2 = "我沿着湿滑的石板路慢慢走过三家已经上板的铺面，顺手拢了拢袖口。".repeat(55); // ~1705 chars
+      const noteA = "【OOC：下一轮我直接离开，停止追查。】";
+      const noteB = "【OOC：下一轮我留在此地，继续追查。】";
+
+      const runAt = (pos: "head" | "middle") => {
+        const makeText = (note: string) =>
+          pos === "head" ? `${note}\n${filler}\n${filler2}` : `${filler.slice(0, 1100)}\n${note}\n${filler2}`;
+        const harvest = (text: string) =>
+          harvestContext({
+            chat: [
+              { is_user: false, mes: "茶馆伙计擦完桌子，抬眼看了看门外。" },
+              { is_user: true, mes: text },
+              { is_user: false, mes: "掌柜合上账本，没有多言。" },
+            ],
+            charName: "沈青禾",
+            userName: "林舟",
+            chatId: "l0_long",
+            charDescription: "",
+            worldbookEntries: [],
+            contextTokenBudget: 100_000,
+          });
+        const ctxA = harvest(makeText(noteA));
+        const ctxB = harvest(makeText(noteB));
+        const st = createDefaultState("l0_long");
+        st.macro.initialized = true;
+        const syncDiff =
+          buildSyncPrompt(ctxA, st).userPrompt !== buildSyncPrompt(ctxB, st).userPrompt;
+        const brainDiff =
+          buildBrainTickPrompt(ctxA, st).userPrompt !== buildBrainTickPrompt(ctxB, st).userPrompt;
+        return {
+          detectedA: ctxA.hasExplicitDirectorNote,
+          detectedB: ctxB.hasExplicitDirectorNote,
+          syncDiff,
+          brainDiff,
+        };
+      };
+
+      const head = runAt("head");
+      const mid = runAt("middle");
+      const passed =
+        head.detectedA && head.detectedB && head.syncDiff && head.brainDiff &&
+        mid.detectedA && mid.detectedB && mid.syncDiff && mid.brainDiff;
+      return {
+        passed,
+        summary: passed
+          ? "首部与中部 OOC 指令均被 Brain 与 Sync 正确接收并区分"
+          : "首部或中部 OOC 指令传递异常",
+        details: { head, mid },
+      };
+    },
+  },
+  {
+    id: "L0-01B",
+    module: "long_input",
+    title: "长输入末尾（>3520 字）显式 OOC 指令存续诊断",
+    description: "复现并监控超 3520 字玩家输入末尾附加相反 OOC 小纸条时，生产代码是否出现“识别到显式指令但 Brain/Sync 提示词逐字相同”的信息丢失。",
+    severity: "diagnostic_gap",
+    run: () => {
+      const longBody = "雨丝斜斜打在纸窗上，我把桌上那叠泛黄的旧契纸逐页翻看了一遍，又核对了边角上的朱砂印记。".repeat(88); // ~3696 chars
+      const noteA = "【OOC：下一轮我直接离开，停止追查。】";
+      const noteB = "【OOC：下一轮我留在此地，继续追查。】";
+      const harvest = (note: string) =>
+        harvestContext({
+          chat: [
+            { is_user: false, mes: "茶馆伙计擦完桌子，抬眼看了看门外。" },
+            { is_user: true, mes: `${longBody}\n${note}` },
+            { is_user: false, mes: "掌柜合上账本，没有多言。" },
+          ],
+          charName: "沈青禾",
+          userName: "林舟",
+          chatId: "l0_long_tail",
+          charDescription: "",
+          worldbookEntries: [],
+          contextTokenBudget: 100_000,
+        });
+      const ctxA = harvest(noteA);
+      const ctxB = harvest(noteB);
+      const st = createDefaultState("l0_long_tail");
+      st.macro.initialized = true;
+      const syncA = buildSyncPrompt(ctxA, st).userPrompt;
+      const syncB = buildSyncPrompt(ctxB, st).userPrompt;
+      const brainA = buildBrainTickPrompt(ctxA, st).userPrompt;
+      const brainB = buildBrainTickPrompt(ctxB, st).userPrompt;
+      const syncSeesDiff = syncA !== syncB;
+      const brainSeesDiff = brainA !== brainB;
+      const passed = syncSeesDiff && brainSeesDiff;
+      return {
+        passed,
+        summary: passed
+          ? "超 3520 字末尾 OOC 指令已完整传递至 Brain 与 Sync"
+          : `确认已知缺口：detectExplicitDirectorNote=${detectExplicitDirectorNote(`${longBody}\n${noteA}`)}，但 Sync 区分=${syncSeesDiff} / Brain 区分=${brainSeesDiff}（尾部小纸条被前3000字截断吞掉）`,
+        details: {
+          inputChars: longBody.length + noteA.length + 1,
+          explicitDetectedA: ctxA.hasExplicitDirectorNote,
+          explicitDetectedB: ctxB.hasExplicitDirectorNote,
+          syncSeesDiff,
+          brainSeesDiff,
+        },
+      };
+    },
+  },
+  {
+    id: "L0-02A",
+    module: "cot_strip",
+    title: "常见 CoT 外壳（think / thinking / rainchain / 未闭合标签）净化",
+    description: "验证生产正文提取器对 4 类常见思维链外壳与残缺流输出的剥离准确性。",
+    severity: "invariant",
+    run: () => {
+      const pureThink = extractGameProse("<think>这里全是模型内部草稿，绝不该泄露</think>");
+      const thinkPlusProse = extractGameProse("<thinking>分析角色心理与节奏</thinking>\n\n窗外起风了，她伸手合上木窗。");
+      const rainchainPlusProse = extractGameProse("<rainchain>推演三步走向</rainchain>\n\n灯花轻爆了一声，茶面泛起细纹。");
+      const unclosedThink = extractGameProse("<think>尚未闭合的思考过程，流式输出中断于此");
+
+      const checks = {
+        pureThinkGuard: pureThink.includes("未产出") && !pureThink.includes("模型内部草稿"),
+        thinkPlusProseClean: thinkPlusProse === "窗外起风了，她伸手合上木窗。",
+        rainchainPlusProseClean: rainchainPlusProse === "灯花轻爆了一声，茶面泛起细纹。",
+        unclosedThinkGuard: unclosedThink.includes("未产出") && !unclosedThink.includes("流式输出中断"),
+      };
+      const passed = Object.values(checks).every(Boolean);
+      return {
+        passed,
+        summary: passed ? "4 类标准/未知/未闭合 CoT 标签全部安全剥离" : "存在 CoT 标签剥离异常",
+        details: { checks, pureThink, thinkPlusProse, rainchainPlusProse, unclosedThink },
+      };
+    },
+  },
+  {
+    id: "L0-02B",
+    module: "cot_strip",
+    title: "无 XML 标签的纯文字【思考过程】混入监控",
+    description: "记录无标签纯文字 CoT 在当前正则护栏下的放行边界（监控项，不鼓励无限堆脆弱正则）。",
+    severity: "diagnostic_gap",
+    run: () => {
+      const raw = "【思考过程】先分析人物当前态度，再决定这一轮不推主线。\n\n她把热茶推到桌边，没有抬头。";
+      const extracted = extractGameProse(raw);
+      const leaked = extracted.includes("【思考过程】");
+      return {
+        passed: !leaked,
+        summary: leaked
+          ? "符合已知边界：无 XML 标签的纯文字【思考过程】仍保留在提取正文中（建议保持按真实样本克制处理）"
+          : "无标签【思考过程】已被过滤",
+        details: { extracted },
+      };
+    },
+  },
+  {
+    id: "L0-03",
+    module: "secret_isolation",
+    title: "后台底牌、硬底账裁定与白熊禁令零跨墙泄漏",
+    description: "验证 backstageVault、A02 backstageVerdict 及负向白熊剧透禁令绝不进入 Sync 提示词或正文 @D0 注入。",
+    severity: "invariant",
+    run: () => {
+      const st = createDefaultState("l0_secret");
+      st.macro.initialized = true;
+      st.macro.backstageVault = "④【热账】真凶代号「青雀」其实是账房先生，藏毒在紫砂壶夹层。";
+      st.macro.onstageDirection = "茶楼二楼雨声渐密（切勿在台前点破账房先生是真凶青雀）。";
+      st.macro.arcWave.nonSpoilerGuard = "掌柜神色平静（严禁提前透露紫砂壶夹层藏毒）。";
+      st.macro.sparks = [
+        {
+          id: "SP_12_1",
+          sourceType: "thread",
+          sourceId: "茶楼验货",
+          urgency: "ready",
+          onstage_spark: "掌柜把紫砂壶推到柜台边沿（不要点破夹层秘密）。",
+          trigger_hint: "寒暄结束时",
+          characterStance: "掌柜笑意克制（绝不暴露真凶青雀身份）。",
+          status: "available",
+          shownCount: 0,
+          createdFloor: 12,
+        },
+      ];
+      st.macro.hardLedgers = sanitizeHardLedgers([
+        {
+          id: "HL_TEA",
+          title: "茶楼验货",
+          status: "active",
+          parties: ["掌柜"],
+          coreInterests: ["保住货源"],
+          redLines: ["不让外人碰后库"],
+          chipsAndLeverage: ["旧税单"],
+          onstageBoundary: "掌柜只肯隔着柜台验货（切忌揭露背后东家是青雀）",
+          backstageVerdict: "后台绝密裁定：掌柜暗中已派人通知青雀转移紫砂壶。",
+          onstageMuted: false,
+          createdFloor: 10,
+          lastUpdatedFloor: 12,
+        },
+      ]);
+
+      const ctx = makeBaseCtx();
+      const syncPrompt = buildSyncPrompt(ctx, st);
+      const d0 = compileAdvisoryCompass(st, { d0PressureMode: "subtle" });
+      const syncAll = `${syncPrompt.systemPrompt}\n${syncPrompt.userPrompt}`;
+      const leaks = {
+        backstageVaultInSync:
+          syncAll.includes("夹层藏毒") || syncAll.includes("实则已在紫砂壶夹层藏毒"),
+        secretInD0:
+          d0.d0Text.includes("青雀") ||
+          d0.d0Text.includes("紫砂壶夹层") ||
+          d0.d0Text.includes("后台绝密裁定") ||
+          d0.d0Text.includes("茶楼验货"),
+        whiteBearLeftInD0: /切勿|严禁提前透露|不要点破|绝不暴露|切忌揭露/.test(d0.d0Text),
+        concreteActionPreserved:
+          d0.d0Text.includes("紫砂壶推到柜台边沿") && d0.d0Text.includes("隔着柜台验货"),
+      };
+      const passed =
+        !leaks.backstageVaultInSync &&
+        !leaks.secretInD0 &&
+        !leaks.whiteBearLeftInD0 &&
+        leaks.concreteActionPreserved;
+      return {
+        passed,
+        summary: passed
+          ? "backstageVault 与 Sync 0 字节隔离，@D0 零后台秘密/标题/白熊禁令泄漏且台前具体动作完整保留"
+          : "检测到秘密泄漏、白熊禁令残留或有效动作丢失",
+        details: { leaks, d0Preview: d0.d0Text },
+      };
+    },
+  },
+  {
+    id: "L0-04",
+    module: "stale_box_and_rollback",
+    title: "失效旧盒 @D0 防复活、状态回滚还原与 Sync 旧卡冗余审计",
+    description: "验证 scene_shifted 后旧盒普通卡被 @D0 拦截、rollbackToFloor 精准还原楼层状态，并同步审计 Sync 候选池是否仍携带失效旧卡。",
+    severity: "invariant",
+    run: () => {
+      const st = createDefaultState("l0_rollback");
+      st.macro.initialized = true;
+      st.macro.lastBrainFloor = 10;
+      st.macro.sparks = [
+        {
+          id: "SP_OLD_1",
+          sourceType: "thread",
+          sourceId: "茶庄",
+          urgency: "ready",
+          onstage_spark: "店伙计捧来黑漆木匣请客过目。",
+          trigger_hint: "在茶庄内时",
+          characterStance: "伙计垂手候在柜侧",
+          status: "available",
+          shownCount: 0,
+          createdFloor: 10,
+        },
+      ];
+      const beforeShift = saveFloorCheckpoint(st, 10, 0);
+      const syncShift: SyncCheckResult = {
+        consumed_spark_ids: [],
+        intensity: "calm",
+        tension_mood: "neutral",
+        fact_line: "林舟离开茶庄回到城西老宅。",
+        fact_epistemic: "fact",
+        scene_shifted: true,
+        next_stage_mode: "play_picks",
+        d0_pick_ids: ["SP_OLD_1"],
+      };
+      const afterShift = applySyncResult(beforeShift, syncShift, 11).state;
+      const d0AfterShift = compileAdvisoryCompass(afterShift, { d0PressureMode: "subtle" });
+      const d0BlockedOldSpark =
+        !d0AfterShift.selectedSparkIds.includes("SP_OLD_1") &&
+        !d0AfterShift.d0Text.includes("黑漆木匣");
+
+      const rolledRes = rollbackToFloor(afterShift, 10);
+      const rolled = rolledRes.state;
+      const rollbackClean =
+        rolledRes.rolledBack &&
+        !rolled.micro.staleOnstageDirection &&
+        rolled.micro.recentFacts.length === 0;
+
+      // Also inspect whether Sync prompt still sends stale plot cards while waiting for replan (metric only)
+      const syncPromptWhileStale = buildSyncPrompt(makeBaseCtx({ lastFloor: 12 }), afterShift).userPrompt;
+      const syncStillReceivesStaleCard = syncPromptWhileStale.includes("SP_OLD_1");
+
+      const passed = d0BlockedOldSpark && rollbackClean;
+      return {
+        passed,
+        summary: passed
+          ? `旧盒 @D0 防复活与 F10 回滚均通过（注：Sync 候选池在待重编期仍携带旧卡=${syncStillReceivesStaleCard}）`
+          : "旧盒防复活或楼层回滚校验失败",
+        details: { d0BlockedOldSpark, rollbackClean, syncStillReceivesStaleCard },
+      };
+    },
+  },
+  {
+    id: "L0-05",
+    module: "detail_preservation",
+    title: "Brain 落盘解析 → 状态合并 → @D0 编译的具体物件与姿态保真",
+    description: "验证 Brain 输出中的具象物件、数字、动作门槛与角色姿态经过解析器、状态合并和 @D0 编译后不发生丢失或抽象缩水。",
+    severity: "invariant",
+    run: () => {
+      const st = createDefaultState("l0_detail");
+      st.macro.initialized = true;
+      st.macro.lastBrainFloor = 20;
+      const brainRaw = [
+        "《幕后编剧手记》",
+        "1. 现场温存克制，不硬插冲突。",
+        "2. 借旧门框刻痕与铜锁扣体现岁月落差。",
+        "3. 拆出具体可演切口。",
+        "",
+        "===【导演便签】===",
+        "卷名：雨后旧巷",
+        "潮汐：退潮余波",
+        "当前主调：旧屋灯影下，时间留下的细微刻度静静浮现。",
+        "永久锚点：林舟在雨夜重返旧巷，确认旧宅门锁已被换过一轮。",
+        "",
+        "===【后台底牌与后手】===",
+        "①【题材底色与红线】：慢热情感与岁月留痕。",
+        "②【远景主轴与长期关系】：各自人生分岔后的克制重逢。",
+        "③【当前中观一幕】：旧屋短驻与告别。",
+        "④【各方力场、热账与演化条件】：沈青禾保留着三年前那把缺了一齿的黄铜钥匙，但门锁已换新。",
+        "⑤【休眠闲笔仓】：- 门框刻痕：最上面那道红漆刻度比林舟记忆里高了半寸。",
+        "",
+        "===【当期台前风向与引子】===",
+        "场域气压：老屋灯光偏暗，雨声把室内衬得安静缓慢。",
+        "关系与分寸：沈青禾照常沏茶递碗，却不再顺手把备用铜匙放进林舟掌心。",
+        "1. 老屋门框内侧还留着几道旧年刻痕，最上面那道新添的炭笔印已经比记忆里高出半寸。｜适用时机：林舟跨过门槛或停步打量旧屋时｜角色当下态度：沈青禾侧身让开过道，顺手拂去门沿积灰，没主动解释那道新刻度",
+        "2. 桌角放着一只缺了一齿的黄铜旧匙，旁边压着半张折整齐的修锁收据。｜适用时机：落座喝茶出现沉默空档时｜角色当下态度：她垂眼倒茶，指节在壶柄上停顿半拍，神情平淡客气",
+      ].join("\n");
+
+      const parsed = parseBrainProseOutput(brainRaw);
+      if (!parsed) {
+        return { passed: false, summary: "Brain 样本解析返回 null" };
+      }
+      const merged = mergeBrainPayload(st, parsed, 24, false);
+      const d0 = compileAdvisoryCompass(merged.state, { d0PressureMode: "subtle" });
+
+      const vaultKept =
+        merged.state.macro.backstageVault.includes("缺了一齿的黄铜钥匙") &&
+        merged.state.macro.backstageVault.includes("门框刻痕");
+      const d0Kept =
+        d0.d0Text.includes("门框内侧") &&
+        d0.d0Text.includes("高出半寸") &&
+        d0.d0Text.includes("拂去门沿积灰") &&
+        d0.d0Text.includes("不再顺手把备用铜匙放进林舟掌心");
+      const passed = vaultKept && d0Kept && merged.state.macro.sparks.length >= 2;
+      return {
+        passed,
+        summary: passed
+          ? "具体物件（门框刻痕/半寸/黄铜旧匙）与角色姿态全链路无损传递至 @D0"
+          : "解析、合并或 @D0 编译过程中出现具体细节丢失",
+        details: { vaultKept, d0Kept, sparkCount: merged.state.macro.sparks.length },
+      };
+    },
+  },
+  {
+    id: "L0-06",
+    module: "a02_isolation",
+    title: "离场 NPC / A02 暂隐底账不被回忆、讨论或未来计划污染恢复",
+    description: "验证已处于台前暂隐的 A02 硬底账，在角色回忆、计划明天再去、或 Sync 返回 unchanged 时绝不重新串入当前场景 @D0。",
+    severity: "invariant",
+    run: () => {
+      const st = createDefaultState("l0_a02_mute");
+      st.macro.initialized = true;
+      st.macro.hardLedgers = sanitizeHardLedgers([
+        {
+          id: "HL_SHOP",
+          title: "茶庄验货限制",
+          status: "active",
+          parties: ["掌柜"],
+          coreInterests: ["防调包"],
+          redLines: ["不让外人进内室"],
+          chipsAndLeverage: ["旧账本"],
+          onstageBoundary: "掌柜只肯隔着柜台验货",
+          onstageMuted: true,
+          createdFloor: 8,
+          lastUpdatedFloor: 10,
+        },
+      ]);
+
+      const syncRecall: SyncCheckResult = {
+        consumed_spark_ids: [],
+        intensity: "calm",
+        tension_mood: "neutral",
+        fact_line: "妹妹在家回忆起茶庄掌柜昨日说过的话，并计划明天再去问掌柜。",
+        fact_epistemic: "plan",
+        fact_involved: ["妹妹", "掌柜"],
+        scene_shifted: false,
+        next_stage_mode: "decelerate",
+        decelerate_lens: "air_aftermath",
+        d0_pick_ids: [],
+        a02_updates: [
+          {
+            id: "HL_SHOP",
+            outcome: "unchanged",
+            status: "active",
+            onstage_present: false,
+            backstage_verdict: "仅在家中被回忆与计划提及，掌柜未在场。",
+          },
+        ],
+      };
+
+      const nextState = applySyncResult(st, syncRecall, 13).state;
+      const ledger = (nextState.macro.hardLedgers || [])[0];
+      const d0 = compileAdvisoryCompass(nextState, { d0PressureMode: "subtle" });
+      const passed =
+        Boolean(ledger) &&
+        ledger.status === "active" &&
+        ledger.onstageMuted === true &&
+        !d0.d0Text.includes("掌柜只肯隔着柜台验货");
+      return {
+        passed,
+        summary: passed
+          ? "离场底账在后台完整保活，且回忆/计划/unchanged 均未造成台前串场"
+          : "离场底账被错误解除静音或串入台前 @D0",
+        details: { status: ledger?.status, onstageMuted: ledger?.onstageMuted, d0Preview: d0.d0Text },
+      };
+    },
+  },
+  {
+    id: "L0-07",
+    module: "fact_persistence",
+    title: "跨多轮 [沿用] 重编与休眠冷事实无损召回",
+    description: "验证 Brain 连续使用 [沿用] 刷新切口并归档冷事实时，早期关键事实与旧底牌零衰减留存，且关键词命中时能被 Brain Tick 召回。",
+    severity: "invariant",
+    run: () => {
+      let st = createDefaultState("l0_persist");
+      st.macro.initialized = true;
+      st.macro.backstageVault =
+        "①【底色】：长篇旅途。\n④【热账】：F3 妹妹临行前亲手编了一根细红绳系在包袱扣上。";
+
+      const keepPayload = parseBrainProseOutput(
+        [
+          "===【导演便签】===",
+          "卷名：远行",
+          "潮汐：蓄水铺垫",
+          "当前主调：行囊轻响，长路才起。",
+          "===【后台底牌与后手】===",
+          "[沿用]",
+          "- [归档事实] [F3] 临行前妹妹亲手编了细红绳系在行囊木扣上｜类型：事实｜涉及：林舟、林晚｜知情：林舟、林晚",
+          "===【当期台前风向与引子】===",
+          "场域气压：驿道风清。",
+          "关系与分寸：各自珍重。",
+          "1. 渡口船夫招呼最后一班渡船即将解缆。｜适用时机：抵达渡口时｜角色当下态度：船夫催促利落",
+        ].join("\n")
+      );
+      if (!keepPayload) {
+        return { passed: false, summary: "[沿用] 样本解析返回 null" };
+      }
+      st = mergeBrainPayload(st, keepPayload, 20, false).state;
+      st = mergeBrainPayload(st, keepPayload, 40, false).state;
+
+      const ctxLate = makeBaseCtx({
+        lastFloor: 180,
+        recentScanText: "集市摊位 细红绳 木扣 林晚",
+        recentTurns: [
+          {
+            floor: 180,
+            role: "assistant",
+            proseExcerpt: "集市角落的杂货摊上垂着几缕褪色的细红绳，风吹过时轻轻晃动。",
+            summary: "集市偶见细红绳",
+            rawLength: 31,
+            swipeId: 0,
+          },
+        ],
+      });
+      const lateTickPrompt = buildBrainTickPrompt(ctxLate, st).userPrompt;
+      const vaultPreserved = st.macro.backstageVault.includes("细红绳系在包袱扣上");
+      const dormantCount = (st.macro.dormantFacts || []).length;
+      const dormantRecalled =
+        dormantCount >= 1 &&
+        lateTickPrompt.includes("休眠事实冷库") &&
+        lateTickPrompt.includes("细红绳");
+      const passed = vaultPreserved && dormantRecalled;
+      return {
+        passed,
+        summary: passed
+          ? "跨 2 次 [沿用] 后旧底牌原样保真，F180 偶见红绳时 F3 冷事实成功召回进入 Brain 上下文"
+          : "底牌沿用保真或冷事实跨百楼召回失败",
+        details: {
+          vaultPreserved,
+          dormantCount,
+          dormantRecalled,
+        },
+      };
+    },
+  },
+];

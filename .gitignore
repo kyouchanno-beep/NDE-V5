@@ -9,5 +9,8 @@ coverage/
 nde-v5/dist/
 public/assets/aistudio/
 teXt*.MD
+eval/.cache/
+eval/reports/
+
 
 
