@@ -1,0 +1,266 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import {
+  buildR03ArmEComparison,
+  runCompleteR03OfflineStudy,
+  runR03CrossTurnCompatibility,
+  runR03DataAudit,
+  runR03TraceabilityAndCounterfactuals,
+} from "./r03-research.ts";
+
+test("R03 data audit: 24 unique cells, reveal keys & blind packets match CSV, drift check explicit", () => {
+  const audit = runR03DataAudit();
+
+  assert.equal(audit.rowCount, 24);
+  assert.equal(audit.uniqueCellIdCount, 24);
+  assert.equal(audit.allRowsOkUntruncatedUncached, true);
+  assert.deepEqual(audit.effectiveModels, ["gemini-4-neon"]);
+  assert.deepEqual(audit.csvBaselineHashes, ["2289d0c0e520"]);
+  assert.equal(audit.frozenManifestBaselineHash, "2289d0c0e520");
+
+  assert.equal(audit.revealKeyIntegrity.packet47cdEntries, 12);
+  assert.equal(audit.revealKeyIntegrity.packet3ee5Entries, 12);
+  assert.equal(audit.revealKeyIntegrity.allRevealMappingsMatchCsv, true);
+  assert.equal(audit.revealKeyIntegrity.allBlindPacketBodiesMatchCharCount, true);
+  assert.deepEqual(audit.revealKeyIntegrity.mismatches, []);
+
+  // Recomputed headline counts verified against REF/R03/NDE-Batch0-24-scores.csv
+  assert.equal(audit.pairwise.B_vs_C.leftWinsByRank, 2);
+  assert.equal(audit.pairwise.B_vs_C.rightWinsByRank, 4);
+  assert.equal(audit.pairwise.B_vs_C.pickupDropsLeftVsRight, 4);
+  assert.equal(audit.pairwise.B_vs_C.pickupGainsLeftVsRight, 0);
+  assert.equal(audit.pairwise.B_vs_C.pickupTiesLeftVsRight, 2);
+
+  assert.equal(audit.pairwise.D_vs_C.leftWinsByRank, 3);
+  assert.equal(audit.pairwise.D_vs_C.rightWinsByRank, 3);
+  assert.equal(audit.cdReversalByScene.length, 3);
+  assert.ok(
+    audit.cdReversalByScene.every((x) => x.reversed),
+    "C vs D winner reversed between followup and pivot in all 3 scenes"
+  );
+
+  assert.equal(audit.bFavorableCounterexamples.length, 3);
+
+  // Frozen mergedState reproduces frozen armBText byte-identically for all 3 scenes
+  assert.equal(audit.codeFingerprintAudit.caseDrifts.length, 3);
+  for (const cd of audit.codeFingerprintAudit.caseDrifts) {
+    assert.equal(
+      cd.frozenStateReproducesArmBExactly,
+      true,
+      `Frozen mergedState must reproduce frozen Arm B byte-identically for ${cd.caseId}`
+    );
+  }
+  // Confirm post-freeze Task B clock fix drift on R02_BRAIN_07 is explicitly surfaced
+  const dockDrift = audit.codeFingerprintAudit.caseDrifts.find(
+    (c) => c.caseId === "R02_BRAIN_07"
+  )!;
+  assert.equal(dockDrift.frozenClockSummary[0]?.progress, 2);
+  assert.equal(dockDrift.freshClockSummary[0]?.progress, 1);
+  assert.equal(dockDrift.clockDrifted, true);
+});
+
+test("R03 Main Task 1 (Arm E): strict variable isolation, 3 unified cards / 6 requests, zero leaks/contamination", () => {
+  const report1 = buildR03ArmEComparison();
+  const report2 = buildR03ArmEComparison();
+
+  assert.equal(report1.baselineHash, "2289d0c0e520");
+  assert.equal(report1.cases.length, 3);
+  assert.equal(report1.requests.length, 6);
+  assert.ok(report1.concreteActionCounterexamples.length >= 2);
+
+  for (const c of report1.cases) {
+    assert.equal(
+      c.headerMatchesArmCIdentically,
+      true,
+      `Arm E header must stay byte-identical to Arm C for ${c.caseId}`
+    );
+    assert.equal(
+      c.triggerHintIdenticalInBAndE,
+      true,
+      `Arm E must keep trigger_hint verbatim identical to B for ${c.caseId}`
+    );
+    assert.notEqual(c.armEHash, c.armBHash, `Arm E must actually modify spark text for ${c.caseId}`);
+    assert.equal(
+      c.spoilerAudit.clean,
+      true,
+      `Arm E failed leak/smuggling/contamination audit for ${c.caseId}: ${JSON.stringify(c.spoilerAudit)}`
+    );
+    assert.equal(c.spoilerAudit.detectorHit, false);
+    assert.equal(c.spoilerAudit.negativeSpoilerStrippedDiff, false);
+    assert.deepEqual(c.spoilerAudit.forbiddenOnstageHits, []);
+    assert.deepEqual(c.spoilerAudit.forbiddenSmugglingHits, []);
+    assert.deepEqual(c.spoilerAudit.winningProseContaminationHits, []);
+
+    // Both followup and pivot inputs in each scene must share the EXACT same Arm E guidance block
+    const sceneReqs = report1.requests.filter((r) => r.caseId === c.caseId);
+    assert.equal(sceneReqs.length, 2);
+    assert.ok(sceneReqs.every((r) => r.arm === "E" && r.cellId.endsWith("__E")));
+    assert.ok(sceneReqs.every((r) => r.userPrompt.includes(c.armEText)));
+    assert.ok(
+      sceneReqs.every((r) => r.onlyGuidanceSparkDiffersFromFrozenB),
+      `Arm E userPrompt must differ from frozen Arm B ONLY in the compiled guidance block for ${c.caseId}`
+    );
+  }
+
+  // Honest audit verdict: Dock SP_102_1 flagged as insufficient independent info over Header C
+  const dockE = report1.cases.find((c) => c.caseId === "R02_BRAIN_07")!;
+  assert.equal(dockE.incrementalValueVerdict, "insufficient_independent_info");
+
+  // Reproducible request hashes
+  assert.deepEqual(
+    report1.requests.map((r) => [r.cellId, r.requestHash]),
+    report2.requests.map((r) => [r.cellId, r.requestHash])
+  );
+});
+
+test("R03 Main Task 2: traceability chains, 4-way Dock prerequisite counterfactual, Sunken Crypt counterexample, & Hotel paper contrast", () => {
+  const tr = runR03TraceabilityAndCounterfactuals();
+
+  assert.equal(tr.oldHouse.deliveredSparkId, "SP_386_1");
+  assert.equal(tr.oldHouse.missedSparkId, "SP_386_2");
+  assert.equal(tr.hotel.deliveredSparkId, "SP_96_1");
+  assert.equal(tr.hotel.missedSparkId, "SP_96_4");
+  assert.equal(tr.dock.deliveredSparkId, "SP_102_1");
+  assert.equal(tr.dock.missedSparkId, "SP_102_3");
+
+  // 4-way (+ CF5) Dock counterfactual assertions
+  const byVar = new Map(tr.dock.counterfactualMatrix.map((row) => [row.variantId, row]));
+  assert.equal(byVar.get("CF1_BOTH_KEPT")!.sp102_3_prerequisiteMet, false);
+  assert.equal(byVar.get("CF1_BOTH_KEPT")!.sp102_3_selectedAtTurn0, false);
+
+  // Removing explicit requiresSparkIds alone is NOT enough because implicit L1->L2 gate still blocks
+  assert.equal(byVar.get("CF2_NO_EXPLICIT_REQ")!.sp102_3_prerequisiteMet, false);
+  assert.equal(byVar.get("CF2_NO_EXPLICIT_REQ")!.sp102_3_selectedAtTurn0, false);
+
+  // Removing implicit layer alone is NOT enough because explicit requiresSparkIds still blocks
+  assert.equal(byVar.get("CF3_NO_IMPLICIT_LAYER")!.sp102_3_prerequisiteMet, false);
+  assert.equal(byVar.get("CF3_NO_IMPLICIT_LAYER")!.sp102_3_selectedAtTurn0, false);
+
+  // Removing BOTH makes SP_102_3 eligible, YET Turn-0 cap(1) + array-order tiebreak + input blindness still selects SP_102_1!
+  assert.equal(byVar.get("CF4_BOTH_REMOVED")!.sp102_3_prerequisiteMet, true);
+  assert.equal(byVar.get("CF4_BOTH_REMOVED")!.sp102_3_selectedAtTurn0, false);
+  assert.deepEqual(byVar.get("CF4_BOTH_REMOVED")!.turn0SelectedSparkIds, ["SP_102_1"]);
+
+  // Bonus CF5: even after SP_102_1 is consumed, parallel L1 sibling SP_102_2 keeps SP_102_3 locked!
+  assert.equal(byVar.get("CF5_AFTER_SP102_1_CONSUMED")!.sp102_3_prerequisiteMet, false);
+
+  // Sunken Crypt true physical prerequisite counterexample
+  const crypt = tr.dock.sunkenCryptCounterexample;
+  assert.equal(crypt.initialSpCryptL2Eligible, false);
+  assert.equal(crypt.afterL1Consumed.spCryptL2Eligible, true);
+  assert.deepEqual(crypt.afterL1Consumed.unreviewedUnlockedSparkIds, ["SP_CRYPT_L2"]);
+  assert.equal(
+    crypt.afterL1Consumed.turn2CompiledSelectedSparkIds.includes("SP_CRYPT_L2"),
+    false,
+    "Newly unlocked L2 must NOT be blindly injected before Sync reviews it"
+  );
+  // Real production pitfall reproduced: marking L1 expired deletes it in enforceSlotCaps -> falsely unlocks L2!
+  assert.equal(crypt.afterL1ExpiredBugCheck.l1StillPresentAfterEnforceSlotCaps, false);
+  assert.equal(crypt.afterL1ExpiredBugCheck.spCryptL2EligibleFalseUnlock, true);
+
+  // Independent Hotel Lab-Director paper contrast
+  assert.equal(tr.hotel.labDirectorPaperContrast.independentOfArmE, true);
+  assert.equal(tr.hotel.labDirectorPaperContrast.options.length, 3);
+  const opt2 = tr.hotel.labDirectorPaperContrast.options.find(
+    (o) => o.optionId === "OPT2_LAB_DIRECTOR_PUBLIC_ONLY"
+  )!;
+  assert.equal(opt2.isHumanUpperBound, true);
+  assert.equal(opt2.spoilerClean, true);
+});
+
+test("R03 Main Task 3: cross-turn B vs E compatibility under identical simulated Sync inputs", () => {
+  const ct = runR03CrossTurnCompatibility();
+  assert.equal(ct.chains.length, 5);
+
+  for (const chain of ct.chains) {
+    assert.ok(chain.simulationDisclosure.includes("模拟输入"));
+    // Strict no-backfill exposure invariant across every chain for both B and E
+    for (const trace of [chain.originalB, chain.armE]) {
+      assert.equal(trace.turn1DeliveredSparkIds.length, 1);
+      const deliveredId = trace.turn1DeliveredSparkIds[0];
+      assert.equal(trace.turn1ShownCountAfterExposure[deliveredId], 1);
+      for (const [undelId, count] of Object.entries(trace.undeliveredSparkShownCounts)) {
+        assert.equal(
+          count,
+          0,
+          `Undelivered spark ${undelId} in ${chain.chainId} (${trace.arm}) must NOT have shownCount backfilled`
+        );
+      }
+    }
+  }
+
+  // Chain 1: Old House in_progress -> Turn 2 continuation -> Turn 2 consumed
+  const c1 = ct.chains.find((c) => c.chainId === "CT-01-OLD-HOUSE-IN-PROGRESS")!;
+  assert.equal(c1.originalB.relevanceEvalOnTurn1Fact.relevant, true);
+  assert.equal(c1.armE.relevanceEvalOnTurn1Fact.relevant, true);
+  assert.equal(c1.originalB.afterTurn1Sync.targetSparkInProgress, true);
+  assert.equal(c1.armE.afterTurn1Sync.targetSparkInProgress, true);
+  assert.ok(c1.originalB.afterTurn1Sync.targetSparkInProgressSummary.length > 0);
+  assert.ok(c1.armE.afterTurn1Sync.targetSparkInProgressSummary.length > 0);
+  assert.equal(c1.originalB.turn2Compiled.containsInProgressTag, true);
+  assert.equal(c1.armE.turn2Compiled.containsInProgressTag, true);
+  assert.equal(c1.originalB.turn2Compiled.containsOldOpeningChoreography, false);
+  assert.equal(c1.armE.turn2Compiled.containsOldOpeningChoreography, false);
+  // Real downstream discovery: B's opening choreography leaks into deriveFocusLabel, while E gives concrete object anchor
+  assert.ok(c1.originalB.afterTurn1Sync.funnelDetail.includes("focus=沈宁手里的竹筛顿了顿"));
+  assert.ok(c1.armE.afterTurn1Sync.funnelDetail.includes("focus=廊下旧药箱磕掉漆的木角"));
+  assert.ok(c1.armE.relevanceEvalOnTurn1Fact.score > c1.originalB.relevanceEvalOnTurn1Fact.score);
+  assert.equal(c1.originalB.afterTurn2Sync?.targetSparkStatus, "consumed");
+  assert.equal(c1.armE.afterTurn2Sync?.targetSparkStatus, "consumed");
+
+  // Chain 2: Hotel call replaces SMS (SP_96_4 expired) + epistemic Gate 1 + Curator fields + stance durability
+  const c2 = ct.chains.find((c) => c.chainId === "CT-02-HOTEL-CALL-REPLACES-SMS")!;
+  assert.equal(c2.originalB.afterTurn1Sync.secondarySparkPresent, false);
+  assert.equal(c2.armE.afterTurn1Sync.secondarySparkPresent, false);
+  // Gate 1 blocks belief/uncertain/scoped-holders from leaking into public @D0 inProgressSummary
+  assert.equal(c2.originalB.afterTurn1Sync.targetSparkInProgressSummary, "");
+  assert.equal(c2.armE.afterTurn1Sync.targetSparkInProgressSummary, "");
+  // Curator fields preserved cleanly
+  const fE = c2.armE.afterTurn1Sync.latestFactCuratorFields!;
+  assert.equal(fE.floor, 98);
+  assert.equal(fE.swipeId, 0);
+  assert.ok(fE.branchSig.length > 0);
+  assert.equal(fE.epistemicType, "belief");
+  assert.equal(fE.certainty, "uncertain");
+  assert.deepEqual(fE.holders, ["周叙", "小研发室负责人"]);
+  // Stance durability check: B still leaks one-shot posture into Turn 2 @D0, E does not!
+  assert.equal(c2.originalB.turn2Compiled.containsOldOpeningChoreography, true);
+  assert.equal(c2.armE.turn2Compiled.containsOldOpeningChoreography, false);
+
+  // Chain 3A: Dock doorway in_progress — E preserves relevance & funnel convergence, removes rigid catchphrase
+  const c3a = ct.chains.find((c) => c.chainId === "CT-03A-DOCK-DOORWAY-IN-PROGRESS")!;
+  assert.equal(c3a.originalB.relevanceEvalOnTurn1Fact.relevant, true);
+  assert.equal(c3a.armE.relevanceEvalOnTurn1Fact.relevant, true);
+  assert.equal(c3a.originalB.afterTurn1Sync.funnelMode, "converged");
+  assert.equal(c3a.armE.afterTurn1Sync.funnelMode, "converged");
+  assert.equal(c3a.originalB.afterTurn1Sync.secondarySparkPrerequisiteMet, false);
+  assert.equal(c3a.armE.afterTurn1Sync.secondarySparkPrerequisiteMet, false);
+  assert.equal(c3a.originalB.turn2Compiled.containsOldOpeningChoreography, true);
+  assert.equal(c3a.armE.turn2Compiled.containsOldOpeningChoreography, false);
+
+  // Chain 3B: Dock SP_102_1 consumed but parallel L1 SP_102_2 still locks SP_102_3 on BOTH B and E
+  const c3b = ct.chains.find((c) => c.chainId === "CT-03B-DOCK-CONSUMED-PARALLEL-L1-LOCK")!;
+  assert.equal(c3b.originalB.afterTurn1Sync.secondarySparkPrerequisiteMet, false);
+  assert.equal(c3b.armE.afterTurn1Sync.secondarySparkPrerequisiteMet, false);
+  assert.deepEqual(c3b.originalB.afterTurn1Sync.nextD0PickIds, ["SP_102_2"]);
+  assert.deepEqual(c3b.armE.afterTurn1Sync.nextD0PickIds, ["SP_102_2"]);
+
+  // Chain 3C: Dock expired-L1 false unlock on BOTH B and E
+  const c3c = ct.chains.find((c) => c.chainId === "CT-03C-DOCK-EXPIRED-L1-FALSE-UNLOCK")!;
+  assert.equal(c3c.originalB.afterTurn1Sync.secondarySparkPrerequisiteMet, true);
+  assert.equal(c3c.armE.afterTurn1Sync.secondarySparkPrerequisiteMet, true);
+  assert.deepEqual(c3c.originalB.afterTurn1Sync.unreviewedUnlockedSparkIds, ["SP_102_3"]);
+  assert.deepEqual(c3c.armE.afterTurn1Sync.unreviewedUnlockedSparkIds, ["SP_102_3"]);
+
+  // Sync prompt visibility check passes identically for B and E
+  assert.equal(ct.syncPromptVisibilityCheck.oldHouseTurn2SyncPromptHasInProgressB, true);
+  assert.equal(ct.syncPromptVisibilityCheck.oldHouseTurn2SyncPromptHasInProgressE, true);
+  assert.equal(ct.syncPromptVisibilityCheck.dockTurn2SyncPromptHasInProgressB, true);
+  assert.equal(ct.syncPromptVisibilityCheck.dockTurn2SyncPromptHasInProgressE, true);
+});
+
+test("R03 complete offline study aggregator is deterministic with zero mutations", () => {
+  const s1 = runCompleteR03OfflineStudy();
+  const s2 = runCompleteR03OfflineStudy();
+  assert.equal(s1.summaryHash, s2.summaryHash);
+});
