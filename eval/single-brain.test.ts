@@ -1472,7 +1472,7 @@ test("Pre-live Patch 2: in_progress @D0 preserves stance verbatim under latest-p
 
   // 1) Replay real REF BRAIN-02 SP_96_4: latest confirmed progress takes precedence,
   // while characterStance is passed conservatively without regex slicing/rewriting
-  const refB2Path = join(process.cwd(), "REF/nde-single-brain-SB_20261218134214_e8m9-full.md");
+  const refB2Path = join(process.cwd(), "REF/R01/nde-single-brain-SB_20261218134214_e8m9-full.md");
   const refB2Md = readFileSync(refB2Path, "utf8");
   const rawB2Match = refB2Md.match(/### 原始可见返回\s*```text\s*([\s\S]*?)```/);
   assert.ok(rawB2Match?.[1], "REF BRAIN-02 report must contain raw Brain output");
@@ -1528,7 +1528,7 @@ test("Pre-live Patch 2: in_progress @D0 preserves stance verbatim under latest-p
   );
 
   // 2) Replay real REF BRAIN-01 spark #1: must NOT be emptied when entering in_progress
-  const refB1Path = join(process.cwd(), "REF/nde-single-brain-SB_20261218132022_fmnx-full.md");
+  const refB1Path = join(process.cwd(), "REF/R01/nde-single-brain-SB_20261218132022_fmnx-full.md");
   const refB1Md = readFileSync(refB1Path, "utf8");
   const rawB1Match = refB1Md.match(/### 原始可见返回\s*```text\s*([\s\S]*?)```/);
   assert.ok(rawB1Match?.[1], "REF BRAIN-01 report must contain raw Brain output");
@@ -1625,7 +1625,7 @@ test("Pre-live Patch 3: BRAIN-07 4-way counterfactual scheduling & scene_shifted
   if (!b2Res.ok || !b7Res.ok) return;
 
   const b2Source = b2Res.source;
-  const refPath = join(process.cwd(), "REF/nde-single-brain-SB_20261218134214_e8m9-full.md");
+  const refPath = join(process.cwd(), "REF/R01/nde-single-brain-SB_20261218134214_e8m9-full.md");
   const refMd = readFileSync(refPath, "utf8");
   const rawMatch = refMd.match(/### 原始可见返回\s*```text\s*([\s\S]*?)```/);
   assert.ok(rawMatch?.[1]);
