@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useState } from "react";
 import { Check, Download } from "lucide-react";
 import type { PromptStudioTheme } from "./PromptPreviewStudio";
 import {
@@ -17,19 +17,45 @@ import {
   fetchEvalServerStatus,
   type EvalServerStatus,
 } from "../utils/evalServerClient";
+import {
+  fetchEvalRunDetail,
+  fetchEvalRunsList,
+  fetchEvalWorkbenchConfig,
+  resumeEvalBatchRun,
+  retryEvalBatchRun,
+  startEvalBatchRun,
+  stopEvalBatchRun,
+  type BatchPlanRequestPayload,
+  type EvalRunComparison,
+  type EvalRunIndexEntry,
+  type EvalRunRecord,
+  type EvalServerRuntimeInfo,
+  type EvalWorkbenchPublicConfig,
+} from "../utils/evalWorkbenchClient";
+import { EvalHomePanel } from "./eval/EvalHomePanel";
+import { EvalModelConfigPanel } from "./eval/EvalModelConfigPanel";
+import { EvalHistoryComparePanel } from "./eval/EvalHistoryComparePanel";
 import { EvalL0Panel } from "./eval/EvalL0Panel";
 import { EvalSyncAndLoadPanel } from "./eval/EvalSyncAndLoadPanel";
 import { EvalBrainAndL2Panel } from "./eval/EvalBrainAndL2Panel";
 import { EvalCliHelperPanel } from "./eval/EvalCliHelperPanel";
 import { EvalPizzaFunnelPanel } from "./eval/EvalPizzaFunnelPanel";
 
-type EvalTabId = "l0" | "fn-pizza" | "l1-sync" | "l1-load" | "l1-brain" | "l2" | "cli";
+type PrimaryViewId = "home" | "models" | "history" | "advanced";
+type AdvancedTabId = "l0" | "fn-pizza" | "l1-sync" | "l1-load" | "l1-brain" | "l2" | "cli";
 
 interface EvalWorkbenchStudioProps {
   theme: PromptStudioTheme;
 }
 
-const EVAL_TABS: Array<{ id: EvalTabId; label: string }> = [
+const PRIMARY_VIEWS: Array<{ id: PrimaryViewId; label: string }> = [
+  { id: "home", label: "一键评测" },
+  { id: "models", label: "模型配置" },
+  { id: "history", label: "历史与对比" },
+  { id: "advanced", label: "高级调试" },
+];
+
+const ADVANCED_TABS: Array<{ id: AdvancedTabId; label: string }> = [
   { id: "l0", label: "L0 工程回放" },
   { id: "fn-pizza", label: "漏斗与披萨 (FN-01~15)" },
   { id: "l1-sync", label: "L1-Sync 语义" },
@@ -40,8 +66,24 @@ const EVAL_TABS: Array<{ id: EvalTabId; label: string }> = [
 ];
 
 export function EvalWorkbenchStudio({ theme: t }: EvalWorkbenchStudioProps) {
-  const [activeTab, setActiveTab] = useState<EvalTabId>("l0");
-  const [includeHoldout, setIncludeHoldout] = useState(false);
+  const [primaryView, setPrimaryView] = useState<PrimaryViewId>("home");
+  const [accessToken, setAccessToken] = useState("");
+
+  // Author-first workbench state
+  const [config, setConfig] = useState<EvalWorkbenchPublicConfig | null>(null);
+  const [serverRuntime, setServerRuntime] = useState<EvalServerRuntimeInfo | null>(null);
+  const [runs, setRuns] = useState<EvalRunIndexEntry[]>([]);
+  const [currentRun, setCurrentRun] = useState<EvalRunRecord | null>(null);
+  const [comparisons, setComparisons] = useState<{
+    previous: EvalRunComparison | null;
+    baseline: EvalRunComparison | null;
+  }>({ previous: null, baseline: null });
+  const [selectedHistoryRunId, setSelectedHistoryRunId] = useState<string | null>(null);
+  const [workbenchError, setWorkbenchError] = useState<string | null>(null);
+
+  // Preserved 7-tab advanced debug state
+  const [activeAdvancedTab, setActiveAdvancedTab] = useState<AdvancedTabId>("l0");
+  const [includeHoldoutAdv, setIncludeHoldoutAdv] = useState(false);
   const [l0Records, setL0Records] = useState<BrowserL0Record[]>(() => runBrowserL0Checks());
   const [l0RunTime, setL0RunTime] = useState<string>(() =>
     new Date().toLocaleTimeString("zh-CN", { hour12: false })
@@ -52,26 +94,161 @@ export function EvalWorkbenchStudio({ theme: t }: EvalWorkbenchStudioProps) {
   const [exportedFlag, setExportedFlag] = useState(false);
   const [serverStatus, setServerStatus] = useState<EvalServerStatus | null>(null);
 
-  const refreshServerStatus = () => {
+  const refreshServerStatus = useCallback(() => {
     void fetchEvalServerStatus().then(setServerStatus);
-  };
+  }, []);
+
+  const refreshConfigAndRuns = useCallback(async () => {
+    try {
+      const [cfgRes, runsRes] = await Promise.all([
+        fetchEvalWorkbenchConfig(accessToken),
+        fetchEvalRunsList(accessToken),
+      ]);
+      setConfig(cfgRes.config);
+      setServerRuntime(cfgRes.serverRuntime);
+      setRuns(runsRes.runs);
+      setWorkbenchError(null);
+
+      const targetRunId = runsRes.activeRunIds[0] || runsRes.runs[0]?.runId || null;
+      if (targetRunId) {
+        const detail = await fetchEvalRunDetail(targetRunId, undefined, accessToken);
+        setCurrentRun(detail.run);
+        setComparisons({
+          previous: detail.comparisons.previous,
+          baseline: detail.comparisons.baseline,
+        });
+        setSelectedHistoryRunId((prev) => prev || targetRunId);
+      }
+    } catch (err) {
+      setWorkbenchError(err instanceof Error ? err.message : "连接本地评测服务失败。");
+    }
+  }, [accessToken]);
 
   useEffect(() => {
     refreshServerStatus();
-  }, []);
+    void refreshConfigAndRuns();
+  }, [refreshServerStatus, refreshConfigAndRuns]);
 
-  const fnScenarios = useMemo(() => runBrowserFnScenarios(), []);
-  const preVsCurrentDiff = useMemo(() => getBrowserPreVsCurrentDiff(), []);
+  // Poll live progress while a run is actively executing
+  useEffect(() => {
+    if (!currentRun || currentRun.status !== "running") return;
+    let cancelled = false;
+    const runId = currentRun.runId;
+    const timer = window.setInterval(() => {
+      fetchEvalRunDetail(runId, undefined, accessToken)
+        .then((res) => {
+          if (cancelled) return;
+          setCurrentRun(res.run);
+          setComparisons({
+            previous: res.comparisons.previous,
+            baseline: res.comparisons.baseline,
+          });
+          if (res.run.status !== "running") {
+            void fetchEvalRunsList(accessToken).then((listRes) => {
+              if (!cancelled) setRuns(listRes.runs);
+            });
+          }
+        })
+        .catch(() => {
+          // Ignore transient polling hiccup
+        });
+    }, 750);
+
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [currentRun?.runId, currentRun?.status, accessToken]);
+
+  const handleStartPreset = async (params: BatchPlanRequestPayload) => {
+    setWorkbenchError(null);
+    try {
+      const res = await startEvalBatchRun(params, accessToken);
+      setCurrentRun(res.run);
+      setSelectedHistoryRunId(res.run.runId);
+      setComparisons({ previous: null, baseline: null });
+      setPrimaryView("home");
+      // Fetch fresh list & detail shortly after start
+      const listRes = await fetchEvalRunsList(accessToken);
+      setRuns(listRes.runs);
+    } catch (err) {
+      setWorkbenchError(err instanceof Error ? err.message : "启动评测失败。");
+    }
+  };
+
+  const handleStopRun = async (runId: string) => {
+    setWorkbenchError(null);
+    try {
+      await stopEvalBatchRun(runId, accessToken);
+    } catch (err) {
+      setWorkbenchError(err instanceof Error ? err.message : "停止评测失败。");
+    }
+  };
+
+  const handleResumeRun = async (runId: string) => {
+    setWorkbenchError(null);
+    try {
+      const res = await resumeEvalBatchRun(runId, undefined, accessToken);
+      setCurrentRun(res.run);
+      setSelectedHistoryRunId(res.run.runId);
+      setPrimaryView("home");
+    } catch (err) {
+      setWorkbenchError(err instanceof Error ? err.message : "断点续跑失败。");
+    }
+  };
+
+  const handleRetryRun = async (runId: string) => {
+    setWorkbenchError(null);
+    try {
+      const res = await retryEvalBatchRun(runId, { useCache: false }, accessToken);
+      setCurrentRun(res.run);
+      setSelectedHistoryRunId(res.run.runId);
+      setPrimaryView("home");
+    } catch (err) {
+      setWorkbenchError(err instanceof Error ? err.message : "重试失败项失败。");
+    }
+  };
+
+  const handleStartRetestFromRun = (sourceRunId: string) => {
+    void handleStartPreset({
+      preset: "retest",
+      retestSourceRunId: sourceRunId,
+      useCache: false,
+      includeHoldout: false,
+      enableLiteraryJudge: false,
+    });
+  };
+
+  const handleBaselineUpdated = (updated: EvalRunRecord) => {
+    setCurrentRun(updated);
+    void fetchEvalRunsList(accessToken).then((res) => setRuns(res.runs));
+  };
+
+  // Lazy-computed advanced tab datasets (only when user opens Advanced Debugging)
+  const fnScenarios = useMemo(
+    () => (primaryView === "advanced" ? runBrowserFnScenarios() : []),
+    [primaryView]
+  );
+  const preVsCurrentDiff = useMemo(
+    () => (primaryView === "advanced" ? getBrowserPreVsCurrentDiff() : null),
+    [primaryView]
+  );
   const syncCases = useMemo(
-    () => buildBrowserSyncCases(includeHoldout),
-    [includeHoldout]
+    () => (primaryView === "advanced" ? buildBrowserSyncCases(includeHoldoutAdv) : []),
+    [primaryView, includeHoldoutAdv]
   );
-  const loadCases = useMemo(() => buildBrowserLoadCases(), []);
+  const loadCases = useMemo(
+    () => (primaryView === "advanced" ? buildBrowserLoadCases() : []),
+    [primaryView]
+  );
   const brainCases = useMemo(
-    () => buildBrowserBrainCases(includeHoldout),
-    [includeHoldout]
+    () => (primaryView === "advanced" ? buildBrowserBrainCases(includeHoldoutAdv) : []),
+    [primaryView, includeHoldoutAdv]
   );
-  const l2Audits = useMemo(() => runBrowserL2Audits(), []);
+  const l2Audits = useMemo(
+    () => (primaryView === "advanced" ? runBrowserL2Audits() : []),
+    [primaryView]
+  );
 
   const l0Inv = l0Records.filter((x) => x.severity === "invariant");
   const l0InvPass = l0Inv.filter((x) => x.outcome.passed).length;
@@ -80,10 +257,6 @@ export function EvalWorkbenchStudio({ theme: t }: EvalWorkbenchStudioProps) {
   ).length;
   const fnPass = fnScenarios.filter((x) => x.replay.passed).length;
   const l2Pass = l2Audits.filter((x) => x.record.passed).length;
-
-  const gradedValues = Object.values(manualSyncGrades);
-  const gradedFmtPass = gradedValues.filter((g) => g.formatValid).length;
-  const gradedSemPass = gradedValues.filter((g) => g.semanticPassed).length;
 
   const handleRerunL0 = () => {
     setL0Records(runBrowserL0Checks());
@@ -94,7 +267,7 @@ export function EvalWorkbenchStudio({ theme: t }: EvalWorkbenchStudioProps) {
     setManualSyncGrades((prev) => ({ ...prev, [caseId]: result }));
   };
 
-  const handleExportReport = () => {
+  const handleExportAdvancedReport = () => {
     const md = exportBrowserMarkdownReport({
       l0: l0Records,
       syncCases,
@@ -102,13 +275,13 @@ export function EvalWorkbenchStudio({ theme: t }: EvalWorkbenchStudioProps) {
       brainCases,
       l2Audits,
       manualSyncGrades,
-      includeHoldout,
+      includeHoldout: includeHoldoutAdv,
     });
     const blob = new Blob([md], { type: "text/markdown;charset=utf-8" });
     const url = URL.createObjectURL(blob);
     const a = document.createElement("a");
     a.href = url;
-    a.download = `nde-eval-report-${new Date().toISOString().slice(0, 10)}.md`;
+    a.download = `nde-eval-advanced-${new Date().toISOString().slice(0, 10)}.md`;
     document.body.appendChild(a);
     a.click();
     a.remove();
@@ -117,172 +290,281 @@ export function EvalWorkbenchStudio({ theme: t }: EvalWorkbenchStudioProps) {
     window.setTimeout(() => setExportedFlag(false), 1800);
   };
 
+  const latestBaseline = runs.find((r) => r.isBaseline);
+
   return (
     <div className="flex-1 flex flex-col min-h-0" style={{ backgroundColor: t.panelBg }}>
-      {/* Sub-header: concise metrics strip + primary actions (zero pill clutter) */}
+      {/* Converged Author-First Workspace Navigation */}
       <div
-        className="px-4 sm:px-6 py-3 border-b flex flex-wrap items-center justify-between gap-4"
+        className="px-4 sm:px-6 border-b flex flex-wrap items-center justify-between gap-4"
         style={{ borderColor: t.hairline, backgroundColor: t.surfaceSubtle }}
       >
-        <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs font-mono-code tabular-nums">
-          <span className="font-sans font-semibold text-[13px]" style={{ color: t.inkPrimary }}>
-            离线评测台
-          </span>
-          <span aria-hidden="true" style={{ color: t.inkMuted }}>
-            ·
-          </span>
-          <span style={{ color: t.inkSecondary }}>
-            L0 不变量{" "}
-            <strong style={{ color: l0InvPass === l0Inv.length ? t.success : t.danger }}>
-              {l0InvPass}/{l0Inv.length}
-            </strong>
-          </span>
-          <span aria-hidden="true" style={{ color: t.inkMuted }}>
-            ·
-          </span>
-          <span style={{ color: t.inkSecondary }}>
-            诊断缺口 <strong style={{ color: t.accent }}>{l0Gaps}</strong>
-          </span>
-          <span aria-hidden="true" style={{ color: t.inkMuted }}>
-            ·
-          </span>
-          <span style={{ color: t.inkSecondary }}>
-            FN 连续结算{" "}
-            <strong style={{ color: fnPass === fnScenarios.length ? t.success : t.danger }}>
-              {fnPass}/{fnScenarios.length}
-            </strong>
-          </span>
-          <span aria-hidden="true" style={{ color: t.inkMuted }}>
-            ·
-          </span>
-          <span style={{ color: t.inkSecondary }}>
-            L2 传导 <strong style={{ color: t.success }}>{l2Pass}/{l2Audits.length}</strong>
-          </span>
-          {gradedValues.length > 0 && (
+        <nav aria-label="评测工作台主导航" className="flex items-center gap-6 overflow-x-auto">
+          {PRIMARY_VIEWS.map((view) => {
+            const active = primaryView === view.id;
+            return (
+              <button
+                key={view.id}
+                type="button"
+                onClick={() => setPrimaryView(view.id)}
+                aria-current={active ? "page" : undefined}
+                className="relative py-3 text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                style={{ color: active ? t.inkPrimary : t.inkMuted }}
+              >
+                {view.label}
+                {view.id === "history" && runs.length > 0 && (
+                  <span className="ml-1 font-mono-code text-[11px]" style={{ color: t.inkMuted }}>
+                    ({runs.length})
+                  </span>
+                )}
+                {active && (
+                  <span
+                    className="absolute left-0 right-0 bottom-0 h-[1.5px]"
+                    style={{ backgroundColor: t.accent }}
+                  />
+                )}
+              </button>
+            );
+          })}
+        </nav>
+
+        <div
+          className="hidden md:flex items-center gap-x-3 text-[11px] font-mono-code tabular-nums"
+          style={{ color: t.inkMuted }}
+        >
+          {latestBaseline ? (
+            <span>
+              当前基线：{latestBaseline.baselineLabel || latestBaseline.runId}
+            </span>
+          ) : (
+            <span>尚未封存稳定基线</span>
+          )}
+          {currentRun?.status === "running" && (
             <>
-              <span aria-hidden="true" style={{ color: t.inkMuted }}>
-                ·
-              </span>
-              <span style={{ color: t.inkSecondary }}>
-                手动判卷 格式 {gradedFmtPass}/{gradedValues.length} / 语义 {gradedSemPass}/{gradedValues.length}
+              <span aria-hidden="true">·</span>
+              <span style={{ color: t.accent }}>
+                评测运行中 {currentRun.progress.completedItems}/{currentRun.progress.totalItems}
               </span>
             </>
           )}
         </div>
-
-        <div className="flex flex-wrap items-center gap-3 shrink-0">
-          <label
-            className="inline-flex items-center gap-1.5 text-xs cursor-pointer whitespace-nowrap"
-            style={{ color: t.inkSecondary }}
-          >
-            <input
-              type="checkbox"
-              checked={includeHoldout}
-              onChange={(e) => setIncludeHoldout(e.target.checked)}
-            />
-            包含 Holdout ({includeHoldout ? "已开启" : "已隔离"})
-          </label>
-
-          <button
-            type="button"
-            onClick={handleExportReport}
-            className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-md transition-colors cursor-pointer whitespace-nowrap"
-            style={{
-              backgroundColor: t.accent,
-              color: t.accentTextOnSolid,
-            }}
-          >
-            {exportedFlag ? <Check className="w-3.5 h-3.5" /> : <Download className="w-3.5 h-3.5" />}
-            {exportedFlag ? "已导出报告" : "导出 Markdown 报告"}
-          </button>
-        </div>
       </div>
 
-      {/* Eval Layer Navigation Bar */}
-      <nav
-        aria-label="评测层级导航"
-        className="px-4 sm:px-6 border-b flex items-center gap-5 overflow-x-auto"
-        style={{ borderColor: t.hairline }}
-      >
-        {EVAL_TABS.map((tab) => {
-          const active = activeTab === tab.id;
-          return (
-            <button
-              key={tab.id}
-              type="button"
-              onClick={() => setActiveTab(tab.id)}
-              aria-current={active ? "page" : undefined}
-              className="relative py-2.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-              style={{ color: active ? t.inkPrimary : t.inkMuted }}
+      {/* Main Content */}
+      <div className="flex-1 flex flex-col min-h-0">
+        {primaryView === "home" && (
+          <EvalHomePanel
+            theme={t}
+            config={config}
+            serverRuntime={serverRuntime}
+            accessToken={accessToken}
+            onAccessTokenChange={setAccessToken}
+            runs={runs}
+            currentRun={currentRun}
+            comparisons={comparisons}
+            errorMessage={workbenchError}
+            onStartPreset={handleStartPreset}
+            onStopRun={handleStopRun}
+            onResumeRun={handleResumeRun}
+            onRetryRun={handleRetryRun}
+            onOpenConfig={() => setPrimaryView("models")}
+            onOpenHistory={() => setPrimaryView("history")}
+            onBaselineUpdated={handleBaselineUpdated}
+          />
+        )}
+
+        {primaryView === "models" && (
+          <EvalModelConfigPanel
+            theme={t}
+            config={config}
+            serverRuntime={serverRuntime}
+            accessToken={accessToken}
+            onConfigSaved={(next) => {
+              setConfig(next);
+            }}
+          />
+        )}
+
+        {primaryView === "history" && (
+          <EvalHistoryComparePanel
+            theme={t}
+            runs={runs}
+            selectedRunId={selectedHistoryRunId}
+            accessToken={accessToken}
+            onSelectRun={setSelectedHistoryRunId}
+            onRefreshRuns={() => {
+              void fetchEvalRunsList(accessToken).then((res) => setRuns(res.runs));
+            }}
+            onResumeRun={handleResumeRun}
+            onRetryRun={handleRetryRun}
+            onStartRetestFromRun={handleStartRetestFromRun}
+          />
+        )}
+
+        {primaryView === "advanced" && (
+          <div className="flex-1 flex flex-col min-h-0">
+            {/* Preserved Specialist Sub-Header */}
+            <div
+              className="px-4 sm:px-6 py-2.5 border-b flex flex-wrap items-center justify-between gap-4"
+              style={{ borderColor: t.hairline, backgroundColor: t.panelBg }}
             >
-              {tab.label}
-              {active && (
-                <span
-                  className="absolute left-0 right-0 bottom-0 h-[1.5px]"
-                  style={{ backgroundColor: t.accent }}
+              <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs font-mono-code tabular-nums">
+                <span className="font-sans font-semibold" style={{ color: t.inkPrimary }}>
+                  高级单题调试区
+                </span>
+                <span aria-hidden="true" style={{ color: t.inkMuted }}>
+                  ·
+                </span>
+                <span style={{ color: t.inkSecondary }}>
+                  L0 不变量{" "}
+                  <strong style={{ color: l0InvPass === l0Inv.length ? t.success : t.danger }}>
+                    {l0InvPass}/{l0Inv.length}
+                  </strong>
+                </span>
+                <span aria-hidden="true" style={{ color: t.inkMuted }}>
+                  ·
+                </span>
+                <span style={{ color: t.inkSecondary }}>
+                  诊断缺口 <strong style={{ color: t.accent }}>{l0Gaps}</strong>
+                </span>
+                <span aria-hidden="true" style={{ color: t.inkMuted }}>
+                  ·
+                </span>
+                <span style={{ color: t.inkSecondary }}>
+                  FN 连续结算{" "}
+                  <strong
+                    style={{ color: fnPass === fnScenarios.length ? t.success : t.danger }}
+                  >
+                    {fnPass}/{fnScenarios.length}
+                  </strong>
+                </span>
+                <span aria-hidden="true" style={{ color: t.inkMuted }}>
+                  ·
+                </span>
+                <span style={{ color: t.inkSecondary }}>
+                  L2 传导 <strong style={{ color: t.success }}>{l2Pass}/{l2Audits.length}</strong>
+                </span>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-3 shrink-0">
+                <label
+                  className="inline-flex items-center gap-1.5 text-xs cursor-pointer whitespace-nowrap"
+                  style={{ color: t.inkSecondary }}
+                >
+                  <input
+                    type="checkbox"
+                    checked={includeHoldoutAdv}
+                    onChange={(e) => setIncludeHoldoutAdv(e.target.checked)}
+                  />
+                  包含 Holdout ({includeHoldoutAdv ? "已开启" : "已隔离"})
+                </label>
+
+                <button
+                  type="button"
+                  onClick={handleExportAdvancedReport}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-md transition-colors cursor-pointer whitespace-nowrap"
+                  style={{
+                    backgroundColor: t.accent,
+                    color: t.accentTextOnSolid,
+                  }}
+                >
+                  {exportedFlag ? (
+                    <Check className="w-3.5 h-3.5" />
+                  ) : (
+                    <Download className="w-3.5 h-3.5" />
+                  )}
+                  {exportedFlag ? "已导出单题报告" : "导出单题 Markdown"}
+                </button>
+              </div>
+            </div>
+
+            {/* Preserved 7 Specialist Tabs */}
+            <nav
+              aria-label="高级评测层级导航"
+              className="px-4 sm:px-6 border-b flex items-center gap-5 overflow-x-auto"
+              style={{ borderColor: t.hairline }}
+            >
+              {ADVANCED_TABS.map((tab) => {
+                const active = activeAdvancedTab === tab.id;
+                return (
+                  <button
+                    key={tab.id}
+                    type="button"
+                    onClick={() => setActiveAdvancedTab(tab.id)}
+                    aria-current={active ? "page" : undefined}
+                    className="relative py-2.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                    style={{ color: active ? t.inkPrimary : t.inkMuted }}
+                  >
+                    {tab.label}
+                    {active && (
+                      <span
+                        className="absolute left-0 right-0 bottom-0 h-[1.5px]"
+                        style={{ backgroundColor: t.accent }}
+                      />
+                    )}
+                  </button>
+                );
+              })}
+            </nav>
+
+            <div className="flex-1 flex flex-col min-h-0">
+              {activeAdvancedTab === "l0" && (
+                <EvalL0Panel
+                  theme={t}
+                  records={l0Records}
+                  lastRunLabel={l0RunTime}
+                  onRerun={handleRerunL0}
                 />
               )}
-            </button>
-          );
-        })}
-      </nav>
-
-      {/* Main Content Area */}
-      <div className="flex-1 flex flex-col min-h-0">
-        {activeTab === "l0" && (
-          <EvalL0Panel
-            theme={t}
-            records={l0Records}
-            lastRunLabel={l0RunTime}
-            onRerun={handleRerunL0}
-          />
+              {activeAdvancedTab === "fn-pizza" && preVsCurrentDiff && (
+                <EvalPizzaFunnelPanel
+                  theme={t}
+                  scenarios={fnScenarios}
+                  diff={preVsCurrentDiff}
+                  serverStatus={serverStatus}
+                  onRefreshServerStatus={refreshServerStatus}
+                />
+              )}
+              {activeAdvancedTab === "l1-sync" && (
+                <EvalSyncAndLoadPanel
+                  theme={t}
+                  mode="sync"
+                  syncCases={syncCases}
+                  loadCases={loadCases}
+                  manualGrades={manualSyncGrades}
+                  onSaveGrade={handleSaveGrade}
+                />
+              )}
+              {activeAdvancedTab === "l1-load" && (
+                <EvalSyncAndLoadPanel
+                  theme={t}
+                  mode="load"
+                  syncCases={syncCases}
+                  loadCases={loadCases}
+                  manualGrades={manualSyncGrades}
+                  onSaveGrade={handleSaveGrade}
+                />
+              )}
+              {activeAdvancedTab === "l1-brain" && (
+                <EvalBrainAndL2Panel
+                  theme={t}
+                  mode="brain"
+                  brainCases={brainCases}
+                  l2Audits={l2Audits}
+                />
+              )}
+              {activeAdvancedTab === "l2" && (
+                <EvalBrainAndL2Panel
+                  theme={t}
+                  mode="l2"
+                  brainCases={brainCases}
+                  l2Audits={l2Audits}
+                />
+              )}
+              {activeAdvancedTab === "cli" && <EvalCliHelperPanel theme={t} />}
+            </div>
+          </div>
         )}
-        {activeTab === "fn-pizza" && (
-          <EvalPizzaFunnelPanel
-            theme={t}
-            scenarios={fnScenarios}
-            diff={preVsCurrentDiff}
-            serverStatus={serverStatus}
-            onRefreshServerStatus={refreshServerStatus}
-          />
-        )}
-        {activeTab === "l1-sync" && (
-          <EvalSyncAndLoadPanel
-            theme={t}
-            mode="sync"
-            syncCases={syncCases}
-            loadCases={loadCases}
-            manualGrades={manualSyncGrades}
-            onSaveGrade={handleSaveGrade}
-          />
-        )}
-        {activeTab === "l1-load" && (
-          <EvalSyncAndLoadPanel
-            theme={t}
-            mode="load"
-            syncCases={syncCases}
-            loadCases={loadCases}
-            manualGrades={manualSyncGrades}
-            onSaveGrade={handleSaveGrade}
-          />
-        )}
-        {activeTab === "l1-brain" && (
-          <EvalBrainAndL2Panel
-            theme={t}
-            mode="brain"
-            brainCases={brainCases}
-            l2Audits={l2Audits}
-          />
-        )}
-        {activeTab === "l2" && (
-          <EvalBrainAndL2Panel
-            theme={t}
-            mode="l2"
-            brainCases={brainCases}
-            l2Audits={l2Audits}
-          />
-        )}
-        {activeTab === "cli" && <EvalCliHelperPanel theme={t} />}
       </div>
     </div>
   );

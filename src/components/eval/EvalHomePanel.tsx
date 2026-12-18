@@ -1,0 +1,992 @@
+import React, { useEffect, useState } from "react";
+import {
+  AlertTriangle,
+  Bookmark,
+  Check,
+  Copy,
+  Download,
+  Play,
+  RotateCcw,
+  Settings,
+  Square,
+  Wrench,
+} from "lucide-react";
+import type { PromptStudioTheme } from "../PromptPreviewStudio";
+import {
+  FAILURE_CATEGORY_LABELS,
+  fetchBatchPlanEstimate,
+  fetchEvalRunReportMarkdown,
+  pinEvalRunAsBaseline,
+  type BatchPlanEstimate,
+  type EvalBatchItemResult,
+  type EvalRunComparison,
+  type EvalRunIndexEntry,
+  type EvalRunPreset,
+  type EvalRunRecord,
+  type EvalServerRuntimeInfo,
+  type EvalWorkbenchPublicConfig,
+} from "../../utils/evalWorkbenchClient";
+
+interface EvalHomePanelProps {
+  theme: PromptStudioTheme;
+  config: EvalWorkbenchPublicConfig | null;
+  serverRuntime: EvalServerRuntimeInfo | null;
+  accessToken: string;
+  onAccessTokenChange: (val: string) => void;
+  runs: EvalRunIndexEntry[];
+  currentRun: EvalRunRecord | null;
+  comparisons: {
+    previous: EvalRunComparison | null;
+    baseline: EvalRunComparison | null;
+  };
+  errorMessage: string | null;
+  onStartPreset: (params: {
+    preset: EvalRunPreset;
+    includeHoldout: boolean;
+    useCache: boolean;
+    enableLiteraryJudge: boolean;
+    retestSourceRunId?: string;
+    maxCalls?: number;
+    maxBudgetUsd?: number;
+  }) => void;
+  onStopRun: (runId: string) => void;
+  onResumeRun: (runId: string) => void;
+  onRetryRun: (runId: string) => void;
+  onOpenConfig: () => void;
+  onOpenHistory: () => void;
+  onBaselineUpdated: (run: EvalRunRecord) => void;
+}
+
+function downloadMarkdown(filename: string, content: string) {
+  const blob = new Blob([content], { type: "text/markdown;charset=utf-8" });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  URL.revokeObjectURL(url);
+}
+
+function isChannelCategory(cat?: EvalBatchItemResult["failureCategory"]): boolean {
+  return cat === "network_or_channel" || cat === "quota_or_budget";
+}
+
+export function EvalHomePanel({
+  theme: t,
+  config,
+  serverRuntime,
+  accessToken,
+  onAccessTokenChange,
+  runs,
+  currentRun,
+  comparisons,
+  errorMessage,
+  onStartPreset,
+  onStopRun,
+  onResumeRun,
+  onRetryRun,
+  onOpenConfig,
+  onOpenHistory,
+  onBaselineUpdated,
+}: EvalHomePanelProps) {
+  const [selectedPreset, setSelectedPreset] = useState<EvalRunPreset>("quick");
+  const [includeHoldout, setIncludeHoldout] = useState(false);
+  const [useCache, setUseCache] = useState(true);
+  const [enableLiteraryJudge, setEnableLiteraryJudge] = useState(false);
+  const [customMaxCalls, setCustomMaxCalls] = useState<string>("");
+  const [customMaxBudget, setCustomMaxBudget] = useState<string>("");
+  const [estimate, setEstimate] = useState<BatchPlanEstimate | null>(null);
+  const [copiedFlag, setCopiedFlag] = useState<"dev" | "author" | null>(null);
+  const [expandedItemId, setExpandedItemId] = useState<string | null>(null);
+  const [statusNotice, setStatusNotice] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (config) {
+      setUseCache(config.execution.defaultUseCache);
+    }
+  }, [config]);
+
+  const latestIssueRun = runs.find(
+    (r) => r.metrics.capabilityFailureCount > 0 || r.metrics.incompleteCount > 0
+  );
+
+  // Refresh pre-flight estimate whenever preset or options change
+  useEffect(() => {
+    let cancelled = false;
+    const maxCallsNum =
+      customMaxCalls.trim() !== "" && Number(customMaxCalls) > 0
+        ? Math.round(Number(customMaxCalls))
+        : undefined;
+    const maxBudgetNum =
+      customMaxBudget.trim() !== "" && Number(customMaxBudget) > 0
+        ? Number(customMaxBudget)
+        : undefined;
+
+    fetchBatchPlanEstimate(
+      {
+        preset: selectedPreset,
+        includeHoldout,
+        useCache,
+        enableLiteraryJudge,
+        retestSourceRunId: selectedPreset === "retest" ? latestIssueRun?.runId : undefined,
+        maxCalls: maxCallsNum,
+        maxBudgetUsd: maxBudgetNum,
+      },
+      accessToken
+    )
+      .then((res) => {
+        if (!cancelled) setEstimate(res.estimate);
+      })
+      .catch(() => {
+        if (!cancelled) setEstimate(null);
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    selectedPreset,
+    includeHoldout,
+    useCache,
+    enableLiteraryJudge,
+    latestIssueRun?.runId,
+    customMaxCalls,
+    customMaxBudget,
+    accessToken,
+    config?.updatedAt,
+  ]);
+
+  const isRunning = currentRun?.status === "running";
+  const progressPct =
+    currentRun && currentRun.progress.totalItems > 0
+      ? Math.round((currentRun.progress.completedItems / currentRun.progress.totalItems) * 100)
+      : 0;
+
+  const triggerRun = (preset: EvalRunPreset) => {
+    setSelectedPreset(preset);
+    const maxCallsNum =
+      customMaxCalls.trim() !== "" && Number(customMaxCalls) > 0
+        ? Math.round(Number(customMaxCalls))
+        : undefined;
+    const maxBudgetNum =
+      customMaxBudget.trim() !== "" && Number(customMaxBudget) > 0
+        ? Number(customMaxBudget)
+        : undefined;
+    onStartPreset({
+      preset,
+      includeHoldout,
+      useCache,
+      enableLiteraryJudge,
+      retestSourceRunId: preset === "retest" ? latestIssueRun?.runId : undefined,
+      maxCalls: maxCallsNum,
+      maxBudgetUsd: maxBudgetNum,
+    });
+  };
+
+  const handleReportAction = async (
+    kind: "author" | "developer",
+    mode: "copy" | "download"
+  ) => {
+    if (!currentRun) return;
+    try {
+      const res = await fetchEvalRunReportMarkdown(currentRun.runId, kind, accessToken);
+      if (mode === "copy") {
+        await navigator.clipboard.writeText(res.markdown);
+        setCopiedFlag(kind === "developer" ? "dev" : "author");
+        window.setTimeout(() => setCopiedFlag(null), 1800);
+      } else {
+        downloadMarkdown(res.filename, res.markdown);
+      }
+    } catch (err) {
+      setStatusNotice(err instanceof Error ? err.message : "导出报告失败");
+    }
+  };
+
+  const handlePinBaseline = async () => {
+    if (!currentRun) return;
+    try {
+      const nextPin = !currentRun.isBaseline;
+      const res = await pinEvalRunAsBaseline(
+        currentRun.runId,
+        {
+          isBaseline: nextPin,
+          baselineLabel: nextPin
+            ? `稳定基线 (${currentRun.createdAt.slice(0, 10)})`
+            : undefined,
+        },
+        accessToken
+      );
+      onBaselineUpdated(res.run);
+      setStatusNotice(
+        nextPin ? `已将本轮 (${currentRun.runId}) 封存为稳定基线` : "已取消本轮基线标记"
+      );
+    } catch (err) {
+      setStatusNotice(err instanceof Error ? err.message : "设置基线失败");
+    }
+  };
+
+  const capabilityFailures =
+    currentRun?.items.filter((i) => i.status === "failed" && !isChannelCategory(i.failureCategory)) ||
+    [];
+  const channelIssues =
+    currentRun?.items.filter(
+      (i) => i.status === "incomplete" || isChannelCategory(i.failureCategory)
+    ) || [];
+
+  const syncReady = Boolean(config?.sync.baseUrl && config?.sync.model);
+  const brainReady = Boolean(config?.brain.baseUrl && config?.brain.model);
+  const proseModelLabel = config?.prose.reuseBrain
+    ? `复用 Brain (${config.brain.model || "未设"})`
+    : config?.prose.model || "未设";
+
+  return (
+    <div className="flex-1 overflow-y-auto px-4 sm:px-6 py-5">
+      <div className="max-w-5xl mx-auto space-y-5">
+        {/* 1. Model Connection Status Strip (Zero static pill clutter) */}
+        <section
+          className="rounded-lg border px-4 py-3 flex flex-wrap items-center justify-between gap-3"
+          style={{ borderColor: t.hairline, backgroundColor: t.surfaceSubtle }}
+        >
+          <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs">
+            <span className="font-semibold" style={{ color: t.inkPrimary }}>
+              当前模型连接
+            </span>
+            <span aria-hidden="true" style={{ color: t.inkMuted }}>
+              ·
+            </span>
+            <span className="font-mono-code" style={{ color: syncReady ? t.inkSecondary : t.accent }}>
+              Sync: {config?.sync.model || "未配置"}
+            </span>
+            <span aria-hidden="true" style={{ color: t.inkMuted }}>
+              ·
+            </span>
+            <span
+              className="font-mono-code"
+              style={{ color: brainReady ? t.inkSecondary : t.accent }}
+            >
+              Brain: {config?.brain.model || "未配置"}
+            </span>
+            <span aria-hidden="true" style={{ color: t.inkMuted }}>
+              ·
+            </span>
+            <span className="font-mono-code" style={{ color: t.inkSecondary }}>
+              正文: {proseModelLabel}
+            </span>
+          </div>
+
+          <button
+            type="button"
+            onClick={onOpenConfig}
+            className="inline-flex items-center gap-1.5 px-3 py-1 text-xs rounded border cursor-pointer shrink-0"
+            style={{
+              borderColor: !syncReady || !brainReady ? t.accent : t.hairline,
+              backgroundColor: t.panelBg,
+              color: !syncReady || !brainReady ? t.accent : t.inkPrimary,
+            }}
+          >
+            <Settings className="w-3.5 h-3.5" />
+            {!syncReady || !brainReady ? "去配置模型" : "修改模型配置"}
+          </button>
+        </section>
+
+        {/* Contextual Local Launch Hint if viewed from non-localhost cloud preview */}
+        {serverRuntime && !serverRuntime.isLocalRequest && (
+          <div
+            className="px-4 py-2.5 rounded-lg border text-xs flex flex-wrap items-center justify-between gap-2"
+            style={{ borderColor: t.hairline, backgroundColor: t.surfaceSubtle, color: t.inkSecondary }}
+          >
+            <span>
+              使用本机 <code className="font-mono-code">aistudio2api</code> 时，请在本机项目目录运行{" "}
+              <code className="font-mono-code" style={{ color: t.inkPrimary }}>
+                npm run workbench
+              </code>{" "}
+              并打开{" "}
+              <code className="font-mono-code" style={{ color: t.inkPrimary }}>
+                http://127.0.0.1:3000
+              </code>
+              ，无需将本机代理暴露公网。
+            </span>
+          </div>
+        )}
+
+        {/* Optional Access Token Prompt if server enforces NDE_EVAL_ACCESS_TOKEN */}
+        {serverRuntime?.accessTokenRequired && (
+          <div
+            className="px-4 py-2.5 rounded-lg border text-xs flex flex-wrap items-center gap-3"
+            style={{ borderColor: t.accent, backgroundColor: t.surfaceSubtle }}
+          >
+            <span style={{ color: t.inkPrimary }}>服务端已开启访问令牌保护：</span>
+            <input
+              type="password"
+              value={accessToken}
+              onChange={(e) => onAccessTokenChange(e.target.value)}
+              placeholder="输入 NDE_EVAL_ACCESS_TOKEN（仅保存在当前页面内存）"
+              className="flex-1 min-w-[220px] px-2.5 py-1 rounded border text-xs font-mono-code"
+              style={{ borderColor: t.hairline, backgroundColor: t.inputBg, color: t.inkPrimary }}
+            />
+          </div>
+        )}
+
+        {/* 2. Primary Action Anchor & Pre-flight Estimate */}
+        <section
+          className="rounded-lg border p-4 sm:p-5 space-y-4"
+          style={{ borderColor: t.hairline, backgroundColor: t.surfaceSubtle }}
+        >
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <h2 className="text-base font-semibold" style={{ color: t.inkPrimary }}>
+                一键迭代评测
+              </h2>
+              <p className="text-xs mt-0.5" style={{ color: t.inkSecondary }}>
+                自动按依赖顺序执行工程回放、Sync 理解与负载、Brain 构思、披萨专项与多轮连续演出，并自动对比历史与稳定基线。
+              </p>
+            </div>
+            {runs.length > 0 && (
+              <button
+                type="button"
+                onClick={onOpenHistory}
+                className="text-xs underline cursor-pointer shrink-0"
+                style={{ color: t.inkSecondary }}
+              >
+                查看全部 {runs.length} 次历史报告
+              </button>
+            )}
+          </div>
+
+          {/* Primary Buttons Row */}
+          <div className="flex flex-wrap items-center gap-2.5">
+            <button
+              type="button"
+              disabled={isRunning}
+              onClick={() => triggerRun("full")}
+              onMouseEnter={() => !isRunning && setSelectedPreset("full")}
+              className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium rounded-md cursor-pointer disabled:opacity-50"
+              style={{ backgroundColor: t.accent, color: t.accentTextOnSolid }}
+            >
+              <Play className="w-3.5 h-3.5" />
+              一键完整评测
+            </button>
+
+            <button
+              type="button"
+              disabled={isRunning}
+              onClick={() => triggerRun("quick")}
+              onMouseEnter={() => !isRunning && setSelectedPreset("quick")}
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium rounded-md border cursor-pointer disabled:opacity-50"
+              style={{
+                borderColor: selectedPreset === "quick" ? t.accent : t.hairline,
+                backgroundColor: t.panelBg,
+                color: t.inkPrimary,
+              }}
+            >
+              <Play className="w-3.5 h-3.5" />
+              快速检查
+            </button>
+
+            <button
+              type="button"
+              disabled={isRunning || !latestIssueRun}
+              onClick={() => triggerRun("retest")}
+              onMouseEnter={() => !isRunning && latestIssueRun && setSelectedPreset("retest")}
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium rounded-md border cursor-pointer disabled:opacity-45"
+              style={{
+                borderColor: selectedPreset === "retest" ? t.accent : t.hairline,
+                backgroundColor: t.panelBg,
+                color: t.inkPrimary,
+              }}
+              title={
+                latestIssueRun
+                  ? `复测 ${latestIssueRun.runId} 的失败项并自动带出相邻回归用例`
+                  : "暂无历史失败或异常项"
+              }
+            >
+              <RotateCcw className="w-3.5 h-3.5" />
+              复测上轮问题
+              {latestIssueRun
+                ? ` (${latestIssueRun.metrics.capabilityFailureCount + latestIssueRun.metrics.incompleteCount})`
+                : ""}
+            </button>
+
+            <button
+              type="button"
+              disabled={isRunning}
+              onClick={() => triggerRun("offline_only")}
+              onMouseEnter={() => !isRunning && setSelectedPreset("offline_only")}
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium rounded-md border cursor-pointer disabled:opacity-50"
+              style={{
+                borderColor: selectedPreset === "offline_only" ? t.accent : t.hairline,
+                backgroundColor: t.panelBg,
+                color: t.inkSecondary,
+              }}
+            >
+              <Wrench className="w-3.5 h-3.5" />
+              纯本地工程复检（0 费用）
+            </button>
+          </div>
+
+          {/* Options & Guardrails Row */}
+          <div
+            className="pt-3 border-t flex flex-wrap items-center gap-x-5 gap-y-2 text-xs"
+            style={{ borderColor: t.hairline, color: t.inkSecondary }}
+          >
+            <label className="inline-flex items-center gap-1.5 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={useCache}
+                onChange={(e) => setUseCache(e.target.checked)}
+              />
+              {useCache ? "复用同配置缓存（省时省费）" : "强制重新采样（忽略缓存）"}
+            </label>
+
+            <label className="inline-flex items-center gap-1.5 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={includeHoldout}
+                onChange={(e) => setIncludeHoldout(e.target.checked)}
+              />
+              包含隐藏验收集 Holdout（{includeHoldout ? "已开启" : "默认隔离"}）
+            </label>
+
+            <label className="inline-flex items-center gap-1.5 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={enableLiteraryJudge}
+                onChange={(e) => setEnableLiteraryJudge(e.target.checked)}
+              />
+              附带匿名文学辅助评审
+            </label>
+
+            <div className="flex items-center gap-2 ml-auto font-mono-code text-[11px]">
+              <span>调用上限</span>
+              <input
+                type="number"
+                min="1"
+                max="1000"
+                value={customMaxCalls}
+                onChange={(e) => setCustomMaxCalls(e.target.value)}
+                placeholder={estimate ? String(estimate.recommendedMaxCalls) : "自动"}
+                className="w-16 px-2 py-0.5 rounded border text-right tabular-nums"
+                style={{ borderColor: t.hairline, backgroundColor: t.inputBg, color: t.inkPrimary }}
+              />
+              <span>费用上限 $</span>
+              <input
+                type="number"
+                step="0.5"
+                min="0.05"
+                value={customMaxBudget}
+                onChange={(e) => setCustomMaxBudget(e.target.value)}
+                placeholder={config ? String(config.execution.maxBudgetUsd) : "3"}
+                className="w-14 px-2 py-0.5 rounded border text-right tabular-nums"
+                style={{ borderColor: t.hairline, backgroundColor: t.inputBg, color: t.inkPrimary }}
+              />
+            </div>
+          </div>
+
+          {/* Pre-flight Estimate Readout */}
+          {estimate && (
+            <div
+              className="px-3.5 py-2.5 rounded-md border text-xs space-y-1.5"
+              style={{ borderColor: t.hairline, backgroundColor: t.panelBg }}
+            >
+              <div
+                className="flex flex-wrap items-center gap-x-3 gap-y-1 font-mono-code tabular-nums"
+                style={{ color: t.inkSecondary }}
+              >
+                <span className="font-sans font-medium" style={{ color: t.inkPrimary }}>
+                  运行前预估（{estimate.presetLabel}）
+                </span>
+                <span aria-hidden="true">·</span>
+                <span>共 {estimate.totalItems} 项</span>
+                <span aria-hidden="true">·</span>
+                <span>
+                  预计调用 {estimate.totalPlannedCalls} 次（Sync {estimate.callsByRole.sync} / Brain{" "}
+                  {estimate.callsByRole.brain} / 正文 {estimate.callsByRole.prose}
+                  {estimate.callsByRole.judge > 0 ? ` / 评审 ${estimate.callsByRole.judge}` : ""}）
+                </span>
+                <span aria-hidden="true">·</span>
+                <span>
+                  约 {Math.round((estimate.estPromptTokens + estimate.estCompletionTokens) / 1000)}k
+                  Tokens
+                </span>
+                <span aria-hidden="true">·</span>
+                <span style={{ color: estimate.costKnown ? t.inkPrimary : t.inkMuted }}>
+                  预计费用：
+                  {estimate.totalPlannedCalls === 0
+                    ? "$0.00（纯本地工程复检）"
+                    : estimate.costKnown && estimate.estCostUsd !== null
+                      ? `约 $${estimate.estCostUsd.toFixed(4)}`
+                      : "费用未知"}
+                </span>
+              </div>
+
+              {estimate.retestBreakdown && (
+                <div className="text-[11px]" style={{ color: t.inkSecondary }}>
+                  基于上轮 <code className="font-mono-code">{estimate.retestBreakdown.sourceRunId}</code>
+                  ：将复测 {estimate.retestBreakdown.failedCount} 项问题，并自动带出{" "}
+                  {estimate.retestBreakdown.adjacentRegressionCount} 项同模块/对照组相邻回归用例。
+                </div>
+              )}
+
+              {estimate.willHitCallLimit && (
+                <div className="text-[11px]" style={{ color: t.danger }}>
+                  注意：当前调用上限（{estimate.effectiveMaxCalls} 次）低于本档预计调用数（
+                  {estimate.totalPlannedCalls} 次），运行将在上限处停止并标记为“部分未完成”（可后续断点续跑）。
+                </div>
+              )}
+
+              {estimate.missingRoleWarnings.length > 0 && (
+                <div className="text-[11px]" style={{ color: t.accent }}>
+                  {estimate.missingRoleWarnings.join("；")}
+                </div>
+              )}
+            </div>
+          )}
+        </section>
+
+        {(errorMessage || statusNotice) && (
+          <div
+            className="px-4 py-2.5 rounded-lg border text-xs"
+            style={{
+              borderColor: errorMessage ? t.danger : t.hairline,
+              backgroundColor: t.surfaceSubtle,
+              color: errorMessage ? t.danger : t.inkPrimary,
+            }}
+          >
+            {errorMessage || statusNotice}
+          </div>
+        )}
+
+        {/* 3. Live Run Progress & Controls */}
+        {currentRun && (
+          <section
+            className="rounded-lg border p-4 sm:p-5 space-y-4"
+            style={{ borderColor: t.hairline, backgroundColor: t.surfaceSubtle }}
+          >
+            <div className="flex flex-wrap items-start justify-between gap-3">
+              <div>
+                <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1">
+                  <h3 className="text-sm font-semibold" style={{ color: t.inkPrimary }}>
+                    {isRunning ? "正在执行：" : "当前评测结论："}
+                    {currentRun.presetLabel}
+                  </h3>
+                  <span className="text-xs font-mono-code" style={{ color: t.inkMuted }}>
+                    {currentRun.runId}
+                  </span>
+                  {currentRun.isBaseline && (
+                    <span className="text-xs font-medium" style={{ color: t.accent }}>
+                      ★ {currentRun.baselineLabel || "稳定基线"}
+                    </span>
+                  )}
+                </div>
+
+                <div
+                  className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs font-mono-code tabular-nums"
+                  style={{ color: t.inkSecondary }}
+                >
+                  <span>
+                    进度 {currentRun.progress.completedItems}/{currentRun.progress.totalItems}（
+                    {progressPct}%）
+                  </span>
+                  <span>·</span>
+                  <span>
+                    实时采样 {currentRun.metrics.liveApiCalls} 次 / 缓存复用{" "}
+                    {currentRun.metrics.cacheHits} 次
+                  </span>
+                  <span>·</span>
+                  <span>耗时 {(currentRun.metrics.totalDurationMs / 1000).toFixed(1)}s</span>
+                  <span>·</span>
+                  <span>
+                    费用：
+                    {currentRun.metrics.liveApiCalls === 0
+                      ? "$0（零调用）"
+                      : currentRun.metrics.costKnown && currentRun.metrics.estCostUsd !== null
+                        ? `约 $${currentRun.metrics.estCostUsd.toFixed(4)}`
+                        : "费用未知"}
+                  </span>
+                </div>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2 shrink-0">
+                {isRunning ? (
+                  <button
+                    type="button"
+                    onClick={() => onStopRun(currentRun.runId)}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded border cursor-pointer"
+                    style={{ borderColor: t.danger, backgroundColor: t.panelBg, color: t.danger }}
+                  >
+                    <Square className="w-3.5 h-3.5" />
+                    停止评测
+                  </button>
+                ) : (
+                  <>
+                    {currentRun.status !== "completed" && (
+                      <>
+                        <button
+                          type="button"
+                          onClick={() => onResumeRun(currentRun.runId)}
+                          className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs rounded border cursor-pointer"
+                          style={{
+                            borderColor: t.accent,
+                            backgroundColor: t.panelBg,
+                            color: t.accent,
+                          }}
+                        >
+                          <Play className="w-3.5 h-3.5" />
+                          断点续跑
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => onRetryRun(currentRun.runId)}
+                          className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs rounded border cursor-pointer"
+                          style={{
+                            borderColor: t.hairline,
+                            backgroundColor: t.panelBg,
+                            color: t.inkPrimary,
+                          }}
+                        >
+                          <RotateCcw className="w-3.5 h-3.5" />
+                          重试失败/异常项
+                        </button>
+                      </>
+                    )}
+
+                    <button
+                      type="button"
+                      onClick={handlePinBaseline}
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs rounded border cursor-pointer"
+                      style={{
+                        borderColor: currentRun.isBaseline ? t.accent : t.hairline,
+                        backgroundColor: t.panelBg,
+                        color: currentRun.isBaseline ? t.accent : t.inkPrimary,
+                      }}
+                    >
+                      <Bookmark className="w-3.5 h-3.5" />
+                      {currentRun.isBaseline ? "已设基线" : "设为稳定基线"}
+                    </button>
+                  </>
+                )}
+              </div>
+            </div>
+
+            {/* Linear Progress Bar */}
+            <div className="space-y-1">
+              <div
+                className="w-full h-1.5 rounded-full overflow-hidden"
+                style={{ backgroundColor: t.hairline }}
+              >
+                <div
+                  className="h-full transition-all duration-200"
+                  style={{
+                    width: `${progressPct}%`,
+                    backgroundColor:
+                      currentRun.status === "partial_incomplete" || currentRun.status === "stopped"
+                        ? t.danger
+                        : t.accent,
+                  }}
+                />
+              </div>
+              {isRunning && currentRun.progress.currentItemTitle && (
+                <div className="text-[11px] font-mono-code truncate" style={{ color: t.inkMuted }}>
+                  {currentRun.progress.currentStageLabel} · {currentRun.progress.currentItemTitle}
+                </div>
+              )}
+              {!isRunning && currentRun.stopReason && (
+                <div className="text-xs flex items-center gap-1.5" style={{ color: t.danger }}>
+                  <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+                  <span>{currentRun.stopReason}</span>
+                </div>
+              )}
+            </div>
+
+            {/* Automatic Diff Strip against Previous Run & Pinned Baseline */}
+            {!isRunning && (comparisons.baseline || comparisons.previous) && (
+              <div
+                className="px-3.5 py-2.5 rounded-md border text-xs space-y-1 font-mono-code tabular-nums"
+                style={{ borderColor: t.hairline, backgroundColor: t.panelBg }}
+              >
+                {comparisons.baseline && (
+                  <div className="flex flex-wrap items-center gap-x-3 gap-y-0.5">
+                    <span className="font-sans font-medium" style={{ color: t.inkPrimary }}>
+                      对比稳定基线（{comparisons.baseline.referenceLabel}）
+                    </span>
+                    <span style={{ color: t.success }}>
+                      改善 {comparisons.baseline.improved.length}
+                    </span>
+                    <span
+                      style={{
+                        color:
+                          comparisons.baseline.regressed.length > 0 ? t.danger : t.inkSecondary,
+                      }}
+                    >
+                      退步 {comparisons.baseline.regressed.length}
+                    </span>
+                    <span style={{ color: t.inkSecondary }}>
+                      新增 {comparisons.baseline.newIssues.length}
+                    </span>
+                    <span style={{ color: t.inkMuted }}>
+                      未完成 {comparisons.baseline.incomplete.length}
+                    </span>
+                    {comparisons.baseline.modelChanged && (
+                      <span style={{ color: t.accent }}>（模型或参数有变化）</span>
+                    )}
+                  </div>
+                )}
+                {comparisons.previous &&
+                  comparisons.previous.referenceRunId !== comparisons.baseline?.referenceRunId && (
+                    <div className="flex flex-wrap items-center gap-x-3 gap-y-0.5">
+                      <span className="font-sans font-medium" style={{ color: t.inkSecondary }}>
+                        对比上一轮（{comparisons.previous.referenceRunId}）
+                      </span>
+                      <span style={{ color: t.success }}>
+                        改善 {comparisons.previous.improved.length}
+                      </span>
+                      <span
+                        style={{
+                          color:
+                            comparisons.previous.regressed.length > 0 ? t.danger : t.inkSecondary,
+                        }}
+                      >
+                        退步 {comparisons.previous.regressed.length}
+                      </span>
+                      <span style={{ color: t.inkSecondary }}>
+                        新增 {comparisons.previous.newIssues.length}
+                      </span>
+                      <span style={{ color: t.inkMuted }}>
+                        未完成 {comparisons.previous.incomplete.length}
+                      </span>
+                    </div>
+                  )}
+              </div>
+            )}
+
+            {/* Per-Dimension Stage Summary Table */}
+            <div className="overflow-x-auto rounded-md border" style={{ borderColor: t.hairline }}>
+              <table className="w-full text-xs border-collapse">
+                <thead>
+                  <tr
+                    className="border-b text-left"
+                    style={{
+                      borderColor: t.hairline,
+                      backgroundColor: t.panelBg,
+                      color: t.inkMuted,
+                    }}
+                  >
+                    <th className="py-2 px-3 font-medium">评测维度</th>
+                    <th className="py-2 px-3 font-medium">验证来源</th>
+                    <th className="py-2 px-3 font-medium text-right">通过</th>
+                    <th className="py-2 px-3 font-medium text-right">能力待改进</th>
+                    <th className="py-2 px-3 font-medium text-right">渠道 / 预算异常</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y" style={{ borderColor: t.hairline }}>
+                  {currentRun.stages.map((st) => (
+                    <tr
+                      key={st.stage}
+                      style={{ backgroundColor: t.panelBg, borderColor: t.hairline }}
+                    >
+                      <td className="py-2 px-3 font-medium" style={{ color: t.inkPrimary }}>
+                        {st.label}
+                      </td>
+                      <td className="py-2 px-3" style={{ color: t.inkSecondary }}>
+                        {st.verificationSource === "offline_replay"
+                          ? "本地工程回放（零模型）"
+                          : st.verificationSource === "live_model"
+                            ? "真实模型验证"
+                            : "工程 + 真模型"}
+                      </td>
+                      <td
+                        className="py-2 px-3 text-right font-mono-code tabular-nums"
+                        style={{
+                          color:
+                            st.passed === st.total && st.total > 0 ? t.success : t.inkPrimary,
+                        }}
+                      >
+                        {st.passed}/{st.total}
+                      </td>
+                      <td
+                        className="py-2 px-3 text-right font-mono-code tabular-nums"
+                        style={{
+                          color: st.failedCapability > 0 ? t.danger : t.inkMuted,
+                        }}
+                      >
+                        {st.failedCapability}
+                      </td>
+                      <td
+                        className="py-2 px-3 text-right font-mono-code tabular-nums"
+                        style={{
+                          color:
+                            st.incompleteOrChannel + st.pending > 0 ? t.accent : t.inkMuted,
+                        }}
+                      >
+                        {st.incompleteOrChannel + st.pending}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+
+            {/* Report Export Actions */}
+            {!isRunning && (
+              <div className="flex flex-wrap items-center gap-2.5 pt-1">
+                <button
+                  type="button"
+                  onClick={() => handleReportAction("developer", "copy")}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium rounded-md cursor-pointer"
+                  style={{ backgroundColor: t.accent, color: t.accentTextOnSolid }}
+                >
+                  {copiedFlag === "dev" ? (
+                    <Check className="w-3.5 h-3.5" />
+                  ) : (
+                    <Copy className="w-3.5 h-3.5" />
+                  )}
+                  {copiedFlag === "dev"
+                    ? "已复制脱敏诊断报告"
+                    : "复制脱敏诊断报告（交给开发模型修复）"}
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => handleReportAction("developer", "download")}
+                  className="inline-flex items-center gap-1.5 px-3 py-2 text-xs rounded-md border cursor-pointer"
+                  style={{ borderColor: t.hairline, backgroundColor: t.panelBg, color: t.inkPrimary }}
+                >
+                  <Download className="w-3.5 h-3.5" />
+                  下载诊断报告 (.md)
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => handleReportAction("author", "download")}
+                  className="inline-flex items-center gap-1.5 px-3 py-2 text-xs rounded-md border cursor-pointer"
+                  style={{ borderColor: t.hairline, backgroundColor: t.panelBg, color: t.inkPrimary }}
+                >
+                  <Download className="w-3.5 h-3.5" />
+                  导出中文摘要 (.md)
+                </button>
+              </div>
+            )}
+
+            {/* Isolated Capability Failures vs Channel/Budget Anomalies */}
+            {capabilityFailures.length > 0 && (
+              <div className="space-y-2 pt-2 border-t" style={{ borderColor: t.hairline }}>
+                <div className="text-xs font-semibold" style={{ color: t.danger }}>
+                  能力待改进项（共 {capabilityFailures.length} 项）
+                </div>
+                <div className="space-y-1.5">
+                  {capabilityFailures.map((item) => {
+                    const open = expandedItemId === item.itemId;
+                    return (
+                      <div
+                        key={item.itemId}
+                        className="rounded border px-3 py-2 text-xs"
+                        style={{ borderColor: t.hairline, backgroundColor: t.panelBg }}
+                      >
+                        <button
+                          type="button"
+                          onClick={() => setExpandedItemId(open ? null : item.itemId)}
+                          className="w-full text-left flex flex-wrap items-center justify-between gap-2 cursor-pointer"
+                        >
+                          <div>
+                            <span className="font-mono-code mr-2" style={{ color: t.danger }}>
+                              {item.itemId}
+                            </span>
+                            <span className="font-medium" style={{ color: t.inkPrimary }}>
+                              {item.title}
+                            </span>
+                          </div>
+                          <span className="text-[11px]" style={{ color: t.inkMuted }}>
+                            {item.failureCategory
+                              ? FAILURE_CATEGORY_LABELS[item.failureCategory]
+                              : "能力未通过"}{" "}
+                            · {open ? "收起" : "展开细节"}
+                          </span>
+                        </button>
+                        <div className="mt-1" style={{ color: t.inkSecondary }}>
+                          {item.summary}
+                        </div>
+                        {open && (
+                          <div
+                            className="mt-2 pt-2 border-t space-y-1.5 font-mono-code text-[11px]"
+                            style={{ borderColor: t.hairline, color: t.inkSecondary }}
+                          >
+                            {item.checks
+                              ?.filter((c) => !c.passed)
+                              .map((ch, idx) => (
+                                <div key={idx}>
+                                  断言 {ch.name}：期望 {ch.expected}，实际 {ch.actual}
+                                </div>
+                              ))}
+                            {item.diagnosticContext?.turnSummaries && (
+                              <div className="space-y-0.5">
+                                {item.diagnosticContext.turnSummaries.map((ts) => (
+                                  <div key={ts.turn}>
+                                    Turn {ts.turn} ({ts.label}) [{ts.passed ? "PASS" : "FAIL"}]:{" "}
+                                    {ts.note}
+                                  </div>
+                                ))}
+                              </div>
+                            )}
+                            {item.diagnosticContext?.outputExcerpt && (
+                              <pre
+                                className="p-2 rounded overflow-x-auto whitespace-pre-wrap"
+                                style={{ backgroundColor: t.rawBg, color: t.inkPrimary }}
+                              >
+                                {item.diagnosticContext.outputExcerpt.slice(0, 500)}
+                              </pre>
+                            )}
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+
+            {channelIssues.length > 0 && (
+              <div className="space-y-2 pt-2 border-t" style={{ borderColor: t.hairline }}>
+                <div className="text-xs font-semibold" style={{ color: t.accent }}>
+                  渠道 / 额度异常及未完成项（共 {channelIssues.length} 项 · 已与能力评分严格隔离）
+                </div>
+                <div className="space-y-1.5">
+                  {channelIssues.slice(0, 12).map((item) => (
+                    <div
+                      key={item.itemId}
+                      className="rounded border px-3 py-2 text-xs"
+                      style={{ borderColor: t.hairline, backgroundColor: t.panelBg }}
+                    >
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div>
+                          <span className="font-mono-code mr-2" style={{ color: t.accent }}>
+                            {item.itemId}
+                          </span>
+                          <span style={{ color: t.inkPrimary }}>{item.title}</span>
+                        </div>
+                        <span className="text-[11px]" style={{ color: t.inkMuted }}>
+                          {item.failureCategory
+                            ? FAILURE_CATEGORY_LABELS[item.failureCategory]
+                            : "未完成"}
+                        </span>
+                      </div>
+                      <div className="mt-0.5" style={{ color: t.inkSecondary }}>
+                        {item.summary}
+                      </div>
+                    </div>
+                  ))}
+                  {channelIssues.length > 12 && (
+                    <div className="text-[11px]" style={{ color: t.inkMuted }}>
+                      其余 {channelIssues.length - 12} 项未完成记录见导出报告。
+                    </div>
+                  )}
+                </div>
+              </div>
+            )}
+          </section>
+        )}
+      </div>
+    </div>
+  );
+}

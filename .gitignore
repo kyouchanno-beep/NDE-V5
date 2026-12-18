@@ -11,6 +11,7 @@ public/assets/aistudio/
 teXt*.MD
 eval/.cache/
 eval/reports/
+.eval-local/
 
 
 

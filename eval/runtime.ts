@@ -407,8 +407,10 @@ export async function runCachedEvalLlmCall(params: {
   const cacheKey = computeCacheKey({
     cacheNamespace,
     provider: config.provider,
+    baseUrl: String(config.baseUrl || "").trim().replace(/\/+$/, "").toLowerCase(),
     model: config.model,
     temperature: config.temperature,
+    maxTokens: config.maxTokens,
     useArmor: config.useArmor,
     expectJson,
     systemPrompt,

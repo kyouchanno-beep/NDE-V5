@@ -153,10 +153,98 @@ async function runGeminiLive(req: LiveEvalRunRequest): Promise<{
   };
 }
 
-export async function createApp() {
+type EvalBackendModules = {
+  configStore: typeof import("./eval/config-store.ts");
+  historyStore: typeof import("./eval/history-store.ts");
+  batchEngine: typeof import("./eval/batch-engine.ts");
+};
+
+let evalBackendPromise: Promise<EvalBackendModules> | null = null;
+
+async function loadEvalBackendModules(): Promise<EvalBackendModules> {
+  if (evalBackendPromise) return evalBackendPromise;
+  evalBackendPromise = (async () => {
+    const importAll = async (): Promise<EvalBackendModules> => {
+      const [configStore, historyStore, batchEngine] = await Promise.all([
+        import("./eval/config-store.ts"),
+        import("./eval/history-store.ts"),
+        import("./eval/batch-engine.ts"),
+      ]);
+      return { configStore, historyStore, batchEngine };
+    };
+    try {
+      return await importAll();
+    } catch (err) {
+      const code = (err as { code?: string })?.code;
+      if (code === "ERR_MODULE_NOT_FOUND") {
+        // Under plain `node server.ts`, use tsx/esm/api tsImport so extensionless imports in nde-v5/ resolve cleanly
+        const tsxApi = await import("tsx/esm/api");
+        if (typeof tsxApi.tsImport === "function") {
+          const [configStore, historyStore, batchEngine] = await Promise.all([
+            tsxApi.tsImport("./eval/config-store.ts", import.meta.url),
+            tsxApi.tsImport("./eval/history-store.ts", import.meta.url),
+            tsxApi.tsImport("./eval/batch-engine.ts", import.meta.url),
+          ]);
+          return {
+            configStore: configStore as EvalBackendModules["configStore"],
+            historyStore: historyStore as EvalBackendModules["historyStore"],
+            batchEngine: batchEngine as EvalBackendModules["batchEngine"],
+          };
+        }
+      }
+      evalBackendPromise = null;
+      throw err;
+    }
+  })();
+  return evalBackendPromise;
+}
+
+const VALID_ROLES = new Set(["sync", "brain", "prose", "judge"]);
+const VALID_PRESETS = new Set(["quick", "full", "retest", "offline_only"]);
+const SAFE_RUN_ID_RE = /^[A-Za-z0-9_-]{4,80}$/;
+
+function isLocalHostHeader(hostHeader: string | undefined): boolean {
+  if (!hostHeader) return true;
+  const hostOnly = hostHeader.split(":")[0].trim().toLowerCase().replace(/^\[|\]$/g, "");
+  return hostOnly === "localhost" || hostOnly === "127.0.0.1" || hostOnly === "::1";
+}
+
+function requireEvalAccess(req: Request, res: Response): boolean {
+  const access = checkEvalAccessControl(
+    {
+      origin: typeof req.headers.origin === "string" ? req.headers.origin : undefined,
+      host: typeof req.headers.host === "string" ? req.headers.host : undefined,
+      forwardedHost:
+        typeof req.headers["x-forwarded-host"] === "string"
+          ? req.headers["x-forwarded-host"]
+          : undefined,
+      secFetchSite:
+        typeof req.headers["sec-fetch-site"] === "string"
+          ? req.headers["sec-fetch-site"]
+          : undefined,
+      evalToken:
+        typeof req.headers["x-eval-token"] === "string"
+          ? req.headers["x-eval-token"]
+          : undefined,
+    },
+    process.env.NDE_EVAL_ACCESS_TOKEN
+  );
+  if (!access.ok) {
+    res.status(access.statusCode).json({
+      ok: false,
+      errorCode: access.errorCode,
+      error: access.error,
+    });
+    return false;
+  }
+  return true;
+}
+
+export async function createApp(options?: { rootDir?: string; disableVite?: boolean }) {
   const app = express();
+  const rootDir = options?.rootDir || process.cwd();
   app.disable("x-powered-by");
-  app.use(express.json({ limit: "256kb" }));
+  app.use(express.json({ limit: "512kb" }));
 
   app.get("/api/eval/status", (_req: Request, res: Response) => {
     res.json({
@@ -169,34 +257,529 @@ export async function createApp() {
     });
   });
 
-  app.post("/api/eval/run", async (req: Request, res: Response) => {
-    const access = checkEvalAccessControl(
-      {
-        origin: typeof req.headers.origin === "string" ? req.headers.origin : undefined,
-        host: typeof req.headers.host === "string" ? req.headers.host : undefined,
-        forwardedHost:
-          typeof req.headers["x-forwarded-host"] === "string"
-            ? req.headers["x-forwarded-host"]
-            : undefined,
-        secFetchSite:
-          typeof req.headers["sec-fetch-site"] === "string"
-            ? req.headers["sec-fetch-site"]
-            : undefined,
-        evalToken:
-          typeof req.headers["x-eval-token"] === "string"
-            ? req.headers["x-eval-token"]
-            : undefined,
-      },
-      process.env.NDE_EVAL_ACCESS_TOKEN
-    );
-    if (!access.ok) {
-      res.status(access.statusCode).json({
-        ok: false,
-        errorCode: access.errorCode,
-        error: access.error,
+  app.get("/api/eval/config", async (req: Request, res: Response) => {
+    if (!requireEvalAccess(req, res)) return;
+    try {
+      const { configStore } = await loadEvalBackendModules();
+      const cfg = configStore.loadEvalConfig(rootDir);
+      const host =
+        (typeof req.headers["x-forwarded-host"] === "string" && req.headers["x-forwarded-host"]) ||
+        (typeof req.headers.host === "string" && req.headers.host) ||
+        `localhost:${PORT}`;
+      res.json({
+        ok: true,
+        config: configStore.toPublicEvalConfig(cfg, rootDir),
+        serverRuntime: {
+          isLocalRequest: isLocalHostHeader(host),
+          port: PORT,
+          host,
+          accessTokenRequired: Boolean((process.env.NDE_EVAL_ACCESS_TOKEN || "").trim()),
+        },
       });
+    } catch (err) {
+      res.status(500).json({
+        ok: false,
+        error: err instanceof Error ? err.message : "读取本机评测配置失败。",
+      });
+    }
+  });
+
+  app.put("/api/eval/config", async (req: Request, res: Response) => {
+    if (!requireEvalAccess(req, res)) return;
+    try {
+      const { configStore } = await loadEvalBackendModules();
+      const body =
+        req.body && typeof req.body === "object"
+          ? (req.body as import("./eval/config-store.ts").EvalWorkbenchConfigPatch)
+          : {};
+      const saved = configStore.saveEvalConfig(body, rootDir);
+      if (!saved.ok) {
+        res.status(400).json({ ok: false, error: saved.error });
+        return;
+      }
+      res.json({
+        ok: true,
+        config: configStore.toPublicEvalConfig(saved.config, rootDir),
+      });
+    } catch (err) {
+      res.status(500).json({
+        ok: false,
+        error: err instanceof Error ? err.message : "保存本机评测配置失败。",
+      });
+    }
+  });
+
+  const resolveRoleForLiveProbe = (
+    configStore: EvalBackendModules["configStore"],
+    role: import("./eval/config-store.ts").EvalRoleKey,
+    override?: import("./eval/config-store.ts").EvalRolePatch
+  ) => {
+    const cfg = configStore.loadEvalConfig(rootDir);
+    const wantsReuseBrain =
+      (role === "prose" || role === "judge") &&
+      (typeof override?.reuseBrain === "boolean"
+        ? override.reuseBrain
+        : role === "prose"
+          ? cfg.prose.reuseBrain
+          : cfg.judge.reuseBrain);
+
+    const base = wantsReuseBrain
+      ? { ...cfg.brain }
+      : role === "sync"
+        ? { ...cfg.sync }
+        : role === "brain"
+          ? { ...cfg.brain }
+          : role === "prose"
+            ? { ...cfg.prose }
+            : { ...cfg.judge };
+
+    if (!override || typeof override !== "object") {
+      return { cfg, effective: base };
+    }
+    let nextKey = base.apiKey;
+    if (override.clearApiKey === true) {
+      nextKey = "";
+    } else if (
+      typeof override.apiKey === "string" &&
+      override.apiKey.trim().length > 0 &&
+      override.apiKey !== configStore.KEEP_STORED_KEY_SENTINEL
+    ) {
+      nextKey = override.apiKey.trim();
+    }
+    const effective = {
+      ...base,
+      provider:
+        override.provider === "openai" ||
+        override.provider === "gemini" ||
+        override.provider === "anthropic"
+          ? override.provider
+          : base.provider,
+      baseUrl:
+        typeof override.baseUrl === "string" && !wantsReuseBrain
+          ? override.baseUrl.trim().replace(/\/+$/, "")
+          : base.baseUrl,
+      apiKey: wantsReuseBrain ? cfg.brain.apiKey : nextKey,
+      model:
+        typeof override.model === "string" && !wantsReuseBrain
+          ? override.model.trim()
+          : base.model,
+      temperature:
+        typeof override.temperature === "number" && Number.isFinite(override.temperature)
+          ? Math.max(0, Math.min(2, override.temperature))
+          : base.temperature,
+      maxTokens:
+        typeof override.maxTokens === "number" && Number.isFinite(override.maxTokens)
+          ? Math.max(0, Math.min(200_000, Math.round(override.maxTokens)))
+          : base.maxTokens,
+      useArmor: typeof override.useArmor === "boolean" ? override.useArmor : base.useArmor,
+      timeoutMs:
+        typeof override.timeoutMs === "number" && Number.isFinite(override.timeoutMs)
+          ? Math.max(5_000, Math.min(300_000, Math.round(override.timeoutMs)))
+          : base.timeoutMs,
+    };
+    return { cfg, effective };
+  };
+
+  app.post("/api/eval/models", async (req: Request, res: Response) => {
+    if (!requireEvalAccess(req, res)) return;
+    try {
+      const role = typeof req.body?.role === "string" ? req.body.role : "";
+      if (!VALID_ROLES.has(role)) {
+        res.status(400).json({ ok: false, models: [], error: "无效的模型职责参数。" });
+        return;
+      }
+      const { configStore } = await loadEvalBackendModules();
+      const { effective } = resolveRoleForLiveProbe(
+        configStore,
+        role as import("./eval/config-store.ts").EvalRoleKey,
+        req.body?.override
+      );
+      const result = await configStore.fetchRoleModelList(effective);
+      res.status(result.ok ? 200 : 502).json(result);
+    } catch (err) {
+      res.status(500).json({
+        ok: false,
+        models: [],
+        error: err instanceof Error ? err.message : "获取模型列表失败。",
+      });
+    }
+  });
+
+  app.post("/api/eval/test-connection", async (req: Request, res: Response) => {
+    if (!requireEvalAccess(req, res)) return;
+    try {
+      const role = typeof req.body?.role === "string" ? req.body.role : "";
+      if (!VALID_ROLES.has(role)) {
+        res.status(400).json({ ok: false, error: "无效的模型职责参数。" });
+        return;
+      }
+      const { configStore } = await loadEvalBackendModules();
+      const { effective } = resolveRoleForLiveProbe(
+        configStore,
+        role as import("./eval/config-store.ts").EvalRoleKey,
+        req.body?.override
+      );
+      const result = await configStore.testRoleModelConnection(effective);
+      res.status(result.ok ? 200 : 502).json(result);
+    } catch (err) {
+      res.status(500).json({
+        ok: false,
+        error: err instanceof Error ? err.message : "测试模型连接失败。",
+      });
+    }
+  });
+
+  app.post("/api/eval/plan", async (req: Request, res: Response) => {
+    if (!requireEvalAccess(req, res)) return;
+    try {
+      const preset = typeof req.body?.preset === "string" ? req.body.preset : "quick";
+      if (!VALID_PRESETS.has(preset)) {
+        res.status(400).json({ ok: false, error: "无效的评测档位参数。" });
+        return;
+      }
+      const { configStore, batchEngine } = await loadEvalBackendModules();
+      const cfg = configStore.loadEvalConfig(rootDir);
+      const plan = batchEngine.estimateBatchPlan(
+        {
+          preset: preset as import("./eval/batch-engine.ts").EvalRunPreset,
+          includeHoldout: Boolean(req.body?.includeHoldout),
+          useCache:
+            typeof req.body?.useCache === "boolean"
+              ? req.body.useCache
+              : cfg.execution.defaultUseCache,
+          enableLiteraryJudge: Boolean(req.body?.enableLiteraryJudge),
+          retestSourceRunId:
+            typeof req.body?.retestSourceRunId === "string"
+              ? req.body.retestSourceRunId
+              : undefined,
+          maxCalls:
+            typeof req.body?.maxCalls === "number" ? req.body.maxCalls : undefined,
+          maxBudgetUsd:
+            typeof req.body?.maxBudgetUsd === "number" ? req.body.maxBudgetUsd : undefined,
+          delayMsBetweenCalls:
+            typeof req.body?.delayMsBetweenCalls === "number"
+              ? req.body.delayMsBetweenCalls
+              : undefined,
+        },
+        cfg,
+        rootDir
+      );
+      // Omit raw task internals in estimate response to keep payload lean
+      const { tasks: _tasks, ...estimatePublic } = plan;
+      res.json({ ok: true, estimate: estimatePublic });
+    } catch (err) {
+      res.status(500).json({
+        ok: false,
+        error: err instanceof Error ? err.message : "计算运行预估失败。",
+      });
+    }
+  });
+
+  app.post("/api/eval/runs/start", async (req: Request, res: Response) => {
+    if (!requireEvalAccess(req, res)) return;
+    try {
+      const preset = typeof req.body?.preset === "string" ? req.body.preset : "quick";
+      if (!VALID_PRESETS.has(preset)) {
+        res.status(400).json({ ok: false, error: "无效的评测档位参数。" });
+        return;
+      }
+      const { configStore, batchEngine } = await loadEvalBackendModules();
+      const activeIds = batchEngine.getActiveRunIds();
+      if (activeIds.length > 0) {
+        res.status(409).json({
+          ok: false,
+          errorCode: "RUN_ALREADY_ACTIVE",
+          activeRunId: activeIds[0],
+          error: "当前已有正在运行的批量评测，请等待完成或先点击停止。",
+        });
+        return;
+      }
+      const cfg = configStore.loadEvalConfig(rootDir);
+      const run = batchEngine.startBatchRunAsync({
+        request: {
+          preset: preset as import("./eval/batch-engine.ts").EvalRunPreset,
+          includeHoldout: Boolean(req.body?.includeHoldout),
+          useCache:
+            typeof req.body?.useCache === "boolean"
+              ? req.body.useCache
+              : cfg.execution.defaultUseCache,
+          enableLiteraryJudge: Boolean(req.body?.enableLiteraryJudge),
+          retestSourceRunId:
+            typeof req.body?.retestSourceRunId === "string"
+              ? req.body.retestSourceRunId
+              : undefined,
+          maxCalls:
+            typeof req.body?.maxCalls === "number" ? req.body.maxCalls : undefined,
+          maxBudgetUsd:
+            typeof req.body?.maxBudgetUsd === "number" ? req.body.maxBudgetUsd : undefined,
+          delayMsBetweenCalls:
+            typeof req.body?.delayMsBetweenCalls === "number"
+              ? req.body.delayMsBetweenCalls
+              : undefined,
+        },
+        rootDir,
+        mode: "new",
+      });
+      res.json({ ok: true, run });
+    } catch (err) {
+      res.status(500).json({
+        ok: false,
+        error: err instanceof Error ? err.message : "启动批量评测失败。",
+      });
+    }
+  });
+
+  app.get("/api/eval/runs", async (req: Request, res: Response) => {
+    if (!requireEvalAccess(req, res)) return;
+    try {
+      const { historyStore, batchEngine } = await loadEvalBackendModules();
+      const runs = historyStore.listEvalRuns(rootDir);
+      const latestBaseline = runs.find((r) => r.isBaseline);
+      res.json({
+        ok: true,
+        runs,
+        activeRunIds: batchEngine.getActiveRunIds(),
+        latestBaselineId: latestBaseline?.runId || null,
+      });
+    } catch (err) {
+      res.status(500).json({
+        ok: false,
+        error: err instanceof Error ? err.message : "读取历史评测列表失败。",
+      });
+    }
+  });
+
+  app.get("/api/eval/runs/:runId", async (req: Request, res: Response) => {
+    if (!requireEvalAccess(req, res)) return;
+    const runId = String(req.params.runId || "");
+    if (!SAFE_RUN_ID_RE.test(runId)) {
+      res.status(400).json({ ok: false, error: "无效的评测编号。" });
       return;
     }
+    try {
+      const { historyStore, batchEngine } = await loadEvalBackendModules();
+      const run =
+        batchEngine.getActiveRunSnapshot(runId) ||
+        historyStore.loadEvalRunRecord(runId, rootDir);
+      if (!run) {
+        res.status(404).json({ ok: false, error: "未找到指定的评测记录。" });
+        return;
+      }
+      const prevRun = historyStore.findPreviousRun(run.runId, rootDir);
+      const baseRun = historyStore.findLatestBaselineRun(run.runId, rootDir);
+      const compareWith =
+        typeof req.query.compareWith === "string" && SAFE_RUN_ID_RE.test(req.query.compareWith)
+          ? historyStore.loadEvalRunRecord(req.query.compareWith, rootDir)
+          : null;
+
+      res.json({
+        ok: true,
+        run,
+        comparisons: {
+          previous: prevRun
+            ? historyStore.compareEvalRuns(run, prevRun, `上一轮 (${prevRun.runId})`)
+            : null,
+          baseline: baseRun
+            ? historyStore.compareEvalRuns(
+                run,
+                baseRun,
+                baseRun.baselineLabel || `稳定基线 (${baseRun.runId})`
+              )
+            : null,
+          custom:
+            compareWith && compareWith.runId !== run.runId
+              ? historyStore.compareEvalRuns(
+                  run,
+                  compareWith,
+                  compareWith.isBaseline
+                    ? compareWith.baselineLabel || `基线 (${compareWith.runId})`
+                    : `历史轮次 (${compareWith.runId})`
+                )
+              : null,
+        },
+      });
+    } catch (err) {
+      res.status(500).json({
+        ok: false,
+        error: err instanceof Error ? err.message : "读取评测详情失败。",
+      });
+    }
+  });
+
+  app.post("/api/eval/runs/:runId/stop", async (req: Request, res: Response) => {
+    if (!requireEvalAccess(req, res)) return;
+    const runId = String(req.params.runId || "");
+    if (!SAFE_RUN_ID_RE.test(runId)) {
+      res.status(400).json({ ok: false, error: "无效的评测编号。" });
+      return;
+    }
+    try {
+      const { batchEngine } = await loadEvalBackendModules();
+      const stopped = batchEngine.stopBatchRun(runId);
+      res.json({ ok: true, stopped });
+    } catch (err) {
+      res.status(500).json({
+        ok: false,
+        error: err instanceof Error ? err.message : "停止任务失败。",
+      });
+    }
+  });
+
+  const handleContinueRun = async (
+    req: Request,
+    res: Response,
+    mode: "resume" | "retry_failed"
+  ) => {
+    if (!requireEvalAccess(req, res)) return;
+    const runId = String(req.params.runId || "");
+    if (!SAFE_RUN_ID_RE.test(runId)) {
+      res.status(400).json({ ok: false, error: "无效的评测编号。" });
+      return;
+    }
+    try {
+      const { historyStore, batchEngine } = await loadEvalBackendModules();
+      const activeIds = batchEngine.getActiveRunIds();
+      if (activeIds.length > 0) {
+        res.status(409).json({
+          ok: false,
+          errorCode: "RUN_ALREADY_ACTIVE",
+          activeRunId: activeIds[0],
+          error: "当前已有正在运行的批量评测，请等待完成或先点击停止。",
+        });
+        return;
+      }
+      const existing = historyStore.loadEvalRunRecord(runId, rootDir);
+      if (!existing) {
+        res.status(404).json({ ok: false, error: "未找到指定的评测记录。" });
+        return;
+      }
+      const run = batchEngine.startBatchRunAsync({
+        request: {
+          preset: existing.preset,
+          includeHoldout: existing.includeHoldout,
+          useCache:
+            typeof req.body?.useCache === "boolean"
+              ? req.body.useCache
+              : mode === "retry_failed"
+                ? false
+                : existing.useCache,
+          enableLiteraryJudge: existing.enableLiteraryJudge,
+          retestSourceRunId: existing.retestSourceRunId,
+          maxCalls:
+            typeof req.body?.maxCalls === "number"
+              ? req.body.maxCalls
+              : existing.budgetLimits.maxCalls,
+          maxBudgetUsd:
+            typeof req.body?.maxBudgetUsd === "number"
+              ? req.body.maxBudgetUsd
+              : existing.budgetLimits.maxBudgetUsd,
+          delayMsBetweenCalls: existing.budgetLimits.delayMsBetweenCalls,
+        },
+        existingRunToContinue: existing,
+        mode,
+        rootDir,
+      });
+      res.json({ ok: true, run });
+    } catch (err) {
+      res.status(500).json({
+        ok: false,
+        error: err instanceof Error ? err.message : "续跑或重试失败。",
+      });
+    }
+  };
+
+  app.post("/api/eval/runs/:runId/resume", (req: Request, res: Response) =>
+    handleContinueRun(req, res, "resume")
+  );
+
+  app.post("/api/eval/runs/:runId/retry", (req: Request, res: Response) =>
+    handleContinueRun(req, res, "retry_failed")
+  );
+
+  app.post("/api/eval/runs/:runId/baseline", async (req: Request, res: Response) => {
+    if (!requireEvalAccess(req, res)) return;
+    const runId = String(req.params.runId || "");
+    if (!SAFE_RUN_ID_RE.test(runId)) {
+      res.status(400).json({ ok: false, error: "无效的评测编号。" });
+      return;
+    }
+    try {
+      const { historyStore } = await loadEvalBackendModules();
+      const isBaseline = req.body?.isBaseline !== false;
+      const baselineLabel =
+        typeof req.body?.baselineLabel === "string"
+          ? req.body.baselineLabel.slice(0, 60)
+          : undefined;
+      const updated = historyStore.pinRunAsBaseline(
+        runId,
+        { isBaseline, baselineLabel },
+        rootDir
+      );
+      if (!updated) {
+        res.status(404).json({ ok: false, error: "未找到指定的评测记录。" });
+        return;
+      }
+      res.json({ ok: true, run: updated });
+    } catch (err) {
+      res.status(500).json({
+        ok: false,
+        error: err instanceof Error ? err.message : "更新稳定基线失败。",
+      });
+    }
+  });
+
+  app.get("/api/eval/runs/:runId/report", async (req: Request, res: Response) => {
+    if (!requireEvalAccess(req, res)) return;
+    const runId = String(req.params.runId || "");
+    if (!SAFE_RUN_ID_RE.test(runId)) {
+      res.status(400).json({ ok: false, error: "无效的评测编号。" });
+      return;
+    }
+    try {
+      const kind = req.query.kind === "developer" ? "developer" : "author";
+      const { configStore, historyStore, batchEngine } = await loadEvalBackendModules();
+      const run =
+        batchEngine.getActiveRunSnapshot(runId) ||
+        historyStore.loadEvalRunRecord(runId, rootDir);
+      if (!run) {
+        res.status(404).json({ ok: false, error: "未找到指定的评测记录。" });
+        return;
+      }
+      const cfg = configStore.loadEvalConfig(rootDir);
+      const secrets = configStore.collectConfigSecrets(cfg);
+      const prevRun = historyStore.findPreviousRun(run.runId, rootDir);
+      const baseRun = historyStore.findLatestBaselineRun(run.runId, rootDir);
+      const comparisons = {
+        previous: prevRun
+          ? historyStore.compareEvalRuns(run, prevRun, `上一轮 (${prevRun.runId})`)
+          : null,
+        baseline: baseRun
+          ? historyStore.compareEvalRuns(
+              run,
+              baseRun,
+              baseRun.baselineLabel || `稳定基线 (${baseRun.runId})`
+            )
+          : null,
+      };
+      const markdown =
+        kind === "developer"
+          ? historyStore.renderDeveloperDiagnosticMarkdown(run, comparisons, secrets)
+          : historyStore.renderAuthorSummaryMarkdown(run, comparisons, secrets);
+      const filename =
+        kind === "developer"
+          ? `nde-eval-dev-diagnostic-${run.runId}.md`
+          : `nde-eval-author-summary-${run.runId}.md`;
+      res.json({ ok: true, filename, markdown });
+    } catch (err) {
+      res.status(500).json({
+        ok: false,
+        error: err instanceof Error ? err.message : "导出评测报告失败。",
+      });
+    }
+  });
+
+  app.post("/api/eval/run", async (req: Request, res: Response) => {
+    if (!requireEvalAccess(req, res)) return;
 
     const validated = validateLiveEvalRequest(req.body);
     if (!validated.ok) {
@@ -266,6 +849,10 @@ export async function createApp() {
       });
     }
   });
+
+  if (options?.disableVite) {
+    return app;
+  }
 
   if (IS_PROD) {
     const distDir = path.resolve(__dirname, "dist");

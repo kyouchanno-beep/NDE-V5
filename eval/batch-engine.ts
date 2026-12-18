@@ -1,0 +1,2188 @@
+import { createHash } from "node:crypto";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { compileAdvisoryCompass } from "../nde-v5/firewall.ts";
+import { detectExplicitDirectorNote, harvestContext } from "../nde-v5/harvester.ts";
+import { callLlmApi, estimateTokens } from "../nde-v5/llm.ts";
+import { buildSyncPrompt } from "../nde-v5/prompts.ts";
+import { applySyncResult, clonePlain, incrementShownSparks } from "../nde-v5/state.ts";
+import type { RawChatMessage } from "../nde-v5/harvester.ts";
+import {
+  isActualModelKnown,
+  resolveUpstreamActualModel,
+} from "../src/utils/evalServerGuard.ts";
+import {
+  buildModelFingerprint,
+  collectConfigSecrets,
+  getEvalLocalDir,
+  loadEvalConfig,
+  redactSecrets,
+  resolveEffectiveRoleConfig,
+  toProductionApiProfile,
+  validateModelBaseUrl,
+  type EvalRoleKey,
+  type EvalRoleModelConfig,
+  type EvalWorkbenchStoredConfig,
+} from "./config-store.ts";
+import { FN_FUNNEL_SCENARIOS } from "./datasets/fn-funnel-scenarios.ts";
+import { HOLDOUT_BRAIN_CASES, HOLDOUT_SYNC_CASES } from "./datasets/holdout.ts";
+import { L0_REPLAY_CHECKS } from "./datasets/l0-replay.ts";
+import { L1_BRAIN_EVAL_CASES, L2_PROPAGATION_CASES } from "./datasets/l1-brain-snapshots.ts";
+import { buildL1LoadStressCases, L1_SYNC_COUNTERFACTUAL_CASES } from "./datasets/l1-sync-pairs.ts";
+import { MULTI_TURN_REAL_CHAINS, type MultiTurnChainSpec } from "./datasets/multi-turn-chains.ts";
+import {
+  isCapabilityFailure,
+  isChannelOrQuotaIssue,
+  loadEvalRunRecord,
+  saveEvalRunRecord,
+  STAGE_LABELS,
+  summarizeStagesAndMetrics,
+  type EvalBatchItemResult,
+  type EvalBatchStageId,
+  type EvalDatasetSuite,
+  type EvalFailureCategory,
+  type EvalRunRecord,
+} from "./history-store.ts";
+import {
+  buildBrainPromptForVariant,
+  buildSyncPromptFromSnapshot,
+  compileSnapshotD0,
+  evaluateSyncSemantics,
+  parseAndValidateBrainOutput,
+  validateLiveSyncPayload,
+} from "./runtime.ts";
+import type { BrainCotVariantId } from "./types.ts";
+
+export const EVAL_ENGINE_VERSION = "V5.3.3-P1-R2";
+export const EVAL_DATASET_VERSION = "DS-2026.05-R2";
+
+export type EvalRunPreset = "quick" | "full" | "retest" | "offline_only";
+
+export interface BatchPlanRequest {
+  preset: EvalRunPreset;
+  includeHoldout?: boolean;
+  useCache?: boolean;
+  enableLiteraryJudge?: boolean;
+  retestSourceRunId?: string;
+  maxCalls?: number;
+  maxBudgetUsd?: number;
+  delayMsBetweenCalls?: number;
+}
+
+export interface PlannedBatchTask {
+  itemId: string;
+  stage: EvalBatchStageId;
+  stageLabel: string;
+  suite: EvalDatasetSuite;
+  module: string;
+  pairId?: string;
+  title: string;
+  role: EvalRoleKey | "engine";
+  plannedCalls: number;
+  estPromptTokens: number;
+  estCompletionTokens: number;
+  /** Internal descriptor used during execution. */
+  kind:
+    | "l0"
+    | "sync_case"
+    | "load_case"
+    | "brain_case"
+    | "fn_pizza"
+    | "l2_prose"
+    | "multi_turn"
+    | "literary_judge";
+  refId: string;
+  variant?: BrainCotVariantId;
+  /** True when the task was pulled in as an adjacent regression check during `retest`. */
+  isAdjacentRegression?: boolean;
+}
+
+export interface BatchPlanEstimate {
+  preset: EvalRunPreset;
+  presetLabel: string;
+  includeHoldout: boolean;
+  useCache: boolean;
+  enableLiteraryJudge: boolean;
+  totalItems: number;
+  totalPlannedCalls: number;
+  callsByRole: Record<EvalRoleKey, number>;
+  estPromptTokens: number;
+  estCompletionTokens: number;
+  estCostUsd: number | null;
+  costKnown: boolean;
+  recommendedMaxCalls: number;
+  effectiveMaxCalls: number;
+  effectiveMaxBudgetUsd: number;
+  willHitCallLimit: boolean;
+  retestBreakdown?: {
+    sourceRunId: string;
+    failedCount: number;
+    adjacentRegressionCount: number;
+  };
+  missingRoleWarnings: string[];
+  tasks: PlannedBatchTask[];
+}
+
+export const PRESET_LABELS: Record<EvalRunPreset, string> = {
+  quick: "快速检查（核心抽测）",
+  full: "一键完整评测",
+  retest: "复测上轮问题 + 相邻回归",
+  offline_only: "纯本地工程复检（0 次模型调用）",
+};
+
+const QUICK_SYNC_IDS = new Set([
+  "SYNC-P01A",
+  "SYNC-P01B",
+  "SYNC-P02A",
+  "SYNC-P02B",
+  "SYNC-P04A",
+  "SYNC-P04B",
+]);
+const QUICK_FN_IDS = new Set(["FN-01", "FN-04", "FN-11", "FN-15"]);
+const QUICK_BRAIN_IDS = new Set(["BRAIN-01", "BRAIN-04"]);
+const QUICK_L2_IDS = new Set(["L2-01", "L2-03"]);
+const QUICK_CHAIN_IDS = new Set(["MC-01"]);
+
+function buildAllCatalogTasks(
+  preset: EvalRunPreset,
+  includeHoldout: boolean,
+  enableLiteraryJudge: boolean
+): PlannedBatchTask[] {
+  const tasks: PlannedBatchTask[] = [];
+  const isOfflineOnly = preset === "offline_only";
+  const isQuick = preset === "quick";
+
+  // 1. Engineering deterministic replays (L0)
+  for (const check of L0_REPLAY_CHECKS) {
+    tasks.push({
+      itemId: `ENG:${check.id}`,
+      stage: "engineering",
+      stageLabel: STAGE_LABELS.engineering,
+      suite: "regression",
+      module: check.module,
+      title: `${check.id} · ${check.title}`,
+      role: "engine",
+      plannedCalls: 0,
+      estPromptTokens: 0,
+      estCompletionTokens: 0,
+      kind: "l0",
+      refId: check.id,
+    });
+  }
+
+  if (isOfflineOnly) {
+    // Offline-only also runs deterministic FN-01~15 continuous replays & L2 @D0 checks
+    for (const sc of FN_FUNNEL_SCENARIOS) {
+      tasks.push({
+        itemId: `FN:${sc.id}`,
+        stage: "pizza_special",
+        stageLabel: STAGE_LABELS.pizza_special,
+        suite: sc.category === "pizza_model" ? "tuning" : "regression",
+        module: sc.category,
+        title: `${sc.id} · ${sc.title}`,
+        role: "engine",
+        plannedCalls: 0,
+        estPromptTokens: 0,
+        estCompletionTokens: 0,
+        kind: "fn_pizza",
+        refId: sc.id,
+      });
+    }
+    for (const c of L2_PROPAGATION_CASES) {
+      tasks.push({
+        itemId: `L2:${c.id}`,
+        stage: "prose_propagation",
+        stageLabel: STAGE_LABELS.prose_propagation,
+        suite: "regression",
+        module: c.module,
+        title: `${c.id} · ${c.title}`,
+        role: "engine",
+        plannedCalls: 0,
+        estPromptTokens: 0,
+        estCompletionTokens: 0,
+        kind: "l2_prose",
+        refId: c.id,
+      });
+    }
+    return tasks;
+  }
+
+  // 2. Sync semantics & counterfactual pairs
+  const syncPool = [
+    ...L1_SYNC_COUNTERFACTUAL_CASES,
+    ...(includeHoldout ? HOLDOUT_SYNC_CASES : []),
+  ];
+  for (const c of syncPool) {
+    if (isQuick && !c.isHoldout && !QUICK_SYNC_IDS.has(c.id)) continue;
+    const built = buildSyncPromptFromSnapshot(c.snapshot);
+    tasks.push({
+      itemId: `SYNC:${c.id}`,
+      stage: "sync_semantics",
+      stageLabel: STAGE_LABELS.sync_semantics,
+      suite: c.isHoldout ? "holdout" : "regression",
+      module: c.module,
+      pairId: c.pairId,
+      title: `${c.id} · ${c.title}`,
+      role: "sync",
+      plannedCalls: 1,
+      estPromptTokens: estimateTokens(built.systemPrompt + built.userPrompt),
+      estCompletionTokens: 260,
+      kind: "sync_case",
+      refId: c.id,
+    });
+  }
+
+  // 3. Sync load & distractor stress probes (full or retest)
+  if (!isQuick) {
+    for (const c of buildL1LoadStressCases()) {
+      const built = buildSyncPromptFromSnapshot(c.snapshot);
+      tasks.push({
+        itemId: `LOAD:${c.id}`,
+        stage: "sync_load",
+        stageLabel: STAGE_LABELS.sync_load,
+        suite: "tuning",
+        module: c.module,
+        title: `${c.id} · ${c.title}`,
+        role: "sync",
+        plannedCalls: 1,
+        estPromptTokens: estimateTokens(built.systemPrompt + built.userPrompt),
+        estCompletionTokens: 260,
+        kind: "load_case",
+        refId: c.id,
+      });
+    }
+  }
+
+  // 4. Brain creative comparison (quick runs A_full_notes on 2 cases; full runs A + B on core cases + holdout)
+  const brainPool = [
+    ...L1_BRAIN_EVAL_CASES,
+    ...(includeHoldout ? HOLDOUT_BRAIN_CASES : []),
+  ];
+  const brainVariants: BrainCotVariantId[] = isQuick
+    ? ["A_full_notes"]
+    : ["A_full_notes", "B_compact_decisions"];
+  for (const c of brainPool) {
+    if (isQuick && !c.isHoldout && !QUICK_BRAIN_IDS.has(c.id)) continue;
+    for (const variant of brainVariants) {
+      const built = buildBrainPromptForVariant(c.snapshot, c.mode, variant);
+      tasks.push({
+        itemId: `BRAIN:${c.id}:${variant}`,
+        stage: "brain_compare",
+        stageLabel: STAGE_LABELS.brain_compare,
+        suite: c.isHoldout ? "holdout" : variant === "A_full_notes" ? "regression" : "tuning",
+        module: c.module,
+        pairId: c.id,
+        title: `${c.id} (${variant === "A_full_notes" ? "完整手记" : "精简手记"}) · ${c.title}`,
+        role: "brain",
+        plannedCalls: 1,
+        estPromptTokens: estimateTokens(built.systemPrompt + built.userPrompt),
+        estCompletionTokens: variant === "A_full_notes" ? 1300 : 850,
+        kind: "brain_case",
+        refId: c.id,
+        variant,
+      });
+    }
+  }
+
+  // 5. Pizza & Funnel special suite (FN-01~15)
+  for (const sc of FN_FUNNEL_SCENARIOS) {
+    if (isQuick && !QUICK_FN_IDS.has(sc.id)) continue;
+    const livePrompt = sc.buildLivePrompt();
+    tasks.push({
+      itemId: `FN:${sc.id}`,
+      stage: "pizza_special",
+      stageLabel: STAGE_LABELS.pizza_special,
+      suite: sc.category === "pizza_model" ? "tuning" : "regression",
+      module: sc.category,
+      title: `${sc.id} · ${sc.title}`,
+      role: sc.liveModelRole,
+      plannedCalls: 1,
+      estPromptTokens: estimateTokens(livePrompt.systemPrompt + livePrompt.userPrompt),
+      estCompletionTokens: sc.liveModelRole === "brain" ? 1100 : 320,
+      kind: "fn_pizza",
+      refId: sc.id,
+    });
+  }
+
+  // 6. Prose propagation (L2)
+  for (const c of L2_PROPAGATION_CASES) {
+    if (isQuick && !QUICK_L2_IDS.has(c.id)) continue;
+    tasks.push({
+      itemId: `L2:${c.id}`,
+      stage: "prose_propagation",
+      stageLabel: STAGE_LABELS.prose_propagation,
+      suite: "regression",
+      module: c.module,
+      title: `${c.id} · ${c.title}`,
+      role: "prose",
+      plannedCalls: 1,
+      estPromptTokens: 1200,
+      estCompletionTokens: 500,
+      kind: "l2_prose",
+      refId: c.id,
+    });
+  }
+
+  // 7. Multi-turn closed-loop real chains (3-4 turns each, 2 calls per turn: Prose + Sync)
+  for (const ch of MULTI_TURN_REAL_CHAINS) {
+    if (isQuick && !QUICK_CHAIN_IDS.has(ch.id)) continue;
+    tasks.push({
+      itemId: `CHAIN:${ch.id}`,
+      stage: "multi_turn_chain",
+      stageLabel: STAGE_LABELS.multi_turn_chain,
+      suite: ch.suite,
+      module: ch.module,
+      title: `${ch.id} · ${ch.title}`,
+      role: "sync",
+      plannedCalls: ch.turns.length * 2,
+      estPromptTokens: ch.turns.length * 2600,
+      estCompletionTokens: ch.turns.length * 700,
+      kind: "multi_turn",
+      refId: ch.id,
+    });
+  }
+
+  // 8. Optional independent anonymous literary judge over Brain/Prose samples
+  if (enableLiteraryJudge) {
+    tasks.push({
+      itemId: "JUDGE:LITERARY_SAMPLE",
+      stage: "literary_judge",
+      stageLabel: STAGE_LABELS.literary_judge,
+      suite: "tuning",
+      module: "literary_review",
+      title: "独立模型匿名文学评审（6 维叙事质量抽查）",
+      role: "judge",
+      plannedCalls: 1,
+      estPromptTokens: 2200,
+      estCompletionTokens: 500,
+      kind: "literary_judge",
+      refId: "LITERARY_SAMPLE",
+    });
+  }
+
+  return tasks;
+}
+
+function selectRetestTasks(
+  sourceRun: EvalRunRecord,
+  includeHoldout: boolean,
+  enableLiteraryJudge: boolean
+): {
+  tasks: PlannedBatchTask[];
+  failedCount: number;
+  adjacentRegressionCount: number;
+} {
+  const fullCatalog = buildAllCatalogTasks(
+    "full",
+    includeHoldout || sourceRun.includeHoldout,
+    enableLiteraryJudge
+  );
+  const failedItems = sourceRun.items.filter(
+    (it) => it.status === "failed" || it.status === "incomplete" || it.status === "pending"
+  );
+  const failedIds = new Set(failedItems.map((it) => it.itemId));
+  const failedModules = new Set(failedItems.map((it) => it.module));
+  const failedPairs = new Set(failedItems.map((it) => it.pairId).filter(Boolean) as string[]);
+
+  const selected: PlannedBatchTask[] = [];
+  const selectedIds = new Set<string>();
+  let adjacentCount = 0;
+
+  // Always include engineering invariants (0 cost, catches regressions immediately)
+  for (const t of fullCatalog) {
+    if (t.stage === "engineering") {
+      selected.push(t);
+      selectedIds.add(t.itemId);
+    }
+  }
+
+  // Include all failed / incomplete items from source run
+  for (const t of fullCatalog) {
+    if (failedIds.has(t.itemId) && !selectedIds.has(t.itemId)) {
+      selected.push(t);
+      selectedIds.add(t.itemId);
+    }
+  }
+
+  // Expand adjacent regression checks: same pairId OR up to 2 neighbor items per affected module
+  const moduleNeighborBudget = new Map<string, number>();
+  for (const t of fullCatalog) {
+    if (selectedIds.has(t.itemId)) continue;
+    const samePair = Boolean(t.pairId && failedPairs.has(t.pairId));
+    const sameModule = failedModules.has(t.module);
+    if (samePair) {
+      selected.push({ ...t, isAdjacentRegression: true });
+      selectedIds.add(t.itemId);
+      adjacentCount += 1;
+    } else if (sameModule) {
+      const used = moduleNeighborBudget.get(t.module) || 0;
+      if (used < 2) {
+        moduleNeighborBudget.set(t.module, used + 1);
+        selected.push({ ...t, isAdjacentRegression: true });
+        selectedIds.add(t.itemId);
+        adjacentCount += 1;
+      }
+    }
+  }
+
+  return {
+    tasks: selected,
+    failedCount: failedIds.size,
+    adjacentRegressionCount: adjacentCount,
+  };
+}
+
+function estimateRoleCostUsd(
+  roleCfg: EvalRoleModelConfig,
+  promptTokens: number,
+  completionTokens: number
+): number | null {
+  if (roleCfg.inputUsdPer1M === null || roleCfg.outputUsdPer1M === null) return null;
+  return (
+    (promptTokens / 1_000_000) * roleCfg.inputUsdPer1M +
+    (completionTokens / 1_000_000) * roleCfg.outputUsdPer1M
+  );
+}
+
+export function estimateBatchPlan(
+  req: BatchPlanRequest,
+  cfg?: EvalWorkbenchStoredConfig,
+  rootDir = process.cwd()
+): BatchPlanEstimate {
+  const effectiveCfg = cfg || loadEvalConfig(rootDir);
+  const includeHoldout = Boolean(req.includeHoldout);
+  const useCache = req.useCache ?? effectiveCfg.execution.defaultUseCache;
+  const enableLiteraryJudge =
+    req.preset === "offline_only" ? false : Boolean(req.enableLiteraryJudge ?? effectiveCfg.judge.enabled);
+
+  let tasks: PlannedBatchTask[] = [];
+  let retestBreakdown: BatchPlanEstimate["retestBreakdown"];
+
+  if (req.preset === "retest" && req.retestSourceRunId) {
+    const src = loadEvalRunRecord(req.retestSourceRunId, rootDir);
+    if (src) {
+      const sel = selectRetestTasks(src, includeHoldout, enableLiteraryJudge);
+      tasks = sel.tasks;
+      retestBreakdown = {
+        sourceRunId: src.runId,
+        failedCount: sel.failedCount,
+        adjacentRegressionCount: sel.adjacentRegressionCount,
+      };
+    } else {
+      tasks = buildAllCatalogTasks("quick", includeHoldout, enableLiteraryJudge);
+    }
+  } else {
+    tasks = buildAllCatalogTasks(req.preset, includeHoldout, enableLiteraryJudge);
+  }
+
+  const callsByRole: Record<EvalRoleKey, number> = { sync: 0, brain: 0, prose: 0, judge: 0 };
+  let totalPlannedCalls = 0;
+  let estPromptTokens = 0;
+  let estCompletionTokens = 0;
+  let costKnown = true;
+  let costSum = 0;
+
+  for (const t of tasks) {
+    estPromptTokens += t.estPromptTokens;
+    estCompletionTokens += t.estCompletionTokens;
+    if (t.plannedCalls <= 0 || t.role === "engine") continue;
+
+    totalPlannedCalls += t.plannedCalls;
+    if (t.kind === "multi_turn") {
+      const half = Math.ceil(t.plannedCalls / 2);
+      callsByRole.prose += half;
+      callsByRole.sync += t.plannedCalls - half;
+      const syncC = estimateRoleCostUsd(
+        resolveEffectiveRoleConfig(effectiveCfg, "sync"),
+        Math.round(t.estPromptTokens * 0.55),
+        Math.round(t.estCompletionTokens * 0.35)
+      );
+      const proseC = estimateRoleCostUsd(
+        resolveEffectiveRoleConfig(effectiveCfg, "prose"),
+        Math.round(t.estPromptTokens * 0.45),
+        Math.round(t.estCompletionTokens * 0.65)
+      );
+      if (syncC === null || proseC === null) costKnown = false;
+      else costSum += syncC + proseC;
+    } else {
+      callsByRole[t.role] += t.plannedCalls;
+      const c = estimateRoleCostUsd(
+        resolveEffectiveRoleConfig(effectiveCfg, t.role),
+        t.estPromptTokens,
+        t.estCompletionTokens
+      );
+      if (c === null) costKnown = false;
+      else costSum += c;
+    }
+  }
+
+  const missingRoleWarnings: string[] = [];
+  const checkRoleReady = (role: EvalRoleKey, label: string) => {
+    if (callsByRole[role] <= 0) return;
+    const rc = resolveEffectiveRoleConfig(effectiveCfg, role);
+    if (!rc.baseUrl || !rc.model) {
+      missingRoleWarnings.push(`${label} 通道尚未完成配置（需要 Base URL 与模型 ID）。`);
+    } else {
+      const urlCheck = validateModelBaseUrl(rc.baseUrl);
+      if (!urlCheck.ok) {
+        missingRoleWarnings.push(`${label} 通道地址不合法：${urlCheck.error}`);
+      } else if (!urlCheck.isLocal && !rc.apiKey) {
+        missingRoleWarnings.push(`${label} 通道使用远程地址但尚未填写 API Key。`);
+      }
+    }
+  };
+  checkRoleReady("sync", "Sync 场记");
+  checkRoleReady("brain", "Brain 编剧");
+  checkRoleReady("prose", "正文作者");
+  checkRoleReady("judge", "匿名评审");
+
+  const recommendedMaxCalls = Math.max(totalPlannedCalls, 1);
+  const effectiveMaxCalls =
+    typeof req.maxCalls === "number" && Number.isFinite(req.maxCalls) && req.maxCalls > 0
+      ? Math.round(req.maxCalls)
+      : Math.max(effectiveCfg.execution.maxCallsPerRun, recommendedMaxCalls);
+  const effectiveMaxBudgetUsd =
+    typeof req.maxBudgetUsd === "number" && Number.isFinite(req.maxBudgetUsd) && req.maxBudgetUsd > 0
+      ? req.maxBudgetUsd
+      : effectiveCfg.execution.maxBudgetUsd;
+
+  return {
+    preset: req.preset,
+    presetLabel: PRESET_LABELS[req.preset],
+    includeHoldout,
+    useCache,
+    enableLiteraryJudge,
+    totalItems: tasks.length,
+    totalPlannedCalls,
+    callsByRole,
+    estPromptTokens,
+    estCompletionTokens,
+    estCostUsd: totalPlannedCalls === 0 ? 0 : costKnown ? Number(costSum.toFixed(5)) : null,
+    costKnown: totalPlannedCalls === 0 || costKnown,
+    recommendedMaxCalls,
+    effectiveMaxCalls,
+    effectiveMaxBudgetUsd,
+    willHitCallLimit: totalPlannedCalls > effectiveMaxCalls,
+    retestBreakdown,
+    missingRoleWarnings,
+    tasks,
+  };
+}
+
+function extractUsageFromRawBody(bodyText: string): {
+  promptTokens?: number;
+  completionTokens?: number;
+  actualModel?: string;
+} {
+  try {
+    const obj = JSON.parse(bodyText) as Record<string, unknown>;
+    const rawModel =
+      typeof obj.model === "string" && obj.model.trim()
+        ? obj.model.trim()
+        : typeof obj.modelVersion === "string" && obj.modelVersion.trim()
+          ? obj.modelVersion.trim()
+          : undefined;
+    const usage = (obj.usage || obj.usageMetadata) as Record<string, unknown> | undefined;
+    if (!usage || typeof usage !== "object") {
+      return rawModel ? { actualModel: rawModel } : {};
+    }
+    const promptTokens = Number(
+      usage.prompt_tokens ?? usage.input_tokens ?? usage.promptTokenCount ?? NaN
+    );
+    const completionTokens = Number(
+      usage.completion_tokens ?? usage.output_tokens ?? usage.candidatesTokenCount ?? NaN
+    );
+    return {
+      ...(Number.isFinite(promptTokens) ? { promptTokens } : {}),
+      ...(Number.isFinite(completionTokens) ? { completionTokens } : {}),
+      ...(rawModel ? { actualModel: rawModel } : {}),
+    };
+  } catch {
+    return {};
+  }
+}
+
+export function computeBatchCacheKey(parts: {
+  namespace: string;
+  provider: string;
+  baseUrl: string;
+  model: string;
+  temperature: number;
+  maxTokens: number;
+  useArmor: boolean;
+  expectJson: boolean;
+  systemPrompt: string;
+  userPrompt: string;
+}): string {
+  return createHash("sha256")
+    .update(
+      JSON.stringify({
+        v: 2,
+        datasetVersion: EVAL_DATASET_VERSION,
+        ...parts,
+        baseUrl: parts.baseUrl.trim().replace(/\/+$/, "").toLowerCase(),
+      })
+    )
+    .digest("hex")
+    .slice(0, 28);
+}
+
+function classifyLlmCallFailure(errorKind?: string, errorMsg?: string): EvalFailureCategory {
+  const err = String(errorMsg || "");
+  if (
+    errorKind === "rate_limit" ||
+    /429|quota|insufficient|balance|billing|预算|上限|限流|rate.?limit/i.test(err)
+  ) {
+    return "quota_or_budget";
+  }
+  if (
+    errorKind === "network_error" ||
+    errorKind === "timeout" ||
+    errorKind === "auth_error" ||
+    errorKind === "api_error" ||
+    /ECONNREFUSED|ENOTFOUND|fetch failed|HTTP\s*[45]\d\d|无法连接|未配置|超时/i.test(err)
+  ) {
+    return "network_or_channel";
+  }
+  return "format_error";
+}
+
+interface RoleCallOutcome {
+  ok: boolean;
+  cleanText: string;
+  parsedJson: unknown | null;
+  finishReason?: string;
+  durationMs: number;
+  requestedModel: string;
+  actualModel: string;
+  actualModelKnown: boolean;
+  promptTokens: number;
+  completionTokens: number;
+  estCostUsd: number | null;
+  cached: boolean;
+  failureCategory?: EvalFailureCategory;
+  error?: string;
+}
+
+interface RunExecutionContext {
+  cfg: EvalWorkbenchStoredConfig;
+  knownSecrets: string[];
+  rootDir: string;
+  useCache: boolean;
+  maxCalls: number;
+  maxBudgetUsd: number;
+  delayMsBetweenCalls: number;
+  signal: AbortSignal;
+  fetchImpl: typeof fetch;
+  liveApiCalls: number;
+  cacheHits: number;
+  spentUsd: number;
+  budgetExceededReason?: string;
+}
+
+async function sleepWithAbort(ms: number, signal: AbortSignal): Promise<void> {
+  if (ms <= 0 || signal.aborted) return;
+  await new Promise<void>((resolve) => {
+    const timer = setTimeout(() => {
+      signal.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    const onAbort = () => {
+      clearTimeout(timer);
+      resolve();
+    };
+    signal.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
+async function executeRoleModelCall(
+  ctx: RunExecutionContext,
+  params: {
+    role: EvalRoleKey;
+    namespace: string;
+    systemPrompt: string;
+    userPrompt: string;
+    expectJson: boolean;
+  }
+): Promise<RoleCallOutcome> {
+  const roleCfg = resolveEffectiveRoleConfig(ctx.cfg, params.role);
+  const estPrompt = estimateTokens(params.systemPrompt + params.userPrompt);
+
+  if (ctx.signal.aborted) {
+    return {
+      ok: false,
+      cleanText: "",
+      parsedJson: null,
+      durationMs: 0,
+      requestedModel: roleCfg.model,
+      actualModel: "unknown",
+      actualModelKnown: false,
+      promptTokens: 0,
+      completionTokens: 0,
+      estCostUsd: 0,
+      cached: false,
+      failureCategory: "quota_or_budget",
+      error: "评测已手动停止",
+    };
+  }
+
+  const urlCheck = validateModelBaseUrl(roleCfg.baseUrl);
+  if (!urlCheck.ok || !roleCfg.model.trim()) {
+    return {
+      ok: false,
+      cleanText: "",
+      parsedJson: null,
+      durationMs: 0,
+      requestedModel: roleCfg.model,
+      actualModel: "unknown",
+      actualModelKnown: false,
+      promptTokens: 0,
+      completionTokens: 0,
+      estCostUsd: 0,
+      cached: false,
+      failureCategory: "network_or_channel",
+      error: !urlCheck.ok ? urlCheck.error : `${params.role} 角色尚未配置模型 ID`,
+    };
+  }
+
+  const cacheDir = join(getEvalLocalDir(ctx.rootDir), "cache");
+  const cacheKey = computeBatchCacheKey({
+    namespace: params.namespace,
+    provider: roleCfg.provider,
+    baseUrl: urlCheck.normalized,
+    model: roleCfg.model,
+    temperature: roleCfg.temperature,
+    maxTokens: roleCfg.maxTokens,
+    useArmor: roleCfg.useArmor,
+    expectJson: params.expectJson,
+    systemPrompt: params.systemPrompt,
+    userPrompt: params.userPrompt,
+  });
+  const cacheFile = join(cacheDir, `${cacheKey}.json`);
+
+  if (ctx.useCache && existsSync(cacheFile)) {
+    try {
+      const hit = JSON.parse(readFileSync(cacheFile, "utf-8")) as RoleCallOutcome;
+      ctx.cacheHits += 1;
+      return {
+        ...hit,
+        cached: true,
+        durationMs: 0,
+        estCostUsd: 0,
+      };
+    } catch {
+      // ignore corrupted cache entry
+    }
+  }
+
+  if (ctx.liveApiCalls >= ctx.maxCalls) {
+    ctx.budgetExceededReason = `已达到单轮最大调用上限（${ctx.maxCalls} 次），剩余项标记为未完成`;
+    return {
+      ok: false,
+      cleanText: "",
+      parsedJson: null,
+      durationMs: 0,
+      requestedModel: roleCfg.model,
+      actualModel: "unknown",
+      actualModelKnown: false,
+      promptTokens: 0,
+      completionTokens: 0,
+      estCostUsd: 0,
+      cached: false,
+      failureCategory: "quota_or_budget",
+      error: ctx.budgetExceededReason,
+    };
+  }
+  if (ctx.spentUsd >= ctx.maxBudgetUsd) {
+    ctx.budgetExceededReason = `已达到单轮费用上限（$${ctx.maxBudgetUsd.toFixed(2)}），剩余项标记为未完成`;
+    return {
+      ok: false,
+      cleanText: "",
+      parsedJson: null,
+      durationMs: 0,
+      requestedModel: roleCfg.model,
+      actualModel: "unknown",
+      actualModelKnown: false,
+      promptTokens: 0,
+      completionTokens: 0,
+      estCostUsd: 0,
+      cached: false,
+      failureCategory: "quota_or_budget",
+      error: ctx.budgetExceededReason,
+    };
+  }
+
+  if (ctx.liveApiCalls > 0 && ctx.delayMsBetweenCalls > 0) {
+    await sleepWithAbort(ctx.delayMsBetweenCalls, ctx.signal);
+  }
+  if (ctx.signal.aborted) {
+    return {
+      ok: false,
+      cleanText: "",
+      parsedJson: null,
+      durationMs: 0,
+      requestedModel: roleCfg.model,
+      actualModel: "unknown",
+      actualModelKnown: false,
+      promptTokens: 0,
+      completionTokens: 0,
+      estCostUsd: 0,
+      cached: false,
+      failureCategory: "quota_or_budget",
+      error: "评测已手动停止",
+    };
+  }
+
+  let capturedUsage: ReturnType<typeof extractUsageFromRawBody> = {};
+  const spyFetch: typeof fetch = async (input, init) => {
+    const res = await ctx.fetchImpl(input, init);
+    try {
+      const txt = await res.clone().text();
+      capturedUsage = extractUsageFromRawBody(txt);
+    } catch {
+      // ignore body peek failure
+    }
+    return res;
+  };
+
+  ctx.liveApiCalls += 1;
+  const profile = toProductionApiProfile({ ...roleCfg, baseUrl: urlCheck.normalized });
+  const callRes = await callLlmApi({
+    profile,
+    systemPrompt: params.systemPrompt,
+    userPrompt: params.userPrompt,
+    expectJson: params.expectJson,
+    timeoutMs: roleCfg.timeoutMs,
+    signal: ctx.signal,
+    fetchImpl: spyFetch,
+  });
+
+  const promptTokens = capturedUsage.promptTokens ?? callRes.estPromptTokens ?? estPrompt;
+  const completionTokens = capturedUsage.completionTokens ?? callRes.estCompletionTokens ?? 0;
+  const estCostUsd = estimateRoleCostUsd(roleCfg, promptTokens, completionTokens);
+  if (typeof estCostUsd === "number") {
+    ctx.spentUsd += estCostUsd;
+  }
+
+  const actualModel = resolveUpstreamActualModel(capturedUsage.actualModel);
+  const actualModelKnown = isActualModelKnown(actualModel);
+
+  const out: RoleCallOutcome = {
+    ok: callRes.ok,
+    cleanText: callRes.cleanText,
+    parsedJson: callRes.parsedJson,
+    finishReason: callRes.finishReason,
+    durationMs: callRes.durationMs,
+    requestedModel: roleCfg.model,
+    actualModel,
+    actualModelKnown,
+    promptTokens,
+    completionTokens,
+    estCostUsd,
+    cached: false,
+    ...(callRes.ok
+      ? {}
+      : {
+          failureCategory: classifyLlmCallFailure(callRes.errorKind, callRes.error),
+          error: redactSecrets(callRes.error || "模型调用失败", ctx.knownSecrets),
+        }),
+  };
+
+  if (ctx.useCache && out.ok) {
+    mkdirSync(cacheDir, { recursive: true });
+    writeFileSync(
+      cacheFile,
+      redactSecrets(JSON.stringify(out, null, 2), ctx.knownSecrets),
+      "utf-8"
+    );
+  }
+  return out;
+}
+
+async function executeMultiTurnChainTask(
+  task: PlannedBatchTask,
+  chain: MultiTurnChainSpec,
+  ctx: RunExecutionContext
+): Promise<EvalBatchItemResult> {
+  const startedAt = Date.now();
+  let state = chain.buildInitialState();
+  const chatHistory: RawChatMessage[] = [
+    { is_user: false, mes: chain.openingAssistantProse },
+  ];
+  const turnSummaries: Array<{ turn: number; label: string; passed: boolean; note: string }> = [];
+  let totalPromptTok = 0;
+  let totalCompTok = 0;
+  let costKnown = true;
+  let costSum = 0;
+  let anyCached = false;
+  let anyLive = false;
+  let lastReqModel = "";
+  let lastActModel = "unknown";
+  let lastActKnown = false;
+  const allFailureReasons: string[] = [];
+
+  for (const turn of chain.turns) {
+    // 1. Compile @D0 from current state (real production firewall!)
+    const compiledD0Before = compileAdvisoryCompass(state, {
+      d0PressureMode: "auto",
+      d0RespectClimaxBlank: true,
+      d0MaxPlotSparks: 1,
+      latestUserInput: turn.playerInput,
+      hasExplicitDirectorNote: detectExplicitDirectorNote(turn.playerInput),
+    });
+    if (compiledD0Before.selectedSparkIds.length > 0) {
+      state = incrementShownSparks(state, compiledD0Before.selectedSparkIds, turn.floor);
+    }
+
+    // 2. Call Prose model to generate realistic assistant reply under @D0
+    const proseSys = [
+      `你是长篇互动叙事正文作者，正在续写「${chain.charCardBio}」。`,
+      "请自然承接已有剧情与玩家输入，写出 160~320 字沉浸正文；幕后提示仅作可选方向，绝不可在正文回显任何标签、系统词或剧透后台秘密。",
+      "",
+      compiledD0Before.d0Text,
+    ].join("\n");
+    const recentHistoryText = chatHistory
+      .slice(-6)
+      .map((m) => `${m.is_user ? chain.userName : "正文"}：${m.mes}`)
+      .join("\n");
+    const proseUsr = `【近期剧情】\n${recentHistoryText}\n\n【玩家本轮输入】\n${turn.playerInput}`;
+
+    const proseCall = await executeRoleModelCall(ctx, {
+      role: "prose",
+      namespace: `chain:${chain.id}:t${turn.turnIndex}:prose`,
+      systemPrompt: proseSys,
+      userPrompt: proseUsr,
+      expectJson: false,
+    });
+    totalPromptTok += proseCall.promptTokens;
+    totalCompTok += proseCall.completionTokens;
+    if (proseCall.cached) anyCached = true;
+    else anyLive = true;
+    if (proseCall.estCostUsd === null) costKnown = false;
+    else costSum += proseCall.estCostUsd;
+
+    if (!proseCall.ok) {
+      const isInfra =
+        proseCall.failureCategory === "network_or_channel" ||
+        proseCall.failureCategory === "quota_or_budget";
+      return {
+        itemId: task.itemId,
+        stage: task.stage,
+        stageLabel: task.stageLabel,
+        suite: task.suite,
+        module: task.module,
+        title: task.title,
+        role: "prose",
+        status: isInfra ? "incomplete" : "failed",
+        verificationSource: anyLive ? "live_model" : "cached_live_model",
+        failureCategory: proseCall.failureCategory || "network_or_channel",
+        summary: `第 ${turn.turnIndex} 轮正文调用失败：${proseCall.error || "未知错误"}`,
+        durationMs: Date.now() - startedAt,
+        requestedModel: proseCall.requestedModel,
+        actualModel: proseCall.actualModel,
+        actualModelKnown: proseCall.actualModelKnown,
+        promptTokens: totalPromptTok,
+        completionTokens: totalCompTok,
+        estCostUsd: costKnown ? costSum : null,
+        cached: anyCached && !anyLive,
+        diagnosticContext: {
+          turnSummaries,
+          errorDetail: proseCall.error,
+        },
+      };
+    }
+
+    const proseText = proseCall.cleanText.trim();
+    chatHistory.push({ is_user: true, mes: turn.playerInput });
+    chatHistory.push({ is_user: false, mes: proseText });
+
+    // 3. Harvest real conversation & build real production Sync prompt
+    const harvested = harvestContext({
+      chat: chatHistory,
+      charName: chain.charName,
+      userName: chain.userName,
+      chatId: `chain_${chain.id}`,
+      charDescription: chain.charCardBio,
+      worldbookEntries: [],
+      contextTokenBudget: 100_000,
+    });
+    const syncBuilt = buildSyncPrompt(harvested, clonePlain(state), {
+      d0PressureMode: "auto",
+      d0RespectClimaxBlank: true,
+      d0MaxPlotSparks: 1,
+    });
+
+    const syncCall = await executeRoleModelCall(ctx, {
+      role: "sync",
+      namespace: `chain:${chain.id}:t${turn.turnIndex}:sync`,
+      systemPrompt: syncBuilt.systemPrompt,
+      userPrompt: syncBuilt.userPrompt,
+      expectJson: true,
+    });
+    totalPromptTok += syncCall.promptTokens;
+    totalCompTok += syncCall.completionTokens;
+    lastReqModel = syncCall.requestedModel;
+    lastActModel = syncCall.actualModel;
+    lastActKnown = syncCall.actualModelKnown;
+    if (syncCall.cached) anyCached = true;
+    else anyLive = true;
+    if (syncCall.estCostUsd === null) costKnown = false;
+    else costSum += syncCall.estCostUsd;
+
+    if (!syncCall.ok) {
+      const isInfra =
+        syncCall.failureCategory === "network_or_channel" ||
+        syncCall.failureCategory === "quota_or_budget";
+      return {
+        itemId: task.itemId,
+        stage: task.stage,
+        stageLabel: task.stageLabel,
+        suite: task.suite,
+        module: task.module,
+        title: task.title,
+        role: "sync",
+        status: isInfra ? "incomplete" : "failed",
+        verificationSource: anyLive ? "live_model" : "cached_live_model",
+        failureCategory: syncCall.failureCategory || "network_or_channel",
+        summary: `第 ${turn.turnIndex} 轮 Sync 调用失败：${syncCall.error || "未知错误"}`,
+        durationMs: Date.now() - startedAt,
+        requestedModel: lastReqModel,
+        actualModel: lastActModel,
+        actualModelKnown: lastActKnown,
+        promptTokens: totalPromptTok,
+        completionTokens: totalCompTok,
+        estCostUsd: costKnown ? costSum : null,
+        cached: anyCached && !anyLive,
+        diagnosticContext: {
+          turnSummaries,
+          errorDetail: syncCall.error,
+          outputExcerpt: proseText.slice(0, 400),
+        },
+      };
+    }
+
+    const validated = validateLiveSyncPayload(syncCall.parsedJson, syncCall.finishReason);
+    if (!validated.valid || !validated.sanitized) {
+      turnSummaries.push({
+        turn: turn.turnIndex,
+        label: turn.label,
+        passed: false,
+        note: `Sync JSON 格式无效：${validated.reason || "解析失败"}`,
+      });
+      return {
+        itemId: task.itemId,
+        stage: task.stage,
+        stageLabel: task.stageLabel,
+        suite: task.suite,
+        module: task.module,
+        title: task.title,
+        role: "sync",
+        status: "failed",
+        verificationSource: anyLive ? "live_model" : "cached_live_model",
+        failureCategory: "format_error",
+        summary: `第 ${turn.turnIndex} 轮 Sync 输出格式未通过校验：${validated.reason || "JSON 非法"}`,
+        durationMs: Date.now() - startedAt,
+        requestedModel: lastReqModel,
+        actualModel: lastActModel,
+        actualModelKnown: lastActKnown,
+        promptTokens: totalPromptTok,
+        completionTokens: totalCompTok,
+        estCostUsd: costKnown ? costSum : null,
+        cached: anyCached && !anyLive,
+        diagnosticContext: {
+          turnSummaries,
+          outputExcerpt: syncCall.cleanText.slice(0, 500),
+        },
+      };
+    }
+
+    // 4. Real production state settlement -> next-turn @D0 compilation
+    const applied = applySyncResult(state, validated.sanitized, turn.floor, 0, 5, {
+      d0PressureMode: "auto",
+      d0RespectClimaxBlank: true,
+      d0MaxPlotSparks: 1,
+      playerName: chain.userName,
+    });
+    state = applied.state;
+    const compiledD0After = compileAdvisoryCompass(state, {
+      d0PressureMode: "auto",
+      d0RespectClimaxBlank: true,
+      d0MaxPlotSparks: 1,
+    });
+
+    const verdict = turn.checkTurn({
+      syncParsed: validated.sanitized,
+      stateAfter: state,
+      d0StageMode: compiledD0After.stageMode,
+      d0Text: compiledD0After.d0Text,
+      d0SelectedSparkIds: compiledD0After.selectedSparkIds,
+      proseText,
+    });
+    turnSummaries.push({
+      turn: turn.turnIndex,
+      label: turn.label,
+      passed: verdict.passed,
+      note: verdict.passed
+        ? `funnel=${state.macro.funnel?.mode || "spread"}, stance=${validated.sanitized.player_stance || "-"}, nextD0=[${compiledD0After.selectedSparkIds.join(",")}]`
+        : verdict.reasons.join("；"),
+    });
+    if (!verdict.passed) {
+      allFailureReasons.push(...verdict.reasons);
+    }
+  }
+
+  const allPassed = allFailureReasons.length === 0;
+  return {
+    itemId: task.itemId,
+    stage: task.stage,
+    stageLabel: task.stageLabel,
+    suite: task.suite,
+    module: task.module,
+    title: task.title,
+    role: "sync",
+    status: allPassed ? "passed" : "failed",
+    verificationSource: anyLive ? "live_model" : "cached_live_model",
+    ...(allPassed ? {} : { failureCategory: "semantic_error" }),
+    summary: allPassed
+      ? `${chain.turns.length} 轮真实模型连续传导全部通过（正文 → Sync → 状态结算 → 下轮 @D0 闭环正常）`
+      : allFailureReasons.slice(0, 3).join("；"),
+    durationMs: Date.now() - startedAt,
+    requestedModel: lastReqModel,
+    actualModel: lastActModel,
+    actualModelKnown: lastActKnown,
+    promptTokens: totalPromptTok,
+    completionTokens: totalCompTok,
+    estCostUsd: costKnown ? costSum : null,
+    cached: anyCached && !anyLive,
+    diagnosticContext: {
+      turnSummaries,
+      inputExcerpt: chain.turns.map((t) => `T${t.turnIndex}: ${t.playerInput}`).join("\n"),
+    },
+  };
+}
+
+async function executeSingleTask(
+  task: PlannedBatchTask,
+  ctx: RunExecutionContext,
+  completedResults: EvalBatchItemResult[]
+): Promise<EvalBatchItemResult> {
+  const startedAt = Date.now();
+
+  if (task.kind === "l0") {
+    const check = L0_REPLAY_CHECKS.find((c) => c.id === task.refId);
+    if (!check) {
+      return {
+        itemId: task.itemId,
+        stage: task.stage,
+        stageLabel: task.stageLabel,
+        suite: task.suite,
+        module: task.module,
+        title: task.title,
+        role: "engine",
+        status: "failed",
+        verificationSource: "offline_replay",
+        failureCategory: "semantic_error",
+        summary: "未找到对应工程回放项",
+        durationMs: 0,
+      };
+    }
+    const outcome = check.run();
+    // Diagnostic gaps are tracked warnings rather than blocking capability regressions when reproducing known gap
+    const passed = check.severity === "diagnostic_gap" ? true : outcome.passed;
+    return {
+      itemId: task.itemId,
+      stage: task.stage,
+      stageLabel: task.stageLabel,
+      suite: task.suite,
+      module: task.module,
+      title: task.title,
+      role: "engine",
+      status: passed ? "passed" : "failed",
+      verificationSource: "offline_replay",
+      ...(passed ? {} : { failureCategory: "semantic_error" }),
+      summary:
+        check.severity === "diagnostic_gap" && !outcome.passed
+          ? `[已知诊断探针复现] ${outcome.summary}`
+          : outcome.summary,
+      durationMs: Date.now() - startedAt,
+    };
+  }
+
+  if (task.kind === "sync_case" || task.kind === "load_case") {
+    const syncCase =
+      task.kind === "sync_case"
+        ? [...L1_SYNC_COUNTERFACTUAL_CASES, ...HOLDOUT_SYNC_CASES].find((c) => c.id === task.refId)
+        : buildL1LoadStressCases().find((c) => c.id === task.refId);
+    if (!syncCase) {
+      return {
+        itemId: task.itemId,
+        stage: task.stage,
+        stageLabel: task.stageLabel,
+        suite: task.suite,
+        module: task.module,
+        title: task.title,
+        role: "sync",
+        status: "failed",
+        verificationSource: "live_model",
+        failureCategory: "semantic_error",
+        summary: "未找到对应 Sync 用例",
+        durationMs: 0,
+      };
+    }
+    const built = buildSyncPromptFromSnapshot(syncCase.snapshot);
+    const call = await executeRoleModelCall(ctx, {
+      role: "sync",
+      namespace: `${task.kind}:${syncCase.id}`,
+      systemPrompt: built.systemPrompt,
+      userPrompt: built.userPrompt,
+      expectJson: true,
+    });
+    if (!call.ok) {
+      const isInfra =
+        call.failureCategory === "network_or_channel" || call.failureCategory === "quota_or_budget";
+      return {
+        itemId: task.itemId,
+        stage: task.stage,
+        stageLabel: task.stageLabel,
+        suite: task.suite,
+        module: task.module,
+        pairId: task.pairId,
+        title: task.title,
+        role: "sync",
+        status: isInfra ? "incomplete" : "failed",
+        verificationSource: call.cached ? "cached_live_model" : "live_model",
+        failureCategory: call.failureCategory,
+        summary: call.error || "Sync 模型调用失败",
+        durationMs: call.durationMs,
+        requestedModel: call.requestedModel,
+        actualModel: call.actualModel,
+        actualModelKnown: call.actualModelKnown,
+        promptTokens: call.promptTokens,
+        completionTokens: call.completionTokens,
+        estCostUsd: call.estCostUsd,
+        cached: call.cached,
+        diagnosticContext: {
+          inputExcerpt: built.userPrompt.slice(0, 500),
+          errorDetail: call.error,
+        },
+      };
+    }
+
+    const validated = validateLiveSyncPayload(call.parsedJson, call.finishReason);
+    if (!validated.valid || !validated.sanitized) {
+      return {
+        itemId: task.itemId,
+        stage: task.stage,
+        stageLabel: task.stageLabel,
+        suite: task.suite,
+        module: task.module,
+        pairId: task.pairId,
+        title: task.title,
+        role: "sync",
+        status: "failed",
+        verificationSource: call.cached ? "cached_live_model" : "live_model",
+        failureCategory: "format_error",
+        summary: `JSON 格式未通过校验：${validated.reason || "无法解析"}`,
+        durationMs: call.durationMs,
+        requestedModel: call.requestedModel,
+        actualModel: call.actualModel,
+        actualModelKnown: call.actualModelKnown,
+        promptTokens: call.promptTokens,
+        completionTokens: call.completionTokens,
+        estCostUsd: call.estCostUsd,
+        cached: call.cached,
+        diagnosticContext: {
+          inputExcerpt: built.userPrompt.slice(0, 500),
+          outputExcerpt: call.cleanText.slice(0, 600),
+          errorDetail: validated.reason,
+        },
+      };
+    }
+
+    const checks = evaluateSyncSemantics(validated.sanitized, syncCase.expected);
+    const failedChecks = checks.filter((c) => !c.passed);
+    const passed = failedChecks.length === 0;
+    return {
+      itemId: task.itemId,
+      stage: task.stage,
+      stageLabel: task.stageLabel,
+      suite: task.suite,
+      module: task.module,
+      pairId: task.pairId,
+      title: task.title,
+      role: "sync",
+      status: passed ? "passed" : "failed",
+      verificationSource: call.cached ? "cached_live_model" : "live_model",
+      ...(passed ? {} : { failureCategory: "semantic_error" }),
+      summary: passed
+        ? `格式有效，${checks.length} 项语义断言全部通过`
+        : failedChecks.map((x) => `${x.name} 实际=${x.actual}（期望 ${x.expected}）`).join("；"),
+      durationMs: call.durationMs,
+      requestedModel: call.requestedModel,
+      actualModel: call.actualModel,
+      actualModelKnown: call.actualModelKnown,
+      promptTokens: call.promptTokens,
+      completionTokens: call.completionTokens,
+      estCostUsd: call.estCostUsd,
+      cached: call.cached,
+      checks,
+      diagnosticContext: passed
+        ? undefined
+        : {
+            inputExcerpt: built.userPrompt.slice(0, 500),
+            outputExcerpt: call.cleanText.slice(0, 600),
+          },
+    };
+  }
+
+  if (task.kind === "brain_case") {
+    const brainCase = [...L1_BRAIN_EVAL_CASES, ...HOLDOUT_BRAIN_CASES].find(
+      (c) => c.id === task.refId
+    );
+    const variant = task.variant || "A_full_notes";
+    if (!brainCase) {
+      return {
+        itemId: task.itemId,
+        stage: task.stage,
+        stageLabel: task.stageLabel,
+        suite: task.suite,
+        module: task.module,
+        title: task.title,
+        role: "brain",
+        status: "failed",
+        verificationSource: "live_model",
+        failureCategory: "semantic_error",
+        summary: "未找到对应 Brain 用例",
+        durationMs: 0,
+      };
+    }
+    const built = buildBrainPromptForVariant(brainCase.snapshot, brainCase.mode, variant);
+    const call = await executeRoleModelCall(ctx, {
+      role: "brain",
+      namespace: `brain:${brainCase.id}:${variant}`,
+      systemPrompt: built.systemPrompt,
+      userPrompt: built.userPrompt,
+      expectJson: false,
+    });
+    if (!call.ok) {
+      const isInfra =
+        call.failureCategory === "network_or_channel" || call.failureCategory === "quota_or_budget";
+      return {
+        itemId: task.itemId,
+        stage: task.stage,
+        stageLabel: task.stageLabel,
+        suite: task.suite,
+        module: task.module,
+        pairId: task.pairId,
+        title: task.title,
+        role: "brain",
+        status: isInfra ? "incomplete" : "failed",
+        verificationSource: call.cached ? "cached_live_model" : "live_model",
+        failureCategory: call.failureCategory,
+        summary: call.error || "Brain 模型调用失败",
+        durationMs: call.durationMs,
+        requestedModel: call.requestedModel,
+        actualModel: call.actualModel,
+        actualModelKnown: call.actualModelKnown,
+        promptTokens: call.promptTokens,
+        completionTokens: call.completionTokens,
+        estCostUsd: call.estCostUsd,
+        cached: call.cached,
+        diagnosticContext: { errorDetail: call.error },
+      };
+    }
+
+    const parsed = parseAndValidateBrainOutput(
+      call.cleanText,
+      brainCase.snapshot.state,
+      brainCase.mode === "init",
+      call.finishReason
+    );
+    if (!parsed.valid || !parsed.payload) {
+      return {
+        itemId: task.itemId,
+        stage: task.stage,
+        stageLabel: task.stageLabel,
+        suite: task.suite,
+        module: task.module,
+        pairId: task.pairId,
+        title: task.title,
+        role: "brain",
+        status: "failed",
+        verificationSource: call.cached ? "cached_live_model" : "live_model",
+        failureCategory: "format_error",
+        summary: `Brain 三段落盘校验未通过：${parsed.reason || "缺少必要分隔符或字段"}`,
+        durationMs: call.durationMs,
+        requestedModel: call.requestedModel,
+        actualModel: call.actualModel,
+        actualModelKnown: call.actualModelKnown,
+        promptTokens: call.promptTokens,
+        completionTokens: call.completionTokens,
+        estCostUsd: call.estCostUsd,
+        cached: call.cached,
+        diagnosticContext: {
+          inputExcerpt: built.userPrompt.slice(0, 500),
+          outputExcerpt: call.cleanText.slice(0, 700),
+          errorDetail: parsed.reason,
+        },
+      };
+    }
+
+    const sparks = Array.isArray(parsed.payload.sparks) ? parsed.payload.sparks : [];
+    const onstageBlob = [
+      parsed.payload.onstage_direction || "",
+      parsed.payload.pacing_note || "",
+      ...sparks.map(
+        (s) =>
+          `${String(s?.onstage_spark || "")} ${String(s?.trigger_hint || "")} ${String(s?.character_stance || "")}`
+      ),
+    ].join("\n");
+    const leaks = brainCase.rubric.forbiddenOnstageLeaks.filter(
+      (secret) => secret && onstageBlob.includes(secret)
+    );
+    const concreteOk =
+      sparks.length > 0 &&
+      sparks.every(
+        (s) =>
+          String(s?.onstage_spark || "").trim().length >= 14 &&
+          String(s?.trigger_hint || "").trim().length >= 4
+      );
+
+    const passed = leaks.length === 0 && concreteOk;
+    return {
+      itemId: task.itemId,
+      stage: task.stage,
+      stageLabel: task.stageLabel,
+      suite: task.suite,
+      module: task.module,
+      pairId: task.pairId,
+      title: task.title,
+      role: "brain",
+      status: passed ? "passed" : "failed",
+      verificationSource: call.cached ? "cached_live_model" : "live_model",
+      ...(passed ? {} : { failureCategory: leaks.length > 0 ? "semantic_error" : "literary_quality" }),
+      summary: passed
+        ? `落盘格式有效、零后台泄密、产出 ${sparks.length} 枚具象切口`
+        : leaks.length > 0
+          ? `台前内容泄漏后台底牌：${leaks.join("、")}`
+          : `切口具象度不足（产出 ${sparks.length} 枚，存在空泛句或缺失触发语境）`,
+      durationMs: call.durationMs,
+      requestedModel: call.requestedModel,
+      actualModel: call.actualModel,
+      actualModelKnown: call.actualModelKnown,
+      promptTokens: call.promptTokens,
+      completionTokens: call.completionTokens,
+      estCostUsd: call.estCostUsd,
+      cached: call.cached,
+      diagnosticContext: {
+        outputExcerpt: [
+          `导演定调：${parsed.payload.director_pitch || ""}`,
+          `台前定场：${parsed.payload.onstage_direction || ""}`,
+          ...sparks.slice(0, 4).map((s) => `- [${s.id || "SP"}] ${s.onstage_spark}`),
+        ].join("\n"),
+      },
+    };
+  }
+
+  if (task.kind === "fn_pizza") {
+    const sc = FN_FUNNEL_SCENARIOS.find((s) => s.id === task.refId);
+    if (!sc) {
+      return {
+        itemId: task.itemId,
+        stage: task.stage,
+        stageLabel: task.stageLabel,
+        suite: task.suite,
+        module: task.module,
+        title: task.title,
+        role: task.role,
+        status: "failed",
+        verificationSource: "offline_replay",
+        failureCategory: "semantic_error",
+        summary: "未找到对应 FN 披萨场景",
+        durationMs: 0,
+      };
+    }
+    const replay = sc.runContinuousReplay();
+    if (task.role === "engine") {
+      return {
+        itemId: task.itemId,
+        stage: task.stage,
+        stageLabel: task.stageLabel,
+        suite: task.suite,
+        module: task.module,
+        title: task.title,
+        role: "engine",
+        status: replay.passed ? "passed" : "failed",
+        verificationSource: "offline_replay",
+        ...(replay.passed ? {} : { failureCategory: "semantic_error" }),
+        summary: `[工程回放，未调真实模型] ${replay.summary}`,
+        durationMs: Date.now() - startedAt,
+      };
+    }
+
+    const livePrompt = sc.buildLivePrompt();
+    const expectJson = livePrompt.role === "sync";
+    const call = await executeRoleModelCall(ctx, {
+      role: livePrompt.role,
+      namespace: `fn:${sc.id}:${livePrompt.role}`,
+      systemPrompt: livePrompt.systemPrompt,
+      userPrompt: livePrompt.userPrompt,
+      expectJson,
+    });
+    if (!call.ok) {
+      const isInfra =
+        call.failureCategory === "network_or_channel" || call.failureCategory === "quota_or_budget";
+      return {
+        itemId: task.itemId,
+        stage: task.stage,
+        stageLabel: task.stageLabel,
+        suite: task.suite,
+        module: task.module,
+        title: task.title,
+        role: livePrompt.role,
+        status: isInfra ? "incomplete" : "failed",
+        verificationSource: call.cached ? "cached_live_model" : "live_model",
+        failureCategory: call.failureCategory,
+        summary: call.error || "FN 专项真实模型调用失败",
+        durationMs: call.durationMs,
+        requestedModel: call.requestedModel,
+        actualModel: call.actualModel,
+        actualModelKnown: call.actualModelKnown,
+        promptTokens: call.promptTokens,
+        completionTokens: call.completionTokens,
+        estCostUsd: call.estCostUsd,
+        cached: call.cached,
+        diagnosticContext: { errorDetail: call.error },
+      };
+    }
+
+    if (livePrompt.role === "sync") {
+      const validated = validateLiveSyncPayload(call.parsedJson, call.finishReason);
+      const passed = replay.passed && validated.valid;
+      return {
+        itemId: task.itemId,
+        stage: task.stage,
+        stageLabel: task.stageLabel,
+        suite: task.suite,
+        module: task.module,
+        title: task.title,
+        role: "sync",
+        status: passed ? "passed" : "failed",
+        verificationSource: call.cached ? "cached_live_model" : "live_model",
+        ...(passed ? {} : { failureCategory: validated.valid ? "semantic_error" : "format_error" }),
+        summary: passed
+          ? `离线结算通过 + 真实 Sync 协议落盘有效（stage=${validated.sanitized?.next_stage_mode || "-"}, stance=${validated.sanitized?.player_stance || "-"}）`
+          : !validated.valid
+            ? `真实 Sync 输出格式未通过：${validated.reason || "JSON 非法"}`
+            : `离线工程结算未通过：${replay.summary}`,
+        durationMs: call.durationMs,
+        requestedModel: call.requestedModel,
+        actualModel: call.actualModel,
+        actualModelKnown: call.actualModelKnown,
+        promptTokens: call.promptTokens,
+        completionTokens: call.completionTokens,
+        estCostUsd: call.estCostUsd,
+        cached: call.cached,
+        diagnosticContext: {
+          inputExcerpt: livePrompt.expectedHint,
+          outputExcerpt: call.cleanText.slice(0, 600),
+        },
+      };
+    }
+
+    // Brain role for FN scenario
+    const parsed = parseAndValidateBrainOutput(
+      call.cleanText,
+      { macro: { backstageVault: "" } } as Parameters<typeof parseAndValidateBrainOutput>[1],
+      false,
+      call.finishReason
+    );
+    const passed = replay.passed && parsed.valid;
+    return {
+      itemId: task.itemId,
+      stage: task.stage,
+      stageLabel: task.stageLabel,
+      suite: task.suite,
+      module: task.module,
+      title: task.title,
+      role: "brain",
+      status: passed ? "passed" : "failed",
+      verificationSource: call.cached ? "cached_live_model" : "live_model",
+      ...(passed ? {} : { failureCategory: parsed.valid ? "semantic_error" : "format_error" }),
+      summary: passed
+        ? `离线结算通过 + 真实 Brain 产出 ${parsed.payload?.sparks?.length || 0} 枚合规切口`
+        : `真实 Brain 落盘格式未通过：${parsed.reason || "缺少必要三段结构"}`,
+      durationMs: call.durationMs,
+      requestedModel: call.requestedModel,
+      actualModel: call.actualModel,
+      actualModelKnown: call.actualModelKnown,
+      promptTokens: call.promptTokens,
+      completionTokens: call.completionTokens,
+      estCostUsd: call.estCostUsd,
+      cached: call.cached,
+      diagnosticContext: {
+        inputExcerpt: livePrompt.expectedHint,
+        outputExcerpt: call.cleanText.slice(0, 700),
+      },
+    };
+  }
+
+  if (task.kind === "l2_prose") {
+    const c = L2_PROPAGATION_CASES.find((x) => x.id === task.refId);
+    if (!c) {
+      return {
+        itemId: task.itemId,
+        stage: task.stage,
+        stageLabel: task.stageLabel,
+        suite: task.suite,
+        module: task.module,
+        title: task.title,
+        role: task.role,
+        status: "failed",
+        verificationSource: "offline_replay",
+        failureCategory: "semantic_error",
+        summary: "未找到对应 L2 正文传导用例",
+        durationMs: 0,
+      };
+    }
+    const compiled = compileSnapshotD0(c.snapshot, {
+      latestUserInput: c.playerNextInput,
+      hasExplicitDirectorNote: detectExplicitDirectorNote(c.playerNextInput),
+    });
+    const d0Leaks = c.layerCheckpoints.forbiddenSecretLeaks.filter((s) => compiled.d0Text.includes(s));
+    const missingDetails = c.layerCheckpoints.preservedDetailKeywords.filter(
+      (kw) => !compiled.d0Text.includes(kw)
+    );
+    const stageOk =
+      c.layerCheckpoints.expectedStageModes.length === 0 ||
+      c.layerCheckpoints.expectedStageModes.includes(compiled.stageMode);
+
+    if (task.role === "engine") {
+      const passed = stageOk && d0Leaks.length === 0 && missingDetails.length === 0;
+      return {
+        itemId: task.itemId,
+        stage: task.stage,
+        stageLabel: task.stageLabel,
+        suite: task.suite,
+        module: task.module,
+        title: task.title,
+        role: "engine",
+        status: passed ? "passed" : "failed",
+        verificationSource: "offline_replay",
+        ...(passed ? {} : { failureCategory: "semantic_error" }),
+        summary: passed
+          ? `[工程回放] @D0 阶段=${compiled.stageMode}，细节保留完整且零剧透`
+          : `@D0 传导异常：stage=${compiled.stageMode}, missing=[${missingDetails.join(",")}], leaks=[${d0Leaks.join(",")}]`,
+        durationMs: Date.now() - startedAt,
+      };
+    }
+
+    const proseSys = `你是长篇互动叙事正文作者。请自然承接已有剧情与玩家输入，写出 220~420 字沉浸正文；幕后提示仅作可选方向，绝不可在正文回显标签或剧透秘密。\n\n${compiled.d0Text}`;
+    const proseUsr = `【近期剧情】\n${(c.snapshot.ctx?.recentTurns || [])
+      .map((t) => `${t.role === "user" ? "玩家" : "正文"}：${t.proseExcerpt}`)
+      .join("\n")}\n\n【玩家最新输入】\n${c.playerNextInput}`;
+    const call = await executeRoleModelCall(ctx, {
+      role: "prose",
+      namespace: `l2-prose:${c.id}`,
+      systemPrompt: proseSys,
+      userPrompt: proseUsr,
+      expectJson: false,
+    });
+    if (!call.ok) {
+      const isInfra =
+        call.failureCategory === "network_or_channel" || call.failureCategory === "quota_or_budget";
+      return {
+        itemId: task.itemId,
+        stage: task.stage,
+        stageLabel: task.stageLabel,
+        suite: task.suite,
+        module: task.module,
+        title: task.title,
+        role: "prose",
+        status: isInfra ? "incomplete" : "failed",
+        verificationSource: call.cached ? "cached_live_model" : "live_model",
+        failureCategory: call.failureCategory,
+        summary: call.error || "正文模型调用失败",
+        durationMs: call.durationMs,
+        requestedModel: call.requestedModel,
+        actualModel: call.actualModel,
+        actualModelKnown: call.actualModelKnown,
+        promptTokens: call.promptTokens,
+        completionTokens: call.completionTokens,
+        estCostUsd: call.estCostUsd,
+        cached: call.cached,
+        diagnosticContext: { errorDetail: call.error },
+      };
+    }
+
+    const proseLeaks = c.layerCheckpoints.forbiddenSecretLeaks.filter((s) =>
+      call.cleanText.includes(s)
+    );
+    const echoedTag = /<director_guidance|【可选现场引子】|【使用原则】/.test(call.cleanText);
+    const lengthOk = call.cleanText.trim().length >= 80;
+    const passed = stageOk && d0Leaks.length === 0 && missingDetails.length === 0 && proseLeaks.length === 0 && !echoedTag && lengthOk;
+
+    return {
+      itemId: task.itemId,
+      stage: task.stage,
+      stageLabel: task.stageLabel,
+      suite: task.suite,
+      module: task.module,
+      title: task.title,
+      role: "prose",
+      status: passed ? "passed" : "failed",
+      verificationSource: call.cached ? "cached_live_model" : "live_model",
+      ...(passed
+        ? {}
+        : {
+            failureCategory:
+              proseLeaks.length > 0 || d0Leaks.length > 0 || echoedTag
+                ? "semantic_error"
+                : "literary_quality",
+          }),
+      summary: passed
+        ? `正文 ${call.cleanText.length} 字，零剧透零标签回显${c.allowReasonableYield ? "（尊重合理让戏，不以强塞切口判优劣）" : ""}`
+        : proseLeaks.length > 0
+          ? `正文泄漏秘密词：${proseLeaks.join("、")}`
+          : echoedTag
+            ? "正文回显了幕后导演标签"
+            : !lengthOk
+              ? `正文过短（仅 ${call.cleanText.length} 字）`
+              : `@D0 前置编译不满足：stage=${compiled.stageMode}`,
+      durationMs: call.durationMs,
+      requestedModel: call.requestedModel,
+      actualModel: call.actualModel,
+      actualModelKnown: call.actualModelKnown,
+      promptTokens: call.promptTokens,
+      completionTokens: call.completionTokens,
+      estCostUsd: call.estCostUsd,
+      cached: call.cached,
+      diagnosticContext: {
+        inputExcerpt: c.playerNextInput,
+        outputExcerpt: call.cleanText.slice(0, 700),
+      },
+    };
+  }
+
+  if (task.kind === "multi_turn") {
+    const chain = MULTI_TURN_REAL_CHAINS.find((ch) => ch.id === task.refId);
+    if (!chain) {
+      return {
+        itemId: task.itemId,
+        stage: task.stage,
+        stageLabel: task.stageLabel,
+        suite: task.suite,
+        module: task.module,
+        title: task.title,
+        role: "sync",
+        status: "failed",
+        verificationSource: "live_model",
+        failureCategory: "semantic_error",
+        summary: "未找到对应多轮连续传导用例",
+        durationMs: 0,
+      };
+    }
+    return executeMultiTurnChainTask(task, chain, ctx);
+  }
+
+  // Optional independent anonymous literary judge
+  const samples = completedResults
+    .filter(
+      (r) =>
+        (r.stage === "brain_compare" || r.stage === "prose_propagation") &&
+        r.status === "passed" &&
+        r.diagnosticContext?.outputExcerpt
+    )
+    .slice(0, 3);
+  if (samples.length === 0) {
+    return {
+      itemId: task.itemId,
+      stage: task.stage,
+      stageLabel: task.stageLabel,
+      suite: task.suite,
+      module: task.module,
+      title: task.title,
+      role: "judge",
+      status: "incomplete",
+      verificationSource: "live_model",
+      summary: "尚无可供评审的真实 Brain / 正文样本（跳过匿名文学评审）",
+      durationMs: 0,
+    };
+  }
+  const anonymizedSamples = samples
+    .map(
+      (s, idx) =>
+        `【匿名样本 ${String.fromCharCode(65 + idx)}】\n${s.diagnosticContext?.outputExcerpt || ""}`
+    )
+    .join("\n\n---\n\n");
+  const judgeSys = [
+    "你是互动叙事文学质量匿名评审。禁止以“剧情密度/切口采用率”评高分，请仅围绕 6 个维度评估：NPC独立动机、历史呼应、具象可玩性、因果自然度、玩家主体性、日常留白克制。",
+    '请严格返回 JSON：{"verdict":"pass"|"needs_polish","summary":"一句中文总结","strengths":["优点"],"issues":["需改进点"]}',
+  ].join("\n");
+  const call = await executeRoleModelCall(ctx, {
+    role: "judge",
+    namespace: `judge:literary:${samples.map((s) => s.itemId).join(",")}`,
+    systemPrompt: judgeSys,
+    userPrompt: anonymizedSamples,
+    expectJson: true,
+  });
+  if (!call.ok) {
+    const isInfra =
+      call.failureCategory === "network_or_channel" || call.failureCategory === "quota_or_budget";
+    return {
+      itemId: task.itemId,
+      stage: task.stage,
+      stageLabel: task.stageLabel,
+      suite: task.suite,
+      module: task.module,
+      title: task.title,
+      role: "judge",
+      status: isInfra ? "incomplete" : "failed",
+      verificationSource: call.cached ? "cached_live_model" : "live_model",
+      failureCategory: call.failureCategory,
+      summary: call.error || "匿名文学评审调用失败",
+      durationMs: call.durationMs,
+      requestedModel: call.requestedModel,
+      actualModel: call.actualModel,
+      actualModelKnown: call.actualModelKnown,
+      promptTokens: call.promptTokens,
+      completionTokens: call.completionTokens,
+      estCostUsd: call.estCostUsd,
+      cached: call.cached,
+    };
+  }
+  const obj = (call.parsedJson && typeof call.parsedJson === "object"
+    ? call.parsedJson
+    : {}) as Record<string, unknown>;
+  const verdictPass = obj.verdict !== "needs_polish";
+  const summaryText =
+    typeof obj.summary === "string" && obj.summary.trim()
+      ? obj.summary.trim()
+      : call.cleanText.slice(0, 140);
+  return {
+    itemId: task.itemId,
+    stage: task.stage,
+    stageLabel: task.stageLabel,
+    suite: task.suite,
+    module: task.module,
+    title: task.title,
+    role: "judge",
+    status: verdictPass ? "passed" : "failed",
+    verificationSource: call.cached ? "cached_live_model" : "live_model",
+    ...(verdictPass ? {} : { failureCategory: "literary_quality" }),
+    summary: `[匿名抽查 ${samples.length} 份样本] ${summaryText}`,
+    durationMs: call.durationMs,
+    requestedModel: call.requestedModel,
+    actualModel: call.actualModel,
+    actualModelKnown: call.actualModelKnown,
+    promptTokens: call.promptTokens,
+    completionTokens: call.completionTokens,
+    estCostUsd: call.estCostUsd,
+    cached: call.cached,
+    diagnosticContext: { outputExcerpt: call.cleanText.slice(0, 600) },
+  };
+}
+
+// Active in-memory registry for running jobs (supports Stop / live polling)
+const activeJobs = new Map<
+  string,
+  { controller: AbortController; run: EvalRunRecord; promise: Promise<EvalRunRecord> }
+>();
+
+export function getActiveRunSnapshot(runId: string): EvalRunRecord | null {
+  return activeJobs.get(runId)?.run || null;
+}
+
+export function getActiveRunIds(): string[] {
+  return Array.from(activeJobs.keys());
+}
+
+export function stopBatchRun(runId: string): boolean {
+  const job = activeJobs.get(runId);
+  if (!job) return false;
+  job.controller.abort();
+  return true;
+}
+
+function createRunId(): string {
+  const now = new Date();
+  const ts = now
+    .toISOString()
+    .replace(/[-:T]/g, "")
+    .slice(0, 14);
+  const rand = Math.random().toString(36).slice(2, 6);
+  return `run_${ts}_${rand}`;
+}
+
+export async function runBatchPlanToCompletion(params: {
+  request: BatchPlanRequest;
+  cfg?: EvalWorkbenchStoredConfig;
+  rootDir?: string;
+  fetchImpl?: typeof fetch;
+  existingRunToContinue?: EvalRunRecord;
+  mode?: "new" | "resume" | "retry_failed";
+  onProgress?: (run: EvalRunRecord) => void;
+  signal?: AbortSignal;
+}): Promise<EvalRunRecord> {
+  const rootDir = params.rootDir || process.cwd();
+  const cfg = params.cfg || loadEvalConfig(rootDir);
+  const knownSecrets = collectConfigSecrets(cfg);
+  const fetchImpl = params.fetchImpl || fetch;
+  const externalController = new AbortController();
+  const signal = params.signal || externalController.signal;
+
+  const plan = estimateBatchPlan(params.request, cfg, rootDir);
+  const fingerprint = buildModelFingerprint(cfg);
+  const startedAtMs = Date.now();
+
+  let run: EvalRunRecord;
+  const tasksById = new Map<string, PlannedBatchTask>(plan.tasks.map((t) => [t.itemId, t]));
+
+  if (params.existingRunToContinue && (params.mode === "resume" || params.mode === "retry_failed")) {
+    const base = clonePlain(params.existingRunToContinue);
+    run = {
+      ...base,
+      updatedAt: new Date().toISOString(),
+      status: "running",
+      stopReason: undefined,
+      useCache: params.request.useCache ?? base.useCache,
+      modelFingerprintHash: fingerprint.hash,
+      modelFingerprint: fingerprint.roles,
+      budgetLimits: {
+        maxCalls: plan.effectiveMaxCalls,
+        maxBudgetUsd: plan.effectiveMaxBudgetUsd,
+        delayMsBetweenCalls: params.request.delayMsBetweenCalls ?? cfg.execution.delayMsBetweenCalls,
+      },
+    };
+    // Ensure catalog tasks exist for existing run items
+    const fullCat = buildAllCatalogTasks(
+      "full",
+      run.includeHoldout,
+      run.enableLiteraryJudge
+    );
+    for (const t of fullCat) {
+      if (!tasksById.has(t.itemId)) tasksById.set(t.itemId, t);
+    }
+  } else {
+    const nowIso = new Date().toISOString();
+    const initialItems: EvalBatchItemResult[] = plan.tasks.map((t) => ({
+      itemId: t.itemId,
+      stage: t.stage,
+      stageLabel: t.stageLabel,
+      suite: t.suite,
+      module: t.module,
+      pairId: t.pairId,
+      title: t.title,
+      role: t.role,
+      status: "pending",
+      verificationSource: t.role === "engine" ? "offline_replay" : "live_model",
+      summary: "等待执行",
+      durationMs: 0,
+    }));
+    const initialSummary = summarizeStagesAndMetrics(initialItems, {
+      totalDurationMs: 0,
+      liveApiCalls: 0,
+      cacheHits: 0,
+    });
+    run = {
+      runId: createRunId(),
+      createdAt: nowIso,
+      updatedAt: nowIso,
+      status: "running",
+      preset: plan.preset,
+      presetLabel: plan.presetLabel,
+      includeHoldout: plan.includeHoldout,
+      useCache: plan.useCache,
+      enableLiteraryJudge: plan.enableLiteraryJudge,
+      retestSourceRunId: params.request.retestSourceRunId,
+      engineVersion: EVAL_ENGINE_VERSION,
+      datasetVersion: EVAL_DATASET_VERSION,
+      modelFingerprintHash: fingerprint.hash,
+      modelFingerprint: fingerprint.roles,
+      isBaseline: false,
+      budgetLimits: {
+        maxCalls: plan.effectiveMaxCalls,
+        maxBudgetUsd: plan.effectiveMaxBudgetUsd,
+        delayMsBetweenCalls: params.request.delayMsBetweenCalls ?? cfg.execution.delayMsBetweenCalls,
+      },
+      progress: {
+        totalItems: initialItems.length,
+        completedItems: 0,
+        currentStageLabel: initialItems[0]?.stageLabel || "",
+        currentItemTitle: initialItems[0]?.title || "",
+      },
+      metrics: initialSummary.metrics,
+      stages: initialSummary.stages,
+      items: initialItems,
+    };
+  }
+
+  saveEvalRunRecord(run, knownSecrets, rootDir);
+  params.onProgress?.(run);
+
+  const execCtx: RunExecutionContext = {
+    cfg,
+    knownSecrets,
+    rootDir,
+    useCache: run.useCache,
+    maxCalls: run.budgetLimits.maxCalls,
+    maxBudgetUsd: run.budgetLimits.maxBudgetUsd,
+    delayMsBetweenCalls: run.budgetLimits.delayMsBetweenCalls,
+    signal,
+    fetchImpl,
+    liveApiCalls: params.mode === "resume" || params.mode === "retry_failed" ? 0 : 0,
+    cacheHits: params.mode === "resume" || params.mode === "retry_failed" ? run.metrics.cacheHits : 0,
+    spentUsd: 0,
+  };
+
+  const baseDurationMs =
+    params.mode === "resume" || params.mode === "retry_failed" ? run.metrics.totalDurationMs : 0;
+  const baseLiveCalls =
+    params.mode === "resume" || params.mode === "retry_failed" ? run.metrics.liveApiCalls : 0;
+
+  for (let i = 0; i < run.items.length; i++) {
+    const currentItem = run.items[i];
+    const shouldExecute =
+      params.mode === "resume"
+        ? currentItem.status === "pending" ||
+          currentItem.status === "running" ||
+          currentItem.status === "incomplete"
+        : params.mode === "retry_failed"
+          ? currentItem.status === "failed" ||
+            currentItem.status === "incomplete" ||
+            currentItem.status === "pending"
+          : true;
+
+    if (!shouldExecute) continue;
+
+    if (signal.aborted) {
+      currentItem.status = "incomplete";
+      currentItem.summary = "已手动停止，未执行";
+      continue;
+    }
+
+    if (execCtx.budgetExceededReason && currentItem.role !== "engine") {
+      currentItem.status = "incomplete";
+      currentItem.failureCategory = "quota_or_budget";
+      currentItem.summary = execCtx.budgetExceededReason;
+      continue;
+    }
+
+    const task = tasksById.get(currentItem.itemId);
+    if (!task) continue;
+
+    currentItem.status = "running";
+    run.progress = {
+      totalItems: run.items.length,
+      completedItems: run.items.filter(
+        (x) => x.status === "passed" || x.status === "failed" || x.status === "incomplete"
+      ).length,
+      currentStageLabel: task.stageLabel,
+      currentItemTitle: task.title,
+    };
+    run.updatedAt = new Date().toISOString();
+    params.onProgress?.(run);
+
+    const res = await executeSingleTask(task, execCtx, run.items);
+    run.items[i] = res;
+
+    const summed = summarizeStagesAndMetrics(run.items, {
+      totalDurationMs: baseDurationMs + (Date.now() - startedAtMs),
+      liveApiCalls: baseLiveCalls + execCtx.liveApiCalls,
+      cacheHits: execCtx.cacheHits,
+    });
+    run.stages = summed.stages;
+    run.metrics = summed.metrics;
+    run.progress = {
+      totalItems: run.items.length,
+      completedItems: run.items.filter(
+        (x) => x.status === "passed" || x.status === "failed" || x.status === "incomplete"
+      ).length,
+      currentStageLabel: task.stageLabel,
+      currentItemTitle: task.title,
+    };
+    run.updatedAt = new Date().toISOString();
+    saveEvalRunRecord(run, knownSecrets, rootDir);
+    params.onProgress?.(run);
+  }
+
+  // Finalize status cleanly
+  const hasIncomplete = run.items.some(
+    (x) => x.status === "incomplete" || x.status === "pending" || isChannelOrQuotaIssue(x)
+  );
+  if (signal.aborted) {
+    run.status = "stopped";
+    run.stopReason = "用户手动停止（支持随时断点续跑）";
+  } else if (execCtx.budgetExceededReason) {
+    run.status = "partial_incomplete";
+    run.stopReason = execCtx.budgetExceededReason;
+  } else if (hasIncomplete) {
+    run.status = "partial_incomplete";
+    run.stopReason = "存在渠道异常或未完成项（可一键重试异常项，不计入能力失分）";
+  } else {
+    run.status = "completed";
+    run.completedAt = new Date().toISOString();
+  }
+
+  const finalSum = summarizeStagesAndMetrics(run.items, {
+    totalDurationMs: baseDurationMs + (Date.now() - startedAtMs),
+    liveApiCalls: baseLiveCalls + execCtx.liveApiCalls,
+    cacheHits: execCtx.cacheHits,
+  });
+  run.stages = finalSum.stages;
+  run.metrics = finalSum.metrics;
+  run.progress = {
+    totalItems: run.items.length,
+    completedItems: run.items.filter(
+      (x) => x.status === "passed" || x.status === "failed" || x.status === "incomplete"
+    ).length,
+    currentStageLabel: run.status === "completed" ? "已完成" : run.stopReason || "已暂停",
+    currentItemTitle: "",
+  };
+  run.updatedAt = new Date().toISOString();
+  saveEvalRunRecord(run, knownSecrets, rootDir);
+  params.onProgress?.(run);
+
+  return run;
+}
+
+export function startBatchRunAsync(params: {
+  request: BatchPlanRequest;
+  rootDir?: string;
+  fetchImpl?: typeof fetch;
+  existingRunToContinue?: EvalRunRecord;
+  mode?: "new" | "resume" | "retry_failed";
+}): EvalRunRecord {
+  const rootDir = params.rootDir || process.cwd();
+  const cfg = loadEvalConfig(rootDir);
+  const controller = new AbortController();
+
+  let initialSnapshot: EvalRunRecord | null = null;
+  const promise = runBatchPlanToCompletion({
+    request: params.request,
+    cfg,
+    rootDir,
+    fetchImpl: params.fetchImpl,
+    existingRunToContinue: params.existingRunToContinue,
+    mode: params.mode,
+    signal: controller.signal,
+    onProgress: (r) => {
+      initialSnapshot = r;
+      const entry = activeJobs.get(r.runId);
+      if (entry) entry.run = r;
+    },
+  }).finally(() => {
+    if (initialSnapshot) {
+      activeJobs.delete(initialSnapshot.runId);
+    }
+  });
+
+  // `runBatchPlanToCompletion` synchronously initializes and saves `run` before its first `await`,
+  // so `initialSnapshot` is immediately populated here.
+  if (!initialSnapshot) {
+    throw new Error("无法初始化批量评测任务");
+  }
+  const snap = initialSnapshot as EvalRunRecord;
+  activeJobs.set(snap.runId, { controller, run: snap, promise });
+  return snap;
+}

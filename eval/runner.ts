@@ -109,8 +109,11 @@ export function parseCliArgs(argv: string[]): CliOptions {
     temperature: Number(kv.get("temperature") ?? "0.2"),
     maxTokens: Number(kv.get("max-tokens") ?? "2048"),
     useArmor: flags.has("armor"),
-    maxCalls: Math.max(1, Number(kv.get("max-calls") ?? "12")),
-    budgetUsd: Math.max(0.01, Number(kv.get("budget-usd") ?? "0.5")),
+    maxCalls: Math.max(
+      1,
+      Number(kv.get("max-calls") ?? (layer === "all" ? "120" : "40"))
+    ),
+    budgetUsd: Math.max(0.01, Number(kv.get("budget-usd") ?? "2.0")),
     estInputUsdPer1M: Number(kv.get("est-in-usd") ?? "0.3"),
     estOutputUsdPer1M: Number(kv.get("est-out-usd") ?? "1.2"),
     useCache: !flags.has("no-cache"),
@@ -706,11 +709,21 @@ function pct(num: number, den: number): string {
 }
 
 export function renderMarkdownReport(summary: EvalFullSummary): string {
+  const truncatedItems = [
+    ...summary.l1Sync,
+    ...summary.l1Load,
+    ...summary.l1Brain,
+  ].filter((x) => typeof x.error === "string" && /安全上限|成本上限/.test(x.error));
   const lines: string[] = [
     "# NDE 离线叙事回放与模型评测报告",
     "",
     `- 生成时间：${summary.timestamp}`,
     `- 运行模式：${summary.mode === "live" ? `LIVE (${summary.model})` : "OFFLINE DRY-RUN (0 API 调用)"}`,
+    ...(truncatedItems.length > 0
+      ? [
+          `- **完整性告警（INCOMPLETE）**：有 **${truncatedItems.length}** 项因触发 \`--max-calls\` / \`--budget-usd\` 上限未完成，以下通过率不可当作完整评测总分。`,
+        ]
+      : []),
     `- 包含 Holdout 验证集：${summary.includeHoldout ? "是" : "否"}`,
     `- API 调用统计：calls=${summary.budget.callsMade}，预估花费=$${summary.budget.estUsdSpent.toFixed(4)}`,
     "",
