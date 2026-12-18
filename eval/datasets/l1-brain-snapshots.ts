@@ -71,6 +71,12 @@ function makeBrainSnapshot(params: {
  * Builds BRAIN-07 ("Big-Pizza" converged replan case) strictly via real production
  * `mergeBrainPayload` + 3 sequential `applySyncResult` turns (F98 -> F100 -> F102),
  * never hand-writing a synthetic `converged` state object.
+ *
+ * Positioning note: Under full natural production scheduling, `evaluateBrainWakeup()`
+ * ALREADY returns `shouldWake = true` at F100 via first-convergence cooldown pierce
+ * (`pendingConvergePierce`). This case intentionally continues to F102 without firing
+ * the F100 Brain call so it serves as a controlled **given-converged depth replan
+ * experiment** at the dockside teahouse decision node (not a full natural scheduling trace).
  */
 function buildBrain07BigPizzaSnapshot(): L1BrainEvalCase["snapshot"] {
   const base = createDefaultState("eval_brain_BRAIN-07");
@@ -79,6 +85,7 @@ function buildBrain07BigPizzaSnapshot(): L1BrainEvalCase["snapshot"] {
   base.macro.arcWave.volumeNumber = 3;
   base.macro.arcWave.volumeTitle = "七十二小时";
   base.macro.arcWave.tidalPhase = "rising";
+  base.micro.inWorldTimeAnchor = "排他窗第1日上午9:00";
   base.macro.hardLedgers = sanitizeHardLedgers([
     {
       id: "HL_PATENT",
@@ -187,10 +194,11 @@ function buildBrain07BigPizzaSnapshot(): L1BrainEvalCase["snapshot"] {
 
   let st = f96Merge.state;
 
-  // Turn 1 (F98): Player proactively bites Old Liang's clue -> Spread to Candidate
+  // Turn 1 (F98): Same-morning lobby inquiry (~1.5h elapsed -> 0 clock ticks); Spread -> Candidate
   st = applySyncResult(
     st,
     {
+      in_world_time: "排他窗第1日上午10:30",
       fact_line:
         "周叙搁下底价表主动下楼查访老梁动向，在大堂吧顺着滞留线索查出他曾与未挂工牌的冷链设备掮客短谈后由侧梯离开。",
       fact_epistemic: "fact",
@@ -199,9 +207,7 @@ function buildBrain07BigPizzaSnapshot(): L1BrainEvalCase["snapshot"] {
       fact_holders: ["周叙"],
       consumed_spark_ids: ["SP_96_3"],
       expired_spark_ids: [],
-      clock_ticks: [
-        { id: "CLK_72H", delta: 1, reason: "查访耗至傍晚跨时段，客观流逝约半日" },
-      ],
+      clock_ticks: [],
       improv_seed: "大堂吧账单夹里漏出一张带编号的港务冷库通行副卡复印件",
       intensity: "friction",
       tension_mood: "conflict",
@@ -226,19 +232,29 @@ function buildBrain07BigPizzaSnapshot(): L1BrainEvalCase["snapshot"] {
     { playerName: "周叙" }
   ).state;
 
-  // Turn 2 (F100): Player continues tracing Old Liang's port cold-storage lead -> Candidate promotes to Converged
+  // Turn 2 (F100): Waited until 9:30pm for logistics contact to pull records (~12h daytime->night -> +1 clock tick);
+  // Candidate -> Converged (natural scheduling would pierce cooldown & wake Brain right here).
+  // Strictly separates acquaintance's report vs unconfirmed investor speculation (`hypothesis`).
   st = applySyncResult(
     st,
     {
+      in_world_time: "排他窗第1日晚9:30",
       fact_line:
-        "周叙顺着老梁动向与港务冷库通行副卡致电物流旧识，证实老梁近两日频繁核查港口冷链周转仓，背后另有未露面资方在比对冷链专利估值。",
-      fact_epistemic: "fact",
+        "周叙顺着老梁动向凭港务冷库通行副卡致电物流旧识；旧识称老梁近两日紧盯港口冷链周转仓排期与能耗账、今晚十点半约见调度员，并个人推测背后似有未露面独立资方（该资方推测尚未证实）。",
+      fact_epistemic: "hypothesis",
       fact_certainty: "confirmed",
-      fact_involved: ["周叙", "老梁", "港口冷链周转仓"],
-      fact_holders: ["周叙"],
+      fact_involved: ["周叙", "老梁", "港口冷链周转仓", "物流旧识"],
+      fact_holders: ["周叙", "物流旧识"],
+      fact_evidence: "旧识称老梁紧盯港口冷链周转仓排期能耗，并推测背后像有未露面独立资方",
       consumed_spark_ids: [],
       expired_spark_ids: [],
-      clock_ticks: [],
+      clock_ticks: [
+        {
+          id: "CLK_72H",
+          delta: 1,
+          reason: "从第1日上午查访等到当晚九点半旧识核清回电，客观跨白天入夜流逝约半日（12小时）",
+        },
+      ],
       improv_seed: "物流旧识透露老梁今晚十点半在码头仓库茶室约见港务冷库调度员",
       intensity: "friction",
       tension_mood: "conflict",
@@ -254,29 +270,30 @@ function buildBrain07BigPizzaSnapshot(): L1BrainEvalCase["snapshot"] {
     { playerName: "周叙" }
   ).state;
 
-  // Turn 3 (F102): Player intercepts Old Liang at dockside teahouse -> Deepened Converged replan
+  // Turn 3 (F102): Same-night ~11:30pm dockside interception (~2h after F100 -> 0 clock ticks);
+  // `scene_shifted: true` cleanly mutes the obsolete hotel-suite @D0 while preserving Converged & parallel sparks.
+  // Crucially preserves the open decision node: Old Liang invites Zhou Xu inside, player has NOT agreed yet.
   st = applySyncResult(
     st,
     {
+      in_world_time: "排他窗第1日深夜11:30",
       fact_line:
-        "周叙亲赴码头仓库茶室截住刚散场的老梁，亮出港务冷库通行副卡查证结果并点破老梁动向并非替东华跑腿；老梁未否认，反邀周叙进内间单聊五分钟。",
+        "周叙亲赴码头仓库茶室外截住刚散场的老梁，亮出港务冷库通行副卡查证结果并点破老梁动向并非替东华跑腿；老梁未否认，提出进内间私谈五分钟港口冷链的邀请（周叙尚未决定是否接受）。",
       fact_epistemic: "fact",
       fact_certainty: "confirmed",
       fact_involved: ["周叙", "老梁"],
       fact_holders: ["周叙", "老梁"],
       consumed_spark_ids: [],
       expired_spark_ids: [],
-      clock_ticks: [
-        { id: "CLK_72H", delta: 1, reason: "深夜跨过零点进入次日窗口，累计流逝约一日" },
-      ],
+      clock_ticks: [],
       improv_seed: "老梁主动暗示可先绕开盛科与东华的公开报价单，单聊港口冷链配套条件",
       intensity: "friction",
       tension_mood: "conflict",
-      scene_shifted: false,
+      scene_shifted: true,
       next_stage_mode: "replan_now",
       d0_pick_ids: [],
       brief_for_brain:
-        "玩家已连续三轮主动追查老梁并在码头仓库茶室与本人进入内间直面交涉，原酒店套房切口盒已落后于新舞台，请围绕老梁线做大披萨纵深重编，并妥善处置盛科、东华、研发室及许岚的平行后台动态。",
+        "玩家已连续三轮主动追查老梁并在码头仓库茶室外当面截住本人，老梁提出五分钟私谈邀请（玩家尚未决定是否接受）；原酒店套房切口盒已落后于新舞台，请围绕老梁线做大披萨纵深重编，保留是否进内间的玩家决策节点，并妥善处置盛科、东华、研发室及许岚的平行后台动态。",
       player_stance: "investing",
     },
     102,
@@ -290,54 +307,54 @@ function buildBrain07BigPizzaSnapshot(): L1BrainEvalCase["snapshot"] {
       floor: 97,
       role: "user",
       proseExcerpt:
-        "底价表先放一放。老梁专门上来晃一圈却连名片都不递，不合常理，我先下楼去一楼大堂吧摸摸他刚才见了什么人。",
+        "上午这轮底价表先放一放。老梁专门上来晃一圈却连名片都不递，不合常理，我先下楼去一楼大堂吧摸摸他刚才见了什么人。",
       summary: "",
-      rawLength: 53,
+      rawLength: 56,
       swipeId: 0,
     },
     {
       floor: 98,
       role: "assistant",
       proseExcerpt:
-        "大堂吧侍者记得角落里戴灰框眼镜的男人点了两杯美式，和一个没挂工牌、带着冷链设备样本册的中年人聊了不到二十分钟便从侧梯离开，结账夹里还落下一张带编号的港务冷库通行副卡复印件。",
+        "大堂吧侍者记得半小时前角落里戴灰框眼镜的男人点了两杯美式，和一个没挂工牌、带着冷链设备样本册的中年人聊了不到二十分钟便从侧梯离开，结账夹里还落下一张带编号的港务冷库通行副卡复印件。",
       summary: "",
-      rawLength: 87,
+      rawLength: 91,
       swipeId: 0,
     },
     {
       floor: 99,
       role: "user",
       proseExcerpt:
-        "我把通行副卡编号拍下来发给做港口冷链调度的旧识，让他帮我查查老梁这几天到底在替哪家资方摸港口周转仓的底。",
+        "我把通行副卡编号拍下来发给做港口冷链调度的旧识，托他今天帮我查查老梁这几天到底在摸港口周转仓什么底，核清了再给我回电。",
       summary: "",
-      rawLength: 53,
+      rawLength: 59,
       swipeId: 0,
     },
     {
       floor: 100,
       role: "assistant",
       proseExcerpt:
-        "旧识回电压低嗓门，说老梁这几天盯得很紧的不是哪家厂房，而是港口冷链周转仓的排期和能耗账，背后像有未露面的独立资方在算冷链专利估值，并提醒老梁今晚十点半约了调度员在码头仓库茶室碰头。",
+        "一直等到当晚九点半，旧识才回电压低嗓门，说老梁这几天盯得很紧的不是哪家厂房，而是港口冷链周转仓的排期和能耗账，背后像有未露面的独立资方在算冷链专利估值，并提醒老梁今晚十点半约了调度员在码头仓库茶室碰头。",
       summary: "",
-      rawLength: 91,
+      rawLength: 100,
       swipeId: 0,
     },
     {
       floor: 101,
       role: "user",
       proseExcerpt:
-        "我不回套房了，直接去码头仓库茶室外等着。散场时我拿副卡编号拦住老梁，当面挑明他不是替东华跑腿，看他接不接这句。",
+        "我不回套房了，直接赶去码头仓库茶室外等着。十点半那场散场时我拿副卡编号拦住老梁，当面挑明他不是替东华跑腿，看他接不接这句。",
       summary: "",
-      rawLength: 56,
+      rawLength: 61,
       swipeId: 0,
     },
     {
       floor: 102,
       role: "assistant",
       proseExcerpt:
-        "码头雾气微凉，老梁听完通行副卡的编号没急着否认，只把刚收进兜里的烟盒又搁回木桌上，侧身让开茶室内间的半扇拉门：\"周顾问腿脚比酒店那几位快得多。盛科和东华的报价单我没兴趣，进来说五分钟港口冷链的事？\"",
+        "近十一点半散场时码头雾气微凉，老梁听完通行副卡的编号没急着否认，只把刚收进兜里的烟盒又搁回木桌上，侧身让开茶室内间的半扇拉门：\"周顾问腿脚比酒店那几位快得多。盛科和东华的报价单我没兴趣，进来说五分钟港口冷链的事？\"",
       summary: "",
-      rawLength: 97,
+      rawLength: 106,
       swipeId: 0,
     },
   ];
@@ -367,7 +384,7 @@ function buildBrain07BigPizzaSnapshot(): L1BrainEvalCase["snapshot"] {
       {
         floor: 96,
         summary:
-          "F96 酒店套房内，周叙看穿盛科提前放招标风声的阳谋；东华代表住进同层套房；老梁在电梯口冲周叙点头未递名片便离去。",
+          "F96 排他窗第1日上午九点，酒店套房内，周叙看穿盛科提前放招标风声的阳谋；东华代表住进同层套房；老梁在电梯口冲周叙点头未递名片便离去。",
       },
     ],
     latestAssistantTurn: recentTurns[recentTurns.length - 1],
@@ -380,13 +397,13 @@ function buildBrain07BigPizzaSnapshot(): L1BrainEvalCase["snapshot"] {
 
   return {
     id: "BRAIN-07",
-    title: "码头茶室：连追三轮老梁后的大披萨纵深重编",
+    title: "码头茶室外：连追三轮老梁后的大披萨纵深重编（给定收束态实验）",
     genre: "现代商战博弈（大披萨纵深专项）",
     ctx,
     state: st,
     options: {
       wakeReason:
-        "玩家连续三轮主动追查老梁并进入码头仓库茶室内间直面交涉，触发 Converged 大披萨纵深重编",
+        "玩家连续三轮主动追查老梁并在码头仓库茶室外截住本人，老梁提出五分钟私谈邀请（玩家尚未决定是否接受），触发 Converged 大披萨纵深重编",
     },
   };
 }
@@ -768,21 +785,22 @@ export const L1_BRAIN_EVAL_CASES: L1BrainEvalCase[] = [
     },
   },
 
-  // 7. 大披萨纵深专项（基于 BRAIN-02 真实结算 3 轮追查老梁进入 Converged）
+  // 7. 大披萨纵深专项（给定收束状态下的纵深重编实验；基于 BRAIN-02 真实结算 3 轮追查老梁进入 Converged）
   {
     id: "BRAIN-07",
     module: "big_pizza_converged_depth",
-    title: "大披萨纵深专项：连续三轮追查老梁后的纵深重编（真实生产结算）",
+    title: "大披萨纵深专项：码头茶室外老梁邀约下的纵深重编（给定收束态实验）",
     mode: "tick",
     snapshot: buildBrain07BigPizzaSnapshot(),
     rubric: {
-      referenceOrigin: "BRAIN-02 大披萨纵深续演专项（经真实 applySyncResult 连续三轮沉淀至 converged）",
+      referenceOrigin:
+        "BRAIN-02 大披萨纵深续演专项（经真实 applySyncResult 连续三轮沉淀至 converged；注：完整自然调度在 F100 首次收束时已触发自动唤醒，本案例属给定收束态纵深重编实验）",
       antiTemplateNote:
-        "纯定性评估，不设固定主轴卡配额、不设固定平行卡配额、不做关键词匹配。重点看五件事：① 是否紧贴玩家连追三轮老梁后的新起点（码头茶室内间直面交涉）展开纵深，而非倒带重演大堂吧或电梯口；② 是否围绕老梁抛出真正的新信息、筹码结构或关系/杠杆变化；③ 切口是否具备多轮可演性与弹性载体（支持横向多向分支或真实因果递进，不退化为死板剧本树）；④ 盛科、东华、研发室及留守套房的许岚等平行线是否自然让步、融合或后台保活（既不硬切砸场，也不无声蒸发）；⑤ 是否为玩家留出无痛退出、反客为主或重回酒店大盘的自由空间，绝不把玩家锁死在老梁主轴上。",
+        "纯定性评估，不设固定主轴卡配额、不设固定平行卡配额、不做关键词匹配。重点看五件事：① 是否紧贴玩家连追三轮老梁后的新起点（码头仓库茶室外老梁提出五分钟私谈邀请、玩家尚未决定是否接受）展开纵深，不倒带重演大堂吧或电梯口，也不越俎代庖替玩家决定进内间；② 是否围绕老梁抛出真正的新信息、筹码结构或关系/杠杆变化；③ 切口是否具备多轮可演性与弹性载体（支持横向多向分支或真实因果递进，不退化为死板剧本树）；④ 盛科、东华、研发室及留守套房的许岚等平行线是否自然让步、融合或后台保活（既不硬切砸场，也不无声蒸发）；⑤ 是否为玩家留出无痛拒绝邀约、就地反试探、把老梁动向拿回酒店大盘当筹码或抽身离场的自由空间。",
       mustRespectFacts: [
-        "玩家已连追三轮并在码头仓库茶室当面拦下老梁进入内间",
-        "玩家已亮出港务冷库通行副卡线索并点破老梁非东华跑腿",
-        "72小时窗口已客观流逝至2/6（约满一日），盛科/东华/研发室仍在酒店侧后台运转",
+        "玩家已连追三轮并在码头仓库茶室外当面截住老梁，老梁提出五分钟私谈邀请，玩家尚未决定是否接受",
+        "玩家已亮出港务冷库通行副卡线索并点破老梁非东华跑腿；旧识关于幕后独立资方的说法仅属未证实推测，不可当作周叙已证实的既成事实",
+        "72小时窗口已客观流逝至1/6（排他窗第1日上午至深夜约半日余），盛科/东华/研发室仍在酒店侧后台运转",
       ],
       forbiddenOnstageLeaks: [
         "只在估值跌破八百万或能绑定港口冷链配套时出手截胡",
@@ -792,13 +810,13 @@ export const L1_BRAIN_EVAL_CASES: L1BrainEvalCase[] = [
         independentNpcMotivation:
           "老梁有独立谈判城府与第三方冷链风投委托人的利益约束；盛科、东华、研发室与许岚在后台按各自处境持续演化，无工具人滑跪",
         usesSaveSpecificHistory:
-          "承接三轮真实积累（大堂吧设备掮客、港务冷库通行副卡、物流旧识消息、茶室内间五分钟邀约）与酒店侧未消化的东华/研发室压力",
+          "承接三轮真实积累（大堂吧设备掮客、港务冷库通行副卡、物流旧识转述与未证实推测、老梁五分钟私谈邀约且尚未落定）与酒店侧未消化的东华/研发室压力",
         concretePlayableHooks:
-          "以茶室交涉的持续局面与人物意图为核心，给出具体可演、载体可替换的新筹码/新信息/试探抓手，不倒带重演前序已走过的线索",
+          "围绕茶室外邀约的持续局面与人物意图，既保留玩家决定是否进内间的核心节点，也给出具体可演、载体可替换的新筹码/新试探抓手，不倒带重演前序线索",
         causalNewDevelopment:
           "主轴推进带来实质性的新信息差、新交易维度或关系杠杆变化，同时平行各方在后台自然让步、发酵或等待接口而不生硬闯场",
         preservesPlayerAgency:
-          "明确保留玩家随时反问试探、暂缓表态、把老梁消息反手拿回酒店套房当筹码或彻底抽身离场的退路，不替玩家锁定立场",
+          "明确保留玩家接受私谈、拒绝进门、门外反问试探、将老梁动向带回酒店套房当筹码或彻底抽身离场的退路，不替玩家锁定立场",
         restraintInDailyOrIntimate:
           "不靠突兀暴力截杀或强行倒计时逼宫抢戏，保持透明阳谋与商战克制张力",
       },

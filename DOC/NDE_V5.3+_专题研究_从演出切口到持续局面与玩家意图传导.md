@@ -444,7 +444,7 @@
 ```text
 Step 1（已完成·零真模型调用）
   P1-1 / P1-2 / P1-3 + P2 原则 + 路线 A 契约 + 伏笔回收收紧 + Eval 微痕统计修复 + BRAIN-07 大披萨专项
-  ↓（全量单元测试、Prompt 体积对比与生产单文件 JSON 打包校验通过）
+  ↓（Step 1 独立审查补验与最小加固：BRAIN-07 去污染 + @D0 三通道过滤补齐 + in_progress 姿态蒸馏 + 四组反事实调度对照）
 Step 2（下一阶段·极少量真模型采样）
   重跑 BRAIN-01 / BRAIN-02，并首跑 BRAIN-07（共 3 次 Brain 调用），做前后对照与大披萨五维定性验收
   ↓
@@ -454,3 +454,63 @@ Step 3（受控验证·不预设结论）
 Step 4（基于实测数据拍板）
   若路线 B 离线安全且正文盲测净收益明确、近零过演 → 轻量灰度合入；否则保持路线 A 干净基线
 ```
+
+---
+
+## 六、Step 1 独立审查补验、反事实对照与最小加固结论
+
+在进入三次真实 Brain 调用前，针对独立审查提出的四类问题完成了零真模型调用的小范围补验与最小加固（严格不改动 `selectDefaultFirstTurnSparks()`、`delta <= 2` 时钟上限、`funnel.ts` 结构，也不引入路线 B / Situation Engine / 新 Sync 字段 / 新用户设置）。
+
+### 6.1 模拟案例事实污染修正与旧基准核查
+
+1. **`BRAIN-07` 三项事实污染修正与实验定位**：
+   - **保留 F102 玩家决策节点**：F102 正文仅呈现老梁让开半扇拉门提出「进来说五分钟港口冷链的事？」，玩家尚未答应。已统一修正 F102 `fact_line`、`brief_for_brain`、`wakeReason`、案例标题与 Rubric，明确为「老梁提出五分钟私谈邀请，玩家尚未决定是否接受」，不再越俎代庖认定玩家已进入内间。
+   - **修正 F100 认知分账**：F100 正文中物流旧识仅个人推测「背后像有未露面的独立资方」。已将 F100 Sync 回执修正为 `fact_epistemic: "hypothesis"`、`fact_holders: ["周叙", "物流旧识"]`，并拆清旧识转述与未证实资方推测。
+   - **对齐 72 小时客观时钟**：补齐正文客观时间锚点（F96 排他窗第1日上午9:00 → F98 10:30 同上午 `0` 格 → F100 晚9:30 跨白天入夜约12小时 `+1` 格 → F102 深夜11:30 同夜 `0` 格），与 `CLK_72H = 1/6` 严格一致。
+   - **标明实验边界**：完整自然调度下 `evaluateBrainWakeup()` 在 F100 首次收束时已返回 `首次穿盾唤醒总编剧`；`BRAIN-07` 明确界定为「给定收束态下的纵深重编实验」，而非完整自然生产调度回放。
+2. **`BRAIN-01 / BRAIN-02` 角色卡资料与玩家身份归属歧义核查（保留旧基准不动）**：
+   - `BRAIN-01`：`charName="沈宁"`（妹妹）、`userName="沈舟"`（哥哥/玩家），但 `charCardBio` 写的是「漂泊江湖三十年的游医，幼年离乡前妹妹沈宁曾将一根自编红绳系在他药箱铜扣上……」，实际在描述玩家 `沈舟` 却未署主语，挂在妹妹角色卡下存在身份归属歧义。
+   - `BRAIN-02`：`charName="许岚"`、`userName="周叙"`，但 `charCardBio`（「独立并购顾问，谨慎务实，手握一家小研发室的关键实验记录……」）未具名主语，既可读作许岚也可读作周叙（`REF` 实跑中 Gemini 将周叙判为主操盘顾问、许岚判为搭档顾问）。
+   - 以上两项属于**模拟案例构造偏差**，为保证 Step 2 前后对照基准可比，本次保持原快照不变、仅记录在案。
+
+### 6.2 `BRAIN-07` 四组自然调度与换场反事实对照
+
+基于真实生产函数 `applySyncResult()` + `evaluateBrainWakeup()` + `compileAdvisoryCompass()`，对 F98→F100→F102 连续三轮执行四组对照：
+
+| 对照组 | 条件 | F98 漏斗 / 自然唤醒 | F100 漏斗 / 自然唤醒 | F102 漏斗 / 换场静音 / `@D0` 选卡 |
+|---|---|---|---|---|
+| **A（原始无换场）** | 人工标签 + `F98=false, F102=false` | `candidate("老梁动向")` / 不唤醒 | `converged("老梁动向")` / **唤醒（首次穿盾）** | `converged` / `stale=false` / **回退递出旧套房 `SP_96_1` + 套房气压** |
+| **B（双换场）** | 人工标签 + `F98=true, F102=true` | **`spread`**（被 `funnel.ts:1253` 阻断） / 换场唤醒 | `candidate(旧识长句)` / 不唤醒 | **`spread`**（被 `funnel.ts:1030` 清零） / `stale=true` / 留白 |
+| **C（仅 F102 换场·已采纳）** | 人工标签 + `F98=false, F102=true` | `candidate("老梁动向")` / 不唤醒 | `converged("老梁动向")` / **唤醒（首次穿盾）** | **`converged`** / `stale=true` / **`replan_keep_blank` 静音旧套房，平行卡 `SP_96_2/4` 完好** |
+| **D（去人工标签 & `REF` `BRAIN-02` 真实解析盒）** | `parseBrainProseOutput` 产出全空 `sourceId/focusTag` | `candidate("顺着电梯口那一面")`（缺失实体「老梁」） / 不唤醒 | **D1**（`fact_line` 复现长词「港务冷库」）：凑合 `converged`，但焦点名失真为 `"顺着电梯口那一面"`；**D2**（关键线索仅在 F98 `improv_seed` 未复述进 `fact_line`）：**未命中重开 `candidate`** | **D1**：`F102=true` 虽保 `converged` 但把失真焦点名传给总编剧；**D2**：`F102=true` 直接被打回 **`spread` 全程不收束** |
+
+#### 根因诊断：物理场景变化 (`scene_shifted`) 与玩家兴趣退出 (`player_stance`) 耦合（仅诊断，本轮不改 `funnel.ts`）
+
+1. **Prompt 语义混装（`nde-v5/prompts.ts:1431`）**：`scene_shifted` 同时定义「时间段/主场景翻篇」与「玩家已明确放弃、撤离当前目标转向他处」，但后者本来已有 `player_stance: "withdrawing"` 表达；导致「玩家离开酒店套房去大堂吧/码头**追查同一目标**」这类「物理换场 + 兴趣加码」场景陷入语义冲突。
+2. **`funnel.ts` 非对称硬耦合**：
+   - `Spread` 态（`funnel.ts:1253`）：`!input.sceneShifted` 直接阻断 `Spread → Candidate`，哪怕玩家 `player_stance="investing"` 且咬住了明确切口。
+   - `Candidate` 态（`funnel.ts:1030`）：裸 `input.sceneShifted` 无条件清零 `Candidate → spread`，而 `Converged` 态（`funnel.ts:919`）却会检查 `!matchedConvergedSpark && !matchedConvergedImprov`，造成 `Candidate` 比 `Converged` 更脆弱。
+3. **无标签真实卡盒的焦点摘要断链（`funnel.ts:627, 1322`）**：生产 `parseBrainProseOutput` 产出的剧情卡默认不含 `sourceId/focusTag`，导致 `deriveFocusLabel()` 截取首逗号分句（如 `"顺着电梯口那一面"` 缺失实体 `"老梁"`），且 `Candidate.evidenceExcerpts` 未纳入 F98 `improv_seed`（如 `"港务冷库通行副卡"`），致使跨地追查时 F100 与 F98 失去词面重合。
+
+**下阶段最小修复建议（待真实 Sync 采样确认后单开小 PR，不重构状态机）**：
+- 职责解耦：`scene_shifted` 专注物理舞台/时间段翻篇（负责静音过时 `@D0` 卡片盒与套房场域），兴趣退出由 `player_stance === "withdrawing"` 与连续性判定负责；
+- 在 `Spread → Candidate` 与 `Candidate` 保活分支中，当 `player_stance === "investing"` 且命中结构化/即兴线索连续性时，允许跨物理换场保持/晋升焦点；
+- 将 `improv_seed` 并入 `Candidate.evidenceExcerpts`，并在 `deriveFocusLabel()` 中跳过纯过渡前缀短语。
+
+### 6.3 生产 `@D0` 过滤补齐与 `in_progress` 姿态最小收口
+
+1. **`@D0` 三通道白熊过滤补齐（`nde-v5/firewall.ts`）**：
+   - 补齐普通切口 `trigger_hint`、就绪时钟 `trigger_hint`（及 `onstage_sign`）、微痕 `trigger_hint` 的 `stripNegativeSpoilerBans()` 清洗与空串安全降级（空串时分别落回 `[${sparkLabel}]`、`（气氛自然契合时）`、`（场景自然契合时）`，绝不残留空括号或截断标签），并补齐面向最终编译 `@D0` 文本的三通道回归测试。
+2. **`in_progress` 过时姿态残留最小收口（`nde-v5/prompts.ts` + `nde-v5/firewall.ts`）**：
+   - 复现 `REF` `BRAIN-02` `SP_96_4`：当玩家主动回电稳住研发室负责人、Sync 将该卡标为 `in_progress` 后，原 `@D0` 虽已写入回电最新进展，却仍把起手旧态「虽显慌乱」和一次性旁观动作「一旁的许岚余光瞥见发信人，自觉拿着杯子往窗边退了两步避嫌」原样贴进续演提示。
+   - **写法契约收紧（`prompts.ts`）**：在「角色当下态度」说明中明确要求写可跨多轮沿用的习惯壳、边界与触碰底线反应，勿绑定一次性开场载体动作或易随对话缓和的起手情绪。
+   - **编译蒸馏策略（`firewall.ts` `distillInProgressStance`）**：仅对 `in_progress` 卡片蒸馏姿态——剥离让步起手瞬时情绪（`虽显慌乱，但…` → 保留主语与持久底线）与一次性起手载体/旁观动作（同时将主语「许岚」回接到后置持久分寸句），并将标签改写为 `延续行为分寸（以最新正文进展为准，勿重演起手旧动作）`，在不删光姿态、不增 Sync 字段的前提下完好保留「研发室负责人仍守着委托规矩不敢私自联络大厂」与「许岚将安抚还是稳住阵脚的尺度交由主角拿捏」。全新未展开切口保持原样不蒸馏。
+
+### 6.4 三类问题归因总表
+
+| 归因类别 | 具体项 | 当前处置 |
+|---|---|---|
+| **一、实际生产问题** | ① `@D0` 切口/时钟/微痕 `trigger_hint` 未过防白熊过滤；② `in_progress` 切口编译残留起手瞬时情绪与一次性开场动作；③ `scene_shifted` 与 `player_stance` 耦合及无标签 `Spread` 跨地追查断链 | ①② **本轮已最小修复并通过编译态 `@D0` 回归**；③ **已完成四组反事实定位与最小修复方案，本轮不动 `funnel.ts`，留待下阶段收口** |
+| **二、模拟案例构造偏差** | ① `BRAIN-07` 原 F102 越权认定玩家进内间、F100 推测记作 confirmed fact、时钟与正文跨度错位、未标注 F102 `scene_shifted` 导致旧套房回退；② `BRAIN-01/02` `charCardBio` 存在主语归属歧义 | ① **`BRAIN-07` 本轮已全部修正并标定为给定收束态纵深重编实验**；② **`BRAIN-01/02` 保持旧基准不动，仅审计留档** |
+| **三、需真实 Sync / 正文模型确认** | ① 真实 Sync 在「离开套房去大堂吧 / 跨地去码头茶室追查同一人」时实际输出 `scene_shifted` 与 `player_stance` 的真实分布；② 新 Prompt 契约下真实 Brain 产出的「角色当下态度」是否自然减少一次性起手动作；③ 真实正文写手面对蒸馏后 `in_progress` `@D0` 与 F102 留白 `@D0` 时是否不再重演旧动作或串场 | **待 Step 2 三次真实 Brain 调用及后续少量真实 Sync/正文链路实测验证** |
+

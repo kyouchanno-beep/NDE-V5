@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -23,8 +23,13 @@ import { L1_BRAIN_EVAL_CASES } from "./datasets/l1-brain-snapshots.ts";
 import { createApp } from "../server.ts";
 import { buildEvalSnapshotV1 } from "../nde-v5/snapshot-export.ts";
 import { sanitizeA02OnstageBoundary } from "../nde-v5/a02.ts";
-import { stripNegativeSpoilerBans } from "../nde-v5/firewall.ts";
+import {
+  compileAdvisoryCompass,
+  distillInProgressStance,
+  stripNegativeSpoilerBans,
+} from "../nde-v5/firewall.ts";
 import { applyIdempotentClockTicks, mergeBrainClocks } from "../nde-v5/ledger.ts";
+import { parseBrainProseOutput } from "../nde-v5/llm.ts";
 import {
   buildBrainInitPrompt,
   buildBrainTickPrompt,
@@ -32,13 +37,15 @@ import {
   buildWritersRoomPrompt,
 } from "../nde-v5/prompts.ts";
 import {
+  applySyncResult,
   createDefaultApiSettings,
   createDefaultState,
   evaluateBrainWakeup,
+  mergeBrainPayload,
   sanitizeNarrativeProfile,
   sanitizeRhythmProfile,
 } from "../nde-v5/state.ts";
-import type { HarvestedContext } from "../nde-v5/types.ts";
+import type { HarvestedContext, SyncCheckResult } from "../nde-v5/types.ts";
 
 const VALID_BRAIN_THREE_SECTION = `《幕后编剧手记》
 本场在旧屋雾阵中保持克制，先顺着沈舟陪妹妹的温存感走，不施加催命倒计时。
@@ -1146,7 +1153,7 @@ test("Step1 P1-3 & Trace Diff Fix: clock deadline vs pressure contract, delta<=2
     104
   );
   const clkAfterSync = ticked.clocks.find((c) => c.id === "CLK_72H");
-  assert.equal(clkAfterSync?.progress, 4, "Sync single-turn delta must remain clamped to +2 (2 -> 4)");
+  assert.equal(clkAfterSync?.progress, 3, "Sync single-turn delta must remain clamped to +2 (1 -> 3)");
   const brainReanchored = mergeBrainClocks(
     ticked.clocks,
     [
@@ -1235,7 +1242,7 @@ test("Step1 P1-3 & Trace Diff Fix: clock deadline vs pressure contract, delta<=2
   }
 });
 
-test("Step1 Big-Pizza BRAIN-07: state is authentically converged via 3 production applySyncResult calls with parallel offstage sparks preserved", () => {
+test("Step1 Big-Pizza BRAIN-07: state is authentically converged via 3 production applySyncResult calls with factual integrity & muted stale hotel @D0", () => {
   const res = resolveDailyBrainSource("builtin_daily", "BRAIN-07");
   assert.equal(res.ok, true, "BRAIN-07 must be resolvable as a builtin daily Brain source");
   if (!res.ok) return;
@@ -1256,13 +1263,37 @@ test("Step1 Big-Pizza BRAIN-07: state is authentically converged via 3 productio
     "BRAIN-07 must carry real settled F98/F100/F102 facts"
   );
 
+  // 1) F100 speculation must be epistemic hypothesis with attributed holders, NOT confirmed objective fact
+  const f100 = st.micro.recentFacts.find((f) => f.floor === 100);
+  assert.equal(f100?.epistemicType, "hypothesis", "F100 logistics investor speculation must be hypothesis");
+  assert.ok(f100?.holders?.includes("物流旧识"), "F100 holders must attribute speculation to 物流旧识");
+  assert.ok(f100?.holders?.includes("周叙"), "F100 holders must include 周叙");
+  assert.ok(f100?.fact.includes("尚未证实"), "F100 fact line must distinguish unconfirmed investor speculation");
+
+  // 2) F102 must preserve open player decision node (invited, NOT entered inner room yet)
+  const f102 = st.micro.recentFacts.find((f) => f.floor === 102);
+  assert.ok(f102?.fact.includes("尚未决定是否接受"), "F102 fact must keep open decision node");
+  assert.equal(f102?.fact.includes("进入内间"), false, "F102 fact must NOT assume player entered inner room");
+  assert.ok(res.source.wakeReason?.includes("尚未决定是否接受"));
+  assert.equal(res.source.wakeReason?.includes("进入内间"), false);
+  assert.ok(st.micro.partnerFieldNote?.includes("尚未决定是否接受"));
+  assert.equal(st.micro.partnerFieldNote?.includes("进入内间"), false);
+
+  // 3) 72h deadline clock aligns with explicit objective time elapsed in prose (~14.5h -> 1/6)
   const clk = st.macro.clocks.find((c) => c.id === "CLK_72H");
-  assert.equal(clk?.progress, 2, "72h deadline clock should be 2/6 after two half-day skips");
+  assert.equal(clk?.progress, 1, "72h deadline clock should be 1/6 after Day1 morning -> Day1 late night (~14.5h)");
   assert.equal(clk?.maxSteps, 6);
 
+  // 4) F102 scene_shifted=true mutes obsolete hotel-suite @D0 while keeping parallel sparks alive
   const hl = st.macro.hardLedgers?.find((l) => l.id === "HL_PATENT");
   assert.equal(hl?.status, "active");
   assert.equal(hl?.onstageMuted, true, "hotel suite ledger should be offstageMuted while at dockside teahouse");
+  assert.equal(st.micro.staleOnstageDirection, true, "F102 dockside shift must mark old hotel box stale");
+
+  const d0AtF102 = compileAdvisoryCompass(st);
+  assert.equal(d0AtF102.stageMode, "replan_keep_blank", "F102 @D0 must mute stale hotel-suite box");
+  assert.deepEqual(d0AtF102.selectedSparkIds, [], "F102 @D0 must NOT fall back to old hotel-suite spark SP_96_1");
+  assert.equal(d0AtF102.d0Text.includes("高级酒店套房"), false, "F102 @D0 must NOT inject old hotel-suite atmosphere");
 
   const availIds = st.macro.sparks.filter((s) => s.status === "available").map((s) => s.id);
   assert.ok(availIds.includes("SP_96_2"), "Donghua parallel spark must remain alive for cross-box handoff");
@@ -1280,4 +1311,590 @@ test("Step1 Big-Pizza BRAIN-07: state is authentically converged via 3 productio
     "rubric commentary must never leak into prompt"
   );
 });
+
+test("Pre-live Patch 1: compiled @D0 strips White-Bear spoiler bans across spark, ready-clock, and trace trigger_hint channels with safe empty fallback", () => {
+  const b2Res = resolveDailyBrainSource("builtin_daily", "BRAIN-02");
+  assert.equal(b2Res.ok, true);
+  if (!b2Res.ok) return;
+
+  const LEAK_ONLY = "严禁透露老梁的委托人";
+  const LEAK_MIXED = "谈及老梁时，严禁透露老梁的委托人";
+  const LEGIT_HINT = "双方落座核对条款时";
+
+  // Helper to clone BRAIN-02 state cleanly
+  const cloneB2 = () => structuredClone(b2Res.source.state);
+
+  // Channel 1a: Spark trigger_hint pure spoiler ban -> stripped cleanly with no empty bracket
+  {
+    const st = cloneB2();
+    st.macro.onstageDirection = "场域气压：会客室内安静克制。";
+    st.macro.hardLedgers = [];
+    st.macro.clocks = [];
+    st.macro.sparks = [
+      {
+        id: "SP_TEST_1",
+        sourceType: "thread",
+        sourceId: "老梁试探",
+        urgency: "ready",
+        onstage_spark: "老梁把名片夹轻轻扣在茶托边，顺口问起冷链专利的排他窗口还剩几天。",
+        trigger_hint: LEAK_ONLY,
+        characterStance: "老梁语气平稳，不主动交底",
+        status: "available",
+        shownCount: 0,
+        createdFloor: 96,
+      },
+    ];
+    st.micro.nextD0Action = "pick";
+    st.micro.nextD0PickIds = ["SP_TEST_1"];
+    st.micro.staleOnstageDirection = false;
+    const compiled = compileAdvisoryCompass(st);
+    assert.equal(compiled.selectedSparkIds.includes("SP_TEST_1"), true);
+    assert.equal(compiled.d0Text.includes("老梁的委托人"), false, "spark pure ban must be stripped from final @D0");
+    assert.equal(compiled.d0Text.includes("严禁透露"), false);
+    assert.equal(compiled.d0Text.includes("· ]"), false, "empty trigger_hint fallback must not leave broken tag");
+    assert.ok(compiled.d0Text.includes("[可选切口]"), "empty spark trigger_hint should fall back to clean label");
+  }
+
+  // Channel 1b: Spark trigger_hint mixed valid + spoiler ban -> keeps valid prefix, drops leak
+  {
+    const st = cloneB2();
+    st.macro.onstageDirection = "场域气压：会客室内安静克制。";
+    st.macro.hardLedgers = [];
+    st.macro.clocks = [];
+    st.macro.sparks = [
+      {
+        id: "SP_TEST_1B",
+        sourceType: "thread",
+        sourceId: "老梁试探",
+        urgency: "ready",
+        onstage_spark: "老梁把茶杯往桌沿推了半寸，淡声问起排他窗口。",
+        trigger_hint: LEAK_MIXED,
+        characterStance: "老梁神色从容",
+        status: "available",
+        shownCount: 0,
+        createdFloor: 96,
+      },
+    ];
+    st.micro.nextD0Action = "pick";
+    st.micro.nextD0PickIds = ["SP_TEST_1B"];
+    st.micro.staleOnstageDirection = false;
+    const compiled = compileAdvisoryCompass(st);
+    assert.equal(compiled.d0Text.includes("老梁的委托人"), false, "mixed spark trigger_hint must strip leak");
+    assert.ok(compiled.d0Text.includes("谈及老梁时"), "mixed spark trigger_hint must preserve clean prefix");
+  }
+
+  // Channel 2a & 2b: Ready clock trigger_hint (pure ban & mixed) + onstage_sign
+  {
+    const st = cloneB2();
+    st.macro.onstageDirection = "场域气压：会客室内安静克制。";
+    st.macro.hardLedgers = [];
+    st.macro.sparks = [];
+    st.macro.clocks = [
+      {
+        id: "CLK_TEST_PURE",
+        title: "冷链排他窗口临界",
+        progress: 6,
+        maxSteps: 6,
+        status: "ready",
+        secret_consequence: "窗口到期后丧失排他主动权",
+        trigger_hint: LEAK_ONLY,
+        onstage_sign: "前台递来一封盖着时间戳的催办函，提醒排他窗口只剩最后两小时。",
+      },
+      {
+        id: "CLK_TEST_MIXED",
+        title: "次级时钟",
+        progress: 6,
+        maxSteps: 6,
+        status: "ready",
+        secret_consequence: "外界施压",
+        trigger_hint: LEAK_MIXED,
+        onstage_sign: "走廊里传来各家代表陆续散场的低声议论。严禁透露老梁的委托人。",
+      },
+    ];
+    st.micro.nextD0Action = "auto";
+    st.micro.nextD0PickIds = [];
+    st.micro.staleOnstageDirection = false;
+    const compiled = compileAdvisoryCompass(st);
+    assert.equal(compiled.d0Text.includes("老梁的委托人"), false, "ready clock channels must strip spoiler bans from @D0");
+    assert.equal(compiled.d0Text.includes("严禁透露"), false);
+    assert.ok(compiled.d0Text.includes("语境:气氛自然契合时"), "pure-ban clock trigger_hint must fall back cleanly");
+    assert.ok(compiled.d0Text.includes("时间戳的催办函"), "valid clock onstage_sign must remain");
+  }
+
+  // Channel 3a & 3b: Trace spark trigger_hint (pure ban & legitimate)
+  {
+    const st = cloneB2();
+    st.macro.onstageDirection = "场域气压：会客室内安静克制。";
+    st.macro.hardLedgers = [];
+    st.macro.clocks = [];
+    st.macro.sparks = [
+      {
+        id: "SP_MAIN_1",
+        sourceType: "thread",
+        sourceId: "主切口",
+        urgency: "ready",
+        onstage_spark: "许岚把整理好的公开报价单轻轻推到桌角。",
+        trigger_hint: LEGIT_HINT,
+        characterStance: "许岚语气平静，守着职业分寸",
+        status: "available",
+        shownCount: 0,
+        createdFloor: 96,
+      },
+      {
+        id: "TR_TEST_1",
+        sourceType: "trace",
+        sourceId: "茶盏细节",
+        urgency: "ready",
+        onstage_spark: "茶杯外壁凝了一圈薄薄水雾，杯垫边角被拇指按出一道浅印。",
+        trigger_hint: LEAK_ONLY,
+        status: "available",
+        shownCount: 0,
+        createdFloor: 96,
+      },
+    ];
+    st.micro.nextD0Action = "pick";
+    st.micro.nextD0PickIds = ["SP_MAIN_1", "TR_TEST_1"];
+    st.micro.staleOnstageDirection = false;
+    const compiled = compileAdvisoryCompass(st);
+    assert.equal(compiled.d0Text.includes("老梁的委托人"), false, "trace trigger_hint must strip spoiler ban from @D0");
+    assert.equal(compiled.d0Text.includes("严禁透露"), false);
+    assert.ok(compiled.d0Text.includes("语境:场景自然契合时"), "pure-ban trace trigger_hint must fall back cleanly");
+    assert.ok(compiled.d0Text.includes("薄薄水雾"), "valid trace imagery must remain");
+    assert.ok(compiled.d0Text.includes(LEGIT_HINT), "legitimate non-spoiler trigger_hint must remain intact");
+  }
+});
+
+test("Pre-live Patch 2: REF BRAIN-02 SP_96_4 in_progress replay distills stale opening mood/bystander staging while keeping enduring boundaries", () => {
+  const b2Res = resolveDailyBrainSource("builtin_daily", "BRAIN-02");
+  assert.equal(b2Res.ok, true);
+  if (!b2Res.ok) return;
+
+  // Read exact real Gemini BRAIN-02 raw output from REF report and parse/merge via production functions
+  const refPath = join(process.cwd(), "REF/nde-single-brain-SB_20261218134214_e8m9-full.md");
+  const refMd = readFileSync(refPath, "utf8");
+  const rawMatch = refMd.match(/### 原始可见返回\s*```text\s*([\s\S]*?)```/);
+  assert.ok(rawMatch?.[1], "REF BRAIN-02 report must contain raw Brain output");
+  const parsed = parseBrainProseOutput(rawMatch[1]);
+  assert.ok(parsed && (parsed.sparks?.length || 0) >= 4, "REF BRAIN-02 output must parse cleanly via production parseBrainProseOutput");
+  if (!parsed) return;
+
+  const mergedRes = mergeBrainPayload(structuredClone(b2Res.source.state), parsed, 96, false);
+  assert.equal(mergedRes.accepted, true);
+  const merged = mergedRes.state;
+  const sp4 = merged.macro.sparks.find((s) => s.onstage_spark.includes("小研发室负责人"));
+  assert.ok(sp4, "Merged REF BRAIN-02 box must contain SP_96_4 (R&D director SMS spark)");
+  assert.ok(sp4.characterStance?.includes("虽显慌乱"));
+  assert.ok(sp4.characterStance?.includes("余光瞥见发信人"));
+
+  // 1) Before in_progress (fresh card): full opening posture remains intact
+  const freshState = structuredClone(merged);
+  freshState.micro.nextD0Action = "pick";
+  freshState.micro.nextD0PickIds = [sp4.id];
+  freshState.micro.staleOnstageDirection = false;
+  const freshD0 = compileAdvisoryCompass(freshState);
+  assert.ok(freshD0.d0Text.includes("角色局内姿态指向："), "fresh spark should use standard character stance label");
+  assert.ok(freshD0.d0Text.includes("余光瞥见发信人"), "fresh spark preserves full opening posture");
+
+  // 2) Player proactively calls & calms R&D director -> Sync marks SP_96_4 as in_progress
+  const syncInProgress: SyncCheckResult = {
+    in_world_time: "排他窗第1日上午10:15",
+    fact_line: "周叙主动拨通小研发室负责人电话，简短稳住对方情绪并约定下午再同步底价口径，对方情绪明显缓和并承诺先按兵不动、不私联大厂。",
+    fact_epistemic: "fact",
+    fact_certainty: "confirmed",
+    fact_involved: ["周叙", "小研发室负责人"],
+    fact_holders: [],
+    consumed_spark_ids: [],
+    expired_spark_ids: [],
+    in_progress_spark_ids: [sp4.id],
+    clock_ticks: [],
+    improv_seed: "",
+    intensity: "calm",
+    tension_mood: "neutral",
+    scene_shifted: false,
+    next_stage_mode: "play_picks",
+    d0_pick_ids: [sp4.id],
+    brief_for_brain: "",
+    player_stance: "investing",
+  };
+  const settled = applySyncResult(merged, syncInProgress, 98, 0, 5, { playerName: "周叙" }).state;
+  const sp4After = settled.macro.sparks.find((s) => s.id === sp4.id);
+  assert.equal(sp4After?.status, "available");
+  assert.equal(sp4After?.inProgress, true, "applySyncResult must mark SP_96_4 inProgress=true");
+
+  const inProgressD0 = compileAdvisoryCompass(settled);
+  assert.ok(
+    inProgressD0.d0Text.includes("主动拨通小研发室负责人电话"),
+    "in_progress @D0 must surface latest call progress from settled fact_line"
+  );
+  assert.ok(
+    inProgressD0.d0Text.includes("延续行为分寸（以最新正文进展为准，勿重演起手旧动作）"),
+    "in_progress @D0 must frame stance as continuing boundary anchored to latest prose"
+  );
+  assert.equal(inProgressD0.d0Text.includes("显慌乱"), false, "in_progress @D0 must NOT carry stale opening panic");
+  assert.equal(
+    inProgressD0.d0Text.includes("余光瞥见发信人"),
+    false,
+    "in_progress @D0 must NOT carry stale opening glance action"
+  );
+  assert.equal(
+    inProgressD0.d0Text.includes("拿着杯子往窗边退了两步"),
+    false,
+    "in_progress @D0 must NOT carry stale one-shot stepping-away action"
+  );
+  assert.ok(
+    inProgressD0.d0Text.includes("研发室负责人仍守着委托规矩不敢私自联络大厂"),
+    "in_progress @D0 must preserve R&D director's enduring boundary"
+  );
+  assert.ok(
+    inProgressD0.d0Text.includes("许岚将安抚还是稳住阵脚的尺度交由主角拿捏"),
+    "in_progress @D0 must preserve Xu Lan's enduring professional boundary"
+  );
+
+  // 3) Direct unit check on distillInProgressStance for pure-staging fallback safety
+  assert.equal(
+    distillInProgressStance("一旁的许岚余光瞥见发信人，自觉拿着杯子往窗边退了两步避嫌。"),
+    "",
+    "pure one-shot staging stance should distill to empty rather than replaying stale opening moves"
+  );
+
+  // 4) Prompt contract check: Brain Tick prompt guides durable stance over one-shot opening moves
+  const tickPrompt = buildBrainTickPrompt(b2Res.source.ctx, merged);
+  assert.match(tickPrompt.systemPrompt, /勿绑定一次性开场载体动作或易随对话缓和的起手情绪/);
+});
+
+test("Pre-live Patch 3: BRAIN-07 4-way counterfactual scheduling & scene_shifted audit (A: no shift, B: F98+F102 shift, C: F102-only shift, D: stripped tags & real REF BRAIN-02 box)", () => {
+  const b2Res = resolveDailyBrainSource("builtin_daily", "BRAIN-02");
+  const b7Res = resolveDailyBrainSource("builtin_daily", "BRAIN-07");
+  assert.equal(b2Res.ok, true);
+  assert.equal(b7Res.ok, true);
+  if (!b2Res.ok || !b7Res.ok) return;
+
+  const b2Source = b2Res.source;
+  const refPath = join(process.cwd(), "REF/nde-single-brain-SB_20261218134214_e8m9-full.md");
+  const refMd = readFileSync(refPath, "utf8");
+  const rawMatch = refMd.match(/### 原始可见返回\s*```text\s*([\s\S]*?)```/);
+  assert.ok(rawMatch?.[1]);
+  const refParsed = parseBrainProseOutput(rawMatch[1]);
+  assert.ok(refParsed && (refParsed.sparks?.length || 0) >= 4);
+  if (!refParsed) return;
+
+  const apiSettings = createDefaultApiSettings();
+  apiSettings.brainTriggerMode = "auto";
+  apiSettings.brainCooldownTurns = 5;
+
+  function buildBaseState(mode: "tagged" | "stripped" | "ref_parsed") {
+    if (mode === "ref_parsed") {
+      return mergeBrainPayload(structuredClone(b2Source.state), refParsed!, 96, false).state;
+    }
+    const base = structuredClone(b2Source.state);
+    base.macro.lastBrainFloor = 96;
+    base.macro.onstageDirection =
+      "场域气压：高级酒店套房内静水深流、灯光冷峻而节奏沉稳，七十二小时倒计时的无形压迫感藏在克制的咖啡香与静默走廊之下。";
+    base.macro.sparks = [
+      {
+        id: "SP_96_1",
+        sourceType: "thread",
+        sourceId: mode === "tagged" ? "底价核对" : "",
+        focusTag: mode === "tagged" ? "底价核对" : "",
+        urgency: "ready",
+        onstage_spark:
+          "桌面摊开的底价核对表旁，那份小研发室的关键实验补充记录还夹着一张手写折损批注，许岚目光扫过文件夹边缘，没伸手去翻。",
+        trigger_hint: "主角继续核对底价时",
+        characterStance: "许岚站姿利落，神色冷静务实",
+        status: "available",
+        shownCount: 1,
+        createdFloor: 96,
+      },
+      {
+        id: "SP_96_2",
+        sourceType: "thread",
+        sourceId: mode === "tagged" ? "东华试探" : "",
+        focusTag: mode === "tagged" ? "东华试探" : "",
+        urgency: "ready",
+        onstage_spark:
+          "客房内线电话短促响起，礼宾部礼貌询问晚间是否需要预留行政楼层的小型会议室——同层刚入住的东华代表半小时前已订下隔壁洽谈室。",
+        trigger_hint: "室内短暂静默时",
+        characterStance: "许岚神色平稳，把选择权留给主角",
+        status: "available",
+        shownCount: 0,
+        createdFloor: 96,
+      },
+      {
+        id: "SP_96_3",
+        sourceType: "thread",
+        sourceId: mode === "tagged" ? "老梁动向" : "",
+        focusTag: mode === "tagged" ? "老梁动向" : "",
+        urgency: "ready",
+        onstage_spark:
+          "顺着电梯口那一面，许岚补了一句观察：老梁并不是这层的住客，他在一楼大堂吧慢条斯理坐了半小时，上楼在电梯口停了片刻便又乘梯离开，既没打听房号也没递名片。",
+        trigger_hint: "主角对老梁的举动生出疑虑时",
+        characterStance: "许岚如实还原细节，不轻易下定论",
+        status: "available",
+        shownCount: 0,
+        createdFloor: 96,
+      },
+      {
+        id: "SP_96_4",
+        sourceType: "thread",
+        sourceId: mode === "tagged" ? "研发室焦躁" : "",
+        focusTag: mode === "tagged" ? "研发室焦躁" : "",
+        urgency: "ready",
+        onstage_spark:
+          "扣在桌面的私人手机亮起屏幕，小研发室负责人发来两条语气紧绷的短讯，试探是不是大厂打算趁机压价。",
+        trigger_hint: "核价暂告一段落时",
+        characterStance: "研发室负责人仍守着委托规矩不敢私自联络大厂",
+        status: "available",
+        shownCount: 0,
+        createdFloor: 96,
+      },
+    ];
+    return base;
+  }
+
+  function run3TurnTrack(opts: {
+    baseMode: "tagged" | "stripped" | "ref_parsed";
+    f98Shift: boolean;
+    f102Shift: boolean;
+  }) {
+    let st = buildBaseState(opts.baseMode);
+    const spLiangId =
+      st.macro.sparks.find((s) => s.onstage_spark.includes("老梁"))?.id || "SP_96_3";
+    const spDonghuaId =
+      st.macro.sparks.find((s) => s.onstage_spark.includes("东华"))?.id || "SP_96_2";
+    const spRdId =
+      st.macro.sparks.find((s) => s.onstage_spark.includes("小研发室负责人"))?.id || "SP_96_4";
+
+    const r98: SyncCheckResult = {
+      in_world_time: "排他窗第1日上午10:30",
+      fact_line:
+        "周叙搁下套房底价核对，下楼查访大堂吧确认老梁此前与冷链设备掮客短会，并拿到其落下的港务冷库通行副卡复印件。",
+      fact_epistemic: "fact",
+      fact_certainty: "confirmed",
+      fact_involved: ["周叙", "老梁"],
+      fact_holders: ["周叙"],
+      consumed_spark_ids: [spLiangId],
+      expired_spark_ids: [],
+      clock_ticks: [],
+      improv_seed: "大堂吧追查老梁遗留的港务冷库通行副卡与冷链设备掮客线索",
+      intensity: "friction",
+      tension_mood: "neutral",
+      scene_shifted: opts.f98Shift,
+      next_stage_mode: "play_picks",
+      d0_pick_ids: [spRdId],
+      brief_for_brain: "",
+      player_stance: "investing",
+    };
+    st = applySyncResult(st, r98, 98, 0, 5, { playerName: "周叙" }).state;
+    const wake98 = evaluateBrainWakeup(st, apiSettings, 98, false);
+    const mode98 = st.macro.funnel?.mode;
+
+    const r100: SyncCheckResult = {
+      in_world_time: "排他窗第1日晚9:30",
+      fact_line:
+        "周叙顺着老梁动向凭港务冷库通行副卡致电物流旧识；旧识称老梁近两日紧盯港口冷链周转仓排期与能耗账、今晚十点半约见调度员，并个人推测背后似有未露面独立资方（该资方推测尚未证实）。",
+      fact_epistemic: "hypothesis",
+      fact_certainty: "confirmed",
+      fact_involved: ["周叙", "老梁", "港口冷链周转仓", "物流旧识"],
+      fact_holders: ["周叙", "物流旧识"],
+      consumed_spark_ids: [],
+      expired_spark_ids: [],
+      clock_ticks: [{ id: "CLK_72H", delta: 1, reason: "跨白天入夜约半日" }],
+      improv_seed: "物流旧识透露老梁今晚十点半在码头仓库茶室约见港务冷库调度员",
+      intensity: "friction",
+      tension_mood: "conflict",
+      scene_shifted: false,
+      next_stage_mode: "play_picks",
+      d0_pick_ids: [spDonghuaId],
+      brief_for_brain: "",
+      player_stance: "investing",
+    };
+    st = applySyncResult(st, r100, 100, 0, 5, { playerName: "周叙" }).state;
+    const wake100 = evaluateBrainWakeup(st, apiSettings, 100, false);
+    const mode100 = st.macro.funnel?.mode;
+
+    const r102: SyncCheckResult = {
+      in_world_time: "排他窗第1日深夜11:30",
+      fact_line:
+        "周叙亲赴码头仓库茶室外截住刚散场的老梁，亮出港务冷库通行副卡查证结果并点破老梁动向并非替东华跑腿；老梁未否认，提出进内间私谈五分钟港口冷链的邀请（周叙尚未决定是否接受）。",
+      fact_epistemic: "fact",
+      fact_certainty: "confirmed",
+      fact_involved: ["周叙", "老梁"],
+      fact_holders: ["周叙", "老梁"],
+      consumed_spark_ids: [],
+      expired_spark_ids: [],
+      clock_ticks: [],
+      improv_seed: "老梁主动暗示可先绕开盛科与东华的公开报价单，单聊港口冷链配套条件",
+      intensity: "friction",
+      tension_mood: "conflict",
+      scene_shifted: opts.f102Shift,
+      next_stage_mode: "replan_now",
+      d0_pick_ids: [],
+      brief_for_brain: "玩家已连追三轮并在茶室外截住老梁，老梁提出五分钟私谈邀请（玩家尚未决定是否接受）",
+      player_stance: "investing",
+    };
+    st = applySyncResult(st, r102, 102, 0, 5, { playerName: "周叙" }).state;
+    const wake102 = evaluateBrainWakeup(st, apiSettings, 102, false);
+    const mode102 = st.macro.funnel?.mode;
+    const d0102 = compileAdvisoryCompass(st);
+    return { mode98, wake98, mode100, wake100, mode102, wake102, d0102, st };
+  }
+
+  // Track A: No scene_shifted anywhere -> F100 naturally wakes via converge pierce; F102 falls back to stale SP_96_1
+  const trackA = run3TurnTrack({ baseMode: "tagged", f98Shift: false, f102Shift: false });
+  assert.equal(trackA.mode98, "candidate");
+  assert.equal(trackA.wake98.shouldWake, false);
+  assert.equal(trackA.mode100, "converged");
+  assert.equal(trackA.wake100.shouldWake, true, "Natural scheduling already wakes Brain at F100 via first-converge pierce");
+  assert.match(trackA.wake100.reason, /首次穿盾唤醒总编剧/);
+  assert.equal(trackA.mode102, "converged");
+  assert.equal(trackA.st.micro.staleOnstageDirection, false);
+  assert.equal(
+    trackA.d0102.stageMode,
+    "play_picks",
+    "Without F102 scene_shifted, cooldown soft-hold falls back to play_picks instead of muting old hotel box"
+  );
+  assert.ok(
+    trackA.d0102.selectedSparkIds.length > 0 && trackA.d0102.d0Text.includes("高级酒店套房"),
+    "Without F102 scene_shifted, @D0 still emits obsolete hotel-suite atmosphere and old hotel spark"
+  );
+
+  // Track C: Only F102 scene_shifted=true -> preserves Converged, mutes stale hotel @D0, keeps parallel cards
+  const trackC = run3TurnTrack({ baseMode: "tagged", f98Shift: false, f102Shift: true });
+  assert.equal(trackC.mode100, "converged");
+  assert.equal(trackC.wake100.shouldWake, true);
+  assert.equal(trackC.mode102, "converged", "F102 scene_shifted=true retains Converged via matchedConvergedImprov");
+  assert.equal(trackC.st.micro.staleOnstageDirection, true);
+  assert.equal(trackC.d0102.stageMode, "replan_keep_blank");
+  assert.deepEqual(trackC.d0102.selectedSparkIds, []);
+
+  // Track B: Both F98 & F102 scene_shifted=true -> demonstrates current funnel.ts coupling (blocks Candidate & resets Candidate->spread)
+  const trackB = run3TurnTrack({ baseMode: "tagged", f98Shift: true, f102Shift: true });
+  assert.equal(
+    trackB.mode98,
+    "spread",
+    "Current funnel.ts:1253 blocks Spread->Candidate when F98 marks scene_shifted=true despite player_stance=investing"
+  );
+  assert.equal(trackB.mode100, "candidate");
+  assert.equal(
+    trackB.mode102,
+    "spread",
+    "Current funnel.ts:1030 unconditionally drops Candidate->spread on F102 scene_shifted=true despite chasing same target"
+  );
+
+  // Track D: Real REF BRAIN-02 parsed box (all plot sparks have empty sourceId/focusTag)
+  const refBase = buildBaseState("ref_parsed");
+  assert.ok(
+    refBase.macro.sparks.filter((s) => s.sourceType !== "trace").every((s) => !s.sourceId && !s.focusTag),
+    "Real parseBrainProseOutput produces empty sourceId/focusTag on plot sparks"
+  );
+
+  // D1: Same F98/F100/F102 receipts on real REF box -> converges via shared '港务冷库' substring,
+  // but deriveFocusLabel falls back to pure transitional clause '顺着电梯口那一面' (missing '老梁')
+  const trackD1 = run3TurnTrack({ baseMode: "ref_parsed", f98Shift: false, f102Shift: true });
+  assert.equal(trackD1.mode98, "candidate");
+  assert.equal(trackD1.mode100, "converged");
+  assert.equal(trackD1.mode102, "converged");
+  assert.equal(
+    trackD1.st.macro.funnel?.converged?.focus,
+    "顺着电梯口那一面",
+    "Untagged REF box falls back to weak transitional clause as converged focus label"
+  );
+
+  // D2: When F98 clue ('港务冷库通行副卡') lives in improv_seed without verbatim repeat in F98 fact_line,
+  // Candidate.evidenceExcerpts omits improv_seed -> F100 fails to converge and F102 scene_shifted=true drops to spread
+  let stD2 = buildBaseState("ref_parsed");
+  const spLiangRef = stD2.macro.sparks.find((s) => s.onstage_spark.includes("老梁"))!;
+  stD2 = applySyncResult(
+    stD2,
+    {
+      in_world_time: "排他窗第1日上午10:30",
+      fact_line: "周叙下楼查访大堂吧，得知老梁此前与冷链设备掮客短会后离开。",
+      fact_epistemic: "fact",
+      fact_certainty: "confirmed",
+      fact_involved: ["周叙", "老梁"],
+      fact_holders: ["周叙"],
+      consumed_spark_ids: [spLiangRef.id],
+      expired_spark_ids: [],
+      clock_ticks: [],
+      improv_seed: "大堂吧追查老梁遗留的港务冷库通行副卡",
+      intensity: "friction",
+      tension_mood: "neutral",
+      scene_shifted: false,
+      next_stage_mode: "play_picks",
+      d0_pick_ids: ["SP_96_4"],
+      brief_for_brain: "",
+      player_stance: "investing",
+    },
+    98,
+    0,
+    5,
+    { playerName: "周叙" }
+  ).state;
+  assert.equal(stD2.macro.funnel?.mode, "candidate");
+
+  stD2 = applySyncResult(
+    stD2,
+    {
+      in_world_time: "排他窗第1日晚9:30",
+      fact_line: "周叙凭副卡编号托旧识核查，得知老梁今晚约见港务冷库调度员。",
+      fact_epistemic: "hypothesis",
+      fact_certainty: "confirmed",
+      fact_involved: ["周叙", "老梁", "物流旧识"],
+      fact_holders: ["周叙", "物流旧识"],
+      consumed_spark_ids: [],
+      expired_spark_ids: [],
+      clock_ticks: [{ id: "CLK_72H", delta: 1, reason: "跨白天入夜约半日" }],
+      improv_seed: "老梁今晚十点半在码头茶室约见调度员",
+      intensity: "friction",
+      tension_mood: "conflict",
+      scene_shifted: false,
+      next_stage_mode: "play_picks",
+      d0_pick_ids: ["SP_96_2"],
+      brief_for_brain: "",
+      player_stance: "investing",
+    },
+    100,
+    0,
+    5,
+    { playerName: "周叙" }
+  ).state;
+  assert.equal(
+    stD2.macro.funnel?.mode,
+    "candidate",
+    "Because Candidate.evidenceExcerpts omits F98 improv_seed, F100 misses overlap and restarts Candidate"
+  );
+
+  stD2 = applySyncResult(
+    stD2,
+    {
+      in_world_time: "排他窗第1日深夜11:30",
+      fact_line: "周叙赴码头茶室外截住老梁，老梁提出进内间私谈五分钟港口冷链的邀请（周叙尚未决定是否接受）。",
+      fact_epistemic: "fact",
+      fact_certainty: "confirmed",
+      fact_involved: ["周叙", "老梁"],
+      fact_holders: ["周叙", "老梁"],
+      consumed_spark_ids: [],
+      expired_spark_ids: [],
+      clock_ticks: [],
+      improv_seed: "老梁单聊港口冷链配套条件",
+      intensity: "friction",
+      tension_mood: "conflict",
+      scene_shifted: true,
+      next_stage_mode: "replan_now",
+      d0_pick_ids: [],
+      brief_for_brain: "",
+      player_stance: "investing",
+    },
+    102,
+    0,
+    5,
+    { playerName: "周叙" }
+  ).state;
+  assert.equal(
+    stD2.macro.funnel?.mode,
+    "spread",
+    "Untagged REF box with improv_seed-only F98 clue + F102 scene_shifted=true drops Candidate back to spread"
+  );
+});
+
 

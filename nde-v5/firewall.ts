@@ -207,6 +207,74 @@ export function stripNegativeSpoilerBans(raw: string | undefined | null): string
   return cleaned.replace(/[，,；;、\s]+$/, "").trim();
 }
 
+const CONCESSIVE_TRANSIENT_MOOD_RE =
+  /(?:虽然?|尽管)[^，,；;。]{1,18}[，,]\s*(?:但(?:是)?|却|还是|依然)/g;
+
+const ONE_SHOT_OPENING_STAGING_RE =
+  /(?:一旁的|身旁的|旁边的|听完(?:转述|话音|后)|见状|闻言|余光(?:瞥见|扫过)|瞥见|发信人|来电显示|屏幕亮起|拿着[^，,；;。]{0,12}(?:退了|退开|走回)|端着[^，,；;。]{0,12}(?:退了|退开|走回)|往窗边退|指尖轻搭|指节轻碰|微靠在|顺手把[^，,；;。]{0,18}(?:推进|挪开|塞进|放回)|递[布杯茶纸]的动作)/;
+
+const ENDURING_STANCE_ANCHOR_RE =
+  /(?:守着|不敢|不越界|不越俎代庖|交由|留给|拿捏|分寸|尺度|规矩|原则|底线|戒心|忌惮|防备|习惯|惯常|务实|冷静|克制|平稳|从容|坚持|绝不|不轻易|不强求|留出|空间|选择权)/;
+
+/**
+ * Distills enduring behavioral guardrails from a spark's `characterStance` when the spark is
+ * continuing across turns (`sp.inProgress === true`), preventing superseded opening-beat emotions,
+ * old carriers (e.g. "余光瞥见发信人"), and one-shot physical staging ("拿着杯子往窗边退了两步")
+ * from polluting multi-turn continuation while preserving durable boundaries and character restraint.
+ */
+export function distillInProgressStance(raw: string | undefined | null): string {
+  const clean = stripNegativeSpoilerBans(raw);
+  if (!clean) return "";
+
+  const segments = clean
+    .split(/[；;。]+/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+
+  const keptSegments: string[] = [];
+  for (const seg of segments) {
+    // 1) Strip concessive transient opening moods ("虽显慌乱，但仍守着..." -> "仍守着...")
+    const withoutConcessive = seg.replace(CONCESSIVE_TRANSIENT_MOOD_RE, "").trim();
+    const clauses = withoutConcessive
+      .split(/[，,]+/)
+      .map((c) => c.trim())
+      .filter(Boolean);
+
+    let salvagedSubject = "";
+    const keptClauses: string[] = [];
+    for (const clause of clauses) {
+      if (ONE_SHOT_OPENING_STAGING_RE.test(clause)) {
+        // Preserve leading character name from a dropped opening-beat staging clause (e.g. "一旁的许岚余光瞥见..." -> "许岚")
+        if (!salvagedSubject) {
+          const subjMatch = clause.match(
+            /^(?:(?:一旁|身旁|旁边)的)?([\u4e00-\u9fff]{2,4}?)(?=听完|余光|瞥见|微靠|指尖|指节|自觉|顺手|见状|闻言|拿着|端着)/
+          );
+          if (subjMatch?.[1] && !/^(?:一旁|身旁|旁边|对方|主角|此时|此刻|方才)$/.test(subjMatch[1])) {
+            salvagedSubject = subjMatch[1];
+          }
+        }
+        continue;
+      }
+      keptClauses.push(clause);
+    }
+
+    if (keptClauses.length === 0) continue;
+    let joined = keptClauses.join("，");
+    if (
+      salvagedSubject &&
+      !joined.includes(salvagedSubject) &&
+      /^(?:将|把|只|仍|却|不|绝不|既|语气|神色|对|愿|会)/.test(joined)
+    ) {
+      joined = `${salvagedSubject}${joined}`;
+    }
+    if (joined.length >= 4 && (ENDURING_STANCE_ANCHOR_RE.test(joined) || keptClauses.length === clauses.length)) {
+      keptSegments.push(joined);
+    }
+  }
+
+  return keptSegments.join("；").replace(/[，,；;、\s]+$/, "").trim();
+}
+
 const URGENCY_WEIGHT: Record<SparkItem["urgency"], number> = { ready: 3, brewing: 2, casual: 1 };
 
 function getEligibleSortedCards(
@@ -428,7 +496,7 @@ export function compileAdvisoryCompass(
   // @legacy V5.0 ready clocks with onstage_sign (empty no-op on V5.1+ natural-prose chats)
   const readyClocks = isKeepBlank
     ? []
-    : clocks.filter((c) => c.status === "ready" && c.onstage_sign?.trim());
+    : clocks.filter((c) => c.status === "ready" && stripNegativeSpoilerBans(c.onstage_sign));
 
   const explicitPickIds =
     Array.isArray(state.micro.nextD0PickIds) && state.micro.nextD0PickIds.length > 0
@@ -666,13 +734,13 @@ export function compileAdvisoryCompass(
     cueLines.push(sparkHeading);
     scanCueLines.push(scanSparkHeading);
     selectedSparks.forEach((sp, i) => {
-      const cleanStance = stripNegativeSpoilerBans(sp.characterStance);
-      const stancePart = cleanStance
-        ? `\n     ↳ 角色局内姿态指向：${cleanStance}`
-        : "";
       if (sp.inProgress && sp.sourceType !== "trace") {
         const cleanProgress = stripNegativeSpoilerBans(sp.inProgressSummary || "");
         const topicLabel = stripNegativeSpoilerBans(sp.focusTag || sp.sourceId || "当前交互");
+        const distilledStance = distillInProgressStance(sp.characterStance);
+        const stancePart = distilledStance
+          ? `\n     ↳ 延续行为分寸（以最新正文进展为准，勿重演起手旧动作）：${distilledStance}`
+          : "";
         const contTag = `[进行中承接 | 顺势续演或自然收尾]`;
         const contBody = cleanProgress
           ? `沿前文已展开互动继续推进一步（最新公开进展：${cleanProgress}）；只演眼前一拍，若双方已告一段落可直接顺势收束让戏，勿倒带重演开场起手。`
@@ -682,7 +750,12 @@ export function compileAdvisoryCompass(
         scanCueLines.push(row);
         return;
       }
-      const tag = `[${sparkLabel} | 适用时机:${sp.trigger_hint}]`;
+      const cleanStance = stripNegativeSpoilerBans(sp.characterStance);
+      const stancePart = cleanStance
+        ? `\n     ↳ 角色局内姿态指向：${cleanStance}`
+        : "";
+      const cleanTrigger = stripNegativeSpoilerBans(sp.trigger_hint);
+      const tag = cleanTrigger ? `[${sparkLabel} | 适用时机:${cleanTrigger}]` : `[${sparkLabel}]`;
       const cleanSparkText = stripNegativeSpoilerBans(sp.onstage_spark);
       const row = `  ${i + 1}. ${tag} ${cleanSparkText}${stancePart}`;
       cueLines.push(row);
@@ -690,9 +763,13 @@ export function compileAdvisoryCompass(
     });
     if (willRenderClock) {
       const clk = readyClocks[0];
-      const clkRow = `  ${selectedSparks.length + 1}. [外界已就绪 | 语境:${clk.trigger_hint || "气氛自然契合时"}] ${stripNegativeSpoilerBans(clk.onstage_sign)}`;
-      cueLines.push(clkRow);
-      scanCueLines.push(clkRow);
+      const cleanClockTrigger = stripNegativeSpoilerBans(clk.trigger_hint) || "气氛自然契合时";
+      const cleanClockSign = stripNegativeSpoilerBans(clk.onstage_sign);
+      if (cleanClockSign) {
+        const clkRow = `  ${selectedSparks.length + 1}. [外界已就绪 | 语境:${cleanClockTrigger}] ${cleanClockSign}`;
+        cueLines.push(clkRow);
+        scanCueLines.push(clkRow);
+      }
     }
   }
 
@@ -700,7 +777,8 @@ export function compileAdvisoryCompass(
   //     keeps it understated and never puts an unnatural spotlight on it, regardless of pressure mode)
   if (stagedTraceCard && stagedTraceId) {
     const traceHeader = `🍃【低重力背景微痕（仅此一轮·点到即止）】`;
-    const traceBody = `  · [语境:${stagedTraceCard.trigger_hint}] ${cleanTraceMotif}`;
+    const cleanTraceTrigger = stripNegativeSpoilerBans(stagedTraceCard.trigger_hint) || "场景自然契合时";
+    const traceBody = `  · [语境:${cleanTraceTrigger}] ${cleanTraceMotif}`;
     const traceNote = `    （若本轮场景与节奏契合，可顺着在场人物的视线、举止或对风声的反应自然带过，点到即止、不喧宾夺主；若当前语境不合请直接略过）`;
     const scanTraceNote = `    （仅作背景细节，契合时顺手带过、不喧宾夺主；不合则略）`;
     cueLines.push(traceHeader, traceBody, traceNote);
