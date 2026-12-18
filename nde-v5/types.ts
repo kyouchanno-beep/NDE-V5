@@ -622,6 +622,8 @@ export interface MicroLedger {
   pendingConvergePierce?: boolean;
   /** Human-readable reason for the pending convergence pierce wake. */
   convergePierceReason?: string;
+  /** V5.3.3+ P1-3: Spark IDs newly unlocked by this turn's consumption that Sync has not yet reviewed (excluded from TS auto-fallback until next Sync). */
+  unreviewedUnlockedSparkIds?: string[];
 }
 
 export interface FloorCheckpoint {

@@ -42,6 +42,8 @@ export function EvalPizzaFunnelPanel({
   const [runningId, setRunningId] = useState<string | null>(null);
   const [liveResults, setLiveResults] = useState<Record<string, LiveRunRecord>>({});
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
+  const [deepseekModelInput, setDeepseekModelInput] = useState<string>("");
+  const [geminiModelInput, setGeminiModelInput] = useState<string>("");
 
   const filtered = useMemo(() => {
     if (categoryFilter === "all") return scenarios;
@@ -59,6 +61,10 @@ export function EvalPizzaFunnelPanel({
   const activeLive = liveResults[activeId] || null;
   const defaultProvider: "deepseek" | "gemini" =
     active?.livePrompt.role === "sync" ? "deepseek" : "gemini";
+  const resolvedDeepseekModel =
+    deepseekModelInput.trim() || serverStatus?.defaultDeepseekModel || "deepseek-chat";
+  const resolvedGeminiModel =
+    geminiModelInput.trim() || serverStatus?.defaultGeminiModel || "gemini-4-hydrogen";
 
   const handleCopyPrompt = async () => {
     if (!active) return;
@@ -77,8 +83,11 @@ export function EvalPizzaFunnelPanel({
     setRunningId(active.spec.id);
     setDetailTab("live");
     try {
+      const targetModel =
+        provider === "deepseek" ? resolvedDeepseekModel : resolvedGeminiModel;
       const response = await runLiveEvalViaServer({
         provider,
+        model: targetModel,
         systemPrompt: active.livePrompt.systemPrompt,
         userPrompt: active.livePrompt.userPrompt,
         expectJson: active.livePrompt.role === "sync",
@@ -110,6 +119,7 @@ export function EvalPizzaFunnelPanel({
           ranAt: new Date().toLocaleTimeString("zh-CN", { hour12: false }),
         },
       }));
+      onRefreshServerStatus();
     } finally {
       setRunningId(null);
     }
@@ -124,7 +134,7 @@ export function EvalPizzaFunnelPanel({
       >
         <div className="flex flex-wrap items-center gap-x-4 gap-y-1 font-mono-code tabular-nums">
           <span style={{ color: t.inkSecondary }}>
-            连续状态结算{" "}
+            离线工程结算{" "}
             <strong style={{ color: passCount === scenarios.length ? t.success : t.danger }}>
               {passCount}/{scenarios.length} PASS
             </strong>
@@ -153,6 +163,19 @@ export function EvalPizzaFunnelPanel({
               {serverStatus?.geminiConfigured ? "已就绪" : "未配置密钥"}
             </strong>
           </span>
+          {serverStatus?.quota && (
+            <>
+              <span aria-hidden="true" style={{ color: t.inkMuted }}>
+                ·
+              </span>
+              <span style={{ color: t.inkSecondary }}>
+                额度保护：
+                <strong style={{ color: t.inkPrimary }}>
+                  {serverStatus.quota.callsUsedLastHour}/{serverStatus.quota.maxCallsPerHour} 次/时
+                </strong>
+              </span>
+            </>
+          )}
         </div>
 
         <div className="flex items-center gap-2 shrink-0">
@@ -566,40 +589,88 @@ export function EvalPizzaFunnelPanel({
                 {detailTab === "live" && (
                   <div className="flex flex-col gap-4">
                     <div
-                      className="p-3.5 rounded-lg border text-xs leading-relaxed flex flex-wrap items-center justify-between gap-3"
+                      className="p-3.5 rounded-lg border text-xs leading-relaxed flex flex-col gap-3"
                       style={{ borderColor: t.hairline, backgroundColor: t.surfaceSubtle }}
                     >
-                      <div style={{ color: t.inkSecondary }}>
-                        <strong style={{ color: t.inkPrimary }}>期望观察点：</strong>
-                        {active.livePrompt.expectedHint}
+                      <div className="flex flex-wrap items-center justify-between gap-3">
+                        <div style={{ color: t.inkSecondary }}>
+                          <strong style={{ color: t.inkPrimary }}>期望观察点（模型语义评测层）：</strong>
+                          {active.livePrompt.expectedHint}
+                        </div>
+                        <span className="text-[11px]" style={{ color: t.inkMuted }}>
+                          工程回放 ≠ 模型语义 ≠ 文学盲评；结果将记录请求模型与上游实际返回模型
+                        </span>
                       </div>
-                      <div className="flex items-center gap-2 shrink-0">
-                        <button
-                          type="button"
-                          disabled={runningId !== null}
-                          onClick={() => handleRunLive("deepseek")}
-                          className="px-2.5 py-1 text-xs rounded border cursor-pointer whitespace-nowrap disabled:opacity-50"
-                          style={{
-                            borderColor: t.hairline,
-                            backgroundColor: t.panelBg,
-                            color: t.inkPrimary,
-                          }}
-                        >
-                          用 DeepSeek 跑本例
-                        </button>
-                        <button
-                          type="button"
-                          disabled={runningId !== null}
-                          onClick={() => handleRunLive("gemini")}
-                          className="px-2.5 py-1 text-xs rounded border cursor-pointer whitespace-nowrap disabled:opacity-50"
-                          style={{
-                            borderColor: t.hairline,
-                            backgroundColor: t.panelBg,
-                            color: t.inkPrimary,
-                          }}
-                        >
-                          用 Gemini 跑本例
-                        </button>
+
+                      <div
+                        className="pt-2.5 border-t flex flex-wrap items-end justify-between gap-3"
+                        style={{ borderColor: t.hairline }}
+                      >
+                        <div className="flex flex-wrap items-center gap-3">
+                          <label className="flex flex-col gap-1">
+                            <span className="text-[11px]" style={{ color: t.inkMuted }}>
+                              DeepSeek 目标模型 ID
+                            </span>
+                            <input
+                              type="text"
+                              value={deepseekModelInput}
+                              onChange={(e) => setDeepseekModelInput(e.target.value)}
+                              placeholder={serverStatus?.defaultDeepseekModel || "deepseek-chat"}
+                              className="px-2.5 py-1 text-xs font-mono-code rounded border w-48 focus:outline-none"
+                              style={{
+                                borderColor: t.hairline,
+                                backgroundColor: t.panelBg,
+                                color: t.inkPrimary,
+                              }}
+                            />
+                          </label>
+                          <label className="flex flex-col gap-1">
+                            <span className="text-[11px]" style={{ color: t.inkMuted }}>
+                              Gemini 目标模型 ID
+                            </span>
+                            <input
+                              type="text"
+                              value={geminiModelInput}
+                              onChange={(e) => setGeminiModelInput(e.target.value)}
+                              placeholder={serverStatus?.defaultGeminiModel || "gemini-4-hydrogen"}
+                              className="px-2.5 py-1 text-xs font-mono-code rounded border w-48 focus:outline-none"
+                              style={{
+                                borderColor: t.hairline,
+                                backgroundColor: t.panelBg,
+                                color: t.inkPrimary,
+                              }}
+                            />
+                          </label>
+                        </div>
+
+                        <div className="flex items-center gap-2 shrink-0">
+                          <button
+                            type="button"
+                            disabled={runningId !== null}
+                            onClick={() => handleRunLive("deepseek")}
+                            className="px-2.5 py-1.5 text-xs rounded border cursor-pointer whitespace-nowrap disabled:opacity-50"
+                            style={{
+                              borderColor: t.hairline,
+                              backgroundColor: t.panelBg,
+                              color: t.inkPrimary,
+                            }}
+                          >
+                            用 DeepSeek 跑本例
+                          </button>
+                          <button
+                            type="button"
+                            disabled={runningId !== null}
+                            onClick={() => handleRunLive("gemini")}
+                            className="px-2.5 py-1.5 text-xs rounded border cursor-pointer whitespace-nowrap disabled:opacity-50"
+                            style={{
+                              borderColor: t.hairline,
+                              backgroundColor: t.panelBg,
+                              color: t.inkPrimary,
+                            }}
+                          >
+                            用 Gemini 跑本例
+                          </button>
+                        </div>
                       </div>
                     </div>
 
@@ -617,7 +688,7 @@ export function EvalPizzaFunnelPanel({
                             className="font-medium"
                           >
                             {activeLive.response.ok
-                              ? `真模型实测完成 · ${activeLive.response.provider} / ${activeLive.response.model}`
+                              ? `真模型实测完成 · ${activeLive.response.provider} · 请求=${activeLive.response.requestedModel || activeLive.response.model} → 实际返回=${activeLive.response.actualModel || activeLive.response.model}`
                               : `调用未完成 · ${activeLive.response.errorCode || "ERROR"}`}
                           </span>
                           <span style={{ color: t.inkMuted }}>

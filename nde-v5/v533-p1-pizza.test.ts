@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { buildUserTextExcerpt, harvestContext } from "./harvester";
 import { compileAdvisoryCompass } from "./firewall";
-import { advanceFunnelOnSync } from "./funnel";
+import { advanceFunnelOnSync, selectTailConditionalOperators } from "./funnel";
 import { validateAndSanitizeSyncResult } from "./llm";
 import { buildBrainTickPrompt, buildSyncPrompt } from "./prompts";
 import { applySyncResult, createDefaultState, incrementShownSparks } from "./state";
@@ -75,10 +75,15 @@ test("P1-1 (Q4 & shownCount semantics): Brain sees shownCount 0/1 unlanded spark
       `Brain Tick userPrompt must reflect unlanded spark change even at shownCount=${sc}`
     );
     assert.ok(!bA.userPrompt.includes("未落笔"), "Brain Tick must NEVER label unconsumed cards as 未落笔");
-    if (sc < 2) {
+    if (sc === 0) {
       assert.ok(
         bA.userPrompt.includes("尚未在正文发生，严禁当作既成事实"),
-        "Unlanded upstream brief must explicitly guard against treating unhappened sparks as facts"
+        "shownCount=0 upstream brief must explicitly guard against treating unhappened sparks as facts"
+      );
+    } else if (sc === 1) {
+      assert.ok(
+        bA.userPrompt.includes("正文是否提及未知，严禁当作既成事实"),
+        "shownCount=1 upstream brief must explicitly mark prose occurrence as unknown rather than guaranteed unhappened"
       );
     }
   }
@@ -368,3 +373,642 @@ test("P1-4 (Branch B requiresSparkIds & Stale Box Sync Exclusion & L0-01B Long T
   assert.ok(syncP.userPrompt.includes("城南药铺"), "Sync prompt must receive trailing OOC from >3500 char user input");
   assert.ok(brainP.userPrompt.includes("城南药铺"), "Brain prompt must receive trailing OOC from >3500 char user input");
 });
+
+test("Audit P1-1: real Spread-start 3-turn in_progress investing converges cleanly without Candidate->Spread->Candidate oscillation, preserves focus on climax_blank/decelerate, and blocks stale/non-investing false convergence", () => {
+  // 1) Exact 3-turn Spread-start borrowing negotiation (no pre-seeded Candidate, no consumed, no improv_seed)
+  let st = createDefaultState("audit_p1_1_spread");
+  st.macro.initialized = true;
+  st.macro.lastBrainFloor = 8;
+  st.macro.funnel = { mode: "spread", candidate: null, converged: null, directed: null, recentClosedFocuses: [] };
+  st.macro.sparks = [
+    {
+      id: "SP_LOAN",
+      sourceType: "thread",
+      sourceId: "周转灵石",
+      urgency: "ready",
+      onstage_spark: "女修神色窘迫，低声试探能否暂借一笔灵石周转。",
+      trigger_hint: "客栈二楼议事桌边",
+      characterStance: "女修既要体面又急需灵石",
+      status: "available",
+      shownCount: 1,
+      createdFloor: 8,
+    },
+  ];
+
+  // Turn 1: opens in_progress from normal Spread (no player_stance or fact_involved)
+  st = applySyncResult(
+    st,
+    {
+      fact_line: "韩立追问周转数额，女修伸出两根手指。",
+      consumed_spark_ids: [],
+      in_progress_spark_ids: ["SP_LOAN"],
+      expired_spark_ids: [],
+      intensity: "friction",
+      next_stage_mode: "play_picks",
+      d0_pick_ids: ["SP_LOAN"],
+    },
+    10
+  ).state;
+  assert.equal(st.macro.funnel?.mode, "candidate", "T1 from Spread with in_progress must seed Candidate");
+  assert.ok(
+    st.macro.funnel?.candidate?.sourceSparkIds.includes("SP_LOAN"),
+    "T1 Candidate MUST record in_progress spark ID in sourceSparkIds"
+  );
+  assert.equal(st.macro.funnel?.candidate?.hasStructuredHook, true, "T1 in_progress spark counts as structured hook");
+
+  // Turn 2: explicit investing on same in_progress spark -> promotes cleanly to Converged (NOT dropping to Spread!)
+  st = applySyncResult(
+    st,
+    {
+      fact_line: "他只肯出一百块，对方正斟酌是否点头。",
+      consumed_spark_ids: [],
+      in_progress_spark_ids: ["SP_LOAN"],
+      expired_spark_ids: [],
+      intensity: "friction",
+      next_stage_mode: "play_picks",
+      d0_pick_ids: ["SP_LOAN"],
+      player_stance: "investing",
+    },
+    11
+  ).state;
+  assert.equal(
+    st.macro.funnel?.mode,
+    "converged",
+    "T2 investing on same in_progress spark must promote Candidate -> Converged (must not drop to Spread)"
+  );
+
+  // Turn 3: continued investing stays Converged and refreshes lastActiveFloor
+  st = applySyncResult(
+    st,
+    {
+      fact_line: "她改拿青玉剑作抵，希望年底清偿债务。",
+      consumed_spark_ids: [],
+      in_progress_spark_ids: ["SP_LOAN"],
+      expired_spark_ids: [],
+      intensity: "friction",
+      next_stage_mode: "play_picks",
+      d0_pick_ids: ["SP_LOAN"],
+      player_stance: "investing",
+    },
+    12
+  ).state;
+  assert.equal(st.macro.funnel?.mode, "converged", "T3 continued investing must remain Converged");
+  assert.equal(st.macro.funnel?.converged?.lastActiveFloor, 12);
+
+  // 2) climax_blank / decelerate with active same-focus investing keeps backstage focus while letting stage yield
+  let breatherSt = createDefaultState("audit_p1_1_breather");
+  breatherSt.macro.initialized = true;
+  breatherSt.macro.lastBrainFloor = 8;
+  breatherSt.macro.funnel = { mode: "spread", candidate: null, converged: null, directed: null, recentClosedFocuses: [] };
+  breatherSt.macro.sparks = [
+    {
+      id: "SP_LOAN",
+      sourceType: "thread",
+      sourceId: "周转灵石",
+      urgency: "ready",
+      onstage_spark: "女修试探借灵石周转。",
+      trigger_hint: "桌边",
+      status: "available",
+      shownCount: 1,
+      createdFloor: 8,
+    },
+  ];
+  breatherSt = applySyncResult(
+    breatherSt,
+    {
+      fact_line: "韩立追问周转数额，女修伸出两根手指。",
+      consumed_spark_ids: [],
+      in_progress_spark_ids: ["SP_LOAN"],
+      expired_spark_ids: [],
+      intensity: "friction",
+      next_stage_mode: "play_picks",
+      d0_pick_ids: ["SP_LOAN"],
+    },
+    10
+  ).state;
+  breatherSt = applySyncResult(
+    breatherSt,
+    {
+      fact_line: "两人压低声音细谈归期与抵押细节，气氛沉静。",
+      consumed_spark_ids: [],
+      in_progress_spark_ids: ["SP_LOAN"],
+      expired_spark_ids: [],
+      intensity: "peak",
+      next_stage_mode: "climax_blank",
+      d0_pick_ids: [],
+      player_stance: "investing",
+    },
+    11
+  ).state;
+  assert.equal(breatherSt.micro.nextD0Action, "keep_blank", "Onstage still yields during climax_blank");
+  assert.notEqual(
+    breatherSt.macro.funnel?.mode,
+    "spread",
+    "climax_blank with active same-focus investing MUST keep backstage focus instead of wiping to Spread"
+  );
+
+  // 3) Historical stale sp.inProgress + unrelated investing turn (in_progress_spark_ids: []) MUST NOT falsely converge
+  let staleInProg = createDefaultState("audit_p1_1_stale_inprog");
+  staleInProg.macro.initialized = true;
+  staleInProg.macro.lastBrainFloor = 8;
+  staleInProg.macro.funnel = { mode: "spread", candidate: null, converged: null, directed: null, recentClosedFocuses: [] };
+  staleInProg.macro.sparks = [
+    {
+      id: "SP_LOAN",
+      sourceType: "thread",
+      sourceId: "周转灵石",
+      urgency: "ready",
+      onstage_spark: "女修试探借灵石周转。",
+      trigger_hint: "桌边",
+      status: "available",
+      shownCount: 1,
+      createdFloor: 8,
+    },
+  ];
+  staleInProg = applySyncResult(
+    staleInProg,
+    {
+      fact_line: "女修顺口提起手头吃紧，韩立只点了点头。",
+      consumed_spark_ids: [],
+      in_progress_spark_ids: ["SP_LOAN"],
+      expired_spark_ids: [],
+      intensity: "calm",
+      next_stage_mode: "play_picks",
+      d0_pick_ids: ["SP_LOAN"],
+      player_stance: "observing",
+    },
+    10
+  ).state;
+  assert.equal(staleInProg.macro.sparks[0].inProgress, true);
+  // Next turn: player invests in a COMPLETELY DIFFERENT topic; Sync reports in_progress_spark_ids: []
+  staleInProg = applySyncResult(
+    staleInProg,
+    {
+      fact_line: "韩立转去药园仔细清点年份成熟的紫猴花，研究丹方配比。",
+      fact_involved: ["韩立", "紫猴花"],
+      consumed_spark_ids: [],
+      in_progress_spark_ids: [],
+      expired_spark_ids: [],
+      intensity: "calm",
+      next_stage_mode: "play_picks",
+      d0_pick_ids: [],
+      player_stance: "investing",
+    },
+    11
+  ).state;
+  assert.notEqual(
+    staleInProg.macro.funnel?.mode,
+    "converged",
+    "Historical sp.inProgress leftover MUST NOT falsely converge when current turn invests in an unrelated topic"
+  );
+
+  // 4) Counterexamples: prose started != player invested (uninvolved / observing / withdrawing from Spread)
+  for (const stance of ["uninvolved", "withdrawing"] as const) {
+    let cx = createDefaultState(`audit_p1_1_${stance}`);
+    cx.macro.initialized = true;
+    cx.macro.lastBrainFloor = 8;
+    cx.macro.funnel = { mode: "spread", candidate: null, converged: null, directed: null, recentClosedFocuses: [] };
+    cx.macro.sparks = [
+      {
+        id: "SP_LOAN",
+        sourceType: "thread",
+        sourceId: "周转灵石",
+        urgency: "ready",
+        onstage_spark: "女修试探借灵石周转。",
+        trigger_hint: "桌边",
+        status: "available",
+        shownCount: 1,
+        createdFloor: 8,
+      },
+    ];
+    cx = applySyncResult(
+      cx,
+      {
+        fact_line: "女修独自提起周转难处，韩立并未理会或明确回绝。",
+        consumed_spark_ids: [],
+        in_progress_spark_ids: ["SP_LOAN"],
+        expired_spark_ids: [],
+        intensity: "calm",
+        next_stage_mode: "play_picks",
+        d0_pick_ids: [],
+        player_stance: stance,
+      },
+      10
+    ).state;
+    assert.equal(
+      cx.macro.funnel?.mode,
+      "spread",
+      `From Spread, player_stance=${stance} must NEVER seed Candidate even if spark is in_progress`
+    );
+  }
+
+  // Passive observing across 3 turns NEVER promotes to Converged
+  let obs = createDefaultState("audit_p1_1_observing");
+  obs.macro.initialized = true;
+  obs.macro.lastBrainFloor = 8;
+  obs.macro.funnel = { mode: "spread", candidate: null, converged: null, directed: null, recentClosedFocuses: [] };
+  obs.macro.sparks = [
+    {
+      id: "SP_LOAN",
+      sourceType: "thread",
+      sourceId: "周转灵石",
+      urgency: "ready",
+      onstage_spark: "女修试探借灵石周转。",
+      trigger_hint: "桌边",
+      status: "available",
+      shownCount: 1,
+      createdFloor: 8,
+    },
+  ];
+  for (const fl of [10, 11, 12]) {
+    obs = applySyncResult(
+      obs,
+      {
+        fact_line: `女修继续试探借钱，韩立始终沉默喝茶观察（F${fl}）。`,
+        consumed_spark_ids: [],
+        in_progress_spark_ids: ["SP_LOAN"],
+        expired_spark_ids: [],
+        intensity: "calm",
+        next_stage_mode: "play_picks",
+        d0_pick_ids: ["SP_LOAN"],
+        player_stance: "observing",
+      },
+      fl
+    ).state;
+  }
+  assert.notEqual(
+    obs.macro.funnel?.mode,
+    "converged",
+    "Repeated passive observing must NEVER promote to Converged"
+  );
+});
+
+test("Audit P1-2: epistemic isolation blocks private/uncertain/hypothesis/belief/plan fact_line from leaking into inProgressSummary and @D0 while preserving backstage recentFacts", () => {
+  const mkState = (id: string) => {
+    const s = createDefaultState(id);
+    s.macro.initialized = true;
+    s.macro.lastBrainFloor = 8;
+    s.macro.sparks = [
+      {
+        id: "SP_A",
+        sourceType: "thread",
+        sourceId: "元瑶密谈",
+        focusTag: "元瑶密谈",
+        urgency: "ready",
+        onstage_spark: "元瑶欲言又止地打量人群，低声试探韩立对拍卖行底细的看法。",
+        trigger_hint: "茶楼雅间",
+        characterStance: "元瑶神色戒备却有求于人",
+        status: "available",
+        shownCount: 1,
+        createdFloor: 8,
+      },
+      {
+        id: "SP_B",
+        sourceType: "thread",
+        sourceId: "药铺账目",
+        focusTag: "药铺账目",
+        urgency: "casual",
+        onstage_spark: "掌柜拿着账本凑过来核对上月灵草差额。",
+        trigger_hint: "柜台前",
+        status: "available",
+        shownCount: 1,
+        createdFloor: 8,
+      },
+    ];
+    return s;
+  };
+
+  // Exact external audit payload: private hypothesis held only by 元瑶
+  const res = applySyncResult(
+    mkState("audit_p1_2_hypo"),
+    {
+      fact_line: "元瑶暗自怀疑幕后买家是极阴，此事尚无旁人知晓。",
+      fact_epistemic: "hypothesis",
+      fact_certainty: "uncertain",
+      fact_holders: ["元瑶"],
+      in_progress_spark_ids: ["SP_A"],
+      consumed_spark_ids: [],
+      expired_spark_ids: [],
+      intensity: "friction",
+      next_stage_mode: "play_picks",
+      d0_pick_ids: ["SP_A"],
+    },
+    10
+  );
+  const st = res.state;
+  const spA = st.macro.sparks.find((s) => s.id === "SP_A")!;
+  assert.equal(spA.inProgress, true, "SP_A should still be marked inProgress");
+  assert.ok(
+    !spA.inProgressSummary || !spA.inProgressSummary.includes("幕后买家是极阴"),
+    "Private hypothesis MUST NOT be written into sp.inProgressSummary"
+  );
+  const d0 = compileAdvisoryCompass(st, { d0PressureMode: "auto" });
+  assert.ok(
+    !d0.d0Text.includes("幕后买家是极阴") && !d0.d0Text.includes("元瑶暗自怀疑"),
+    "@D0 MUST NOT leak private character hypothesis as public progress"
+  );
+  assert.ok(d0.d0Text.includes("进行中承接"), "@D0 must fall back to neutral continuation cue");
+  // Backstage recentFacts MUST preserve the private hypothesis intact!
+  assert.ok(
+    st.micro.recentFacts.some(
+      (f) =>
+        f.fact.includes("幕后买家是极阴") &&
+        f.epistemicType === "hypothesis" &&
+        f.certainty === "uncertain" &&
+        f.holders?.includes("元瑶")
+    ),
+    "Backstage recentFacts MUST retain private character cognition intact"
+  );
+
+  // Also block confirmed fact when restricted to private fact_holders (e.g. ["元瑶"])
+  const privateFactSt = applySyncResult(
+    mkState("audit_p1_2_private_holder"),
+    {
+      fact_line: "元瑶悄悄在袖底捏碎了一枚传音符，在场无人察觉。",
+      fact_epistemic: "fact",
+      fact_certainty: "confirmed",
+      fact_holders: ["元瑶"],
+      in_progress_spark_ids: ["SP_A"],
+      consumed_spark_ids: [],
+      expired_spark_ids: [],
+      intensity: "calm",
+      next_stage_mode: "play_picks",
+      d0_pick_ids: ["SP_A"],
+    },
+    10
+  ).state;
+  const d0Priv = compileAdvisoryCompass(privateFactSt, { d0PressureMode: "auto" });
+  assert.ok(
+    !d0Priv.d0Text.includes("捏碎了一枚传音符"),
+    "Epistemically scoped fact (non-empty fact_holders) MUST NOT leak into @D0 public progress"
+  );
+
+  // Also prevent copying one fact_line onto multiple unrelated in_progress sparks in the same turn
+  const multiSt = applySyncResult(
+    mkState("audit_p1_2_multi"),
+    {
+      fact_line: "元瑶与韩立围绕拍卖行底细交换了第一轮试探。",
+      fact_epistemic: "fact",
+      fact_certainty: "confirmed",
+      fact_involved: ["韩立", "元瑶"],
+      in_progress_spark_ids: ["SP_A", "SP_B"],
+      consumed_spark_ids: [],
+      expired_spark_ids: [],
+      intensity: "calm",
+      next_stage_mode: "play_picks",
+      d0_pick_ids: ["SP_B"],
+    },
+    10
+  ).state;
+  const spB = multiSt.macro.sparks.find((s) => s.id === "SP_B")!;
+  assert.ok(
+    !spB.inProgressSummary || !spB.inProgressSummary.includes("拍卖行底细"),
+    "Unrelated second in_progress spark SP_B must not receive SP_A's fact_line"
+  );
+});
+
+test("Audit P1-3: climax_blank with d0RespectClimaxBlank=false and firewall fallback NEVER blindly auto-pick newly unlocked unreviewed prerequisite spark, while allowing legal progression once Sync reviews it", () => {
+  const mkPrereqState = (id: string) => {
+    const s = createDefaultState(id);
+    s.macro.initialized = true;
+    s.macro.lastBrainFloor = 8;
+    s.micro.turnsSinceBrain = 1;
+    s.macro.sparks = [
+      {
+        id: "SP_L1",
+        sourceType: "thread",
+        sourceId: "借据风波",
+        focusTag: "借据风波",
+        funnelLayer: "L1",
+        urgency: "ready",
+        onstage_spark: "女修递来一张空白借据请韩立画押。",
+        trigger_hint: "议价时",
+        status: "available",
+        shownCount: 1,
+        createdFloor: 8,
+      },
+      {
+        id: "SP_L2",
+        sourceType: "thread",
+        sourceId: "借据风波",
+        focusTag: "借据风波",
+        funnelLayer: "L2",
+        requiresSparkIds: ["SP_L1"],
+        urgency: "ready",
+        onstage_spark: "女修顺势掏出盖好指印的借据副本核对归期。",
+        trigger_hint: "签下借据后",
+        status: "available",
+        shownCount: 0,
+        createdFloor: 8,
+      },
+    ];
+    return s;
+  };
+
+  // Case 1: applySyncResult with d0RespectClimaxBlank: false + climax_blank after consuming SP_L1 (player tore up IOU & gifted stones)
+  const afterClimaxNoRespect = applySyncResult(
+    mkPrereqState("audit_p1_3_climax_false"),
+    {
+      fact_line: "韩立直接撕掉空白借据，将灵石作为赠礼推了过去。",
+      consumed_spark_ids: ["SP_L1"],
+      expired_spark_ids: [],
+      intensity: "peak",
+      next_stage_mode: "climax_blank",
+      d0_pick_ids: [],
+    },
+    10,
+    0,
+    5,
+    { d0RespectClimaxBlank: false }
+  ).state;
+  assert.deepEqual(
+    afterClimaxNoRespect.micro.nextD0PickIds,
+    [],
+    "climax_blank with d0RespectClimaxBlank=false MUST NOT auto-pick newly unlocked SP_L2"
+  );
+  const d0Case1 = compileAdvisoryCompass(afterClimaxNoRespect, { d0RespectClimaxBlank: false });
+  assert.equal(
+    d0Case1.selectedSparkIds.includes("SP_L2"),
+    false,
+    "@D0 must not render unreviewed newly unlocked SP_L2"
+  );
+
+  // Case 2: applySyncResult with default d0RespectClimaxBlank: true, THEN compileAdvisoryCompass called with d0RespectClimaxBlank: false
+  const afterClimaxDefault = applySyncResult(
+    mkPrereqState("audit_p1_3_firewall_override"),
+    {
+      fact_line: "韩立撕掉借据，场面一时温情脉脉。",
+      consumed_spark_ids: ["SP_L1"],
+      expired_spark_ids: [],
+      intensity: "peak",
+      next_stage_mode: "climax_blank",
+      d0_pick_ids: [],
+    },
+    10,
+    0,
+    5,
+    { d0RespectClimaxBlank: true }
+  ).state;
+  const d0Case2 = compileAdvisoryCompass(afterClimaxDefault, { d0RespectClimaxBlank: false });
+  assert.equal(
+    d0Case2.selectedSparkIds.includes("SP_L2"),
+    false,
+    "Firewall climax override fallback (selectDefaultFirstTurnSparks) MUST NOT grab newly unlocked unreviewed SP_L2"
+  );
+
+  // Case 3: On the NEXT turn, Sync actually sees SP_L2 in its prompt and explicitly picks it -> legal progression works!
+  const nextSyncPrompt = buildSyncPrompt(
+    makeCtx(11, "借据已经签好按了指印，咱们核对一下条款吧。", "女修收好灵石，展开纸页。"),
+    afterClimaxDefault
+  );
+  assert.ok(nextSyncPrompt.userPrompt.includes("SP_L2"), "Next turn Sync prompt must present unlocked SP_L2 for review");
+  const afterReviewedPick = applySyncResult(
+    afterClimaxDefault,
+    {
+      fact_line: "双方已妥善签字画押，准备核对副本归期。",
+      consumed_spark_ids: [],
+      expired_spark_ids: [],
+      intensity: "calm",
+      next_stage_mode: "play_picks",
+      d0_pick_ids: ["SP_L2"],
+    },
+    11
+  ).state;
+  assert.deepEqual(
+    afterReviewedPick.micro.nextD0PickIds,
+    ["SP_L2"],
+    "Once Sync reviews SP_L2 on a subsequent turn and picks it, progression must work legally"
+  );
+});
+
+test("Audit P2-1: cross-box unlanded brief ranks by relevance/value instead of raw order, preserves trigger/stance, and separates shownCount=0 vs shownCount=1 unknown status", () => {
+  const st = createDefaultState("audit_p2_1");
+  st.macro.initialized = true;
+  st.macro.funnel = {
+    mode: "candidate",
+    candidate: {
+      focus: "虚天鼎暗契",
+      entities: ["玄骨", "虚天鼎"],
+      originFloor: 9,
+      lastActiveFloor: 10,
+      engagedTurns: 1,
+      evidenceExcerpts: ["F10: 韩立追问虚天鼎内殿禁制"],
+      sourceSparkIds: [],
+      hasStructuredHook: false,
+    },
+    converged: null,
+    directed: null,
+    recentClosedFocuses: [],
+  };
+  // Put 5 low-relevance sparks first, and a HIGH-VALUE relevant 6th spark at index 5!
+  st.macro.sparks = [
+    ...Array.from({ length: 5 }, (_, idx) => ({
+      id: `SP_LOW_${idx + 1}`,
+      sourceType: "thread" as const,
+      sourceId: `闲散路人${idx + 1}`,
+      urgency: "casual" as const,
+      onstage_spark: `街角茶摊闲人甲${idx + 1}随口聊起昨夜雨势与集市菜价。`,
+      trigger_hint: "路过茶摊时",
+      characterStance: "路人闲谈无甚紧要",
+      status: "available" as const,
+      shownCount: 0,
+      createdFloor: 4,
+    })),
+    {
+      id: "SP_HIGH_6",
+      sourceType: "thread",
+      sourceId: "玄骨暗契",
+      focusTag: "虚天鼎暗契",
+      urgency: "ready",
+      onstage_spark: "玄骨趁众人被寒雾阻隔视线，以极细神识抛出虚天鼎暗契的真实筹码与退路条件。",
+      trigger_hint: "踏入内殿寒雾走廊时",
+      characterStance: "玄骨既想借韩立破禁又防其反水",
+      status: "available",
+      shownCount: 0,
+      createdFloor: 9,
+    },
+    {
+      id: "SP_SHOWN_ONCE",
+      sourceType: "thread",
+      sourceId: "元瑶托付",
+      urgency: "brewing",
+      onstage_spark: "元瑶指尖轻扣青玉匣，试探韩立是否知晓养魂木去向。",
+      trigger_hint: "石廊独处间隙",
+      characterStance: "元瑶欲借力却不敢亮底",
+      status: "available",
+      shownCount: 1,
+      createdFloor: 8,
+    },
+  ];
+
+  const ctx = makeCtx(11, "我追问玄骨关于虚天鼎内殿禁制的底细。", "寒雾翻涌，众人暂歇于石阶前。");
+  const brain = buildBrainTickPrompt(ctx, st, "换盒续编");
+
+  // 1) 6th high-value/relevant spark MUST surface instead of being cut off by raw array order
+  assert.ok(
+    brain.userPrompt.includes("虚天鼎暗契的真实筹码"),
+    "High-value relevant 6th unlanded spark must be selected over lower-value earlier sparks"
+  );
+  // 2) Key trigger_hint and characterStance must be preserved concisely
+  assert.ok(
+    brain.userPrompt.includes("踏入内殿寒雾走廊时") && brain.userPrompt.includes("防其反水"),
+    "Cross-box brief must preserve key trigger condition and character stance"
+  );
+  // 3) shownCount === 1 MUST NOT be grouped under '均尚未在正文发生' — unknown must remain unknown!
+  const shownOnceIdx = brain.userPrompt.indexOf("养魂木去向");
+  assert.ok(shownOnceIdx > 0, "shownCount=1 spark should be surfaced");
+  const snippetBeforeShownOnce = brain.userPrompt.slice(Math.max(0, shownOnceIdx - 220), shownOnceIdx);
+  assert.ok(
+    !snippetBeforeShownOnce.includes("均尚未在正文发生"),
+    "shownCount=1 spark MUST NOT be labeled '均尚未在正文发生' (unknown must stay unknown)"
+  );
+  assert.ok(
+    snippetBeforeShownOnce.includes("未知") || snippetBeforeShownOnce.includes("正文是否提及未知"),
+    "shownCount=1 section must explicitly state prose occurrence is unknown"
+  );
+});
+
+test("Audit P2-2: Converged A09 lens and Brain prompt align with Pizza model (support longitudinal, lateral branching, parallel directions, or combinations instead of forcing rigid L1-L3 staircase)", () => {
+  const st = createDefaultState("audit_p2_2");
+  st.macro.initialized = true;
+  st.macro.funnel = {
+    mode: "converged",
+    candidate: null,
+    converged: {
+      focus: "虚天鼎暗契",
+      entities: ["玄骨"],
+      enteredFloor: 10,
+      lastActiveFloor: 11,
+      landedL0Summary: "韩立已与玄骨初步议定分账底线",
+      landedL0Floors: [10, 11],
+      unengagedBoxes: 0,
+      engagedInCurrentBox: true,
+      pierceConsumed: false,
+    },
+    directed: null,
+    recentClosedFocuses: [],
+  };
+
+  const ops = selectTailConditionalOperators(st, 12);
+  const a09 = ops.find((o) => o.id === "A09_CONVERGE_DEPTH");
+  assert.ok(a09, "A09_CONVERGE_DEPTH lens must activate in Converged mode");
+  assert.ok(
+    !a09!.prompt.includes("盒内给 3~4 枚分层递增切口"),
+    "A09 lens must no longer mechanically mandate 3~4 linear tiered sparks"
+  );
+  assert.ok(
+    a09!.prompt.includes("横向") && a09!.prompt.includes("平行"),
+    "A09 lens must explicitly allow lateral branching and parallel directions alongside optional longitudinal deepening"
+  );
+
+  const brain = buildBrainTickPrompt(
+    makeCtx(12, "我追问玄骨内殿禁制怎么破。", "玄骨微微一笑。"),
+    st,
+    "聚焦展开"
+  );
+  assert.ok(
+    brain.systemPrompt.includes("横向") && brain.systemPrompt.includes("平行"),
+    "Brain system prompt must unify Converged guidance with Pizza model principles"
+  );
+});
+

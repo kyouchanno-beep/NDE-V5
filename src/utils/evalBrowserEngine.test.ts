@@ -15,11 +15,11 @@ import {
 } from "./evalBrowserEngine";
 
 describe("evalBrowserEngine — browser-pure eval workbench logic", () => {
-  it("runs all L0 checks with 12/12 hard invariants passing (including fixed L0-01B and L0-08~11)", () => {
+  it("runs all L0 checks with 13/13 hard invariants passing (including L0-01B, L0-08~12)", () => {
     const l0 = runBrowserL0Checks();
-    assert.equal(l0.length, 13);
+    assert.equal(l0.length, 14);
     const invariants = l0.filter((x) => x.severity === "invariant");
-    assert.equal(invariants.length, 12);
+    assert.equal(invariants.length, 13);
     assert.ok(invariants.every((x) => x.outcome.passed));
     const fixedTail = l0.find((x) => x.id === "L0-01B");
     assert.ok(fixedTail && fixedTail.severity === "invariant" && fixedTail.outcome.passed === true);
@@ -119,7 +119,7 @@ describe("evalBrowserEngine — browser-pure eval workbench logic", () => {
       manualSyncGrades: {},
       includeHoldout: false,
     });
-    assert.ok(md.includes("12/12 PASS"));
+    assert.ok(md.includes("13/13 PASS"));
     assert.ok(md.includes("LOAD-A"));
   });
 });

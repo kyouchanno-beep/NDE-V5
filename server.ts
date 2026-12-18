@@ -5,69 +5,30 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { GoogleGenAI } from "@google/genai";
 
+import {
+  checkEvalAccessControl,
+  EvalQuotaGuard,
+  validateLiveEvalRequest,
+  type LiveEvalRunRequest,
+} from "./src/utils/evalServerGuard";
+
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 const PORT = Number(process.env.PORT) || 3000;
 const IS_PROD = process.env.NODE_ENV === "production";
 
-const DEFAULT_DEEPSEEK_MODEL = "deepseek-chat";
-const DEFAULT_GEMINI_MODEL = "gemini-4-hydrogen";
-const MODEL_NAME_PATTERN = /^[a-zA-Z0-9._-]{2,64}$/;
-const MAX_PROMPT_CHARS = 60_000;
+const DEFAULT_DEEPSEEK_MODEL = (process.env.NDE_EVAL_DEEPSEEK_MODEL || "deepseek-chat").trim();
+const DEFAULT_GEMINI_MODEL = (process.env.NDE_EVAL_GEMINI_MODEL || "gemini-4-hydrogen").trim();
 
-interface LiveEvalRunRequest {
-  provider: "deepseek" | "gemini";
-  systemPrompt: string;
-  userPrompt: string;
-  model?: string;
-  expectJson?: boolean;
-}
-
-function validateLiveEvalRequest(
-  body: unknown
-): { ok: true; value: LiveEvalRunRequest } | { ok: false; error: string } {
-  if (!body || typeof body !== "object" || Array.isArray(body)) {
-    return { ok: false, error: "请求体必须为 JSON 对象。" };
-  }
-  const obj = body as Record<string, unknown>;
-  const provider = obj.provider;
-  if (provider !== "deepseek" && provider !== "gemini") {
-    return { ok: false, error: "provider 仅允许 'deepseek' 或 'gemini'。" };
-  }
-  if (typeof obj.systemPrompt !== "string" || obj.systemPrompt.trim().length === 0) {
-    return { ok: false, error: "systemPrompt 必须为非空字符串。" };
-  }
-  if (typeof obj.userPrompt !== "string" || obj.userPrompt.trim().length === 0) {
-    return { ok: false, error: "userPrompt 必须为非空字符串。" };
-  }
-  if (
-    obj.systemPrompt.length > MAX_PROMPT_CHARS ||
-    obj.userPrompt.length > MAX_PROMPT_CHARS
-  ) {
-    return { ok: false, error: `单段提示词长度不得超过 ${MAX_PROMPT_CHARS} 字符。` };
-  }
-  let model: string | undefined;
-  if (obj.model !== undefined && obj.model !== "") {
-    if (typeof obj.model !== "string" || !MODEL_NAME_PATTERN.test(obj.model.trim())) {
-      return { ok: false, error: "model 参数格式不合法。" };
-    }
-    model = obj.model.trim();
-  }
-  const expectJson = typeof obj.expectJson === "boolean" ? obj.expectJson : false;
-  return {
-    ok: true,
-    value: {
-      provider,
-      systemPrompt: obj.systemPrompt,
-      userPrompt: obj.userPrompt,
-      model,
-      expectJson,
-    },
-  };
-}
+const evalQuotaGuard = new EvalQuotaGuard({
+  maxCallsPerMinute: Number(process.env.NDE_EVAL_MAX_CALLS_PER_MIN || 8),
+  maxCallsPerHour: Number(process.env.NDE_EVAL_MAX_CALLS_PER_HOUR || 40),
+});
 
 async function runDeepSeekLive(req: LiveEvalRunRequest): Promise<{
+  requestedModel: string;
+  actualModel: string;
   model: string;
   rawText: string;
   usage: { promptTokens?: number; completionTokens?: number; totalTokens?: number };
@@ -79,9 +40,9 @@ async function runDeepSeekLive(req: LiveEvalRunRequest): Promise<{
       { statusCode: 503, errorCode: "KEY_NOT_CONFIGURED" }
     );
   }
-  const model = req.model || DEFAULT_DEEPSEEK_MODEL;
+  const requestedModel = req.model || DEFAULT_DEEPSEEK_MODEL;
   const payload: Record<string, unknown> = {
-    model,
+    model: requestedModel,
     messages: [
       { role: "system", content: req.systemPrompt },
       { role: "user", content: req.userPrompt },
@@ -112,6 +73,7 @@ async function runDeepSeekLive(req: LiveEvalRunRequest): Promise<{
   }
 
   const data = (await response.json()) as {
+    model?: string;
     choices?: Array<{ message?: { content?: string } }>;
     usage?: {
       prompt_tokens?: number;
@@ -119,9 +81,13 @@ async function runDeepSeekLive(req: LiveEvalRunRequest): Promise<{
       total_tokens?: number;
     };
   };
+  const actualModel =
+    typeof data.model === "string" && data.model.trim() ? data.model.trim() : requestedModel;
   const rawText = data.choices?.[0]?.message?.content ?? "";
   return {
-    model,
+    requestedModel,
+    actualModel,
+    model: actualModel,
     rawText,
     usage: {
       promptTokens: data.usage?.prompt_tokens,
@@ -132,6 +98,8 @@ async function runDeepSeekLive(req: LiveEvalRunRequest): Promise<{
 }
 
 async function runGeminiLive(req: LiveEvalRunRequest): Promise<{
+  requestedModel: string;
+  actualModel: string;
   model: string;
   rawText: string;
   usage: { promptTokens?: number; completionTokens?: number; totalTokens?: number };
@@ -143,19 +111,24 @@ async function runGeminiLive(req: LiveEvalRunRequest): Promise<{
       { statusCode: 503, errorCode: "KEY_NOT_CONFIGURED" }
     );
   }
-  const model = req.model || DEFAULT_GEMINI_MODEL;
+  const requestedModel = req.model || DEFAULT_GEMINI_MODEL;
   const ai = new GoogleGenAI({
     apiKey,
     httpOptions: { headers: { "User-Agent": "aistudio-build" } },
   });
 
   const interaction = await ai.interactions.create({
-    model,
+    model: requestedModel,
     system_instruction: req.systemPrompt,
     input: req.userPrompt,
     store: false,
   });
 
+  const returnedModelRaw = (interaction as { model?: unknown }).model;
+  const actualModel =
+    typeof returnedModelRaw === "string" && returnedModelRaw.trim()
+      ? returnedModelRaw.trim()
+      : requestedModel;
   const outputText =
     typeof (interaction as { output_text?: unknown }).output_text === "string"
       ? (interaction as { output_text: string }).output_text
@@ -163,7 +136,9 @@ async function runGeminiLive(req: LiveEvalRunRequest): Promise<{
 
   const usageObj = (interaction as { usage?: Record<string, unknown> }).usage;
   return {
-    model,
+    requestedModel,
+    actualModel,
+    model: actualModel,
     rawText: outputText,
     usage: {
       promptTokens:
@@ -191,13 +166,74 @@ async function createApp() {
       geminiConfigured: Boolean((process.env.GEMINI_API_KEY || "").trim()),
       defaultDeepseekModel: DEFAULT_DEEPSEEK_MODEL,
       defaultGeminiModel: DEFAULT_GEMINI_MODEL,
+      accessTokenRequired: Boolean((process.env.NDE_EVAL_ACCESS_TOKEN || "").trim()),
+      quota: evalQuotaGuard.getStatus(),
     });
   });
 
   app.post("/api/eval/run", async (req: Request, res: Response) => {
+    const access = checkEvalAccessControl(
+      {
+        origin: typeof req.headers.origin === "string" ? req.headers.origin : undefined,
+        host: typeof req.headers.host === "string" ? req.headers.host : undefined,
+        forwardedHost:
+          typeof req.headers["x-forwarded-host"] === "string"
+            ? req.headers["x-forwarded-host"]
+            : undefined,
+        secFetchSite:
+          typeof req.headers["sec-fetch-site"] === "string"
+            ? req.headers["sec-fetch-site"]
+            : undefined,
+        evalToken:
+          typeof req.headers["x-eval-token"] === "string"
+            ? req.headers["x-eval-token"]
+            : undefined,
+      },
+      process.env.NDE_EVAL_ACCESS_TOKEN
+    );
+    if (!access.ok) {
+      res.status(access.statusCode).json({
+        ok: false,
+        errorCode: access.errorCode,
+        error: access.error,
+      });
+      return;
+    }
+
     const validated = validateLiveEvalRequest(req.body);
     if (!validated.ok) {
       res.status(400).json({ ok: false, errorCode: "BAD_REQUEST", error: validated.error });
+      return;
+    }
+
+    // Verify target provider API key exists BEFORE consuming rate/hourly quota
+    const keyConfigured =
+      validated.value.provider === "deepseek"
+        ? Boolean((process.env.DEEPSEEK_API_KEY || "").trim())
+        : Boolean((process.env.GEMINI_API_KEY || "").trim());
+    if (!keyConfigured) {
+      res.status(503).json({
+        ok: false,
+        provider: validated.value.provider,
+        errorCode: "KEY_NOT_CONFIGURED",
+        error:
+          validated.value.provider === "deepseek"
+            ? "服务端尚未配置 DEEPSEEK_API_KEY，请在服务端环境变量或 AI Studio Secrets 中配置后重试。"
+            : "服务端尚未配置 GEMINI_API_KEY，请在服务端环境变量或 AI Studio Secrets 中配置后重试。",
+        quota: evalQuotaGuard.getStatus(),
+      });
+      return;
+    }
+
+    const quotaCheck = evalQuotaGuard.tryConsume();
+    if (!quotaCheck.ok) {
+      res.status(quotaCheck.statusCode).json({
+        ok: false,
+        provider: validated.value.provider,
+        errorCode: quotaCheck.errorCode,
+        error: quotaCheck.error,
+        quota: quotaCheck.status,
+      });
       return;
     }
 
@@ -210,10 +246,13 @@ async function createApp() {
       res.json({
         ok: true,
         provider: validated.value.provider,
+        requestedModel: result.requestedModel,
+        actualModel: result.actualModel,
         model: result.model,
         durationMs: Date.now() - startedAt,
         rawText: result.rawText,
         usage: result.usage,
+        quota: evalQuotaGuard.getStatus(),
       });
     } catch (err) {
       const e = err as { statusCode?: number; errorCode?: string; message?: string };
@@ -224,6 +263,7 @@ async function createApp() {
         durationMs: Date.now() - startedAt,
         errorCode: e.errorCode || "INTERNAL_ERROR",
         error: e.message || "服务端调用模型失败。",
+        quota: evalQuotaGuard.getStatus(),
       });
     }
   });

@@ -43,6 +43,7 @@ import type {
   NarrativeToneId,
   NdeV5State,
   RhythmProfile,
+  SparkItem,
 } from "./types";
 
 interface PromptBudgetSection {
@@ -391,9 +392,9 @@ function buildBrainSystemPrompt(opts: { isInit: boolean; isRejected: boolean }):
     hasPrior
       ? "世界重力：（可选，沿用上期请照写或改写，无需或纯日常/情感本直接留空即撤下；含修炼进阶、资源消耗、硬核规则或钉板成长红线时，用 1 句公开常识标明阻力与时间成本，零剧透）"
       : "世界重力：（可选，纯日常/情感本直接留空不写；含修炼进阶、资源消耗、硬核规则或钉板成长红线时，用 1 句公开常识标明阻力与时间成本，零剧透）",
-    "1. 首选引子（照第 3 步写成 1~2 句实心敞开门：落到具体物件、动作、对话落差、盘点契机、NPC 旧忆触发物或氛围切口，点到玩家接球前即止，禁空气句，不替玩家写决定或心理；若当前处于「纵深聚焦」，首 3~4 条可用 [L1]/[L2]/[L3] 标清递进层次并按需写 `｜前置：L1`，每层带来实质新维度不倒带重演）｜适用时机：具体对话、情绪或节奏空档｜角色当下态度：写此刻可见习惯壳/毛边、外显的态度倾向、主动念头或顾忌表现（真实私心、误读原因与深层松口前提全留④区），以及被触碰底线时的具体动作反应（禁抽象心理八股；无在场角色则写处境压力）",
-    "2. 候选引子二（铺开期互不依赖先后顺序；纵深聚焦期可标 [L2]｜前置：L1 承接上一拍递进）｜适用时机：具体对话或场面契机｜角色当下态度：...",
-    "3. 候选引子三（按第 3 步提纲展开）｜适用时机：具体对话或场面契机｜角色当下态度：...",
+    "1. 首选引子（照第 3 步写成 1~2 句实心敞开门：落到具体物件、动作、对话落差、盘点契机、NPC 旧忆触发物或氛围切口，点到玩家接球前即止，禁空气句，不替玩家写决定或心理；若当前处于「纵深聚焦」，请以玩家真实选择为新起点展开：仅在存在真实先后前置时用 [L1]/[L2]/[L3] 与 `｜前置：L1` 标清纵向递进，也完全可以围绕当下局面横向多向分支或保留少量平行方向，每条带来实质新维度且不倒带重演）｜适用时机：具体对话、情绪或节奏空档｜角色当下态度：写此刻可见习惯壳/毛边、外显的态度倾向、主动念头或顾忌表现（真实私心、误读原因与深层松口前提全留④区），以及被触碰底线时的具体动作反应（禁抽象心理八股；无在场角色则写处境压力）",
+    "2. 候选引子二（铺开期互不依赖先后顺序；纵深聚焦期可按需标 [L2]｜前置：L1 做纵向承接，也可写同局面的另一条自然横向分支或平行切口）｜适用时机：具体对话或场面契机｜角色当下态度：...",
+    "3. 候选引子三（按第 3 步提纲展开，支持纵向深化、横向分支、平行方向或其组合）｜适用时机：具体对话或场面契机｜角色当下态度：...",
     "4. 候选引子四（按需延展至第 4~6 条；纵深聚焦期请保留 1~2 条标 [退路] 的低重力换气/转场切口，方便玩家随时无痛转向）｜适用时机：具体契机或换气空档｜角色当下态度：...",
     hasPrior
       ? "- [微痕] （可选，留空或写「无」即撤下；沿用上期请完整照写或改写）焦点：人物或暗线名｜意象：30~60字不含底牌的具体表象、器物、风声或在场角色细微反应｜载体：该细节自然浮现所需的场景或人物前提"
@@ -779,42 +780,148 @@ export function buildBrainTickPrompt(
       .join(" → ") || "calm";
   const metronomeLine = `【⏱️ 系统节拍器】本卷已持续 ${volElapsedFloors} 楼（距上次换盒已推进 ${state.micro.turnsSinceBrain || 0} 轮）｜近 6 轮张力轨迹：${recentEcg}`;
 
+  const funnelState = sanitizeFunnelState(state.macro.funnel);
   const regularAvailableSparks = (state.macro.sparks || []).filter(
     (s) => s.sourceType !== "trace" && s.status === "available" && !s.blockedLeak
   );
 
-  const inProgressSparksText = regularAvailableSparks
-    .filter((s) => Boolean(s.inProgress))
+  // P2-1: Value & relevance-ranked cross-box spark selection (never blindly truncated by raw array order)
+  // while preserving key trigger condition & character intent and keeping shownCount=0 vs shownCount=1 semantically distinct.
+  const activeFocusText =
+    funnelState.mode === "converged" && funnelState.converged
+      ? `${funnelState.converged.focus} ${funnelState.converged.entities.join(" ")}`
+      : funnelState.mode === "candidate" && funnelState.candidate
+        ? `${funnelState.candidate.focus} ${funnelState.candidate.entities.join(" ")}`
+        : "";
+  const activeFocusEntities =
+    funnelState.mode === "converged" && funnelState.converged
+      ? funnelState.converged.entities
+      : funnelState.mode === "candidate" && funnelState.candidate
+        ? funnelState.candidate.entities
+        : [];
+  const recentContextBlob = [
+    activeFocusText,
+    ctx.latestUserText || "",
+    ...(ctx.recentTurns || []).slice(-3).map((t) => t.proseExcerpt || ""),
+    ...(state.micro.recentFacts || []).slice(-4).map((f) => `${f.fact} ${(f.involvedEntities || []).join(" ")}`),
+  ]
+    .filter(Boolean)
+    .join(" ");
+
+  const extractShortTerms = (raw: string): string[] => {
+    const clean = raw.replace(/[^\u4e00-\u9fa5a-zA-Z0-9]+/g, " ").trim();
+    if (!clean) return [];
+    const out = new Set<string>();
+    for (const seg of clean.split(/\s+/)) {
+      if (seg.length < 2) continue;
+      if (/^[a-zA-Z0-9]+$/.test(seg)) {
+        if (seg.length >= 3) out.add(seg.toLowerCase());
+      } else {
+        for (let i = 0; i <= seg.length - 2; i += 2) {
+          out.add(seg.slice(i, i + 2));
+        }
+        if (seg.length >= 3) out.add(seg.slice(0, 3));
+      }
+    }
+    return Array.from(out).slice(0, 24);
+  };
+
+  const urgencyScoreMap: Record<SparkItem["urgency"], number> = {
+    ready: 12,
+    brewing: 6,
+    casual: 2,
+  };
+
+  const scoreSparkForCrossBox = (sp: SparkItem): number => {
+    let score = urgencyScoreMap[sp.urgency] || 2;
+    if (sp.isSafeExit) score -= 8;
+    if (sp.engagement !== "cold") score += 6;
+    const sparkBlob = `${sp.focusTag || ""} ${sp.sourceId || ""} ${sp.onstage_spark || ""} ${sp.trigger_hint || ""} ${sp.characterStance || ""}`;
+    if (activeFocusText) {
+      const focusCore = (funnelState.converged?.focus || funnelState.candidate?.focus || "").trim();
+      if (focusCore && (sparkBlob.includes(focusCore) || (sp.focusTag && focusCore.includes(sp.focusTag)))) {
+        score += 45;
+      }
+      for (const ent of activeFocusEntities) {
+        if (ent && ent.length >= 2 && sparkBlob.includes(ent)) {
+          score += 18;
+        }
+      }
+    }
+    if (recentContextBlob) {
+      const terms = extractShortTerms(
+        `${sp.focusTag || ""} ${sp.sourceId || ""} ${sp.onstage_spark.slice(0, 50)} ${sp.characterStance || ""}`
+      );
+      let hits = 0;
+      for (const term of terms) {
+        if (recentContextBlob.includes(term)) hits += 1;
+      }
+      score += Math.min(35, hits * 5);
+    }
+    return score;
+  };
+
+  const rankCrossBoxSparks = (list: SparkItem[]): SparkItem[] =>
+    [...list].sort(
+      (a, b) =>
+        scoreSparkForCrossBox(b) - scoreSparkForCrossBox(a) ||
+        (b.createdFloor || 0) - (a.createdFloor || 0)
+    );
+
+  const formatCrossBoxCore = (sp: SparkItem): string => {
+    const core = sp.onstage_spark.trim().slice(0, 75);
+    const trig = sp.trigger_hint?.trim() ? `｜触发：${sp.trigger_hint.trim().slice(0, 28)}` : "";
+    const stance = sp.characterStance?.trim()
+      ? `｜角色意图：${sp.characterStance.trim().slice(0, 38)}`
+      : "";
+    return `${core}${trig}${stance}`;
+  };
+
+  const inProgressRanked = rankCrossBoxSparks(
+    regularAvailableSparks.filter((s) => Boolean(s.inProgress))
+  );
+  const inProgressSparksText = inProgressRanked
     .slice(0, 3)
     .map(
       (s) =>
-        `- ${s.onstage_spark.slice(0, 60)}（正文已起手进行中${
+        `- ${formatCrossBoxCore(s)}（正文已起手进行中${
           s.inProgressSummary ? `·最新公开进展：${s.inProgressSummary.slice(0, 48)}` : ""
         }）`
     )
     .join("\n");
 
-  const repeatedlyShownUnsettledSparks = regularAvailableSparks
-    .filter((s) => !s.inProgress && (s.shownCount || 0) >= 2)
+  const repeatedlyShownRanked = rankCrossBoxSparks(
+    regularAvailableSparks.filter((s) => !s.inProgress && (s.shownCount || 0) >= 2)
+  );
+  const repeatedlyShownUnsettledSparks = repeatedlyShownRanked
     .slice(0, 4)
     .map(
       (s) =>
-        `- ${s.onstage_spark.slice(0, 60)}（曾获 ${s.shownCount} 轮台前注入机会尚未核销，不代表正文一定未写或玩家拒绝${
+        `- ${formatCrossBoxCore(s)}（曾获 ${s.shownCount} 轮台前注入机会尚未核销，不代表正文一定未写或玩家拒绝${
           s.engagement === "cold" ? "·场记标冷" : ""
         }）`
     )
     .join("\n");
 
-  // Q4 fix: compact capped list of unlanded upstream sparks (shownCount 0/1) so still-valid underlying
-  // conditions are not silently lost across box refresh — strictly marked as UNHAPPENED possibilities (never facts).
-  const unlandedUpstreamBrief = regularAvailableSparks
-    .filter((s) => !s.inProgress && (s.shownCount || 0) < 2)
+  const shownOnceRanked = rankCrossBoxSparks(
+    regularAvailableSparks.filter((s) => !s.inProgress && (s.shownCount || 0) === 1)
+  );
+  const shownOnceBrief = shownOnceRanked
     .slice(0, 4)
-    .map(
-      (s) =>
-        `- [${(s.shownCount || 0) === 0 ? "尚未获注入机会" : "曾获1次注入机会"}] ${s.onstage_spark.slice(0, 60)}`
-    )
+    .map((s) => `- [曾获1次注入机会·正文是否提及未知] ${formatCrossBoxCore(s)}`)
     .join("\n");
+
+  const neverShownRanked = rankCrossBoxSparks(
+    regularAvailableSparks.filter((s) => !s.inProgress && (s.shownCount || 0) === 0)
+  );
+  const neverShownBrief = neverShownRanked
+    .slice(0, 4)
+    .map((s) => `- [尚未获注入机会] ${formatCrossBoxCore(s)}`)
+    .join("\n");
+  const neverShownOmitNote =
+    neverShownRanked.length > 4
+      ? `\n  （其余 ${neverShownRanked.length - 4} 条低相关候场项已按相关性折叠）`
+      : "";
 
   const sparkFeedbackBlocks = [
     inProgressSparksText
@@ -823,14 +930,15 @@ export function buildBrainTickPrompt(
     repeatedlyShownUnsettledSparks
       ? `  · 多次获台前注入机会但尚未核销（结合正文判断是暂未腾出手、换切角融入，或应止损）：\n${repeatedlyShownUnsettledSparks}`
       : "",
-    unlandedUpstreamBrief
-      ? `  · 上盒尚未落地的候场简目（⚠️ 均尚未在正文发生，严禁当作既成事实；不要求保留旧卡，仅判断其背后条件/人物意图是否仍有效——可融入新主轴、沉入④热账/⑤休眠仓或直接淘汰）：\n${unlandedUpstreamBrief}`
+    shownOnceBrief
+      ? `  · 曾获 1 次台前注入机会但无进行中/核销回执（⚠️ 正文是否提及未知，严禁当作既成事实，也勿武断视为已被拒绝；请对照近期正文判断其背后条件/人物意图是否仍有效——可融入新主轴、沉入④热账/⑤休眠仓或直接淘汰）：\n${shownOnceBrief}`
+      : "",
+    neverShownBrief
+      ? `  · 上盒尚未获注入机会的候场简目（⚠️ 尚未在正文发生，严禁当作既成事实；不要求保留旧卡，仅判断其背后条件/人物意图是否仍有效——可融入新主轴、沉入④热账/⑤休眠仓或直接淘汰）：\n${neverShownBrief}${neverShownOmitNote}`
       : "",
   ]
     .filter(Boolean)
     .join("\n");
-
-  const funnelState = sanitizeFunnelState(state.macro.funnel);
   const funnelHandoffLine =
     funnelState.mode === "converged" && funnelState.converged
       ? `⑦ 自然收束焦点（大披萨纵深模式）：当前聚焦「${funnelState.converged.focus}」（F${funnelState.converged.enteredFloor} 起；已落地 L0：${funnelState.converged.landedL0Summary || "前两轮已实质推进"}；请以玩家真实选择为起点向下深挖并兼顾横向衍生，保留少量有价值的平行方向与 1~2 枚 [退路] 切口，切忌倒带重演 L0 或强行锁死恋爱/阴谋线${

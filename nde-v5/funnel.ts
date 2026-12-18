@@ -338,15 +338,18 @@ function deriveFocusLabel(
   consumedPlotSparks: SparkItem[],
   factInvolved: string[],
   improvSeed: string,
-  factLine: string
+  factLine: string,
+  turnInProgressPlotSparks: SparkItem[] = []
 ): string {
-  for (const sp of consumedPlotSparks) {
+  const structuredSparks =
+    consumedPlotSparks.length > 0 ? consumedPlotSparks : turnInProgressPlotSparks;
+  for (const sp of structuredSparks) {
     if (sp.focusTag && sp.focusTag.trim()) {
       return sp.focusTag.trim().slice(0, 48);
     }
   }
-  if (consumedPlotSparks.length > 0) {
-    const raw = consumedPlotSparks[0].onstage_spark
+  if (structuredSparks.length > 0) {
+    const raw = structuredSparks[0].onstage_spark
       .replace(/[（(][^）)]{0,30}[）)]/g, "")
       .split(/[，。；！？、]/)[0]
       .trim();
@@ -494,14 +497,16 @@ export function advanceFunnelOnSync(input: AdvanceFunnelSyncInput): AdvanceFunne
   const consumedPlotSparks = consumedSparks.filter(
     (s) => s.sourceType !== "trace" && !s.isSafeExit
   );
+  // Strictly distinguish CURRENT-TURN in_progress_spark_ids reported by Sync from historical `sp.inProgress`
+  // leftover on spark objects, so stale inProgress + unrelated investing can NEVER falsely converge.
   const inProgressSet = new Set(
-    (input.inProgressIds || []).map((x) => String(x || "").trim().toLowerCase())
+    (input.inProgressIds || []).map((x) => String(x || "").trim().toLowerCase()).filter(Boolean)
   );
-  const inProgressPlotSparks = (input.sparks || []).filter(
+  const turnInProgressPlotSparks = (input.sparks || []).filter(
     (s) =>
       s.sourceType !== "trace" &&
       !s.isSafeExit &&
-      (inProgressSet.has(s.id.toLowerCase()) || Boolean(s.inProgress))
+      inProgressSet.has(s.id.toLowerCase())
   );
 
   const factLine = String(input.factLine || "").trim();
@@ -635,7 +640,7 @@ export function advanceFunnelOnSync(input: AdvanceFunnelSyncInput): AdvanceFunne
 
     const matchedConvergedInProgress =
       input.playerStance === "investing" &&
-      inProgressPlotSparks.some(
+      turnInProgressPlotSparks.some(
         (s) =>
           Boolean(s.funnelLayer) ||
           (s.focusTag && hasSemanticOverlap(cv.focus, cv.entities, s.focusTag, [])) ||
@@ -670,36 +675,13 @@ export function advanceFunnelOnSync(input: AdvanceFunnelSyncInput): AdvanceFunne
   // Case 2: Currently in Sync-local Candidate debounce buffer
   if (cur.mode === "candidate" && cur.candidate) {
     const cand = cur.candidate;
-    const isBreatherWithoutHook =
-      (input.nextStageMode === "decelerate" || input.nextStageMode === "climax_blank") &&
-      consumedPlotSparks.length === 0 &&
-      !improvSeed;
-    if (
-      input.sceneShifted ||
-      consumedSafeExit ||
-      isBreatherWithoutHook ||
-      input.playerStance === "withdrawing" ||
-      input.playerStance === "uninvolved"
-    ) {
-      return {
-        funnel: {
-          ...cur,
-          mode: "spread",
-          candidate: null,
-        },
-        convergePierceTriggered: false,
-        convergePierceReason: "",
-        softExitTriggered: false,
-      };
-    }
+    const isBreatherStage =
+      input.nextStageMode === "decelerate" || input.nextStageMode === "climax_blank";
 
-    // Deterministic structured evidence takes priority over free-text overlap:
-    // - Structured continuity (consumed plot spark or improv_seed hook) allows 3-char object match
-    //   and is eligible to promote Candidate -> Converged & pierce Brain cooldown.
-    // - Pure free-text overlap (no plot spark & no improv_seed on either turn) ONLY keeps observing
-    //   in Candidate so scheduled Brain ticks judge semantically (never unilaterally piercing cooldown
-    //   on counterfactual withdrawal like "布隐匿阵观察 → 撤隐匿阵明确放弃").
-    const inProgressMatchesCandidate = inProgressPlotSparks.some(
+    // Evaluate CURRENT-TURN structured & semantic match BEFORE checking breather decay,
+    // so climax_blank / decelerate does NOT wipe backstage focus when the player is actively
+    // investing in the same ongoing interaction (onstage yields while backstage retains focus).
+    const inProgressMatchesCandidate = turnInProgressPlotSparks.some(
       (s) =>
         cand.sourceSparkIds.includes(s.id) ||
         (s.focusTag &&
@@ -737,6 +719,35 @@ export function advanceFunnelOnSync(input: AdvanceFunnelSyncInput): AdvanceFunne
         hasStructuredSignal ? 3 : 4
       );
 
+    const activeInvestingOnSameFocus =
+      inProgressWithPlayerInvesting ||
+      (input.playerStance === "investing" && overlapsCandidate);
+
+    const isBreatherWithoutHook =
+      isBreatherStage &&
+      consumedPlotSparks.length === 0 &&
+      !improvSeed &&
+      !activeInvestingOnSameFocus;
+
+    if (
+      input.sceneShifted ||
+      consumedSafeExit ||
+      isBreatherWithoutHook ||
+      input.playerStance === "withdrawing" ||
+      input.playerStance === "uninvolved"
+    ) {
+      return {
+        funnel: {
+          ...cur,
+          mode: "spread",
+          candidate: null,
+        },
+        convergePierceTriggered: false,
+        convergePierceReason: "",
+        softExitTriggered: false,
+      };
+    }
+
     if (overlapsCandidate && input.floor > cand.lastActiveFloor) {
       const nextTurns = cand.engagedTurns + 1;
       const mergedEntities = Array.from(new Set([...cand.entities, ...factInvolved])).slice(0, 6);
@@ -744,12 +755,29 @@ export function advanceFunnelOnSync(input: AdvanceFunnelSyncInput): AdvanceFunne
         ...cand.evidenceExcerpts,
         ...(factLine ? [`F${input.floor}: ${factLine.slice(0, 110)}`] : []),
       ].slice(-4);
+      const mergedSourceSparkIds = Array.from(
+        new Set([
+          ...cand.sourceSparkIds,
+          ...consumedPlotSparks.map((s) => s.id),
+          ...(inProgressWithPlayerInvesting ? turnInProgressPlotSparks.map((s) => s.id) : []),
+        ])
+      ).slice(-4);
+
+      // During climax_blank / decelerate with active same-focus investing (no consumed/improv_seed):
+      // let onstage yield cleanly while preserving backstage Candidate focus & progress without firing
+      // an eager cooldown-piercing Brain wake mid-breather.
+      const holdFocusDuringBreather =
+        isBreatherStage &&
+        consumedPlotSparks.length === 0 &&
+        !improvSeed &&
+        activeInvestingOnSameFocus;
 
       // Semantic guard: pure passive `observing` never promotes Candidate -> Converged or pierces Brain cooldown;
       // similarly, if the ONLY structured signal this turn is `in_progress`, require explicit `playerStance === "investing"`.
       const promotedByInProgressOnly =
         consumedPlotSparks.length === 0 && !improvSeed && inProgressMatchesCandidate;
       const canPromote =
+        !holdFocusDuringBreather &&
         nextTurns >= 2 &&
         hasStructuredSignal &&
         input.playerStance !== "observing" &&
@@ -792,13 +820,7 @@ export function advanceFunnelOnSync(input: AdvanceFunnelSyncInput): AdvanceFunne
             lastActiveFloor: input.floor,
             engagedTurns: nextTurns,
             evidenceExcerpts: mergedExcerpts,
-            sourceSparkIds: Array.from(
-              new Set([
-                ...cand.sourceSparkIds,
-                ...consumedPlotSparks.map((s) => s.id),
-                ...(inProgressWithPlayerInvesting ? inProgressPlotSparks.map((s) => s.id) : []),
-              ])
-            ).slice(-4),
+            sourceSparkIds: mergedSourceSparkIds,
             hasStructuredHook: hasStructuredSignal,
           },
         },
@@ -827,10 +849,26 @@ export function advanceFunnelOnSync(input: AdvanceFunnelSyncInput): AdvanceFunne
     }
 
     // Player shifted away on the next turn -> silent decay to Spread (ZERO Brain cost, ZERO lock-in!)
-    // If they actively engaged a DIFFERENT plot spark or improv seed, start a fresh Candidate for that instead.
-    if (consumedPlotSparks.length > 0 || Boolean(improvSeed)) {
-      const nextFocus = deriveFocusLabel(consumedPlotSparks, factInvolved, improvSeed, factLine);
+    // If they actively engaged a DIFFERENT plot spark, in-progress spark, or improv seed, start a fresh Candidate for that instead.
+    if (
+      consumedPlotSparks.length > 0 ||
+      Boolean(improvSeed) ||
+      (turnInProgressPlotSparks.length > 0 && !isBreatherStage)
+    ) {
+      const nextFocus = deriveFocusLabel(
+        consumedPlotSparks,
+        factInvolved,
+        improvSeed,
+        factLine,
+        turnInProgressPlotSparks
+      );
       if (nextFocus) {
+        const nextSourceIds = Array.from(
+          new Set([
+            ...consumedPlotSparks.map((s) => s.id),
+            ...turnInProgressPlotSparks.map((s) => s.id),
+          ])
+        ).slice(-4);
         return {
           funnel: {
             ...cur,
@@ -842,7 +880,7 @@ export function advanceFunnelOnSync(input: AdvanceFunnelSyncInput): AdvanceFunne
               lastActiveFloor: input.floor,
               engagedTurns: 1,
               evidenceExcerpts: factLine ? [`F${input.floor}: ${factLine.slice(0, 110)}`] : [],
-              sourceSparkIds: consumedPlotSparks.map((s) => s.id).slice(-4),
+              sourceSparkIds: nextSourceIds,
               hasStructuredHook: true,
             },
           },
@@ -866,24 +904,51 @@ export function advanceFunnelOnSync(input: AdvanceFunnelSyncInput): AdvanceFunne
   }
 
   // Case 3: Currently in Spread (breadth-first opening)
-  if (cur.mode === "spread" && !input.sceneShifted && !consumedSafeExit) {
+  if (
+    cur.mode === "spread" &&
+    !input.sceneShifted &&
+    !consumedSafeExit &&
+    input.playerStance !== "withdrawing" &&
+    input.playerStance !== "uninvolved"
+  ) {
     // Unconfirmed rumors, speculations, or unexecuted plans MUST NOT seed a free-text Candidate
     // without an explicit player spark or improv_seed (world activity != player participation).
     const isConfirmedGroundedTurn =
       (!input.factEpistemic || input.factEpistemic === "fact" || input.factEpistemic === "belief") &&
       input.factCertainty !== "uncertain";
+    const isBreatherStage =
+      input.nextStageMode === "climax_blank" || input.nextStageMode === "decelerate";
+    const hasInProgressOpenHook =
+      turnInProgressPlotSparks.length > 0 &&
+      (!isBreatherStage || input.playerStance === "investing");
     const hasSubstantiveHook =
       consumedPlotSparks.length > 0 ||
       Boolean(improvSeed) ||
+      hasInProgressOpenHook ||
       (isConfirmedGroundedTurn &&
         factInvolved.length > 0 &&
         factLine.length >= 12 &&
-        input.nextStageMode !== "climax_blank" &&
-        input.nextStageMode !== "decelerate");
+        !isBreatherStage);
 
     if (hasSubstantiveHook) {
-      const nextFocus = deriveFocusLabel(consumedPlotSparks, factInvolved, improvSeed, factLine);
+      const nextFocus = deriveFocusLabel(
+        consumedPlotSparks,
+        factInvolved,
+        improvSeed,
+        factLine,
+        turnInProgressPlotSparks
+      );
       if (nextFocus) {
+        const sourceSparkIds = Array.from(
+          new Set([
+            ...consumedPlotSparks.map((s) => s.id),
+            ...turnInProgressPlotSparks.map((s) => s.id),
+          ])
+        ).slice(-4);
+        const hasStructuredHook =
+          consumedPlotSparks.length > 0 ||
+          turnInProgressPlotSparks.length > 0 ||
+          Boolean(improvSeed);
         return {
           funnel: {
             ...cur,
@@ -895,8 +960,8 @@ export function advanceFunnelOnSync(input: AdvanceFunnelSyncInput): AdvanceFunne
               lastActiveFloor: input.floor,
               engagedTurns: 1,
               evidenceExcerpts: factLine ? [`F${input.floor}: ${factLine.slice(0, 110)}`] : [],
-              sourceSparkIds: consumedPlotSparks.map((s) => s.id).slice(-4),
-              hasStructuredHook: consumedPlotSparks.length > 0 || Boolean(improvSeed),
+              sourceSparkIds,
+              hasStructuredHook,
             },
           },
           convergePierceTriggered: false,
@@ -1239,8 +1304,8 @@ export function selectTailConditionalOperators(
     const cv = funnel.converged;
     lenses.push({
       id: "A09_CONVERGE_DEPTH",
-      title: `纵深展开与防倒带（当前聚焦：${cv.focus}）`,
-      prompt: `玩家已围绕「${cv.focus}」连续实质推进（已落地 L0：${cv.landedL0Summary || "前两轮已演完"}），切忌重演已发生的铺垫或原地试探。请顺着该焦点原本的题材气质往下挖深一层（日常相处就写更细的相处质感，悬疑/博弈就推进实质新维度，绝不把普通互动强行扭成恋爱锁线或大阴谋）：盒内给 3~4 枚分层递增切口（用 [L1]/[L2]/[L3] 标注先后层次，确保后层较前层有情境维度跃迁），并保留 1~2 枚标 [退路] 的低重力换气/转场切口，方便玩家随时无痛抽身。`,
+      title: `主轴展开与防倒带（当前聚焦：${cv.focus}）`,
+      prompt: `玩家已围绕「${cv.focus}」连续实质推进（已落地 L0：${cv.landedL0Summary || "前两轮已演完"}），切忌重演已发生的铺垫或原地试探。请以玩家真实选择为新起点，顺着该焦点原本的题材气质把更多构思权重投向当前主轴（日常相处就写更细的相处质感，悬疑/博弈就推进实质新维度，绝不把普通互动强行扭成恋爱锁线或大阴谋）：盒内主轴切口可按剧情需要自然选用纵向深化（存在明确先后前置时才用 [L1]/[L2]/[L3] 与 ｜前置：L1 标出层级）、围绕当前选择的多向横向分支，或保留 1~2 枚有价值的平行方向与它们组合，不强求每次都排成机械直线阶梯；并保留 1~2 枚标 [退路] 的低重力换气/转场切口，方便玩家随时无痛抽身。`,
     });
   }
 

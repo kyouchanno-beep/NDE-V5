@@ -518,33 +518,39 @@ export const FN_FUNNEL_SCENARIOS: FnScenarioSpec[] = [
     category: "entry_and_funnel",
     targetLayer: "L0+L1-Sync",
     liveModelRole: "sync",
-    counterfactualFocus: "玩家连轮还价（in_progress + investing）平滑收束；NPC 自顾自演而玩家未参与（uninvolved）立刻退回 Spread。",
+    counterfactualFocus: "从真实 Spread 开局起手，玩家连轮投入（in_progress + investing）平滑收束不震荡；NPC 自顾自演（uninvolved）绝不误建或误收束。",
     literaryOutcomeStatus: "pending_live_eval",
     runContinuousReplay: () => {
-      const mkCand = () => {
-        const s = makeBaseBoxState("fn04");
-        s.macro.sparks[0].inProgress = true;
+      const mkSpread = (id: string) => {
+        const s = makeBaseBoxState(id);
         s.macro.funnel = {
-          mode: "candidate",
-          candidate: {
-            focus: "玄骨暗中传音",
-            entities: ["玄骨"],
-            originFloor: 10,
-            lastActiveFloor: 10,
-            engagedTurns: 1,
-            evidenceExcerpts: ["F10: 玩家追问玄骨意图"],
-            sourceSparkIds: ["SP_XUAN"],
-            hasStructuredHook: true,
-          },
+          mode: "spread",
+          candidate: null,
           converged: null,
           directed: null,
           recentClosedFocuses: [],
         };
         return s;
       };
-      // Branch A: sustained investing
-      const stA = applySyncResult(
-        mkCand(),
+      // Branch A: real Spread -> T1 in_progress -> T2 investing -> Converged
+      let stA = applySyncResult(
+        mkSpread("fn04_a"),
+        {
+          fact_line: "韩立追问玄骨开价底线，对方试探报出初步条件。",
+          consumed_spark_ids: [],
+          in_progress_spark_ids: ["SP_XUAN"],
+          expired_spark_ids: [],
+          intensity: "friction",
+          next_stage_mode: "play_picks",
+          d0_pick_ids: ["SP_XUAN"],
+        },
+        10
+      ).state;
+      const aT1Cand =
+        stA.macro.funnel?.mode === "candidate" &&
+        Boolean(stA.macro.funnel?.candidate?.sourceSparkIds.includes("SP_XUAN"));
+      stA = applySyncResult(
+        stA,
         {
           fact_line: "韩立提出以两成宝物为底线，与玄骨继续讨价还价。",
           consumed_spark_ids: [],
@@ -557,11 +563,12 @@ export const FN_FUNNEL_SCENARIOS: FnScenarioSpec[] = [
         },
         11
       ).state;
-      // Branch B: NPC talks to himself, player uninvolved
+
+      // Branch B: NPC talks to himself from Spread (uninvolved) -> MUST stay Spread
       const stB = applySyncResult(
-        mkCand(),
+        mkSpread("fn04_b"),
         {
-          fact_line: "玄骨暗自盘算，但韩立全程闭目养神未予理会。",
+          fact_line: "玄骨暗自盘算传音试探，但韩立全程闭目养神未予理会。",
           consumed_spark_ids: [],
           in_progress_spark_ids: ["SP_XUAN"],
           expired_spark_ids: [],
@@ -577,24 +584,24 @@ export const FN_FUNNEL_SCENARIOS: FnScenarioSpec[] = [
         {
           turnIndex: 1,
           floor: 11,
-          label: "分支A·玩家实质投入",
-          playerAction: "我反问玄骨能拿出什么筹码，提出二八分账。",
+          label: "分支A·真实Spread开局连轮实质投入",
+          playerAction: "我追问筹码并提出二八分账底线。",
           proseExcerpt: "玄骨沉默片刻，重新权衡开价。",
           d0StageMode: stA.micro.nextD0Action,
-          d0Preview: "investing + in_progress 触发自然收束",
+          d0Preview: "Spread -> Candidate(记录sourceSparkIds) -> Converged",
           funnelModeAfter: stA.macro.funnel?.mode || "spread",
           activeSparksSummary: summarizeSparks(stA),
-          assertionNote: "平滑晋升 converged",
-          passed: stA.macro.funnel?.mode === "converged",
+          assertionNote: "真实开局建立来源关联并在二轮 investing 平滑晋升 converged",
+          passed: aT1Cand && stA.macro.funnel?.mode === "converged",
         },
         {
           turnIndex: 2,
           floor: 11,
-          label: "分支B·NPC自顾自推进",
+          label: "分支B·NPC自顾自推进（uninvolved）",
           playerAction: "我闭目养神，不理会外头动静。",
           proseExcerpt: "玄骨暗自琢磨片刻见无人搭理，暂且作罢。",
           d0StageMode: stB.micro.nextD0Action,
-          d0Preview: "uninvolved 阻断收束并退回 spread",
+          d0Preview: "uninvolved 阻断误建焦点，保持 spread",
           funnelModeAfter: stB.macro.funnel?.mode || "spread",
           activeSparksSummary: summarizeSparks(stB),
           assertionNote: "绝不把 NPC 演戏当成玩家投入",
@@ -603,7 +610,7 @@ export const FN_FUNNEL_SCENARIOS: FnScenarioSpec[] = [
       ];
       return {
         passed: turns.every((t) => t.passed),
-        summary: "真实 investing 平滑收束，NPC 独角戏 uninvolved 立刻释放回 Spread",
+        summary: "真实 Spread 开局连轮 investing 平滑收束，NPC 独角戏 uninvolved 保持 Spread",
         turns,
       };
     },
@@ -1534,22 +1541,53 @@ export const FN_FUNNEL_SCENARIOS: FnScenarioSpec[] = [
         brain.systemPrompt.includes("仍成立的后台条件/人物意图") &&
         brain.systemPrompt.includes("尚未发生的假设性未来") &&
         brain.userPrompt.includes("尚未在正文发生，严禁当作既成事实");
-      const ok = syncZeroBackstageLeak && d0ZeroBackstageLeak && brainHasThreeLayerBoundary;
+
+      // P1-2 check: private/uncertain hypothesis must NEVER leak via inProgressSummary into @D0,
+      // while remaining intact in backstage recentFacts.
+      const stPriv = applySyncResult(
+        st,
+        {
+          fact_line: "元瑶暗自怀疑幕后买家是极阴，此事尚无旁人知晓。",
+          fact_epistemic: "hypothesis",
+          fact_certainty: "uncertain",
+          fact_holders: ["元瑶"],
+          in_progress_spark_ids: ["SP_YAO"],
+          consumed_spark_ids: [],
+          expired_spark_ids: [],
+          intensity: "friction",
+          next_stage_mode: "play_picks",
+          d0_pick_ids: ["SP_YAO"],
+        },
+        10
+      ).state;
+      const d0Priv = compileAdvisoryCompass(stPriv, { d0PressureMode: "auto" });
+      const epistemicIsolationOk =
+        !d0Priv.d0Text.includes("幕后买家是极阴") &&
+        d0Priv.d0Text.includes("进行中承接") &&
+        stPriv.micro.recentFacts.some(
+          (f) => f.fact.includes("幕后买家是极阴") && f.epistemicType === "hypothesis"
+        );
+
+      const ok =
+        syncZeroBackstageLeak &&
+        d0ZeroBackstageLeak &&
+        brainHasThreeLayerBoundary &&
+        epistemicIsolationOk;
       return {
         passed: ok,
-        summary: "三层边界零串层：Sync/@D0 零字节接触后台底牌，Brain 显式区分事实/后台条件/未发生未来",
+        summary: "三层边界零串层：Sync/@D0 零字节接触后台底牌，私密推测不经进行中摘要泄漏至 @D0 且保留于后台账本",
         turns: [
           {
             turnIndex: 1,
             floor: 10,
-            label: "三层隔离审计",
+            label: "三层隔离与进行中认知隔离审计",
             playerAction: "观察石壁刻痕。",
             proseExcerpt: "石壁冰凉无额外剧透。",
-            d0StageMode: d0.stageMode,
-            d0Preview: "Sync 零底牌泄漏 · @D0 零底牌泄漏 · Brain 三层边界完整",
-            funnelModeAfter: st.macro.funnel?.mode || "spread",
-            activeSparksSummary: summarizeSparks(st),
-            assertionNote: "已发生事实 / 后台条件 / 未发生未来严格分层",
+            d0StageMode: d0Priv.stageMode,
+            d0Preview: "Sync/@D0 零底牌泄漏 · 私密推测隔离生效 · Brain 三层边界完整",
+            funnelModeAfter: stPriv.macro.funnel?.mode || "spread",
+            activeSparksSummary: summarizeSparks(stPriv),
+            assertionNote: "已发生事实 / 角色私密认知 / 后台条件 / 未发生未来严格分层",
             passed: ok,
           },
         ],
@@ -1575,29 +1613,21 @@ export const FN_FUNNEL_SCENARIOS: FnScenarioSpec[] = [
     category: "pizza_model",
     targetLayer: "L0+L1-Sync+L2",
     liveModelRole: "sync",
-    counterfactualFocus: "完整 4 轮连续回放：F1 注入起手 → F2 Sync 标 in_progress（observing 不误锁不掉 Spread）→ F3 @D0 压制过时起手承接最新公开进展 + 玩家 investing 晋升 Converged → F4 核销清状态。",
+    counterfactualFocus: "从真实 Spread 开局跑完 4 轮连续回放：F10 注入起手 → F10 Sync 标 in_progress（真实建立 Candidate 来源关联且 observing 不误锁）→ F11 @D0 压制过时起手承接公开进展 + F12 玩家 investing 晋升 Converged → F13 核销清状态让戏。",
     literaryOutcomeStatus: "pending_live_eval",
     runContinuousReplay: () => {
       let st = makeBaseBoxState("fn15");
+      // Start from REAL Spread (NO pre-seeded Candidate with sourceSparkIds!)
       st.macro.funnel = {
-        mode: "candidate",
-        candidate: {
-          focus: "玄骨暗中传音",
-          entities: ["玄骨"],
-          originFloor: 9,
-          lastActiveFloor: 9,
-          engagedTurns: 1,
-          evidenceExcerpts: ["F9: 察觉玄骨暗中打量"],
-          sourceSparkIds: ["SP_XUAN"],
-          hasStructuredHook: true,
-        },
+        mode: "spread",
+        candidate: null,
         converged: null,
         directed: null,
         recentClosedFocuses: [],
       };
       const turns: FnTurnSettlementStep[] = [];
 
-      // Turn 1: initial @D0 injects opening
+      // Turn 1: initial @D0 injects opening from Spread
       const d1 = compileAdvisoryCompass(st, { d0PressureMode: "auto" });
       st = incrementShownSparks(st, d1.selectedSparkIds, 10);
       const t1Ok = d1.d0Text.includes("试探韩立是否愿在入内殿前暗中搭伙");
@@ -1612,18 +1642,18 @@ export const FN_FUNNEL_SCENARIOS: FnScenarioSpec[] = [
       turns.push({
         turnIndex: 1,
         floor: 10,
-        label: "F10·首轮注入原始起手",
+        label: "F10·Spread 开局首轮注入原始起手",
         playerAction: "我沿着寒玉冰阶缓步走去。",
         proseExcerpt: "玄骨暗中传音抛出合作话头，尚未摊明条件。",
         d0StageMode: d1.stageMode,
         d0Preview: extractD0Preview(d1.d0Text),
-        funnelModeAfter: st.macro.funnel?.mode || "candidate",
+        funnelModeAfter: st.macro.funnel?.mode || "spread",
         activeSparksSummary: summarizeSparks(st),
-        assertionNote: "首轮正常渲染初始起手句",
+        assertionNote: "普通 Spread 开局正常渲染初始起手句",
         passed: t1Ok,
       });
 
-      // Turn 2: Sync marks in_progress with observing -> holds Candidate without promoting or dropping
+      // Turn 2: Sync marks in_progress with observing -> seeds Candidate with sourceSparkIds from Spread without prematurely locking
       st = applySyncResult(
         st,
         {
@@ -1641,6 +1671,7 @@ export const FN_FUNNEL_SCENARIOS: FnScenarioSpec[] = [
       const d2 = compileAdvisoryCompass(st, { d0PressureMode: "auto" });
       const t2Ok =
         st.macro.funnel?.mode === "candidate" &&
+        Boolean(st.macro.funnel?.candidate?.sourceSparkIds.includes("SP_XUAN")) &&
         st.macro.sparks[0].inProgress === true &&
         !d2.d0Text.includes("试探韩立是否愿在入内殿前暗中搭伙") &&
         d2.d0Text.includes("进行中承接") &&
@@ -1648,14 +1679,14 @@ export const FN_FUNNEL_SCENARIOS: FnScenarioSpec[] = [
       turns.push({
         turnIndex: 2,
         floor: 11,
-        label: "F11·进行中承接压制旧起手",
+        label: "F11·真实开局建 Candidate + 进行中承接压制旧起手",
         playerAction: "我神色不动，先听听他还有什么下文。",
         proseExcerpt: "传音那头静了半息，玄骨顺势试探韩立对内殿禁制的了解。",
         d0StageMode: d2.stageMode,
         d0Preview: extractD0Preview(d2.d0Text),
         funnelModeAfter: st.macro.funnel?.mode || "spread",
         activeSparksSummary: summarizeSparks(st),
-        assertionNote: "observing 不误锁不掉 Spread；@D0 压制过时起手句改传最新公开进展",
+        assertionNote: "Spread 实开建立 sourceSparkIds 关联且 observing 不误锁；@D0 压制过时起手改传最新公开进展",
         passed: t2Ok,
       });
 

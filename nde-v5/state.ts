@@ -909,8 +909,44 @@ export function applySyncResult(
     filterEligibleSparksByPrerequisites(state.macro.sparks).map((s) => s.id)
   );
   const inProgressSet = new Set(toSafeStringArray(sync.in_progress_spark_ids));
-  const safeSyncFactForProgress =
+  const normalizedFactEpistemic = sanitizeEpistemicType(sync.fact_epistemic, "fact");
+  const normalizedFactCertainty = sanitizeFactCertainty(sync.fact_certainty, "confirmed");
+  const normalizedFactHolders = sanitizeStringList(sync.fact_holders, 6, 32);
+  const normalizedFactInvolved = sanitizeStringList(sync.fact_involved, 6, 32);
+  // P1-2 Epistemic Isolation Gate: ONLY confirmed, objective, publicly shared facts (no private/scoped holders)
+  // may be written into `sp.inProgressSummary` for @D0 onstage continuation. Private cognition remains intact in recentFacts.
+  const isFactPublicSafeForD0Progress =
+    normalizedFactEpistemic === "fact" &&
+    normalizedFactCertainty === "confirmed" &&
+    normalizedFactHolders.length === 0;
+  const rawSyncFactForProgress =
     typeof sync.fact_line === "string" ? sync.fact_line.trim().slice(0, 140) : "";
+  const safeSyncFactForProgress = isFactPublicSafeForD0Progress ? rawSyncFactForProgress : "";
+  const matchedInProgressPlotSparks = next.macro.sparks.filter(
+    (sp) =>
+      inProgressSet.has(sp.id) &&
+      !consumedSet.has(sp.id) &&
+      !expiredSet.has(sp.id) &&
+      sp.status === "available" &&
+      sp.sourceType !== "trace"
+  );
+  const factRelevantToSpark = (sp: SparkItem): boolean => {
+    if (!safeSyncFactForProgress) return false;
+    if (matchedInProgressPlotSparks.length <= 1) return true;
+    const sparkHaystack = `${sp.focusTag || ""} ${sp.sourceId || ""} ${sp.onstage_spark || ""}`;
+    if (
+      normalizedFactInvolved.some(
+        (ent) => ent.length >= 2 && sparkHaystack.includes(ent)
+      )
+    ) {
+      return true;
+    }
+    const focusCore = (sp.focusTag || sp.sourceId || "").trim();
+    if (focusCore.length >= 2 && safeSyncFactForProgress.includes(focusCore)) {
+      return true;
+    }
+    return false;
+  };
 
   const retiredColdIds: string[] = [];
 
@@ -963,7 +999,7 @@ export function applySyncResult(
     if (inProgressSet.has(sp.id) && sp.status === "available" && sp.sourceType !== "trace") {
       sp.inProgress = true;
       sp.inProgressFloor = floor;
-      if (safeSyncFactForProgress) {
+      if (safeSyncFactForProgress && factRelevantToSpark(sp)) {
         sp.inProgressSummary = safeSyncFactForProgress;
       }
     }
@@ -1207,6 +1243,9 @@ export function applySyncResult(
   const autoFallbackPlotSparks = remainingPlotSparks.filter((sp) =>
     preTurnEligibleSparkIds.has(sp.id)
   );
+  next.micro.unreviewedUnlockedSparkIds = remainingPlotSparks
+    .filter((sp) => !preTurnEligibleSparkIds.has(sp.id))
+    .map((sp) => sp.id);
   const pressureMode: D0PressureMode = options.d0PressureMode || "auto";
   const respectClimaxBlank = options.d0RespectClimaxBlank !== false;
   const rawPressure = typeof sync.d0_pressure === "string" ? sync.d0_pressure.trim() : "";
@@ -1370,13 +1409,13 @@ export function applySyncResult(
     next.micro.nextNonEventAnchor = cleanAnchor;
     next.micro.nextDecelerateReason = cleanDecelReason;
   } else if (stageMode === "climax_blank") {
-    if (!respectClimaxBlank && !isStaleBoxPendingReplan && remainingPlotSparks.length > 0) {
+    if (!respectClimaxBlank && !isStaleBoxPendingReplan && autoFallbackPlotSparks.length > 0) {
       next.micro.lastPartnerWakeDecision = "no";
       next.micro.lastPartnerWakeReason = "";
       next.micro.pendingTopologyChange = false;
       next.micro.topologyChangeReason = "";
-      next.micro.nextD0PickIds = [remainingPlotSparks[0].id];
-      next.micro.nextD0PickId = remainingPlotSparks[0].id;
+      next.micro.nextD0PickIds = [autoFallbackPlotSparks[0].id];
+      next.micro.nextD0PickId = autoFallbackPlotSparks[0].id;
       next.micro.nextD0Action = "pick";
       if (pressureMode === "auto") {
         next.micro.lastD0Pressure = "subtle";
@@ -1742,6 +1781,7 @@ export function mergeBrainPayload(
   next.micro.nextDecelerateReason = "";
   next.micro.lastD0Pressure = "subtle";
   next.micro.lastD0PressureReason = "";
+  next.micro.unreviewedUnlockedSparkIds = [];
 
   const existingConsumed = next.macro.sparks.filter((s) => s.status === "consumed");
   const consumedLower = new Set(

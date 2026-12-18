@@ -864,4 +864,174 @@ export const L0_REPLAY_CHECKS: L0ReplayCheck[] = [
       };
     },
   },
+  {
+    id: "L0-12",
+    module: "p1_audit_hardening",
+    title: "真实 Spread 开局连续投入 + 进行中摘要认知隔离 + climax_blank 前置保护",
+    description: "复核外部审计三项高危项：普通 Spread 开局三轮 in_progress+investing 连续收束不震荡；私密/推测性 fact_line 不泄漏至 @D0 但保留于后台 recentFacts；d0RespectClimaxBlank=false 时绝不盲投刚解锁的未复核 L2。",
+    severity: "invariant",
+    run: () => {
+      // 1) Real Spread-start 3-turn borrowing negotiation
+      let s1 = createDefaultState("l0_12_spread");
+      s1.macro.initialized = true;
+      s1.macro.lastBrainFloor = 8;
+      s1.macro.funnel = { mode: "spread", candidate: null, converged: null, directed: null, recentClosedFocuses: [] };
+      s1.macro.sparks = [
+        {
+          id: "SP_LOAN",
+          sourceType: "thread",
+          sourceId: "周转灵石",
+          urgency: "ready",
+          onstage_spark: "女修试探能否暂借一笔灵石周转。",
+          trigger_hint: "桌边",
+          status: "available",
+          shownCount: 1,
+          createdFloor: 8,
+        },
+      ];
+      s1 = applySyncResult(
+        s1,
+        {
+          fact_line: "韩立追问周转数额，女修伸出两根手指。",
+          consumed_spark_ids: [],
+          in_progress_spark_ids: ["SP_LOAN"],
+          expired_spark_ids: [],
+          intensity: "friction",
+          next_stage_mode: "play_picks",
+          d0_pick_ids: ["SP_LOAN"],
+        },
+        10
+      ).state;
+      const t1Ok =
+        s1.macro.funnel?.mode === "candidate" &&
+        Boolean(s1.macro.funnel?.candidate?.sourceSparkIds.includes("SP_LOAN"));
+      s1 = applySyncResult(
+        s1,
+        {
+          fact_line: "他只肯出一百块，对方正斟酌是否点头。",
+          consumed_spark_ids: [],
+          in_progress_spark_ids: ["SP_LOAN"],
+          expired_spark_ids: [],
+          intensity: "friction",
+          next_stage_mode: "play_picks",
+          d0_pick_ids: ["SP_LOAN"],
+          player_stance: "investing",
+        },
+        11
+      ).state;
+      const t2Ok = s1.macro.funnel?.mode === "converged";
+      s1 = applySyncResult(
+        s1,
+        {
+          fact_line: "她改拿青玉剑作抵，希望年底清偿债务。",
+          consumed_spark_ids: [],
+          in_progress_spark_ids: ["SP_LOAN"],
+          expired_spark_ids: [],
+          intensity: "friction",
+          next_stage_mode: "play_picks",
+          d0_pick_ids: ["SP_LOAN"],
+          player_stance: "investing",
+        },
+        12
+      ).state;
+      const t3Ok = s1.macro.funnel?.mode === "converged";
+
+      // 2) Epistemic isolation on inProgressSummary
+      let s2 = createDefaultState("l0_12_epistemic");
+      s2.macro.initialized = true;
+      s2.macro.sparks = [
+        {
+          id: "SP_A",
+          sourceType: "thread",
+          sourceId: "元瑶密谈",
+          urgency: "ready",
+          onstage_spark: "元瑶试探韩立对拍卖行底细的看法。",
+          trigger_hint: "雅间",
+          status: "available",
+          shownCount: 1,
+          createdFloor: 8,
+        },
+      ];
+      s2 = applySyncResult(
+        s2,
+        {
+          fact_line: "元瑶暗自怀疑幕后买家是极阴，此事尚无旁人知晓。",
+          fact_epistemic: "hypothesis",
+          fact_certainty: "uncertain",
+          fact_holders: ["元瑶"],
+          consumed_spark_ids: [],
+          in_progress_spark_ids: ["SP_A"],
+          expired_spark_ids: [],
+          intensity: "friction",
+          next_stage_mode: "play_picks",
+          d0_pick_ids: ["SP_A"],
+        },
+        10
+      ).state;
+      const d0Iso = compileAdvisoryCompass(s2, { d0PressureMode: "auto" });
+      const epistemicOk =
+        !d0Iso.d0Text.includes("幕后买家是极阴") &&
+        d0Iso.d0Text.includes("进行中承接") &&
+        s2.micro.recentFacts.some((f) => f.fact.includes("幕后买家是极阴") && f.epistemicType === "hypothesis");
+
+      // 3) climax_blank with d0RespectClimaxBlank=false must not auto-pick newly unlocked L2
+      let s3 = createDefaultState("l0_12_prereq");
+      s3.macro.initialized = true;
+      s3.macro.lastBrainFloor = 8;
+      s3.micro.turnsSinceBrain = 1;
+      s3.macro.sparks = [
+        {
+          id: "SP_L1",
+          sourceType: "thread",
+          sourceId: "借据",
+          funnelLayer: "L1",
+          urgency: "ready",
+          onstage_spark: "女修递来空白借据。",
+          trigger_hint: "议价",
+          status: "available",
+          shownCount: 1,
+          createdFloor: 8,
+        },
+        {
+          id: "SP_L2",
+          sourceType: "thread",
+          sourceId: "借据",
+          funnelLayer: "L2",
+          requiresSparkIds: ["SP_L1"],
+          urgency: "ready",
+          onstage_spark: "女修递出盖印借据副本。",
+          trigger_hint: "签后",
+          status: "available",
+          shownCount: 0,
+          createdFloor: 8,
+        },
+      ];
+      s3 = applySyncResult(
+        s3,
+        {
+          fact_line: "韩立撕掉借据改为赠予灵石。",
+          consumed_spark_ids: ["SP_L1"],
+          expired_spark_ids: [],
+          intensity: "peak",
+          next_stage_mode: "climax_blank",
+          d0_pick_ids: [],
+        },
+        10,
+        0,
+        5,
+        { d0RespectClimaxBlank: false }
+      ).state;
+      const d0Prereq = compileAdvisoryCompass(s3, { d0RespectClimaxBlank: false });
+      const prereqOk =
+        s3.micro.nextD0PickIds?.length === 0 && !d0Prereq.selectedSparkIds.includes("SP_L2");
+
+      const passed = t1Ok && t2Ok && t3Ok && epistemicOk && prereqOk;
+      return {
+        passed,
+        summary: passed
+          ? "Spread 实开三轮稳定收束；私密推测零泄漏至 @D0 且留存后台；climax_blank 关让戏亦不盲投未复核 L2"
+          : `异常：t1=${t1Ok}, t2=${t2Ok}, t3=${t3Ok}, epistemic=${epistemicOk}, prereq=${prereqOk}`,
+      };
+    },
+  },
 ];

@@ -297,6 +297,31 @@
 | **FN-11** | 小披萨再发散（非直线 `L1→L2`） | 玩家对切口 A 做出预料之外的回应（如反客为主提条件），次轮不硬塞预设 L2，而是从玩家真实选择重新展开横向可能性 | L0 连续结算 + L1-Brain |
 | **FN-12** | 未咬住上游切口的跨盒延续（Q1/Q4） | 上盒 `shownCount=0/1` 的有效伏笔切口跨盒重编时进入 Brain 候场简目（显式标注未发生），不静默丢失且不被写成既成事实 | L0 连续结算 + L1-Brain |
 | **FN-13** | 平行可能性的融合 / 让步 / 独立演化 / 失效（Q2） | 玩家咬住主轴后，另一条平行人物线可在后台融合、潜伏或因前提破坏自然淘汰，不要求强制保留也不锁死主轴 | L1-Brain + L2 |
-| **FN-14** | 三层认知分界防污染（Q3） | 核验已发生事实（`recentFacts`）、后台持续条件（`backstageVault/clocks`）、未发生候场切口三层严格分离，零串层剧透 | L0 + L1-Sync + L2 |
-| **FN-15** | 进行中切口多轮 `@D0` 承接与自然让戏（Q5） | 3~4 轮连续回放：F1 注入起手 → F2 Sync 标 `in_progress` → F3 `@D0` 压制旧起手、承接最新进展且不震荡回 `Spread` → F4 落定核销或自然收尾 | L0 4轮连续结算 + L1-Sync + L2 |
+| **FN-14** | 三层认知分界防污染（Q3） | 核验已发生事实（`recentFacts`）、后台持续条件（`backstageVault/clocks`）、未发生候场切口三层严格分离，零串层剧透；同时验证私密/推测性 `fact_line` 不经 `inProgressSummary` 泄漏至 `@D0` | L0 + L1-Sync + L2 |
+| **FN-15** | 进行中切口多轮 `@D0` 承接与自然让戏（Q5） | 从真实 `Spread` 开局跑完 4 轮连续回放：F10 注入起手 → F10 Sync 标 `in_progress` 建立 `Candidate` 来源关联 → F11 `@D0` 压制旧起手、承接最新公开进展 → F12 玩家 `investing` 自然晋升 `Converged` → F13 落定核销或自然收尾 | L0 4轮连续结算 + L1-Sync + L2 |
+
+### 8.7 披萨模型第一阶段外部审计修复与验证边界（当前状态）
+
+基于独立代码与回放审计，已在现有架构内完成 5 项定向修复与回归验证（**未引入独立状态引擎、未新增玩家设置、未覆盖 `NDE-V5.3.3.json` 正式发布包**）：
+
+1. **P1-1 进行中切口的真实 `Spread` 开局与连续投入（`nde-v5/funnel.ts`）**
+   - `Spread → Candidate` 首次建焦点时同步记录本轮 `in_progress_spark_ids` 至 `sourceSparkIds`（并记为结构化钩子），彻底消除真实开局下的 `Candidate → Spread → Candidate` 震荡；
+   - 严格区分**本轮 `input.inProgressIds`** 与卡片对象上残留的历史 `sp.inProgress`，防止旧 `inProgress` 配合无关事项的 `investing` 误收束；
+   - `climax_blank / decelerate` 在存在同一互动持续投入证据时允许**台前让戏、后台保留焦点**（且不急于在喘息拍穿盾打断）；
+   - 严守「正文起手 ≠ 玩家投入」：通过 `uninvolved`（NPC 独角戏）、`observing`（多轮被动观察）、`withdrawing`（明确拒绝）与主题转向反例测试。
+2. **P1-2 进行中摘要的认知隔离（`nde-v5/state.ts`、`nde-v5/firewall.ts`）**
+   - 仅当 `fact_epistemic === "fact"`、`fact_certainty === "confirmed"` 且 `fact_holders` 为空（无受限知情范围）时，才允许写入 `sp.inProgressSummary` 并在 `@D0` 标注公开进展；
+   - 若同轮存在多张 `in_progress` 切口，不再将单一 `fact_line` 机械群发给不相关卡片；
+   - 私密认知、推测与未执行计划仍完整保留于后台 `micro.recentFacts`，仅对 `@D0` 退回中性进行中承接提示。
+3. **P1-3 前置依赖自动兜底补漏（`nde-v5/state.ts`、`nde-v5/firewall.ts`、`nde-v5/types.ts`）**
+   - `climax_blank` 且关闭 `d0RespectClimaxBlank` 时改用 `autoFallbackPlotSparks`（仅限本轮核销前已满足前置、Sync 已审阅过的卡片）；
+   - 在 `MicroLedger` 记录本轮新解锁但尚未经 Sync 审阅的 `unreviewedUnlockedSparkIds`，同步关闭 `firewall.ts` 中 `selectDefaultFirstTurnSparks` 的旁路兜底；待次轮 Sync 实际审阅并挑选该卡后，前置已满足的正常递进完全畅通。
+4. **P2-1 跨盒候场简目按相关性筛选与 `shownCount === 0 / 1` 语义分离（`nde-v5/prompts.ts`）**
+   - 改为按当前焦点/近期正文实体相关性、紧急度与非退路优先级排序后再紧凑截取，同时保留关键 `trigger_hint`（触发条件）与 `characterStance`（角色意图），避免高价值后排切口被机械截断；
+   - 将 `shownCount === 0`（明确未获注入机会，尚未在正文发生）与 `shownCount === 1`（曾获 1 次注入机会但无进行中/核销回执，正文是否提及未知，严禁当作既成事实）分节呈现，守住“未知即未知”。
+5. **P2-2 统一披萨原则与旧式线性纵深口径（`nde-v5/funnel.ts`、`nde-v5/prompts.ts`）**
+   - 将 `A09_CONVERGE_DEPTH` 与 Brain 系统提示统一为：收束态以玩家真实选择为新起点，按剧情需要自然选用纵向深化（确有先后前置时才用 `[L1]/[L2]/[L3]` 与 `｜前置：L1`）、横向多向分支、少量平行方向或其组合，不强制机械直线阶梯。
+
+> **验证边界声明**：以上所有修复均已通过离线单元测试、`L0-01A ~ L0-12` 工程回放及 `FN-01 ~ FN-15` 连续状态结算验证；**尚未执行付费真模型（DeepSeek / Gemini）在线语义与文学盲评**，模型侧语义准确率、多轮自由度与正文自然度仍须在下一阶段真模型 Eval 中实测确认。
+
 

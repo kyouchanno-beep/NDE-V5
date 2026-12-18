@@ -72,3 +72,18 @@ npx tsx eval/runner.ts --live --layer=l1-sync --max-calls=24 --budget-usd=0.50
 # 4. 附带独立 Holdout 验收集 + 导出报告与失败样本
 npx tsx eval/runner.ts --layer=l1-sync --include-holdout --out=eval/reports/sync-audit.md
 ```
+
+---
+
+## 五、本地工作台真模型联调代理与三层验证边界（`/api/eval/*`）
+
+为准备下一阶段真模型实测，本地工作台（`server.ts` + `EvalPizzaFunnelPanel.tsx`）提供只读状态查询 `GET /api/eval/status` 与服务端代理 `POST /api/eval/run`，并实施以下工程护栏：
+
+1. **同源访问控制与可选令牌保护**：拒绝 `Sec-Fetch-Site: cross-site` 与非同源 `Origin` 请求；服务端如配置环境变量 `NDE_EVAL_ACCESS_TOKEN`，则强制校验 `X-Eval-Token`（恒定时间比对）。API 密钥仅存服务端环境变量（`DEEPSEEK_API_KEY` / `GEMINI_API_KEY`），前端不提供密钥输入界面。
+2. **速率与累计配额刹车**：内置滑动窗口限流（`NDE_EVAL_MAX_CALLS_PER_MIN`，默认 `8` 次/分）与小时累计上限（`NDE_EVAL_MAX_CALLS_PER_HOUR`，默认 `40` 次/时），防止误点或循环调用造成费用失控。
+3. **显式目标模型与实际返回模型双记录**：工作台支持显式指定目标模型 ID（如 `deepseek-chat` 或自定义目标模型 ID），服务端与 CLI `--live` 均同时记录 `requestedModel` 与上游响应实际返回的 `actualModel`，避免别名映射导致“误以为测了目标模型”。
+4. **严格区分三类验收结论**：
+   - **离线确定性工程结算**（`nde-v5/*.test.ts`、`L0-01A~L0-12`、`FN-01~FN-15`）：仅证明状态机、认知隔离、前置保护与 Prompt 构造无回归；
+   - **真模型语义/格式评测**（`L1-Sync` / `L1-Load` / `L1-Brain --live`）：检验真实模型是否读懂字段并稳定产出符合约束的结构化结果；
+   - **文学质量与多轮正文盲评**（`L2 --live` + `--blind`）：检验长篇 RP 真实体验、人物自主性与自然度，绝不用离线回放或手写模拟输出替代。
+

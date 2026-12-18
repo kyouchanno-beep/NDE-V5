@@ -238,8 +238,9 @@ function getEligibleSortedCards(
  * never dumps multiple unvetted cards or burns extra shownCount before Sync runs).
  */
 export function selectDefaultFirstTurnSparks(state: NdeV5State): SparkItem[] {
+  const unreviewedSet = new Set(state.micro?.unreviewedUnlockedSparkIds || []);
   const normals = getEligibleSortedCards(state.macro.sparks || []).filter(
-    (s) => s.sourceType !== "trace"
+    (s) => s.sourceType !== "trace" && !unreviewedSet.has(s.id)
   );
   return normals.slice(0, 1);
 }

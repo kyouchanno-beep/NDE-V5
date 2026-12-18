@@ -27,6 +27,8 @@ export interface EvalUsageMetrics {
   totalTokens?: number;
   durationMs: number;
   cached?: boolean;
+  /** Actual model ID reported by the upstream API response (for verifying requested vs served model). */
+  actualModel?: string;
 }
 
 /**

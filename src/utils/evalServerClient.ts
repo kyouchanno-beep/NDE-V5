@@ -1,14 +1,25 @@
+export interface EvalQuotaStatus {
+  callsUsedLastMinute: number;
+  maxCallsPerMinute: number;
+  callsUsedLastHour: number;
+  maxCallsPerHour: number;
+}
+
 export interface EvalServerStatus {
   deepseekConfigured: boolean;
   geminiConfigured: boolean;
   defaultDeepseekModel: string;
   defaultGeminiModel: string;
+  accessTokenRequired?: boolean;
+  quota?: EvalQuotaStatus;
   reachable: boolean;
 }
 
 export interface LiveEvalRunResponse {
   ok: boolean;
   provider?: "deepseek" | "gemini";
+  requestedModel?: string;
+  actualModel?: string;
   model?: string;
   durationMs?: number;
   rawText?: string;
@@ -17,6 +28,7 @@ export interface LiveEvalRunResponse {
     completionTokens?: number;
     totalTokens?: number;
   };
+  quota?: EvalQuotaStatus;
   errorCode?: string;
   error?: string;
 }
@@ -39,6 +51,8 @@ export async function fetchEvalServerStatus(): Promise<EvalServerStatus> {
       geminiConfigured: Boolean(data.geminiConfigured),
       defaultDeepseekModel: data.defaultDeepseekModel || "deepseek-chat",
       defaultGeminiModel: data.defaultGeminiModel || "gemini-4-hydrogen",
+      accessTokenRequired: Boolean(data.accessTokenRequired),
+      quota: data.quota,
       reachable: true,
     };
   } catch {

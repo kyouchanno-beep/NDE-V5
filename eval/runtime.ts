@@ -343,11 +343,20 @@ function extractRawUsageFromBody(bodyText: string): {
   completionTokens?: number;
   reasoningTokens?: number;
   totalTokens?: number;
+  actualModel?: string;
 } {
   try {
     const obj = JSON.parse(bodyText) as Record<string, unknown>;
+    const rawModel =
+      typeof obj.model === "string" && obj.model.trim()
+        ? obj.model.trim()
+        : typeof obj.modelVersion === "string" && obj.modelVersion.trim()
+          ? obj.modelVersion.trim()
+          : undefined;
     const usage = (obj.usage || obj.usageMetadata) as Record<string, unknown> | undefined;
-    if (!usage || typeof usage !== "object") return {};
+    if (!usage || typeof usage !== "object") {
+      return rawModel ? { actualModel: rawModel } : {};
+    }
     const promptTokens = Number(
       usage.prompt_tokens ?? usage.input_tokens ?? usage.promptTokenCount ?? NaN
     );
@@ -367,6 +376,7 @@ function extractRawUsageFromBody(bodyText: string): {
       ...(Number.isFinite(completionTokens) ? { completionTokens } : {}),
       ...(Number.isFinite(reasoningTokens) ? { reasoningTokens } : {}),
       ...(Number.isFinite(totalTokens) ? { totalTokens } : {}),
+      ...(rawModel ? { actualModel: rawModel } : {}),
     };
   } catch {
     return {};
@@ -500,6 +510,7 @@ export async function runCachedEvalLlmCall(params: {
       totalTokens: capturedRawUsage.totalTokens,
       durationMs: callRes.durationMs,
       cached: false,
+      ...(capturedRawUsage.actualModel ? { actualModel: capturedRawUsage.actualModel } : {}),
     },
     error: callRes.error,
   };
