@@ -8,7 +8,7 @@ import {
 } from "./state";
 import { isSparkPrerequisiteMet } from "./funnel";
 import { getActiveDirectedBeat } from "./directed";
-import { formatA02D0Boundaries } from "./a02";
+import { formatA02D0Boundaries, WHITE_BEAR_SPOILER_RE } from "./a02";
 import type {
   BridgePayload,
   D0PressureLevel,
@@ -187,24 +187,21 @@ export function resolveEffectiveD0Pressure(
   return "subtle";
 }
 
-const NEGATIVE_SPOILER_BAN_RE =
-  /(?:严禁|不可|不要|切忌|切勿|禁止|绝不|不得|不能|尚未到|勿在台前).{0,14}(?:点破|剧透|揭穿|揭露|揭开|透露|说出|暴露|挑明|拆穿|道出|戳破|知晓)/;
-
 /**
  * Strips negative "do not reveal [secret]" White-Bear spoiler clauses or parentheticals
  * from live onstage strings (`onstageDirection`, `onstage_spark`, `characterStance`, trace motif, `nonSpoilerGuard`).
  */
 export function stripNegativeSpoilerBans(raw: string | undefined | null): string {
   const src = String(raw || "").trim();
-  if (!src || !NEGATIVE_SPOILER_BAN_RE.test(src)) return src;
+  if (!src || !WHITE_BEAR_SPOILER_RE.test(src)) return src;
   let cleaned = src.replace(/[（(][^（）()]*[）)]/g, (m) =>
-    NEGATIVE_SPOILER_BAN_RE.test(m) ? "" : m
+    WHITE_BEAR_SPOILER_RE.test(m) ? "" : m
   );
-  if (NEGATIVE_SPOILER_BAN_RE.test(cleaned)) {
+  if (WHITE_BEAR_SPOILER_RE.test(cleaned)) {
     const clauses = cleaned
       .split(/(?<=[。；;！!？?，,])\s*/)
       .map((c) => c.trim())
-      .filter((c) => c && !NEGATIVE_SPOILER_BAN_RE.test(c));
+      .filter((c) => c && !WHITE_BEAR_SPOILER_RE.test(c));
     cleaned = clauses.join("");
   }
   return cleaned.replace(/[，,；;、\s]+$/, "").trim();

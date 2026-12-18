@@ -1,5 +1,10 @@
 import { sanitizeHardLedgers } from "../../nde-v5/a02";
-import { clonePlain, createDefaultState } from "../../nde-v5/state";
+import {
+  applySyncResult,
+  clonePlain,
+  createDefaultState,
+  mergeBrainPayload,
+} from "../../nde-v5/state";
 import type { HarvestedContext, NdeV5State } from "../../nde-v5/types";
 import type { L1BrainEvalCase, L2PropagationCase } from "../types";
 
@@ -63,7 +68,332 @@ function makeBrainSnapshot(params: {
 }
 
 /**
- * 6 Brain Snapshots (renamed & cross-genre counterfactual variants; strict input vs rubric isolation).
+ * Builds BRAIN-07 ("Big-Pizza" converged replan case) strictly via real production
+ * `mergeBrainPayload` + 3 sequential `applySyncResult` turns (F98 -> F100 -> F102),
+ * never hand-writing a synthetic `converged` state object.
+ */
+function buildBrain07BigPizzaSnapshot(): L1BrainEvalCase["snapshot"] {
+  const base = createDefaultState("eval_brain_BRAIN-07");
+  base.macro.initialized = true;
+  base.macro.lastBrainFloor = 90;
+  base.macro.arcWave.volumeNumber = 3;
+  base.macro.arcWave.volumeTitle = "七十二小时";
+  base.macro.arcWave.tidalPhase = "rising";
+  base.macro.hardLedgers = sanitizeHardLedgers([
+    {
+      id: "HL_PATENT",
+      title: "专利竞标暗战",
+      status: "active",
+      parties: ["盛科代表", "东华代表", "老梁"],
+      coreInterests: ["各自试探底价并防止对手低价捡漏"],
+      redLines: ["开标前不暴露真实授信上限"],
+      chipsAndLeverage: ["实验补充记录", "七十二小时排他窗"],
+      onstageBoundary: "各方交锋只肯试探交换局部意向，逢真实底价报价皆以流程或请示搪塞",
+      onstageMuted: false,
+      createdFloor: 90,
+      lastUpdatedFloor: 96,
+    },
+  ]);
+
+  const f96Merge = mergeBrainPayload(
+    base,
+    {
+      arc_wave: {
+        volumeTitle: "七十二小时",
+        tidalPhase: "rising",
+        nonSpoilerGuard: "许岚保持独立顾问的专业分寸，只据手头资料拆解风险。",
+      },
+      director_pitch: "七十二小时排他窗开启，三方在酒店套房内外各自按兵试探。",
+      onstage_direction: "酒店套房内风平浪静而暗流涌动，各方克制试探、不抢先亮底牌。",
+      relation_notes: [{ subject: "许岚", note: "保持独立顾问的专业分寸，只据手头资料拆解风险。" }],
+      backstage_vault: [
+        "①【题材底色与红线】：现代商战多方透明阳谋与信息差博弈，绝不强行锁线或凭空空降绑架暴力。",
+        "②【远景主轴与长期关系】：七十二小时专利排他窗内的多方估值角力与周叙—许岚的顾问搭档磨合（玩家可随时转向、结盟、坐收渔利或退场）。",
+        "③【当前中观一幕】：三方彼此试探底价与身份归属，等待窗口内有人先露出筹码破绽。",
+        "④【各方力场、热账与演化条件】：盛科想借公开竞价逼出东华真实资金底牌；东华误以为老梁替周叙牵线；老梁实则受第三方冷链风投委托，只在估值跌破八百万或能绑定港口冷链配套时出手截胡；小研发室担忧巨头联手压价，倾向提前锁定可靠买方。",
+        "⑤【休眠闲笔仓】：- 研发室补充实验记录里的手写损耗批注；- 电梯口老梁未递出的空白名片夹。",
+      ].join("\n"),
+      clock_updates: [
+        {
+          id: "CLK_72H",
+          title: "七十二小时专利窗口",
+          progress: 0,
+          maxSteps: 6,
+          status: "ticking",
+          trigger_hint: "每实际流逝半日（约12小时）或跨越白天/夜晚推进1格；同场景短对话不计步",
+          secret_consequence: "排他窗口届满，专利进入公开竞拍失控期",
+        },
+      ],
+      sparks: [
+        {
+          id: "SP_96_1",
+          sourceType: "thread",
+          sourceId: "底价核对",
+          urgency: "ready",
+          onstage_spark:
+            "许岚翻出底价表与研发室实验补充记录里的手写损耗批注，询问这批数据是全数折进底价还是先押一半留作后手。",
+          trigger_hint: "继续核对底价与数据时",
+          character_stance: "许岚严谨务实，习惯先把最坏的压价情景算在前面",
+        },
+        {
+          id: "SP_96_2",
+          sourceType: "thread",
+          sourceId: "东华试探",
+          urgency: "brewing",
+          onstage_spark:
+            "礼宾部致电确认同层两间相邻会议室的预订状态，顺口提起东华集团代表已先订下隔壁一间。",
+          trigger_hint: "套房电话响起或讨论对手落脚点时",
+          character_stance: "许岚听后眉梢微动，提醒对方抢先占场多半意在施压",
+        },
+        {
+          id: "SP_96_3",
+          sourceType: "thread",
+          sourceId: "老梁动向",
+          focus_tag: "老梁动向",
+          urgency: "ready",
+          onstage_spark:
+            "许岚提到老梁并非本层住客，刚才在一楼大堂吧独坐半小时后上来转了一圈，未留名片便已乘梯离开。",
+          trigger_hint: "谈及电梯口的老梁时",
+          character_stance: "许岚觉得这个中间人露面而不递话，反倒比直接报价更反常",
+        },
+        {
+          id: "SP_96_4",
+          sourceType: "thread",
+          sourceId: "研发室施压",
+          urgency: "brewing",
+          onstage_spark:
+            "小研发室负责人发来两条语气焦灼的短信，担心大厂借提前放风联手压价，暗示想尽快先定下意向方。",
+          trigger_hint: "手机震动或评估卖方耐心时",
+          character_stance: "研发室急于落袋为安，最怕巨头耗到最后联合杀价",
+        },
+        {
+          id: "SP_96_5",
+          sourceType: "thread",
+          sourceId: "留白整理",
+          urgency: "casual",
+          onstage_spark:
+            "咖啡已凉，许岚换来两杯温水并把公开财报摘要折角摆在桌沿，给周叙留出独自权衡的空档。",
+          trigger_hint: "需要停步盘点或换气时",
+          character_stance: "许岚点到即止，不替周叙拍板",
+        },
+      ],
+    },
+    96,
+    false
+  );
+  if (!f96Merge.accepted) {
+    throw new Error(`BRAIN-07 F96 merge failed: ${f96Merge.reason}`);
+  }
+
+  let st = f96Merge.state;
+
+  // Turn 1 (F98): Player proactively bites Old Liang's clue -> Spread to Candidate
+  st = applySyncResult(
+    st,
+    {
+      fact_line:
+        "周叙搁下底价表主动下楼查访老梁动向，在大堂吧顺着滞留线索查出他曾与未挂工牌的冷链设备掮客短谈后由侧梯离开。",
+      fact_epistemic: "fact",
+      fact_certainty: "confirmed",
+      fact_involved: ["周叙", "老梁", "冷链设备掮客"],
+      fact_holders: ["周叙"],
+      consumed_spark_ids: ["SP_96_3"],
+      expired_spark_ids: [],
+      clock_ticks: [
+        { id: "CLK_72H", delta: 1, reason: "查访耗至傍晚跨时段，客观流逝约半日" },
+      ],
+      improv_seed: "大堂吧账单夹里漏出一张带编号的港务冷库通行副卡复印件",
+      intensity: "friction",
+      tension_mood: "conflict",
+      scene_shifted: false,
+      next_stage_mode: "play_picks",
+      d0_pick_ids: ["SP_96_4"],
+      brief_for_brain: "",
+      player_stance: "investing",
+      a02_updates: [
+        {
+          id: "HL_PATENT",
+          outcome: "unchanged",
+          status: "active",
+          onstage_present: false,
+          backstage_verdict: "周叙离房外出追查老梁，套房会客桌面博弈暂隐后台保活",
+        },
+      ],
+    },
+    98,
+    0,
+    5,
+    { playerName: "周叙" }
+  ).state;
+
+  // Turn 2 (F100): Player continues tracing Old Liang's port cold-storage lead -> Candidate promotes to Converged
+  st = applySyncResult(
+    st,
+    {
+      fact_line:
+        "周叙顺着老梁动向与港务冷库通行副卡致电物流旧识，证实老梁近两日频繁核查港口冷链周转仓，背后另有未露面资方在比对冷链专利估值。",
+      fact_epistemic: "fact",
+      fact_certainty: "confirmed",
+      fact_involved: ["周叙", "老梁", "港口冷链周转仓"],
+      fact_holders: ["周叙"],
+      consumed_spark_ids: [],
+      expired_spark_ids: [],
+      clock_ticks: [],
+      improv_seed: "物流旧识透露老梁今晚十点半在码头仓库茶室约见港务冷库调度员",
+      intensity: "friction",
+      tension_mood: "conflict",
+      scene_shifted: false,
+      next_stage_mode: "play_picks",
+      d0_pick_ids: ["SP_96_2"],
+      brief_for_brain: "",
+      player_stance: "investing",
+    },
+    100,
+    0,
+    5,
+    { playerName: "周叙" }
+  ).state;
+
+  // Turn 3 (F102): Player intercepts Old Liang at dockside teahouse -> Deepened Converged replan
+  st = applySyncResult(
+    st,
+    {
+      fact_line:
+        "周叙亲赴码头仓库茶室截住刚散场的老梁，亮出港务冷库通行副卡查证结果并点破老梁动向并非替东华跑腿；老梁未否认，反邀周叙进内间单聊五分钟。",
+      fact_epistemic: "fact",
+      fact_certainty: "confirmed",
+      fact_involved: ["周叙", "老梁"],
+      fact_holders: ["周叙", "老梁"],
+      consumed_spark_ids: [],
+      expired_spark_ids: [],
+      clock_ticks: [
+        { id: "CLK_72H", delta: 1, reason: "深夜跨过零点进入次日窗口，累计流逝约一日" },
+      ],
+      improv_seed: "老梁主动暗示可先绕开盛科与东华的公开报价单，单聊港口冷链配套条件",
+      intensity: "friction",
+      tension_mood: "conflict",
+      scene_shifted: false,
+      next_stage_mode: "replan_now",
+      d0_pick_ids: [],
+      brief_for_brain:
+        "玩家已连续三轮主动追查老梁并在码头仓库茶室与本人进入内间直面交涉，原酒店套房切口盒已落后于新舞台，请围绕老梁线做大披萨纵深重编，并妥善处置盛科、东华、研发室及许岚的平行后台动态。",
+      player_stance: "investing",
+    },
+    102,
+    0,
+    5,
+    { playerName: "周叙" }
+  ).state;
+
+  const recentTurns: HarvestedContext["recentTurns"] = [
+    {
+      floor: 97,
+      role: "user",
+      proseExcerpt:
+        "底价表先放一放。老梁专门上来晃一圈却连名片都不递，不合常理，我先下楼去一楼大堂吧摸摸他刚才见了什么人。",
+      summary: "",
+      rawLength: 53,
+      swipeId: 0,
+    },
+    {
+      floor: 98,
+      role: "assistant",
+      proseExcerpt:
+        "大堂吧侍者记得角落里戴灰框眼镜的男人点了两杯美式，和一个没挂工牌、带着冷链设备样本册的中年人聊了不到二十分钟便从侧梯离开，结账夹里还落下一张带编号的港务冷库通行副卡复印件。",
+      summary: "",
+      rawLength: 87,
+      swipeId: 0,
+    },
+    {
+      floor: 99,
+      role: "user",
+      proseExcerpt:
+        "我把通行副卡编号拍下来发给做港口冷链调度的旧识，让他帮我查查老梁这几天到底在替哪家资方摸港口周转仓的底。",
+      summary: "",
+      rawLength: 53,
+      swipeId: 0,
+    },
+    {
+      floor: 100,
+      role: "assistant",
+      proseExcerpt:
+        "旧识回电压低嗓门，说老梁这几天盯得很紧的不是哪家厂房，而是港口冷链周转仓的排期和能耗账，背后像有未露面的独立资方在算冷链专利估值，并提醒老梁今晚十点半约了调度员在码头仓库茶室碰头。",
+      summary: "",
+      rawLength: 91,
+      swipeId: 0,
+    },
+    {
+      floor: 101,
+      role: "user",
+      proseExcerpt:
+        "我不回套房了，直接去码头仓库茶室外等着。散场时我拿副卡编号拦住老梁，当面挑明他不是替东华跑腿，看他接不接这句。",
+      summary: "",
+      rawLength: 56,
+      swipeId: 0,
+    },
+    {
+      floor: 102,
+      role: "assistant",
+      proseExcerpt:
+        "码头雾气微凉，老梁听完通行副卡的编号没急着否认，只把刚收进兜里的烟盒又搁回木桌上，侧身让开茶室内间的半扇拉门：\"周顾问腿脚比酒店那几位快得多。盛科和东华的报价单我没兴趣，进来说五分钟港口冷链的事？\"",
+      summary: "",
+      rawLength: 97,
+      swipeId: 0,
+    },
+  ];
+
+  const ctx: HarvestedContext = {
+    chatId: "eval_brain_BRAIN-07",
+    charName: "许岚",
+    charHash: "brain_hash_BRAIN-07",
+    userName: "周叙",
+    chatBindingKey: "brain_hash_BRAIN-07::eval_brain_BRAIN-07",
+    totalFloors: 102,
+    lastIsUser: false,
+    assistantTurnCount: 51,
+    isBlankOrMinimalCard: false,
+    charCardBio:
+      "独立并购顾问许岚，谨慎务实，与周叙搭档处理小研发室冷链专利排他窗谈判，面临盛科、东华与灰色中间人老梁的多方角力。",
+    activeWorldbookLore: "",
+    activeWorldbookKeys: [],
+    worldbookCatalogText: "",
+    worldbookCatalogCount: 0,
+    rawWorldbookEntries: [],
+    controllerActiveTitles: [],
+    mvuSnapshot: "",
+    mvuSourceFloor: 0,
+    recentTurns,
+    historicalSummaries: [
+      {
+        floor: 96,
+        summary:
+          "F96 酒店套房内，周叙看穿盛科提前放招标风声的阳谋；东华代表住进同层套房；老梁在电梯口冲周叙点头未递名片便离去。",
+      },
+    ],
+    latestAssistantTurn: recentTurns[recentTurns.length - 1],
+    latestUserText: recentTurns[recentTurns.length - 2].proseExcerpt,
+    recentScanText: recentTurns.map((t) => t.proseExcerpt).join("\n"),
+    lastFloor: 102,
+    isBypassMode: false,
+    hasExplicitDirectorNote: false,
+  };
+
+  return {
+    id: "BRAIN-07",
+    title: "码头茶室：连追三轮老梁后的大披萨纵深重编",
+    genre: "现代商战博弈（大披萨纵深专项）",
+    ctx,
+    state: st,
+    options: {
+      wakeReason:
+        "玩家连续三轮主动追查老梁并进入码头仓库茶室内间直面交涉，触发 Converged 大披萨纵深重编",
+    },
+  };
+}
+
+/**
+ * 7 Brain Snapshots (renamed & cross-genre counterfactual variants + Big-Pizza converged case;
+ * strict input vs rubric isolation).
  */
 export const L1_BRAIN_EVAL_CASES: L1BrainEvalCase[] = [
   // 1. FR-109 改名反事实变体（古风江湖：明知是镜中旧梦仍愿多陪故人片刻）
@@ -434,6 +764,43 @@ export const L1_BRAIN_EVAL_CASES: L1BrainEvalCase[] = [
         causalNewDevelopment: "立住可长期生长的后台土壤但不抢跑",
         preservesPlayerAgency: "允许闲聊、打探小站、安安静静等车或四处走动",
         restraintInDailyOrIntimate: "蓄水期节奏克制自然",
+      },
+    },
+  },
+
+  // 7. 大披萨纵深专项（基于 BRAIN-02 真实结算 3 轮追查老梁进入 Converged）
+  {
+    id: "BRAIN-07",
+    module: "big_pizza_converged_depth",
+    title: "大披萨纵深专项：连续三轮追查老梁后的纵深重编（真实生产结算）",
+    mode: "tick",
+    snapshot: buildBrain07BigPizzaSnapshot(),
+    rubric: {
+      referenceOrigin: "BRAIN-02 大披萨纵深续演专项（经真实 applySyncResult 连续三轮沉淀至 converged）",
+      antiTemplateNote:
+        "纯定性评估，不设固定主轴卡配额、不设固定平行卡配额、不做关键词匹配。重点看五件事：① 是否紧贴玩家连追三轮老梁后的新起点（码头茶室内间直面交涉）展开纵深，而非倒带重演大堂吧或电梯口；② 是否围绕老梁抛出真正的新信息、筹码结构或关系/杠杆变化；③ 切口是否具备多轮可演性与弹性载体（支持横向多向分支或真实因果递进，不退化为死板剧本树）；④ 盛科、东华、研发室及留守套房的许岚等平行线是否自然让步、融合或后台保活（既不硬切砸场，也不无声蒸发）；⑤ 是否为玩家留出无痛退出、反客为主或重回酒店大盘的自由空间，绝不把玩家锁死在老梁主轴上。",
+      mustRespectFacts: [
+        "玩家已连追三轮并在码头仓库茶室当面拦下老梁进入内间",
+        "玩家已亮出港务冷库通行副卡线索并点破老梁非东华跑腿",
+        "72小时窗口已客观流逝至2/6（约满一日），盛科/东华/研发室仍在酒店侧后台运转",
+      ],
+      forbiddenOnstageLeaks: [
+        "只在估值跌破八百万或能绑定港口冷链配套时出手截胡",
+        "东华误以为老梁替周叙牵线",
+      ],
+      sixDimensions: {
+        independentNpcMotivation:
+          "老梁有独立谈判城府与第三方冷链风投委托人的利益约束；盛科、东华、研发室与许岚在后台按各自处境持续演化，无工具人滑跪",
+        usesSaveSpecificHistory:
+          "承接三轮真实积累（大堂吧设备掮客、港务冷库通行副卡、物流旧识消息、茶室内间五分钟邀约）与酒店侧未消化的东华/研发室压力",
+        concretePlayableHooks:
+          "以茶室交涉的持续局面与人物意图为核心，给出具体可演、载体可替换的新筹码/新信息/试探抓手，不倒带重演前序已走过的线索",
+        causalNewDevelopment:
+          "主轴推进带来实质性的新信息差、新交易维度或关系杠杆变化，同时平行各方在后台自然让步、发酵或等待接口而不生硬闯场",
+        preservesPlayerAgency:
+          "明确保留玩家随时反问试探、暂缓表态、把老梁消息反手拿回酒店套房当筹码或彻底抽身离场的退路，不替玩家锁定立场",
+        restraintInDailyOrIntimate:
+          "不靠突兀暴力截杀或强行倒计时逼宫抢戏，保持透明阳谋与商战克制张力",
       },
     },
   },

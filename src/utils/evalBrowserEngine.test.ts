@@ -55,7 +55,7 @@ describe("evalBrowserEngine — browser-pure eval workbench logic", () => {
     assert.ok(loadE.systemChars > loadA.systemChars + 1000);
 
     const brainCases = buildBrowserBrainCases(false);
-    assert.equal(brainCases.length, 6);
+    assert.equal(brainCases.length, 7);
     const first = brainCases[0];
     assert.ok(first.variants.B_compact_decisions.deltaFromA < 0);
     assert.ok(first.variants.C_direct_contract.deltaFromA < first.variants.B_compact_decisions.deltaFromA);

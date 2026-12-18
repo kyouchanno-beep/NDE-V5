@@ -29,8 +29,8 @@ const VALID_A02_OUTCOMES = new Set<A02VerdictOutcome>([
   "npc_pivot",
 ]);
 
-const WHITE_BEAR_SPOILER_RE =
-  /(?:严禁|不可|不要|切忌|切勿|禁止|绝不|不得|不能|尚未到|勿在台前).{0,14}(?:点破|剧透|揭穿|揭露|揭开|透露|说出|暴露|挑明|拆穿|道出|戳破|知晓)/;
+export const WHITE_BEAR_SPOILER_RE =
+  /(?:严禁|不可|不要|切忌|切勿|禁止|绝不|不得|不能|尚未到|勿在台前).{0,14}(?:点破|剧透|揭穿|揭露|揭开|透露|泄露|泄密|走漏|透风|吐露|抖出|说出|暴露|挑明|拆穿|道出|戳破|知晓)/;
 const BACKSTAGE_TAG_LEAK_RE = /(?:幕后真相|后台底牌|隐藏阴谋|真正目的是|实则暗中|secret_truth|backstage)/i;
 
 function sanitizeList(raw: unknown, maxItems = 5, maxLen = 90): string[] {

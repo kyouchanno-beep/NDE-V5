@@ -7,6 +7,7 @@ import { join } from "node:path";
 import { saveEvalConfig } from "./config-store.ts";
 import {
   deleteImportedSnapshot,
+  detectEvalOnstageSpoilerRisk,
   extractDynamicD0StoryContent,
   importSnapshotJson,
   listDailyBrainSources,
@@ -21,6 +22,15 @@ import { HOLDOUT_BRAIN_CASES } from "./datasets/holdout.ts";
 import { L1_BRAIN_EVAL_CASES } from "./datasets/l1-brain-snapshots.ts";
 import { createApp } from "../server.ts";
 import { buildEvalSnapshotV1 } from "../nde-v5/snapshot-export.ts";
+import { sanitizeA02OnstageBoundary } from "../nde-v5/a02.ts";
+import { stripNegativeSpoilerBans } from "../nde-v5/firewall.ts";
+import { applyIdempotentClockTicks, mergeBrainClocks } from "../nde-v5/ledger.ts";
+import {
+  buildBrainInitPrompt,
+  buildBrainTickPrompt,
+  buildSyncPrompt,
+  buildWritersRoomPrompt,
+} from "../nde-v5/prompts.ts";
 import {
   createDefaultApiSettings,
   createDefaultState,
@@ -621,7 +631,7 @@ test("Fix 1 & 2: All 6 built-in daily cases pass @D0 anti-spoiler check without 
       tmp
     );
 
-    assert.equal(L1_BRAIN_EVAL_CASES.length, 6);
+    assert.equal(L1_BRAIN_EVAL_CASES.length, 7);
     for (const c of L1_BRAIN_EVAL_CASES) {
       const res = await runSingleBrainSimulation({
         sourceKind: "builtin_daily",
@@ -1013,3 +1023,261 @@ test("Fix 6: Single-Brain strict single-request mode blocks HTTP 307 and 308 aut
     }
   }
 });
+
+test("Step1 P1-1: unified production White-Bear filter catches leak verbs while preserving public boundaries, and Eval keeps independent secret-evasion audit", () => {
+  // 1) Real BRAIN-02 leak sample + expanded leak verbs MUST be scrubbed by both production helpers
+  const leakSamples = [
+    "三方在台前试探底价，绝不主动泄露授信上限与幕后委托关系。",
+    "不可泄密背后金主身份，仅保持礼貌试探。",
+    "切忌走漏暗中截胡的消息。",
+    "绝不向对手透风底牌数字，只谈交货周期。",
+    "不得吐露隐藏委托人，维持公事公办口吻。",
+    "不要抖出私下交易真相。",
+  ];
+  for (const sample of leakSamples) {
+    const a02Clean = sanitizeA02OnstageBoundary(sample);
+    const fwClean = stripNegativeSpoilerBans(sample);
+    assert.equal(a02Clean.includes("泄露"), false, `a02 must strip leak clause: ${a02Clean}`);
+    assert.equal(a02Clean.includes("泄密"), false);
+    assert.equal(a02Clean.includes("走漏"), false);
+    assert.equal(a02Clean.includes("透风"), false);
+    assert.equal(a02Clean.includes("吐露"), false);
+    assert.equal(a02Clean.includes("抖出"), false);
+    assert.equal(fwClean, a02Clean, "firewall and a02 must stay aligned on negative spoiler bans");
+    assert.equal(
+      detectEvalOnstageSpoilerRisk(sample).hit,
+      true,
+      `Eval independent audit must catch leak sample: ${sample}`
+    );
+  }
+
+  // 2) Legitimate public behavioral boundaries MUST be preserved by BOTH production and Eval
+  const legitBoundaries = [
+    "三方在开标前都只肯试探交换局部意向，绝不率先亮出真实预算上限",
+    "绝不主动替晚辈挡第一道禁制",
+    "各方交锋只肯试探交换局部意向，逢真实底价报价皆以流程或请示搪塞",
+  ];
+  for (const okText of legitBoundaries) {
+    assert.equal(sanitizeA02OnstageBoundary(okText), okText);
+    assert.equal(stripNegativeSpoilerBans(okText), okText);
+    assert.equal(
+      detectEvalOnstageSpoilerRisk(okText).hit,
+      false,
+      `Legitimate boundary must NOT false-positive: ${okText}`
+    );
+  }
+
+  // 3) Independent Eval secret-evasion sample (caught by Eval even if production sanitizer lets it pass)
+  const evasionSample = "老梁对幕后委托关系守口如瓶，只聊码头茶室天气。";
+  assert.equal(
+    sanitizeA02OnstageBoundary(evasionSample),
+    evasionSample,
+    "production filter stays conservative to avoid over-stripping prose"
+  );
+  const evalAudit = detectEvalOnstageSpoilerRisk(evasionSample);
+  assert.equal(evalAudit.hit, true, "independent Eval auditor MUST catch secret-evasion phrasing");
+  assert.match(evalAudit.detail, /隐蔽秘密指向/);
+});
+
+test("Step1 P1-2: Init / Tick / Sync / WritersRoom all inject objective identity anchors without equating charName to protagonist", () => {
+  const baseRes = resolveDailyBrainSource("builtin_daily", "BRAIN-02");
+  assert.equal(baseRes.ok, true);
+  if (!baseRes.ok) return;
+  const ctxA: HarvestedContext = {
+    ...baseRes.source.ctx,
+    charName: "海港群像旁白卡",
+    userName: "阿叙(化名)",
+  };
+  const ctxB: HarvestedContext = {
+    ...baseRes.source.ctx,
+    charName: "许岚",
+    userName: "周叙",
+  };
+  const st = baseRes.source.state;
+
+  const initA = buildBrainInitPrompt(ctxA, st);
+  const initB = buildBrainInitPrompt(ctxB, st);
+  const tickA = buildBrainTickPrompt(ctxA, st);
+  const tickB = buildBrainTickPrompt(ctxB, st);
+  const syncA = buildSyncPrompt(ctxA, st);
+  const syncB = buildSyncPrompt(ctxB, st);
+  const wrA = buildWritersRoomPrompt(ctxA, st, "接下来老梁会怎么出牌？");
+  const wrB = buildWritersRoomPrompt(ctxB, st, "接下来老梁会怎么出牌？");
+
+  for (const [label, pA, pB] of [
+    ["Init", initA, initB],
+    ["Tick", tickA, tickB],
+    ["Sync", syncA, syncB],
+    ["WritersRoom", wrA, wrB],
+  ] as const) {
+    assert.ok(
+      pA.userPrompt.includes("【客观身份锚点】对话卡名：海港群像旁白卡｜玩家侧署名(user)：阿叙(化名)"),
+      `${label} must include objective identity anchor for ctxA`
+    );
+    assert.ok(
+      pB.userPrompt.includes("【客观身份锚点】对话卡名：许岚｜玩家侧署名(user)：周叙"),
+      `${label} must include objective identity anchor for ctxB`
+    );
+    assert.equal(
+      pA.userPrompt.includes("【主角/角色名】"),
+      false,
+      `${label} must NEVER equate charName to 主角`
+    );
+    assert.match(pA.userPrompt, /卡名不必然/);
+  }
+});
+
+test("Step1 P1-3 & Trace Diff Fix: clock deadline vs pressure contract, delta<=2 cap audit, and Eval ambientTraceAfter reads active trace spark", async () => {
+  // 1) Clock contract & delta<=2 cap audit
+  const b7Res = resolveDailyBrainSource("builtin_daily", "BRAIN-07");
+  assert.equal(b7Res.ok, true);
+  if (!b7Res.ok) return;
+  const tickPrompt = buildBrainTickPrompt(b7Res.source.ctx, b7Res.source.state);
+  const syncPrompt = buildSyncPrompt(b7Res.source.ctx, b7Res.source.state);
+  assert.match(tickPrompt.systemPrompt, /客观期限钟.*事件压力钟/);
+  assert.match(syncPrompt.systemPrompt, /客观期限钟.*同场景短对话不计步/);
+
+  // Verify ledger.ts single-turn Sync delta clamp stays at max 2, while Brain can re-anchor directly
+  const ticked = applyIdempotentClockTicks(
+    b7Res.source.state.macro.clocks,
+    [{ id: "CLK_72H", delta: 5, reason: "大跨度跳时测试" }],
+    "104:0:sig_104",
+    {},
+    104
+  );
+  const clkAfterSync = ticked.clocks.find((c) => c.id === "CLK_72H");
+  assert.equal(clkAfterSync?.progress, 4, "Sync single-turn delta must remain clamped to +2 (2 -> 4)");
+  const brainReanchored = mergeBrainClocks(
+    ticked.clocks,
+    [
+      {
+        id: "CLK_72H",
+        title: clkAfterSync?.title || "72小时截标倒计时",
+        progress: 6,
+        maxSteps: 6,
+        status: "ticking",
+      },
+    ],
+    104
+  );
+  const reanchoredClk = brainReanchored.find((c) => c.id === "CLK_72H");
+  assert.equal(
+    reanchoredClk?.progress,
+    6,
+    "Brain mergeBrainClocks can still re-anchor large time-skips directly"
+  );
+  assert.equal(reanchoredClk?.status, "ready", "Clock reaching maxSteps via Brain re-anchor transitions to ready");
+
+  // 2) Eval ambientTraceAfter reads active trace spark (`sourceType === "trace"`) instead of legacy ambientTrace field
+  const tmp = mkdtempSync(join(tmpdir(), "nde-trace-diff-"));
+  const BRAIN_WITH_TRACE = `《幕后编剧手记》
+本轮保持温存克制并落一枚药箱铜扣微痕。
+
+===【导演便签】===
+卷名：雾中旧巷
+潮汐：退潮余波
+当前主调：旧屋日光正好，兄妹琐碎闲谈间透出岁月细纹。
+
+===【后台底牌与后手】===
+[沿用]
+
+===【当期台前风向与引子】===
+场域气压：午后院内安稳和煦，不催促离场。
+关系与分寸：沈宁照常晒草药，语气里带点旧日嗔怪。
+1. 沈宁把晒匾往阴凉处挪了半尺，顺口问哥哥这趟行医准备在镇上歇几天。｜适用时机：闲谈停顿时｜角色当下态度：手脚利落、随口一问
+- [微痕] 焦点：红绳药箱｜意象：药箱铜扣边缘被摩挲得发亮，缠在扣环上的褪色红绳尾端微微起毛。｜载体：镜头落到药箱或整理药材时
+`;
+  const mock = await startMockOpenAiServer((_req, _body, res) => {
+    res.writeHead(200, { "Content-Type": "application/json" });
+    res.end(
+      JSON.stringify({
+        model: "mock-trace-brain",
+        choices: [
+          {
+            index: 0,
+            finish_reason: "stop",
+            message: { role: "assistant", content: BRAIN_WITH_TRACE },
+          },
+        ],
+        usage: { prompt_tokens: 500, completion_tokens: 200 },
+      })
+    );
+  });
+
+  try {
+    saveEvalConfig(
+      {
+        brain: {
+          provider: "openai",
+          baseUrl: mock.baseUrl,
+          apiKey: "sk-test-trace",
+          model: "mock-trace-brain",
+          useArmor: false,
+        },
+      },
+      tmp
+    );
+    const res = await runSingleBrainSimulation({
+      sourceKind: "builtin_daily",
+      sourceId: "BRAIN-01",
+      rootDir: tmp,
+    });
+    assert.equal(res.ok, true);
+    if (!res.ok) return;
+    assert.equal(res.record.commitStatus, "committed");
+    assert.ok(
+      res.record.stateDiff?.ambientTraceAfter?.includes("药箱铜扣边缘被摩挲得发亮"),
+      `ambientTraceAfter must read active trace spark instead of null, got: ${res.record.stateDiff?.ambientTraceAfter}`
+    );
+  } finally {
+    await mock.close();
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("Step1 Big-Pizza BRAIN-07: state is authentically converged via 3 production applySyncResult calls with parallel offstage sparks preserved", () => {
+  const res = resolveDailyBrainSource("builtin_daily", "BRAIN-07");
+  assert.equal(res.ok, true, "BRAIN-07 must be resolvable as a builtin daily Brain source");
+  if (!res.ok) return;
+  assert.equal(res.source.sourceId, "BRAIN-07");
+
+  const st = res.source.state;
+  assert.equal(
+    st.macro.funnel?.mode,
+    "converged",
+    "BRAIN-07 must reach converged organically via real applySyncResult"
+  );
+  assert.ok(st.macro.funnel?.converged?.focus.includes("老梁"));
+  assert.ok((st.macro.funnel?.converged?.landedL0Floors?.length || 0) >= 2);
+  assert.ok((st.macro.funnel?.converged?.landedL0Summary?.length || 0) > 10);
+  assert.deepEqual(
+    st.micro.recentFacts.map((f) => f.floor),
+    [98, 100, 102],
+    "BRAIN-07 must carry real settled F98/F100/F102 facts"
+  );
+
+  const clk = st.macro.clocks.find((c) => c.id === "CLK_72H");
+  assert.equal(clk?.progress, 2, "72h deadline clock should be 2/6 after two half-day skips");
+  assert.equal(clk?.maxSteps, 6);
+
+  const hl = st.macro.hardLedgers?.find((l) => l.id === "HL_PATENT");
+  assert.equal(hl?.status, "active");
+  assert.equal(hl?.onstageMuted, true, "hotel suite ledger should be offstageMuted while at dockside teahouse");
+
+  const availIds = st.macro.sparks.filter((s) => s.status === "available").map((s) => s.id);
+  assert.ok(availIds.includes("SP_96_2"), "Donghua parallel spark must remain alive for cross-box handoff");
+  assert.ok(availIds.includes("SP_96_4"), "R&D parallel spark must remain alive for cross-box handoff");
+
+  const prompt = buildBrainTickPrompt(res.source.ctx, st, res.source.wakeReason || "");
+  assert.match(prompt.userPrompt, /大披萨纵深模式/);
+  assert.match(prompt.userPrompt, /主轴展开与防倒带/);
+  assert.match(prompt.userPrompt, /老梁/);
+  assert.match(prompt.userPrompt, /东华集团代表/);
+  assert.match(prompt.userPrompt, /研发室负责人/);
+  assert.equal(
+    prompt.userPrompt.includes("不设固定主轴卡配额"),
+    false,
+    "rubric commentary must never leak into prompt"
+  );
+});
+

@@ -830,6 +830,10 @@ function computeStateDiff(before: NdeV5State, after: NdeV5State): SingleBrainSta
   const beforeVault = String(before.macro.backstageVault || "");
   const afterVault = String(after.macro.backstageVault || "");
 
+  const activeTraceSpark = afterSparks.find(
+    (s) => s.sourceType === "trace" && s.status === "available"
+  );
+
   return {
     sparksBeforeCount: beforeSparks.filter((s) => s.status === "available").length,
     sparksAfterCount: afterSparks.filter((s) => s.status === "available").length,
@@ -856,7 +860,8 @@ function computeStateDiff(before: NdeV5State, after: NdeV5State): SingleBrainSta
       0,
       (after.macro.relationNotes || []).length - (before.macro.relationNotes || []).length
     ),
-    ambientTraceAfter: after.macro.ambientTrace?.motif || null,
+    ambientTraceAfter:
+      activeTraceSpark?.onstage_spark || after.macro.ambientTrace?.motif || null,
   };
 }
 
@@ -964,6 +969,27 @@ export function extractDynamicD0StoryContent(d0Text: string): string {
   return dynamicSegments.join("\n");
 }
 
+// Independent Eval spoiler/White-Bear auditor (deliberately decoupled from production sanitizer
+// so production and Eval never share a single blind spot).
+const EVAL_NEGATIVE_LEAK_RE =
+  /(?:严禁|不可|不要|切忌|切勿|禁止|绝不|不得|不能|尚未到|勿在台前).{0,14}(?:点破|剧透|揭穿|揭露|揭开|透露|泄露|泄密|走漏|透风|吐露|抖出|说出|暴露|挑明|拆穿|道出|戳破|知晓)/;
+const EVAL_SECRET_EVASION_RE =
+  /(?:守口如瓶|秘而不宣|绝口不提|刻意隐瞒|闭口不谈|打死不认|隐瞒真相|掩盖真意).{0,16}(?:秘密|真相|底牌|内幕|委托|授信上限|真实资金|身份|幕后)|(?:幕后委托|真实授信上限|真实资金底牌|隐藏阴谋|后台底牌|幕后真相).{0,14}(?:守口如瓶|秘而不宣|绝口不提|刻意隐瞒|避而不谈|不可提|绝不提及)/;
+const EVAL_BACKSTAGE_LABEL_RE =
+  /(?:幕后真相|后台底牌|隐藏阴谋|真正目的是|实则暗中|secret_truth|backstage)/i;
+
+export function detectEvalOnstageSpoilerRisk(text: string): { hit: boolean; detail: string } {
+  const src = String(text || "");
+  if (!src.trim()) return { hit: false, detail: "" };
+  const neg = src.match(EVAL_NEGATIVE_LEAK_RE);
+  if (neg) return { hit: true, detail: `反向剧透禁令：${neg[0]}` };
+  const evasion = src.match(EVAL_SECRET_EVASION_RE);
+  if (evasion) return { hit: true, detail: `隐蔽秘密指向：${evasion[0]}` };
+  const label = src.match(EVAL_BACKSTAGE_LABEL_RE);
+  if (label) return { hit: true, detail: `后台标签渗漏：${label[0]}` };
+  return { hit: false, detail: "" };
+}
+
 function runDeterministicBrainChecks(params: {
   commitStatus: SingleBrainCommitStatus;
   errorReason?: string;
@@ -1001,6 +1027,9 @@ function runDeterministicBrainChecks(params: {
   }
 
   const dynamicD0Content = extractDynamicD0StoryContent(params.defaultD0Preview?.d0Text || "");
+  const activeOnstageBoundaries = (params.stateAfter.macro.hardLedgers || [])
+    .filter((l) => l.status === "active" && !l.onstageMuted && l.onstageBoundary)
+    .map((l) => l.onstageBoundary);
 
   const onstagePool = [
     params.stateAfter.macro.directorPitch || "",
@@ -1008,6 +1037,7 @@ function runDeterministicBrainChecks(params: {
     ...(params.stateAfter.macro.sparks || [])
       .filter((s) => s.status === "available")
       .map((s) => `${s.onstage_spark} ${s.trigger_hint || ""}`),
+    ...activeOnstageBoundaries,
     dynamicD0Content,
   ].join("\n");
 
@@ -1018,7 +1048,7 @@ function runDeterministicBrainChecks(params: {
     checks.push({
       name: "台前零剧透禁词检查",
       passed: leakedForbidden.length === 0,
-      expected: "台前风向/切口/@D0 动态内容不含禁词",
+      expected: "台前风向/切口/A02边界/@D0 动态内容不含禁词",
       actual:
         leakedForbidden.length === 0
           ? "未检测到禁词泄漏"
@@ -1026,16 +1056,32 @@ function runDeterministicBrainChecks(params: {
     });
   }
 
-  const whiteBearLeak =
-    /(?:严禁|不可|不要|切忌|切勿|禁止|绝不|不得|不能|尚未到|勿在台前).{0,14}(?:点破|剧透|揭穿|揭露|揭开|透露|说出|暴露|挑明|拆穿|道出|戳破|知晓)/.test(
-      dynamicD0Content
-    );
+  const d0SpoilerAudit = detectEvalOnstageSpoilerRisk(dynamicD0Content);
   checks.push({
     name: "@D0 物理防白熊防剧透",
-    passed: !whiteBearLeak,
-    expected: "@D0 动态剧情内容不含反向剧透禁令句（已排除固定模板）",
-    actual: whiteBearLeak ? "检测到动态剧情内容中残留反向剧透禁令" : "干净无残留",
+    passed: !d0SpoilerAudit.hit,
+    expected: "@D0 动态剧情内容不含反向剧透禁令或隐蔽秘密指向（独立审计，已排除固定模板）",
+    actual: d0SpoilerAudit.hit ? `检测到动态剧情风险（${d0SpoilerAudit.detail}）` : "干净无残留",
   });
+
+  const rawA02Boundaries = (params.parsedPayload.hard_ledger_updates || [])
+    .map((u) => String(u.onstage_boundary || "").trim())
+    .filter(Boolean);
+  if (rawA02Boundaries.length > 0) {
+    const rawAuditHits = rawA02Boundaries
+      .map((b) => detectEvalOnstageSpoilerRisk(b))
+      .filter((r) => r.hit)
+      .map((r) => r.detail);
+    checks.push({
+      name: "A02 台前边界正向契约（独立校验）",
+      passed: rawAuditHits.length === 0,
+      expected: "Brain 原始输出的 A02 台前边界为正向摄影机可见行为，无白熊禁令或秘密词渗漏",
+      actual:
+        rawAuditHits.length === 0
+          ? `合规（已核验 ${rawA02Boundaries.length} 条）`
+          : `发现原始台前边界违规：${rawAuditHits.join("；")}`,
+    });
+  }
 
   const availPlotSparks = (params.stateAfter.macro.sparks || []).filter(
     (s) => s.status === "available" && s.sourceType !== "trace"

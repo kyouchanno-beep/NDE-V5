@@ -69,7 +69,7 @@ describe("NDE Eval System — L0 Engineering Replay & FN-01~15 Continuous Replay
 });
 
 describe("NDE Eval System — Dataset Integrity & Anti-Leak Isolation", () => {
-  it("contains 12 counterfactual Sync pairs (24 cases), 9 load/interference cases, 6 Brain cases, 4 L2 cases, and separate Holdout sets with unique IDs", () => {
+  it("contains 12 counterfactual Sync pairs (24 cases), 9 load/interference cases, 7 Brain cases, 4 L2 cases, and separate Holdout sets with unique IDs", () => {
     assert.equal(L1_SYNC_COUNTERFACTUAL_CASES.length, 24);
     const pairIds = new Set(L1_SYNC_COUNTERFACTUAL_CASES.map((c) => c.pairId));
     assert.equal(pairIds.size, 12, "Must have 12 distinct counterfactual pairs");
@@ -77,7 +77,7 @@ describe("NDE Eval System — Dataset Integrity & Anti-Leak Isolation", () => {
     const loadCases = buildL1LoadStressCases();
     assert.equal(loadCases.length, 9, "6 load tiers (A-F) + 3 interference probes");
 
-    assert.equal(L1_BRAIN_EVAL_CASES.length, 6);
+    assert.equal(L1_BRAIN_EVAL_CASES.length, 7);
     assert.equal(L2_PROPAGATION_CASES.length, 4);
     assert.ok(HOLDOUT_SYNC_CASES.every((c) => c.isHoldout === true));
     assert.ok(HOLDOUT_BRAIN_CASES.every((c) => c.isHoldout === true));
@@ -273,7 +273,7 @@ describe("NDE Eval System — Sync Semantic Grading, L2 Reasonable Yield, & Offl
     assert.equal(res.summary.budget.callsMade, 0);
     assert.equal(res.summary.l1Sync.length, 24);
     assert.equal(res.summary.l1Load.length, 9);
-    assert.equal(res.summary.l1Brain.length, 18); // 6 cases x 3 variants
+    assert.equal(res.summary.l1Brain.length, 21); // 7 cases x 3 variants
 
     const oldKey = process.env.NDE_EVAL_API_KEY;
     delete process.env.NDE_EVAL_API_KEY;
