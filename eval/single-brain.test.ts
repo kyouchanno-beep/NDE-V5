@@ -1143,18 +1143,41 @@ test("Step1 P1-3 & Trace Diff Fix: clock deadline vs pressure contract, delta<=2
   assert.match(tickPrompt.systemPrompt, /客观期限钟.*事件压力钟/);
   assert.match(syncPrompt.systemPrompt, /客观期限钟.*同场景短对话不计步/);
 
-  // Verify ledger.ts single-turn Sync delta clamp stays at max 2, while Brain can re-anchor directly
+  // Verify Task B consolidated clock authority:
+  // (a) Evidence-free bare Sync tick stays guarded at +2 (1 -> 3),
+  const bareTicked = applyIdempotentClockTicks(
+    b7Res.source.state.macro.clocks,
+    [{ id: "CLK_72H", delta: 5 }],
+    "104:0:sig_104_bare",
+    {},
+    104
+  );
+  assert.equal(
+    bareTicked.clocks.find((c) => c.id === "CLK_72H")?.progress,
+    3,
+    "Evidence-free bare Sync delta without reason/anchor stays guarded at +2 (1 -> 3)"
+  );
+
+  // (b) Justified large time-skip Sync tick commits full delta without permanent delta<=2 under-count (1 -> 6, ready),
   const ticked = applyIdempotentClockTicks(
     b7Res.source.state.macro.clocks,
-    [{ id: "CLK_72H", delta: 5, reason: "大跨度跳时测试" }],
+    [{ id: "CLK_72H", delta: 5, reason: "大跨度跳时测试", elapsed_anchor: "跳时跨越六十小时" }],
     "104:0:sig_104",
     {},
     104
   );
   const clkAfterSync = ticked.clocks.find((c) => c.id === "CLK_72H");
-  assert.equal(clkAfterSync?.progress, 3, "Sync single-turn delta must remain clamped to +2 (1 -> 3)");
-  const brainReanchored = mergeBrainClocks(
-    ticked.clocks,
+  assert.equal(
+    clkAfterSync?.progress,
+    6,
+    "Justified large time-skip Sync delta commits full steps (1 -> 6)"
+  );
+  assert.equal(clkAfterSync?.status, "ready", "Clock reaching maxSteps via Sync transitions to ready");
+
+  // (c) Normal Brain replan echo without calibrationReason must NOT overwrite progress,
+  //     while explicit justified calibration DOES re-anchor progress cleanly.
+  const brainEchoOnly = mergeBrainClocks(
+    bareTicked.clocks,
     [
       {
         id: "CLK_72H",
@@ -1166,13 +1189,34 @@ test("Step1 P1-3 & Trace Diff Fix: clock deadline vs pressure contract, delta<=2
     ],
     104
   );
-  const reanchoredClk = brainReanchored.find((c) => c.id === "CLK_72H");
   assert.equal(
-    reanchoredClk?.progress,
-    6,
-    "Brain mergeBrainClocks can still re-anchor large time-skips directly"
+    brainEchoOnly.find((c) => c.id === "CLK_72H")?.progress,
+    3,
+    "Normal Brain replan echo without calibrationReason must preserve authoritative Sync progress"
   );
-  assert.equal(reanchoredClk?.status, "ready", "Clock reaching maxSteps via Brain re-anchor transitions to ready");
+
+  const brainCalibrated = mergeBrainClocks(
+    bareTicked.clocks,
+    [
+      {
+        id: "CLK_72H",
+        title: clkAfterSync?.title || "72小时截标倒计时",
+        progress: 6,
+        calibrationProgress: 6,
+        calibrationReason: "后台复核确证连续三日跳时已抵达截标线",
+        maxSteps: 6,
+        status: "ticking",
+      },
+    ],
+    104
+  );
+  const calibratedClk = brainCalibrated.find((c) => c.id === "CLK_72H");
+  assert.equal(
+    calibratedClk?.progress,
+    6,
+    "Explicit justified Brain calibration can re-anchor large drift cleanly"
+  );
+  assert.equal(calibratedClk?.status, "ready", "Clock reaching maxSteps via explicit calibration transitions to ready");
 
   // 2) Eval ambientTraceAfter reads active trace spark (`sourceType === "trace"`) instead of legacy ambientTrace field
   const tmp = mkdtempSync(join(tmpdir(), "nde-trace-diff-"));

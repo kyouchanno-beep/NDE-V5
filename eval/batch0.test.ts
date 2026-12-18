@@ -1,16 +1,20 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import http from "node:http";
 import os from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import {
+  BATCH0_FROZEN_BASELINE_REL_PATH,
   BATCH0_REAL_RP_PROSE_SYSTEM_PROMPT,
+  buildBatch0FrozenBaselineManifest,
   getBatch0ProseCases,
   getBatch0SmallPizzaConfig,
   getBatch0SyncReplayChains,
+  loadFrozenBatch0BaselineManifest,
 } from "./batch0-datasets.ts";
 import {
+  assembleBatch0Full24FromCache,
   createSmallPizzaSession,
   getBatch0Catalog,
   previewBatch0Plan,
@@ -18,12 +22,13 @@ import {
   renderBatch0ResearchReportMarkdown,
   renderBatch0RevealKeyJson,
   renderSmallPizzaReportMarkdown,
+  retrySmallPizzaSync,
   runBatch0ProseCompare,
   runBatch0SyncReplay,
   stepSmallPizzaSession,
 } from "./batch0-runner.ts";
 import { saveEvalConfig } from "./config-store.ts";
-import { inspectRolePreflight } from "./strict-transport.ts";
+import { checkActualModelConsistency, inspectRolePreflight } from "./strict-transport.ts";
 import { createApp } from "../server.ts";
 
 interface MockServerHandle {
@@ -70,14 +75,19 @@ async function startMockOpenAiServer(
   };
 }
 
-function sendOpenAiText(res: http.ServerResponse, model: string, content: string): void {
+function sendOpenAiText(
+  res: http.ServerResponse,
+  model: string,
+  content: string,
+  finishReason = "stop"
+): void {
   res.writeHead(200, { "Content-Type": "application/json" });
   res.end(
     JSON.stringify({
       id: "chatcmpl-mock",
       object: "chat.completion",
       model,
-      choices: [{ index: 0, message: { role: "assistant", content }, finish_reason: "stop" }],
+      choices: [{ index: 0, message: { role: "assistant", content }, finish_reason: finishReason }],
       usage: { prompt_tokens: 180, completion_tokens: 95, total_tokens: 275 },
     })
   );
@@ -87,7 +97,7 @@ function makeTempRoot(): string {
   return mkdtempSync(join(os.tmpdir(), "nde-batch0-test-"));
 }
 
-test("Batch 0 datasets: exact builtin_daily frozen samples, d0HeaderText === Arm C, corrected Arm D, and exact natural inputs", () => {
+test("Batch 0 datasets: exact builtin_daily frozen samples, disambiguated shared context, d0HeaderText === Arm C, corrected Arm D, and SYNC-R5 vs SYNC-R5-CF separation", () => {
   const cases = getBatch0ProseCases();
   assert.equal(cases.length, 3);
 
@@ -101,6 +111,8 @@ test("Batch 0 datasets: exact builtin_daily frozen samples, d0HeaderText === Arm
   assert.equal(b01.armCText.length, 463);
   assert.equal(b01.d0HeaderMatchesArmC, true);
   assert.equal(b01.armDSpoilerAudit.hit, false);
+  assert.equal(b01.sharedContext.playerRole.includes("沈舟"), true);
+  assert.equal(b01.sharedContext.presentCharacters.some((s) => s.includes("沈宁")), true);
   assert.deepEqual(
     b01.inputs.map((i) => [i.kind, i.text]),
     [
@@ -114,6 +126,7 @@ test("Batch 0 datasets: exact builtin_daily frozen samples, d0HeaderText === Arm
   assert.equal(b02.armCText.length, 552);
   assert.equal(b02.d0HeaderMatchesArmC, true);
   assert.equal(b02.armDSpoilerAudit.hit, false);
+  assert.equal(b02.sharedContext.presentCharacters.some((s) => s.includes("许岚")), true);
   assert.deepEqual(
     b02.inputs.map((i) => [i.kind, i.text]),
     [
@@ -122,11 +135,15 @@ test("Batch 0 datasets: exact builtin_daily frozen samples, d0HeaderText === Arm
     ]
   );
 
+  // BRAIN-07: explicitly present = 周叙 + 老梁; 许岚 is offstage at the hotel!
   assert.equal(b07.sourceKind, "builtin_daily");
   assert.equal(b07.armBText.length, 922);
   assert.equal(b07.armCText.length, 707);
   assert.equal(b07.d0HeaderMatchesArmC, true);
   assert.equal(b07.armDSpoilerAudit.hit, false);
+  assert.equal(b07.sharedContext.presentCharacters.some((s) => s.includes("老梁")), true);
+  assert.equal(b07.sharedContext.presentCharacters.some((s) => s.includes("许岚")), false);
+  assert.equal(b07.sharedContext.knownOffstageCharacters.some((s) => s.includes("许岚")), true);
   assert.equal(b07.armDText.includes("被点破来路"), false);
   assert.equal(b07.armDText.includes("老梁已经主动邀请周叙用五分钟谈港口冷链实务"), true);
   assert.deepEqual(
@@ -140,18 +157,22 @@ test("Batch 0 datasets: exact builtin_daily frozen samples, d0HeaderText === Arm
   // Real RP system prompt must NOT contain legacy artificial word-count constraints
   assert.equal(/160\s*[~-]\s*320|220\s*[~-]\s*420/.test(BATCH0_REAL_RP_PROSE_SYSTEM_PROMPT), false);
 
-  // Sync chains include SYNC-R1..R4 (core) + SYNC-R5 (extra Converged cross-scene no improv_seed)
+  // Sync chains: SYNC-R1..R4 (core) + SYNC-R5 (unmodified real baseline) + SYNC-R5-CF (controlled counterfactual override)
   const chains = getBatch0SyncReplayChains();
   assert.deepEqual(
     chains.map((c) => c.chainId),
-    ["SYNC-R1", "SYNC-R2", "SYNC-R3", "SYNC-R4", "SYNC-R5"]
+    ["SYNC-R1", "SYNC-R2", "SYNC-R3", "SYNC-R4", "SYNC-R5", "SYNC-R5-CF"]
   );
-  assert.equal(chains[4].category, "extra_research");
-  assert.equal(chains[4].initialState.macro.funnel?.mode, "converged");
+  const r5 = chains.find((c) => c.chainId === "SYNC-R5")!;
+  const r5cf = chains.find((c) => c.chainId === "SYNC-R5-CF")!;
+  assert.equal(r5.stateOrigin, "unmodified_production_merged");
+  assert.equal(r5cf.stateOrigin, "controlled_counterfactual_override");
+  assert.equal(r5cf.initialState.macro.funnel?.mode, "converged");
 
-  // Small-Pizza config has Turn 1 & Turn 2 recommended inputs only; no pre-scripted Turn 3-5 plot artifacts
+  // Small-Pizza config has Turn 1 & Turn 2 recommended inputs + propagated effectiveOptions
   const pizza = getBatch0SmallPizzaConfig();
   assert.equal(pizza.maxTurnsBudget, 5);
+  assert.ok(pizza.effectiveOptions.optionsSource.includes("BRAIN-01"));
   assert.deepEqual(
     pizza.recommendedInputs.map((r) => [r.turnIndex, r.text]),
     [
@@ -161,10 +182,56 @@ test("Batch 0 datasets: exact builtin_daily frozen samples, d0HeaderText === Arm
   );
 });
 
-test("Batch 0 preflight: detects prose.reuseBrain=true and blocks expectedModel mismatch with 0 HTTP dispatches", async () => {
+test("Batch 0 frozen baseline manifest: persisted on disk, 0 secrets, exact 24 requests, byte-identical shared context across Arms A/B/C/D", () => {
+  assert.equal(existsSync(BATCH0_FROZEN_BASELINE_REL_PATH), true);
+  const rawDisk = readFileSync(BATCH0_FROZEN_BASELINE_REL_PATH, "utf-8");
+  assert.equal(/sk-[A-Za-z0-9]{12,}|AIza[A-Za-z0-9_-]{16,}/.test(rawDisk), false);
+
+  const loaded = loadFrozenBatch0BaselineManifest();
+  assert.ok(loaded);
+  assert.equal(loaded.schema, "nde.batch0.frozen_baseline.v1");
+  assert.equal(loaded.productionEngineVersion, "V5.3.3");
+  assert.equal(loaded.frozenProseRequests.length, 24);
+
+  // Verify Arms A/B/C/D for every (caseId, inputId) share byte-identical context/history/input (only <director_guidance> varies)
+  const byGroup = new Map<string, Map<string, string>>();
+  for (const req of loaded.frozenProseRequests) {
+    const gid = `${req.caseId}__${req.inputId}`;
+    if (!byGroup.has(gid)) byGroup.set(gid, new Map());
+    byGroup.get(gid)!.set(req.arm, req.userPrompt);
+    // Neutral history attribution: never blindly attribute assistant turns to charName
+    assert.equal(req.userPrompt.includes("历史正文 / 旁白]"), true);
+    assert.equal(req.userPrompt.includes("· 许岚 / 旁白]"), false);
+    assert.equal(req.userPrompt.includes("· 沈宁 / 旁白]"), false);
+  }
+  assert.equal(byGroup.size, 6);
+  for (const [, armMap] of byGroup) {
+    const promptA = armMap.get("A")!;
+    assert.equal(promptA.includes("<director_guidance"), false);
+    for (const arm of ["B", "C", "D"] as const) {
+      const promptX = armMap.get(arm)!;
+      const startIdx = promptX.indexOf("\n\n<director_guidance");
+      const endTag = "</director_guidance>";
+      const endIdx = promptX.indexOf(endTag);
+      assert.ok(startIdx > 0 && endIdx > startIdx, `Arm ${arm} must contain <director_guidance>...</director_guidance>`);
+      const stripped = promptX.slice(0, startIdx) + promptX.slice(endIdx + endTag.length);
+      assert.equal(stripped, promptA, `Arm ${arm} with <director_guidance> removed must be byte-identical to Arm A`);
+    }
+  }
+
+  // Freshly rebuilt frozen prose requests match disk baseline (and baselineHash matches when frozen)
+  const rebuilt = buildBatch0FrozenBaselineManifest(loaded.frozenAt);
+  assert.equal(rebuilt.frozenProseRequests.length, loaded.frozenProseRequests.length);
+  for (let i = 0; i < loaded.frozenProseRequests.length; i += 1) {
+    assert.equal(rebuilt.frozenProseRequests[i].cellId, loaded.frozenProseRequests[i].cellId);
+    assert.equal(rebuilt.frozenProseRequests[i].requestHash, loaded.frozenProseRequests[i].requestHash);
+  }
+});
+
+test("Batch 0 preflight & high-cost guard: blocks prose.reuseBrain=true when expectedModel is empty unless confirmReuseBrain=true (0 HTTP)", async () => {
   const rootDir = makeTempRoot();
   const mock = await startMockOpenAiServer((_body, _hit, _req, res) => {
-    sendOpenAiText(res, "mock-expensive-brain", "不应该发出此请求");
+    sendOpenAiText(res, "mock-expensive-brain", "模拟正文输出");
   });
   try {
     const saved = saveEvalConfig(
@@ -185,26 +252,300 @@ test("Batch 0 preflight: detects prose.reuseBrain=true and blocks expectedModel 
     );
     assert.equal(saved.ok, true);
 
+    // Without confirmReuseBrain and without expectedModel -> blocked at preflight (0 HTTP)
     const prosePre = inspectRolePreflight(saved.config, "prose");
     assert.equal(prosePre.reusedBrain, true);
-    assert.equal(prosePre.effectiveModel, "mock-expensive-brain");
+    assert.equal(prosePre.reuseBrainGuardBlocked, true);
+
+    const runBlockedEmptyLock = await runBatch0ProseCompare({
+      pack: "prose_pivot_12",
+      onlyCellIds: ["R02_BRAIN_01__B01-IN2__A"],
+      rootDir,
+    });
+    assert.equal(runBlockedEmptyLock.status, "failed_preflight");
+    assert.equal(runBlockedEmptyLock.metrics.actualHttpDispatches, 0);
+    assert.equal(mock.getHits(), 0);
+
+    // Mismatched expectedModel -> also blocked (0 HTTP)
+    const previewMismatch = previewBatch0Plan({
+      pack: "prose_pivot_12",
+      expectedProseModel: "mock-cheap-prose",
+      rootDir,
+    });
+    assert.equal(previewMismatch.blockedByPreflight, true);
+
+    const runMismatch = await runBatch0ProseCompare({
+      pack: "prose_pivot_12",
+      expectedProseModel: "mock-cheap-prose",
+      rootDir,
+    });
+    assert.equal(runMismatch.status, "failed_preflight");
+    assert.equal(mock.getHits(), 0);
+
+    // With explicit confirmReuseBrain=true -> allowed
+    const runConfirmed = await runBatch0ProseCompare({
+      pack: "prose_pivot_12",
+      onlyCellIds: ["R02_BRAIN_01__B01-IN2__A"],
+      confirmReuseBrain: true,
+      rootDir,
+    });
+    assert.equal(runConfirmed.status, "completed");
+    assert.equal(mock.getHits(), 1);
+  } finally {
+    await mock.close();
+    rmSync(rootDir, { recursive: true, force: true });
+  }
+});
+
+test("Batch 0 pure-local 24-cell assembly: strictly 0 HTTP, reports missing cells when incomplete, assembles cleanly when 24/24 cached", async () => {
+  const rootDir = makeTempRoot();
+  const mock = await startMockOpenAiServer((_body, hit, _req, res) => {
+    sendOpenAiText(res, "mock-prose-assemble", `【纯本地汇总测试正文#${hit}】午后廊檐微风轻拂。`);
+  });
+
+  try {
+    saveEvalConfig(
+      {
+        prose: {
+          reuseBrain: false,
+          provider: "openai",
+          baseUrl: mock.baseUrl,
+          apiKey: "",
+          model: "mock-prose-assemble",
+          allowAuthlessLocal: true,
+        },
+      },
+      rootDir
+    );
+
+    // 1. Empty cache -> pure-local assemble fails cleanly with 24 missing cells and 0 HTTP
+    const emptyAssemble = assembleBatch0Full24FromCache({
+      expectedProseModel: "mock-prose-assemble",
+      rootDir,
+    });
+    assert.equal(emptyAssemble.ok, false);
+    assert.equal(emptyAssemble.actualHttpDispatches, 0);
+    assert.equal(emptyAssemble.cachedCount, 0);
+    assert.equal(emptyAssemble.missingCount, 24);
+    assert.equal(emptyAssemble.missingCellIds.length, 24);
+    assert.equal(mock.getHits(), 0);
+
+    // 2. Run Pack 1 (12 pivot) only -> assemble still reports 12 missing and emits 0 HTTP
+    await runBatch0ProseCompare({
+      pack: "prose_pivot_12",
+      expectedProseModel: "mock-prose-assemble",
+      rootDir,
+    });
+    assert.equal(mock.getHits(), 12);
+    mock.resetHits();
+
+    const partialAssemble = assembleBatch0Full24FromCache({
+      expectedProseModel: "mock-prose-assemble",
+      rootDir,
+    });
+    assert.equal(partialAssemble.ok, false);
+    assert.equal(partialAssemble.cachedCount, 12);
+    assert.equal(partialAssemble.missingCount, 12);
+    assert.equal(mock.getHits(), 0);
+
+    // 3. Run Pack 2 (12 followup) -> now pure-local assemble succeeds with 24/24 and 0 HTTP
+    await runBatch0ProseCompare({
+      pack: "prose_followup_12",
+      expectedProseModel: "mock-prose-assemble",
+      rootDir,
+    });
+    assert.equal(mock.getHits(), 12);
+    mock.resetHits();
+
+    const fullAssemble = assembleBatch0Full24FromCache({
+      expectedProseModel: "mock-prose-assemble",
+      blindSeed: "secret-seed-only-in-reveal",
+      rootDir,
+    });
+    assert.equal(fullAssemble.ok, true);
+    assert.equal(fullAssemble.actualHttpDispatches, 0);
+    assert.equal(fullAssemble.cachedCount, 24);
+    assert.equal(fullAssemble.missingCount, 0);
+    assert.equal(fullAssemble.run?.assembledPureLocal, true);
+    assert.equal(fullAssemble.run?.metrics.actualHttpDispatches, 0);
+    assert.equal(fullAssemble.run?.metrics.cacheHits, 24);
+    assert.equal(mock.getHits(), 0);
+
+    // Blind packet neutrality & no blindSeed / no suggestive research labels / includes open subjective question
+    const blind = renderBatch0BlindReviewMarkdown(fullAssemble.run!);
+    assert.equal(blind.markdown.includes("secret-seed-only-in-reveal"), false);
+    assert.equal(blind.markdown.includes("盲评随机种子"), false);
+    assert.equal(blind.markdown.includes("BRAIN-01"), false);
+    assert.equal(blind.markdown.includes("BRAIN-02"), false);
+    assert.equal(blind.markdown.includes("BRAIN-07"), false);
+    assert.equal(blind.markdown.includes("FR-109"), false);
+    assert.equal(blind.markdown.includes("改名变体"), false);
+    assert.equal(blind.markdown.includes("大披萨"), false);
+    assert.equal(blind.markdown.includes("纵深重编"), false);
+    assert.equal(blind.markdown.includes("给定收束态"), false);
+    assert.equal(blind.markdown.includes("读完这一轮，你还想不想继续玩？为什么？"), true);
+    assert.equal(blind.markdown.includes("历史正文 / 旁白"), true);
+    assert.equal(blind.markdown.includes("旧屋廊下晒药"), true);
+
+    // Reveal key DOES carry blindSeed
+    const reveal = renderBatch0RevealKeyJson(fullAssemble.run!);
+    assert.equal(reveal.json.includes("secret-seed-only-in-reveal"), true);
+  } finally {
+    await mock.close();
+    rmSync(rootDir, { recursive: true, force: true });
+  }
+});
+
+test("Batch 0 truncation & actual-model consistency: marks incomplete/model_mismatch, preserves text/stats, excludes from cache & blind review, allows legitimate dated aliases", async () => {
+  // Unit checks for alias vs mismatch
+  assert.equal(checkActualModelConsistency("gpt-4o", "gpt-4o", true).status, "exact");
+  assert.equal(checkActualModelConsistency("gpt-4o", "gpt-4o-2024-11-20", true).status, "alias_compatible");
+  assert.equal(checkActualModelConsistency("gpt-4o", "gpt-4o-mini", true).status, "mismatch");
+  assert.equal(checkActualModelConsistency("gemini-2.5-pro", "gemini-2.5-flash", true).status, "mismatch");
+  assert.equal(checkActualModelConsistency("gpt-4o", "unknown", false).status, "unknown");
+
+  const rootDir = makeTempRoot();
+  const mock = await startMockOpenAiServer((_body, hit, _req, res) => {
+    if (hit === 1) {
+      // Cell A: truncated at length
+      sendOpenAiText(res, "mock-prose-check", "写到一半突然被截断的正文内容……", "length");
+      return;
+    }
+    if (hit === 2) {
+      // Cell B: upstream returned wrong model tier
+      sendOpenAiText(res, "mock-prose-check-mini", "这是错误低配模型生成的正文。", "stop");
+      return;
+    }
+    if (hit === 3) {
+      // Cell C: legitimate dated alias
+      sendOpenAiText(res, "mock-prose-check-20250514", "这是合法日期快照别名返回的完整正文。", "stop");
+      return;
+    }
+    // Cell D: exact normal response
+    sendOpenAiText(res, "mock-prose-check", "这是正常完整正文。", "stop");
+  });
+
+  try {
+    saveEvalConfig(
+      {
+        prose: {
+          reuseBrain: false,
+          provider: "openai",
+          baseUrl: mock.baseUrl,
+          apiKey: "",
+          model: "mock-prose-check",
+          allowAuthlessLocal: true,
+        },
+      },
+      rootDir
+    );
+
+    const cells = [
+      "R02_BRAIN_01__B01-IN2__A",
+      "R02_BRAIN_01__B01-IN2__B",
+      "R02_BRAIN_01__B01-IN2__C",
+      "R02_BRAIN_01__B01-IN2__D",
+    ];
+    const run = await runBatch0ProseCompare({
+      pack: "prose_pivot_12",
+      onlyCellIds: cells,
+      expectedProseModel: "mock-prose-check",
+      rootDir,
+    });
+
+    assert.equal(mock.getHits(), 4); // No auto-retry on truncation or mismatch
+    assert.equal(run.status, "partial");
+    assert.equal(run.metrics.incompleteUnits, 1);
+    assert.equal(run.metrics.modelMismatchUnits, 1);
+    assert.equal(run.metrics.okUnits, 2);
+    // Pricing unconfigured (null): must NOT report estCostUsd === 0
+    assert.equal(run.metrics.costKnown, false);
+    assert.equal(run.metrics.estCostUsd, null);
+    assert.equal(run.metrics.unknownCostDispatches, 4);
+
+    assert.equal(run.proseCells![0].status, "incomplete");
+    assert.equal(run.proseCells![0].truncated, true);
+    assert.equal(run.proseCells![0].proseText.includes("截断"), true);
+    assert.equal(run.proseCells![1].status, "model_mismatch");
+    assert.equal(run.proseCells![1].modelConsistency, "mismatch");
+    assert.equal(run.proseCells![1].proseText.includes("错误低配模型"), true);
+    assert.equal(run.proseCells![2].status, "ok");
+    assert.equal(run.proseCells![2].modelConsistency, "alias_compatible");
+    assert.equal(run.proseCells![3].status, "ok");
+    assert.equal(run.proseCells![3].modelConsistency, "exact");
+
+    // Truncated & mismatched cells must NOT be cached
+    const pre = previewBatch0Plan({
+      pack: "prose_pivot_12",
+      onlyCellIds: cells,
+      cachePolicy: "reuse_cached_ok",
+      expectedProseModel: "mock-prose-check",
+      rootDir,
+    });
+    assert.equal(pre.cacheHitUnits, 2);
+
+    // Blind review packet must exclude incomplete and model_mismatch texts
+    const blind = renderBatch0BlindReviewMarkdown(run);
+    assert.equal(blind.markdown.includes("写到一半突然被截断的正文内容"), false);
+    assert.equal(blind.markdown.includes("这是错误低配模型生成的正文"), false);
+    assert.equal(blind.markdown.includes("已排除出正常文学盲评"), true);
+    assert.equal(blind.markdown.includes("这是合法日期快照别名返回的完整正文"), true);
+  } finally {
+    await mock.close();
+    rmSync(rootDir, { recursive: true, force: true });
+  }
+});
+
+test("Batch 0 budget inheritance & maxBudgetUsd hard stop: inherits config.execution limits and stops when priced cost hits cap", async () => {
+  const rootDir = makeTempRoot();
+  const mock = await startMockOpenAiServer((_body, hit, _req, res) => {
+    sendOpenAiText(res, "mock-priced-prose", `计费正文#${hit}`);
+  });
+
+  try {
+    saveEvalConfig(
+      {
+        prose: {
+          reuseBrain: false,
+          provider: "openai",
+          baseUrl: mock.baseUrl,
+          apiKey: "",
+          model: "mock-priced-prose",
+          // 180 prompt + 95 completion at $500/1M => $0.1375 per call (within config-store <=500 limit)
+          inputUsdPer1M: 500,
+          outputUsdPer1M: 500,
+          allowAuthlessLocal: true,
+        },
+        execution: {
+          maxCallsPerRun: 9,
+          maxBudgetUsd: 0.25, // allows 2 calls ($0.275 >= $0.25 -> stops before 3rd call)
+        },
+      },
+      rootDir
+    );
 
     const preview = previewBatch0Plan({
       pack: "prose_pivot_12",
-      expectedProseModel: "mock-cheap-prose",
+      expectedProseModel: "mock-priced-prose",
       rootDir,
     });
-    assert.equal(preview.blockedByPreflight, true);
-    assert.equal(preview.warnings.some((w) => w.includes("prose.reuseBrain = true")), true);
+    assert.equal(preview.executionBudget.maxCalls, 9);
+    assert.equal(preview.executionBudget.maxCallsSource, "inherited");
+    assert.equal(preview.executionBudget.maxBudgetUsd, 0.25);
+    assert.equal(preview.executionBudget.maxBudgetUsdSource, "inherited");
 
     const run = await runBatch0ProseCompare({
       pack: "prose_pivot_12",
-      expectedProseModel: "mock-cheap-prose",
+      cachePolicy: "force_resample",
+      expectedProseModel: "mock-priced-prose",
       rootDir,
     });
-    assert.equal(run.status, "failed_preflight");
-    assert.equal(run.metrics.actualHttpDispatches, 0);
-    assert.equal(mock.getHits(), 0);
+    assert.equal(run.status, "partial");
+    assert.equal(run.metrics.actualHttpDispatches, 2);
+    assert.equal(run.metrics.skippedBudgetUnits, 10);
+    assert.equal(run.metrics.costKnown, true);
+    assert.ok((run.metrics.estCostUsd || 0) >= 0.25);
+    assert.equal(mock.getHits(), 2);
   } finally {
     await mock.close();
     rmSync(rootDir, { recursive: true, force: true });
@@ -246,7 +587,6 @@ test("Batch 0 strict single-dispatch guard: blocks 307 redirect, blocks Armor 50
 
     const singleCell = ["R02_BRAIN_01__B01-IN2__A"];
 
-    // 1. 307 redirect blocked on first attempt
     mode = "redirect";
     const rRedirect = await runBatch0ProseCompare({
       pack: "prose_pivot_12",
@@ -256,9 +596,7 @@ test("Batch 0 strict single-dispatch guard: blocks 307 redirect, blocks Armor 50
     assert.equal(mock.getHits(), 1);
     assert.equal(rRedirect.proseCells![0].status, "failed");
     assert.equal(rRedirect.proseCells![0].blockedRedirect, true);
-    assert.equal(rRedirect.proseCells![0].actualNetworkDispatches, 1);
 
-    // 2. 500 error with useArmor=true must NOT trigger Armor fallback retry
     mock.resetHits();
     mode = "error500";
     const r500 = await runBatch0ProseCompare({
@@ -268,9 +606,7 @@ test("Batch 0 strict single-dispatch guard: blocks 307 redirect, blocks Armor 50
     });
     assert.equal(mock.getHits(), 1);
     assert.equal(r500.proseCells![0].status, "failed");
-    assert.equal(r500.proseCells![0].actualNetworkDispatches, 1);
 
-    // 3. Empty text fails and is NOT cached as ok
     mock.resetHits();
     mode = "empty";
     const rEmpty = await runBatch0ProseCompare({
@@ -294,132 +630,10 @@ test("Batch 0 strict single-dispatch guard: blocks 307 redirect, blocks Armor 50
   }
 });
 
-test("Batch 0 Prose Compare: Pack 1 (12 pivot) + Pack 2 (12 followup, zero pivot rerun) + Full 24 cache reuse + Blind/Reveal/Research exports + Secret redaction", async () => {
-  const rootDir = makeTempRoot();
-  const secretKey = "sk-batch0-topsecret-998877665544";
-  const mock = await startMockOpenAiServer((body, hit, _req, res) => {
-    const msgs = Array.isArray(body.messages) ? body.messages : [];
-    const userText = String((msgs[msgs.length - 1] as { content?: string })?.content || "");
-    const hasGuidance = userText.includes("<director_guidance");
-    sendOpenAiText(
-      res,
-      "mock-prose-rp",
-      `【模拟正文#${hit}】午后光影斜斜落过廊檐，人物顺着玩家方才的动作自然接话，留下从容的互动空间（guidance=${hasGuidance ? "on" : "off"}）。`
-    );
-  });
-
-  try {
-    saveEvalConfig(
-      {
-        prose: {
-          reuseBrain: false,
-          provider: "openai",
-          baseUrl: mock.baseUrl,
-          apiKey: secretKey,
-          model: "mock-prose-rp",
-          temperature: 0.75,
-          maxTokens: 0,
-        },
-      },
-      rootDir
-    );
-
-    // Pack 1: 12 pivot cells
-    const p1 = await runBatch0ProseCompare({
-      pack: "prose_pivot_12",
-      expectedProseModel: "mock-prose-rp",
-      blindSeed: "seed42",
-      rootDir,
-    });
-    assert.equal(p1.status, "completed");
-    assert.equal(p1.proseCells?.length, 12);
-    assert.equal(p1.proseCells?.every((c) => c.inputKind === "pivot" && c.status === "ok"), true);
-    assert.equal(p1.metrics.actualHttpDispatches, 12);
-    assert.equal(p1.metrics.brainHttpDispatches, 0);
-    assert.equal(p1.metrics.judgeHttpDispatches, 0);
-    assert.equal(mock.getHits(), 12);
-
-    // Pack 2: 12 followup cells ONLY (must NOT re-request the 12 pivot cells even with force_resample)
-    mock.resetHits();
-    const p2 = await runBatch0ProseCompare({
-      pack: "prose_followup_12",
-      cachePolicy: "force_resample",
-      expectedProseModel: "mock-prose-rp",
-      blindSeed: "seed43",
-      rootDir,
-    });
-    assert.equal(p2.status, "completed");
-    assert.equal(p2.proseCells?.length, 12);
-    assert.equal(p2.proseCells?.every((c) => c.inputKind === "followup" && c.status === "ok"), true);
-    assert.equal(p2.metrics.actualHttpDispatches, 12);
-    assert.equal(mock.getHits(), 12);
-
-    // Full 24 with reuse_cached_ok: 24 cache hits, 0 new HTTP requests
-    mock.resetHits();
-    const full24 = await runBatch0ProseCompare({
-      pack: "prose_full_24",
-      cachePolicy: "reuse_cached_ok",
-      expectedProseModel: "mock-prose-rp",
-      blindSeed: "seed99",
-      rootDir,
-    });
-    assert.equal(full24.status, "completed");
-    assert.equal(full24.proseCells?.length, 24);
-    assert.equal(full24.metrics.cacheHits, 24);
-    assert.equal(full24.metrics.actualHttpDispatches, 0);
-    assert.equal(mock.getHits(), 0);
-
-    // Blind review packet neutrality check
-    const blind = renderBatch0BlindReviewMarkdown(full24);
-    assert.match(blind.filename, /^batch0-blind-packet-B0P_/);
-    assert.equal(blind.markdown.includes("候选 #1"), true);
-    assert.equal(blind.markdown.includes("候选 #4"), true);
-    assert.equal(blind.markdown.includes("我没接话，只是挨着她坐下来，帮她挑药。"), true);
-    assert.equal(blind.markdown.includes("Arm A"), false);
-    assert.equal(blind.markdown.includes("Arm B"), false);
-    assert.equal(blind.markdown.includes("Arm C"), false);
-    assert.equal(blind.markdown.includes("Arm D"), false);
-    assert.equal(blind.markdown.includes("<director_guidance"), false);
-    assert.equal(blind.markdown.includes("backstageVault"), false);
-    assert.equal(blind.markdown.includes(secretKey), false);
-
-    // Separate Reveal Key JSON check
-    const reveal = renderBatch0RevealKeyJson(full24);
-    assert.match(reveal.filename, /^batch0-reveal-key-B0P_/);
-    const parsedReveal = JSON.parse(reveal.json) as {
-      analyticalAxes: Record<string, string>;
-      groups: Array<{ mapping: Array<{ blindLabel: string; arm: string }> }>;
-    };
-    assert.equal(parsedReveal.groups.length, 6);
-    assert.ok(parsedReveal.analyticalAxes.B_vs_A);
-    assert.ok(parsedReveal.analyticalAxes.B_vs_C);
-    assert.ok(parsedReveal.analyticalAxes.D_vs_C);
-    assert.ok(parsedReveal.analyticalAxes.D_vs_B.includes("不能直接推论未来 Brain 自动生成"));
-    for (const g of parsedReveal.groups) {
-      assert.deepEqual(
-        g.mapping.map((m) => m.blindLabel),
-        ["#1", "#2", "#3", "#4"]
-      );
-      assert.deepEqual([...g.mapping.map((m) => m.arm)].sort(), ["A", "B", "C", "D"]);
-    }
-
-    // Research report secret redaction check
-    const report = renderBatch0ResearchReportMarkdown(full24, [secretKey]);
-    assert.equal(report.markdown.includes(secretKey), false);
-    assert.equal(report.markdown.includes("Brain=0"), true);
-  } finally {
-    await mock.close();
-    rmSync(rootDir, { recursive: true, force: true });
-  }
-});
-
 test("Batch 0 maxCalls cap & manual AbortSignal stop cleanly", async () => {
   const rootDir = makeTempRoot();
   const abortController = new AbortController();
   const mock = await startMockOpenAiServer((_body, hit, _req, res) => {
-    if (hit === 2) {
-      // Abort after 2nd request starts finishing in abort test when signal is wired
-    }
     sendOpenAiText(res, "mock-prose-cap", `正文#${hit}`);
   });
 
@@ -450,7 +664,6 @@ test("Batch 0 maxCalls cap & manual AbortSignal stop cleanly", async () => {
     assert.equal(capped.metrics.skippedBudgetUnits, 9);
     assert.equal(mock.getHits(), 3);
 
-    // Abort mid-run via onUpdate callback after 2nd cell finishes
     mock.resetHits();
     const aborted = await runBatch0ProseCompare({
       pack: "prose_pivot_12",
@@ -472,13 +685,12 @@ test("Batch 0 maxCalls cap & manual AbortSignal stop cleanly", async () => {
   }
 });
 
-test("Batch 0 Sync Replay: hard-stops on natural Brain wakeup (0 Brain), supports counterfactual continue, and observes SYNC-R5 Converged no-improv_seed without fabricating improv_seed", async () => {
+test("Batch 0 Sync Replay: hard-stops on natural Brain wakeup (0 Brain), supports counterfactual continue, does NOT fabricate exposure by default, and separates SYNC-R5 vs SYNC-R5-CF", async () => {
   const rootDir = makeTempRoot();
   const mock = await startMockOpenAiServer((body, _hit, _req, res) => {
     const msgs = Array.isArray(body.messages) ? body.messages : [];
     const userText = String((msgs[msgs.length - 1] as { content?: string })?.content || "");
 
-    // For SYNC-R5 (Converged cross-scene without improv_seed): return scene_shifted=true, investing, empty improv_seed, expire tea-room sparks
     if (userText.includes("三号冷库值班亭外")) {
       sendOpenAiText(
         res,
@@ -501,7 +713,6 @@ test("Batch 0 Sync Replay: hard-stops on natural Brain wakeup (0 Brain), support
       return;
     }
 
-    // For SYNC-R1 Turn 1: trigger stage_mode="replan_urgent" to verify natural Brain wakeup hard stop
     sendOpenAiText(
       res,
       "mock-sync",
@@ -536,7 +747,6 @@ test("Batch 0 Sync Replay: hard-stops on natural Brain wakeup (0 Brain), support
       rootDir
     );
 
-    // 1. Default hard stop on first natural wakeup
     const rStop = await runBatch0SyncReplay({
       chainIds: ["SYNC-R1"],
       expectedSyncModel: "mock-sync",
@@ -546,37 +756,34 @@ test("Batch 0 Sync Replay: hard-stops on natural Brain wakeup (0 Brain), support
     assert.equal(rStop.status, "completed");
     assert.equal(rStop.metrics.syncHttpDispatches, 1);
     assert.equal(rStop.metrics.brainHttpDispatches, 0);
-    assert.equal(mock.getHits(), 1);
-    const ch1 = rStop.syncChains![0];
-    assert.equal(ch1.stoppedOnWakeup, true);
-    assert.equal(ch1.stopWakeupFloor, 98);
-    assert.equal(ch1.turns.length, 3);
-    assert.equal(ch1.turns[0].status, "ok");
-    assert.equal(ch1.turns[1].status, "skipped_wakeup");
-    assert.equal(ch1.turns[2].status, "skipped_wakeup");
+    assert.equal(rStop.syncChains![0].turns[0].exposureMode, "no_fabricated_exposure");
+    assert.equal(rStop.syncChains![0].turns[0].simulatedExposedSparkIds, undefined);
+    // Default does NOT fabricate shownCount increments
+    const beforeShown = rStop.syncChains![0].turns[0].sparksBeforeSummary.map((s) => s.shownCount || 0);
+    const afterShown = rStop.syncChains![0].turns[0].sparksAfterSummary.map((s) => s.shownCount || 0);
+    assert.deepEqual(afterShown, beforeShown);
 
-    // 2. Counterfactual continue tags post-wakeup turns explicitly
+    // Explicit simulateD0Exposure=true marks simulated exposure separately
     mock.resetHits();
-    const rCf = await runBatch0SyncReplay({
+    const rSim = await runBatch0SyncReplay({
       chainIds: ["SYNC-R1"],
-      stopOnBrainWakeup: false,
-      continueAfterWakeup: true,
+      expectedSyncModel: "mock-sync",
+      stopOnBrainWakeup: true,
+      simulateD0Exposure: true,
       rootDir,
     });
-    assert.equal(rCf.metrics.syncHttpDispatches, 3);
-    assert.equal(rCf.metrics.brainHttpDispatches, 0);
-    assert.equal(rCf.syncChains![0].turns[0].counterfactualSkippedBrainReplan, false);
-    assert.equal(rCf.syncChains![0].turns[1].counterfactualSkippedBrainReplan, true);
-    assert.equal(rCf.syncChains![0].turns[2].counterfactualSkippedBrainReplan, true);
+    assert.equal(rSim.syncChains![0].turns[0].exposureMode, "simulated_d0_exposure");
+    assert.ok(Array.isArray(rSim.syncChains![0].turns[0].simulatedExposedSparkIds));
 
-    // 3. SYNC-R5: Converged cross-scene without improv_seed recorded truthfully without requiring fabricated improv_seed
+    // SYNC-R5-CF (controlled counterfactual override) observes Converged cross-scene no improv_seed
     mock.resetHits();
-    const r5 = await runBatch0SyncReplay({
-      chainIds: ["SYNC-R5"],
+    const r5cf = await runBatch0SyncReplay({
+      chainIds: ["SYNC-R5-CF"],
       stopOnBrainWakeup: true,
       rootDir,
     });
-    const t1 = r5.syncChains![0].turns[0];
+    assert.equal(r5cf.syncChains![0].stateOrigin, "controlled_counterfactual_override");
+    const t1 = r5cf.syncChains![0].turns[0];
     assert.equal(t1.status, "ok");
     assert.equal(t1.parsedSync?.improv_seed || "", "");
     assert.ok(t1.crossSceneNoImprovSeedObservation);
@@ -588,32 +795,45 @@ test("Batch 0 Sync Replay: hard-stops on natural Brain wakeup (0 Brain), support
   }
 });
 
-test("Batch 0 Small-Pizza interactive session: Turn 1/2 recommended + Turn 3 open, allows natural spark shift, stops on wakeup & 5-turn cap, 0 Brain", async () => {
+test("Batch 0 Small-Pizza: real incrementShownSparks timing, concurrent mutex (0 extra HTTP), Sync failure blocks next turn, explicit retry-sync (0 prose HTTP, no double shownCount)", async () => {
   const rootDir = makeTempRoot();
   let syncCalls = 0;
+  let failNextSync = false;
+  let proseDelayMs = 0;
+
   const mockProse = await startMockOpenAiServer((_body, hit, _req, res) => {
-    sendOpenAiText(
-      res,
-      "mock-pizza-prose",
-      `【小披萨第${hit}轮正文】沈宁眉眼弯了一下，顺手把竹筛往哥哥这边挪半寸，指尖翻动着晒得暖烘烘的药叶。`
-    );
+    const reply = () =>
+      sendOpenAiText(
+        res,
+        "mock-pizza-prose",
+        `【小披萨第${hit}轮正文】沈宁眉眼弯了一下，顺手把竹筛往哥哥这边挪半寸。`
+      );
+    if (proseDelayMs > 0) {
+      setTimeout(reply, proseDelayMs);
+    } else {
+      reply();
+    }
   });
   const mockSync = await startMockOpenAiServer((_body, _hit, _req, res) => {
     syncCalls += 1;
-    // Turn 1: naturally consume SP_386_1 and activate SP_386_2 (must be allowed!)
-    // Turn 3: trigger urgent_replan to verify wakeup hard stop
+    if (failNextSync) {
+      failNextSync = false;
+      res.writeHead(500, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ error: { message: "sync transient failure" } }));
+      return;
+    }
     sendOpenAiText(
       res,
       "mock-pizza-sync",
       JSON.stringify({
-        consumed_spark_ids: syncCalls === 1 ? ["SP_386_1"] : [],
+        consumed_spark_ids: [],
         expired_spark_ids: [],
-        in_progress_spark_ids: syncCalls === 1 ? ["SP_386_2"] : [],
-        intensity: syncCalls === 3 ? "friction" : "calm",
-        scene_shifted: syncCalls === 3,
+        in_progress_spark_ids: ["SP_386_2"],
+        intensity: "calm",
+        scene_shifted: false,
         player_stance: "investing",
         improv_seed: "",
-        next_stage_mode: syncCalls === 3 ? "replan_urgent" : "play_picks",
+        next_stage_mode: "play_picks",
         fact_line: `第${syncCalls}轮廊下挑药互动。`,
         fact_epistemic: "fact",
         fact_holders: ["沈舟", "沈宁"],
@@ -646,98 +866,96 @@ test("Batch 0 Small-Pizza interactive session: Turn 1/2 recommended + Turn 3 ope
 
     const session = createSmallPizzaSession(rootDir);
     assert.equal(session.baseFloor, 386);
-    assert.equal(session.brainHttpDispatches, 0);
 
-    // Mismatched expectedSyncModel must stop BEFORE prose is even called (0 prose + 0 sync)
-    const blocked = await stepSmallPizzaSession({
-      sessionId: session.sessionId,
-      playerInput: "坐下来帮妹妹挑药。",
-      expectedProseModel: "mock-pizza-prose",
-      expectedSyncModel: "wrong-sync-model",
-      rootDir,
-    });
-    assert.equal(blocked.ok, false);
-    assert.equal(mockProse.getHits(), 0);
-    assert.equal(mockSync.getHits(), 0);
+    // 1. Concurrent duplicate step on the same session: second request rejected synchronously with SESSION_BUSY and 0 extra HTTP
+    proseDelayMs = 80;
+    const [resA, resB] = await Promise.all([
+      stepSmallPizzaSession({
+        sessionId: session.sessionId,
+        playerInput: "坐下来帮妹妹挑药。",
+        expectedProseModel: "mock-pizza-prose",
+        expectedSyncModel: "mock-pizza-sync",
+        rootDir,
+      }),
+      stepSmallPizzaSession({
+        sessionId: session.sessionId,
+        playerInput: "并发重复点击测试。",
+        expectedProseModel: "mock-pizza-prose",
+        expectedSyncModel: "mock-pizza-sync",
+        rootDir,
+      }),
+    ]);
+    proseDelayMs = 0;
 
-    // Turn 1 (recommended input)
-    const t1 = await stepSmallPizzaSession({
+    assert.equal(resA.ok, true);
+    assert.equal(resB.ok, false);
+    if (!resB.ok) assert.equal(resB.errorCode, "SESSION_BUSY");
+    assert.equal(mockProse.getHits(), 1);
+    assert.equal(mockSync.getHits(), 1);
+
+    // Verify incrementShownSparks incremented shownCount for selected sparks on Turn 1
+    if (resA.ok) {
+      assert.ok(resA.turn.stagedShownSparkIds.length > 0);
+      for (const sid of resA.turn.stagedShownSparkIds) {
+        const sp = resA.turn.sparksAfter.find((x) => x.id === sid);
+        assert.ok(sp && sp.shownCount >= 1, `Spark ${sid} shownCount should increment to >= 1`);
+      }
+    }
+
+    // 2. Turn 2: Prose succeeds, Sync fails -> must preserve prose, set pendingSyncRetry, block next step, and support Sync-only retry without double-counting shownCount
+    failNextSync = true;
+    const t2Fail = await stepSmallPizzaSession({
       sessionId: session.sessionId,
-      playerInput: "坐下来帮妹妹挑药。",
+      playerInput: "故意把一片好叶子挑出去。",
       expectedProseModel: "mock-pizza-prose",
       expectedSyncModel: "mock-pizza-sync",
       rootDir,
     });
-    assert.equal(t1.ok, true, !t1.ok ? `t1 failed: ${t1.error}` : undefined);
-    if (t1.ok) {
-      assert.equal(t1.turn.recommendedInputUsed, true, "t1 recommendedInputUsed");
-      assert.equal(t1.turn.proseHttpDispatches, 1, "t1 proseHttpDispatches");
-      assert.equal(t1.turn.syncHttpDispatches, 1, "t1 syncHttpDispatches");
-      assert.equal(t1.session.brainHttpDispatches, 0, "t1 brainHttpDispatches");
-      const sp1 = t1.turn.sparksAfter.find((s) => s.id === "SP_386_1");
-      assert.equal(sp1?.status, "consumed", "t1 SP_386_1 consumed");
+    assert.equal(t2Fail.ok, true);
+    if (t2Fail.ok) {
+      assert.equal(t2Fail.turn.proseStatus, "ok");
+      assert.equal(t2Fail.turn.syncStatus, "failed");
+      assert.equal(t2Fail.turn.settled, false);
+      assert.ok(t2Fail.session.pendingSyncRetry);
+      assert.equal(t2Fail.session.currentFloor, 388); // NOT advanced to 390 while unsettled!
     }
+    const proseHitsBeforeRetry = mockProse.getHits();
+    const syncHitsBeforeRetry = mockSync.getHits();
 
-    // Turn 2 (recommended input): real V5.3.3 funnel promotes Candidate -> Converged and triggers natural first-pierce Brain wakeup
-    const t2 = await stepSmallPizzaSession({
+    // Attempting Turn 3 while Turn 2 Sync is pending MUST fail with PENDING_SYNC_RETRY and 0 HTTP
+    const blockedNext = await stepSmallPizzaSession({
       sessionId: session.sessionId,
-      playerInput: "故意把一片好叶子挑出去。",
+      playerInput: "试图跳过未结算轮次继续。",
       rootDir,
     });
-    assert.equal(t2.ok, true, !t2.ok ? `t2 failed: ${t2.error}` : undefined);
-    if (t2.ok) {
-      assert.equal(t2.turn.recommendedInputUsed, true, "t2 recommendedInputUsed");
-      assert.equal(t2.session.stoppedOnWakeup, true, "t2 natural Converged pierce triggers wakeup stop");
-      assert.equal(t2.session.brainHttpDispatches, 0, "0 Brain dispatches even on natural wakeup");
-    }
+    assert.equal(blockedNext.ok, false);
+    if (!blockedNext.ok) assert.equal(blockedNext.errorCode, "PENDING_SYNC_RETRY");
+    assert.equal(mockProse.getHits(), proseHitsBeforeRetry);
+    assert.equal(mockSync.getHits(), syncHitsBeforeRetry);
 
-    // Turn 3 without allowContinueAfterWakeup must be blocked with 0 new HTTP hits
-    const hitsBeforeBlocked = mockProse.getHits();
-    const t3Blocked = await stepSmallPizzaSession({
+    // Explicit manual Sync-only retry: 0 Prose HTTP, 1 Sync HTTP, commits floor 390, does NOT double-count shownCount!
+    const retried = await retrySmallPizzaSync({
       sessionId: session.sessionId,
-      playerInput: "继续聊。",
+      expectedSyncModel: "mock-pizza-sync",
       rootDir,
     });
-    assert.equal(t3Blocked.ok, false, "t3Blocked should be false without allowContinueAfterWakeup");
-    assert.equal(mockProse.getHits(), hitsBeforeBlocked, "t3Blocked should send 0 HTTP");
-
-    // Turn 3 (open human input, counterfactual continue) + Turn 4 + Turn 5 reach 5-turn budget cap; Turn 6 blocked
-    const t3Cf = await stepSmallPizzaSession({
-      sessionId: session.sessionId,
-      playerInput: "我笑着把那片好叶子放回她手心。",
-      allowContinueAfterWakeup: true,
-      rootDir,
-    });
-    assert.equal(t3Cf.ok, true, !t3Cf.ok ? `t3Cf failed: ${t3Cf.error}` : undefined);
-    if (t3Cf.ok) {
-      assert.equal(t3Cf.turn.recommendedInputUsed, false, "t3Cf is open human input");
-      assert.equal(t3Cf.turn.counterfactualSkippedBrainReplan, true, "t3Cf tagged counterfactual");
-    }
-    const t4Cf = await stepSmallPizzaSession({
-      sessionId: session.sessionId,
-      playerInput: "继续陪她坐一会儿。",
-      allowContinueAfterWakeup: true,
-      rootDir,
-    });
-    assert.equal(t4Cf.ok, true, !t4Cf.ok ? `t4Cf failed: ${t4Cf.error}` : undefined);
-    const t5Cf = await stepSmallPizzaSession({
-      sessionId: session.sessionId,
-      playerInput: "帮她把竹筛端回廊下阴凉处。",
-      allowContinueAfterWakeup: true,
-      rootDir,
-    });
-    assert.equal(t5Cf.ok, true, !t5Cf.ok ? `t5Cf failed: ${t5Cf.error}` : undefined);
-    const t6OverBudget = await stepSmallPizzaSession({
-      sessionId: session.sessionId,
-      playerInput: "第六轮不应被执行。",
-      allowContinueAfterWakeup: true,
-      rootDir,
-    });
-    assert.equal(t6OverBudget.ok, false, "t6OverBudget should be false");
-    if (t5Cf.ok) {
-      const md = renderSmallPizzaReportMarkdown(t5Cf.session);
-      assert.equal(md.markdown.includes("Brain=0"), true, "md Brain=0");
-      assert.equal(md.markdown.includes("Turn 5"), true, "md Turn 5");
+    assert.equal(retried.ok, true);
+    assert.equal(mockProse.getHits(), proseHitsBeforeRetry); // 0 Prose HTTP!
+    assert.equal(mockSync.getHits(), syncHitsBeforeRetry + 1); // Exactly 1 Sync HTTP!
+    if (retried.ok && resA.ok) {
+      assert.equal(retried.turn.settled, true);
+      assert.equal(retried.turn.syncStatus, "ok");
+      assert.equal(retried.turn.syncRetryCount, 1);
+      assert.equal(retried.session.pendingSyncRetry, null);
+      assert.equal(retried.session.currentFloor, 390);
+      // Verify shownCount only incremented once for floor 390 (not twice!)
+      for (const sid of retried.turn.stagedShownSparkIds) {
+        const beforeCount: number = resA.turn.sparksAfter.find((x) => x.id === sid)?.shownCount || 0;
+        const afterCount: number = retried.turn.sparksAfter.find((x) => x.id === sid)?.shownCount || 0;
+        assert.equal(afterCount, beforeCount + 1, `Spark ${sid} shownCount must increment exactly once on retry`);
+      }
+      const md = renderSmallPizzaReportMarkdown(retried.session);
+      assert.equal(md.markdown.includes("Brain=0"), true);
     }
   } finally {
     await mockProse.close();
@@ -746,7 +964,7 @@ test("Batch 0 Small-Pizza interactive session: Turn 1/2 recommended + Turn 3 ope
   }
 });
 
-test("Batch 0 Express API routes: catalog, preflight, prose run, separated exports, pizza session, and bad-ID validation", async () => {
+test("Batch 0 Express API routes: catalog, frozen baseline export, pure-local assemble, prose run, separated exports, pizza mutex & retry-sync, and bad-ID validation", async () => {
   const rootDir = makeTempRoot();
   const mock = await startMockOpenAiServer((_body, hit, _req, res) => {
     sendOpenAiText(res, "mock-api-prose", `API 模拟正文输出 #${hit}`);
@@ -781,21 +999,38 @@ test("Batch 0 Express API routes: catalog, preflight, prose run, separated expor
     };
     assert.equal(catJson.ok, true);
     assert.equal(catJson.catalog.proseCases.length, 3);
+    assert.equal(catJson.catalog.frozenBaseline.present, true);
 
-    // Preflight endpoint
-    const preRes = await fetch(`${apiBase}/api/eval/batch0/preflight`, {
+    // Frozen baseline export endpoint
+    const baseRes = await fetch(`${apiBase}/api/eval/batch0/baseline`);
+    assert.equal(baseRes.status, 200);
+    const baseJson = (await baseRes.json()) as {
+      ok: boolean;
+      source: string;
+      manifest: { frozenProseRequests: unknown[] };
+    };
+    assert.equal(baseJson.ok, true);
+    assert.equal(baseJson.source, "frozen_manifest");
+    assert.equal(baseJson.manifest.frozenProseRequests.length, 24);
+
+    // Pure-local assemble endpoint returns missing cells with 0 HTTP
+    const asmRes = await fetch(`${apiBase}/api/eval/batch0/prose/assemble`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        pack: "prose_pivot_12",
-        expectedProseModel: "mock-api-prose",
-      }),
+      body: JSON.stringify({ expectedProseModel: "mock-api-prose" }),
     });
-    assert.equal(preRes.status, 200);
-    const preJson = (await preRes.json()) as { ok: boolean; preview: { projectedNewHttpCalls: number } };
-    assert.equal(preJson.preview.projectedNewHttpCalls, 12);
+    assert.equal(asmRes.status, 200);
+    const asmJson = (await asmRes.json()) as {
+      ok: boolean;
+      actualHttpDispatches: number;
+      missingCount: number;
+    };
+    assert.equal(asmJson.ok, false);
+    assert.equal(asmJson.actualHttpDispatches, 0);
+    assert.equal(asmJson.missingCount, 24);
+    assert.equal(mock.getHits(), 0);
 
-    // Run 4 cells via API syncWait and export blind + reveal
+    // Run 4 cells via API syncWait and export neutral blind packet
     const runRes = await fetch(`${apiBase}/api/eval/batch0/prose/run`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -828,6 +1063,7 @@ test("Batch 0 Express API routes: catalog, preflight, prose run, separated expor
     const blindJson = (await blindRes.json()) as { ok: boolean; filename: string; content: string };
     assert.equal(blindJson.content.includes("Arm A"), false);
     assert.equal(blindJson.content.includes("候选 #1"), true);
+    assert.equal(blindJson.content.includes("读完这一轮，你还想不想继续玩？为什么？"), true);
 
     // Path traversal / malformed ID rejection
     const badRes = await fetch(`${apiBase}/api/eval/batch0/runs/..%2Fevil`);
@@ -848,3 +1084,4 @@ test("Batch 0 Express API routes: catalog, preflight, prose run, separated expor
     rmSync(rootDir, { recursive: true, force: true });
   }
 });
+

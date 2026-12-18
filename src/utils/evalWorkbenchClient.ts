@@ -871,6 +871,16 @@ export type Batch0ArmId = "A" | "B" | "C" | "D";
 export type Batch0ProsePackId = "prose_pivot_12" | "prose_followup_12" | "prose_full_24";
 export type Batch0PlanPackId = Batch0ProsePackId | "sync_replay" | "small_pizza_step";
 export type Batch0CachePolicy = "reuse_cached_ok" | "force_resample";
+export type ActualModelConsistencyStatus = "exact" | "alias_compatible" | "mismatch" | "unknown";
+
+export interface Batch0ExecutionBudget {
+  maxCalls: number;
+  maxCallsSource: "inherited" | "overridden";
+  inheritedMaxCallsPerRun: number;
+  maxBudgetUsd: number;
+  maxBudgetUsdSource: "inherited" | "overridden";
+  inheritedMaxBudgetUsd: number;
+}
 
 export interface Batch0RolePreflight {
   role: EvalRoleKey;
@@ -878,6 +888,8 @@ export interface Batch0RolePreflight {
   effectiveModel: string;
   endpointRedacted: string;
   reusedBrain: boolean;
+  reuseBrainGuardBlocked?: boolean;
+  reuseBrainGuardError?: string;
   temperature: number;
   maxTokens: number;
   maxTokensLabel: string;
@@ -887,6 +899,7 @@ export interface Batch0RolePreflight {
   hasApiKey: boolean;
   inputUsdPer1M: number | null;
   outputUsdPer1M: number | null;
+  pricingConfigured?: boolean;
   ready: boolean;
   readyError?: string;
   expectedModel?: string;
@@ -928,6 +941,11 @@ export interface Batch0CatalogSyncChain {
   chainId: string;
   title: string;
   category: "core_pack3" | "extra_research";
+  stateOrigin:
+    | "unmodified_production_merged"
+    | "synthetic_cross_genre_fixture"
+    | "controlled_counterfactual_override";
+  stateOriginNote: string;
   researchGoal: string;
   baseFloor: number;
   turnCount: number;
@@ -952,7 +970,7 @@ export interface Batch0CatalogSmallPizza {
   recommendedInputs: Array<{ turnIndex: 1 | 2; text: string; note: string }>;
   evaluationCriteria: string[];
   sampleFingerprint: string;
-  initialSparks: Array<{ id: string; status: string; onstage_spark: string }>;
+  initialSparks: Array<{ id: string; status: string; onstage_spark: string; shownCount?: number }>;
 }
 
 export interface Batch0Catalog {
@@ -962,6 +980,18 @@ export interface Batch0Catalog {
   preflight: {
     prose: Batch0RolePreflight;
     sync: Batch0RolePreflight;
+  };
+  inheritedBudget?: {
+    maxCallsPerRun: number;
+    maxBudgetUsd: number;
+  };
+  frozenBaseline?: {
+    present: boolean;
+    schema?: string;
+    frozenAt?: string;
+    productionEngineVersion?: string;
+    baselineHash?: string;
+    frozenProseRequestCount?: number;
   };
   proseSystemPrompt: string;
 }
@@ -977,9 +1007,27 @@ export interface Batch0PlanPreview {
   cacheHitUnits: number;
   projectedNewHttpCalls: number;
   maxCalls: number;
+  maxBudgetUsd?: number;
+  executionBudget?: Batch0ExecutionBudget;
+  baselineSource?: "frozen_manifest" | "live_generated";
+  baselineHash?: string;
   blockedByPreflight: boolean;
   blockReasons: string[];
   warnings: string[];
+}
+
+export interface Batch0AssembleFull24Result {
+  ok: boolean;
+  actualHttpDispatches: 0;
+  totalUnits: number;
+  cachedCount: number;
+  missingCount: number;
+  missingCellIds: string[];
+  effectiveModel: string;
+  baselineSource: "frozen_manifest" | "live_generated";
+  baselineHash?: string;
+  run?: Batch0RunRecord;
+  error?: string;
 }
 
 export interface Batch0ProseCellResult {
@@ -992,7 +1040,15 @@ export interface Batch0ProseCellResult {
   inputLabel: string;
   inputText: string;
   arm: Batch0ArmId;
-  status: "pending" | "running" | "ok" | "failed" | "skipped_budget" | "aborted";
+  status:
+    | "pending"
+    | "running"
+    | "ok"
+    | "incomplete"
+    | "model_mismatch"
+    | "failed"
+    | "skipped_budget"
+    | "aborted";
   fromCache: boolean;
   actualNetworkDispatches: number;
   blockedAutoRetry: boolean;
@@ -1002,7 +1058,10 @@ export interface Batch0ProseCellResult {
   requestedModel: string;
   actualModel: string;
   actualModelKnown: boolean;
+  modelConsistency?: ActualModelConsistencyStatus;
+  modelConsistencyNote?: string;
   finishReason: string;
+  truncated?: boolean;
   durationMs: number;
   promptTokens: number;
   completionTokens: number;
@@ -1027,13 +1086,25 @@ export interface Batch0SyncReplayTurnResult {
   observationNotes: string;
   observeCrossSceneNoImprovSeed: boolean;
   counterfactualSkippedBrainReplan: boolean;
-  status: "ok" | "failed" | "skipped_wakeup" | "skipped_budget" | "aborted";
+  exposureMode?: "no_fabricated_exposure" | "simulated_d0_exposure";
+  simulatedExposedSparkIds?: string[];
+  status:
+    | "ok"
+    | "incomplete"
+    | "model_mismatch"
+    | "failed"
+    | "skipped_wakeup"
+    | "skipped_budget"
+    | "aborted";
   actualNetworkDispatches: number;
   blockedAutoRetry: boolean;
   blockedRedirect: boolean;
   httpStatus: number | null;
   requestedModel: string;
   actualModel: string;
+  modelConsistency?: ActualModelConsistencyStatus;
+  finishReason?: string;
+  truncated?: boolean;
   durationMs: number;
   rawText: string;
   parsedSync: {
@@ -1049,7 +1120,7 @@ export interface Batch0SyncReplayTurnResult {
   error?: string;
   funnelBefore: string;
   funnelAfter: string;
-  sparksAfterSummary: Array<{ id: string; status: string; focusTag?: string }>;
+  sparksAfterSummary: Array<{ id: string; status: string; focusTag?: string; shownCount?: number }>;
   factsAdded: Array<{
     content: string;
     epistemic?: string;
@@ -1069,6 +1140,8 @@ export interface Batch0SyncReplayChainResult {
   chainId: string;
   title: string;
   category: "core_pack3" | "extra_research";
+  stateOrigin?: string;
+  stateOriginNote?: string;
   researchGoal: string;
   baseFloor: number;
   stoppedOnWakeup: boolean;
@@ -1088,11 +1161,17 @@ export interface Batch0RunRecord {
   completedAt?: string;
   status: "running" | "completed" | "stopped" | "failed_preflight" | "partial";
   stopReason?: string;
+  assembledPureLocal?: boolean;
   cachePolicy?: Batch0CachePolicy;
   maxCalls: number;
+  maxBudgetUsd?: number;
+  executionBudget?: Batch0ExecutionBudget;
   expectedModel?: string;
   stopOnBrainWakeup?: boolean;
   continueAfterWakeup?: boolean;
+  simulateD0Exposure?: boolean;
+  baselineSource?: "frozen_manifest" | "live_generated";
+  baselineHash?: string;
   codeFingerprint: EvalCodeFingerprint;
   modelFingerprintHash: string;
   rolePreflight: Batch0RolePreflight;
@@ -1103,6 +1182,8 @@ export interface Batch0RunRecord {
     totalUnits: number;
     completedUnits: number;
     okUnits: number;
+    incompleteUnits?: number;
+    modelMismatchUnits?: number;
     failedUnits: number;
     skippedBudgetUnits: number;
     abortedUnits: number;
@@ -1114,6 +1195,8 @@ export interface Batch0RunRecord {
     judgeHttpDispatches: 0;
     totalPromptTokens: number;
     totalCompletionTokens: number;
+    knownCostUsd?: number;
+    unknownCostDispatches?: number;
     estCostUsd: number | null;
     costKnown: boolean;
     totalDurationMs: number;
@@ -1131,10 +1214,24 @@ export interface Batch0RunIndexEntry {
   effectiveModel: string;
   reusedBrain: boolean;
   okUnits: number;
+  incompleteUnits?: number;
+  modelMismatchUnits?: number;
   totalUnits: number;
   actualHttpDispatches: number;
   cacheHits: number;
   failedUnits: number;
+  assembledPureLocal?: boolean;
+}
+
+export interface Batch0SmallPizzaPendingSync {
+  turnIndex: number;
+  userFloor: number;
+  assistantFloor: number;
+  playerInput: string;
+  proseText: string;
+  lastSyncError: string;
+  retryAttempts: number;
+  createdAt: string;
 }
 
 export interface Batch0SmallPizzaTurnRecord {
@@ -1147,26 +1244,33 @@ export interface Batch0SmallPizzaTurnRecord {
   d0StageMode: string;
   d0SelectedSparkIds: string[];
   d0Text: string;
-  proseStatus: "ok" | "failed";
+  stagedShownSparkIds?: string[];
+  proseStatus: "ok" | "incomplete" | "model_mismatch" | "failed";
   proseModel: string;
   proseActualModel: string;
+  proseModelConsistency?: ActualModelConsistencyStatus;
+  proseFinishReason?: string;
+  proseTruncated?: boolean;
   proseHttpDispatches: number;
   proseDurationMs: number;
   proseText: string;
   proseChars: number;
   proseError?: string;
-  syncStatus: "ok" | "failed" | "skipped_prose_failed";
+  syncStatus: "ok" | "incomplete" | "model_mismatch" | "failed" | "skipped_prose_failed";
   syncModel: string;
   syncActualModel: string;
+  syncModelConsistency?: ActualModelConsistencyStatus;
   syncHttpDispatches: number;
   syncDurationMs: number;
   syncRawText: string;
   parsedSync: Record<string, unknown> | null;
   syncError?: string;
+  syncRetryCount?: number;
+  settled?: boolean;
   funnelBefore: string;
   funnelAfter: string;
-  sparksBefore: Array<{ id: string; status: string; onstage_spark: string }>;
-  sparksAfter: Array<{ id: string; status: string; onstage_spark: string }>;
+  sparksBefore: Array<{ id: string; status: string; onstage_spark: string; shownCount?: number }>;
+  sparksAfter: Array<{ id: string; status: string; onstage_spark: string; shownCount?: number }>;
   wakeupDecision: { shouldWake: boolean; kind: string; reason: string } | null;
   createdAt: string;
 }
@@ -1185,10 +1289,13 @@ export interface Batch0SmallPizzaSession {
   stoppedOnWakeup: boolean;
   stopWakeupReason: string | null;
   stopWakeupKind: string | null;
+  pendingSyncRetry?: Batch0SmallPizzaPendingSync | null;
   brainHttpDispatches: 0;
   judgeHttpDispatches: 0;
   totalProseHttpDispatches: number;
   totalSyncHttpDispatches: number;
+  knownCostUsd?: number;
+  unknownCostDispatches?: number;
   recommendedInputs: Array<{ turnIndex: 1 | 2; text: string; note: string }>;
   evaluationCriteria: string[];
   turns: Batch0SmallPizzaTurnRecord[];
@@ -1203,6 +1310,7 @@ export interface Batch0SmallPizzaSessionSummary {
   maxTurnsBudget: 5;
   stoppedOnWakeup: boolean;
   stopWakeupReason: string | null;
+  hasPendingSyncRetry?: boolean;
   totalProseHttpDispatches: number;
   totalSyncHttpDispatches: number;
 }
@@ -1217,13 +1325,25 @@ export async function fetchBatch0Catalog(accessToken?: string): Promise<{
   return fetchJson("/api/eval/batch0/catalog", { method: "GET", accessToken });
 }
 
+export async function fetchBatch0FrozenBaseline(accessToken?: string): Promise<{
+  ok: boolean;
+  source: "frozen_manifest" | "live_generated";
+  filename: string;
+  mimeType: string;
+  manifest: Record<string, unknown>;
+}> {
+  return fetchJson("/api/eval/batch0/baseline", { method: "GET", accessToken });
+}
+
 export async function fetchBatch0Preflight(
   payload: {
     pack: Batch0PlanPackId;
     cachePolicy?: Batch0CachePolicy;
     expectedProseModel?: string;
     expectedSyncModel?: string;
+    confirmReuseBrain?: boolean;
     maxCalls?: number;
+    maxBudgetUsd?: number;
     onlyCellIds?: string[];
     chainIds?: string[];
   },
@@ -1236,12 +1356,28 @@ export async function fetchBatch0Preflight(
   });
 }
 
+export async function assembleBatch0Full24Local(
+  payload: {
+    blindSeed?: string;
+    expectedProseModel?: string;
+  },
+  accessToken?: string
+): Promise<Batch0AssembleFull24Result> {
+  return fetchJson("/api/eval/batch0/prose/assemble", {
+    method: "POST",
+    body: JSON.stringify(payload),
+    accessToken,
+  });
+}
+
 export async function startBatch0ProseCompareRun(
   payload: {
     pack: Batch0ProsePackId;
     cachePolicy?: Batch0CachePolicy;
     expectedProseModel?: string;
+    confirmReuseBrain?: boolean;
     maxCalls?: number;
+    maxBudgetUsd?: number;
     onlyCellIds?: string[];
     blindSeed?: string;
   },
@@ -1260,7 +1396,9 @@ export async function startBatch0SyncReplayRun(
     expectedSyncModel?: string;
     stopOnBrainWakeup?: boolean;
     continueAfterWakeup?: boolean;
+    simulateD0Exposure?: boolean;
     maxCalls?: number;
+    maxBudgetUsd?: number;
   },
   accessToken?: string
 ): Promise<{ ok: boolean; run: Batch0RunRecord }> {
@@ -1329,6 +1467,8 @@ export async function stepBatch0PizzaSession(
     playerInput: string;
     expectedProseModel?: string;
     expectedSyncModel?: string;
+    confirmReuseBrain?: boolean;
+    maxBudgetUsd?: number;
     allowContinueAfterWakeup?: boolean;
   },
   accessToken?: string
@@ -1344,6 +1484,28 @@ export async function stepBatch0PizzaSession(
   });
 }
 
+export async function retryBatch0PizzaSync(
+  sessionId: string,
+  payload: {
+    expectedSyncModel?: string;
+    maxBudgetUsd?: number;
+  },
+  accessToken?: string
+): Promise<{
+  ok: boolean;
+  session: Batch0SmallPizzaSession;
+  turn: Batch0SmallPizzaTurnRecord;
+}> {
+  return fetchJson(
+    `/api/eval/batch0/pizza/sessions/${encodeURIComponent(sessionId)}/retry-sync`,
+    {
+      method: "POST",
+      body: JSON.stringify(payload),
+      accessToken,
+    }
+  );
+}
+
 export async function exportBatch0PizzaArtifact(
   sessionId: string,
   kind: "report_md" | "raw_json",
@@ -1355,5 +1517,6 @@ export async function exportBatch0PizzaArtifact(
     accessToken,
   });
 }
+
 
 

@@ -213,6 +213,14 @@ export interface RelationBoundaryNote {
   status: "active" | "superseded";
 }
 
+export type WorldClockKind = "objective_deadline" | "event_pressure";
+
+export type WorldClockProgressSource =
+  | "init"
+  | "sync"
+  | "catchup"
+  | "brain_calibration";
+
 export interface WorldClock {
   id: string;
   title: string;
@@ -225,8 +233,26 @@ export interface WorldClock {
   status: "ticking" | "ready" | "dormant" | "resolved";
   /** Optional spillover hint when progress fills (non-railroading background shift, never forcing player choice). */
   spilloverHint?: string;
+  /** Explicit distinction between objective time-bound deadline clocks vs event/pressure escalation clocks. */
+  clockKind?: WorldClockKind;
   lastTickedFloor?: number;
+  lastTickedSwipeId?: number;
   lastTickReason?: string;
+  /** Story-time or event evidence anchor already absorbed into current progress (prevents double-counting). */
+  lastCountedAnchor?: string;
+  /** Provenance of the most recent authoritative progress commit. */
+  lastProgressSource?: WorldClockProgressSource;
+  /** Excess steps beyond `maxSteps` when a large time skip overflows the clock. */
+  overflowSteps?: number;
+  /** Floor where the clock reached `ready` (critical/overflow threshold). */
+  readyFloor?: number;
+  /** Floor where the clock was settled (`resolved`). */
+  resolvedFloor?: number;
+  /** Concise note when a clock is paused/downgraded to `dormant`. */
+  dormantReason?: string;
+  /** Audit metadata for the latest justified Brain calibration (never set by normal replan echo). */
+  lastCalibrationFloor?: number;
+  lastCalibrationReason?: string;
 }
 
 export interface SessionAvoidanceAnchor {
@@ -976,7 +1002,19 @@ export interface SyncCheckResult {
   planted_seed_ids?: string[];
   echoed_seed_ids?: string[];
   anchored_seed_ids?: string[];
-  clock_ticks?: Array<{ id: string; delta: number; reason?: string }>;
+  clock_ticks?: Array<{
+    id: string;
+    delta: number;
+    reason?: string;
+    /** Concise story-time or event anchor newly absorbed by this tick (deduplicated against lastCountedAnchor). */
+    elapsed_anchor?: string;
+    /** Explicit Sync signal that no actual in-world time elapsed (blocks objective_deadline clocks). */
+    no_time_elapsed?: boolean;
+    /** True when this tick catches up across missed turns/floors. */
+    is_catchup?: boolean;
+    /** Optional missed floor numbers covered by a catch-up tick (prevents double-counting already-ticked floors). */
+    covered_floors?: number[];
+  }>;
   intensity: TensionLevel;
   /** Optional mood distinguishing conflict deadlock vs intimate warmth or aftermath. */
   tension_mood?: TensionMood;
@@ -1072,17 +1110,26 @@ export interface BrainUpdatePayload {
     relatedIds?: string[];
     evidence?: string;
   }>;
-  /** V5.3.1 Brain legislative updates for A03 non-railroading situation clocks. */
+  /** V5.3.1+ Brain legislative updates for A03 non-railroading situation clocks. */
   clock_updates?: Array<{
     id?: string;
     title: string;
     progress?: number;
     maxSteps?: number;
     status?: WorldClock["status"];
+    clockKind?: WorldClockKind;
     onstage_sign?: string;
     trigger_hint?: string;
     secret_consequence?: string;
     spilloverHint?: string;
+    /** Explicit justified calibration target progress (only way Brain may modify an existing clock's progress). */
+    calibrationProgress?: number;
+    /** Required non-empty justification for explicit Brain calibration. */
+    calibrationReason?: string;
+    /** Optional story-time/event anchor absorbed by an explicit calibration. */
+    calibrationAnchor?: string;
+    /** Optional reason when Brain sets a clock dormant. */
+    dormantReason?: string;
   }>;
   /** V5.3.1 Brain legislative updates for A04 observable behavioral/permission boundary notes (non-numeric). */
   relation_notes?: Array<{

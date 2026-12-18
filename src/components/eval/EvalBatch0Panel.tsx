@@ -14,13 +14,16 @@ import {
 } from "lucide-react";
 import type { PromptStudioTheme } from "../PromptPreviewStudio";
 import {
+  assembleBatch0Full24Local,
   createBatch0PizzaSession,
   exportBatch0PizzaArtifact,
   exportBatch0RunArtifact,
   fetchBatch0Catalog,
+  fetchBatch0FrozenBaseline,
   fetchBatch0PizzaSession,
   fetchBatch0Preflight,
   fetchBatch0RunDetail,
+  retryBatch0PizzaSync,
   startBatch0ProseCompareRun,
   startBatch0SyncReplayRun,
   stepBatch0PizzaSession,
@@ -58,7 +61,14 @@ function triggerDownload(filename: string, mimeType: string, content: string): v
 
 function statusColor(status: string, t: PromptStudioTheme): string {
   if (status === "ok" || status === "completed") return t.success;
-  if (status === "failed" || status === "failed_preflight") return t.danger;
+  if (
+    status === "failed" ||
+    status === "failed_preflight" ||
+    status === "incomplete" ||
+    status === "model_mismatch"
+  ) {
+    return t.danger;
+  }
   if (status === "running") return t.accent;
   return t.inkMuted;
 }
@@ -81,11 +91,14 @@ export function EvalBatch0Panel({
   // Preflight locks & pack controls
   const [expectedProseModel, setExpectedProseModel] = useState("");
   const [expectedSyncModel, setExpectedSyncModel] = useState("");
+  const [confirmReuseBrain, setConfirmReuseBrain] = useState(false);
   const [proseCachePolicy, setProseCachePolicy] = useState<Batch0CachePolicy>("reuse_cached_ok");
-  const [proseMaxCalls, setProseMaxCalls] = useState(12);
+  const [proseMaxCallsOverride, setProseMaxCallsOverride] = useState<string>("");
+  const [maxBudgetUsdOverride, setMaxBudgetUsdOverride] = useState<string>("");
   const [blindSeed, setBlindSeed] = useState("");
   const [pivotPreview, setPivotPreview] = useState<Batch0PlanPreview | null>(null);
   const [followupPreview, setFollowupPreview] = useState<Batch0PlanPreview | null>(null);
+  const [assembleMissingIds, setAssembleMissingIds] = useState<string[]>([]);
   const [expandedCaseId, setExpandedCaseId] = useState<string | null>(null);
   const [expandedCellId, setExpandedCellId] = useState<string | null>(null);
 
@@ -98,13 +111,33 @@ export function EvalBatch0Panel({
   ]);
   const [stopOnWakeup, setStopOnWakeup] = useState(true);
   const [continueAfterWakeup, setContinueAfterWakeup] = useState(false);
-  const [syncMaxCalls, setSyncMaxCalls] = useState(14);
+  const [simulateD0Exposure, setSimulateD0Exposure] = useState(false);
+  const [syncMaxCallsOverride, setSyncMaxCallsOverride] = useState<string>("");
   const [syncPreview, setSyncPreview] = useState<Batch0PlanPreview | null>(null);
 
   // Small pizza controls
   const [pizzaInput, setPizzaInput] = useState("");
   const [pizzaAllowCounterfactual, setPizzaAllowCounterfactual] = useState(false);
   const [pizzaStepping, setPizzaStepping] = useState(false);
+
+  const parsedProseMaxCalls = useMemo(() => {
+    const n = Number(proseMaxCallsOverride);
+    return proseMaxCallsOverride.trim() !== "" && Number.isFinite(n) && n >= 1
+      ? Math.min(48, Math.round(n))
+      : undefined;
+  }, [proseMaxCallsOverride]);
+
+  const parsedSyncMaxCalls = useMemo(() => {
+    const n = Number(syncMaxCallsOverride);
+    return syncMaxCallsOverride.trim() !== "" && Number.isFinite(n) && n >= 1
+      ? Math.min(30, Math.round(n))
+      : undefined;
+  }, [syncMaxCallsOverride]);
+
+  const parsedMaxBudgetUsd = useMemo(() => {
+    const n = Number(maxBudgetUsdOverride);
+    return maxBudgetUsdOverride.trim() !== "" && Number.isFinite(n) && n > 0 ? n : undefined;
+  }, [maxBudgetUsdOverride]);
 
   const loadCatalogAndLists = useCallback(async () => {
     setLoading(true);
@@ -144,7 +177,9 @@ export function EvalBatch0Panel({
             pack: "prose_pivot_12",
             cachePolicy: proseCachePolicy,
             expectedProseModel,
-            maxCalls: proseMaxCalls,
+            confirmReuseBrain,
+            maxCalls: parsedProseMaxCalls,
+            maxBudgetUsd: parsedMaxBudgetUsd,
           },
           accessToken
         ),
@@ -153,7 +188,9 @@ export function EvalBatch0Panel({
             pack: "prose_followup_12",
             cachePolicy: proseCachePolicy,
             expectedProseModel,
-            maxCalls: proseMaxCalls,
+            confirmReuseBrain,
+            maxCalls: parsedProseMaxCalls,
+            maxBudgetUsd: parsedMaxBudgetUsd,
           },
           accessToken
         ),
@@ -162,7 +199,8 @@ export function EvalBatch0Panel({
             pack: "sync_replay",
             chainIds: selectedChainIds,
             expectedSyncModel,
-            maxCalls: syncMaxCalls,
+            maxCalls: parsedSyncMaxCalls,
+            maxBudgetUsd: parsedMaxBudgetUsd,
           },
           accessToken
         ),
@@ -177,10 +215,12 @@ export function EvalBatch0Panel({
     accessToken,
     proseCachePolicy,
     expectedProseModel,
-    proseMaxCalls,
+    confirmReuseBrain,
+    parsedProseMaxCalls,
+    parsedMaxBudgetUsd,
     selectedChainIds,
     expectedSyncModel,
-    syncMaxCalls,
+    parsedSyncMaxCalls,
   ]);
 
   useEffect(() => {
@@ -213,16 +253,22 @@ export function EvalBatch0Panel({
     };
   }, [activeRun?.runId, activeRun?.status, accessToken, loadCatalogAndLists]);
 
-  const handleStartProsePack = async (pack: Batch0ProsePackId, onlyCellIds?: string[]) => {
+  const handleStartProsePack = async (
+    pack: Batch0ProsePackId,
+    onlyCellIds?: string[],
+    cachePolicyOverride?: Batch0CachePolicy
+  ) => {
     setErrorMsg(null);
     setNoticeMsg(null);
     try {
       const res = await startBatch0ProseCompareRun(
         {
           pack,
-          cachePolicy: onlyCellIds ? "force_resample" : proseCachePolicy,
+          cachePolicy: cachePolicyOverride || (onlyCellIds ? "force_resample" : proseCachePolicy),
           expectedProseModel: expectedProseModel.trim() || undefined,
-          maxCalls: proseMaxCalls,
+          confirmReuseBrain,
+          maxCalls: parsedProseMaxCalls,
+          maxBudgetUsd: parsedMaxBudgetUsd,
           onlyCellIds,
           blindSeed: blindSeed.trim() || undefined,
         },
@@ -230,6 +276,7 @@ export function EvalBatch0Panel({
       );
       setActiveRun(res.run);
       setSubTab("prose");
+      setAssembleMissingIds([]);
       if (res.run.status === "failed_preflight") {
         setErrorMsg(res.run.stopReason || "预检拦截：未发出任何网络请求。");
       } else {
@@ -238,6 +285,50 @@ export function EvalBatch0Panel({
       void refreshPreviews();
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : "启动四组正文对照失败。");
+    }
+  };
+
+  const handleAssembleFull24PureLocal = async () => {
+    setErrorMsg(null);
+    setNoticeMsg(null);
+    setAssembleMissingIds([]);
+    try {
+      const res = await assembleBatch0Full24Local(
+        {
+          blindSeed: blindSeed.trim() || undefined,
+          expectedProseModel: expectedProseModel.trim() || undefined,
+        },
+        accessToken
+      );
+      if (!res.ok) {
+        setAssembleMissingIds(res.missingCellIds || []);
+        setErrorMsg(
+          res.error ||
+            `缓存尚缺 ${res.missingCount}/${res.totalUnits} 单元（纯本地 0 HTTP，未自动补跑）。`
+        );
+        return;
+      }
+      if (res.run) {
+        setActiveRun(res.run);
+        setSubTab("prose");
+        setNoticeMsg(
+          `纯本地 0 HTTP 汇总完成：${res.run.runId}（24/24 命中有效缓存，可直接导出匿名盲评包）。`
+        );
+        void loadCatalogAndLists();
+      }
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : "纯本地汇总 24 单元失败。");
+    }
+  };
+
+  const handleExportFrozenBaseline = async () => {
+    setErrorMsg(null);
+    try {
+      const res = await fetchBatch0FrozenBaseline(accessToken);
+      triggerDownload(res.filename, res.mimeType, JSON.stringify(res.manifest, null, 2));
+      setNoticeMsg(`已导出冻结基线：${res.filename}（来源：${res.source}）`);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : "导出冻结基线失败。");
     }
   };
 
@@ -255,7 +346,9 @@ export function EvalBatch0Panel({
           expectedSyncModel: expectedSyncModel.trim() || undefined,
           stopOnBrainWakeup: stopOnWakeup,
           continueAfterWakeup: !stopOnWakeup && continueAfterWakeup,
-          maxCalls: syncMaxCalls,
+          simulateD0Exposure,
+          maxCalls: parsedSyncMaxCalls,
+          maxBudgetUsd: parsedMaxBudgetUsd,
         },
         accessToken
       );
@@ -325,6 +418,8 @@ export function EvalBatch0Panel({
           playerInput: text,
           expectedProseModel: expectedProseModel.trim() || undefined,
           expectedSyncModel: expectedSyncModel.trim() || undefined,
+          confirmReuseBrain,
+          maxBudgetUsd: parsedMaxBudgetUsd,
           allowContinueAfterWakeup: pizzaAllowCounterfactual,
         },
         accessToken
@@ -337,6 +432,32 @@ export function EvalBatch0Panel({
       void loadCatalogAndLists();
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : "执行小披萨单轮失败。");
+    } finally {
+      setPizzaStepping(false);
+    }
+  };
+
+  const handleRetryPizzaSync = async () => {
+    if (!activePizza) return;
+    setPizzaStepping(true);
+    setErrorMsg(null);
+    setNoticeMsg(null);
+    try {
+      const res = await retryBatch0PizzaSync(
+        activePizza.sessionId,
+        {
+          expectedSyncModel: expectedSyncModel.trim() || undefined,
+          maxBudgetUsd: parsedMaxBudgetUsd,
+        },
+        accessToken
+      );
+      setActivePizza(res.session);
+      setNoticeMsg(
+        `Turn ${res.turn.turnIndex} Sync 重试完成（0 正文请求）：Sync=${res.turn.syncStatus}，已提交=${String(res.turn.settled)}。`
+      );
+      void loadCatalogAndLists();
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : "重试小披萨本轮 Sync 失败。");
     } finally {
       setPizzaStepping(false);
     }
@@ -357,7 +478,13 @@ export function EvalBatch0Panel({
   const failedProseCellIds = useMemo(() => {
     if (!activeRun || activeRun.kind !== "prose_compare" || !activeRun.proseCells) return [];
     return activeRun.proseCells
-      .filter((c) => c.status === "failed" || c.status === "aborted")
+      .filter(
+        (c) =>
+          c.status === "failed" ||
+          c.status === "incomplete" ||
+          c.status === "model_mismatch" ||
+          c.status === "aborted"
+      )
       .map((c) => c.cellId);
   }, [activeRun]);
 
@@ -416,24 +543,45 @@ export function EvalBatch0Panel({
 
         {info.reusedBrain && (
           <div
-            className="text-[11px] px-2 py-1.5 border rounded flex items-center justify-between gap-2"
+            className="text-[11px] px-2 py-1.5 border rounded flex flex-col gap-1.5"
             style={{
               borderColor: t.danger,
               backgroundColor: t.surfaceSubtle,
               color: t.danger,
             }}
           >
-            <span className="inline-flex items-center gap-1">
-              <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
-              当前正复用 Brain 渠道，启动前请确认不会误耗高价 Brain 额度。
-            </span>
-            <button
-              type="button"
-              onClick={onOpenConfig}
-              className="underline font-medium shrink-0 cursor-pointer"
-            >
-              去修改
-            </button>
+            <div className="flex items-center justify-between gap-2">
+              <span className="inline-flex items-center gap-1">
+                <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+                高价渠道防误用：当前正复用 Brain 渠道，预期模型锁为空时服务端将 0 请求拦截。
+              </span>
+              <button
+                type="button"
+                onClick={onOpenConfig}
+                className="underline font-medium shrink-0 cursor-pointer"
+              >
+                去修改
+              </button>
+            </div>
+            {info.role === "prose" && (
+              <label
+                className="inline-flex items-center gap-1.5 cursor-pointer"
+                style={{ color: t.inkPrimary }}
+              >
+                <input
+                  type="checkbox"
+                  checked={confirmReuseBrain}
+                  onChange={(e) => setConfirmReuseBrain(e.target.checked)}
+                />
+                我已确认本次正文实验确实允许复用高价 Brain 模型（或改填下方精确预期模型锁）
+              </label>
+            )}
+          </div>
+        )}
+
+        {info.pricingConfigured === false && (
+          <div className="text-[11px]" style={{ color: t.inkMuted }}>
+            单价未配置：本次费用将如实标注为「未知」而非 $0。
           </div>
         )}
 
@@ -498,18 +646,29 @@ export function EvalBatch0Panel({
             严格复用单次网络请求守卫：每实验单元最多 1 次 HTTP 请求，禁止自动重试、护甲降级重发与 3xx 自动重定向。正文系统提示不设字数上限。
           </p>
         </div>
-        <button
-          type="button"
-          onClick={() => {
-            void loadCatalogAndLists();
-            void refreshPreviews();
-          }}
-          className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs border rounded cursor-pointer"
-          style={{ borderColor: t.hairline, color: t.inkSecondary }}
-        >
-          <RefreshCw className="w-3.5 h-3.5" />
-          刷新角色预检
-        </button>
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            onClick={() => void handleExportFrozenBaseline()}
+            className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs border rounded cursor-pointer"
+            style={{ borderColor: t.hairline, color: t.inkSecondary }}
+          >
+            <Download className="w-3.5 h-3.5" />
+            导出冻结基线 (.json)
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              void loadCatalogAndLists();
+              void refreshPreviews();
+            }}
+            className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs border rounded cursor-pointer"
+            style={{ borderColor: t.hairline, color: t.inkSecondary }}
+          >
+            <RefreshCw className="w-3.5 h-3.5" />
+            刷新角色预检
+          </button>
+        </div>
       </div>
 
       {/* Resolved Role Preflight Strip */}
@@ -729,26 +888,41 @@ export function EvalBatch0Panel({
               </label>
 
               <label className="inline-flex items-center gap-1.5" style={{ color: t.inkSecondary }}>
-                maxCalls 硬上限
+                maxCalls（默认继承 {catalog.inheritedBudget?.maxCallsPerRun ?? 24}）
                 <input
                   type="number"
                   min={1}
                   max={48}
-                  value={proseMaxCalls}
-                  onChange={(e) => setProseMaxCalls(Math.max(1, Math.min(48, Number(e.target.value) || 12)))}
+                  value={proseMaxCallsOverride}
+                  onChange={(e) => setProseMaxCallsOverride(e.target.value)}
+                  placeholder={String(catalog.inheritedBudget?.maxCallsPerRun ?? 24)}
                   className="w-16 px-2 py-1 border rounded font-mono-code text-xs bg-transparent"
                   style={{ borderColor: t.hairline, color: t.inkPrimary }}
                 />
               </label>
 
               <label className="inline-flex items-center gap-1.5" style={{ color: t.inkSecondary }}>
-                盲评种子（可选）
+                maxBudgetUsd（默认继承 ${catalog.inheritedBudget?.maxBudgetUsd ?? 5}）
+                <input
+                  type="number"
+                  min={0.01}
+                  step={0.5}
+                  value={maxBudgetUsdOverride}
+                  onChange={(e) => setMaxBudgetUsdOverride(e.target.value)}
+                  placeholder={String(catalog.inheritedBudget?.maxBudgetUsd ?? 5)}
+                  className="w-16 px-2 py-1 border rounded font-mono-code text-xs bg-transparent"
+                  style={{ borderColor: t.hairline, color: t.inkPrimary }}
+                />
+              </label>
+
+              <label className="inline-flex items-center gap-1.5" style={{ color: t.inkSecondary }}>
+                盲评种子（仅揭晓表）
                 <input
                   type="text"
                   value={blindSeed}
                   onChange={(e) => setBlindSeed(e.target.value)}
                   placeholder="留空随机"
-                  className="w-28 px-2 py-1 border rounded font-mono-code text-xs bg-transparent"
+                  className="w-24 px-2 py-1 border rounded font-mono-code text-xs bg-transparent"
                   style={{ borderColor: t.hairline, color: t.inkPrimary }}
                 />
               </label>
@@ -806,12 +980,31 @@ export function EvalBatch0Panel({
               <button
                 type="button"
                 disabled={activeRun?.status === "running"}
-                onClick={() => void handleStartProsePack("prose_full_24")}
+                onClick={() => void handleAssembleFull24PureLocal()}
                 className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs border rounded cursor-pointer disabled:opacity-50"
-                style={{ borderColor: t.hairline, color: t.inkSecondary }}
+                style={{ borderColor: t.hairline, color: t.inkPrimary }}
               >
-                汇总 24 单元盲评包（复用已完成缓存）
+                汇总 24 单元盲评包（纯本地 0 HTTP）
               </button>
+
+              {assembleMissingIds.length > 0 && (
+                <button
+                  type="button"
+                  disabled={activeRun?.status === "running"}
+                  onClick={() =>
+                    void handleStartProsePack(
+                      "prose_full_24",
+                      assembleMissingIds,
+                      "reuse_cached_ok"
+                    )
+                  }
+                  className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs border rounded cursor-pointer"
+                  style={{ borderColor: t.accent, color: t.accent }}
+                >
+                  <Play className="w-3.5 h-3.5" />
+                  仅补跑缺失单元 ({assembleMissingIds.length})
+                </button>
+              )}
 
               {failedProseCellIds.length > 0 && activeRun?.kind === "prose_compare" && (
                 <button
@@ -820,14 +1013,15 @@ export function EvalBatch0Panel({
                   onClick={() =>
                     void handleStartProsePack(
                       activeRun.pack as Batch0ProsePackId,
-                      failedProseCellIds
+                      failedProseCellIds,
+                      "force_resample"
                     )
                   }
                   className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs border rounded cursor-pointer"
                   style={{ borderColor: t.danger, color: t.danger }}
                 >
                   <RotateCcw className="w-3.5 h-3.5" />
-                  仅重跑失败单元 ({failedProseCellIds.length})
+                  仅重跑异常/截断单元 ({failedProseCellIds.length})
                 </button>
               )}
 
@@ -1014,7 +1208,13 @@ export function EvalBatch0Panel({
                       <div className="font-medium flex flex-wrap items-center gap-2" style={{ color: t.inkPrimary }}>
                         <span>{ch.title}</span>
                         <span className="font-mono-code text-[11px]" style={{ color: t.inkMuted }}>
-                          ({ch.turnCount} 轮 · {ch.category === "core_pack3" ? "核心包 3" : "专项研究"})
+                          ({ch.turnCount} 轮 · {ch.category === "core_pack3" ? "核心包 3" : "专项研究"} ·{" "}
+                          {ch.stateOrigin === "unmodified_production_merged"
+                            ? "真实未篡改基线"
+                            : ch.stateOrigin === "controlled_counterfactual_override"
+                              ? "反事实控制变量"
+                              : "跨题材合成"}
+                          )
                         </span>
                       </div>
                       <div className="text-[11px] mt-0.5" style={{ color: t.inkSecondary }}>
@@ -1050,14 +1250,24 @@ export function EvalBatch0Panel({
                 </label>
               )}
 
+              <label className="inline-flex items-center gap-1.5 cursor-pointer" style={{ color: t.inkSecondary }}>
+                <input
+                  type="checkbox"
+                  checked={simulateD0Exposure}
+                  onChange={(e) => setSimulateD0Exposure(e.target.checked)}
+                />
+                显式对照：模拟 @D0 曝光（默认关闭，不伪造历史曝光）
+              </label>
+
               <label className="inline-flex items-center gap-1.5" style={{ color: t.inkSecondary }}>
-                maxCalls
+                maxCalls（默认继承）
                 <input
                   type="number"
                   min={1}
                   max={30}
-                  value={syncMaxCalls}
-                  onChange={(e) => setSyncMaxCalls(Math.max(1, Math.min(30, Number(e.target.value) || 14)))}
+                  value={syncMaxCallsOverride}
+                  onChange={(e) => setSyncMaxCallsOverride(e.target.value)}
+                  placeholder={String(catalog.inheritedBudget?.maxCallsPerRun ?? 24)}
                   className="w-16 px-2 py-1 border rounded font-mono-code text-xs bg-transparent"
                   style={{ borderColor: t.hairline, color: t.inkPrimary }}
                 />
@@ -1317,8 +1527,30 @@ export function EvalBatch0Panel({
                 </div>
               )}
 
+              {activePizza.pendingSyncRetry && (
+                <div
+                  className="p-3 border rounded text-xs flex flex-wrap items-center justify-between gap-2"
+                  style={{ borderColor: t.danger, backgroundColor: t.surfaceSubtle, color: t.danger }}
+                >
+                  <div>
+                    Turn {activePizza.pendingSyncRetry.turnIndex} 正文已保留，但真 Sync 结算失败（
+                    {activePizza.pendingSyncRetry.lastSyncError}）。禁止携带未结算状态进入下一轮；请显式重试本轮 Sync 或停止会话。
+                  </div>
+                  <button
+                    type="button"
+                    disabled={pizzaStepping}
+                    onClick={() => void handleRetryPizzaSync()}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded cursor-pointer disabled:opacity-50"
+                    style={{ backgroundColor: t.danger, color: t.accentTextOnSolid }}
+                  >
+                    <RotateCcw className="w-3.5 h-3.5" />
+                    仅重试本轮 Sync（0 正文请求）
+                  </button>
+                </div>
+              )}
+
               {/* Turn Input Box */}
-              {activePizza.turns.length < activePizza.maxTurnsBudget && (
+              {activePizza.turns.filter((x) => x.settled !== false).length < activePizza.maxTurnsBudget && (
                 <div
                   className="p-3 border rounded-md flex flex-col gap-2"
                   style={{ borderColor: t.hairline, backgroundColor: t.surfaceSubtle }}
@@ -1357,6 +1589,7 @@ export function EvalBatch0Panel({
                       type="button"
                       disabled={
                         pizzaStepping ||
+                        Boolean(activePizza.pendingSyncRetry) ||
                         (activePizza.stoppedOnWakeup && !pizzaAllowCounterfactual)
                       }
                       onClick={() => void handleStepPizza()}

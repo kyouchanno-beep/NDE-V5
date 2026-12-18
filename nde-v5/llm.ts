@@ -20,8 +20,10 @@ import type {
   TidalPhase,
   VaultOp,
   WorldClock,
+  WorldClockKind,
 } from "./types";
 import {
+  sanitizeClockKind,
   sanitizeEpistemicType,
   sanitizeFactCertainty,
   sanitizeStringList,
@@ -2757,14 +2759,61 @@ export function parseBrainProseOutput(
       let progress: number | undefined;
       let maxSteps: number | undefined;
       let status: WorldClock["status"] | undefined;
+      let clockKind: WorldClockKind | undefined;
       let trigger_hint: string | undefined;
       let spilloverHint: string | undefined;
       let onstage_sign: string | undefined;
+      let calibrationProgress: number | undefined;
+      let calibrationReason: string | undefined;
+      let calibrationAnchor: string | undefined;
+      let dormantReason: string | undefined;
       for (const seg of segs) {
         const progM = seg.match(/^(?:进度\s*[:：]\s*)?(\d+)\s*\/\s*(\d+)$/);
         if (progM) {
           progress = Number(progM[1]);
           maxSteps = Number(progM[2]);
+          continue;
+        }
+        const calProgM = seg.match(
+          /^(?:校准进度|显式校准|校准|校正|纠偏)\s*[:：]\s*(\d+)(?:\s*\/\s*(\d+))?(?:\s*[（(]\s*(?:理由|依据|原因)?\s*[:：]?\s*(.+?)\s*[）)])?$/i
+        );
+        if (calProgM) {
+          calibrationProgress = Number(calProgM[1]);
+          if (calProgM[2]) maxSteps = Number(calProgM[2]);
+          if (calProgM[3] && calProgM[3].trim()) {
+            calibrationReason = calProgM[3].trim();
+          }
+          continue;
+        }
+        const calReasonM = seg.match(/^(?:校准理由|校准依据|校正理由|纠偏理由|校准原因|calibration_reason)\s*[:：]\s*(.+)$/i);
+        if (calReasonM) {
+          calibrationReason = calReasonM[1].trim();
+          continue;
+        }
+        const calAnchorM = seg.match(/^(?:校准锚点|时间锚点|已计锚点|calibration_anchor)\s*[:：]\s*(.+)$/i);
+        if (calAnchorM) {
+          calibrationAnchor = calAnchorM[1].trim();
+          continue;
+        }
+        const kindExplicitM = seg.match(/^(?:类型|时钟类型|kind|clock_kind)\s*[:：]\s*(.+)$/i);
+        if (kindExplicitM) {
+          const parsedKind = sanitizeClockKind(kindExplicitM[1]);
+          if (parsedKind) {
+            clockKind = parsedKind;
+            continue;
+          }
+        }
+        const bareKindM = seg.match(/^(客观期限钟?|事件压力钟?|objective_deadline|event_pressure)$/i);
+        if (bareKindM) {
+          const parsedKind = sanitizeClockKind(bareKindM[1]);
+          if (parsedKind) {
+            clockKind = parsedKind;
+            continue;
+          }
+        }
+        const dormM = seg.match(/^(?:休眠原因|暂停原因|dormant_reason)\s*[:：]\s*(.+)$/i);
+        if (dormM) {
+          dormantReason = dormM[1].trim();
           continue;
         }
         const stM = seg.match(/^(?:状态\s*[:：]\s*)?(推进中|ticking|休眠待机|休眠|暂停|dormant|临界溢出|临界|就绪|ready|已结算|结算|关闭|resolved)$/i);
@@ -2813,9 +2862,14 @@ export function parseBrainProseOutput(
           ...(progress !== undefined ? { progress } : {}),
           ...(maxSteps !== undefined ? { maxSteps } : {}),
           ...(status ? { status } : {}),
+          ...(clockKind ? { clockKind } : {}),
           ...(trigger_hint ? { trigger_hint } : {}),
           ...(spilloverHint ? { spilloverHint } : {}),
           ...(onstage_sign ? { onstage_sign } : {}),
+          ...(calibrationProgress !== undefined ? { calibrationProgress } : {}),
+          ...(calibrationReason ? { calibrationReason } : {}),
+          ...(calibrationAnchor ? { calibrationAnchor } : {}),
+          ...(dormantReason ? { dormantReason } : {}),
         });
       }
       return true;
@@ -4032,7 +4086,7 @@ export function validateAndSanitizeSyncResult(
     normalizedStageMode === "replan_now" ||
     normalizedStageMode === "replan_urgent";
 
-  // V5.3.1 optional clock_ticks sanitization (gracefully drop malformed items; clamp delta to 1..2)
+  // V5.3.1+ optional clock_ticks sanitization (supports normal 1..2 ticks AND justified large time-skip / catch-up ticks up to 24)
   const sanitizedClockTicks: NonNullable<SyncCheckResult["clock_ticks"]> = [];
   if (Array.isArray(obj.clock_ticks)) {
     for (const item of obj.clock_ticks) {
@@ -4048,12 +4102,35 @@ export function validateAndSanitizeSyncResult(
       if (!id || rawDelta <= 0) continue;
       const reason =
         typeof rec.reason === "string" && rec.reason.trim()
-          ? rec.reason.trim().slice(0, 100)
+          ? rec.reason.trim().slice(0, 120)
           : undefined;
+      const elapsedAnchor =
+        typeof rec.elapsed_anchor === "string" && rec.elapsed_anchor.trim()
+          ? rec.elapsed_anchor.trim().slice(0, 120)
+          : typeof rec.anchor === "string" && rec.anchor.trim()
+            ? rec.anchor.trim().slice(0, 120)
+            : undefined;
+      const noTimeElapsed = rec.no_time_elapsed === true;
+      const isCatchup = rec.is_catchup === true || rec.catchup === true;
+      const coveredFloors = Array.isArray(rec.covered_floors)
+        ? Array.from(
+            new Set(
+              rec.covered_floors
+                .map((x) => Math.round(Number(x)))
+                .filter((x) => Number.isFinite(x) && x >= 0)
+            )
+          ).slice(0, 12)
+        : [];
+      const hasLargeStepEvidence = Boolean(reason || elapsedAnchor || isCatchup);
+      const boundedDelta = Math.max(1, Math.min(hasLargeStepEvidence ? 24 : 2, rawDelta));
       sanitizedClockTicks.push({
         id,
-        delta: Math.max(1, Math.min(2, rawDelta)),
+        delta: boundedDelta,
         ...(reason ? { reason } : {}),
+        ...(elapsedAnchor ? { elapsed_anchor: elapsedAnchor } : {}),
+        ...(noTimeElapsed ? { no_time_elapsed: true } : {}),
+        ...(isCatchup ? { is_catchup: true } : {}),
+        ...(coveredFloors.length > 0 ? { covered_floors: coveredFloors } : {}),
       });
     }
   }

@@ -17,8 +17,10 @@ import {
   SLOT_CAPS,
 } from "./state";
 import {
+  CLOCK_KIND_LABELS,
   CLOCK_STATUS_LABELS,
   formatLedgerFactLine,
+  resolveClockKind,
   selectLocalAvoidanceAnchors,
   selectRelevantDormantFacts,
 } from "./ledger";
@@ -385,7 +387,7 @@ function buildBrainSystemPrompt(opts: { isInit: boolean; isRejected: boolean }):
       ? "⑤【休眠闲笔仓】：暂未动用的小人情、物件来历、旧印象与人物伏线，按「- 名称：具体细节与出处」单行增量维护；穿当下自洽的日常外壳、只作高弹性隐患绝不暗中拉轨，原样保留有效旧条、按需追加新条、仅删已兑现或彻底失效旧条。"
       : "⑤【休眠闲笔仓】：开局暂未展开、日后境遇变化时可自然回响的小人情、物件来历、旧印象与人物伏线，按「- 名称：具体细节与出处」单行保存（穿日常自洽外壳、只作高弹性隐患，勿抄无关背景设定）。",
     "【可选结构化台账指令（可附于本区末尾，即使 `[沿用]` 底牌亦可独立输出；无变更请整行省略，严禁硬凑）】",
-    "- [态势时钟] ID｜短标题｜当前/满格｜推进中/休眠/已结算｜条件：具体推进条件｜溢出：满格后果（仅用于持续逼近的后台局势/期限/调查，纯日常本留空；严格区分「客观期限钟」与「事件压力钟」：标题含具体时限的客观期限钟仅按剧情真实流逝时间/跨时段推进，短对话或单次试探不计步；事件压力钟不写死小时数，按传闻/试探/调查事件推进，严禁混为一谈）",
+    "- [态势时钟] ID｜短标题｜类型：客观期限/事件压力｜当前/满格｜推进中/休眠/已结算｜条件：具体推进条件｜溢出：满格后果（仅用于持续逼近的后台局势/期限/调查，纯日常本留空；严格区分「客观期限钟」与「事件压力钟」：客观期限钟仅按剧情真实流逝时间/跨时段推进，短对话或单次试探不计步；事件压力钟不写死小时数，按传闻/试探/调查事件推进，严禁混为一谈。已有时钟的当前进度由系统与场记权威维护，常规续脉请勿手动加格；仅当确认存在漏记跳时或明显偏差需纠偏时，才附「｜校准：目标/满格｜校准理由：依据」）",
     "- [权限与分寸] 角色名：一句可观测的当前行为边界或已开放权限（禁用数值好感打分）",
     "- [硬底账] ID｜局势标题｜关联方：甲、乙｜诉求：...｜底线：...｜筹码：...｜交换口：...｜失效条件：...｜台前边界：一句正向摄影机可见行为边界｜台前状态：在场/暂隐（可选；仅用于存在明确博弈/筹码交换/阳谋对峙或关键底线约束的局势，最多 1~2 条；台前边界只写角色当面可见的话术/姿态/动作门槛，严禁照抄底线或写「绝不泄露/透露XX秘密词」；关联方未直接约束当前场景或实时交互时标 `暂隐` 仅后台保活不注入台前，纯日常/温情戏严禁硬凑，禁用通用好感/成功率数值表）",
     "- [归档事实] [F楼层] 需长期记住的冷事实｜类型：事实/主观/推测/计划｜涉及：人物A、人物B｜知情：角色A（热账退场沉淀至无损冷库时使用）",
@@ -697,10 +699,18 @@ export function buildBrainTickPrompt(
   const liveClocksText =
     liveClocks.length > 0
       ? liveClocks
-          .map(
-            (c) =>
-              `- [${c.id}｜${CLOCK_STATUS_LABELS[c.status] || c.status}｜${c.progress}/${c.maxSteps}] ${c.title}｜条件：${c.trigger_hint}${c.spilloverHint || c.secret_consequence ? `｜溢出：${c.spilloverHint || c.secret_consequence}` : ""}${c.status === "ready" ? "（⚠️ 已达满格临界，请决定本轮溢出落地或结算关闭）" : ""}`
-          )
+          .map((c) => {
+            const kindLabel = CLOCK_KIND_LABELS[resolveClockKind(c)];
+            const overflowNote = c.overflowSteps ? `+${c.overflowSteps}溢出` : "";
+            const anchorText = c.lastCountedAnchor || c.lastTickReason || "";
+            const countedNote =
+              typeof c.lastTickedFloor === "number"
+                ? `｜已计锚点：F${c.lastTickedFloor}${anchorText ? `(${anchorText})` : ""}`
+                : anchorText
+                  ? `｜已计锚点：${anchorText}`
+                  : "";
+            return `- [${c.id}｜${kindLabel}｜${CLOCK_STATUS_LABELS[c.status] || c.status}｜${c.progress}/${c.maxSteps}${overflowNote}] ${c.title}${countedNote}｜条件：${c.trigger_hint}${c.spilloverHint || c.secret_consequence ? `｜溢出：${c.spilloverHint || c.secret_consequence}` : ""}${c.status === "ready" ? "（⚠️ 已达满格临界，请决定本轮溢出落地或结算关闭）" : ""}`;
+          })
           .join("\n")
       : "";
   const activeRelationNotes = (state.macro.relationNotes || []).filter((n) => n.status === "active");
@@ -726,7 +736,7 @@ export function buildBrainTickPrompt(
       ? `${brainDirectedBrief}\n（⚠️ 此为玩家在圆桌显式确认的授权序列，换盒时请尊重其节拍安排，严禁擅自删除或推翻；新普通卡盒可作日常/旁支备选共存）`
       : "",
     brainHardLedgers ? `【⚔️ 当前局势硬底账 (A02 · 仅定性维护；维护「活跃·台前暂隐」底账时若未重返当前场景或实时交互请保持暂隐或省略台前状态，确已恢复当前约束再标 \`台前状态：在场\`，破局或局势变天时请用 - [硬底账退场] 及时卸下)】\n${brainHardLedgers}` : "",
-    liveClocksText ? `【⏱️ 活跃/休眠态势时钟 (A03)】\n${liveClocksText}` : "",
+    liveClocksText ? `【⏱️ 活跃/休眠态势时钟 (A03 · 进度由场记与台账权威维护，常规续脉请勿对已计锚点重复加格；确需纠偏请写「校准理由」)】\n${liveClocksText}` : "",
     relationNotesText ? `【🧭 人物权限与分寸备注 (A04)】\n${relationNotesText}` : "",
     uncertainAuditText
       ? `【🔎 待复核存疑记录（如正文已澄清，可用 - [事实勘误] 单点修正）】\n${uncertainAuditText}`
@@ -1315,12 +1325,21 @@ export function buildSyncPrompt(
   // Only illuminate `clock_ticks` when active ticking clocks > 0, and `recovered_facts` when missed floors > 0.
   const activeTickingClocks = (state.macro.clocks || [])
     .filter((c) => c && c.status === "ticking")
-    .map((c) => ({
-      id: c.id,
-      title: c.title,
-      progress: `${c.progress}/${c.maxSteps}`,
-      trigger_hint: c.trigger_hint || "",
-    }));
+    .map((c) => {
+      const anchor = c.lastCountedAnchor || c.lastTickReason || "";
+      const lastCounted =
+        typeof c.lastTickedFloor === "number"
+          ? `F${c.lastTickedFloor}${anchor ? `: ${anchor}` : ""}`
+          : anchor || undefined;
+      return {
+        id: c.id,
+        title: c.title,
+        kind: resolveClockKind(c),
+        progress: `${c.progress}/${c.maxSteps}`,
+        trigger_hint: c.trigger_hint || "",
+        ...(lastCounted ? { last_counted: lastCounted } : {}),
+      };
+    });
   const hasTickingClocks = activeTickingClocks.length > 0;
   const hasMissedFloors = missedFloors.length > 0;
 
@@ -1367,7 +1386,7 @@ export function buildSyncPrompt(
     `  "expired_spark_ids": [],`,
     ...(hasTickingClocks
       ? [
-          `  "clock_ticks": [{"id": "仅限下方列出的时钟ID", "delta": 1, "reason": "本轮推进依据（无推进填 []）"}],`,
+          `  "clock_ticks": [{"id": "仅限下方列出的时钟ID", "delta": 1, "reason": "本轮推进依据（无推进填 []）", "elapsed_anchor": "可选：本轮新流逝时段/事件锚点"}],`,
         ]
       : []),
     ...(hasMissedFloors
@@ -1405,7 +1424,7 @@ export function buildSyncPrompt(
     "   - expired_spark_ids：因时间段推进或场景/地点已经翻篇，导致其前提彻底过时作废的卡片 ID（直接从盒子里撕掉清场，不进伏笔台账）。",
     ...(hasTickingClocks
       ? [
-          "   - clock_ticks（仅对下方列出的活跃态势时钟生效，严禁自造新时钟）：仅当本轮正文确实触发推进条件时填入 `{id, delta: 1或2, reason}`，无推进填 `[]`（客观期限钟须有真实剧情时间流逝/跨时段才可记步，同场景短对话不计步；事件压力钟按实际发生的风声/试探/调查事件记步）。",
+          "   - clock_ticks（仅对下方列出的活跃态势时钟生效，严禁自造新时钟）：仅当本轮正文确实触发推进条件且未落入 `last_counted` 已计区间时填入 `{id, delta, reason, elapsed_anchor?}`，无推进填 `[]`（客观期限钟须有真实剧情时间流逝/跨时段才可记步，同场景短对话不计步；事件压力钟按实际发生的风声/试探/调查事件记步；常规记 1~2 格，遇真实大跨度跳时或漏跑多楼补算可按实情填多格并写清跨度依据）。",
         ]
       : []),
     ...(hasMissedFloors
@@ -1658,7 +1677,10 @@ export function buildWritersRoomPrompt(
 
   const wrClocksText = (state.macro.clocks || [])
     .filter((c) => c.status !== "resolved")
-    .map((c) => `- [${c.id}｜${CLOCK_STATUS_LABELS[c.status] || c.status}｜${c.progress}/${c.maxSteps}] ${c.title}`)
+    .map(
+      (c) =>
+        `- [${c.id}｜${CLOCK_KIND_LABELS[resolveClockKind(c)]}｜${CLOCK_STATUS_LABELS[c.status] || c.status}｜${c.progress}/${c.maxSteps}${c.overflowSteps ? `+${c.overflowSteps}` : ""}] ${c.title}`
+    )
     .join("\n");
   const wrRelationNotesText = (state.macro.relationNotes || [])
     .filter((n) => n.status === "active")

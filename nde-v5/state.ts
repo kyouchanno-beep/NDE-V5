@@ -23,6 +23,7 @@ import type {
   UiConfig,
 } from "./types";
 import {
+  CLOCK_KIND_LABELS,
   CLOCK_STATUS_LABELS,
   V531_SCHEMA_REVISION,
   appendDormantFacts,
@@ -31,10 +32,12 @@ import {
   computeClockTickKey,
   createDefaultSessionMeta,
   formatLedgerFactLine,
-  mergeBrainClocks,
+  mergeBrainClocksDetailed,
   mergeBrainRelationNotes,
   migrateV531StateFields,
   pruneClockTickedKeysAboveFloor,
+  rebindClockTickedKeys,
+  resolveClockKind,
   sanitizeEpistemicType,
   sanitizeFactCertainty,
   sanitizeStringList,
@@ -821,7 +824,11 @@ export function enforceSlotCaps(macro: MacroBoard): MacroBoard {
   const keptActiveClocks = allActiveClocks.slice(0, SLOT_CAPS.MAX_ACTIVE_CLOCKS);
   const overflowToDormant = allActiveClocks
     .slice(SLOT_CAPS.MAX_ACTIVE_CLOCKS)
-    .map((c) => ({ ...c, status: "dormant" as const }));
+    .map((c) => ({
+      ...c,
+      status: "dormant" as const,
+      dormantReason: c.dormantReason || "超出活跃时钟上限自动转入休眠",
+    }));
   const dormantClocks = next.clocks.filter((c) => c.status === "dormant");
   next.clocks = [...keptActiveClocks, ...dormantClocks, ...overflowToDormant];
 
@@ -1026,14 +1033,22 @@ export function applySyncResult(
     }
   }
 
-  // 3. A03 Idempotent Situation Clocks (Write-Scope ACL + Continue-safe binding:floor:swipe lock)
+  // 3. A03 Idempotent Situation Clocks (Write-Scope ACL + Continue-safe binding:floor:swipe lock + deadline/skip/anchor guards)
   const tickKey = computeClockTickKey(next.chatBindingKey, floor, swipeId);
   const clockOutcome = applyIdempotentClockTicks(
     Array.isArray(next.macro.clocks) ? next.macro.clocks : [],
     sync.clock_ticks,
     tickKey,
     next.micro.clockTickedKeys,
-    floor
+    floor,
+    {
+      swipeId,
+      inWorldTimeAnchor:
+        typeof sync.in_world_time === "string" && sync.in_world_time.trim()
+          ? sync.in_world_time.trim()
+          : next.micro.inWorldTimeAnchor,
+      chatBindingKey: next.chatBindingKey,
+    }
   );
   next.macro.clocks = clockOutcome.clocks;
   next.micro.clockTickedKeys = clockOutcome.clockTickedKeys;
@@ -1994,11 +2009,22 @@ export function mergeBrainPayload(
         };
       });
   }
-  if (Array.isArray(payload.clocks)) {
-    next.macro.clocks = payload.clocks.filter((c) => c && c.id && c.title);
+  if (Array.isArray(payload.clocks) && payload.clocks.length > 0) {
+    const validLegacyClocks = payload.clocks.filter((c) => c && c.id && c.title);
+    if (validLegacyClocks.length > 0) {
+      next.macro.clocks = mergeBrainClocksDetailed(
+        next.macro.clocks,
+        validLegacyClocks,
+        floorNow
+      ).clocks;
+    }
   }
   if (Array.isArray(payload.clock_updates) && payload.clock_updates.length > 0) {
-    next.macro.clocks = mergeBrainClocks(next.macro.clocks, payload.clock_updates, floorNow);
+    next.macro.clocks = mergeBrainClocksDetailed(
+      next.macro.clocks,
+      payload.clock_updates,
+      floorNow
+    ).clocks;
   }
   if (Array.isArray(payload.relation_notes) && payload.relation_notes.length > 0) {
     next.macro.relationNotes = mergeBrainRelationNotes(
@@ -2550,6 +2576,10 @@ export function rollbackToFloor(
   }
   next.macro = restoredMacro;
   next.micro = clonePlain(target.micro);
+  next.micro.clockTickedKeys = pruneClockTickedKeysAboveFloor(
+    next.micro.clockTickedKeys,
+    Math.min(maxValidFloor, target.floor)
+  );
   next.sessionMeta = preservedSessionMeta;
   next.checkpoints = keptCheckpoints;
   gcCheckpointVaults(next);
@@ -2705,13 +2735,34 @@ export function reconcileLoadedChatState(
       writersRoom: [],
       usage: def.usage,
       checkpoints: Array.isArray(raw.checkpoints)
-        ? clonePlain(raw.checkpoints).filter(
-            (c) => c && typeof c.floor === "number" && (currentLastFloor < 0 || c.floor <= currentLastFloor)
-          )
+        ? clonePlain(raw.checkpoints)
+            .filter(
+              (c) => c && typeof c.floor === "number" && (currentLastFloor < 0 || c.floor <= currentLastFloor)
+            )
+            .map((cp) => ({
+              ...cp,
+              micro: {
+                ...cp.micro,
+                clockTickedKeys: rebindClockTickedKeys(
+                  cp.micro?.clockTickedKeys,
+                  rawBinding,
+                  bindingKey,
+                  cp.floor
+                ),
+              },
+            }))
         : [],
       cpVaults: raw.cpVaults && typeof raw.cpVaults === "object" ? clonePlain(raw.cpVaults) : {},
       macro: clonePlain(rawMacro),
-      micro: clonePlain(rawMicro),
+      micro: {
+        ...clonePlain(rawMicro),
+        clockTickedKeys: rebindClockTickedKeys(
+          rawMicro.clockTickedKeys,
+          rawBinding,
+          bindingKey,
+          currentLastFloor
+        ),
+      },
     };
     forked = migrateV531StateFields(forked).state;
     forked = migrateV532StateFields(forked).state;
@@ -3205,7 +3256,7 @@ export function buildDiagnosticReportMarkdown(params: {
           `### 2.1c 态势时钟台账 (A03 clocks，共 ${m.clocks.length} 条)`,
           ...m.clocks.map(
             (c) =>
-              `- **[${c.id} · ${c.progress}/${c.maxSteps} · ${CLOCK_STATUS_LABELS[c.status] || c.status}] ${c.title}**：${c.onstage_sign ? `台前迹象「${c.onstage_sign}」｜` : ""}推进条件「${c.trigger_hint}」${c.spilloverHint || c.secret_consequence ? `｜溢出后果「${c.spilloverHint || c.secret_consequence}」` : ""}${typeof c.lastTickedFloor === "number" ? `（最近记步：F${c.lastTickedFloor}${c.lastTickReason ? ` · ${c.lastTickReason}` : ""}）` : ""}`
+              `- **[${c.id} · ${CLOCK_KIND_LABELS[resolveClockKind(c)]} · ${c.progress}/${c.maxSteps}${c.overflowSteps ? `(+${c.overflowSteps}溢出)` : ""} · ${CLOCK_STATUS_LABELS[c.status] || c.status}] ${c.title}**：${c.onstage_sign ? `台前迹象「${c.onstage_sign}」｜` : ""}推进条件「${c.trigger_hint}」${c.spilloverHint || c.secret_consequence ? `｜溢出后果「${c.spilloverHint || c.secret_consequence}」` : ""}${typeof c.lastTickedFloor === "number" ? `（已计锚点：F${c.lastTickedFloor}${c.lastCountedAnchor || c.lastTickReason ? ` · ${c.lastCountedAnchor || c.lastTickReason}` : ""}）` : ""}`
           ),
           ``,
         ]

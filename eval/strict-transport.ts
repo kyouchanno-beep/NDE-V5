@@ -59,6 +59,105 @@ export function estimateRoleCostUsd(
   );
 }
 
+const TRUNCATED_FINISH_REASONS = new Set([
+  "length",
+  "max_tokens",
+  "max_output_tokens",
+  "token_limit",
+  "model_context_window_exceeded",
+]);
+
+/**
+ * Returns true when upstream finish_reason clearly indicates token-limit truncation
+ * (e.g. OpenAI `length`, Anthropic `max_tokens`, Gemini `MAX_TOKENS`).
+ */
+export function isTruncatedFinishReason(finishReason: string | undefined | null): boolean {
+  const norm = String(finishReason || "")
+    .trim()
+    .toLowerCase();
+  if (!norm) return false;
+  return TRUNCATED_FINISH_REASONS.has(norm);
+}
+
+export type ActualModelConsistencyStatus = "exact" | "alias_compatible" | "mismatch" | "unknown";
+
+export interface ActualModelConsistencyResult {
+  status: ActualModelConsistencyStatus;
+  requestedNormalized: string;
+  actualNormalized: string;
+  note?: string;
+}
+
+function normalizeModelIdentifier(raw: string): string {
+  return String(raw || "")
+    .trim()
+    .toLowerCase()
+    .replace(/^models\//, "")
+    .replace(/^(openai|anthropic|google|gemini|deepseek)\//, "");
+}
+
+/**
+ * Checks whether the upstream-reported actual model is consistent with the requested model.
+ * - Exact match (ignoring provider prefix/case) => "exact"
+ * - Legitimate dated/snapshot/channel alias (e.g. `gpt-4o` -> `gpt-4o-2024-11-20`,
+ *   `claude-sonnet-4` -> `claude-sonnet-4-20250514`, `gemini-2.5-pro` -> `gemini-2.5-pro-001`)
+ *   => "alias_compatible" (only when suffix is a pure snapshot/version tag, NOT a different tier like `-mini`/`-flash`/`-lite`)
+ * - Different model/tier => "mismatch" (must NOT silently enter strict same-model comparisons)
+ * - Missing upstream model => "unknown"
+ */
+export function checkActualModelConsistency(
+  requestedModel: string,
+  actualModel: string,
+  actualModelKnown: boolean
+): ActualModelConsistencyResult {
+  const reqNorm = normalizeModelIdentifier(requestedModel);
+  const actNorm = normalizeModelIdentifier(actualModel);
+  if (!actualModelKnown || !actNorm || actNorm === "unknown") {
+    return {
+      status: "unknown",
+      requestedNormalized: reqNorm,
+      actualNormalized: actNorm || "unknown",
+      note: "上游响应未返回实际模型标识（actualModel=unknown），无法确认是否严格同模型。",
+    };
+  }
+  if (!reqNorm || reqNorm === actNorm) {
+    return {
+      status: "exact",
+      requestedNormalized: reqNorm,
+      actualNormalized: actNorm,
+    };
+  }
+  // Check legitimate dated / numeric version alias suffix (e.g. -20250514, -2024-11-20, -001, -v2, -latest, -preview-05-06, :free)
+  if (
+    actNorm.startsWith(`${reqNorm}-`) ||
+    actNorm.startsWith(`${reqNorm}@`) ||
+    actNorm.startsWith(`${reqNorm}:`)
+  ) {
+    const suffix = actNorm.slice(reqNorm.length + 1);
+    const isDifferentTier = /\b(mini|nano|micro|lite|flash|haiku|turbo|pro|opus|sonnet|ultra|small|large|reasoner)\b/i.test(
+      suffix
+    );
+    const looksLikeSnapshotTag =
+      /^(?:\d{4}(?:-?\d{2}){1,2}|\d{3,4}|v\d+(?:\.\d+)*|latest|stable|exp|preview(?:-\d{2,4}){0,3}|chat|free)$/.test(
+        suffix
+      );
+    if (!isDifferentTier && looksLikeSnapshotTag) {
+      return {
+        status: "alias_compatible",
+        requestedNormalized: reqNorm,
+        actualNormalized: actNorm,
+        note: `上游返回兼容版本别名「${actualModel}」（请求「${requestedModel}」）。`,
+      };
+    }
+  }
+  return {
+    status: "mismatch",
+    requestedNormalized: reqNorm,
+    actualNormalized: actNorm,
+    note: `模型一致性异常：请求模型为「${requestedModel}」，上游实际返回「${actualModel}」，不得静默混入严格同模型对照。`,
+  };
+}
+
 /**
  * Strictly redacts endpoint URLs for UI display & reports:
  * keeps only scheme + host + pathname (strips credentials, query string, fragments, and known secrets).
@@ -81,6 +180,8 @@ export interface RolePreflightSummary {
   effectiveModel: string;
   endpointRedacted: string;
   reusedBrain: boolean;
+  reuseBrainGuardBlocked: boolean;
+  reuseBrainGuardError?: string;
   temperature: number;
   maxTokens: number;
   maxTokensLabel: string;
@@ -90,6 +191,7 @@ export interface RolePreflightSummary {
   hasApiKey: boolean;
   inputUsdPer1M: number | null;
   outputUsdPer1M: number | null;
+  pricingConfigured: boolean;
   ready: boolean;
   readyError?: string;
   expectedModel?: string;
@@ -100,7 +202,12 @@ export interface RolePreflightSummary {
 export function inspectRolePreflight(
   cfg: EvalWorkbenchStoredConfig,
   role: EvalRoleKey,
-  options?: { expectedModel?: string; fetchImpl?: typeof fetch }
+  options?: {
+    expectedModel?: string;
+    confirmReuseBrain?: boolean;
+    enforceReuseBrainGuard?: boolean;
+    fetchImpl?: typeof fetch;
+  }
 ): RolePreflightSummary {
   const knownSecrets = collectConfigSecrets(cfg);
   const eff = resolveEffectiveRoleConfig(cfg, role);
@@ -120,12 +227,31 @@ export function inspectRolePreflight(
         reusedBrain ? "（注意：当前正继承 Brain 配置）" : ""
       }。已在发出请求前拦截，0 次网络请求。`;
 
+  // High-cost channel anti-misuse guard:
+  // When prose.reuseBrain=true and expectedModel lock is empty, require explicit confirmReuseBrain=true
+  // (or an explicit matching expectedModel lock) before allowing real HTTP execution.
+  const enforceGuard = options?.enforceReuseBrainGuard !== false;
+  const reuseBrainGuardBlocked = Boolean(
+    enforceGuard &&
+      role === "prose" &&
+      reusedBrain &&
+      !options?.confirmReuseBrain &&
+      !expectedModel
+  );
+  const reuseBrainGuardError = reuseBrainGuardBlocked
+    ? `高价渠道防误用拦截：当前 prose.reuseBrain = true（实际继承 Brain 模型「${effectiveModel || "(空)"}」）且预期模型锁为空。请先在「模型配置」关闭正文复用 Brain，或勾选高价复用确认 / 填入精确的预期模型锁后再执行（0 次网络请求）。`
+    : undefined;
+
+  const pricingConfigured = eff.inputUsdPer1M !== null && eff.outputUsdPer1M !== null;
+
   return {
     role,
     provider: eff.provider,
     effectiveModel,
     endpointRedacted: redactEndpointUrl(eff.baseUrl, knownSecrets),
     reusedBrain,
+    reuseBrainGuardBlocked,
+    ...(reuseBrainGuardError ? { reuseBrainGuardError } : {}),
     temperature: eff.temperature,
     maxTokens: eff.maxTokens,
     maxTokensLabel: eff.maxTokens > 0 ? `${eff.maxTokens} tokens` : "0（不限）",
@@ -135,6 +261,7 @@ export function inspectRolePreflight(
     hasApiKey: Boolean(eff.apiKey && eff.apiKey.trim().length > 0),
     inputUsdPer1M: eff.inputUsdPer1M,
     outputUsdPer1M: eff.outputUsdPer1M,
+    pricingConfigured,
     ready: prepared.ok,
     ...(prepared.ok ? {} : { readyError: prepared.error }),
     ...(expectedModel ? { expectedModel } : {}),
@@ -173,7 +300,10 @@ export interface StrictSingleDispatchResult {
   requestedModel: string;
   actualModel: string;
   actualModelKnown: boolean;
+  modelConsistency: ActualModelConsistencyStatus;
+  modelConsistencyNote?: string;
   finishReason: string;
+  truncated: boolean;
   armorUsed: boolean;
   promptTokens: number;
   completionTokens: number;
@@ -195,6 +325,7 @@ export interface StrictSingleDispatchResult {
  * 2. Max 1 actual HTTP dispatch per unit (blocks Armor auto-fallback retries and any 2nd request).
  * 3. `redirect: "manual"` blocks HTTP 301/302/307/308 redirects instead of following silently.
  * 4. Redacts all known secrets from raw/clean/thinking/error/redirect location strings.
+ * 5. Explicitly reports finish_reason truncation and upstream actual-model consistency.
  */
 export async function executeStrictSingleDispatch(
   params: StrictSingleDispatchParams
@@ -219,7 +350,9 @@ export async function executeStrictSingleDispatch(
       requestedModel,
       actualModel: "unknown",
       actualModelKnown: false,
+      modelConsistency: "unknown",
       finishReason: "aborted",
+      truncated: false,
       armorUsed: false,
       promptTokens: 0,
       completionTokens: 0,
@@ -249,7 +382,10 @@ export async function executeStrictSingleDispatch(
       requestedModel,
       actualModel: "unknown",
       actualModelKnown: false,
+      modelConsistency: "mismatch",
+      modelConsistencyNote: `预期模型校验失败：预期「${expectedModel}」，实际配置为「${requestedModel || "(空)"}」。`,
       finishReason: "preflight_blocked",
+      truncated: false,
       armorUsed: false,
       promptTokens: 0,
       completionTokens: 0,
@@ -280,7 +416,9 @@ export async function executeStrictSingleDispatch(
       requestedModel,
       actualModel: "unknown",
       actualModelKnown: false,
+      modelConsistency: "unknown",
       finishReason: "preflight_blocked",
+      truncated: false,
       armorUsed: false,
       promptTokens: 0,
       completionTokens: 0,
@@ -387,6 +525,11 @@ export async function executeStrictSingleDispatch(
   const costKnown = actualDispatches === 0 || estCostUsd !== null;
   const actualModel = resolveUpstreamActualModel(firstAttemptActualModel);
   const actualModelKnown = isActualModelKnown(actualModel);
+  const modelCheck = checkActualModelConsistency(
+    expectedModel || requestedModel,
+    actualModel,
+    actualModelKnown
+  );
 
   let effectiveCallOk = callRes.ok && !blockedAutoRetry && !blockedRedirect && !params.signal?.aborted;
   let effectiveCallError = callRes.error;
@@ -420,6 +563,8 @@ export async function executeStrictSingleDispatch(
   const rawText = redactSecrets(callRes.rawText || firstAttemptBodyExcerpt || "", params.knownSecrets);
   const cleanText = redactSecrets(callRes.cleanText || "", params.knownSecrets);
   const thinking = redactSecrets(callRes.thinking || "", params.knownSecrets);
+  const finishReason = callRes.finishReason || (params.signal?.aborted ? "aborted" : "");
+  const truncated = isTruncatedFinishReason(finishReason);
 
   if (effectiveCallOk && params.failOnEmptyText !== false && !cleanText.trim() && !rawText.trim()) {
     effectiveCallOk = false;
@@ -431,7 +576,7 @@ export async function executeStrictSingleDispatch(
     ? undefined
     : effectiveCallErrorKind ||
       classifyLlmErrorKind({
-        finishReason: callRes.finishReason,
+        finishReason,
         rawText: cleanText || rawText,
         thinking,
         error: effectiveCallError,
@@ -453,7 +598,10 @@ export async function executeStrictSingleDispatch(
     requestedModel,
     actualModel,
     actualModelKnown,
-    finishReason: callRes.finishReason || (params.signal?.aborted ? "aborted" : ""),
+    modelConsistency: modelCheck.status,
+    ...(modelCheck.note ? { modelConsistencyNote: modelCheck.note } : {}),
+    finishReason,
+    truncated,
     armorUsed: Boolean(callRes.armorUsed),
     promptTokens,
     completionTokens,

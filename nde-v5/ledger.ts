@@ -8,6 +8,7 @@ import type {
   SessionAvoidanceAnchor,
   SessionMeta,
   WorldClock,
+  WorldClockKind,
 } from "./types";
 
 export const V531_SCHEMA_REVISION = 531;
@@ -33,6 +34,11 @@ export const CLOCK_STATUS_LABELS: Record<WorldClock["status"], string> = {
   resolved: "已结算",
 };
 
+export const CLOCK_KIND_LABELS: Record<WorldClockKind, string> = {
+  objective_deadline: "客观期限",
+  event_pressure: "事件压力",
+};
+
 const VALID_EPISTEMIC = new Set<EpistemicType>(["fact", "belief", "hypothesis", "plan"]);
 const VALID_CERTAINTY = new Set<FactCertainty>(["confirmed", "uncertain"]);
 const VALID_CLOCK_STATUS = new Set<WorldClock["status"]>([
@@ -41,6 +47,38 @@ const VALID_CLOCK_STATUS = new Set<WorldClock["status"]>([
   "dormant",
   "resolved",
 ]);
+const VALID_CLOCK_KIND = new Set<WorldClockKind>(["objective_deadline", "event_pressure"]);
+
+const STRUCTURAL_DEADLINE_TIME_RE =
+  /(?:\d+\s*(?:小时|钟头|天|日|周|月|年|刻钟|时辰|分钟|hours?|days?|weeks?|months?)|(?:七十二|四十八|二十四|十二|七|五|三|两|一|半)\s*(?:小时|天|日|周|月|年|时辰|夜)|倒计时|期限|时限|截止|到期|届满|跨夜|跨越白天|白昼|昼夜|时间流逝|流逝)/i;
+
+export function sanitizeClockKind(raw: unknown): WorldClockKind | undefined {
+  if (typeof raw !== "string") return undefined;
+  const low = raw.trim().toLowerCase();
+  if (!low) return undefined;
+  if (VALID_CLOCK_KIND.has(low as WorldClockKind)) return low as WorldClockKind;
+  if (/客观期限|期限|时限|倒计时|deadline|time_bound|timer/.test(low)) {
+    return "objective_deadline";
+  }
+  if (/事件压力|压力|事件|调查|态势|pressure|event/.test(low)) {
+    return "event_pressure";
+  }
+  return undefined;
+}
+
+/**
+ * Resolves a clock's semantic kind (`objective_deadline` vs `event_pressure`).
+ * Prefers explicit `clockKind`; for legacy clocks without `clockKind`, falls back solely
+ * to generic structural time-unit indicators (zero genre/character/story-specific rules).
+ */
+export function resolveClockKind(
+  clock: Pick<WorldClock, "clockKind" | "title" | "trigger_hint">
+): WorldClockKind {
+  const explicit = sanitizeClockKind(clock.clockKind);
+  if (explicit) return explicit;
+  const probe = `${clock.title || ""} ${clock.trigger_hint || ""}`;
+  return STRUCTURAL_DEADLINE_TIME_RE.test(probe) ? "objective_deadline" : "event_pressure";
+}
 
 function hashFnv1a(text: string): string {
   let h = 2166136261;
@@ -154,6 +192,35 @@ export function pruneClockTickedKeysAboveFloor(
     const keyFloor = newFmt ? Number(newFmt[1]) : legacyFmt ? Number(legacyFmt[1]) : NaN;
     if (Number.isFinite(keyFloor) && keyFloor > maxValidFloor) continue;
     out[k] = v.filter((x) => typeof x === "string");
+  }
+  return out;
+}
+
+/**
+ * Rebinds clock idempotency keys from a parent chat binding to a newly forked branch binding
+ * for floors <= `maxValidFloor`, so already-counted pre-fork floors NEVER double-tick on
+ * Continue/retry in the new branch while future/rolled-back floors stay completely isolated.
+ */
+export function rebindClockTickedKeys(
+  clockTickedKeys: Record<string, string[]> | undefined,
+  oldBindingKey: string | undefined,
+  newBindingKey: string | undefined,
+  maxValidFloor = -1
+): Record<string, string[]> {
+  const pruned =
+    maxValidFloor >= 0
+      ? pruneClockTickedKeysAboveFloor(clockTickedKeys, maxValidFloor)
+      : pruneClockTickedKeysAboveFloor(clockTickedKeys, Number.MAX_SAFE_INTEGER);
+  const oldPrefix = hashFnv1a(String(oldBindingKey || "chat")).slice(0, 6);
+  const newPrefix = hashFnv1a(String(newBindingKey || "chat")).slice(0, 6);
+  if (oldPrefix === newPrefix) return pruned;
+  const out: Record<string, string[]> = {};
+  for (const [k, v] of Object.entries(pruned)) {
+    const reboundKey = k.startsWith(`${oldPrefix}:`)
+      ? `${newPrefix}${k.slice(oldPrefix.length)}`
+      : k;
+    const merged = new Set<string>([...(out[reboundKey] || []), ...v]);
+    out[reboundKey] = Array.from(merged);
   }
   return out;
 }
@@ -492,23 +559,57 @@ export function selectRelevantDormantFacts(
   return chosen;
 }
 
+export interface ClockTickInput {
+  id: string;
+  delta: number;
+  reason?: string;
+  elapsed_anchor?: string;
+  no_time_elapsed?: boolean;
+  is_catchup?: boolean;
+  covered_floors?: number[];
+}
+
+export interface ApplyClockTicksOptions {
+  swipeId?: number;
+  inWorldTimeAnchor?: string;
+  chatBindingKey?: string;
+}
+
+function hasFloorAlreadyTickedClock(
+  keys: Record<string, string[]>,
+  floor: number,
+  clockId: string
+): boolean {
+  const marker = `:F${floor}:S`;
+  for (const [k, ids] of Object.entries(keys)) {
+    if (!Array.isArray(ids) || !ids.includes(clockId)) continue;
+    if (k.includes(marker) || k.startsWith(`${floor}:`)) return true;
+  }
+  return false;
+}
+
 /**
- * A03 Idempotent Situation Clock Ticks + Write-Scope ACL:
- * - Sync can ONLY advance existing `status === "ticking"` clocks (cannot create/delete/un-resolve clocks).
- * - Clamps per-turn delta to 1..2 steps.
- * - Enforces per-`(floor:swipeId:branchSig)` idempotency lock so Continue/retry/catch-up NEVER double-ticks.
+ * A03 Authoritative Idempotent Situation Clock Ticks + Write-Scope ACL:
+ * - Sync can ONLY advance existing `status === "ticking"` clocks (cannot create/delete/tick dormant/ready/resolved).
+ * - Distinguishes `objective_deadline` vs `event_pressure`: blocks zero-time-elapsed ticks on deadline clocks.
+ * - Supports genuine large time skips & catch-up (`delta > 2` when backed by concrete reason/anchor/catchup)
+ *   without permanent `delta <= 2` under-counting, while recording `overflowSteps` on overflow.
+ * - Deduplicates already-counted anchors & already-ticked catch-up floors so no story interval is double-counted.
+ * - Enforces per-`(binding, floor, swipeId)` idempotency lock so Continue/same-floor retry NEVER double-ticks.
  */
 export function applyIdempotentClockTicks(
   clocks: WorldClock[],
-  ticks: Array<{ id: string; delta: number; reason?: string }> | undefined,
+  ticks: ClockTickInput[] | undefined,
   tickKey: string,
   clockTickedKeys: Record<string, string[]> | undefined,
-  floor: number
+  floor: number,
+  options: ApplyClockTicksOptions = {}
 ): {
   clocks: WorldClock[];
   clockTickedKeys: Record<string, string[]>;
   appliedIds: string[];
   skippedIds: string[];
+  skipReasons: Record<string, string>;
 } {
   const nextClocks = clocks.map((c) => ({ ...c }));
   const nextKeys: Record<string, string[]> = {};
@@ -519,9 +620,10 @@ export function applyIdempotentClockTicks(
   }
   const appliedIds: string[] = [];
   const skippedIds: string[] = [];
+  const skipReasons: Record<string, string> = {};
 
   if (!Array.isArray(ticks) || ticks.length === 0 || nextClocks.length === 0) {
-    return { clocks: nextClocks, clockTickedKeys: nextKeys, appliedIds, skippedIds };
+    return { clocks: nextClocks, clockTickedKeys: nextKeys, appliedIds, skippedIds, skipReasons };
   }
 
   const alreadyTicked = new Set<string>(nextKeys[tickKey] || []);
@@ -535,29 +637,93 @@ export function applyIdempotentClockTicks(
     if (!clk || clk.status !== "ticking") {
       // Write-Scope ACL: ignore unknown IDs or non-ticking (dormant/ready/resolved) clocks
       skippedIds.push(id);
+      skipReasons[id] = !clk ? "unknown_clock" : `status_${clk.status}`;
       continue;
     }
     if (alreadyTicked.has(id)) {
-      // Idempotency lock hit: already ticked on this floor+swipe+branch
+      // Idempotency lock hit: already ticked on this binding:floor:swipe
       skippedIds.push(id);
+      skipReasons[id] = "same_floor_swipe_idempotent";
       continue;
     }
+    const kind = resolveClockKind(clk);
     const rawDelta = typeof t.delta === "number" && Number.isFinite(t.delta) ? Math.round(t.delta) : 0;
+    if (kind === "objective_deadline" && t.no_time_elapsed === true) {
+      skippedIds.push(id);
+      skipReasons[id] = "no_time_elapsed_for_deadline";
+      continue;
+    }
     if (rawDelta <= 0) {
       skippedIds.push(id);
+      skipReasons[id] = "non_positive_delta";
       continue;
     }
-    const safeDelta = Math.max(1, Math.min(2, rawDelta));
-    const maxSteps = Math.max(2, Math.min(12, Math.round(clk.maxSteps || 4)));
+
+    const cleanReason = typeof t.reason === "string" ? t.reason.trim().slice(0, 120) : "";
+    const cleanAnchor = typeof t.elapsed_anchor === "string" ? t.elapsed_anchor.trim().slice(0, 120) : "";
+    const cleanWorldTime =
+      typeof options.inWorldTimeAnchor === "string" ? options.inWorldTimeAnchor.trim().slice(0, 80) : "";
+
+    // Duplicate-interval protection: never double-count the exact same timing/evidence anchor already absorbed
+    const prevNormAnchor = clk.lastCountedAnchor ? stripPunctForExactDedupe(clk.lastCountedAnchor) : "";
+    const incomingNormAnchor = cleanAnchor ? stripPunctForExactDedupe(cleanAnchor) : "";
+    if (prevNormAnchor.length >= 3 && incomingNormAnchor.length >= 3 && prevNormAnchor === incomingNormAnchor) {
+      skippedIds.push(id);
+      skipReasons[id] = "anchor_already_counted";
+      continue;
+    }
+
+    // Catch-up floor protection: if all declared covered_floors (< floor) already ticked this clock, skip duplicate catch-up
+    if (t.is_catchup && Array.isArray(t.covered_floors) && t.covered_floors.length > 0) {
+      const priorFloors = t.covered_floors
+        .map((f) => Math.round(Number(f)))
+        .filter((f) => Number.isFinite(f) && f >= 0 && f < floor);
+      if (
+        priorFloors.length > 0 &&
+        priorFloors.every((pf) => hasFloorAlreadyTickedClock(nextKeys, pf, id))
+      ) {
+        skippedIds.push(id);
+        skipReasons[id] = "catchup_floors_already_ticked";
+        continue;
+      }
+    }
+
+    const maxSteps = Math.max(2, Math.min(24, Math.round(clk.maxSteps || 4)));
+    // Allow genuine large time skips / catch-up when backed by concrete reason, elapsed_anchor, or is_catchup.
+    // Guard evidence-free runaway numbers (>2 with zero justification) to at most 2.
+    const hasLargeStepEvidence = Boolean(cleanReason || cleanAnchor || t.is_catchup);
+    const maxAllowedDelta = hasLargeStepEvidence ? Math.min(24, maxSteps + 12) : 2;
+    const safeDelta = Math.max(1, Math.min(maxAllowedDelta, rawDelta));
+
     clk.maxSteps = maxSteps;
-    clk.progress = Math.min(maxSteps, Math.max(0, (clk.progress || 0) + safeDelta));
-    clk.lastTickedFloor = floor;
-    if (typeof t.reason === "string" && t.reason.trim()) {
-      clk.lastTickReason = t.reason.trim().slice(0, 100);
-    }
-    if (clk.progress >= maxSteps) {
+    clk.clockKind = kind;
+    const rawNextProgress = Math.max(0, (clk.progress || 0) + safeDelta);
+    if (rawNextProgress >= maxSteps) {
+      clk.progress = maxSteps;
       clk.status = "ready";
+      clk.readyFloor = clk.readyFloor ?? floor;
+      const overflow = rawNextProgress - maxSteps;
+      if (overflow > 0) {
+        clk.overflowSteps = (clk.overflowSteps || 0) + overflow;
+      }
+    } else {
+      clk.progress = rawNextProgress;
+      delete clk.overflowSteps;
     }
+
+    clk.lastTickedFloor = floor;
+    if (typeof options.swipeId === "number" && Number.isFinite(options.swipeId) && options.swipeId >= 0) {
+      clk.lastTickedSwipeId = Math.round(options.swipeId);
+    }
+    if (cleanReason) {
+      clk.lastTickReason = cleanReason;
+    }
+    const absorbedAnchor = cleanAnchor || cleanReason || cleanWorldTime;
+    if (absorbedAnchor) {
+      clk.lastCountedAnchor = absorbedAnchor.slice(0, 120);
+    }
+    clk.lastProgressSource = t.is_catchup ? "catchup" : "sync";
+
     alreadyTicked.add(id);
     appliedIds.push(id);
   }
@@ -565,27 +731,34 @@ export function applyIdempotentClockTicks(
   if (alreadyTicked.size > 0) {
     nextKeys[tickKey] = Array.from(alreadyTicked);
   }
-  // Keep only the 24 most recent floor idempotency keys to bound state size
+  // Keep only the 32 most recent floor idempotency keys to bound state size
   const keyNames = Object.keys(nextKeys);
-  if (keyNames.length > 24) {
-    for (const oldKey of keyNames.slice(0, keyNames.length - 24)) {
+  if (keyNames.length > 32) {
+    for (const oldKey of keyNames.slice(0, keyNames.length - 32)) {
       delete nextKeys[oldKey];
     }
   }
 
-  return { clocks: nextClocks, clockTickedKeys: nextKeys, appliedIds, skippedIds };
+  return { clocks: nextClocks, clockTickedKeys: nextKeys, appliedIds, skippedIds, skipReasons };
 }
 
 /**
- * Brain-authoritative legislative merge for A03 Situation Clocks.
- * Preserves dormant clocks cleanly instead of deleting them; only drops resolved clocks after updating.
+ * Brain-authoritative legislative merge for A03 Situation Clocks with strict authority boundaries:
+ * - New clocks: Brain creates them with initial progress, kind, rules, and spillover consequences.
+ * - Existing clocks: Brain may update title/kind/maxSteps/rules/consequences/dormancy/settlement,
+ *   but normal Brain replan output MUST NOT unconditionally overwrite authoritative `progress`!
+ * - Existing clock `progress` changes ONLY when Brain provides an explicit justified calibration
+ *   (`calibrationReason` non-empty) whose anchor has not already been absorbed into `lastCountedAnchor`.
+ * - Preserves dormant clocks cleanly instead of deleting them; stamps `resolvedFloor` on settlement.
  */
-export function mergeBrainClocks(
+export function mergeBrainClocksDetailed(
   existing: WorldClock[] | undefined,
   updates: NonNullable<BrainUpdatePayload["clock_updates"]>,
   floor: number
-): WorldClock[] {
+): { clocks: WorldClock[]; auditNotes: string[] } {
   const list = Array.isArray(existing) ? existing.map((c) => ({ ...c })) : [];
+  const auditNotes: string[] = [];
+
   for (let i = 0; i < updates.length; i++) {
     const u = updates[i];
     if (!u || typeof u.title !== "string" || !u.title.trim()) continue;
@@ -601,34 +774,127 @@ export function mergeBrainClocks(
     );
     const safeMax =
       typeof u.maxSteps === "number" && Number.isFinite(u.maxSteps)
-        ? Math.max(2, Math.min(12, Math.round(u.maxSteps)))
+        ? Math.max(2, Math.min(24, Math.round(u.maxSteps)))
         : matchIdx >= 0
-          ? list[matchIdx].maxSteps
+          ? Math.max(2, Math.min(24, Math.round(list[matchIdx].maxSteps || 4)))
           : 4;
-    const safeProgress =
-      typeof u.progress === "number" && Number.isFinite(u.progress)
-        ? Math.max(0, Math.min(safeMax, Math.round(u.progress)))
-        : matchIdx >= 0
-          ? Math.min(safeMax, list[matchIdx].progress)
-          : 0;
-    let safeStatus: WorldClock["status"] =
-      u.status && VALID_CLOCK_STATUS.has(u.status)
-        ? u.status
-        : matchIdx >= 0
-          ? list[matchIdx].status
-          : "ticking";
-    if (safeStatus === "ticking" && safeProgress >= safeMax) {
-      safeStatus = "ready";
-    }
 
     if (matchIdx >= 0) {
       const prev = list[matchIdx];
-      list[matchIdx] = {
+      const explicitKind = sanitizeClockKind(u.clockKind);
+      const nextKind =
+        explicitKind ||
+        resolveClockKind({
+          clockKind: prev.clockKind,
+          title: cleanTitle,
+          trigger_hint: u.trigger_hint?.trim() || prev.trigger_hint,
+        });
+
+      const calReason =
+        typeof u.calibrationReason === "string" ? u.calibrationReason.trim().slice(0, 140) : "";
+      const calAnchor =
+        typeof u.calibrationAnchor === "string" ? u.calibrationAnchor.trim().slice(0, 120) : "";
+      const rawCalTarget =
+        typeof u.calibrationProgress === "number" && Number.isFinite(u.calibrationProgress)
+          ? Math.round(u.calibrationProgress)
+          : calReason && typeof u.progress === "number" && Number.isFinite(u.progress)
+            ? Math.round(u.progress)
+            : undefined;
+      const hasExplicitCalibration = Boolean(calReason && rawCalTarget !== undefined);
+
+      let nextProgress = Math.max(0, Math.min(safeMax, Math.round(prev.progress || 0)));
+      let nextOverflow = prev.overflowSteps;
+      let nextLastProgressSource = prev.lastProgressSource;
+      let nextLastTickedFloor = prev.lastTickedFloor;
+      let nextLastCountedAnchor = prev.lastCountedAnchor;
+      let nextLastCalFloor = prev.lastCalibrationFloor;
+      let nextLastCalReason = prev.lastCalibrationReason;
+      let calibrationApplied = false;
+
+      if (hasExplicitCalibration && rawCalTarget !== undefined) {
+        // Prevent double-counting an anchor already absorbed into authoritative progress
+        const prevAnchorNorm = prev.lastCountedAnchor
+          ? stripPunctForExactDedupe(prev.lastCountedAnchor)
+          : "";
+        const incomingCalAnchorNorm = stripPunctForExactDedupe(calAnchor || calReason);
+        const isDuplicateUpwardAnchor =
+          rawCalTarget > prev.progress &&
+          prevAnchorNorm.length >= 3 &&
+          incomingCalAnchorNorm.length >= 3 &&
+          prevAnchorNorm === incomingCalAnchorNorm;
+
+        if (isDuplicateUpwardAnchor) {
+          auditNotes.push(
+            `[时钟防重] ${prev.id} 拒绝重复校准（锚点「${calAnchor || calReason}」已计入当前权威进度 ${prev.progress}/${safeMax}）`
+          );
+        } else {
+          const clampedRaw = Math.max(0, Math.min(safeMax + 12, rawCalTarget));
+          nextProgress = Math.min(safeMax, clampedRaw);
+          nextOverflow = clampedRaw > safeMax ? clampedRaw - safeMax : undefined;
+          nextLastProgressSource = "brain_calibration";
+          nextLastTickedFloor = floor;
+          nextLastCountedAnchor = (calAnchor || calReason).slice(0, 120);
+          nextLastCalFloor = floor;
+          nextLastCalReason = calReason;
+          calibrationApplied = true;
+          auditNotes.push(
+            `[时钟校准] ${prev.id} 显式校准进度 ${prev.progress}/${prev.maxSteps} → ${nextProgress}/${safeMax}${nextOverflow ? ` (+${nextOverflow}溢出)` : ""}（理由：${calReason}）`
+          );
+        }
+      } else if (
+        typeof u.progress === "number" &&
+        Number.isFinite(u.progress) &&
+        Math.round(u.progress) !== prev.progress
+      ) {
+        auditNotes.push(
+          `[时钟保护] ${prev.id} 保留权威进度 ${prev.progress}/${safeMax}（忽略常规重编回显 ${Math.round(u.progress)}/${safeMax}）`
+        );
+      }
+
+      // Lifecycle arbitration: preserve authoritative `ready` unless explicitly settled/dormant,
+      // calibrated downward, or maxSteps intentionally expanded above current progress.
+      let nextStatus: WorldClock["status"] =
+        u.status && VALID_CLOCK_STATUS.has(u.status) ? u.status : prev.status;
+      if (
+        prev.status === "ready" &&
+        nextStatus === "ticking" &&
+        nextProgress >= safeMax
+      ) {
+        nextStatus = "ready";
+      }
+      if (nextStatus === "ticking" && nextProgress >= safeMax) {
+        nextStatus = "ready";
+      }
+      if (
+        calibrationApplied &&
+        prev.status === "ready" &&
+        nextProgress < safeMax &&
+        nextStatus !== "dormant" &&
+        nextStatus !== "resolved"
+      ) {
+        nextStatus = "ticking";
+      }
+
+      const nextReadyFloor =
+        nextStatus === "ready"
+          ? prev.readyFloor ?? floor
+          : nextStatus === "ticking"
+            ? undefined
+            : prev.readyFloor;
+      const nextResolvedFloor =
+        nextStatus === "resolved" ? prev.resolvedFloor ?? floor : undefined;
+      const nextDormantReason =
+        nextStatus === "dormant"
+          ? (u.dormantReason?.trim() || prev.dormantReason || "").slice(0, 120) || undefined
+          : undefined;
+
+      const updated: WorldClock = {
         ...prev,
         title: cleanTitle,
-        progress: safeProgress,
+        clockKind: nextKind,
+        progress: nextProgress,
         maxSteps: safeMax,
-        status: safeStatus,
+        status: nextStatus,
         ...(u.onstage_sign?.trim() ? { onstage_sign: u.onstage_sign.trim().slice(0, 140) } : {}),
         ...(u.trigger_hint?.trim() ? { trigger_hint: u.trigger_hint.trim().slice(0, 140) } : {}),
         ...(u.secret_consequence?.trim()
@@ -636,22 +902,77 @@ export function mergeBrainClocks(
           : {}),
         ...(u.spilloverHint?.trim() ? { spilloverHint: u.spilloverHint.trim().slice(0, 160) } : {}),
       };
-    } else if (safeStatus !== "resolved") {
+      if (nextOverflow && nextOverflow > 0) updated.overflowSteps = nextOverflow;
+      else delete updated.overflowSteps;
+      if (nextLastProgressSource) updated.lastProgressSource = nextLastProgressSource;
+      if (typeof nextLastTickedFloor === "number") updated.lastTickedFloor = nextLastTickedFloor;
+      if (nextLastCountedAnchor) updated.lastCountedAnchor = nextLastCountedAnchor;
+      if (typeof nextLastCalFloor === "number") updated.lastCalibrationFloor = nextLastCalFloor;
+      if (nextLastCalReason) updated.lastCalibrationReason = nextLastCalReason;
+      if (typeof nextReadyFloor === "number") updated.readyFloor = nextReadyFloor;
+      else delete updated.readyFloor;
+      if (typeof nextResolvedFloor === "number") updated.resolvedFloor = nextResolvedFloor;
+      else delete updated.resolvedFloor;
+      if (nextDormantReason) updated.dormantReason = nextDormantReason;
+      else delete updated.dormantReason;
+
+      list[matchIdx] = updated;
+    } else {
+      const rawInitProg =
+        typeof u.calibrationProgress === "number" && Number.isFinite(u.calibrationProgress)
+          ? Math.round(u.calibrationProgress)
+          : typeof u.progress === "number" && Number.isFinite(u.progress)
+            ? Math.round(u.progress)
+            : 0;
+      const safeInitRaw = Math.max(0, Math.min(safeMax + 12, rawInitProg));
+      const safeProgress = Math.min(safeMax, safeInitRaw);
+      const initOverflow = safeInitRaw > safeMax ? safeInitRaw - safeMax : 0;
+      let safeStatus: WorldClock["status"] =
+        u.status && VALID_CLOCK_STATUS.has(u.status) ? u.status : "ticking";
+      if (safeStatus === "ticking" && safeProgress >= safeMax) {
+        safeStatus = "ready";
+      }
+      if (safeStatus === "resolved") continue;
+
       const id = cleanId || `CLK_${Math.max(0, floor)}_${hashFnv1a(cleanTitle).slice(0, 4)}`;
+      const triggerHint = (u.trigger_hint || "场内或背景推进时自然记步").trim().slice(0, 140);
+      const clockKind = resolveClockKind({
+        clockKind: u.clockKind,
+        title: cleanTitle,
+        trigger_hint: triggerHint,
+      });
+      const initAnchor = (u.calibrationAnchor || u.calibrationReason || "").trim().slice(0, 120);
       list.push({
         id,
         title: cleanTitle,
+        clockKind,
         progress: safeProgress,
         maxSteps: safeMax,
         onstage_sign: (u.onstage_sign || "").trim().slice(0, 140),
-        trigger_hint: (u.trigger_hint || "场内或背景推进时自然记步").trim().slice(0, 140),
+        trigger_hint: triggerHint,
         secret_consequence: (u.secret_consequence || u.spilloverHint || "").trim().slice(0, 180),
         ...(u.spilloverHint?.trim() ? { spilloverHint: u.spilloverHint.trim().slice(0, 160) } : {}),
         status: safeStatus,
+        lastTickedFloor: Math.max(0, floor),
+        lastProgressSource: "init",
+        ...(initAnchor ? { lastCountedAnchor: initAnchor } : {}),
+        ...(initOverflow > 0 ? { overflowSteps: initOverflow } : {}),
+        ...(safeStatus === "ready" ? { readyFloor: Math.max(0, floor) } : {}),
+        ...(safeStatus === "dormant" && u.dormantReason?.trim()
+          ? { dormantReason: u.dormantReason.trim().slice(0, 120) }
+          : {}),
       });
     }
   }
-  return list;
+  return { clocks: list, auditNotes };
+}
+
+export function mergeBrainClocks(
+  existing: WorldClock[] | undefined,
+  updates: NonNullable<BrainUpdatePayload["clock_updates"]>,
+  floor: number
+): WorldClock[] {
+  return mergeBrainClocksDetailed(existing, updates, floor).clocks;
 }
 
 /**
@@ -953,14 +1274,24 @@ export function migrateV531StateFields(state: NdeV5State): {
     if (Array.isArray(next.macro.clocks)) {
       next.macro.clocks = next.macro.clocks
         .filter((c) => c && typeof c.id === "string" && c.id.trim() && typeof c.title === "string" && c.title.trim())
-        .map((c) => ({
-          ...c,
-          id: c.id.trim().slice(0, 32),
-          title: c.title.trim().slice(0, 60),
-          maxSteps: Math.max(2, Math.min(12, Math.round(Number(c.maxSteps) || 4))),
-          progress: Math.max(0, Math.min(12, Math.round(Number(c.progress) || 0))),
-          status: VALID_CLOCK_STATUS.has(c.status) ? c.status : "ticking",
-        }));
+        .map((c) => {
+          const maxSteps = Math.max(2, Math.min(24, Math.round(Number(c.maxSteps) || 4)));
+          const progress = Math.max(0, Math.min(maxSteps, Math.round(Number(c.progress) || 0)));
+          const status: WorldClock["status"] = VALID_CLOCK_STATUS.has(c.status) ? c.status : "ticking";
+          const clockKind = resolveClockKind(c);
+          return {
+            ...c,
+            id: c.id.trim().slice(0, 32),
+            title: c.title.trim().slice(0, 60),
+            maxSteps,
+            progress,
+            status,
+            clockKind,
+            ...(typeof c.overflowSteps === "number" && Number.isFinite(c.overflowSteps) && c.overflowSteps > 0
+              ? { overflowSteps: Math.round(c.overflowSteps) }
+              : {}),
+          };
+        });
     } else {
       next.macro.clocks = [];
       migrated = true;

@@ -1086,6 +1086,26 @@ export async function createApp(options?: { rootDir?: string; disableVite?: bool
     }
   });
 
+  app.get("/api/eval/batch0/baseline", async (req: Request, res: Response) => {
+    if (!requireEvalAccess(req, res)) return;
+    try {
+      const { batch0Runner } = await loadEvalBackendModules();
+      const result = batch0Runner.getBatch0FrozenBaseline();
+      res.json({
+        ok: true,
+        source: result.source,
+        filename: `batch0-frozen-baseline-${result.manifest.baselineHash}.json`,
+        mimeType: "application/json;charset=utf-8",
+        manifest: result.manifest,
+      });
+    } catch (err) {
+      res.status(500).json({
+        ok: false,
+        error: err instanceof Error ? err.message : "导出 Batch 0 冻结基线失败。",
+      });
+    }
+  });
+
   app.post("/api/eval/batch0/preflight", async (req: Request, res: Response) => {
     if (!requireEvalAccess(req, res)) return;
     try {
@@ -1111,9 +1131,14 @@ export async function createApp(options?: { rootDir?: string; disableVite?: bool
           typeof req.body?.expectedSyncModel === "string"
             ? req.body.expectedSyncModel.trim().slice(0, 160)
             : undefined,
+        confirmReuseBrain: Boolean(req.body?.confirmReuseBrain),
         maxCalls:
           typeof req.body?.maxCalls === "number" && Number.isFinite(req.body.maxCalls)
             ? req.body.maxCalls
+            : undefined,
+        maxBudgetUsd:
+          typeof req.body?.maxBudgetUsd === "number" && Number.isFinite(req.body.maxBudgetUsd)
+            ? req.body.maxBudgetUsd
             : undefined,
         onlyCellIds: Array.isArray(req.body?.onlyCellIds)
           ? req.body.onlyCellIds
@@ -1132,6 +1157,31 @@ export async function createApp(options?: { rootDir?: string; disableVite?: bool
       res.status(500).json({
         ok: false,
         error: err instanceof Error ? err.message : "计算 Batch 0 预检失败。",
+      });
+    }
+  });
+
+  app.post("/api/eval/batch0/prose/assemble", async (req: Request, res: Response) => {
+    if (!requireEvalAccess(req, res)) return;
+    try {
+      const { batch0Runner } = await loadEvalBackendModules();
+      const result = batch0Runner.assembleBatch0Full24FromCache({
+        blindSeed:
+          typeof req.body?.blindSeed === "string"
+            ? req.body.blindSeed.trim().slice(0, 32)
+            : undefined,
+        expectedProseModel:
+          typeof req.body?.expectedProseModel === "string"
+            ? req.body.expectedProseModel.trim().slice(0, 160)
+            : undefined,
+        rootDir,
+      });
+      res.json(result);
+    } catch (err) {
+      res.status(500).json({
+        ok: false,
+        actualHttpDispatches: 0,
+        error: err instanceof Error ? err.message : "纯本地汇总 24 单元盲评包失败。",
       });
     }
   });
@@ -1170,9 +1220,14 @@ export async function createApp(options?: { rootDir?: string; disableVite?: bool
           typeof req.body?.expectedProseModel === "string"
             ? req.body.expectedProseModel.trim().slice(0, 160)
             : undefined,
+        confirmReuseBrain: Boolean(req.body?.confirmReuseBrain),
         maxCalls:
           typeof req.body?.maxCalls === "number" && Number.isFinite(req.body.maxCalls)
             ? req.body.maxCalls
+            : undefined,
+        maxBudgetUsd:
+          typeof req.body?.maxBudgetUsd === "number" && Number.isFinite(req.body.maxBudgetUsd)
+            ? req.body.maxBudgetUsd
             : undefined,
         onlyCellIds: Array.isArray(req.body?.onlyCellIds)
           ? req.body.onlyCellIds
@@ -1224,9 +1279,14 @@ export async function createApp(options?: { rootDir?: string; disableVite?: bool
             : undefined,
         stopOnBrainWakeup: req.body?.stopOnBrainWakeup !== false,
         continueAfterWakeup: Boolean(req.body?.continueAfterWakeup),
+        simulateD0Exposure: Boolean(req.body?.simulateD0Exposure),
         maxCalls:
           typeof req.body?.maxCalls === "number" && Number.isFinite(req.body.maxCalls)
             ? req.body.maxCalls
+            : undefined,
+        maxBudgetUsd:
+          typeof req.body?.maxBudgetUsd === "number" && Number.isFinite(req.body.maxBudgetUsd)
+            ? req.body.maxBudgetUsd
             : undefined,
         rootDir,
       };
@@ -1441,11 +1501,22 @@ export async function createApp(options?: { rootDir?: string; disableVite?: bool
           typeof req.body?.expectedSyncModel === "string"
             ? req.body.expectedSyncModel.trim().slice(0, 160)
             : undefined,
+        confirmReuseBrain: Boolean(req.body?.confirmReuseBrain),
+        maxBudgetUsd:
+          typeof req.body?.maxBudgetUsd === "number" && Number.isFinite(req.body.maxBudgetUsd)
+            ? req.body.maxBudgetUsd
+            : undefined,
         allowContinueAfterWakeup: Boolean(req.body?.allowContinueAfterWakeup),
         rootDir,
       });
       if (!result.ok) {
-        res.status(400).json({ ok: false, error: result.error });
+        const status =
+          result.errorCode === "SESSION_BUSY" || result.errorCode === "PENDING_SYNC_RETRY"
+            ? 409
+            : result.errorCode === "NOT_FOUND"
+              ? 404
+              : 400;
+        res.status(status).json({ ok: false, errorCode: result.errorCode, error: result.error });
         return;
       }
       res.json({ ok: true, session: result.session, turn: result.turn });
@@ -1456,6 +1527,49 @@ export async function createApp(options?: { rootDir?: string; disableVite?: bool
       });
     }
   });
+
+  app.post(
+    "/api/eval/batch0/pizza/sessions/:sessionId/retry-sync",
+    async (req: Request, res: Response) => {
+      if (!requireEvalAccess(req, res)) return;
+      const sessionId = String(req.params.sessionId || "");
+      if (!SAFE_RUN_ID_RE.test(sessionId)) {
+        res.status(400).json({ ok: false, error: "无效的小披萨会话编号。" });
+        return;
+      }
+      try {
+        const { batch0Runner } = await loadEvalBackendModules();
+        const result = await batch0Runner.retrySmallPizzaSync({
+          sessionId,
+          expectedSyncModel:
+            typeof req.body?.expectedSyncModel === "string"
+              ? req.body.expectedSyncModel.trim().slice(0, 160)
+              : undefined,
+          maxBudgetUsd:
+            typeof req.body?.maxBudgetUsd === "number" && Number.isFinite(req.body.maxBudgetUsd)
+              ? req.body.maxBudgetUsd
+              : undefined,
+          rootDir,
+        });
+        if (!result.ok) {
+          const status =
+            result.errorCode === "SESSION_BUSY"
+              ? 409
+              : result.errorCode === "NOT_FOUND"
+                ? 404
+                : 400;
+          res.status(status).json({ ok: false, errorCode: result.errorCode, error: result.error });
+          return;
+        }
+        res.json({ ok: true, session: result.session, turn: result.turn });
+      } catch (err) {
+        res.status(500).json({
+          ok: false,
+          error: err instanceof Error ? err.message : "重试小披萨本轮 Sync 失败。",
+        });
+      }
+    }
+  );
 
   app.post("/api/eval/batch0/pizza/sessions/:sessionId/export", async (req: Request, res: Response) => {
     if (!requireEvalAccess(req, res)) return;
