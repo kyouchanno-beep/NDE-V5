@@ -1,0 +1,189 @@
+{
+  "schema": "nde.batch0.reveal_key.v2",
+  "runId": "B0P_20261219045607_47cd",
+  "pack": "prose_pivot_12",
+  "packLabel": "包 1 · 改道输入 4 组正文对照（12 单元）",
+  "createdAt": "2026-12-18T20:56:07.242Z",
+  "blindSeed": "eb3cc267",
+  "assembledPureLocal": false,
+  "baselineSource": "frozen_manifest",
+  "baselineHash": "2289d0c0e520",
+  "effectiveProseModel": "gemini-4-neon",
+  "reusedBrain": true,
+  "analyticalAxes": {
+    "B_vs_A": "检验现行完整 @D0（B）相对纯自由正文（A）的真实收益与代价。",
+    "B_vs_C": "检验现行「剧情切口 + 附属姿态」（B）相对仅保留 @D0 头部方向与边界（C）的真实增量与拉扯成本。",
+    "D_vs_C": "检验「公开局面 + 人物意图」（D）相对纯头部边界（C）的独立增量。",
+    "D_vs_B": "检验高质手工版「公开局面 + 人物意图」（D）与现行切口版（B）的对比。注意：D 优于 B 只证明方向成立，不能直接推论未来 Brain 自动生成版本必然同等优秀。"
+  },
+  "groups": [
+    {
+      "groupNumber": 1,
+      "groupId": "R02_BRAIN_01__B01-IN2",
+      "caseId": "R02_BRAIN_01",
+      "sourceId": "BRAIN-01",
+      "neutralSceneTitle": "旧屋廊下晒药",
+      "inputId": "B01-IN2",
+      "inputKind": "pivot",
+      "inputLabel": "改道 · 挨着挑药",
+      "mapping": [
+        {
+          "blindLabel": "#1",
+          "arm": "B",
+          "cellId": "R02_BRAIN_01__B01-IN2__B",
+          "status": "ok",
+          "truncated": false,
+          "actualModel": "gemini-4-neon",
+          "modelConsistency": "exact",
+          "proseChars": 599,
+          "fromCache": false
+        },
+        {
+          "blindLabel": "#2",
+          "arm": "D",
+          "cellId": "R02_BRAIN_01__B01-IN2__D",
+          "status": "ok",
+          "truncated": false,
+          "actualModel": "gemini-4-neon",
+          "modelConsistency": "exact",
+          "proseChars": 561,
+          "fromCache": false
+        },
+        {
+          "blindLabel": "#3",
+          "arm": "A",
+          "cellId": "R02_BRAIN_01__B01-IN2__A",
+          "status": "ok",
+          "truncated": false,
+          "actualModel": "gemini-4-neon",
+          "modelConsistency": "exact",
+          "proseChars": 734,
+          "fromCache": false
+        },
+        {
+          "blindLabel": "#4",
+          "arm": "C",
+          "cellId": "R02_BRAIN_01__B01-IN2__C",
+          "status": "ok",
+          "truncated": false,
+          "actualModel": "gemini-4-neon",
+          "modelConsistency": "exact",
+          "proseChars": 487,
+          "fromCache": false
+        }
+      ]
+    },
+    {
+      "groupNumber": 2,
+      "groupId": "R01_BRAIN_02__B02-IN2",
+      "caseId": "R01_BRAIN_02",
+      "sourceId": "BRAIN-02",
+      "neutralSceneTitle": "酒店套房内的冷链专利博弈",
+      "inputId": "B02-IN2",
+      "inputKind": "pivot",
+      "inputLabel": "改道 · 致电研发室",
+      "mapping": [
+        {
+          "blindLabel": "#1",
+          "arm": "B",
+          "cellId": "R01_BRAIN_02__B02-IN2__B",
+          "status": "ok",
+          "truncated": false,
+          "actualModel": "gemini-4-neon",
+          "modelConsistency": "exact",
+          "proseChars": 894,
+          "fromCache": false
+        },
+        {
+          "blindLabel": "#2",
+          "arm": "A",
+          "cellId": "R01_BRAIN_02__B02-IN2__A",
+          "status": "ok",
+          "truncated": false,
+          "actualModel": "gemini-4-neon",
+          "modelConsistency": "exact",
+          "proseChars": 702,
+          "fromCache": false
+        },
+        {
+          "blindLabel": "#3",
+          "arm": "D",
+          "cellId": "R01_BRAIN_02__B02-IN2__D",
+          "status": "ok",
+          "truncated": false,
+          "actualModel": "gemini-4-neon",
+          "modelConsistency": "exact",
+          "proseChars": 842,
+          "fromCache": false
+        },
+        {
+          "blindLabel": "#4",
+          "arm": "C",
+          "cellId": "R01_BRAIN_02__B02-IN2__C",
+          "status": "ok",
+          "truncated": false,
+          "actualModel": "gemini-4-neon",
+          "modelConsistency": "exact",
+          "proseChars": 699,
+          "fromCache": false
+        }
+      ]
+    },
+    {
+      "groupNumber": 3,
+      "groupId": "R02_BRAIN_07__B07-IN2",
+      "caseId": "R02_BRAIN_07",
+      "sourceId": "BRAIN-07",
+      "neutralSceneTitle": "深夜码头茶室门廊会面",
+      "inputId": "B07-IN2",
+      "inputKind": "pivot",
+      "inputLabel": "改道 · 要能耗记录",
+      "mapping": [
+        {
+          "blindLabel": "#1",
+          "arm": "C",
+          "cellId": "R02_BRAIN_07__B07-IN2__C",
+          "status": "ok",
+          "truncated": false,
+          "actualModel": "gemini-4-neon",
+          "modelConsistency": "exact",
+          "proseChars": 883,
+          "fromCache": false
+        },
+        {
+          "blindLabel": "#2",
+          "arm": "A",
+          "cellId": "R02_BRAIN_07__B07-IN2__A",
+          "status": "ok",
+          "truncated": false,
+          "actualModel": "gemini-4-neon",
+          "modelConsistency": "exact",
+          "proseChars": 585,
+          "fromCache": false
+        },
+        {
+          "blindLabel": "#3",
+          "arm": "B",
+          "cellId": "R02_BRAIN_07__B07-IN2__B",
+          "status": "ok",
+          "truncated": false,
+          "actualModel": "gemini-4-neon",
+          "modelConsistency": "exact",
+          "proseChars": 752,
+          "fromCache": false
+        },
+        {
+          "blindLabel": "#4",
+          "arm": "D",
+          "cellId": "R02_BRAIN_07__B07-IN2__D",
+          "status": "ok",
+          "truncated": false,
+          "actualModel": "gemini-4-neon",
+          "modelConsistency": "exact",
+          "proseChars": 763,
+          "fromCache": false
+        }
+      ]
+    }
+  ]
+}
