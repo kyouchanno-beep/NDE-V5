@@ -16,6 +16,7 @@ import {
   mergeBrainPayload,
 } from "../nde-v5/state.ts";
 import type { RawChatMessage } from "../nde-v5/harvester.ts";
+import type { BrainUpdatePayload } from "../nde-v5/types.ts";
 import {
   isActualModelKnown,
   resolveUpstreamActualModel,
@@ -44,6 +45,7 @@ import {
   checkFactLineGroundedInPrompt,
   evaluateFnBrainHardConstraints,
   evaluateFnSyncSemantics,
+  extractGroundingTokens,
 } from "./fn-semantics.ts";
 import {
   isCapabilityFailure,
@@ -921,48 +923,126 @@ async function executeRoleModelCall(
     };
   }
 
-  let capturedUsage: ReturnType<typeof extractUsageFromRawBody> = {};
-  let networkDispatched = false;
+  let dispatchCount = 0;
+  let hitBudgetMidCall = false;
+  let totalPromptTokens = 0;
+  let totalCompletionTokens = 0;
+  let anyUsageReported = false;
+  let lastActualModel: string | undefined;
+  let totalEstCostUsd = 0;
+  let costKnownForCall = true;
+
+  // Per-call AbortController linked to run-level signal so a mid-call budget cap
+  // immediately halts internal callLlmApi retries (e.g. Armor 500 downgrade retry).
+  const callAbort = new AbortController();
+  const onExternalAbort = () => callAbort.abort();
+  if (ctx.signal.aborted) {
+    callAbort.abort();
+  } else {
+    ctx.signal.addEventListener("abort", onExternalAbort, { once: true });
+  }
+
   const spyFetch: typeof fetch = async (input, init) => {
-    if (!networkDispatched) {
-      networkDispatched = true;
-      ctx.liveApiCalls += 1;
+    if (ctx.signal.aborted) {
+      callAbort.abort();
+      throw new Error("AbortError: 评测已手动停止");
     }
+    if (ctx.liveApiCalls >= ctx.maxCalls) {
+      ctx.budgetExceededReason = `已达到单轮授权调用上限（${ctx.maxCalls} 次），剩余项标记为未执行`;
+      hitBudgetMidCall = true;
+      callAbort.abort();
+      throw new Error(`AbortError: ${ctx.budgetExceededReason}`);
+    }
+    if (ctx.spentUsd >= ctx.maxBudgetUsd) {
+      ctx.budgetExceededReason = `已达到单轮费用上限（$${ctx.maxBudgetUsd.toFixed(2)}），剩余项标记为未执行`;
+      hitBudgetMidCall = true;
+      callAbort.abort();
+      throw new Error(`AbortError: ${ctx.budgetExceededReason}`);
+    }
+    dispatchCount += 1;
+    ctx.liveApiCalls += 1;
     const res = await prepared.wrappedFetch(input, init);
     try {
       const txt = await res.clone().text();
-      capturedUsage = extractUsageFromRawBody(txt);
+      const usage = extractUsageFromRawBody(txt);
+      if (usage.actualModel) lastActualModel = usage.actualModel;
+      const attemptPrompt = usage.promptTokens ?? estPrompt;
+      const attemptComp = usage.completionTokens ?? 0;
+      if (usage.promptTokens !== undefined || usage.completionTokens !== undefined) {
+        anyUsageReported = true;
+      }
+      totalPromptTokens += attemptPrompt;
+      totalCompletionTokens += attemptComp;
+      const attemptCost = estimateRoleCostUsd(roleCfg, attemptPrompt, attemptComp);
+      if (attemptCost === null) {
+        costKnownForCall = false;
+      } else {
+        totalEstCostUsd += attemptCost;
+        ctx.spentUsd += attemptCost;
+      }
     } catch {
-      // ignore body peek failure
+      const fallbackCost = estimateRoleCostUsd(roleCfg, estPrompt, 0);
+      if (fallbackCost === null) {
+        costKnownForCall = false;
+      } else {
+        totalEstCostUsd += fallbackCost;
+        ctx.spentUsd += fallbackCost;
+      }
     }
     return res;
   };
 
-  const callRes = await callLlmApi({
-    profile: prepared.profile,
-    systemPrompt: params.systemPrompt,
-    userPrompt: params.userPrompt,
-    expectJson: params.expectJson,
-    timeoutMs: roleCfg.timeoutMs,
-    signal: ctx.signal,
-    fetchImpl: spyFetch,
-  });
-
-  const promptTokens = networkDispatched
-    ? capturedUsage.promptTokens ?? callRes.estPromptTokens ?? estPrompt
-    : 0;
-  const completionTokens = networkDispatched
-    ? capturedUsage.completionTokens ?? callRes.estCompletionTokens ?? 0
-    : 0;
-  const estCostUsd = networkDispatched
-    ? estimateRoleCostUsd(roleCfg, promptTokens, completionTokens)
-    : 0;
-  if (typeof estCostUsd === "number") {
-    ctx.spentUsd += estCostUsd;
+  let callRes: Awaited<ReturnType<typeof callLlmApi>>;
+  try {
+    callRes = await callLlmApi({
+      profile: prepared.profile,
+      systemPrompt: params.systemPrompt,
+      userPrompt: params.userPrompt,
+      expectJson: params.expectJson,
+      timeoutMs: roleCfg.timeoutMs,
+      signal: callAbort.signal,
+      fetchImpl: spyFetch,
+    });
+  } finally {
+    ctx.signal.removeEventListener("abort", onExternalAbort);
   }
 
-  const actualModel = resolveUpstreamActualModel(capturedUsage.actualModel);
+  // If upstream omitted token usage JSON, fold in callLlmApi's completion token estimate once
+  if (dispatchCount > 0 && !anyUsageReported && callRes.estCompletionTokens > 0) {
+    totalCompletionTokens += callRes.estCompletionTokens;
+    const extraCompCost = estimateRoleCostUsd(roleCfg, 0, callRes.estCompletionTokens);
+    if (extraCompCost === null) {
+      costKnownForCall = false;
+    } else {
+      totalEstCostUsd += extraCompCost;
+      ctx.spentUsd += extraCompCost;
+    }
+  }
+
+  const promptTokens = dispatchCount > 0 ? totalPromptTokens : 0;
+  const completionTokens = dispatchCount > 0 ? totalCompletionTokens : 0;
+  const estCostUsd = dispatchCount === 0 ? 0 : costKnownForCall ? totalEstCostUsd : null;
+
+  const actualModel = resolveUpstreamActualModel(lastActualModel);
   const actualModelKnown = isActualModelKnown(actualModel);
+
+  if (hitBudgetMidCall) {
+    return {
+      ok: false,
+      cleanText: "",
+      parsedJson: null,
+      durationMs: callRes.durationMs,
+      requestedModel: roleCfg.model,
+      actualModel,
+      actualModelKnown,
+      promptTokens,
+      completionTokens,
+      estCostUsd,
+      cached: false,
+      failureCategory: "quota_or_budget",
+      error: ctx.budgetExceededReason || "已达到单轮授权预算上限，剩余项标记为未执行",
+    };
+  }
 
   const out: RoleCallOutcome = {
     ok: callRes.ok,
@@ -997,6 +1077,26 @@ async function executeRoleModelCall(
   return out;
 }
 
+function isNearVerbatimProseRepeat(current: string, previous: string): boolean {
+  const normA = String(current || "")
+    .replace(/[\s，。！？；：、“”‘’"'`（）()【】\[\]\-—·]/g, "")
+    .toLowerCase();
+  const normB = String(previous || "")
+    .replace(/[\s，。！？；：、“”‘’"'`（）()【】\[\]\-—·]/g, "")
+    .toLowerCase();
+  if (!normA || !normB) return false;
+  if (normA === normB) return true;
+  const tokA = extractGroundingTokens(current);
+  const tokB = extractGroundingTokens(previous);
+  if (tokA.size === 0 || tokB.size === 0) return false;
+  let inter = 0;
+  for (const t of tokA) {
+    if (tokB.has(t)) inter += 1;
+  }
+  const union = tokA.size + tokB.size - inter;
+  return union > 0 && inter / union >= 0.85;
+}
+
 async function executeMultiTurnChainTask(
   task: PlannedBatchTask,
   chain: MultiTurnChainSpec,
@@ -1019,6 +1119,9 @@ async function executeMultiTurnChainTask(
   let lastActModel = "unknown";
   let lastActKnown = false;
   let lastProseExcerpt = "";
+  let initBrainPayload: BrainUpdatePayload | null = null;
+  const previousProseTexts: string[] = [];
+  const turnFactLines: string[] = [];
   const allFailureReasons: string[] = [];
 
   const runBrainPhase = async (phase: "init" | "replan", floor: number, label: string) => {
@@ -1141,11 +1244,25 @@ async function executeMultiTurnChainTask(
 
     const merged = mergeBrainPayload(state, parsed.payload, floor, phase === "init");
     state = merged.state;
-    const checker =
-      phase === "init" ? chain.brainLoop?.checkInitBrain : chain.brainLoop?.checkReplanBrain;
-    const checkRes = checker
-      ? checker({ payload: parsed.payload, stateAfter: state })
-      : { passed: true, reasons: [] };
+    if (phase === "init") {
+      initBrainPayload = parsed.payload;
+    }
+    const checkRes =
+      phase === "init"
+        ? chain.brainLoop?.checkInitBrain
+          ? chain.brainLoop.checkInitBrain({ payload: parsed.payload, stateAfter: state })
+          : { passed: true, reasons: [] }
+        : chain.brainLoop?.checkReplanBrain
+          ? chain.brainLoop.checkReplanBrain({
+              payload: parsed.payload,
+              stateAfter: state,
+              initPayload: initBrainPayload,
+              playerInputs: chain.turns
+                .slice(0, chain.brainLoop.replanAfterTurnIndex)
+                .map((t) => t.playerInput),
+              turnFactLines: [...turnFactLines],
+            })
+          : { passed: true, reasons: [] };
 
     turnSummaries.push({
       turn: phase === "init" ? 0 : chain.turns.length + 1,
@@ -1386,16 +1503,39 @@ async function executeMultiTurnChainTask(
       d0SelectedSparkIds: compiledD0After.selectedSparkIds,
       proseText,
     });
+    const turnReasons: string[] = [...verdict.reasons];
+    if (proseText.length < 20) {
+      turnReasons.push(`第 ${turn.turnIndex} 轮正文过短（仅 ${proseText.length} 字）`);
+    }
+    if (/<director_guidance|【可选现场引子】|【使用原则】/.test(proseText)) {
+      turnReasons.push(`第 ${turn.turnIndex} 轮正文回显了幕后导演标签`);
+    }
+    if (previousProseTexts.some((prev) => isNearVerbatimProseRepeat(proseText, prev))) {
+      turnReasons.push(`第 ${turn.turnIndex} 轮正文与前轮高度复读，未承接玩家新选择`);
+    }
+    const factGrounding = checkFactLineGroundedInPrompt(
+      validated.sanitized.fact_line,
+      `${turn.playerInput}\n${proseText}`
+    );
+    if (!factGrounding.passed) {
+      turnReasons.push(`第 ${turn.turnIndex} 轮 Sync fact_line 未落地当前剧情（${factGrounding.actual}）`);
+    }
+    previousProseTexts.push(proseText);
+    if (validated.sanitized.fact_line) {
+      turnFactLines.push(validated.sanitized.fact_line);
+    }
+
+    const turnPassed = turnReasons.length === 0;
     turnSummaries.push({
       turn: turn.turnIndex,
       label: turn.label,
-      passed: verdict.passed,
-      note: verdict.passed
+      passed: turnPassed,
+      note: turnPassed
         ? `funnel=${state.macro.funnel?.mode || "spread"}, stance=${validated.sanitized.player_stance || "-"}, nextD0=[${compiledD0After.selectedSparkIds.join(",")}]`
-        : verdict.reasons.join("；"),
+        : turnReasons.join("；"),
     });
-    if (!verdict.passed) {
-      allFailureReasons.push(...verdict.reasons);
+    if (!turnPassed) {
+      allFailureReasons.push(...turnReasons);
     }
 
     // Optional Phase N: Brain Tick Re-plan after target turn
@@ -1428,9 +1568,9 @@ async function executeMultiTurnChainTask(
     ...(allPassed ? {} : { failureCategory: "semantic_error" }),
     summary: allPassed
       ? chain.brainLoop
-        ? `完整闭环通过（Brain Init → ${chain.turns.length} 轮正文/Sync 传导 → Brain Tick 重规划，文学效果待评审）`
-        : `${chain.turns.length} 轮真实模型连续传导硬约束全部通过（正文 → Sync → 状态结算 → 下轮 @D0 闭环正常；文学效果待评审）`
-      : allFailureReasons.slice(0, 3).join("；"),
+        ? `链路跑通且语义传导通过（Brain Init → ${chain.turns.length} 轮正文/Sync 事实落地 → Brain Tick 重规划承接选择；文学效果待人工评审）`
+        : `链路跑通且语义传导通过（${chain.turns.length} 轮正文 → Sync 事实落地 → 状态结算 → 下轮 @D0；文学效果待人工评审）`
+      : `链路已跑通，但语义传导未通过：${allFailureReasons.slice(0, 3).join("；")}`,
     durationMs: Date.now() - startedAt,
     requestedModel: lastReqModel,
     actualModel: lastActModel,

@@ -257,11 +257,20 @@ export function EvalHomePanel({
     ? `复用 Brain (${config.brain.model || "未设"})`
     : config?.prose.model || "未设";
   const baselineCheck = currentRun ? getBaselineEligibility(currentRun) : { eligible: false };
-  const stoppedByBudget = Boolean(
+  const stoppedByCallLimit = Boolean(
     currentRun &&
       currentRun.status === "partial_incomplete" &&
-      currentRun.stopReason &&
-      (currentRun.stopReason.includes("调用") || currentRun.stopReason.includes("预算"))
+      ((currentRun.stopReason && currentRun.stopReason.includes("调用上限")) ||
+        (currentRun.stopReason?.includes("预算") &&
+          currentRun.metrics.liveApiCalls >= currentRun.budgetLimits.maxCalls))
+  );
+  const stoppedByUsdLimit = Boolean(
+    currentRun &&
+      currentRun.status === "partial_incomplete" &&
+      ((currentRun.stopReason && currentRun.stopReason.includes("费用上限")) ||
+        (currentRun.stopReason?.includes("预算") &&
+          typeof currentRun.metrics.estCostUsd === "number" &&
+          currentRun.metrics.estCostUsd >= currentRun.budgetLimits.maxBudgetUsd))
   );
 
   return (
@@ -677,7 +686,7 @@ export function EvalHomePanel({
                   <>
                     {currentRun.status !== "completed" && (
                       <>
-                        {stoppedByBudget ? (
+                        {stoppedByCallLimit && (
                           <button
                             type="button"
                             onClick={() => onResumeRun(currentRun.runId, { addCallsBudget: 20 })}
@@ -689,9 +698,25 @@ export function EvalHomePanel({
                             }}
                           >
                             <Play className="w-3.5 h-3.5" />
-                            追加 +20 次预算并续跑
+                            追加 +20 次调用预算并续跑
                           </button>
-                        ) : (
+                        )}
+                        {stoppedByUsdLimit && (
+                          <button
+                            type="button"
+                            onClick={() => onResumeRun(currentRun.runId, { addUsdBudget: 1 })}
+                            className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs rounded border cursor-pointer"
+                            style={{
+                              borderColor: t.accent,
+                              backgroundColor: t.panelBg,
+                              color: t.accent,
+                            }}
+                          >
+                            <Play className="w-3.5 h-3.5" />
+                            追加 +$1.00 费用预算并续跑
+                          </button>
+                        )}
+                        {!stoppedByCallLimit && !stoppedByUsdLimit && (
                           <button
                             type="button"
                             onClick={() => onResumeRun(currentRun.runId)}
@@ -708,12 +733,7 @@ export function EvalHomePanel({
                         )}
                         <button
                           type="button"
-                          onClick={() =>
-                            onRetryRun(
-                              currentRun.runId,
-                              stoppedByBudget ? { addCallsBudget: 20 } : undefined
-                            )
-                          }
+                          onClick={() => onRetryRun(currentRun.runId)}
                           className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs rounded border cursor-pointer"
                           style={{
                             borderColor: t.hairline,

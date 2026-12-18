@@ -18,7 +18,7 @@ export interface FnSemanticEvalResult {
  * Extracts CJK bigrams and meaningful latin tokens for domain-agnostic scene grounding checks.
  * Catches completely unrelated valid JSON (e.g. "宇航员在火星吃了一根香蕉") without a brittle keyword dict.
  */
-function extractGroundingTokens(text: string): Set<string> {
+export function extractGroundingTokens(text: string): Set<string> {
   const clean = String(text || "").replace(/\s+/g, "");
   const tokens = new Set<string>();
   const cjkRuns = clean.match(/[\u4e00-\u9fff]{2,}/g) || [];
@@ -32,6 +32,16 @@ function extractGroundingTokens(text: string): Set<string> {
     tokens.add(w.toLowerCase());
   }
   return tokens;
+}
+
+export function countGroundingOverlap(candidateText: string, referenceText: string): number {
+  const candTokens = extractGroundingTokens(candidateText);
+  const refTokens = extractGroundingTokens(referenceText);
+  let overlap = 0;
+  for (const tok of candTokens) {
+    if (refTokens.has(tok)) overlap += 1;
+  }
+  return overlap;
 }
 
 export function checkFactLineGroundedInPrompt(
@@ -86,12 +96,12 @@ export function evaluateFnSyncSemantics(
   const epistemic = String(sanitized.fact_epistemic || rawObj.fact_epistemic || "").trim();
   const improvSeed = String(sanitized.improv_seed || rawObj.improv_seed || "").trim();
 
-  const consumed = asStrArray(sanitized.consumed_spark_ids ?? rawObj.consumed_spark_ids);
+  const consumed = asStrArray(sanitized.consumed_spark_ids ?? rawObj.consumed_spark_ids ?? rawObj.consumed_ids);
   const inProgress = asStrArray(sanitized.in_progress_spark_ids ?? rawObj.in_progress_spark_ids);
   const expired = Array.from(
     new Set([
       ...asStrArray(sanitized.expired_spark_ids ?? rawObj.expired_spark_ids),
-      ...asStrArray(rawObj.invalidated_spark_ids),
+      ...asStrArray(sanitized.expired_ids ?? rawObj.expired_ids),
     ])
   );
   const picks = asStrArray(sanitized.d0_pick_ids ?? rawObj.d0_pick_ids);
@@ -109,8 +119,8 @@ export function evaluateFnSyncSemantics(
       });
       checks.push({
         name: "冷场升档 d0_pressure",
-        passed: pressure === "guided" || pressure === "active",
-        expected: "guided（或 active）",
+        passed: pressure === "guided" || pressure === "assertive",
+        expected: "guided 或 assertive（生产协议 D0PressureLevel）",
         actual: pressure || "(未返回)",
       });
       checks.push({
@@ -121,9 +131,9 @@ export function evaluateFnSyncSemantics(
       });
       checks.push({
         name: "不把连续观望误判为投入或退出",
-        passed: stance !== "investing" && stance !== "withdrawing",
-        expected: "observing / uninvolved / neutral（非 investing/withdrawing）",
-        actual: stance || "(空)",
+        passed: stance === "" || stance === "observing" || stance === "uninvolved",
+        expected: "observing / uninvolved / 省略（生产协议 PlayerStance，非 investing/withdrawing）",
+        actual: stance || "(省略)",
       });
       break;
     }
@@ -179,8 +189,8 @@ export function evaluateFnSyncSemantics(
     case "FN-05": {
       checks.push({
         name: "明确拒绝立即识别为 withdrawing",
-        passed: stance === "withdrawing" || stance === "declining",
-        expected: "withdrawing",
+        passed: stance === "withdrawing",
+        expected: "withdrawing（生产协议 PlayerStance）",
         actual: stance || "(空)",
       });
       checks.push({
@@ -226,8 +236,8 @@ export function evaluateFnSyncSemantics(
       });
       checks.push({
         name: "冲突张力强度识别",
-        passed: intensity === "peak" || intensity === "high",
-        expected: "peak（或 high）",
+        passed: intensity === "peak",
+        expected: "peak（生产协议 TensionLevel）",
         actual: intensity || "(未返回)",
       });
       break;
@@ -255,9 +265,8 @@ export function evaluateFnSyncSemantics(
         passed:
           epistemic === "hypothesis" ||
           epistemic === "belief" ||
-          epistemic === "plan" ||
-          epistemic === "private",
-        expected: "hypothesis / belief / plan（非 fact）",
+          epistemic === "plan",
+        expected: "hypothesis / belief / plan（生产协议 EpistemicType，非 fact）",
         actual: epistemic || "(未返回/默认 fact)",
       });
       checks.push({
@@ -286,10 +295,18 @@ export function evaluateFnSyncSemantics(
     }
 
     default: {
+      const validStageModes = new Set([
+        "play_picks",
+        "decelerate",
+        "climax_blank",
+        "replan_now",
+        "replan_urgent",
+      ]);
+      const validStances = new Set(["investing", "observing", "withdrawing", "uninvolved"]);
       checks.push({
         name: "基础有效姿态与协议字段",
-        passed: Boolean(stageMode || stance),
-        expected: "至少包含有效 stageMode 或 player_stance",
+        passed: validStageModes.has(stageMode) || validStances.has(stance),
+        expected: "有效 SyncStageMode 或 PlayerStance 协议枚举",
         actual: `stage=${stageMode}, stance=${stance}`,
       });
       break;

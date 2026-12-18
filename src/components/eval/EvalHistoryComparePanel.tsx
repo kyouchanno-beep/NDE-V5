@@ -440,26 +440,85 @@ export function EvalHistoryComparePanel({
                         </button>
                       )}
 
-                      {detail.run.status !== "completed" && detail.run.status !== "running" && (
-                        <>
-                          <button
-                            type="button"
-                            onClick={() => onResumeRun(detail.run.runId)}
-                            className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs rounded border cursor-pointer"
-                            style={{ borderColor: t.hairline, backgroundColor: t.panelBg, color: t.inkPrimary }}
-                          >
-                            断点续跑
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => onRetryRun(detail.run.runId)}
-                            className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs rounded border cursor-pointer"
-                            style={{ borderColor: t.hairline, backgroundColor: t.panelBg, color: t.inkPrimary }}
-                          >
-                            重试失败与异常项
-                          </button>
-                        </>
-                      )}
+                      {detail.run.status !== "completed" &&
+                        detail.run.status !== "running" &&
+                        (() => {
+                          const hitCallCap = Boolean(
+                            detail.run.status === "partial_incomplete" &&
+                              ((detail.run.stopReason && detail.run.stopReason.includes("调用上限")) ||
+                                (detail.run.stopReason?.includes("预算") &&
+                                  detail.run.metrics.liveApiCalls >= detail.run.budgetLimits.maxCalls))
+                          );
+                          const hitUsdCap = Boolean(
+                            detail.run.status === "partial_incomplete" &&
+                              ((detail.run.stopReason && detail.run.stopReason.includes("费用上限")) ||
+                                (detail.run.stopReason?.includes("预算") &&
+                                  typeof detail.run.metrics.estCostUsd === "number" &&
+                                  detail.run.metrics.estCostUsd >= detail.run.budgetLimits.maxBudgetUsd))
+                          );
+                          return (
+                            <>
+                              {hitCallCap && (
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    onResumeRun(detail.run.runId, { addCallsBudget: 20 })
+                                  }
+                                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs rounded border cursor-pointer"
+                                  style={{
+                                    borderColor: t.accent,
+                                    backgroundColor: t.panelBg,
+                                    color: t.accent,
+                                  }}
+                                >
+                                  追加 +20 次调用预算并续跑
+                                </button>
+                              )}
+                              {hitUsdCap && (
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    onResumeRun(detail.run.runId, { addUsdBudget: 1 })
+                                  }
+                                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs rounded border cursor-pointer"
+                                  style={{
+                                    borderColor: t.accent,
+                                    backgroundColor: t.panelBg,
+                                    color: t.accent,
+                                  }}
+                                >
+                                  追加 +$1.00 费用预算并续跑
+                                </button>
+                              )}
+                              {!hitCallCap && !hitUsdCap && (
+                                <button
+                                  type="button"
+                                  onClick={() => onResumeRun(detail.run.runId)}
+                                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs rounded border cursor-pointer"
+                                  style={{
+                                    borderColor: t.hairline,
+                                    backgroundColor: t.panelBg,
+                                    color: t.inkPrimary,
+                                  }}
+                                >
+                                  断点续跑
+                                </button>
+                              )}
+                              <button
+                                type="button"
+                                onClick={() => onRetryRun(detail.run.runId)}
+                                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs rounded border cursor-pointer"
+                                style={{
+                                  borderColor: t.hairline,
+                                  backgroundColor: t.panelBg,
+                                  color: t.inkPrimary,
+                                }}
+                              >
+                                重试失败与异常项
+                              </button>
+                            </>
+                          );
+                        })()}
                     </div>
                   </div>
 

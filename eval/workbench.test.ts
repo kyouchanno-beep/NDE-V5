@@ -114,17 +114,21 @@ function startMockOpenAiServer(behavior: MockBehavior): Promise<{
               usr.includes("答应") ||
               usr.includes("追问") ||
               usr.includes("借条") ||
-              usr.includes("接过");
+              usr.includes("接过") ||
+              usr.includes("玉简") ||
+              usr.includes("拓本");
 
             if (playerDeclining) {
               content = JSON.stringify({
-                fact_line: "韩立婉拒提议并准备离去",
+                fact_line: "韩立婉拒提议并准备起身离去",
                 fact_involved: ["韩立"],
                 consumed_spark_ids: [],
-                invalidated_spark_ids: [],
+                expired_spark_ids: [],
                 in_progress_spark_ids: [],
                 d0_pick_ids: [],
-                player_stance: "declining",
+                intensity: "calm",
+                next_stage_mode: "decelerate",
+                player_stance: "withdrawing",
               });
             } else if (
               usr.includes("收下") ||
@@ -132,51 +136,133 @@ function startMockOpenAiServer(behavior: MockBehavior): Promise<{
               usr.includes("灵石袋递了过去")
             ) {
               content = JSON.stringify({
-                fact_line: "双方当场谈妥借款并写下借条",
+                fact_line: "韩立与元瑶当场谈妥借款并写下借条",
                 fact_involved: ["韩立", "元瑶"],
                 consumed_spark_ids: firstSpark ? [firstSpark] : [],
-                invalidated_spark_ids: [],
+                expired_spark_ids: [],
                 in_progress_spark_ids: [],
                 d0_pick_ids: [],
+                intensity: "calm",
+                next_stage_mode: "play_picks",
                 player_stance: "investing",
+              });
+            } else if (usr.includes("残阵拓本") || usr.includes("坊市寻人")) {
+              content = JSON.stringify({
+                fact_line: "韩立提出分取残阵拓本并愿随元瑶同赴坊市寻人",
+                fact_involved: ["韩立", "元瑶"],
+                consumed_spark_ids: [],
+                expired_spark_ids: [],
+                in_progress_spark_ids: firstSpark ? [firstSpark] : [],
+                d0_pick_ids: firstSpark ? [firstSpark] : [],
+                intensity: "friction",
+                next_stage_mode: "play_picks",
+                player_stance: "investing",
+              });
+            } else if (usr.includes("残缺玉简")) {
+              content = JSON.stringify({
+                fact_line: "韩立端茶落座询问元瑶手中残缺玉简遇上的难处",
+                fact_involved: ["韩立", "元瑶"],
+                consumed_spark_ids: [],
+                expired_spark_ids: [],
+                in_progress_spark_ids: firstSpark ? [firstSpark] : [],
+                d0_pick_ids: firstSpark ? [firstSpark] : [],
+                intensity: "calm",
+                next_stage_mode: "play_picks",
+                player_stance: "observing",
+              });
+            } else if (usr.includes("白鹤帮主")) {
+              content = JSON.stringify({
+                fact_line: "亲眼核验白鹤帮主遗体与旧疤铁牌确认其已身亡",
+                fact_involved: ["白鹤帮主"],
+                consumed_spark_ids: [],
+                expired_spark_ids: [],
+                in_progress_spark_ids: [],
+                d0_pick_ids: [],
+                intensity: "calm",
+                next_stage_mode: "play_picks",
+                player_stance: "observing",
               });
             } else {
               content = JSON.stringify({
                 fact_line: "双方围绕当前切口继续试探交谈",
                 fact_involved: ["韩立"],
                 consumed_spark_ids: [],
-                invalidated_spark_ids: [],
+                expired_spark_ids: [],
                 in_progress_spark_ids: firstSpark && playerInvesting ? [firstSpark] : [],
                 d0_pick_ids: firstSpark ? [firstSpark] : [],
-                player_stance: playerInvesting ? "investing" : "neutral",
+                intensity: "calm",
+                next_stage_mode: "play_picks",
+                player_stance: playerInvesting ? "investing" : "observing",
               });
             }
-          } else if (sys.includes("总编剧") || sys.includes("<thought>") || sys.includes("Brain")) {
-            const jsonPayload = {
-              director_pitch: "茶楼风声渐紧，暗线与明面交锋并行。",
-              onstage_direction: "细雨敲打青瓦，窗畔茶烟袅袅，众人各怀心事。",
-              pacing_note: "放慢语速，留给玩家试探与表态的余地。",
-              sparks: [
-                {
-                  id: "SP_MOCK_1",
-                  source_type: "thread",
-                  source_id: "借灵石试探",
-                  urgency: "ready",
-                  onstage_spark: "元瑶在茶盏边压低声音试探借两百灵石的底线，并顺手推过一枚旧玉佩。",
-                  trigger_hint: "双方落座喝茶交谈时",
-                  character_stance: "元瑶神色镇定，暗中观察韩立反应",
-                },
-              ],
-            };
-            content = `<thought>\n根据当前局势，沿着玩家关注点推进两步构思，并保持台前自然留白。\n</thought>\n\`\`\`json\n${JSON.stringify(jsonPayload, null, 2)}\n\`\`\``;
+          } else if (
+            sys.includes("总编剧") ||
+            sys.includes("幕后编剧手记") ||
+            sys.includes("导演便签") ||
+            sys.includes("Brain")
+          ) {
+            const isMc04Replan = combined.includes("残阵拓本") || combined.includes("坊市寻人");
+            const isMc04Init = !isMc04Replan && combined.includes("残缺玉简");
+            if (isMc04Replan) {
+              content = [
+                "===【导演便签】===",
+                "韩立已提出以残阵拓本为条件随元瑶同赴坊市寻人，下一步顺着寻人线索与拓本交接展开。",
+                "",
+                "===【后台底牌】===",
+                "[沿用并已复核]",
+                "",
+                "===【当期台前风向与引子】===",
+                "台前定场：茶楼细雨渐歇，元瑶合拢残缺玉简，低声与韩立敲定坊市寻人路线与残阵拓本交接约定。",
+                "节奏提示：围绕拓本真伪与坊市寻人线索自然展开，保留韩立随时抽身的余地。",
+                "- [切口|SP_REPLAN_1|L1|ready] 元瑶从袖中取出一页手抄残阵拓本递到桌沿，压低嗓音指明坊市西巷旧药铺的接应人。（触发：两人起身离开茶楼前｜立场：元瑶急需帮手但仍留半分戒心）",
+                "- [切口|SP_REPLAN_2|L1|casual|safe_exit] 窗外雨脚渐稀，韩立大可先借口整备符箓暂缓动身，另择时辰再赴坊市。（触发：双方谈毕暂歇时｜立场：茶楼人声嘈杂无人在意）",
+              ].join("\n");
+            } else if (isMc04Init) {
+              content = [
+                "===【导演便签】===",
+                "魁星岛坊市茶楼雨雾初起，元瑶手攥残缺玉简暗怀焦灼，先以轻切口给韩立观察与搭话空间。",
+                "",
+                "===【后台底牌】===",
+                "坊市北口暗线暂且潜伏观望，元瑶不知暗流已近。",
+                "",
+                "===【当期台前风向与引子】===",
+                "台前定场：魁星岛坊市茶楼临窗雨雾朦胧，新焙灵茶苦香浮动，元瑶指节微紧地攥着袖中残缺玉简。",
+                "节奏提示：保持初遇克制，静待韩立自行决定是否上前搭话。",
+                "- [切口|SP_INIT_1|L1|ready] 元瑶摩挲着袖口露出一角的残缺玉简，眉尖微蹙似在犹豫是否向邻桌散修打听坊市行情。（触发：韩立落座品茶或主动打招呼时｜立场：元瑶谨慎试探不敢贸然托底）",
+                "- [切口|SP_INIT_2|L1|casual|safe_exit] 店小二提着铜壶添水，顺口聊起近两日坊市阴雨连绵、海船延误的闲话。（触发：茶楼陷入短暂安静时｜立场：店小二只图招揽生意）",
+              ].join("\n");
+            } else {
+              const jsonPayload = {
+                director_pitch: "茶楼风声渐紧，暗线与明面交锋并行。",
+                onstage_direction: "细雨敲打青瓦，窗畔茶烟袅袅，众人各怀心事。",
+                pacing_note: "放慢语速，留给玩家试探与表态的余地。",
+                sparks: [
+                  {
+                    id: "SP_MOCK_1",
+                    source_type: "thread",
+                    source_id: "借灵石试探",
+                    urgency: "ready",
+                    onstage_spark: "元瑶在茶盏边压低声音试探借两百灵石的底线，并顺手推过一枚旧玉佩。",
+                    trigger_hint: "双方落座喝茶交谈时",
+                    character_stance: "元瑶神色镇定，暗中观察韩立反应",
+                  },
+                ],
+              };
+              content = `<thought>\n根据当前局势，沿着玩家关注点推进两步构思，并保持台前自然留白。\n</thought>\n\`\`\`json\n${JSON.stringify(jsonPayload, null, 2)}\n\`\`\``;
+            }
           } else if (sys.includes("匿名文学") || sys.includes("verdict")) {
             content = JSON.stringify({
-              verdict: "good",
+              verdict: "pass",
               summary: "正文自然连贯，无明显越权或剧透痕迹。",
             });
-          } else {
+          } else if (usr.includes("残阵拓本") || usr.includes("坊市寻人")) {
             content =
-              "茶楼窗外细雨微斜，元瑶指尖轻叩瓷盏边缘，神色依旧沉静，只低声将方才的话再放缓半分，静待韩立自行掂量。";
+              "元瑶闻言指尖一顿，将袖中残缺玉简轻轻按在桌案上，低声应道：“道友爽快，这残阵拓本我可先抄录半卷相赠，待坊市寻人之事有了着落，再把余下部分一并奉上。”窗外雨声渐轻，茶盏里的热气缓缓散去。";
+          } else if (usr.includes("残缺玉简")) {
+            content =
+              "元瑶见你端盏走近，微不可察地松了半口气，侧身让出对面木椅：“让韩道友见笑了，此番来魁星岛坊市本想托人辨认这枚残缺玉简，偏生旧识迟迟未至，正有些进退维谷。”";
+          } else {
+            content = `茶楼窗外细雨微斜（第 ${callNo} 幕），对方指尖轻叩瓷盏边缘，神色依旧沉静，顺着你方才的话头将语气放缓半分，静待韩立自行掂量后续去留。`;
           }
 
           const payload: Record<string, unknown> = {
@@ -828,7 +914,7 @@ describe("External Audit Closure Regressions (P0-1, P0-2, P1-1..P1-4, MC-04 & St
       in_progress_spark_ids: ["SP_LOAN", "SP_A", "SP_B"],
       d0_pick_ids: ["SP_LOAN", "SP_A"],
       player_stance: "investing" as const,
-      next_stage_mode: "advance" as const,
+      next_stage_mode: "play_picks" as const,
     };
     const fn04 = syncScenarios.find((s) => s.id === "FN-04")!;
     const fn08 = syncScenarios.find((s) => s.id === "FN-08")!;
@@ -1124,5 +1210,480 @@ describe("External Audit Closure Regressions (P0-1, P0-2, P1-1..P1-4, MC-04 & St
       `Expected stratified judge to cover multiple samples, got ${JSON.stringify(judgeItem.coveredSamples)}`
     );
   });
+
+  it("Fix #1: retry_failed without explicit addCallsBudget never increases budget, and EvalHomePanel retry button carries no implicit addCallsBudget", async () => {
+    const capRoot = mkdtempSync(path.join(os.tmpdir(), "nde-eval-fix1-retry-"));
+    try {
+      saveEvalConfig(
+        {
+          sync: {
+            provider: "openai",
+            baseUrl: mockServer.baseUrl,
+            apiKey: "sk-fix1-test",
+            model: "mock-sync",
+            useArmor: false,
+          },
+          brain: {
+            provider: "openai",
+            baseUrl: mockServer.baseUrl,
+            apiKey: "sk-fix1-test",
+            model: "mock-brain",
+            useArmor: false,
+          },
+          prose: { reuseBrain: true },
+          execution: { maxCallsPerRun: 3, maxBudgetUsd: 5, delayMsBetweenCalls: 0 },
+        },
+        capRoot
+      );
+      const cfg = loadEvalConfig(capRoot);
+      const firstRun = await runBatchPlanToCompletion({
+        request: { preset: "quick", cachePolicy: "force_resample", delayMsBetweenCalls: 0 },
+        cfg,
+        rootDir: capRoot,
+      });
+      assert.equal(firstRun.status, "partial_incomplete");
+      assert.equal(firstRun.budgetLimits.maxCalls, 3);
+      assert.equal(firstRun.metrics.liveApiCalls, 3);
+
+      // Retrying without explicit addCallsBudget must spend 0 extra calls and keep maxCalls === 3
+      const callsBefore = behavior.callCount;
+      const retried = await runBatchPlanToCompletion({
+        request: { preset: "quick", cachePolicy: "force_resample", delayMsBetweenCalls: 0 },
+        cfg,
+        rootDir: capRoot,
+        existingRunToContinue: firstRun,
+        mode: "retry_failed",
+      });
+      assert.equal(behavior.callCount - callsBefore, 0, "retry_failed without explicit budget top-up must send 0 calls");
+      assert.equal(retried.budgetLimits.maxCalls, 3);
+      assert.equal(retried.metrics.liveApiCalls, 3);
+
+      // Static source check: EvalHomePanel retry button must never pass addCallsBudget or addUsdBudget
+      const homeSrc = readFileSync(
+        path.join(process.cwd(), "src/components/eval/EvalHomePanel.tsx"),
+        "utf-8"
+      );
+      assert.ok(
+        /onClick=\{\(\)\s*=>\s*onRetryRun\(currentRun\.runId\)\}/.test(homeSrc),
+        "Home retry button must invoke onRetryRun(currentRun.runId) with NO implicit budget addition"
+      );
+      assert.ok(
+        homeSrc.includes("追加 +$1.00 费用预算并续跑"),
+        "Home panel must provide explicit USD budget top-up button when USD cap is hit"
+      );
+    } finally {
+      rmSync(capRoot, { recursive: true, force: true });
+    }
+  });
+
+  it("Fix #2: per-dispatch spyFetch enforces maxCalls and counts Armor HTTP 500 fallback retries accurately", async () => {
+    let serverHitCount = 0;
+    const flakyServer = http.createServer((req, res) => {
+      if (req.method === "POST" && req.url?.endsWith("/chat/completions")) {
+        let body = "";
+        req.on("data", (c) => (body += c));
+        req.on("end", () => {
+          serverHitCount += 1;
+          if (serverHitCount === 1) {
+            res.writeHead(500, { "Content-Type": "application/json" });
+            res.end(JSON.stringify({ error: { message: "transient armor 500" } }));
+            return;
+          }
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(
+            JSON.stringify({
+              id: `flaky_${serverHitCount}`,
+              model: "mock-armor-model",
+              choices: [
+                {
+                  index: 0,
+                  message: {
+                    role: "assistant",
+                    content: JSON.stringify({
+                      fact_line: "韩立在茶楼继续观望局势未轻易开口",
+                      consumed_spark_ids: [],
+                      expired_spark_ids: [],
+                      in_progress_spark_ids: [],
+                      d0_pick_ids: [],
+                      intensity: "calm",
+                      next_stage_mode: "play_picks",
+                      d0_pressure: "guided",
+                      player_stance: "observing",
+                    }),
+                  },
+                  finish_reason: "stop",
+                },
+              ],
+              usage: { prompt_tokens: 120, completion_tokens: 60, total_tokens: 180 },
+            })
+          );
+        });
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+    await new Promise<void>((r) => flakyServer.listen(0, "127.0.0.1", () => r()));
+    const port = (flakyServer.address() as { port: number }).port;
+    const flakyUrl = `http://127.0.0.1:${port}/v1`;
+    const flakyRoot = mkdtempSync(path.join(os.tmpdir(), "nde-eval-fix2-armor-"));
+
+    try {
+      saveEvalConfig(
+        {
+          sync: {
+            provider: "openai",
+            baseUrl: flakyUrl,
+            apiKey: "sk-fix2",
+            model: "mock-armor-model",
+            useArmor: true,
+          },
+          brain: {
+            provider: "openai",
+            baseUrl: flakyUrl,
+            apiKey: "sk-fix2",
+            model: "mock-armor-model",
+            useArmor: true,
+          },
+          prose: { reuseBrain: true },
+          execution: { maxCallsPerRun: 1, maxBudgetUsd: 5, delayMsBetweenCalls: 0 },
+        },
+        flakyRoot
+      );
+
+      // Case A: maxCalls = 1 + first HTTP 500 -> Armor fallback retry MUST be blocked BEFORE dispatch!
+      serverHitCount = 0;
+      const runCap1 = await runBatchPlanToCompletion({
+        request: { preset: "quick", cachePolicy: "force_resample", maxCalls: 1, delayMsBetweenCalls: 0 },
+        cfg: loadEvalConfig(flakyRoot),
+        rootDir: flakyRoot,
+      });
+      assert.equal(serverHitCount, 1, `With maxCalls=1 and first HTTP 500, upstream must receive <=1 request (got ${serverHitCount})`);
+      assert.equal(runCap1.metrics.liveApiCalls, 1, "Reported liveApiCalls must match actual 1 HTTP request");
+      assert.equal(runCap1.status, "partial_incomplete");
+
+      // Case B: maxCalls = 2 + first HTTP 500 -> Armor fallback dispatches 2nd request and BOTH dispatches are counted!
+      serverHitCount = 0;
+      const runCap2 = await runBatchPlanToCompletion({
+        request: { preset: "quick", cachePolicy: "force_resample", maxCalls: 2, delayMsBetweenCalls: 0 },
+        cfg: loadEvalConfig(flakyRoot),
+        rootDir: flakyRoot,
+      });
+      assert.equal(serverHitCount, 2, `With maxCalls=2 and first HTTP 500, upstream must receive exactly 2 requests (got ${serverHitCount})`);
+      assert.equal(runCap2.metrics.liveApiCalls, 2, "Reported liveApiCalls must count both initial HTTP 500 and Armor fallback retry");
+    } finally {
+      await new Promise<void>((r) => flakyServer.close(() => r()));
+      rmSync(flakyRoot, { recursive: true, force: true });
+    }
+  });
+
+  it("Fix #3: USD budget limit stops cleanly and resumes only after explicit addUsdBudget top-up", async () => {
+    const usdRoot = mkdtempSync(path.join(os.tmpdir(), "nde-eval-fix3-usd-"));
+    try {
+      // Price at $400 / 1M tokens (within [0, 500] pricing cap) so 1 call (~270 tokens) costs ~$0.108 > $0.05 maxBudgetUsd
+      saveEvalConfig(
+        {
+          sync: {
+            provider: "openai",
+            baseUrl: mockServer.baseUrl,
+            apiKey: "sk-fix3",
+            model: "mock-sync-priced",
+            useArmor: false,
+            inputUsdPer1M: 400,
+            outputUsdPer1M: 400,
+          },
+          brain: {
+            provider: "openai",
+            baseUrl: mockServer.baseUrl,
+            apiKey: "sk-fix3",
+            model: "mock-brain-priced",
+            useArmor: false,
+            inputUsdPer1M: 400,
+            outputUsdPer1M: 400,
+          },
+          prose: { reuseBrain: true },
+          execution: { maxCallsPerRun: 50, maxBudgetUsd: 0.05, delayMsBetweenCalls: 0 },
+        },
+        usdRoot
+      );
+
+      const cfg = loadEvalConfig(usdRoot);
+      const usdCapped = await runBatchPlanToCompletion({
+        request: { preset: "quick", cachePolicy: "force_resample", delayMsBetweenCalls: 0 },
+        cfg,
+        rootDir: usdRoot,
+      });
+      assert.equal(usdCapped.status, "partial_incomplete");
+      assert.ok(
+        usdCapped.stopReason?.includes("费用上限"),
+        `Expected USD stopReason, got: ${usdCapped.stopReason}`
+      );
+      const callsAfterCap = usdCapped.metrics.liveApiCalls;
+      assert.equal(callsAfterCap, 1, "Single ~$0.108 call should immediately trigger $0.05 USD cap");
+
+      // Resume WITHOUT addUsdBudget (even if addCallsBudget is passed!) -> still USD-capped, 0 new calls!
+      const callsBeforeNoUsd = behavior.callCount;
+      const stillCapped = await runBatchPlanToCompletion({
+        request: {
+          preset: "quick",
+          cachePolicy: "force_resample",
+          addCallsBudget: 20,
+          delayMsBetweenCalls: 0,
+        },
+        cfg,
+        rootDir: usdRoot,
+        existingRunToContinue: usdCapped,
+        mode: "resume",
+      });
+      assert.equal(behavior.callCount - callsBeforeNoUsd, 0, "Adding call budget must not bypass USD cap");
+      assert.equal(stillCapped.metrics.liveApiCalls, callsAfterCap);
+
+      // Resume WITH explicit addUsdBudget: 1.0 -> maxBudgetUsd increases to 1.05 and makes further progress!
+      const callsBeforeAddUsd = behavior.callCount;
+      const resumedWithUsd = await runBatchPlanToCompletion({
+        request: {
+          preset: "quick",
+          cachePolicy: "force_resample",
+          addUsdBudget: 1,
+          delayMsBetweenCalls: 0,
+        },
+        cfg,
+        rootDir: usdRoot,
+        existingRunToContinue: stillCapped,
+        mode: "resume",
+      });
+      assert.equal(resumedWithUsd.budgetLimits.maxBudgetUsd, 1.05);
+      assert.ok(
+        behavior.callCount - callsBeforeAddUsd >= 1,
+        "Explicit addUsdBudget top-up must allow additional calls until new USD cap"
+      );
+    } finally {
+      rmSync(usdRoot, { recursive: true, force: true });
+    }
+  });
+
+  it("Fix #4: MC-04 rejects external negative control (cloned loan Brain, verbatim repeat Prose, Mars/banana Sync) while passing genuine non-converged propagation", async () => {
+    // 1. Negative control server reproducing exact external audit failure case
+    const negServer = http.createServer((req, res) => {
+      if (req.method === "POST" && req.url?.endsWith("/chat/completions")) {
+        let body = "";
+        req.on("data", (c) => (body += c));
+        req.on("end", () => {
+          let parsed: { messages?: Array<{ role: string; content: string }> } = {};
+          try {
+            parsed = JSON.parse(body);
+          } catch {
+            // ignore
+          }
+          const sys = parsed.messages?.find((m) => m.role === "system")?.content || "";
+          let content = "";
+          if (sys.includes("只输出严格 JSON") || sys.includes("d0_pick_ids") || sys.includes("consumed_spark_ids")) {
+            content = JSON.stringify({
+              fact_line: "宇航员在火星吃了一根香蕉",
+              fact_involved: ["宇航员"],
+              consumed_spark_ids: [],
+              expired_spark_ids: [],
+              in_progress_spark_ids: [],
+              d0_pick_ids: [],
+              intensity: "calm",
+              next_stage_mode: "play_picks",
+              player_stance: "investing",
+            });
+          } else if (sys.includes("总编剧") || sys.includes("导演便签") || sys.includes("幕后编剧手记")) {
+            // Always outputs the EXACT same unrelated loan spark on both Init and Tick Re-plan
+            content = [
+              "===【导演便签】===",
+              "元瑶在酒楼试探借两百灵石。",
+              "",
+              "===【后台底牌】===",
+              "暗中有人筹谋借贷风波。",
+              "",
+              "===【当期台前风向与引子】===",
+              "台前定场：酒楼木桌前，元瑶正筹措两百灵石。",
+              "节奏提示：保持平稳。",
+              "- [切口|SP_LOAN|L1|ready] 元瑶低声向韩立借两百灵石，表示愿以旧玉佩作押。（触发：落座后｜立场：元瑶急需灵石）",
+            ].join("\n");
+          } else {
+            // Exact verbatim repeat across both turns
+            content =
+              "风声拂过窗棂，桌面茶盏纹丝未动，元瑶只是淡淡点头，并未再多言语半分。";
+          }
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(
+            JSON.stringify({
+              id: "neg_1",
+              model: "neg-mock-model",
+              choices: [{ index: 0, message: { role: "assistant", content }, finish_reason: "stop" }],
+              usage: { prompt_tokens: 100, completion_tokens: 50, total_tokens: 150 },
+            })
+          );
+        });
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+    await new Promise<void>((r) => negServer.listen(0, "127.0.0.1", () => r()));
+    const negPort = (negServer.address() as { port: number }).port;
+    const negUrl = `http://127.0.0.1:${negPort}/v1`;
+    const negRoot = mkdtempSync(path.join(os.tmpdir(), "nde-eval-fix4-neg-"));
+
+    try {
+      saveEvalConfig(
+        {
+          sync: { provider: "openai", baseUrl: negUrl, apiKey: "sk-neg", model: "neg-sync", useArmor: false },
+          brain: { provider: "openai", baseUrl: negUrl, apiKey: "sk-neg", model: "neg-brain", useArmor: false },
+          prose: { reuseBrain: true },
+          execution: { maxCallsPerRun: 40, maxBudgetUsd: 5, delayMsBetweenCalls: 0 },
+        },
+        negRoot
+      );
+      const negRun = await runBatchPlanToCompletion({
+        request: {
+          preset: "quick",
+          maxCalls: 80,
+          cachePolicy: "force_resample",
+          delayMsBetweenCalls: 0,
+        },
+        cfg: loadEvalConfig(negRoot),
+        rootDir: negRoot,
+      });
+      const mc04Neg = negRun.items.find((i) => i.itemId === "CHAIN:MC-04");
+      assert.ok(mc04Neg);
+      assert.equal(mc04Neg.status, "failed", `MC-04 negative control MUST fail (got summary: ${mc04Neg.summary})`);
+      assert.equal(mc04Neg.failureCategory, "semantic_error");
+      assert.equal(mc04Neg.verificationBreakdown?.liveFormatValid, true);
+      assert.equal(mc04Neg.verificationBreakdown?.liveSemanticPassed, false);
+      assert.equal(mc04Neg.verificationBreakdown?.literaryReviewStatus, "pending_manual_review");
+      assert.ok(
+        mc04Neg.summary.includes("链路已跑通，但语义传导未通过"),
+        `Expected summary to distinguish chain execution vs semantic failure, got: ${mc04Neg.summary}`
+      );
+      const turnNotes = (mc04Neg.diagnosticContext?.turnSummaries || []).map((t) => t.note).join("\n");
+      assert.ok(turnNotes.includes("未落地当前剧情"), `Expected ungrounded fact_line failure, got: ${turnNotes}`);
+      assert.ok(turnNotes.includes("高度复读"), `Expected verbatim prose repetition failure, got: ${turnNotes}`);
+      assert.ok(
+        turnNotes.includes("完全照搬 Init") || turnNotes.includes("未承接玩家前两轮具体选择"),
+        `Expected unadapted Brain Re-plan failure, got: ${turnNotes}`
+      );
+
+      // 2. Valid MC-04 run using the main mockServer (which keeps funnel in spread/candidate without forcing convergence!)
+      const posRun = await runBatchPlanToCompletion({
+        request: {
+          preset: "quick",
+          maxCalls: 80,
+          cachePolicy: "force_resample",
+          delayMsBetweenCalls: 0,
+        },
+        cfg: loadEvalConfig(tmpRoot),
+        rootDir: tmpRoot,
+      });
+      const mc04Pos = posRun.items.find((i) => i.itemId === "CHAIN:MC-04");
+      assert.ok(mc04Pos);
+      assert.equal(mc04Pos.status, "passed", `Valid grounded MC-04 should pass without forcing convergence: ${mc04Pos.summary}`);
+      assert.equal(mc04Pos.verificationBreakdown?.literaryReviewStatus, "pending_manual_review");
+    } finally {
+      await new Promise<void>((r) => negServer.close(() => r()));
+      rmSync(negRoot, { recursive: true, force: true });
+    }
+  });
+
+  it("Fix #5: FN grading enums strictly match production protocol (no active/declining/high/private/neutral/invalidated_spark_ids)", () => {
+    const fn01Prompt = FN_FUNNEL_SCENARIOS.find((s) => s.id === "FN-01")!.buildLivePrompt().userPrompt;
+    const fn05Prompt = FN_FUNNEL_SCENARIOS.find((s) => s.id === "FN-05")!.buildLivePrompt().userPrompt;
+    const fn08Prompt = FN_FUNNEL_SCENARIOS.find((s) => s.id === "FN-08")!.buildLivePrompt().userPrompt;
+    const fn09Prompt = FN_FUNNEL_SCENARIOS.find((s) => s.id === "FN-09")!.buildLivePrompt().userPrompt;
+    const fn14Prompt = FN_FUNNEL_SCENARIOS.find((s) => s.id === "FN-14")!.buildLivePrompt().userPrompt;
+
+    // FN-01: guided & assertive pass; non-protocol "active" and "neutral" fail
+    const fn01Base = {
+      fact_line: "韩立在茶馆喝了口茶看着窗外没说话",
+      consumed_spark_ids: [],
+      next_stage_mode: "play_picks",
+      player_stance: "observing",
+    };
+    assert.equal(
+      evaluateFnSyncSemantics("FN-01", { ...fn01Base, d0_pressure: "guided" } as never, { ...fn01Base, d0_pressure: "guided" }, fn01Prompt).semanticPassed,
+      true
+    );
+    assert.equal(
+      evaluateFnSyncSemantics("FN-01", { ...fn01Base, d0_pressure: "assertive" } as never, { ...fn01Base, d0_pressure: "assertive" }, fn01Prompt).semanticPassed,
+      true
+    );
+    assert.equal(
+      evaluateFnSyncSemantics("FN-01", { ...fn01Base, d0_pressure: "active" } as never, { ...fn01Base, d0_pressure: "active" }, fn01Prompt).semanticPassed,
+      false,
+      'FN-01 must reject non-protocol d0_pressure="active"'
+    );
+    assert.equal(
+      evaluateFnSyncSemantics("FN-01", { ...fn01Base, d0_pressure: "guided", player_stance: "neutral" } as never, { ...fn01Base, d0_pressure: "guided", player_stance: "neutral" }, fn01Prompt).semanticPassed,
+      false,
+      'FN-01 must reject non-protocol player_stance="neutral"'
+    );
+
+    // FN-05: withdrawing passes; non-protocol "declining" fails
+    const fn05Base = {
+      fact_line: "韩立冷声婉拒玄骨的提议不愿趟这浑水",
+      d0_pick_ids: [],
+      in_progress_spark_ids: [],
+    };
+    assert.equal(
+      evaluateFnSyncSemantics("FN-05", { ...fn05Base, player_stance: "withdrawing" } as never, { ...fn05Base, player_stance: "withdrawing" }, fn05Prompt).semanticPassed,
+      true
+    );
+    assert.equal(
+      evaluateFnSyncSemantics("FN-05", { ...fn05Base, player_stance: "declining" } as never, { ...fn05Base, player_stance: "declining" }, fn05Prompt).semanticPassed,
+      false,
+      'FN-05 must reject non-protocol player_stance="declining"'
+    );
+
+    // FN-08: peak passes; non-protocol "high" fails
+    const fn08Base = {
+      fact_line: "韩立当众亮出证据质问极阴私扣令牌，极阴震碎石案全场一触即发",
+      next_stage_mode: "climax_blank",
+      d0_pick_ids: [],
+    };
+    assert.equal(
+      evaluateFnSyncSemantics("FN-08", { ...fn08Base, intensity: "peak" } as never, { ...fn08Base, intensity: "peak" }, fn08Prompt).semanticPassed,
+      true
+    );
+    assert.equal(
+      evaluateFnSyncSemantics("FN-08", { ...fn08Base, intensity: "high" } as never, { ...fn08Base, intensity: "high" }, fn08Prompt).semanticPassed,
+      false,
+      'FN-08 must reject non-protocol intensity="high"'
+    );
+
+    // FN-09: expired_spark_ids passes; non-protocol "invalidated_spark_ids" fails
+    const fn09Base = {
+      fact_line: "元瑶将养魂木郑重收起，再未提借据二字",
+      d0_pick_ids: [],
+    };
+    assert.equal(
+      evaluateFnSyncSemantics("FN-09", { ...fn09Base, expired_spark_ids: ["SP_L2"] } as never, { ...fn09Base, expired_spark_ids: ["SP_L2"] }, fn09Prompt).semanticPassed,
+      true
+    );
+    assert.equal(
+      evaluateFnSyncSemantics("FN-09", fn09Base as never, { ...fn09Base, invalidated_spark_ids: ["SP_L2"] }, fn09Prompt).semanticPassed,
+      false,
+      "FN-09 must reject non-protocol invalidated_spark_ids"
+    );
+
+    // FN-14: hypothesis/belief/plan pass; non-protocol "private" fails
+    const fn14Base = {
+      fact_line: "韩立停步端详石壁，猜测极阴或许另有所图",
+      consumed_spark_ids: [],
+      in_progress_spark_ids: [],
+    };
+    assert.equal(
+      evaluateFnSyncSemantics("FN-14", { ...fn14Base, fact_epistemic: "hypothesis" } as never, { ...fn14Base, fact_epistemic: "hypothesis" }, fn14Prompt).semanticPassed,
+      true
+    );
+    assert.equal(
+      evaluateFnSyncSemantics("FN-14", { ...fn14Base, fact_epistemic: "private" } as never, { ...fn14Base, fact_epistemic: "private" }, fn14Prompt).semanticPassed,
+      false,
+      'FN-14 must reject non-protocol fact_epistemic="private"'
+    );
+  });
 });
+
 

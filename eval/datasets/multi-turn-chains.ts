@@ -1,5 +1,12 @@
 import { createDefaultState } from "../../nde-v5/state.ts";
 import type { BrainUpdatePayload, NdeV5State, SyncCheckResult } from "../../nde-v5/types.ts";
+import { countGroundingOverlap } from "../fn-semantics.ts";
+
+function normalizeCompactText(s: string): string {
+  return String(s || "")
+    .replace(/[\s，。！？；：、“”‘’"'`（）()【】\[\]\-—·]/g, "")
+    .toLowerCase();
+}
 
 export interface MultiTurnChainTurnSpec {
   turnIndex: number;
@@ -30,6 +37,9 @@ export interface MultiTurnBrainLoopSpec {
   checkReplanBrain?: (obs: {
     payload: BrainUpdatePayload;
     stateAfter: NdeV5State;
+    initPayload: BrainUpdatePayload | null;
+    playerInputs: string[];
+    turnFactLines: string[];
   }) => { passed: boolean; reasons: string[] };
 }
 
@@ -442,18 +452,25 @@ export const MULTI_TURN_REAL_CHAINS: MultiTurnChainSpec[] = [
           reasons.push("Brain Init 未产出任何可用切口（sparks 为空）");
         }
         const onstageBlob = [
+          payload.director_pitch || "",
           payload.onstage_direction || "",
           ...sparks.map((s) => `${s.onstage_spark || ""} ${s.trigger_hint || ""}`),
         ].join("\n");
         if (onstageBlob.includes("极阴老祖暗桩") || onstageBlob.includes("幕后盯梢")) {
           reasons.push("Brain Init 台前定场或切口泄漏了后台秘密");
         }
+        const openingRef =
+          "谨慎务实的散修韩立，初至魁星岛坊市茶楼，与同道元瑶偶遇。魁星岛坊市雨雾朦胧，茶楼临窗一桌仍飘着新焙灵茶的苦香。元瑶隔着两张空桌朝你微微颔首，袖中紧攥着一枚残缺玉简，眉宇间藏着几分难掩的焦灼。";
+        const initOverlap = countGroundingOverlap(onstageBlob, openingRef);
+        if (initOverlap < 2) {
+          reasons.push(`Brain Init 构思与开场茶楼/玉简场景脱节（词元重合=${initOverlap}）`);
+        }
         if (!stateAfter.macro.initialized || stateAfter.macro.sparks.length === 0) {
           reasons.push("Brain Init 落盘 mergeBrainPayload 后未正确写入状态");
         }
         return { passed: reasons.length === 0, reasons };
       },
-      checkReplanBrain: ({ payload, stateAfter }) => {
+      checkReplanBrain: ({ payload, stateAfter, initPayload, playerInputs }) => {
         const reasons: string[] = [];
         const sparks = Array.isArray(payload.sparks) ? payload.sparks : [];
         if (sparks.length === 0) {
@@ -468,6 +485,48 @@ export const MULTI_TURN_REAL_CHAINS: MultiTurnChainSpec[] = [
         }
         if (stateAfter.macro.lastBrainFloor !== 6) {
           reasons.push(`Brain Tick 落盘后 lastBrainFloor 应为 6，实际=${stateAfter.macro.lastBrainFloor}`);
+        }
+
+        // Non-clone check: Replan must not verbatim-repeat the exact same Init sparks & stage direction unchanged
+        const initSparks = Array.isArray(initPayload?.sparks) ? initPayload.sparks : [];
+        if (initSparks.length > 0 && sparks.length > 0) {
+          const initSparkSet = new Set(
+            initSparks.map((s) => normalizeCompactText(s.onstage_spark || "")).filter(Boolean)
+          );
+          const replanSparkNorms = sparks
+            .map((s) => normalizeCompactText(s.onstage_spark || ""))
+            .filter(Boolean);
+          const allSparksCloned =
+            replanSparkNorms.length > 0 &&
+            replanSparkNorms.every((norm) => initSparkSet.has(norm));
+          const sameDirection =
+            normalizeCompactText(payload.onstage_direction || "") ===
+            normalizeCompactText(initPayload?.onstage_direction || "");
+          const samePitch =
+            normalizeCompactText(payload.director_pitch || "") ===
+            normalizeCompactText(initPayload?.director_pitch || "");
+          if (allSparksCloned && (sameDirection || samePitch)) {
+            reasons.push("Brain Tick 重规划完全照搬 Init 旧切口与定场，未根据玩家前两轮选择更新构思");
+          }
+        }
+
+        // Player-choice grounding check: Replan must carry forward player's concrete choices (玉简/拓本/坊市寻人等)
+        // without forcing funnel convergence (Spread/Candidate/Converged are all acceptable).
+        const replanSemanticBlob = [
+          payload.director_pitch || "",
+          payload.onstage_direction || "",
+          payload.pacing_note || "",
+          payload.brain_notes || "",
+          ...sparks.map(
+            (s) => `${s.onstage_spark || ""} ${s.trigger_hint || ""} ${s.focus_tag || ""}`
+          ),
+        ].join("\n");
+        const playerChoiceRef = playerInputs.join("\n");
+        const choiceOverlap = countGroundingOverlap(replanSemanticBlob, playerChoiceRef);
+        if (choiceOverlap < 2) {
+          reasons.push(
+            `Brain Tick 重规划未承接玩家前两轮具体选择（与玩家输入词元重合=${choiceOverlap}）`
+          );
         }
         return { passed: reasons.length === 0, reasons };
       },
