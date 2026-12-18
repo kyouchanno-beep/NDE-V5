@@ -207,74 +207,6 @@ export function stripNegativeSpoilerBans(raw: string | undefined | null): string
   return cleaned.replace(/[，,；;、\s]+$/, "").trim();
 }
 
-const CONCESSIVE_TRANSIENT_MOOD_RE =
-  /(?:虽然?|尽管)[^，,；;。]{1,18}[，,]\s*(?:但(?:是)?|却|还是|依然)/g;
-
-const ONE_SHOT_OPENING_STAGING_RE =
-  /(?:一旁的|身旁的|旁边的|听完(?:转述|话音|后)|见状|闻言|余光(?:瞥见|扫过)|瞥见|发信人|来电显示|屏幕亮起|拿着[^，,；;。]{0,12}(?:退了|退开|走回)|端着[^，,；;。]{0,12}(?:退了|退开|走回)|往窗边退|指尖轻搭|指节轻碰|微靠在|顺手把[^，,；;。]{0,18}(?:推进|挪开|塞进|放回)|递[布杯茶纸]的动作)/;
-
-const ENDURING_STANCE_ANCHOR_RE =
-  /(?:守着|不敢|不越界|不越俎代庖|交由|留给|拿捏|分寸|尺度|规矩|原则|底线|戒心|忌惮|防备|习惯|惯常|务实|冷静|克制|平稳|从容|坚持|绝不|不轻易|不强求|留出|空间|选择权)/;
-
-/**
- * Distills enduring behavioral guardrails from a spark's `characterStance` when the spark is
- * continuing across turns (`sp.inProgress === true`), preventing superseded opening-beat emotions,
- * old carriers (e.g. "余光瞥见发信人"), and one-shot physical staging ("拿着杯子往窗边退了两步")
- * from polluting multi-turn continuation while preserving durable boundaries and character restraint.
- */
-export function distillInProgressStance(raw: string | undefined | null): string {
-  const clean = stripNegativeSpoilerBans(raw);
-  if (!clean) return "";
-
-  const segments = clean
-    .split(/[；;。]+/)
-    .map((s) => s.trim())
-    .filter(Boolean);
-
-  const keptSegments: string[] = [];
-  for (const seg of segments) {
-    // 1) Strip concessive transient opening moods ("虽显慌乱，但仍守着..." -> "仍守着...")
-    const withoutConcessive = seg.replace(CONCESSIVE_TRANSIENT_MOOD_RE, "").trim();
-    const clauses = withoutConcessive
-      .split(/[，,]+/)
-      .map((c) => c.trim())
-      .filter(Boolean);
-
-    let salvagedSubject = "";
-    const keptClauses: string[] = [];
-    for (const clause of clauses) {
-      if (ONE_SHOT_OPENING_STAGING_RE.test(clause)) {
-        // Preserve leading character name from a dropped opening-beat staging clause (e.g. "一旁的许岚余光瞥见..." -> "许岚")
-        if (!salvagedSubject) {
-          const subjMatch = clause.match(
-            /^(?:(?:一旁|身旁|旁边)的)?([\u4e00-\u9fff]{2,4}?)(?=听完|余光|瞥见|微靠|指尖|指节|自觉|顺手|见状|闻言|拿着|端着)/
-          );
-          if (subjMatch?.[1] && !/^(?:一旁|身旁|旁边|对方|主角|此时|此刻|方才)$/.test(subjMatch[1])) {
-            salvagedSubject = subjMatch[1];
-          }
-        }
-        continue;
-      }
-      keptClauses.push(clause);
-    }
-
-    if (keptClauses.length === 0) continue;
-    let joined = keptClauses.join("，");
-    if (
-      salvagedSubject &&
-      !joined.includes(salvagedSubject) &&
-      /^(?:将|把|只|仍|却|不|绝不|既|语气|神色|对|愿|会)/.test(joined)
-    ) {
-      joined = `${salvagedSubject}${joined}`;
-    }
-    if (joined.length >= 4 && (ENDURING_STANCE_ANCHOR_RE.test(joined) || keptClauses.length === clauses.length)) {
-      keptSegments.push(joined);
-    }
-  }
-
-  return keptSegments.join("；").replace(/[，,；;、\s]+$/, "").trim();
-}
-
 const URGENCY_WEIGHT: Record<SparkItem["urgency"], number> = { ready: 3, brewing: 2, casual: 1 };
 
 function getEligibleSortedCards(
@@ -737,9 +669,11 @@ export function compileAdvisoryCompass(
       if (sp.inProgress && sp.sourceType !== "trace") {
         const cleanProgress = stripNegativeSpoilerBans(sp.inProgressSummary || "");
         const topicLabel = stripNegativeSpoilerBans(sp.focusTag || sp.sourceId || "当前交互");
-        const distilledStance = distillInProgressStance(sp.characterStance);
-        const stancePart = distilledStance
-          ? `\n     ↳ 延续行为分寸（以最新正文进展为准，勿重演起手旧动作）：${distilledStance}`
+        // Conservative verbatim pass-through (after spoiler-ban scrub only): deterministic code
+        // must NEVER slice, rewrite, or drop natural-language conditions, negations, or subjects.
+        const cleanStance = stripNegativeSpoilerBans(sp.characterStance);
+        const stancePart = cleanStance
+          ? `\n     ↳ 原切口行为分寸参考（以最新正文与已确认进展为最高依据，已翻篇的起手情绪或一次性动作请直接顺最新进展更新）：${cleanStance}`
           : "";
         const contTag = `[进行中承接 | 顺势续演或自然收尾]`;
         const contBody = cleanProgress

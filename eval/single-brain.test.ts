@@ -25,7 +25,6 @@ import { buildEvalSnapshotV1 } from "../nde-v5/snapshot-export.ts";
 import { sanitizeA02OnstageBoundary } from "../nde-v5/a02.ts";
 import {
   compileAdvisoryCompass,
-  distillInProgressStance,
   stripNegativeSpoilerBans,
 } from "../nde-v5/firewall.ts";
 import { applyIdempotentClockTicks, mergeBrainClocks } from "../nde-v5/ledger.ts";
@@ -1464,41 +1463,35 @@ test("Pre-live Patch 1: compiled @D0 strips White-Bear spoiler bans across spark
   }
 });
 
-test("Pre-live Patch 2: REF BRAIN-02 SP_96_4 in_progress replay distills stale opening mood/bystander staging while keeping enduring boundaries", () => {
+test("Pre-live Patch 2: in_progress @D0 preserves stance verbatim under latest-prose precedence (REF BRAIN-01/02 replay + cross-genre counterfactual integrity)", () => {
+  const b1Res = resolveDailyBrainSource("builtin_daily", "BRAIN-01");
   const b2Res = resolveDailyBrainSource("builtin_daily", "BRAIN-02");
+  assert.equal(b1Res.ok, true);
   assert.equal(b2Res.ok, true);
-  if (!b2Res.ok) return;
+  if (!b1Res.ok || !b2Res.ok) return;
 
-  // Read exact real Gemini BRAIN-02 raw output from REF report and parse/merge via production functions
-  const refPath = join(process.cwd(), "REF/nde-single-brain-SB_20261218134214_e8m9-full.md");
-  const refMd = readFileSync(refPath, "utf8");
-  const rawMatch = refMd.match(/### 原始可见返回\s*```text\s*([\s\S]*?)```/);
-  assert.ok(rawMatch?.[1], "REF BRAIN-02 report must contain raw Brain output");
-  const parsed = parseBrainProseOutput(rawMatch[1]);
-  assert.ok(parsed && (parsed.sparks?.length || 0) >= 4, "REF BRAIN-02 output must parse cleanly via production parseBrainProseOutput");
-  if (!parsed) return;
+  // 1) Replay real REF BRAIN-02 SP_96_4: latest confirmed progress takes precedence,
+  // while characterStance is passed conservatively without regex slicing/rewriting
+  const refB2Path = join(process.cwd(), "REF/nde-single-brain-SB_20261218134214_e8m9-full.md");
+  const refB2Md = readFileSync(refB2Path, "utf8");
+  const rawB2Match = refB2Md.match(/### 原始可见返回\s*```text\s*([\s\S]*?)```/);
+  assert.ok(rawB2Match?.[1], "REF BRAIN-02 report must contain raw Brain output");
+  const parsedB2 = parseBrainProseOutput(rawB2Match[1]);
+  assert.ok(parsedB2 && (parsedB2.sparks?.length || 0) >= 4);
+  if (!parsedB2) return;
 
-  const mergedRes = mergeBrainPayload(structuredClone(b2Res.source.state), parsed, 96, false);
-  assert.equal(mergedRes.accepted, true);
-  const merged = mergedRes.state;
-  const sp4 = merged.macro.sparks.find((s) => s.onstage_spark.includes("小研发室负责人"));
-  assert.ok(sp4, "Merged REF BRAIN-02 box must contain SP_96_4 (R&D director SMS spark)");
-  assert.ok(sp4.characterStance?.includes("虽显慌乱"));
-  assert.ok(sp4.characterStance?.includes("余光瞥见发信人"));
+  const mergedB2Res = mergeBrainPayload(structuredClone(b2Res.source.state), parsedB2, 96, false);
+  assert.equal(mergedB2Res.accepted, true);
+  const mergedB2 = mergedB2Res.state;
+  const sp4 = mergedB2.macro.sparks.find((s) => s.onstage_spark.includes("小研发室负责人"));
+  assert.ok(sp4, "Merged REF BRAIN-02 box must contain SP_96_4");
+  const originalSp4Stance = sp4.characterStance || "";
+  assert.ok(originalSp4Stance.length > 10);
 
-  // 1) Before in_progress (fresh card): full opening posture remains intact
-  const freshState = structuredClone(merged);
-  freshState.micro.nextD0Action = "pick";
-  freshState.micro.nextD0PickIds = [sp4.id];
-  freshState.micro.staleOnstageDirection = false;
-  const freshD0 = compileAdvisoryCompass(freshState);
-  assert.ok(freshD0.d0Text.includes("角色局内姿态指向："), "fresh spark should use standard character stance label");
-  assert.ok(freshD0.d0Text.includes("余光瞥见发信人"), "fresh spark preserves full opening posture");
-
-  // 2) Player proactively calls & calms R&D director -> Sync marks SP_96_4 as in_progress
   const syncInProgress: SyncCheckResult = {
     in_world_time: "排他窗第1日上午10:15",
-    fact_line: "周叙主动拨通小研发室负责人电话，简短稳住对方情绪并约定下午再同步底价口径，对方情绪明显缓和并承诺先按兵不动、不私联大厂。",
+    fact_line:
+      "周叙主动拨通小研发室负责人电话，简短稳住对方情绪并约定下午再同步底价口径，对方情绪明显缓和并承诺先按兵不动、不私联大厂。",
     fact_epistemic: "fact",
     fact_certainty: "confirmed",
     fact_involved: ["周叙", "小研发室负责人"],
@@ -1516,49 +1509,111 @@ test("Pre-live Patch 2: REF BRAIN-02 SP_96_4 in_progress replay distills stale o
     brief_for_brain: "",
     player_stance: "investing",
   };
-  const settled = applySyncResult(merged, syncInProgress, 98, 0, 5, { playerName: "周叙" }).state;
-  const sp4After = settled.macro.sparks.find((s) => s.id === sp4.id);
-  assert.equal(sp4After?.status, "available");
-  assert.equal(sp4After?.inProgress, true, "applySyncResult must mark SP_96_4 inProgress=true");
+  const settledB2 = applySyncResult(mergedB2, syncInProgress, 98, 0, 5, { playerName: "周叙" }).state;
+  const sp4After = settledB2.macro.sparks.find((s) => s.id === sp4.id);
+  assert.equal(sp4After?.inProgress, true);
 
-  const inProgressD0 = compileAdvisoryCompass(settled);
+  const inProgressD0 = compileAdvisoryCompass(settledB2);
   assert.ok(
     inProgressD0.d0Text.includes("主动拨通小研发室负责人电话"),
-    "in_progress @D0 must surface latest call progress from settled fact_line"
+    "in_progress @D0 must surface latest confirmed progress as highest factual anchor"
   );
   assert.ok(
-    inProgressD0.d0Text.includes("延续行为分寸（以最新正文进展为准，勿重演起手旧动作）"),
-    "in_progress @D0 must frame stance as continuing boundary anchored to latest prose"
-  );
-  assert.equal(inProgressD0.d0Text.includes("显慌乱"), false, "in_progress @D0 must NOT carry stale opening panic");
-  assert.equal(
-    inProgressD0.d0Text.includes("余光瞥见发信人"),
-    false,
-    "in_progress @D0 must NOT carry stale opening glance action"
-  );
-  assert.equal(
-    inProgressD0.d0Text.includes("拿着杯子往窗边退了两步"),
-    false,
-    "in_progress @D0 must NOT carry stale one-shot stepping-away action"
+    inProgressD0.d0Text.includes("原切口行为分寸参考（以最新正文与已确认进展为最高依据"),
+    "in_progress @D0 must explicitly anchor precedence to latest prose and confirmed progress"
   );
   assert.ok(
-    inProgressD0.d0Text.includes("研发室负责人仍守着委托规矩不敢私自联络大厂"),
-    "in_progress @D0 must preserve R&D director's enduring boundary"
-  );
-  assert.ok(
-    inProgressD0.d0Text.includes("许岚将安抚还是稳住阵脚的尺度交由主角拿捏"),
-    "in_progress @D0 must preserve Xu Lan's enduring professional boundary"
+    inProgressD0.d0Text.includes(originalSp4Stance),
+    "conservative pass-through must preserve original non-spoiler characterStance intact without NL slicing"
   );
 
-  // 3) Direct unit check on distillInProgressStance for pure-staging fallback safety
-  assert.equal(
-    distillInProgressStance("一旁的许岚余光瞥见发信人，自觉拿着杯子往窗边退了两步避嫌。"),
-    "",
-    "pure one-shot staging stance should distill to empty rather than replaying stale opening moves"
+  // 2) Replay real REF BRAIN-01 spark #1: must NOT be emptied when entering in_progress
+  const refB1Path = join(process.cwd(), "REF/nde-single-brain-SB_20261218132022_fmnx-full.md");
+  const refB1Md = readFileSync(refB1Path, "utf8");
+  const rawB1Match = refB1Md.match(/### 原始可见返回\s*```text\s*([\s\S]*?)```/);
+  assert.ok(rawB1Match?.[1], "REF BRAIN-01 report must contain raw Brain output");
+  const parsedB1 = parseBrainProseOutput(rawB1Match[1]);
+  assert.ok(parsedB1 && (parsedB1.sparks?.length || 0) >= 1);
+  if (!parsedB1) return;
+
+  const mergedB1 = mergeBrainPayload(structuredClone(b1Res.source.state), parsedB1, 386, false).state;
+  const b1Sp1 = mergedB1.macro.sparks.find((s) => s.sourceType !== "trace");
+  assert.ok(b1Sp1 && b1Sp1.characterStance, "REF BRAIN-01 spark #1 must carry a non-empty characterStance");
+  b1Sp1.inProgress = true;
+  b1Sp1.inProgressSummary = "沈舟顺手接过布巾擦拭药箱铜扣，两人继续在廊下闲谈。";
+  mergedB1.micro.nextD0Action = "pick";
+  mergedB1.micro.nextD0PickIds = [b1Sp1.id];
+  mergedB1.micro.staleOnstageDirection = false;
+  const b1InProgressD0 = compileAdvisoryCompass(mergedB1);
+  assert.ok(
+    b1InProgressD0.d0Text.includes(b1Sp1.characterStance),
+    "REF BRAIN-01 spark #1 characterStance must NOT be emptied or mangled during in_progress"
   );
 
-  // 4) Prompt contract check: Brain Tick prompt guides durable stance over one-shot opening moves
-  const tickPrompt = buildBrainTickPrompt(b2Res.source.ctx, merged);
+  // 3) Cross-genre counterfactual semantic-integrity tests:
+  // NEVER drop negations/authority limits, NEVER drop preconditions, NEVER splice wrong subjects, NEVER invert stances
+  const compileInProgressWithStance = (stance: string, progress = "双方已就核心议题继续展开对话。") => {
+    const st = structuredClone(b2Res.source.state);
+    st.macro.onstageDirection = "场域气压：室内平静克制。";
+    st.macro.hardLedgers = [];
+    st.macro.clocks = [];
+    st.macro.sparks = [
+      {
+        id: "SP_CF_1",
+        sourceType: "thread",
+        sourceId: "跨题材保真测试",
+        urgency: "ready",
+        onstage_spark: "双方围绕当前条件展开试探。",
+        trigger_hint: "对话衔接时",
+        characterStance: stance,
+        status: "available",
+        inProgress: true,
+        inProgressSummary: progress,
+        shownCount: 1,
+        createdFloor: 96,
+      },
+    ];
+    st.micro.nextD0Action = "pick";
+    st.micro.nextD0PickIds = ["SP_CF_1"];
+    st.micro.staleOnstageDirection = false;
+    return compileAdvisoryCompass(st).d0Text;
+  };
+
+  // 3a. Negation / authority constraint must never be stripped (no phantom permission)
+  const d0Authority = compileInProgressWithStance("老梁虽无权签字，但愿意代为转交。");
+  assert.ok(d0Authority.includes("老梁虽无权签字，但愿意代为转交。"));
+  assert.ok(d0Authority.includes("无权签字"), "must never drop authority limitation from concessive clause");
+
+  // 3b. Conditional exception / behavioral precondition must never be stripped
+  const d0Precondition = compileInProgressWithStance(
+    "若来电显示为院长本人，门卫会破例放行，平时坚持验卡。"
+  );
+  assert.ok(d0Precondition.includes("若来电显示为院长本人，门卫会破例放行，平时坚持验卡。"));
+  assert.ok(d0Precondition.includes("若来电显示为院长本人"), "must never drop conditional precondition");
+
+  // 3c. Cross-clause subject attribution must never be spliced or reassigned
+  const d0Subject = compileInProgressWithStance(
+    "许岚闻言问老梁能否延期，对方仍坚持按原计划开标。"
+  );
+  assert.ok(d0Subject.includes("许岚闻言问老梁能否延期，对方仍坚持按原计划开标。"));
+  assert.equal(d0Subject.includes("许岚对方"), false, "must never splice subjects across clauses");
+
+  // 3d. Cross-genre medical/institutional refusal precondition must stay verbatim
+  const d0Medical = compileInProgressWithStance(
+    "值班医生听完汇报后眉头紧锁，绝不肯在未见签字单前开药。"
+  );
+  assert.ok(d0Medical.includes("值班医生听完汇报后眉头紧锁，绝不肯在未见签字单前开药。"));
+  assert.ok(d0Medical.includes("未见签字单前"), "must preserve cross-genre refusal precondition");
+
+  // 3e. Explicit security spoiler-ban scrubber STILL works without mangling valid stance
+  const d0SpoilerSafe = compileInProgressWithStance(
+    "护卫语气平稳，绝不越界。（严禁透露幕后真正雇主是三皇子）"
+  );
+  assert.ok(d0SpoilerSafe.includes("护卫语气平稳，绝不越界。"));
+  assert.equal(d0SpoilerSafe.includes("三皇子"), false, "White-Bear spoiler scrubber remains active");
+
+  // 4) Prompt contract check: Brain Tick prompt still guides durable stance over one-shot opening moves
+  const tickPrompt = buildBrainTickPrompt(b2Res.source.ctx, mergedB2);
   assert.match(tickPrompt.systemPrompt, /勿绑定一次性开场载体动作或易随对话缓和的起手情绪/);
 });
 

@@ -131,7 +131,7 @@
   - `🌊【宏观气压】`：`keep_blank` / `decelerate` 自动静音；正常期按 `onstageDirection → pacingNote → TIDAL_LABELS` 回退；`staleOnstageDirection === true` 时屏蔽旧风向回退至 `TIDAL_LABELS`；连续 3 轮 `peak`/`friction` 时按 `tensionHistory.mood` 解耦——冲突僵局追 `needsConflictBreathingDip`（建议暂缓外线压迫），亲密/余波情感高潮追 `needsEmotionalImmersionDip`（不插无关外线，顺势留温存余温）。
   - `💡【台前当轮切口】`：正常递牌时输出可选切口与角色局内姿态指向。
   - `🍃【低重力背景微痕】`：未触发玩家显式指令覆盖且选中有效 `trace` 卡时输出，刻意规避“伏笔/埋线”字眼以保持低重力。
-- **全量台前白熊剥离**：`stripNegativeSpoilerBans` 覆盖 `onstageDirection`、`pacingNote`、`nonSpoilerGuard`、`worldGravity`、`onstage_spark`、`characterStance`、`trace motif`、`non_event_anchor` 与 legacy `readyClocks` 全部台前字段，自动清除“严禁点破/不要揭穿”类负向剧透句。
+- **全量台前白熊剥离与进行中姿态保守透传**：`stripNegativeSpoilerBans` 覆盖 `onstageDirection`、`pacingNote`、`nonSpoilerGuard`、`worldGravity`、`onstage_spark`、`characterStance`、`trigger_hint`（切口/时钟/微痕）、`trace motif`、`non_event_anchor` 与 legacy `readyClocks` 全部台前字段，仅清除明确的“严禁点破/不要揭穿”类负向剧透句。对于 `inProgress` 进行中切口，`characterStance` 在白熊剥离后**完整保守透传**，并以「原切口行为分寸参考（以最新正文与已确认进展为最高依据，已翻篇的起手情绪或一次性动作请直接顺最新进展更新）」标明优先级——确定性代码绝不切句改写自然语言中的条件、否定、权限与主谓关系。
 - **逐轮 `@D0` 审计闭环**：`compileAdvisoryCompass` 输出结构化 `stageMode`、`plannedSparkIds`、`selectedSparkIds`、`suppressionReasons`、`injectedD0Summary`，由 `orchestrator.ts` 在 `GENERATION_STARTED` 写入 `state.d0AuditTrail` 并在 `runMicroSync` 回填真实核销结果，输出于诊断报告 4.1 节。
 - `TIDAL_LABELS` 兜底文案会在旧风向静音或未填风向时直接暴露给正文写手，维护时须保持跨题材中性，避免权谋偏置。
 
@@ -150,3 +150,17 @@
 
 1. **沙盒与正式包物理隔离**：实验性 Prompt 草案优先维护在 `src/utils/experimentalBrainPrompts.ts`，并在前端预览工坊跑通《[NDE_Prompt设计宪法.md](./NDE_Prompt设计宪法.md)》第五章的「三题材 + 一打回」四场景压力回归，确认 `parseBrainProseOutput`、`stripDormantVaultForWorldbookScan` 与 `tool_armor` 零报错后，再合入 `nde-v5/` 并通过 `node nde-v5/build.mjs` 重新打包根目录 `NDE-V5.x.x.json`。
 2. **契约同步义务**：凡新增或重命名任意段标题、字段名、`Sync` JSON 枚举值、手记步数或 `SLOT_CAPS` 关键阈值，必须在同一变更中同步更新代码解析器、单元测试（`nde-v5/engine.test.ts`）以及本手册内容与顶部版本号。
+
+---
+
+## 六、项目级反过拟合与确定性代码职责红线
+
+为防止工程补丁演变为脆弱的样本特化规则，所有 `nde-v5/` 生产代码及 `eval/` 验收用例必须长期遵守以下四条硬红线：
+
+1. **严禁样本过拟合编码**：严禁为了通过某份真实样本、Eval 案例或单次用户反馈，将特定人物、物件、动作、文学措辞、剧情桥段硬编码进通用生产逻辑；亦不得通过改名、迁移文件、替换为关键词数组、词典、权重评分器或等价句法猜测手段变相保留。
+2. **样本与生产机制的边界**：真实样本与 Eval 案例的职责是**暴露通用缺陷、提供回归证据与执行反事实验证**；任何进入生产代码的机制都必须能明确解释其**跨题材泛化依据**。
+3. **正则与确定性代码的唯一合法职责**：
+   - ✅ **允许**：协议分隔符解析、结构化字段与格式校验、显式指令识别（如括号 OOC 指令）、明确的安全兜底（如防白熊负向泄底句剥离、显式后台标签拦截）。
+   - ❌ **严禁**：以无限扩展自然语言关键词、切句裁剪、主语提取/拼接或句法猜测的方式替代模型的语义理解职责；严禁确定性代码擅自删改自然语言中的授权条件、否定关系、行为前提、人物归属与主谓关系。
+4. **结构能力边界诚实原则**：当现有数据结构（例如单字符串 `characterStance`）无法可靠区分「持久立场」与「一次性起手动作」时，确定性代码只能采取**保守完整透传（并明确以最新正文与已确认进展为最高依据）**或**必要时整段省略**，并如实记录能力边界，留待真实模型样本验证后再决定是否从 Prompt 契约或协议层解决，绝不用脆弱自然语言过滤硬凑验收。
+
