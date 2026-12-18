@@ -1774,7 +1774,15 @@ test("Pre-live Patch 3: BRAIN-07 4-way counterfactual scheduling & scene_shifted
     "spread",
     "Current funnel.ts:1253 blocks Spread->Candidate when F98 marks scene_shifted=true despite player_stance=investing"
   );
+  assert.equal(trackB.wake98.shouldWake, true, "Group B F98 scene_shifted=true triggers major topology wakeup");
+  assert.match(trackB.wake98.reason, /重大拓扑变化/);
   assert.equal(trackB.mode100, "candidate");
+  assert.equal(
+    trackB.wake100.shouldWake,
+    true,
+    "Group B F100 still wakes (shouldWake=true) because F98 pendingTopologyChange has not been consumed by a Brain run"
+  );
+  assert.match(trackB.wake100.reason, /重大拓扑变化/);
   assert.equal(
     trackB.mode102,
     "spread",
