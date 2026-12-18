@@ -5288,6 +5288,7 @@ export class NdeV5PanelUI {
         <div class="nde5-row">
           <button type="button" class="nde5-btn nde5-btn-primary" data-act="copy-export">复制全文</button>
           <button type="button" class="nde5-btn" data-act="download-export">下载 .md 文件</button>
+          <button type="button" class="nde5-btn" data-act="export-eval-snapshot">导出评测快照 (.json)</button>
         </div>
         ${this.exportNotice ? `<div class="nde5-muted">${esc(this.exportNotice)}</div>` : ""}
         <textarea id="nde5-export-ta" class="nde5-textarea nde5-mono" rows="7" readonly>${esc(md)}</textarea>
@@ -5425,6 +5426,56 @@ export class NdeV5PanelUI {
       this.render();
     } catch {
       this.triggerTauriSafeCopy(true);
+    }
+  }
+
+  private async downloadEvalSnapshotJson(): Promise<void> {
+    try {
+      const res = await this.orch.exportEvalSnapshot();
+      if (!res.ok) {
+        this.exportNotice = `⚠️ 快照导出未完成：${res.error}`;
+        this.orch.statusBanner = "评测快照导出已中止";
+        this.showExportDrawer = true;
+        this.render();
+        return;
+      }
+      const stamp = new Date().toISOString().replace(/[:T]/g, "-").slice(0, 16);
+      const filename = `NDE-V5-EvalSnapshot-F${res.snapshot.baseFloor}-${stamp}.json`;
+      try {
+        const win = this.doc.defaultView;
+        const BlobCtor = win?.Blob || Blob;
+        const UrlApi = win?.URL || URL;
+        const blob = new BlobCtor([res.json], { type: "application/json;charset=utf-8" });
+        const url = UrlApi.createObjectURL(blob);
+        const a = this.doc.createElement("a");
+        a.href = url;
+        a.download = filename;
+        a.style.display = "none";
+        this.doc.body.appendChild(a);
+        a.click();
+        setTimeout(() => {
+          try {
+            UrlApi.revokeObjectURL(url);
+            a.remove();
+          } catch {
+            // ignore
+          }
+        }, 300);
+        this.exportNotice = `已导出当前节点评测快照 ${filename}（不含密钥、历史底牌池、检查点与调试日志，未改动存档）。`;
+      } catch {
+        const nav = this.doc.defaultView?.navigator;
+        if (nav?.clipboard?.writeText) {
+          await nav.clipboard.writeText(res.json).catch(() => {});
+        }
+        this.exportNotice = `浏览器拦截了直接下载，已尝试将 ${filename} 内容复制到剪贴板。`;
+      }
+      this.orch.statusBanner = "已导出当前节点评测快照 (.json)";
+      this.showExportDrawer = true;
+      this.render();
+    } catch (err) {
+      this.exportNotice = `⚠️ 导出评测快照失败：${err instanceof Error ? err.message : "未知错误"}`;
+      this.showExportDrawer = true;
+      this.render();
     }
   }
 
@@ -7788,6 +7839,7 @@ export class NdeV5PanelUI {
           <div class="nde5-row" style="gap:10px;">
             <button type="button" class="nde5-link-accent" data-act="open-export">${iconDownload()}<span>导出脱敏诊断报告</span></button>
             <button type="button" class="nde5-btn nde5-btn-text" data-act="download-export" style="padding:2px 4px;">下载 .md</button>
+            <button type="button" class="nde5-btn nde5-btn-text" data-act="export-eval-snapshot" style="padding:2px 4px;">导出评测快照</button>
             ${logs.length > 0 ? `<button type="button" class="nde5-btn nde5-btn-text" data-act="clear-logs" style="padding:2px 4px;">清空</button>` : ""}
           </div>
         </div>
@@ -9282,6 +9334,8 @@ export class NdeV5PanelUI {
           this.triggerTauriSafeCopy(true);
         } else if (act === "download-export") {
           this.downloadExportMarkdown();
+        } else if (act === "export-eval-snapshot") {
+          void this.downloadEvalSnapshotJson();
         } else if (act === "reject-replan") {
           const inp = panel.querySelector("#nde5-reject-input") as HTMLInputElement | null;
           const reason = (inp?.value || "").trim() || "方向不对味，另辟蹊径";

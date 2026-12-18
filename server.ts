@@ -165,6 +165,7 @@ type EvalBackendModules = {
   configStore: typeof import("./eval/config-store.ts");
   historyStore: typeof import("./eval/history-store.ts");
   batchEngine: typeof import("./eval/batch-engine.ts");
+  singleBrain: typeof import("./eval/single-brain.ts");
 };
 
 let evalBackendPromise: Promise<EvalBackendModules> | null = null;
@@ -173,12 +174,13 @@ async function loadEvalBackendModules(): Promise<EvalBackendModules> {
   if (evalBackendPromise) return evalBackendPromise;
   evalBackendPromise = (async () => {
     const importAll = async (): Promise<EvalBackendModules> => {
-      const [configStore, historyStore, batchEngine] = await Promise.all([
+      const [configStore, historyStore, batchEngine, singleBrain] = await Promise.all([
         import("./eval/config-store.ts"),
         import("./eval/history-store.ts"),
         import("./eval/batch-engine.ts"),
+        import("./eval/single-brain.ts"),
       ]);
-      return { configStore, historyStore, batchEngine };
+      return { configStore, historyStore, batchEngine, singleBrain };
     };
     try {
       return await importAll();
@@ -188,15 +190,17 @@ async function loadEvalBackendModules(): Promise<EvalBackendModules> {
         // Under plain `node server.ts`, use tsx/esm/api tsImport so extensionless imports in nde-v5/ resolve cleanly
         const tsxApi = await import("tsx/esm/api");
         if (typeof tsxApi.tsImport === "function") {
-          const [configStore, historyStore, batchEngine] = await Promise.all([
+          const [configStore, historyStore, batchEngine, singleBrain] = await Promise.all([
             tsxApi.tsImport("./eval/config-store.ts", import.meta.url),
             tsxApi.tsImport("./eval/history-store.ts", import.meta.url),
             tsxApi.tsImport("./eval/batch-engine.ts", import.meta.url),
+            tsxApi.tsImport("./eval/single-brain.ts", import.meta.url),
           ]);
           return {
             configStore: configStore as EvalBackendModules["configStore"],
             historyStore: historyStore as EvalBackendModules["historyStore"],
             batchEngine: batchEngine as EvalBackendModules["batchEngine"],
+            singleBrain: singleBrain as EvalBackendModules["singleBrain"],
           };
         }
       }
@@ -271,7 +275,7 @@ export async function createApp(options?: { rootDir?: string; disableVite?: bool
     }
     next();
   });
-  app.use(express.json({ limit: "512kb" }));
+  app.use(express.json({ limit: "2mb" }));
 
   app.get("/api/eval/status", (_req: Request, res: Response) => {
     res.json({
@@ -821,6 +825,216 @@ export async function createApp(options?: { rootDir?: string; disableVite?: bool
       res.status(500).json({
         ok: false,
         error: err instanceof Error ? err.message : "导出评测报告失败。",
+      });
+    }
+  });
+
+  // -------------------------------------------------------------------------
+  // Daily Official Single-Call Brain Simulation & Local Snapshot Store
+  // -------------------------------------------------------------------------
+
+  app.get("/api/eval/single-brain/sources", async (req: Request, res: Response) => {
+    if (!requireEvalAccess(req, res)) return;
+    try {
+      const { singleBrain } = await loadEvalBackendModules();
+      const sources = singleBrain.listDailyBrainSources(rootDir);
+      res.json({ ok: true, sources });
+    } catch (err) {
+      res.status(500).json({
+        ok: false,
+        error: err instanceof Error ? err.message : "读取单次模拟案例列表失败。",
+      });
+    }
+  });
+
+  app.post("/api/eval/snapshots/import", async (req: Request, res: Response) => {
+    if (!requireEvalAccess(req, res)) return;
+    try {
+      const { singleBrain } = await loadEvalBackendModules();
+      const payload =
+        req.body && typeof req.body === "object" && "snapshot" in req.body
+          ? (req.body as { snapshot: unknown }).snapshot
+          : req.body;
+      const imported = singleBrain.importSnapshotJson(payload, rootDir);
+      if (!imported.ok) {
+        res.status(400).json({ ok: false, error: imported.error });
+        return;
+      }
+      res.json({ ok: true, snapshot: imported.snapshot });
+    } catch (err) {
+      res.status(500).json({
+        ok: false,
+        error: err instanceof Error ? err.message : "导入评测快照失败。",
+      });
+    }
+  });
+
+  app.delete("/api/eval/snapshots/:snapshotId", async (req: Request, res: Response) => {
+    if (!requireEvalAccess(req, res)) return;
+    const snapshotId = String(req.params.snapshotId || "");
+    if (!SAFE_RUN_ID_RE.test(snapshotId)) {
+      res.status(400).json({ ok: false, error: "无效的快照编号。" });
+      return;
+    }
+    try {
+      const { singleBrain } = await loadEvalBackendModules();
+      const deleted = singleBrain.deleteImportedSnapshot(snapshotId, rootDir);
+      res.json({ ok: true, deleted });
+    } catch (err) {
+      res.status(500).json({
+        ok: false,
+        error: err instanceof Error ? err.message : "删除本机快照失败。",
+      });
+    }
+  });
+
+  app.post("/api/eval/single-brain/run", async (req: Request, res: Response) => {
+    if (!requireEvalAccess(req, res)) return;
+    try {
+      const sourceKind =
+        req.body?.sourceKind === "imported_snapshot" ? "imported_snapshot" : "builtin_daily";
+      const sourceId = typeof req.body?.sourceId === "string" ? req.body.sourceId.trim() : "";
+      if (!sourceId) {
+        res.status(400).json({ ok: false, error: "请选择要模拟的快照或日常案例。" });
+        return;
+      }
+      const modeOverride =
+        req.body?.modeOverride === "init" || req.body?.modeOverride === "tick"
+          ? req.body.modeOverride
+          : undefined;
+      const wakeReasonOverride =
+        typeof req.body?.wakeReasonOverride === "string" && req.body.wakeReasonOverride.trim()
+          ? req.body.wakeReasonOverride.trim().slice(0, 240)
+          : undefined;
+      const { singleBrain } = await loadEvalBackendModules();
+      const result = await singleBrain.runSingleBrainSimulation({
+        sourceKind,
+        sourceId,
+        modeOverride,
+        wakeReasonOverride,
+        rootDir,
+      });
+      if (!result.ok) {
+        res.status(400).json({ ok: false, error: result.error });
+        return;
+      }
+      res.json({ ok: true, record: result.record });
+    } catch (err) {
+      res.status(500).json({
+        ok: false,
+        error: err instanceof Error ? err.message : "执行单次 Brain 模拟失败。",
+      });
+    }
+  });
+
+  app.get("/api/eval/single-brain/runs", async (req: Request, res: Response) => {
+    if (!requireEvalAccess(req, res)) return;
+    try {
+      const { singleBrain } = await loadEvalBackendModules();
+      const runs = singleBrain.listSingleBrainRuns(rootDir);
+      res.json({ ok: true, runs });
+    } catch (err) {
+      res.status(500).json({
+        ok: false,
+        error: err instanceof Error ? err.message : "读取单次模拟历史失败。",
+      });
+    }
+  });
+
+  app.get("/api/eval/single-brain/runs/:runId", async (req: Request, res: Response) => {
+    if (!requireEvalAccess(req, res)) return;
+    const runId = String(req.params.runId || "");
+    if (!SAFE_RUN_ID_RE.test(runId)) {
+      res.status(400).json({ ok: false, error: "无效的单次模拟记录编号。" });
+      return;
+    }
+    try {
+      const { singleBrain } = await loadEvalBackendModules();
+      const record = singleBrain.loadSingleBrainRun(runId, rootDir);
+      if (!record) {
+        res.status(404).json({ ok: false, error: "未找到指定的单次模拟记录。" });
+        return;
+      }
+      res.json({ ok: true, record });
+    } catch (err) {
+      res.status(500).json({
+        ok: false,
+        error: err instanceof Error ? err.message : "读取单次模拟详情失败。",
+      });
+    }
+  });
+
+  app.post("/api/eval/single-brain/runs/:runId/preview-d0", async (req: Request, res: Response) => {
+    if (!requireEvalAccess(req, res)) return;
+    const runId = String(req.params.runId || "");
+    if (!SAFE_RUN_ID_RE.test(runId)) {
+      res.status(400).json({ ok: false, error: "无效的单次模拟记录编号。" });
+      return;
+    }
+    try {
+      const { singleBrain } = await loadEvalBackendModules();
+      const record = singleBrain.loadSingleBrainRun(runId, rootDir);
+      if (!record) {
+        res.status(404).json({ ok: false, error: "未找到指定的单次模拟记录。" });
+        return;
+      }
+      if (!record.stateAfter || record.commitStatus !== "committed") {
+        res.status(400).json({
+          ok: false,
+          error: "该次单次 Brain 模拟未成功落盘，无法基于合并状态进行玩家输入 @D0 分支预览。",
+        });
+        return;
+      }
+      const playerInput =
+        typeof req.body?.playerInput === "string" ? req.body.playerInput.slice(0, 8000) : "";
+      const preview = singleBrain.previewD0BranchFromMergedState(
+        record.stateAfter,
+        record.effectiveOptions,
+        playerInput,
+        playerInput.trim() ? "player_input_branch" : "default_post_merge"
+      );
+      res.json({ ok: true, preview });
+    } catch (err) {
+      res.status(500).json({
+        ok: false,
+        error: err instanceof Error ? err.message : "编译 @D0 玩家分支预览失败。",
+      });
+    }
+  });
+
+  app.post("/api/eval/single-brain/runs/:runId/report", async (req: Request, res: Response) => {
+    if (!requireEvalAccess(req, res)) return;
+    const runId = String(req.params.runId || "");
+    if (!SAFE_RUN_ID_RE.test(runId)) {
+      res.status(400).json({ ok: false, error: "无效的单次模拟记录编号。" });
+      return;
+    }
+    try {
+      const { configStore, singleBrain } = await loadEvalBackendModules();
+      const record = singleBrain.loadSingleBrainRun(runId, rootDir);
+      if (!record) {
+        res.status(404).json({ ok: false, error: "未找到指定的单次模拟记录。" });
+        return;
+      }
+      const privacyMode =
+        req.body?.privacyMode === "full_story" ? "full_story" : "compact_redacted";
+      const branchPreviews = Array.isArray(req.body?.branchPreviews)
+        ? (req.body.branchPreviews as import("./eval/single-brain.ts").SingleBrainD0Preview[])
+        : [];
+      const cfg = configStore.loadEvalConfig(rootDir);
+      const secrets = configStore.collectConfigSecrets(cfg);
+      const markdown = singleBrain.renderSingleBrainReportMarkdown(record, {
+        privacyMode,
+        branchPreviews,
+        knownSecrets: secrets,
+      });
+      const suffix = privacyMode === "full_story" ? "full" : "compact";
+      const filename = `nde-single-brain-${record.runId}-${suffix}.md`;
+      res.json({ ok: true, filename, markdown });
+    } catch (err) {
+      res.status(500).json({
+        ok: false,
+        error: err instanceof Error ? err.message : "导出单次 Brain 模拟报告失败。",
       });
     }
   });

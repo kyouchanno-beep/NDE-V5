@@ -3,6 +3,8 @@ import {
   AlertTriangle,
   Bookmark,
   Check,
+  ChevronDown,
+  ChevronRight,
   Copy,
   Download,
   Play,
@@ -11,6 +13,7 @@ import {
   Square,
   Wrench,
 } from "lucide-react";
+import { EvalSingleBrainPanel } from "./EvalSingleBrainPanel";
 import type { PromptStudioTheme } from "../PromptPreviewStudio";
 import {
   CACHE_POLICY_LABELS,
@@ -112,12 +115,19 @@ export function EvalHomePanel({
   const [copiedFlag, setCopiedFlag] = useState<"dev" | "author" | null>(null);
   const [expandedItemId, setExpandedItemId] = useState<string | null>(null);
   const [statusNotice, setStatusNotice] = useState<string | null>(null);
+  const [batchSuiteExpanded, setBatchSuiteExpanded] = useState(false);
 
   useEffect(() => {
     if (config) {
       setRegularCacheMode(config.execution.defaultUseCache ? "reuse_all" : "force_resample");
     }
   }, [config]);
+
+  useEffect(() => {
+    if (currentRun?.status === "running") {
+      setBatchSuiteExpanded(true);
+    }
+  }, [currentRun?.status]);
 
   const latestIssueRun = runs.find(
     (r) => r.metrics.capabilityFailureCount > 0 || r.metrics.incompleteCount > 0
@@ -361,102 +371,142 @@ export function EvalHomePanel({
           </div>
         )}
 
-        {/* 2. Primary Action Anchor & Pre-flight Estimate */}
+        {/* 2. Daily Tier — Official Single-Call Brain Simulation */}
+        <EvalSingleBrainPanel theme={t} config={config} accessToken={accessToken} />
+
+        {/* 3. Daily Tier — Zero-Cost Offline Engineering Replay */}
+        <section
+          className="rounded-lg border px-4 py-3 flex flex-wrap items-center justify-between gap-3"
+          style={{ borderColor: t.hairline, backgroundColor: t.surfaceSubtle }}
+        >
+          <div className="space-y-0.5">
+            <h2 className="text-sm font-semibold" style={{ color: t.inkPrimary }}>
+              日常高频 · 纯本地工程复检（0 费用）
+            </h2>
+            <p className="text-xs" style={{ color: t.inkSecondary }}>
+              不调用任何模型，秒级验证 L0 工程不变量、FN 漏斗/披萨结算与跨层防火墙回归。
+            </p>
+          </div>
+          <button
+            type="button"
+            disabled={isRunning}
+            onClick={() => triggerRun("offline_only")}
+            className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium rounded-md border cursor-pointer disabled:opacity-50 shrink-0"
+            style={{
+              borderColor: t.hairline,
+              backgroundColor: t.panelBg,
+              color: t.inkPrimary,
+            }}
+          >
+            <Wrench className="w-3.5 h-3.5" />
+            运行纯本地工程复检（0 费用）
+          </button>
+        </section>
+
+        {/* 4. Specialized Research & Milestone Acceptance Tier (Batch / CoT / Load / Holdout) */}
         <section
           className="rounded-lg border p-4 sm:p-5 space-y-4"
           style={{ borderColor: t.hairline, backgroundColor: t.surfaceSubtle }}
         >
           <div className="flex flex-wrap items-center justify-between gap-3">
-            <div>
-              <h2 className="text-base font-semibold" style={{ color: t.inkPrimary }}>
-                一键迭代评测
-              </h2>
-              <p className="text-xs mt-0.5" style={{ color: t.inkSecondary }}>
-                自动按依赖顺序执行工程回放、Sync 理解与负载、Brain 构思、披萨专项与多轮连续演出，并自动对比历史与稳定基线。
-              </p>
-            </div>
-            {runs.length > 0 && (
+            <button
+              type="button"
+              onClick={() => setBatchSuiteExpanded((v) => !v)}
+              aria-expanded={batchSuiteExpanded}
+              className="flex items-start gap-2 text-left cursor-pointer"
+            >
+              {batchSuiteExpanded ? (
+                <ChevronDown className="w-4 h-4 mt-0.5 shrink-0" style={{ color: t.inkMuted }} />
+              ) : (
+                <ChevronRight className="w-4 h-4 mt-0.5 shrink-0" style={{ color: t.inkMuted }} />
+              )}
+              <div>
+                <h2 className="text-sm font-semibold" style={{ color: t.inkPrimary }}>
+                  专项研究与阶段验收（批量评测 / CoT 对照 / 负载压力 / 独立 Holdout 验收集）
+                </h2>
+                <p className="text-xs mt-0.5" style={{ color: t.inkSecondary }}>
+                  用于版本里程碑验收与专项对照实验；日常调优请优先使用上方单次 Brain 模拟与离线工程复检，避免频繁消耗旗舰模型额度。
+                </p>
+              </div>
+            </button>
+            <div className="flex items-center gap-3 shrink-0">
+              {runs.length > 0 && (
+                <button
+                  type="button"
+                  onClick={onOpenHistory}
+                  className="text-xs underline cursor-pointer"
+                  style={{ color: t.inkSecondary }}
+                >
+                  查看全部 {runs.length} 次批量历史
+                </button>
+              )}
               <button
                 type="button"
-                onClick={onOpenHistory}
-                className="text-xs underline cursor-pointer shrink-0"
-                style={{ color: t.inkSecondary }}
+                onClick={() => setBatchSuiteExpanded((v) => !v)}
+                className="px-2.5 py-1 text-xs rounded border cursor-pointer"
+                style={{ borderColor: t.hairline, backgroundColor: t.panelBg, color: t.inkSecondary }}
               >
-                查看全部 {runs.length} 次历史报告
+                {batchSuiteExpanded ? "收起批量验收区" : "展开批量验收区"}
               </button>
-            )}
+            </div>
           </div>
 
-          {/* Primary Buttons Row */}
-          <div className="flex flex-wrap items-center gap-2.5">
-            <button
-              type="button"
-              disabled={isRunning}
-              onClick={() => triggerRun("full")}
-              onMouseEnter={() => !isRunning && setSelectedPreset("full")}
-              className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium rounded-md cursor-pointer disabled:opacity-50"
-              style={{ backgroundColor: t.accent, color: t.accentTextOnSolid }}
-            >
-              <Play className="w-3.5 h-3.5" />
-              一键完整评测
-            </button>
+          {batchSuiteExpanded && (
+            <div className="space-y-4 pt-2 border-t" style={{ borderColor: t.hairline }}>
+              {/* Batch Preset Buttons Row */}
+              <div className="flex flex-wrap items-center gap-2.5">
+                <button
+                  type="button"
+                  disabled={isRunning}
+                  onClick={() => triggerRun("quick")}
+                  onMouseEnter={() => !isRunning && setSelectedPreset("quick")}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium rounded-md border cursor-pointer disabled:opacity-50"
+                  style={{
+                    borderColor: selectedPreset === "quick" ? t.accent : t.hairline,
+                    backgroundColor: t.panelBg,
+                    color: t.inkPrimary,
+                  }}
+                >
+                  <Play className="w-3.5 h-3.5" />
+                  快速检查
+                </button>
 
-            <button
-              type="button"
-              disabled={isRunning}
-              onClick={() => triggerRun("quick")}
-              onMouseEnter={() => !isRunning && setSelectedPreset("quick")}
-              className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium rounded-md border cursor-pointer disabled:opacity-50"
-              style={{
-                borderColor: selectedPreset === "quick" ? t.accent : t.hairline,
-                backgroundColor: t.panelBg,
-                color: t.inkPrimary,
-              }}
-            >
-              <Play className="w-3.5 h-3.5" />
-              快速检查
-            </button>
+                <button
+                  type="button"
+                  disabled={isRunning}
+                  onClick={() => triggerRun("full")}
+                  onMouseEnter={() => !isRunning && setSelectedPreset("full")}
+                  className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium rounded-md cursor-pointer disabled:opacity-50"
+                  style={{ backgroundColor: t.accent, color: t.accentTextOnSolid }}
+                >
+                  <Play className="w-3.5 h-3.5" />
+                  一键完整验收
+                </button>
 
-            <button
-              type="button"
-              disabled={isRunning || !latestIssueRun}
-              onClick={() => triggerRun("retest")}
-              onMouseEnter={() => !isRunning && latestIssueRun && setSelectedPreset("retest")}
-              className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium rounded-md border cursor-pointer disabled:opacity-45"
-              style={{
-                borderColor: selectedPreset === "retest" ? t.accent : t.hairline,
-                backgroundColor: t.panelBg,
-                color: t.inkPrimary,
-              }}
-              title={
-                latestIssueRun
-                  ? `复测 ${latestIssueRun.runId} 的失败项并自动带出相邻回归用例`
-                  : "暂无历史失败或异常项"
-              }
-            >
-              <RotateCcw className="w-3.5 h-3.5" />
-              复测上轮问题
-              {latestIssueRun
-                ? ` (${latestIssueRun.metrics.capabilityFailureCount + latestIssueRun.metrics.incompleteCount})`
-                : ""}
-            </button>
-
-            <button
-              type="button"
-              disabled={isRunning}
-              onClick={() => triggerRun("offline_only")}
-              onMouseEnter={() => !isRunning && setSelectedPreset("offline_only")}
-              className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium rounded-md border cursor-pointer disabled:opacity-50"
-              style={{
-                borderColor: selectedPreset === "offline_only" ? t.accent : t.hairline,
-                backgroundColor: t.panelBg,
-                color: t.inkSecondary,
-              }}
-            >
-              <Wrench className="w-3.5 h-3.5" />
-              纯本地工程复检（0 费用）
-            </button>
-          </div>
+                <button
+                  type="button"
+                  disabled={isRunning || !latestIssueRun}
+                  onClick={() => triggerRun("retest")}
+                  onMouseEnter={() => !isRunning && latestIssueRun && setSelectedPreset("retest")}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium rounded-md border cursor-pointer disabled:opacity-45"
+                  style={{
+                    borderColor: selectedPreset === "retest" ? t.accent : t.hairline,
+                    backgroundColor: t.panelBg,
+                    color: t.inkPrimary,
+                  }}
+                  title={
+                    latestIssueRun
+                      ? `复测 ${latestIssueRun.runId} 的失败项并自动带出相邻回归用例`
+                      : "暂无历史失败或异常项"
+                  }
+                >
+                  <RotateCcw className="w-3.5 h-3.5" />
+                  复测上轮问题
+                  {latestIssueRun
+                    ? ` (${latestIssueRun.metrics.capabilityFailureCount + latestIssueRun.metrics.incompleteCount})`
+                    : ""}
+                </button>
+              </div>
 
           {/* Options & Guardrails Row */}
           <div
@@ -588,6 +638,8 @@ export function EvalHomePanel({
                   {estimate.missingRoleWarnings.join("；")}
                 </div>
               )}
+            </div>
+          )}
             </div>
           )}
         </section>

@@ -57,12 +57,17 @@ import {
 } from "./prompts";
 import { parseDirectedDraftFromWritersRoom } from "./directed";
 import {
+  buildEvalSnapshotV1,
+  type NdeEvalSnapshotV1,
+} from "./snapshot-export";
+import {
   abortDirectedState,
   adoptDirectedDraftState,
   applySyncResult,
   buildDiagnosticReportMarkdown,
   buildSlimBackupState,
   checkCircuitBreaker,
+  clonePlain,
   computeDirectivesSig,
   createDefaultApiSettings,
   createDefaultState,
@@ -2319,6 +2324,112 @@ export class NdeV5Orchestrator {
       userName: String(ctx?.name1 || "Player"),
       tokenSnapshot: this.lastContextSnapshot,
     });
+  }
+
+  /**
+   * Pure on-demand Eval snapshot exporter for the current story node.
+   * - Never mutates narrative state (`this.state`) and never calls any LLM.
+   * - Uses strict schema v1 field whitelists (excludes cpVaults, checkpoints, debugLogs,
+   *   writersRoom, d0AuditTrail, rawWorldbookEntries, and all API credentials).
+   * - Verifies chat identity & floor consistency before and after harvesting.
+   */
+  public async exportEvalSnapshot(): Promise<
+    | { ok: true; snapshot: NdeEvalSnapshotV1; json: string }
+    | { ok: false; error: string }
+  > {
+    this.ensureActiveChatSynced();
+    const beforeIdentity = this.resolveLiveChatIdentity();
+    const beforeProbe = this.probeLiveChatTimeline();
+    const beforeFloor = Math.max(0, beforeProbe.lastFloor);
+    const stateSnapshot = clonePlain(this.state);
+
+    const hCtx = await this.harvestCurrentContext(false, true, "", {
+      skipTagDetection: true,
+    });
+
+    const afterIdentity = this.resolveLiveChatIdentity();
+    const afterProbe = this.probeLiveChatTimeline();
+    const afterFloor = Math.max(0, afterProbe.lastFloor);
+    const harvestedFloor = Math.max(0, hCtx.lastFloor);
+    if (
+      afterIdentity.bindingKey !== beforeIdentity.bindingKey ||
+      afterFloor !== beforeFloor ||
+      harvestedFloor !== beforeFloor
+    ) {
+      return {
+        ok: false,
+        error: "导出期间检测到聊天身份或楼层发生变化，已中止导出以避免快照错位。",
+      };
+    }
+
+    const prevKeys = new Set(stateSnapshot.micro.activatedWorldbookKeys || []);
+    const hasNewWorldbookEntries = hCtx.activeWorldbookKeys.some((k) => !prevKeys.has(k));
+
+    const nextCtrlSig = hCtx.controllerRenderSig || "";
+    const nextCtrlTitles = hCtx.controllerActiveTitles || [];
+    const nextCtrlSkeleton = hCtx.controllerRenderSkeleton || "";
+    const prevCtrlSig = stateSnapshot.micro.lastControllerRenderSig || "";
+    const prevCtrlTitles = stateSnapshot.micro.lastControllerTitles || [];
+    const prevCtrlSkeleton = stateSnapshot.micro.lastControllerSkeleton || "";
+    let controllerChanged = false;
+    let controllerChangeReason = "";
+    if (prevCtrlSig && nextCtrlSig && nextCtrlSig !== prevCtrlSig) {
+      const removed = prevCtrlTitles.filter((t) => !nextCtrlTitles.includes(t));
+      const added = nextCtrlTitles.filter((t) => !prevCtrlTitles.includes(t));
+      if (removed.length > 0 && added.length > 0) {
+        controllerChanged = true;
+        controllerChangeReason = `动态世界书阶段/路线切换：${removed.slice(0, 3).join("、")} → ${added.slice(0, 3).join("、")}`;
+      } else if (added.length > 0) {
+        controllerChanged = true;
+        controllerChangeReason = `动态世界书新增生效词条：${added.slice(0, 3).join("、")}`;
+      } else if (removed.length > 0) {
+        controllerChanged = true;
+        controllerChangeReason = `动态世界书移出生效词条：${removed.slice(0, 3).join("、")}`;
+      } else {
+        const sim =
+          prevCtrlSkeleton && nextCtrlSkeleton
+            ? computeTextBigramSimilarity(prevCtrlSkeleton, nextCtrlSkeleton)
+            : 0;
+        if (sim < 0.75) {
+          controllerChanged = true;
+          controllerChangeReason = "动态世界书控制器生效分支发生切换，唤醒总编剧同步重编";
+        }
+      }
+    }
+
+    const evalFloor =
+      hCtx.latestAssistantTurn && typeof hCtx.latestAssistantTurn.floor === "number"
+        ? hCtx.latestAssistantTurn.floor
+        : afterFloor;
+    const directiveBackoff = this.getDirectiveReplanBackoffState(evalFloor);
+    const wakeupOptions = {
+      isBlankOrMinimalCard: hCtx.isBlankOrMinimalCard,
+      assistantTurnCount: hCtx.assistantTurnCount,
+      controllerChanged,
+      ...(controllerChangeReason ? { controllerChangeReason } : {}),
+      directiveAutoRetryInBackoff: directiveBackoff.inBackoff,
+    };
+    const wakeupDecision = evaluateBrainWakeup(
+      stateSnapshot,
+      this.apiSettings,
+      evalFloor,
+      hasNewWorldbookEntries,
+      wakeupOptions
+    );
+
+    const snapshot = buildEvalSnapshotV1({
+      state: stateSnapshot,
+      apiSettings: this.apiSettings,
+      hCtx,
+      wakeupDecision,
+      wakeupOptions,
+      hasNewWorldbookEntries,
+    });
+    return {
+      ok: true,
+      snapshot,
+      json: JSON.stringify(snapshot, null, 2),
+    };
   }
 
   public async testApiConnection(target: "brain" | "sync"): Promise<void> {

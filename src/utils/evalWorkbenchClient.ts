@@ -571,3 +571,295 @@ export async function fetchEvalRunReportMarkdown(
     }
   );
 }
+
+// ---------------------------------------------------------------------------
+// Daily Official Single-Call Brain Simulation & Snapshot Library Client API
+// ---------------------------------------------------------------------------
+
+export type SingleBrainSourceKind = "imported_snapshot" | "builtin_daily";
+export type SingleBrainCommitStatus =
+  | "committed"
+  | "channel_failed"
+  | "validation_failed"
+  | "merge_rejected";
+export type SingleBrainReportPrivacyMode = "compact_redacted" | "full_story";
+
+export interface SingleBrainEffectiveOptions {
+  d0PressureMode: "auto" | "subtle" | "guided" | "assertive";
+  d0RespectClimaxBlank: boolean;
+  d0MaxPlotSparks: 1 | 2 | 3;
+  rhythmProfile: {
+    longArcPace: string;
+    scenePace: string;
+    turnBeatLength: string;
+  };
+  narrativeProfile: {
+    tone: string;
+    focuses: string[];
+    customNote?: string;
+  };
+  brainCooldownTurns: number;
+  brainTriggerMode: string;
+  brainContextTokenBudget: number;
+  customStripTags: string;
+}
+
+export interface SingleBrainSourceCatalogItem {
+  sourceKind: SingleBrainSourceKind;
+  sourceId: string;
+  title: string;
+  genre: string;
+  recommendedMode: "init" | "tick";
+  baseFloor: number;
+  wakeReason: string;
+  exportedAt?: string;
+  engineVersion?: string;
+  estPromptTokens: number;
+  effectiveOptions: SingleBrainEffectiveOptions;
+  wakeupPreview?: {
+    shouldWake: boolean;
+    kind: string;
+    reason: string;
+    hasNewWorldbookEntries: boolean;
+  };
+}
+
+export interface SingleBrainD0Preview {
+  previewKind: "default_post_merge" | "player_input_branch";
+  playerInput: string;
+  hasExplicitDirectorNote: boolean;
+  detectedStrongOocOverride: boolean;
+  effectivePressure: "subtle" | "guided" | "assertive";
+  stageMode: string;
+  plannedSparkIds: string[];
+  selectedSparkIds: string[];
+  stagedTraceId: string | null;
+  selectedSparks: Array<{
+    id: string;
+    sourceType: string;
+    urgency: string;
+    onstage_spark: string;
+    trigger_hint: string;
+  }>;
+  suppressedSparks: Array<{
+    id: string;
+    sourceType: string;
+    urgency: string;
+    onstage_spark: string;
+    reason: string;
+  }>;
+  suppressionReasons: string[];
+  injectedD0Summary: string;
+  d0Text: string;
+  d0HeaderText: string;
+  d0CuesText: string;
+  adoptionDisclaimer: string;
+}
+
+export interface SingleBrainStateDiff {
+  sparksBeforeCount: number;
+  sparksAfterCount: number;
+  sparksAdded: Array<{ id: string; sourceType: string; urgency: string; onstage_spark: string }>;
+  sparksKeptIds: string[];
+  sparksRemovedOrExpiredIds: string[];
+  clocksBeforeCount: number;
+  clocksAfterCount: number;
+  clocksChanged: string[];
+  backstageVaultChanged: boolean;
+  backstageVaultLengthBefore: number;
+  backstageVaultLengthAfter: number;
+  consecutiveVaultKeepsBefore: number;
+  consecutiveVaultKeepsAfter: number;
+  directorPitchChanged: boolean;
+  onstageDirectionChanged: boolean;
+  funnelBefore: string;
+  funnelAfter: string;
+  hardLedgersCountBefore: number;
+  hardLedgersCountAfter: number;
+  relationNotesAdded: number;
+  ambientTraceAfter: string | null;
+}
+
+export interface SingleBrainRunRecord {
+  runId: string;
+  createdAt: string;
+  executionMode: "live_resample";
+  sourceKind: SingleBrainSourceKind;
+  sourceId: string;
+  title: string;
+  genre: string;
+  mode: "init" | "tick";
+  baseFloor: number;
+  wakeReason: string;
+  directivesSig: string;
+  effectiveOptions: SingleBrainEffectiveOptions;
+  engineVersion: string;
+  codeFingerprint: EvalCodeFingerprint;
+  brainFingerprint: RoleModelFingerprint;
+  callStats: {
+    actualNetworkDispatches: number;
+    maxAllowedDispatches: 1;
+    blockedAutoRetry: boolean;
+    durationMs: number;
+    requestedModel: string;
+    actualModel: string;
+    actualModelKnown: boolean;
+    finishReason: string;
+    armorUsed: boolean;
+    promptTokens: number;
+    completionTokens: number;
+    estCostUsd: number | null;
+    costKnown: boolean;
+  };
+  commitStatus: SingleBrainCommitStatus;
+  errorKind?: string;
+  errorReason?: string;
+  mergeOutcome: { accepted: boolean; warning?: string } | null;
+  prompts: {
+    systemPrompt: string;
+    userPrompt: string;
+    systemChars: number;
+    userChars: number;
+    estPromptTokens: number;
+  };
+  contextDigest: {
+    charName: string;
+    userName: string;
+    lastFloor: number;
+    recentTurnCount: number;
+    activeWorldbookKeysCount: number;
+    recentTurnsSummary: Array<{ floor: number; role: string; excerpt: string }>;
+  };
+  rawOutput: {
+    rawText: string;
+    cleanText: string;
+    thinking: string;
+    parsedJsonFallbackUsed: boolean;
+  };
+  parsedPayload: {
+    director_pitch?: string;
+    onstage_direction?: string;
+    backstage_vault?: string;
+    sparks?: Array<{
+      id?: string;
+      sourceType?: string;
+      urgency?: string;
+      onstage_spark?: string;
+      trigger_hint?: string;
+      characterStance?: string;
+    }>;
+    clocks?: Array<{ id?: string; title?: string; maxSteps?: number; progress?: number }>;
+    [key: string]: unknown;
+  } | null;
+  stateDiff: SingleBrainStateDiff | null;
+  checks: Array<{ name: string; passed: boolean; expected: string; actual: string }>;
+  defaultD0Preview: SingleBrainD0Preview | null;
+  stateAfter: unknown | null;
+}
+
+export interface SingleBrainRunIndexEntry {
+  runId: string;
+  createdAt: string;
+  sourceKind: SingleBrainSourceKind;
+  sourceId: string;
+  title: string;
+  mode: "init" | "tick";
+  baseFloor: number;
+  commitStatus: SingleBrainCommitStatus;
+  requestedModel: string;
+  actualModel: string;
+  durationMs: number;
+  promptTokens: number;
+  completionTokens: number;
+  estCostUsd: number | null;
+  actualNetworkDispatches: number;
+  checksPassed: number;
+  checksTotal: number;
+}
+
+export async function fetchSingleBrainSources(
+  accessToken?: string
+): Promise<{ ok: boolean; sources: SingleBrainSourceCatalogItem[] }> {
+  return fetchJson("/api/eval/single-brain/sources", { method: "GET", accessToken });
+}
+
+export async function importEvalSnapshotJson(
+  snapshot: unknown,
+  accessToken?: string
+): Promise<{ ok: boolean; snapshot: { snapshotId: string; title: string; baseFloor: number } }> {
+  return fetchJson("/api/eval/snapshots/import", {
+    method: "POST",
+    body: JSON.stringify({ snapshot }),
+    accessToken,
+  });
+}
+
+export async function deleteImportedEvalSnapshot(
+  snapshotId: string,
+  accessToken?: string
+): Promise<{ ok: boolean; deleted: boolean }> {
+  return fetchJson(`/api/eval/snapshots/${encodeURIComponent(snapshotId)}`, {
+    method: "DELETE",
+    accessToken,
+  });
+}
+
+export async function runSingleBrainLiveSimulation(
+  params: {
+    sourceKind: SingleBrainSourceKind;
+    sourceId: string;
+    modeOverride?: "init" | "tick";
+    wakeReasonOverride?: string;
+  },
+  accessToken?: string
+): Promise<{ ok: boolean; record: SingleBrainRunRecord }> {
+  return fetchJson("/api/eval/single-brain/run", {
+    method: "POST",
+    body: JSON.stringify(params),
+    accessToken,
+  });
+}
+
+export async function fetchSingleBrainRunsList(
+  accessToken?: string
+): Promise<{ ok: boolean; runs: SingleBrainRunIndexEntry[] }> {
+  return fetchJson("/api/eval/single-brain/runs", { method: "GET", accessToken });
+}
+
+export async function fetchSingleBrainRunDetail(
+  runId: string,
+  accessToken?: string
+): Promise<{ ok: boolean; record: SingleBrainRunRecord }> {
+  return fetchJson(`/api/eval/single-brain/runs/${encodeURIComponent(runId)}`, {
+    method: "GET",
+    accessToken,
+  });
+}
+
+export async function previewSingleBrainD0Branch(
+  runId: string,
+  playerInput: string,
+  accessToken?: string
+): Promise<{ ok: boolean; preview: SingleBrainD0Preview }> {
+  return fetchJson(`/api/eval/single-brain/runs/${encodeURIComponent(runId)}/preview-d0`, {
+    method: "POST",
+    body: JSON.stringify({ playerInput }),
+    accessToken,
+  });
+}
+
+export async function exportSingleBrainReportMarkdown(
+  runId: string,
+  opts: {
+    privacyMode: SingleBrainReportPrivacyMode;
+    branchPreviews?: SingleBrainD0Preview[];
+  },
+  accessToken?: string
+): Promise<{ ok: boolean; filename: string; markdown: string }> {
+  return fetchJson(`/api/eval/single-brain/runs/${encodeURIComponent(runId)}/report`, {
+    method: "POST",
+    body: JSON.stringify(opts),
+    accessToken,
+  });
+}
+

@@ -1,0 +1,1481 @@
+import { existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import {
+  compileAdvisoryCompass,
+  detectHighConfidenceStrongAction,
+  getKeepBlankState,
+  stripNegativeSpoilerBans,
+} from "../nde-v5/firewall.ts";
+import { isSparkPrerequisiteMet } from "../nde-v5/funnel.ts";
+import { detectExplicitDirectorNote } from "../nde-v5/harvester.ts";
+import {
+  callLlmApi,
+  classifyLlmErrorKind,
+  estimateTokens,
+  parseBrainProseOutput,
+  validateBrainCommitPayload,
+} from "../nde-v5/llm.ts";
+import { buildBrainInitPrompt, buildBrainTickPrompt } from "../nde-v5/prompts.ts";
+import {
+  validateAndHydrateEvalSnapshotV1,
+  type EvalSnapshotEffectiveOptions,
+  type EvalSnapshotWakeupPreview,
+  type NdeEvalSnapshotV1,
+} from "../nde-v5/snapshot-export.ts";
+import {
+  clonePlain,
+  computeDirectivesSig,
+  mergeBrainPayload,
+  sanitizeD0MaxPlotSparks,
+  sanitizeNarrativeProfile,
+  sanitizeRhythmProfile,
+} from "../nde-v5/state.ts";
+import type {
+  BrainUpdatePayload,
+  D0PressureLevel,
+  HarvestedContext,
+  NdeV5State,
+  SparkItem,
+} from "../nde-v5/types.ts";
+import {
+  buildModelFingerprint,
+  collectConfigSecrets,
+  computeCodeFingerprint,
+  getEvalLocalDir,
+  loadEvalConfig,
+  prepareRoleCallProfileAndFetch,
+  redactSecrets,
+  resolveEffectiveRoleConfig,
+  type EvalCodeFingerprint,
+  type EvalRoleModelConfig,
+  type EvalWorkbenchStoredConfig,
+  type RoleModelFingerprint,
+} from "./config-store.ts";
+import { L1_BRAIN_EVAL_CASES } from "./datasets/l1-brain-snapshots.ts";
+import { resolveSnapshotContext } from "./runtime.ts";
+import { isActualModelKnown, resolveUpstreamActualModel } from "../src/utils/evalServerGuard.ts";
+
+export type SingleBrainSourceKind = "imported_snapshot" | "builtin_daily";
+export type SingleBrainCommitStatus =
+  | "committed"
+  | "channel_failed"
+  | "validation_failed"
+  | "merge_rejected";
+export type SingleBrainReportPrivacyMode = "compact_redacted" | "full_story";
+
+export interface SingleBrainSourceCatalogItem {
+  sourceKind: SingleBrainSourceKind;
+  sourceId: string;
+  title: string;
+  genre: string;
+  recommendedMode: "init" | "tick";
+  baseFloor: number;
+  wakeReason: string;
+  exportedAt?: string;
+  engineVersion?: string;
+  estPromptTokens: number;
+  effectiveOptions: EvalSnapshotEffectiveOptions;
+  wakeupPreview?: EvalSnapshotWakeupPreview;
+}
+
+export interface SingleBrainDeterministicCheck {
+  name: string;
+  passed: boolean;
+  expected: string;
+  actual: string;
+}
+
+export interface SingleBrainStateDiff {
+  sparksBeforeCount: number;
+  sparksAfterCount: number;
+  sparksAdded: Array<{ id: string; sourceType: string; urgency: string; onstage_spark: string }>;
+  sparksKeptIds: string[];
+  sparksRemovedOrExpiredIds: string[];
+  clocksBeforeCount: number;
+  clocksAfterCount: number;
+  clocksChanged: string[];
+  backstageVaultChanged: boolean;
+  backstageVaultLengthBefore: number;
+  backstageVaultLengthAfter: number;
+  consecutiveVaultKeepsBefore: number;
+  consecutiveVaultKeepsAfter: number;
+  directorPitchChanged: boolean;
+  onstageDirectionChanged: boolean;
+  funnelBefore: string;
+  funnelAfter: string;
+  hardLedgersCountBefore: number;
+  hardLedgersCountAfter: number;
+  relationNotesAdded: number;
+  ambientTraceAfter: string | null;
+}
+
+export interface D0SuppressedSparkItem {
+  id: string;
+  sourceType: string;
+  urgency: string;
+  onstage_spark: string;
+  reason: string;
+}
+
+export interface D0SelectedSparkItem {
+  id: string;
+  sourceType: string;
+  urgency: string;
+  onstage_spark: string;
+  trigger_hint: string;
+}
+
+export interface SingleBrainD0Preview {
+  previewKind: "default_post_merge" | "player_input_branch";
+  playerInput: string;
+  hasExplicitDirectorNote: boolean;
+  detectedStrongOocOverride: boolean;
+  effectivePressure: D0PressureLevel;
+  stageMode: string;
+  plannedSparkIds: string[];
+  selectedSparkIds: string[];
+  stagedTraceId: string | null;
+  selectedSparks: D0SelectedSparkItem[];
+  suppressedSparks: D0SuppressedSparkItem[];
+  suppressionReasons: string[];
+  injectedD0Summary: string;
+  d0Text: string;
+  d0HeaderText: string;
+  d0CuesText: string;
+  adoptionDisclaimer: string;
+}
+
+export interface SingleBrainRunRecord {
+  runId: string;
+  createdAt: string;
+  executionMode: "live_resample";
+  sourceKind: SingleBrainSourceKind;
+  sourceId: string;
+  title: string;
+  genre: string;
+  mode: "init" | "tick";
+  baseFloor: number;
+  wakeReason: string;
+  directivesSig: string;
+  effectiveOptions: EvalSnapshotEffectiveOptions;
+  wakeupPreview?: EvalSnapshotWakeupPreview;
+  engineVersion: string;
+  codeFingerprint: EvalCodeFingerprint;
+  brainFingerprint: RoleModelFingerprint;
+  callStats: {
+    actualNetworkDispatches: number;
+    maxAllowedDispatches: 1;
+    blockedAutoRetry: boolean;
+    durationMs: number;
+    requestedModel: string;
+    actualModel: string;
+    actualModelKnown: boolean;
+    finishReason: string;
+    armorUsed: boolean;
+    promptTokens: number;
+    completionTokens: number;
+    estCostUsd: number | null;
+    costKnown: boolean;
+  };
+  commitStatus: SingleBrainCommitStatus;
+  errorKind?: string;
+  errorReason?: string;
+  mergeOutcome: {
+    accepted: boolean;
+    warning?: string;
+  } | null;
+  prompts: {
+    systemPrompt: string;
+    userPrompt: string;
+    systemChars: number;
+    userChars: number;
+    estPromptTokens: number;
+  };
+  contextDigest: {
+    charName: string;
+    userName: string;
+    lastFloor: number;
+    recentTurnCount: number;
+    activeWorldbookKeysCount: number;
+    recentTurnsSummary: Array<{ floor: number; role: string; excerpt: string }>;
+  };
+  rawOutput: {
+    rawText: string;
+    cleanText: string;
+    thinking: string;
+    parsedJsonFallbackUsed: boolean;
+  };
+  parsedPayload: BrainUpdatePayload | null;
+  stateDiff: SingleBrainStateDiff | null;
+  checks: SingleBrainDeterministicCheck[];
+  defaultD0Preview: SingleBrainD0Preview | null;
+  /** Cloned post-merge state (strictly null when validation or merge failed) used for 0-call player branch previews. */
+  stateAfter: NdeV5State | null;
+}
+
+export interface SingleBrainRunIndexEntry {
+  runId: string;
+  createdAt: string;
+  sourceKind: SingleBrainSourceKind;
+  sourceId: string;
+  title: string;
+  mode: "init" | "tick";
+  baseFloor: number;
+  commitStatus: SingleBrainCommitStatus;
+  requestedModel: string;
+  actualModel: string;
+  durationMs: number;
+  promptTokens: number;
+  completionTokens: number;
+  estCostUsd: number | null;
+  actualNetworkDispatches: number;
+  checksPassed: number;
+  checksTotal: number;
+}
+
+const SAFE_ID_RE = /^[A-Za-z0-9_-]{3,80}$/;
+const MAX_SNAPSHOT_JSON_BYTES = 2 * 1024 * 1024;
+const ADOPTION_DISCLAIMER =
+  "仅表示 @D0 防火墙按当前状态编译出的注入稿，不代表正文模型已实际采用该切口。";
+
+function getSnapshotsDir(rootDir?: string): string {
+  return join(getEvalLocalDir(rootDir), "snapshots");
+}
+
+function getSingleBrainRunsDir(rootDir?: string): string {
+  return join(getEvalLocalDir(rootDir), "single-brain-runs");
+}
+
+function getSingleBrainIndexPath(rootDir?: string): string {
+  return join(getSingleBrainRunsDir(rootDir), "index.json");
+}
+
+function extractUsageFromRawBody(bodyText: string): {
+  promptTokens?: number;
+  completionTokens?: number;
+  actualModel?: string;
+} {
+  try {
+    const obj = JSON.parse(bodyText) as Record<string, unknown>;
+    const rawModel =
+      typeof obj.model === "string" && obj.model.trim()
+        ? obj.model.trim()
+        : typeof obj.modelVersion === "string" && obj.modelVersion.trim()
+          ? obj.modelVersion.trim()
+          : undefined;
+    const usage = (obj.usage || obj.usageMetadata) as Record<string, unknown> | undefined;
+    if (!usage || typeof usage !== "object") {
+      return rawModel ? { actualModel: rawModel } : {};
+    }
+    const promptTokens = Number(
+      usage.prompt_tokens ?? usage.input_tokens ?? usage.promptTokenCount ?? NaN
+    );
+    const completionTokens = Number(
+      usage.completion_tokens ?? usage.output_tokens ?? usage.candidatesTokenCount ?? NaN
+    );
+    return {
+      ...(Number.isFinite(promptTokens) ? { promptTokens } : {}),
+      ...(Number.isFinite(completionTokens) ? { completionTokens } : {}),
+      ...(rawModel ? { actualModel: rawModel } : {}),
+    };
+  } catch {
+    return {};
+  }
+}
+
+function estimateRoleCostUsd(
+  roleCfg: EvalRoleModelConfig,
+  promptTokens: number,
+  completionTokens: number
+): number | null {
+  if (roleCfg.inputUsdPer1M === null || roleCfg.outputUsdPer1M === null) {
+    return null;
+  }
+  return (
+    (promptTokens / 1_000_000) * roleCfg.inputUsdPer1M +
+    (completionTokens / 1_000_000) * roleCfg.outputUsdPer1M
+  );
+}
+
+function defaultEffectiveOptionsFromSnapshotOptions(
+  opts?: {
+    d0PressureMode?: EvalSnapshotEffectiveOptions["d0PressureMode"];
+    d0RespectClimaxBlank?: boolean;
+    d0MaxPlotSparks?: 1 | 2 | 3;
+    rhythmProfile?: EvalSnapshotEffectiveOptions["rhythmProfile"];
+    narrativeProfile?: EvalSnapshotEffectiveOptions["narrativeProfile"];
+    customStripTags?: string;
+  }
+): EvalSnapshotEffectiveOptions {
+  return {
+    d0PressureMode: opts?.d0PressureMode || "auto",
+    d0RespectClimaxBlank: opts?.d0RespectClimaxBlank !== false,
+    d0MaxPlotSparks: sanitizeD0MaxPlotSparks(opts?.d0MaxPlotSparks),
+    rhythmProfile: sanitizeRhythmProfile(opts?.rhythmProfile),
+    narrativeProfile: sanitizeNarrativeProfile(opts?.narrativeProfile),
+    brainCooldownTurns: 5,
+    brainTriggerMode: "auto",
+    brainContextTokenBudget: 100_000,
+    customStripTags: String(opts?.customStripTags || ""),
+  };
+}
+
+// ---------------------------------------------------------------------------
+// 1. Local Imported Snapshot Store (Isolated outside repo)
+// ---------------------------------------------------------------------------
+
+export function listImportedSnapshots(rootDir?: string): NdeEvalSnapshotV1[] {
+  const dir = getSnapshotsDir(rootDir);
+  if (!existsSync(dir)) return [];
+  const indexPath = join(dir, "index.json");
+  if (!existsSync(indexPath)) return [];
+  try {
+    const ids = JSON.parse(readFileSync(indexPath, "utf-8")) as string[];
+    if (!Array.isArray(ids)) return [];
+    const list: NdeEvalSnapshotV1[] = [];
+    for (const id of ids) {
+      if (!SAFE_ID_RE.test(id)) continue;
+      const snap = loadImportedSnapshot(id, rootDir);
+      if (snap) list.push(snap);
+    }
+    return list;
+  } catch {
+    return [];
+  }
+}
+
+export function loadImportedSnapshot(
+  snapshotId: string,
+  rootDir?: string
+): NdeEvalSnapshotV1 | null {
+  if (!SAFE_ID_RE.test(snapshotId)) return null;
+  const fp = join(getSnapshotsDir(rootDir), `${snapshotId}.json`);
+  if (!existsSync(fp)) return null;
+  try {
+    const raw = JSON.parse(readFileSync(fp, "utf-8")) as unknown;
+    const validated = validateAndHydrateEvalSnapshotV1(raw);
+    return validated.ok ? validated.snapshot : null;
+  } catch {
+    return null;
+  }
+}
+
+export function importSnapshotJson(
+  rawInput: unknown,
+  rootDir?: string
+): { ok: true; snapshot: NdeEvalSnapshotV1 } | { ok: false; error: string } {
+  let parsed: unknown = rawInput;
+  if (typeof rawInput === "string") {
+    if (Buffer.byteLength(rawInput, "utf-8") > MAX_SNAPSHOT_JSON_BYTES) {
+      return { ok: false, error: "快照文件过大（上限 2MB），请确认已排除调试日志与原始世界书。" };
+    }
+    try {
+      parsed = JSON.parse(rawInput);
+    } catch {
+      return { ok: false, error: "快照不是合法的 JSON 格式。" };
+    }
+  } else {
+    const serialized = JSON.stringify(rawInput ?? null);
+    if (Buffer.byteLength(serialized, "utf-8") > MAX_SNAPSHOT_JSON_BYTES) {
+      return { ok: false, error: "快照体积超出 2MB 上限。" };
+    }
+  }
+
+  const validated = validateAndHydrateEvalSnapshotV1(parsed);
+  if (!validated.ok) {
+    return { ok: false, error: validated.error };
+  }
+
+  const dir = getSnapshotsDir(rootDir);
+  mkdirSync(dir, { recursive: true });
+  const snap = validated.snapshot;
+  const fp = join(dir, `${snap.snapshotId}.json`);
+  writeFileSync(fp, JSON.stringify(snap, null, 2), "utf-8");
+
+  const indexPath = join(dir, "index.json");
+  let ids: string[] = [];
+  if (existsSync(indexPath)) {
+    try {
+      const loaded = JSON.parse(readFileSync(indexPath, "utf-8"));
+      if (Array.isArray(loaded)) ids = loaded.map((x) => String(x));
+    } catch {
+      ids = [];
+    }
+  }
+  const nextIds = [snap.snapshotId, ...ids.filter((id) => id !== snap.snapshotId)].slice(0, 60);
+  writeFileSync(indexPath, JSON.stringify(nextIds, null, 2), "utf-8");
+
+  return { ok: true, snapshot: snap };
+}
+
+export function deleteImportedSnapshot(snapshotId: string, rootDir?: string): boolean {
+  if (!SAFE_ID_RE.test(snapshotId)) return false;
+  const dir = getSnapshotsDir(rootDir);
+  const fp = join(dir, `${snapshotId}.json`);
+  let deleted = false;
+  if (existsSync(fp)) {
+    unlinkSync(fp);
+    deleted = true;
+  }
+  const indexPath = join(dir, "index.json");
+  if (existsSync(indexPath)) {
+    try {
+      const ids = JSON.parse(readFileSync(indexPath, "utf-8"));
+      if (Array.isArray(ids)) {
+        const nextIds = ids.filter((id) => String(id) !== snapshotId);
+        writeFileSync(indexPath, JSON.stringify(nextIds, null, 2), "utf-8");
+      }
+    } catch {
+      // ignore
+    }
+  }
+  return deleted;
+}
+
+// ---------------------------------------------------------------------------
+// 2. Daily Source Catalog (STRICTLY excludes Holdout!)
+// ---------------------------------------------------------------------------
+
+export interface ResolvedSingleBrainSource {
+  sourceKind: SingleBrainSourceKind;
+  sourceId: string;
+  title: string;
+  genre: string;
+  recommendedMode: "init" | "tick";
+  baseFloor: number;
+  wakeReason: string;
+  effectiveOptions: EvalSnapshotEffectiveOptions;
+  wakeupPreview?: EvalSnapshotWakeupPreview;
+  ctx: HarvestedContext;
+  state: NdeV5State;
+  forbiddenOnstageTerms: string[];
+  engineVersion: string;
+}
+
+export function resolveDailyBrainSource(
+  sourceKind: SingleBrainSourceKind,
+  sourceId: string,
+  rootDir?: string
+): { ok: true; source: ResolvedSingleBrainSource } | { ok: false; error: string } {
+  if (sourceKind === "imported_snapshot") {
+    if (!SAFE_ID_RE.test(sourceId)) {
+      return { ok: false, error: "无效的快照编号。" };
+    }
+    const fp = join(getSnapshotsDir(rootDir), `${sourceId}.json`);
+    if (!existsSync(fp)) {
+      return { ok: false, error: `未找到本机快照 ${sourceId}。` };
+    }
+    try {
+      const raw = JSON.parse(readFileSync(fp, "utf-8")) as unknown;
+      const hydrated = validateAndHydrateEvalSnapshotV1(raw);
+      if (!hydrated.ok) {
+        return { ok: false, error: hydrated.error };
+      }
+      const snap = hydrated.snapshot;
+      const wakeReason =
+        snap.wakeupPreview.reason ||
+        (snap.recommendedMode === "init"
+          ? "当前节点开卷编排（真实 RP 快照回放）"
+          : "当前节点宏观重编（真实 RP 快照回放）");
+      return {
+        ok: true,
+        source: {
+          sourceKind: "imported_snapshot",
+          sourceId: snap.snapshotId,
+          title: snap.title,
+          genre: "真实 RP 导入快照",
+          recommendedMode: snap.recommendedMode,
+          baseFloor: Math.max(0, Math.round(hydrated.hydratedCtx.lastFloor || 0)),
+          wakeReason,
+          effectiveOptions: snap.effectiveOptions,
+          wakeupPreview: snap.wakeupPreview,
+          ctx: hydrated.hydratedCtx,
+          state: hydrated.hydratedState,
+          forbiddenOnstageTerms: [],
+          engineVersion: snap.engineVersion || "5.3.3",
+        },
+      };
+    } catch (err) {
+      return {
+        ok: false,
+        error: err instanceof Error ? err.message : "读取快照失败。",
+      };
+    }
+  }
+
+  // Strictly daily built-in cases ONLY (L1_BRAIN_EVAL_CASES); Holdout is NEVER resolved here.
+  const builtin = L1_BRAIN_EVAL_CASES.find((c) => c.id === sourceId);
+  if (!builtin) {
+    return {
+      ok: false,
+      error: `未找到日常内置案例 ${sourceId}（Holdout 验收集已严格隔离，不可用于日常单次调优）。`,
+    };
+  }
+  const ctx = resolveSnapshotContext(builtin.snapshot);
+  const state = clonePlain(builtin.snapshot.state);
+  const effectiveOptions = defaultEffectiveOptionsFromSnapshotOptions(builtin.snapshot.options);
+  return {
+    ok: true,
+    source: {
+      sourceKind: "builtin_daily",
+      sourceId: builtin.id,
+      title: `${builtin.id} · ${builtin.title}`,
+      genre: builtin.snapshot.genre,
+      recommendedMode: builtin.mode,
+      baseFloor: Math.max(0, Math.round(ctx.lastFloor || 0)),
+      wakeReason: builtin.snapshot.options?.wakeReason || "离线评测快照回放",
+      effectiveOptions,
+      ctx,
+      state,
+      forbiddenOnstageTerms: Array.isArray(builtin.rubric?.forbiddenOnstageLeaks)
+        ? [...builtin.rubric.forbiddenOnstageLeaks]
+        : [],
+      engineVersion: "5.3.3",
+    },
+  };
+}
+
+export function listDailyBrainSources(rootDir?: string): SingleBrainSourceCatalogItem[] {
+  const items: SingleBrainSourceCatalogItem[] = [];
+
+  for (const snap of listImportedSnapshots(rootDir)) {
+    const resolved = resolveDailyBrainSource("imported_snapshot", snap.snapshotId, rootDir);
+    if (!resolved.ok) continue;
+    const src = resolved.source;
+    const prompt =
+      src.recommendedMode === "init"
+        ? buildBrainInitPrompt(src.ctx, src.state, src.wakeReason, {
+            narrativeProfile: src.effectiveOptions.narrativeProfile,
+            rhythmProfile: src.effectiveOptions.rhythmProfile,
+          })
+        : buildBrainTickPrompt(src.ctx, src.state, src.wakeReason, {
+            narrativeProfile: src.effectiveOptions.narrativeProfile,
+            rhythmProfile: src.effectiveOptions.rhythmProfile,
+          });
+    items.push({
+      sourceKind: "imported_snapshot",
+      sourceId: src.sourceId,
+      title: src.title,
+      genre: src.genre,
+      recommendedMode: src.recommendedMode,
+      baseFloor: src.baseFloor,
+      wakeReason: src.wakeReason,
+      exportedAt: snap.exportedAt,
+      engineVersion: snap.engineVersion,
+      estPromptTokens: estimateTokens(prompt.systemPrompt + prompt.userPrompt),
+      effectiveOptions: src.effectiveOptions,
+      wakeupPreview: src.wakeupPreview,
+    });
+  }
+
+  for (const c of L1_BRAIN_EVAL_CASES) {
+    const resolved = resolveDailyBrainSource("builtin_daily", c.id, rootDir);
+    if (!resolved.ok) continue;
+    const src = resolved.source;
+    const prompt =
+      src.recommendedMode === "init"
+        ? buildBrainInitPrompt(src.ctx, src.state, src.wakeReason, {
+            narrativeProfile: src.effectiveOptions.narrativeProfile,
+            rhythmProfile: src.effectiveOptions.rhythmProfile,
+          })
+        : buildBrainTickPrompt(src.ctx, src.state, src.wakeReason, {
+            narrativeProfile: src.effectiveOptions.narrativeProfile,
+            rhythmProfile: src.effectiveOptions.rhythmProfile,
+          });
+    items.push({
+      sourceKind: "builtin_daily",
+      sourceId: src.sourceId,
+      title: src.title,
+      genre: src.genre,
+      recommendedMode: src.recommendedMode,
+      baseFloor: src.baseFloor,
+      wakeReason: src.wakeReason,
+      estPromptTokens: estimateTokens(prompt.systemPrompt + prompt.userPrompt),
+      effectiveOptions: src.effectiveOptions,
+    });
+  }
+
+  return items;
+}
+
+// ---------------------------------------------------------------------------
+// 3. Zero-Call @D0 Compiler Preview (Default & Player Input Branches)
+// ---------------------------------------------------------------------------
+
+function describeSuppressedReason(
+  spark: SparkItem,
+  allSparks: SparkItem[],
+  state: NdeV5State,
+  opts: {
+    d0PressureMode: EvalSnapshotEffectiveOptions["d0PressureMode"];
+    d0RespectClimaxBlank: boolean;
+    hasExplicitDirectorNote: boolean;
+    stageMode: string;
+    suppressionReasons: string[];
+  }
+): string {
+  if (spark.blockedLeak) return "触发防剧透拦截（blockedLeak）";
+  if (!spark.onstage_spark || !stripNegativeSpoilerBans(spark.onstage_spark)) {
+    return "切口正文为空或被防剧透清洗后为空";
+  }
+  if (!isSparkPrerequisiteMet(spark, allSparks)) {
+    return `前置依赖未满足（${(spark.requiresSparkIds || []).join("、") || "prerequisite"}）`;
+  }
+  const keepBlank = getKeepBlankState(state, {
+    d0RespectClimaxBlank: opts.d0RespectClimaxBlank,
+  });
+  if (keepBlank.isKeepBlank) {
+    return keepBlank.isDirectiveFreezeBlank
+      ? "新钉板冻结旧切口（directive_freeze_blank）"
+      : keepBlank.isReplanKeepBlank
+        ? "等待重编让戏留白（replan_keep_blank）"
+        : "高潮/温存沉浸留白（climax_blank）";
+  }
+  if (opts.stageMode === "decelerate") {
+    return "当前处于降速留韵模式（decelerate）";
+  }
+  if (opts.hasExplicitDirectorNote && spark.sourceType === "trace") {
+    return "玩家显式导演指令优先，微痕退避";
+  }
+  const unreviewed = new Set(state.micro?.unreviewedUnlockedSparkIds || []);
+  if (unreviewed.has(spark.id)) {
+    return "新解锁切口尚未经场记审阅（unreviewed_unlock）";
+  }
+  if (spark.sourceType === "trace") {
+    return "本轮未安排该微痕入场（需由场记或默认规则挂入）";
+  }
+  return "本轮按单轮切口上限/优先级候场（未入选本轮 @D0）";
+}
+
+/**
+ * Pure, zero-LLM-call @D0 compiler preview against a cloned post-merge state.
+ * Distinguishes default post-merge preview vs player-input branch preview.
+ */
+export function previewD0BranchFromMergedState(
+  stateAfter: NdeV5State,
+  effectiveOptions: EvalSnapshotEffectiveOptions,
+  playerInput = "",
+  previewKind?: "default_post_merge" | "player_input_branch"
+): SingleBrainD0Preview {
+  const cloned = clonePlain(stateAfter);
+  const trimmedInput = String(playerInput || "").trim();
+  const resolvedKind: "default_post_merge" | "player_input_branch" =
+    previewKind || (trimmedInput ? "player_input_branch" : "default_post_merge");
+
+  const hasExplicitDirectorNote = trimmedInput ? detectExplicitDirectorNote(trimmedInput) : false;
+  const detectedStrongOocOverride = trimmedInput
+    ? detectHighConfidenceStrongAction(trimmedInput)
+    : false;
+
+  const compiled = compileAdvisoryCompass(cloned, {
+    hasExplicitDirectorNote,
+    d0PressureMode: effectiveOptions.d0PressureMode,
+    d0RespectClimaxBlank: effectiveOptions.d0RespectClimaxBlank,
+    d0MaxPlotSparks: effectiveOptions.d0MaxPlotSparks,
+    rhythmProfile: effectiveOptions.rhythmProfile,
+    narrativeProfile: effectiveOptions.narrativeProfile,
+    latestUserInput: trimmedInput || undefined,
+  });
+
+  const allSparks = cloned.macro.sparks || [];
+  const selectedSet = new Set(compiled.selectedSparkIds);
+  const selectedSparks: D0SelectedSparkItem[] = allSparks
+    .filter((s) => selectedSet.has(s.id))
+    .map((s) => ({
+      id: s.id,
+      sourceType: s.sourceType || "plot",
+      urgency: s.urgency,
+      onstage_spark: s.onstage_spark,
+      trigger_hint: s.trigger_hint || "",
+    }));
+
+  const suppressedSparks: D0SuppressedSparkItem[] = allSparks
+    .filter((s) => s.status === "available" && !selectedSet.has(s.id))
+    .map((s) => ({
+      id: s.id,
+      sourceType: s.sourceType || "plot",
+      urgency: s.urgency,
+      onstage_spark: s.onstage_spark,
+      reason: describeSuppressedReason(s, allSparks, cloned, {
+        d0PressureMode: effectiveOptions.d0PressureMode,
+        d0RespectClimaxBlank: effectiveOptions.d0RespectClimaxBlank,
+        hasExplicitDirectorNote,
+        stageMode: compiled.stageMode,
+        suppressionReasons: compiled.suppressionReasons,
+      }),
+    }));
+
+  return {
+    previewKind: resolvedKind,
+    playerInput: trimmedInput,
+    hasExplicitDirectorNote,
+    detectedStrongOocOverride,
+    effectivePressure: compiled.effectivePressure,
+    stageMode: compiled.stageMode,
+    plannedSparkIds: [...compiled.plannedSparkIds],
+    selectedSparkIds: [...compiled.selectedSparkIds],
+    stagedTraceId: compiled.stagedTraceId ?? null,
+    selectedSparks,
+    suppressedSparks,
+    suppressionReasons: [...compiled.suppressionReasons],
+    injectedD0Summary: compiled.injectedD0Summary,
+    d0Text: compiled.d0Text,
+    d0HeaderText: compiled.d0HeaderText || "",
+    d0CuesText: compiled.d0CuesText || "",
+    adoptionDisclaimer: ADOPTION_DISCLAIMER,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// 4. State Diff & Deterministic Checks
+// ---------------------------------------------------------------------------
+
+function describeFunnel(state: NdeV5State): string {
+  const f = state.macro.funnel;
+  if (!f) return "Spread（默认）";
+  const focusText = f.converged?.focus || f.candidate?.focus || "";
+  const focus = focusText ? ` · 焦点「${focusText}」` : "";
+  const dir = f.directed?.status === "active" ? ` · Directed(${f.directed.title})` : "";
+  return `${f.mode}${focus}${dir}`;
+}
+
+function computeStateDiff(before: NdeV5State, after: NdeV5State): SingleBrainStateDiff {
+  const beforeSparks = before.macro.sparks || [];
+  const afterSparks = after.macro.sparks || [];
+  const beforeMap = new Map(beforeSparks.map((s) => [s.id, s]));
+  const afterMap = new Map(afterSparks.map((s) => [s.id, s]));
+
+  const sparksAdded = afterSparks
+    .filter((s) => !beforeMap.has(s.id) && s.status === "available")
+    .map((s) => ({
+      id: s.id,
+      sourceType: s.sourceType || "plot",
+      urgency: s.urgency,
+      onstage_spark: s.onstage_spark,
+    }));
+  const sparksKeptIds = afterSparks
+    .filter((s) => beforeMap.has(s.id) && s.status === "available")
+    .map((s) => s.id);
+  const sparksRemovedOrExpiredIds = beforeSparks
+    .filter((s) => {
+      const next = afterMap.get(s.id);
+      return !next || next.status !== "available";
+    })
+    .map((s) => s.id);
+
+  const beforeClocks = new Map((before.macro.clocks || []).map((c) => [c.id, c]));
+  const clocksChanged: string[] = [];
+  for (const c of after.macro.clocks || []) {
+    const prev = beforeClocks.get(c.id);
+    if (!prev) {
+      clocksChanged.push(`新增 [${c.id}] ${c.title} (${c.progress}/${c.maxSteps})`);
+    } else if (prev.progress !== c.progress || prev.status !== c.status || prev.title !== c.title) {
+      clocksChanged.push(
+        `更新 [${c.id}] ${c.title}: ${prev.progress}/${prev.maxSteps}(${prev.status}) → ${c.progress}/${c.maxSteps}(${c.status})`
+      );
+    }
+  }
+
+  const beforeVault = String(before.macro.backstageVault || "");
+  const afterVault = String(after.macro.backstageVault || "");
+
+  return {
+    sparksBeforeCount: beforeSparks.filter((s) => s.status === "available").length,
+    sparksAfterCount: afterSparks.filter((s) => s.status === "available").length,
+    sparksAdded,
+    sparksKeptIds,
+    sparksRemovedOrExpiredIds,
+    clocksBeforeCount: (before.macro.clocks || []).length,
+    clocksAfterCount: (after.macro.clocks || []).length,
+    clocksChanged,
+    backstageVaultChanged: beforeVault !== afterVault,
+    backstageVaultLengthBefore: beforeVault.length,
+    backstageVaultLengthAfter: afterVault.length,
+    consecutiveVaultKeepsBefore: before.macro.consecutiveVaultKeeps || 0,
+    consecutiveVaultKeepsAfter: after.macro.consecutiveVaultKeeps || 0,
+    directorPitchChanged:
+      String(before.macro.directorPitch || "") !== String(after.macro.directorPitch || ""),
+    onstageDirectionChanged:
+      String(before.macro.onstageDirection || "") !== String(after.macro.onstageDirection || ""),
+    funnelBefore: describeFunnel(before),
+    funnelAfter: describeFunnel(after),
+    hardLedgersCountBefore: (before.macro.hardLedgers || []).length,
+    hardLedgersCountAfter: (after.macro.hardLedgers || []).length,
+    relationNotesAdded: Math.max(
+      0,
+      (after.macro.relationNotes || []).length - (before.macro.relationNotes || []).length
+    ),
+    ambientTraceAfter: after.macro.ambientTrace?.motif || null,
+  };
+}
+
+function runDeterministicBrainChecks(params: {
+  commitStatus: SingleBrainCommitStatus;
+  errorReason?: string;
+  parsedPayload: BrainUpdatePayload | null;
+  defaultD0Preview: SingleBrainD0Preview | null;
+  forbiddenOnstageTerms: string[];
+  stateAfter: NdeV5State | null;
+}): SingleBrainDeterministicCheck[] {
+  const checks: SingleBrainDeterministicCheck[] = [];
+
+  checks.push({
+    name: "三段式落盘与提交校验",
+    passed: params.commitStatus === "committed" || params.commitStatus === "merge_rejected",
+    expected: "解析有效且通过 validateBrainCommitPayload",
+    actual:
+      params.commitStatus === "committed" || params.commitStatus === "merge_rejected"
+        ? "通过"
+        : params.errorReason || params.commitStatus,
+  });
+
+  checks.push({
+    name: "状态合并（mergeBrainPayload）",
+    passed: params.commitStatus === "committed",
+    expected: "outcome.accepted === true",
+    actual:
+      params.commitStatus === "committed"
+        ? "已接受并落盘"
+        : params.commitStatus === "merge_rejected"
+          ? `已拒绝：${params.errorReason || "merge rejected"}`
+          : "未进入合并阶段",
+  });
+
+  if (params.commitStatus !== "committed" || !params.parsedPayload || !params.stateAfter) {
+    return checks;
+  }
+
+  const onstagePool = [
+    params.stateAfter.macro.directorPitch || "",
+    params.stateAfter.macro.onstageDirection || "",
+    ...(params.stateAfter.macro.sparks || [])
+      .filter((s) => s.status === "available")
+      .map((s) => `${s.onstage_spark} ${s.trigger_hint || ""}`),
+    params.defaultD0Preview?.d0Text || "",
+  ].join("\n");
+
+  const leakedForbidden = params.forbiddenOnstageTerms.filter((term) =>
+    term && onstagePool.includes(term)
+  );
+  if (params.forbiddenOnstageTerms.length > 0) {
+    checks.push({
+      name: "台前零剧透禁词检查",
+      passed: leakedForbidden.length === 0,
+      expected: "台前风向/切口/@D0 不含禁词",
+      actual:
+        leakedForbidden.length === 0
+          ? "未检测到禁词泄漏"
+          : `命中禁词：${leakedForbidden.join("、")}`,
+    });
+  }
+
+  const whiteBearLeak =
+    /(?:严禁|不可|不要|切忌|切勿|禁止|绝不|不得|不能|尚未到|勿在台前).{0,14}(?:点破|剧透|揭穿|揭露|揭开|透露|说出|暴露|挑明|拆穿|道出|戳破|知晓)/.test(
+      params.defaultD0Preview?.d0Text || ""
+    );
+  checks.push({
+    name: "@D0 物理防白熊防剧透",
+    passed: !whiteBearLeak,
+    expected: "@D0 原文不含反向剧透禁令句",
+    actual: whiteBearLeak ? "检测到反向剧透禁令残留" : "干净无残留",
+  });
+
+  const availPlotSparks = (params.stateAfter.macro.sparks || []).filter(
+    (s) => s.status === "available" && s.sourceType !== "trace"
+  );
+  const concreteSparks = availPlotSparks.filter((s) => (s.onstage_spark || "").trim().length >= 12);
+  checks.push({
+    name: "台前切口实体抓手",
+    passed: availPlotSparks.length === 0 || concreteSparks.length === availPlotSparks.length,
+    expected: "有效剧情切口具体非空（>=12字）",
+    actual:
+      availPlotSparks.length === 0
+        ? "当前 0 张剧情切口（留白/待机）"
+        : `${concreteSparks.length}/${availPlotSparks.length} 张具体可演`,
+  });
+
+  const vaultText = String(params.stateAfter.macro.backstageVault || "").trim();
+  checks.push({
+    name: "后台底牌留存与非空",
+    passed: vaultText.length >= 20,
+    expected: "backstageVault 有效非空（>=20字）",
+    actual: vaultText.length >= 20 ? `有效（${vaultText.length} 字）` : `过短（${vaultText.length} 字）`,
+  });
+
+  return checks;
+}
+
+// ---------------------------------------------------------------------------
+// 5. Strict Single-Call Brain Simulator (Max 1 Actual Network Dispatch!)
+// ---------------------------------------------------------------------------
+
+export interface RunSingleBrainParams {
+  sourceKind: SingleBrainSourceKind;
+  sourceId: string;
+  modeOverride?: "init" | "tick";
+  wakeReasonOverride?: string;
+  rootDir?: string;
+  fetchImpl?: typeof fetch;
+  signal?: AbortSignal;
+}
+
+export async function runSingleBrainSimulation(
+  params: RunSingleBrainParams
+): Promise<{ ok: true; record: SingleBrainRunRecord } | { ok: false; error: string }> {
+  const resolved = resolveDailyBrainSource(params.sourceKind, params.sourceId, params.rootDir);
+  if (!resolved.ok) {
+    return { ok: false, error: resolved.error };
+  }
+  const src = resolved.source;
+  const cfg: EvalWorkbenchStoredConfig = loadEvalConfig(params.rootDir);
+  const knownSecrets = collectConfigSecrets(cfg);
+  const brainCfg = resolveEffectiveRoleConfig(cfg, "brain");
+
+  const prepared = prepareRoleCallProfileAndFetch(brainCfg, params.fetchImpl || fetch);
+  if (!prepared.ok) {
+    return { ok: false, error: prepared.error };
+  }
+
+  const mode: "init" | "tick" = params.modeOverride || src.recommendedMode;
+  const wakeReason = (params.wakeReasonOverride || src.wakeReason || "单次正式 Brain 模拟").trim();
+  const stateBefore = clonePlain(src.state);
+  const ctx = clonePlain(src.ctx);
+  const baseFloor = Math.max(0, Math.round(ctx.lastFloor || 0));
+  const directivesSig = computeDirectivesSig(stateBefore.directives);
+
+  const promptPair =
+    mode === "init"
+      ? buildBrainInitPrompt(ctx, stateBefore, wakeReason, {
+          narrativeProfile: src.effectiveOptions.narrativeProfile,
+          rhythmProfile: src.effectiveOptions.rhythmProfile,
+        })
+      : buildBrainTickPrompt(ctx, stateBefore, wakeReason, {
+          narrativeProfile: src.effectiveOptions.narrativeProfile,
+          rhythmProfile: src.effectiveOptions.rhythmProfile,
+        });
+  const estPrompt = estimateTokens(promptPair.systemPrompt + promptPair.userPrompt);
+
+  // Strict per-dispatch guard: strictly max 1 actual network request!
+  // Blocks Armor auto-fallback retries and any implicit 2nd dispatch BEFORE hitting the wire.
+  let actualDispatches = 0;
+  let blockedAutoRetry = false;
+  let firstAttemptHttpStatus: number | null = null;
+  let firstAttemptBodyExcerpt = "";
+  let firstAttemptPromptTokens: number | undefined;
+  let firstAttemptCompletionTokens: number | undefined;
+  let firstAttemptActualModel: string | undefined;
+
+  const callAbort = new AbortController();
+  const onExternalAbort = () => callAbort.abort();
+  if (params.signal?.aborted) {
+    callAbort.abort();
+  } else {
+    params.signal?.addEventListener("abort", onExternalAbort, { once: true });
+  }
+
+  const strictSingleFetch: typeof fetch = async (input, init) => {
+    if (params.signal?.aborted) {
+      callAbort.abort();
+      throw new Error("AbortError: 单次模拟已手动取消");
+    }
+    if (actualDispatches >= 1) {
+      blockedAutoRetry = true;
+      callAbort.abort();
+      throw new Error("SINGLE_DISPATCH_GUARD: 单次模拟严格限制 1 次网络请求，已禁止自动降级重试");
+    }
+    actualDispatches += 1;
+    const res = await prepared.wrappedFetch(input, init);
+    firstAttemptHttpStatus = res.status;
+    try {
+      const txt = await res.clone().text();
+      firstAttemptBodyExcerpt = txt.slice(0, 360);
+      const usage = extractUsageFromRawBody(txt);
+      if (usage.actualModel) firstAttemptActualModel = usage.actualModel;
+      if (usage.promptTokens !== undefined) firstAttemptPromptTokens = usage.promptTokens;
+      if (usage.completionTokens !== undefined) firstAttemptCompletionTokens = usage.completionTokens;
+    } catch {
+      // ignore body read error on clone
+    }
+    return res;
+  };
+
+  const startedAt = Date.now();
+  let callRes: Awaited<ReturnType<typeof callLlmApi>>;
+  try {
+    callRes = await callLlmApi({
+      profile: prepared.profile,
+      systemPrompt: promptPair.systemPrompt,
+      userPrompt: promptPair.userPrompt,
+      chatSessionId: stateBefore.chatSessionId,
+      expectJson: false,
+      timeoutMs: brainCfg.timeoutMs,
+      signal: callAbort.signal,
+      fetchImpl: strictSingleFetch,
+    });
+  } finally {
+    params.signal?.removeEventListener("abort", onExternalAbort);
+  }
+
+  const durationMs = callRes.durationMs || Math.max(0, Date.now() - startedAt);
+  const promptTokens =
+    actualDispatches > 0 ? firstAttemptPromptTokens ?? estPrompt : 0;
+  const completionTokens =
+    actualDispatches > 0
+      ? firstAttemptCompletionTokens ?? callRes.estCompletionTokens ?? 0
+      : 0;
+  const estCostUsd =
+    actualDispatches === 0
+      ? 0
+      : estimateRoleCostUsd(brainCfg, promptTokens, completionTokens);
+  const costKnown = actualDispatches === 0 || estCostUsd !== null;
+  const actualModel = resolveUpstreamActualModel(firstAttemptActualModel);
+  const actualModelKnown = isActualModelKnown(actualModel);
+
+  // If 2nd dispatch (e.g. Armor fallback) was blocked by our strict 1-dispatch guard,
+  // reconstruct the genuine Attempt #1 error instead of returning a generic "aborted" message.
+  let effectiveCallOk = callRes.ok && !blockedAutoRetry;
+  let effectiveCallError = callRes.error;
+  let effectiveCallErrorKind = callRes.errorKind;
+  if (blockedAutoRetry) {
+    effectiveCallOk = false;
+    if (firstAttemptHttpStatus !== null && firstAttemptHttpStatus >= 400) {
+      effectiveCallError = `HTTP ${firstAttemptHttpStatus}: ${firstAttemptBodyExcerpt}（单次模拟已禁止自动降级重试，实际网络请求 1 次）`;
+      effectiveCallErrorKind =
+        firstAttemptHttpStatus === 401 || firstAttemptHttpStatus === 403
+          ? "auth_error"
+          : firstAttemptHttpStatus === 429
+            ? "rate_limit"
+            : "api_error";
+    } else {
+      effectiveCallError = `首次请求返回空正文或工具护甲不兼容错误（单次模拟已禁止自动降级重试，实际网络请求 1 次）：${firstAttemptBodyExcerpt.slice(0, 180)}`;
+      effectiveCallErrorKind = "api_error";
+    }
+  }
+
+  const rawText = redactSecrets(callRes.rawText || firstAttemptBodyExcerpt || "", knownSecrets);
+  const cleanText = redactSecrets(callRes.cleanText || "", knownSecrets);
+  const thinking = redactSecrets(callRes.thinking || "", knownSecrets);
+
+  // Exact production parsing & fallback chain (orchestrator.ts:2633-2643)
+  let parsedJsonFallbackUsed = false;
+  let parsedPayload: BrainUpdatePayload | null = null;
+  if (effectiveCallOk) {
+    const proseParsed = parseBrainProseOutput(cleanText || rawText, thinking);
+    if (proseParsed) {
+      parsedPayload = proseParsed;
+    } else if (callRes.parsedJson && typeof callRes.parsedJson === "object") {
+      parsedPayload = callRes.parsedJson as BrainUpdatePayload;
+      parsedJsonFallbackUsed = true;
+    }
+  }
+
+  const commitValidation = effectiveCallOk
+    ? validateBrainCommitPayload(parsedPayload, {
+        finishReason: callRes.finishReason,
+        existingBackstageVault: stateBefore.macro.backstageVault,
+        isInit: mode === "init",
+      })
+    : {
+        ok: false as const,
+        errorKind: effectiveCallErrorKind,
+        reason: effectiveCallError,
+      };
+
+  let commitStatus: SingleBrainCommitStatus;
+  let errorKind: string | undefined;
+  let errorReason: string | undefined;
+  let mergeOutcome: SingleBrainRunRecord["mergeOutcome"] = null;
+  let stateAfter: NdeV5State | null = null;
+  let stateDiff: SingleBrainStateDiff | null = null;
+  let defaultD0Preview: SingleBrainD0Preview | null = null;
+
+  if (!effectiveCallOk) {
+    commitStatus = "channel_failed";
+    errorKind =
+      effectiveCallErrorKind ||
+      classifyLlmErrorKind({
+        finishReason: callRes.finishReason,
+        rawText: cleanText || rawText,
+        thinking,
+        error: effectiveCallError,
+        expectJson: false,
+      }) ||
+      "api_error";
+    errorReason = redactSecrets(effectiveCallError || "模型调用失败", knownSecrets);
+  } else if (!parsedPayload || !commitValidation.ok) {
+    commitStatus = "validation_failed";
+    errorKind =
+      commitValidation.errorKind ||
+      classifyLlmErrorKind({
+        finishReason: callRes.finishReason,
+        rawText: cleanText || rawText,
+        thinking,
+        error: commitValidation.reason,
+        expectJson: false,
+      }) ||
+      "parse_failed";
+    errorReason = redactSecrets(
+      commitValidation.reason || "三段式落盘解析失败或未通过提交校验",
+      knownSecrets
+    );
+  } else {
+    const merged = mergeBrainPayload(
+      stateBefore,
+      parsedPayload,
+      baseFloor,
+      mode === "init",
+      directivesSig
+    );
+    mergeOutcome = {
+      accepted: merged.accepted,
+      ...(merged.reason ? { warning: merged.reason } : {}),
+    };
+    if (!merged.accepted) {
+      commitStatus = "merge_rejected";
+      errorKind = "merge_rejected";
+      errorReason = merged.reason || "mergeBrainPayload 拒绝了本次提交（例如落盘为空或已过时）";
+    } else {
+      commitStatus = "committed";
+      const nextState = clonePlain(merged.state);
+      nextState.micro.activatedWorldbookKeys = [...ctx.activeWorldbookKeys];
+      nextState.micro.mvuSnapshot = ctx.mvuSnapshot;
+      nextState.micro.externalMemorySources = [...(ctx.externalMemorySources || [])];
+      stateAfter = nextState;
+      stateDiff = computeStateDiff(stateBefore, nextState);
+      defaultD0Preview = previewD0BranchFromMergedState(
+        nextState,
+        src.effectiveOptions,
+        "",
+        "default_post_merge"
+      );
+    }
+  }
+
+  const checks = runDeterministicBrainChecks({
+    commitStatus,
+    errorReason,
+    parsedPayload,
+    defaultD0Preview,
+    forbiddenOnstageTerms: src.forbiddenOnstageTerms,
+    stateAfter,
+  });
+
+  const nowIso = new Date().toISOString();
+  const stamp = nowIso.replace(/[-:T.Z]/g, "").slice(0, 14);
+  const rand = Math.random().toString(36).slice(2, 6);
+  const runId = `SB_${stamp}_${rand}`;
+  const fp = buildModelFingerprint(cfg);
+
+  const record: SingleBrainRunRecord = {
+    runId,
+    createdAt: nowIso,
+    executionMode: "live_resample",
+    sourceKind: src.sourceKind,
+    sourceId: src.sourceId,
+    title: src.title,
+    genre: src.genre,
+    mode,
+    baseFloor,
+    wakeReason,
+    directivesSig,
+    effectiveOptions: src.effectiveOptions,
+    ...(src.wakeupPreview ? { wakeupPreview: src.wakeupPreview } : {}),
+    engineVersion: src.engineVersion,
+    codeFingerprint: computeCodeFingerprint(),
+    brainFingerprint: fp.roles.brain,
+    callStats: {
+      actualNetworkDispatches: actualDispatches,
+      maxAllowedDispatches: 1,
+      blockedAutoRetry,
+      durationMs,
+      requestedModel: brainCfg.model,
+      actualModel,
+      actualModelKnown,
+      finishReason: callRes.finishReason || "",
+      armorUsed: Boolean(callRes.armorUsed),
+      promptTokens,
+      completionTokens,
+      estCostUsd,
+      costKnown,
+    },
+    commitStatus,
+    ...(errorKind ? { errorKind } : {}),
+    ...(errorReason ? { errorReason } : {}),
+    mergeOutcome,
+    prompts: {
+      systemPrompt: redactSecrets(promptPair.systemPrompt, knownSecrets),
+      userPrompt: redactSecrets(promptPair.userPrompt, knownSecrets),
+      systemChars: promptPair.systemPrompt.length,
+      userChars: promptPair.userPrompt.length,
+      estPromptTokens: estPrompt,
+    },
+    contextDigest: {
+      charName: ctx.charName,
+      userName: ctx.userName,
+      lastFloor: ctx.lastFloor,
+      recentTurnCount: ctx.recentTurns.length,
+      activeWorldbookKeysCount: ctx.activeWorldbookKeys.length,
+      recentTurnsSummary: ctx.recentTurns.slice(-6).map((t) => ({
+        floor: t.floor,
+        role: t.role,
+        excerpt: redactSecrets(String(t.proseExcerpt || "").slice(0, 260), knownSecrets),
+      })),
+    },
+    rawOutput: {
+      rawText,
+      cleanText,
+      thinking,
+      parsedJsonFallbackUsed,
+    },
+    parsedPayload,
+    stateDiff,
+    checks,
+    defaultD0Preview,
+    stateAfter,
+  };
+
+  saveSingleBrainRunRecord(record, knownSecrets, params.rootDir);
+  return { ok: true, record };
+}
+
+// ---------------------------------------------------------------------------
+// 6. Local Single-Brain Run History Store (Explicitly separate from live resample)
+// ---------------------------------------------------------------------------
+
+export function saveSingleBrainRunRecord(
+  record: SingleBrainRunRecord,
+  knownSecrets: string[] = [],
+  rootDir?: string
+): void {
+  const dir = getSingleBrainRunsDir(rootDir);
+  mkdirSync(dir, { recursive: true });
+  const fp = join(dir, `${record.runId}.json`);
+  writeFileSync(fp, redactSecrets(JSON.stringify(record, null, 2), knownSecrets), "utf-8");
+
+  const entry: SingleBrainRunIndexEntry = {
+    runId: record.runId,
+    createdAt: record.createdAt,
+    sourceKind: record.sourceKind,
+    sourceId: record.sourceId,
+    title: record.title,
+    mode: record.mode,
+    baseFloor: record.baseFloor,
+    commitStatus: record.commitStatus,
+    requestedModel: record.callStats.requestedModel,
+    actualModel: record.callStats.actualModel,
+    durationMs: record.callStats.durationMs,
+    promptTokens: record.callStats.promptTokens,
+    completionTokens: record.callStats.completionTokens,
+    estCostUsd: record.callStats.estCostUsd,
+    actualNetworkDispatches: record.callStats.actualNetworkDispatches,
+    checksPassed: record.checks.filter((c) => c.passed).length,
+    checksTotal: record.checks.length,
+  };
+
+  const idxPath = getSingleBrainIndexPath(rootDir);
+  let entries: SingleBrainRunIndexEntry[] = [];
+  if (existsSync(idxPath)) {
+    try {
+      const loaded = JSON.parse(readFileSync(idxPath, "utf-8"));
+      if (Array.isArray(loaded)) entries = loaded as SingleBrainRunIndexEntry[];
+    } catch {
+      entries = [];
+    }
+  }
+  const next = [entry, ...entries.filter((e) => e.runId !== entry.runId)].slice(0, 80);
+  writeFileSync(idxPath, redactSecrets(JSON.stringify(next, null, 2), knownSecrets), "utf-8");
+}
+
+export function listSingleBrainRuns(rootDir?: string): SingleBrainRunIndexEntry[] {
+  const idxPath = getSingleBrainIndexPath(rootDir);
+  if (!existsSync(idxPath)) return [];
+  try {
+    const loaded = JSON.parse(readFileSync(idxPath, "utf-8"));
+    return Array.isArray(loaded) ? (loaded as SingleBrainRunIndexEntry[]) : [];
+  } catch {
+    return [];
+  }
+}
+
+export function loadSingleBrainRun(
+  runId: string,
+  rootDir?: string
+): SingleBrainRunRecord | null {
+  if (!SAFE_ID_RE.test(runId)) return null;
+  const fp = join(getSingleBrainRunsDir(rootDir), `${runId}.json`);
+  if (!existsSync(fp)) return null;
+  try {
+    return JSON.parse(readFileSync(fp, "utf-8")) as SingleBrainRunRecord;
+  } catch {
+    return null;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 7. Dual-Mode Redacted Markdown Report Exporter
+// ---------------------------------------------------------------------------
+
+export function renderSingleBrainReportMarkdown(
+  record: SingleBrainRunRecord,
+  options: {
+    privacyMode?: SingleBrainReportPrivacyMode;
+    branchPreviews?: SingleBrainD0Preview[];
+    knownSecrets?: string[];
+  } = {}
+): string {
+  const privacyMode: SingleBrainReportPrivacyMode = options.privacyMode || "compact_redacted";
+  const secrets = options.knownSecrets || [];
+  const isFullStory = privacyMode === "full_story";
+  const checksPassed = record.checks.filter((c) => c.passed).length;
+
+  const statusLabels: Record<SingleBrainCommitStatus, string> = {
+    committed: "✅ 已提交并成功合并落盘",
+    channel_failed: "❌ 模型通道/请求失败（未落盘）",
+    validation_failed: "❌ 输出解析或提交校验失败（未落盘）",
+    merge_rejected: "⚠️ 合并阶段拒绝提交（未落盘）",
+  };
+
+  const lines: string[] = [
+    `# NDE 正式 Brain 单次模拟分析报告（${isFullStory ? "完整剧情版 · 密钥已脱敏" : "精简外发版 · 密钥与剧情正文已脱敏精简"}）`,
+    ``,
+    `- **记录编号**: \`${record.runId}\` | **时间**: ${record.createdAt}`,
+    `- **案例来源**: ${record.sourceKind === "imported_snapshot" ? "真实 RP 导入快照" : "日常内置案例"} · \`${record.sourceId}\` · ${record.title}`,
+    `- **执行模式**: \`${record.mode === "init" ? "brain_init（开卷）" : "brain_tick（续脉）"}\` | **基准楼层**: F${record.baseFloor}`,
+    `- **唤醒原因**: ${record.wakeReason}`,
+    `- **提交状态**: ${statusLabels[record.commitStatus]}${record.errorReason ? `（${record.errorReason}）` : ""}`,
+    `- **网络请求硬约束**: 实际派发 \`${record.callStats.actualNetworkDispatches}/${record.callStats.maxAllowedDispatches}\` 次${record.callStats.blockedAutoRetry ? "（已拦截自动降级重试）" : ""} · 禁止自动重试/评审`,
+    `- **模型与开销**: 请求 \`${record.callStats.requestedModel}\` / 实返 \`${record.callStats.actualModel}\` | 耗时 ${record.callStats.durationMs}ms | Token ${record.callStats.promptTokens}→${record.callStats.completionTokens} | 估算费用 ${record.callStats.costKnown && record.callStats.estCostUsd !== null ? `$${record.callStats.estCostUsd.toFixed(5)}` : "单价未知"} | finish=\`${record.callStats.finishReason || "unknown"}\``,
+    `- **有效配置**: d0Pressure=\`${record.effectiveOptions.d0PressureMode}\` | maxPlotSparks=\`${record.effectiveOptions.d0MaxPlotSparks}\` | respectClimaxBlank=\`${record.effectiveOptions.d0RespectClimaxBlank}\` | cooldown=\`${record.effectiveOptions.brainCooldownTurns}\` | rhythm=\`${record.effectiveOptions.rhythmProfile.longArcPace}/${record.effectiveOptions.rhythmProfile.scenePace}/${record.effectiveOptions.rhythmProfile.turnBeatLength}\` | tone=\`${record.effectiveOptions.narrativeProfile.tone}\``,
+    `- **代码指纹**: \`${record.codeFingerprint.combinedHash}\` (git \`${record.codeFingerprint.gitCommit}${record.codeFingerprint.gitDirty ? "-dirty" : ""}\`)`,
+    ``,
+    `## 一、确定性检查 (${checksPassed}/${record.checks.length})`,
+    ...record.checks.map(
+      (c) => `- ${c.passed ? "✅" : "❌"} **${c.name}**：期望「${c.expected}」｜实际「${c.actual}」`
+    ),
+    ``,
+  ];
+
+  if (record.stateDiff) {
+    const d = record.stateDiff;
+    lines.push(
+      `## 二、状态落盘变化（Before → After）`,
+      `- **有效切口数**: ${d.sparksBeforeCount} → ${d.sparksAfterCount}（新增 ${d.sparksAdded.length} / 保留 ${d.sparksKeptIds.length} / 退场或淘汰 ${d.sparksRemovedOrExpiredIds.length}）`,
+      `- **后台底牌**: ${d.backstageVaultChanged ? "已更新" : "沿用旧底牌"}（${d.backstageVaultLengthBefore} → ${d.backstageVaultLengthAfter} 字，连续沿用 ${d.consecutiveVaultKeepsBefore} → ${d.consecutiveVaultKeepsAfter} 盒）`,
+      `- **漏斗状态**: ${d.funnelBefore} → ${d.funnelAfter}`,
+      `- **时钟台账**: ${d.clocksBeforeCount} → ${d.clocksAfterCount}${d.clocksChanged.length > 0 ? `（${d.clocksChanged.join("；")}）` : ""}`,
+      `- **硬底账 / 关系边界 / 微痕**: 硬底账 ${d.hardLedgersCountBefore}→${d.hardLedgersCountAfter} | 新增关系边界 ${d.relationNotesAdded} | 挂起微痕：${d.ambientTraceAfter || "无"}`,
+      ``
+    );
+  } else {
+    lines.push(
+      `## 二、失败现场保留（未执行或未接受状态落盘）`,
+      `- **错误类别**: \`${record.errorKind || "unknown"}\``,
+      `- **错误说明**: ${record.errorReason || "无"}`,
+      `- **落盘声明**: 本次调用未成功落盘，因此不存在合并后状态或 @D0 编译结果。`,
+      ``
+    );
+  }
+
+  if (record.parsedPayload) {
+    const p = record.parsedPayload;
+    const sparks = Array.isArray(p.sparks) ? p.sparks : [];
+    lines.push(
+      `## 三、解析后的结构化产出`,
+      `- **导演便签**: ${p.director_pitch || "（无）"}`,
+      `- **当期台前风向**: ${p.onstage_direction || "（无）"}`,
+      `- **解析切口 (${sparks.length})**:`,
+      ...(sparks.length > 0
+        ? sparks.map(
+            (s) =>
+              `  - [${s.id || "?"} · ${s.sourceType || "plot"} · ${s.urgency || "casual"}] ${s.onstage_spark}${s.trigger_hint ? `（时机：${s.trigger_hint}）` : ""}`
+          )
+        : [`  - （空）`]),
+      ...(p.backstage_vault
+        ? isFullStory
+          ? [`- **后台底牌原文**:`, "```text", p.backstage_vault, "```"]
+          : [
+              `- **后台底牌摘要（精简版，共 ${p.backstage_vault.length} 字）**: ${p.backstage_vault.slice(0, 240)}${p.backstage_vault.length > 240 ? "…" : ""}`,
+            ]
+        : []),
+      ``
+    );
+  }
+
+  if (record.defaultD0Preview) {
+    const d0 = record.defaultD0Preview;
+    lines.push(
+      `## 四、默认合盘后 @D0 台前编译预览（未代入下一轮玩家输入）`,
+      `> ${d0.adoptionDisclaimer}`,
+      `- **stageMode**: \`${d0.stageMode}\` | **有效推力**: \`${d0.effectivePressure}\` | **入选切口**: ${d0.selectedSparkIds.join("、") || "（无）"} | **抑制原因**: ${d0.suppressionReasons.join("、") || "无"}`,
+      ...(d0.suppressedSparks.length > 0
+        ? [
+            `- **被抑制/候场切口**:`,
+            ...d0.suppressedSparks.map((s) => `  - \`${s.id}\`：${s.reason}`),
+          ]
+        : []),
+      "```xml",
+      d0.d0Text || "（本轮留白，无 @D0 注入）",
+      "```",
+      ``
+    );
+  }
+
+  const branches = options.branchPreviews || [];
+  if (branches.length > 0) {
+    lines.push(`## 五、玩家输入分支 @D0 编译预览（0 次额外模型调用）`);
+    for (let i = 0; i < branches.length; i++) {
+      const b = branches[i];
+      lines.push(
+        `### 分支 ${i + 1}：${isFullStory ? b.playerInput : `${b.playerInput.slice(0, 80)}${b.playerInput.length > 80 ? "…" : ""}`}`,
+        `> ${b.adoptionDisclaimer}`,
+        `- **显式导演指令**: ${b.hasExplicitDirectorNote ? "是" : "否"} | **显式 OOC 推进覆盖**: ${b.detectedStrongOocOverride ? "是" : "否"} | **stageMode**: \`${b.stageMode}\` | **推力**: \`${b.effectivePressure}\``,
+        `- **入选切口**: ${b.selectedSparkIds.join("、") || "（无）"} | **抑制原因**: ${b.suppressionReasons.join("、") || "无"}`,
+        "```xml",
+        b.d0Text || "（本轮留白，无 @D0 注入）",
+        "```",
+        ``
+      );
+    }
+  }
+
+  if (isFullStory) {
+    lines.push(
+      `## 附录 A：完整可见模型输出`,
+      ...(record.rawOutput.thinking
+        ? [`### 思考链 / 编剧思考`, "```text", record.rawOutput.thinking, "```", ``]
+        : []),
+      `### 原始可见返回`,
+      "```text",
+      record.rawOutput.rawText || record.rawOutput.cleanText || "（空）",
+      "```",
+      ``,
+      `## 附录 B：发送给 Brain 的完整 Prompt`,
+      `### System Prompt (${record.prompts.systemChars} 字)`,
+      "```text",
+      record.prompts.systemPrompt,
+      "```",
+      `### User Prompt (${record.prompts.userChars} 字)`,
+      "```text",
+      record.prompts.userPrompt,
+      "```",
+      ``
+    );
+  } else {
+    lines.push(
+      `## 附录：剧情隐私与完整输出说明`,
+      `- 当前为**精简外发版**，已省略完整剧情上下文、完整 System/User Prompt 与长篇原始正文；如需让外部模型深挖具体文学细节，可在工作台主动选择导出**完整剧情版**（两版均已自动脱敏所有 API Key）。`,
+      ...(record.rawOutput.rawText
+        ? [
+            `- **原始输出首段预览（前 400 字）**:`,
+            "```text",
+            record.rawOutput.rawText.slice(0, 400) +
+              (record.rawOutput.rawText.length > 400 ? "\n...[精简版省略后续]..." : ""),
+            "```",
+          ]
+        : []),
+      ``
+    );
+  }
+
+  return redactSecrets(lines.join("\n"), secrets);
+}
