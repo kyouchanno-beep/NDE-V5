@@ -662,12 +662,14 @@ export function isSparkPrerequisiteMet(spark: SparkItem, allSparks: SparkItem[])
     if (s && s.id) byId.set(s.id.toLowerCase(), s);
   }
 
+  const selfId = (spark.id || "").trim().toLowerCase();
   if (Array.isArray(spark.requiresSparkIds) && spark.requiresSparkIds.length > 0) {
     for (const reqId of spark.requiresSparkIds) {
       const cleanReq = String(reqId || "").trim().toLowerCase();
-      if (!cleanReq) continue;
+      if (!cleanReq || cleanReq === selfId) continue;
       const target = byId.get(cleanReq);
-      // If prerequisite spark exists in box, it MUST be consumed before unlocking this spark
+      // If prerequisite spark exists in box (including retained expired/cold/evicted tombstones),
+      // it MUST have status === "consumed" before unlocking this spark.
       if (target && target.status !== "consumed") {
         return false;
       }

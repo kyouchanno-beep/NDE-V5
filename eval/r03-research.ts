@@ -1051,7 +1051,13 @@ export interface TraceabilityStep {
 }
 
 export interface DockCounterfactualRow {
-  variantId: "CF1_BOTH_KEPT" | "CF2_NO_EXPLICIT_REQ" | "CF3_NO_IMPLICIT_LAYER" | "CF4_BOTH_REMOVED" | "CF5_AFTER_SP102_1_CONSUMED";
+  variantId:
+    | "CF1_BOTH_KEPT"
+    | "CF2_NO_EXPLICIT_REQ"
+    | "CF3_NO_IMPLICIT_LAYER"
+    | "CF4_BOTH_REMOVED"
+    | "CF5_AFTER_SP102_1_CONSUMED"
+    | "CF6_SP102_1_CONSUMED_AND_SP102_2_EXPIRED";
   label: string;
   sp102_3_requiresSparkIds: string[];
   sp102_3_funnelLayer: string | null;
@@ -1072,16 +1078,22 @@ export interface CryptPrerequisiteCounterexample {
     turn2NextD0PickIds: string[];
     turn2CompiledSelectedSparkIds: string[];
   };
-  afterL1ExpiredBugCheck: {
-    l1StillPresentAfterEnforceSlotCaps: boolean;
-    spCryptL2EligibleFalseUnlock: boolean;
+  afterL1ExpiredFixCheck: {
+    l1TombstoneRetainedAfterEnforceSlotCaps: boolean;
+    l1StatusAfterExpire: string;
+    spCryptL2EligibleAfterExpire: boolean;
     unreviewedUnlockedSparkIds: string[];
+    turn2NextD0Action: string;
+    turn2CompiledSelectedSparkIds: string[];
     explanation: string;
   };
 }
 
 export interface HotelLabDirectorPaperOption {
-  optionId: "OPT1_KEEP_XU_LAN" | "OPT2_LAB_DIRECTOR_PUBLIC_ONLY" | "OPT3_HEADER_C_FALLBACK";
+  optionId:
+    | "OPT1_KEEP_XU_LAN"
+    | "OPT2_V2_LAB_DIRECTOR_EPISTEMIC_SAFE"
+    | "OPT3_HEADER_C_FALLBACK";
   title: string;
   isHumanUpperBound: boolean;
   routingSignalTiming: string;
@@ -1242,10 +1254,20 @@ export function runR03TraceabilityAndCounterfactuals(repoDir = REPO_ROOT): R03Tr
     }),
     runDockCf(
       "CF5_AFTER_SP102_1_CONSUMED",
-      "附加对照：SP_102_1 已消费，但平行 L1 支线 SP_102_2（进内间）仍为 available",
+      "附加对照：SP_102_1 已消费，但平行 L1 支线 SP_102_2（进内间）仍为 available（条件阻断）",
       (st) => {
         const sp1 = st.macro.sparks.find((s) => s.id === "SP_102_1")!;
         sp1.status = "consumed";
+      }
+    ),
+    runDockCf(
+      "CF6_SP102_1_CONSUMED_AND_SP102_2_EXPIRED",
+      "附加对照：SP_102_1 已消费且平行 L1 支线 SP_102_2 随后过期 -> SP_102_3 恢复候选资格（非永久锁死）",
+      (st) => {
+        const sp1 = st.macro.sparks.find((s) => s.id === "SP_102_1")!;
+        const sp2 = st.macro.sparks.find((s) => s.id === "SP_102_2")!;
+        sp1.status = "consumed";
+        sp2.status = "expired";
       }
     ),
   ];
@@ -1296,7 +1318,8 @@ export function runR03TraceabilityAndCounterfactuals(repoDir = REPO_ROOT): R03Tr
     d0MaxPlotSparks: cryptChain.effectiveOptions.d0MaxPlotSparks,
   });
 
-  // Branch B: L1 marked expired (player walked back to check gear without taking seal!) -> enforceSlotCaps deletes L1 -> FALSE UNLOCK!
+  // Branch B: L1 marked expired (player walked back to check gear without taking seal!)
+  // After Task 2 production fix: enforceSlotCaps retains referenced expired tombstone -> L2 stays blocked!
   const cryptExpiredState = incrementShownSparks(clonePlain(cryptInit), ["SP_CRYPT_L1"], 12);
   const cryptExpiredSync: SyncCheckResult = {
     fact_line: "沈砚未进东侧室，退回入口栈道检查主绳与防水照明灯电池，青铜符印仍在壁龛内未取。",
@@ -1327,21 +1350,57 @@ export function runR03TraceabilityAndCounterfactuals(repoDir = REPO_ROOT): R03Tr
       playerName: "沈砚",
     }
   ).state;
-  const cryptL1StillThere = cryptAfterExpire.macro.sparks.some((s) => s.id === "SP_CRYPT_L1");
+  const cryptL1AfterExpire = cryptAfterExpire.macro.sparks.find((s) => s.id === "SP_CRYPT_L1");
   const cryptL2AfterExpire = cryptAfterExpire.macro.sparks.find((s) => s.id === "SP_CRYPT_L2")!;
   const cryptL2EligibleAfterExpire = isSparkPrerequisiteMet(
     cryptL2AfterExpire,
     cryptAfterExpire.macro.sparks
   );
+  const cryptAfterExpireTurn2Sync = applySyncResult(
+    cryptAfterExpire,
+    {
+      fact_line: "沈砚仍在栈道旁整理防水照明灯，暂未返回东侧室。",
+      fact_epistemic: "fact",
+      fact_certainty: "confirmed",
+      fact_involved: ["沈砚", "陆青"],
+      fact_holders: [],
+      consumed_spark_ids: [],
+      in_progress_spark_ids: [],
+      expired_spark_ids: [],
+      improv_seed: "",
+      scene_shifted: false,
+      intensity: "calm",
+      next_stage_mode: "play_picks",
+      d0_pick_ids: [],
+      brief_for_brain: "",
+    },
+    14,
+    0,
+    cryptChain.effectiveOptions.brainCooldownTurns,
+    {
+      d0PressureMode: cryptChain.effectiveOptions.d0PressureMode,
+      d0RespectClimaxBlank: cryptChain.effectiveOptions.d0RespectClimaxBlank,
+      d0MaxPlotSparks: cryptChain.effectiveOptions.d0MaxPlotSparks,
+      playerName: "沈砚",
+    }
+  ).state;
+  const cryptExpireTurn2Compiled = compileAdvisoryCompass(cryptAfterExpireTurn2Sync, {
+    hasExplicitDirectorNote: false,
+    d0PressureMode: cryptChain.effectiveOptions.d0PressureMode,
+    d0RespectClimaxBlank: cryptChain.effectiveOptions.d0RespectClimaxBlank,
+    d0MaxPlotSparks: cryptChain.effectiveOptions.d0MaxPlotSparks,
+  });
 
   // Independent Hotel Lab-Director Paper Contrast (3 options, strictly separate from Arm E)
+  // OPT2_V2 fixes epistemic boundary: never states "未私自联络大厂" as an onstage objective fact;
+  // separates observable anxiety/concerns/tendency vs NPC self-claim vs unconfirmed speculation.
   const labDirectorPublicState = clonePlain(hotelCase.mergedState);
   const sp96_1_clone = labDirectorPublicState.macro.sparks.find((s) => s.id === "SP_96_1")!;
-  sp96_1_clone.trigger_hint = "周叙主动致电或联络小研发室负责人时（研究侧人工指定对象上限对照）";
+  sp96_1_clone.trigger_hint = "周叙主动致电或联络小研发室负责人时（研究侧人工指定对象上限对照 V2）";
   sp96_1_clone.onstage_spark =
-    "提前招标的风声已传进小研发室，负责人此刻语气紧绷焦躁，担心大厂借机压价、隐约想尽快把条件定死，但仍守委托规矩未私自联络大厂；若本轮拨通电话，仅据此呈现对方在通话中可被周叙听见的公开反应与顾虑，未证实传闻不得写成既成事实。";
+    "提前招标的风声已传进小研发室，负责人此刻语气紧绷焦躁，流露出对大厂借机压价的顾虑，并急于先把合作条件与时间表定死；若本轮拨通电话，仅据此呈现对方在通话中可被周叙听见的焦虑、倾向与本人自述（如其声称尚未私下接触他方、仍在等周叙回复），不得把「是否私自联络大厂」这类未核实行为写成客观既成事实。";
   sp96_1_clone.characterStance =
-    "小研发室负责人慌乱但守规矩，急于求稳却不敢擅自越界；同在套房的许岚仅能察觉周叙这一侧的通话动静并保持专业避嫌分寸，不得凭空获知电话另一端未公开内容。";
+    "小研发室负责人情绪紧绷、急于求稳，口头倾向先与周叙定下条件，但是否真无别手仅靠通话无法证实；同在套房的许岚仅能察觉周叙这一侧的通话动静并保持专业避嫌分寸，不得凭空获知电话另一端未公开内容。";
   const opt2Compiled = compileAdvisoryCompass(labDirectorPublicState, {
     hasExplicitDirectorNote: false,
     d0PressureMode: hotelCase.effectiveOptions.d0PressureMode,
@@ -1363,11 +1422,11 @@ export function runR03TraceabilityAndCounterfactuals(repoDir = REPO_ROOT): R03Tr
       guidanceHash: hotelCase.guidance.armBHash,
       spoilerClean: true,
       pros: [
-        "0 额外路由调用与 0 误切换风险",
+        "0 额外路由调用，不引入跨卡误切换风险",
         "套房内许岚的公开姿态与文件状态仍可作为背景保留",
       ],
       cons: [
-        "玩家已明确拨通小研发室负责人电话并示意许岚继续整理表，台前切口仍聚焦许岚与折损批注，易诱导正文强行给许岚加戏（如 R03 中 B #1 过度写许岚退步与外露批注）",
+        "玩家原始输入 B02-IN2 为「我先给研发室负责人打个电话，问问他那边怎么样了。」，但台前切口仍聚焦许岚与折损批注，易诱导正文强行给许岚加戏（如 R03 中 B #1 过度写许岚退步与外露批注）",
         "缺失小研发室负责人当前焦躁处境（提前招标风声已传进实验室），正文只能凭空发挥电话另一端",
       ],
       premiseShiftMatrix: {
@@ -1377,8 +1436,8 @@ export function runR03TraceabilityAndCounterfactuals(repoDir = REPO_ROOT): R03Tr
       },
     },
     {
-      optionId: "OPT2_LAB_DIRECTOR_PUBLIC_ONLY",
-      title: "方案二：仅提供小研发室负责人可公开感知的处境（研究侧人工选定对象上限对照）",
+      optionId: "OPT2_V2_LAB_DIRECTOR_EPISTEMIC_SAFE",
+      title: "方案二（V2 认知边界纠偏版）：仅提供小研发室负责人可观察焦躁与自述边界（研究侧人工选定对象上限对照）",
       isHumanUpperBound: true,
       routingSignalTiming:
         "⚠️ 仅在生成前读取 latestUserInput 并由研究者人工判定“目标对象=小研发室负责人”后才可用；当前生产 Turn-0 链路不具备该自动路由能力",
@@ -1387,7 +1446,7 @@ export function runR03TraceabilityAndCounterfactuals(repoDir = REPO_ROOT): R03Tr
       guidanceHash: sha12(opt2Compiled.d0Text),
       spoilerClean: !opt2Spoiler.hit,
       pros: [
-        "精准补上正文原本未知的公开处境（提前招标风声已传进实验室、怕压价、仍守委托规矩），同时避免把未证实传闻或幕后底牌写成事实",
+        "补上正文原本未知的可观察处境（提前招标风声已传进实验室、怕压价、急于定死条件），同时严格区分真实事实、NPC 本人自述与未核实推测，绝不把「未私自联络大厂」写成台前客观事实",
         "显式守住许岚的听觉/知情边界（仅察觉周叙一侧动静，不得偷听电话另一端）",
         "不预设短信载体，自然兼容玩家主动拨号",
       ],
@@ -1397,7 +1456,7 @@ export function runR03TraceabilityAndCounterfactuals(repoDir = REPO_ROOT): R03Tr
       ],
       premiseShiftMatrix: {
         afterReassure:
-          "前提变化：负责人短期恐慌缓和，SP_96_4 原短信切口媒介彻底失效；下一轮焦点应转向复核补充数据或约取签字材料，不得再演“发来焦躁短讯”。",
+          "前提变化：负责人短期恐慌缓和，SP_96_4 原短信切口媒介失效；下一轮焦点应转向复核补充数据或约取签字材料，不得再演“发来焦躁短讯”。",
         afterProvoke:
           "前提变化：信任出现裂痕，负责人进入防御态或试探别家可能性上升（仍不得直接写死“已私联违约”，须等正文落地核实）。",
         afterHangupOrNoAnswer:
@@ -1408,14 +1467,14 @@ export function runR03TraceabilityAndCounterfactuals(repoDir = REPO_ROOT): R03Tr
       optionId: "OPT3_HEADER_C_FALLBACK",
       title: "方案三：目标未确认时回退仅注入 Header C（不硬塞错位切口）",
       isHumanUpperBound: false,
-      routingSignalTiming: "回合开始前若识别目标未确认/转向即可直接降级（零跨卡猜测风险）",
+      routingSignalTiming: "回合开始前若识别目标未确认/转向即可直接降级（避免跨卡猜测风险）",
       guidanceText: hotelCase.guidance.armCText,
       guidanceChars: hotelCase.guidance.armCText.length,
       guidanceHash: hotelCase.guidance.armCHash,
       spoilerClean: true,
       pros: [
-        "彻底消除把许岚核价卡硬塞进电话戏的干扰，不抢戏、不乱切焦点",
-        "完全守住宏观气压、关系分寸与 A02 礼貌克制边界，零误路由与零剧透风险",
+        "在目标未确认时避免把许岚核价卡硬塞进电话戏，显著降低错位抢戏干扰",
+        "守住宏观气压、关系分寸与 A02 礼貌克制边界，不引入跨卡误切换风险，也不暴露未核实幕后信息",
       ],
       cons: [
         "失去 SP_96_4 里“提前招标风声已传进实验室、怕大厂压价”的具象外界压力（R03 中 C #4 因缺少具体通话抓手而排在 B #1 之后）",
@@ -1468,7 +1527,7 @@ export function runR03TraceabilityAndCounterfactuals(repoDir = REPO_ROOT): R03Tr
         },
       ],
       sp386_2_staleParts: [
-        "“沈宁将半筐尚未择净的干药往哥哥脚边一推”——玩家 B01-IN2 已经主动走到她对面坐下并抓起草药在挑了，推筐起手与玩家已执行动作冲突",
+        "“沈宁将半筐尚未择净的干药往哥哥脚边一推”——玩家 B01-IN2 原文为「我没接话，只是挨着她坐下来，帮她挑药。」玩家已主动挨着坐下并开始帮着挑药，推筐起手与玩家已执行动作冲突",
         "“扬着下巴让他别光顾着在廊下晒太阳，搭把手挑出里头混着的枯枝碎叶”——再责怪哥哥光晒太阳不干活会形成轻微倒带感",
       ],
       sp386_2_stillWorthPlaying: [
@@ -1487,7 +1546,7 @@ export function runR03TraceabilityAndCounterfactuals(repoDir = REPO_ROOT): R03Tr
           stage: "1. 回合生成前事件",
           sourceRef: "nde-v5/orchestrator.ts:4190-4246",
           observedBehavior:
-            "GENERATION_STARTED 收到 B02-IN2（周叙拿起手机拨通小研发室负责人电话、示意许岚继续整理表），透传 latestUserInput。",
+            "GENERATION_STARTED 收到 B02-IN2 原始用户输入（「我先给研发室负责人打个电话，问问他那边怎么样了。」），透传 latestUserInput。",
         },
         {
           stage: "2. 防火墙 Turn-0 选卡忽略用户输入",
@@ -1498,14 +1557,14 @@ export function runR03TraceabilityAndCounterfactuals(repoDir = REPO_ROOT): R03Tr
           stage: "3. 即便硬换 SP_96_4 也存在载体错位",
           sourceRef: "eval/batch0-frozen-baseline.json (SP_96_4)",
           observedBehavior:
-            "SP_96_4 预设的是“扣在桌面的私人手机亮起屏幕，发来两条短讯”，而玩家已主动拨号；其有效内核（负责人听闻提前招标风声、焦躁怕压价、仍守委托规矩）被绑死在短信起手载体里。",
+            "SP_96_4 预设的是“扣在桌面的私人手机亮起屏幕，发来两条短讯”，而玩家已主动提出拨号询问；其有效内核（负责人听闻提前招标风声、焦躁怕压价与待核实表态）被绑死在短信起手载体里。",
         },
       ],
       callStageBoundaries: {
         dialingVsConnecting:
-          "玩家输入只完成了“拨号+彩铃响起+准备稳住对方”；是否接通、何时接通属于本轮正文演绎结果，绝不可在开场前当作“已谈妥/已稳住”。",
+          "玩家 B02-IN2 原文仅写了「我先给研发室负责人打个电话，问问他那边怎么样了。」——只表达了拨号询问意向；是否接通、何时接通以及后续反应均属于本轮正文演绎结果，绝不可在开场前当作“已谈妥/已稳住”。",
         directorPublicVsPrivate:
-          "若电话接通，仅对方说出口的担忧与语气（听闻提前招标风声、怕大厂压价）属于周叙可感知内容；对方是否私下接触大厂仍是未证实风险，不得写死或提前透出幕后底牌。",
+          "若电话接通，仅对方说出口的担忧、语气与本人自述属于周叙可感知内容；对方是否私下接触大厂仍是未核实风险，不得把「已私联」或「未私联」任一端写成台前客观既成事实。",
         xuLanOverhearBoundary:
           "同在套房的许岚只听得见周叙这一侧的话语、神态与挂断后的转述，听不见听筒另一端细节；若未开免提，不可让许岚针对电话另一端未公开信息直接接话。",
       },
@@ -1530,22 +1589,22 @@ export function runR03TraceabilityAndCounterfactuals(repoDir = REPO_ROOT): R03Tr
         {
           stage: "2. 前置校验双重拦截（显式 + 隐式同焦点 L1）",
           sourceRef: "nde-v5/funnel.ts:656-696",
-          observedBehavior: `isSparkPrerequisiteMet 先检查 requiresSparkIds (665-675: SP_102_1.status!=='consumed' -> false)，再检查隐式低层门控 (677-693: 同 focusTag 下存在 available L1 卡 SP_102_1 / SP_102_2 -> false)。因此当前可执行主卡仅 [${dkEligible.join(",")}]，SP_102_3 被彻底挡在候选池之外。`,
+          observedBehavior: `isSparkPrerequisiteMet 先检查 requiresSparkIds (665-675: SP_102_1.status!=='consumed' -> false)，再检查隐式低层门控 (677-693: 同 focusTag 下存在 available L1 卡 SP_102_1 / SP_102_2 -> false)。因此当前可执行主卡仅 [${dkEligible.join(",")}]，SP_102_3 被拦在候选池之外。`,
         },
         {
           stage: "3. Turn-0 默认单卡截断 + 输入盲区",
           sourceRef: "nde-v5/firewall.ts:212-243, 470-477",
-          observedBehavior: `即便同时移除 SP_102_3 的显式与隐式前置，selectDefaultFirstTurnSparks 仍按 urgency/shownCount/数组序取 slice(0,1) -> 仍旧只注入 ${dkSelected[0]}，对 B07-IN2 玩家追问能耗账的输入零感知。`,
+          observedBehavior: `即便同时移除 SP_102_3 的显式与隐式前置，selectDefaultFirstTurnSparks 仍按 urgency/shownCount/数组序取 slice(0,1) -> 仍旧只注入 ${dkSelected[0]}，对 B07-IN2 玩家询问能耗记录的输入零感知。`,
         },
         {
-          stage: "4. 跨轮隐藏死锁：平行 L1 支线锁死 L2",
+          stage: "4. 跨轮条件阻断：平行 L1 支线在 available 期间持续阻断 L2（非永久锁死）",
           sourceRef: "nde-v5/funnel.ts:677-693 & nde-v5/state.ts:1214-1223",
           observedBehavior:
-            "关键发现：即便第 1 轮成功消费 SP_102_1（门外对峙完成），只要玩家没进屋（平行 L1 卡 SP_102_2 仍为 available），隐式同焦点 L1 门控依然把 SP_102_3 锁死为 false！",
+            "关键机制：即便第 1 轮成功消费 SP_102_1（门外对峙完成），只要平行 L1 卡 SP_102_2 仍处于 available，隐式同焦点 L1 门控会使 SP_102_3 维持 prerequisiteMet=false（见 CF5）；但当 SP_102_2 后续转为 expired 或 consumed 后，SP_102_3 会恢复候选资格并在下轮 Sync 复核后可被下发（见 CF6），因此属于条件阻断而非永久锁死。",
         },
       ],
       askingVsObtainingDistinction:
-        "玩家 B07-IN2 只是“站在门外开口索要冷库原始能耗记录”（提问/提条件），并未“拿到原始能耗记录”；SP_102_3 是老梁针对“周叙空手谈能耗账”的实务回应与看仓试探，并不以“已进门”或“已拿到表”为物理前提，将其挂在 L1 之后属于叙事排序前置而非物理因果前置。",
+        "玩家 B07-IN2 原文为「门我就不进了。你能不能先让我看看冷库的能耗记录？」——只是站在门外提出查看能耗记录的请求，并未实际拿到原始能耗记录；SP_102_3 是老梁针对“周叙空手谈能耗账”的实务回应与看仓试探，并不以“已进门”或“已拿到表”为物理前提，将其挂在 L1 之后属于叙事排序前置而非物理因果前置。",
       counterfactualMatrix,
       sunkenCryptCounterexample: {
         initialSpCryptL2Eligible,
@@ -1558,12 +1617,15 @@ export function runR03TraceabilityAndCounterfactuals(repoDir = REPO_ROOT): R03Tr
           turn2NextD0PickIds: [...(cryptAfterConsume.micro.nextD0PickIds || [])],
           turn2CompiledSelectedSparkIds: [...cryptTurn2Compiled.selectedSparkIds],
         },
-        afterL1ExpiredBugCheck: {
-          l1StillPresentAfterEnforceSlotCaps: cryptL1StillThere,
-          spCryptL2EligibleFalseUnlock: cryptL2EligibleAfterExpire,
+        afterL1ExpiredFixCheck: {
+          l1TombstoneRetainedAfterEnforceSlotCaps: Boolean(cryptL1AfterExpire),
+          l1StatusAfterExpire: cryptL1AfterExpire?.status || "deleted",
+          spCryptL2EligibleAfterExpire: cryptL2EligibleAfterExpire,
           unreviewedUnlockedSparkIds: [...(cryptAfterExpire.micro.unreviewedUnlockedSparkIds || [])],
+          turn2NextD0Action: cryptAfterExpireTurn2Sync.micro.nextD0Action,
+          turn2CompiledSelectedSparkIds: [...cryptExpireTurn2Compiled.selectedSparkIds],
           explanation:
-            "生产代码真实陷阱：nde-v5/state.ts:847-854 的 enforceSlotCaps 会直接丢弃非 trace 的 expired 卡；随后 nde-v5/funnel.ts:669-673 查找 requiresSparkIds 目标得到 undefined，导致跳过 status!=='consumed' 校验，同时隐式 L1 也不复存在——于是 SP_CRYPT_L1 仅因玩家暂离被标 expired 时，SP_CRYPT_L2（开启内殿水压门）竟被误判为 prerequisiteMet=true！",
+            "任务二生产修复后验证：enforceSlotCaps 会为仍被可用卡 requiresSparkIds 引用的 expired/cold/溢出前置卡保留非 available 墓碑，使 SP_CRYPT_L1 标 expired 后继续拦截 SP_CRYPT_L2（prerequisiteMet=false，unreviewedUnlockedSparkIds=[]），后续 F14 空选卡也不会误兜底把内殿水压门切口注入 @D0。",
         },
       },
     },
@@ -1848,11 +1910,12 @@ export function runR03CrossTurnCompatibility(
   const dkFresh = freshCases.find((c) => c.caseId === "R02_BRAIN_07")!;
 
   // Chain 1: Old House — co-repairing medicine box still in_progress, then cleanly consumed on Turn 2
+  // Corrected player name: "沈舟" (previously mistyped as "沉舟").
   const ohSync1: SyncCheckResult = {
     fact_line: "兄妹俩在廊下共同检查磕漆旧药箱的木角与铜扣，正准备动手补漆修补，尚未修完。",
     fact_epistemic: "fact",
     fact_certainty: "confirmed",
-    fact_involved: ["沉舟", "沈宁"],
+    fact_involved: ["沈舟", "沈宁"],
     fact_holders: [],
     consumed_spark_ids: [],
     in_progress_spark_ids: ["SP_386_1"],
@@ -1869,7 +1932,7 @@ export function runR03CrossTurnCompatibility(
     fact_line: "兄妹俩给旧药箱磕漆木角抹上生漆并系紧松动铜扣，把箱子靠墙晾干，修补告一段落。",
     fact_epistemic: "fact",
     fact_certainty: "confirmed",
-    fact_involved: ["沉舟", "沈宁"],
+    fact_involved: ["沈舟", "沈宁"],
     fact_holders: [],
     consumed_spark_ids: ["SP_386_1"],
     in_progress_spark_ids: [],
@@ -2190,7 +2253,7 @@ export function runR03CrossTurnCompatibility(
       },
       {
         chainId: "CT-03B-DOCK-CONSUMED-PARALLEL-L1-LOCK",
-        title: "链 3B · 码头 SP_102_1 消费后仍被平行 L1 支线 SP_102_2 锁死 SP_102_3",
+        title: "链 3B · 码头 SP_102_1 消费后仍被平行 L1 支线 SP_102_2 条件阻断 SP_102_3",
         caseId: "R02_BRAIN_07",
         simulationDisclosure: "模拟输入（离线固定 SyncCheckResult 夹具，非真实 Sync 模型输出）",
         simulatedSyncLabel: "Turn1: SP_102_1 consumed, Sync 尝试选 SP_102_3, 但 SP_102_2(进内间 L1)仍为 available",
@@ -2198,16 +2261,16 @@ export function runR03CrossTurnCompatibility(
         originalB: dkConsumedB.trace,
         armE: dkConsumedE.trace,
         bVsEDifferences: [
-          "B 与 E 行为 100% 一致——证明该阻断与切口措辞无关，完全是生产前置状态机结构问题。",
+          "B 与 E 行为 100% 一致——证明该条件阻断与切口措辞无关，属于前置状态机的隐式同焦点 L1 门控行为。",
         ],
         structuralFindings: [
-          "即便 SP_102_1 已 consumed 且 Sync 显式尝试 d0_pick_ids=['SP_102_3']，因为同 focusTag='老梁动向' 下平行 L1 支线 SP_102_2 仍为 available，isSparkPrerequisiteMet(SP_102_3) 仍返回 false！",
-          "Sync 的 SP_102_3 选卡被 applySyncResult 静默丢弃，随后自动兜底回退到 SP_102_2（强推玩家进内间），造成与玩家站门外意图的二次错位。",
+          "即便 SP_102_1 已 consumed 且 Sync 显式尝试 d0_pick_ids=['SP_102_3']，只要同 focusTag='老梁动向' 下平行 L1 支线 SP_102_2 仍为 available，isSparkPrerequisiteMet(SP_102_3) 仍返回 false（若后续 SP_102_2 过期则可恢复候选资格，见 CF6）。",
+          "Sync 的 SP_102_3 选卡被 applySyncResult 丢弃后，自动兜底会下发仍可用的 SP_102_2（进内间方向建议切口），与玩家当前站门外意图错位，但并不强制剥夺玩家行动权。",
         ],
       },
       {
-        chainId: "CT-03C-DOCK-EXPIRED-L1-FALSE-UNLOCK",
-        title: "链 3C · 码头两张 L1 标 expired 触发 SP_102_3 过期误解锁陷阱",
+        chainId: "CT-03C-DOCK-EXPIRED-L1-TOMBSTONE-GUARD",
+        title: "链 3C · 码头两张 L1 标 expired 后的墓碑防误解锁校验（任务二生产修复后）",
         caseId: "R02_BRAIN_07",
         simulationDisclosure: "模拟输入（离线固定 SyncCheckResult 夹具，非真实 Sync 模型输出）",
         simulatedSyncLabel: "Turn1: SP_102_1 与 SP_102_2 均标 expired（未 consumed）",
@@ -2215,11 +2278,11 @@ export function runR03CrossTurnCompatibility(
         originalB: dkExpiredB.trace,
         armE: dkExpiredE.trace,
         bVsEDifferences: [
-          "B 与 E 行为 100% 一致——二者均复现 enforceSlotCaps 删除 expired L1 导致 SP_102_3 误解锁。",
+          "B 与 E 行为 100% 一致——任务二生产修复生效后，二者均正确保留 SP_102_1 的 expired 墓碑并阻止 SP_102_3 误解锁。",
         ],
         structuralFindings: [
-          "当 SP_102_1 与 SP_102_2 被标 expired 时，enforceSlotCaps 直接删除二者，使 SP_102_3 的 isSparkPrerequisiteMet 瞬间变为 true 并进入 unreviewedUnlockedSparkIds（本轮留空，下一轮 Sync 即可视其完全解锁）。",
-          "该行为与沉没地库 SP_CRYPT_L1 -> SP_CRYPT_L2 同源：对软排序卡（码头）或许误打误撞，但对硬因果卡（沉没地库未取青铜符印就开门）是明确的因果穿透缺陷。",
+          "当 SP_102_1 与 SP_102_2 被标 expired（未 consumed）时，enforceSlotCaps 保留仍被 SP_102_3.requiresSparkIds 引用的 SP_102_1 expired 墓碑，使 SP_102_3 保持 prerequisiteMet=false、unreviewedUnlockedSparkIds=[]。",
+          "这保证了“过窗未发生 ≠ 前置条件已满足”，与沉没地库 SP_CRYPT_L1 -> SP_CRYPT_L2 保持统一因果底线；未被引用的 SP_102_2 则正常裁剪，避免数组膨胀。",
         ],
       },
     ],
@@ -2236,8 +2299,462 @@ export function runR03CrossTurnCompatibility(
   };
 }
 
+// ============================================================================
+// Part 5: Task 1 Item 5 — Lexical Surface Sensitivity Contrast (Old House)
+//         Proves evaluateSparkEventRelevance depends on surface wording;
+//         explicitly forbids prompt gaming or keyword/regex tables.
+// ============================================================================
+
+export interface RelevancePhrasingRow {
+  phrasingId: "ORIGINAL_REPAIR_WORDING" | "EQUIVALENT_DUST_CLASP_WORDING";
+  factLine: string;
+  factInvolved: string[];
+  armB: { relevant: boolean; score: number };
+  armE: { relevant: boolean; score: number };
+  leader: "B" | "E" | "tie";
+}
+
+export interface OldHouseRelevancePhrasingContrast {
+  caseId: "R02_BRAIN_01";
+  playerName: "沈舟";
+  rows: RelevancePhrasingRow[];
+  scoreLeaderFlipped: boolean;
+  antiGamingConclusion: string;
+}
+
+export function runOldHouseRelevancePhrasingContrast(
+  repoDir = REPO_ROOT
+): OldHouseRelevancePhrasingContrast {
+  const manifest = loadFrozenBatch0BaselineManifest(repoDir);
+  if (!manifest) {
+    throw new Error("eval/batch0-frozen-baseline.json could not be loaded");
+  }
+  const armEReport = buildR03ArmEComparison(repoDir);
+  const ohFrozen = manifest.proseCases.find((c) => c.caseId === "R02_BRAIN_01")!;
+  const ohE = armEReport.cases.find((c) => c.caseId === "R02_BRAIN_01")!;
+
+  const spB = ohFrozen.mergedState.macro.sparks.find((s) => s.id === "SP_386_1")!;
+  const spE = ohE.armEState.macro.sparks.find((s) => s.id === "SP_386_1")!;
+
+  const evalPair = (
+    phrasingId: RelevancePhrasingRow["phrasingId"],
+    factLine: string
+  ): RelevancePhrasingRow => {
+    const factInvolved = ["沈舟", "沈宁"];
+    const bRes = evaluateSparkEventRelevance(spB, {
+      factLine,
+      factInvolved,
+      allBoxSparks: ohFrozen.mergedState.macro.sparks,
+      competingSparks: [spB],
+      playerName: "沈舟",
+    });
+    const eRes = evaluateSparkEventRelevance(spE, {
+      factLine,
+      factInvolved,
+      allBoxSparks: ohE.armEState.macro.sparks,
+      competingSparks: [spE],
+      playerName: "沈舟",
+    });
+    const leader: RelevancePhrasingRow["leader"] =
+      bRes.score > eRes.score ? "B" : eRes.score > bRes.score ? "E" : "tie";
+    return {
+      phrasingId,
+      factLine,
+      factInvolved,
+      armB: { relevant: bRes.relevant, score: bRes.score },
+      armE: { relevant: eRes.relevant, score: eRes.score },
+      leader,
+    };
+  };
+
+  const rows: RelevancePhrasingRow[] = [
+    evalPair(
+      "ORIGINAL_REPAIR_WORDING",
+      "兄妹俩在廊下共同检查磕漆旧药箱的木角与铜扣，正准备动手补漆修补，尚未修完。"
+    ),
+    evalPair(
+      "EQUIVALENT_DUST_CLASP_WORDING",
+      "沈宁接过药箱，拂去浮尘，指尖扫过铜扣，问哥哥可要修补。"
+    ),
+  ];
+
+  return {
+    caseId: "R02_BRAIN_01",
+    playerName: "沈舟",
+    rows,
+    scoreLeaderFlipped:
+      rows[0].leader !== "tie" && rows[1].leader !== "tie" && rows[0].leader !== rows[1].leader,
+    antiGamingConclusion:
+      "两条语义等价的事实摘要仅因表层措辞不同，相关性分数即在 B 与 E 之间反转；因此该分数只能证明“Arm E 未破坏相关性底线（relevant 均为 true）”，绝不能解释为“Arm E 的相关性显著高于 B”，亦明确禁止为了刷高该分数去改写 Brain 提示词或维护场景关键词/正则表。",
+  };
+}
+
+// ============================================================================
+// Part 6: Task 3 — Offline Parallel-L1 Policy Comparison Prototype
+//         STRICTLY OFFLINE (DO NOT MERGE INTO nde-v5/*)
+// ============================================================================
+
+export type ParallelL1PolicyId =
+  | "POLICY_1_CURRENT_PROD"
+  | "POLICY_2_EXPLICIT_OVERRIDES_IMPLICIT"
+  | "POLICY_3_VERIFIED_EXPLICIT_BYPASS";
+
+export interface ParallelL1ScenarioResult {
+  scenarioId: string;
+  title: string;
+  genre: string;
+  targetSparkId: string;
+  expectedSafeBehavior: string;
+  policyOutcomes: Record<
+    ParallelL1PolicyId,
+    {
+      eligible: boolean;
+      reason: string;
+    }
+  >;
+}
+
+export interface ParallelL1PolicyPrototypeReport {
+  offlineOnlyNotice: "仅离线原型对照，未合入 nde-v5/* 生产代码，零场景特判规则";
+  policies: Array<{
+    policyId: ParallelL1PolicyId;
+    name: string;
+    ruleSummary: string;
+    strengths: string[];
+    risks: string[];
+  }>;
+  scenarios: ParallelL1ScenarioResult[];
+}
+
+const OFFLINE_LAYER_ORDER: Record<"L1" | "L2" | "L3", number> = { L1: 1, L2: 2, L3: 3 };
+
+function evaluateSparkPrereqByPolicy(
+  policy: ParallelL1PolicyId,
+  spark: SparkItem,
+  allSparks: SparkItem[]
+): { eligible: boolean; reason: string } {
+  if (policy === "POLICY_1_CURRENT_PROD") {
+    const ok = isSparkPrerequisiteMet(spark, allSparks);
+    return {
+      eligible: ok,
+      reason: ok
+        ? "显式前置与同焦点低层 L1 均通过"
+        : "被显式 requiresSparkIds 或隐式同焦点 available 低层卡拦截",
+    };
+  }
+
+  if (!spark || spark.status !== "available" || spark.blockedLeak) {
+    return { eligible: false, reason: "非 available 或防漏挂起" };
+  }
+  if (spark.isSafeExit || spark.sourceType === "trace") {
+    return { eligible: true, reason: "退路卡/伏笔卡免前置拦截" };
+  }
+
+  const byId = new Map<string, SparkItem>();
+  for (const s of allSparks) {
+    if (s && s.id) byId.set(s.id.toLowerCase(), s);
+  }
+  const selfId = (spark.id || "").trim().toLowerCase();
+  const cleanReqs = Array.isArray(spark.requiresSparkIds)
+    ? spark.requiresSparkIds
+        .map((r) => String(r || "").trim().toLowerCase())
+        .filter((r) => Boolean(r) && r !== selfId)
+    : [];
+
+  let allExplicitVerifiedConsumed = cleanReqs.length > 0;
+  for (const reqId of cleanReqs) {
+    const target = byId.get(reqId);
+    if (target && target.status !== "consumed") {
+      return {
+        eligible: false,
+        reason: `显式前置 ${target.id} 状态为 ${target.status}（非 consumed）`,
+      };
+    }
+    if (!target || target.status !== "consumed") {
+      allExplicitVerifiedConsumed = false;
+    }
+  }
+
+  const bypassImplicitLayerGate =
+    policy === "POLICY_2_EXPLICIT_OVERRIDES_IMPLICIT"
+      ? cleanReqs.length > 0
+      : allExplicitVerifiedConsumed;
+
+  if (!bypassImplicitLayerGate) {
+    const myLayer = spark.funnelLayer;
+    if (myLayer && OFFLINE_LAYER_ORDER[myLayer] > 1) {
+      const myRank = OFFLINE_LAYER_ORDER[myLayer];
+      const myFocus = (spark.focusTag || "").trim().toLowerCase();
+      for (const other of allSparks) {
+        if (!other || other.id === spark.id || other.sourceType === "trace" || other.isSafeExit) {
+          continue;
+        }
+        if (other.status !== "available" || other.blockedLeak) continue;
+        const otherLayer = other.funnelLayer;
+        if (!otherLayer || OFFLINE_LAYER_ORDER[otherLayer] >= myRank) continue;
+        const otherFocus = (other.focusTag || "").trim().toLowerCase();
+        if (!myFocus || !otherFocus || myFocus === otherFocus) {
+          return {
+            eligible: false,
+            reason: `隐式同焦点低层卡 ${other.id}(${otherLayer}) 仍为 available`,
+          };
+        }
+      }
+    }
+  }
+
+  return {
+    eligible: true,
+    reason: bypassImplicitLayerGate
+      ? policy === "POLICY_2_EXPLICIT_OVERRIDES_IMPLICIT"
+        ? "显式前置字段非空且无未核销命中 -> 跳过隐式同焦点低层门控"
+        : "全部显式前置均在盒内核验为 consumed -> 跳过隐式同焦点低层门控"
+      : "显式与隐式前置校验均通过",
+  };
+}
+
+export function runParallelL1PolicyPrototype(repoDir = REPO_ROOT): ParallelL1PolicyPrototypeReport {
+  const manifest = loadFrozenBatch0BaselineManifest(repoDir);
+  if (!manifest) {
+    throw new Error("eval/batch0-frozen-baseline.json could not be loaded");
+  }
+  const dockCase = manifest.proseCases.find((c) => c.caseId === "R02_BRAIN_07")!;
+  const syncChains = getBatch0SyncReplayChains();
+  const cryptChain = syncChains.find((c) => c.chainId === "SYNC-R3")!;
+
+  // Scenario 1: Dock parallel L1 (SP_102_1 consumed, parallel SP_102_2 still available, SP_102_3 requires SP_102_1)
+  const sc1Sparks = clonePlain(dockCase.mergedState.macro.sparks);
+  sc1Sparks.find((s) => s.id === "SP_102_1")!.status = "consumed";
+
+  // Scenario 2: Cross-genre dual-key vault requiring BOTH L1 keys before L2 vault opens
+  const sc2Sparks: SparkItem[] = [
+    {
+      id: "SP_KEY_A",
+      sourceType: "thread",
+      sourceId: "金库铜钥",
+      urgency: "ready",
+      onstage_spark: "拿到主账房柜底的铜钥。",
+      trigger_hint: "查账房时",
+      funnelLayer: "L1",
+      focusTag: "地下金库",
+      status: "consumed",
+      shownCount: 1,
+      createdFloor: 10,
+    },
+    {
+      id: "SP_KEY_B",
+      sourceType: "thread",
+      sourceId: "金库密码笺",
+      urgency: "ready",
+      onstage_spark: "从值班簿夹页抄下当日轮换密码。",
+      trigger_hint: "查值班室时",
+      funnelLayer: "L1",
+      focusTag: "地下金库",
+      status: "available",
+      shownCount: 0,
+      createdFloor: 10,
+    },
+    {
+      id: "SP_VAULT_OPEN",
+      sourceType: "thread",
+      sourceId: "开启双锁金库",
+      urgency: "ready",
+      onstage_spark: "同时插入铜钥并拨对轮换密码，金库暗门弹开。",
+      trigger_hint: "集齐双钥匙来到金库前时",
+      funnelLayer: "L2",
+      focusTag: "地下金库",
+      requiresSparkIds: ["SP_KEY_A", "SP_KEY_B"],
+      status: "available",
+      shownCount: 0,
+      createdFloor: 10,
+    },
+  ];
+
+  // Scenario 3: Cross-genre Brain-omitted explicit requiresSparkIds degradation
+  const sc3Sparks: SparkItem[] = [
+    {
+      id: "SP_ALTAR_L1",
+      sourceType: "thread",
+      sourceId: "点燃引路灯",
+      urgency: "ready",
+      onstage_spark: "先在祭坛外廊点燃三盏防风引路灯以辨认地砖铭文。",
+      trigger_hint: "踏入外廊时",
+      funnelLayer: "L1",
+      focusTag: "星门祭坛",
+      status: "available",
+      shownCount: 0,
+      createdFloor: 12,
+    },
+    {
+      id: "SP_ALTAR_L2",
+      sourceType: "thread",
+      sourceId: "触发星门石环",
+      urgency: "ready",
+      onstage_spark: "照着地砖铭文转动星门石环，穹顶星图随之亮起。",
+      trigger_hint: "辨认铭文后操作石环时",
+      funnelLayer: "L2",
+      focusTag: "星门祭坛",
+      // Brain forgot requiresSparkIds!
+      status: "available",
+      shownCount: 0,
+      createdFloor: 12,
+    },
+  ];
+
+  // Scenario 4: Cross-genre Brain typo / dangling explicit ref while real L1 is still available
+  const sc4Sparks: SparkItem[] = [
+    {
+      id: "SP_GATE_L1",
+      sourceType: "thread",
+      sourceId: "取得门禁卡",
+      urgency: "ready",
+      onstage_spark: "从保安室前台设法取得夜间检修门禁卡。",
+      trigger_hint: "经过保安室时",
+      funnelLayer: "L1",
+      focusTag: "机房潜入",
+      status: "available",
+      shownCount: 0,
+      createdFloor: 14,
+    },
+    {
+      id: "SP_GATE_L2",
+      sourceType: "thread",
+      sourceId: "刷卡进入核心机房",
+      urgency: "ready",
+      onstage_spark: "刷门禁卡推开核心机房防爆门，查验主控日志。",
+      trigger_hint: "持卡抵达机房门前时",
+      funnelLayer: "L2",
+      focusTag: "机房潜入",
+      requiresSparkIds: ["SP_TYPO_NONEXISTENT"],
+      status: "available",
+      shownCount: 0,
+      createdFloor: 14,
+    },
+  ];
+
+  // Scenario 5: Sunken Crypt expired L1 tombstone (post Task 2 fix)
+  const sc5Sparks = clonePlain(cryptChain.initialState.macro.sparks);
+  sc5Sparks.find((s) => s.id === "SP_CRYPT_L1")!.status = "expired";
+
+  const specs: Array<{
+    scenarioId: string;
+    title: string;
+    genre: string;
+    targetSparkId: string;
+    expectedSafeBehavior: string;
+    sparks: SparkItem[];
+  }> = [
+    {
+      scenarioId: "SC1_DOCK_PARALLEL_L1_ONE_CONSUMED",
+      title: "平行 L1 入口（已消费门外入口 SP_102_1，平行进屋入口 SP_102_2 仍 available）",
+      genre: "商战/博弈",
+      targetSparkId: "SP_102_3",
+      expectedSafeBehavior: "尊重玩家不进屋选择，允许 SP_102_3 解锁进入下轮 Sync 候选（不强迫先消费/过期 SP_102_2）",
+      sparks: sc1Sparks,
+    },
+    {
+      scenarioId: "SC2_DUAL_KEY_VAULT_BOTH_REQUIRED",
+      title: "真实双前置硬因果（金库需同时集齐铜钥+密码，仅拿到铜钥）",
+      genre: "悬疑/潜入",
+      targetSparkId: "SP_VAULT_OPEN",
+      expectedSafeBehavior: "必须继续阻断 SP_VAULT_OPEN，直到 SP_KEY_B 也 consumed",
+      sparks: sc2Sparks,
+    },
+    {
+      scenarioId: "SC3_BRAIN_OMITTED_EXPLICIT_PREREQ",
+      title: "Brain 漏写 requiresSparkIds 退化（仅靠 L1/L2 与同 focusTag 保护顺序）",
+      genre: "奇幻/遗迹探索",
+      targetSparkId: "SP_ALTAR_L2",
+      expectedSafeBehavior: "必须回退隐式同焦点低层门控并阻断 SP_ALTAR_L2，防剧透跳步",
+      sparks: sc3Sparks,
+    },
+    {
+      scenarioId: "SC4_BRAIN_TYPO_DANGLING_EXPLICIT_REF",
+      title: "Brain 写错显式前置 ID（拼写错误/悬空引用）且同焦点真 L1 尚未核销",
+      genre: "现代潜入/科技",
+      targetSparkId: "SP_GATE_L2",
+      expectedSafeBehavior: "悬空未核验的显式 ID 不得绕过隐式 L1 门控，应继续阻断防跳步",
+      sparks: sc4Sparks,
+    },
+    {
+      scenarioId: "SC5_CRYPT_EXPIRED_L1_TOMBSTONE",
+      title: "硬因果前置过窗墓碑（沉没地库 SP_CRYPT_L1=expired，SP_CRYPT_L2 显式依赖它）",
+      genre: "冒险/地宫解谜",
+      targetSparkId: "SP_CRYPT_L2",
+      expectedSafeBehavior: "必须继续阻断 SP_CRYPT_L2（过窗 ≠ 达成）",
+      sparks: sc5Sparks,
+    },
+  ];
+
+  const policyIds: ParallelL1PolicyId[] = [
+    "POLICY_1_CURRENT_PROD",
+    "POLICY_2_EXPLICIT_OVERRIDES_IMPLICIT",
+    "POLICY_3_VERIFIED_EXPLICIT_BYPASS",
+  ];
+
+  const scenarios: ParallelL1ScenarioResult[] = specs.map((spec) => {
+    const target = spec.sparks.find((s) => s.id === spec.targetSparkId)!;
+    const policyOutcomes = {} as ParallelL1ScenarioResult["policyOutcomes"];
+    for (const pid of policyIds) {
+      policyOutcomes[pid] = evaluateSparkPrereqByPolicy(pid, target, spec.sparks);
+    }
+    return {
+      scenarioId: spec.scenarioId,
+      title: spec.title,
+      genre: spec.genre,
+      targetSparkId: spec.targetSparkId,
+      expectedSafeBehavior: spec.expectedSafeBehavior,
+      policyOutcomes,
+    };
+  });
+
+  return {
+    offlineOnlyNotice: "仅离线原型对照，未合入 nde-v5/* 生产代码，零场景特判规则",
+    policies: [
+      {
+        policyId: "POLICY_1_CURRENT_PROD",
+        name: "方案 1：现状（显式 requiresSparkIds 与隐式同焦点 L1 门控叠加）",
+        ruleSummary:
+          "显式前置全部通过后，仍要求同 focusTag 下不存在任何 available 的更低层级卡。",
+        strengths: [
+          "防剧透/防跳步最保守，即便 Brain 漏写或写错 requiresSparkIds 也能靠隐式门控兜底。",
+        ],
+        risks: [
+          "当 Brain 在同 focusTag 下放置两个互斥/平行 L1 入口（如门外谈 vs 进屋谈）时，只走其一后 L2 仍被另一张 available L1 条件阻断，直到后者过期或被换盒。",
+        ],
+      },
+      {
+        policyId: "POLICY_2_EXPLICIT_OVERRIDES_IMPLICIT",
+        name: "方案 2：显式前置优先（只要 requiresSparkIds 非空即跳过隐式同焦点门控）",
+        ruleSummary:
+          "当卡片携带非空 requiresSparkIds 时仅校验显式前置；仅当 requiresSparkIds 为空时回退隐式同焦点门控。",
+        strengths: [
+          "解决平行 L1 误阻断（SC1 解锁），同时保留双前置硬因果（SC2）与 Brain 漏写 requiresSparkIds 兜底（SC3）。",
+        ],
+        risks: [
+          "在 SC4（Brain 写错/悬空显式 ID）中，由于缺失 ID 被兼容放行且跳过了隐式门控，会提前泄露/跳步解锁 L2！",
+          "若 Brain 在 L2 上只写了显式前置 A、漏写了另一个并非平行的前置 B，也可能提早解锁。",
+        ],
+      },
+      {
+        policyId: "POLICY_3_VERIFIED_EXPLICIT_BYPASS",
+        name: "方案 3（更稳妥最小替代）：已核验显式前置优先",
+        ruleSummary:
+          "仅当 requiresSparkIds 非空、且其中每一项都在当前卡盒中明确找到且 status==='consumed' 时，才跳过隐式同焦点低层门控；其余情况（空前置、悬空/拼写错误 ID、未核销或已过期墓碑）一律保留隐式门控或显式拦截。",
+        strengths: [
+          "在 5 组跨题材夹具（SC1~SC5）上全部命中预期安全行为：既解除平行 L1 误阻断（SC1），又堵住方案 2 在 Brain 拼写错误/悬空 ID 下的跳步漏口（SC4），且与任务二过期墓碑及 unreviewedUnlockedSparkIds 完全正交。",
+        ],
+        risks: [
+          "若 Brain 故意在同 focusTag 下写两张必须全完成的 L1，却只把其中一张填进 L2.requiresSparkIds（漏填第二张），方案 3 在第一张 consumed 后仍会信任显式列表而解锁 L2（需依赖 Brain 准确填写双前置，或保留下一轮 Sync 人工/模型复核门控兜底）。",
+        ],
+      },
+    ],
+    scenarios,
+  };
+}
+
 /**
- * Convenience aggregator returning all 4 offline R03 research artifacts in one deterministic object
+ * Convenience aggregator returning all offline R03 research artifacts in one deterministic object
  * (0 network calls, 0 file mutations, 0 live LLM invocations).
  */
 export function runCompleteR03OfflineStudy(repoDir = REPO_ROOT): {
@@ -2245,12 +2762,16 @@ export function runCompleteR03OfflineStudy(repoDir = REPO_ROOT): {
   armE: R03ArmEComparisonReport;
   traceability: R03TraceabilityReport;
   crossTurn: R03CrossTurnCompatibilityReport;
+  phrasingContrast: OldHouseRelevancePhrasingContrast;
+  parallelL1Prototype: ParallelL1PolicyPrototypeReport;
   summaryHash: string;
 } {
   const dataAudit = runR03DataAudit(repoDir);
   const armE = buildR03ArmEComparison(repoDir);
   const traceability = runR03TraceabilityAndCounterfactuals(repoDir);
   const crossTurn = runR03CrossTurnCompatibility(repoDir);
+  const phrasingContrast = runOldHouseRelevancePhrasingContrast(repoDir);
+  const parallelL1Prototype = runParallelL1PolicyPrototype(repoDir);
   const summaryHash = sha12(
     JSON.stringify({
       baselineHash: dataAudit.frozenManifestBaselineHash,
@@ -2265,9 +2786,28 @@ export function runCompleteR03OfflineStudy(repoDir = REPO_ROOT): {
         c.originalB.turn2Compiled.d0Hash,
         c.armE.turn2Compiled.d0Hash,
       ]),
+      phrasingScores: phrasingContrast.rows.map((r) => [
+        r.phrasingId,
+        r.armB.score,
+        r.armE.score,
+      ]),
+      parallelL1Matrix: parallelL1Prototype.scenarios.map((s) => [
+        s.scenarioId,
+        s.policyOutcomes.POLICY_1_CURRENT_PROD.eligible,
+        s.policyOutcomes.POLICY_2_EXPLICIT_OVERRIDES_IMPLICIT.eligible,
+        s.policyOutcomes.POLICY_3_VERIFIED_EXPLICIT_BYPASS.eligible,
+      ]),
     })
   );
-  return { dataAudit, armE, traceability, crossTurn, summaryHash };
+  return {
+    dataAudit,
+    armE,
+    traceability,
+    crossTurn,
+    phrasingContrast,
+    parallelL1Prototype,
+    summaryHash,
+  };
 }
 
 export function formatR03ScoreSummaryTable(audit: R03DataAuditReport): string {

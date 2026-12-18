@@ -3,6 +3,8 @@ import test from "node:test";
 import {
   buildR03ArmEComparison,
   runCompleteR03OfflineStudy,
+  runOldHouseRelevancePhrasingContrast,
+  runParallelL1PolicyPrototype,
   runR03CrossTurnCompatibility,
   runR03DataAudit,
   runR03TraceabilityAndCounterfactuals,
@@ -141,10 +143,13 @@ test("R03 Main Task 2: traceability chains, 4-way Dock prerequisite counterfactu
   assert.equal(byVar.get("CF4_BOTH_REMOVED")!.sp102_3_selectedAtTurn0, false);
   assert.deepEqual(byVar.get("CF4_BOTH_REMOVED")!.turn0SelectedSparkIds, ["SP_102_1"]);
 
-  // Bonus CF5: even after SP_102_1 is consumed, parallel L1 sibling SP_102_2 keeps SP_102_3 locked!
+  // Bonus CF5: even after SP_102_1 is consumed, parallel L1 sibling SP_102_2 keeps SP_102_3 conditionally blocked
   assert.equal(byVar.get("CF5_AFTER_SP102_1_CONSUMED")!.sp102_3_prerequisiteMet, false);
 
-  // Sunken Crypt true physical prerequisite counterexample
+  // Bonus CF6: once SP_102_2 later expires, SP_102_3 DOES recover eligibility (conditional blocking, NOT permanent deadlock)
+  assert.equal(byVar.get("CF6_SP102_1_CONSUMED_AND_SP102_2_EXPIRED")!.sp102_3_prerequisiteMet, true);
+
+  // Sunken Crypt true physical prerequisite counterexample (post Task 2 production fix)
   const crypt = tr.dock.sunkenCryptCounterexample;
   assert.equal(crypt.initialSpCryptL2Eligible, false);
   assert.equal(crypt.afterL1Consumed.spCryptL2Eligible, true);
@@ -154,18 +159,28 @@ test("R03 Main Task 2: traceability chains, 4-way Dock prerequisite counterfactu
     false,
     "Newly unlocked L2 must NOT be blindly injected before Sync reviews it"
   );
-  // Real production pitfall reproduced: marking L1 expired deletes it in enforceSlotCaps -> falsely unlocks L2!
-  assert.equal(crypt.afterL1ExpiredBugCheck.l1StillPresentAfterEnforceSlotCaps, false);
-  assert.equal(crypt.afterL1ExpiredBugCheck.spCryptL2EligibleFalseUnlock, true);
+  // Task 2 fix verified: marking L1 expired retains tombstone -> L2 stays blocked across F12 & F14!
+  assert.equal(crypt.afterL1ExpiredFixCheck.l1TombstoneRetainedAfterEnforceSlotCaps, true);
+  assert.equal(crypt.afterL1ExpiredFixCheck.l1StatusAfterExpire, "expired");
+  assert.equal(crypt.afterL1ExpiredFixCheck.spCryptL2EligibleAfterExpire, false);
+  assert.deepEqual(crypt.afterL1ExpiredFixCheck.unreviewedUnlockedSparkIds, []);
+  assert.equal(crypt.afterL1ExpiredFixCheck.turn2NextD0Action, "keep_blank");
+  assert.deepEqual(crypt.afterL1ExpiredFixCheck.turn2CompiledSelectedSparkIds, []);
 
-  // Independent Hotel Lab-Director paper contrast
+  // Independent Hotel Lab-Director paper contrast (OPT2_V2 epistemic safety)
   assert.equal(tr.hotel.labDirectorPaperContrast.independentOfArmE, true);
   assert.equal(tr.hotel.labDirectorPaperContrast.options.length, 3);
   const opt2 = tr.hotel.labDirectorPaperContrast.options.find(
-    (o) => o.optionId === "OPT2_LAB_DIRECTOR_PUBLIC_ONLY"
+    (o) => o.optionId === "OPT2_V2_LAB_DIRECTOR_EPISTEMIC_SAFE"
   )!;
   assert.equal(opt2.isHumanUpperBound, true);
   assert.equal(opt2.spoilerClean, true);
+  assert.ok(
+    !opt2.guidanceText.includes("仍守委托规矩未私自联络大厂"),
+    "OPT2_V2 must NEVER state unverified '未私自联络大厂' as an onstage objective fact"
+  );
+  assert.ok(opt2.guidanceText.includes("本人自述"));
+  assert.ok(opt2.guidanceText.includes("许岚仅能察觉周叙这一侧"));
 });
 
 test("R03 Main Task 3: cross-turn B vs E compatibility under identical simulated Sync inputs", () => {
@@ -205,6 +220,9 @@ test("R03 Main Task 3: cross-turn B vs E compatibility under identical simulated
   assert.ok(c1.originalB.afterTurn1Sync.funnelDetail.includes("focus=沈宁手里的竹筛顿了顿"));
   assert.ok(c1.armE.afterTurn1Sync.funnelDetail.includes("focus=廊下旧药箱磕掉漆的木角"));
   assert.ok(c1.armE.relevanceEvalOnTurn1Fact.score > c1.originalB.relevanceEvalOnTurn1Fact.score);
+  // Chain 1: Old House — verify corrected involvedEntities ("沈舟", not "沉舟") & cross-turn results
+  assert.deepEqual(c1.originalB.afterTurn1Sync.latestFactCuratorFields?.involvedEntities, ["沈舟", "沈宁"]);
+  assert.deepEqual(c1.armE.afterTurn1Sync.latestFactCuratorFields?.involvedEntities, ["沈舟", "沈宁"]);
   assert.equal(c1.originalB.afterTurn2Sync?.targetSparkStatus, "consumed");
   assert.equal(c1.armE.afterTurn2Sync?.targetSparkStatus, "consumed");
 
@@ -238,25 +256,80 @@ test("R03 Main Task 3: cross-turn B vs E compatibility under identical simulated
   assert.equal(c3a.originalB.turn2Compiled.containsOldOpeningChoreography, true);
   assert.equal(c3a.armE.turn2Compiled.containsOldOpeningChoreography, false);
 
-  // Chain 3B: Dock SP_102_1 consumed but parallel L1 SP_102_2 still locks SP_102_3 on BOTH B and E
+  // Chain 3B: Dock SP_102_1 consumed but parallel L1 SP_102_2 still conditionally blocks SP_102_3 on BOTH B and E
   const c3b = ct.chains.find((c) => c.chainId === "CT-03B-DOCK-CONSUMED-PARALLEL-L1-LOCK")!;
   assert.equal(c3b.originalB.afterTurn1Sync.secondarySparkPrerequisiteMet, false);
   assert.equal(c3b.armE.afterTurn1Sync.secondarySparkPrerequisiteMet, false);
   assert.deepEqual(c3b.originalB.afterTurn1Sync.nextD0PickIds, ["SP_102_2"]);
   assert.deepEqual(c3b.armE.afterTurn1Sync.nextD0PickIds, ["SP_102_2"]);
 
-  // Chain 3C: Dock expired-L1 false unlock on BOTH B and E
-  const c3c = ct.chains.find((c) => c.chainId === "CT-03C-DOCK-EXPIRED-L1-FALSE-UNLOCK")!;
-  assert.equal(c3c.originalB.afterTurn1Sync.secondarySparkPrerequisiteMet, true);
-  assert.equal(c3c.armE.afterTurn1Sync.secondarySparkPrerequisiteMet, true);
-  assert.deepEqual(c3c.originalB.afterTurn1Sync.unreviewedUnlockedSparkIds, ["SP_102_3"]);
-  assert.deepEqual(c3c.armE.afterTurn1Sync.unreviewedUnlockedSparkIds, ["SP_102_3"]);
+  // Chain 3C: Dock expired-L1 tombstone guard (post Task 2 production fix) prevents false unlock on BOTH B and E
+  const c3c = ct.chains.find((c) => c.chainId === "CT-03C-DOCK-EXPIRED-L1-TOMBSTONE-GUARD")!;
+  assert.equal(c3c.originalB.afterTurn1Sync.secondarySparkPrerequisiteMet, false);
+  assert.equal(c3c.armE.afterTurn1Sync.secondarySparkPrerequisiteMet, false);
+  assert.deepEqual(c3c.originalB.afterTurn1Sync.unreviewedUnlockedSparkIds, []);
+  assert.deepEqual(c3c.armE.afterTurn1Sync.unreviewedUnlockedSparkIds, []);
 
   // Sync prompt visibility check passes identically for B and E
   assert.equal(ct.syncPromptVisibilityCheck.oldHouseTurn2SyncPromptHasInProgressB, true);
   assert.equal(ct.syncPromptVisibilityCheck.oldHouseTurn2SyncPromptHasInProgressE, true);
   assert.equal(ct.syncPromptVisibilityCheck.dockTurn2SyncPromptHasInProgressB, true);
   assert.equal(ct.syncPromptVisibilityCheck.dockTurn2SyncPromptHasInProgressE, true);
+});
+
+test("R03 Task 1 Item 5: Old House semantically equivalent fact phrasings flip B vs E relevance score leader (lexical surface sensitivity)", () => {
+  const contrast = runOldHouseRelevancePhrasingContrast();
+  assert.equal(contrast.rows.length, 2);
+  const orig = contrast.rows.find((r) => r.phrasingId === "ORIGINAL_REPAIR_WORDING")!;
+  const equiv = contrast.rows.find((r) => r.phrasingId === "EQUIVALENT_DUST_CLASP_WORDING")!;
+
+  assert.equal(orig.armB.relevant, true);
+  assert.equal(orig.armE.relevant, true);
+  assert.equal(equiv.armB.relevant, true);
+  assert.equal(equiv.armE.relevant, true);
+
+  assert.equal(orig.leader, "E");
+  assert.equal(equiv.leader, "B");
+  assert.equal(contrast.scoreLeaderFlipped, true);
+  assert.ok(contrast.antiGamingConclusion.includes("禁止为了刷高该分数"));
+});
+
+test("R03 Task 3 (offline prototype only): 3-policy parallel-L1 comparison across 5 cross-genre scenarios", () => {
+  const proto = runParallelL1PolicyPrototype();
+  assert.equal(proto.policies.length, 3);
+  assert.equal(proto.scenarios.length, 5);
+
+  const bySc = new Map(proto.scenarios.map((s) => [s.scenarioId, s]));
+
+  // SC1: Dock parallel L1 — Policy 1 blocks, Policy 2 & 3 unlock
+  const sc1 = bySc.get("SC1_DOCK_PARALLEL_L1_ONE_CONSUMED")!;
+  assert.equal(sc1.policyOutcomes.POLICY_1_CURRENT_PROD.eligible, false);
+  assert.equal(sc1.policyOutcomes.POLICY_2_EXPLICIT_OVERRIDES_IMPLICIT.eligible, true);
+  assert.equal(sc1.policyOutcomes.POLICY_3_VERIFIED_EXPLICIT_BYPASS.eligible, true);
+
+  // SC2: Dual-key vault — all 3 block until both keys consumed
+  const sc2 = bySc.get("SC2_DUAL_KEY_VAULT_BOTH_REQUIRED")!;
+  assert.equal(sc2.policyOutcomes.POLICY_1_CURRENT_PROD.eligible, false);
+  assert.equal(sc2.policyOutcomes.POLICY_2_EXPLICIT_OVERRIDES_IMPLICIT.eligible, false);
+  assert.equal(sc2.policyOutcomes.POLICY_3_VERIFIED_EXPLICIT_BYPASS.eligible, false);
+
+  // SC3: Brain omitted requiresSparkIds — all 3 fall back to implicit gate and block
+  const sc3 = bySc.get("SC3_BRAIN_OMITTED_EXPLICIT_PREREQ")!;
+  assert.equal(sc3.policyOutcomes.POLICY_1_CURRENT_PROD.eligible, false);
+  assert.equal(sc3.policyOutcomes.POLICY_2_EXPLICIT_OVERRIDES_IMPLICIT.eligible, false);
+  assert.equal(sc3.policyOutcomes.POLICY_3_VERIFIED_EXPLICIT_BYPASS.eligible, false);
+
+  // SC4: Brain typo/dangling explicit ref — Policy 2 leaks (true), Policy 1 & 3 safely block (false)!
+  const sc4 = bySc.get("SC4_BRAIN_TYPO_DANGLING_EXPLICIT_REF")!;
+  assert.equal(sc4.policyOutcomes.POLICY_1_CURRENT_PROD.eligible, false);
+  assert.equal(sc4.policyOutcomes.POLICY_2_EXPLICIT_OVERRIDES_IMPLICIT.eligible, true);
+  assert.equal(sc4.policyOutcomes.POLICY_3_VERIFIED_EXPLICIT_BYPASS.eligible, false);
+
+  // SC5: Expired L1 tombstone — all 3 block
+  const sc5 = bySc.get("SC5_CRYPT_EXPIRED_L1_TOMBSTONE")!;
+  assert.equal(sc5.policyOutcomes.POLICY_1_CURRENT_PROD.eligible, false);
+  assert.equal(sc5.policyOutcomes.POLICY_2_EXPLICIT_OVERRIDES_IMPLICIT.eligible, false);
+  assert.equal(sc5.policyOutcomes.POLICY_3_VERIFIED_EXPLICIT_BYPASS.eligible, false);
 });
 
 test("R03 complete offline study aggregator is deterministic with zero mutations", () => {

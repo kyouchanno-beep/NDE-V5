@@ -835,23 +835,93 @@ export function enforceSlotCaps(macro: MacroBoard): MacroBoard {
   // Available sparks capped separately: up to 6 plot sparks + up to 1 portable trace card
   // so an extra plot spark can never silently evict the trace card.
   const rank: Record<SparkItem["urgency"], number> = { ready: 3, brewing: 2, casual: 1 };
-  const availablePlots = next.sparks
+  const allAvailablePlots = next.sparks
     .filter((s) => s.status === "available" && s.sourceType !== "trace")
-    .sort((a, b) => rank[b.urgency] - rank[a.urgency] || b.createdFloor - a.createdFloor)
-    .slice(0, SLOT_CAPS.MAX_AVAILABLE_PLOT_SPARKS);
+    .sort((a, b) => rank[b.urgency] - rank[a.urgency] || b.createdFloor - a.createdFloor);
+  const availablePlots = allAvailablePlots.slice(0, SLOT_CAPS.MAX_AVAILABLE_PLOT_SPARKS);
+  const overflowedAvailablePlots = allAvailablePlots.slice(SLOT_CAPS.MAX_AVAILABLE_PLOT_SPARKS);
   const availableTraces = next.sparks
     .filter((s) => s.status === "available" && s.sourceType === "trace")
     .sort((a, b) => b.createdFloor - a.createdFloor)
     .slice(0, SLOT_CAPS.MAX_AVAILABLE_TRACE_SPARKS);
   const available = [...availablePlots, ...availableTraces];
+  const availableIdLower = new Set(
+    available.map((s) => s.id.trim().toLowerCase()).filter(Boolean)
+  );
+
+  // Collect explicit prerequisite IDs referenced by surviving available sparks so expiring,
+  // cooling, or slot-cap-evicting an unconsumed prerequisite never deletes its unmet record
+  // and silently falsely unlocks a dependent spark.
+  const referencedReqIds = new Set<string>();
+  for (const s of available) {
+    if (!Array.isArray(s.requiresSparkIds)) continue;
+    const selfId = s.id.trim().toLowerCase();
+    for (const reqId of s.requiresSparkIds) {
+      const cleanReq = String(reqId || "").trim().toLowerCase();
+      if (cleanReq && cleanReq !== selfId) {
+        referencedReqIds.add(cleanReq);
+      }
+    }
+  }
+
   const expiredTraces = next.sparks
     .filter((s) => s.sourceType === "trace" && s.status === "expired")
     .slice(-1);
-  const consumedRecent = next.sparks
+  const expiredTraceIdLower = new Set(
+    expiredTraces.map((s) => s.id.trim().toLowerCase()).filter(Boolean)
+  );
+
+  const allConsumed = next.sparks
     .filter((s) => s.status === "consumed")
-    .sort((a, b) => (b.createdFloor || 0) - (a.createdFloor || 0))
-    .slice(0, 6);
-  next.sparks = [...available, ...expiredTraces, ...consumedRecent];
+    .sort((a, b) => (b.createdFloor || 0) - (a.createdFloor || 0));
+  const consumedRecent = allConsumed.slice(0, 6);
+  const consumedIdLower = new Set(
+    consumedRecent.map((s) => s.id.trim().toLowerCase()).filter(Boolean)
+  );
+  const referencedExtraConsumed = allConsumed.slice(6).filter((s) => {
+    const low = s.id.trim().toLowerCase();
+    return Boolean(low && referencedReqIds.has(low) && !consumedIdLower.has(low) && !availableIdLower.has(low));
+  });
+  for (const s of referencedExtraConsumed) {
+    const low = s.id.trim().toLowerCase();
+    if (low) consumedIdLower.add(low);
+  }
+
+  // Retain unmet prerequisite tombstones (`expired`, `cold`, or slot-cap-evicted `available`)
+  // strictly for IDs still referenced by surviving available sparks (garbage-collected once unreferenced).
+  const retainedUnmetTombstones: SparkItem[] = [];
+  const seenIds = new Set<string>([
+    ...availableIdLower,
+    ...expiredTraceIdLower,
+    ...consumedIdLower,
+  ]);
+  for (const s of next.sparks) {
+    if (s.status !== "expired" && s.status !== "cold") continue;
+    const low = s.id.trim().toLowerCase();
+    if (!low || !referencedReqIds.has(low) || seenIds.has(low)) continue;
+    seenIds.add(low);
+    retainedUnmetTombstones.push(s);
+  }
+  for (const s of overflowedAvailablePlots) {
+    const low = s.id.trim().toLowerCase();
+    if (!low || !referencedReqIds.has(low) || seenIds.has(low)) continue;
+    seenIds.add(low);
+    retainedUnmetTombstones.push({
+      ...s,
+      status: "expired",
+      inProgress: false,
+      inProgressFloor: undefined,
+      inProgressSummary: undefined,
+    });
+  }
+
+  next.sparks = [
+    ...available,
+    ...expiredTraces,
+    ...consumedRecent,
+    ...referencedExtraConsumed,
+    ...retainedUnmetTombstones,
+  ];
 
   // Narrative Freedom Principle: permanent coldMilestones and confirmed plantedTraces
   // are NEVER silently dropped by arbitrary FIFO caps — long-running stories retain full history.
@@ -2200,7 +2270,23 @@ export function mergeBrainPayload(
         createdFloor: floorNow,
       });
     }
-    const retainedConsumed =
+    const prevSparksSnapshot = next.macro.sparks.slice();
+    const freshIdsLower = new Set(
+      freshSparks.map((s) => s.id.trim().toLowerCase()).filter(Boolean)
+    );
+    const freshReferencedReqIds = new Set<string>();
+    for (const s of freshSparks) {
+      if (!Array.isArray(s.requiresSparkIds)) continue;
+      const selfId = s.id.trim().toLowerCase();
+      for (const reqId of s.requiresSparkIds) {
+        const cleanReq = String(reqId || "").trim().toLowerCase();
+        if (cleanReq && cleanReq !== selfId) {
+          freshReferencedReqIds.add(cleanReq);
+        }
+      }
+    }
+
+    const baseRetainedConsumed =
       freshSparks.length > 0
         ? existingConsumed
             .filter((s) => (s.createdFloor || 0) >= floorNow - 24)
@@ -2210,7 +2296,46 @@ export function mergeBrainPayload(
             .slice()
             .sort((a, b) => (b.createdFloor || 0) - (a.createdFloor || 0))
             .slice(0, 6);
-    next.macro.sparks = [...freshSparks, ...retainedConsumed];
+    const retainedConsumedIds = new Set(
+      baseRetainedConsumed.map((s) => s.id.trim().toLowerCase()).filter(Boolean)
+    );
+    const extraReferencedConsumed = existingConsumed.filter((s) => {
+      const low = s.id.trim().toLowerCase();
+      return Boolean(
+        low &&
+          freshReferencedReqIds.has(low) &&
+          !retainedConsumedIds.has(low) &&
+          !freshIdsLower.has(low)
+      );
+    });
+    const retainedConsumed = [...baseRetainedConsumed, ...extraReferencedConsumed];
+    for (const s of extraReferencedConsumed) {
+      const low = s.id.trim().toLowerCase();
+      if (low) retainedConsumedIds.add(low);
+    }
+
+    // If any newly minted spark explicitly references an unconsumed prerequisite from the
+    // previous box (expired, cold, or unconsumed available dropped during replan), carry over
+    // a non-available tombstone so cross-box references never falsely unlock.
+    const retainedCrossBoxUnmet: SparkItem[] = [];
+    const crossBoxSeen = new Set<string>([...freshIdsLower, ...retainedConsumedIds]);
+    for (const prev of prevSparksSnapshot) {
+      if (prev.status === "consumed") continue;
+      const low = prev.id.trim().toLowerCase();
+      if (!low || !freshReferencedReqIds.has(low) || crossBoxSeen.has(low) || consumedLower.has(low)) {
+        continue;
+      }
+      crossBoxSeen.add(low);
+      retainedCrossBoxUnmet.push({
+        ...prev,
+        status: prev.status === "cold" ? "cold" : "expired",
+        inProgress: false,
+        inProgressFloor: undefined,
+        inProgressSummary: undefined,
+      });
+    }
+
+    next.macro.sparks = [...freshSparks, ...retainedConsumed, ...retainedCrossBoxUnmet];
   }
 
   // P1-3: Apply exited-focus spark cleanup on Brain cold-abort/exit AND on rejected
