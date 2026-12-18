@@ -13,7 +13,6 @@ import {
   stripNoiseTagsFromUserText,
 } from "../nde-v5/harvester.ts";
 import {
-  callLlmApi,
   classifyLlmErrorKind,
   estimateTokens,
   parseBrainProseOutput,
@@ -57,7 +56,7 @@ import {
 } from "./config-store.ts";
 import { L1_BRAIN_EVAL_CASES } from "./datasets/l1-brain-snapshots.ts";
 import { resolveSnapshotContext } from "./runtime.ts";
-import { isActualModelKnown, resolveUpstreamActualModel } from "../src/utils/evalServerGuard.ts";
+import { executeStrictSingleDispatch } from "./strict-transport.ts";
 
 export type SingleBrainSourceKind = "imported_snapshot" | "builtin_daily";
 export type SingleBrainCommitStatus =
@@ -253,53 +252,6 @@ function getSingleBrainRunsDir(rootDir?: string): string {
 
 function getSingleBrainIndexPath(rootDir?: string): string {
   return join(getSingleBrainRunsDir(rootDir), "index.json");
-}
-
-function extractUsageFromRawBody(bodyText: string): {
-  promptTokens?: number;
-  completionTokens?: number;
-  actualModel?: string;
-} {
-  try {
-    const obj = JSON.parse(bodyText) as Record<string, unknown>;
-    const rawModel =
-      typeof obj.model === "string" && obj.model.trim()
-        ? obj.model.trim()
-        : typeof obj.modelVersion === "string" && obj.modelVersion.trim()
-          ? obj.modelVersion.trim()
-          : undefined;
-    const usage = (obj.usage || obj.usageMetadata) as Record<string, unknown> | undefined;
-    if (!usage || typeof usage !== "object") {
-      return rawModel ? { actualModel: rawModel } : {};
-    }
-    const promptTokens = Number(
-      usage.prompt_tokens ?? usage.input_tokens ?? usage.promptTokenCount ?? NaN
-    );
-    const completionTokens = Number(
-      usage.completion_tokens ?? usage.output_tokens ?? usage.candidatesTokenCount ?? NaN
-    );
-    return {
-      ...(Number.isFinite(promptTokens) ? { promptTokens } : {}),
-      ...(Number.isFinite(completionTokens) ? { completionTokens } : {}),
-      ...(rawModel ? { actualModel: rawModel } : {}),
-    };
-  } catch {
-    return {};
-  }
-}
-
-function estimateRoleCostUsd(
-  roleCfg: EvalRoleModelConfig,
-  promptTokens: number,
-  completionTokens: number
-): number | null {
-  if (roleCfg.inputUsdPer1M === null || roleCfg.outputUsdPer1M === null) {
-    return null;
-  }
-  return (
-    (promptTokens / 1_000_000) * roleCfg.inputUsdPer1M +
-    (completionTokens / 1_000_000) * roleCfg.outputUsdPer1M
-  );
 }
 
 function defaultEffectiveOptionsFromSnapshotOptions(
@@ -1158,131 +1110,41 @@ export async function runSingleBrainSimulation(
         });
   const estPrompt = estimateTokens(promptPair.systemPrompt + promptPair.userPrompt);
 
-  // Strict per-dispatch guard: strictly max 1 actual network request!
-  // Blocks Armor auto-fallback retries, HTTP redirects, and any implicit 2nd dispatch BEFORE hitting the wire.
-  let actualDispatches = 0;
-  let blockedAutoRetry = false;
-  let blockedRedirect = false;
-  let redirectStatus: number | null = null;
-  let redirectLocation = "";
-  let firstAttemptHttpStatus: number | null = null;
-  let firstAttemptBodyExcerpt = "";
-  let firstAttemptPromptTokens: number | undefined;
-  let firstAttemptCompletionTokens: number | undefined;
-  let firstAttemptActualModel: string | undefined;
+  const dispatch = await executeStrictSingleDispatch({
+    role: "brain",
+    roleCfg: brainCfg,
+    knownSecrets,
+    systemPrompt: promptPair.systemPrompt,
+    userPrompt: promptPair.userPrompt,
+    expectJson: false,
+    chatSessionId: stateBefore.chatSessionId,
+    fetchImpl: params.fetchImpl || fetch,
+    signal: params.signal,
+    guardLabel: "单次模拟",
+    failOnEmptyText: false,
+  });
 
-  const callAbort = new AbortController();
-  const onExternalAbort = () => callAbort.abort();
-  if (params.signal?.aborted) {
-    callAbort.abort();
-  } else {
-    params.signal?.addEventListener("abort", onExternalAbort, { once: true });
-  }
-
-  const strictSingleFetch: typeof fetch = async (input, init) => {
-    if (params.signal?.aborted) {
-      callAbort.abort();
-      throw new Error("AbortError: 单次模拟已手动取消");
-    }
-    if (actualDispatches >= 1) {
-      blockedAutoRetry = true;
-      callAbort.abort();
-      throw new Error("SINGLE_DISPATCH_GUARD: 单次模拟严格限制 1 次网络请求，已禁止自动降级重试");
-    }
-    actualDispatches += 1;
-    const res = await prepared.wrappedFetch(input, {
-      ...(init || {}),
-      redirect: "manual",
-    });
-    firstAttemptHttpStatus = res.status;
-    if ((res.status >= 300 && res.status < 400) || res.type === "opaqueredirect") {
-      blockedRedirect = true;
-      redirectStatus = res.status;
-      redirectLocation = redactSecrets(res.headers.get("location") || "", knownSecrets);
-      try {
-        await res.body?.cancel();
-      } catch {
-        // ignore cancel error
-      }
-      callAbort.abort();
-      throw new Error(
-        `SINGLE_DISPATCH_REDIRECT_BLOCKED: HTTP ${res.status} 自动重定向已拦截（禁止自动跟随）`
-      );
-    }
-    try {
-      const txt = await res.clone().text();
-      firstAttemptBodyExcerpt = txt.slice(0, 360);
-      const usage = extractUsageFromRawBody(txt);
-      if (usage.actualModel) firstAttemptActualModel = usage.actualModel;
-      if (usage.promptTokens !== undefined) firstAttemptPromptTokens = usage.promptTokens;
-      if (usage.completionTokens !== undefined) firstAttemptCompletionTokens = usage.completionTokens;
-    } catch {
-      // ignore body read error on clone
-    }
-    return res;
+  const actualDispatches = dispatch.actualNetworkDispatches;
+  const blockedAutoRetry = dispatch.blockedAutoRetry;
+  const blockedRedirect = dispatch.blockedRedirect;
+  const durationMs = dispatch.durationMs;
+  const promptTokens = dispatch.promptTokens;
+  const completionTokens = dispatch.completionTokens;
+  const estCostUsd = dispatch.estCostUsd;
+  const costKnown = dispatch.costKnown;
+  const actualModel = dispatch.actualModel;
+  const actualModelKnown = dispatch.actualModelKnown;
+  const effectiveCallOk = dispatch.ok;
+  const effectiveCallError = dispatch.error;
+  const effectiveCallErrorKind = dispatch.errorKind;
+  const rawText = dispatch.rawText;
+  const cleanText = dispatch.cleanText;
+  const thinking = dispatch.thinking;
+  const callRes = {
+    finishReason: dispatch.finishReason,
+    armorUsed: dispatch.armorUsed,
+    parsedJson: dispatch.parsedJson,
   };
-
-  const startedAt = Date.now();
-  let callRes: Awaited<ReturnType<typeof callLlmApi>>;
-  try {
-    callRes = await callLlmApi({
-      profile: prepared.profile,
-      systemPrompt: promptPair.systemPrompt,
-      userPrompt: promptPair.userPrompt,
-      chatSessionId: stateBefore.chatSessionId,
-      expectJson: false,
-      timeoutMs: brainCfg.timeoutMs,
-      signal: callAbort.signal,
-      fetchImpl: strictSingleFetch,
-    });
-  } finally {
-    params.signal?.removeEventListener("abort", onExternalAbort);
-  }
-
-  const durationMs = callRes.durationMs || Math.max(0, Date.now() - startedAt);
-  const promptTokens =
-    actualDispatches > 0 ? firstAttemptPromptTokens ?? estPrompt : 0;
-  const completionTokens =
-    actualDispatches > 0
-      ? firstAttemptCompletionTokens ?? callRes.estCompletionTokens ?? 0
-      : 0;
-  const estCostUsd =
-    actualDispatches === 0
-      ? 0
-      : estimateRoleCostUsd(brainCfg, promptTokens, completionTokens);
-  const costKnown = actualDispatches === 0 || estCostUsd !== null;
-  const actualModel = resolveUpstreamActualModel(firstAttemptActualModel);
-  const actualModelKnown = isActualModelKnown(actualModel);
-
-  // If HTTP redirect or 2nd dispatch (e.g. Armor fallback) was blocked by our strict 1-dispatch guard,
-  // reconstruct the genuine Attempt #1 error instead of returning a generic "aborted" message.
-  let effectiveCallOk = callRes.ok && !blockedAutoRetry && !blockedRedirect;
-  let effectiveCallError = callRes.error;
-  let effectiveCallErrorKind = callRes.errorKind;
-  if (blockedRedirect) {
-    effectiveCallOk = false;
-    const locNote = redirectLocation ? ` -> ${redirectLocation.slice(0, 160)}` : "";
-    effectiveCallError = `HTTP ${redirectStatus ?? "3xx"} 自动重定向已被拦截${locNote}（单次模拟严格限制 1 次网络请求，禁止自动跟随重定向，请核对接口地址）`;
-    effectiveCallErrorKind = "network_error";
-  } else if (blockedAutoRetry) {
-    effectiveCallOk = false;
-    if (firstAttemptHttpStatus !== null && firstAttemptHttpStatus >= 400) {
-      effectiveCallError = `HTTP ${firstAttemptHttpStatus}: ${firstAttemptBodyExcerpt}（单次模拟已禁止自动降级重试，实际网络请求 1 次）`;
-      effectiveCallErrorKind =
-        firstAttemptHttpStatus === 401 || firstAttemptHttpStatus === 403
-          ? "auth_error"
-          : firstAttemptHttpStatus === 429
-            ? "rate_limit"
-            : "api_error";
-    } else {
-      effectiveCallError = `首次请求返回空正文或工具护甲不兼容错误（单次模拟已禁止自动降级重试，实际网络请求 1 次）：${firstAttemptBodyExcerpt.slice(0, 180)}`;
-      effectiveCallErrorKind = "api_error";
-    }
-  }
-
-  const rawText = redactSecrets(callRes.rawText || firstAttemptBodyExcerpt || "", knownSecrets);
-  const cleanText = redactSecrets(callRes.cleanText || "", knownSecrets);
-  const thinking = redactSecrets(callRes.thinking || "", knownSecrets);
 
   // Exact production parsing & fallback chain (orchestrator.ts:2633-2643)
   let parsedJsonFallbackUsed = false;

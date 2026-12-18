@@ -40,8 +40,9 @@ import { EvalSyncAndLoadPanel } from "./eval/EvalSyncAndLoadPanel";
 import { EvalBrainAndL2Panel } from "./eval/EvalBrainAndL2Panel";
 import { EvalCliHelperPanel } from "./eval/EvalCliHelperPanel";
 import { EvalPizzaFunnelPanel } from "./eval/EvalPizzaFunnelPanel";
+import { EvalBatch0Panel } from "./eval/EvalBatch0Panel";
 
-type PrimaryViewId = "home" | "models" | "history" | "advanced";
+type PrimaryViewId = "home" | "batch0" | "models" | "history" | "advanced";
 type AdvancedTabId = "l0" | "fn-pizza" | "l1-sync" | "l1-load" | "l1-brain" | "l2" | "cli";
 
 interface EvalWorkbenchStudioProps {
@@ -50,6 +51,7 @@ interface EvalWorkbenchStudioProps {
 
 const PRIMARY_VIEWS: Array<{ id: PrimaryViewId; label: string }> = [
   { id: "home", label: "一键评测" },
+  { id: "batch0", label: "Batch 0 实验" },
   { id: "models", label: "模型配置" },
   { id: "history", label: "历史与对比" },
   { id: "advanced", label: "高级调试" },
@@ -380,6 +382,14 @@ export function EvalWorkbenchStudio({ theme: t }: EvalWorkbenchStudioProps) {
             onOpenConfig={() => setPrimaryView("models")}
             onOpenHistory={() => setPrimaryView("history")}
             onBaselineUpdated={handleBaselineUpdated}
+          />
+        )}
+
+        {primaryView === "batch0" && (
+          <EvalBatch0Panel
+            theme={t}
+            accessToken={accessToken}
+            onOpenConfig={() => setPrimaryView("models")}
           />
         )}
 

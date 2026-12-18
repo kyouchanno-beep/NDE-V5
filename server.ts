@@ -166,6 +166,7 @@ type EvalBackendModules = {
   historyStore: typeof import("./eval/history-store.ts");
   batchEngine: typeof import("./eval/batch-engine.ts");
   singleBrain: typeof import("./eval/single-brain.ts");
+  batch0Runner: typeof import("./eval/batch0-runner.ts");
 };
 
 let evalBackendPromise: Promise<EvalBackendModules> | null = null;
@@ -174,13 +175,14 @@ async function loadEvalBackendModules(): Promise<EvalBackendModules> {
   if (evalBackendPromise) return evalBackendPromise;
   evalBackendPromise = (async () => {
     const importAll = async (): Promise<EvalBackendModules> => {
-      const [configStore, historyStore, batchEngine, singleBrain] = await Promise.all([
+      const [configStore, historyStore, batchEngine, singleBrain, batch0Runner] = await Promise.all([
         import("./eval/config-store.ts"),
         import("./eval/history-store.ts"),
         import("./eval/batch-engine.ts"),
         import("./eval/single-brain.ts"),
+        import("./eval/batch0-runner.ts"),
       ]);
-      return { configStore, historyStore, batchEngine, singleBrain };
+      return { configStore, historyStore, batchEngine, singleBrain, batch0Runner };
     };
     try {
       return await importAll();
@@ -190,17 +192,20 @@ async function loadEvalBackendModules(): Promise<EvalBackendModules> {
         // Under plain `node server.ts`, use tsx/esm/api tsImport so extensionless imports in nde-v5/ resolve cleanly
         const tsxApi = await import("tsx/esm/api");
         if (typeof tsxApi.tsImport === "function") {
-          const [configStore, historyStore, batchEngine, singleBrain] = await Promise.all([
-            tsxApi.tsImport("./eval/config-store.ts", import.meta.url),
-            tsxApi.tsImport("./eval/history-store.ts", import.meta.url),
-            tsxApi.tsImport("./eval/batch-engine.ts", import.meta.url),
-            tsxApi.tsImport("./eval/single-brain.ts", import.meta.url),
-          ]);
+          const [configStore, historyStore, batchEngine, singleBrain, batch0Runner] =
+            await Promise.all([
+              tsxApi.tsImport("./eval/config-store.ts", import.meta.url),
+              tsxApi.tsImport("./eval/history-store.ts", import.meta.url),
+              tsxApi.tsImport("./eval/batch-engine.ts", import.meta.url),
+              tsxApi.tsImport("./eval/single-brain.ts", import.meta.url),
+              tsxApi.tsImport("./eval/batch0-runner.ts", import.meta.url),
+            ]);
           return {
             configStore: configStore as EvalBackendModules["configStore"],
             historyStore: historyStore as EvalBackendModules["historyStore"],
             batchEngine: batchEngine as EvalBackendModules["batchEngine"],
             singleBrain: singleBrain as EvalBackendModules["singleBrain"],
+            batch0Runner: batch0Runner as EvalBackendModules["batch0Runner"],
           };
         }
       }
@@ -1042,6 +1047,453 @@ export async function createApp(options?: { rootDir?: string; disableVite?: bool
       res.status(500).json({
         ok: false,
         error: err instanceof Error ? err.message : "导出单次 Brain 模拟报告失败。",
+      });
+    }
+  });
+
+  // -------------------------------------------------------------------------
+  // Batch 0 Minimal Controlled Experiment Workbench Routes (Isolated)
+  // -------------------------------------------------------------------------
+
+  const VALID_BATCH0_PROSE_PACKS = new Set([
+    "prose_pivot_12",
+    "prose_followup_12",
+    "prose_full_24",
+  ]);
+  const VALID_BATCH0_PLAN_PACKS = new Set([
+    "prose_pivot_12",
+    "prose_followup_12",
+    "prose_full_24",
+    "sync_replay",
+    "small_pizza_step",
+  ]);
+  const VALID_BATCH0_CACHE_POLICIES = new Set(["reuse_cached_ok", "force_resample"]);
+
+  app.get("/api/eval/batch0/catalog", async (req: Request, res: Response) => {
+    if (!requireEvalAccess(req, res)) return;
+    try {
+      const { batch0Runner } = await loadEvalBackendModules();
+      const catalog = batch0Runner.getBatch0Catalog(rootDir);
+      const runs = batch0Runner.listBatch0Runs(rootDir);
+      const activeRunIds = batch0Runner.getActiveBatch0RunIds();
+      const pizzaSessions = batch0Runner.listSmallPizzaSessions(rootDir);
+      res.json({ ok: true, catalog, runs, activeRunIds, pizzaSessions });
+    } catch (err) {
+      res.status(500).json({
+        ok: false,
+        error: err instanceof Error ? err.message : "读取 Batch 0 实验目录失败。",
+      });
+    }
+  });
+
+  app.post("/api/eval/batch0/preflight", async (req: Request, res: Response) => {
+    if (!requireEvalAccess(req, res)) return;
+    try {
+      const pack = typeof req.body?.pack === "string" ? req.body.pack : "prose_pivot_12";
+      if (!VALID_BATCH0_PLAN_PACKS.has(pack)) {
+        res.status(400).json({ ok: false, error: "无效的 Batch 0 实验包参数。" });
+        return;
+      }
+      const cachePolicy =
+        typeof req.body?.cachePolicy === "string" &&
+        VALID_BATCH0_CACHE_POLICIES.has(req.body.cachePolicy)
+          ? (req.body.cachePolicy as import("./eval/batch0-runner.ts").Batch0CachePolicy)
+          : "reuse_cached_ok";
+      const { batch0Runner } = await loadEvalBackendModules();
+      const preview = batch0Runner.previewBatch0Plan({
+        pack: pack as import("./eval/batch0-runner.ts").Batch0PlanPackId,
+        cachePolicy,
+        expectedProseModel:
+          typeof req.body?.expectedProseModel === "string"
+            ? req.body.expectedProseModel.trim().slice(0, 160)
+            : undefined,
+        expectedSyncModel:
+          typeof req.body?.expectedSyncModel === "string"
+            ? req.body.expectedSyncModel.trim().slice(0, 160)
+            : undefined,
+        maxCalls:
+          typeof req.body?.maxCalls === "number" && Number.isFinite(req.body.maxCalls)
+            ? req.body.maxCalls
+            : undefined,
+        onlyCellIds: Array.isArray(req.body?.onlyCellIds)
+          ? req.body.onlyCellIds
+              .filter((x: unknown): x is string => typeof x === "string")
+              .slice(0, 48)
+          : undefined,
+        chainIds: Array.isArray(req.body?.chainIds)
+          ? req.body.chainIds
+              .filter((x: unknown): x is string => typeof x === "string")
+              .slice(0, 12)
+          : undefined,
+        rootDir,
+      });
+      res.json({ ok: true, preview });
+    } catch (err) {
+      res.status(500).json({
+        ok: false,
+        error: err instanceof Error ? err.message : "计算 Batch 0 预检失败。",
+      });
+    }
+  });
+
+  app.post("/api/eval/batch0/prose/run", async (req: Request, res: Response) => {
+    if (!requireEvalAccess(req, res)) return;
+    try {
+      const pack = typeof req.body?.pack === "string" ? req.body.pack : "";
+      if (!VALID_BATCH0_PROSE_PACKS.has(pack)) {
+        res.status(400).json({
+          ok: false,
+          error: "请显式选择独立的正文对照包（prose_pivot_12 / prose_followup_12 / prose_full_24）。",
+        });
+        return;
+      }
+      const cachePolicy =
+        typeof req.body?.cachePolicy === "string" &&
+        VALID_BATCH0_CACHE_POLICIES.has(req.body.cachePolicy)
+          ? (req.body.cachePolicy as import("./eval/batch0-runner.ts").Batch0CachePolicy)
+          : "reuse_cached_ok";
+      const { batch0Runner } = await loadEvalBackendModules();
+      const activeIds = batch0Runner.getActiveBatch0RunIds();
+      if (activeIds.length > 0) {
+        res.status(409).json({
+          ok: false,
+          errorCode: "RUN_ALREADY_ACTIVE",
+          activeRunId: activeIds[0],
+          error: "当前已有正在运行的 Batch 0 实验，请等待完成或先点击停止。",
+        });
+        return;
+      }
+      const runParams = {
+        pack: pack as import("./eval/batch0-runner.ts").Batch0ProsePackId,
+        cachePolicy,
+        expectedProseModel:
+          typeof req.body?.expectedProseModel === "string"
+            ? req.body.expectedProseModel.trim().slice(0, 160)
+            : undefined,
+        maxCalls:
+          typeof req.body?.maxCalls === "number" && Number.isFinite(req.body.maxCalls)
+            ? req.body.maxCalls
+            : undefined,
+        onlyCellIds: Array.isArray(req.body?.onlyCellIds)
+          ? req.body.onlyCellIds
+              .filter((x: unknown): x is string => typeof x === "string")
+              .slice(0, 48)
+          : undefined,
+        blindSeed:
+          typeof req.body?.blindSeed === "string"
+            ? req.body.blindSeed.trim().slice(0, 32)
+            : undefined,
+        rootDir,
+      };
+      const run =
+        req.body?.syncWait === true
+          ? await batch0Runner.runBatch0ProseCompare(runParams)
+          : batch0Runner.startBatch0ProseRunAsync(runParams);
+      res.json({ ok: true, run });
+    } catch (err) {
+      res.status(500).json({
+        ok: false,
+        error: err instanceof Error ? err.message : "启动 Batch 0 四组正文对照失败。",
+      });
+    }
+  });
+
+  app.post("/api/eval/batch0/sync/run", async (req: Request, res: Response) => {
+    if (!requireEvalAccess(req, res)) return;
+    try {
+      const { batch0Runner } = await loadEvalBackendModules();
+      const activeIds = batch0Runner.getActiveBatch0RunIds();
+      if (activeIds.length > 0) {
+        res.status(409).json({
+          ok: false,
+          errorCode: "RUN_ALREADY_ACTIVE",
+          activeRunId: activeIds[0],
+          error: "当前已有正在运行的 Batch 0 实验，请等待完成或先点击停止。",
+        });
+        return;
+      }
+      const runParams = {
+        chainIds: Array.isArray(req.body?.chainIds)
+          ? req.body.chainIds
+              .filter((x: unknown): x is string => typeof x === "string")
+              .slice(0, 12)
+          : undefined,
+        expectedSyncModel:
+          typeof req.body?.expectedSyncModel === "string"
+            ? req.body.expectedSyncModel.trim().slice(0, 160)
+            : undefined,
+        stopOnBrainWakeup: req.body?.stopOnBrainWakeup !== false,
+        continueAfterWakeup: Boolean(req.body?.continueAfterWakeup),
+        maxCalls:
+          typeof req.body?.maxCalls === "number" && Number.isFinite(req.body.maxCalls)
+            ? req.body.maxCalls
+            : undefined,
+        rootDir,
+      };
+      const run =
+        req.body?.syncWait === true
+          ? await batch0Runner.runBatch0SyncReplay(runParams)
+          : batch0Runner.startBatch0SyncReplayAsync(runParams);
+      res.json({ ok: true, run });
+    } catch (err) {
+      res.status(500).json({
+        ok: false,
+        error: err instanceof Error ? err.message : "启动 Batch 0 固定正文真 Sync 回放失败。",
+      });
+    }
+  });
+
+  app.get("/api/eval/batch0/runs", async (req: Request, res: Response) => {
+    if (!requireEvalAccess(req, res)) return;
+    try {
+      const { batch0Runner } = await loadEvalBackendModules();
+      res.json({
+        ok: true,
+        runs: batch0Runner.listBatch0Runs(rootDir),
+        activeRunIds: batch0Runner.getActiveBatch0RunIds(),
+      });
+    } catch (err) {
+      res.status(500).json({
+        ok: false,
+        error: err instanceof Error ? err.message : "读取 Batch 0 运行列表失败。",
+      });
+    }
+  });
+
+  app.get("/api/eval/batch0/runs/:runId", async (req: Request, res: Response) => {
+    if (!requireEvalAccess(req, res)) return;
+    const runId = String(req.params.runId || "");
+    if (!SAFE_RUN_ID_RE.test(runId)) {
+      res.status(400).json({ ok: false, error: "无效的 Batch 0 运行编号。" });
+      return;
+    }
+    try {
+      const { batch0Runner } = await loadEvalBackendModules();
+      const run = batch0Runner.loadBatch0Run(runId, rootDir);
+      if (!run) {
+        res.status(404).json({ ok: false, error: "未找到指定的 Batch 0 运行记录。" });
+        return;
+      }
+      res.json({ ok: true, run });
+    } catch (err) {
+      res.status(500).json({
+        ok: false,
+        error: err instanceof Error ? err.message : "读取 Batch 0 运行详情失败。",
+      });
+    }
+  });
+
+  app.post("/api/eval/batch0/runs/:runId/stop", async (req: Request, res: Response) => {
+    if (!requireEvalAccess(req, res)) return;
+    const runId = String(req.params.runId || "");
+    if (!SAFE_RUN_ID_RE.test(runId)) {
+      res.status(400).json({ ok: false, error: "无效的 Batch 0 运行编号。" });
+      return;
+    }
+    try {
+      const { batch0Runner } = await loadEvalBackendModules();
+      const stopped = batch0Runner.stopBatch0Run(runId);
+      res.json({ ok: true, stopped });
+    } catch (err) {
+      res.status(500).json({
+        ok: false,
+        error: err instanceof Error ? err.message : "停止 Batch 0 实验失败。",
+      });
+    }
+  });
+
+  app.post("/api/eval/batch0/runs/:runId/export", async (req: Request, res: Response) => {
+    if (!requireEvalAccess(req, res)) return;
+    const runId = String(req.params.runId || "");
+    if (!SAFE_RUN_ID_RE.test(runId)) {
+      res.status(400).json({ ok: false, error: "无效的 Batch 0 运行编号。" });
+      return;
+    }
+    try {
+      const { configStore, batch0Runner } = await loadEvalBackendModules();
+      const run = batch0Runner.loadBatch0Run(runId, rootDir);
+      if (!run) {
+        res.status(404).json({ ok: false, error: "未找到指定的 Batch 0 运行记录。" });
+        return;
+      }
+      const kind = typeof req.body?.kind === "string" ? req.body.kind : "research_report";
+      const cfg = configStore.loadEvalConfig(rootDir);
+      const secrets = configStore.collectConfigSecrets(cfg);
+
+      if (kind === "blind_packet") {
+        const out = batch0Runner.renderBatch0BlindReviewMarkdown(run);
+        res.json({
+          ok: true,
+          filename: out.filename,
+          mimeType: "text/markdown;charset=utf-8",
+          content: out.markdown,
+        });
+        return;
+      }
+      if (kind === "reveal_key") {
+        const out = batch0Runner.renderBatch0RevealKeyJson(run);
+        res.json({
+          ok: true,
+          filename: out.filename,
+          mimeType: "application/json;charset=utf-8",
+          content: out.json,
+        });
+        return;
+      }
+      if (kind === "raw_json") {
+        const content = configStore.redactSecrets(JSON.stringify(run, null, 2), secrets);
+        res.json({
+          ok: true,
+          filename: `batch0-raw-${run.runId}.json`,
+          mimeType: "application/json;charset=utf-8",
+          content,
+        });
+        return;
+      }
+      const out = batch0Runner.renderBatch0ResearchReportMarkdown(run, secrets);
+      res.json({
+        ok: true,
+        filename: out.filename,
+        mimeType: "text/markdown;charset=utf-8",
+        content: out.markdown,
+      });
+    } catch (err) {
+      res.status(400).json({
+        ok: false,
+        error: err instanceof Error ? err.message : "导出 Batch 0 报告失败。",
+      });
+    }
+  });
+
+  app.get("/api/eval/batch0/pizza/sessions", async (req: Request, res: Response) => {
+    if (!requireEvalAccess(req, res)) return;
+    try {
+      const { batch0Runner } = await loadEvalBackendModules();
+      res.json({ ok: true, sessions: batch0Runner.listSmallPizzaSessions(rootDir) });
+    } catch (err) {
+      res.status(500).json({
+        ok: false,
+        error: err instanceof Error ? err.message : "读取小披萨会话列表失败。",
+      });
+    }
+  });
+
+  app.post("/api/eval/batch0/pizza/sessions", async (req: Request, res: Response) => {
+    if (!requireEvalAccess(req, res)) return;
+    try {
+      const { batch0Runner } = await loadEvalBackendModules();
+      const session = batch0Runner.createSmallPizzaSession(rootDir);
+      res.json({ ok: true, session });
+    } catch (err) {
+      res.status(500).json({
+        ok: false,
+        error: err instanceof Error ? err.message : "创建妹妹小披萨会话失败。",
+      });
+    }
+  });
+
+  app.get("/api/eval/batch0/pizza/sessions/:sessionId", async (req: Request, res: Response) => {
+    if (!requireEvalAccess(req, res)) return;
+    const sessionId = String(req.params.sessionId || "");
+    if (!SAFE_RUN_ID_RE.test(sessionId)) {
+      res.status(400).json({ ok: false, error: "无效的小披萨会话编号。" });
+      return;
+    }
+    try {
+      const { batch0Runner } = await loadEvalBackendModules();
+      const session = batch0Runner.loadSmallPizzaSession(sessionId, rootDir);
+      if (!session) {
+        res.status(404).json({ ok: false, error: "未找到指定的妹妹小披萨会话。" });
+        return;
+      }
+      res.json({ ok: true, session });
+    } catch (err) {
+      res.status(500).json({
+        ok: false,
+        error: err instanceof Error ? err.message : "读取妹妹小披萨会话详情失败。",
+      });
+    }
+  });
+
+  app.post("/api/eval/batch0/pizza/sessions/:sessionId/step", async (req: Request, res: Response) => {
+    if (!requireEvalAccess(req, res)) return;
+    const sessionId = String(req.params.sessionId || "");
+    if (!SAFE_RUN_ID_RE.test(sessionId)) {
+      res.status(400).json({ ok: false, error: "无效的小披萨会话编号。" });
+      return;
+    }
+    try {
+      const playerInput =
+        typeof req.body?.playerInput === "string" ? req.body.playerInput.trim().slice(0, 2000) : "";
+      if (!playerInput) {
+        res.status(400).json({ ok: false, error: "请输入玩家本轮交互内容。" });
+        return;
+      }
+      const { batch0Runner } = await loadEvalBackendModules();
+      const result = await batch0Runner.stepSmallPizzaSession({
+        sessionId,
+        playerInput,
+        expectedProseModel:
+          typeof req.body?.expectedProseModel === "string"
+            ? req.body.expectedProseModel.trim().slice(0, 160)
+            : undefined,
+        expectedSyncModel:
+          typeof req.body?.expectedSyncModel === "string"
+            ? req.body.expectedSyncModel.trim().slice(0, 160)
+            : undefined,
+        allowContinueAfterWakeup: Boolean(req.body?.allowContinueAfterWakeup),
+        rootDir,
+      });
+      if (!result.ok) {
+        res.status(400).json({ ok: false, error: result.error });
+        return;
+      }
+      res.json({ ok: true, session: result.session, turn: result.turn });
+    } catch (err) {
+      res.status(500).json({
+        ok: false,
+        error: err instanceof Error ? err.message : "执行妹妹小披萨单轮交互失败。",
+      });
+    }
+  });
+
+  app.post("/api/eval/batch0/pizza/sessions/:sessionId/export", async (req: Request, res: Response) => {
+    if (!requireEvalAccess(req, res)) return;
+    const sessionId = String(req.params.sessionId || "");
+    if (!SAFE_RUN_ID_RE.test(sessionId)) {
+      res.status(400).json({ ok: false, error: "无效的小披萨会话编号。" });
+      return;
+    }
+    try {
+      const { configStore, batch0Runner } = await loadEvalBackendModules();
+      const session = batch0Runner.loadSmallPizzaSession(sessionId, rootDir);
+      if (!session) {
+        res.status(404).json({ ok: false, error: "未找到指定的妹妹小披萨会话。" });
+        return;
+      }
+      const cfg = configStore.loadEvalConfig(rootDir);
+      const secrets = configStore.collectConfigSecrets(cfg);
+      const kind = req.body?.kind === "raw_json" ? "raw_json" : "report_md";
+      if (kind === "raw_json") {
+        res.json({
+          ok: true,
+          filename: `batch0-small-pizza-${session.sessionId}.json`,
+          mimeType: "application/json;charset=utf-8",
+          content: configStore.redactSecrets(JSON.stringify(session, null, 2), secrets),
+        });
+        return;
+      }
+      const out = batch0Runner.renderSmallPizzaReportMarkdown(session, secrets);
+      res.json({
+        ok: true,
+        filename: out.filename,
+        mimeType: "text/markdown;charset=utf-8",
+        content: out.markdown,
+      });
+    } catch (err) {
+      res.status(500).json({
+        ok: false,
+        error: err instanceof Error ? err.message : "导出妹妹小披萨报告失败。",
       });
     }
   });
