@@ -44,6 +44,8 @@ export function EvalPizzaFunnelPanel({
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [deepseekModelInput, setDeepseekModelInput] = useState<string>("");
   const [geminiModelInput, setGeminiModelInput] = useState<string>("");
+  // Held strictly in React memory (never persisted to localStorage/sessionStorage); used ONLY for optional NDE_EVAL_ACCESS_TOKEN.
+  const [evalAccessToken, setEvalAccessToken] = useState<string>("");
 
   const filtered = useMemo(() => {
     if (categoryFilter === "all") return scenarios;
@@ -78,8 +80,32 @@ export function EvalPizzaFunnelPanel({
     }
   };
 
+  const formatActualModelLabel = (res: LiveEvalRunResponse): string => {
+    const raw = (res.actualModel || "").trim();
+    if (!raw || raw.toLowerCase() === "unknown" || res.actualModelKnown === false) {
+      return "未知（上游未返回）";
+    }
+    return raw;
+  };
+
   const handleRunLive = async (provider: "deepseek" | "gemini") => {
     if (!active || runningId) return;
+    if (serverStatus?.accessTokenRequired && !evalAccessToken.trim()) {
+      setDetailTab("live");
+      setLiveResults((prev) => ({
+        ...prev,
+        [active.spec.id]: {
+          response: {
+            ok: false,
+            provider,
+            errorCode: "EVAL_TOKEN_REQUIRED",
+            error: "服务端已启用 NDE_EVAL_ACCESS_TOKEN 保护，请先在下方输入评测访问令牌（仅保存在当前内存，不写入本地存储）。",
+          },
+          ranAt: new Date().toLocaleTimeString("zh-CN", { hour12: false }),
+        },
+      }));
+      return;
+    }
     setRunningId(active.spec.id);
     setDetailTab("live");
     try {
@@ -91,6 +117,7 @@ export function EvalPizzaFunnelPanel({
         systemPrompt: active.livePrompt.systemPrompt,
         userPrompt: active.livePrompt.userPrompt,
         expectJson: active.livePrompt.role === "sync",
+        accessToken: evalAccessToken.trim() || undefined,
       });
       let syncFormatOk: boolean | undefined;
       let syncFormatReason: string | undefined;
@@ -173,6 +200,16 @@ export function EvalPizzaFunnelPanel({
                 <strong style={{ color: t.inkPrimary }}>
                   {serverStatus.quota.callsUsedLastHour}/{serverStatus.quota.maxCallsPerHour} 次/时
                 </strong>
+              </span>
+            </>
+          )}
+          {serverStatus?.accessTokenRequired && (
+            <>
+              <span aria-hidden="true" style={{ color: t.inkMuted }}>
+                ·
+              </span>
+              <span style={{ color: t.accent }}>
+                令牌保护：{evalAccessToken.trim() ? "已填内存令牌" : "需填 X-Eval-Token"}
               </span>
             </>
           )}
@@ -437,7 +474,7 @@ export function EvalPizzaFunnelPanel({
                       <span aria-hidden="true">·</span>
                       <span style={{ color: activeLive?.response.ok ? t.success : t.accent }}>
                         {activeLive?.response.ok
-                          ? `真模型已实测（${activeLive.response.provider}/${activeLive.response.model}）`
+                          ? `真模型已实测（${activeLive.response.provider} · 实际=${formatActualModelLabel(activeLive.response)}）`
                           : "文学与正文效果：待真模型实测"}
                       </span>
                     </div>
@@ -641,6 +678,27 @@ export function EvalPizzaFunnelPanel({
                               }}
                             />
                           </label>
+                          {(serverStatus?.accessTokenRequired ||
+                            activeLive?.response.errorCode === "EVAL_TOKEN_REQUIRED") && (
+                            <label className="flex flex-col gap-1">
+                              <span className="text-[11px]" style={{ color: t.accent }}>
+                                评测访问令牌（X-Eval-Token，仅驻留内存）
+                              </span>
+                              <input
+                                type="password"
+                                autoComplete="off"
+                                value={evalAccessToken}
+                                onChange={(e) => setEvalAccessToken(e.target.value)}
+                                placeholder="输入服务端 NDE_EVAL_ACCESS_TOKEN"
+                                className="px-2.5 py-1 text-xs font-mono-code rounded border w-56 focus:outline-none"
+                                style={{
+                                  borderColor: t.accent,
+                                  backgroundColor: t.panelBg,
+                                  color: t.inkPrimary,
+                                }}
+                              />
+                            </label>
+                          )}
                         </div>
 
                         <div className="flex items-center gap-2 shrink-0">
@@ -688,7 +746,7 @@ export function EvalPizzaFunnelPanel({
                             className="font-medium"
                           >
                             {activeLive.response.ok
-                              ? `真模型实测完成 · ${activeLive.response.provider} · 请求=${activeLive.response.requestedModel || activeLive.response.model} → 实际返回=${activeLive.response.actualModel || activeLive.response.model}`
+                              ? `真模型实测完成 · ${activeLive.response.provider} · 请求=${activeLive.response.requestedModel || "未指定"} → 实际返回=${formatActualModelLabel(activeLive.response)}`
                               : `调用未完成 · ${activeLive.response.errorCode || "ERROR"}`}
                           </span>
                           <span style={{ color: t.inkMuted }}>

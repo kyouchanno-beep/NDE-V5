@@ -334,6 +334,277 @@ export function isSparkBoundToFocus(
   return hasSemanticOverlap(cleanFocus, entities, spark.onstage_spark || "", []);
 }
 
+const GENERIC_SCAFFOLD_LEAD_RE =
+  /^(?:玩家|主角|角色|对方|自己|彼此|双方|众人|大家|他|她|它|你|我|这里|那里|此时|此刻|随后|忽然|突然|片刻|一旁|殿内|屋内)/;
+
+function normalizeTopicFragments(text: string): string {
+  return String(text || "")
+    .toLowerCase()
+    .replace(
+      /(?:玩家|主角|角色|对方|自己|彼此|双方|众人|大家|他|她|它|你|我)[向对朝给把将请与和跟同]?/g,
+      " "
+    )
+    .replace(/[，。！？、：；“”"'（）()【】\[\]—…·\-《》|｜\s的了着过得在是有不也就都正才刚再已向对朝给把将请与和跟同]+/g, " ")
+    .trim();
+}
+
+function collectSubstantiveBigrams(text: string): Set<string> {
+  const out = new Set<string>();
+  const norm = normalizeTopicFragments(text);
+  for (const seg of norm.split(/\s+/).filter(Boolean)) {
+    for (const m of seg.matchAll(/[\u4e00-\u9fff]{2,}/g)) {
+      const run = m[0];
+      for (let i = 0; i <= run.length - 2; i++) {
+        out.add(run.slice(i, i + 2));
+      }
+    }
+    for (const m of seg.matchAll(/[a-z0-9_]{4,}/g)) {
+      out.add(m[0]);
+    }
+  }
+  return out;
+}
+
+function countNonOverlappingSharedBigrams(aText: string, bText: string): number {
+  const gramsA = collectSubstantiveBigrams(aText);
+  if (gramsA.size === 0) return 0;
+  const normB = normalizeTopicFragments(bText);
+  let count = 0;
+  const seen = new Set<string>();
+  for (const seg of normB.split(/\s+/).filter(Boolean)) {
+    for (const m of seg.matchAll(/[\u4e00-\u9fff]{2,}/g)) {
+      const run = m[0];
+      let i = 0;
+      while (i <= run.length - 2) {
+        const bg = run.slice(i, i + 2);
+        if (gramsA.has(bg) && !seen.has(bg)) {
+          seen.add(bg);
+          count += 1;
+          i += 2; // advance non-overlapping so a single 3-char run does not double count
+        } else {
+          i += 1;
+        }
+      }
+    }
+  }
+  return count;
+}
+
+function extractLeadingAnchor(text: string): string {
+  const clean = String(text || "")
+    .trim()
+    .replace(/^[「『《【"'“”（(]+/, "")
+    .trim();
+  if (!clean || GENERIC_SCAFFOLD_LEAD_RE.test(clean)) return "";
+  const m = clean.match(/^([\u4e00-\u9fff]{2,3})/);
+  if (!m) return "";
+  const candidate = m[1].slice(0, 2).toLowerCase();
+  if (GENERIC_SCAFFOLD_LEAD_RE.test(candidate)) return "";
+  return candidate;
+}
+
+export interface SparkEventRelevanceParams {
+  factLine: string;
+  factInvolved: string[];
+  allBoxSparks?: SparkItem[];
+  competingSparks?: SparkItem[];
+  d0PickIds?: string[];
+  playerName?: string;
+}
+
+export interface SparkEventRelevanceResult {
+  /** Strictly order-independent discriminative score for multi-spark focus attribution. */
+  score: number;
+  /** True ONLY when `factLine` has genuine, non-protagonist-only event relevance to this spark. */
+  relevant: boolean;
+}
+
+/**
+ * Evaluates event-level relevance between a Sync `fact_line` / `fact_involved` and a specific plot spark.
+ * - Automatically identifies ubiquitous/protagonist entities (from `playerName` or entities shared across
+ *   multiple distinct plot sparks) so high-frequency protagonist co-occurrence never causes cross-talk.
+ * - Strictly independent of spark array ordering.
+ */
+export function evaluateSparkEventRelevance(
+  spark: SparkItem,
+  params: SparkEventRelevanceParams
+): SparkEventRelevanceResult {
+  const cleanFact = String(params.factLine || "").trim();
+  const cleanFactLow = cleanFact.toLowerCase();
+  if (!cleanFactLow) return { score: 0, relevant: false };
+
+  const sparkCoreText = [
+    spark.focusTag || "",
+    spark.sourceId || "",
+    spark.onstage_spark || "",
+    spark.characterStance || "",
+  ]
+    .filter(Boolean)
+    .join(" ")
+    .toLowerCase();
+
+  const normInvolved = Array.isArray(params.factInvolved)
+    ? Array.from(
+        new Set(
+          params.factInvolved
+            .map((e) => String(e || "").trim().toLowerCase())
+            .filter((e) => e.length >= 2)
+        )
+      )
+    : [];
+
+  // Identify ubiquitous / protagonist entities that cannot disambiguate between parallel events
+  const ubiquitous = new Set<string>();
+  const cleanPlayer = String(params.playerName || "").trim().toLowerCase();
+  if (cleanPlayer.length >= 2) ubiquitous.add(cleanPlayer);
+
+  const competingPlot = (params.competingSparks || []).filter(
+    (s) => s && s.sourceType !== "trace" && !s.isSafeExit
+  );
+  const allBoxPlot = (params.allBoxSparks || []).filter(
+    (s) => s && s.sourceType !== "trace" && !s.isSafeExit
+  );
+  const entityPool = normInvolved.length > 0 ? normInvolved : [];
+  const sparkTextOf = (s: SparkItem): string =>
+    `${s.focusTag || ""} ${s.sourceId || ""} ${s.onstage_spark || ""} ${s.characterStance || ""}`.toLowerCase();
+
+  for (const ent of entityPool) {
+    if (competingPlot.length >= 2) {
+      const hits = competingPlot.filter((s) => sparkTextOf(s).includes(ent)).length;
+      if (hits >= 2) ubiquitous.add(ent);
+    }
+    if (allBoxPlot.length >= 2) {
+      const hits = allBoxPlot.filter((s) => sparkTextOf(s).includes(ent)).length;
+      if (hits >= 2) ubiquitous.add(ent);
+    }
+  }
+  // Also detect ubiquitous 2-char subjects across competing sparks even when factInvolved is empty
+  if (competingPlot.length >= 2) {
+    const firstGrams = collectSubstantiveBigrams(sparkTextOf(competingPlot[0]));
+    for (const bg of firstGrams) {
+      if (competingPlot.every((s) => sparkTextOf(s).includes(bg))) {
+        ubiquitous.add(bg);
+      }
+    }
+  }
+
+  const matchedAllEntities = normInvolved.filter((e) => sparkCoreText.includes(e));
+  const matchedDiscriminativeEntities = normInvolved.filter(
+    (e) => !ubiquitous.has(e) && sparkCoreText.includes(e)
+  );
+  const unmatchedNonUbiqEntities = normInvolved.filter(
+    (e) => !ubiquitous.has(e) && !sparkCoreText.includes(e)
+  );
+
+  const ubiquitousArr = Array.from(ubiquitous);
+  const factNoUbiq = stripMentions(cleanFactLow, ubiquitousArr);
+  const factNoEntities = stripMentions(cleanFactLow, [...normInvolved, ...ubiquitousArr]);
+  const sparkNoEntities = stripMentions(sparkCoreText, [...normInvolved, ...ubiquitousArr]);
+
+  // 1) Tag / sourceId match (after stripping ubiquitous protagonist entities)
+  const tagSourceRaw = `${spark.focusTag || ""} ${spark.sourceId || ""}`.toLowerCase().trim();
+  const tagSourceNoUbiq = stripMentions(tagSourceRaw, ubiquitousArr);
+  const tagGrams = collectSubstantiveBigrams(tagSourceNoUbiq);
+  let tagMatch = false;
+  for (const tg of tagGrams) {
+    if (factNoUbiq.includes(tg)) {
+      tagMatch = true;
+      break;
+    }
+  }
+
+  // 2) Non-entity contiguous 3+ char topic phrase match (e.g. "失踪弟子", "拍卖行底细", "暗中搭伙")
+  const topicPhrase3 = hasSharedContiguousTopic(factNoEntities, sparkNoEntities, 3);
+
+  // 3) >= 2 distinct non-overlapping 2-char non-entity stems (e.g. "周转" + "女修")
+  const distinctBigrams = countNonOverlappingSharedBigrams(factNoEntities, sparkNoEntities);
+  const multiBigramMatch = distinctBigrams >= 2;
+
+  // 4) Non-ubiquitous counterparty lead-anchor match (e.g. spark starts with "玄骨..." and factLine mentions "玄骨")
+  const leadAnchor =
+    extractLeadingAnchor(spark.onstage_spark) || extractLeadingAnchor(spark.characterStance || "");
+  const leadAnchorMatch =
+    Boolean(leadAnchor) &&
+    !ubiquitous.has(leadAnchor) &&
+    factNoUbiq.includes(leadAnchor) &&
+    unmatchedNonUbiqEntities.length === 0;
+
+  // Event relevance (strictly independent of d0PickIds so an unrelated soup turn cannot hijack a picked spark)
+  const hasTopicEvidence = tagMatch || topicPhrase3 || multiBigramMatch;
+  const hasBothParticipants =
+    matchedAllEntities.length >= 2 && unmatchedNonUbiqEntities.length === 0;
+  const hasExclusiveCounterparty =
+    matchedDiscriminativeEntities.length >= 1 &&
+    unmatchedNonUbiqEntities.length === 0 &&
+    (competingPlot.length >= 2 || allBoxPlot.length >= 2 || leadAnchorMatch);
+
+  const relevant =
+    hasTopicEvidence || hasBothParticipants || hasExclusiveCounterparty || leadAnchorMatch;
+
+  // Discriminative score (strictly order-independent)
+  let score = 0;
+  if (tagMatch) score += 4;
+  if (topicPhrase3) score += 4;
+  if (multiBigramMatch) score += 3;
+  score += matchedDiscriminativeEntities.length * 3;
+  if (leadAnchorMatch) score += 3;
+
+  // Continuity preference signal: if d0_pick_ids uniquely selects a strict subset of competing sparks
+  const pickSet = new Set(
+    (params.d0PickIds || []).map((id) => String(id || "").trim().toLowerCase()).filter(Boolean)
+  );
+  if (pickSet.size > 0 && competingPlot.length >= 2) {
+    const pickedCompetingCount = competingPlot.filter((s) =>
+      pickSet.has(s.id.toLowerCase())
+    ).length;
+    if (pickedCompetingCount > 0 && pickedCompetingCount < competingPlot.length) {
+      if (pickSet.has(spark.id.toLowerCase())) {
+        score += 2;
+      }
+    }
+  }
+
+  return { score, relevant };
+}
+
+function selectAttributedSparks(
+  candidates: SparkItem[],
+  params: {
+    factLine: string;
+    factInvolved: string[];
+    allBoxSparks: SparkItem[];
+    d0PickIds?: string[];
+    playerName?: string;
+  }
+): { attributed: SparkItem[]; ambiguous: boolean } {
+  if (candidates.length <= 1) {
+    return { attributed: candidates, ambiguous: false };
+  }
+  const scored = candidates.map((sp) => ({
+    sp,
+    evalRes: evaluateSparkEventRelevance(sp, {
+      factLine: params.factLine,
+      factInvolved: params.factInvolved,
+      allBoxSparks: params.allBoxSparks,
+      competingSparks: candidates,
+      d0PickIds: params.d0PickIds,
+      playerName: params.playerName,
+    }),
+  }));
+  let maxScore = 0;
+  for (const item of scored) {
+    if (item.evalRes.score > maxScore) maxScore = item.evalRes.score;
+  }
+  if (maxScore <= 0) {
+    return { attributed: [], ambiguous: true };
+  }
+  const winners = scored.filter((item) => item.evalRes.score === maxScore).map((item) => item.sp);
+  if (winners.length === 1) {
+    return { attributed: winners, ambiguous: false };
+  }
+  return { attributed: [], ambiguous: true };
+}
+
 function deriveFocusLabel(
   consumedPlotSparks: SparkItem[],
   factInvolved: string[],
@@ -349,7 +620,11 @@ function deriveFocusLabel(
     }
   }
   if (structuredSparks.length > 0) {
-    const raw = structuredSparks[0].onstage_spark
+    const first = structuredSparks[0];
+    if (first.sourceId && first.sourceId.trim().length >= 2) {
+      return first.sourceId.trim().slice(0, 36);
+    }
+    const raw = first.onstage_spark
       .replace(/[（(][^）)]{0,30}[）)]/g, "")
       .split(/[，。；！？、]/)[0]
       .trim();
@@ -444,6 +719,10 @@ export interface AdvanceFunnelSyncInput {
   playerStance?: PlayerStance;
   /** V5.3.3 sparse Directed step verdict when mode === "directed". */
   directedStep?: SyncCheckResult["directed_step"];
+  /** V5.3.3+ validated next-turn d0_pick_ids used as an order-independent continuity signal when disambiguating parallel sparks. */
+  d0PickIds?: string[];
+  /** Optional player character name excluded from discriminative entity attribution. */
+  playerName?: string;
   hasExplicitDirectorNote?: boolean;
   isManualOverride?: boolean;
 }
@@ -515,10 +794,29 @@ export function advanceFunnelOnSync(input: AdvanceFunnelSyncInput): AdvanceFunne
     ? input.factInvolved.map((x) => String(x || "").trim()).filter(Boolean)
     : [];
 
+  // Order-independent disambiguation when multiple parallel plot sparks are reported in the same turn:
+  // never let `input.sparks` array order decide player focus or merge parallel sparks into one Candidate.
+  const consumedAttr = selectAttributedSparks(consumedPlotSparks, {
+    factLine,
+    factInvolved,
+    allBoxSparks: input.sparks || [],
+    d0PickIds: input.d0PickIds,
+    playerName: input.playerName,
+  });
+  const inProgressAttr = selectAttributedSparks(turnInProgressPlotSparks, {
+    factLine,
+    factInvolved,
+    allBoxSparks: input.sparks || [],
+    d0PickIds: input.d0PickIds,
+    playerName: input.playerName,
+  });
+  const attributedConsumedPlotSparks = consumedAttr.attributed;
+  const attributedInProgressPlotSparks = inProgressAttr.attributed;
+
   const turnSignalText = [
     factLine,
     improvSeed,
-    ...consumedPlotSparks.map((s) => `${s.focusTag || ""} ${s.onstage_spark}`),
+    ...attributedConsumedPlotSparks.map((s) => `${s.focusTag || ""} ${s.onstage_spark}`),
   ]
     .filter(Boolean)
     .join(" ");
@@ -567,13 +865,13 @@ export function advanceFunnelOnSync(input: AdvanceFunnelSyncInput): AdvanceFunne
         exitedEntities: [...cv.entities],
       };
     }
-    const matchedConvergedSpark = consumedPlotSparks.some(
-      (s) =>
-        Boolean(s.funnelLayer) ||
-        (s.focusTag &&
-          hasSemanticOverlap(cv.focus, cv.entities, s.focusTag, [])) ||
-        hasSemanticOverlap(cv.focus, cv.entities, s.onstage_spark, [])
-    );
+    const sparkMatchesConvergedFocus = (s: SparkItem): boolean =>
+      Boolean(s.funnelLayer) ||
+      Boolean(s.focusTag && doesFocusMatch(cv.focus, cv.entities, s.focusTag)) ||
+      Boolean(s.sourceId && doesFocusMatch(cv.focus, cv.entities, s.sourceId)) ||
+      hasSemanticOverlap(cv.focus, cv.entities, s.onstage_spark, []);
+
+    const matchedConvergedSpark = consumedPlotSparks.some(sparkMatchesConvergedFocus);
     const matchedConvergedImprov =
       Boolean(improvSeed) &&
       hasSemanticOverlap(
@@ -640,12 +938,7 @@ export function advanceFunnelOnSync(input: AdvanceFunnelSyncInput): AdvanceFunne
 
     const matchedConvergedInProgress =
       input.playerStance === "investing" &&
-      turnInProgressPlotSparks.some(
-        (s) =>
-          Boolean(s.funnelLayer) ||
-          (s.focusTag && hasSemanticOverlap(cv.focus, cv.entities, s.focusTag, [])) ||
-          hasSemanticOverlap(cv.focus, cv.entities, s.onstage_spark, [])
-      );
+      turnInProgressPlotSparks.some(sparkMatchesConvergedFocus);
 
     // Do NOT count NPC/world activity as player engagement when Sync explicitly reports `uninvolved`.
     if (
@@ -681,34 +974,38 @@ export function advanceFunnelOnSync(input: AdvanceFunnelSyncInput): AdvanceFunne
     // Evaluate CURRENT-TURN structured & semantic match BEFORE checking breather decay,
     // so climax_blank / decelerate does NOT wipe backstage focus when the player is actively
     // investing in the same ongoing interaction (onstage yields while backstage retains focus).
-    const inProgressMatchesCandidate = turnInProgressPlotSparks.some(
-      (s) =>
-        cand.sourceSparkIds.includes(s.id) ||
-        (s.focusTag &&
-          hasSemanticOverlap(cand.focus, cand.entities, s.focusTag, [], cand.evidenceExcerpts, 3)) ||
-        hasSemanticOverlap(cand.focus, cand.entities, s.onstage_spark, [], cand.evidenceExcerpts, 3)
-    );
+    const matchesCandidateSpark = (s: SparkItem): boolean =>
+      cand.sourceSparkIds.includes(s.id) ||
+      Boolean(
+        s.focusTag &&
+          hasSemanticOverlap(cand.focus, cand.entities, s.focusTag, [], cand.evidenceExcerpts, 3)
+      ) ||
+      hasSemanticOverlap(cand.focus, cand.entities, s.onstage_spark, [], cand.evidenceExcerpts, 3);
+
+    const matchedInProgressSparks = attributedInProgressPlotSparks.filter(matchesCandidateSpark);
+    const matchedConsumedSparks = attributedConsumedPlotSparks.filter(matchesCandidateSpark);
+    const inProgressMatchesCandidate = matchedInProgressSparks.length > 0;
+    const rawInProgressMentionsCandidate = turnInProgressPlotSparks.some(matchesCandidateSpark);
+
     // CRITICAL INVARIANT: prose performing an in-progress spark is NEVER equivalent to player investment.
     // Only when Sync ALSO confirms `playerStance === "investing"` can an in-progress match advance/promote Candidate;
     // when `playerStance` is omitted or `"observing"`, an in-progress match merely prevents premature drop back to Spread.
     const inProgressWithPlayerInvesting =
       inProgressMatchesCandidate && input.playerStance === "investing";
     const inProgressHoldWithoutInvesting =
-      inProgressMatchesCandidate && input.playerStance !== "investing";
+      (inProgressMatchesCandidate && input.playerStance !== "investing") ||
+      (inProgressAttr.ambiguous && rawInProgressMentionsCandidate);
 
+    // P1-3 Strict Guard: `cand.sourceSparkIds` tracks identity ONLY, NOT confirmed player investment!
+    // A Candidate originally seeded by prose-only `in_progress` (hasStructuredHook=false) MUST NOT
+    // auto-promote to Converged on Turn 2 when `in_progress_spark_ids` is empty and `player_stance` is omitted.
     const hasStructuredSignal =
-      cand.sourceSparkIds.length > 0 ||
       Boolean(cand.hasStructuredHook) ||
-      consumedPlotSparks.length > 0 ||
+      matchedConsumedSparks.length > 0 ||
       inProgressWithPlayerInvesting ||
       Boolean(improvSeed);
     const overlapsCandidate =
-      consumedPlotSparks.some(
-        (s) =>
-          cand.sourceSparkIds.includes(s.id) ||
-          (s.focusTag &&
-            hasSemanticOverlap(cand.focus, cand.entities, s.focusTag, [], cand.evidenceExcerpts, 3))
-      ) ||
+      matchedConsumedSparks.length > 0 ||
       inProgressWithPlayerInvesting ||
       hasSemanticOverlap(
         cand.focus,
@@ -748,7 +1045,49 @@ export function advanceFunnelOnSync(input: AdvanceFunnelSyncInput): AdvanceFunne
       };
     }
 
+    if (inProgressAttr.ambiguous && rawInProgressMentionsCandidate && input.floor > cand.lastActiveFloor) {
+      // Multiple parallel sparks are active with ambiguous attribution: keep observing without promoting.
+      return {
+        funnel: {
+          ...cur,
+          mode: "candidate",
+          candidate: {
+            ...cand,
+            lastActiveFloor: input.floor,
+          },
+        },
+        convergePierceTriggered: false,
+        convergePierceReason: "",
+        softExitTriggered: false,
+      };
+    }
+
     if (overlapsCandidate && input.floor > cand.lastActiveFloor) {
+      // If Candidate was seeded from a spark card without confirmed investment yet, AND this turn ALSO lacks
+      // consumed/improv_seed/explicit investing (e.g., NPC repeating opening while player stance is omitted),
+      // stay in Candidate observation without incrementing engagedTurns or piercing cooldown.
+      const unconfirmedSparkRepetition =
+        cand.sourceSparkIds.length > 0 &&
+        !cand.hasStructuredHook &&
+        matchedConsumedSparks.length === 0 &&
+        !improvSeed &&
+        input.playerStance !== "investing";
+      if (unconfirmedSparkRepetition) {
+        return {
+          funnel: {
+            ...cur,
+            mode: "candidate",
+            candidate: {
+              ...cand,
+              lastActiveFloor: input.floor,
+            },
+          },
+          convergePierceTriggered: false,
+          convergePierceReason: "",
+          softExitTriggered: false,
+        };
+      }
+
       const nextTurns = cand.engagedTurns + 1;
       const mergedEntities = Array.from(new Set([...cand.entities, ...factInvolved])).slice(0, 6);
       const mergedExcerpts = [
@@ -758,8 +1097,8 @@ export function advanceFunnelOnSync(input: AdvanceFunnelSyncInput): AdvanceFunne
       const mergedSourceSparkIds = Array.from(
         new Set([
           ...cand.sourceSparkIds,
-          ...consumedPlotSparks.map((s) => s.id),
-          ...(inProgressWithPlayerInvesting ? turnInProgressPlotSparks.map((s) => s.id) : []),
+          ...matchedConsumedSparks.map((s) => s.id),
+          ...(inProgressWithPlayerInvesting ? matchedInProgressSparks.map((s) => s.id) : []),
         ])
       ).slice(-4);
 
@@ -849,26 +1188,31 @@ export function advanceFunnelOnSync(input: AdvanceFunnelSyncInput): AdvanceFunne
     }
 
     // Player shifted away on the next turn -> silent decay to Spread (ZERO Brain cost, ZERO lock-in!)
-    // If they actively engaged a DIFFERENT plot spark, in-progress spark, or improv seed, start a fresh Candidate for that instead.
+    // If they actively engaged a DIFFERENT unambiguous plot spark, in-progress spark, or improv seed, start a fresh Candidate for that instead.
     if (
-      consumedPlotSparks.length > 0 ||
+      attributedConsumedPlotSparks.length > 0 ||
       Boolean(improvSeed) ||
-      (turnInProgressPlotSparks.length > 0 && !isBreatherStage)
+      (attributedInProgressPlotSparks.length > 0 && !isBreatherStage)
     ) {
       const nextFocus = deriveFocusLabel(
-        consumedPlotSparks,
+        attributedConsumedPlotSparks,
         factInvolved,
         improvSeed,
         factLine,
-        turnInProgressPlotSparks
+        attributedInProgressPlotSparks
       );
       if (nextFocus) {
         const nextSourceIds = Array.from(
-          new Set([
-            ...consumedPlotSparks.map((s) => s.id),
-            ...turnInProgressPlotSparks.map((s) => s.id),
-          ])
+          new Set(
+            attributedConsumedPlotSparks.length > 0
+              ? attributedConsumedPlotSparks.map((s) => s.id)
+              : attributedInProgressPlotSparks.map((s) => s.id)
+          )
         ).slice(-4);
+        const nextHasStructuredHook =
+          attributedConsumedPlotSparks.length > 0 ||
+          Boolean(improvSeed) ||
+          (attributedInProgressPlotSparks.length > 0 && input.playerStance === "investing");
         return {
           funnel: {
             ...cur,
@@ -881,7 +1225,7 @@ export function advanceFunnelOnSync(input: AdvanceFunnelSyncInput): AdvanceFunne
               engagedTurns: 1,
               evidenceExcerpts: factLine ? [`F${input.floor}: ${factLine.slice(0, 110)}`] : [],
               sourceSparkIds: nextSourceIds,
-              hasStructuredHook: true,
+              hasStructuredHook: nextHasStructuredHook,
             },
           },
           convergePierceTriggered: false,
@@ -918,37 +1262,53 @@ export function advanceFunnelOnSync(input: AdvanceFunnelSyncInput): AdvanceFunne
       input.factCertainty !== "uncertain";
     const isBreatherStage =
       input.nextStageMode === "climax_blank" || input.nextStageMode === "decelerate";
+
+    // When multiple parallel sparks opened/consumed simultaneously with ambiguous evidence (and no improv_seed),
+    // stay in Spread observing rather than letting array order decide player interest.
+    const blockedByAmbiguousParallelSparks =
+      !improvSeed &&
+      ((consumedPlotSparks.length > 1 && consumedAttr.ambiguous) ||
+        (consumedPlotSparks.length === 0 &&
+          turnInProgressPlotSparks.length > 1 &&
+          inProgressAttr.ambiguous));
+
     const hasInProgressOpenHook =
-      turnInProgressPlotSparks.length > 0 &&
+      attributedInProgressPlotSparks.length > 0 &&
       (!isBreatherStage || input.playerStance === "investing");
     const hasSubstantiveHook =
-      consumedPlotSparks.length > 0 ||
-      Boolean(improvSeed) ||
-      hasInProgressOpenHook ||
-      (isConfirmedGroundedTurn &&
-        factInvolved.length > 0 &&
-        factLine.length >= 12 &&
-        !isBreatherStage);
+      !blockedByAmbiguousParallelSparks &&
+      (attributedConsumedPlotSparks.length > 0 ||
+        Boolean(improvSeed) ||
+        hasInProgressOpenHook ||
+        (consumedPlotSparks.length === 0 &&
+          turnInProgressPlotSparks.length === 0 &&
+          isConfirmedGroundedTurn &&
+          factInvolved.length > 0 &&
+          factLine.length >= 12 &&
+          !isBreatherStage));
 
     if (hasSubstantiveHook) {
       const nextFocus = deriveFocusLabel(
-        consumedPlotSparks,
+        attributedConsumedPlotSparks,
         factInvolved,
         improvSeed,
         factLine,
-        turnInProgressPlotSparks
+        attributedInProgressPlotSparks
       );
       if (nextFocus) {
         const sourceSparkIds = Array.from(
-          new Set([
-            ...consumedPlotSparks.map((s) => s.id),
-            ...turnInProgressPlotSparks.map((s) => s.id),
-          ])
+          new Set(
+            attributedConsumedPlotSparks.length > 0
+              ? attributedConsumedPlotSparks.map((s) => s.id)
+              : attributedInProgressPlotSparks.map((s) => s.id)
+          )
         ).slice(-4);
+        // Prose opening (`in_progress`) without explicit `investing` records spark identity in `sourceSparkIds`,
+        // while keeping `hasStructuredHook = false` so missing investment receipt on Turn 2 cannot falsely converge.
         const hasStructuredHook =
-          consumedPlotSparks.length > 0 ||
-          turnInProgressPlotSparks.length > 0 ||
-          Boolean(improvSeed);
+          attributedConsumedPlotSparks.length > 0 ||
+          Boolean(improvSeed) ||
+          (attributedInProgressPlotSparks.length > 0 && input.playerStance === "investing");
         return {
           funnel: {
             ...cur,

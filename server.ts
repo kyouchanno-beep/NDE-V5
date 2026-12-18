@@ -8,9 +8,11 @@ import { GoogleGenAI } from "@google/genai";
 import {
   checkEvalAccessControl,
   EvalQuotaGuard,
+  isActualModelKnown,
+  resolveUpstreamActualModel,
   validateLiveEvalRequest,
   type LiveEvalRunRequest,
-} from "./src/utils/evalServerGuard";
+} from "./src/utils/evalServerGuard.ts";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -81,8 +83,7 @@ async function runDeepSeekLive(req: LiveEvalRunRequest): Promise<{
       total_tokens?: number;
     };
   };
-  const actualModel =
-    typeof data.model === "string" && data.model.trim() ? data.model.trim() : requestedModel;
+  const actualModel = resolveUpstreamActualModel(data.model);
   const rawText = data.choices?.[0]?.message?.content ?? "";
   return {
     requestedModel,
@@ -125,10 +126,7 @@ async function runGeminiLive(req: LiveEvalRunRequest): Promise<{
   });
 
   const returnedModelRaw = (interaction as { model?: unknown }).model;
-  const actualModel =
-    typeof returnedModelRaw === "string" && returnedModelRaw.trim()
-      ? returnedModelRaw.trim()
-      : requestedModel;
+  const actualModel = resolveUpstreamActualModel(returnedModelRaw);
   const outputText =
     typeof (interaction as { output_text?: unknown }).output_text === "string"
       ? (interaction as { output_text: string }).output_text
@@ -155,7 +153,7 @@ async function runGeminiLive(req: LiveEvalRunRequest): Promise<{
   };
 }
 
-async function createApp() {
+export async function createApp() {
   const app = express();
   app.disable("x-powered-by");
   app.use(express.json({ limit: "256kb" }));
@@ -248,6 +246,7 @@ async function createApp() {
         provider: validated.value.provider,
         requestedModel: result.requestedModel,
         actualModel: result.actualModel,
+        actualModelKnown: isActualModelKnown(result.actualModel),
         model: result.model,
         durationMs: Date.now() - startedAt,
         rawText: result.rawText,
@@ -286,13 +285,19 @@ async function createApp() {
   return app;
 }
 
-createApp()
-  .then((app) => {
-    app.listen(PORT, "0.0.0.0", () => {
-      console.log(`[nde-workbench] listening on http://0.0.0.0:${PORT} (${IS_PROD ? "prod" : "dev"})`);
+const isMainModule =
+  typeof process.argv[1] === "string" &&
+  path.resolve(process.argv[1]) === path.resolve(__filename);
+
+if (isMainModule) {
+  createApp()
+    .then((app) => {
+      app.listen(PORT, "0.0.0.0", () => {
+        console.log(`[nde-workbench] listening on http://0.0.0.0:${PORT} (${IS_PROD ? "prod" : "dev"})`);
+      });
+    })
+    .catch((err) => {
+      console.error("[nde-workbench] failed to start:", err);
+      process.exit(1);
     });
-  })
-  .catch((err) => {
-    console.error("[nde-workbench] failed to start:", err);
-    process.exit(1);
-  });
+}

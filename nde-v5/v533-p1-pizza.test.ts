@@ -414,7 +414,11 @@ test("Audit P1-1: real Spread-start 3-turn in_progress investing converges clean
     st.macro.funnel?.candidate?.sourceSparkIds.includes("SP_LOAN"),
     "T1 Candidate MUST record in_progress spark ID in sourceSparkIds"
   );
-  assert.equal(st.macro.funnel?.candidate?.hasStructuredHook, true, "T1 in_progress spark counts as structured hook");
+  assert.equal(
+    st.macro.funnel?.candidate?.hasStructuredHook,
+    false,
+    "T1 prose-only in_progress without explicit investing must NOT pre-confirm structured hook (P1-3)"
+  );
 
   // Turn 2: explicit investing on same in_progress spark -> promotes cleanly to Converged (NOT dropping to Spread!)
   st = applySyncResult(
@@ -1011,4 +1015,393 @@ test("Audit P2-2: Converged A09 lens and Brain prompt align with Pizza model (su
     "Brain system prompt must unify Converged guidance with Pizza model principles"
   );
 });
+
+test("Round-2 Audit P1-1: multi-spark parallel in_progress attributes focus by event evidence (order-invariant even without focusTag) and stays observing when ambiguous", () => {
+  const mkPairState = (order: "AB" | "BA", withFocusTag: boolean): NdeV5State => {
+    const s = createDefaultState(`r2_p1_1_${order}_${withFocusTag}`);
+    s.macro.initialized = true;
+    s.macro.lastBrainFloor = 8;
+    s.macro.funnel = {
+      mode: "spread",
+      candidate: null,
+      converged: null,
+      directed: null,
+      recentClosedFocuses: [],
+    };
+    const spA = {
+      id: "SP_A",
+      sourceType: "thread" as const,
+      sourceId: "元瑶借款",
+      ...(withFocusTag ? { focusTag: "元瑶借灵石" } : {}),
+      urgency: "ready" as const,
+      onstage_spark: "元瑶低声向韩立借两百灵石周转。",
+      trigger_hint: "偏厅落座时",
+      characterStance: "元瑶神色窘迫但克制",
+      status: "available" as const,
+      shownCount: 1,
+      createdFloor: 8,
+    };
+    const spB = {
+      id: "SP_B",
+      sourceType: "thread" as const,
+      sourceId: "追查失踪弟子",
+      ...(withFocusTag ? { focusTag: "追查失踪弟子" } : {}),
+      urgency: "ready" as const,
+      onstage_spark: "玄骨请韩立追查失踪弟子的下落。",
+      trigger_hint: "廊下独处时",
+      characterStance: "玄骨暗藏算计",
+      status: "available" as const,
+      shownCount: 1,
+      createdFloor: 8,
+    };
+    s.macro.sparks = order === "AB" ? [spA, spB] : [spB, spA];
+    return s;
+  };
+
+  for (const withFocusTag of [true, false]) {
+    const results: Array<{ mode?: string; focus?: string; t1Ids: string[] }> = [];
+    for (const order of ["AB", "BA"] as const) {
+      let st = mkPairState(order, withFocusTag);
+      // Turn 1: both SP_A and SP_B start simultaneously, but fact_line/fact_involved/d0_pick_ids clearly point to SP_B
+      st = applySyncResult(
+        st,
+        {
+          fact_line: "韩立只追问玄骨失踪弟子的姓氏。",
+          fact_involved: ["玄骨", "韩立"],
+          consumed_spark_ids: [],
+          in_progress_spark_ids: ["SP_B", "SP_A"],
+          expired_spark_ids: [],
+          intensity: "friction",
+          next_stage_mode: "play_picks",
+          d0_pick_ids: ["SP_B"],
+        },
+        10
+      ).state;
+      assert.equal(st.macro.funnel?.mode, "candidate", `order=${order} T1 should seed Candidate for SP_B`);
+      const t1Ids = [...(st.macro.funnel?.candidate?.sourceSparkIds || [])];
+      assert.deepEqual(
+        t1Ids,
+        ["SP_B"],
+        `order=${order} (focusTag=${withFocusTag}) MUST bind Candidate ONLY to SP_B, never mechanically merge SP_A`
+      );
+      assert.ok(
+        !st.macro.funnel?.candidate?.focus.includes("元瑶") &&
+          !st.macro.funnel?.candidate?.focus.includes("灵石"),
+        `order=${order} (focusTag=${withFocusTag}) Candidate focus must belong to SP_B, got: ${st.macro.funnel?.candidate?.focus}`
+      );
+
+      // Turn 2: only SP_B continues with investing -> MUST converge to SP_B (disappeared disciple), NEVER SP_A (borrowing)
+      st = applySyncResult(
+        st,
+        {
+          fact_line: "韩立继续追问失踪弟子最后现身的地点。",
+          fact_involved: ["玄骨", "韩立"],
+          consumed_spark_ids: [],
+          in_progress_spark_ids: ["SP_B"],
+          expired_spark_ids: [],
+          intensity: "friction",
+          next_stage_mode: "play_picks",
+          d0_pick_ids: ["SP_B"],
+          player_stance: "investing",
+        },
+        11
+      ).state;
+      assert.equal(st.macro.funnel?.mode, "converged", `order=${order} T2 investing on SP_B must converge`);
+      const convFocus = st.macro.funnel?.converged?.focus || "";
+      assert.ok(
+        !convFocus.includes("元瑶") && !convFocus.includes("灵石"),
+        `order=${order} (focusTag=${withFocusTag}) MUST NOT converge onto 元瑶借款, got: ${convFocus}`
+      );
+      assert.ok(
+        convFocus.includes("失踪弟子") || convFocus.includes("玄骨"),
+        `order=${order} (focusTag=${withFocusTag}) MUST converge onto 追查失踪弟子, got: ${convFocus}`
+      );
+      results.push({ mode: st.macro.funnel?.mode, focus: convFocus, t1Ids });
+    }
+    // Order invariance: swapping [SP_A, SP_B] <-> [SP_B, SP_A] produces identical narrative judgment
+    assert.deepEqual(results[0], results[1], `Swapping sparks order (focusTag=${withFocusTag}) must not alter focus attribution`);
+  }
+
+  // Ambiguous simultaneous start: two parallel sparks both open with NO disambiguating evidence -> stay Spread observing, order-invariant!
+  const ambAB = applySyncResult(
+    mkPairState("AB", false),
+    {
+      fact_line: "偏厅内众人各自落座，一时间气氛微妙。",
+      fact_involved: ["韩立"],
+      consumed_spark_ids: [],
+      in_progress_spark_ids: ["SP_A", "SP_B"],
+      expired_spark_ids: [],
+      intensity: "calm",
+      next_stage_mode: "play_picks",
+      d0_pick_ids: [],
+    },
+    10
+  ).state;
+  const ambBA = applySyncResult(
+    mkPairState("BA", false),
+    {
+      fact_line: "偏厅内众人各自落座，一时间气氛微妙。",
+      fact_involved: ["韩立"],
+      consumed_spark_ids: [],
+      in_progress_spark_ids: ["SP_A", "SP_B"],
+      expired_spark_ids: [],
+      intensity: "calm",
+      next_stage_mode: "play_picks",
+      d0_pick_ids: [],
+    },
+    10
+  ).state;
+  assert.equal(ambAB.macro.funnel?.mode, "spread", "Ambiguous parallel sparks must stay in Spread observing instead of guessing by array order");
+  assert.equal(ambBA.macro.funnel?.mode, "spread", "Swapped ambiguous parallel sparks must identically stay in Spread");
+});
+
+test("Round-2 Audit P1-2: inProgressSummary checks public safety AND event relevance separately (blocks protagonist-only cross-talk and single-spark unrelated soup)", () => {
+  // 1) Multi-spark cross-talk: SP_A (元瑶借款) and SP_B (玄骨失踪弟子) both in_progress; fact_line is about SP_B and mentions protagonist 韩立
+  const multi = createDefaultState("r2_p1_2_multi");
+  multi.macro.initialized = true;
+  multi.macro.sparks = [
+    {
+      id: "SP_A",
+      sourceType: "thread",
+      sourceId: "元瑶借款",
+      urgency: "ready",
+      onstage_spark: "元瑶向韩立借两百灵石周转。",
+      trigger_hint: "偏厅",
+      status: "available",
+      shownCount: 1,
+      createdFloor: 8,
+    },
+    {
+      id: "SP_B",
+      sourceType: "thread",
+      sourceId: "追查失踪弟子",
+      urgency: "ready",
+      onstage_spark: "玄骨请韩立追查失踪弟子下落。",
+      trigger_hint: "廊下",
+      status: "available",
+      shownCount: 1,
+      createdFloor: 8,
+    },
+  ];
+  const afterMulti = applySyncResult(
+    multi,
+    {
+      fact_line: "韩立只追问玄骨失踪弟子的姓氏。",
+      fact_involved: ["玄骨", "韩立"],
+      fact_epistemic: "fact",
+      fact_certainty: "confirmed",
+      consumed_spark_ids: [],
+      in_progress_spark_ids: ["SP_B", "SP_A"],
+      expired_spark_ids: [],
+      intensity: "friction",
+      next_stage_mode: "play_picks",
+      d0_pick_ids: ["SP_B"],
+    },
+    10
+  ).state;
+  const spAAfter = afterMulti.macro.sparks.find((s) => s.id === "SP_A")!;
+  const spBAfter = afterMulti.macro.sparks.find((s) => s.id === "SP_B")!;
+  assert.equal(spBAfter.inProgressSummary, "韩立只追问玄骨失踪弟子的姓氏。", "SP_B should receive its own relevant public progress summary");
+  assert.equal(
+    spAAfter.inProgressSummary,
+    undefined,
+    "SP_A MUST NOT receive SP_B's fact_line merely because both mention protagonist 韩立"
+  );
+
+  // 2) Single in-progress spark MUST STILL verify event relevance: borrowing spark must NOT receive unrelated waiter-bringing-soup fact_line!
+  const single = createDefaultState("r2_p1_2_single_soup");
+  single.macro.initialized = true;
+  single.macro.sparks = [
+    {
+      id: "SP_LOAN",
+      sourceType: "thread",
+      sourceId: "元瑶借款",
+      urgency: "ready",
+      onstage_spark: "元瑶向韩立借两百灵石周转。",
+      trigger_hint: "客栈二楼",
+      status: "available",
+      shownCount: 1,
+      createdFloor: 8,
+    },
+  ];
+  const afterSoup = applySyncResult(
+    single,
+    {
+      fact_line: "店小二端来一碗热汤放在韩立桌前。",
+      fact_involved: ["店小二", "韩立"],
+      fact_epistemic: "fact",
+      fact_certainty: "confirmed",
+      consumed_spark_ids: [],
+      in_progress_spark_ids: ["SP_LOAN"],
+      expired_spark_ids: [],
+      intensity: "calm",
+      next_stage_mode: "play_picks",
+      d0_pick_ids: ["SP_LOAN"],
+    },
+    10
+  ).state;
+  const loanAfter = afterSoup.macro.sparks.find((s) => s.id === "SP_LOAN")!;
+  assert.equal(loanAfter.inProgress, true);
+  assert.equal(
+    loanAfter.inProgressSummary,
+    undefined,
+    "Single in-progress borrowing spark MUST NOT accept unrelated waiter-soup fact_line as inProgressSummary"
+  );
+  const d0Soup = compileAdvisoryCompass(afterSoup, { d0PressureMode: "auto" });
+  assert.ok(!d0Soup.d0Text.includes("端来一碗热汤"), "@D0 must fall back to neutral continuation cue without unrelated soup text");
+  assert.ok(d0Soup.d0Text.includes("进行中承接"), "@D0 should still render neutral in-progress continuation cue");
+});
+
+test("Round-2 Audit P1-3: missing investment receipt on Turn 2 (empty in_progress + omitted player_stance + NPC repeating opening) MUST NOT promote to Converged or pierce cooldown", () => {
+  let st = createDefaultState("r2_p1_3_missing_receipt");
+  st.macro.initialized = true;
+  st.macro.lastBrainFloor = 8;
+  st.micro.turnsSinceBrain = 1;
+  st.macro.funnel = {
+    mode: "spread",
+    candidate: null,
+    converged: null,
+    directed: null,
+    recentClosedFocuses: [],
+  };
+  st.macro.sparks = [
+    {
+      id: "SP_LOAN",
+      sourceType: "thread",
+      sourceId: "周转灵石",
+      urgency: "ready",
+      onstage_spark: "元瑶低声试探能否向韩立借两百灵石周转。",
+      trigger_hint: "客栈二楼",
+      status: "available",
+      shownCount: 1,
+      createdFloor: 8,
+    },
+  ];
+
+  // Turn 1: spark enters in_progress with NO player_stance (prose opened, investment unknown) -> Candidate observing
+  st = applySyncResult(
+    st,
+    {
+      fact_line: "元瑶试探向韩立借两百灵石周转。",
+      fact_involved: ["元瑶", "韩立"],
+      consumed_spark_ids: [],
+      in_progress_spark_ids: ["SP_LOAN"],
+      expired_spark_ids: [],
+      intensity: "calm",
+      next_stage_mode: "play_picks",
+      d0_pick_ids: ["SP_LOAN"],
+    },
+    10
+  ).state;
+  assert.equal(st.macro.funnel?.mode, "candidate");
+  assert.equal(st.micro.pendingConvergePierce, false);
+
+  // Turn 2: NPC repeats opening, player does not respond, in_progress_spark_ids is [] and player_stance is omitted!
+  st = applySyncResult(
+    st,
+    {
+      fact_line: "元瑶见韩立沉默，又轻声重复了一遍借两百灵石周转的难处。",
+      fact_involved: ["元瑶", "韩立"],
+      consumed_spark_ids: [],
+      in_progress_spark_ids: [],
+      expired_spark_ids: [],
+      intensity: "calm",
+      next_stage_mode: "play_picks",
+      d0_pick_ids: ["SP_LOAN"],
+    },
+    11
+  ).state;
+  assert.notEqual(
+    st.macro.funnel?.mode,
+    "converged",
+    "Missing in_progress_spark_ids + omitted player_stance MUST NEVER treat unknown as player investment and converge"
+  );
+  assert.equal(
+    st.micro.pendingConvergePierce,
+    false,
+    "Missing investment receipt MUST NOT pierce Brain cooldown"
+  );
+});
+
+test("Round-2 Audit P2: rawPickList rejects same-turn newly unlocked unreviewed L2 so nextD0PickIds never contradicts unreviewedUnlockedSparkIds", () => {
+  const st = createDefaultState("r2_p2_prereq_unified");
+  st.macro.initialized = true;
+  st.macro.lastBrainFloor = 8;
+  st.micro.turnsSinceBrain = 1;
+  st.macro.sparks = [
+    {
+      id: "SP_L1",
+      sourceType: "thread",
+      sourceId: "借据风波",
+      focusTag: "借据风波",
+      funnelLayer: "L1",
+      urgency: "ready",
+      onstage_spark: "女修递来一张空白借据请韩立画押。",
+      trigger_hint: "议价时",
+      status: "available",
+      shownCount: 1,
+      createdFloor: 8,
+    },
+    {
+      id: "SP_L2",
+      sourceType: "thread",
+      sourceId: "借据风波",
+      focusTag: "借据风波",
+      funnelLayer: "L2",
+      requiresSparkIds: ["SP_L1"],
+      urgency: "ready",
+      onstage_spark: "女修顺势掏出盖好指印的借据副本核对归期。",
+      trigger_hint: "签下借据后",
+      status: "available",
+      shownCount: 0,
+      createdFloor: 8,
+    },
+  ];
+
+  // Same turn: Sync consumes SP_L1 AND hallucinates picking SP_L2 (which Sync never saw in this turn's prompt!)
+  const afterSameTurn = applySyncResult(
+    st,
+    {
+      fact_line: "韩立直接撕毁借据改以赠予处理。",
+      consumed_spark_ids: ["SP_L1"],
+      expired_spark_ids: [],
+      intensity: "calm",
+      next_stage_mode: "play_picks",
+      d0_pick_ids: ["SP_L2"],
+    },
+    10
+  ).state;
+
+  const picked = afterSameTurn.micro.nextD0PickIds || [];
+  const unreviewed = afterSameTurn.micro.unreviewedUnlockedSparkIds || [];
+  assert.equal(
+    picked.includes("SP_L2"),
+    false,
+    "rawPickList MUST reject same-turn newly unlocked SP_L2 that Sync never saw"
+  );
+  assert.ok(
+    unreviewed.includes("SP_L2"),
+    "SP_L2 should remain recorded in unreviewedUnlockedSparkIds until next Sync review"
+  );
+  // Invariant: intersection of nextD0PickIds and unreviewedUnlockedSparkIds must ALWAYS be empty
+  const overlap = picked.filter((id) => unreviewed.includes(id));
+  assert.deepEqual(overlap, [], "nextD0PickIds and unreviewedUnlockedSparkIds must never contradict each other");
+
+  // Next turn: Sync now sees SP_L2 and explicitly picks it -> succeeds cleanly with zero contradiction
+  const afterNextTurn = applySyncResult(
+    afterSameTurn,
+    {
+      fact_line: "女修核对后续细节。",
+      consumed_spark_ids: [],
+      expired_spark_ids: [],
+      intensity: "calm",
+      next_stage_mode: "play_picks",
+      d0_pick_ids: ["SP_L2"],
+    },
+    11
+  ).state;
+  assert.deepEqual(afterNextTurn.micro.nextD0PickIds, ["SP_L2"]);
+  assert.deepEqual(afterNextTurn.micro.unreviewedUnlockedSparkIds, []);
+});
+
 

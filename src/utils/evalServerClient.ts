@@ -20,6 +20,7 @@ export interface LiveEvalRunResponse {
   provider?: "deepseek" | "gemini";
   requestedModel?: string;
   actualModel?: string;
+  actualModelKnown?: boolean;
   model?: string;
   durationMs?: number;
   rawText?: string;
@@ -72,12 +73,18 @@ export async function runLiveEvalViaServer(params: {
   userPrompt: string;
   expectJson?: boolean;
   model?: string;
+  accessToken?: string;
 }): Promise<LiveEvalRunResponse> {
   try {
+    const { accessToken, ...payload } = params;
+    const headers: Record<string, string> = { "Content-Type": "application/json" };
+    if (typeof accessToken === "string" && accessToken.trim().length > 0) {
+      headers["X-Eval-Token"] = accessToken.trim();
+    }
     const res = await fetch("/api/eval/run", {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(params),
+      headers,
+      body: JSON.stringify(payload),
     });
     const data = (await res.json().catch(() => null)) as LiveEvalRunResponse | null;
     if (!data) {

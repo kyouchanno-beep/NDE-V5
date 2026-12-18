@@ -107,3 +107,15 @@ test("EvalQuotaGuard enforces per-minute rate limit, per-hour cap, and sliding-w
   now += 3_600_000;
   assert.equal(guard.tryConsume().ok, true);
 });
+
+test("resolveUpstreamActualModel marks omitted upstream model as unknown instead of faking requestedModel", async () => {
+  const mod = (await import("./evalServerGuard.ts")) as unknown as {
+    resolveUpstreamActualModel?: (raw: unknown) => string;
+  };
+  assert.equal(typeof mod.resolveUpstreamActualModel, "function");
+  assert.equal(mod.resolveUpstreamActualModel!("deepseek-chat-v3"), "deepseek-chat-v3");
+  assert.equal(mod.resolveUpstreamActualModel!(""), "unknown");
+  assert.equal(mod.resolveUpstreamActualModel!(undefined), "unknown");
+  assert.equal(mod.resolveUpstreamActualModel!(null), "unknown");
+});
+

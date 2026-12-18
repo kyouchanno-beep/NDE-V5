@@ -19031,7 +19031,8 @@ test("104. V5.3.2 Natural Convergence Funnel, Prerequisite Gating, Anti-Rewind L
   assert.ok(!d0BeforeUnlock.selectedSparkIds.includes(l2Spark.id));
   assert.ok(!d0BeforeUnlock.d0Text.includes("[L1]") && !d0BeforeUnlock.d0Text.includes("[L2]") && !d0BeforeUnlock.d0Text.includes("[退路]"));
 
-  // Consume L1 -> L2 immediately unlocks!
+  // Consume L1 -> L2 unlocks for NEXT turn's Sync review (P2 unified prerequisite review gate:
+  // Sync never saw L2 on F12, so even a same-turn d0_pick_ids=[L2] is held until F13 review).
   st = applySyncResult(
     st,
     {
@@ -19048,8 +19049,30 @@ test("104. V5.3.2 Natural Convergence Funnel, Prerequisite Gating, Anti-Rewind L
     { d0PressureMode: "auto" }
   ).state;
   assert.ok(
+    !(st.micro.nextD0PickIds || []).includes(l2Spark.id) &&
+      (st.micro.unreviewedUnlockedSparkIds || []).includes(l2Spark.id),
+    "Same-turn newly unlocked L2 stays unreviewed until Sync actually sees it on the next turn"
+  );
+
+  // Next turn (F13): Sync now sees unlocked L2 and explicitly picks it -> staged cleanly for @D0!
+  st = applySyncResult(
+    st,
+    {
+      consumed_spark_ids: [],
+      intensity: "friction",
+      fact_line: "沈知微顺着暗记线索继续展开查问。",
+      fact_involved: ["沈知微", "青铜徽记"],
+      next_stage_mode: "play_picks",
+      d0_pick_ids: [l2Spark.id],
+    },
+    13,
+    0,
+    5,
+    { d0PressureMode: "auto" }
+  ).state;
+  assert.ok(
     (st.micro.nextD0PickIds || []).includes(l2Spark.id),
-    "Consuming L1 immediately unlocks L2 for Sync and @D0"
+    "After Sync reviews unlocked L2 on the next turn, L2 stages cleanly for @D0"
   );
   const d0Unlocked = compileAdvisoryCompass(st, { d0PressureMode: "auto" });
   assert.ok(d0Unlocked.selectedSparkIds.includes(l2Spark.id));

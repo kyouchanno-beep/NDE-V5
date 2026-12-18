@@ -49,6 +49,7 @@ import {
   applyTracePayoffs,
   createDefaultFunnelState,
   doesFocusMatch,
+  evaluateSparkEventRelevance,
   filterEligibleSparksByPrerequisites,
   formatFunnelBoardSummary,
   isSparkBoundToFocus,
@@ -913,8 +914,9 @@ export function applySyncResult(
   const normalizedFactCertainty = sanitizeFactCertainty(sync.fact_certainty, "confirmed");
   const normalizedFactHolders = sanitizeStringList(sync.fact_holders, 6, 32);
   const normalizedFactInvolved = sanitizeStringList(sync.fact_involved, 6, 32);
-  // P1-2 Epistemic Isolation Gate: ONLY confirmed, objective, publicly shared facts (no private/scoped holders)
-  // may be written into `sp.inProgressSummary` for @D0 onstage continuation. Private cognition remains intact in recentFacts.
+  // P1-2 Dual Gate for `sp.inProgressSummary` -> @D0 onstage continuation:
+  // Gate 1 (Public Epistemic Safety): ONLY confirmed, objective, publicly shared facts (no private/scoped holders).
+  // Private character cognition still persists intact in backstage `recentFacts`.
   const isFactPublicSafeForD0Progress =
     normalizedFactEpistemic === "fact" &&
     normalizedFactCertainty === "confirmed" &&
@@ -930,22 +932,18 @@ export function applySyncResult(
       sp.status === "available" &&
       sp.sourceType !== "trace"
   );
+  // Gate 2 (Event Relevance): verify non-protagonist-only event relevance even when only 1 spark is in-progress
+  // (prevents protagonist co-occurrence cross-talk and prevents unrelated scene beats like soup delivery from overwriting a spark).
   const factRelevantToSpark = (sp: SparkItem): boolean => {
     if (!safeSyncFactForProgress) return false;
-    if (matchedInProgressPlotSparks.length <= 1) return true;
-    const sparkHaystack = `${sp.focusTag || ""} ${sp.sourceId || ""} ${sp.onstage_spark || ""}`;
-    if (
-      normalizedFactInvolved.some(
-        (ent) => ent.length >= 2 && sparkHaystack.includes(ent)
-      )
-    ) {
-      return true;
-    }
-    const focusCore = (sp.focusTag || sp.sourceId || "").trim();
-    if (focusCore.length >= 2 && safeSyncFactForProgress.includes(focusCore)) {
-      return true;
-    }
-    return false;
+    const rel = evaluateSparkEventRelevance(sp, {
+      factLine: safeSyncFactForProgress,
+      factInvolved: normalizedFactInvolved,
+      allBoxSparks: next.macro.sparks,
+      competingSparks: matchedInProgressPlotSparks,
+      playerName: options.playerName,
+    });
+    return rel.relevant;
   };
 
   const retiredColdIds: string[] = [];
@@ -1201,6 +1199,13 @@ export function applySyncResult(
     if (!isSparkPrerequisiteMet(candidate, next.macro.sparks)) {
       continue;
     }
+    // P2 Unified Prerequisite Review Gate: reject newly unlocked dependent sparks that only became eligible
+    // AFTER this turn's consumption (Sync never saw them in this turn's prompt), keeping nextD0PickIds
+    // and unreviewedUnlockedSparkIds strictly consistent.
+    if (candidate.sourceType !== "trace" && !preTurnEligibleSparkIds.has(candidate.id)) {
+      trimmedPickIds.push(id);
+      continue;
+    }
     if (candidate.sourceType === "trace") {
       if (
         (candidate.shownCount || 0) >= 2 ||
@@ -1293,6 +1298,9 @@ export function applySyncResult(
     stageMode = "play_picks";
   }
 
+  const explicitSyncPickIds = [...validPickIds];
+  let holdingForUnreviewedUnlock = false;
+
   // When play_picks yields zero valid IDs (e.g. only a cooled-down trace or stale ID was chosen),
   // directly pick 1 eligible plot spark into `pick` mode ONLY when the current box is still fresh
   // AND the spark was already reviewed by Sync this turn (never blindly auto-grab newly unlocked L2/L3 cards).
@@ -1305,6 +1313,14 @@ export function applySyncResult(
       (suppressedTraceOnlyPick || !sync.scene_shifted)
     ) {
       validPickIds.push(autoFallbackPlotSparks[0].id);
+    } else if (
+      next.micro.unreviewedUnlockedSparkIds.length > 0 &&
+      !isStaleBoxPendingReplan &&
+      !sync.scene_shifted
+    ) {
+      // Fresh box still holds newly unlocked dependent spark(s) awaiting next-turn Sync review:
+      // keep this turn blank without poisoning the box as stale (`staleOnstageDirection`) or waking Brain.
+      holdingForUnreviewedUnlock = true;
     } else {
       stageMode = "replan_now";
     }
@@ -1454,6 +1470,14 @@ export function applySyncResult(
       next.micro.nextD0PickId = "";
       next.micro.nextD0Action = "keep_blank";
     }
+  } else if (holdingForUnreviewedUnlock) {
+    next.micro.lastPartnerWakeDecision = "no";
+    next.micro.lastPartnerWakeReason = "";
+    next.micro.pendingTopologyChange = false;
+    next.micro.topologyChangeReason = "";
+    next.micro.nextD0PickIds = [];
+    next.micro.nextD0PickId = "";
+    next.micro.nextD0Action = "keep_blank";
   } else {
     if (!isStaleBoxPendingReplan) {
       next.micro.lastPartnerWakeDecision = "no";
@@ -1506,6 +1530,8 @@ export function applySyncResult(
     isNewFloorAdvance,
     playerStance: sanitizePlayerStance(sync.player_stance),
     directedStep: sync.directed_step,
+    d0PickIds: explicitSyncPickIds,
+    playerName: options.playerName,
     hasExplicitDirectorNote: options.hasExplicitDirectorNote,
     isManualOverride: wasManualPickOrBlank,
   });

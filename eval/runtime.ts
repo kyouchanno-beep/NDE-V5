@@ -510,7 +510,7 @@ export async function runCachedEvalLlmCall(params: {
       totalTokens: capturedRawUsage.totalTokens,
       durationMs: callRes.durationMs,
       cached: false,
-      ...(capturedRawUsage.actualModel ? { actualModel: capturedRawUsage.actualModel } : {}),
+      actualModel: capturedRawUsage.actualModel || "unknown",
     },
     error: callRes.error,
   };

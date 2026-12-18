@@ -2,6 +2,19 @@ import { timingSafeEqual } from "node:crypto";
 
 export const MODEL_NAME_PATTERN = /^[a-zA-Z0-9._:/-]{2,80}$/;
 export const MAX_PROMPT_CHARS = 60_000;
+export const UNKNOWN_ACTUAL_MODEL = "unknown";
+
+export function resolveUpstreamActualModel(rawModel: unknown): string {
+  return typeof rawModel === "string" && rawModel.trim().length > 0
+    ? rawModel.trim()
+    : UNKNOWN_ACTUAL_MODEL;
+}
+
+export function isActualModelKnown(actualModel: string | undefined | null): boolean {
+  if (typeof actualModel !== "string") return false;
+  const trimmed = actualModel.trim().toLowerCase();
+  return trimmed.length > 0 && trimmed !== UNKNOWN_ACTUAL_MODEL;
+}
 
 export interface LiveEvalRunRequest {
   provider: "deepseek" | "gemini";
