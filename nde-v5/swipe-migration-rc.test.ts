@@ -1,8 +1,14 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { EXTENSION_SETTINGS_KEY, METADATA_STATE_KEY, NdeV5Orchestrator } from "./orchestrator";
+import {
+  EXTENSION_SETTINGS_KEY,
+  LAST_ACTIVE_CHAT_SLIM_KEY,
+  METADATA_STATE_KEY,
+  NdeV5Orchestrator,
+} from "./orchestrator";
 import {
   applySyncResult,
+  buildSlimBackupState,
   createDefaultState,
   detectActiveSwipeMismatch,
   mergeBrainPayload,
@@ -278,10 +284,22 @@ function createHostHarness(params: {
   chatMetadata: Record<string, unknown>;
   extensionSettings?: Record<string, unknown>;
   eventHandlers?: Map<string, (...args: any[]) => any>;
+  storageMap?: Map<string, string>;
 }) {
-  const { chatId, chat, chatMetadata, extensionSettings = {}, eventHandlers } = params;
+  const { chatId, chat, chatMetadata, extensionSettings = {}, eventHandlers, storageMap } = params;
+  const mockLocalStorage = storageMap
+    ? {
+        getItem: (k: string) => (storageMap.has(k) ? storageMap.get(k)! : null),
+        setItem: (k: string, v: string) => {
+          storageMap.set(k, String(v));
+        },
+        removeItem: (k: string) => {
+          storageMap.delete(k);
+        },
+      }
+    : undefined;
   const orch = new NdeV5Orchestrator({
-    topWindow: {} as Window,
+    topWindow: (mockLocalStorage ? { localStorage: mockLocalStorage } : {}) as unknown as Window,
     getSTContext: () => ({
       chatId,
       name1: "玩家",
@@ -629,6 +647,10 @@ function buildHistoricalSaveFixture(
   const raw: Record<string, any> = JSON.parse(JSON.stringify(persistedSwipe1));
 
   const stripToVersion = (target: any, isCheckpoint: boolean) => {
+    if (version !== "V5.3.3") {
+      delete target.micro.activeSwipeFloor;
+      delete target.micro.activeSwipeId;
+    }
     if (version === "V5.2.7") {
       // V5.2.7: no schemaRevision, no dormantFacts, no relationNotes, no funnel, no hardLedgers,
       // no clockTickedKeys, no sessionMeta, no rhythm/d0Pressure overrides, legacy { floor, text } facts, legacy ambientTrace
@@ -889,3 +911,339 @@ for (const ver of VERSIONS) {
     assert.ok(!d0After.includes("已签约"), `${ver}: post-rollback @D0 must never contain rolled-back Swipe 1 data`);
   });
 }
+
+test("RC-Swipe-5: Multi-storage slim-backup merge (older Swipe 0 chatMetadata + newer Swipe 1 LAST_ACTIVE_CHAT_SLIM_KEY) resolves accurately for BOTH Swipe 0 and Swipe 1 and persists cleanly across re-reloads", () => {
+  const chatId = "rc_slim_merge_swipe_repro";
+  const baseChat: MockChatMessage[] = [
+    { is_user: false, mes: "开场白：城西会客室。" },
+    { is_user: true, mes: "先看框架。" },
+    { is_user: false, mes: "F2：双方到场核对竞标框架。", swipe_id: 0 },
+    { is_user: true, mes: "关于签字怎么定？" },
+    { is_user: false, mes: "F4 Swipe0：合同未签，沈知微把文件推回半寸。", swipe_id: 0 },
+  ];
+  const bindingKey = resolveBindingKeyForHarness(chatId, baseChat);
+
+  // Build older Swipe 0 full state (with F2 & F4 Swipe 0 checkpoints) via production applySyncResult + saveFloorCheckpoint + persistState
+  const storageBuild = new Map<string, string>();
+  const metaBuild: Record<string, unknown> = {};
+  const writerOrch = createHostHarness({
+    chatId,
+    chat: baseChat,
+    chatMetadata: metaBuild,
+    storageMap: storageBuild,
+  });
+  let st = makeRichFloorState({
+    bindingKey,
+    floor: 2,
+    swipeId: 0,
+    tag: "F2双方到场",
+    signed: false,
+  });
+  st.directives = [];
+  st.macro.hardLedgers = [];
+  st.micro.recentFacts = [
+    {
+      id: "EV_F2_ARRIVE",
+      floor: 2,
+      swipeId: 0,
+      fact: "双方到场核对城西仓储竞标框架。",
+      epistemicType: "fact",
+      certainty: "confirmed",
+    },
+  ];
+  st.macro.sparks = [
+    {
+      id: "SP_NEGOTIATE",
+      sourceType: "thread",
+      sourceId: "合同签字节点",
+      urgency: "ready",
+      onstage_spark: "沈知微把合同推到桌中，静候你决定是否落笔。",
+      trigger_hint: "继续谈判时",
+      characterStance: "保留底价，观察对方是否签约",
+      engagement: "neutral",
+      engagedTurns: 0,
+      shownCount: 1,
+      status: "available",
+      createdFloor: 2,
+    },
+  ];
+  st = saveFloorCheckpoint(st, 2, 0);
+
+  // Sync F4 Swipe 0 ("合同未签") & persist to chatMetadata
+  const syncSwipe0: SyncCheckResult = {
+    fact_line: "【合同未签】F4 Swipe0 玩家暂缓签字，仅要求先复核账期。",
+    fact_epistemic: "fact",
+    fact_certainty: "confirmed",
+    consumed_spark_ids: [],
+    expired_spark_ids: [],
+    improv_seed: "",
+    intensity: "friction",
+    scene_shifted: false,
+    next_stage_mode: "play_picks",
+    d0_pick_ids: ["SP_NEGOTIATE"],
+    in_progress_spark_ids: ["SP_NEGOTIATE"],
+    brief_for_brain: "",
+  };
+  st = applySyncResult(st, syncSwipe0, 4, 0, 5).state;
+  st = saveFloorCheckpoint(st, 4, 0);
+  writerOrch.state = st;
+  writerOrch.persistState();
+  // Capture older server chatMetadata snapshot (Swipe 0, timestamp T1)
+  const olderMetaSwipe0 = JSON.parse(JSON.stringify(metaBuild[METADATA_STATE_KEY])) as NdeV5State;
+  olderMetaSwipe0.updatedAt = 1_700_000_001_000;
+
+  // Now simulate Swipe 1 ("已签约") synced & persisted to browser slim cache (timestamp T2 > T1),
+  // while server chatMetadata save was delayed and still holds olderMetaSwipe0!
+  let stSwipe1 = rollbackToFloor(st, 2, 0, 2).state;
+  stSwipe1.macro.sparks = [
+    {
+      id: "SP_POST_SIGN",
+      sourceType: "thread",
+      sourceId: "已签约监管账户核验",
+      urgency: "ready",
+      onstage_spark: "沈知微收起已签合同正本，顺势催问首笔监管账户的打款回执。",
+      trigger_hint: "签字落笔后",
+      characterStance: "已拿到签字凭证，盯紧履约节点",
+      engagement: "neutral",
+      engagedTurns: 0,
+      shownCount: 0,
+      status: "available",
+      createdFloor: 4,
+    },
+  ];
+  const syncSwipe1: SyncCheckResult = {
+    fact_line: "【已签约】F4 Swipe1 玩家落笔签署意向合同，沈知微收走正本。",
+    fact_epistemic: "fact",
+    fact_certainty: "confirmed",
+    consumed_spark_ids: [],
+    expired_spark_ids: [],
+    improv_seed: "",
+    intensity: "friction",
+    scene_shifted: false,
+    next_stage_mode: "play_picks",
+    d0_pick_ids: ["SP_POST_SIGN"],
+    in_progress_spark_ids: ["SP_POST_SIGN"],
+    brief_for_brain: "",
+  };
+  stSwipe1 = applySyncResult(stSwipe1, syncSwipe1, 4, 1, 5).state;
+  stSwipe1 = saveFloorCheckpoint(stSwipe1, 4, 1);
+  writerOrch.state = stSwipe1;
+  writerOrch.persistState();
+  const newerSlimSwipe1 = JSON.parse(
+    storageBuild.get(LAST_ACTIVE_CHAT_SLIM_KEY)!
+  ) as NdeV5State;
+  newerSlimSwipe1.updatedAt = 1_700_000_002_000;
+  assert.equal(newerSlimSwipe1.checkpoints.length, 0, "Slim backup must strip checkpoints by design");
+  assert.equal(newerSlimSwipe1.micro.activeSwipeFloor, 4);
+  assert.equal(newerSlimSwipe1.micro.activeSwipeId, 1);
+
+  // === Scenario A: Host currently displays F4 Swipe 0 ("合同未签") ===
+  const chatA: MockChatMessage[] = [
+    ...baseChat.slice(0, 4),
+    { is_user: false, mes: "F4 Swipe0：合同未签。", swipe_id: 0 },
+  ];
+  const metaA: Record<string, unknown> = {
+    [METADATA_STATE_KEY]: JSON.parse(JSON.stringify(olderMetaSwipe0)),
+  };
+  const storageA = new Map<string, string>([
+    [LAST_ACTIVE_CHAT_SLIM_KEY, JSON.stringify(newerSlimSwipe1)],
+  ]);
+  const orchA = createHostHarness({
+    chatId,
+    chat: chatA,
+    chatMetadata: metaA,
+    storageMap: storageA,
+  });
+  orchA.loadStateFromChat();
+
+  assert.equal(orchA.state.micro.lastSyncedFloor, 4, "Scenario A must stay on F4 Swipe 0");
+  assert.equal(orchA.state.micro.activeSwipeId, 0);
+  assert.ok(
+    orchA.state.micro.recentFacts.some((f) => f.fact.includes("合同未签")),
+    "Scenario A must restore Swipe 0 '合同未签' fact"
+  );
+  assert.ok(
+    !orchA.state.micro.recentFacts.some((f) => f.fact.includes("已签约")),
+    "Scenario A must NOT leak Swipe 1 '已签约' fact"
+  );
+  const d0A = compileAdvisoryCompass(orchA.state).d0Text;
+  assert.ok(!d0A.includes("已签") && !d0A.includes("监管账户"), "Scenario A @D0 must contain ZERO Swipe 1 leakage");
+
+  // Re-reload Scenario A -> must remain cleanly on Swipe 0 (persisted both chatMetadata and slim cache)
+  const slimAfterA = JSON.parse(storageA.get(LAST_ACTIVE_CHAT_SLIM_KEY)!) as NdeV5State;
+  assert.equal(slimAfterA.micro.activeSwipeId, 0);
+  assert.ok(!slimAfterA.micro.recentFacts.some((f) => f.fact.includes("已签约")));
+  const orchAReload = createHostHarness({
+    chatId,
+    chat: chatA,
+    chatMetadata: metaA,
+    storageMap: storageA,
+  });
+  orchAReload.loadStateFromChat();
+  assert.equal(orchAReload.state.micro.lastSyncedFloor, 4);
+  assert.ok(orchAReload.state.micro.recentFacts.some((f) => f.fact.includes("合同未签")));
+  assert.ok(!orchAReload.state.micro.recentFacts.some((f) => f.fact.includes("已签约")));
+
+  // === Scenario B (Regression Guard): Host currently displays F4 Swipe 1 ("已签约") ===
+  const chatB: MockChatMessage[] = [
+    ...baseChat.slice(0, 4),
+    { is_user: false, mes: "F4 Swipe1：已签约。", swipe_id: 1 },
+  ];
+  const metaB: Record<string, unknown> = {
+    [METADATA_STATE_KEY]: JSON.parse(JSON.stringify(olderMetaSwipe0)),
+  };
+  const storageB = new Map<string, string>([
+    [LAST_ACTIVE_CHAT_SLIM_KEY, JSON.stringify(newerSlimSwipe1)],
+  ]);
+  const orchB = createHostHarness({
+    chatId,
+    chat: chatB,
+    chatMetadata: metaB,
+    storageMap: storageB,
+  });
+  orchB.loadStateFromChat();
+
+  assert.equal(
+    orchB.state.micro.lastSyncedFloor,
+    4,
+    "Scenario B MUST preserve newer slim-backup F4 Swipe 1 progress and NEVER falsely roll back to F2"
+  );
+  assert.equal(orchB.state.micro.activeSwipeId, 1);
+  assert.ok(
+    orchB.state.micro.recentFacts.some((f) => f.fact.includes("已签约")),
+    "Scenario B must keep Swipe 1 '已签约' fact"
+  );
+  assert.ok(
+    !orchB.state.micro.recentFacts.some((f) => f.fact.includes("合同未签")),
+    "Scenario B must NOT overwrite Swipe 1 with Swipe 0 '合同未签'"
+  );
+  const d0B = compileAdvisoryCompass(orchB.state).d0Text;
+  assert.ok(d0B.includes("已签") || d0B.includes("监管账户"), "Scenario B @D0 must reflect preserved Swipe 1 progress");
+  // Checkpoints in chatMetadata must now be healed with BOTH F4 Swipe 0 and F4 Swipe 1
+  const persistedMetaB = metaB[METADATA_STATE_KEY] as NdeV5State;
+  assert.ok(persistedMetaB.checkpoints.some((c) => c.floor === 4 && c.swipeId === 0));
+  assert.ok(persistedMetaB.checkpoints.some((c) => c.floor === 4 && c.swipeId === 1));
+
+  // Re-reload Scenario B on Swipe 1 -> stays cleanly on F4 Swipe 1
+  const orchBReload = createHostHarness({
+    chatId,
+    chat: chatB,
+    chatMetadata: metaB,
+    storageMap: storageB,
+  });
+  orchBReload.loadStateFromChat();
+  assert.equal(orchBReload.state.micro.lastSyncedFloor, 4);
+  assert.ok(orchBReload.state.micro.recentFacts.some((f) => f.fact.includes("已签约")));
+
+  // And subsequently switching host back to Swipe 0 & reloading still restores preserved F4 Swipe 0 checkpoint!
+  chatB[4] = { is_user: false, mes: "F4 Swipe0：合同未签。", swipe_id: 0 };
+  const orchBSwipeBack = createHostHarness({
+    chatId,
+    chat: chatB,
+    chatMetadata: metaB,
+    storageMap: storageB,
+  });
+  orchBSwipeBack.loadStateFromChat();
+  assert.equal(orchBSwipeBack.state.micro.lastSyncedFloor, 4);
+  assert.ok(orchBSwipeBack.state.micro.recentFacts.some((f) => f.fact.includes("合同未签")));
+  assert.ok(!orchBSwipeBack.state.micro.recentFacts.some((f) => f.fact.includes("已签约")));
+});
+
+test("RC-Swipe-6: Pre-patch slim backup ledger-provenance fallback, legacy unproven slim backup non-regression, and missing matchFloor checkpoint rollback", () => {
+  const chatId = "rc_slim_compat_edges";
+  const chat: MockChatMessage[] = [
+    { is_user: false, mes: "开场白" },
+    { is_user: true, mes: "F1" },
+    { is_user: false, mes: "F2", swipe_id: 0 },
+    { is_user: true, mes: "F3" },
+    { is_user: false, mes: "F4 Swipe1", swipe_id: 1 },
+  ];
+  const bindingKey = resolveBindingKeyForHarness(chatId, chat);
+
+  // Build older Swipe 0 chatMetadata (F2 + F4 s0) and pre-patch V5.3.3 slim backup (Swipe 1 WITHOUT activeSwipeFloor/activeSwipeId, ONLY recentFacts[F4].swipeId = 1)
+  let base = makeRichFloorState({ bindingKey, floor: 2, swipeId: 0, tag: "F2", signed: false });
+  base = saveFloorCheckpoint(base, 2, 0);
+  const olderMeta = saveFloorCheckpoint(
+    applySyncResult(
+      base,
+      {
+        fact_line: "【合同未签】旧Swipe0事实",
+        consumed_spark_ids: [],
+        expired_spark_ids: [],
+        intensity: "calm",
+      },
+      4,
+      0,
+      5
+    ).state,
+    4,
+    0
+  );
+  olderMeta.updatedAt = 1_700_000_001_000;
+
+  const prePatchSwipe1Full = applySyncResult(
+    base,
+    {
+      fact_line: "【已签约】旧版轻量缓存Swipe1事实",
+      consumed_spark_ids: [],
+      expired_spark_ids: [],
+      intensity: "friction",
+    },
+    4,
+    1,
+    5
+  ).state;
+  const prePatchSlim = buildSlimBackupState(prePatchSwipe1Full);
+  delete prePatchSlim.micro.activeSwipeFloor;
+  delete prePatchSlim.micro.activeSwipeId;
+  prePatchSlim.updatedAt = 1_700_000_002_000;
+
+  // (a) Pre-patch slim backup on Swipe 1: ledger provenance detects swipeId=1 -> preserves F4 Swipe 1!
+  const meta1: Record<string, unknown> = { [METADATA_STATE_KEY]: JSON.parse(JSON.stringify(olderMeta)) };
+  const store1 = new Map<string, string>([[LAST_ACTIVE_CHAT_SLIM_KEY, JSON.stringify(prePatchSlim)]]);
+  const orch1 = createHostHarness({ chatId, chat, chatMetadata: meta1, storageMap: store1 });
+  orch1.loadStateFromChat();
+  assert.equal(orch1.state.micro.lastSyncedFloor, 4);
+  assert.ok(orch1.state.micro.recentFacts.some((f) => f.fact.includes("已签约")));
+
+  // (b) Pre-patch slim backup on Swipe 0: ledger provenance detects mismatch (1 !== 0) -> restores F4 Swipe 0!
+  const chatS0: MockChatMessage[] = [...chat.slice(0, 4), { is_user: false, mes: "F4 Swipe0", swipe_id: 0 }];
+  const meta0: Record<string, unknown> = { [METADATA_STATE_KEY]: JSON.parse(JSON.stringify(olderMeta)) };
+  const store0 = new Map<string, string>([[LAST_ACTIVE_CHAT_SLIM_KEY, JSON.stringify(prePatchSlim)]]);
+  const orch0 = createHostHarness({ chatId, chat: chatS0, chatMetadata: meta0, storageMap: store0 });
+  orch0.loadStateFromChat();
+  assert.equal(orch0.state.micro.lastSyncedFloor, 4);
+  assert.ok(orch0.state.micro.recentFacts.some((f) => f.fact.includes("合同未签")));
+  assert.ok(!orch0.state.micro.recentFacts.some((f) => f.fact.includes("已签约")));
+
+  // (c) Truly legacy V5.2.7 slim backup with ZERO Swipe provenance (no activeSwipeId, no recentFacts.swipeId, no plantedTraces.swipeId, no clockTickedKeys)
+  // winning over older chatMetadata -> MUST NOT be blindly rolled back by older chatMetadata checkpoints!
+  const unprovenLegacySlim = JSON.parse(JSON.stringify(prePatchSlim)) as NdeV5State;
+  unprovenLegacySlim.macro.plantedTraces = [];
+  unprovenLegacySlim.micro.clockTickedKeys = {};
+  unprovenLegacySlim.micro.recentFacts = unprovenLegacySlim.micro.recentFacts.map((f) => ({
+    floor: f.floor,
+    fact: f.fact,
+  }));
+  const mergedUnproven = JSON.parse(JSON.stringify(unprovenLegacySlim)) as NdeV5State;
+  mergedUnproven.checkpoints = JSON.parse(JSON.stringify(olderMeta.checkpoints));
+  const unprovenCheck = detectActiveSwipeMismatch(mergedUnproven, 4, 1, 4, {
+    checkpointsFromOlderMeta: true,
+  });
+  assert.equal(unprovenCheck.mismatch, false, "Unproven legacy slim backup must not trigger unverified forced rollback");
+  assert.equal(unprovenCheck.identitySource, "none");
+
+  // (d) Newer slim backup at F4 Swipe 1 when chatMetadata only had F2 checkpoint (NO F4 checkpoint at all),
+  // and host displays F4 Swipe 0 -> detects mismatch via explicit/ledger provenance and cleanly rolls back to F2!
+  const metaOnlyF2 = JSON.parse(JSON.stringify(base)) as NdeV5State;
+  metaOnlyF2.updatedAt = 1_700_000_001_000;
+  const slimWithExplicit = buildSlimBackupState(prePatchSwipe1Full);
+  slimWithExplicit.updatedAt = 1_700_000_002_000;
+  const metaD: Record<string, unknown> = { [METADATA_STATE_KEY]: metaOnlyF2 };
+  const storeD = new Map<string, string>([[LAST_ACTIVE_CHAT_SLIM_KEY, JSON.stringify(slimWithExplicit)]]);
+  const orchD = createHostHarness({ chatId, chat: chatS0, chatMetadata: metaD, storageMap: storeD });
+  orchD.loadStateFromChat();
+  assert.equal(orchD.state.micro.lastSyncedFloor, 2, "Missing F4 checkpoint on Swipe 0 must cleanly roll back to F2");
+  assert.ok(!orchD.state.micro.recentFacts.some((f) => f.fact.includes("已签约")));
+});
+

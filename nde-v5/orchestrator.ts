@@ -790,7 +790,8 @@ export class NdeV5Orchestrator {
             const liveSwipeId = typeof m.swipe_id === "number" ? m.swipe_id : 0;
             const sw = detectActiveSwipeMismatch(this.state, identity.lastFloor, liveSwipeId, i);
             if (sw.mismatch && sw.reason === "different_swipe") {
-              const rb = rollbackToFloor(this.state, sw.matchFloor, liveSwipeId, sw.matchFloor);
+              const rbMaxFloor = !sw.hasMatchFloorCheckpoint ? sw.matchFloor - 1 : sw.matchFloor;
+              const rb = rollbackToFloor(this.state, rbMaxFloor, liveSwipeId, sw.matchFloor);
               if (rb.rolledBack) {
                 this.state = rb.state;
                 this.lastSyncedSignature = "";
@@ -1638,6 +1639,15 @@ export class NdeV5Orchestrator {
         }
       }
     }
+    const checkpointsFromOlderMeta = Boolean(
+      chosenRaw &&
+        metaCand &&
+        typeof metaCand === "object" &&
+        matchesBindingKeyOrLegacy(metaCand.chatBindingKey, identity.bindingKey, legacyKeys) &&
+        Array.isArray(metaCand.checkpoints) &&
+        metaCand.checkpoints.length > 0 &&
+        Number(chosenRaw.updatedAt || 0) > Number(metaCand.updatedAt || 0)
+    );
     const reconciled = reconcileLoadedChatState(
       chosenRaw,
       identity.bindingKey,
@@ -1645,7 +1655,10 @@ export class NdeV5Orchestrator {
       latestAsstSwipeId,
       latestAsstFloor,
       legacyKeys,
-      { preserveSameChatPrefixWhenNoAvatar: !identity.groupId && !identity.charAvatar }
+      {
+        preserveSameChatPrefixWhenNoAvatar: !identity.groupId && !identity.charAvatar,
+        checkpointsFromOlderMeta,
+      }
     );
     this.state = reconciled.state;
     if (
@@ -4247,7 +4260,11 @@ export class NdeV5Orchestrator {
             : null;
         if (aheadFloor || swipeMismatch?.mismatch) {
           this.abortTasks(["brain", "sync"]);
-          const rbMaxFloor = aheadFloor ? probe.lastFloor : swipeMismatch!.matchFloor;
+          const rbMaxFloor = aheadFloor
+            ? probe.lastFloor
+            : swipeMismatch!.reason === "different_swipe" && !swipeMismatch!.hasMatchFloorCheckpoint
+              ? swipeMismatch!.matchFloor - 1
+              : swipeMismatch!.matchFloor;
           const rb = rollbackToFloor(
             this.state,
             rbMaxFloor,

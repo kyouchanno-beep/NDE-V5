@@ -644,6 +644,10 @@ export interface MicroLedger {
   clockTickedKeys?: Record<string, string[]>;
   /** Latest computed timeline branch signature for branch-safe ledger anchoring. */
   lastBranchSig?: string;
+  /** Floor anchored to the active state's latest committed Swipe identity (preserved in slim backups). */
+  activeSwipeFloor?: number;
+  /** Swipe ID of `activeSwipeFloor` for the active state (preserved in slim backups; disambiguates slim active state vs older checkpoints). */
+  activeSwipeId?: number;
   /** V5.3.2 one-shot cooldown-piercing Brain wake granted on first Candidate -> Converged promotion. */
   pendingConvergePierce?: boolean;
   /** Human-readable reason for the pending convergence pierce wake. */
