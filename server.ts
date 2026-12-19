@@ -167,6 +167,8 @@ type EvalBackendModules = {
   batchEngine: typeof import("./eval/batch-engine.ts");
   singleBrain: typeof import("./eval/single-brain.ts");
   batch0Runner: typeof import("./eval/batch0-runner.ts");
+  phase2Exp0: typeof import("./eval/phase2-exp0.ts");
+  phase2Exp1Exp2: typeof import("./eval/phase2-exp1-exp2.ts");
 };
 
 let evalBackendPromise: Promise<EvalBackendModules> | null = null;
@@ -175,14 +177,32 @@ async function loadEvalBackendModules(): Promise<EvalBackendModules> {
   if (evalBackendPromise) return evalBackendPromise;
   evalBackendPromise = (async () => {
     const importAll = async (): Promise<EvalBackendModules> => {
-      const [configStore, historyStore, batchEngine, singleBrain, batch0Runner] = await Promise.all([
+      const [
+        configStore,
+        historyStore,
+        batchEngine,
+        singleBrain,
+        batch0Runner,
+        phase2Exp0,
+        phase2Exp1Exp2,
+      ] = await Promise.all([
         import("./eval/config-store.ts"),
         import("./eval/history-store.ts"),
         import("./eval/batch-engine.ts"),
         import("./eval/single-brain.ts"),
         import("./eval/batch0-runner.ts"),
+        import("./eval/phase2-exp0.ts"),
+        import("./eval/phase2-exp1-exp2.ts"),
       ]);
-      return { configStore, historyStore, batchEngine, singleBrain, batch0Runner };
+      return {
+        configStore,
+        historyStore,
+        batchEngine,
+        singleBrain,
+        batch0Runner,
+        phase2Exp0,
+        phase2Exp1Exp2,
+      };
     };
     try {
       return await importAll();
@@ -192,20 +212,31 @@ async function loadEvalBackendModules(): Promise<EvalBackendModules> {
         // Under plain `node server.ts`, use tsx/esm/api tsImport so extensionless imports in nde-v5/ resolve cleanly
         const tsxApi = await import("tsx/esm/api");
         if (typeof tsxApi.tsImport === "function") {
-          const [configStore, historyStore, batchEngine, singleBrain, batch0Runner] =
-            await Promise.all([
-              tsxApi.tsImport("./eval/config-store.ts", import.meta.url),
-              tsxApi.tsImport("./eval/history-store.ts", import.meta.url),
-              tsxApi.tsImport("./eval/batch-engine.ts", import.meta.url),
-              tsxApi.tsImport("./eval/single-brain.ts", import.meta.url),
-              tsxApi.tsImport("./eval/batch0-runner.ts", import.meta.url),
-            ]);
+          const [
+            configStore,
+            historyStore,
+            batchEngine,
+            singleBrain,
+            batch0Runner,
+            phase2Exp0,
+            phase2Exp1Exp2,
+          ] = await Promise.all([
+            tsxApi.tsImport("./eval/config-store.ts", import.meta.url),
+            tsxApi.tsImport("./eval/history-store.ts", import.meta.url),
+            tsxApi.tsImport("./eval/batch-engine.ts", import.meta.url),
+            tsxApi.tsImport("./eval/single-brain.ts", import.meta.url),
+            tsxApi.tsImport("./eval/batch0-runner.ts", import.meta.url),
+            tsxApi.tsImport("./eval/phase2-exp0.ts", import.meta.url),
+            tsxApi.tsImport("./eval/phase2-exp1-exp2.ts", import.meta.url),
+          ]);
           return {
             configStore: configStore as EvalBackendModules["configStore"],
             historyStore: historyStore as EvalBackendModules["historyStore"],
             batchEngine: batchEngine as EvalBackendModules["batchEngine"],
             singleBrain: singleBrain as EvalBackendModules["singleBrain"],
             batch0Runner: batch0Runner as EvalBackendModules["batch0Runner"],
+            phase2Exp0: phase2Exp0 as EvalBackendModules["phase2Exp0"],
+            phase2Exp1Exp2: phase2Exp1Exp2 as EvalBackendModules["phase2Exp1Exp2"],
           };
         }
       }
@@ -1608,6 +1639,214 @@ export async function createApp(options?: { rootDir?: string; disableVite?: bool
       res.status(500).json({
         ok: false,
         error: err instanceof Error ? err.message : "导出妹妹小披萨报告失败。",
+      });
+    }
+  });
+
+  // -------------------------------------------------------------------------
+  // Phase 2 Minimal Experiments (Exp 0 Offline / Exp 1 Sync / Exp 2 Brain)
+  // -------------------------------------------------------------------------
+
+  app.get("/api/eval/phase2/catalog", async (req: Request, res: Response) => {
+    if (!requireEvalAccess(req, res)) return;
+    try {
+      const { phase2Exp1Exp2 } = await loadEvalBackendModules();
+      const catalog = phase2Exp1Exp2.getPhase2Catalog(rootDir);
+      res.json({ ok: true, catalog });
+    } catch (err) {
+      res.status(500).json({
+        ok: false,
+        error: err instanceof Error ? err.message : "读取 Phase 2 实验目录失败。",
+      });
+    }
+  });
+
+  app.post("/api/eval/phase2/exp0/run", async (req: Request, res: Response) => {
+    if (!requireEvalAccess(req, res)) return;
+    try {
+      const { phase2Exp0 } = await loadEvalBackendModules();
+      const report = phase2Exp0.runPhase2Exp0OfflineSuite();
+      const md = phase2Exp0.renderPhase2Exp0Markdown(report);
+      res.json({
+        ok: true,
+        report,
+        filename: md.filename,
+        markdown: md.markdown,
+      });
+    } catch (err) {
+      res.status(500).json({
+        ok: false,
+        error: err instanceof Error ? err.message : "运行 Exp 0 离线探针套件失败。",
+      });
+    }
+  });
+
+  app.post("/api/eval/phase2/exp1/run", async (req: Request, res: Response) => {
+    if (!requireEvalAccess(req, res)) return;
+    try {
+      const { phase2Exp1Exp2 } = await loadEvalBackendModules();
+      const chainIds = Array.isArray(req.body?.chainIds)
+        ? req.body.chainIds
+            .filter((x: unknown): x is string => typeof x === "string" && x.trim().length > 0)
+            .slice(0, 12)
+        : undefined;
+      const expectedSyncModel =
+        typeof req.body?.expectedSyncModel === "string"
+          ? req.body.expectedSyncModel.trim().slice(0, 160)
+          : undefined;
+      const maxCalls =
+        typeof req.body?.maxCalls === "number" && Number.isFinite(req.body.maxCalls)
+          ? Math.min(phase2Exp1Exp2.PHASE2_EXP1_HARD_MAX_CALLS, Math.max(1, Math.round(req.body.maxCalls)))
+          : undefined;
+      const maxBudgetUsd =
+        typeof req.body?.maxBudgetUsd === "number" &&
+        Number.isFinite(req.body.maxBudgetUsd) &&
+        req.body.maxBudgetUsd > 0
+          ? req.body.maxBudgetUsd
+          : undefined;
+      const continueAfterWakeup = Boolean(req.body?.continueAfterWakeup);
+      const stopOnBrainWakeup =
+        req.body?.stopOnBrainWakeup !== undefined
+          ? Boolean(req.body.stopOnBrainWakeup)
+          : !continueAfterWakeup;
+      const simulateD0Exposure = Boolean(req.body?.simulateD0Exposure);
+
+      const run = await phase2Exp1Exp2.runPhase2Exp1SyncPack({
+        chainIds,
+        expectedSyncModel,
+        maxCalls,
+        maxBudgetUsd,
+        stopOnBrainWakeup,
+        continueAfterWakeup,
+        simulateD0Exposure,
+        rootDir,
+      });
+      res.json({ ok: true, run });
+    } catch (err) {
+      res.status(400).json({
+        ok: false,
+        error: err instanceof Error ? err.message : "运行 Exp 1 Sync 诊断包失败。",
+      });
+    }
+  });
+
+  app.post("/api/eval/phase2/exp2/run", async (req: Request, res: Response) => {
+    if (!requireEvalAccess(req, res)) return;
+    try {
+      const { phase2Exp1Exp2 } = await loadEvalBackendModules();
+      const caseIds = Array.isArray(req.body?.caseIds)
+        ? req.body.caseIds
+            .filter((x: unknown): x is string => typeof x === "string" && x.trim().length > 0)
+            .slice(0, 10)
+        : undefined;
+      const exp1Snapshots = Array.isArray(req.body?.exp1Snapshots)
+        ? req.body.exp1Snapshots
+            .filter(
+              (x: unknown): x is { exp1RunId: string; chainId: string; turnIndex: number } =>
+                Boolean(x) &&
+                typeof x === "object" &&
+                typeof (x as { exp1RunId?: unknown }).exp1RunId === "string" &&
+                typeof (x as { chainId?: unknown }).chainId === "string" &&
+                typeof (x as { turnIndex?: unknown }).turnIndex === "number"
+            )
+            .slice(0, 10)
+        : undefined;
+      const expectedBrainModel =
+        typeof req.body?.expectedBrainModel === "string"
+          ? req.body.expectedBrainModel.trim().slice(0, 160)
+          : undefined;
+      const maxCalls =
+        typeof req.body?.maxCalls === "number" && Number.isFinite(req.body.maxCalls)
+          ? Math.round(req.body.maxCalls)
+          : undefined;
+      const maxBudgetUsd =
+        typeof req.body?.maxBudgetUsd === "number" &&
+        Number.isFinite(req.body.maxBudgetUsd) &&
+        req.body.maxBudgetUsd > 0
+          ? req.body.maxBudgetUsd
+          : undefined;
+
+      const run = await phase2Exp1Exp2.runPhase2Exp2BrainCompare({
+        caseIds,
+        exp1Snapshots,
+        expectedBrainModel,
+        maxCalls,
+        maxBudgetUsd,
+        rootDir,
+      });
+      res.json({ ok: true, run });
+    } catch (err) {
+      res.status(400).json({
+        ok: false,
+        error: err instanceof Error ? err.message : "运行 Exp 2 Brain 定点对照失败。",
+      });
+    }
+  });
+
+  app.get("/api/eval/phase2/runs/:runId", async (req: Request, res: Response) => {
+    if (!requireEvalAccess(req, res)) return;
+    const runId = String(req.params.runId || "");
+    if (!SAFE_RUN_ID_RE.test(runId)) {
+      res.status(400).json({ ok: false, error: "无效的 Phase 2 运行编号。" });
+      return;
+    }
+    try {
+      const { phase2Exp1Exp2 } = await loadEvalBackendModules();
+      const run = phase2Exp1Exp2.loadPhase2Run(runId, rootDir);
+      if (!run) {
+        res.status(404).json({ ok: false, error: "未找到指定的 Phase 2 运行记录。" });
+        return;
+      }
+      res.json({ ok: true, run });
+    } catch (err) {
+      res.status(500).json({
+        ok: false,
+        error: err instanceof Error ? err.message : "读取 Phase 2 运行详情失败。",
+      });
+    }
+  });
+
+  app.post("/api/eval/phase2/runs/:runId/export", async (req: Request, res: Response) => {
+    if (!requireEvalAccess(req, res)) return;
+    const runId = String(req.params.runId || "");
+    if (!SAFE_RUN_ID_RE.test(runId)) {
+      res.status(400).json({ ok: false, error: "无效的 Phase 2 运行编号。" });
+      return;
+    }
+    try {
+      const { configStore, phase2Exp1Exp2 } = await loadEvalBackendModules();
+      const run = phase2Exp1Exp2.loadPhase2Run(runId, rootDir);
+      if (!run) {
+        res.status(404).json({ ok: false, error: "未找到指定的 Phase 2 运行记录。" });
+        return;
+      }
+      const cfg = configStore.loadEvalConfig(rootDir);
+      const secrets = configStore.collectConfigSecrets(cfg);
+      const kind = req.body?.kind === "raw_json" ? "raw_json" : "report_md";
+      if (kind === "raw_json") {
+        const prefix = run.kind === "phase2_exp1_sync" ? "phase2-exp1-sync" : "phase2-exp2-brain";
+        res.json({
+          ok: true,
+          filename: `${prefix}-${run.runId}.json`,
+          mimeType: "application/json;charset=utf-8",
+          content: configStore.redactSecrets(JSON.stringify(run, null, 2), secrets),
+        });
+        return;
+      }
+      const out =
+        run.kind === "phase2_exp1_sync"
+          ? phase2Exp1Exp2.renderPhase2Exp1Markdown(run, secrets)
+          : phase2Exp1Exp2.renderPhase2Exp2Markdown(run, secrets);
+      res.json({
+        ok: true,
+        filename: out.filename,
+        mimeType: "text/markdown;charset=utf-8",
+        content: out.markdown,
+      });
+    } catch (err) {
+      res.status(500).json({
+        ok: false,
+        error: err instanceof Error ? err.message : "导出 Phase 2 报告失败。",
       });
     }
   });

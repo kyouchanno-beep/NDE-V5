@@ -38,8 +38,9 @@ import {
   type Batch0SmallPizzaSession,
   type Batch0SmallPizzaSessionSummary,
 } from "../../utils/evalWorkbenchClient";
+import { EvalPhase2Section } from "./EvalPhase2Section";
 
-type Batch0SubTab = "prose" | "sync" | "pizza" | "history";
+type Batch0SubTab = "prose" | "sync" | "pizza" | "phase2" | "history";
 
 interface EvalBatch0PanelProps {
   theme: PromptStudioTheme;
@@ -718,6 +719,7 @@ export function EvalBatch0Panel({
             { id: "prose", label: "四组正文对照（包1 / 包2）" },
             { id: "sync", label: "固定正文真 Sync 回放（包3）" },
             { id: "pizza", label: "妹妹小披萨逐轮互动（包4）" },
+            { id: "phase2", label: "Phase 2 · Exp 0/1/2" },
             { id: "history", label: `运行历史 (${runs.length})` },
           ] as Array<{ id: Batch0SubTab; label: string }>
         ).map((tab) => {
@@ -1721,6 +1723,14 @@ export function EvalBatch0Panel({
             </table>
           )}
         </div>
+      )}
+      {/* SUBTAB 5: PHASE 2 (EXP 0 / EXP 1 / EXP 2) */}
+      {subTab === "phase2" && (
+        <EvalPhase2Section
+          theme={t}
+          accessToken={accessToken}
+          onOpenConfig={onOpenConfig}
+        />
       )}
     </div>
   );

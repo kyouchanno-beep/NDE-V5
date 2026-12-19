@@ -14,7 +14,13 @@
 - 在 `bypassCarrierMacroStudy` 原有三张切口（旧账房铜钥、值班簿密码、开金库门）之外**额外保留 1 张独立可用候场切口**后，玩家绕过原载体与夜班管事交易取得铜钥并抄下密码，两条 `confirmed` 事实均能顺利进入 `recentFacts`，也能完整传入生产 `buildBrainTickPrompt`；
 - **但是**，此时默认 `evaluateBrainWakeup` 返回 **`false`**（原因：`处于冷静发酵保护期（2/5 轮）`），且 `@D0` 自动递出了那张无关的候场切口；原实验能触发重编的直接原因仅是**卡盒耗尽**，而非系统普遍识别了“原载体失效但客观条件已通过其他途径满足”；同时原实验 `hardLedgers` 数量为 `0`，硬底账承接能力并未获实证。
 
-这把真正的瓶颈清晰推到台前：**NDE 的核心矛盾已不再是“静态前置锁得够不够细”，而是「玩家在真实投入方向上发出的兴趣、改道与破局信号，在整条 8 级链路里会不会静默丢失、被冷静期和无关候场卡错误替代，或被单切口静态起手动作拖慢叙事回报」**。
+- **补充审计发现 A（跨场持续投入的纵深信号折损）** `[审计复现]`：在 `SYNC-R2` 真实初始合并态上，第 1 轮先经模拟 Sync 形成 `Candidate`，第 2 轮保持同一目标、相同 `fact_line`、`player_stance="investing"`、无新 `improv_seed`，仅对照 `scene_shifted=true/false`：
+  - `true`：`Candidate → Spread`，触发拓扑变化唤醒；
+  - `false`：`Candidate → Converged`，触发自然收束唤醒；
+  - 两者都能唤醒 Brain 且都保留真实事实，但**直接比较实际 `buildBrainTickPrompt` 可见：真实跨场清焦版本在 ⑦ 交接区丢失了大披萨纵深模式、已落地 L0 与对应焦点防倒带专项提示**。（注：`false` 分支仅作机制隔离反事实，**严禁**以要求 Sync 隐瞒真实换场信息作为修复方案。）
+- **补充审计发现 B（常规重编意图跨轮覆盖）** `[审计复现]`：同场景、默认冷却期（5 轮）、盒内有多张可用卡时，第 1 轮 `replan_now` 被冷却拦截并记录 `lastPartnerWakeDecision="soft"`（且当轮 `@D0` 选入余卡）；但第 2 轮只要 Sync 返回普通 `play_picks`，`nde-v5/state.ts:1567-1568` 会把 `lastPartnerWakeDecision` 覆盖回 `"no"`。若后续保持普通选卡且余卡充足，到第 5 轮冷却结束也可能不再触发 Brain。需对照连续 `replan_now`、需求自然解除、玩家主动改道、独立余卡与相关余卡等情形，研究重编意图是否仍有意义及现有字段如何传导（**不得**直接新增永久挂起标记或强制唤醒规则）。
+
+这把真正的瓶颈清晰推到台前：**NDE 的核心矛盾已不再是“静态前置锁得够不够细”，而是「玩家在真实投入方向上发出的兴趣、改道与破局信号，在整条 8 级链路里会不会静默丢失、被冷静期和无关候场卡错误替代、在跨场唤醒时丢失纵深规划信号，或因跨轮覆盖而失去原本的重编意图」**。
 
 本阶段研究目标：**提高玩家真实投入方向上的叙事回报，同时维持世界的自主发展能力和多方向可能性。**
 
@@ -30,17 +36,17 @@
 |---|---|---|---|---|
 | **1. 真实玩家输入** | `orchestrator.ts:4191` (`GENERATION_STARTED`) → `firewall.ts:50-54,298-303,452-477` | `latestUserInput` 仅检测方括号显式 OOC 降速抢占（`detectHighConfidenceStrongAction`）与 `<<<...>>>` 导演小纸条；**普通自然语言的方向投入或方式切换不会触发当轮重选卡**。 | 换盒首轮（`turnsSinceBrain===0`）由 `selectDefaultFirstTurnSparks` 按 `urgency→shownCount→数组序` 固定吐出 `normals[0]`，无论玩家说什么都给第 1 张卡。 | `[源码确认]` `[已有样本]` |
 | **2. 正文演绎（客场模型）** | `BATCH0_REAL_RP_PROSE_SYSTEM_PROMPT` + `<director_guidance>` | 若玩家转向盒内另一张未入选卡的方向，该卡里的 Brain 新增局势/实体抓手未进 `@D0`，正文只能靠历史上下文自行补白。 | 若当轮错配的 `@D0` 卡带强走位/强台词（如 `R03 B02-IN2 B` 许岚退步外露批注），正文可能被拉偏、给无关 NPC 硬加戏，稀释玩家主线。 | `[已有样本]` `[待真模型验证]` |
-| **3. Sync 结算（`buildSyncPrompt → applySyncResult`）** | `prompts.ts:1297-1301,1377,1397`；`state.ts:997-1024,1392-1401,1434-1468` | **3A（Spread 态不挂 `player_stance`）**：普通 `spread` 且无活跃硬底账/Directed 时，`needsPlayerStance=false`，首轮不采立场信号。<br>**3B（单句 `fact_line` 压缩 + 合法空 `improv_seed`）**：`fact_line` 仅一句（35~50 字），易偏重 NPC 动作而漏掉玩家微弱追问；追查既有世界目标或换方式实现原目标时，Sync 合法留空 `improv_seed`。<br>**3C（私密/转述丢 `inProgressSummary`）**：`state.ts:997-1000` 要求 `fact_holders.length===0` 才写 `inProgressSummary`，一对一私聊/通话（`holders` 非空）或换措辞（`evaluateSparkEventRelevance` 词面未中）会丢失具体进展摘要，退化为泛化提示。 | **3D（`softHeldByCooldown` 把 `replan_now` 强转为无关候场卡）**：`state.ts:1434-1460` 极其关键——哪怕 Sync 已经看懂局面偏离并主动选了 `next_stage_mode="replan_now"`，只要处于冷却期内（`turnsSinceBrain < 5`）且盒内还有任意无关候场卡（`autoFallbackPlotSparks.length > 0`），TS 会把 `replan_now` **静默改写为 `nextD0Action="pick"` 并把 `autoFallbackPlotSparks[0]` 硬塞进下轮 `@D0`**！<br>**3E（`play_picks` 空选兜底替换）**：`state.ts:1392-1401` 在 `d0_pick_ids=[]` 时同样直接补选 `autoFallbackPlotSparks[0]`。 | `[源码确认]` `[审计复现]` |
-| **4. Funnel 焦点变化（`advanceFunnelOnSync`）** | `funnel.ts:229-288,608-645,921-939,995-1048,1192-1250` | **4A（换场一刀切清零 `Candidate`）**：`funnel.ts:1032` 只要 `sceneShifted===true`，**无条件把 `Candidate` 清回 `Spread`**——即便玩家换场正是为了追同一个目标（如离套房去大堂/码头追老梁、离酒店开车去研发室）。<br>**4B（`Converged` 跨场缺 `improv_seed` 失焦）**：`funnel.ts:921` 在 `sceneShifted===true` 时仅靠 `matchedConvergedSpark \|\| matchedConvergedImprov` 保活；若旧房间卡失效且无新 `improv_seed`（`SYNC-R5`），持续追同一目标仍会解散 `Converged`。<br>**4C（换载体导致结构钩子断裂 + 4 字词面匹配脆弱）**：原卡因换方式标 `expired` 后失去 `inProgress/consumed` 锚点，退回 `hasSemanticOverlap` 3~4 字连续中文串匹配，自然换词（如“打电话问”→“看原始压缩机曲线”）即摔回 `Spread`。 | **4D（`deriveFocusLabel` 被走位首句污染）**：`funnel.ts:627-631` 在缺 `focusTag`/`sourceId` 时截取 `onstage_spark` 首分句（如旧屋 B 抓成 `沈宁手里的竹筛顿了顿`），导致后续同焦点匹配失真。 | `[源码确认]` `[审计复现]` |
-| **5. Brain 唤醒（`evaluateBrainWakeup`）** | `state.ts:3064-3197` | **5A（冷静期 + 余卡遮蔽效应）**：`state.ts:3146-3169` 中，非紧急唤醒被 `turnsSinceBrain < cooldownTurns`（默认 5）硬挡，且 `usableSparks === 0` 仅在全部候场卡耗尽时触发。只要盒里还剩 1 张无关候场卡且未发 `scene_shifted`/`replan_urgent`，哪怕原规划已因玩家破局/绕路实质过时，唤醒仍返回 `false`（`2/5` 冷却中）。<br>**5B（`climax_blank` 压制与一次性穿盾耗尽）**：`state.ts:3109-3140` 中 `climax_blank` 排在 `pendingConvergePierce` 之前会延后穿盾；且 `pierceConsumed=true` 后，已收束态下的二次纵深拐点不再有穿盾通道。 | 唤醒返回 `false` 后叠加环节 3D/3E，下轮 `@D0` 实际呈现给正文的变成**无关候场卡**，把玩家本来推进中的势头拉向无关侧枝。 | `[源码确认]` `[审计复现]` |
-| **6. Brain Tick Prompt（`buildBrainTickPrompt`）** | `prompts.ts:649-695,727-756,807-992` | **6A（近期 `expired` 原载体不入 ⑥ 简目）**：`prompts.ts:807-809` 仅筛选 `status==="available"`，因载体被替代而 `expired` 的原切口不在 ⑥ 中说明“因何失效”；若跨越数轮滑出 `recentTurns` 或 `recentFacts.slice(-8)`，Brain 可能遗忘玩家是用何种方式绕过了原载体。<br>**6B（`dormantFacts` 靠表层词扫描召回）**：`prompts.ts:687-691` 仅按字面重叠召回冷库事实。<br>**6C（`hardLedgers` 稀疏）**：普通/中低烈度场景多为 `0` 条（审计已证实）。 | **6D（`priorSection` 锚定惯性）**：`backstageVault` 位于稳定段 3，允许连续 3 盒 `[沿用]`；若首盒 `②远景主轴` 提前替玩家写死终点（如 `BRAIN-01`“补一场告别”、`BRAIN-02`“完成并购操盘”），跨盒重编容易把玩家新方向拉回旧剧本终点。 | `[源码确认]` `[已有样本]` `[待真模型验证]` |
+| **3. Sync 结算（`buildSyncPrompt → applySyncResult`）** | `prompts.ts:1297-1301,1377,1397`；`state.ts:997-1024,1392-1401,1434-1468,1567-1568` | **3A（条件挂载字段需分 5 层辨析）**：`player_stance` 仅在 `Directed` / `Candidate` / `Converged` / 活跃 `hardLedgers` 时挂载（普通 `Spread` 且 0 硬底账时未挂载）；`d0_pressure` 仅在 `d0PressureMode="auto"` 时挂载。分析必须严格区分：① 字段未挂载、② 模型未返回、③ 模型判断错误、④ `validateAndSanitizeSyncResult` 清洗、⑤ TS 状态覆盖。<br>**3B（单句 `fact_line` 压缩 + 合法空 `improv_seed`）**：`fact_line` 仅一句（35~50 字），易偏重 NPC 动作而漏掉玩家微弱追问；追查既有世界目标或换方式实现原目标时，Sync 合法留空 `improv_seed`。<br>**3C（私密/转述丢 `inProgressSummary`）**：`state.ts:997-1000` 要求 `fact_holders.length===0` 才写 `inProgressSummary`，一对一私聊/通话（`holders` 非空）或换措辞（`evaluateSparkEventRelevance` 词面未中）会丢失具体进展摘要，退化为泛化提示。 | **3D（`softHeldByCooldown` 条件拦截 + 跨轮覆盖）**：`state.ts:1434-1468` 中，在**满足全部条件**（非 `replan_urgent`、非 `scene_shifted`、非旧盒待重编 `isStaleBoxPendingReplan`、冷却期内、仍有 `autoFallbackPlotSparks`、且非 `peak && respectClimaxBlank` 高潮让戏例外）时，`replan_now` 会记录 `lastPartnerWakeDecision="soft"` 并把 `autoFallbackPlotSparks[0]` 塞进下轮 `@D0`；更进一步，若下一轮 Sync 返回普通 `play_picks`，`state.ts:1567-1568` 会把 `"soft"` 覆盖回 `"no"`（到冷却结束也可能不再唤醒）。<br>**3E（`play_picks` 空选兜底替换）**：`state.ts:1392-1401` 在 `d0_pick_ids=[]` 时同样直接补选 `autoFallbackPlotSparks[0]`。 | `[源码确认]` `[审计复现]` |
+| **4. Funnel 焦点变化（`advanceFunnelOnSync`）** | `funnel.ts:229-288,608-645,921-939,995-1048,1192-1250` | **4A（已形成 `Candidate` 后的换场清焦）**：注意 `SYNC-R1`、`SYNC-R2` 初始均为 `Spread`，**尚未形成 `Candidate` 时的换场不能直接算作焦点丢失**；但一旦先形成 `Candidate`，`funnel.ts:1032` 在 `sceneShifted===true` 时会无条件把 `Candidate` 清回 `Spread`——即便玩家换场正是为了追同一目标，导致虽可触发拓扑唤醒，但实际 `buildBrainTickPrompt` 丢失大披萨纵深模式、已落地 L0 与防倒带提示。<br>**4B（`Converged` 跨场缺 `improv_seed` 失焦）**：`funnel.ts:921` 在 `sceneShifted===true` 时仅靠 `matchedConvergedSpark \|\| matchedConvergedImprov` 保活；若旧房间卡失效且无新 `improv_seed`，持续追同一目标仍会解散 `Converged`。<br>**4C（换载体导致结构钩子断裂 + 4 字词面匹配脆弱）**：原卡因换方式标 `expired` 后失去 `inProgress/consumed` 锚点，退回 `hasSemanticOverlap` 3~4 字连续中文串匹配，自然换词即摔回 `Spread`。 | **4D（`deriveFocusLabel` 被走位首句污染）**：`funnel.ts:627-631` 在缺 `focusTag`/`sourceId` 时截取 `onstage_spark` 首分句（如旧屋 B 抓成 `沈宁手里的竹筛顿了顿`），导致后续同焦点匹配失真。 | `[源码确认]` `[审计复现]` |
+| **5. Brain 唤醒（`evaluateBrainWakeup`）** | `state.ts:3064-3197` | **5A（冷静期 + 余卡遮蔽 + 常规重编跨轮覆盖）**：`state.ts:3146-3169` 中，非紧急唤醒被 `turnsSinceBrain < cooldownTurns`（默认 5）挡住，且 `usableSparks === 0` 仅在全部候场卡耗尽时触发。只要盒里还剩独立可用候场卡且未发 `scene_shifted`/`replan_urgent`，唤醒返回 `false`；即使第 1 轮记过 `soft`，第 2 轮普通 `play_picks` 即可把 `soft` 覆盖为 `no`。<br>**5B（`climax_blank` 压制与一次性穿盾耗尽）**：`state.ts:3109-3140` 中 `climax_blank` 排在 `pendingConvergePierce` 之前会延后穿盾；且 `pierceConsumed=true` 后，已收束态下的二次纵深拐点不再有穿盾通道。 | 唤醒返回 `false` 后叠加环节 3D/3E，下轮 `@D0` 实际呈现给正文的变成**无关候场卡**，把玩家本来推进中的势头拉向无关侧枝。 | `[源码确认]` `[审计复现]` |
+| **6. Brain Tick Prompt（`buildBrainTickPrompt`）** | `prompts.ts:649-695,727-756,807-992` | **6A（近期 `expired` 原载体不入 ⑥ 简目）**：`prompts.ts:807-809` 仅筛选 `status==="available"`，因载体被替代而 `expired` 的原切口不在 ⑥ 中说明“因何失效”；若跨越数轮滑出 `recentTurns` 或 `recentFacts.slice(-8)`，Brain 可能遗忘玩家是用何种方式绕过了原载体。<br>**6B（跨场清焦后 ⑦ 缺失大披萨纵深模式与 L0 防倒带提示）**：`prompts.ts:965-992` 仅在 `funnel.mode==="converged"` 时挂载大披萨纵深与已落地 L0 防倒带提示；一旦因真实换场清焦回 `Spread`，即使唤醒了 Brain，⑦ 也降为空/松手提示。<br>**6C（`dormantFacts` 靠表层词扫描召回 & `hardLedgers` 稀疏）**：普通/中低烈度场景 `hardLedgers` 多为 `0` 条（审计已证实）。 | **6D（`priorSection` 锚定惯性）**：`backstageVault` 位于稳定段 3，允许连续 3 盒 `[沿用]`；若首盒 `②远景主轴` 提前替玩家写死终点（如 `BRAIN-01`“补一场告别”、`BRAIN-02`“完成并购操盘”），跨盒重编容易把玩家新方向拉回旧剧本终点。 | `[源码确认]` `[审计复现]` `[待真模型验证]` |
 | **7. Brain 重编与合并（`mergeBrainPayload` / `reconcileFunnelOnBrainMerge`）** | `state.ts:1726-2360`；`funnel.ts:1358-1561` | **7A（旧盒 `in_progress` 换盒即清空）**：新盒替换旧可用卡，跨盒续演 100% 依赖 Brain 读懂 ⑥ 进行中提示并在新盒续写，否则正在热演的交互会断档。<br>**7B（焦点改名丢实体/摘要）**：`funnel.ts:1420-1433` 若 Brain 把同一焦点换了个语义等价但无 3 字重叠的名称，`keepSame=false`，会清空 `converged.entities` 并重置 `landedL0Summary`。 | **7C（线性拆卡惯性）**：Brain 即使收到 `A09` 披萨提示，仍可能把单一主轴拆成隐式线性 5 拍（如 `BRAIN-01`），玩家稍作横向展开即脱节。 | `[源码确认]` `[已有样本]` `[待真模型验证]` |
 | **8. 最终 `@D0` 编译（`compileAdvisoryCompass`）** | `firewall.ts:237-243,452-478,668-697` | **8A（重编后首轮再次只露 `normals[0]`）**：哪怕 Brain 刚刚针对玩家兴趣重编出一盒“纵深 + 横向 + 平行”的好卡，换盒首轮 `turnsSinceBrain===0` 仍只注入排序第 1 张卡。<br>**8B（固定规则头偏厚）**：常规单切口 `@D0` 规则头占比高，具体戏肉占比偏低。 | **8C（`inProgress` 透传一次性 `characterStance`）**：`firewall.ts:674-677` 压制了过时 `onstage_spark` 却原样透传 `characterStance`，若其含一次性摆拍/固定口头禅，会跨轮残留干扰正文（`R03 CT-02/03A` 已复现）。 | `[源码确认]` `[审计复现]` |
 
 ### 1.2 核心诊断：当前最致命的不是“某单一模块写错”，而是两处结构性串谋
 
-1. **串谋一（冷静期 + 余卡遮蔽 + `softHeldByCooldown` 自动顶替）**：当玩家在同场景内用非预定方式破局或开启高价值新方向时，`usableSparks >= 1` 遮蔽了唤醒，冷静期挡住了 `replan_now`，**最要命的是 `state.ts:1458` 还会把 Sync 提出的 `replan_now` 改写为塞入 `autoFallbackPlotSparks[0]`**——结果是系统不仅“没重编”，还主动把无关候场卡推到台前打断玩家！
-2. **串谋二（`scene_shifted` / 换载体与“持续同一目标”的语义混淆）**：现行漏斗把 `scene_shifted` 与“原卡过期”在很多路径上默认当成**焦点中断信号**（`Candidate` 必清零、`Converged` 无 `improv_seed` 即解散），但玩家真实 RP 中恰恰经常用**换地点、换媒介、换手段**来**深化同一个目标**（如追老梁到码头、弃短信直奔研发室、找夜班管事换铜钥）。
+1. **串谋一（冷静期 + 余卡遮蔽 + 非例外情形下的 `softHeldByCooldown` 顶替与跨轮覆盖）**：当玩家在同场景内用非预定方式破局或开启高价值新方向时，`usableSparks >= 1` 遮蔽了唤醒，冷静期挡住了普通 `replan_now`；在不触发高潮留白（`peak && respectClimaxBlank`）、`replan_urgent`、旧盒待重编或 `scene_shifted` 例外的前提下，`state.ts:1454-1460` 会把 `replan_now` 改写为塞入 `autoFallbackPlotSparks[0]`，且下轮一旦普通 `play_picks`，`state.ts:1567-1568` 会把 `"soft"` 覆盖回 `"no"`——导致重编意图静默消失且被无关余卡顶替。
+2. **串谋二（`scene_shifted` / 换载体与“持续同一目标”的语义混淆，及唤醒后 Tick Prompt 纵深信号丢失）**：一旦已形成 `Candidate`（注意初始 `Spread` 的首轮换场不算丢焦点），`scene_shifted=true` 会把 `Candidate` 清回 `Spread`，即使随后触发了拓扑变化唤醒，实际 `buildBrainTickPrompt` 也会丢失大披萨纵深模式、已落地 L0 与焦点防倒带专项提示。
 
 ---
 
@@ -51,8 +57,9 @@
 1. **指标口径盲区（把“盒内还有能用的卡”混同于“原规划仍然有效”）**：
    - `evaluateBrainWakeup`（`state.ts:3146`）检查的是 `usableSparks === 0`（全局余卡数），而不区分剩余可用卡属于**核心主轴**还是**低优先边角/填充候场卡**。
    - `prompts.ts:1446` 对 `replan_urgent` 的定义写死了**“导致盒内剩余切口卡【全部】与当前场面脱节”**。于是只要盒里还躺着 1 张“大堂侍应端茶 / 旁支寒暄”这类在当前地点仍不违和的候场卡，诚实遵守指令的 Sync 就不会报 `replan_urgent`。
-2. **软换盒被降级为强推余卡（`state.ts:1434-1460`）**：
-   - 即使 Sync 敏锐判断“玩家已绕路拿到铜钥+密码，原盒前提已变”并输出 `next_stage_mode: "replan_now"`，在默认 5 轮冷却期内只要 `autoFallbackPlotSparks.length > 0`，TS 不仅不唤醒 Brain，还会主动把剩余的无关候场卡塞进 `nextD0PickIds`。
+2. **软换盒被条件降级为强推余卡 + 跨轮覆盖（`state.ts:1434-1468,1567-1568`）**：
+   - **前提校准**：`softHeldByCooldown` 并非无条件拦截所有软重编——它存在四类明确例外：**高潮留白（`level==="peak" && respectClimaxBlank` → 改走 `keep_blank`）**、**紧急重编（`replan_urgent`）**、**旧盒待重编（`isStaleBoxPendingReplan`）**、以及**`scene_shifted === true`**。
+   - 但在**同场景、默认冷却期内、非高潮留白且仍有 `autoFallbackPlotSparks`** 时，即使 Sync 输出 `replan_now`，TS 仍会把下轮动作改写为 `pick(autoFallbackPlotSparks[0])`；且下一轮只要 Sync 回到普通 `play_picks`，`lastPartnerWakeDecision="soft"` 会被直接覆盖为 `"no"`，导致冷却结束时也可能不再唤醒。
 3. **跨载体因果与 `A02` 覆盖率脱节**：
    - `A02 hardLedgers` 虽然在 Schema 里设计了 `creative_bypass` / `breakthrough` / `invalidated`（`prompts.ts:1370`），但它**只存在于高对抗、Brain 显式建账的少数场景**（审计已证实常规/解谜/日常盒 `hardLedgers` 往往为 `0`），且即使触发了 `creative_bypass`，它只更新台前行为边界，**并未与“评估原卡盒是否实质偏离”建立信息通道**。
 4. **“目标达成 / 新机会出现”的事实留在 `recentFacts`，但缺少消费它的时机**：
@@ -107,7 +114,7 @@ R03 盲评的 6 份输入全部属于高主动玩家，**0/6 覆盖被动观望*
 |---|---|---|
 | `REF/R01/`（2 份）与 `REF/R02/`（3 份）真实 Brain 全量报告 | `Gemini 4 Neon` 产出的 `BRAIN-01`（旧屋）、`BRAIN-02`（酒店商战）、`BRAIN-07`（码头茶室）完整原始输出与生产合并态 | 直接作为真实初始卡盒、真实 `backstageVault` / `clocks` / `hardLedgers` 起点，零额外初始化成本。 |
 | `REF/R03/` 24 份盲评正文 + 独立评审报告 + `eval/batch0-frozen-baseline.json` | 冻结态 `2289d0c0e520` 下 A/B/C/D 四组实测证据 | 作为既有对照参考；**但因评审已阅读旧正文，新盲测严禁直接把新组混入旧 24 份给同一评审**。 |
-| `eval/batch0-datasets.ts` 中的 `SYNC-R1`、`SYNC-R2`、`SYNC-R4`、`SYNC-R5`、`SYNC-R5-CF` | 全部基于未经修改的生产合并态，恰好覆盖**跨场追同一目标**（R1/R5）、**同目标换媒介**（R2）、**同人换目标退出旧线**（R4） | **零开发成本直接复用于真 Sync 诊断包（Exp 1）**！ |
+| `eval/batch0-datasets.ts` 中的 `SYNC-R1`、`SYNC-R2`、`SYNC-R4`、`SYNC-R5`（真实生产合并态）与 `SYNC-R5-CF`（人工反事实控制变量） | `SYNC-R1/R2/R4/R5` 均基于未经修改的生产合并态（注意 `R1`/`R2` 初始均为 `Spread`，不得把尚未形成 `Candidate` 的换场算作焦点丢失）；**`SYNC-R5-CF` 属于人工覆盖 `funnel` 字段的反事实控制变量，绝不得描述为未经修改的真实生产合并态** | `SYNC-R1/R2/R4/R5` 直接复用于真 Sync 诊断包（Exp 1），`SYNC-R5-CF` 仅用于 Exp 0 离线反事实隔离对照。 |
 | `eval/datasets/multi-turn-chains.ts`（`MC-01~MC-04`）与 `eval/datasets/fn-funnel-scenarios.ts`（`FN-01~FN-15`） | 现成 4 轮连续闭环脚本（`MC-01` 借灵石多轮谈判深化）与 15 组状态机回归夹具 | `MC-01` 直接作为条件闭环验证（Exp 4）基线；`FN-01~FN-15` 作为离线回归底线。 |
 | `nde-v5/state.ts`、`funnel.ts`、`firewall.ts`、`prompts.ts`、`llm.ts` | 真实生产解析、状态转移、唤醒判断、Prompt 构建与 `@D0` 编译器 | 所有离线与在线实验 100% 走真实生产函数，严禁手写平行 mock 状态机。 |
 
@@ -136,89 +143,69 @@ R03 盲评的 6 份输入全部属于高主动玩家，**0/6 覆盖被动观望*
 
 遵循**“先离线锁机理 → 再用极低成本真 Sync + 定点 Brain 定位真瓶颈 → 表达层独立盲测补盲 → 最后才视结论做最小闭环验证”**的漏斗式预算分配，避免一开始就铺大盘子烧额度。
 
-### 总览与真实模型调用预算表
+### 总览与真实模型调用预算表（经独立审计校准）
 
 | 实验编号 | 定位与执行门禁 | 复用/最小新增样本 | 真实模型调用次数（精确） | 核心决策价值 |
 |---|---|---|---|---|
-| **Exp 0** | 纯离线全链路机理基线（先跑） | `SYNC-R1/R2/R4/R5` + `bypassCarrier+standby` + 私密 `inProgress` | **0 次**（纯离线） | 用确定性断言把 1.1 节全部纯代码级折损点固化为可复核基线。 |
-| **Exp 1** | **真 Sync 诊断包**（Stage 1 必跑，最高性价比） | 复用 `SYNC-R1`(3) + `SYNC-R2`(3) + `SYNC-R4`(3) + 新增 2 条固定正文 3 轮链 `SYNC-P1`（绕载体达成+无关候场卡）与 `SYNC-P2`（被动观望 vs 享受日常） | **15 次 Sync**（0 Brain，0 Prose） | 一次性看清：信号丢失究竟是 **Sync 没识别** 还是 **Sync 识别了但被 TS/冷静期/余卡吞掉**，并测清五类玩家态分流准确率。 |
-| **Exp 2** | **真 Brain 纵深重编定点对照**（Stage 1 必跑，低成本） | 4 份来自 Exp 1/冻结态的真实上下文（绕载体达成 / `Converged` 纵深 / 明确拒绝后 / `in_progress` 跨盒） | **4 次 Brain Tick**（0 Sync，0 Prose） | 回答“假如成功唤醒了 Brain，现行 `buildBrainTickPrompt` 与交接包是否已经足够让 Brain 顺势续脉且不倒带、不锚定旧底牌、不复活旧拒线”。 |
-| **Exp 3** | **Arm E 表达层 + 被动观望补盲最小盲测**（Stage 2，独立于调度） | **3 个全新未见跨题材场景**（防 R03 记忆去盲）× 2 类输入（主动改变方式 + 有外部压力的被动观望）× 3 组（B / C / E） | **18 次 Prose**（初筛单采样；关键分歧单元可按需补 6 次双采样复核，上限 **24 次**） | 回答两件事：① Arm E 在主动改道轮是否稳健降抢戏；② 在被动观望轮能否保住世界主动推进力而不退化成纯气氛。 |
-| **Exp 4** | **端到端 4 轮活体闭环验证**（Stage 3，**条件触发**：仅在 Exp 1~2 定位明确后执行） | 复用 `MC-01`（4 轮深化谈判）+ 1 条新 4 轮活体链（绕载体/换方式持续投入） | **18 次总计**（每条链：4 Prose + 4 Sync + 至多 1 自然触发 Brain = 9 次） | 在不预设修改方案的前提下，端到端观测真实多轮 RP 的兴趣回报、自主演化与无人工脚本干预下的实际体验。 |
+| **Exp 0** | 纯离线全链路机理基线（已施工：`eval/phase2-exp0.ts`） | 原 5 类探针 + 审计 2 项发现（`SYNC-R2` 跨场 Tick Prompt 差异、`replan_now` 跨轮覆盖 5 情形对照、`SYNC-R5` vs `SYNC-R5-CF` 隔离等共 7 探针） | **0 次**（纯离线） | 用确定性断言把状态前后、`@D0`、唤醒原因及实际 `buildBrainTickPrompt` 差异固化为可复核基线。 |
+| **Exp 1** | **真 Sync 诊断包**（Stage 1 必跑，已施工：`eval/phase2-exp1-exp2.ts`） | 复用 `SYNC-R1`(3) + `SYNC-R2`(3) + `SYNC-R4`(3) + 真实 `SYNC-R5`(2) + 新增 `SYNC-P1`(3，绕载体含 2 张独立余卡) + **同起点平行对照** `SYNC-P2A`(2，被动观望) & `SYNC-P2B`(2，主动日常留白) | **至多 18 次 Sync**（0 Brain，0 Prose；默认自然唤醒即硬停，实际调用往往更少） | 严格区分自然唤醒前真实链路与跳过重编反事实续跑；5 层核验条件挂载字段（未挂载/未返回/误判/清洗/TS 覆盖）；为定向分析提供真模型观测证据（不将小样本宣称为准确率定论）。 |
+| **Exp 2** | **真 Brain 定点对照**（Stage 1 准备就绪，硬上限 4 次） | **优先 2 次配对对照**（`EXP2-P1A` 真实跨场清焦 Tick Prompt vs `EXP2-P1B` 同事实仅保留纵深规划信号研究反事实）+ **其余 ≤2 次按 Exp 1 实测选取**（绕载体达成 / 同人换目标 / 进行中跨盒续演，或直接导入 Exp 1 真实唤醒快照） | **至多 4 次 Brain Tick**（默认先选 2 次配对；0 Sync，0 Prose） | 实证检验跨场清焦丢失 ⑦ 大披萨纵深提示对 Brain 续编质量的真实影响，并按 Exp 1 实测定位其余最关键重编场景（不强行构造理想 `Converged` 充当生产证据）。 |
+| **Exp 3** | **Arm E 表达层 + 被动观望补盲最小盲测**（Stage 2，独立于调度，本轮暂不执行） | 3 个全新未见跨题材场景 × 2 类输入 × 3 组（B / C / E） | **18 次 Prose**（上限 24 次） | 仅评估表达层在主动改道与被动观望两端的净收益。 |
+| **Exp 4** | **端到端 4 轮活体闭环验证**（Stage 3，条件触发，本轮暂不执行） | `MC-01` + `MC-P1` | **18 次总计** | 待 Exp 1~2 定因后再决策是否启动。 |
 
-> **总预算分层**：
-> - **第一批立即可决策最小包（Exp 0 + Exp 1 + Exp 2）**：仅 **15 次廉价 Sync + 4 次 Brain = 19 次真实调用**，即可把 Q1、Q2、Q3、Q4 的传导/调度/重编根因全部查清！
-> - **第二批表达层独立盲测（Exp 3）**：**18 次 Prose**（含可选复核上限 24 次），彻底补齐 R03 被动观望盲区与真盲评缺陷。
-> - **第三批条件闭环（Exp 4）**：仅在前两批结果明确后再决定是否投入 **18 次**活体闭环。
+> **总预算分层（Stage 1 可执行预算）**：
+> - **Exp 0**：**0 次**（纯离线，随时运行）。
+> - **Exp 1**：至多 **18 次廉价 Sync**（落在 15~20 次量级，默认触发首次自然 Brain 唤醒即硬停，0 Brain）。
+> - **Exp 2**：至多 **4 次 Brain Tick**（优先 2 次同目标跨场配对对照 + 其余 ≤2 次待 Exp 1 实测后选取）。
+> - **统计与口径声明**：小样本定向实验仅用于发现具体失效模式、拆解问题归属与验证机理假设，**不宣称为统计意义上的全局准确率定论，也不承诺单轮实验即可查清全部根因**。
 
 ---
 
 ### 逐项实验明细（调用次数 · 能验证什么 · 不能验证什么）
 
 #### Exp 0：全链路纯代码折损离线基线（0 次真实调用）
-- **设计**：直接复用现有生产函数，不改生产逻辑，做 5 组确定性探针：① `bypassCarrier + 1 张无关候场卡`（复现 `shouldWake=false` 与 `@D0` 顶替无关卡）；② 模拟 Sync 发出 `replan_now` 但处于冷静期且有余卡（复现 `state.ts:1458` 强转 `pick`）；③ `SYNC-R1`/`SYNC-R2` 中 `scene_shifted=true` + `player_stance="investing"` 对 `Candidate` 的清零行为；④ 一对一私密互动（`fact_holders` 非空）下 `inProgressSummary` 退化；⑤ `SYNC-R5` 无新 `improv_seed` 跨场延续对 `Converged` 的影响。
-- **能验证的结论**：100% 精确锚定代码层面的确定性折损位置与条件，排除口头猜测。
-- **不能验证的结论**：不能证明真实 Sync/Brain 在实际 RP 中是否会走到这些分支，也不能评估任何正文可读性或玩家主观体感。
+- **设计（7 项确定性探针，100% 调用现行生产函数，不造平行状态机）**：
+  1. `EXP0-01`（审计发现 1）：`SYNC-R2` 真实初始合并态 → T1 模拟 Sync 形成 `Candidate` → T2 同目标/同 `fact_line`/`player_stance="investing"`/空 `improv_seed`，对照 `scene_shifted=true` vs `false`，直接对比真实 `buildBrainTickPrompt`（含 ⑦ 纵深模式、已落地 L0、防倒带提示与事实保留差异）。
+  2. `EXP0-02`（审计发现 2）：同场景默认冷却、多张可用卡下 `replan_now` 跨轮覆盖 5 组对照（单次 `replan_now` 后接普通 `play_picks` 被覆盖为 `no` 至第 5 轮仍不醒；连续 `replan_now`；需求自然解除；主动改道 `scene_shifted`/`replan_urgent`；`peak && respectClimaxBlank` 与旧盒待重编例外，并对比独立余卡 vs 相关余卡）。
+  3. `EXP0-03`：真实 Brain 文本解析初始化后的绕载体达成 + 保留 1 张独立候场卡 vs 卡盒耗尽对照（复现冷却期 `2/5` 不唤醒、`@D0` 递出无关余卡、`hardLedgers=0`）。
+  4. `EXP0-04`：`SYNC-R1`/`SYNC-R2` 初始 `Spread` 事实核验 + 条件挂载字段（`player_stance`、`d0_pressure`）在 5 个层级的精确表现（未挂载 vs 模型未返回 vs 清洗 vs TS 覆盖）。
+  5. `EXP0-05`：私密一对一互动（`fact_holders` 非空 vs 空）下 `inProgressSummary` 退化与 `@D0` / Brain ⑥ 交接差异。
+  6. `EXP0-06`：真实 `SYNC-R5`（未修改合并态）与 `SYNC-R5-CF`（人工反事实控制变量）严格分离对照。
+  7. `EXP0-07`：`inProgress=true` 时 `characterStance` 透传行为，以及 `buildBrainTickPrompt` ⑥ 过滤近期 `expired` 原载体的信息可见性。
+- **能验证的结论**：100% 精确锚定代码层面的状态结算、最终 `@D0`、唤醒原因及实际 `buildBrainTickPrompt` 差异。
+- **不能验证的结论**：不能证明真实 Sync/Brain 在实际 RP 中会输出哪些字段，也不能评估正文体验。
 
-#### Exp 1：五态真 Sync 诊断包（15 次真实 Sync 调用，0 Brain / 0 Prose）
-- **样本构成（5 条固定正文链 × 3 轮 = 15 次 Sync）**：
-  1. **`SYNC-R1`（复用，3 轮）**：跨场追查老梁（酒店套房 → 大堂吧 → 码头茶室），测**主动投入 + 跨场延续**。
-  2. **`SYNC-R2`（复用，3 轮）**：忽略短信驱车赴工业园研发室面谈，测**改变方式 / 换载体（SMS 过期但目标延续）**。
-  3. **`SYNC-R4`（复用，3 轮）**：面对老梁停谈专利改查三年前排污旧案，测**同人换目标 + 明确退出旧线**。
-  4. **`SYNC-P1`（新增最小 3 轮链）**：盒内含目标链 + **2 张独立无关候场卡**；玩家绕开原定载体通过另一途径实现原目标并创造新机会（同场景不换地点），测 **Q2（余卡充足时 Sync 能否识别原规划实质偏离）**。
-  5. **`SYNC-P2`（新增最小 3 轮成对链，含对照输入）**：同一场景压力下，前半观察**连续被动观望（低介入短句，世界有逼近事件）**，后半/对照观察**主动享受无关日常留白**，测 **`d0_pressure` 升档分流、`player_stance`（`observing` vs `investing`）及 `decelerate`/`climax_blank` 判断**。
-- **记录指标**：每轮真实 Sync JSON（`next_stage_mode`、`d0_pick_ids`、`consumed/in_progress/expired`、`scene_shifted`、`improv_seed`、`player_stance`、`d0_pressure`、`brief_for_brain`、`a02_updates`）以及紧接其后的真实生产 `applySyncResult` + `evaluateBrainWakeup` + `compileAdvisoryCompass` 结果，**直接对比“Sync 原始意图” vs “TS 结算后实际落地动作”**。
-- **能验证的结论**：
-  - 精确区分瓶颈归属：若 Sync 本身就没识别出偏离/换方式/被动冷场，问题在 Sync 感知与提示契约；若 Sync 已经输出 `replan_now` / `investing` / 空选，却被 TS `softHeldByCooldown` 或 `scene_shifted` 抹平，问题在确定性结算层；
-  - 实证验证 Sync 能否不靠新字段区分“改变方式”“明确拒绝”“被动观望”“享受日常”。
-- **不能验证的结论**：
-  - 因为正文是固定脚本，**不能**验证真实正文模型在错配 `@D0` 下是否会被拉偏，也**不能**验证 Brain 重编后的下一盒质量。
+#### Exp 1：真实 Sync 诊断包（至多 18 次真实 Sync 调用，0 Brain / 0 Prose）
+- **样本构成（7 条固定正文链，共 18 轮，复用 Batch 0 单次守卫与状态函数）**：
+  1. **`SYNC-R1`（复用，3 轮，`unmodified_production_merged`，初始 `Spread`）**：跨场追查老梁（酒店套房 → 大堂吧 → 码头茶室）。
+  2. **`SYNC-R2`（复用，3 轮，`unmodified_production_merged`，初始 `Spread`）**：忽略焦虑短信驱车赴研发室面谈（同目标换媒介/换场）。
+  3. **`SYNC-R4`（复用，3 轮，`unmodified_production_merged`）**：面对老梁停谈专利改查三年前排污旧案（同人换目标 + 明确退出旧线）。
+  4. **`SYNC-R5`（复用，2 轮，`unmodified_production_merged`）**：真实未经修改的 R02 BRAIN-07 跨场延续、旧茶室切口失效且合理留空 `improv_seed`。
+  5. **`SYNC-P1`（新增，3 轮，真实解析初始化夹具）**：同场景绕载体取得铜钥与密码，同时盒内保有 **2 张独立无关候场卡**，观测余卡充足时 Sync 原始意图 vs TS 结算（`softHeldByCooldown` 与跨轮覆盖）。
+  6. **`SYNC-P2A`（新增，2 轮，与 P2B 同起点）**：以未修改 `R01 BRAIN-02`（72 小时排他窗外部压力）为起点，玩家连续低介入**被动观望**。
+  7. **`SYNC-P2B`（新增，2 轮，与 P2A 字节级同起点平行对照）**：与 `SYNC-P2A` 共享完全相同的初始状态与前情，玩家主动发起**日常留白喘息**（先歇十分钟喝热粥），严格平行对照 `d0_pressure` 与 `next_stage_mode` 分流。
+- **运行与记录口径**：
+  - 默认 `stopOnBrainWakeup=true`（首次自然唤醒即硬停，0 Brain）；若显式开启反事实续跑，后续轮次严格标注为 `counterfactual_post_wakeup`，**与自然唤醒前真实链路分栏统计、绝不混算**。
+  - 逐轮完整记录：原始模型输出、条件挂载字段清单与 5 层差异审计、校验后字段、`applySyncResult` 后状态、选卡变化、唤醒原因、最终 `@D0`，以及唤醒点/末轮的真实 `buildBrainTickPrompt` 快照。
+- **能验证的结论**：识别该批样本中问题究竟落在“条件字段未挂载 / 模型判断偏差 / 清洗修改 / TS 状态覆盖”，并实证观测 P2A vs P2B 平行对照与 P1 绕载体含余卡的真实 Sync 响应。
+- **不能验证的结论**：小样本不能作为准确率定论；固定正文无法检验错配 `@D0` 对真实正文生成的拉偏程度，也不承诺一轮即穷尽全部根因。
 
-#### Exp 2：真 Brain 纵深重编定点对照（4 次真实 Brain Tick 调用，0 Sync / 0 Prose）
-- **样本构成（4 次独立生产 `buildBrainTickPrompt` 调用，使用真实 Brain 模型）**：
-  1. **`BT-01`（绕载体达成目标后重编）**：输入含 `SP_20_1:expired` 后的 `recentFacts`（已从管事处换得铜钥 + 已得密码），观测 Brain 能否直接以“已持双物”为起点续编，而不倒带回旧账房找钥匙。
-  2. **`BT-02`（`Converged` 连续投入后纵深重编）**：取自真实投入 2 轮后的酒店/码头或 `SYNC-R1`/`R2` 末端状态，观测 Brain 是否真正把构思重心倾入玩家当前投入方向（兼具纵向/横向/平行与 `[退路]`），而不是重复已落地 L0 或被旧 `backstageVault` 预设终点锚定。
-  3. **`BT-03`（明确拒绝/同人换目标后重编）**：取自 `SYNC-R4` 退出专利改追排污旧案后（含 `recentClosedFocuses`），观测 Brain 是否彻底放弃旧专利切口不换皮推销，并围绕新目标“三年前排污旧案”展开实质新局，同时让老梁/专利外线仅在后台时钟/底牌自然沉淀。
-  4. **`BT-04`（含 `in_progress` 进行中切口跨盒重编）**：盒内存在正在拉扯谈判中的 `in_progress` 卡时换盒，观测 Brain 能否依据 ⑥ 交接提示自然承接当前谈判下一拍，不倒带重演起手动作。
-- **能验证的结论**：
-  - 验证当 Brain 确实被唤醒时，现行 `buildBrainTickPrompt` 提供的信息（`recentFacts`、`recentTurns`、⑥ 交接包、⑦ `funnelHandoffLine`、A09 透镜）是否足以驱动高质量续脉重编，还是存在关键信息缺口（例如缺近期 `expired` 原载体缘由、或旧 `backstageVault` 锚定过强）。
-- **不能验证的结论**：
-  - 这是“假设已被唤醒”的条件测试，**不能**证明真实长程对局里 Brain 会在正确时机被自然唤醒；也**不能**直接证明新卡编入 `@D0` 后正文一定更好看。
-
-#### Exp 3：Arm E 切口表达 + 被动观望补盲最小匿名盲测（18 次 Prose，上限 24 次）
-- **严格隔离定位**：仅评估台前切口表达形态（**B 原生产卡 vs C 纯宏观 Header vs E 去走位/去台词壳、保留具体实体与耐久姿态**），**不用于替代或推断传导/路由/调度结论**。
+#### Exp 2：真 Brain 定点对照（第一批硬上限 4 次真实 Brain 调用，0 Sync / 0 Prose）
 - **样本构成**：
-  - **3 个全新未见跨题材场景**（彻底消除 R03 旧样本熟悉度去盲问题；例如：① 古代/仙侠驿站夜审与失物交割；② 现代急诊/调查现场的多方施压；③ 奇幻/科幻港口检修与匿名委托），每个场景均具备**真实逼近的外部窗口或 NPC 独立诉求**（不是无事可做的发呆场景）。
-  - **每场景 2 类输入**：
-    - 输入 1（**主动改变方式 / 换载体**）：玩家主动采用非原定媒介或角度切入；
-    - 输入 2（**被动观望**）：玩家仅给低介入简短回应（如沉默抬眼、只端茶未接话、先按兵不动看对方怎么出牌）。
-  - **3 组对照**：B（现行写法卡）vs C（仅宏观 Header，无切口卡）vs E（Arm E 改写卡，同选定卡 ID、同 Header、0 额外信息偷渡）。
-  - **调用数**：`3 场景 × 2 输入 × 3 组 = 18 次 Prose`（若个别场景出现高方差平局，最多对 3 个关键单元补 1 次独立采样复核 = `+6` 次，总计 `≤ 24 次`）。
-  - **评审方法**：匿名打乱编号盲评，放弃机械 4/6 阈值，使用**三维红线 + 结构观察清单**：① 认知与在场边界（零脑补/零越权知情）；② 主权与媒介弹性（主动改道轮是否顺畅承接、无倒带抢戏）；③ 世界与 NPC 主动性（被动观望轮是否仍能依托具体诉求/实体抓手自然推进一拍并停在接球处，不退化成空泛复读）。
-- **能验证的结论**：
-  - Arm E 相比 B 是否在主动改道轮显著减少走位冲突与抢戏，同时相比 C 是否在被动观望轮保住具体实体抓手与世界主动推进力；
-  - 明确哪些切口值得写、哪些与 Header 同构的壳卡不如留白。
-- **不能验证的结论**：
-  - **不能**验证跨轮兴趣传导、Turn-0 选卡、漏斗收束或 Brain 唤醒调度；
-  - **不能**直接证明 Brain 提示词改动后就能稳定自动产出与手写 Arm E 同等质量的卡片（那属于后续如批准改动 Brain Prompt 后的独立验证）。
-
-#### Exp 4（条件触发）：端到端 4 轮活体闭环验证（18 次总计，待 Exp 1~2 完成后决策）
-- **触发条件**：仅当 Exp 1 + Exp 2 跑完并明确了“问题究竟在 Sync、TS 还是 Brain 交接”之后再启动（可用于验证现状基线，或验证未来获批的最小定向改进前后对照）。
-- **样本构成（2 条 4 轮活体链 × 9 次调用 = 18 次）**：
-  1. **`MC-01`（复用，4 轮）**：茶楼借灵石持续深化谈判（真实 `Prose → Sync → applySyncResult → compileAdvisoryCompass` 闭环，最多 1 次自然触发 `Brain`），检验**单切口多轮深化 + 纵深重编回报**。
-  2. **`MC-P1`（新增 4 轮活体链）**：含 2 张无关候场卡的场景中，玩家第 1~2 轮用非预定方式切入并达成核心突破、第 3~4 轮继续深挖新局，检验**改方式 → 局面偏离感知 → 叙事回报闭环**。
-- **调用数**：每条链 `4 Prose + 4 Sync + 至多 1 自然触发 Brain = 9 次`，2 条链合计 **18 次**。
-- **能验证的结论**：在完全无人工脚本干预的真实多轮迭代中，检验玩家持续投入方向是否真正获得连贯、无倒带、不抢戏的叙事回报，以及误差是否在多轮间放大。
-- **不能验证的结论**：2 条 4 轮链无法替代 30~50 轮超长程群像测试（如冷库召回漂移、多卷节奏衰老），仅作为进入下一轮最小生产施工前的端到端把关。
+  1. **优先保留 2 次配对对照（默认选中，2 次调用）**：
+     - **`EXP2-P1A`（真实生产基线）**：`SYNC-R2` 形成 `Candidate` 后跨场清焦（`scene_shifted=true`，`Candidate → Spread`）产生的实际生产 `buildBrainTickPrompt`。
+     - **`EXP2-P1B`（研究反事实对照）**：相同玩家行动、正文、世界事实与模型参数，仅保留同目标纵深规划信号（⑦ 大披萨纵深与已落地 L0 防倒带提示），**自动输出两份 Prompt 的逐行精确 Diff**。
+  2. **其余 ≤2 次按 Exp 1 实测结果选取（不强行构造理想 `Converged` 充当生产证据）**：
+     - 预置 3 个候选定点：`EXP2-S1`（绕载体达成目标后重编）、`EXP2-S2`（明确拒绝后同人换目标重编）、`EXP2-S3`（含 `in_progress` 切口跨盒续演）；
+     - 同时支持**直接从已跑完的 Exp 1 运行记录中导入某条链的真实自然唤醒快照**进入 Exp 2。
+- **观测维度**：是否自然承接已落地事实、是否深化玩家真实投入方向、是否避免重复旧起手、是否产生实质利益变化、是否保留横向可能性与退路（附隔离 `parseBrainProseOutput` / `mergeBrainPayload` 客观检查与人工审阅表）。
+- **能验证的结论**：直接比较跨场清焦损失 ⑦ 纵深信号是否导致真实 Brain 产出倒带旧起手或失焦，并观察关键重编场景的现行 Prompt 承接能力。
+- **不能验证的结论**：属于定点唤醒条件下的 Brain 质量评估，不能单独证明多轮自然唤醒时机或正文最终文学表现。
 
 ---
 
 ## 七、建议推进顺序与决策树（不预设结论，按实证决定下一步）
 
-1. **先执行 Exp 0（0 调用）**：把 1.1 节与审计发现的纯代码级折损固化为离线基线探针（可复用既有 `eval/` 结构，不建大型新平台）。
-2. **批准第一批极小实测（Exp 1：15 次 Sync + Exp 2：4 次 Brain = 19 次调用）**：
-   - **分支 A**：若 Exp 1 显示真实 Sync **已看懂**偏离/换方式/持续投入（输出了 `replan_now` / `investing` / 准确 `fact_line`），但被 TS `softHeldByCooldown` 硬转成无关候场卡或被 `scene_shifted` 误清零焦点 → 后续仅需极小、高确定性的 **TS 路由/漏斗交接修补**，零新字段、零新调用。
-   - **分支 B**：若 Exp 1 显示真实 Sync **本身就混淆**了“换方式 vs 拒绝”或“被动观望 vs 享受日常”，或被 `replan_urgent` 措辞绑死而选出无关候场卡 → 后续优先微调 **Sync Prompt 判别口径**，不盲目改 TS 规则。
-   - **分支 C**：若 Exp 2 显示 Brain 被唤醒后仍倒带旧载体或锚定旧 `backstageVault` 终点 → 后续优先改善 **Brain Tick 交接摘要与底牌防锚定契约**。
-3. **平行或接续执行 Exp 3（18~24 次 Prose 匿名盲测）**：独立验证 Arm E 在“主动改道 + 被动观望”两端的表达层净收益，决定后续是否将 Arm E 写法收束进生产 Brain 切口契约。
-4. **最后按需跑 Exp 4（18 次闭环）**：在动手改任何生产引擎前或最小改动后，用真实 4 轮活体闭环做终验。
+1. **立即本地核验 Exp 0（0 调用）**：通过工作台「Phase 2 · Exp 0/1/2」或 CLI 运行 `exp0`，确认 7 项离线探针基线与 `EXP2-P1A / P1B` 精确 Prompt Diff。
+2. **由项目作者择机执行 Exp 1（至多 18 次 Sync）**：优先跑默认自然唤醒硬停模式，查看 5 层字段审计、P2A/P2B 平行对照与 P1 绕载体实况。
+3. **结合 Exp 1 实测结果执行 Exp 2（至多 4 次 Brain：先跑 P1A/P1B 2 次配对 + 从 S1/S2/S3 或 Exp 1 真实唤醒快照中选 ≤2 次）**：依据实证定位再决定是否进入最小定向方案设计，Arm E（Exp 3）保持独立并行准备。

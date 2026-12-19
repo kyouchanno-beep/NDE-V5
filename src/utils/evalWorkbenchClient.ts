@@ -1518,5 +1518,349 @@ export async function exportBatch0PizzaArtifact(
   });
 }
 
+// ---------------------------------------------------------------------------
+// Phase 2 Minimal Experiments (Exp 0 Offline / Exp 1 Sync / Exp 2 Brain)
+// ---------------------------------------------------------------------------
+
+export interface Phase2PromptLineDiff {
+  systemIdentical: boolean;
+  userIdentical: boolean;
+  onlyInA: string[];
+  onlyInB: string[];
+  systemOnlyInA: string[];
+  systemOnlyInB: string[];
+  aUserChars: number;
+  bUserChars: number;
+  aHasBigPizzaDepth: boolean;
+  bHasBigPizzaDepth: boolean;
+  aHasLandedL0: boolean;
+  bHasLandedL0: boolean;
+  aHasAntiRewindFocusHint: boolean;
+  bHasAntiRewindFocusHint: boolean;
+  aHasRecentClosedNotice: boolean;
+  bHasRecentClosedNotice: boolean;
+}
+
+export interface Phase2Exp0Report {
+  generatedAt: string;
+  actualHttpDispatches: 0;
+  allPassed: boolean;
+  summaryHash: string;
+  probes: Array<{
+    probeId: string;
+    title: string;
+    category: "audit_finding" | "chain_mechanism";
+    passed: boolean;
+    keyFinding: string;
+    details: Record<string, unknown>;
+  }>;
+}
+
+export interface Phase2RunSummaryItem {
+  runId: string;
+  kind: "phase2_exp1_sync" | "phase2_exp2_brain";
+  createdAt: string;
+  status: string;
+  effectiveModel: string;
+  actualHttpDispatches: number;
+  knownEstCostUsd: number;
+  summaryText: string;
+  availableExp1Snapshots?: Array<{
+    chainId: string;
+    turnIndex: number;
+    floor: number;
+    captureReason: "natural_wakeup" | "chain_final_turn";
+    wakeKind: string;
+    funnelAfter: string;
+  }>;
+}
+
+export interface Phase2Catalog {
+  exp1: {
+    hardMaxCalls: number;
+    defaultMaxCalls: number;
+    totalTurnsAcrossAllChains: number;
+    syncPreflight: Batch0RolePreflight;
+    chains: Array<{
+      chainId: string;
+      title: string;
+      sourceGroup: "batch0_reused" | "phase2_new";
+      parallelPairGroup?: string;
+      stateOrigin: string;
+      stateOriginNote: string;
+      initialFunnelMode: string;
+      researchGoal: string;
+      baseFloor: number;
+      turnCount: number;
+      initialStateFingerprint: string;
+      sampleFingerprint: string;
+    }>;
+  };
+  exp2: {
+    hardMaxCalls: number;
+    defaultSelectedIds: string[];
+    brainPreflight: Batch0RolePreflight;
+    pairedPromptDiff: Phase2PromptLineDiff;
+    reviewAxes: Array<{ axisId: string; label: string; question: string }>;
+    cases: Array<{
+      caseId: string;
+      title: string;
+      group: "priority_pair" | "optional_pool" | "exp1_imported";
+      defaultSelected: boolean;
+      origin: string;
+      originNote: string;
+      wakeKind: string;
+      wakeReason: string;
+      floor: number;
+      funnelBeforeTick: string;
+      hasBigPizzaDepth: boolean;
+      hasLandedL0: boolean;
+      hasAntiRewindFocusHint: boolean;
+      promptHash: string;
+      userPromptChars: number;
+    }>;
+  };
+  recentRuns: Phase2RunSummaryItem[];
+}
+
+export interface Phase2Exp1TurnRecord {
+  turnIndex: number;
+  floor: number;
+  segment: "pre_wakeup_real" | "counterfactual_post_wakeup" | "skipped";
+  status: string;
+  actualNetworkDispatches: number;
+  actualModel: string;
+  modelConsistency: string;
+  finishReason: string;
+  funnelBefore: string;
+  funnelAfter: string;
+  error?: string;
+  wakeupDecision: { shouldWake: boolean; kind: string; reason: string } | null;
+  d0After: {
+    stageMode: string;
+    effectivePressure: string;
+    selectedSparkIds: string[];
+    d0Chars: number;
+    d0Text: string;
+  } | null;
+  conditionalFieldAudit: {
+    promptMounted: {
+      playerStanceMounted: boolean;
+      d0PressureMounted: boolean;
+      funnelMode: string;
+    };
+    rawModelFields: {
+      hasPlayerStance: boolean;
+      rawPlayerStance: unknown;
+      hasD0Pressure: boolean;
+      rawD0Pressure: unknown;
+      rawNextStageMode: unknown;
+    };
+    validatedFields: {
+      playerStance?: string;
+      d0Pressure?: string;
+      nextStageMode?: string;
+      d0PickIds: string[];
+      sceneShifted: boolean;
+      sanitizationNotes: string[];
+    };
+    tsSettlement: {
+      nextStageModeAfter: string;
+      nextD0PickIdsAfter: string[];
+      lastPartnerWakeDecisionBefore: string;
+      lastPartnerWakeDecisionAfter: string;
+      softHeldByCooldownObserved: boolean;
+    };
+  } | null;
+  brainTickPromptSnapshot: {
+    chainId: string;
+    turnIndex: number;
+    floor: number;
+    captureReason: string;
+    wakeKind: string;
+    wakeReason: string;
+    funnelAfter: string;
+    hasBigPizzaDepth: boolean;
+    hasLandedL0: boolean;
+    hasAntiRewindFocusHint: boolean;
+  } | null;
+}
+
+export interface Phase2Exp1RunRecord {
+  runId: string;
+  kind: "phase2_exp1_sync";
+  createdAt: string;
+  status: string;
+  stopReason?: string;
+  maxCalls: number;
+  stopOnBrainWakeup: boolean;
+  continueAfterWakeup: boolean;
+  rolePreflight: Batch0RolePreflight;
+  chains: Array<{
+    chainId: string;
+    title: string;
+    stateOrigin: string;
+    initialFunnelMode: string;
+    stoppedOnWakeup: boolean;
+    stopWakeupFloor: number | null;
+    stopWakeupKind: string | null;
+    turns: Phase2Exp1TurnRecord[];
+  }>;
+  metrics: {
+    totalPlannedTurns: number;
+    actualHttpDispatches: number;
+    skippedWakeupTurns: number;
+    knownEstCostUsd: number;
+    costAllKnown: boolean;
+    preWakeupReal: {
+      executedTurns: number;
+      okTurns: number;
+      failedTurns: number;
+      wakeupCount: number;
+      softHeldByCooldownCount: number;
+      playerStanceMountedTurns: number;
+      playerStanceReturnedTurns: number;
+      d0PressureMountedTurns: number;
+      d0PressureReturnedTurns: number;
+    };
+    counterfactualPostWakeup: {
+      executedTurns: number;
+      okTurns: number;
+      failedTurns: number;
+      wakeupCount: number;
+      softHeldByCooldownCount: number;
+      playerStanceMountedTurns: number;
+      playerStanceReturnedTurns: number;
+      d0PressureMountedTurns: number;
+      d0PressureReturnedTurns: number;
+    };
+  };
+}
+
+export interface Phase2Exp2RunRecord {
+  runId: string;
+  kind: "phase2_exp2_brain";
+  createdAt: string;
+  status: string;
+  stopReason?: string;
+  hardMaxCalls: number;
+  maxCalls: number;
+  rolePreflight: Batch0RolePreflight;
+  pairedPromptDiff: Phase2PromptLineDiff | null;
+  cases: Array<{
+    caseId: string;
+    title: string;
+    origin: string;
+    originNote: string;
+    wakeKind: string;
+    wakeReason: string;
+    funnelBeforeTick: string;
+    hasBigPizzaDepth: boolean;
+    hasLandedL0: boolean;
+    hasAntiRewindFocusHint: boolean;
+    status: string;
+    actualModel: string;
+    finishReason: string;
+    durationMs: number;
+    cleanText: string;
+    error?: string;
+    objectiveChecks: {
+      parseOk: boolean;
+      mergeAccepted: boolean;
+      mergeReason?: string;
+      sparkCount: number;
+      safeExitCount: number;
+      focusTags: string[];
+      defaultD0StageMode?: string;
+      defaultD0SelectedIds: string[];
+      defaultD0Chars: number;
+      defaultD0Preview: string;
+    };
+  }>;
+  metrics: {
+    totalSelectedCases: number;
+    okCases: number;
+    failedCases: number;
+    actualHttpDispatches: number;
+    knownEstCostUsd: number;
+    costAllKnown: boolean;
+  };
+}
+
+export async function fetchPhase2Catalog(
+  accessToken?: string
+): Promise<{ ok: boolean; catalog: Phase2Catalog }> {
+  return fetchJson("/api/eval/phase2/catalog", { method: "GET", accessToken });
+}
+
+export async function runPhase2Exp0Offline(
+  accessToken?: string
+): Promise<{ ok: boolean; report: Phase2Exp0Report; filename: string; markdown: string }> {
+  return fetchJson("/api/eval/phase2/exp0/run", {
+    method: "POST",
+    body: JSON.stringify({}),
+    accessToken,
+  });
+}
+
+export async function runPhase2Exp1Sync(
+  payload: {
+    chainIds?: string[];
+    expectedSyncModel?: string;
+    maxCalls?: number;
+    maxBudgetUsd?: number;
+    stopOnBrainWakeup?: boolean;
+    continueAfterWakeup?: boolean;
+    simulateD0Exposure?: boolean;
+  },
+  accessToken?: string
+): Promise<{ ok: boolean; run: Phase2Exp1RunRecord }> {
+  return fetchJson("/api/eval/phase2/exp1/run", {
+    method: "POST",
+    body: JSON.stringify(payload),
+    accessToken,
+  });
+}
+
+export async function runPhase2Exp2Brain(
+  payload: {
+    caseIds?: string[];
+    exp1Snapshots?: Array<{ exp1RunId: string; chainId: string; turnIndex: number }>;
+    expectedBrainModel?: string;
+    maxCalls?: number;
+    maxBudgetUsd?: number;
+  },
+  accessToken?: string
+): Promise<{ ok: boolean; run: Phase2Exp2RunRecord }> {
+  return fetchJson("/api/eval/phase2/exp2/run", {
+    method: "POST",
+    body: JSON.stringify(payload),
+    accessToken,
+  });
+}
+
+export async function fetchPhase2RunDetail(
+  runId: string,
+  accessToken?: string
+): Promise<{ ok: boolean; run: Phase2Exp1RunRecord | Phase2Exp2RunRecord }> {
+  return fetchJson(`/api/eval/phase2/runs/${encodeURIComponent(runId)}`, {
+    method: "GET",
+    accessToken,
+  });
+}
+
+export async function exportPhase2RunArtifact(
+  runId: string,
+  kind: "report_md" | "raw_json",
+  accessToken?: string
+): Promise<{ ok: boolean; filename: string; mimeType: string; content: string }> {
+  return fetchJson(`/api/eval/phase2/runs/${encodeURIComponent(runId)}/export`, {
+    method: "POST",
+    body: JSON.stringify({ kind }),
+    accessToken,
+  });
+}
+
+
 
 
