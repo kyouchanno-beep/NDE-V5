@@ -5,11 +5,14 @@ import {
   inspectFileEncoding,
   indexGalText,
   buildReadingUnits,
+  mergeReadingProgress,
   verifyUnitsCoverage,
 } from './gal-core.mjs';
 
 const ROOT = process.cwd();
-const RESEARCH_DIR = path.join(ROOT, 'REF', 'GAL_RESEARCH');
+const RESEARCH_DIR = process.env.GAL_RESEARCH_DIR
+  ? path.resolve(ROOT, process.env.GAL_RESEARCH_DIR)
+  : path.join(ROOT, 'REF', 'GAL_RESEARCH');
 const INDEX_DIR = path.join(RESEARCH_DIR, 'INDEX');
 const PROGRESS_DIR = path.join(RESEARCH_DIR, 'PROGRESS');
 
@@ -19,12 +22,65 @@ function ensureDirs() {
   }
 }
 
+function parseNumericFlag(args, flagName, fallback) {
+  const idx = args.indexOf(flagName);
+  if (idx !== -1 && idx + 1 < args.length) {
+    const val = Number(args[idx + 1]);
+    if (Number.isFinite(val) && val > 0) return val;
+  }
+  return fallback;
+}
+
+function collectExistingRecordFiles(units, preservedRecords = []) {
+  const existingFiles = new Set();
+  const paths = new Set();
+  for (const u of units || []) {
+    if (u.readingRecordPath) paths.add(u.readingRecordPath);
+  }
+  for (const r of preservedRecords || []) {
+    if (r.readingRecordPath) paths.add(r.readingRecordPath);
+  }
+  for (const rel of paths) {
+    const full = path.resolve(ROOT, rel);
+    if (fs.existsSync(full)) existingFiles.add(rel);
+  }
+  return existingFiles;
+}
+
+function computeCcSubset(units) {
+  const ccUnits = units.filter((u) => u.arcGroup.startsWith('2'));
+  if (ccUnits.length === 0) return undefined;
+  const ccCloseRead = ccUnits.filter((u) => u.readStatus === 'close_read');
+  const ccNeedsReverify = ccUnits.filter((u) => u.readStatus === 'needs_reverify');
+  const ccChars = ccUnits.reduce((s, u) => s + u.chars, 0);
+  const ccCloseReadChars = ccCloseRead.reduce((s, u) => s + u.chars, 0);
+  return {
+    totalUnits: ccUnits.length,
+    closeReadUnits: ccCloseRead.length,
+    needsReverifyUnits: ccNeedsReverify.length,
+    closeReadUnitRatio: ccCloseRead.length / ccUnits.length,
+    totalChars: ccChars,
+    closeReadChars: ccCloseReadChars,
+    closeReadCharRatio: ccChars > 0 ? ccCloseReadChars / ccChars : 0,
+  };
+}
+
 function cmdIndex(args) {
-  const fileArg = args[0];
-  const workId = args[1] || path.basename(fileArg, path.extname(fileArg));
-  const unitPrefix = args[2] || workId;
+  const positional = [];
+  for (let i = 0; i < args.length; i++) {
+    if (args[i].startsWith('--')) {
+      i++; // skip flag value
+    } else {
+      positional.push(args[i]);
+    }
+  }
+  const fileArg = positional[0];
+  const workId = positional[1] || path.basename(fileArg || '', path.extname(fileArg || ''));
+  const unitPrefix = positional[2] || workId;
   if (!fileArg) {
-    console.error('Usage: node gal-tool.mjs index <relative-file-path> <workId> [unitPrefix]');
+    console.error(
+      'Usage: node gal-tool.mjs index <relative-file-path> <workId> [unitPrefix] [--min-chars N] [--target-chars N] [--max-chars N]'
+    );
     process.exit(1);
   }
   ensureDirs();
@@ -34,23 +90,51 @@ function cmdIndex(args) {
   const text = buf.toString('utf8');
   const lines = text.split(/\r?\n/);
 
+  const minChars = parseNumericFlag(args, '--min-chars', 5000);
+  const targetChars = parseNumericFlag(args, '--target-chars', 8500);
+  const maxChars = parseNumericFlag(args, '--max-chars', 12000);
+
   const idx = indexGalText(text, { workId, filePath: fileArg });
-  const units = buildReadingUnits(idx, lines, {
-    minChars: 5000,
-    targetChars: 8500,
-    maxChars: 12000,
+  const freshUnits = buildReadingUnits(idx, lines, {
+    minChars,
+    targetChars,
+    maxChars,
     overlapLines: 8,
     unitPrefix,
   });
 
+  const indexOut = path.join(INDEX_DIR, `${workId}_index.json`);
+  const progressOut = path.join(PROGRESS_DIR, `${workId}_progress.json`);
+
+  // Default: protect existing reading progress if progressOut already exists!
+  let prevProgress = null;
+  if (fs.existsSync(progressOut)) {
+    prevProgress = JSON.parse(fs.readFileSync(progressOut, 'utf8'));
+  }
+
+  const existingFiles = prevProgress
+    ? collectExistingRecordFiles(prevProgress.units, prevProgress.preservedUnmatchedRecords)
+    : new Set();
+
+  const merged = mergeReadingProgress(
+    prevProgress,
+    freshUnits,
+    { workId, filePath: fileArg, fileSha256: enc.fileSha256 },
+    { existingFiles }
+  );
+
   const firstHeaderLine = idx.sections[0]?.headerLine || 1;
-  const verify = verifyUnitsCoverage(units, lines, { firstHeaderLine });
+  const verify = verifyUnitsCoverage(merged.units, lines, {
+    existingFiles,
+    firstHeaderLine,
+    preservedUnmatchedRecords: merged.preservedUnmatchedRecords,
+  });
 
   // Strip internal _entries before writing JSON
   const cleanSections = idx.sections.map(({ _entries, ...rest }) => rest);
 
   const indexPayload = {
-    schemaVersion: '1.0',
+    schemaVersion: '1.1',
     generatedAt: new Date().toISOString(),
     workId,
     filePath: fileArg,
@@ -66,21 +150,21 @@ function cmdIndex(args) {
   };
 
   const progressPayload = {
-    schemaVersion: '1.0',
+    schemaVersion: '1.1',
     workId,
     filePath: fileArg,
     fileSha256: enc.fileSha256,
     firstHeaderLine,
     updatedAt: new Date().toISOString(),
     policy: {
-      note: '严禁将程序扫描(program_scanned)等同于模型实质精读(close_read)。仅当阅读记录文件存在且原文指纹一致时才计入实质阅读覆盖率。',
+      note: '严禁将程序扫描(program_scanned)等同于模型实质精读(close_read)。重复建索引默认保护既有进度：仅在来源文件、原文行号范围、内容指纹与精读记录文件均可靠对应时才继承 close_read；否则保留旧记录至 preservedUnmatchedRecords 并显式标记 needs_reverify。',
     },
     coverage: verify.summary,
-    units,
+    ccSubsetCoverage: computeCcSubset(merged.units),
+    preservedUnmatchedRecords: merged.preservedUnmatchedRecords,
+    units: merged.units,
   };
 
-  const indexOut = path.join(INDEX_DIR, `${workId}_index.json`);
-  const progressOut = path.join(PROGRESS_DIR, `${workId}_progress.json`);
   fs.writeFileSync(indexOut, JSON.stringify(indexPayload, null, 2), 'utf8');
   fs.writeFileSync(progressOut, JSON.stringify(progressPayload, null, 2), 'utf8');
 
@@ -91,10 +175,14 @@ function cmdIndex(args) {
         indexOut: path.relative(ROOT, indexOut),
         progressOut: path.relative(ROOT, progressOut),
         sections: cleanSections.length,
-        units: units.length,
+        units: merged.units.length,
         verificationOk: verify.ok,
         errors: verify.errors,
         warningsCount: verify.warnings.length,
+        warnings: verify.warnings,
+        progressMerge: merged.report,
+        coverage: verify.summary,
+        ccSubsetCoverage: progressPayload.ccSubsetCoverage,
         arcSummary: indexPayload.arcSummary,
       },
       null,
@@ -182,38 +270,21 @@ function cmdVerify(args) {
   const text = fs.readFileSync(absFile, 'utf8');
   const lines = text.split(/\r?\n/);
 
-  const existingFiles = new Set();
-  for (const u of prog.units) {
-    if (u.readingRecordPath) {
-      const full = path.resolve(ROOT, u.readingRecordPath);
-      if (fs.existsSync(full)) existingFiles.add(u.readingRecordPath);
-    }
-  }
+  const preserved = Array.isArray(prog.preservedUnmatchedRecords)
+    ? prog.preservedUnmatchedRecords
+    : [];
+  const existingFiles = collectExistingRecordFiles(prog.units, preserved);
 
   const verify = verifyUnitsCoverage(prog.units, lines, {
     existingFiles,
     firstHeaderLine: prog.firstHeaderLine || 1,
+    preservedUnmatchedRecords: preserved,
   });
-
-  // Also compute CC-only (2xxx) coverage if WA2
-  const ccUnits = prog.units.filter((u) => u.arcGroup.startsWith('2'));
-  const ccCloseRead = ccUnits.filter((u) => u.readStatus === 'close_read');
-  const ccChars = ccUnits.reduce((s, u) => s + u.chars, 0);
-  const ccCloseReadChars = ccCloseRead.reduce((s, u) => s + u.chars, 0);
 
   // Persist refreshed coverage summary into progress JSON
   prog.coverage = verify.summary;
-  prog.ccSubsetCoverage =
-    ccUnits.length > 0
-      ? {
-          totalUnits: ccUnits.length,
-          closeReadUnits: ccCloseRead.length,
-          closeReadUnitRatio: ccCloseRead.length / ccUnits.length,
-          totalChars: ccChars,
-          closeReadChars: ccCloseReadChars,
-          closeReadCharRatio: ccChars > 0 ? ccCloseReadChars / ccChars : 0,
-        }
-      : undefined;
+  prog.ccSubsetCoverage = computeCcSubset(prog.units);
+  prog.preservedUnmatchedRecords = preserved;
   prog.updatedAt = new Date().toISOString();
   fs.writeFileSync(progressPath, JSON.stringify(prog, null, 2), 'utf8');
 
@@ -224,8 +295,10 @@ function cmdVerify(args) {
         ok: verify.ok,
         errors: verify.errors,
         warningsCount: verify.warnings.length,
+        warnings: verify.warnings,
         coverage: verify.summary,
         ccSubsetCoverage: prog.ccSubsetCoverage,
+        preservedUnmatchedCount: preserved.length,
       },
       null,
       2

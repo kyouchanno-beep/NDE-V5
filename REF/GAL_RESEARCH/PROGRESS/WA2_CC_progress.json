@@ -1,12 +1,12 @@
 {
-  "schemaVersion": "1.0",
+  "schemaVersion": "1.1",
   "workId": "WA2_CC",
   "filePath": "REF/doc/WA2_CC_JP_full.txt",
   "fileSha256": "6a79e5245b82b097136652d63a34113708ee48746e42cf3b7ce800703dd4bb88",
   "firstHeaderLine": 3,
-  "updatedAt": "2026-12-19T20:27:47.024Z",
+  "updatedAt": "2026-12-19T21:41:23.800Z",
   "policy": {
-    "note": "严禁将程序扫描(program_scanned)等同于模型实质精读(close_read)。仅当阅读记录文件存在且原文指纹一致时才计入实质阅读覆盖率。"
+    "note": "严禁将程序扫描(program_scanned)等同于模型实质精读(close_read)。重复建索引默认保护既有进度：仅在来源文件、原文行号范围、内容指纹与精读记录文件均可靠对应时才继承 close_read；否则保留旧记录至 preservedUnmatchedRecords 并显式标记 needs_reverify。"
   },
   "coverage": {
     "totalUnits": 269,
@@ -14,12 +14,24 @@
     "totalStoryUnits": 264,
     "programScannedUnits": 264,
     "programScannedRatio": 1,
-    "closeReadUnits": 6,
-    "closeReadUnitRatio": 0.022727272727272728,
+    "closeReadUnits": 12,
+    "closeReadUnitRatio": 0.045454545454545456,
+    "needsReverifyUnits": 0,
+    "preservedUnmatchedCount": 0,
     "totalStoryChars": 2062103,
-    "closeReadChars": 45850,
-    "closeReadCharRatio": 0.022234582850614155
+    "closeReadChars": 81201,
+    "closeReadCharRatio": 0.03937776144062639
   },
+  "ccSubsetCoverage": {
+    "totalUnits": 125,
+    "closeReadUnits": 12,
+    "needsReverifyUnits": 0,
+    "closeReadUnitRatio": 0.096,
+    "totalChars": 971644,
+    "closeReadChars": 81201,
+    "closeReadCharRatio": 0.08357073166715381
+  },
+  "preservedUnmatchedRecords": [],
   "units": [
     {
       "unitId": "WA2-0001",
@@ -2135,11 +2147,11 @@
       "readStatus": "close_read",
       "readingRecordPath": "REF/GAL_RESEARCH/READING/WA2_CC_U0043_U0044_2003.md",
       "openQuestions": [
-        "千晶为何能在 L20382-L20508 精准模拟雪菜并诊断春希“害怕回报”的症结",
-        "千晶高中学前调查北陆民话及“大声喧哗”爱好是否指向演剧背景"
+        "千晶为何能在 L20382-L20508 以近似春希恋人/前恋人姿态精准诊断春希“害怕回报”的症结（是否纯属演技在原文无独白实证）",
+        "千晶入大学前调查北陆民话及“大声喧哗”爱好是否指向演剧背景"
       ],
       "followUpDetails": [
-        "L20129-L20213 选项组1互斥拼接及 L20211/L20212 单行再分支（再確認/訂正）",
+        "L20129-L20213 选项组1互斥拼接及 L20211/L20212（再確認/訂正）高度疑似对应单行再分支（缺少控制流，属高置信度语境推论）",
         "小春与雪菜之弟小木曽孝宏系同班前后任班长"
       ]
     },
@@ -2193,12 +2205,13 @@
       "readStatus": "close_read",
       "readingRecordPath": "REF/GAL_RESEARCH/READING/WA2_CC_U0043_U0044_2003.md",
       "openQuestions": [
-        "选项组2（电话 L20859-L21085 vs 邮件 L21086-L21132）在 2004.txt 及后续如何合流",
+        "选项组2（推测电话 L20859-L21085 vs 邮件 L21086-L21132）在 2004.txt 及后续如何合流",
         "雪菜为何在邮件中质疑获奖是否真是かずさ的梦想（L21122）",
-        "千晶冒充恋人劝退小春的谎言日后若穿帮如何收场"
+        "千晶以近似恋人姿态劝退小春的言行日后若穿帮如何收场"
       ],
       "followUpDetails": [
-        "千晶故意重复询问付属直升并在春希撒谎后给出冷淡『………ふぅん』（L20676-L20686）",
+        "千晶哼唱《届かない恋》并再次询问付属直升，春希撒谎后给出『………ふぅん』（L20648-L20686，是否刻意试探待核）",
+        "书店桥段：孝宏有意报十倍价3000日元试探，失神雪菜准备照付被拦下并指出异常（L20784-L20794）",
         "挂机后雪菜独自低语『わたし…またあなたを利用しちゃった』（L21084）"
       ]
     },
@@ -2219,7 +2232,7 @@
       "choiceCount": 2,
       "arcGroup": "20xx_CC_COMMON_OR_BRANCH",
       "routeLabel": "2001-2024 编号段（CC 共通及早期分歧区间，具体跳转表缺失）",
-      "routeConfidence": "medium",
+      "routeConfidence": "high",
       "topSpeakers": [
         {
           "name": "麻理",
@@ -2251,10 +2264,15 @@
       ],
       "sourceSha256": "1852b2f53620",
       "scanStatus": "program_scanned",
-      "readStatus": "unread",
-      "readingRecordPath": null,
-      "openQuestions": [],
-      "followUpDetails": []
+      "readStatus": "close_read",
+      "readingRecordPath": "REF/GAL_RESEARCH/READING/WA2_CC_U0045_2004.md",
+      "openQuestions": [
+        "2003.txt 选项组2（电话 vs 邮件）在本篇未显差异，后续章节是否回收该分支状态"
+      ],
+      "followUpDetails": [
+        "L21217-L21301 选项（辞退 vs 承接）属高置信度语境重构的强合流结构，辞退分支暴露麻理跨部门硬抢企划并得知春希通宵",
+        "确认冬马かずさ之母为世界级钢琴家冬马曜子，母女三年前移居维也纳；春希撒谎称与かずさ在学期间几乎未说过话"
+      ]
     },
     {
       "unitId": "WA2-0046",
@@ -2273,7 +2291,7 @@
       "choiceCount": 2,
       "arcGroup": "20xx_CC_COMMON_OR_BRANCH",
       "routeLabel": "2001-2024 编号段（CC 共通及早期分歧区间，具体跳转表缺失）",
-      "routeConfidence": "medium",
+      "routeConfidence": "high",
       "topSpeakers": [
         {
           "name": "春希",
@@ -2306,10 +2324,16 @@
       ],
       "sourceSha256": "598d24f79cc5",
       "scanStatus": "program_scanned",
-      "readStatus": "unread",
-      "readingRecordPath": null,
-      "openQuestions": [],
-      "followUpDetails": []
+      "readStatus": "close_read",
+      "readingRecordPath": "REF/GAL_RESEARCH/READING/WA2_CC_U0046_2005.md",
+      "openQuestions": [
+        "L21869-L21871 春希想小春境遇（一般家庭读私立付属）像“另一个谁”，待后文核实指代",
+        "半年前春希辞去 Goodies 及谷口一周内随之辞职的具体隐情（分支2 L21979 暗指春希对女生冷酷处置）"
+      ],
+      "followUpDetails": [
+        "L21774-L21982 选项（送站 vs 目送）高置信度语境重构：分支1实现首个微笑后因千晶咖啡厅埋雷引爆争吵；分支2补充谷口旧事线索",
+        "确认小春保送峰城大文学部、家境普通为毕业旅行打工；春希在旧打工地展现与开樱社迥异的前辈权威面"
+      ]
     },
     {
       "unitId": "WA2-0047",
@@ -2328,7 +2352,7 @@
       "choiceCount": 0,
       "arcGroup": "20xx_CC_COMMON_OR_BRANCH",
       "routeLabel": "2001-2024 编号段（CC 共通及早期分歧区间，具体跳转表缺失）",
-      "routeConfidence": "medium",
+      "routeConfidence": "high",
       "topSpeakers": [
         {
           "name": "春希",
@@ -2360,10 +2384,16 @@
       ],
       "sourceSha256": "176bf5847907",
       "scanStatus": "program_scanned",
-      "readStatus": "unread",
-      "readingRecordPath": null,
-      "openQuestions": [],
-      "followUpDetails": []
+      "readStatus": "close_read",
+      "readingRecordPath": "REF/GAL_RESEARCH/READING/WA2_CC_U0047_2006.md",
+      "openQuestions": [
+        "小春手握“美穂子+和泉千晶+小木曽孝宏的姐姐（雪菜）”三重误会信息，下一步如何核实或摊牌",
+        "学生会保存的三年前付属祭 DVD（かずさ演奏萨克斯与贝斯）是否会在后续取材中出现"
+      ],
+      "followUpDetails": [
+        "L22086-L22100 孝宏一句“姐姐的男朋友”叠加千晶谎言引爆三女误会喜剧",
+        "L22287-L22356 第二音乐室黄昏安静无高潮对话：靠班长锁门共鸣与冰凉指尖化解冲突，令小春对春希产生新的认知悬念"
+      ]
     },
     {
       "unitId": "WA2-0048",
@@ -2382,7 +2412,7 @@
       "choiceCount": 2,
       "arcGroup": "20xx_CC_COMMON_OR_BRANCH",
       "routeLabel": "2001-2024 编号段（CC 共通及早期分歧区间，具体跳转表缺失）",
-      "routeConfidence": "medium",
+      "routeConfidence": "high",
       "topSpeakers": [
         {
           "name": "春希",
@@ -2403,10 +2433,16 @@
       ],
       "sourceSha256": "a68ae2328616",
       "scanStatus": "program_scanned",
-      "readStatus": "unread",
-      "readingRecordPath": null,
-      "openQuestions": [],
-      "followUpDetails": []
+      "readStatus": "close_read",
+      "readingRecordPath": "REF/GAL_RESEARCH/READING/WA2_CC_U0048_U0049_2007.md",
+      "openQuestions": [
+        "千晶三年前鬼传说异说（鬼女被亲姐处刑）、都立优等生过往及推测分支1中异常柔韧身体指向何种真实背景",
+        "L22740-L22771 凌晨3点千晶接听雪菜电话并次晨错读为“ゆきな”究竟是无心之失还是刻意干预（原文无千晶独白实证）"
+      ],
+      "followUpDetails": [
+        "L22632-L22736 选项（抱上床 vs 摇醒）高置信度语境重构；两分支最终均合流至春希锁浴室睡、千晶凌晨3点接听雪菜来电",
+        "千晶主动提出“防波堤”契约，却自带过夜包且包内换洗衣物为朴素长袖长裤（L22831-L22833）"
+      ]
     },
     {
       "unitId": "WA2-0049",
@@ -2425,7 +2461,7 @@
       "choiceCount": 0,
       "arcGroup": "20xx_CC_COMMON_OR_BRANCH",
       "routeLabel": "2001-2024 编号段（CC 共通及早期分歧区间，具体跳转表缺失）",
-      "routeConfidence": "medium",
+      "routeConfidence": "high",
       "topSpeakers": [
         {
           "name": "春希",
@@ -2449,10 +2485,16 @@
       ],
       "sourceSha256": "abf85dabdcae",
       "scanStatus": "program_scanned",
-      "readStatus": "unread",
-      "readingRecordPath": null,
-      "openQuestions": [],
-      "followUpDetails": []
+      "readStatus": "close_read",
+      "readingRecordPath": "REF/GAL_RESEARCH/READING/WA2_CC_U0048_U0049_2007.md",
+      "openQuestions": [
+        "雪菜答应参加周六医学部派对是否直接受凌晨3点陌生女性接听春希手机所刺激（高置信度推论，待雪菜视角核实）",
+        "春希认定武也与依绪并不知晓的“最后那刻真实的雪菜”究竟指向何事（L23036-L23041）"
+      ],
+      "followUpDetails": [
+        "回收 2002.txt 伏笔：确认武也早年花心始于对依绪的反抗与等待回应（L22962-L22966）",
+        "武也留下周六晚19:00 御宿菱岛大楼5F 意式餐厅（东口23号出口）精确坐标；千晶自觉退场、陪赴研究室并用“借9900日元”化解沉重"
+      ]
     },
     {
       "unitId": "WA2-0050",
@@ -2471,7 +2513,7 @@
       "choiceCount": 0,
       "arcGroup": "20xx_CC_COMMON_OR_BRANCH",
       "routeLabel": "2001-2024 编号段（CC 共通及早期分歧区间，具体跳转表缺失）",
-      "routeConfidence": "medium",
+      "routeConfidence": "high",
       "topSpeakers": [
         {
           "name": "麻理",
@@ -2497,10 +2539,16 @@
       "riskFlags": [],
       "sourceSha256": "b338b8ad87bf",
       "scanStatus": "program_scanned",
-      "readStatus": "unread",
-      "readingRecordPath": null,
-      "openQuestions": [],
-      "followUpDetails": []
+      "readStatus": "close_read",
+      "readingRecordPath": "REF/GAL_RESEARCH/READING/WA2_CC_U0050_2008.md",
+      "openQuestions": [
+        "周六（12月11日）同时叠加 Goodies 兼职、雪菜医学部派对警讯与かずさ重稿倒计时，2009.txt 将如何引爆周末局面",
+        "春希若写出带主观与真实锋芒的かずさ稿件，会否冲击冬马曜子、音乐志或雪菜"
+      ],
+      "followUpDetails": [
+        "麻理以具体专业审美痛批吹捧软文（气到飙男性腔），精准抓住春希脱口而出的“她一直都是一个人”拍板全盘推翻重写",
+        "确认明日周六春希已排班 Goodies，距下周二交稿实质仅剩两天（L23238-L23277）"
+      ]
     },
     {
       "unitId": "WA2-0051",
@@ -12713,13 +12761,5 @@
       "openQuestions": [],
       "followUpDetails": []
     }
-  ],
-  "ccSubsetCoverage": {
-    "totalUnits": 125,
-    "closeReadUnits": 6,
-    "closeReadUnitRatio": 0.048,
-    "totalChars": 971644,
-    "closeReadChars": 45850,
-    "closeReadCharRatio": 0.04718806476446106
-  }
+  ]
 }

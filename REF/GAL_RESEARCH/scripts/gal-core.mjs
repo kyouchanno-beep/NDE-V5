@@ -924,13 +924,244 @@ export function buildReadingUnits(indexResult, lines, options = {}) {
   return units;
 }
 
+function normalizeRelPath(p) {
+  return String(p || '').replace(/\\/g, '/').replace(/^\.\//, '');
+}
+
+/**
+ * Protect existing reading progress when re-indexing the same workId.
+ * Auto-inherits close_read ONLY when source file, line range, content fingerprint,
+ * and (when checked) readingRecordPath file existence all match reliably.
+ * Any non-match preserves the complete old record in preservedUnmatchedRecords
+ * and flags overlapping new units as needs_reverify so nothing is silently lost.
+ */
+export function mergeReadingProgress(prevProgress, newUnits, newMeta, options = {}) {
+  const { existingFiles = null } = options;
+  const mergedUnits = newUnits.map((u) => ({ ...u }));
+
+  if (!prevProgress || !Array.isArray(prevProgress.units)) {
+    return {
+      units: mergedUnits,
+      preservedUnmatchedRecords: [],
+      report: {
+        hadPreviousProgress: false,
+        inheritedUnits: 0,
+        needsReverifyUnits: 0,
+        preservedCount: 0,
+        inheritedUnitIds: [],
+        reverifyItems: [],
+      },
+    };
+  }
+
+  const prevFileNorm = normalizeRelPath(prevProgress.filePath);
+  const newFileNorm = normalizeRelPath(newMeta.filePath);
+  const sameSourceFile = prevFileNorm === newFileNorm;
+  const sameWholeFileHash =
+    Boolean(prevProgress.fileSha256) && prevProgress.fileSha256 === newMeta.fileSha256;
+
+  // Carry forward previously preserved unmatched records (avoid duplicates by old unitId+hash+range)
+  const preservedUnmatchedRecords = [];
+  const preservedKeySet = new Set();
+  const pushPreserved = (entry) => {
+    const key = `${entry.unitId}|${entry.startLine}-${entry.endLine}|${entry.sourceSha256}|${entry.reason}`;
+    if (!preservedKeySet.has(key)) {
+      preservedKeySet.add(key);
+      preservedUnmatchedRecords.push(entry);
+    }
+  };
+
+  if (Array.isArray(prevProgress.preservedUnmatchedRecords)) {
+    for (const oldPreserved of prevProgress.preservedUnmatchedRecords) {
+      pushPreserved(oldPreserved);
+    }
+  }
+
+  const trackedPrevUnits = prevProgress.units.filter(
+    (u) =>
+      u.readStatus !== 'unread' &&
+      u.readStatus !== 'excluded_non_story'
+  );
+
+  const inheritedUnitIds = [];
+  const reverifyItems = [];
+
+  for (const oldU of trackedPrevUnits) {
+    if (!sameSourceFile) {
+      const rec = {
+        unitId: oldU.unitId,
+        scripts: oldU.scripts,
+        startLine: oldU.startLine,
+        endLine: oldU.endLine,
+        chars: oldU.chars,
+        sourceSha256: oldU.sourceSha256,
+        previousReadStatus: oldU.readStatus,
+        readingRecordPath: oldU.readingRecordPath || null,
+        routeConfidence: oldU.routeConfidence,
+        openQuestions: oldU.openQuestions || [],
+        followUpDetails: oldU.followUpDetails || [],
+        previousFilePath: prevProgress.filePath,
+        reason: 'SOURCE_FILE_CHANGED',
+        overlappingNewUnitIds: [],
+        preservedAt: new Date().toISOString(),
+      };
+      pushPreserved(rec);
+      reverifyItems.push({
+        oldUnitId: oldU.unitId,
+        reason: rec.reason,
+        readingRecordPath: rec.readingRecordPath,
+        overlappingNewUnitIds: [],
+      });
+      continue;
+    }
+
+    const exactMatch = mergedUnits.find(
+      (n) =>
+        n.readStatus !== 'excluded_non_story' &&
+        n.startLine === oldU.startLine &&
+        n.endLine === oldU.endLine &&
+        n.sourceSha256 === oldU.sourceSha256
+    );
+
+    if (exactMatch) {
+      // If previously close_read, verify record path & file existence when existingFiles is provided
+      const missingRecordPath =
+        oldU.readStatus === 'close_read' &&
+        (!oldU.readingRecordPath ||
+          (existingFiles instanceof Set && !existingFiles.has(oldU.readingRecordPath)));
+
+      if (missingRecordPath || oldU.readStatus === 'needs_reverify') {
+        const reason = missingRecordPath
+          ? 'RECORD_FILE_MISSING'
+          : oldU.reverifyReason || 'PREVIOUSLY_NEEDS_REVERIFY';
+        exactMatch.readStatus = 'needs_reverify';
+        exactMatch.readingRecordPath = oldU.readingRecordPath || null;
+        exactMatch.routeConfidence = oldU.routeConfidence || exactMatch.routeConfidence;
+        exactMatch.openQuestions = [...(oldU.openQuestions || [])];
+        exactMatch.followUpDetails = [...(oldU.followUpDetails || [])];
+        exactMatch.reverifyReason = reason;
+
+        const rec = {
+          unitId: oldU.unitId,
+          scripts: oldU.scripts,
+          startLine: oldU.startLine,
+          endLine: oldU.endLine,
+          chars: oldU.chars,
+          sourceSha256: oldU.sourceSha256,
+          previousReadStatus: oldU.readStatus,
+          readingRecordPath: oldU.readingRecordPath || null,
+          routeConfidence: oldU.routeConfidence,
+          openQuestions: oldU.openQuestions || [],
+          followUpDetails: oldU.followUpDetails || [],
+          reason,
+          overlappingNewUnitIds: [exactMatch.unitId],
+          preservedAt: new Date().toISOString(),
+        };
+        pushPreserved(rec);
+        reverifyItems.push({
+          oldUnitId: oldU.unitId,
+          reason,
+          readingRecordPath: rec.readingRecordPath,
+          overlappingNewUnitIds: [exactMatch.unitId],
+        });
+      } else {
+        // Reliable match: inherit full reading state
+        exactMatch.readStatus = oldU.readStatus;
+        exactMatch.readingRecordPath = oldU.readingRecordPath || null;
+        exactMatch.routeConfidence = oldU.routeConfidence || exactMatch.routeConfidence;
+        exactMatch.openQuestions = [...(oldU.openQuestions || [])];
+        exactMatch.followUpDetails = [...(oldU.followUpDetails || [])];
+        inheritedUnitIds.push(exactMatch.unitId);
+      }
+      continue;
+    }
+
+    // No exact match: find overlapping new units and preserve old record
+    const sameRangeUnit = mergedUnits.find(
+      (n) =>
+        n.readStatus !== 'excluded_non_story' &&
+        n.startLine === oldU.startLine &&
+        n.endLine === oldU.endLine
+    );
+    const overlapping = mergedUnits.filter(
+      (n) =>
+        n.readStatus !== 'excluded_non_story' &&
+        n.startLine <= oldU.endLine &&
+        n.endLine >= oldU.startLine
+    );
+
+    let reason = 'RANGE_NO_LONGER_EXISTS';
+    if (sameRangeUnit && sameRangeUnit.sourceSha256 !== oldU.sourceSha256) {
+      reason = 'SOURCE_CHANGED';
+    } else if (overlapping.length > 0) {
+      reason = sameWholeFileHash ? 'SPLIT_BOUNDARY_CHANGED' : 'SOURCE_OR_SPLIT_CHANGED';
+    }
+
+    const overlappingIds = overlapping.map((n) => n.unitId);
+    for (const ov of overlapping) {
+      if (ov.readStatus === 'unread') {
+        ov.readStatus = 'needs_reverify';
+      }
+      ov.reverifyReason = ov.reverifyReason || reason;
+      ov.previousRecordIds = [...new Set([...(ov.previousRecordIds || []), oldU.unitId])];
+      if (!ov.readingRecordPath && oldU.readingRecordPath) {
+        ov.previousReadingRecordPath = oldU.readingRecordPath;
+      }
+    }
+
+    const rec = {
+      unitId: oldU.unitId,
+      scripts: oldU.scripts,
+      startLine: oldU.startLine,
+      endLine: oldU.endLine,
+      chars: oldU.chars,
+      sourceSha256: oldU.sourceSha256,
+      previousReadStatus: oldU.readStatus,
+      readingRecordPath: oldU.readingRecordPath || null,
+      routeConfidence: oldU.routeConfidence,
+      openQuestions: oldU.openQuestions || [],
+      followUpDetails: oldU.followUpDetails || [],
+      reason,
+      overlappingNewUnitIds: overlappingIds,
+      preservedAt: new Date().toISOString(),
+    };
+    pushPreserved(rec);
+    reverifyItems.push({
+      oldUnitId: oldU.unitId,
+      reason,
+      readingRecordPath: rec.readingRecordPath,
+      overlappingNewUnitIds: overlappingIds,
+    });
+  }
+
+  const needsReverifyUnits = mergedUnits.filter((u) => u.readStatus === 'needs_reverify').length;
+
+  return {
+    units: mergedUnits,
+    preservedUnmatchedRecords,
+    report: {
+      hadPreviousProgress: true,
+      inheritedUnits: inheritedUnitIds.length,
+      needsReverifyUnits,
+      preservedCount: preservedUnmatchedRecords.length,
+      inheritedUnitIds,
+      reverifyItems,
+    },
+  };
+}
+
 /**
  * Deterministic coverage & integrity verifier.
  * Checks for gaps, overlaps, ordering errors, fingerprint drift,
+ * missing reading records, needs_reverify items,
  * and strictly separates program_scanned vs close_read coverage.
  */
 export function verifyUnitsCoverage(units, lines, options = {}) {
-  const { existingFiles = new Set(), firstHeaderLine = 1 } = options;
+  const {
+    existingFiles = null,
+    firstHeaderLine = 1,
+    preservedUnmatchedRecords = [],
+  } = options;
   const errors = [];
   const warnings = [];
 
@@ -939,6 +1170,7 @@ export function verifyUnitsCoverage(units, lines, options = {}) {
   let closeReadChars = 0;
   let totalStoryUnits = 0;
   let closeReadUnits = 0;
+  let needsReverifyUnits = 0;
   let excludedUnits = 0;
 
   for (let i = 0; i < units.length; i++) {
@@ -973,7 +1205,7 @@ export function verifyUnitsCoverage(units, lines, options = {}) {
     if (u.readStatus === 'close_read') {
       if (!u.readingRecordPath) {
         errors.push(`Unit ${u.unitId} marked close_read without readingRecordPath`);
-      } else if (existingFiles.size > 0 && !existingFiles.has(u.readingRecordPath)) {
+      } else if (existingFiles instanceof Set && !existingFiles.has(u.readingRecordPath)) {
         errors.push(
           `Unit ${u.unitId} marked close_read but readingRecordPath missing: ${u.readingRecordPath}`
         );
@@ -981,11 +1213,22 @@ export function verifyUnitsCoverage(units, lines, options = {}) {
         closeReadUnits++;
         closeReadChars += u.chars;
       }
+    } else if (u.readStatus === 'needs_reverify') {
+      needsReverifyUnits++;
+      warnings.push(
+        `Unit ${u.unitId} (${u.scripts.join('+')}, L${u.startLine}-L${u.endLine}) requires manual re-verification: ${u.reverifyReason || 'UNSPECIFIED'}`
+      );
     }
 
     if (u.chars > 14000) {
       warnings.push(`Unit ${u.unitId} (${u.scripts.join('+')}) exceeds 14k chars (${u.chars})`);
     }
+  }
+
+  for (const rec of preservedUnmatchedRecords) {
+    warnings.push(
+      `Preserved unmatched old record ${rec.unitId} (L${rec.startLine}-L${rec.endLine}, sha:${rec.sourceSha256}) needs re-check [${rec.reason}] -> overlapping: ${(rec.overlappingNewUnitIds || []).join(', ') || 'none'}`
+    );
   }
 
   if (prevEnd < lines.length) {
@@ -1008,9 +1251,12 @@ export function verifyUnitsCoverage(units, lines, options = {}) {
       programScannedRatio: totalStoryUnits > 0 ? 1 : 0,
       closeReadUnits,
       closeReadUnitRatio: totalStoryUnits > 0 ? closeReadUnits / totalStoryUnits : 0,
+      needsReverifyUnits,
+      preservedUnmatchedCount: preservedUnmatchedRecords.length,
       totalStoryChars,
       closeReadChars,
       closeReadCharRatio: totalStoryChars > 0 ? closeReadChars / totalStoryChars : 0,
     },
   };
 }
+
