@@ -44,11 +44,13 @@ import {
   appendTurnToHarvestedContext,
   buildBypassCarrierFixture,
   buildCrossSceneSyncR2PairFixtures,
-  computeBrainPromptDiff,
   formatFunnelSnapshot,
   inspectSyncPromptMountedFields,
+  resolveFrozenSyncR2Spark,
   type PromptLineDiff,
+  type SingleVariableInterventionCheck,
   type SyncPromptFieldMountStatus,
+  type ThreeFocusStatesComparison,
 } from "./phase2-exp0.ts";
 import {
   executeStrictSingleDispatch,
@@ -429,11 +431,64 @@ export interface Exp1ConditionalFieldAudit {
   };
 }
 
+export type Exp1SnapshotCategory =
+  | "exp1_natural_wakeup_snapshot"
+  | "exp1_final_turn_non_wakeup_snapshot"
+  | "exp1_post_wakeup_counterfactual_snapshot";
+
+export const EXP1_SNAPSHOT_CATEGORY_LABELS: Record<Exp1SnapshotCategory, string> = {
+  exp1_natural_wakeup_snapshot: "自然唤醒点快照",
+  exp1_final_turn_non_wakeup_snapshot: "未自然唤醒末轮条件测试快照",
+  exp1_post_wakeup_counterfactual_snapshot: "唤醒后跳过重编反事实快照",
+};
+
+/**
+ * Deterministically classifies any Exp 1 Brain Tick Prompt snapshot (including legacy saved JSON
+ * records lacking `snapshotCategory`) into the 3 strictly separated research categories.
+ */
+export function classifyExp1Snapshot(params: {
+  segment?: string;
+  captureReason: string;
+  wakeKind: string;
+}): {
+  category: Exp1SnapshotCategory;
+  label: string;
+  isNaturalWakeup: boolean;
+  isCounterfactualPostWakeup: boolean;
+} {
+  if (params.segment === "counterfactual_post_wakeup") {
+    return {
+      category: "exp1_post_wakeup_counterfactual_snapshot",
+      label: EXP1_SNAPSHOT_CATEGORY_LABELS.exp1_post_wakeup_counterfactual_snapshot,
+      isNaturalWakeup: false,
+      isCounterfactualPostWakeup: true,
+    };
+  }
+  if (params.captureReason === "natural_wakeup" && params.wakeKind && params.wakeKind !== "none") {
+    return {
+      category: "exp1_natural_wakeup_snapshot",
+      label: EXP1_SNAPSHOT_CATEGORY_LABELS.exp1_natural_wakeup_snapshot,
+      isNaturalWakeup: true,
+      isCounterfactualPostWakeup: false,
+    };
+  }
+  return {
+    category: "exp1_final_turn_non_wakeup_snapshot",
+    label: EXP1_SNAPSHOT_CATEGORY_LABELS.exp1_final_turn_non_wakeup_snapshot,
+    isNaturalWakeup: false,
+    isCounterfactualPostWakeup: false,
+  };
+}
+
 export interface Exp1BrainTickPromptSnapshot {
   chainId: string;
   turnIndex: number;
   floor: number;
   captureReason: "natural_wakeup" | "chain_final_turn";
+  /** Segment when captured (optional for backward compatibility with existing Exp 1 JSON files). */
+  turnSegment?: "pre_wakeup_real" | "counterfactual_post_wakeup";
+  /** 3-way classified snapshot origin (optional on legacy JSON; always derived cleanly via classifyExp1Snapshot). */
+  snapshotCategory?: Exp1SnapshotCategory;
   wakeKind: string;
   wakeReason: string;
   funnelAfter: string;
@@ -1182,13 +1237,24 @@ export async function runPhase2Exp1SyncPack(
       let brainTickPromptSnapshot: Exp1BrainTickPromptSnapshot | null = null;
       if (turnStatus === "ok" && (wakeupDecision?.shouldWake || isLastTurn)) {
         const wakeReason = wakeupDecision?.reason || "chain_final_snapshot";
+        const captureReason: "natural_wakeup" | "chain_final_turn" = wakeupDecision?.shouldWake
+          ? "natural_wakeup"
+          : "chain_final_turn";
+        const wakeKind = wakeupDecision?.kind || "none";
+        const classified = classifyExp1Snapshot({
+          segment: turnSegment,
+          captureReason,
+          wakeKind,
+        });
         const tickPrompt = buildBrainTickPrompt(turnCtx, nextState, wakeReason);
         brainTickPromptSnapshot = {
           chainId: chainSpec.chainId,
           turnIndex: turn.turnIndex,
           floor: turn.floor,
-          captureReason: wakeupDecision?.shouldWake ? "natural_wakeup" : "chain_final_turn",
-          wakeKind: wakeupDecision?.kind || "none",
+          captureReason,
+          turnSegment,
+          snapshotCategory: classified.category,
+          wakeKind,
           wakeReason,
           funnelAfter,
           hasBigPizzaDepth: tickPrompt.userPrompt.includes("大披萨纵深模式"),
@@ -1310,9 +1376,20 @@ export async function runPhase2Exp1SyncPack(
 
 export type Phase2Exp2Origin =
   | "real_production_chain"
-  | "mechanism_isolation_counterfactual"
+  | "research_single_var_prompt_intervention"
+  | "full_dispatch_path_counterfactual"
   | "synthetic_bypass_fixture"
-  | "exp1_real_wakeup_snapshot";
+  | Exp1SnapshotCategory;
+
+export const PHASE2_EXP2_ORIGIN_LABELS: Record<Phase2Exp2Origin, string> = {
+  real_production_chain: "真实生产链路",
+  research_single_var_prompt_intervention: "人工研究单变量干预（能力上限对照）",
+  full_dispatch_path_counterfactual: "完整生产调度路径对照（含综合混杂变量）",
+  synthetic_bypass_fixture: "绕载体可控研究夹具",
+  exp1_natural_wakeup_snapshot: "Exp 1 自然唤醒点快照",
+  exp1_final_turn_non_wakeup_snapshot: "Exp 1 未自然唤醒末轮条件测试快照",
+  exp1_post_wakeup_counterfactual_snapshot: "Exp 1 唤醒后跳过重编反事实快照",
+};
 
 export interface Phase2Exp2CaseSpec {
   caseId: string;
@@ -1339,7 +1416,20 @@ export interface Phase2Exp2Catalog {
   hardMaxCalls: number;
   defaultSelectedIds: string[];
   cases: Phase2Exp2CaseSpec[];
+  /** Primary single-variable ordered LCS diff (EXP2-P1A real base vs EXP2-P1B single-variable intervention). */
   pairedPromptDiff: PromptLineDiff;
+  singleVariableCheck: SingleVariableInterventionCheck;
+  /** Preserved full production dispatch path ordered LCS diff (EXP2-P1A vs EXP2-P1-PATH-CF, explicitly confounded). */
+  fullPipelinePathDiff: PromptLineDiff;
+  fullPipelineConfoundedVariables: string[];
+  threeFocusStates: ThreeFocusStatesComparison;
+  assetProof: {
+    chainId: string;
+    sampleFingerprint: string;
+    sparkId: string;
+    onstageSparkHash: string;
+    role: string;
+  };
   reviewAxes: Array<{ axisId: string; label: string; question: string }>;
 }
 
@@ -1551,6 +1641,7 @@ function buildExp2OptionalS3InProgressCase(): Phase2Exp2CaseSpec {
   if (!r2) {
     throw new Error("未找到 SYNC-R2（构建 EXP2-S3 失败）。");
   }
+  const { spark: targetSpark } = resolveFrozenSyncR2Spark(r2, "floorPriceSheet");
   const initState = clonePlain(r2.initialState);
   const t1 = r2.turns[0];
   const ctxT1 = appendTurnToHarvestedContext(
@@ -1560,12 +1651,6 @@ function buildExp2OptionalS3InProgressCase(): Phase2Exp2CaseSpec {
     t1.playerInput,
     t1.assistantProse
   );
-  const regularSparks = initState.macro.sparks.filter(
-    (s) => s.sourceType !== "trace" && s.status === "available"
-  );
-  const targetSpark =
-    regularSparks.find((s) => /短信|研发室|负责人|实验记录/.test(`${s.focusTag || ""} ${s.onstage_spark}`)) ||
-    regularSparks[0];
   const syncT1: SyncCheckResult = {
     fact_line:
       "周叙已要求许岚展开冷链折损与研发室报价核查，对话正处于第一轮拆解中尚未结束，双方约定先核对完核心参数再定去留。",
@@ -1574,7 +1659,7 @@ function buildExp2OptionalS3InProgressCase(): Phase2Exp2CaseSpec {
     fact_involved: ["周叙", "许岚", "小研发室负责人"],
     fact_holders: [],
     consumed_spark_ids: [],
-    in_progress_spark_ids: targetSpark ? [targetSpark.id] : [],
+    in_progress_spark_ids: [targetSpark.id],
     expired_spark_ids: [],
     improv_seed: "",
     intensity: "friction",
@@ -1582,7 +1667,7 @@ function buildExp2OptionalS3InProgressCase(): Phase2Exp2CaseSpec {
     scene_shifted: false,
     player_stance: "investing",
     next_stage_mode: "replan_urgent",
-    d0_pick_ids: targetSpark ? [targetSpark.id] : [],
+    d0_pick_ids: [targetSpark.id],
     brief_for_brain: "当前核价切口仍在进行中（in_progress），需在重编中自然续接而非倒带重起。",
     d0_pressure: "subtle",
   };
@@ -1599,16 +1684,16 @@ function buildExp2OptionalS3InProgressCase(): Phase2Exp2CaseSpec {
       playerName: ctxT1.userName,
     }
   );
-  const wakeReason = "Sync跨盒重编（存在进行中 in_progress 切口，观察续接而非倒带）";
+  const wakeReason = "Sync跨盒重编（存在进行中 in_progress 切口 SP_96_1，观察续接而非倒带）";
   const tickPrompt = buildBrainTickPrompt(ctxT1, applied.state, wakeReason);
   return {
     caseId: "EXP2-S3",
-    title: "可选候选 S3：跨盒 in_progress 进行中切口续接重编（R01 BRAIN-02）",
+    title: "可选候选 S3：跨盒 in_progress 进行中切口续接重编（SYNC-R2 · SP_96_1）",
     group: "optional_pool",
     defaultSelected: false,
     origin: "real_production_chain",
     originNote:
-      "基于未修改的 R01 BRAIN-02 真实生产合并态，将进行中切口写入 in_progress 后触发真实 buildBrainTickPrompt。",
+      "基于未修改的 SYNC-R2 冻结样本（明确绑定 SP_96_1 底价核对表并校验指纹），写入 in_progress 后触发真实 buildBrainTickPrompt。",
     wakeKind: "replan_urgent",
     wakeReason,
     floor: t1.floor,
@@ -1626,22 +1711,23 @@ function buildExp2OptionalS3InProgressCase(): Phase2Exp2CaseSpec {
 
 export function getPhase2Exp2Catalog(): Phase2Exp2Catalog {
   const pairFx = buildCrossSceneSyncR2PairFixtures();
+  const sv = pairFx.singleVariableIntervention;
 
   const p1a: Phase2Exp2CaseSpec = {
     caseId: "EXP2-P1A",
-    title: "优先成对 A：跨场同目标真实清焦态（现行生产 buildBrainTickPrompt）",
+    title: "优先成对 A（共同基底）：跨场同目标真实清焦态（SYNC-R2 · SP_96_4 现行生产 Tick Prompt）",
     group: "priority_pair",
     defaultSelected: true,
     origin: "real_production_chain",
     originNote:
-      "真实生产链路：SYNC-R2 T1 形成 Candidate，T2 保持同目标、相同 confirmed 事实与 player_stance=investing，但因真实换场 scene_shifted=true 经 applySyncResult 退回 Spread，以拓扑变化唤醒 Brain。",
+      "真实生产链路（明确绑定冻结切口 SP_96_4，sampleFingerprint=d95b6d8bc9bd）：T1 形成 Candidate，T2 保持同目标、相同 confirmed 事实与 player_stance=investing，但因真实换场 scene_shifted=true 经 applySyncResult 退回 Spread 并以拓扑变化唤醒 Brain。",
     wakeKind: pairFx.branchRealCrossScene.wakeupDecision.kind,
     wakeReason: pairFx.branchRealCrossScene.wakeupDecision.reason,
     floor: pairFx.t2Floor,
     funnelBeforeTick: pairFx.branchRealCrossScene.funnelAfter,
-    hasBigPizzaDepth: pairFx.promptDiff.aHasBigPizzaDepth,
-    hasLandedL0: pairFx.promptDiff.aHasLandedL0,
-    hasAntiRewindFocusHint: pairFx.promptDiff.aHasAntiRewindFocusHint,
+    hasBigPizzaDepth: sv.verification.orderedDiff.aHasBigPizzaDepth,
+    hasLandedL0: sv.verification.orderedDiff.aHasLandedL0,
+    hasAntiRewindFocusHint: sv.verification.orderedDiff.aHasAntiRewindFocusHint,
     systemPrompt: pairFx.branchRealCrossScene.tickPrompt.systemPrompt,
     userPrompt: pairFx.branchRealCrossScene.tickPrompt.userPrompt,
     promptHash: sha256Short(
@@ -1653,19 +1739,39 @@ export function getPhase2Exp2Catalog(): Phase2Exp2Catalog {
 
   const p1b: Phase2Exp2CaseSpec = {
     caseId: "EXP2-P1B",
-    title: "优先成对 B：机制隔离反事实（仅保留⑦大披萨纵深与L0防倒带信号）",
+    title: "优先成对 B（单变量研究干预 / 能力上限对照）：同基底仅增准确语义焦点、纵深与 L0 防倒带指引",
     group: "priority_pair",
     defaultSelected: true,
-    origin: "mechanism_isolation_counterfactual",
-    originNote:
-      "【研究反事实，非生产实证】与 EXP2-P1A 玩家输入、正文、confirmed 事实、人物边界与模型参数完全相同，仅通过 scene_shifted=false 隔离保留 Converged 下的第⑦节大披萨纵深信号，用于衡量 Brain 输出质量差异（绝不代表要求 Sync 隐瞒换场）。",
+    origin: "research_single_var_prompt_intervention",
+    originNote: `【人工研究干预 / 能力上限对照，非生产漏斗已识别焦点的证据】以 EXP2-P1A 真实跨场生产 Prompt 为共同基底，正文、事实、人物边界、硬底账（活跃·台前暂隐）、复核阀、唤醒原因与 ⑥ 候场顺序 100% 字节一致（0 删改、0 重排），仅在允许干预区段精确插入人工语义焦点「${pairFx.threeFocusStates.researchManualFocusUpperBound.label}」对应的 ⑦ 纵深行与尾部透镜 A09。`,
+    wakeKind: pairFx.branchRealCrossScene.wakeupDecision.kind,
+    wakeReason: pairFx.branchRealCrossScene.wakeupDecision.reason,
+    floor: pairFx.t2Floor,
+    funnelBeforeTick: `${pairFx.branchRealCrossScene.funnelAfter} + [研究单变量干预: 人工焦点「${pairFx.threeFocusStates.researchManualFocusUpperBound.label}」]`,
+    hasBigPizzaDepth: sv.verification.orderedDiff.bHasBigPizzaDepth,
+    hasLandedL0: sv.verification.orderedDiff.bHasLandedL0,
+    hasAntiRewindFocusHint: sv.verification.orderedDiff.bHasAntiRewindFocusHint,
+    systemPrompt: sv.prompt.systemPrompt,
+    userPrompt: sv.prompt.userPrompt,
+    promptHash: sha256Short(`${sv.prompt.systemPrompt}\n---\n${sv.prompt.userPrompt}`),
+    stateBeforeTick: clonePlain(pairFx.branchRealCrossScene.stateAfter),
+    effectiveOptions: { ...pairFx.opts },
+  };
+
+  const p1PathCf: Phase2Exp2CaseSpec = {
+    caseId: "EXP2-P1-PATH-CF",
+    title: "可选调度路径对照：完整生产调度 scene_shifted=false（含综合混杂变量与退化焦点原文）",
+    group: "optional_pool",
+    defaultSelected: false,
+    origin: "full_dispatch_path_counterfactual",
+    originNote: `【完整生产调度路径研究，非单变量实验】经真实 applySyncResult(scene_shifted=false) 结算，保留真实生产退化焦点「${pairFx.threeFocusStates.productionSettledFocus.label}」，且同时变动了复核阀、硬底账台前暂隐、唤醒原因/转折/实况（有序 Diff 监测 ⑥ 候场排序：本次 SP_96_4 实测 hasOrderingChange=${pairFx.fullPipelinePathDiff.hasOrderingChange}）；绝不可宣称是单变量实验，亦不可主张隐瞒换场。`,
     wakeKind: pairFx.branchCounterfactualRetained.wakeupDecision.kind,
     wakeReason: pairFx.branchCounterfactualRetained.wakeupDecision.reason,
     floor: pairFx.t2Floor,
     funnelBeforeTick: pairFx.branchCounterfactualRetained.funnelAfter,
-    hasBigPizzaDepth: pairFx.promptDiff.bHasBigPizzaDepth,
-    hasLandedL0: pairFx.promptDiff.bHasLandedL0,
-    hasAntiRewindFocusHint: pairFx.promptDiff.bHasAntiRewindFocusHint,
+    hasBigPizzaDepth: pairFx.fullPipelinePathDiff.bHasBigPizzaDepth,
+    hasLandedL0: pairFx.fullPipelinePathDiff.bHasLandedL0,
+    hasAntiRewindFocusHint: pairFx.fullPipelinePathDiff.bHasAntiRewindFocusHint,
     systemPrompt: pairFx.branchCounterfactualRetained.tickPrompt.systemPrompt,
     userPrompt: pairFx.branchCounterfactualRetained.tickPrompt.userPrompt,
     promptHash: sha256Short(
@@ -1678,6 +1784,7 @@ export function getPhase2Exp2Catalog(): Phase2Exp2Catalog {
   const cases: Phase2Exp2CaseSpec[] = [
     p1a,
     p1b,
+    p1PathCf,
     buildExp2OptionalS1BypassCase(),
     buildExp2OptionalS2RefusalPivotCase(),
     buildExp2OptionalS3InProgressCase(),
@@ -1687,7 +1794,12 @@ export function getPhase2Exp2Catalog(): Phase2Exp2Catalog {
     hardMaxCalls: PHASE2_EXP2_HARD_MAX_CALLS,
     defaultSelectedIds: ["EXP2-P1A", "EXP2-P1B"],
     cases,
-    pairedPromptDiff: pairFx.promptDiff,
+    pairedPromptDiff: sv.verification.orderedDiff,
+    singleVariableCheck: sv.verification,
+    fullPipelinePathDiff: pairFx.fullPipelinePathDiff,
+    fullPipelineConfoundedVariables: pairFx.fullPipelineConfoundedVariables,
+    threeFocusStates: pairFx.threeFocusStates,
+    assetProof: pairFx.assetProof,
     reviewAxes: PHASE2_EXP2_REVIEW_AXES,
   };
 }
@@ -1761,6 +1873,9 @@ export interface Phase2Exp2RunRecord {
   rolePreflight: RolePreflightSummary;
   roleFingerprint: RoleModelFingerprint;
   pairedPromptDiff: PromptLineDiff | null;
+  singleVariableCheck?: SingleVariableInterventionCheck | null;
+  fullPipelinePathDiff?: PromptLineDiff | null;
+  threeFocusStates?: ThreeFocusStatesComparison | null;
   cases: Phase2Exp2CaseResult[];
   metrics: {
     totalSelectedCases: number;
@@ -1774,6 +1889,7 @@ export interface Phase2Exp2RunRecord {
     totalCompletionTokens: number;
     knownEstCostUsd: number;
     costAllKnown: boolean;
+    originCounts?: Record<string, number>;
   };
 }
 
@@ -1831,7 +1947,7 @@ export async function runPhase2Exp2BrainCompare(
     }
   }
 
-  // Import real wakeup snapshots from saved Exp 1 runs if requested
+  // Import snapshots from saved Exp 1 runs if requested (strictly preserving 3-way snapshot origin!)
   if (hasExplicitSnapshots) {
     for (const ref of params.exp1Snapshots!) {
       const loaded = loadPhase2Run(ref.exp1RunId, params.rootDir);
@@ -1846,15 +1962,32 @@ export async function runPhase2Exp2BrainCompare(
           `Exp 1 记录 ${ref.exp1RunId} 中未找到 ${ref.chainId} T${ref.turnIndex} 的 Brain Tick Prompt 快照。`
         );
       }
-      const caseId = `EXP2-E1-${ref.chainId}-T${ref.turnIndex}`;
-      if (!selectedSpecs.some((s) => s.caseId === caseId)) {
+      const classified = classifyExp1Snapshot({
+        segment: snap.turnSegment || turn.segment,
+        captureReason: snap.captureReason,
+        wakeKind: snap.wakeKind,
+      });
+      const snapDedupKey = `${ref.exp1RunId}::${ref.chainId}::${ref.turnIndex}`;
+      const baseCaseId = `EXP2-E1-${ref.chainId}-T${ref.turnIndex}`;
+      const alreadySameSnap = selectedSpecs.some((s) => s.originNote.includes(ref.exp1RunId) && s.caseId.startsWith(baseCaseId));
+      const caseId = selectedSpecs.some((s) => s.caseId === baseCaseId)
+        ? `${baseCaseId}-${ref.exp1RunId.slice(-4)}`
+        : baseCaseId;
+      void snapDedupKey;
+      if (!alreadySameSnap && !selectedSpecs.some((s) => s.caseId === caseId)) {
         selectedSpecs.push({
           caseId,
-          title: `导入自 Exp 1 真实唤醒快照：${ref.chainId} T${ref.turnIndex} (F${snap.floor})`,
+          title: `导入自 Exp 1（${classified.label}）：${ref.chainId} T${ref.turnIndex} (F${snap.floor})`,
           group: "exp1_imported",
           defaultSelected: false,
-          origin: "exp1_real_wakeup_snapshot",
-          originNote: `直接导入自本机 Exp 1 运行 ${ref.exp1RunId}（${ref.chainId} T${ref.turnIndex}，captureReason=${snap.captureReason}，wakeKind=${snap.wakeKind}），零人工改写。`,
+          origin: classified.category,
+          originNote: `直接导入自本机 Exp 1 运行 ${ref.exp1RunId}（${ref.chainId} T${ref.turnIndex}，分类=${classified.label}，segment=${snap.turnSegment || turn.segment}，captureReason=${snap.captureReason}，wakeKind=${snap.wakeKind}），零人工改写。${
+            classified.category === "exp1_final_turn_non_wakeup_snapshot"
+              ? "注意：该轮并未触发自然唤醒，属于末轮条件测试快照。"
+              : classified.category === "exp1_post_wakeup_counterfactual_snapshot"
+                ? "注意：该轮位于首次自然唤醒后跳过重编的续跑段，属于反事实快照。"
+                : ""
+          }`,
           wakeKind: snap.wakeKind,
           wakeReason: snap.wakeReason,
           floor: snap.floor,
@@ -1893,6 +2026,9 @@ export async function runPhase2Exp2BrainCompare(
   const hasPairAB =
     selectedSpecs.some((s) => s.caseId === "EXP2-P1A") &&
     selectedSpecs.some((s) => s.caseId === "EXP2-P1B");
+  const hasPathCompare =
+    selectedSpecs.some((s) => s.caseId === "EXP2-P1A") &&
+    selectedSpecs.some((s) => s.caseId === "EXP2-P1-PATH-CF");
 
   const run: Phase2Exp2RunRecord = {
     runId,
@@ -1912,6 +2048,9 @@ export async function runPhase2Exp2BrainCompare(
     rolePreflight,
     roleFingerprint,
     pairedPromptDiff: hasPairAB ? catalog.pairedPromptDiff : null,
+    singleVariableCheck: hasPairAB ? catalog.singleVariableCheck : null,
+    fullPipelinePathDiff: hasPathCompare ? catalog.fullPipelinePathDiff : null,
+    threeFocusStates: hasPairAB || hasPathCompare ? catalog.threeFocusStates : null,
     cases: [],
     metrics: {
       totalSelectedCases: selectedSpecs.length,
@@ -1925,6 +2064,7 @@ export async function runPhase2Exp2BrainCompare(
       totalCompletionTokens: 0,
       knownEstCostUsd: 0,
       costAllKnown: true,
+      originCounts: {},
     },
   };
 
@@ -2196,6 +2336,11 @@ export async function runPhase2Exp2BrainCompare(
     }
   }
 
+  const originCounts: Record<string, number> = {};
+  for (const c of run.cases) {
+    originCounts[c.origin] = (originCounts[c.origin] || 0) + 1;
+  }
+
   run.metrics = {
     totalSelectedCases: selectedSpecs.length,
     okCases,
@@ -2208,6 +2353,7 @@ export async function runPhase2Exp2BrainCompare(
     totalCompletionTokens,
     knownEstCostUsd,
     costAllKnown,
+    originCounts,
   };
   run.updatedAt = new Date().toISOString();
   run.completedAt = run.updatedAt;
@@ -2238,12 +2384,15 @@ export interface Phase2RunSummaryItem {
   actualHttpDispatches: number;
   knownEstCostUsd: number;
   summaryText: string;
-  /** Wakeup snapshots available in an Exp 1 run for direct import into Exp 2 */
+  /** Snapshots available in an Exp 1 run for optional import into Exp 2 (strictly 3-way classified). */
   availableExp1Snapshots?: Array<{
     chainId: string;
     turnIndex: number;
     floor: number;
     captureReason: "natural_wakeup" | "chain_final_turn";
+    turnSegment?: "pre_wakeup_real" | "counterfactual_post_wakeup";
+    snapshotCategory: Exp1SnapshotCategory;
+    snapshotCategoryLabel: string;
     wakeKind: string;
     funnelAfter: string;
   }>;
@@ -2255,13 +2404,25 @@ function summarizeRunForIndex(run: Phase2RunRecord): Phase2RunSummaryItem {
     for (const ch of run.chains) {
       for (const t of ch.turns) {
         if (t.brainTickPromptSnapshot) {
+          const snap = t.brainTickPromptSnapshot;
+          const turnSeg =
+            snap.turnSegment ||
+            (t.segment === "counterfactual_post_wakeup" ? "counterfactual_post_wakeup" : "pre_wakeup_real");
+          const classified = classifyExp1Snapshot({
+            segment: turnSeg,
+            captureReason: snap.captureReason,
+            wakeKind: snap.wakeKind,
+          });
           snapshots.push({
             chainId: ch.chainId,
             turnIndex: t.turnIndex,
             floor: t.floor,
-            captureReason: t.brainTickPromptSnapshot.captureReason,
-            wakeKind: t.brainTickPromptSnapshot.wakeKind,
-            funnelAfter: t.brainTickPromptSnapshot.funnelAfter,
+            captureReason: snap.captureReason,
+            turnSegment: turnSeg,
+            snapshotCategory: classified.category,
+            snapshotCategoryLabel: classified.label,
+            wakeKind: snap.wakeKind,
+            funnelAfter: snap.funnelAfter,
           });
         }
       }
@@ -2320,7 +2481,36 @@ export function listPhase2Runs(rootDir?: string): Phase2RunSummaryItem[] {
   if (!existsSync(idxPath)) return [];
   try {
     const parsed = JSON.parse(readFileSync(idxPath, "utf8")) as Phase2RunSummaryItem[];
-    return Array.isArray(parsed) ? parsed : [];
+    if (!Array.isArray(parsed)) return [];
+    // Backward-compatible normalization for legacy Exp 1 index entries lacking snapshotCategory / turnSegment
+    return parsed.map((item) => {
+      if (item.kind !== "phase2_exp1_sync" || !Array.isArray(item.availableExp1Snapshots)) {
+        return item;
+      }
+      const needsBackfill = item.availableExp1Snapshots.some(
+        (s) => !s.snapshotCategory || !s.snapshotCategoryLabel
+      );
+      if (!needsBackfill) return item;
+      const fullRun = loadPhase2Run(item.runId, rootDir);
+      if (fullRun && fullRun.kind === "phase2_exp1_sync") {
+        return summarizeRunForIndex(fullRun);
+      }
+      return {
+        ...item,
+        availableExp1Snapshots: item.availableExp1Snapshots.map((s) => {
+          const classified = classifyExp1Snapshot({
+            segment: s.turnSegment,
+            captureReason: s.captureReason,
+            wakeKind: s.wakeKind,
+          });
+          return {
+            ...s,
+            snapshotCategory: classified.category,
+            snapshotCategoryLabel: classified.label,
+          };
+        }),
+      };
+    });
   } catch {
     return [];
   }
@@ -2375,6 +2565,11 @@ export function getPhase2Catalog(rootDir?: string) {
       defaultSelectedIds: exp2Catalog.defaultSelectedIds,
       brainPreflight,
       pairedPromptDiff: exp2Catalog.pairedPromptDiff,
+      singleVariableCheck: exp2Catalog.singleVariableCheck,
+      fullPipelinePathDiff: exp2Catalog.fullPipelinePathDiff,
+      fullPipelineConfoundedVariables: exp2Catalog.fullPipelineConfoundedVariables,
+      threeFocusStates: exp2Catalog.threeFocusStates,
+      assetProof: exp2Catalog.assetProof,
       reviewAxes: exp2Catalog.reviewAxes,
       cases: exp2Catalog.cases.map((c) => ({
         caseId: c.caseId,
@@ -2382,6 +2577,7 @@ export function getPhase2Catalog(rootDir?: string) {
         group: c.group,
         defaultSelected: c.defaultSelected,
         origin: c.origin,
+        originLabel: PHASE2_EXP2_ORIGIN_LABELS[c.origin],
         originNote: c.originNote,
         wakeKind: c.wakeKind,
         wakeReason: c.wakeReason,
@@ -2407,6 +2603,24 @@ export function renderPhase2Exp1Markdown(
   knownSecrets: string[] = []
 ): { filename: string; markdown: string } {
   const lines: string[] = [];
+  const snapCounts: Record<Exp1SnapshotCategory, number> = {
+    exp1_natural_wakeup_snapshot: 0,
+    exp1_final_turn_non_wakeup_snapshot: 0,
+    exp1_post_wakeup_counterfactual_snapshot: 0,
+  };
+  for (const ch of run.chains) {
+    for (const t of ch.turns) {
+      if (t.brainTickPromptSnapshot) {
+        const cls = classifyExp1Snapshot({
+          segment: t.brainTickPromptSnapshot.turnSegment || t.segment,
+          captureReason: t.brainTickPromptSnapshot.captureReason,
+          wakeKind: t.brainTickPromptSnapshot.wakeKind,
+        });
+        snapCounts[cls.category] += 1;
+      }
+    }
+  }
+
   lines.push(`# Phase 2 · Exp 1 真实 Sync 诊断包研究报告 (${run.runId})`);
   lines.push("");
   lines.push("> **小样本局限性声明**：本报告仅覆盖 7 条定向诊断链（上限 18 轮单次 Sync 调用，0 Brain / 0 Prose），旨在暴露具体机制现象与字段行为路径，**不得**据此宣称全场景统计准确率或宣称单轮运行即可完成全部根因定性。");
@@ -2418,6 +2632,9 @@ export function renderPhase2Exp1Markdown(
   lines.push(`- 唤醒处理模式：\`stopOnBrainWakeup=${run.stopOnBrainWakeup}\` / \`continueAfterWakeup=${run.continueAfterWakeup}\` / \`simulateD0Exposure=${run.simulateD0Exposure}\``);
   lines.push(`- 实际 HTTP 请求数：\`${run.metrics.actualHttpDispatches}\`（预算上限 \`maxCalls=${run.maxCalls}\`，0 次 Brain，0 次 Prose）`);
   lines.push(`- 已知预估费用：\`${run.metrics.costAllKnown ? `$${run.metrics.knownEstCostUsd.toFixed(5)}` : `$${run.metrics.knownEstCostUsd.toFixed(5)} (部分单价未配置)`}\``);
+  lines.push(
+    `- Brain Tick Prompt 快照分类统计：自然唤醒点快照=\`${snapCounts.exp1_natural_wakeup_snapshot}\` | 未自然唤醒末轮条件测试快照=\`${snapCounts.exp1_final_turn_non_wakeup_snapshot}\` | 唤醒后跳过重编反事实快照=\`${snapCounts.exp1_post_wakeup_counterfactual_snapshot}\``
+  );
   lines.push("");
   lines.push("### 严格分口径汇总（唤醒前真实链 vs 唤醒后反事实续跑，严禁混算）");
   lines.push("");
@@ -2479,8 +2696,13 @@ export function renderPhase2Exp1Markdown(
       }
       if (t.brainTickPromptSnapshot) {
         const s = t.brainTickPromptSnapshot;
+        const cls = classifyExp1Snapshot({
+          segment: s.turnSegment || t.segment,
+          captureReason: s.captureReason,
+          wakeKind: s.wakeKind,
+        });
         lines.push(
-          `- **Brain Tick Prompt 快照**（\`${s.captureReason}\`）：\`大披萨纵深模式=${s.hasBigPizzaDepth}\` | \`已落地 L0=${s.hasLandedL0}\` | \`切忌倒带重演 L0=${s.hasAntiRewindFocusHint}\`（可直接在 Exp 2 导入 \`${run.runId}:${ch.chainId}:T${t.turnIndex}\`）`
+          `- **Brain Tick Prompt 快照**（分类：**${cls.label}** \`${cls.category}\`，\`captureReason=${s.captureReason}\`，\`wakeKind=${s.wakeKind}\`）：\`大披萨纵深模式=${s.hasBigPizzaDepth}\` | \`已落地 L0=${s.hasLandedL0}\` | \`切忌倒带重演 L0=${s.hasAntiRewindFocusHint}\`（可按需在 Exp 2 导入 \`${run.runId}:${ch.chainId}:T${t.turnIndex}\`）`
         );
       }
       if (t.error) {
@@ -2501,31 +2723,65 @@ export function renderPhase2Exp2Markdown(
   knownSecrets: string[] = []
 ): { filename: string; markdown: string } {
   const lines: string[] = [];
+  const originCounts: Record<string, number> = {};
+  for (const c of run.cases) {
+    originCounts[c.origin] = (originCounts[c.origin] || 0) + 1;
+  }
+
   lines.push(`# Phase 2 · Exp 2 定点 Brain 成对对照实验报告 (${run.runId})`);
   lines.push("");
-  lines.push("> **实验定位与口径声明**：本实验严格控制为单批 `<= 4` 次 Brain 调用（0 Sync / 0 Prose），旨在检验特定 Brain Tick Prompt 信号差异（特别是跨场同目标清焦 vs 保留纵深信号）对真实 Brain 产出质量的实际影响。其中 `EXP2-P1B` 仅为**机制隔离研究反事实**，不得当作现行生产真实运行证据，也不得据此主张让 Sync 隐瞒真实换场。");
+  lines.push("> **实验定位与证据边界声明**：本实验严格控制为单批 `<= 4` 次 Brain 调用（0 Sync / 0 Prose）。其中 `EXP2-P1A` vs `EXP2-P1B` 为**严格单变量研究干预对照**（以真实跨场生产 Prompt 为共同基底，仅新增准确语义焦点、纵深与 L0 防倒带 2 行，属于**人工研究干预 / 能力上限对照**，**绝不可**作为现行生产漏斗已正确识别焦点的证据）。`EXP2-P1-PATH-CF`（若选中）为含综合混杂变量的完整生产调度路径对照，亦绝不代表主张让 Sync 隐瞒换场。");
   lines.push("");
-  lines.push("## 1. 运行元信息");
+  lines.push("## 1. 运行元信息与来源分类统计");
   lines.push("");
   lines.push(`- 运行编号：\`${run.runId}\` | 状态：\`${run.status}\`${run.stopReason ? `（${run.stopReason}）` : ""}`);
   lines.push(`- Brain 模型：\`${run.rolePreflight.effectiveModel}\`（endpoint: \`${run.rolePreflight.endpointRedacted}\`）`);
   lines.push(`- 实际 HTTP 请求数：\`${run.metrics.actualHttpDispatches} / ${run.hardMaxCalls}\`（硬上限 4 次 Brain，0 次 Sync，0 次 Prose）`);
   lines.push(`- 已知预估费用：\`${run.metrics.costAllKnown ? `$${run.metrics.knownEstCostUsd.toFixed(5)}` : `$${run.metrics.knownEstCostUsd.toFixed(5)} (部分单价未配置)`}\``);
+  lines.push(
+    `- 案例来源分类统计：${Object.entries(originCounts)
+      .map(([k, v]) => `${PHASE2_EXP2_ORIGIN_LABELS[k as Phase2Exp2Origin] || k} (\`${k}\`)=${v}`)
+      .join(" | ")}`
+  );
   lines.push("");
+
+  if (run.threeFocusStates) {
+    const f3 = run.threeFocusStates;
+    lines.push("### 三类焦点状态严格区分（防冒充生产实证）");
+    lines.push(`1. **真实生产结算焦点**：「${f3.productionSettledFocus.label}」（来源 \`${f3.productionSettledFocus.sourceSparkId}\`，\`focusTag=${f3.productionSettledFocus.sparkFocusTag}\`，\`sourceId=${JSON.stringify(f3.productionSettledFocus.sparkSourceId)}\` — ${f3.productionSettledFocus.note}）`);
+    lines.push(`2. **研究侧人工准确语义焦点上限对照**：「${f3.researchManualFocusUpperBound.label}」（${f3.researchManualFocusUpperBound.note}）`);
+    lines.push(`3. **当前场景下玩家实际投入目标**：${f3.playerActualInvestedTarget.label}`);
+    lines.push("");
+  }
 
   if (run.pairedPromptDiff) {
     const d = run.pairedPromptDiff;
-    lines.push("## 2. 成对主实验 Prompt 精确差异（EXP2-P1A 真实跨场清焦 vs EXP2-P1B 机制隔离保留纵深）");
+    const sv = run.singleVariableCheck;
+    lines.push("## 2. 单变量主实验有序 Prompt Diff（EXP2-P1A 真实跨场基底 vs EXP2-P1B 人工研究单变量干预）");
     lines.push("");
-    lines.push(`- System Prompt 完全一致：\`${d.systemIdentical}\``);
+    lines.push(
+      `- 自动单变量校验：\`valid=${sv ? sv.valid : "n/a"}\` | System 一致=\`${d.systemIdentical}\` | 基底删改行数=\`${d.deletedLineCount}\` | 仅干预区新增行数=\`${d.insertedLineCount}\` | 行序重排=\`${d.hasOrderingChange}\``
+    );
     lines.push(`- User Prompt 字符数：A=\`${d.aUserChars}\` vs B=\`${d.bUserChars}\``);
     lines.push(`- 关键信号对照：\`大披萨纵深模式\` (A=${d.aHasBigPizzaDepth}, B=${d.bHasBigPizzaDepth}) | \`已落地 L0\` (A=${d.aHasLandedL0}, B=${d.bHasLandedL0}) | \`切忌倒带重演 L0\` (A=${d.aHasAntiRewindFocusHint}, B=${d.bHasAntiRewindFocusHint})`);
     lines.push("");
-    lines.push("**仅存在于 A（真实跨场清焦）的行：**");
-    for (const l of d.onlyInA) lines.push(`- \`- ${l}\``);
+    lines.push("```diff");
+    lines.push(d.orderedDiffText);
+    lines.push("```");
     lines.push("");
-    lines.push("**仅存在于 B（机制隔离保留纵深）的行：**");
-    for (const l of d.onlyInB) lines.push(`- \`+ ${l}\``);
+  }
+
+  if (run.fullPipelinePathDiff) {
+    const fp = run.fullPipelinePathDiff;
+    lines.push("## 2b. 完整生产调度路径有序 Prompt Diff（EXP2-P1A vs EXP2-P1-PATH-CF，含综合混杂变量）");
+    lines.push("");
+    lines.push(
+      `- 综合变量统计：删改行数=\`${fp.deletedLineCount}\` | 新增行数=\`${fp.insertedLineCount}\` | 行序重排=\`${fp.hasOrderingChange}\`（含复核阀、硬底账台前暂隐、唤醒原因/转折/实况、⑥ 候场排序与退化焦点）`
+    );
+    lines.push("");
+    lines.push("```diff");
+    lines.push(fp.orderedDiffText);
+    lines.push("```");
     lines.push("");
   }
 
@@ -2543,7 +2799,9 @@ export function renderPhase2Exp2Markdown(
   for (const c of run.cases) {
     lines.push(`### ${c.caseId} — ${c.title}`);
     lines.push("");
-    lines.push(`- 来源属性：\`${c.origin}\`（${c.originNote}）`);
+    lines.push(
+      `- 来源属性：**${PHASE2_EXP2_ORIGIN_LABELS[c.origin] || c.origin}** (\`${c.origin}\`) — ${c.originNote}`
+    );
     lines.push(`- 唤醒类型：\`${c.wakeKind}\`（${c.wakeReason}）| 漏斗态：\`${c.funnelBeforeTick}\` | Prompt Hash：\`${c.promptHash}\``);
     lines.push(`- 纵深信号标志：\`大披萨纵深模式=${c.hasBigPizzaDepth}\` | \`已落地 L0=${c.hasLandedL0}\` | \`切忌倒带重演 L0=${c.hasAntiRewindFocusHint}\``);
     lines.push(`- 模型回执：status=\`${c.status}\` | actual=\`${c.actualModel}\` (${c.modelConsistency}) | finish=\`${c.finishReason}\` | tokens=${c.promptTokens}+${c.completionTokens} | ${c.durationMs}ms`);

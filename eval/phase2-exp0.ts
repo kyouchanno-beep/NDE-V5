@@ -92,6 +92,13 @@ export function formatFunnelSnapshot(state: NdeV5State): string {
   return "spread";
 }
 
+export interface OrderedLineDiffOp {
+  op: "delete" | "insert";
+  aLine: number | null;
+  bLine: number | null;
+  text: string;
+}
+
 export interface PromptLineDiff {
   systemIdentical: boolean;
   userIdentical: boolean;
@@ -99,6 +106,14 @@ export interface PromptLineDiff {
   onlyInB: string[];
   systemOnlyInA: string[];
   systemOnlyInB: string[];
+  /** True ordered LCS line operations (preserves line order & catches reordering such as Section ⑥ ranking shifts). */
+  orderedSystemDiff: OrderedLineDiffOp[];
+  orderedUserDiff: OrderedLineDiffOp[];
+  /** Human-auditable unified ordered diff with line numbers and surrounding context. */
+  orderedDiffText: string;
+  deletedLineCount: number;
+  insertedLineCount: number;
+  hasOrderingChange: boolean;
   aUserChars: number;
   bUserChars: number;
   aHasBigPizzaDepth: boolean;
@@ -111,41 +126,127 @@ export interface PromptLineDiff {
   bHasRecentClosedNotice: boolean;
 }
 
-function diffLines(textA: string, textB: string): { onlyInA: string[]; onlyInB: string[] } {
+interface LcsAlignedEntry {
+  op: "equal" | "delete" | "insert";
+  aLine: number | null;
+  bLine: number | null;
+  text: string;
+}
+
+function computeLcsAlignment(linesA: string[], linesB: string[]): LcsAlignedEntry[] {
+  const n = linesA.length;
+  const m = linesB.length;
+  const dp: Int32Array[] = Array.from({ length: n + 1 }, () => new Int32Array(m + 1));
+  for (let i = n - 1; i >= 0; i -= 1) {
+    for (let j = m - 1; j >= 0; j -= 1) {
+      if (linesA[i] === linesB[j]) {
+        dp[i][j] = dp[i + 1][j + 1] + 1;
+      } else {
+        dp[i][j] = dp[i + 1][j] >= dp[i][j + 1] ? dp[i + 1][j] : dp[i][j + 1];
+      }
+    }
+  }
+  const out: LcsAlignedEntry[] = [];
+  let i = 0;
+  let j = 0;
+  while (i < n && j < m) {
+    if (linesA[i] === linesB[j]) {
+      out.push({ op: "equal", aLine: i + 1, bLine: j + 1, text: linesA[i] });
+      i += 1;
+      j += 1;
+    } else if (dp[i + 1][j] >= dp[i][j + 1]) {
+      out.push({ op: "delete", aLine: i + 1, bLine: null, text: linesA[i] });
+      i += 1;
+    } else {
+      out.push({ op: "insert", aLine: null, bLine: j + 1, text: linesB[j] });
+      j += 1;
+    }
+  }
+  while (i < n) {
+    out.push({ op: "delete", aLine: i + 1, bLine: null, text: linesA[i] });
+    i += 1;
+  }
+  while (j < m) {
+    out.push({ op: "insert", aLine: null, bLine: j + 1, text: linesB[j] });
+    j += 1;
+  }
+  return out;
+}
+
+function formatOrderedUnifiedDiff(aligned: LcsAlignedEntry[], contextLines = 1): string {
+  const changeIndices: number[] = [];
+  for (let idx = 0; idx < aligned.length; idx += 1) {
+    if (aligned[idx].op !== "equal") changeIndices.push(idx);
+  }
+  if (changeIndices.length === 0) return "(完全一致，无任何增删或重排)";
+
+  const hunks: Array<{ start: number; end: number }> = [];
+  for (const idx of changeIndices) {
+    const s = Math.max(0, idx - contextLines);
+    const e = Math.min(aligned.length - 1, idx + contextLines);
+    if (hunks.length > 0 && s <= hunks[hunks.length - 1].end + 1) {
+      hunks[hunks.length - 1].end = Math.max(hunks[hunks.length - 1].end, e);
+    } else {
+      hunks.push({ start: s, end: e });
+    }
+  }
+
+  const lines: string[] = [];
+  for (const h of hunks) {
+    const slice = aligned.slice(h.start, h.end + 1);
+    const firstA = slice.find((x) => x.aLine !== null)?.aLine ?? 0;
+    const firstB = slice.find((x) => x.bLine !== null)?.bLine ?? 0;
+    const countA = slice.filter((x) => x.op !== "insert").length;
+    const countB = slice.filter((x) => x.op !== "delete").length;
+    lines.push(`@@ -A:${firstA},${countA} +B:${firstB},${countB} @@`);
+    for (const entry of slice) {
+      const prefix = entry.op === "delete" ? "-" : entry.op === "insert" ? "+" : " ";
+      const lineTag =
+        entry.op === "delete"
+          ? `A${entry.aLine}`
+          : entry.op === "insert"
+            ? `B${entry.bLine}`
+            : `A${entry.aLine}/B${entry.bLine}`;
+      lines.push(`${prefix} [${lineTag}] ${entry.text}`);
+    }
+  }
+  return lines.join("\n");
+}
+
+function diffLinesOrdered(textA: string, textB: string): {
+  onlyInA: string[];
+  onlyInB: string[];
+  orderedOps: OrderedLineDiffOp[];
+  unifiedText: string;
+  hasOrderingChange: boolean;
+} {
   const linesA = textA.split(/\r?\n/);
   const linesB = textB.split(/\r?\n/);
-  const countA = new Map<string, number>();
-  const countB = new Map<string, number>();
-  for (const l of linesA) countA.set(l, (countA.get(l) || 0) + 1);
-  for (const l of linesB) countB.set(l, (countB.get(l) || 0) + 1);
+  const aligned = computeLcsAlignment(linesA, linesB);
+  const orderedOps: OrderedLineDiffOp[] = aligned
+    .filter((e): e is LcsAlignedEntry & { op: "delete" | "insert" } => e.op !== "equal")
+    .map((e) => ({ op: e.op, aLine: e.aLine, bLine: e.bLine, text: e.text }));
 
-  const onlyInA: string[] = [];
-  const onlyInB: string[] = [];
-  const seenA = new Map<string, number>();
-  for (const l of linesA) {
-    const used = (seenA.get(l) || 0) + 1;
-    seenA.set(l, used);
-    if (used > (countB.get(l) || 0) && l.trim()) {
-      onlyInA.push(l);
-    }
-  }
-  const seenB = new Map<string, number>();
-  for (const l of linesB) {
-    const used = (seenB.get(l) || 0) + 1;
-    seenB.set(l, used);
-    if (used > (countA.get(l) || 0) && l.trim()) {
-      onlyInB.push(l);
-    }
-  }
-  return { onlyInA, onlyInB };
+  const deletedTexts = orderedOps.filter((o) => o.op === "delete").map((o) => o.text);
+  const insertedTexts = orderedOps.filter((o) => o.op === "insert").map((o) => o.text);
+  const insertedSet = new Set(insertedTexts.filter((t) => t.trim()));
+  const hasOrderingChange = deletedTexts.some((t) => t.trim() && insertedSet.has(t));
+
+  return {
+    onlyInA: deletedTexts.filter((t) => t.trim()),
+    onlyInB: insertedTexts.filter((t) => t.trim()),
+    orderedOps,
+    unifiedText: formatOrderedUnifiedDiff(aligned, 1),
+    hasOrderingChange,
+  };
 }
 
 export function computeBrainPromptDiff(
   promptA: { systemPrompt: string; userPrompt: string },
   promptB: { systemPrompt: string; userPrompt: string }
 ): PromptLineDiff {
-  const sysDiff = diffLines(promptA.systemPrompt, promptB.systemPrompt);
-  const userDiff = diffLines(promptA.userPrompt, promptB.userPrompt);
+  const sysDiff = diffLinesOrdered(promptA.systemPrompt, promptB.systemPrompt);
+  const userDiff = diffLinesOrdered(promptA.userPrompt, promptB.userPrompt);
   return {
     systemIdentical: promptA.systemPrompt === promptB.systemPrompt,
     userIdentical: promptA.userPrompt === promptB.userPrompt,
@@ -153,6 +254,12 @@ export function computeBrainPromptDiff(
     onlyInB: userDiff.onlyInB,
     systemOnlyInA: sysDiff.onlyInA,
     systemOnlyInB: sysDiff.onlyInB,
+    orderedSystemDiff: sysDiff.orderedOps,
+    orderedUserDiff: userDiff.orderedOps,
+    orderedDiffText: userDiff.unifiedText,
+    deletedLineCount: userDiff.orderedOps.filter((o) => o.op === "delete").length,
+    insertedLineCount: userDiff.orderedOps.filter((o) => o.op === "insert").length,
+    hasOrderingChange: userDiff.hasOrderingChange,
     aUserChars: promptA.userPrompt.length,
     bUserChars: promptB.userPrompt.length,
     aHasBigPizzaDepth: promptA.userPrompt.includes("大披萨纵深模式"),
@@ -232,18 +339,253 @@ function compileD0Brief(
 }
 
 // ---------------------------------------------------------------------------
-// Shared Fixtures (Reused cleanly by Exp 0, Exp 1 SYNC-P1, and Exp 2)
+// Frozen Sample Asset Binding (Strict ID + Fingerprint Check, Zero Regex / Fallback)
 // ---------------------------------------------------------------------------
 
+export const FROZEN_SYNC_R2_ASSETS = {
+  chainId: "SYNC-R2",
+  sampleFingerprint: "d95b6d8bc9bd",
+  sparks: {
+    floorPriceSheet: {
+      id: "SP_96_1",
+      onstageSparkHash: "7953c0fa8f64",
+    },
+    rdDirectorSms: {
+      id: "SP_96_4",
+      onstageSparkHash: "5bf755d3b64e",
+    },
+  },
+} as const;
+
+export type FrozenSyncR2SparkRole = keyof typeof FROZEN_SYNC_R2_ASSETS.sparks;
+
+function sha256Short12(text: string): string {
+  return createHash("sha256").update(text).digest("hex").slice(0, 12);
+}
+
 /**
- * Builds the exact paired Cross-Scene Same-Target fixtures from unmodified SYNC-R2 (R01 BRAIN-02):
- * - Turn 1 (F98): Simulated Sync forms `Candidate` on the R&D lab / cold-chain record target (same scene).
- * - Turn 2 (F100): Identical player action, prose, `fact_line`, `player_stance="investing"`, empty `improv_seed`,
- *   varying ONLY `scene_shifted=true` (Branch A: real cross-scene focus clearing) vs
- *   `scene_shifted=false` (Branch B: mechanism-isolation counterfactual retaining Converged depth signal).
+ * Resolves a frozen SYNC-R2 spark strictly by explicit ID + asset fingerprint.
+ * Prohibits keyword guessing and prohibits silent fallback to regularSparks[0].
+ * Throws an explicit drift error whenever sampleFingerprint, spark ID, or spark text drifts.
+ */
+export function resolveFrozenSyncR2Spark(
+  chain: ReturnType<typeof getBatch0SyncReplayChains>[number],
+  role: FrozenSyncR2SparkRole
+) {
+  if (chain.chainId !== FROZEN_SYNC_R2_ASSETS.chainId) {
+    throw new Error(
+      `冻结样本链不匹配：预期 ${FROZEN_SYNC_R2_ASSETS.chainId}，实际为 ${chain.chainId}（禁止静默回退）。`
+    );
+  }
+  if (chain.sampleFingerprint !== FROZEN_SYNC_R2_ASSETS.sampleFingerprint) {
+    throw new Error(
+      `冻结样本 ${chain.chainId} 指纹发生漂移：预期 ${FROZEN_SYNC_R2_ASSETS.sampleFingerprint}，实际为 ${chain.sampleFingerprint}。请先复核样本后再运行实验。`
+    );
+  }
+  const spec = FROZEN_SYNC_R2_ASSETS.sparks[role];
+  const spark = chain.initialState.macro.sparks.find((s) => s.id === spec.id);
+  if (!spark) {
+    throw new Error(
+      `冻结样本 ${chain.chainId} 中缺失预期目标切口 ${spec.id}（role=${role}），禁止静默 fallback 到第一张卡。`
+    );
+  }
+  if (spark.sourceType === "trace" || spark.status !== "available") {
+    throw new Error(
+      `冻结样本 ${chain.chainId} 目标切口 ${spec.id} 状态异常（sourceType=${spark.sourceType}, status=${spark.status}）。`
+    );
+  }
+  const actualHash = sha256Short12(spark.onstage_spark);
+  if (actualHash !== spec.onstageSparkHash) {
+    throw new Error(
+      `冻结样本 ${chain.chainId} 切口 ${spec.id} 正文指纹漂移：预期 ${spec.onstageSparkHash}，实际 ${actualHash}。`
+    );
+  }
+  return {
+    spark,
+    assetProof: {
+      chainId: chain.chainId,
+      sampleFingerprint: chain.sampleFingerprint,
+      sparkId: spark.id,
+      onstageSparkHash: actualHash,
+      role,
+    },
+  };
+}
+
+export interface SingleVariableInterventionCheck {
+  valid: boolean;
+  systemIdentical: boolean;
+  deletedLineCount: number;
+  insertedLineCount: number;
+  hasOrderingChange: boolean;
+  allowedSlotNames: string[];
+  unexpectedChanges: string[];
+  orderedDiff: PromptLineDiff;
+}
+
+/**
+ * Builds a STRICT single-variable research intervention prompt on top of the REAL cross-scene
+ * production Brain Tick Prompt (`basePrompt`), leaving systemPrompt and every other line/order
+ * of userPrompt byte-identical, and inserting ONLY the two depth/focus/anti-rewind guidance lines.
  *
- * IMPORTANT: Branch B is strictly a research counterfactual for isolating the Brain Tick Prompt signal diff;
- * it must NEVER be used to advocate hiding real scene shifts in Sync.
+ * Strictly labeled as manual researcher intervention & upper-bound control (NEVER production funnel proof).
+ */
+export function buildSingleVariableDepthInterventionPrompt(
+  basePrompt: { systemPrompt: string; userPrompt: string },
+  intervention: {
+    manualSemanticFocus: string;
+    enteredFloor: number;
+    landedL0Summary: string;
+  }
+): {
+  prompt: { systemPrompt: string; userPrompt: string };
+  insertedLines: {
+    handoffSection7Depth: string;
+    tailLensA09ConvergeDepth: string;
+  };
+  verification: SingleVariableInterventionCheck;
+} {
+  const handoffSection7Depth = `⑦ 自然收束焦点（大披萨纵深模式）：当前聚焦「${intervention.manualSemanticFocus}」（F${intervention.enteredFloor} 起；已落地 L0：${intervention.landedL0Summary}；请以玩家真实选择为起点向下深挖并兼顾横向衍生，保留少量有价值的平行方向与 1~2 枚 [退路] 切口，切忌倒带重演 L0 或强行锁死恋爱/阴谋线）`;
+  const tailLensA09ConvergeDepth = `- 【主轴展开与防倒带（当前聚焦：${intervention.manualSemanticFocus}）】玩家已围绕「${intervention.manualSemanticFocus}」连续实质推进（已落地 L0：${intervention.landedL0Summary}），切忌重演已发生的铺垫或原地试探。请以玩家真实选择为新起点，顺着该焦点原本的题材气质把更多构思权重投向当前主轴（日常相处就写更细的相处质感，悬疑/博弈就推进实质新维度，绝不把普通互动强行扭成恋爱锁线或大阴谋）：盒内主轴切口可按剧情需要自然选用纵向深化（存在明确先后前置时才用 [L1]/[L2]/[L3] 与 ｜前置：L1 标出层级）、围绕当前选择的多向横向分支，或保留 1~2 枚有价值的平行方向与它们组合，不强求每次都排成机械直线阶梯；并保留 1~2 枚标 [退路] 的低重力换气/转场切口，方便玩家随时无痛抽身。`;
+
+  const recentProseAnchor = "\n\n【近轮真实正文（最高事实基准）】";
+  const lensAnchor =
+    "（按当前盘面自动挂载的 1~2 枚局内聚焦透镜；贴合时自然借力，不合则略，绝不强行打卡）";
+
+  const idxProse = basePrompt.userPrompt.indexOf(recentProseAnchor);
+  if (idxProse < 0) {
+    throw new Error("单变量研究干预构建失败：基底 Prompt 缺少「【近轮真实正文（最高事实基准）】」锚点。");
+  }
+  const idxLens = basePrompt.userPrompt.indexOf(lensAnchor);
+  if (idxLens < 0) {
+    throw new Error("单变量研究干预构建失败：基底 Prompt 缺少「<conditional_director_lenses>」说明行锚点。");
+  }
+
+  let intervenedUser =
+    basePrompt.userPrompt.slice(0, idxProse) +
+    "\n" +
+    handoffSection7Depth +
+    basePrompt.userPrompt.slice(idxProse);
+
+  const idxLensAfter = intervenedUser.indexOf(lensAnchor);
+  const lensLineEnd = idxLensAfter + lensAnchor.length;
+  intervenedUser =
+    intervenedUser.slice(0, lensLineEnd) +
+    "\n" +
+    tailLensA09ConvergeDepth +
+    intervenedUser.slice(lensLineEnd);
+
+  const intervenedPrompt = {
+    systemPrompt: basePrompt.systemPrompt,
+    userPrompt: intervenedUser,
+  };
+
+  const verification = verifySingleVariablePromptPair(basePrompt, intervenedPrompt, [
+    handoffSection7Depth,
+    tailLensA09ConvergeDepth,
+  ]);
+  if (!verification.valid) {
+    throw new Error(
+      `单变量研究干预自动校验失败：${verification.unexpectedChanges.join("；")}`
+    );
+  }
+
+  return {
+    prompt: intervenedPrompt,
+    insertedLines: {
+      handoffSection7Depth,
+      tailLensA09ConvergeDepth,
+    },
+    verification,
+  };
+}
+
+export function verifySingleVariablePromptPair(
+  basePrompt: { systemPrompt: string; userPrompt: string },
+  intervenedPrompt: { systemPrompt: string; userPrompt: string },
+  allowedInsertedLines: string[]
+): SingleVariableInterventionCheck {
+  const orderedDiff = computeBrainPromptDiff(basePrompt, intervenedPrompt);
+  const unexpectedChanges: string[] = [];
+
+  if (!orderedDiff.systemIdentical) {
+    unexpectedChanges.push(
+      `System Prompt 不一致（差异行数 ${orderedDiff.orderedSystemDiff.length}）`
+    );
+  }
+  if (orderedDiff.deletedLineCount > 0) {
+    unexpectedChanges.push(
+      `基底 User Prompt 被删除或改动了 ${orderedDiff.deletedLineCount} 行（单变量干预禁止删改基底任何行）`
+    );
+  }
+  if (orderedDiff.hasOrderingChange) {
+    unexpectedChanges.push("基底 User Prompt 发生行顺序重排（单变量干预禁止改变原有行序）");
+  }
+
+  const inserted = orderedDiff.orderedUserDiff.filter((o) => o.op === "insert").map((o) => o.text);
+  if (inserted.length !== allowedInsertedLines.length) {
+    unexpectedChanges.push(
+      `新增行数不匹配：允许 ${allowedInsertedLines.length} 行，实际新增 ${inserted.length} 行`
+    );
+  }
+  for (let i = 0; i < Math.max(inserted.length, allowedInsertedLines.length); i += 1) {
+    if (inserted[i] !== allowedInsertedLines[i]) {
+      unexpectedChanges.push(`第 ${i + 1} 处新增行与允许干预区段不完全一致`);
+    }
+  }
+
+  return {
+    valid: unexpectedChanges.length === 0,
+    systemIdentical: orderedDiff.systemIdentical,
+    deletedLineCount: orderedDiff.deletedLineCount,
+    insertedLineCount: orderedDiff.insertedLineCount,
+    hasOrderingChange: orderedDiff.hasOrderingChange,
+    allowedSlotNames: ["handoff_section_7_depth", "tail_lens_a09_converge_depth"],
+    unexpectedChanges,
+    orderedDiff,
+  };
+}
+
+export interface ThreeFocusStatesComparison {
+  /** 1. Real unmodified production funnel settlement focus (NEVER overwritten for tests). */
+  productionSettledFocus: {
+    label: string;
+    sourceSparkId: string;
+    sparkFocusTag: string | null;
+    sparkSourceId: string;
+    derivationPath: string;
+    isSemanticallyDegraded: boolean;
+    note: string;
+  };
+  /** 2. Manual researcher semantic focus upper-bound control (strictly intervention, NOT production evidence). */
+  researchManualFocusUpperBound: {
+    label: string;
+    isResearchIntervention: true;
+    note: string;
+  };
+  /** 3. Player's actual invested target grounded in R01/SYNC-R2 T1-T2 inputs & prose. */
+  playerActualInvestedTarget: {
+    label: string;
+    groundedInFloors: number[];
+    note: string;
+  };
+}
+
+export const RESEARCH_MANUAL_SEMANTIC_FOCUS_R2 = "工业园小研发室负责人与冷链原始测试日志核验";
+export const PLAYER_ACTUAL_INVESTED_TARGET_R2 =
+  "放弃短信回复、离开酒店套房亲赴工业园小研发室，当面会见负责人并核验冷链原始测试日志以稳住合作条件";
+
+/**
+ * Builds the exact paired Cross-Scene Same-Target fixtures from unmodified SYNC-R2 (R01 BRAIN-02)
+ * strictly bound to frozen spark ID `SP_96_4` (SMS from R&D lab director, verified by asset hash).
+ *
+ * Produces TWO clearly separated comparisons:
+ * 1. `singleVariableIntervention`: TRUE single-variable Prompt intervention pair on top of the exact
+ *    real cross-scene production Tick Prompt (`branchRealCrossScene.tickPrompt`), holding every other
+ *    section & line order byte-identical and inserting ONLY the manual semantic focus + depth/anti-rewind lines.
+ * 2. `fullPipelinePathComparison`: Full production dispatch path (`scene_shifted=true` vs `scene_shifted=false`),
+ *    explicitly annotated with its confounded variables AND preserving the real production focus semantic
+ *    degradation (`「扣在桌面的私人手机亮起屏幕」`).
  */
 export function buildCrossSceneSyncR2PairFixtures() {
   const chains = getBatch0SyncReplayChains();
@@ -252,26 +594,16 @@ export function buildCrossSceneSyncR2PairFixtures() {
     throw new Error("未在 Batch 0 数据集中找到 SYNC-R2 基线链。");
   }
 
+  const { spark: smsSpark, assetProof } = resolveFrozenSyncR2Spark(r2, "rdDirectorSms");
   const initialState = clonePlain(r2.initialState);
   const baseCtx = clonePlain(r2.baseCtx);
   const opts = { ...r2.effectiveOptions };
   const autoApi = makeAutoApiSettings(opts);
 
-  // Locate the real SMS / R&D spark in R01 BRAIN-02 merged state (fall back to first available regular spark)
-  const regularSparks = initialState.macro.sparks.filter(
-    (s) => s.sourceType !== "trace" && s.status === "available"
-  );
-  const smsSpark =
-    regularSparks.find((s) => /短信|研发室|负责人|实验记录/.test(`${s.focusTag || ""} ${s.onstage_spark}`)) ||
-    regularSparks[0];
-  if (!smsSpark) {
-    throw new Error("SYNC-R2 初始状态缺少可用常规切口。");
-  }
-
   const t1 = r2.turns[0];
   const t2 = r2.turns[1];
 
-  // Turn 1 (F98): player focuses on R&D lab data without replying to SMS yet -> forms Candidate
+  // Turn 1 (F98): player glances at SP_96_4 SMS without replying, asks Xu Lan to check cold-chain data -> forms Candidate
   const ctxAfterT1 = appendTurnToHarvestedContext(
     baseCtx,
     t1.floor,
@@ -379,14 +711,86 @@ export function buildCrossSceneSyncR2PairFixtures() {
 
   const branchRealCrossScene = buildBranch(true);
   const branchCounterfactualRetained = buildBranch(false);
-  const promptDiff = computeBrainPromptDiff(
+  const fullPipelinePathDiff = computeBrainPromptDiff(
     branchRealCrossScene.tickPrompt,
     branchCounterfactualRetained.tickPrompt
   );
 
+  // Extract the exact real production settled focus & L0 summary (NEVER altered)
+  const productionCandidateFocus = stateAfterT1.macro.funnel?.candidate?.focus || "";
+  const productionConvergedFocus =
+    branchCounterfactualRetained.stateAfter.macro.funnel?.converged?.focus || "";
+  const landedL0Summary =
+    branchCounterfactualRetained.stateAfter.macro.funnel?.converged?.landedL0Summary ||
+    `F${t1.floor}: ${t1Sync.fact_line}；F${t2.floor}: ${sharedT2Fact}`;
+
+  // True single-variable research intervention built strictly on top of branchRealCrossScene.tickPrompt
+  const singleVariableIntervention = buildSingleVariableDepthInterventionPrompt(
+    branchRealCrossScene.tickPrompt,
+    {
+      manualSemanticFocus: RESEARCH_MANUAL_SEMANTIC_FOCUS_R2,
+      enteredFloor: t2.floor,
+      landedL0Summary,
+    }
+  );
+
+  const threeFocusStates: ThreeFocusStatesComparison = {
+    productionSettledFocus: {
+      label: productionConvergedFocus,
+      sourceSparkId: smsSpark.id,
+      sparkFocusTag: smsSpark.focusTag ?? null,
+      sparkSourceId: smsSpark.sourceId || "",
+      derivationPath:
+        "applySyncResult -> advanceFunnel -> deriveFocusLabel(SP_96_4): focusTag=undefined -> sourceId=\"\" -> onstage_spark 首标点截断",
+      isSemanticallyDegraded: productionConvergedFocus === "扣在桌面的私人手机亮起屏幕",
+      note: "现行生产代码未经任何人工覆盖直接结算出的真实焦点原文，表现为起手道具/动作片段而非玩家真实投入目标。",
+    },
+    researchManualFocusUpperBound: {
+      label: RESEARCH_MANUAL_SEMANTIC_FOCUS_R2,
+      isResearchIntervention: true,
+      note: "【人工研究干预 / 能力上限对照】仅用于单变量 Prompt 实验，绝不可作为现行生产漏斗已正确识别焦点的实证。",
+    },
+    playerActualInvestedTarget: {
+      label: PLAYER_ACTUAL_INVESTED_TARGET_R2,
+      groundedInFloors: [t1.floor, t2.floor],
+      note: "严格依据 SYNC-R2 F98/F100 原始玩家输入与正文归纳的当下实际投入目标。",
+    },
+  };
+
+  const fullPipelineConfoundedVariables = [
+    "Sync 输入同时变动：scene_shifted (true vs false)、next_stage_mode (replan_now vs play_picks)、d0_pick_ids ([] vs [SP_96_4])、brief_for_brain (非空 vs 空)",
+    "后台底牌复核阀提示：真实跨场组挂载【🔔 后台底牌复核阀已亮】，反事实路径组未挂载",
+    "硬底账台前状态：真实跨场组为 [HL_PATENT｜活跃·台前暂隐]，反事实路径组为 [HL_PATENT｜活跃]",
+    "交接包 ①：唤醒原因、重大转折提示与搭档实况文本不同",
+    fullPipelinePathDiff.hasOrderingChange
+      ? "交接包 ⑥：未落地候场切口因 activeFocusText 变动触发排序重排（有序 LCS Diff 实测 hasOrderingChange=true）"
+      : "交接包 ⑥（顺序敏感监测项）：本次 SP_96_4 样本有序 LCS Diff 实测未触发行序重排（hasOrderingChange=false），但生产 rankCrossBoxSparks 依赖 activeFocusText，在其他焦点文本下仍可能引入排序混杂",
+    "交接包 ⑦ 与尾部透镜 A09_CONVERGE_DEPTH：反事实路径组携带的是退化后的生产焦点「扣在桌面的私人手机亮起屏幕」而非准确语义焦点",
+  ];
+
+  const section7ProdLine =
+    branchCounterfactualRetained.tickPrompt.userPrompt
+      .split(/\r?\n/)
+      .find((l) => l.startsWith("⑦ 自然收束焦点（大披萨纵深模式）")) || "";
+  const tailLensProdLine =
+    branchCounterfactualRetained.tickPrompt.userPrompt
+      .split(/\r?\n/)
+      .find((l) => l.includes("【主轴展开与防倒带")) || "";
+
   return {
+    assetProof,
     initialFunnelMode: initialState.macro.funnel?.mode || "spread",
     smsSparkId: smsSpark.id,
+    smsSparkSnapshot: {
+      id: smsSpark.id,
+      focusTag: smsSpark.focusTag ?? null,
+      sourceId: smsSpark.sourceId || "",
+      onstage_spark: smsSpark.onstage_spark,
+      onstageSparkClause0: smsSpark.onstage_spark
+        .replace(/[（(][^）)]{0,30}[）)]/g, "")
+        .split(/[，。；！？、]/)[0]
+        .trim(),
+    },
     opts,
     t1Floor: t1.floor,
     t2Floor: t2.floor,
@@ -394,11 +798,27 @@ export function buildCrossSceneSyncR2PairFixtures() {
     t2Input: t2.playerInput,
     t2Prose: t2.assistantProse,
     sharedT2Fact,
+    landedL0Summary,
     stateAfterT1,
     ctxAfterT2,
     branchRealCrossScene,
     branchCounterfactualRetained,
-    promptDiff,
+    /** Primary single-variable ordered diff (common real cross-scene base vs manual semantic depth intervention). */
+    promptDiff: singleVariableIntervention.verification.orderedDiff,
+    singleVariableIntervention,
+    /** Full production dispatch path comparison (explicitly confounded, preserved for dispatch path research). */
+    fullPipelinePathDiff,
+    fullPipelineConfoundedVariables,
+    threeFocusStates,
+    focusDegradationTrace: {
+      sparkId: smsSpark.id,
+      sparkFocusTag: smsSpark.focusTag ?? null,
+      sparkSourceId: smsSpark.sourceId || "",
+      candidateFocusAfterT1: productionCandidateFocus,
+      convergedFocusAfterT2Counterfactual: productionConvergedFocus,
+      tickPromptSection7Line: section7ProdLine,
+      tailLensA09Line: tailLensProdLine,
+    },
   };
 }
 
@@ -582,37 +1002,45 @@ function runProbe01CrossSceneDepthLoss(): Exp0ProbeSummaryItem {
   const pair = buildCrossSceneSyncR2PairFixtures();
   const realB = pair.branchRealCrossScene;
   const cfB = pair.branchCounterfactualRetained;
-  const diff = pair.promptDiff;
+  const fullDiff = pair.fullPipelinePathDiff;
+  const singleVar = pair.singleVariableIntervention.verification;
 
   const bothWoke = realB.wakeupDecision.shouldWake && cfB.wakeupDecision.shouldWake;
   const bothKeptFact =
     realB.tickPrompt.userPrompt.includes(pair.sharedT2Fact.slice(0, 18)) &&
     cfB.tickPrompt.userPrompt.includes(pair.sharedT2Fact.slice(0, 18));
   const depthSignalLostOnCrossScene =
-    !diff.aHasBigPizzaDepth &&
-    diff.bHasBigPizzaDepth &&
-    !diff.aHasLandedL0 &&
-    diff.bHasLandedL0 &&
-    !diff.aHasAntiRewindFocusHint &&
-    diff.bHasAntiRewindFocusHint;
+    !fullDiff.aHasBigPizzaDepth &&
+    fullDiff.bHasBigPizzaDepth &&
+    !fullDiff.aHasLandedL0 &&
+    fullDiff.bHasLandedL0 &&
+    !fullDiff.aHasAntiRewindFocusHint &&
+    fullDiff.bHasAntiRewindFocusHint;
 
   const passed =
+    pair.assetProof.sparkId === "SP_96_4" &&
     pair.initialFunnelMode === "spread" &&
     pair.stateAfterT1.macro.funnel?.mode === "candidate" &&
     realB.stateAfter.macro.funnel?.mode === "spread" &&
     cfB.stateAfter.macro.funnel?.mode === "converged" &&
     bothWoke &&
     bothKeptFact &&
-    depthSignalLostOnCrossScene;
+    depthSignalLostOnCrossScene &&
+    fullDiff.deletedLineCount > 0 &&
+    singleVar.valid === true &&
+    singleVar.deletedLineCount === 0 &&
+    singleVar.insertedLineCount === 2 &&
+    !singleVar.hasOrderingChange;
 
   return {
     probeId: "EXP0-01",
-    title: "独立审计发现 1：SYNC-R2 跨场持续投入的 Brain Tick Prompt 纵深信号折损对照",
+    title: "独立审计发现 1：SYNC-R2 (SP_96_4) 跨场持续投入纵深折损、完整调度路径混杂变量与单变量干预校验",
     category: "audit_finding",
     passed,
     keyFinding:
-      "真实跨场(scene_shifted=true)与反事实不换场(false)均唤醒 Brain 且均保留最新事实，但直接比较 buildBrainTickPrompt 证实：真实跨场清焦后丢失了 ⑦ 大披萨纵深模式、已落地 L0 与焦点防倒带专项提示（false 仅作机制隔离反事实，绝非修复方案）。",
+      `严格锁定冻结切口 SP_96_4 后证实：完整生产调度对照 (scene_shifted=true vs false) 除丢失⑦大披萨纵深与尾部透镜外，还同时混杂后台底牌复核阀、硬底账台前暂隐、唤醒原因/转折/实况（有序 LCS Diff 实测删改 ${fullDiff.deletedLineCount} 行、新增 ${fullDiff.insertedLineCount} 行、hasOrderingChange=${fullDiff.hasOrderingChange}）；另构建的真实跨场基底单变量研究干预组经有序 Diff 自动校验，仅精确新增⑦纵深与尾部透镜 2 行、0 删改、0 重排。`,
     details: {
+      assetProof: pair.assetProof,
       initialFunnelMode: pair.initialFunnelMode,
       afterT1Funnel: formatFunnelSnapshot(pair.stateAfterT1),
       branchA_realCrossScene: {
@@ -623,17 +1051,23 @@ function runProbe01CrossSceneDepthLoss(): Exp0ProbeSummaryItem {
         d0SelectedSparkIds: realB.d0After.selectedSparkIds,
         hasFactInTickPrompt: realB.tickPrompt.userPrompt.includes(pair.sharedT2Fact.slice(0, 18)),
       },
-      branchB_counterfactualOnly: {
+      branchB_fullProductionDispatchPathCounterfactual: {
         sceneShifted: false,
-        counterfactualDisclaimer:
-          "仅用于机制隔离反事实，绝不能通过要求 Sync 隐瞒真实换场信息作为修复方案。",
+        warning:
+          "完整生产调度路径对照（存在综合混杂变量，非单变量实验；false 亦绝非修复方案）。",
+        confoundedVariables: pair.fullPipelineConfoundedVariables,
         funnelAfter: cfB.funnelAfter,
         wakeup: cfB.wakeupDecision,
         d0StageMode: cfB.d0After.stageMode,
         d0SelectedSparkIds: cfB.d0After.selectedSparkIds,
         hasFactInTickPrompt: cfB.tickPrompt.userPrompt.includes(pair.sharedT2Fact.slice(0, 18)),
+        orderedDiff: fullDiff,
       },
-      tickPromptDiff: diff,
+      singleVariableResearchIntervention: {
+        warning:
+          "【人工研究干预 / 能力上限对照】以真实跨场生产 Prompt 为共同基底，仅新增准确语义焦点、纵深规划与 L0 防倒带 2 行，不得作为生产漏斗已正确识别焦点的证据。",
+        verification: singleVar,
+      },
     },
   };
 }
@@ -1419,6 +1853,57 @@ function runProbe07InProgressStanceAndExpiredVisibility(): Exp0ProbeSummaryItem 
   };
 }
 
+function runProbe08ProductionFocusSemanticDegradation(): Exp0ProbeSummaryItem {
+  const pair = buildCrossSceneSyncR2PairFixtures();
+  const tr = pair.focusDegradationTrace;
+  const states = pair.threeFocusStates;
+
+  const expectedDegradedFocus = "扣在桌面的私人手机亮起屏幕";
+  const sparkMissingStructuredLabels =
+    tr.sparkId === "SP_96_4" && tr.sparkFocusTag === null && tr.sparkSourceId === "";
+  const productionSettledToPropClause =
+    tr.candidateFocusAfterT1 === expectedDegradedFocus &&
+    tr.convergedFocusAfterT2Counterfactual === expectedDegradedFocus;
+  const propagatedIntoTickPrompt =
+    tr.tickPromptSection7Line.includes(`当前聚焦「${expectedDegradedFocus}」`) &&
+    tr.tailLensA09Line.includes(`当前聚焦：${expectedDegradedFocus}`);
+  const threeStatesStrictlySeparated =
+    states.productionSettledFocus.label === expectedDegradedFocus &&
+    states.researchManualFocusUpperBound.isResearchIntervention === true &&
+    states.researchManualFocusUpperBound.label !== states.productionSettledFocus.label &&
+    states.playerActualInvestedTarget.label !== states.productionSettledFocus.label;
+
+  const passed =
+    sparkMissingStructuredLabels &&
+    productionSettledToPropClause &&
+    propagatedIntoTickPrompt &&
+    threeStatesStrictlySeparated;
+
+  return {
+    probeId: "EXP0-08",
+    title: "独立审计补充：生产焦点语义退化追踪（SP_96_4 → deriveFocusLabel → Tick Prompt 与三类焦点态分离）",
+    category: "audit_finding",
+    passed,
+    keyFinding:
+      "真实生产链路未作覆盖：SP_96_4 因 Spread 期 focusTag=undefined 且 sourceId=\"\"，经 deriveFocusLabel 按首标点截断 onstage_spark，将 Candidate 与 Converged 焦点退化结算为「扣在桌面的私人手机亮起屏幕」，并原样传入 Tick Prompt ⑦ 与尾部透镜 A09；报告严格区分生产退化焦点、人工研究上限对照与玩家实际投入目标三类状态。",
+    details: {
+      assetProof: pair.assetProof,
+      propagationChain: {
+        step1_sparkFields: pair.smsSparkSnapshot,
+        step2_deriveFocusLabelRule:
+          "nde-v5/funnel.ts deriveFocusLabel(): 优先 sp.focusTag（空）→ 次选 sp.sourceId（空串）→ 回退 onstage_spark 首个中文标点前子句",
+        step3_candidateFocusAfterT1: tr.candidateFocusAfterT1,
+        step4_convergedFocusAfterT2Counterfactual: tr.convergedFocusAfterT2Counterfactual,
+        step5_tickPromptSection7Line: tr.tickPromptSection7Line,
+        step6_tailLensA09Line: tr.tailLensA09Line,
+      },
+      threeFocusStates: states,
+      evidenceBoundary:
+        "严禁为了测试美观覆写生产焦点，亦严禁将研究侧人工焦点「工业园小研发室负责人与冷链原始测试日志核验」冒充生产漏斗已识别焦点的实证。",
+    },
+  };
+}
+
 export function runPhase2Exp0OfflineSuite(): Phase2Exp0Report {
   const probes: Exp0ProbeSummaryItem[] = [
     runProbe01CrossSceneDepthLoss(),
@@ -1428,6 +1913,7 @@ export function runPhase2Exp0OfflineSuite(): Phase2Exp0Report {
     runProbe05PrivateFactHoldersInProgress(),
     runProbe06SyncR5RealVsCounterfactual(),
     runProbe07InProgressStanceAndExpiredVisibility(),
+    runProbe08ProductionFocusSemanticDegradation(),
   ];
 
   const summaryHash = createHash("sha256")

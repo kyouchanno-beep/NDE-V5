@@ -1,23 +1,32 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import http from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
+import { clonePlain } from "../nde-v5/state.ts";
 import { createApp } from "../server.ts";
+import { getBatch0SyncReplayChains } from "./batch0-datasets.ts";
 import {
   createDefaultEvalConfig,
   saveEvalConfig,
   type EvalWorkbenchStoredConfig,
 } from "./config-store.ts";
 import {
+  buildCrossSceneSyncR2PairFixtures,
+  computeBrainPromptDiff,
+  FROZEN_SYNC_R2_ASSETS,
   renderPhase2Exp0Markdown,
+  resolveFrozenSyncR2Spark,
   runPhase2Exp0OfflineSuite,
+  verifySingleVariablePromptPair,
 } from "./phase2-exp0.ts";
 import {
+  classifyExp1Snapshot,
   getPhase2Catalog,
   getPhase2Exp1Chains,
   getPhase2Exp2Catalog,
+  listPhase2Runs,
   PHASE2_EXP2_HARD_MAX_CALLS,
   renderPhase2Exp1Markdown,
   renderPhase2Exp2Markdown,
@@ -117,47 +126,339 @@ const VALID_BRAIN_PROSE_OUTPUT = [
 ].join("\n");
 
 // ---------------------------------------------------------------------------
-// 1. Exp 0 Offline Deterministic Suite (7 Probes, 0 HTTP)
+// 1. Exp 0 Offline Deterministic Suite (8 Probes, 0 HTTP)
 // ---------------------------------------------------------------------------
 
-test("Exp 0 offline suite: all 7 probes pass deterministically with 0 HTTP and verify both audit findings", () => {
+test("Exp 0 offline suite: all 8 probes pass deterministically with 0 HTTP, verify SP_96_4 focus degradation & single-variable diff", () => {
   const runA = runPhase2Exp0OfflineSuite();
   const runB = runPhase2Exp0OfflineSuite();
 
   assert.equal(runA.actualHttpDispatches, 0);
   assert.equal(runA.allPassed, true);
-  assert.equal(runA.probes.length, 7);
+  assert.equal(runA.probes.length, 8);
   assert.equal(runA.summaryHash, runB.summaryHash, "Deterministic summaryHash must match across runs");
 
-  // Verify Audit Finding 1: Cross-scene same-target Brain Tick Prompt depth signal diff
+  // Verify Audit Finding 1: Frozen SP_96_4 + Full dispatch path confounded diff + Single-variable intervention
   const p1 = runA.probes.find((p) => p.probeId === "EXP0-01");
   assert.ok(p1 && p1.passed, "EXP0-01 must pass");
-  const diff = (p1.details as { tickPromptDiff: {
-    systemIdentical: boolean;
-    aHasBigPizzaDepth: boolean;
-    bHasBigPizzaDepth: boolean;
-    aHasLandedL0: boolean;
-    bHasLandedL0: boolean;
-    aHasAntiRewindFocusHint: boolean;
-    bHasAntiRewindFocusHint: boolean;
-  } }).tickPromptDiff;
-  assert.equal(diff.systemIdentical, true);
-  assert.equal(diff.aHasBigPizzaDepth, false);
-  assert.equal(diff.bHasBigPizzaDepth, true);
-  assert.equal(diff.aHasLandedL0, false);
-  assert.equal(diff.bHasLandedL0, true);
-  assert.equal(diff.aHasAntiRewindFocusHint, false);
-  assert.equal(diff.bHasAntiRewindFocusHint, true);
+  const p1Details = p1.details as {
+    assetProof: { sparkId: string; sampleFingerprint: string; onstageSparkHash: string };
+    branchB_fullProductionDispatchPathCounterfactual: {
+      confoundedVariables: string[];
+      orderedDiff: {
+        systemIdentical: boolean;
+        deletedLineCount: number;
+        insertedLineCount: number;
+        hasOrderingChange: boolean;
+        aHasBigPizzaDepth: boolean;
+        bHasBigPizzaDepth: boolean;
+        aHasLandedL0: boolean;
+        bHasLandedL0: boolean;
+        aHasAntiRewindFocusHint: boolean;
+        bHasAntiRewindFocusHint: boolean;
+      };
+    };
+    singleVariableResearchIntervention: {
+      verification: {
+        valid: boolean;
+        systemIdentical: boolean;
+        deletedLineCount: number;
+        insertedLineCount: number;
+        hasOrderingChange: boolean;
+        unexpectedChanges: string[];
+      };
+    };
+  };
+  assert.equal(p1Details.assetProof.sparkId, "SP_96_4");
+  assert.equal(p1Details.assetProof.sampleFingerprint, FROZEN_SYNC_R2_ASSETS.sampleFingerprint);
+  assert.equal(p1Details.assetProof.onstageSparkHash, FROZEN_SYNC_R2_ASSETS.sparks.rdDirectorSms.onstageSparkHash);
+
+  const fullDiff = p1Details.branchB_fullProductionDispatchPathCounterfactual.orderedDiff;
+  assert.equal(fullDiff.systemIdentical, true);
+  assert.equal(fullDiff.aHasBigPizzaDepth, false);
+  assert.equal(fullDiff.bHasBigPizzaDepth, true);
+  assert.equal(fullDiff.aHasLandedL0, false);
+  assert.equal(fullDiff.bHasLandedL0, true);
+  assert.equal(fullDiff.aHasAntiRewindFocusHint, false);
+  assert.equal(fullDiff.bHasAntiRewindFocusHint, true);
+  assert.ok(fullDiff.deletedLineCount > 0, "Full pipeline counterfactual has confounded deletions");
+  assert.ok(p1Details.branchB_fullProductionDispatchPathCounterfactual.confoundedVariables.length >= 5);
+
+  const sv = p1Details.singleVariableResearchIntervention.verification;
+  assert.equal(sv.valid, true);
+  assert.equal(sv.systemIdentical, true);
+  assert.equal(sv.deletedLineCount, 0);
+  assert.equal(sv.insertedLineCount, 2);
+  assert.equal(sv.hasOrderingChange, false);
+  assert.deepEqual(sv.unexpectedChanges, []);
 
   // Verify Audit Finding 2: replan_now cross-turn overwrite + contrast branches
   const p2 = runA.probes.find((p) => p.probeId === "EXP0-02");
   assert.ok(p2 && p2.passed, "EXP0-02 must pass");
+
+  // Verify EXP0-08: Standalone Production Focus Semantic Degradation & 3 separated focus states
+  const p8 = runA.probes.find((p) => p.probeId === "EXP0-08");
+  assert.ok(p8 && p8.passed, "EXP0-08 must pass");
+  const p8Details = p8.details as {
+    propagationChain: {
+      step3_candidateFocusAfterT1: string;
+      step4_convergedFocusAfterT2Counterfactual: string;
+      step5_tickPromptSection7Line: string;
+      step6_tailLensA09Line: string;
+    };
+    threeFocusStates: {
+      productionSettledFocus: { label: string; isSemanticallyDegraded: boolean; sourceSparkId: string };
+      researchManualFocusUpperBound: { label: string; isResearchIntervention: boolean };
+      playerActualInvestedTarget: { label: string };
+    };
+  };
+  assert.equal(p8Details.propagationChain.step3_candidateFocusAfterT1, "扣在桌面的私人手机亮起屏幕");
+  assert.equal(p8Details.propagationChain.step4_convergedFocusAfterT2Counterfactual, "扣在桌面的私人手机亮起屏幕");
+  assert.ok(p8Details.propagationChain.step5_tickPromptSection7Line.includes("扣在桌面的私人手机亮起屏幕"));
+  assert.ok(p8Details.propagationChain.step6_tailLensA09Line.includes("扣在桌面的私人手机亮起屏幕"));
+  assert.equal(p8Details.threeFocusStates.productionSettledFocus.label, "扣在桌面的私人手机亮起屏幕");
+  assert.equal(p8Details.threeFocusStates.productionSettledFocus.sourceSparkId, "SP_96_4");
+  assert.equal(p8Details.threeFocusStates.productionSettledFocus.isSemanticallyDegraded, true);
+  assert.equal(p8Details.threeFocusStates.researchManualFocusUpperBound.isResearchIntervention, true);
+  assert.notEqual(
+    p8Details.threeFocusStates.researchManualFocusUpperBound.label,
+    p8Details.threeFocusStates.productionSettledFocus.label
+  );
+  assert.notEqual(
+    p8Details.threeFocusStates.playerActualInvestedTarget.label,
+    p8Details.threeFocusStates.productionSettledFocus.label
+  );
 
   // Verify Markdown rendering
   const md = renderPhase2Exp0Markdown(runA);
   assert.match(md.filename, /^phase2-exp0-offline-/);
   for (const probe of runA.probes) {
     assert.ok(md.markdown.includes(probe.probeId), `Markdown should include ${probe.probeId}`);
+  }
+});
+
+test("Frozen sample asset binding: resolves SP_96_4/SP_96_1 strictly and throws explicit drift error without fallback", () => {
+  const r2 = getBatch0SyncReplayChains().find((c) => c.chainId === "SYNC-R2")!;
+  const sms = resolveFrozenSyncR2Spark(r2, "rdDirectorSms");
+  const sheet = resolveFrozenSyncR2Spark(r2, "floorPriceSheet");
+  assert.equal(sms.spark.id, "SP_96_4");
+  assert.equal(sheet.spark.id, "SP_96_1");
+
+  // 1) Sample fingerprint drift -> throws explicit error
+  const driftedFp = clonePlain(r2);
+  driftedFp.sampleFingerprint = "deadbeef0000";
+  assert.throws(() => resolveFrozenSyncR2Spark(driftedFp, "rdDirectorSms"), /指纹发生漂移/);
+
+  // 2) Missing SP_96_4 -> throws explicit error (must NOT fall back to SP_96_1)
+  const missingSms = clonePlain(r2);
+  missingSms.initialState.macro.sparks = missingSms.initialState.macro.sparks.filter(
+    (s) => s.id !== "SP_96_4"
+  );
+  assert.throws(() => resolveFrozenSyncR2Spark(missingSms, "rdDirectorSms"), /缺失预期目标切口 SP_96_4/);
+
+  // 3) Mutated onstage_spark text -> throws explicit hash drift error
+  const mutatedText = clonePlain(r2);
+  const sp4 = mutatedText.initialState.macro.sparks.find((s) => s.id === "SP_96_4")!;
+  sp4.onstage_spark = `${sp4.onstage_spark}（篡改测试）`;
+  assert.throws(() => resolveFrozenSyncR2Spark(mutatedText, "rdDirectorSms"), /正文指纹漂移/);
+});
+
+test("Ordered LCS diff & single-variable verification catch reordering and unexpected edits", () => {
+  const pair = buildCrossSceneSyncR2PairFixtures();
+  const base = pair.branchRealCrossScene.tickPrompt;
+  const goodB = pair.singleVariableIntervention.prompt;
+  const allowed = [
+    pair.singleVariableIntervention.insertedLines.handoffSection7Depth,
+    pair.singleVariableIntervention.insertedLines.tailLensA09ConvergeDepth,
+  ];
+
+  // Positive check
+  const okCheck = verifySingleVariablePromptPair(base, goodB, allowed);
+  assert.equal(okCheck.valid, true);
+  assert.equal(okCheck.deletedLineCount, 0);
+  assert.equal(okCheck.insertedLineCount, 2);
+  assert.equal(okCheck.hasOrderingChange, false);
+
+  // Negative check 1: extra unintended line mutation must fail
+  const extraEditB = {
+    systemPrompt: goodB.systemPrompt,
+    userPrompt: goodB.userPrompt.replace("台前暂隐", "活跃"),
+  };
+  const badExtra = verifySingleVariablePromptPair(base, extraEditB, allowed);
+  assert.equal(badExtra.valid, false);
+  assert.ok(badExtra.deletedLineCount > 0);
+  assert.ok(badExtra.unexpectedChanges.length > 0);
+
+  // Negative check 2: pure line reordering (invisible to multiset diff) MUST be caught by ordered LCS diff
+  const swapA = { systemPrompt: "sys", userPrompt: "line1\nitemA\nitemB\nline4" };
+  const swapB = { systemPrompt: "sys", userPrompt: "line1\nitemB\nitemA\nline4" };
+  const swapDiff = computeBrainPromptDiff(swapA, swapB);
+  assert.equal(swapDiff.userIdentical, false);
+  assert.equal(swapDiff.hasOrderingChange, true);
+  assert.ok(swapDiff.deletedLineCount >= 1 && swapDiff.insertedLineCount >= 1);
+  const badReorder = verifySingleVariablePromptPair(swapA, swapB, []);
+  assert.equal(badReorder.valid, false);
+  assert.equal(badReorder.hasOrderingChange, true);
+});
+
+test("Exp 1 -> Exp 2 3-way snapshot origin classification (natural wakeup vs non-wakeup final turn vs post-wakeup counterfactual + legacy JSON backfill)", async () => {
+  // Unit check of classifier across all 3 categories
+  assert.equal(
+    classifyExp1Snapshot({ segment: "pre_wakeup_real", captureReason: "natural_wakeup", wakeKind: "topology_change" }).category,
+    "exp1_natural_wakeup_snapshot"
+  );
+  assert.equal(
+    classifyExp1Snapshot({ segment: "pre_wakeup_real", captureReason: "chain_final_turn", wakeKind: "none" }).category,
+    "exp1_final_turn_non_wakeup_snapshot"
+  );
+  assert.equal(
+    classifyExp1Snapshot({ segment: "counterfactual_post_wakeup", captureReason: "natural_wakeup", wakeKind: "topology_change" }).category,
+    "exp1_post_wakeup_counterfactual_snapshot"
+  );
+  assert.equal(
+    classifyExp1Snapshot({ segment: "counterfactual_post_wakeup", captureReason: "chain_final_turn", wakeKind: "none" }).category,
+    "exp1_post_wakeup_counterfactual_snapshot"
+  );
+
+  const rootDir = makeTempRoot();
+  try {
+    writeTestConfig(rootDir);
+
+    // Run 1: SYNC-P2A with NO wakeup on T1 or T2 -> T2 captures chain_final_turn with wakeKind="none"
+    // Must be classified as exp1_final_turn_non_wakeup_snapshot (NEVER natural_wakeup!)
+    const nonWakeRun = await runPhase2Exp1SyncPack({
+      chainIds: ["SYNC-P2A"],
+      expectedSyncModel: "mock-sync-model",
+      stopOnBrainWakeup: true,
+      continueAfterWakeup: false,
+      rootDir,
+      fetchImpl: async () =>
+        makeOpenAiMockResponse(
+          JSON.stringify({
+            fact_line: "周叙留在原地继续观察，未触发换场或重编。",
+            fact_epistemic: "fact",
+            fact_certainty: "confirmed",
+            fact_involved: ["周叙"],
+            fact_holders: [],
+            consumed_spark_ids: [],
+            in_progress_spark_ids: [],
+            expired_spark_ids: [],
+            improv_seed: "",
+            intensity: "calm",
+            tension_mood: "neutral",
+            scene_shifted: false,
+            next_stage_mode: "decelerate",
+            d0_pick_ids: [],
+            d0_pressure: "subtle",
+          }),
+          "mock-sync-model"
+        ),
+    });
+
+    const t2Snap = nonWakeRun.chains[0].turns[1].brainTickPromptSnapshot;
+    assert.ok(t2Snap, "Final turn without wakeup should still capture a conditional test snapshot");
+    assert.equal(t2Snap.captureReason, "chain_final_turn");
+    assert.equal(t2Snap.wakeKind, "none");
+    assert.equal(t2Snap.snapshotCategory, "exp1_final_turn_non_wakeup_snapshot");
+
+    const mdNonWake = renderPhase2Exp1Markdown(nonWakeRun);
+    assert.ok(mdNonWake.markdown.includes("未自然唤醒末轮条件测试快照"));
+
+    // Run 2: SYNC-P2A with continueAfterWakeup=true: T1 wakes naturally, T2 continues as counterfactual_post_wakeup
+    let cfTurn = 0;
+    const cfRun = await runPhase2Exp1SyncPack({
+      chainIds: ["SYNC-P2A"],
+      expectedSyncModel: "mock-sync-model",
+      stopOnBrainWakeup: false,
+      continueAfterWakeup: true,
+      rootDir,
+      fetchImpl: async () => {
+        cfTurn += 1;
+        return makeOpenAiMockResponse(
+          JSON.stringify({
+            fact_line: cfTurn === 1 ? "第一轮自然唤醒" : "第二轮唤醒后跳过重编反事实续跑",
+            fact_epistemic: "fact",
+            fact_certainty: "confirmed",
+            fact_involved: ["周叙"],
+            fact_holders: [],
+            consumed_spark_ids: [],
+            in_progress_spark_ids: [],
+            expired_spark_ids: [],
+            improv_seed: "",
+            intensity: "calm",
+            tension_mood: "neutral",
+            scene_shifted: cfTurn === 1,
+            next_stage_mode: cfTurn === 1 ? "replan_now" : "decelerate",
+            d0_pick_ids: [],
+            d0_pressure: "subtle",
+          }),
+          "mock-sync-model"
+        );
+      },
+    });
+    assert.equal(
+      cfRun.chains[0].turns[0].brainTickPromptSnapshot?.snapshotCategory,
+      "exp1_natural_wakeup_snapshot"
+    );
+    assert.equal(
+      cfRun.chains[0].turns[1].brainTickPromptSnapshot?.snapshotCategory,
+      "exp1_post_wakeup_counterfactual_snapshot"
+    );
+
+    // Import BOTH non-wakeup final turn snapshot AND post-wakeup counterfactual snapshot into Exp 2
+    const exp2Mixed = await runPhase2Exp2BrainCompare({
+      caseIds: [],
+      exp1Snapshots: [
+        { exp1RunId: nonWakeRun.runId, chainId: "SYNC-P2A", turnIndex: 2 },
+        { exp1RunId: cfRun.runId, chainId: "SYNC-P2A", turnIndex: 1 },
+        { exp1RunId: cfRun.runId, chainId: "SYNC-P2A", turnIndex: 2 },
+      ],
+      expectedBrainModel: "mock-brain-model",
+      rootDir,
+      fetchImpl: async () => makeOpenAiMockResponse(VALID_BRAIN_PROSE_OUTPUT, "mock-brain-model"),
+    });
+    assert.equal(exp2Mixed.status, "completed");
+    assert.equal(exp2Mixed.cases[0].origin, "exp1_final_turn_non_wakeup_snapshot");
+    assert.equal(exp2Mixed.cases[1].origin, "exp1_natural_wakeup_snapshot");
+    assert.equal(exp2Mixed.cases[2].origin, "exp1_post_wakeup_counterfactual_snapshot");
+
+    const exp2Md = renderPhase2Exp2Markdown(exp2Mixed);
+    assert.ok(exp2Md.markdown.includes("未自然唤醒末轮条件测试快照"));
+    assert.ok(exp2Md.markdown.includes("自然唤醒点快照"));
+    assert.ok(exp2Md.markdown.includes("唤醒后跳过重编反事实快照"));
+
+    // Backward-compatibility check: strip new optional fields from saved index.json to simulate a legacy Exp 1 run
+    const idxPath = join(rootDir, ".eval-local", "phase2", "index.json");
+    const legacyIdx = JSON.parse(readFileSync(idxPath, "utf8")) as Array<{
+      runId: string;
+      availableExp1Snapshots?: Array<Record<string, unknown>>;
+    }>;
+    for (const entry of legacyIdx) {
+      if (entry.availableExp1Snapshots) {
+        for (const s of entry.availableExp1Snapshots) {
+          delete s.snapshotCategory;
+          delete s.snapshotCategoryLabel;
+          delete s.turnSegment;
+        }
+      }
+    }
+    writeFileSync(idxPath, JSON.stringify(legacyIdx, null, 2), "utf8");
+
+    const backfilled = listPhase2Runs(rootDir);
+    const legacyNonWake = backfilled.find((r) => r.runId === nonWakeRun.runId);
+    assert.equal(
+      legacyNonWake?.availableExp1Snapshots?.[0]?.snapshotCategory,
+      "exp1_final_turn_non_wakeup_snapshot",
+      "Legacy index entries lacking snapshotCategory must auto-backfill cleanly"
+    );
+    const legacyCf = backfilled.find((r) => r.runId === cfRun.runId);
+    assert.deepEqual(
+      legacyCf?.availableExp1Snapshots?.map((s) => s.snapshotCategory),
+      ["exp1_natural_wakeup_snapshot", "exp1_post_wakeup_counterfactual_snapshot"],
+      "Legacy index entries must distinguish natural wakeup vs post-wakeup counterfactual from saved run JSON"
+    );
+  } finally {
+    rmSync(rootDir, { recursive: true, force: true });
   }
 });
 
@@ -335,8 +636,17 @@ test("Exp 2 Brain compare: enforces <=4 hard cap (0 HTTP on overflow), compares 
     assert.equal(cat.hardMaxCalls, PHASE2_EXP2_HARD_MAX_CALLS);
     assert.deepEqual(cat.defaultSelectedIds, ["EXP2-P1A", "EXP2-P1B"]);
     assert.equal(cat.pairedPromptDiff.systemIdentical, true);
+    assert.equal(cat.pairedPromptDiff.deletedLineCount, 0);
+    assert.equal(cat.pairedPromptDiff.insertedLineCount, 2);
+    assert.equal(cat.pairedPromptDiff.hasOrderingChange, false);
     assert.equal(cat.pairedPromptDiff.aHasBigPizzaDepth, false);
     assert.equal(cat.pairedPromptDiff.bHasBigPizzaDepth, true);
+    assert.equal(cat.singleVariableCheck.valid, true);
+    assert.equal(cat.threeFocusStates.productionSettledFocus.label, "扣在桌面的私人手机亮起屏幕");
+    assert.ok(
+      cat.cases.some((c) => c.caseId === "EXP2-P1-PATH-CF" && c.group === "optional_pool"),
+      "Confounded full dispatch path case must remain preserved in optional_pool"
+    );
 
     // 4a. Selecting > 4 cases must block BEFORE any HTTP request
     let overflowCalls = 0;
@@ -381,7 +691,7 @@ test("Exp 2 Brain compare: enforces <=4 hard cap (0 HTTP on overflow), compares 
         ),
     });
 
-    // 4c. Run Exp 2 with P1A + P1B + 1 imported Exp 1 snapshot (= 3 Brain calls <= 4)
+    // 4c. Run Exp 2 with P1A + P1B + 1 imported Exp 1 natural wakeup snapshot (= 3 Brain calls <= 4)
     let brainCalls = 0;
     const exp2Run = await runPhase2Exp2BrainCompare({
       caseIds: ["EXP2-P1A", "EXP2-P1B"],
@@ -402,7 +712,7 @@ test("Exp 2 Brain compare: enforces <=4 hard cap (0 HTTP on overflow), compares 
     assert.equal(exp2Run.metrics.actualHttpDispatches, 3);
     assert.equal(exp2Run.metrics.okCases, 3);
     assert.ok(exp2Run.pairedPromptDiff);
-    assert.equal(exp2Run.cases[2].origin, "exp1_real_wakeup_snapshot");
+    assert.equal(exp2Run.cases[2].origin, "exp1_natural_wakeup_snapshot");
 
     for (const c of exp2Run.cases) {
       assert.equal(c.objectiveChecks.parseOk, true);
@@ -418,11 +728,16 @@ test("Exp 2 Brain compare: enforces <=4 hard cap (0 HTTP on overflow), compares 
     assert.ok(md.markdown.includes("自然承接已落地事实"));
     assert.ok(md.markdown.includes("EXP2-P1A"));
     assert.ok(md.markdown.includes("EXP2-P1B"));
+    assert.ok(md.markdown.includes("扣在桌面的私人手机亮起屏幕"));
 
-    // Catalog exposes saved Exp 1 wakeup snapshots for Exp 2 import
+    // Catalog exposes saved Exp 1 snapshots with 3-way classification for Exp 2 import
     const fullCat = getPhase2Catalog(rootDir);
     const exp1Idx = fullCat.recentRuns.find((r) => r.runId === exp1Run.runId);
     assert.ok(exp1Idx && (exp1Idx.availableExp1Snapshots?.length || 0) >= 1);
+    assert.equal(
+      exp1Idx.availableExp1Snapshots?.[0]?.snapshotCategory,
+      "exp1_natural_wakeup_snapshot"
+    );
   } finally {
     rmSync(rootDir, { recursive: true, force: true });
   }
@@ -466,8 +781,9 @@ test("Server API /api/eval/phase2/catalog & /api/eval/phase2/exp0/run respond cl
     assert.equal(exp0Json.ok, true);
     assert.equal(exp0Json.report.actualHttpDispatches, 0);
     assert.equal(exp0Json.report.allPassed, true);
-    assert.equal(exp0Json.report.probes.length, 7);
+    assert.equal(exp0Json.report.probes.length, 8);
     assert.ok(exp0Json.markdown.includes("EXP0-01"));
+    assert.ok(exp0Json.markdown.includes("EXP0-08"));
   } finally {
     if (server) {
       await new Promise<void>((resolve) => server!.close(() => resolve()));

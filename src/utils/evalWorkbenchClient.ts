@@ -1529,6 +1529,10 @@ export interface Phase2PromptLineDiff {
   onlyInB: string[];
   systemOnlyInA: string[];
   systemOnlyInB: string[];
+  orderedDiffText?: string;
+  deletedLineCount?: number;
+  insertedLineCount?: number;
+  hasOrderingChange?: boolean;
   aUserChars: number;
   bUserChars: number;
   aHasBigPizzaDepth: boolean;
@@ -1570,6 +1574,12 @@ export interface Phase2RunSummaryItem {
     turnIndex: number;
     floor: number;
     captureReason: "natural_wakeup" | "chain_final_turn";
+    turnSegment?: "pre_wakeup_real" | "counterfactual_post_wakeup";
+    snapshotCategory:
+      | "exp1_natural_wakeup_snapshot"
+      | "exp1_final_turn_non_wakeup_snapshot"
+      | "exp1_post_wakeup_counterfactual_snapshot";
+    snapshotCategoryLabel: string;
     wakeKind: string;
     funnelAfter: string;
   }>;
@@ -1601,6 +1611,45 @@ export interface Phase2Catalog {
     defaultSelectedIds: string[];
     brainPreflight: Batch0RolePreflight;
     pairedPromptDiff: Phase2PromptLineDiff;
+    singleVariableCheck: {
+      valid: boolean;
+      systemIdentical: boolean;
+      deletedLineCount: number;
+      insertedLineCount: number;
+      hasOrderingChange: boolean;
+      allowedSlotNames: string[];
+      unexpectedChanges: string[];
+    };
+    fullPipelinePathDiff: Phase2PromptLineDiff;
+    fullPipelineConfoundedVariables: string[];
+    threeFocusStates: {
+      productionSettledFocus: {
+        label: string;
+        sourceSparkId: string;
+        sparkFocusTag: string | null;
+        sparkSourceId: string;
+        derivationPath: string;
+        isSemanticallyDegraded: boolean;
+        note: string;
+      };
+      researchManualFocusUpperBound: {
+        label: string;
+        isResearchIntervention: true;
+        note: string;
+      };
+      playerActualInvestedTarget: {
+        label: string;
+        groundedInFloors: number[];
+        note: string;
+      };
+    };
+    assetProof: {
+      chainId: string;
+      sampleFingerprint: string;
+      sparkId: string;
+      onstageSparkHash: string;
+      role: string;
+    };
     reviewAxes: Array<{ axisId: string; label: string; question: string }>;
     cases: Array<{
       caseId: string;
@@ -1608,6 +1657,7 @@ export interface Phase2Catalog {
       group: "priority_pair" | "optional_pool" | "exp1_imported";
       defaultSelected: boolean;
       origin: string;
+      originLabel: string;
       originNote: string;
       wakeKind: string;
       wakeReason: string;

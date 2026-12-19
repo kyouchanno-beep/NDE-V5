@@ -182,14 +182,28 @@ async function main(): Promise<void> {
       if (cat.exp2.brainPreflight.readyError) {
         console.log(`  配置提示: ${cat.exp2.brainPreflight.readyError}`);
       }
+      console.log(
+        `  冻结样本核验: chain=${cat.exp2.assetProof.chainId} | sampleFp=${cat.exp2.assetProof.sampleFingerprint} | sparkId=${cat.exp2.assetProof.sparkId} | hash=${cat.exp2.assetProof.onstageSparkHash}`
+      );
+      const f3 = cat.exp2.threeFocusStates;
+      console.log(
+        `  三类焦点态严格区分:\n    1) 真实生产结算焦点: 「${f3.productionSettledFocus.label}」(未覆盖，来自 ${f3.productionSettledFocus.sourceSparkId})\n    2) 研究侧人工语义上限: 「${f3.researchManualFocusUpperBound.label}」(人工干预，非生产证据)\n    3) 玩家实际投入目标: ${f3.playerActualInvestedTarget.label}`
+      );
       for (const c of cat.exp2.cases) {
         console.log(
-          `  - ${c.caseId} [${c.group} / ${c.origin}] default=${c.defaultSelected} | 漏斗=${c.funnelBeforeTick} | 大披萨纵深=${c.hasBigPizzaDepth} | ${c.title}`
+          `  - ${c.caseId} [${c.group} / ${c.originLabel}] default=${c.defaultSelected} | 漏斗=${c.funnelBeforeTick} | 大披萨纵深=${c.hasBigPizzaDepth} | ${c.title}`
         );
       }
       const d = cat.exp2.pairedPromptDiff;
+      const sv = cat.exp2.singleVariableCheck;
       console.log(
-        `  P1A vs P1B Prompt Diff: systemIdentical=${d.systemIdentical}, A字数=${d.aUserChars}, B字数=${d.bUserChars}, onlyInA=${d.onlyInA.length}行, onlyInB=${d.onlyInB.length}行`
+        `  单变量主配对 (EXP2-P1A vs EXP2-P1B) 自动校验: valid=${sv.valid}, systemIdentical=${d.systemIdentical}, 删改=${d.deletedLineCount}行, 新增=${d.insertedLineCount}行, 重排=${d.hasOrderingChange}, A=${d.aUserChars}字 / B=${d.bUserChars}字`
+      );
+      console.log("  --- 单变量有序 Diff (EXP2-P1A vs EXP2-P1B) ---");
+      console.log(d.orderedDiffText);
+      const fp = cat.exp2.fullPipelinePathDiff;
+      console.log(
+        `  完整调度路径对照 (EXP2-P1A vs EXP2-P1-PATH-CF, 含综合混杂变量): 删改=${fp.deletedLineCount}行, 新增=${fp.insertedLineCount}行, 行序重排=${fp.hasOrderingChange}（共列出 ${cat.exp2.fullPipelineConfoundedVariables.length} 类混杂变量）`
       );
       console.log("  如需实际执行，请显式传入 --run（建议同时加 --expected-model=<当前Brain模型名>）。");
       return;

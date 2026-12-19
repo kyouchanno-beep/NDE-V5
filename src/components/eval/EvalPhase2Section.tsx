@@ -257,6 +257,8 @@ export function EvalPhase2Section({
       turnIndex: number;
       floor: number;
       captureReason: string;
+      snapshotCategory: string;
+      snapshotCategoryLabel: string;
       wakeKind: string;
       funnelAfter: string;
     }> = [];
@@ -345,11 +347,11 @@ export function EvalPhase2Section({
         >
           <div>
             <h3 className="text-xs font-semibold" style={{ color: t.inkPrimary }}>
-              Exp 0 · 确定性离线探针套件（7 项探针 · 严格 0 HTTP）
+              Exp 0 · 确定性离线探针套件（8 项探针 · 严格 0 HTTP）
             </h3>
             <p className="text-[11px] mt-0.5" style={{ color: t.inkMuted }}>
-              直接调用现行生产函数复现 2 项独立审计发现（跨场同目标 Prompt 纵深折损、常规 replan_now
-              跨轮覆盖）与 5 项全链路机制探针。
+              直接调用现行生产函数复现 2 项独立审计发现（跨场同目标 Prompt 纵深折损与单变量对照、常规
+              replan_now 跨轮覆盖）、5 项全链路机制探针与 1 项生产焦点语义退化追踪（EXP0-08）。
             </p>
           </div>
           <div className="flex items-center gap-2">
@@ -451,8 +453,8 @@ export function EvalPhase2Section({
           </div>
         ) : (
           <div className="p-3 text-xs" style={{ color: t.inkMuted }}>
-            点击「运行 Exp 0（0 HTTP）」立即在本地执行 7 项离线探针，并查看实际 `buildBrainTickPrompt`
-            差异与五层审计细节。
+            点击「运行 Exp 0（0 HTTP）」立即在本地执行 8 项离线探针，并查看实际 `buildBrainTickPrompt`
+            差异、生产焦点语义退化追踪（EXP0-08）与五层审计细节。
           </div>
         )}
       </section>
@@ -694,8 +696,11 @@ export function EvalPhase2Section({
                 <span className="font-mono-code">
                   {catalog.exp2.brainPreflight.effectiveModel || "(未配置)"}
                 </span>{" "}
-                ({catalog.exp2.brainPreflight.ready ? "就绪" : "未就绪"}) · 优先成对主实验为
-                EXP2-P1A（真实跨场清焦）vs EXP2-P1B（机制隔离研究反事实，非生产实证）。
+                ({catalog.exp2.brainPreflight.ready ? "就绪" : "未就绪"}) · 冻结样本{" "}
+                <span className="font-mono-code">
+                  {catalog.exp2.assetProof.chainId}/{catalog.exp2.assetProof.sparkId}
+                </span>{" "}
+                · 优先主配对为 EXP2-P1A（真实跨场基底）vs EXP2-P1B（单变量人工研究干预 / 能力上限对照，非生产漏斗证据）。
               </p>
             </div>
             <button
@@ -717,7 +722,7 @@ export function EvalPhase2Section({
           </div>
 
           <div className="p-3 flex flex-col gap-3">
-            {/* P1A vs P1B Precomputed Exact Prompt Diff (0 HTTP) */}
+            {/* P1A vs P1B Precomputed Single-Variable Ordered Prompt Diff (0 HTTP) */}
             <div className="border rounded" style={{ borderColor: t.hairline }}>
               <button
                 type="button"
@@ -732,12 +737,13 @@ export function EvalPhase2Section({
                   ) : (
                     <ChevronRight className="w-3.5 h-3.5" />
                   )}
-                  预计算精确 Prompt Diff：EXP2-P1A（真实跨场清焦）vs EXP2-P1B（机制隔离保留纵深）
+                  预计算有序 Prompt Diff：EXP2-P1A（真实跨场基底）vs EXP2-P1B（单变量人工干预）
                 </span>
                 <span className="font-mono-code text-[11px]" style={{ color: t.inkMuted }}>
-                  System一致={String(catalog.exp2.pairedPromptDiff.systemIdentical)} · A=
-                  {catalog.exp2.pairedPromptDiff.aUserChars}字 / B=
-                  {catalog.exp2.pairedPromptDiff.bUserChars}字
+                  单变量校验={catalog.exp2.singleVariableCheck.valid ? "PASS" : "FAIL"} · 删改=
+                  {catalog.exp2.pairedPromptDiff.deletedLineCount ?? 0}行 · 新增=
+                  {catalog.exp2.pairedPromptDiff.insertedLineCount ?? 0}行 · 重排=
+                  {String(Boolean(catalog.exp2.pairedPromptDiff.hasOrderingChange))}
                 </span>
               </button>
               {showPromptDiff && (
@@ -746,34 +752,47 @@ export function EvalPhase2Section({
                   style={{ borderColor: t.hairline }}
                   data-testid="phase2-prompt-diff-panel"
                 >
-                  <div style={{ color: t.inkSecondary }}>
-                    大披萨纵深模式: A={String(catalog.exp2.pairedPromptDiff.aHasBigPizzaDepth)} / B=
-                    {String(catalog.exp2.pairedPromptDiff.bHasBigPizzaDepth)} | 已落地 L0: A=
-                    {String(catalog.exp2.pairedPromptDiff.aHasLandedL0)} / B=
-                    {String(catalog.exp2.pairedPromptDiff.bHasLandedL0)} | 切忌倒带重演 L0: A=
-                    {String(catalog.exp2.pairedPromptDiff.aHasAntiRewindFocusHint)} / B=
-                    {String(catalog.exp2.pairedPromptDiff.bHasAntiRewindFocusHint)}
-                  </div>
-                  <div>
-                    <div className="font-semibold mb-1" style={{ color: t.danger }}>
-                      仅在 EXP2-P1A（真实跨场清焦）的行 ({catalog.exp2.pairedPromptDiff.onlyInA.length}):
+                  <div className="p-2 rounded leading-relaxed" style={{ backgroundColor: t.surfaceSubtle, color: t.inkSecondary }}>
+                    <div>
+                      1) 真实生产结算焦点（未覆盖）：「{catalog.exp2.threeFocusStates.productionSettledFocus.label}」（来源 {catalog.exp2.threeFocusStates.productionSettledFocus.sourceSparkId}）
                     </div>
-                    <pre
-                      className="p-2 rounded overflow-x-auto whitespace-pre-wrap"
-                      style={{ backgroundColor: t.surfaceSubtle, color: t.inkSecondary }}
-                    >
-                      {catalog.exp2.pairedPromptDiff.onlyInA.map((l) => `- ${l}`).join("\n") || "(无)"}
-                    </pre>
+                    <div>
+                      2) 研究侧人工语义上限对照（非生产证据）：「{catalog.exp2.threeFocusStates.researchManualFocusUpperBound.label}」
+                    </div>
+                    <div>
+                      3) 玩家实际投入目标：{catalog.exp2.threeFocusStates.playerActualInvestedTarget.label}
+                    </div>
+                  </div>
+                  <div style={{ color: t.inkSecondary }}>
+                    System一致={String(catalog.exp2.pairedPromptDiff.systemIdentical)} | A=
+                    {catalog.exp2.pairedPromptDiff.aUserChars}字 / B=
+                    {catalog.exp2.pairedPromptDiff.bUserChars}字 | 大披萨纵深: A=
+                    {String(catalog.exp2.pairedPromptDiff.aHasBigPizzaDepth)} / B=
+                    {String(catalog.exp2.pairedPromptDiff.bHasBigPizzaDepth)}
                   </div>
                   <div>
                     <div className="font-semibold mb-1" style={{ color: t.success }}>
-                      仅在 EXP2-P1B（机制隔离保留纵深）的行 ({catalog.exp2.pairedPromptDiff.onlyInB.length}):
+                      单变量主配对有序 Diff（EXP2-P1A vs EXP2-P1B，仅允许干预区新增）：
                     </div>
                     <pre
                       className="p-2 rounded overflow-x-auto whitespace-pre-wrap"
                       style={{ backgroundColor: t.surfaceSubtle, color: t.inkSecondary }}
                     >
-                      {catalog.exp2.pairedPromptDiff.onlyInB.map((l) => `+ ${l}`).join("\n") || "(无)"}
+                      {catalog.exp2.pairedPromptDiff.orderedDiffText || "(无)"}
+                    </pre>
+                  </div>
+                  <div>
+                    <div className="font-semibold mb-1" style={{ color: t.danger }}>
+                      对照参考：完整生产调度路径（EXP2-P1A vs EXP2-P1-PATH-CF，含{" "}
+                      {catalog.exp2.fullPipelineConfoundedVariables.length} 类综合混杂变量，删改=
+                      {catalog.exp2.fullPipelinePathDiff.deletedLineCount ?? 0}行，重排=
+                      {String(Boolean(catalog.exp2.fullPipelinePathDiff.hasOrderingChange))}）：
+                    </div>
+                    <pre
+                      className="p-2 rounded overflow-x-auto whitespace-pre-wrap max-h-48 overflow-y-auto"
+                      style={{ backgroundColor: t.surfaceSubtle, color: t.inkMuted }}
+                    >
+                      {catalog.exp2.fullPipelinePathDiff.orderedDiffText || "(无)"}
                     </pre>
                   </div>
                 </div>
@@ -809,7 +828,7 @@ export function EvalPhase2Section({
                           {c.caseId} · {c.title}
                         </span>
                         <span className="font-mono-code text-[11px]" style={{ color: t.inkMuted }}>
-                          {c.origin} · 大披萨纵深={String(c.hasBigPizzaDepth)}
+                          {c.originLabel || c.origin} · 大披萨纵深={String(c.hasBigPizzaDepth)}
                         </span>
                       </div>
                       <div className="text-[11px] mt-0.5" style={{ color: t.inkSecondary }}>
@@ -821,11 +840,11 @@ export function EvalPhase2Section({
               })}
             </div>
 
-            {/* Optional Import from saved Exp 1 Wakeup Snapshots */}
+            {/* Optional Import from saved Exp 1 Snapshots (Strictly 3-Way Classified) */}
             {availableExp1Snaps.length > 0 && (
               <div className="pt-2 border-t flex flex-col gap-1.5" style={{ borderColor: t.hairline }}>
                 <div className="text-[11px] font-medium" style={{ color: t.inkPrimary }}>
-                  或直接导入已跑出的 Exp 1 真实唤醒快照（仍计入总硬上限 &le; 4 次 Brain）：
+                  或按需导入已保存的 Exp 1 快照（严格区分：自然唤醒点 / 未唤醒末轮条件测试 / 唤醒后反事实；仍计入总硬上限 &le; 4 次 Brain）：
                 </div>
                 <div className="grid grid-cols-1 md:grid-cols-2 gap-1.5">
                   {availableExp1Snaps.map((s) => {
@@ -853,7 +872,8 @@ export function EvalPhase2Section({
                           onChange={() => handleToggleExp1Snap(s.exp1RunId, s.chainId, s.turnIndex)}
                         />
                         <span className="truncate">
-                          {s.exp1RunId} · {s.chainId} T{s.turnIndex} (F{s.floor}, {s.wakeKind})
+                          [{s.snapshotCategoryLabel}] {s.exp1RunId} · {s.chainId} T{s.turnIndex} (F
+                          {s.floor}, {s.wakeKind})
                         </span>
                       </label>
                     );
