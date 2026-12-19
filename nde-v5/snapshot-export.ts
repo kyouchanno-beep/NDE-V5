@@ -137,6 +137,7 @@ export interface WhitelistedSnapshotState {
     | "pendingConvergePierce"
     | "convergePierceReason"
     | "unreviewedUnlockedSparkIds"
+    | "lastEmptyPickDiagnostics"
   >;
   sessionMeta?: Pick<SessionMeta, "avoidanceAnchors">;
 }
@@ -263,6 +264,9 @@ function pickWhitelistedMicro(micro: MicroLedger): WhitelistedSnapshotState["mic
       : {}),
     ...(Array.isArray(micro.unreviewedUnlockedSparkIds)
       ? { unreviewedUnlockedSparkIds: micro.unreviewedUnlockedSparkIds }
+      : {}),
+    ...(Array.isArray(micro.lastEmptyPickDiagnostics) && micro.lastEmptyPickDiagnostics.length > 0
+      ? { lastEmptyPickDiagnostics: micro.lastEmptyPickDiagnostics }
       : {}),
   });
 }

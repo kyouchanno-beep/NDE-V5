@@ -111,6 +111,7 @@ export function getKeepBlankState(
   isManualKeepBlank: boolean;
   isDirectiveFreezeBlank: boolean;
   isReplanKeepBlank: boolean;
+  isUnreviewedHoldBlank: boolean;
   isClimaxBlank: boolean;
   isKeepBlank: boolean;
 } {
@@ -132,16 +133,31 @@ export function getKeepBlankState(
     !isManualKeepBlank &&
     !isDirectiveFreezeBlank &&
     state.micro.lastPartnerWakeDecision !== "no";
+  const isUnreviewedHoldBlank =
+    rawKeepBlank &&
+    !isManualKeepBlank &&
+    !isDirectiveFreezeBlank &&
+    !isReplanKeepBlank &&
+    Boolean(state.micro.nextD0Reason?.includes("待下轮场记核验"));
   const isClimaxBlank =
-    rawKeepBlank && !isManualKeepBlank && !isDirectiveFreezeBlank && !isReplanKeepBlank;
+    rawKeepBlank &&
+    !isManualKeepBlank &&
+    !isDirectiveFreezeBlank &&
+    !isReplanKeepBlank &&
+    !isUnreviewedHoldBlank;
   const respectClimaxBlank = options.d0RespectClimaxBlank !== false;
   const isKeepBlank =
     isDirectiveFreezeBlank ||
-    (rawKeepBlank && (respectClimaxBlank || isManualKeepBlank || isReplanKeepBlank));
+    (rawKeepBlank &&
+      (respectClimaxBlank ||
+        isManualKeepBlank ||
+        isReplanKeepBlank ||
+        isUnreviewedHoldBlank));
   return {
     isManualKeepBlank,
     isDirectiveFreezeBlank,
     isReplanKeepBlank,
+    isUnreviewedHoldBlank,
     isClimaxBlank,
     isKeepBlank,
   };
@@ -237,7 +253,7 @@ function getEligibleSortedCards(
 export function selectDefaultFirstTurnSparks(state: NdeV5State): SparkItem[] {
   const unreviewedSet = new Set(state.micro?.unreviewedUnlockedSparkIds || []);
   const normals = getEligibleSortedCards(state.macro.sparks || []).filter(
-    (s) => s.sourceType !== "trace" && !unreviewedSet.has(s.id)
+    (s) => s.sourceType !== "trace" && !s.isSafeExit && !unreviewedSet.has(s.id)
   );
   return normals.slice(0, 1);
 }
@@ -279,6 +295,7 @@ export function compileAdvisoryCompass(
     isManualKeepBlank,
     isDirectiveFreezeBlank,
     isReplanKeepBlank,
+    isUnreviewedHoldBlank,
     isClimaxBlank,
     isKeepBlank,
   } = getKeepBlankState(state, options);
@@ -304,13 +321,25 @@ export function compileAdvisoryCompass(
   const isActiveDecelerate = isRawDecelerate && !isDecelPreempted && !decelASuppressedByAssertive;
 
   const baseEffectivePressure = resolveEffectiveD0Pressure(state, options);
-  const effectivePressure: D0PressureLevel =
+  let effectivePressure: D0PressureLevel =
     isActiveDecelerate || isDecelPreempted ? "subtle" : baseEffectivePressure;
-  const protocolPressure: D0PressureLevel = isKeepBlank ? "subtle" : effectivePressure;
 
   const { arcWave, sparks, clocks, pacingNote, onstageDirection } = state.macro;
   const safeGuard = stripNegativeSpoilerBans(arcWave.nonSpoilerGuard);
   const rhythmLine = formatRhythmD0Line(options.rhythmProfile);
+
+  // V5.3.4 Shared Real-State A02 Stage Eligibility (reused across decelerate C-track, preempted decelerate, and normal path):
+  // Respects status==="active", !onstageMuted, and staleOnstageDirection + topologyDriftFloor + lastUpdatedFloor
+  // so offstage/muted or pre-drift ledgers are NEVER blindly assumed onstage.
+  const driftFloor = state.micro.topologyDriftFloor ?? -1;
+  const stageEligibleLedgers = state.micro.staleOnstageDirection
+    ? (state.macro.hardLedgers || []).filter(
+        (l) => !l.onstageMuted && l.lastUpdatedFloor >= driftFloor
+      )
+    : state.macro.hardLedgers;
+  const activeStageA02Boundaries = formatA02D0Boundaries(stageEligibleLedgers, 2)
+    .map((line) => stripNegativeSpoilerBans(line))
+    .filter(Boolean);
 
   // Track 2: Mutually exclusive `decelerate` track (positive non-advancement authorization + elastic non-event anchor)
   if (isActiveDecelerate) {
@@ -321,6 +350,12 @@ export function compileAdvisoryCompass(
           ? "decelerate_c"
           : "decelerate_a";
     const cleanNonEventAnchor = stripNegativeSpoilerBans(state.micro.nextNonEventAnchor);
+    const decelA02Boundaries =
+      rawDecelLens === "tabletop_profile" ? activeStageA02Boundaries : [];
+    const decelSuppressionReasons: string[] = [];
+    if (rawDecelLens !== "tabletop_profile" && activeStageA02Boundaries.length > 0) {
+      decelSuppressionReasons.push("decelerate_a02_muted");
+    }
 
     const headerLines: string[] = [
       `<director_guidance version="5.0" mode="decelerate">`,
@@ -332,6 +367,9 @@ export function compileAdvisoryCompass(
     }
     if (safeGuard) {
       headerLines.push(`⚖️【关系与分寸】${safeGuard}`);
+    }
+    if (decelA02Boundaries.length > 0) {
+      headerLines.push(`⚔️【局内行为边界】${decelA02Boundaries.join("；")}`);
     }
 
     const cueLines: string[] = [];
@@ -349,11 +387,15 @@ export function compileAdvisoryCompass(
       scanCueLines.length > 0
         ? [`<director_stage_cues>`, ...scanCueLines, `</director_stage_cues>`].join("\n")
         : "";
-    const injectedD0Summary = `mode=decelerate(${lensStageMode}), ${d0Text.length}字${
+    const decelSummaryParts: string[] = [
       cleanNonEventAnchor
-        ? ` | 临场锚点:${cleanNonEventAnchor.slice(0, 24)}${cleanNonEventAnchor.length > 24 ? "…" : ""}`
-        : " | 纯正向降速授权"
-    }`;
+        ? `临场锚点:${cleanNonEventAnchor.slice(0, 24)}${cleanNonEventAnchor.length > 24 ? "…" : ""}`
+        : "纯正向降速授权",
+    ];
+    if (decelA02Boundaries.length > 0) {
+      decelSummaryParts.push(`A02边界(${decelA02Boundaries.length})`);
+    }
+    const injectedD0Summary = `mode=decelerate(${lensStageMode}), ${d0Text.length}字 | ${decelSummaryParts.join(" ; ")}`;
 
     return {
       d0Text,
@@ -364,7 +406,7 @@ export function compileAdvisoryCompass(
       effectivePressure: "subtle",
       plannedSparkIds: [],
       stageMode: lensStageMode,
-      suppressionReasons: [],
+      suppressionReasons: decelSuppressionReasons,
       injectedD0Summary,
     };
   }
@@ -387,6 +429,9 @@ export function compileAdvisoryCompass(
     if (safeGuard) {
       headerLines.push(`⚖️【关系与分寸】${safeGuard}`);
     }
+    if (activeStageA02Boundaries.length > 0) {
+      headerLines.push(`⚔️【局内行为边界】${activeStageA02Boundaries.join("；")}`);
+    }
     const d0Text = [...headerLines, `</director_guidance>`].join("\n");
     const preemptionReason = decelPreemptedByNote
       ? "decelerate_preempted_by_explicit_note"
@@ -401,7 +446,11 @@ export function compileAdvisoryCompass(
       plannedSparkIds: [],
       stageMode: "decelerate_preempted",
       suppressionReasons: [preemptionReason],
-      injectedD0Summary: `mode=advisory_compass, ${d0Text.length}字, 降速已被玩家抢占退让 | 无台前切口`,
+      injectedD0Summary: `mode=advisory_compass, ${d0Text.length}字, 降速已被玩家抢占退让 | ${
+        activeStageA02Boundaries.length > 0
+          ? `A02边界(${activeStageA02Boundaries.length})`
+          : "无台前切口"
+      }`,
     };
   }
 
@@ -519,21 +568,27 @@ export function compileAdvisoryCompass(
     ...selectedSparks.map((s) => s.id),
     ...(stagedTraceId ? [stagedTraceId] : []),
   ];
-  // V5.3.3 A02 Tier B zero-spoiler behavioral boundaries (0 bytes when no active ledgers; max 1 line alongside Directed).
-  // When the scene has shifted (`staleOnstageDirection`), pause un-re-engaged ledgers from before the drift floor
-  // while keeping them intact in backstage state.
-  const driftFloor = state.micro.topologyDriftFloor ?? -1;
-  const stageEligibleLedgers = state.micro.staleOnstageDirection
-    ? (state.macro.hardLedgers || []).filter(
-        (l) => !l.onstageMuted && l.lastUpdatedFloor >= driftFloor
-      )
-    : state.macro.hardLedgers;
+  // V5.3.4: Safe-exit-only auto picks never receive auto `guided`/`assertive` pressure
+  // (manual user selection and explicit manual pressure settings remain respected).
+  const isAutoSafeExitOnlySelection =
+    options.d0PressureMode === "auto" &&
+    !isManualPick &&
+    selectedSparks.length > 0 &&
+    selectedSparks.every((s) => Boolean(s.isSafeExit));
+  const safeExitAutoPressureCapped =
+    isAutoSafeExitOnlySelection && effectivePressure !== "subtle";
+  if (safeExitAutoPressureCapped) {
+    effectivePressure = "subtle";
+  }
+  const protocolPressure: D0PressureLevel = isKeepBlank ? "subtle" : effectivePressure;
+
+  // V5.3.3/V5.3.4 A02 Tier B zero-spoiler behavioral boundaries (0 bytes when no active ledgers; max 1 line alongside Directed).
   const a02Boundaries =
     isClimaxBlank || isManualKeepBlank
       ? []
-      : formatA02D0Boundaries(stageEligibleLedgers, effectiveDirectedActive ? 1 : 2)
-          .map((line) => stripNegativeSpoilerBans(line))
-          .filter(Boolean);
+      : effectiveDirectedActive
+        ? activeStageA02Boundaries.slice(0, 1)
+        : activeStageA02Boundaries;
 
   const hasStageCues =
     effectiveDirectedActive ||
@@ -735,17 +790,19 @@ export function compileAdvisoryCompass(
       ? "directive_freeze_blank"
       : isReplanKeepBlank
         ? "replan_keep_blank"
-        : isKeepBlank && isClimaxBlank
-          ? "climax_blank"
-          : effectiveDirectedActive
-            ? "directed_beat"
-            : isClimaxBlank && !isKeepBlank
-              ? "climax_override"
-              : decelASuppressedByAssertive
-                ? "decelerate_assertive_override"
-                : state.micro.nextD0Action === "pick"
-                  ? "play_picks"
-                  : "auto";
+        : isUnreviewedHoldBlank
+          ? "unreviewed_hold_blank"
+          : isKeepBlank && isClimaxBlank
+            ? "climax_blank"
+            : effectiveDirectedActive
+              ? "directed_beat"
+              : isClimaxBlank && !isKeepBlank
+                ? "climax_override"
+                : decelASuppressedByAssertive
+                  ? "decelerate_assertive_override"
+                  : state.micro.nextD0Action === "pick"
+                    ? "play_picks"
+                    : "auto";
 
   const suppressionReasons: string[] = [];
   if (isManualKeepBlank) {
@@ -754,11 +811,33 @@ export function compileAdvisoryCompass(
     suppressionReasons.push("directive_freeze_blank");
   } else if (isReplanKeepBlank) {
     suppressionReasons.push("replan_keep_blank");
+    if (state.micro.nextD0Reason?.includes("仅余退路或待审切口")) {
+      suppressionReasons.push("safe_exit_or_unreviewed_reserve_held_in_cooldown");
+    }
+  } else if (isUnreviewedHoldBlank) {
+    suppressionReasons.push("unreviewed_hold_blank");
   } else if (isKeepBlank && isClimaxBlank) {
     suppressionReasons.push("climax_blank");
   }
   if (decelASuppressedByAssertive) {
     suppressionReasons.push("decelerate_a_suppressed_by_assertive");
+  }
+  if (safeExitAutoPressureCapped) {
+    suppressionReasons.push("safe_exit_auto_pressure_capped");
+  }
+  if (
+    !isManualKeepBlank &&
+    !isManualPick &&
+    !isDirectiveFreezeBlank &&
+    Array.isArray(state.micro.lastEmptyPickDiagnostics) &&
+    state.micro.lastEmptyPickDiagnostics.length > 0
+  ) {
+    for (const diag of state.micro.lastEmptyPickDiagnostics) {
+      const code = `empty_pick:${diag}`;
+      if (!suppressionReasons.includes(code)) {
+        suppressionReasons.push(code);
+      }
+    }
   }
 
   if (options.hasExplicitDirectorNote) {

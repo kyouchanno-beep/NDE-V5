@@ -169,6 +169,7 @@ type EvalBackendModules = {
   batch0Runner: typeof import("./eval/batch0-runner.ts");
   phase2Exp0: typeof import("./eval/phase2-exp0.ts");
   phase2Exp1Exp2: typeof import("./eval/phase2-exp1-exp2.ts");
+  v534ProsePilot: typeof import("./eval/v534-prose-pilot-runner.ts");
 };
 
 let evalBackendPromise: Promise<EvalBackendModules> | null = null;
@@ -185,6 +186,7 @@ async function loadEvalBackendModules(): Promise<EvalBackendModules> {
         batch0Runner,
         phase2Exp0,
         phase2Exp1Exp2,
+        v534ProsePilot,
       ] = await Promise.all([
         import("./eval/config-store.ts"),
         import("./eval/history-store.ts"),
@@ -193,6 +195,7 @@ async function loadEvalBackendModules(): Promise<EvalBackendModules> {
         import("./eval/batch0-runner.ts"),
         import("./eval/phase2-exp0.ts"),
         import("./eval/phase2-exp1-exp2.ts"),
+        import("./eval/v534-prose-pilot-runner.ts"),
       ]);
       return {
         configStore,
@@ -202,6 +205,7 @@ async function loadEvalBackendModules(): Promise<EvalBackendModules> {
         batch0Runner,
         phase2Exp0,
         phase2Exp1Exp2,
+        v534ProsePilot,
       };
     };
     try {
@@ -220,6 +224,7 @@ async function loadEvalBackendModules(): Promise<EvalBackendModules> {
             batch0Runner,
             phase2Exp0,
             phase2Exp1Exp2,
+            v534ProsePilot,
           ] = await Promise.all([
             tsxApi.tsImport("./eval/config-store.ts", import.meta.url),
             tsxApi.tsImport("./eval/history-store.ts", import.meta.url),
@@ -228,6 +233,7 @@ async function loadEvalBackendModules(): Promise<EvalBackendModules> {
             tsxApi.tsImport("./eval/batch0-runner.ts", import.meta.url),
             tsxApi.tsImport("./eval/phase2-exp0.ts", import.meta.url),
             tsxApi.tsImport("./eval/phase2-exp1-exp2.ts", import.meta.url),
+            tsxApi.tsImport("./eval/v534-prose-pilot-runner.ts", import.meta.url),
           ]);
           return {
             configStore: configStore as EvalBackendModules["configStore"],
@@ -237,6 +243,7 @@ async function loadEvalBackendModules(): Promise<EvalBackendModules> {
             batch0Runner: batch0Runner as EvalBackendModules["batch0Runner"],
             phase2Exp0: phase2Exp0 as EvalBackendModules["phase2Exp0"],
             phase2Exp1Exp2: phase2Exp1Exp2 as EvalBackendModules["phase2Exp1Exp2"],
+            v534ProsePilot: v534ProsePilot as EvalBackendModules["v534ProsePilot"],
           };
         }
       }
@@ -1847,6 +1854,222 @@ export async function createApp(options?: { rootDir?: string; disableVite?: bool
       res.status(500).json({
         ok: false,
         error: err instanceof Error ? err.message : "导出 Phase 2 报告失败。",
+      });
+    }
+  });
+
+  // -------------------------------------------------------------------------
+  // V5.3.4 Minimal Real Prose Pilot Experiment (2 Scenarios x 7 Arms = 14 Calls)
+  // -------------------------------------------------------------------------
+  let activePilotJob: {
+    runId: string;
+    abortController: AbortController;
+    latest: unknown;
+  } | null = null;
+
+  app.get("/api/eval/pilot/catalog", async (req: Request, res: Response) => {
+    if (!requireEvalAccess(req, res)) return;
+    try {
+      const { v534ProsePilot } = await loadEvalBackendModules();
+      const catalog = v534ProsePilot.getPilotCatalog(rootDir);
+      res.json({
+        ok: true,
+        catalog,
+        activeRunId: activePilotJob?.runId || null,
+      });
+    } catch (err) {
+      res.status(500).json({
+        ok: false,
+        error: err instanceof Error ? err.message : "加载 V5.3.4 正文先导目录失败。",
+      });
+    }
+  });
+
+  app.post("/api/eval/pilot/preflight", async (req: Request, res: Response) => {
+    if (!requireEvalAccess(req, res)) return;
+    try {
+      const { v534ProsePilot } = await loadEvalBackendModules();
+      const rawPack = String(req.body?.pack || "pilot_all_14");
+      const pack =
+        rawPack === "pilot_s1_7" || rawPack === "pilot_s2_7" ? rawPack : "pilot_all_14";
+      const cachePolicy =
+        req.body?.cachePolicy === "force_resample" ? "force_resample" : "reuse_cached_ok";
+      const preview = v534ProsePilot.previewPilotPreflight({
+        pack,
+        cachePolicy,
+        expectedModel:
+          typeof req.body?.expectedModel === "string" ? req.body.expectedModel : undefined,
+        confirmReuseBrain: Boolean(req.body?.confirmReuseBrain),
+        rootDir,
+      });
+      res.json({ ok: true, preview });
+    } catch (err) {
+      res.status(400).json({
+        ok: false,
+        error: err instanceof Error ? err.message : "计算先导实验预检失败。",
+      });
+    }
+  });
+
+  app.post("/api/eval/pilot/run", async (req: Request, res: Response) => {
+    if (!requireEvalAccess(req, res)) return;
+    if (activePilotJob) {
+      res.status(409).json({
+        ok: false,
+        error: `已有先导实验正在运行（${activePilotJob.runId}），请等待完成或先点击中止。`,
+        activeRunId: activePilotJob.runId,
+      });
+      return;
+    }
+    try {
+      const { v534ProsePilot } = await loadEvalBackendModules();
+      const rawPack = String(req.body?.pack || "pilot_all_14");
+      const pack =
+        rawPack === "pilot_s1_7" || rawPack === "pilot_s2_7" ? rawPack : "pilot_all_14";
+      const cachePolicy =
+        req.body?.cachePolicy === "force_resample" ? "force_resample" : "reuse_cached_ok";
+      const expectedModel =
+        typeof req.body?.expectedModel === "string" ? req.body.expectedModel.trim() : undefined;
+      const confirmReuseBrain = Boolean(req.body?.confirmReuseBrain);
+      const blindSeed =
+        typeof req.body?.blindSeed === "string" ? req.body.blindSeed.trim() : undefined;
+      const maxCalls =
+        typeof req.body?.maxCalls === "number" && Number.isFinite(req.body.maxCalls)
+          ? Math.max(1, Math.min(28, Math.round(req.body.maxCalls)))
+          : undefined;
+      const maxBudgetUsd =
+        typeof req.body?.maxBudgetUsd === "number" && Number.isFinite(req.body.maxBudgetUsd)
+          ? Math.max(0.1, req.body.maxBudgetUsd)
+          : undefined;
+
+      const abortController = new AbortController();
+      let initialResolved = false;
+      let resolveInitial!: (record: unknown) => void;
+      const initialPromise = new Promise<unknown>((resolve) => {
+        resolveInitial = resolve;
+      });
+
+      const jobPromise = v534ProsePilot
+        .runV534ProsePilot({
+          pack,
+          cachePolicy,
+          expectedModel,
+          confirmReuseBrain,
+          blindSeed,
+          maxCalls,
+          maxBudgetUsd,
+          rootDir,
+          signal: abortController.signal,
+          onUpdate: (rec) => {
+            if (!activePilotJob) {
+              activePilotJob = { runId: rec.runId, abortController, latest: rec };
+            } else {
+              activePilotJob.latest = rec;
+            }
+            if (!initialResolved) {
+              initialResolved = true;
+              resolveInitial(rec);
+            }
+          },
+        })
+        .then((finalRec) => {
+          if (!initialResolved) {
+            initialResolved = true;
+            resolveInitial(finalRec);
+          }
+          if (activePilotJob && activePilotJob.runId === finalRec.runId) {
+            activePilotJob = null;
+          }
+        })
+        .catch(() => {
+          if (!initialResolved) {
+            initialResolved = true;
+            resolveInitial(null);
+          }
+          activePilotJob = null;
+        });
+
+      void jobPromise;
+      const started = await initialPromise;
+      if (!started) {
+        res.status(500).json({ ok: false, error: "启动 V5.3.4 正文先导实验失败。" });
+        return;
+      }
+      res.json({ ok: true, run: started });
+    } catch (err) {
+      activePilotJob = null;
+      res.status(400).json({
+        ok: false,
+        error: err instanceof Error ? err.message : "启动 V5.3.4 正文先导实验失败。",
+      });
+    }
+  });
+
+  app.post("/api/eval/pilot/stop", async (req: Request, res: Response) => {
+    if (!requireEvalAccess(req, res)) return;
+    if (!activePilotJob) {
+      res.json({ ok: true, stopped: false, message: "当前没有正在运行的先导实验。" });
+      return;
+    }
+    const targetId = activePilotJob.runId;
+    activePilotJob.abortController.abort();
+    res.json({ ok: true, stopped: true, runId: targetId });
+  });
+
+  app.get("/api/eval/pilot/runs/:runId", async (req: Request, res: Response) => {
+    if (!requireEvalAccess(req, res)) return;
+    const runId = String(req.params.runId || "");
+    if (!SAFE_RUN_ID_RE.test(runId)) {
+      res.status(400).json({ ok: false, error: "无效的先导实验运行编号。" });
+      return;
+    }
+    try {
+      const { v534ProsePilot } = await loadEvalBackendModules();
+      if (activePilotJob && activePilotJob.runId === runId && activePilotJob.latest) {
+        res.json({ ok: true, run: activePilotJob.latest, active: true });
+        return;
+      }
+      const run = v534ProsePilot.loadPilotRun(runId, rootDir);
+      if (!run) {
+        res.status(404).json({ ok: false, error: "未找到指定的先导实验运行记录。" });
+        return;
+      }
+      res.json({ ok: true, run, active: false });
+    } catch (err) {
+      res.status(500).json({
+        ok: false,
+        error: err instanceof Error ? err.message : "读取先导实验运行详情失败。",
+      });
+    }
+  });
+
+  app.post("/api/eval/pilot/runs/:runId/export", async (req: Request, res: Response) => {
+    if (!requireEvalAccess(req, res)) return;
+    const runId = String(req.params.runId || "");
+    if (!SAFE_RUN_ID_RE.test(runId)) {
+      res.status(400).json({ ok: false, error: "无效的先导实验运行编号。" });
+      return;
+    }
+    try {
+      const { v534ProsePilot } = await loadEvalBackendModules();
+      const run = v534ProsePilot.loadPilotRun(runId, rootDir);
+      if (!run) {
+        res.status(404).json({ ok: false, error: "未找到指定的先导实验运行记录。" });
+        return;
+      }
+      const rawFmt = String(req.body?.format || "report_md");
+      const format =
+        rawFmt === "blind_packet_md" ||
+        rawFmt === "reveal_key_json" ||
+        rawFmt === "raw_json"
+          ? rawFmt
+          : "report_md";
+      const artifact = v534ProsePilot.exportPilotRunArtifact(run, format);
+      res.json({ ok: true, ...artifact });
+    } catch (err) {
+      res.status(500).json({
+        ok: false,
+        error: err instanceof Error ? err.message : "导出先导实验产物失败。",
       });
     }
   });

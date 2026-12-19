@@ -13,15 +13,15 @@ test("R04 Exp 1 离线研究：R5 退路卡混淆与独立审计反事实完整�
   assert.deepEqual(r5.t1EligibleSafeExitIds, ["SP_102_5", "SP_102_6"]);
   assert.deepEqual(r5.t1PrereqBlockedPlotIds, ["SP_102_3"]);
 
-  // 基线 T1：Sync 明确提出 replan_now + []，生产 TS 却被 softHeldByCooldown 改写为 SP_102_5 且不唤醒
+  // V5.3.4 WP-A 修复后 T1：Sync 提出 replan_now + []，冷静期内不再强塞退路卡 SP_102_5，不误设 stale，也不提前穿盾唤醒
   assert.equal(r5.baselineT1.syncMode, "replan_now");
   assert.deepEqual(r5.baselineT1.syncPickIds, []);
-  assert.equal(r5.baselineT1.settledAction, "pick");
-  assert.deepEqual(r5.baselineT1.settledPickIds, ["SP_102_5"]);
+  assert.equal(r5.baselineT1.settledAction, "keep_blank");
+  assert.deepEqual(r5.baselineT1.settledPickIds, []);
   assert.equal(r5.baselineT1.wakeDecision, "soft");
   assert.equal(r5.baselineT1.shouldWake, false);
 
-  // 基线 T2：A02 记录 gray_success 与六小时空窗边界，但 Sync 选了 SP_102_6 覆盖 soft -> no，@D0 内部自相矛盾
+  // V5.3.4 WP-A 修复后 T2：A02 记录 gray_success 与六小时空窗边界；Sync 显式选 SP_102_6 仍被保留（仅自动压降为 subtle）
   assert.equal(r5.baselineT2.a02Outcome, "gray_success");
   assert.equal(r5.baselineT2.wakeDecisionBefore, "soft");
   assert.equal(r5.baselineT2.wakeDecisionAfter, "no");
@@ -29,22 +29,22 @@ test("R04 Exp 1 离线研究：R5 退路卡混淆与独立审计反事实完整�
   assert.equal(r5.baselineT2.conflictingExitInD0, true);
   assert.equal(r5.baselineT2.shouldWake, false);
 
-  // 独立审计复现 1：移除两张 isSafeExit 卡后，T1 自然唤醒 Brain（空盒补给）
+  // 独立审计复现 1：移除两张 isSafeExit 卡后，T1 真·空盒自然唤醒 Brain（空盒补给）
   assert.equal(r5.cfRemoveSafeExitsT1.settledAction, "keep_blank");
   assert.deepEqual(r5.cfRemoveSafeExitsT1.settledPickIds, []);
   assert.equal(r5.cfRemoveSafeExitsT1.shouldWake, true);
   assert.equal(r5.cfRemoveSafeExitsT1.wakeKind, "brain_tick");
 
-  // 独立审计复现 2：即使把 T2 改成 replan_now 或 play_picks + []，生产 TS 仍自动塞回 SP_102_5
-  assert.equal(r5.cfT2ForceReplanNow.settledAction, "pick");
-  assert.deepEqual(r5.cfT2ForceReplanNow.settledPickIds, ["SP_102_5"]);
+  // 独立审计复现 2（V5.3.4 WP-A 修复后）：T2 改成 replan_now 或 play_picks + []，不再自动塞回 SP_102_5，也不在冷静期内提前唤醒
+  assert.equal(r5.cfT2ForceReplanNow.settledAction, "keep_blank");
+  assert.deepEqual(r5.cfT2ForceReplanNow.settledPickIds, []);
   assert.equal(r5.cfT2ForceReplanNow.shouldWake, false);
 
-  assert.equal(r5.cfT2ForceEmptyPlayPicks.settledAction, "pick");
-  assert.deepEqual(r5.cfT2ForceEmptyPlayPicks.settledPickIds, ["SP_102_5"]);
+  assert.equal(r5.cfT2ForceEmptyPlayPicks.settledAction, "keep_blank");
+  assert.deepEqual(r5.cfT2ForceEmptyPlayPicks.settledPickIds, []);
   assert.equal(r5.cfT2ForceEmptyPlayPicks.shouldWake, false);
 
-  // 自然续演 @D0 对比：现有 zero_card_active_header 唯一同时保留 A02 六小时空窗边界且不塞冲突退路卡/不降速
+  // 自然续演 @D0 对比（V5.3.4 WP-A 修复后）：decelerate(tabletop_profile) 也已恢复在场 A02 六小时空窗边界，且显式退路卡自动降档为 subtle
   const byLabel = new Map(r5.cfT2D0Modes.map((m) => [m.label, m]));
   const prodD0 = byLabel.get("production_safe_exit_SP_102_6")!;
   const decelD0 = byLabel.get("decelerate_tabletop_profile")!;
@@ -54,8 +54,10 @@ test("R04 Exp 1 离线研究：R5 退路卡混淆与独立审计反事实完整�
 
   assert.equal(prodD0.hasSixHourWindowInA02, true);
   assert.equal(prodD0.hasConflictingExitCard, true);
+  assert.equal(prodD0.effectivePressure, "subtle");
 
-  assert.equal(decelD0.hasA02Boundary, false);
+  assert.equal(decelD0.hasA02Boundary, true);
+  assert.equal(decelD0.hasSixHourWindowInA02, true);
   assert.equal(decelD0.hasDowngradeWording, true);
 
   assert.equal(climaxD0.hasA02Boundary, false);

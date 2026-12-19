@@ -39,8 +39,9 @@ import {
   type Batch0SmallPizzaSessionSummary,
 } from "../../utils/evalWorkbenchClient";
 import { EvalPhase2Section } from "./EvalPhase2Section";
+import { EvalProsePilotSection } from "./EvalProsePilotSection";
 
-type Batch0SubTab = "prose" | "sync" | "pizza" | "phase2" | "history";
+type Batch0SubTab = "pilot" | "prose" | "sync" | "pizza" | "phase2" | "history";
 
 interface EvalBatch0PanelProps {
   theme: PromptStudioTheme;
@@ -716,6 +717,7 @@ export function EvalBatch0Panel({
       >
         {(
           [
+            { id: "pilot", label: "V5.3.4 正文先导 (14次)" },
             { id: "prose", label: "四组正文对照（包1 / 包2）" },
             { id: "sync", label: "固定正文真 Sync 回放（包3）" },
             { id: "pizza", label: "妹妹小披萨逐轮互动（包4）" },
@@ -1727,6 +1729,14 @@ export function EvalBatch0Panel({
       {/* SUBTAB 5: PHASE 2 (EXP 0 / EXP 1 / EXP 2) */}
       {subTab === "phase2" && (
         <EvalPhase2Section
+          theme={t}
+          accessToken={accessToken}
+          onOpenConfig={onOpenConfig}
+        />
+      )}
+      {/* SUBTAB 6: V5.3.4 MINIMAL PROSE PILOT (2 SCENARIOS x 7 ARMS = 14 CALLS) */}
+      {subTab === "pilot" && (
+        <EvalProsePilotSection
           theme={t}
           accessToken={accessToken}
           onOpenConfig={onOpenConfig}

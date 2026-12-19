@@ -1276,41 +1276,54 @@ export function applySyncResult(
   const maxPlotPicks = sanitizeD0MaxPlotSparks(options.d0MaxPlotSparks);
   const validPickIds: string[] = [];
   const trimmedPickIds: string[] = [];
+  const pickFilterDiagnostics: string[] = [];
+  const pushPickDiagnostic = (reason: string) => {
+    if (reason && !pickFilterDiagnostics.includes(reason)) {
+      pickFilterDiagnostics.push(reason);
+    }
+  };
   let suppressedTraceOnlyPick = false;
   let pickedPlotCount = 0;
   let pickedTraceCount = 0;
   for (const id of rawPickList) {
-    const candidate = next.macro.sparks.find(
-      (sp) => sp.id === id && sp.status === "available" && !sp.blockedLeak
-    );
-    if (!candidate || validPickIds.includes(id)) continue;
-    if (!isSparkPrerequisiteMet(candidate, next.macro.sparks)) {
+    const sparkById = next.macro.sparks.find((sp) => sp.id === id);
+    if (!sparkById || sparkById.status !== "available" || sparkById.blockedLeak) {
+      pushPickDiagnostic(`invalid_or_unavailable_id:${id}`);
+      continue;
+    }
+    if (validPickIds.includes(id)) continue;
+    if (!isSparkPrerequisiteMet(sparkById, next.macro.sparks)) {
+      pushPickDiagnostic(`prerequisite_blocked:${id}`);
       continue;
     }
     // P2 Unified Prerequisite Review Gate: reject newly unlocked dependent sparks that only became eligible
     // AFTER this turn's consumption (Sync never saw them in this turn's prompt), keeping nextD0PickIds
     // and unreviewedUnlockedSparkIds strictly consistent.
-    if (candidate.sourceType !== "trace" && !preTurnEligibleSparkIds.has(candidate.id)) {
+    if (sparkById.sourceType !== "trace" && !preTurnEligibleSparkIds.has(sparkById.id)) {
       trimmedPickIds.push(id);
+      pushPickDiagnostic(`unreviewed_unlocked_filtered:${id}`);
       continue;
     }
-    if (candidate.sourceType === "trace") {
+    if (sparkById.sourceType === "trace") {
       if (
-        (candidate.shownCount || 0) >= 2 ||
-        candidate.lastShownFloor === floor ||
+        (sparkById.shownCount || 0) >= 2 ||
+        sparkById.lastShownFloor === floor ||
         traceInLandedCooldown
       ) {
         suppressedTraceOnlyPick = true;
+        pushPickDiagnostic(`trace_cooldown_or_cap_filtered:${id}`);
         continue;
       }
       if (pickedTraceCount >= 1) {
         trimmedPickIds.push(id);
+        pushPickDiagnostic(`trace_cooldown_or_cap_filtered:${id}`);
         continue;
       }
       pickedTraceCount += 1;
     } else {
       if (isStaleBoxPendingReplan) {
         trimmedPickIds.push(id);
+        pushPickDiagnostic(`stale_box_filtered:${id}`);
         continue;
       }
       // Respect user-configurable single-turn plot spark cap (default 1, configurable 1/2/3 + optional 1 trace)
@@ -1331,9 +1344,14 @@ export function applySyncResult(
         (SPARK_URGENCY_WEIGHT[b.urgency] || 2) - (SPARK_URGENCY_WEIGHT[a.urgency] || 2) ||
         (a.shownCount || 0) - (b.shownCount || 0)
     );
-  // V5.3.3+ P1 Branch-B Guard: TS auto-fallback may ONLY pick plot sparks that were already prerequisite-met
-  // BEFORE this turn's consumption (preventing blind auto-injection of a newly unlocked L2/L3 card Sync never reviewed).
-  const autoFallbackPlotSparks = remainingPlotSparks.filter((sp) =>
+  // V5.3.4 Safe-Exit Responsibility Separation:
+  // `isSafeExit` cards are preserved for explicit Sync selection (e.g. player withdrawal/breather)
+  // and user manual control, but MUST NEVER serve as ordinary advancing auto-fallback sparks.
+  const remainingOrdinaryPlotSparks = remainingPlotSparks.filter((sp) => !sp.isSafeExit);
+  const remainingSafeExitSparks = remainingPlotSparks.filter((sp) => Boolean(sp.isSafeExit));
+  // V5.3.3+ P1 Branch-B Guard: TS auto-fallback may ONLY pick ordinary plot sparks that were already prerequisite-met
+  // BEFORE this turn's consumption (preventing blind auto-injection of newly unlocked L2/L3 cards or safe-exit cards).
+  const autoFallbackPlotSparks = remainingOrdinaryPlotSparks.filter((sp) =>
     preTurnEligibleSparkIds.has(sp.id)
   );
   next.micro.unreviewedUnlockedSparkIds = remainingPlotSparks
@@ -1360,6 +1378,18 @@ export function applySyncResult(
         ? "replan_now"
         : "";
 
+  const rawPickFieldMissing =
+    !Array.isArray(sync.d0_pick_ids) &&
+    !(typeof sync.d0_pick_id === "string" && sync.d0_pick_id.trim().length > 0);
+  const expectsPickList =
+    rawMode === "play_picks" || (!rawMode && !sync.wake_brain);
+  if (rawPickList.length === 0 && expectsPickList) {
+    pushPickDiagnostic("raw_empty");
+    if (rawPickFieldMissing) {
+      pushPickDiagnostic("missing_pick_field");
+    }
+  }
+
   if (!stageMode) {
     if (sync.wake_brain === "urgent" || sync.wake_brain === "soft" || sync.wake_brain === true) {
       stageMode = "replan_now";
@@ -1370,28 +1400,35 @@ export function applySyncResult(
     }
   }
 
-  // Only fall back from soft replan_now to play_picks when Sync selected a real non-trace plot spark
-  // and did not signal a scene shift, stale pending replan, or explicit urgent replan.
-  const hasNonTracePick = validPickIds.some((id) => {
+  // Only fall back from soft replan_now to play_picks when Sync selected a real ordinary (non-trace, non-safe-exit)
+  // plot spark and did not signal a scene shift, stale pending replan, or explicit urgent replan.
+  const hasOrdinaryPlotPick = validPickIds.some((id) => {
     const sp = next.macro.sparks.find((s) => s.id === id);
-    return Boolean(sp && sp.sourceType !== "trace");
+    return Boolean(sp && sp.sourceType !== "trace" && !sp.isSafeExit);
   });
   if (
     stageMode === "replan_now" &&
     !isUrgentReplan &&
-    hasNonTracePick &&
+    hasOrdinaryPlotPick &&
     !sync.scene_shifted &&
     !isStaleBoxPendingReplan
   ) {
     stageMode = "play_picks";
   }
 
+  // Record traceable empty-pick diagnostics whenever Sync's pick list resolved to zero valid IDs
+  // (or had explicitly filtered IDs before fallback), preserving ALL mixed causes without discarding them.
+  next.micro.lastEmptyPickDiagnostics =
+    validPickIds.length === 0 && (expectsPickList || pickFilterDiagnostics.length > 0)
+      ? [...pickFilterDiagnostics]
+      : [];
+
   const explicitSyncPickIds = [...validPickIds];
   let holdingForUnreviewedUnlock = false;
 
-  // When play_picks yields zero valid IDs (e.g. only a cooled-down trace or stale ID was chosen),
-  // directly pick 1 eligible plot spark into `pick` mode ONLY when the current box is still fresh
-  // AND the spark was already reviewed by Sync this turn (never blindly auto-grab newly unlocked L2/L3 cards).
+  // NEVER interpret `play_picks + []` as intentional active zero-card continuation.
+  // When play_picks yields zero valid IDs (e.g. raw empty, invalid/prereq-blocked/unreviewed/cooled-down trace/stale IDs),
+  // fall back ONLY to an already-reviewed ordinary (non-safe-exit) plot spark, hold for unreviewed unlocks, or hand off to replan_now.
   if (stageMode === "play_picks" && validPickIds.length === 0) {
     if (level === "peak" && respectClimaxBlank) {
       stageMode = "climax_blank";
@@ -1414,10 +1451,29 @@ export function applySyncResult(
     }
   }
 
+  const pickedPlotSparks = validPickIds
+    .map((id) => next.macro.sparks.find((s) => s.id === id))
+    .filter((s): s is SparkItem => Boolean(s && s.sourceType !== "trace"));
+  const isSafeExitOnlyPick =
+    pickedPlotSparks.length > 0 && pickedPlotSparks.every((s) => Boolean(s.isSafeExit));
+
   if (pressureMode === "auto") {
-    next.micro.lastD0Pressure = stageMode === "play_picks" ? normalizedSyncPressure : "subtle";
-    next.micro.lastD0PressureReason =
-      stageMode === "play_picks" ? normalizedSyncPressureReason : "";
+    if (stageMode === "play_picks" && !holdingForUnreviewedUnlock) {
+      if (isSafeExitOnlyPick) {
+        // V5.3.4: Safe-exit cards explicitly selected by Sync must never receive auto guided/assertive push.
+        next.micro.lastD0Pressure = "subtle";
+        next.micro.lastD0PressureReason =
+          normalizedSyncPressure === "subtle" && normalizedSyncPressureReason
+            ? normalizedSyncPressureReason
+            : "退路卡自动降档轻托";
+      } else {
+        next.micro.lastD0Pressure = normalizedSyncPressure;
+        next.micro.lastD0PressureReason = normalizedSyncPressureReason;
+      }
+    } else {
+      next.micro.lastD0Pressure = "subtle";
+      next.micro.lastD0PressureReason = "";
+    }
   } else {
     next.micro.lastD0Pressure = "subtle";
     next.micro.lastD0PressureReason = "";
@@ -1426,6 +1482,7 @@ export function applySyncResult(
   next.micro.nextDecelerateLens = undefined;
   next.micro.nextNonEventAnchor = "";
   next.micro.nextDecelerateReason = "";
+  next.micro.nextD0Reason = "";
 
   if (stageMode === "replan_now") {
     const safeWakeReason = typeof sync.wake_reason === "string" ? sync.wake_reason.trim() : "";
@@ -1434,14 +1491,19 @@ export function applySyncResult(
       safeWakeReason ||
       "当前卡片盒已无合适切口或局势翻篇，唤醒总编剧换盒"
     ).slice(0, 140);
-    const softHeldByCooldown =
+    const canHoldSoftReplanInsideCooldown =
       !isUrgentReplan &&
       !sync.scene_shifted &&
       !isStaleBoxPendingReplan &&
-      next.micro.turnsSinceBrain < effectiveCooldown &&
-      autoFallbackPlotSparks.length > 0;
+      next.micro.turnsSinceBrain < effectiveCooldown;
+    const softHeldByCooldownWithOrdinary =
+      canHoldSoftReplanInsideCooldown && autoFallbackPlotSparks.length > 0;
+    const softHeldByCooldownWithReserveCards =
+      canHoldSoftReplanInsideCooldown &&
+      autoFallbackPlotSparks.length === 0 &&
+      (remainingSafeExitSparks.length > 0 || next.micro.unreviewedUnlockedSparkIds.length > 0);
 
-    if (softHeldByCooldown) {
+    if (softHeldByCooldownWithOrdinary) {
       if (level === "peak" && respectClimaxBlank) {
         // Climax turn inside cooldown: yield the stage cleanly without dropping an interruptive spark
         next.micro.lastPartnerWakeDecision = "no";
@@ -1452,8 +1514,8 @@ export function applySyncResult(
         next.micro.nextD0PickId = "";
         next.micro.nextD0Action = "keep_blank";
       } else {
-        // Soft replan inside cooldown with ammo remaining: record "soft" (deferred until cooldown elapses
-        // or ammo empties) and stage 1 already-reviewed remaining plot spark so the next turn never goes blank prematurely.
+        // Soft replan inside cooldown with ordinary advancing ammo remaining: record "soft" (deferred until
+        // cooldown elapses or ammo empties) and stage 1 already-reviewed ordinary plot spark.
         next.micro.lastPartnerWakeDecision = "soft";
         next.micro.lastPartnerWakeReason = wakeReasonText;
         next.micro.pendingTopologyChange = false;
@@ -1469,6 +1531,20 @@ export function applySyncResult(
               : "高潮/温存期降档轻托";
         }
       }
+    } else if (softHeldByCooldownWithReserveCards) {
+      // V5.3.4 Decoupled State: Inside cooldown with NO scene shift and NO urgent replan, only safe-exit
+      // or unreviewed-unlocked cards remain. Do NOT force a safe-exit card onto the stage, do NOT falsely
+      // mark `staleOnstageDirection = true` (which would poison valid onstage boundaries/context), and do
+      // NOT pierce cooldown prematurely — hold deferred `soft` replan with clean `keep_blank` until cooldown
+      // elapses or Sync explicitly selects a valid reserve card.
+      next.micro.lastPartnerWakeDecision = "soft";
+      next.micro.lastPartnerWakeReason = wakeReasonText;
+      next.micro.pendingTopologyChange = false;
+      next.micro.topologyChangeReason = "";
+      next.micro.nextD0PickIds = [];
+      next.micro.nextD0PickId = "";
+      next.micro.nextD0Action = "keep_blank";
+      next.micro.nextD0Reason = "盒内仅余退路或待审切口，冷静期内暂留白待换盒";
     } else {
       const prevWakeWasUrgent = state.micro.lastPartnerWakeDecision === "urgent";
       next.micro.lastPartnerWakeDecision = isUrgentReplan || prevWakeWasUrgent ? "urgent" : "soft";
@@ -1529,7 +1605,7 @@ export function applySyncResult(
             : "高潮/温存期降档轻托";
       }
     } else if (!respectClimaxBlank) {
-      // User disabled climax silence yielding AND no plot sparks remain: hand off to Brain replenishment
+      // User disabled climax silence yielding AND no ordinary plot sparks remain: hand off to Brain replenishment
       next.micro.lastPartnerWakeDecision =
         state.micro.lastPartnerWakeDecision === "urgent" ? "urgent" : "soft";
       next.micro.lastPartnerWakeReason =
@@ -1566,6 +1642,7 @@ export function applySyncResult(
     next.micro.nextD0PickIds = [];
     next.micro.nextD0PickId = "";
     next.micro.nextD0Action = "keep_blank";
+    next.micro.nextD0Reason = "新解锁切口待下轮场记核验，本轮暂留白";
   } else {
     if (!isStaleBoxPendingReplan) {
       next.micro.lastPartnerWakeDecision = "no";
@@ -1583,7 +1660,6 @@ export function applySyncResult(
     next.micro.nextD0PickId = next.micro.nextD0PickIds[0] || "";
     next.micro.nextD0Action = "pick";
   }
-  next.micro.nextD0Reason = "";
 
   // Directive-freeze persistence: while new/edited directives have not yet been digested
   // by Brain (appliedDirectivesSig mismatch), Sync still records facts/consumptions/expirations
@@ -1816,6 +1892,7 @@ export function mergeBrainPayload(
     next.micro.nextDecelerateReason = "";
     next.micro.lastD0Pressure = "subtle";
     next.micro.lastD0PressureReason = "";
+    next.micro.lastEmptyPickDiagnostics = [];
     if (payload.pacing_note) next.macro.pacingNote = String(payload.pacing_note).trim().slice(0, 400);
     if (payload.brain_notes) next.macro.latestBrainNotes = String(payload.brain_notes).trim();
     if (payload.arc_wave) {
@@ -1896,6 +1973,7 @@ export function mergeBrainPayload(
   next.micro.lastD0Pressure = "subtle";
   next.micro.lastD0PressureReason = "";
   next.micro.unreviewedUnlockedSparkIds = [];
+  next.micro.lastEmptyPickDiagnostics = [];
 
   const existingConsumed = next.macro.sparks.filter((s) => s.status === "consumed");
   const consumedLower = new Set(
@@ -3517,10 +3595,14 @@ export function evaluateBrainWakeup(
     (state.micro.nextD0Action === "keep_blank" &&
       !isManualKeepBlank &&
       isDirectiveFreezeBlankReason(state.micro.nextD0Reason));
+  const isCooldownReserveHoldBlank = Boolean(
+    state.micro.nextD0Reason?.includes("仅余退路或待审切口")
+  );
   if (
     state.micro.nextD0Action === "keep_blank" &&
     state.micro.lastPartnerWakeDecision === "no" &&
     !isDirectiveFreezeBlank &&
+    !isCooldownReserveHoldBlank &&
     (apiSettings.d0RespectClimaxBlank !== false || isManualKeepBlank)
   ) {
     const latestTension =
@@ -3553,8 +3635,17 @@ export function evaluateBrainWakeup(
   const availableSparks = filterEligibleSparksByPrerequisites(state.macro.sparks).filter(
     (s) => s.sourceType !== "trace"
   );
-  const usableSparks = availableSparks.length;
-  if (usableSparks === 0 && state.micro.turnsSinceBrain >= 1) {
+  // V5.3.4 Decoupled Ammo vs Reserve Check:
+  // - Inside cooldown: ONLY genuinely empty boxes (0 ordinary, 0 safe-exit, 0 unreviewed unlocked)
+  //   pierce cooldown immediately. Remaining safe-exit or unreviewed cards stay held without panic wakeup.
+  // - After cooldown: low-ammo restock counts ONLY ordinary advancing sparks so safe-exit cards NEVER
+  //   masquerade as advancing ammo to block normal post-cooldown Brain replenishment.
+  const usableTotalSparks = availableSparks.length;
+  const usableOrdinarySparks = availableSparks.filter((s) => !s.isSafeExit).length;
+  const unreviewedReserveCount = (state.micro.unreviewedUnlockedSparkIds || []).filter((id) =>
+    state.macro.sparks.some((s) => s.id === id && s.status === "available" && !s.blockedLeak)
+  ).length;
+  if (usableTotalSparks === 0 && unreviewedReserveCount === 0 && state.micro.turnsSinceBrain >= 1) {
     return {
       shouldWake: true,
       kind: "brain_tick",
@@ -3585,7 +3676,7 @@ export function evaluateBrainWakeup(
       reason: `场景/时窗已翻篇且已满冷却期（${state.micro.turnsSinceBrain} 轮），唤醒总编剧同步新场景风向与切口`,
     };
   }
-  if (usableSparks <= 1) {
+  if (usableOrdinarySparks <= 1) {
     return {
       shouldWake: true,
       kind: "brain_tick",

@@ -1937,6 +1937,298 @@ export async function exportPhase2RunArtifact(
   });
 }
 
+// ---------------------------------------------------------------------------
+// V5.3.4 Minimal Real Prose Pilot Experiment (2 Scenarios x 7 Arms = 14 Calls)
+// ---------------------------------------------------------------------------
+
+export type PilotArmId = "A" | "B" | "C" | "D" | "E_q" | "E_s" | "F";
+export type PilotPackId = "pilot_all_14" | "pilot_s1_7" | "pilot_s2_7";
+export type PilotCachePolicy = "reuse_cached_ok" | "force_resample";
+export type PilotExportFormat = "report_md" | "blind_packet_md" | "reveal_key_json" | "raw_json";
+
+export interface PilotRolePreflightSummary {
+  role: "prose" | "brain" | "sync" | "judge";
+  provider: "openai" | "gemini" | "anthropic";
+  effectiveModel: string;
+  endpointRedacted: string;
+  reusedBrain: boolean;
+  reuseBrainGuardBlocked: boolean;
+  reuseBrainGuardError?: string;
+  temperature: number;
+  maxTokens: number;
+  maxTokensLabel: string;
+  timeoutMs: number;
+  useArmor: boolean;
+  allowAuthlessLocal: boolean;
+  hasApiKey: boolean;
+  inputUsdPer1M: number | null;
+  outputUsdPer1M: number | null;
+  pricingConfigured: boolean;
+  ready: boolean;
+  readyError?: string;
+  expectedModel?: string;
+  expectedModelMatches: boolean;
+  expectedModelError?: string;
+}
+
+export interface PilotRunIndexEntry {
+  runId: string;
+  pack: PilotPackId;
+  packLabel: string;
+  createdAt: string;
+  updatedAt: string;
+  status: "running" | "completed" | "stopped" | "failed_preflight" | "partial";
+  effectiveModel: string;
+  reusedBrain: boolean;
+  okUnits: number;
+  failedUnits: number;
+  incompleteUnits: number;
+  modelMismatchUnits: number;
+  totalUnits: number;
+  actualHttpDispatches: number;
+  cacheHits: number;
+}
+
+export interface PilotArmDiffRecord {
+  fromArm: PilotArmId;
+  toArm: PilotArmId;
+  summary: string;
+  removedElements: string[];
+  addedElements: string[];
+  unchangedElements: string[];
+}
+
+export interface PilotCharacterUnderstandingProvenance {
+  itemId: string;
+  dimension: string;
+  claimSummary: string;
+  supportingEvidence: string;
+  semanticDeltaOverRecentTurns: string;
+  preTurnTimeLagCheck: string;
+}
+
+export interface PilotScenarioCatalogItem {
+  scenarioId: "PILOT_S1_DAILY" | "PILOT_S2_PIVOT";
+  shortCode: "S1" | "S2";
+  title: string;
+  researchGoal: string;
+  baseFloor: number;
+  neutralSceneTitle: string;
+  neutralGenre: string;
+  presentCharacters: string[];
+  latestPlayerInput: { floor: number; label: string; text: string };
+  frozenV533ArmBSha256: string;
+  frozenV533ArmBOriginNote: string;
+  armDiffs: PilotArmDiffRecord[];
+  characterUnderstandingProvenance: PilotCharacterUnderstandingProvenance[];
+  armPreviews: Array<{
+    arm: PilotArmId;
+    armLabel: string;
+    cellId: string;
+    guidanceChars: number;
+    guidanceBlock: string;
+    sharedPromptHash: string;
+    fullPromptHash: string;
+  }>;
+}
+
+export interface PilotCatalogResponse {
+  schema: "nde.v534.prose_pilot.catalog.v1";
+  datasetFingerprint: string;
+  totalCallsFullPack: number;
+  arms: Array<{ arm: PilotArmId; label: string }>;
+  packs: Array<{
+    pack: PilotPackId;
+    label: string;
+    unitCount: number;
+  }>;
+  prosePreflight: PilotRolePreflightSummary;
+  roleFingerprint: RoleModelFingerprint;
+  cachedOkByScenario: Record<"PILOT_S1_DAILY" | "PILOT_S2_PIVOT", number>;
+  cachedOkTotal: number;
+  scenarios: PilotScenarioCatalogItem[];
+  recentRuns: PilotRunIndexEntry[];
+}
+
+export type PilotCatalog = PilotCatalogResponse;
+
+export interface PilotPreflightPreview {
+  pack: PilotPackId;
+  packLabel: string;
+  cachePolicy: PilotCachePolicy;
+  totalUnits: number;
+  cachedUnits: number;
+  plannedLiveHttpCalls: number;
+  brainCalls: 0;
+  syncCalls: 0;
+  judgeCalls: 0;
+  preflight: PilotRolePreflightSummary;
+  roleFingerprint: RoleModelFingerprint;
+}
+
+export interface PilotCellResult {
+  cellId: string;
+  scenarioId: "PILOT_S1_DAILY" | "PILOT_S2_PIVOT";
+  shortCode: "S1" | "S2";
+  scenarioTitle: string;
+  neutralSceneTitle: string;
+  arm: PilotArmId;
+  armLabel: string;
+  status: "ok" | "incomplete" | "model_mismatch" | "failed" | "skipped_budget" | "aborted";
+  fromCache: boolean;
+  cacheKey: string;
+  actualNetworkDispatches: number;
+  blockedAutoRetry: boolean;
+  blockedRedirect: boolean;
+  blockedPreFlight: boolean;
+  httpStatus: number | null;
+  requestedModel: string;
+  actualModel: string;
+  actualModelKnown: boolean;
+  modelConsistency: "matched" | "mismatch" | "unknown";
+  modelConsistencyNote?: string;
+  finishReason: string;
+  truncated: boolean;
+  durationMs: number;
+  promptTokens: number;
+  completionTokens: number;
+  estCostUsd: number | null;
+  proseText: string;
+  proseChars: number;
+  thinkingText: string;
+  error?: string;
+  errorKind?: string;
+  guidanceChars: number;
+  sharedPromptHash: string;
+  fullPromptHash: string;
+  systemPrompt: string;
+  userPrompt: string;
+  guidanceBlock: string;
+  createdAt: string;
+}
+
+export interface PilotRunRecord {
+  runId: string;
+  schema: "nde.v534.prose_pilot.v1";
+  pack: PilotPackId;
+  packLabel: string;
+  createdAt: string;
+  updatedAt: string;
+  completedAt?: string;
+  status: "running" | "completed" | "stopped" | "failed_preflight" | "partial";
+  stopReason?: string;
+  cachePolicy: PilotCachePolicy;
+  maxCalls: number;
+  maxBudgetUsd: number;
+  expectedModel?: string;
+  confirmReuseBrain: boolean;
+  datasetFingerprint: string;
+  modelFingerprintHash: string;
+  rolePreflight: PilotRolePreflightSummary;
+  roleFingerprint: RoleModelFingerprint;
+  blindSeed: string;
+  cells: PilotCellResult[];
+  metrics: {
+    totalUnits: number;
+    completedUnits: number;
+    okUnits: number;
+    incompleteUnits: number;
+    modelMismatchUnits: number;
+    failedUnits: number;
+    skippedBudgetUnits: number;
+    abortedUnits: number;
+    cacheHits: number;
+    actualHttpDispatches: number;
+    proseHttpDispatches: number;
+    brainHttpDispatches: 0;
+    syncHttpDispatches: 0;
+    judgeHttpDispatches: 0;
+    totalPromptTokens: number;
+    totalCompletionTokens: number;
+    knownCostUsd: number;
+    unknownCostDispatches: number;
+    estCostUsd: number | null;
+    costKnown: boolean;
+    totalDurationMs: number;
+  };
+}
+
+export async function fetchPilotCatalog(
+  accessToken?: string
+): Promise<{ ok: boolean; catalog: PilotCatalogResponse; activeRunId: string | null }> {
+  return fetchJson("/api/eval/pilot/catalog", {
+    method: "GET",
+    accessToken,
+  });
+}
+
+export async function previewPilotPlan(
+  payload: {
+    pack?: PilotPackId;
+    cachePolicy?: PilotCachePolicy;
+    expectedModel?: string;
+    confirmReuseBrain?: boolean;
+  },
+  accessToken?: string
+): Promise<{ ok: boolean; preview: PilotPreflightPreview }> {
+  return fetchJson("/api/eval/pilot/preflight", {
+    method: "POST",
+    body: JSON.stringify(payload),
+    accessToken,
+  });
+}
+
+export async function startPilotRun(
+  payload: {
+    pack: PilotPackId;
+    cachePolicy: PilotCachePolicy;
+    expectedModel?: string;
+    confirmReuseBrain?: boolean;
+    blindSeed?: string;
+    maxCalls?: number;
+    maxBudgetUsd?: number;
+  },
+  accessToken?: string
+): Promise<{ ok: boolean; run: PilotRunRecord }> {
+  return fetchJson("/api/eval/pilot/run", {
+    method: "POST",
+    body: JSON.stringify(payload),
+    accessToken,
+  });
+}
+
+export async function stopPilotRun(
+  accessToken?: string
+): Promise<{ ok: boolean; stopped: boolean; runId?: string }> {
+  return fetchJson("/api/eval/pilot/stop", {
+    method: "POST",
+    body: JSON.stringify({}),
+    accessToken,
+  });
+}
+
+export async function fetchPilotRunDetail(
+  runId: string,
+  accessToken?: string
+): Promise<{ ok: boolean; run: PilotRunRecord; active: boolean }> {
+  return fetchJson(`/api/eval/pilot/runs/${encodeURIComponent(runId)}`, {
+    method: "GET",
+    accessToken,
+  });
+}
+
+export async function exportPilotArtifact(
+  runId: string,
+  format: PilotExportFormat,
+  accessToken?: string
+): Promise<{ ok: boolean; filename: string; mimeType: string; content: string }> {
+  return fetchJson(`/api/eval/pilot/runs/${encodeURIComponent(runId)}/export`, {
+    method: "POST",
+    body: JSON.stringify({ format }),
+    accessToken,
+  });
+}
+
 
 
 

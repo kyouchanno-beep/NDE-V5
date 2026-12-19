@@ -431,10 +431,10 @@ test("R03 Audit Counterexample (real parseBrainProseOutput -> mergeBrainPayload 
     assert.equal(track.turn1AfterKeyAConsumed.l2PrerequisiteMet, false);
   }
 
-  // `前置：L1`: Turn 2 expiry drops SP_20_2, unlocks SP_20_3, suppresses wakeup via climax_blank, and Turn 3 falsely delivers L2!
+  // `前置：L1`: Turn 2 expiry drops SP_20_2, unlocks SP_20_3, holds in unreviewed_hold_blank (no wakeup), and Turn 3 falsely delivers L2!
   assert.equal(dkShort.turn2AfterPasswordBExpired.l2PrerequisiteMet, true);
   assert.deepEqual(dkShort.turn2AfterPasswordBExpired.unreviewedUnlockedSparkIds, ["SP_20_3"]);
-  assert.equal(dkShort.turn2AfterPasswordBExpired.stageMode, "climax_blank");
+  assert.equal(dkShort.turn2AfterPasswordBExpired.stageMode, "unreviewed_hold_blank");
   assert.equal(dkShort.turn2AfterPasswordBExpired.wakeupDefaultCd5.shouldWake, false);
   assert.equal(dkShort.turn2AfterPasswordBExpired.wakeupCd2.shouldWake, false);
   for (const branch of [

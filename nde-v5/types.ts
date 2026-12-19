@@ -656,6 +656,8 @@ export interface MicroLedger {
   convergePierceReason?: string;
   /** V5.3.3+ P1-3: Spark IDs newly unlocked by this turn's consumption that Sync has not yet reviewed (excluded from TS auto-fallback until next Sync). */
   unreviewedUnlockedSparkIds?: string[];
+  /** V5.3.4: Traceable empty-pick diagnostics preserving all filtering/omission causes when Sync's play_picks resolves to zero valid cards. */
+  lastEmptyPickDiagnostics?: string[];
 }
 
 export interface FloorCheckpoint {
