@@ -5,6 +5,7 @@ import {
   inspectFileEncoding,
   indexGalText,
   buildReadingUnits,
+  inferUnitPrefix,
   mergeReadingProgress,
   verifyUnitsCoverage,
 } from './gal-core.mjs';
@@ -76,7 +77,7 @@ function cmdIndex(args) {
   }
   const fileArg = positional[0];
   const workId = positional[1] || path.basename(fileArg || '', path.extname(fileArg || ''));
-  const unitPrefix = positional[2] || workId;
+  const explicitUnitPrefix = positional[2] || null;
   if (!fileArg) {
     console.error(
       'Usage: node gal-tool.mjs index <relative-file-path> <workId> [unitPrefix] [--min-chars N] [--target-chars N] [--max-chars N]'
@@ -94,6 +95,17 @@ function cmdIndex(args) {
   const targetChars = parseNumericFlag(args, '--target-chars', 8500);
   const maxChars = parseNumericFlag(args, '--max-chars', 12000);
 
+  const indexOut = path.join(INDEX_DIR, `${workId}_index.json`);
+  const progressOut = path.join(PROGRESS_DIR, `${workId}_progress.json`);
+
+  // Default: load existing progress BEFORE building units so stable unitPrefix & reading state are preserved!
+  let prevProgress = null;
+  if (fs.existsSync(progressOut)) {
+    prevProgress = JSON.parse(fs.readFileSync(progressOut, 'utf8'));
+  }
+
+  const unitPrefix = explicitUnitPrefix || inferUnitPrefix(prevProgress, workId);
+
   const idx = indexGalText(text, { workId, filePath: fileArg });
   const freshUnits = buildReadingUnits(idx, lines, {
     minChars,
@@ -102,15 +114,6 @@ function cmdIndex(args) {
     overlapLines: 8,
     unitPrefix,
   });
-
-  const indexOut = path.join(INDEX_DIR, `${workId}_index.json`);
-  const progressOut = path.join(PROGRESS_DIR, `${workId}_progress.json`);
-
-  // Default: protect existing reading progress if progressOut already exists!
-  let prevProgress = null;
-  if (fs.existsSync(progressOut)) {
-    prevProgress = JSON.parse(fs.readFileSync(progressOut, 'utf8'));
-  }
 
   const existingFiles = prevProgress
     ? collectExistingRecordFiles(prevProgress.units, prevProgress.preservedUnmatchedRecords)
@@ -152,12 +155,13 @@ function cmdIndex(args) {
   const progressPayload = {
     schemaVersion: '1.1',
     workId,
+    unitPrefix,
     filePath: fileArg,
     fileSha256: enc.fileSha256,
     firstHeaderLine,
     updatedAt: new Date().toISOString(),
     policy: {
-      note: '严禁将程序扫描(program_scanned)等同于模型实质精读(close_read)。重复建索引默认保护既有进度：仅在来源文件、原文行号范围、内容指纹与精读记录文件均可靠对应时才继承 close_read；否则保留旧记录至 preservedUnmatchedRecords 并显式标记 needs_reverify。',
+      note: '严禁将程序扫描(program_scanned)等同于模型实质精读(close_read)。重复建索引默认保护既有进度与稳定单元前缀：仅在来源文件、原文行号范围、内容指纹与精读记录文件均可靠对应时才继承 close_read；否则保留旧记录至 preservedUnmatchedRecords 并显式标记 needs_reverify。',
     },
     coverage: verify.summary,
     ccSubsetCoverage: computeCcSubset(merged.units),
@@ -172,6 +176,7 @@ function cmdIndex(args) {
     JSON.stringify(
       {
         workId,
+        unitPrefix,
         indexOut: path.relative(ROOT, indexOut),
         progressOut: path.relative(ROOT, progressOut),
         sections: cleanSections.length,

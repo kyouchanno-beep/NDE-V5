@@ -9,6 +9,7 @@ import {
   detectFormat,
   indexGalText,
   buildReadingUnits,
+  inferUnitPrefix,
   mergeReadingProgress,
   verifyUnitsCoverage,
 } from './gal-core.mjs';
@@ -341,25 +342,48 @@ test('gal-tool.mjs CLI protects close_read across repeated index runs in isolate
     prog.units[0].openQuestions = ['CLI test question'];
     fs.writeFileSync(progPath, JSON.stringify(prog, null, 2), 'utf8');
 
-    // Re-run index -> MUST inherit close_read, NOT reset to 0!
-    const out2 = JSON.parse(
-      execFileSync(process.execPath, [toolPath, 'index', srcRel, 'TMPW', 'TW'], {
+    // Re-run index WITHOUT passing unitPrefix -> MUST inherit 'TW' and keep TW-0001 stable for slice!
+    const outOmitPrefix = JSON.parse(
+      execFileSync(process.execPath, [toolPath, 'index', srcRel, 'TMPW'], {
         env,
         encoding: 'utf8',
       })
     );
-    assert.equal(out2.verificationOk, true);
-    assert.equal(out2.progressMerge.inheritedUnits, 1);
-    assert.equal(out2.coverage.closeReadUnits, 1);
+    assert.equal(outOmitPrefix.verificationOk, true);
+    assert.equal(outOmitPrefix.unitPrefix, 'TW');
+    assert.equal(outOmitPrefix.progressMerge.inheritedUnits, 1);
+    assert.equal(outOmitPrefix.coverage.closeReadUnits, 1);
+    assert.deepEqual(outOmitPrefix.progressMerge.inheritedUnitIds, ['TW-0001']);
+
+    // Verify slice with legacy unit ID TW-0001 still succeeds!
+    const sliceOut = execFileSync(process.execPath, [toolPath, 'slice', 'TMPW', 'TW-0001'], {
+      env,
+      encoding: 'utf8',
+    });
+    assert.ok(sliceOut.includes('=== UNIT TW-0001'));
+
+    // Also test legacy ledger lacking top-level unitPrefix field infers from units[0].unitId
+    const progNoTopPrefix = JSON.parse(fs.readFileSync(progPath, 'utf8'));
+    delete progNoTopPrefix.unitPrefix;
+    fs.writeFileSync(progPath, JSON.stringify(progNoTopPrefix, null, 2), 'utf8');
+    const outLegacy = JSON.parse(
+      execFileSync(process.execPath, [toolPath, 'index', srcRel, 'TMPW'], {
+        env,
+        encoding: 'utf8',
+      })
+    );
+    assert.equal(outLegacy.unitPrefix, 'TW');
+    assert.deepEqual(outLegacy.progressMerge.inheritedUnitIds, ['TW-0001']);
 
     // Delete reading record file & re-index -> MUST preserve record and flag needs_reverify!
     fs.unlinkSync(path.join(tmpDir, 'u1_record.md'));
     const out3 = JSON.parse(
-      execFileSync(process.execPath, [toolPath, 'index', srcRel, 'TMPW', 'TW'], {
+      execFileSync(process.execPath, [toolPath, 'index', srcRel, 'TMPW'], {
         env,
         encoding: 'utf8',
       })
     );
+    assert.equal(out3.unitPrefix, 'TW');
     assert.equal(out3.coverage.closeReadUnits, 0);
     assert.equal(out3.coverage.needsReverifyUnits, 1);
     assert.equal(out3.progressMerge.reverifyItems[0].reason, 'RECORD_FILE_MISSING');
@@ -367,5 +391,13 @@ test('gal-tool.mjs CLI protects close_read across repeated index runs in isolate
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('inferUnitPrefix prefers explicit ledger unitPrefix, falls back to units[0].unitId, then fallbackPrefix', () => {
+  assert.equal(inferUnitPrefix({ unitPrefix: 'WA2', units: [{ unitId: 'OLD-0001' }] }, 'WA2_CC'), 'WA2');
+  assert.equal(inferUnitPrefix({ units: [{ unitId: 'WA2-0001' }] }, 'WA2_CC'), 'WA2');
+  assert.equal(inferUnitPrefix({ units: [{ unitId: 'MY_WORK-0042' }] }, 'FALLBACK'), 'MY_WORK');
+  assert.equal(inferUnitPrefix(null, 'WA2_CC'), 'WA2_CC');
+});
+
 
 

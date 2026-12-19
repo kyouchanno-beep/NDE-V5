@@ -929,6 +929,25 @@ function normalizeRelPath(p) {
 }
 
 /**
+ * Infer stable unit ID prefix from an existing progress ledger so re-indexing
+ * without specifying an explicit unitPrefix never renames existing unit IDs.
+ */
+export function inferUnitPrefix(prevProgress, fallbackPrefix) {
+  if (prevProgress && typeof prevProgress.unitPrefix === 'string' && prevProgress.unitPrefix.trim()) {
+    return prevProgress.unitPrefix.trim();
+  }
+  if (prevProgress && Array.isArray(prevProgress.units)) {
+    for (const u of prevProgress.units) {
+      if (typeof u?.unitId === 'string') {
+        const m = u.unitId.match(/^(.+)-\d+$/);
+        if (m && m[1]) return m[1];
+      }
+    }
+  }
+  return fallbackPrefix;
+}
+
+/**
  * Protect existing reading progress when re-indexing the same workId.
  * Auto-inherits close_read ONLY when source file, line range, content fingerprint,
  * and (when checked) readingRecordPath file existence all match reliably.
