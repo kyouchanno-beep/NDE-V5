@@ -15,6 +15,7 @@ import {
   type BrainWakeupDecision,
 } from "../nde-v5/state.ts";
 import type {
+  BrainSparkParseDiagnostics,
   HarvestedContext,
   NdeV5State,
   SyncCheckResult,
@@ -1838,13 +1839,31 @@ export interface Phase2Exp2CaseResult {
   thinking: string;
   error?: string;
   errorKind?: string;
-  /** Objective parse & isolated merge validation via real production functions */
+  /** Objective parse & isolated Brain Tick (isInit=false) merge validation via real production functions */
   objectiveChecks: {
     parseOk: boolean;
     mergeAccepted: boolean;
     mergeReason?: string;
+    /** Backward-compatible alias for newly merged plot sparks (`mergedNewSparkCount`). Legacy JSON files may hold total non-trace count. */
     sparkCount: number;
+    /** Backward-compatible alias for current available safe-exit sparks (`safeExitSparkCount`). */
     safeExitCount: number;
+    /** Raw numbered/bulleted plot-spark candidates detected in ===【当期台前风向与引子】===. */
+    rawCandidateCount?: number;
+    /** New plot sparks successfully parsed by `parseBrainProseOutput`. */
+    parsedNewSparkCount?: number;
+    /** Newly minted plot sparks after `mergeBrainPayload(..., isInit=false)` (excludes historical retained sparks). */
+    mergedNewSparkCount?: number;
+    /** Historical sparks retained across merge (e.g. consumed/expired tombstones from prior boxes). */
+    historicalRetainedCount?: number;
+    /** Plot sparks currently in `status === "available"` after merge. */
+    currentAvailablePlotSparkCount?: number;
+    /** Ambient trace sparks (`sourceType === "trace" && status === "available"`) after merge. */
+    traceSparkCount?: number;
+    /** Safe-exit plot sparks (`status === "available" && isSafeExit`) after merge. */
+    safeExitSparkCount?: number;
+    /** Structural parse-integrity diagnostics (dropped candidates / invalid prereq expressions). */
+    parseDiagnostics?: BrainSparkParseDiagnostics;
     focusTags: string[];
     defaultD0StageMode?: string;
     defaultD0SelectedIds: string[];
@@ -1853,6 +1872,120 @@ export interface Phase2Exp2CaseResult {
   };
   systemPrompt: string;
   userPrompt: string;
+}
+
+/**
+ * Evaluates a Brain Tick output using real production `parseBrainProseOutput`,
+ * `mergeBrainPayload(..., isInit=false)`, and `compileAdvisoryCompass` with separated
+ * spark accounting and partial-loss diagnostics.
+ */
+export function evaluateExp2BrainTickOutput(params: {
+  stateBeforeTick: NdeV5State;
+  floor: number;
+  effectiveOptions: Batch0EffectiveRuntimeOptions;
+  rawText: string;
+  cleanText?: string;
+  thinking?: string;
+}): {
+  parsed: ReturnType<typeof parseBrainProseOutput>;
+  merged: ReturnType<typeof mergeBrainPayload> | null;
+  objectiveChecks: Phase2Exp2CaseResult["objectiveChecks"];
+  error?: string;
+} {
+  const emptyObjective: Phase2Exp2CaseResult["objectiveChecks"] = {
+    parseOk: false,
+    mergeAccepted: false,
+    sparkCount: 0,
+    safeExitCount: 0,
+    rawCandidateCount: 0,
+    parsedNewSparkCount: 0,
+    mergedNewSparkCount: 0,
+    historicalRetainedCount: 0,
+    currentAvailablePlotSparkCount: 0,
+    traceSparkCount: 0,
+    safeExitSparkCount: 0,
+    focusTags: [],
+    defaultD0SelectedIds: [],
+    defaultD0Chars: 0,
+    defaultD0Preview: "",
+  };
+  const parsed = parseBrainProseOutput(
+    params.cleanText || params.rawText,
+    params.thinking || ""
+  );
+  if (!parsed) {
+    return {
+      parsed: null,
+      merged: null,
+      objectiveChecks: emptyObjective,
+      error: "parseBrainProseOutput 解析失败（未提取到有效【切口卡】结构）。",
+    };
+  }
+  const preSparkIds = new Set(
+    (params.stateBeforeTick.macro.sparks || []).map((s) => s.id).filter(Boolean)
+  );
+  const merged = mergeBrainPayload(
+    clonePlain(params.stateBeforeTick),
+    parsed,
+    params.floor,
+    false,
+    computeDirectivesSig(params.stateBeforeTick.directives)
+  );
+  const allMergedSparks = merged.state.macro.sparks || [];
+  const nonTraceSparks = allMergedSparks.filter((s) => s.sourceType !== "trace");
+  const newlyMergedPlotSparks = nonTraceSparks.filter((s) => !preSparkIds.has(s.id));
+  const historicalRetainedSparks = nonTraceSparks.filter((s) => preSparkIds.has(s.id));
+  const currentAvailablePlotSparks = nonTraceSparks.filter((s) => s.status === "available");
+  const traceSparks = allMergedSparks.filter(
+    (s) => s.sourceType === "trace" && s.status === "available"
+  );
+  const safeExitSparks = currentAvailablePlotSparks.filter((s) => Boolean(s.isSafeExit));
+  const focusTags = Array.from(
+    new Set(newlyMergedPlotSparks.map((s) => s.focusTag || "").filter(Boolean))
+  );
+  const compiled = compileAdvisoryCompass(merged.state, {
+    d0PressureMode: params.effectiveOptions.d0PressureMode,
+    d0RespectClimaxBlank: params.effectiveOptions.d0RespectClimaxBlank,
+    d0MaxPlotSparks: params.effectiveOptions.d0MaxPlotSparks,
+    hasExplicitDirectorNote: false,
+    latestUserInput: "",
+  });
+  const diag = parsed.parse_diagnostics;
+  const parsedNewSparkCount = diag
+    ? diag.parsedPlotSparkCount
+    : Array.isArray(parsed.sparks)
+      ? parsed.sparks.length
+      : 0;
+  const rawCandidateCount = diag ? diag.rawCandidateCount : parsedNewSparkCount;
+
+  const objectiveChecks: Phase2Exp2CaseResult["objectiveChecks"] = {
+    parseOk: true,
+    mergeAccepted: merged.accepted,
+    ...(merged.reason ? { mergeReason: merged.reason } : {}),
+    sparkCount: newlyMergedPlotSparks.length,
+    safeExitCount: safeExitSparks.length,
+    rawCandidateCount,
+    parsedNewSparkCount,
+    mergedNewSparkCount: newlyMergedPlotSparks.length,
+    historicalRetainedCount: historicalRetainedSparks.length,
+    currentAvailablePlotSparkCount: currentAvailablePlotSparks.length,
+    traceSparkCount: traceSparks.length,
+    safeExitSparkCount: safeExitSparks.length,
+    ...(diag ? { parseDiagnostics: diag } : {}),
+    focusTags,
+    defaultD0StageMode: compiled.stageMode,
+    defaultD0SelectedIds: [...compiled.selectedSparkIds],
+    defaultD0Chars: compiled.d0Text.length,
+    defaultD0Preview: compiled.d0Text,
+  };
+  return {
+    parsed,
+    merged,
+    objectiveChecks,
+    ...(merged.accepted
+      ? {}
+      : { error: `mergeBrainPayload 未接受：${merged.reason || "unknown"}` }),
+  };
 }
 
 export interface Phase2Exp2RunRecord {
@@ -2096,13 +2229,20 @@ export async function runPhase2Exp2BrainCompare(
   let knownSpentUsd = 0;
 
   for (const spec of selectedSpecs) {
-    const emptyObjective = {
+    const emptyObjective: Phase2Exp2CaseResult["objectiveChecks"] = {
       parseOk: false,
       mergeAccepted: false,
       sparkCount: 0,
       safeExitCount: 0,
-      focusTags: [] as string[],
-      defaultD0SelectedIds: [] as string[],
+      rawCandidateCount: 0,
+      parsedNewSparkCount: 0,
+      mergedNewSparkCount: 0,
+      historicalRetainedCount: 0,
+      currentAvailablePlotSparkCount: 0,
+      traceSparkCount: 0,
+      safeExitSparkCount: 0,
+      focusTags: [],
+      defaultD0SelectedIds: [],
       defaultD0Chars: 0,
       defaultD0Preview: "",
     };
@@ -2229,46 +2369,20 @@ export async function runPhase2Exp2BrainCompare(
         dispatch.modelConsistencyNote ||
         `Brain 上游实际模型「${dispatch.actualModel}」与请求模型「${dispatch.requestedModel}」不一致。`;
     } else if (dispatch.ok) {
-      const parsed = parseBrainProseOutput(dispatch.cleanText || dispatch.rawText, dispatch.thinking || "");
-      if (parsed) {
-        const merged = mergeBrainPayload(
-          clonePlain(spec.stateBeforeTick),
-          parsed,
-          spec.floor,
-          true,
-          computeDirectivesSig(spec.stateBeforeTick.directives)
-        );
-        const mergedSparks = merged.state.macro.sparks.filter((s) => s.sourceType !== "trace");
-        const safeExitCount = mergedSparks.filter((s) => Boolean(s.isSafeExit)).length;
-        const focusTags = Array.from(
-          new Set(mergedSparks.map((s) => s.focusTag || "").filter(Boolean))
-        );
-        const compiled = compileAdvisoryCompass(merged.state, {
-          d0PressureMode: spec.effectiveOptions.d0PressureMode,
-          d0RespectClimaxBlank: spec.effectiveOptions.d0RespectClimaxBlank,
-          d0MaxPlotSparks: spec.effectiveOptions.d0MaxPlotSparks,
-          hasExplicitDirectorNote: false,
-          latestUserInput: "",
-        });
-        objectiveChecks = {
-          parseOk: true,
-          mergeAccepted: merged.accepted,
-          ...(merged.reason ? { mergeReason: merged.reason } : {}),
-          sparkCount: mergedSparks.length,
-          safeExitCount,
-          focusTags,
-          defaultD0StageMode: compiled.stageMode,
-          defaultD0SelectedIds: [...compiled.selectedSparkIds],
-          defaultD0Chars: compiled.d0Text.length,
-          defaultD0Preview: compiled.d0Text,
-        };
-        status = merged.accepted ? "ok" : "failed";
-        if (!merged.accepted) {
-          errText = `mergeBrainPayload 未接受：${merged.reason || "unknown"}`;
-        }
+      const evalRes = evaluateExp2BrainTickOutput({
+        stateBeforeTick: spec.stateBeforeTick,
+        floor: spec.floor,
+        effectiveOptions: spec.effectiveOptions,
+        rawText: dispatch.rawText,
+        cleanText: dispatch.cleanText,
+        thinking: dispatch.thinking,
+      });
+      objectiveChecks = evalRes.objectiveChecks;
+      if (evalRes.parsed && evalRes.merged?.accepted) {
+        status = "ok";
       } else {
         status = "failed";
-        errText = "parseBrainProseOutput 解析失败（未提取到有效【切口卡】结构）。";
+        errText = evalRes.error || errText;
       }
     }
 
@@ -2805,9 +2919,27 @@ export function renderPhase2Exp2Markdown(
     lines.push(`- 唤醒类型：\`${c.wakeKind}\`（${c.wakeReason}）| 漏斗态：\`${c.funnelBeforeTick}\` | Prompt Hash：\`${c.promptHash}\``);
     lines.push(`- 纵深信号标志：\`大披萨纵深模式=${c.hasBigPizzaDepth}\` | \`已落地 L0=${c.hasLandedL0}\` | \`切忌倒带重演 L0=${c.hasAntiRewindFocusHint}\``);
     lines.push(`- 模型回执：status=\`${c.status}\` | actual=\`${c.actualModel}\` (${c.modelConsistency}) | finish=\`${c.finishReason}\` | tokens=${c.promptTokens}+${c.completionTokens} | ${c.durationMs}ms`);
+    const oc = c.objectiveChecks;
+    const hasSplitCounts = typeof oc.mergedNewSparkCount === "number";
+    const sparkSummary = hasSplitCounts
+      ? `候选=${oc.rawCandidateCount ?? "-"} | 解析新卡=${oc.parsedNewSparkCount ?? "-"} | 合并新卡=${oc.mergedNewSparkCount} | 历史保留=${oc.historicalRetainedCount ?? 0} | 当前可用普通卡=${oc.currentAvailablePlotSparkCount ?? oc.mergedNewSparkCount} | 微痕=${oc.traceSparkCount ?? 0} | 退路=${oc.safeExitSparkCount ?? oc.safeExitCount}`
+      : `sparks=${oc.sparkCount} (safe_exit=${oc.safeExitCount}, 旧格式总计口径)`;
     lines.push(
-      `- **客观解析/合并校验**：\`parseOk=${c.objectiveChecks.parseOk}\` | \`mergeAccepted=${c.objectiveChecks.mergeAccepted}\`${c.objectiveChecks.mergeReason ? ` (${c.objectiveChecks.mergeReason})` : ""} | \`sparks=${c.objectiveChecks.sparkCount}\` (safe_exit=${c.objectiveChecks.safeExitCount}) | \`focusTags=${JSON.stringify(c.objectiveChecks.focusTags)}\` | 默认 @D0=\`${c.objectiveChecks.defaultD0StageMode || "-"}\` (${c.objectiveChecks.defaultD0Chars}字, picks=${JSON.stringify(c.objectiveChecks.defaultD0SelectedIds)})`
+      `- **客观解析/合并校验**：\`parseOk=${oc.parseOk}\` | \`mergeAccepted=${oc.mergeAccepted}\`${oc.mergeReason ? ` (${oc.mergeReason})` : ""} | ${sparkSummary} | \`focusTags=${JSON.stringify(oc.focusTags)}\` | 默认 @D0=\`${oc.defaultD0StageMode || "-"}\` (${oc.defaultD0Chars}字, picks=${JSON.stringify(oc.defaultD0SelectedIds)})`
     );
+    if (oc.parseDiagnostics?.hasPartialLoss) {
+      lines.push(
+        `- **⚠️ 解析完整性告警**：候选=${oc.parseDiagnostics.rawCandidateCount} -> 成功=${oc.parseDiagnostics.parsedPlotSparkCount}，丢弃=${oc.parseDiagnostics.droppedCandidates.length}，异常前置=${oc.parseDiagnostics.invalidPrereqs.length}`
+      );
+      for (const drop of oc.parseDiagnostics.droppedCandidates) {
+        lines.push(
+          `  - 丢弃候选 #${drop.candidateIndex}（${drop.marker}，reason=\`${drop.reason}\`）：\`${drop.rawPreview}\``
+        );
+      }
+      for (const w of oc.parseDiagnostics.warnings) {
+        lines.push(`  - 告警：${w}`);
+      }
+    }
     if (c.error) {
       lines.push(`- 错误信息：${c.error}`);
     }

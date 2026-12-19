@@ -1820,6 +1820,32 @@ export interface Phase2Exp2RunRecord {
       mergeReason?: string;
       sparkCount: number;
       safeExitCount: number;
+      rawCandidateCount?: number;
+      parsedNewSparkCount?: number;
+      mergedNewSparkCount?: number;
+      historicalRetainedCount?: number;
+      currentAvailablePlotSparkCount?: number;
+      traceSparkCount?: number;
+      safeExitSparkCount?: number;
+      parseDiagnostics?: {
+        rawCandidateCount: number;
+        parsedPlotSparkCount: number;
+        explicitEmptyBox: boolean;
+        droppedCandidates: Array<{
+          candidateIndex: number;
+          marker: string;
+          reason: string;
+          rawPreview: string;
+        }>;
+        invalidPrereqs: Array<{
+          candidateIndex: number;
+          marker: string;
+          rawPrereq: string;
+          cardKept: boolean;
+        }>;
+        hasPartialLoss: boolean;
+        warnings: string[];
+      };
       focusTags: string[];
       defaultD0StageMode?: string;
       defaultD0SelectedIds: string[];

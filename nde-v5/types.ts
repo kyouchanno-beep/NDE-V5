@@ -1196,6 +1196,50 @@ export interface BrainUpdatePayload {
     onstage_present?: boolean;
     reason?: string;
   }>;
+  /** Structural parse-integrity diagnostics for onstage plot spark candidates (visible in audit/eval; never triggers auto-retry). */
+  parse_diagnostics?: BrainSparkParseDiagnostics;
+}
+
+export type BrainDroppedSparkReason =
+  | "empty_body_after_metadata"
+  | "unparseable_prereq_expression";
+
+export interface BrainDroppedSparkCandidate {
+  /** 1-based ordinal among valid plot-spark candidates inside ===【当期台前风向与引子】===. */
+  candidateIndex: number;
+  /** Original bullet/number marker from the onstage section (e.g. "3.", "-"). */
+  marker: string;
+  reason: BrainDroppedSparkReason;
+  /** Truncated raw line preview for audit diagnosis. */
+  rawPreview: string;
+  /** Any prerequisite tokens extracted before the candidate was dropped. */
+  parsedPrereqs?: string[];
+  /** Raw unparseable prerequisite text when prerequisite grammar failed. */
+  invalidPrereqRaw?: string;
+}
+
+export interface BrainInvalidPrereqNotice {
+  candidateIndex: number;
+  marker: string;
+  rawPrereq: string;
+  cardKept: boolean;
+}
+
+export interface BrainSparkParseDiagnostics {
+  /** Valid plot-spark candidates recognized inside ===【当期台前风向与引子】=== (excludes director notes, backstage numbering, [微痕], continuations, and explicit empty sentinels). */
+  rawCandidateCount: number;
+  /** Plot sparks successfully parsed into `payload.sparks`. */
+  parsedPlotSparkCount: number;
+  /** True when the onstage section explicitly declared an empty spark box (e.g. "暂无新切口"). */
+  explicitEmptyBox: boolean;
+  /** Candidates dropped during parsing with explicit reasons. */
+  droppedCandidates: BrainDroppedSparkCandidate[];
+  /** Prerequisite expressions that failed strict grammar validation. */
+  invalidPrereqs: BrainInvalidPrereqNotice[];
+  /** True when at least one valid plot-spark candidate was dropped or had an unparseable prerequisite expression. */
+  hasPartialLoss: boolean;
+  /** Human-readable diagnostic warnings for audit logs & eval reports. */
+  warnings: string[];
 }
 
 export interface BridgePayload {

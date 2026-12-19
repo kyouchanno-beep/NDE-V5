@@ -7,6 +7,9 @@ import {
 import type {
   ApiProfile,
   ApiSettings,
+  BrainDroppedSparkCandidate,
+  BrainInvalidPrereqNotice,
+  BrainSparkParseDiagnostics,
   BrainUpdatePayload,
   D0PressureMode,
   DecelerateLens,
@@ -3372,6 +3375,11 @@ export function parseBrainProseOutput(
   let activeTraceTarget = false;
   let activeGuardTarget = false;
   let activeGravityTarget = false;
+  let rawSparkCandidateCount = 0;
+  let sawExplicitEmptySparkSentinel = false;
+  const droppedSparkCandidates: BrainDroppedSparkCandidate[] = [];
+  const invalidPrereqNotices: BrainInvalidPrereqNotice[] = [];
+  const parseDiagnosticWarnings: string[] = [];
 
   const STANCE_SUB_RE =
     /^(?:[-*•]\s*)?(?:\*\*)?(?:角色当下态度|角色姿态|角色态度|当下态度|姿态指向|意图指向|态度[\/／、与]意图指向|局内姿态|角色动机|态度风向)(?:\*\*)?\s*[:：]\s*(.+)$/;
@@ -3533,61 +3541,91 @@ export function parseBrainProseOutput(
     }
 
     // Numbered or bulleted spark item
-    const itemM = trimmed.match(/^(?:(?:\d+[\.\)、])|(?:[-*•])|(?:【?引子\s*\d*】?[:：]?)|(?:\[?SP\d+\]?[:：]?))\s+(.+)$/i);
-    if (itemM && itemM[1]) {
+    const itemM = trimmed.match(/^((?:\d+[\.\)、])|(?:[-*•])|(?:【?引子\s*\d*】?[:：]?)|(?:\[?SP\d+\]?[:：]?))\s+(.+)$/i);
+    if (itemM && itemM[2]) {
       activeTraceTarget = false;
       activeGuardTarget = false;
       activeGravityTarget = false;
-      let body = itemM[1].trim();
+      const itemMarker = itemM[1].trim();
+      let body = itemM[2].trim();
+      const explicitClearSentinelRe =
+        /^(?:\*\*)?(?:暂无新切口|无新切口|清空旧切口|无需新切口|本轮暂不递卡|暂不新增切口|无切口)(?:\*\*)?(?:\s*[（(][^）)\n]{0,40}[）)])?[。.]?$/;
+      if (explicitClearSentinelRe.test(body)) {
+        sawExplicitEmptySparkSentinel = true;
+        currentSpark = null;
+        continue;
+      }
+
+      rawSparkCandidateCount += 1;
+      const candidateIndex = rawSparkCandidateCount;
       let urgency: SparkItem["urgency"] = "brewing";
       let funnelLayer: FunnelLayer | undefined;
       let isSafeExit = false;
       const requiresSparkIds: string[] = [];
       let focusTag = "";
+      let invalidPrereqRaw = "";
 
-      // Consume leading bracket tags in any order: [就绪] / [备用] / [L1] / [L2] / [L3] / [退路] / stray [续写:...]
-      // Defensively strips all backend/OOC meta-tags so ZERO layer/mechanics jargon ever leaks into @D0 prose.
-      for (let pass = 0; pass < 6; pass++) {
-        const contM = body.match(/^[\[【(（]\s*(?:续写|承重墙|承接|延续)\s*[:：]\s*([A-Za-z0-9_-]+)\s*[\]】)）]\s*/i);
-        if (contM) {
-          body = body.slice(contM[0].length).trim();
-          continue;
-        }
-        const oocTagM = body.match(/^[\[【(（]\s*(?:钉板|玩家钉板|高优|愿望|pinned|priority)\s*[\]】)）]\s*/i);
-        if (oocTagM) {
-          body = body.slice(oocTagM[0].length).trim();
-          continue;
-        }
-        const layerTagM = body.match(/^[\[【(（]\s*(L[123])\s*[\]】)）]\s*/i);
-        if (layerTagM) {
-          funnelLayer = sanitizeFunnelLayer(layerTagM[1]);
-          body = body.slice(layerTagM[0].length).trim();
-          continue;
-        }
-        const exitTagM = body.match(/^[\[【(（]\s*(?:退路|安全退路|换气退路|换气|喘息退路|脱身退路|safe_exit|exit)\s*[\]】)）]\s*/i);
-        if (exitTagM) {
-          isSafeExit = true;
-          body = body.slice(exitTagM[0].length).trim();
-          continue;
-        }
-        const prereqLeadM = body.match(/^[\[【(（]\s*(?:前置|依赖|前置依赖|需先完成|requires?)\s*[:：]\s*([^\]】)）]{1,40})\s*[\]】)）]\s*/i);
-        if (prereqLeadM) {
-          for (const tok of prereqLeadM[1].split(/[,，、\s+]+/).map((x) => x.trim()).filter(Boolean)) {
-            requiresSparkIds.push(tok);
+      const consumeLeadingBracketTags = (input: string): string => {
+        let rest = input;
+        for (let pass = 0; pass < 8; pass++) {
+          // Allow optional pipe immediately preceding another leading bracket tag (e.g. "[L2]｜[前置：L1] 正文...")
+          const pipeBeforeBracket = rest.match(/^[|｜]\s*(?=[\[【(（])/);
+          if (pipeBeforeBracket) {
+            rest = rest.slice(pipeBeforeBracket[0].length).trim();
           }
-          body = body.slice(prereqLeadM[0].length).trim();
-          continue;
+          const contM = rest.match(/^[\[【(（]\s*(?:续写|承重墙|承接|延续)\s*[:：]\s*([A-Za-z0-9_-]+)\s*[\]】)）]\s*/i);
+          if (contM) {
+            rest = rest.slice(contM[0].length).trim();
+            continue;
+          }
+          const oocTagM = rest.match(/^[\[【(（]\s*(?:钉板|玩家钉板|高优|愿望|pinned|priority)\s*[\]】)）]\s*/i);
+          if (oocTagM) {
+            rest = rest.slice(oocTagM[0].length).trim();
+            continue;
+          }
+          const layerTagM = rest.match(/^[\[【(（]\s*(L[123])\s*[\]】)）]\s*/i);
+          if (layerTagM) {
+            funnelLayer = sanitizeFunnelLayer(layerTagM[1]);
+            rest = rest.slice(layerTagM[0].length).trim();
+            continue;
+          }
+          const exitTagM = rest.match(/^[\[【(（]\s*(?:退路|安全退路|换气退路|换气|喘息退路|脱身退路|safe_exit|exit)\s*[\]】)）]\s*/i);
+          if (exitTagM) {
+            isSafeExit = true;
+            rest = rest.slice(exitTagM[0].length).trim();
+            continue;
+          }
+          const prereqLeadM = rest.match(/^[\[【(（]\s*(?:前置|依赖|前置依赖|需先完成|requires?)\s*[:：]\s*([^\]】)）]{1,60})\s*[\]】)）]\s*/i);
+          if (prereqLeadM) {
+            const parsedPrereq = parseBrainPrereqExpression(prereqLeadM[1], {
+              allowTrailingProse: false,
+            });
+            if (parsedPrereq.valid) {
+              for (const tok of parsedPrereq.tokens) {
+                requiresSparkIds.push(tok);
+              }
+            } else if (!invalidPrereqRaw) {
+              invalidPrereqRaw = prereqLeadM[1].trim();
+            }
+            rest = rest.slice(prereqLeadM[0].length).trim();
+            continue;
+          }
+          const urgM = rest.match(/^[\[【(（]\s*(就绪|立即可用|迫近|ready|发酵|发酵中|brewing|随缘|备用|错峰|转场|外围|casual)\s*[\]】)）]\s*/i);
+          if (urgM) {
+            const u = urgM[1].toLowerCase();
+            if (/就绪|立即可用|迫近|ready/.test(u)) urgency = "ready";
+            else urgency = "brewing";
+            rest = rest.slice(urgM[0].length).trim();
+            continue;
+          }
+          break;
         }
-        const urgM = body.match(/^[\[【(（]\s*(就绪|立即可用|迫近|ready|发酵|发酵中|brewing|随缘|备用|错峰|转场|外围|casual)\s*[\]】)）]\s*/i);
-        if (urgM) {
-          const u = urgM[1].toLowerCase();
-          if (/就绪|立即可用|迫近|ready/.test(u)) urgency = "ready";
-          else urgency = "brewing";
-          body = body.slice(urgM[0].length).trim();
-          continue;
-        }
-        break;
-      }
+        return rest;
+      };
+
+      // Consume leading bracket tags in any order: [就绪] / [备用] / [L1] / [L2] / [L3] / [前置：L1] / [退路] / stray [续写:...]
+      // Defensively strips all backend/OOC meta-tags so ZERO layer/mechanics jargon ever leaks into @D0 prose.
+      body = consumeLeadingBracketTags(body);
 
       let characterStance = "";
       let triggerHint = "";
@@ -3598,6 +3636,7 @@ export function parseBrainProseOutput(
         /^(?:\*\*)?(?:聚焦|焦点|归属焦点|focus)(?:\*\*)?\s*[:：]\s*(.+)$/i;
 
       // Extract inline pipe segments like "xxx｜姿态：yyy｜适用时机：zzz｜前置：L1"
+      // Also supports legacy prefix-style "[L2]｜前置：L1 正文..." via strict prerequisite reference grammar.
       const pipeParts = body.split(/\s*[|｜]\s*/);
       const coreParts: string[] = [];
       for (const part of pipeParts) {
@@ -3615,8 +3654,21 @@ export function parseBrainProseOutput(
         }
         const pm = p.match(PREREQ_PIPE_RE);
         if (pm) {
-          for (const tok of pm[1].split(/[,，、\s+]+/).map((x) => x.trim()).filter(Boolean)) {
-            requiresSparkIds.push(tok);
+          const parsedPrereq = parseBrainPrereqExpression(pm[1], {
+            allowTrailingProse: true,
+          });
+          if (parsedPrereq.valid) {
+            for (const tok of parsedPrereq.tokens) {
+              requiresSparkIds.push(tok);
+            }
+            if (parsedPrereq.remainder) {
+              const cleanedRemainder = consumeLeadingBracketTags(parsedPrereq.remainder);
+              if (cleanedRemainder) {
+                coreParts.push(cleanedRemainder);
+              }
+            }
+          } else if (!invalidPrereqRaw) {
+            invalidPrereqRaw = pm[1].trim();
           }
           continue;
         }
@@ -3630,16 +3682,27 @@ export function parseBrainProseOutput(
 
       const sparkText = coreParts
         .join("｜")
-        .replace(/[（(\[【]\s*(?:前置|依赖|requires?)\s*[:：]\s*[^）)\]】]{1,36}\s*[）)\]】]/gi, "")
+        .replace(/[（(\[【]\s*(?:前置|依赖|requires?)\s*[:：]\s*[^）)\]】]{1,48}\s*[）)\]】]/gi, "")
         .replace(/[\[【]\s*(?:L[123]|退路|安全退路|换气退路)\s*[\]】]/gi, "")
         .trim();
-      const explicitClearSentinelRe =
-        /^(?:\*\*)?(?:暂无新切口|无新切口|清空旧切口|无需新切口|本轮暂不递卡|暂不新增切口|无切口)(?:\*\*)?(?:\s*[（(][^）)\n]{0,40}[）)])?[。.]?$/;
       if (sparkText && explicitClearSentinelRe.test(sparkText)) {
+        rawSparkCandidateCount = Math.max(0, rawSparkCandidateCount - 1);
+        sawExplicitEmptySparkSentinel = true;
         currentSpark = null;
         continue;
       }
       if (sparkText) {
+        if (invalidPrereqRaw) {
+          invalidPrereqNotices.push({
+            candidateIndex,
+            marker: itemMarker,
+            rawPrereq: invalidPrereqRaw.slice(0, 80),
+            cardKept: true,
+          });
+          parseDiagnosticWarnings.push(
+            `候选切口 #${candidateIndex}（${itemMarker}）包含无法解析的前置表达式「${invalidPrereqRaw.slice(0, 48)}」，未盲目并入正文亦未写入无效依赖。`
+          );
+        }
         const sp: NonNullable<BrainUpdatePayload["sparks"]>[number] = {
           id: "",
           sourceType: "thread",
@@ -3657,6 +3720,36 @@ export function parseBrainProseOutput(
         };
         parsedSparks.push(sp);
         currentSpark = sp;
+      } else {
+        const dropReason = invalidPrereqRaw
+          ? ("unparseable_prereq_expression" as const)
+          : ("empty_body_after_metadata" as const);
+        droppedSparkCandidates.push({
+          candidateIndex,
+          marker: itemMarker,
+          reason: dropReason,
+          rawPreview: trimmed.slice(0, 160),
+          ...(requiresSparkIds.length > 0
+            ? { parsedPrereqs: Array.from(new Set(requiresSparkIds)).slice(0, 4) }
+            : {}),
+          ...(invalidPrereqRaw ? { invalidPrereqRaw: invalidPrereqRaw.slice(0, 80) } : {}),
+        });
+        if (invalidPrereqRaw) {
+          invalidPrereqNotices.push({
+            candidateIndex,
+            marker: itemMarker,
+            rawPrereq: invalidPrereqRaw.slice(0, 80),
+            cardKept: false,
+          });
+          parseDiagnosticWarnings.push(
+            `候选切口 #${candidateIndex}（${itemMarker}）被丢弃（unparseable_prereq_expression）：前置表达式「${invalidPrereqRaw.slice(0, 48)}」不符合语法且无独立正文。`
+          );
+        } else {
+          parseDiagnosticWarnings.push(
+            `候选切口 #${candidateIndex}（${itemMarker}）被丢弃（empty_body_after_metadata）：剥离元数据字段后正文为空。`
+          );
+        }
+        currentSpark = null;
       }
       continue;
     }
@@ -3733,9 +3826,20 @@ export function parseBrainProseOutput(
   const explicitClearSparks =
     parsedSparks.length === 0 &&
     Boolean(onstageBlock) &&
-    /(?:^|\n)\s*(?:[-*•]|\d+[\.\)、])?\s*(?:\*\*)?(?:暂无新切口|无新切口|清空旧切口|无需新切口|本轮暂不递卡|暂不新增切口|无切口)(?:\*\*)?(?:\s*[（(][^）)\n]{0,40}[）)])?[。.]?\s*(?:$|\n)/.test(
-      onstageBlock
-    );
+    (sawExplicitEmptySparkSentinel ||
+      /(?:^|\n)\s*(?:[-*•]|\d+[\.\)、])?\s*(?:\*\*)?(?:暂无新切口|无新切口|清空旧切口|无需新切口|本轮暂不递卡|暂不新增切口|无切口)(?:\*\*)?(?:\s*[（(][^）)\n]{0,40}[）)])?[。.]?\s*(?:$|\n)/.test(
+        onstageBlock
+      ));
+
+  const parseDiagnostics: BrainSparkParseDiagnostics = {
+    rawCandidateCount: rawSparkCandidateCount,
+    parsedPlotSparkCount: parsedSparks.length,
+    explicitEmptyBox: explicitClearSparks,
+    droppedCandidates: droppedSparkCandidates,
+    invalidPrereqs: invalidPrereqNotices,
+    hasPartialLoss: droppedSparkCandidates.length > 0 || invalidPrereqNotices.length > 0,
+    warnings: parseDiagnosticWarnings,
+  };
 
   return {
     director_pitch: (directorPitch || onstageDirection.slice(0, 120)).slice(0, 400),
@@ -3775,7 +3879,70 @@ export function parseBrainProseOutput(
       : onstageBlock
         ? { ambient_trace: null }
         : {}),
+    parse_diagnostics: parseDiagnostics,
   };
+}
+
+export interface ParsedPrereqSegmentResult {
+  valid: boolean;
+  tokens: string[];
+  remainder: string;
+}
+
+const PREREQ_TYPED_TOKEN_SRC = "(?:L[123]|#\\d{1,2}|SP[A-Za-z0-9_-]+)";
+const PREREQ_ANY_TOKEN_SRC = "(?:L[123]|#\\d{1,2}|SP[A-Za-z0-9_-]+|\\d{1,2})";
+const PREREQ_CONN_SRC = `(?:[,，、+＋&＆/]|(?:和|与|及|且)(?=\\s*${PREREQ_ANY_TOKEN_SRC}(?:$|\\s|[,，、+＋&＆/])))`;
+const PREREQ_PURE_RE = new RegExp(
+  `^${PREREQ_ANY_TOKEN_SRC}(?:(?:\\s*${PREREQ_CONN_SRC}\\s*|\\s+)${PREREQ_ANY_TOKEN_SRC})*$`,
+  "i"
+);
+const PREREQ_PREFIX_PROSE_RE = new RegExp(
+  `^(${PREREQ_ANY_TOKEN_SRC}(?:(?:\\s*${PREREQ_CONN_SRC}\\s*${PREREQ_ANY_TOKEN_SRC})|(?:\\s+${PREREQ_TYPED_TOKEN_SRC}))*)\\s+([\\s\\S]+)$`,
+  "i"
+);
+const PREREQ_TOKEN_EXTRACT_RE = new RegExp(PREREQ_ANY_TOKEN_SRC, "gi");
+const DANGLING_PREREQ_CONN_RE = /^(?:[,，、+＋&＆/]|(?:和|与|及|且)(?:\s|$))/;
+
+/**
+ * Parses a Brain prerequisite expression using strict reference-token grammar (L1/L2/L3, #1, 1, SP_xxx).
+ * Supports both pure prerequisite fields (`前置：L1`, `前置：#1+#2`) and legacy adjacent prefix-plus-prose
+ * fields (`[L2]｜前置：L1 正文...`), while rejecting unrecognized/malformed prerequisite expressions so
+ * invalid prereq syntax is never silently treated as prose body.
+ */
+export function parseBrainPrereqExpression(
+  rawValue: string,
+  opts: { allowTrailingProse?: boolean } = {}
+): ParsedPrereqSegmentResult {
+  const allowTrailingProse = opts.allowTrailingProse !== false;
+  const normalized = String(rawValue || "")
+    .replace(/＃/g, "#")
+    .trim();
+  if (!normalized) {
+    return { valid: false, tokens: [], remainder: "" };
+  }
+
+  if (PREREQ_PURE_RE.test(normalized)) {
+    const tokens = normalized.match(PREREQ_TOKEN_EXTRACT_RE) || [];
+    if (tokens.length > 0) {
+      return { valid: true, tokens, remainder: "" };
+    }
+  }
+
+  if (allowTrailingProse) {
+    const m = normalized.match(PREREQ_PREFIX_PROSE_RE);
+    if (m) {
+      const expr = m[1].trim();
+      const remainder = m[2].trim();
+      if (remainder && !DANGLING_PREREQ_CONN_RE.test(remainder)) {
+        const tokens = expr.match(PREREQ_TOKEN_EXTRACT_RE) || [];
+        if (tokens.length > 0) {
+          return { valid: true, tokens, remainder };
+        }
+      }
+    }
+  }
+
+  return { valid: false, tokens: [], remainder: "" };
 }
 
 export interface BrainCommitValidationResult {

@@ -2846,6 +2846,12 @@ export class NdeV5Orchestrator {
       });
     }
 
+    const parseDiag = parsedPayload.parse_diagnostics;
+    const parseDiagSuffix =
+      parseDiag && parseDiag.hasPartialLoss
+        ? `｜⚠️ 解析部分异常（候选 ${parseDiag.rawCandidateCount} -> 成功 ${parseDiag.parsedPlotSparkCount}，丢弃 ${parseDiag.droppedCandidates.length}，异常前置 ${parseDiag.invalidPrereqs.length}）：${parseDiag.warnings.slice(0, 2).join("；")}`
+        : "";
+
     this.statusBanner = outcome.accepted ? `✅ ${outcome.reason}` : `🛡️ ${outcome.reason}`;
     this.pushDebugLog({
       id: `DBG_${Date.now().toString(36)}`,
@@ -2869,7 +2875,7 @@ export class NdeV5Orchestrator {
         res.thinking.length > 10_000
           ? `${res.thinking.slice(0, 10_000)}\n\n... [仅日志预览省略剩余 ${res.thinking.length - 10_000} 字，实际数据完整保存，总计 ${res.thinking.length} 字]`
           : res.thinking,
-      parsedSummary: outcome.reason,
+      parsedSummary: `${outcome.reason}${parseDiagSuffix}`,
     });
 
     this.persistState();

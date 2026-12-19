@@ -446,7 +446,7 @@ export function buildSingleVariableDepthInterventionPrompt(
   verification: SingleVariableInterventionCheck;
 } {
   const handoffSection7Depth = `⑦ 自然收束焦点（大披萨纵深模式）：当前聚焦「${intervention.manualSemanticFocus}」（F${intervention.enteredFloor} 起；已落地 L0：${intervention.landedL0Summary}；请以玩家真实选择为起点向下深挖并兼顾横向衍生，保留少量有价值的平行方向与 1~2 枚 [退路] 切口，切忌倒带重演 L0 或强行锁死恋爱/阴谋线）`;
-  const tailLensA09ConvergeDepth = `- 【主轴展开与防倒带（当前聚焦：${intervention.manualSemanticFocus}）】玩家已围绕「${intervention.manualSemanticFocus}」连续实质推进（已落地 L0：${intervention.landedL0Summary}），切忌重演已发生的铺垫或原地试探。请以玩家真实选择为新起点，顺着该焦点原本的题材气质把更多构思权重投向当前主轴（日常相处就写更细的相处质感，悬疑/博弈就推进实质新维度，绝不把普通互动强行扭成恋爱锁线或大阴谋）：盒内主轴切口可按剧情需要自然选用纵向深化（存在明确先后前置时才用 [L1]/[L2]/[L3] 与 ｜前置：L1 标出层级）、围绕当前选择的多向横向分支，或保留 1~2 枚有价值的平行方向与它们组合，不强求每次都排成机械直线阶梯；并保留 1~2 枚标 [退路] 的低重力换气/转场切口，方便玩家随时无痛抽身。`;
+  const tailLensA09ConvergeDepth = `- 【主轴展开与防倒带（当前聚焦：${intervention.manualSemanticFocus}）】玩家已围绕「${intervention.manualSemanticFocus}」连续实质推进（已落地 L0：${intervention.landedL0Summary}），切忌重演已发生的铺垫或原地试探。请以玩家真实选择为新起点，顺着该焦点原本的题材气质把更多构思权重投向当前主轴（日常相处就写更细的相处质感，悬疑/博弈就推进实质新维度，绝不把普通互动强行扭成恋爱锁线或大阴谋）：盒内主轴切口可按剧情需要自然选用纵向深化（存在明确先后前置时才用 [L1]/[L2]/[L3] 与 [前置：L1] 标出层级）、围绕当前选择的多向横向分支，或保留 1~2 枚有价值的平行方向与它们组合，不强求每次都排成机械直线阶梯；并保留 1~2 枚标 [退路] 的低重力换气/转场切口，方便玩家随时无痛抽身。`;
 
   const recentProseAnchor = "\n\n【近轮真实正文（最高事实基准）】";
   const lensAnchor =
