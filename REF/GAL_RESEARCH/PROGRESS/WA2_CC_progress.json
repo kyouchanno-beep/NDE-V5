@@ -5,7 +5,7 @@
   "filePath": "REF/doc/WA2_CC_JP_full.txt",
   "fileSha256": "6a79e5245b82b097136652d63a34113708ee48746e42cf3b7ce800703dd4bb88",
   "firstHeaderLine": 3,
-  "updatedAt": "2026-12-19T22:51:44.012Z",
+  "updatedAt": "2026-12-19T23:20:38.299Z",
   "policy": {
     "note": "严禁将程序扫描(program_scanned)等同于模型实质精读(close_read)。重复建索引默认保护既有进度与稳定单元前缀：仅在来源文件、原文行号范围、内容指纹与精读记录文件均可靠对应时才继承 close_read；否则保留旧记录至 preservedUnmatchedRecords 并显式标记 needs_reverify。"
   },
@@ -15,22 +15,22 @@
     "totalStoryUnits": 264,
     "programScannedUnits": 264,
     "programScannedRatio": 1,
-    "closeReadUnits": 29,
-    "closeReadUnitRatio": 0.10984848484848485,
+    "closeReadUnits": 36,
+    "closeReadUnitRatio": 0.13636363636363635,
     "needsReverifyUnits": 0,
     "preservedUnmatchedCount": 0,
     "totalStoryChars": 2062103,
-    "closeReadChars": 213875,
-    "closeReadCharRatio": 0.10371693363522579
+    "closeReadChars": 271274,
+    "closeReadCharRatio": 0.13155210966668493
   },
   "ccSubsetCoverage": {
     "totalUnits": 125,
-    "closeReadUnits": 29,
+    "closeReadUnits": 36,
     "needsReverifyUnits": 0,
-    "closeReadUnitRatio": 0.232,
+    "closeReadUnitRatio": 0.288,
     "totalChars": 971644,
-    "closeReadChars": 213875,
-    "closeReadCharRatio": 0.22011662707740695
+    "closeReadChars": 271274,
+    "closeReadCharRatio": 0.27919073240816594
   },
   "preservedUnmatchedRecords": [],
   "units": [
@@ -4398,7 +4398,7 @@
       "choiceCount": 0,
       "arcGroup": "20xx_CC_COMMON_OR_BRANCH",
       "routeLabel": "2001-2024 编号段（CC 共通及早期分歧区间，具体跳转表缺失）",
-      "routeConfidence": "medium",
+      "routeConfidence": "high_common",
       "topSpeakers": [
         {
           "name": "春希",
@@ -4431,10 +4431,14 @@
       ],
       "sourceSha256": "d5b9119470a6",
       "scanStatus": "program_scanned",
-      "readStatus": "unread",
-      "readingRecordPath": null,
-      "openQuestions": [],
-      "followUpDetails": []
+      "readStatus": "close_read",
+      "readingRecordPath": "REF/GAL_RESEARCH/READING/WA2_CC_U0068_U0070_2019.md",
+      "openQuestions": [
+        "武也于餐后发来令春希震动的邮件，在 WA2-0069 揭晓为预付同酒店 1732 号房"
+      ],
+      "followUpDetails": [
+        "三年前购入刻字银戒的旧店与不刻字普通手链形成对照；初雪延误触发雪菜旧创伤回响；餐桌递交《Ensemble》时雪菜强装初见并吞回半句话"
+      ]
     },
     {
       "unitId": "WA2-0069",
@@ -4453,7 +4457,7 @@
       "choiceCount": 0,
       "arcGroup": "20xx_CC_COMMON_OR_BRANCH",
       "routeLabel": "2001-2024 编号段（CC 共通及早期分歧区间，具体跳转表缺失）",
-      "routeConfidence": "medium",
+      "routeConfidence": "high_common",
       "topSpeakers": [
         {
           "name": "雪菜",
@@ -4470,10 +4474,14 @@
       ],
       "sourceSha256": "b8a3bc067c3f",
       "scanStatus": "program_scanned",
-      "readStatus": "unread",
-      "readingRecordPath": null,
-      "openQuestions": [],
-      "followUpDetails": []
+      "readStatus": "close_read",
+      "readingRecordPath": "REF/GAL_RESEARCH/READING/WA2_CC_U0068_U0070_2019.md",
+      "openQuestions": [
+        "确定性重复行检测标出 L32243/L32284（雪菜：「ねぇ、春希くん。），经精读确认属海滨公园抒情递进，非隐式条件拼接"
+      ],
+      "followUpDetails": [
+        "后文确认：武也提前预付有海综合大酒店 1732 号房（L32584–L32586）；春希提出抹去三人回忆的重置方案并失控激吻，以武也/依绪假名入住"
+      ]
     },
     {
       "unitId": "WA2-0070",
@@ -4492,7 +4500,7 @@
       "choiceCount": 5,
       "arcGroup": "20xx_CC_COMMON_OR_BRANCH",
       "routeLabel": "2001-2024 编号段（CC 共通及早期分歧区间，具体跳转表缺失）",
-      "routeConfidence": "medium",
+      "routeConfidence": "high_common",
       "topSpeakers": [
         {
           "name": "雪菜",
@@ -4518,10 +4526,15 @@
       ],
       "sourceSha256": "a9c1ba7048d7",
       "scanStatus": "program_scanned",
-      "readStatus": "unread",
-      "readingRecordPath": null,
-      "openQuestions": [],
-      "followUpDetails": []
+      "readStatus": "close_read",
+      "readingRecordPath": "REF/GAL_RESEARCH/READING/WA2_CC_U0068_U0070_2019.md",
+      "openQuestions": [
+        "两组共5个选项（L33210–L33212：致电千晶/去编辑部/不该这么想；L33255–L33256：去打工/一直独自待着）缺失原始跳转表，其余三项跳转脚本待个人线精读实证核验"
+      ],
+      "followUpDetails": [
+        "后文全部直接确认（2018 遗留闭环）：雪菜亲口承认发售日自购《Ensemble》并反复细读12–16页数十遍、认出春希手笔与字里行间爱意、身心俱痛失眠（L32929–L33079）",
+        "完整呈现和纱报道原文（L32784–L32863）与1732号房崩盘决裂"
+      ]
     },
     {
       "unitId": "WA2-0071",
@@ -4541,7 +4554,7 @@
       "choiceCount": 0,
       "arcGroup": "20xx_CC_COMMON_OR_BRANCH",
       "routeLabel": "2001-2024 编号段（CC 共通及早期分歧区间，具体跳转表缺失）",
-      "routeConfidence": "medium",
+      "routeConfidence": "medium_branching",
       "topSpeakers": [
         {
           "name": "麻理",
@@ -4563,10 +4576,14 @@
       "riskFlags": [],
       "sourceSha256": "6f5fe76c46df",
       "scanStatus": "program_scanned",
-      "readStatus": "unread",
-      "readingRecordPath": null,
-      "openQuestions": [],
-      "followUpDetails": []
+      "readStatus": "close_read",
+      "readingRecordPath": "REF/GAL_RESEARCH/READING/WA2_CC_U0071_U0072_2020_2022.md",
+      "openQuestions": [
+        "2020–2021 紧承 2019 独自留守分支，冬马曜子事务所赠予执笔记者的新年音乐会门票去向于 2024 推进；L33563/L33677 重复行经核查为通话首尾敬语呼应而非拼接"
+      ],
+      "followUpDetails": [
+        "特定分支事件：春希两日九次拒接武也/依绪；麻理于成田机场以不责备也不原谅+PDCA倾听春希吐露全貌并因此错过飞往纽约航班"
+      ]
     },
     {
       "unitId": "WA2-0072",
@@ -4585,7 +4602,7 @@
       "choiceCount": 0,
       "arcGroup": "20xx_CC_COMMON_OR_BRANCH",
       "routeLabel": "2001-2024 编号段（CC 共通及早期分歧区间，具体跳转表缺失）",
-      "routeConfidence": "medium",
+      "routeConfidence": "medium_branching",
       "topSpeakers": [
         {
           "name": "千晶",
@@ -4601,10 +4618,14 @@
       ],
       "sourceSha256": "af66dd6486ac",
       "scanStatus": "program_scanned",
-      "readStatus": "unread",
-      "readingRecordPath": null,
-      "openQuestions": [],
-      "followUpDetails": []
+      "readStatus": "close_read",
+      "readingRecordPath": "REF/GAL_RESEARCH/READING/WA2_CC_U0071_U0072_2020_2022.md",
+      "openQuestions": [
+        "千晶退场前亲口提及“创作母题（モチーフ）”“不得了的恶女”“我的神明”“一直注视着你的这好几年（この数年間）”（L34064–L34131），具体数年渊源与真实动机仍未在本线揭晓，亟待千晶线（24xx）核实"
+      ],
+      "followUpDetails": [
+        "特定分支事件：千晶携披萨啤酒上门并借抽鬼牌正面试探，自问是否仍停留在“捉木乃伊的人”，确认春希放不下雪菜后体面退场"
+      ]
     },
     {
       "unitId": "WA2-0073",
@@ -4623,7 +4644,7 @@
       "choiceCount": 0,
       "arcGroup": "20xx_CC_COMMON_OR_BRANCH",
       "routeLabel": "2001-2024 编号段（CC 共通及早期分歧区间，具体跳转表缺失）",
-      "routeConfidence": "medium",
+      "routeConfidence": "medium_branching",
       "topSpeakers": [
         {
           "name": "小春",
@@ -4655,10 +4676,14 @@
       ],
       "sourceSha256": "d333e5e3efab",
       "scanStatus": "program_scanned",
-      "readStatus": "unread",
-      "readingRecordPath": null,
-      "openQuestions": [],
-      "followUpDetails": []
+      "readStatus": "close_read",
+      "readingRecordPath": "REF/GAL_RESEARCH/READING/WA2_CC_U0073_U0074_2023_2024.md",
+      "openQuestions": [
+        "确定性重复行检测标出 L34189/L34348（本当はわかってるくせに」），经精读确认属春希与小春立场镜像回环，非隐式条件拼接"
+      ],
+      "followUpDetails": [
+        "特定分支闭环：小春Goodies超频追问并坦陈“三重难受”；春希首次诚实向美穂子坦白心有所属促成闺蜜和解；小春邀美穂子KTV痛哭并轻叹“让我也陪你哭一点”"
+      ]
     },
     {
       "unitId": "WA2-0074",
@@ -4677,7 +4702,7 @@
       "choiceCount": 2,
       "arcGroup": "20xx_CC_COMMON_OR_BRANCH",
       "routeLabel": "2001-2024 编号段（CC 共通及早期分歧区间，具体跳转表缺失）",
-      "routeConfidence": "medium",
+      "routeConfidence": "medium_branching",
       "topSpeakers": [
         {
           "name": "春希",
@@ -4710,10 +4735,15 @@
       ],
       "sourceSha256": "44b844bace6a",
       "scanStatus": "program_scanned",
-      "readStatus": "unread",
-      "readingRecordPath": null,
-      "openQuestions": [],
-      "followUpDetails": []
+      "readStatus": "close_read",
+      "readingRecordPath": "REF/GAL_RESEARCH/READING/WA2_CC_U0073_U0074_2023_2024.md",
+      "openQuestions": [
+        "L34749 选项1（コンサートに行く）无紧接正文，其跳转结局/分支待核；选2（二年参りに行く）高度指向接入 2025+ 雪菜线，待进入 2025.txt 实证核验"
+      ],
+      "followUpDetails": [
+        "后文直接确认：冬马和纱确于12月31日在御宿艺术文化大厅听完曜子音乐会，其左侧全程空席即曜子寄给春希的特等票（L34990–L35044）",
+        "特定分支高潮：依绪痛斥雪菜引发与武也旧账争执；春希整合麻理/千晶/小春三日支点，跨年借电话向雪菜坦承不会忘记和纱但依然最喜欢她"
+      ]
     },
     {
       "unitId": "WA2-0075",
