@@ -5,7 +5,7 @@
   "filePath": "REF/doc/WA2_CC_JP_full.txt",
   "fileSha256": "6a79e5245b82b097136652d63a34113708ee48746e42cf3b7ce800703dd4bb88",
   "firstHeaderLine": 3,
-  "updatedAt": "2026-12-19T22:18:39.440Z",
+  "updatedAt": "2026-12-19T22:51:44.012Z",
   "policy": {
     "note": "严禁将程序扫描(program_scanned)等同于模型实质精读(close_read)。重复建索引默认保护既有进度与稳定单元前缀：仅在来源文件、原文行号范围、内容指纹与精读记录文件均可靠对应时才继承 close_read；否则保留旧记录至 preservedUnmatchedRecords 并显式标记 needs_reverify。"
   },
@@ -15,22 +15,22 @@
     "totalStoryUnits": 264,
     "programScannedUnits": 264,
     "programScannedRatio": 1,
-    "closeReadUnits": 20,
-    "closeReadUnitRatio": 0.07575757575757576,
+    "closeReadUnits": 29,
+    "closeReadUnitRatio": 0.10984848484848485,
     "needsReverifyUnits": 0,
     "preservedUnmatchedCount": 0,
     "totalStoryChars": 2062103,
-    "closeReadChars": 138217,
-    "closeReadCharRatio": 0.06702720475165401
+    "closeReadChars": 213875,
+    "closeReadCharRatio": 0.10371693363522579
   },
   "ccSubsetCoverage": {
     "totalUnits": 125,
-    "closeReadUnits": 20,
+    "closeReadUnits": 29,
     "needsReverifyUnits": 0,
-    "closeReadUnitRatio": 0.16,
+    "closeReadUnitRatio": 0.232,
     "totalChars": 971644,
-    "closeReadChars": 138217,
-    "closeReadCharRatio": 0.14225065970664152
+    "closeReadChars": 213875,
+    "closeReadCharRatio": 0.22011662707740695
   },
   "preservedUnmatchedRecords": [],
   "units": [
@@ -3731,7 +3731,7 @@
       "readStatus": "close_read",
       "readingRecordPath": "REF/GAL_RESEARCH/READING/WA2_CC_U0057_U0058_2012.md",
       "openQuestions": [
-        "千晶逐字复演雪菜酒吧独白并称关系‘太有学习价值’背后，演员职业痴迷与个人感情的具体边界仍未决",
+        "千晶高度对应复现雪菜酒吧独白（含第一人称由わたし转为あたし等差异）并称关系‘太有学习价值’背后，她具体将哪些现实关系视作表演实验与其真实个人情感仍待结合后续文本分别判断",
         "武也与千晶在公寓外擦肩产生‘不只是同校生、似曾相识’的既视感来源待核",
         "周四清晨依绪在春希公寓发现旅行洗漱套装‘已经用过了’的具体归属与后续反应待核"
       ],
@@ -3884,7 +3884,7 @@
       "choiceCount": 2,
       "arcGroup": "20xx_CC_COMMON_OR_BRANCH",
       "routeLabel": "2001-2024 编号段（CC 共通及早期分歧区间，具体跳转表缺失）",
-      "routeConfidence": "medium",
+      "routeConfidence": "medium_branching",
       "topSpeakers": [
         {
           "name": "春希",
@@ -3917,10 +3917,16 @@
       ],
       "sourceSha256": "cd3c36560a52",
       "scanStatus": "program_scanned",
-      "readStatus": "unread",
-      "readingRecordPath": null,
-      "openQuestions": [],
-      "followUpDetails": []
+      "readStatus": "close_read",
+      "readingRecordPath": "REF/GAL_RESEARCH/READING/WA2_CC_U0059_U0060_2013.md",
+      "openQuestions": [
+        "雪菜已扬言绝对要买春希录用稿件所在杂志（L27296），尚不知报道对象为冬马和纱，刊出后反响待核（2017–2018 推进并爆发反转）",
+        "麻理 L27388 提及“有点重叠的地方（オーバーラップ）”所指过往经历待核"
+      ],
+      "followUpDetails": [
+        "后文局部确认：2011 遗留和纱二稿反响获株式会社冬马曜子办公室盛赞邮件（L27435–L27442）",
+        "分支内确认：2011 分支2 铃木误会麻理告白已在开樱社扩散并促成独饮（L27266–L27279）"
+      ]
     },
     {
       "unitId": "WA2-0060",
@@ -3939,7 +3945,7 @@
       "choiceCount": 0,
       "arcGroup": "20xx_CC_COMMON_OR_BRANCH",
       "routeLabel": "2001-2024 编号段（CC 共通及早期分歧区间，具体跳转表缺失）",
-      "routeConfidence": "medium",
+      "routeConfidence": "medium_branching",
       "topSpeakers": [
         {
           "name": "春希",
@@ -3963,10 +3969,14 @@
       ],
       "sourceSha256": "f24a287730e3",
       "scanStatus": "program_scanned",
-      "readStatus": "unread",
-      "readingRecordPath": null,
-      "openQuestions": [],
-      "followUpDetails": []
+      "readStatus": "close_read",
+      "readingRecordPath": "REF/GAL_RESEARCH/READING/WA2_CC_U0059_U0060_2013.md",
+      "openQuestions": [
+        "麻理醉后试探“干脆把事实凑成真的”并随即撤回（L27838–L27842），其对春希情感边界演化待核"
+      ],
+      "followUpDetails": [
+        "新人物雨宫佐和子登场并拆解春希基于职场身份的自卑论（L27730–L27776）"
+      ]
     },
     {
       "unitId": "WA2-0061",
@@ -3985,7 +3995,7 @@
       "choiceCount": 2,
       "arcGroup": "20xx_CC_COMMON_OR_BRANCH",
       "routeLabel": "2001-2024 编号段（CC 共通及早期分歧区间，具体跳转表缺失）",
-      "routeConfidence": "medium",
+      "routeConfidence": "medium_branching",
       "topSpeakers": [
         {
           "name": "千晶",
@@ -4008,10 +4018,17 @@
       ],
       "sourceSha256": "e54214867363",
       "scanStatus": "program_scanned",
-      "readStatus": "unread",
-      "readingRecordPath": null,
-      "openQuestions": [],
-      "followUpDetails": []
+      "readStatus": "close_read",
+      "readingRecordPath": "REF/GAL_RESEARCH/READING/WA2_CC_U0061_2014.md",
+      "openQuestions": [
+        "分支1证实千晶“母女水火不容”系编造/加工素材（L28428–L28439），但其父母是否离婚及彻夜交谈中的真实愉悦占比待核",
+        "春希老家距此仅两站路却一年未通话，其家庭旧事细节仍待核（L28309–L28361）"
+      ],
+      "followUpDetails": [
+        "重大推翻：分支1结尾千晶与母亲熟稔通话，推翻其留宿前自述的母女失和设定",
+        "重大确认：分支1首次证实春希与父母长期冷淡疏离（2017 分支2亦交叉印证）",
+        "文本标签证据：发现 bak： 与 CATCH2： 引擎标签泄漏，佐证分支2切点"
+      ]
     },
     {
       "unitId": "WA2-0062",
@@ -4030,7 +4047,7 @@
       "choiceCount": 2,
       "arcGroup": "20xx_CC_COMMON_OR_BRANCH",
       "routeLabel": "2001-2024 编号段（CC 共通及早期分歧区间，具体跳转表缺失）",
-      "routeConfidence": "medium",
+      "routeConfidence": "high_common",
       "topSpeakers": [
         {
           "name": "春希",
@@ -4063,10 +4080,14 @@
       ],
       "sourceSha256": "ab6b8a294dad",
       "scanStatus": "program_scanned",
-      "readStatus": "unread",
-      "readingRecordPath": null,
-      "openQuestions": [],
-      "followUpDetails": []
+      "readStatus": "close_read",
+      "readingRecordPath": "REF/GAL_RESEARCH/READING/WA2_CC_U0062_2015.md",
+      "openQuestions": [
+        "分支2结尾 Goodies 交往传闻因关门争执反被坐实，且与开樱社铃木借八卦请平安夜假形成互文"
+      ],
+      "followUpDetails": [
+        "后文直接确认（分支1）：完整回收 2005 遗留的一年谷口离职隐情（L28908–L28942），其被拒话术与美穂子一致"
+      ]
     },
     {
       "unitId": "WA2-0063",
@@ -4085,7 +4106,7 @@
       "choiceCount": 2,
       "arcGroup": "20xx_CC_COMMON_OR_BRANCH",
       "routeLabel": "2001-2024 编号段（CC 共通及早期分歧区间，具体跳转表缺失）",
-      "routeConfidence": "medium",
+      "routeConfidence": "medium_branching",
       "topSpeakers": [
         {
           "name": "千晶",
@@ -4120,10 +4141,14 @@
       ],
       "sourceSha256": "57a4d439c2fd",
       "scanStatus": "program_scanned",
-      "readStatus": "unread",
-      "readingRecordPath": null,
-      "openQuestions": [],
-      "followUpDetails": []
+      "readStatus": "close_read",
+      "readingRecordPath": "REF/GAL_RESEARCH/READING/WA2_CC_U0063_U0064_2016.md",
+      "openQuestions": [
+        "雪菜与“长濑晶子（和泉千晶）”两度深交且向春希提及“长濑小姐”（L29623），春希何时察觉穿帮待核"
+      ],
+      "followUpDetails": [
+        "持续追踪：千晶观察雪菜含樱桃梗神态并内心称之为“师父（お師匠様）”（L29435–L29436）"
+      ]
     },
     {
       "unitId": "WA2-0064",
@@ -4142,7 +4167,7 @@
       "choiceCount": 0,
       "arcGroup": "20xx_CC_COMMON_OR_BRANCH",
       "routeLabel": "2001-2024 编号段（CC 共通及早期分歧区间，具体跳转表缺失）",
-      "routeConfidence": "medium",
+      "routeConfidence": "medium_branching",
       "topSpeakers": [
         {
           "name": "千晶",
@@ -4164,10 +4189,15 @@
       ],
       "sourceSha256": "ddaa354642e2",
       "scanStatus": "program_scanned",
-      "readStatus": "unread",
-      "readingRecordPath": null,
-      "openQuestions": [],
-      "followUpDetails": []
+      "readStatus": "close_read",
+      "readingRecordPath": "REF/GAL_RESEARCH/READING/WA2_CC_U0063_U0064_2016.md",
+      "openQuestions": [
+        "千晶无主角独白证实其以雪菜为标杆对春希施展角色演绎（L29687–L29696），但其听到真心夸奖时的肩颤与真实个人情感占比仍须分别追踪",
+        "千晶含糊回答“东有川？”且被猜中“演剧部”时停顿后否认（L29874–L29876），其高中背景待核"
+      ],
+      "followUpDetails": [
+        "重大确认（分支2）：本人独白直接证实千晶有意扮演“不输给小木曾雪菜的女人”，并在吧台复用樱桃梗神态"
+      ]
     },
     {
       "unitId": "WA2-0065",
@@ -4186,7 +4216,7 @@
       "choiceCount": 2,
       "arcGroup": "20xx_CC_COMMON_OR_BRANCH",
       "routeLabel": "2001-2024 编号段（CC 共通及早期分歧区间，具体跳转表缺失）",
-      "routeConfidence": "medium",
+      "routeConfidence": "high_common",
       "topSpeakers": [
         {
           "name": "春希",
@@ -4220,10 +4250,14 @@
       ],
       "sourceSha256": "7e0826ea20ac",
       "scanStatus": "program_scanned",
-      "readStatus": "unread",
-      "readingRecordPath": null,
-      "openQuestions": [],
-      "followUpDetails": []
+      "readStatus": "close_read",
+      "readingRecordPath": "REF/GAL_RESEARCH/READING/WA2_CC_U0065_2017.md",
+      "openQuestions": [
+        "《Ensemble》2月号以冬马和纱作封面发售，春希与雪菜定下12月24日之约（L30614），雪菜读后反应待核（2018 结尾引爆反转）"
+      ],
+      "followUpDetails": [
+        "交叉印证：分支2 L30408–L30409 独立证实春希与母亲虽住得近但除学费外几无交集"
+      ]
     },
     {
       "unitId": "WA2-0066",
@@ -4242,7 +4276,7 @@
       "choiceCount": 0,
       "arcGroup": "20xx_CC_COMMON_OR_BRANCH",
       "routeLabel": "2001-2024 编号段（CC 共通及早期分歧区间，具体跳转表缺失）",
-      "routeConfidence": "medium",
+      "routeConfidence": "high_common",
       "topSpeakers": [
         {
           "name": "春希",
@@ -4275,10 +4309,14 @@
       ],
       "sourceSha256": "a569f786de52",
       "scanStatus": "program_scanned",
-      "readStatus": "unread",
-      "readingRecordPath": null,
-      "openQuestions": [],
-      "followUpDetails": []
+      "readStatus": "close_read",
+      "readingRecordPath": "REF/GAL_RESEARCH/READING/WA2_CC_U0066_U0067_2018.md",
+      "openQuestions": [
+        "重大文本结构发现：无选项单元 L30840–L30946 存在三女主（千晶/麻理/小春）好感条件独白静默拼接，须在后续无选项单元保持核查"
+      ],
+      "followUpDetails": [
+        "时间表述核查：明後日=24日与2018末尾孝宏“昨日买书”存在跨零点或1日微差，按原文如实记录"
+      ]
     },
     {
       "unitId": "WA2-0067",
@@ -4297,7 +4335,7 @@
       "choiceCount": 2,
       "arcGroup": "20xx_CC_COMMON_OR_BRANCH",
       "routeLabel": "2001-2024 编号段（CC 共通及早期分歧区间，具体跳转表缺失）",
-      "routeConfidence": "medium",
+      "routeConfidence": "high_common",
       "topSpeakers": [
         {
           "name": "春希",
@@ -4331,10 +4369,17 @@
       ],
       "sourceSha256": "d3402723655d",
       "scanStatus": "program_scanned",
-      "readStatus": "unread",
-      "readingRecordPath": null,
-      "openQuestions": [],
-      "followUpDetails": []
+      "readStatus": "close_read",
+      "readingRecordPath": "REF/GAL_RESEARCH/READING/WA2_CC_U0066_U0067_2018.md",
+      "openQuestions": [
+        "2018 结尾直接证实雪菜昨日已自行购入《Ensemble》、知晓和纱封面且胃痛停食并谎称弄丢（L31558–L31573），是否已细读春希内文及平安夜赴约真相待 2019 揭晓",
+        "小春分支2提及“从音乐室往外看的表情”明确指向 2006（L31368–L31369），与 2010 DVD 认出“三年前音乐室”是否双层叠合仍待核",
+        "依绪分支1预警小春正踏入与雪菜/和纱同源的深情轨迹（L31236–L31237），小春后续自我认知演化待核"
+      ],
+      "followUpDetails": [
+        "重大颠覆性确认：打破春希“自己还瞒着杂志”的前提，雪菜早已买书且强忍胃痛答应24日“绝对去”",
+        "部分确认：小春幕后策动武也/依绪/佐藤清空春希圣诞排班并自扛全部圣诞班次（L31167–L31171、L31304–L31305）"
+      ]
     },
     {
       "unitId": "WA2-0068",
