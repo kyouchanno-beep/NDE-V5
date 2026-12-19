@@ -1,6 +1,6 @@
 {
   "schemaVersion": "1.1",
-  "generatedAt": "2026-12-19T23:20:37.998Z",
+  "generatedAt": "2026-12-19T23:43:53.842Z",
   "workId": "WA2_CC",
   "filePath": "REF/doc/WA2_CC_JP_full.txt",
   "encoding": {
@@ -12233,13 +12233,13 @@
       "totalStoryUnits": 264,
       "programScannedUnits": 264,
       "programScannedRatio": 1,
-      "closeReadUnits": 36,
-      "closeReadUnitRatio": 0.13636363636363635,
+      "closeReadUnits": 44,
+      "closeReadUnitRatio": 0.16666666666666666,
       "needsReverifyUnits": 0,
       "preservedUnmatchedCount": 0,
       "totalStoryChars": 2062103,
-      "closeReadChars": 271274,
-      "closeReadCharRatio": 0.13155210966668493
+      "closeReadChars": 333523,
+      "closeReadCharRatio": 0.16173925356783828
     }
   }
 }

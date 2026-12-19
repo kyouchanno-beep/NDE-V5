@@ -5,7 +5,7 @@
   "filePath": "REF/doc/WA2_CC_JP_full.txt",
   "fileSha256": "6a79e5245b82b097136652d63a34113708ee48746e42cf3b7ce800703dd4bb88",
   "firstHeaderLine": 3,
-  "updatedAt": "2026-12-19T23:20:38.299Z",
+  "updatedAt": "2026-12-19T23:43:54.150Z",
   "policy": {
     "note": "严禁将程序扫描(program_scanned)等同于模型实质精读(close_read)。重复建索引默认保护既有进度与稳定单元前缀：仅在来源文件、原文行号范围、内容指纹与精读记录文件均可靠对应时才继承 close_read；否则保留旧记录至 preservedUnmatchedRecords 并显式标记 needs_reverify。"
   },
@@ -15,22 +15,22 @@
     "totalStoryUnits": 264,
     "programScannedUnits": 264,
     "programScannedRatio": 1,
-    "closeReadUnits": 36,
-    "closeReadUnitRatio": 0.13636363636363635,
+    "closeReadUnits": 44,
+    "closeReadUnitRatio": 0.16666666666666666,
     "needsReverifyUnits": 0,
     "preservedUnmatchedCount": 0,
     "totalStoryChars": 2062103,
-    "closeReadChars": 271274,
-    "closeReadCharRatio": 0.13155210966668493
+    "closeReadChars": 333523,
+    "closeReadCharRatio": 0.16173925356783828
   },
   "ccSubsetCoverage": {
     "totalUnits": 125,
-    "closeReadUnits": 36,
+    "closeReadUnits": 44,
     "needsReverifyUnits": 0,
-    "closeReadUnitRatio": 0.288,
+    "closeReadUnitRatio": 0.352,
     "totalChars": 971644,
-    "closeReadChars": 271274,
-    "closeReadCharRatio": 0.27919073240816594
+    "closeReadChars": 333523,
+    "closeReadCharRatio": 0.34325637785032376
   },
   "preservedUnmatchedRecords": [],
   "units": [
@@ -6799,10 +6799,17 @@
       ],
       "sourceSha256": "ea9d6fe41b05",
       "scanStatus": "program_scanned",
-      "readStatus": "unread",
-      "readingRecordPath": null,
-      "openQuestions": [],
-      "followUpDetails": []
+      "readStatus": "close_read",
+      "readingRecordPath": "REF/GAL_RESEARCH/READING/WA2_CC_U0117_U0118_2401.md",
+      "openQuestions": [
+        "叙事高度衔接 2019 L33210 致电千晶选项（非原始跳转表实证），与 2020-2024 互斥",
+        "千晶打工处具体地点待考"
+      ],
+      "followUpDetails": [
+        "等待回电→寒夜着迷你裙圣诞装守候门前的演出载体切换",
+        "反愧疚话术精准解防与“ううん、『俺が』”人称纠偏",
+        "初次暴露千晶接吻生涩感"
+      ]
     },
     {
       "unitId": "WA2-0118",
@@ -6837,10 +6844,16 @@
       ],
       "sourceSha256": "0adc5743dcbd",
       "scanStatus": "program_scanned",
-      "readStatus": "unread",
-      "readingRecordPath": null,
-      "openQuestions": [],
-      "followUpDetails": []
+      "readStatus": "close_read",
+      "readingRecordPath": "REF/GAL_RESEARCH/READING/WA2_CC_U0117_U0118_2401.md",
+      "openQuestions": [
+        "千晶交出初夜背后的长期动机与真实情感占比待 2402+ 核查"
+      ],
+      "followUpDetails": [
+        "原文直接确认千晶系初次（L56974-L56975 亲口承认ばれたか）",
+        "问及夺走朋友初次时停顿“微妙かもね〜”；剧痛中仍引导春希接梗化解罪恶感",
+        "春希安眠前清醒自判犯下“甘美而不公平的新罪”"
+      ]
     },
     {
       "unitId": "WA2-0119",
@@ -6884,10 +6897,15 @@
       ],
       "sourceSha256": "8ff44484115f",
       "scanStatus": "program_scanned",
-      "readStatus": "unread",
-      "readingRecordPath": null,
-      "openQuestions": [],
-      "followUpDetails": []
+      "readStatus": "close_read",
+      "readingRecordPath": "REF/GAL_RESEARCH/READING/WA2_CC_U0119_U0124_2402.md",
+      "openQuestions": [
+        "跨分支核对：L57805-L57815 证实依绪联系雪菜、雪菜称什么都没发生在本线同样成立；L57479 证实 2014 分支1母女摩擦谈话发生过"
+      ],
+      "followUpDetails": [
+        "6:30 早起与“好好睡/水药/一起堕落”休养框架；改口直呼千晶",
+        "春希面对武也来电主动编造“研讨会滑雪合宿”谎言断联，并对千晶谎称报纸推销"
+      ]
     },
     {
       "unitId": "WA2-0120",
@@ -6923,10 +6941,15 @@
       ],
       "sourceSha256": "23927fb91b80",
       "scanStatus": "program_scanned",
-      "readStatus": "unread",
-      "readingRecordPath": null,
-      "openQuestions": [],
-      "followUpDetails": []
+      "readStatus": "close_read",
+      "readingRecordPath": "REF/GAL_RESEARCH/READING/WA2_CC_U0119_U0124_2402.md",
+      "openQuestions": [
+        "千晶父母曾任私立校教师属新实证背景，过去是否确有家庭矛盾仍保持开放"
+      ],
+      "followUpDetails": [
+        "千晶私借父母岁暮礼品目录寄送豪华食材+自费网购内衣彻底截断春希外出借口",
+        "更衣互动中的主从模糊与双方共享身体探索"
+      ]
     },
     {
       "unitId": "WA2-0121",
@@ -6966,10 +6989,17 @@
       ],
       "sourceSha256": "a35e72a3f36f",
       "scanStatus": "program_scanned",
-      "readStatus": "unread",
-      "readingRecordPath": null,
-      "openQuestions": [],
-      "followUpDetails": []
+      "readStatus": "close_read",
+      "readingRecordPath": "REF/GAL_RESEARCH/READING/WA2_CC_U0119_U0124_2402.md",
+      "openQuestions": [
+        "《冬之物语》剧本具体剧情是否影射春希/雪菜/和纱待 2403+ 核实",
+        "L58623==L58657 已人工复核为春希自嘲，非隐式分支"
+      ],
+      "followUpDetails": [
+        "亲密失神吐露“必须记住/写不出来”剧作家口误",
+        "无主角与座长上原密话实证千晶兼任《冬之物语》剧作家（2月末公演），宣称舞台落幕即结束却被“小心别被捅”明显震动",
+        "春希遭留手机外出触发严重戒断恐慌并喃喃雪菜"
+      ]
     },
     {
       "unitId": "WA2-0122",
@@ -7005,10 +7035,15 @@
       ],
       "sourceSha256": "efd55114d42c",
       "scanStatus": "program_scanned",
-      "readStatus": "unread",
-      "readingRecordPath": null,
-      "openQuestions": [],
-      "followUpDetails": []
+      "readStatus": "close_read",
+      "readingRecordPath": "REF/GAL_RESEARCH/READING/WA2_CC_U0119_U0124_2402.md",
+      "openQuestions": [
+        "千晶为何“仿佛早知学园祭 DVD 内容”待 2403+ 实证核查"
+      ],
+      "followUpDetails": [
+        "千晶撒谎隐瞒上原行踪并脱衣安抚泪眼春希；共浴藏真话“我比你想的更坏”",
+        "除夕夜翻出学园祭 DVD 并直击核心追问“本命是谁”"
+      ]
     },
     {
       "unitId": "WA2-0123",
@@ -7048,10 +7083,16 @@
       ],
       "sourceSha256": "82a541d73933",
       "scanStatus": "program_scanned",
-      "readStatus": "unread",
-      "readingRecordPath": null,
-      "openQuestions": [],
-      "followUpDetails": []
+      "readStatus": "close_read",
+      "readingRecordPath": "REF/GAL_RESEARCH/READING/WA2_CC_U0119_U0124_2402.md",
+      "openQuestions": [
+        "L59376-L59380 春希将《Ensemble》与键盘手和纱挂钩时千晶唯一一次微露惊色，具体原因待后续核实"
+      ],
+      "followUpDetails": [
+        "春希伴随《届かない恋》全盘坦白雪菜与和纱往事",
+        "千晶即兴扮演和纱却入戏过深失控骂出自己“最差劲的女人”，反促春希零点告别逃避",
+        "元旦春希下厨自尊复苏、戒断依存症并直球说出“想要你，为了刻在心里触碰你”，千晶纯情脸红，转为正面对坐"
+      ]
     },
     {
       "unitId": "WA2-0124",
@@ -7087,10 +7128,17 @@
       ],
       "sourceSha256": "be0f88f6d5c6",
       "scanStatus": "program_scanned",
-      "readStatus": "unread",
-      "readingRecordPath": null,
-      "openQuestions": [],
-      "followUpDetails": []
+      "readStatus": "close_read",
+      "readingRecordPath": "REF/GAL_RESEARCH/READING/WA2_CC_U0119_U0124_2402.md",
+      "openQuestions": [
+        "L60251“很久以前想象的一模一样”指向何种三年前渊源待 2403+ 实证",
+        "L57340-L57345==L60268-L60273 已逐行复核为6:30起床首尾呼应，非隐式分支"
+      ],
+      "followUpDetails": [
+        "主角恢复独立致千晶“等价交换同居方案”提前失效并决定离开",
+        "终夜千晶反夺主导权、自知蛇足妨碍彼此却仍怕被遗忘，在春希欲告白时尖叫打断“别说出来”",
+        "1/3晨6:30首尾呼应：千晶不辞而别，春希开窗吹散气味决定理发复归日常"
+      ]
     },
     {
       "unitId": "WA2-0125",
