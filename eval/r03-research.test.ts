@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {
   buildR03ArmEComparison,
+  runBrainProsePrereqPipelineStudy,
   runCompleteR03OfflineStudy,
   runOldHouseRelevancePhrasingContrast,
   runParallelL1PolicyPrototype,
@@ -167,20 +168,26 @@ test("R03 Main Task 2: traceability chains, 4-way Dock prerequisite counterfactu
   assert.equal(crypt.afterL1ExpiredFixCheck.turn2NextD0Action, "keep_blank");
   assert.deepEqual(crypt.afterL1ExpiredFixCheck.turn2CompiledSelectedSparkIds, []);
 
-  // Independent Hotel Lab-Director paper contrast (OPT2_V2 epistemic safety)
+  // Independent Hotel Lab-Director paper contrast (OPT2_V3 positive observable-only framing)
   assert.equal(tr.hotel.labDirectorPaperContrast.independentOfArmE, true);
   assert.equal(tr.hotel.labDirectorPaperContrast.options.length, 3);
   const opt2 = tr.hotel.labDirectorPaperContrast.options.find(
-    (o) => o.optionId === "OPT2_V2_LAB_DIRECTOR_EPISTEMIC_SAFE"
+    (o) => o.optionId === "OPT2_V3_LAB_DIRECTOR_OBSERVABLE_ONLY"
   )!;
   assert.equal(opt2.isHumanUpperBound, true);
   assert.equal(opt2.spoilerClean, true);
+  assert.equal(opt2.negativeSecretHintClean, true);
+  assert.equal(opt2.prescriptedActionClean, true);
+  const opt2SparkSection = opt2.guidanceText.split("💡【台前当轮切口")[1] || "";
+  assert.ok(opt2SparkSection.length > 0);
   assert.ok(
-    !opt2.guidanceText.includes("仍守委托规矩未私自联络大厂"),
-    "OPT2_V2 must NEVER state unverified '未私自联络大厂' as an onstage objective fact"
+    !/不得|不可|严禁|私自|私下|别手|尚未|无法证实|未核实|未公开内容|凭空获知|声称|避嫌|退了两步|定死/.test(
+      opt2SparkSection
+    ),
+    "OPT2_V3 spark & stance must contain ZERO negative secret hints and ZERO prescripted character actions"
   );
-  assert.ok(opt2.guidanceText.includes("本人自述"));
-  assert.ok(opt2.guidanceText.includes("许岚仅能察觉周叙这一侧"));
+  assert.ok(opt2SparkSection.includes("业内提前招标的风声已传进小研发室"));
+  assert.ok(opt2SparkSection.includes("同在套房桌旁的许岚正专注于手头核算文件"));
 });
 
 test("R03 Main Task 3: cross-turn B vs E compatibility under identical simulated Sync inputs", () => {
@@ -330,6 +337,70 @@ test("R03 Task 3 (offline prototype only): 3-policy parallel-L1 comparison acros
   assert.equal(sc5.policyOutcomes.POLICY_1_CURRENT_PROD.eligible, false);
   assert.equal(sc5.policyOutcomes.POLICY_2_EXPLICIT_OVERRIDES_IMPLICIT.eligible, false);
   assert.equal(sc5.policyOutcomes.POLICY_3_VERIFIED_EXPLICIT_BYPASS.eligible, false);
+  assert.equal(proto.realPipelineStudy.cases.length, 11);
+});
+
+test("R03 Audit Counterexample (real parseBrainProseOutput -> mergeBrainPayload -> gating): layer shorthand info loss, cumulative/parallel/omission/swap contrasts", () => {
+  const study = runBrainProsePrereqPipelineStudy();
+  assert.equal(study.cases.length, 11);
+
+  // 1) Exact audit counterexample reproduction: `前置：L1` vs `前置：#1+#2`
+  const audit = study.auditCounterexampleReproduced;
+  assert.deepEqual(audit.shorthandL1Parsed, ["L1"]);
+  assert.deepEqual(audit.shorthandL1Merged, ["SP_20_1"]); // ONLY first L1 mapped!
+  assert.deepEqual(audit.explicitHashParsed, ["#1", "#2"]);
+  assert.deepEqual(audit.explicitHashMerged, ["SP_20_1", "SP_20_2"]); // BOTH L1 mapped!
+  assert.equal(audit.policy1BlocksShorthand, true, "Current prod must block L2 under `前置：L1` when #2 is still available");
+  assert.equal(audit.policy3FalselyUnlocksShorthand, true, "Policy 3 falsely unlocks L2 under `前置：L1` when only #1 is consumed");
+  assert.equal(audit.policy1BlocksExplicitHash, true, "Current prod blocks L2 under `前置：#1+#2` when #2 is available");
+  assert.equal(audit.policy3BlocksExplicitHash, true, "Policy 3 blocks L2 under `前置：#1+#2` when #2 is available");
+  // End-to-end Sync + compileAdvisoryCompass on current prod blocks L2 cleanly
+  assert.deepEqual(audit.endToEndSyncOnShorthandL1.prodUnreviewedUnlockedIds, []);
+  assert.equal(audit.endToEndSyncOnShorthandL1.prodNextD0PickIds.includes("SP_20_3"), false);
+  assert.equal(audit.endToEndSyncOnShorthandL1.prodCompiledContainsVaultOpen, false);
+
+  const byCase = new Map(study.cases.map((c) => [c.caseId, c]));
+
+  // 2) Cumulative AND: both consumed unlocks all 3; B expired blocks all 3; no prereq tag blocks all 3
+  const bothDone = byCase.get("PIPE_03_CUM_EXPLICIT_1_2_BOTH_DONE")!;
+  assert.equal(bothDone.policyOutcomes.POLICY_1_CURRENT_PROD.eligible, true);
+  assert.equal(bothDone.policyOutcomes.POLICY_3_VERIFIED_EXPLICIT_BYPASS.eligible, true);
+  const bExpired = byCase.get("PIPE_04_CUM_EXPLICIT_1_2_A_DONE_B_EXPIRED")!;
+  assert.equal(bExpired.policyOutcomes.POLICY_1_CURRENT_PROD.eligible, false);
+  assert.equal(bExpired.policyOutcomes.POLICY_3_VERIFIED_EXPLICIT_BYPASS.eligible, false);
+  const noTag = byCase.get("PIPE_05_CUM_NO_EXPLICIT_TAG_ONLY_A_DONE")!;
+  assert.equal(noTag.policyOutcomes.POLICY_1_CURRENT_PROD.eligible, false);
+  assert.equal(noTag.policyOutcomes.POLICY_3_VERIFIED_EXPLICIT_BYPASS.eligible, false);
+
+  // 3) Parallel alternative asymmetry under `前置：L1`: 1st branch unlocks Policy 3, 2nd branch blocks ALL 3!
+  assert.equal(study.parallelAlternativeAsymmetry.shorthandL1_whenFirstConsumed_policy3Eligible, true);
+  assert.equal(study.parallelAlternativeAsymmetry.shorthandL1_whenSecondConsumed_policy3Eligible, false);
+  assert.equal(study.parallelAlternativeAsymmetry.shorthandL1FailsSecondParallelBranchUnderAllPolicies, true);
+  const explicitHash2 = byCase.get("PIPE_08_PAR_EXPLICIT_HASH2_SECOND_DONE")!;
+  assert.deepEqual(explicitHash2.mergedResolvedRequiresSparkIds, ["SP_20_2"]);
+  assert.equal(explicitHash2.policyOutcomes.POLICY_3_VERIFIED_EXPLICIT_BYPASS.eligible, true);
+  assert.equal(explicitHash2.policyOutcomes.POLICY_1_CURRENT_PROD.eligible, false);
+
+  // 4) Partial omission (`前置：#1` on cumulative vault): Policy 1 safely blocks, Policy 3 falsely unlocks
+  const omit = byCase.get("PIPE_09_PARTIAL_OMISSION_HASH1_ONLY_A_DONE")!;
+  assert.deepEqual(omit.mergedResolvedRequiresSparkIds, ["SP_20_1"]);
+  assert.equal(omit.policyOutcomes.POLICY_1_CURRENT_PROD.eligible, false);
+  assert.equal(omit.policyOutcomes.POLICY_3_VERIFIED_EXPLICIT_BYPASS.eligible, true);
+
+  // 5) Same-layer order swap (`[铜钥,密码]` vs `[密码,铜钥]` under `前置：L1`) flips Policy 3 on identical world state!
+  assert.equal(study.orderSwapSensitivity.orderAB_policy3Eligible, true);
+  assert.equal(study.orderSwapSensitivity.orderBA_policy3Eligible, false);
+  assert.equal(study.orderSwapSensitivity.policy3FlippedByBulletOrderAlone, true);
+  assert.equal(study.orderSwapSensitivity.policy1InvariantAcrossSwap, true);
+  const swapPassDone = byCase.get("PIPE_11_ORDER_SWAP_BA_SHORTHAND_L1_PASS_DONE")!;
+  assert.equal(swapPassDone.policyOutcomes.POLICY_1_CURRENT_PROD.eligible, false);
+  assert.equal(swapPassDone.policyOutcomes.POLICY_3_VERIFIED_EXPLICIT_BYPASS.eligible, true);
+
+  // 6) Real frozen R02_BRAIN_07 Dock check: if player chose SP_102_2 (2nd L1), even Policy 3 blocks SP_102_3!
+  assert.deepEqual(study.realDockFrozenProseCheck.mergedRequiresSparkIds, ["SP_102_1"]);
+  assert.equal(study.realDockFrozenProseCheck.whenPlayerTakesSecondL1_Sp102_2.policy1Eligible, false);
+  assert.equal(study.realDockFrozenProseCheck.whenPlayerTakesSecondL1_Sp102_2.policy2Eligible, false);
+  assert.equal(study.realDockFrozenProseCheck.whenPlayerTakesSecondL1_Sp102_2.policy3Eligible, false);
 });
 
 test("R03 complete offline study aggregator is deterministic with zero mutations", () => {
