@@ -18,12 +18,11 @@
      - 真实 SillyTavern 在线正常切换 Swipe 时会触发 `MESSAGE_SWIPED`，此前在线路径可触发回滚；
      - 但在以下真实场景中仍会出现未收到 `MESSAGE_SWIPED` 却直接进入 `loadStateFromChat()` 或下轮生成的风险：① 关闭/重装/更新脚本期间切过 Swipe 后重进聊天；② 页面异常刷新或移动/远程端同步聊天文件后加载；③ 同楼层创建分支且分支落在不同 Swipe；④ `MESSAGE_SWIPED` 丢失或早于脚本绑定。
    - **修复方案**（最小无侵入）：
-     - 在 `MicroLedger` 增加极轻量持久化来源标识 `activeSwipeFloor` / `activeSwipeId`（由 `applySyncResult`、`saveFloorCheckpoint`、`rollbackToFloor` 自动写入，随 `buildSlimBackupState` 保留，不增加 Prompt/Sync JSON/用户设置），彻底将「当前活跃状态身份」与「历史快照身份」解耦。
-     - 新增纯函数 `detectActiveSwipeMismatch()` 与活跃身份解析器 `resolveActiveSwipeIdentity()`：按 **① 显式 `activeSwipeFloor/activeSwipeId` → ② 活跃账本既有记录级 `swipeId`（`recentFacts`/`plantedTraces`/`clockTickedKeys`，兼容升级前已存在的轻量备份）→ ③ 同源快照兜底（仅当快照与活跃状态同源，严禁用较旧 `chatMetadata` 补回的历史快照推断较新轻量缓存的 Swipe 身份）** 三级判定。
+     - 在 `MicroLedger` 增加极轻量持久化来源标识 `activeSwipeFloor` / `activeSwipeId`（由 `applySyncResult`、`saveFloorCheckpoint`、`rollbackToFloor` 自动写入，随 `buildSlimBackupState` 保留，不增加 Prompt/Sync JSON/用户设置），彻底将「当前活跃状态身份」与「历史快照身份」解耦；同时在极少数无任何来源信息的旧版（V5.2.7/V5.2.8）轻量备份胜过较旧 `chatMetadata` 时，持久化极轻量 `unverifiedSwipeFloor` 标记（绝不伪造 `activeSwipeId`，下次有效 Sync/快照/回滚即自动清除），避免首次写回 `chatMetadata` 后二次重载或 `ensureActiveChatSynced()` 误拿旧快照充当当前身份而反复回滚。
+     - 新增纯函数 `detectActiveSwipeMismatch()` 与活跃身份解析器 `resolveActiveSwipeIdentity()`：按 **① 显式 `activeSwipeFloor/activeSwipeId` → ② 活跃账本既有记录级 `swipeId`（`recentFacts`/`plantedTraces`/`clockTickedKeys`，兼容升级前已存在的轻量备份）→ ③ 同源快照兜底（仅当快照与活跃状态同源且未标记 `unverifiedSwipeFloor`，严禁用较旧 `chatMetadata` 补回的历史快照推断较新轻量缓存的 Swipe 身份）** 三级判定。
      - 当较新浏览器/扩展轻量备份（`LAST_ACTIVE_CHAT_SLIM_KEY`）胜过延迟落盘的较旧 `chatMetadata` 时：
-       - 若宿主当前显示与轻量备份一致的 Swipe（如 Swipe 1），保留较新合法进展**绝不误回退**，同时补齐缺失的目标 Swipe 快照并保留原有旧 Swipe 快照；
-       - 若宿主当前显示另一 Swipe（如 Swipe 0），准确识别不一致并从补回的历史快照恢复对应分支（或无同楼层快照时回退至更早楼层），写回双层存储使二次重载保持一致；
-       - 若为无任何来源信息的早期旧版轻量备份，保守不触发未经证实的强制回滚。
+       - 若宿主当前显示与轻量备份一致的 Swipe（如 Swipe 1），保留较新合法进展**绝不误回退**（涵盖无来源旧版轻量备份首次加载、写回、二次 `loadStateFromChat()`、`ensureActiveChatSynced()`、`GENERATION_STARTED` 全链路），并保留原有旧 Swipe 历史快照供随时切回；新版备份同步补齐目标 Swipe 快照；
+       - 若宿主当前显示另一 Swipe（如 Swipe 0），新版存档直接按 Swipe 身份识别不一致并恢复对应快照（无同楼层快照时回退更早楼层）；对于**无任何来源信息的 V5.2.7 / V5.2.8 旧版轻量备份**，当目标 Swipe 已存在同楼层历史快照且该楼层已记录事实与活跃账本分歧时，优先恢复已证实的目标 Swipe 快照以阻止错分支事实进入 `@D0`，同时保留同 Swipe 手动编辑与 Brain→Sync 正常进展不被误判。
      - `reconcileLoadedChatState()` 在同聊天重载与同楼层分支分叉两条路径均接入上述检测；`rollbackToFloor()` 增加同楼层 `latestBrainNotes` 防串台守卫，并在恢复历史快照后自动补跑 V5.3.1→V5.3.2→V5.3.3 迁移与旧 `ambientTrace` 转换，避免回滚旧快照导致 schema 回退。
      - `GENERATION_STARTED`（`normal` / `continue`）与 `ensureActiveChatSynced()`（跳过 Brain/Sync 飞行后竞态检查，保留原有 `hasAssistantTimelineRewritten` 丢弃逻辑）补齐漏事件兜底，确保 `@D0` 注入前不残留旧 Swipe 数据。
 2. **多版本存档迁移与 Swipe 回归测试集**（`nde-v5/swipe-migration-rc.test.ts`）

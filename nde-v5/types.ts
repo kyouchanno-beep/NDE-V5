@@ -648,6 +648,8 @@ export interface MicroLedger {
   activeSwipeFloor?: number;
   /** Swipe ID of `activeSwipeFloor` for the active state (preserved in slim backups; disambiguates slim active state vs older checkpoints). */
   activeSwipeId?: number;
+  /** Set when a legacy slim backup without Swipe provenance won over older chatMetadata checkpoints; prevents subsequent loads/self-checks from mistaking older checkpoints for active state identity until next verified Sync/Brain/rollback. */
+  unverifiedSwipeFloor?: number;
   /** V5.3.2 one-shot cooldown-piercing Brain wake granted on first Candidate -> Converged promotion. */
   pendingConvergePierce?: boolean;
   /** Human-readable reason for the pending convergence pierce wake. */

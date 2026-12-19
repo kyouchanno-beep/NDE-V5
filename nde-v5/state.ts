@@ -1133,6 +1133,7 @@ export function applySyncResult(
   next.micro.lastBranchSig = effectiveBranchSig;
   next.micro.activeSwipeFloor = floor;
   next.micro.activeSwipeId = swipeId;
+  delete next.micro.unverifiedSwipeFloor;
   if (isNewFloorAdvance) {
     next.micro.turnsSinceBrain += 1;
     // Advance Session-Scoped avoidance anchor TTL on genuinely new assistant turns
@@ -2538,6 +2539,7 @@ export function saveFloorCheckpoint(
   }
   next.micro.activeSwipeFloor = floor;
   next.micro.activeSwipeId = swipeId;
+  delete next.micro.unverifiedSwipeFloor;
   const cpMacro = clonePlain(next.macro);
   cpMacro.latestBrainNotes = "";
   compactCheckpointVault(next.cpVaults, cpMacro);
@@ -2734,6 +2736,7 @@ export function rollbackToFloor(
   );
   healed.micro.activeSwipeFloor = target.floor;
   healed.micro.activeSwipeId = typeof target.swipeId === "number" ? target.swipeId : 0;
+  delete healed.micro.unverifiedSwipeFloor;
   healed.sessionMeta = preservedSessionMeta;
   healed.checkpoints = keptCheckpoints;
   gcCheckpointVaults(healed);
@@ -2782,6 +2785,37 @@ export interface ActiveSwipeMismatchInfo {
   identitySource: ActiveSwipeIdentitySource;
   hasMatchFloorCheckpoint: boolean;
   hasTargetCheckpoint: boolean;
+}
+
+function extractFloorFactKey(
+  micro: Pick<MicroLedger, "recentFacts"> | undefined,
+  floor: number
+): string {
+  const facts = Array.isArray(micro?.recentFacts) ? micro!.recentFacts : [];
+  const parts: string[] = [];
+  for (const raw of facts) {
+    if (!raw || typeof raw !== "object") continue;
+    const fObj = raw as { floor?: unknown; fact?: unknown; text?: unknown };
+    if (fObj.floor !== floor) continue;
+    const txt =
+      typeof fObj.fact === "string"
+        ? fObj.fact.trim()
+        : typeof fObj.text === "string"
+          ? fObj.text.trim()
+          : "";
+    if (txt) parts.push(txt);
+  }
+  return parts.join("\n");
+}
+
+function isUnverifiedLegacySwipeAtFloor(
+  state: Pick<NdeV5State, "micro">,
+  matchFloor: number,
+  options?: { checkpointsFromOlderMeta?: boolean }
+): boolean {
+  if (options?.checkpointsFromOlderMeta) return true;
+  const uvFloor = state.micro?.unverifiedSwipeFloor;
+  return typeof uvFloor === "number" && Number.isFinite(uvFloor) && uvFloor >= matchFloor;
 }
 
 /**
@@ -2861,8 +2895,8 @@ function resolveActiveSwipeIdentity(
   }
 
   // 3) Same-source checkpoint fallback (ONLY when checkpoints belong to the same save as active state;
-  // NEVER infer a newer slim backup's Swipe identity from older grafted chatMetadata checkpoints!)
-  if (!options?.checkpointsFromOlderMeta && matchFloorCps.length > 0) {
+  // NEVER infer a newer/previously-merged unproven slim backup's Swipe identity from older checkpoints!)
+  if (!isUnverifiedLegacySwipeAtFloor(state, matchFloor, options) && matchFloorCps.length > 0) {
     let latestMatchCp = matchFloorCps[0];
     for (const cp of matchFloorCps) {
       if ((cp.savedAt || 0) >= (latestMatchCp.savedAt || 0)) {
@@ -2915,6 +2949,7 @@ export function detectActiveSwipeMismatch(
     .reverse()
     .find((c) => (typeof c.swipeId === "number" ? c.swipeId : 0) === preferredSwipeId);
   const hasTargetCheckpoint = Boolean(targetCp);
+  const unverifiedLegacy = isUnverifiedLegacySwipeAtFloor(state, matchFloor, options);
   const identity = resolveActiveSwipeIdentity(
     state,
     matchFloor,
@@ -2946,11 +2981,36 @@ export function detectActiveSwipeMismatch(
       hasTargetCheckpoint,
     };
   }
+  // Case A2: unproven legacy V5.2.7/V5.2.8 slim backup merged with older checkpoints, and the host
+  // currently displays a Swipe that HAS a saved checkpoint at matchFloor whose committed Sync fact
+  // disagrees with the unproven active state -> restore the verified matching Swipe checkpoint so
+  // wrong-Swipe facts do not leak into @D0, while preserving same-Swipe manual/Brain edits (same fact)
+  // and preserving newer Swipe progress when no target checkpoint exists.
+  if (
+    unverifiedLegacy &&
+    activeMaxFloor >= matchFloor &&
+    recordedSwipeId === null &&
+    targetCp
+  ) {
+    const targetFactKey = extractFloorFactKey(targetCp.micro, matchFloor);
+    const activeFactKey = extractFloorFactKey(state.micro, matchFloor);
+    if (targetFactKey && activeFactKey !== targetFactKey) {
+      return {
+        mismatch: true,
+        reason: "different_swipe",
+        matchFloor,
+        recordedSwipeId: null,
+        identitySource: "none",
+        hasMatchFloorCheckpoint,
+        hasTargetCheckpoint,
+      };
+    }
+  }
   // Case B: active state was previously rolled back before matchFloor (e.g. while viewing an unsynced
   // swipe), and the host is now displaying a swipe on matchFloor that HAS a valid same-source checkpoint.
   // Skipped when checkpoints were grafted from an older chatMetadata so stale checkpoints never resurrect
   // over a newer rolled-back slim state.
-  if (!options?.checkpointsFromOlderMeta && activeMaxFloor < matchFloor && targetCp) {
+  if (!unverifiedLegacy && activeMaxFloor < matchFloor && targetCp) {
     const targetCpMaxFloor = Math.max(
       targetCp.macro?.initializedAtFloor ?? -1,
       targetCp.macro?.lastBrainFloor ?? -1,
@@ -3313,6 +3373,27 @@ export function reconcileLoadedChatState(
     } else if (mergedMaxFloor > swipeMismatch.matchFloor && mergedMaxFloor <= currentLastFloor) {
       merged.micro.activeSwipeFloor = mergedMaxFloor;
       merged.micro.activeSwipeId = preferredSwipeId;
+      delete merged.micro.unverifiedSwipeFloor;
+      needsPersist = true;
+    }
+  } else if (
+    options?.checkpointsFromOlderMeta &&
+    swipeMismatch.matchFloor >= 0 &&
+    swipeMismatch.identitySource === "none"
+  ) {
+    // Legacy V5.2.7/V5.2.8 slim backup without Swipe provenance won over older chatMetadata:
+    // persist `unverifiedSwipeFloor` so subsequent reloads and ensureActiveChatSynced() never
+    // mistake the older grafted checkpoints for the active state's own Swipe identity!
+    const mergedMaxFloor = Math.max(
+      merged.macro.initializedAtFloor ?? -1,
+      merged.macro.lastBrainFloor ?? -1,
+      merged.micro.lastSyncedFloor ?? -1
+    );
+    if (mergedMaxFloor >= swipeMismatch.matchFloor) {
+      merged.micro.unverifiedSwipeFloor = Math.max(
+        merged.micro.unverifiedSwipeFloor ?? -1,
+        swipeMismatch.matchFloor
+      );
       needsPersist = true;
     }
   }
