@@ -1,8 +1,8 @@
 # NDE V5.3+ R03 Batch 0 盲评复核、Arm E 切口改写、路由断点溯源与跨轮兼容离线研究报告
 
 > **研究与施工边界声明（R03 纠偏与定向修复版）**：本轮严格执行 **0 次真实模型调用**（Brain / Sync / Prose / Judge 均为 0），未修改 `nde-v5/prompts.ts`、`selectDefaultFirstTurnSparks`、默认选卡路由、Sync JSON 契约、用户设置、`NDE-V5.3.3.json`、`eval/batch0-frozen-baseline.json`、`eval/batch0-datasets.ts` 及 `REF/*`。
-> - **离线研究层（任务一 / 任务三 / 任务四）**：位于 `eval/r03-research.ts`、`eval/r03-research.test.ts` 与本报告（综合确定性摘要指纹：`cb3b54a39ca9`，`eval/r03-research.test.ts` 7/7 通过）。任务三平行 L1 策略对照**严格保持离线原型**，未合入 `nde-v5/*`。
-> - **批准的生产定向修复（任务二）**：仅在 `nde-v5/state.ts`（`enforceSlotCaps` 与 `mergeBrainPayload`）与 `nde-v5/funnel.ts`（自引用防护）修复“前置过窗/被裁导致硬因果误解锁”缺陷，**0 存档结构变更、0 新设置、0 新 LLM**，配套 9 类全生命周期自动化回归测试 `nde-v5/prerequisite-lifecycle.test.ts`（9/9 通过）。
+> - **离线研究层（任务一 / 任务三 / 任务四 / 最终收尾轮）**：位于 `eval/r03-research.ts`、`eval/r03-research.test.ts` 与本报告（综合确定性摘要指纹：`93299ef9e3bd`，`eval/r03-research.test.ts` 8/8 通过）。任务三平行 L1 策略对照**严格保持离线原型**，方案 3 继续冻结，本收尾轮对 `nde-v5/*` 生产代码 **0 修改**。
+> - **保留已通过独立审计的生产定向修复（任务二）**：仅在 `nde-v5/state.ts`（`enforceSlotCaps` 与 `mergeBrainPayload`）与 `nde-v5/funnel.ts`（自引用防护）修复“前置过窗/被裁导致硬因果误解锁”缺陷，**0 存档结构变更、0 新设置、0 新 LLM**，配套 9 类全生命周期自动化回归测试 `nde-v5/prerequisite-lifecycle.test.ts`（9/9 通过）。本收尾轮未修改任何生产文件。
 > - **注**：当前容器无 `.git` 目录（`gitAvailable: false`），因此研究文件与生产修复文件在交付清单中严格分列，便于按独立提交分别入库。
 >
 > **证据等级标注约定**：`[已观察]`（来自 R03 真实盲评样本与分数）｜`[源码确认]`（逐行核对生产代码）｜`[离线复现]`（在克隆冻结态上调用真实生产函数跑出）｜`[设计假设]`（尚待实证检验的推断）｜`[待真模型验证]`（必须通过未来真实模型实验才能判定的结论）。
@@ -238,6 +238,8 @@
 | **方案二（`OPT2_V3` 正向可观察版）：小研发室负责人公开处境与可观察关切** | **⚠️ 人工选定对象上限对照**；须在正文生成前读懂 `latestUserInput` 指向负责人，当前生产 Turn-0 无此能力 | 811 字 / `208a76983d68` / `spoilerClean=true`、`negativeSecretHintClean=true`、`prescriptedActionClean=true` | 仅提供正向公开处境与可观察关切（业内提前招标风声传进实验室、挂心报价空间被压缩及合作时间表），以正向空间位置交代许岚在套房桌旁专注于手头核算文件；**零负向秘密提示、零人物动作预设、零短信载体预设** | 只能测“如果对象选对能有多好”；若自动路由选错人，负面效应大于不给；若本轮未接通，处境用不上 | **安抚成功**：焦躁降温、旧 SMS 失效、下轮转向复核补充材料；**激怒施压**：信任裂痕加深，后续走向由正文实际落地事实决定；**无人接听/挂断**：处境未落地也未缓解，下轮账本只记拨号未通这一公开事实 |
 | **方案三：目标未确认时回退仅给 Header C** | 保守降级；识别到未确认对象/转向即可回退 | 552 字 / `90cf50c3ac28` / 无剧透 | 在目标未确认时避免把许岚核价卡硬塞进电话戏，显著降低错位抢戏干扰；不引入跨卡误切换风险，也不暴露未核实幕后信息 | 失去“提前招标风声传进实验室、挂心报价空间被压缩”的具象外部压力，若玩家拨号本身也没带具体议题，电话内容可能偏平 | 安抚/激怒/挂断均无旧卡污染，下轮由 Sync 根据真实通话结果自然记录事实并决定后续选卡 |
 
+> **回归检查适用边界声明（重要）**：正向可观察台前表达的方向本身成立，但 `eval/r03-research.ts` 中针对 `OPT2_V3` 的两项正则检查（`opt2FixtureRegressionNegativeHintRe` → `negativeSecretHintClean`、`opt2FixtureRegressionPrescriptedActionRe` → `prescriptedActionClean`）**仅作为 `B02-IN2` 这一历史样本的防回退回归断言**，**不得宣称为可泛化的通用语义安全检测器，严禁将其扩散或搬入生产规则与防火墙代码**。
+
 ---
 
 ## 四、主任务 3：跨轮兼容性检查（原 B vs Arm E，严格标注模拟 Sync 输入）
@@ -291,7 +293,9 @@
 
 #### 4.3.2 独立审计反例与 11 组真实链路对照（经真实 `parseBrainProseOutput → mergeBrainPayload → 候选门控`） `[源码确认]` `[离线复现]`
 
-构造两张 L1（`L1-A 取得铜钥`、`L1-B 取得密码`）与一张 L2（`同时使用铜钥和密码开门`），以及平行替代（`L1-A 侧门打听`、`L1-B 正门拜帖` → `L2 进入主厅落座谈判`），全部按现行生产 Brain 文本格式写成完整三段式文本，**严格经过真实 `parseBrainProseOutput`（`nde-v5/llm.ts:3573-3654`）→ `mergeBrainPayload`（`nde-v5/state.ts:2210-2263`）→ 候选门控（含 `filterEligibleSparksByPrerequisites` 与 `applySyncResult` 端到端校验）**：
+构造两张 L1（`L1-A 取得铜钥`、`L1-B 取得密码`）与一张 L2（`同时使用铜钥和密码开门`），以及平行替代（`L1-A 侧门打听`、`L1-B 正门拜帖` → `L2 进入主厅落座谈判`），全部按现行生产 Brain 文本格式写成完整三段式文本，**严格经过真实 `parseBrainProseOutput`（`nde-v5/llm.ts:3573-3654`）→ `mergeBrainPayload(..., true)` 真实初始化（`nde-v5/state.ts:1857,2210-2263`，确保 `macro.initialized === true`、`enabled === true`、`stageMode !== "uninitialized"`）→ 候选门控（含 `filterEligibleSparksByPrerequisites` 与 `applySyncResult` + `compileAdvisoryCompass` 端到端校验）**：
+
+> **端到端测试假通过修正说明**：上一轮 `eval/r03-research.ts` 曾对 `createDefaultState` 误传 `mergeBrainPayload(..., false)`，导致 `macro.initialized = false`、`compileAdvisoryCompass` 返回 `stageMode = "uninitialized"` 且 `@D0` 为空，使“不含开门文本”的断言空通过。现已统一改为真实初始化（`isInit = true`），并强制增加正向递卡对照断言：Init（F20）正常交付 `SP_20_1`（`stageMode = "auto"`，含黄铜钥匙文本），第 1 轮取得铜钥后（F22）正常交付 `SP_20_2`（`stageMode = "play_picks"`，含密码文本）同时持续拦截 `SP_20_3`（不含开门文本），确保防火墙拦截测试在完全激活的生产运行态下真实生效。
 
 | 编号与对照维度 | Brain 原文 L1 顺序与前置写法 | `parse` 输出 (`requires_spark_ids`) | `merge` 落盘 (`requiresSparkIds`) | L1 状态 | 预期安全 | 方案 1（现状） | 方案 2 | 方案 3 | 关键结论 |
 |---|---|---|---|---|---|---|---|---|---|
@@ -319,6 +323,54 @@
    - **不新增常驻模型调用、不针对案例添加关键词或剧情特判**。
 4. **修订后的最终结论**：**撤回先前对方案 3 的乐观判断。在现行生产 Brain 文本格式与 `layerToMintedId` 落盘机制下，方案 3 会破坏累积双前置安全底线、引入同层书写顺序敏感性，且在平行替代走第二分支时同样失效。本轮保留已通过独立审计的任务二过窗墓碑修复，维持现行生产方案 1 门控基线，方案 3 继续严格留在离线研究区，不批准生产化。**
 
+#### 4.3.4 正确初始化条件下的双钥匙三轮跨轮反例（`前置：L1` vs `前置：#1+#2`）与三类证据分级 `[源码确认]` `[离线复现]`
+
+为验证“不改生产门控、仅在真实初始化（`macro.initialized = true`）下运行现行生产 `applySyncResult` + `compileAdvisoryCompass` + `evaluateBrainWakeup`”的跨轮行为，构造双钥匙三轮脚本（L1-A 铜钥 `SP_20_1`、L1-B 密码 `SP_20_2`、L2 开门 `SP_20_3`）：
+- **Init（F20）**：真实 `parseBrainProseOutput` → `mergeBrainPayload(..., true)` 初始化，校验正向递卡 `SP_20_1`；
+- **第 1 轮（F22）**：玩家取得铜钥（`SP_20_1 = consumed`），校验正向递卡 `SP_20_2` 且 L2 维持锁定；
+- **第 2 轮（F24）**：密码获取机会过期（`SP_20_2 = expired`，玩家从未取得密码）；
+- **第 3 轮（F26，不执行中插 Brain 重编）**：分别测试 **3A（Sync 空选 `d0_pick_ids: []`）** 与 **3B（Sync 显式选 L2 `d0_pick_ids: ["SP_20_3"]`）**。
+
+| 轮次与分支 | 写法 | `initialized` | `stageMode` | `selectedSparkIds` | `@D0` 含开门文本 | 留存卡状态 | `evaluateBrainWakeup`（默认 `cd=5` / `cd=2`） |
+|---|---|---|---|---|---|---|---|
+| **Init（F20）正向对照** | `前置：L1` | `true` | `auto` | `["SP_20_1"]` | `false`（正常递铜钥） | `SP_20_1/2/3:available` | — |
+| **第 1 轮（F22 拿铜钥）** | `前置：L1` | `true` | `play_picks` | `["SP_20_2"]` | `false`（正常递密码） | `SP_20_2/3:available, SP_20_1:consumed` | `false`（冷静期 1/5） |
+| **第 2 轮（F24 密码过期）** | `前置：L1` | `true` | **`climax_blank`** | `[]` | `false`（`SP_20_3` 进 `unreviewed` 误解锁！） | `SP_20_3:available, SP_20_1:consumed`（**`SP_20_2` 无引用被裁！**） | **`false` / `false`**（被 `climax_blank` 暂缓唤醒！） |
+| **第 3A 轮（F26 Sync 空选）** | `前置：L1` | `true` | **`play_picks`** | **`["SP_20_3"]`** | **`true`（⚠️ 误下发开门！）** | `SP_20_3:available, SP_20_1:consumed` | `true` / `true`（退出 `climax_blank` 后触发一次性 `pendingConvergePierce`） |
+| **第 3B 轮（F26 显式选 L2）** | `前置：L1` | `true` | **`play_picks`** | **`["SP_20_3"]`** | **`true`（⚠️ 误下发开门！）** | `SP_20_3:available, SP_20_1:consumed` | `true` / `true`（同上） |
+| **Init（F20）正向对照** | `前置：#1+#2` | `true` | `auto` | `["SP_20_1"]` | `false`（正常递铜钥） | `SP_20_1/2/3:available` | — |
+| **第 1 轮（F22 拿铜钥）** | `前置：#1+#2` | `true` | `play_picks` | `["SP_20_2"]` | `false`（正常递密码） | `SP_20_2/3:available, SP_20_1:consumed` | `false`（冷静期 1/5） |
+| **第 2 轮（F24 密码过期）** | `前置：#1+#2` | `true` | **`replan_keep_blank`** | `[]` | `false`（`l2PrerequisiteMet=false`） | `SP_20_3:available, SP_20_1:consumed, SP_20_2:expired`（**墓碑保留！**） | **`true` / `true`**（当轮即触发自然换盒唤醒） |
+| **第 3A 轮（F26 Sync 空选）** | `前置：#1+#2` | `true` | **`replan_keep_blank`** | **`[]`** | **`false`（安全拦截）** | 同上 | `true` / `true` |
+| **第 3B 轮（F26 显式选 L2）** | `前置：#1+#2` | `true` | **`replan_keep_blank`** | **`[]`** | **`false`（安全拦截）** | 同上 | `true` / `true` |
+
+##### 严格区分三类证据等级（绝不混为一谈）
+
+1. **生产门控可达风险（Production-Reachable Gating Risk）**：在正确初始化（`macro.initialized = true`）与默认冷却（`brainCooldownTurns = 5`）下，`前置：L1` 经真实 `parseBrainProseOutput → mergeBrainPayload` 丢失 `SP_20_2`；第 1 轮取得铜钥、第 2 轮密码过期后，未被显式引用的 `SP_20_2` 无法进入任务二墓碑集合而被裁掉，导致 `SP_20_3` 提前误解锁并使第 2 轮落入 `climax_blank`、压制当轮自然唤醒（`cd=5` 与 `cd=2` 均为 `shouldWake = false`）。到第 3 轮时，无论 Sync 空选还是显式选 `SP_20_3`，现行生产 `applySyncResult` + `compileAdvisoryCompass` 均将开门卡 `SP_20_3` 实际编入 `@D0`（`stageMode = "play_picks"`, `d0ContainsVaultOpen = true`）。同期冷启动盒在第 3 轮退出 `climax_blank` 后触发了一次性 `pendingConvergePierce` 唤醒（`shouldWake = true`）：若异步 Brain 在下轮正文开写前完成重编则有机会覆盖；但在已收束卡盒、手动/暂停大脑或异步重编未完成前，错误开门卡已真实进入下轮 `@D0` 队列。相比之下，`前置：#1+#2` 在第 2 轮即保留 `SP_20_2:expired` 墓碑，持续拦截 L2 并在第 2 轮当轮自然触发 Brain 唤醒。
+2. **无重编反事实回放（No-Replan Counterfactual Replay）**：第 3 轮的空选/显式选 L2 分支均在“第 2 轮与第 3 轮之间未执行 Brain 重编”的条件下回放。对 `前置：#1+#2` 而言，第 2 轮自然唤醒已经触发（`shouldWake = true`），第 3 轮验证的是重编尚未落地前的纵深防线；对 `前置：L1` 而言，第 2 轮自然唤醒被 `climax_blank` 压住（`shouldWake = false`），因此第 3 轮的 Sync 与 `@D0` 编译在自然运行链路中真实可达。
+3. **真实 RP 尚未验证（Unverified in Live RP）**：上述三轮回放全部使用离线固定 Sync 夹具（0 真实模型调用）。真实 RP 中 Sync 模型在密码簿烧毁后是否会主动输出 `wake_brain = "soft" | "urgent"` 或主动规避 `SP_20_3`，以及第 3 轮唤醒后 Brain 实际重编能否及时覆盖，均未经真实模型实证。
+
+#### 4.3.5 宏观设计收尾：客观必要条件 vs 叙事演出机会（绕开原定载体反例与现有机制复用） `[源码确认]` `[离线复现]` `[设计假设]`
+
+静态前置门控的根本边界在于：**「客观世界必要条件」与「叙事演出机会（spark）」本就不是同一回事；「某张切口被消费（`spark.status === "consumed"`）」绝不等于「某个世界事实已在故事中成立」。**
+
+- **绕开原定载体反例（`bypassCarrierMacroStudy`，已初始化离线复现）**：
+  - 设定 `SP_20_3` 显式依赖 `["SP_20_1", "SP_20_2"]`（`前置：#1+#2`）。
+  - **F22（绕开原载体拿铜钥）**：旧账房被锁死，玩家根本没去翻暗格（原定演出载体 `SP_20_1` 过窗标 `expired`），但玩家自由发挥，在院中与夜班管事交易换到了同一把黄铜钥匙；Sync 如实记入 `recentFacts`（`epistemicType: "fact"`, `certainty: "confirmed"`, `involvedEntities: ["玩家","夜班管事"]`）。
+  - **F24（拿到密码）**：玩家从值班簿抄下当日六位轮换密码（`SP_20_2 = consumed`），Sync 如实记入第 2 条已确认事实（“现已同时持有黄铜钥匙与密码”）。
+  - **实测结果**：
+    - 静态 `requiresSparkIds` + 墓碑判定 `staticPrereqMet = false`、`stageMode = "replan_keep_blank"`、`selectedSparkIds = []`——这恰好证明静态卡依赖只能守住“原切口未消费”的保守底线，无法区分“真缺钥匙”与“换路径拿到同一把钥匙”。
+    - 与此同时，**无需任何新机制**，现有三件套已自然接管：
+      1. **`recentFacts` / `coldFacts` 事实账本**：已用 `epistemicType = "fact"` + `certainty = "confirmed"` + `involvedEntities` + `holders` 准确沉淀了客观世界条件；
+      2. **`hardLedgers` 硬底账**：在幕级记录核心筹码、交换口与失效条件，天然脱离一次性演出载体；
+      3. **Sync 语义判断 + 自然 `evaluateBrainWakeup`**：本反例中在默认冷却 `cd=5` 下，`evaluateBrainWakeup` 已自然返回 `shouldWake = true`（`卡片盒内剧情切口已全部用尽（已历 2 轮），唤醒总编剧补给`），由 Brain 顺势续脉读取 `recentFacts` 与 `hardLedgers`，直接以“玩家已同时持有铜钥与密码”为现实起点重编下一盒。
+- **明确不做的事项（阶段收敛红线）**：
+  - 不新增前置布尔 DSL 或条件表达式语法；
+  - 不新建独立于现有账本的平行世界真相源；
+  - 不新增常驻 LLM 调用或额外 Sync JSON 字段；
+  - 不添加具体剧情词汇正则，不直接修改现行生产门控。
+- **阶段收尾结论**：**前置门控专题研究到此正式收尾。** 静态 `requiresSparkIds` 明确界定为“卡盒内轻量保守防剧透护栏”，而非完备任务状态机。除非后续真实运行暴露新的严重生产风险，不再继续扩充前置门控实验；后续研发重心转向**玩家兴趣传导、单切口多轮演出、持续局面与真实 RP 体验**。
+
 ### 4.4 一张卡跨越 2~3 轮时，真正变化的是什么？（不规定轮数上限） `[源码确认]` `[设计假设]`
 
 1. **未触及态（`available`, `inProgress=false`）**：承载的是尚未被正文落地的具体局势、物件、筹码与人物耐久边界。若载体已被玩家替代（如主动拨号替代来信）或场景前提翻篇，卡应 `expired` 退场，不强留。
@@ -339,11 +391,13 @@
 3. **推翻预期 3：“前置门控只会出现过严，不会过松”** → **实证证伪并已在任务二修复** `[源码确认]` `[离线复现]`。原 `enforceSlotCaps` 删除非 trace `expired` 卡曾导致沉没地库 `SP_CRYPT_L2` 在未取青铜符印时误解锁；任务二引入被引用未满足前置墓碑后已根治。
 4. **推翻预期 4：“切口写法只影响正文观感，或可通过刷高相关性分数来衡量优劣”** → **双重纠偏** `[离线复现]`。开场走位确实会污染无 `focusTag` 时的 `deriveFocusLabel` 漏斗焦点，且 `characterStance` 一次性摆拍会在 `inProgress` 跨轮时残留进 `@D0`；但 `evaluateSparkEventRelevance` 分数对表层词面高度敏感（同义改写即可使 B/E 领先方反转），绝不能用来刷分或指导提示词工程。
 5. **推翻预期 5：“方案 3（已核验显式前置优先）已在 5 组跨题材夹具全过，已具备上线条件”** → **经独立审计真实文本解析链路证伪** `[源码确认]` `[离线复现]`。一旦经过真实 `parseBrainProseOutput → mergeBrainPayload`，现行提示词教导的 `前置：L1` 会按 first-wins 仅绑定首张 L1，导致方案 3 在累积双前置（铜钥+密码）下错误放行、对 L1 书写顺序敏感、且在平行替代走第二分支（含码头 `SP_102_2`）时同样锁死。方案 3 明确不批准生产化。
+6. **推翻预期 6：“只要把静态前置门控修得更精细，就能完整建模剧情因果”** → **收尾轮实证证伪并确立阶段边界** `[源码确认]` `[离线复现]`。一方面，正确初始化（`macro.initialized = true`）后的双钥匙三轮跨轮反例证实，层级简写 `前置：L1` 在第 2 轮密码过期后会导致现行生产也在第 3 轮把开门卡编入 `@D0`（见 §4.3.4）；另一方面，绕开原定载体反例证实，玩家完全可以不消费 `SP_20_1` 而通过其他途径在世界中拿到同一把铜钥（见 §4.3.5）。因此静态 `requiresSparkIds` 只能定位为盒内轻量保守防剧透护栏，客观世界条件应交由既有 `recentFacts` / `hardLedgers` / Sync / Brain 顺势重编承接。
 
-### 5.2 现阶段研发方向与严格边界 `[设计假设]` `[待真模型验证]`
+### 5.2 现阶段研发方向与严格边界（前置门控阶段收尾） `[设计假设]` `[待真模型验证]`
 
-- **保留 Arm E 作为下一阶段唯一优先验证的写法研究方向**（暂不修改生产 Brain / Sync / Prose 提示词）：聚焦“剥离一次性开场微动作、固定台词与逼迫式收尾问句；保留具体局势、物件、筹码、外界事件与跨轮耐久行为边界”。
-- **暂不推进的方向**：不做生成前额外 LLM 路由；不造独立于现有账本的平行局面引擎；**方案 3 不批准生产化**，继续限定在离线研究区，且不简单把全部同层切口改为 AND、不引入新 DSL、不新增常驻模型调用。
+- **正式收尾前置门控研究**：保留已审计通过的任务二生产修复，方案 3 维持冻结、不批准生产化；除非后续暴露新的严重生产风险，不再继续扩充门控实验。
+- **下一阶段研发重心切换**：转向**玩家兴趣传导、单切口多轮演出、持续局面与真实 RP 体验**；保留 Arm E 作为唯一优先验证的切口写法方向（暂不修改生产 Brain / Sync / Prose 提示词）。
+- **严格边界**：不做生成前额外 LLM 路由；不造独立于现有账本的平行真相源；不引入新布尔 DSL、不新增常驻模型调用或新 Sync 字段；`OPT2_V3` 样本回归正则严格限于离线历史夹具测试，绝不扩散到生产规则。
 
 ### 5.3 任务四：修正后的下一阶段真模型实验方案（本轮 0 调用） `[待真模型验证]`
 
@@ -384,5 +438,5 @@
 直白回答如下：
 
 1. **拿掉任务二的生产修复（`nde-v5/state.ts` + `nde-v5/funnel.ts`）**：在沉没地库这类硬因果场景中，玩家明明没去取东侧室青铜符印、只是退回入口检查装备导致 `SP_CRYPT_L1` 过窗，下一轮系统却会因为删掉过窗卡而把“青铜印开启内殿水压门”误判为已解锁——**玩家会直接失去“没拿钥匙就真打不开门、折返取印才开得了门”的真实因果后果**。任务二在不改动存档协议的前提下守住了这条因果底线。
-2. **拿掉离线研究与测试文件（`eval/r03-research.ts`、`eval/r03-research.test.ts` 与本报告）**：线上玩家当下的运行体验不会立即改变；但团队会失去对“真实 `parseBrainProseOutput → mergeBrainPayload` 链路下层级简写 `前置：L1` 信息损失导致方案 3 误放行与顺序敏感”“相关性表层措辞敏感性防刷分红线”“正向可观察台前表达边界（`OPT2_V3`）”以及“真盲评/被动玩家主动世界实验方案”的可复现证据，容易在后续改 Prompt 或改前置门控时走弯路。
-3. **反过来说，我们也诚实确认了哪些东西拿掉并不可惜**：码头 `SP_102_1` 这种与 Header C 高度重叠的“台词壳”，拿掉它玩家**不会少掉任何一次有意义的选择或人物反应**；而把所有切口一刀切抽象成无实体抓手的背景气氛，反而会在酒店核价或被动观望场景里让玩家少掉具体的博弈抓手与外界压迫感。
+2. **拿掉离线研究与测试文件（`eval/r03-research.ts`、`eval/r03-research.test.ts` 与本报告）**：线上玩家当下的运行体验不会立即改变；但团队会失去对“真实初始化下 `前置：L1` 三轮跨轮漏放与 `前置：#1+#2` 墓碑拦截对照（含三类证据边界）”“绕开原定载体反例证明静态卡依赖≠客观世界条件”“相关性表层措辞敏感性防刷分红线”“`OPT2_V3` 仅限历史样本回归断言的边界”以及“真盲评/被动玩家主动世界实验方案”的可复现证据，容易在后续误把精力耗在堆砌前置 DSL 上。
+3. **反过来说，我们也诚实确认了哪些东西拿掉并不可惜**：码头 `SP_102_1` 这种与 Header C 高度重叠的“台词壳”，拿掉它玩家**不会少掉任何一次有意义的选择或人物反应**；继续把静态 `requiresSparkIds` 往复杂布尔状态机方向堆砌，也只会增加脆弱性而不能替代玩家自由绕路后的事实账本与 Brain 顺势重编。本阶段前置门控研究至此收尾，后续将全力聚焦玩家兴趣传导、单切口多轮演出、持续局面与真实 RP 体验。

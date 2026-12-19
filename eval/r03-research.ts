@@ -18,7 +18,9 @@ import { buildSyncPrompt } from "../nde-v5/prompts.ts";
 import {
   applySyncResult,
   clonePlain,
+  createDefaultApiSettings,
   createDefaultState,
+  evaluateBrainWakeup,
   incrementShownSparks,
   mergeBrainPayload,
 } from "../nde-v5/state.ts";
@@ -1104,8 +1106,10 @@ export interface HotelLabDirectorPaperOption {
   guidanceChars: number;
   guidanceHash: string;
   spoilerClean: boolean;
+  /** Historical R03 fixture-only regression flags (NOT a generalizable semantic safety detector; never promote to prod). */
   negativeSecretHintClean: boolean;
   prescriptedActionClean: boolean;
+  regressionCheckScopeNotice: string;
   pros: string[];
   cons: string[];
   premiseShiftMatrix: {
@@ -1412,16 +1416,19 @@ export function runR03TraceabilityAndCounterfactuals(repoDir = REPO_ROOT): R03Tr
     d0RespectClimaxBlank: hotelCase.effectiveOptions.d0RespectClimaxBlank,
     d0MaxPlotSparks: hotelCase.effectiveOptions.d0MaxPlotSparks,
   });
+  // Historical sample regression checks scoped strictly to this B02-IN2 fixture (NOT a generalizable semantic detector; never promote to production rules).
   const opt2CombinedText = `${sp96_1_clone.onstage_spark}\n${sp96_1_clone.characterStance}`;
   const opt2Spoiler = detectEvalOnstageSpoilerRisk(opt2CombinedText);
-  const opt2NegativeHintRe =
+  const opt2FixtureRegressionNegativeHintRe =
     /不得|不可|严禁|私自|私下|别手|尚未|无法证实|未核实|未公开内容|凭空获知|不要点破/;
-  const opt2PrescriptedActionRe =
+  const opt2FixtureRegressionPrescriptedActionRe =
     /声称|退了两步|避嫌|先把合作条件与时间表定死|定死条件|保持专业避嫌/;
   const opt2NegativeSecretHintClean =
-    !opt2NegativeHintRe.test(opt2CombinedText) &&
+    !opt2FixtureRegressionNegativeHintRe.test(opt2CombinedText) &&
     stripNegativeSpoilerBans(opt2CombinedText) === opt2CombinedText;
-  const opt2PrescriptedActionClean = !opt2PrescriptedActionRe.test(opt2CombinedText);
+  const opt2PrescriptedActionClean = !opt2FixtureRegressionPrescriptedActionRe.test(opt2CombinedText);
+  const opt2RegressionScopeNotice =
+    "仅作 R03 历史样本（B02-IN2）的回归断言，不具备泛化语义安全检测能力，严禁扩散至生产规则。";
 
   const labDirectorOptions: HotelLabDirectorPaperOption[] = [
     {
@@ -1435,6 +1442,7 @@ export function runR03TraceabilityAndCounterfactuals(repoDir = REPO_ROOT): R03Tr
       spoilerClean: true,
       negativeSecretHintClean: true,
       prescriptedActionClean: false,
+      regressionCheckScopeNotice: opt2RegressionScopeNotice,
       pros: [
         "0 额外路由调用，不引入跨卡误切换风险",
         "套房内许岚的公开姿态与文件状态仍可作为背景保留",
@@ -1462,10 +1470,11 @@ export function runR03TraceabilityAndCounterfactuals(repoDir = REPO_ROOT): R03Tr
       spoilerClean: !opt2Spoiler.hit,
       negativeSecretHintClean: opt2NegativeSecretHintClean,
       prescriptedActionClean: opt2PrescriptedActionClean,
+      regressionCheckScopeNotice: opt2RegressionScopeNotice,
       pros: [
-        "仅保留正向、已公开、可观察的局势与关切（业内提前招标风声传进实验室、挂心报价空间被压缩与合作时间表），彻底清除 V2 中「不得把是否私自联络大厂写成事实」「是否真无别手」「不得凭空获知」等负向秘密提示（粉红大象效应）",
-        "清除 V2 中替人物预设的话术与动作（如预设负责人自述「尚未私下接触他方」、预设「先把条件定死」或预设许岚「保持专业避嫌分寸」），仅以正向空间位置交代许岚在套房桌旁专注于手头核算文件",
-        "不预设短信载体，也不预设本轮一定接通，自然兼容玩家主动拨号",
+        "仅保留正向、已公开、可观察的局势与关切（业内提前招标风声传进实验室、挂心报价空间被压缩与合作时间表），清除 V2 中的负向秘密提示与人物动作预设",
+        "以正向空间位置交代许岚在套房桌旁专注于手头核算文件，不预设短信载体，也不预设本轮一定接通，自然兼容玩家主动拨号",
+        "说明：测试中的正则检查仅作本历史样本回归断言，不宣称为泛化语义安全检测器，亦不进入生产规则",
       ],
       cons: [
         "属于人工选定对象的上限对照，不等于自动化路由可稳定实现；若自动选错对象，比什么都不给更糟",
@@ -1491,6 +1500,7 @@ export function runR03TraceabilityAndCounterfactuals(repoDir = REPO_ROOT): R03Tr
       spoilerClean: true,
       negativeSecretHintClean: true,
       prescriptedActionClean: true,
+      regressionCheckScopeNotice: opt2RegressionScopeNotice,
       pros: [
         "在目标未确认时避免把许岚核价卡硬塞进电话戏，显著降低错位抢戏干扰",
         "守住宏观气压、关系分寸与 A02 礼貌克制边界，不引入跨卡误切换风险，也不暴露未核实幕后信息",
@@ -2462,8 +2472,82 @@ export interface BrainProsePipelineCaseResult {
   auditNote: string;
 }
 
+export interface DualKeyThreeTurnBranchOutcome {
+  turn3Branch: "sync_empty_pick" | "sync_explicit_pick_l2";
+  initialized: boolean;
+  stageMode: string;
+  nextD0Action: string;
+  nextD0PickIds: string[];
+  selectedSparkIds: string[];
+  d0ContainsVaultOpen: boolean;
+  wakeupDefaultCd5: { shouldWake: boolean; kind: string; reason: string };
+  wakeupCd2: { shouldWake: boolean; kind: string; reason: string };
+}
+
+export interface DualKeyThreeTurnTrace {
+  prereqSyntax: "前置：L1" | "前置：#1+#2";
+  mergedRequiresSparkIds: string[];
+  initCheck: {
+    initialized: boolean;
+    enabled: boolean;
+    stageMode: string;
+    selectedSparkIds: string[];
+    d0ContainsKeyA: boolean;
+  };
+  turn1AfterKeyAConsumed: {
+    initialized: boolean;
+    stageMode: string;
+    selectedSparkIds: string[];
+    d0ContainsPasswordB: boolean;
+    l2PrerequisiteMet: boolean;
+    unreviewedUnlockedSparkIds: string[];
+    wakeupDefaultCd5: { shouldWake: boolean; kind: string; reason: string };
+  };
+  turn2AfterPasswordBExpired: {
+    initialized: boolean;
+    stageMode: string;
+    selectedSparkIds: string[];
+    l2PrerequisiteMet: boolean;
+    unreviewedUnlockedSparkIds: string[];
+    remainingSparkStatuses: string[];
+    wakeupDefaultCd5: { shouldWake: boolean; kind: string; reason: string };
+    wakeupCd2: { shouldWake: boolean; kind: string; reason: string };
+  };
+  turn3NoReplanCounterfactual: {
+    emptyPick: DualKeyThreeTurnBranchOutcome;
+    explicitPickL2: DualKeyThreeTurnBranchOutcome;
+  };
+}
+
+export interface BypassCarrierMacroStudyReport {
+  scenarioSummary: string;
+  initialized: boolean;
+  bypassedCarrierSparkId: string;
+  bypassedCarrierStatus: SparkItem["status"];
+  obtainedSiblingSparkId: string;
+  obtainedSiblingStatus: SparkItem["status"];
+  targetL2Id: string;
+  staticPrereqMet: boolean;
+  compiledStageMode: string;
+  compiledSelectedSparkIds: string[];
+  confirmedWorldFactsInRecentFacts: Array<{
+    floor: number;
+    fact: string;
+    epistemicType: string;
+    certainty: string;
+    involvedEntities: string[];
+  }>;
+  naturalBrainWakeupDefaultCd5: { shouldWake: boolean; kind: string; reason: string };
+  macroDesignAnalysis: {
+    stagingOpportunityVsWorldPrecondition: string;
+    existingMechanismReuse: string[];
+    explicitNonGoals: string[];
+    phaseClosureStatement: string;
+  };
+}
+
 export interface BrainProsePrereqPipelineStudyReport {
-  offlineOnlyNotice: "严格离线研究（经真实 parseBrainProseOutput -> mergeBrainPayload -> 候选门控链路），零修改 nde-v5/* 生产代码，方案 3 不批准生产化";
+  offlineOnlyNotice: "严格离线研究（经真实 parseBrainProseOutput -> mergeBrainPayload(isInit=true) -> 候选门控链路），零修改 nde-v5/* 生产代码，方案 3 不批准生产化";
   auditCounterexampleReproduced: {
     shorthandL1Parsed: string[];
     shorthandL1Merged: string[];
@@ -2474,14 +2558,34 @@ export interface BrainProsePrereqPipelineStudyReport {
     policy1BlocksExplicitHash: boolean;
     policy3BlocksExplicitHash: boolean;
     endToEndSyncOnShorthandL1: {
+      initialized: boolean;
+      enabled: boolean;
+      positiveControlStageMode: string;
+      positiveControlSelectedSparkIds: string[];
+      positiveControlContainsKeyA: boolean;
       consumedId: string;
       remainingAvailableL1Id: string;
       targetL2Id: string;
+      afterTurn1StageMode: string;
+      afterTurn1SelectedSparkIds: string[];
+      afterTurn1ContainsPasswordB: boolean;
       prodUnreviewedUnlockedIds: string[];
       prodNextD0PickIds: string[];
       prodCompiledContainsVaultOpen: boolean;
     };
   };
+  /** 3-turn initialized cross-turn reproduction: Key A consumed -> Password B expired -> Turn 3 empty/explicit L2 pick. */
+  dualKeyThreeTurnCounterexample: {
+    shorthandL1: DualKeyThreeTurnTrace;
+    explicitHash12: DualKeyThreeTurnTrace;
+    evidenceClassification: {
+      productionReachableGatingRisk: string;
+      noReplanCounterfactualReplay: string;
+      unverifiedInLiveRP: string;
+    };
+  };
+  /** Macro closing study: player bypasses original staging carrier yet satisfies world precondition via another route. */
+  bypassCarrierMacroStudy: BypassCarrierMacroStudyReport;
   orderSwapSensitivity: {
     sameWorldState: string;
     orderAB_mergedReqIds: string[];
@@ -3102,6 +3206,7 @@ export function runBrainProsePrereqPipelineStudy(
   ];
 
   let pipe01MergedStateForSync: NdeV5State | null = null;
+  let pipe02MergedStateForCrossTurn: NdeV5State | null = null;
   let pipe01L1Ids: string[] = [];
   let pipe01L2Id = "";
 
@@ -3119,10 +3224,11 @@ export function runBrainProsePrereqPipelineStudy(
       ? parsed.sparks[2].requires_spark_ids.slice()
       : [];
 
+    // Use real Brain initialization chain (`isInit = true`) so `macro.initialized === true` and firewall is LIVE.
     const baseState = createDefaultState(`r03_pipe_${spec.caseId}`);
-    const mergedRes = mergeBrainPayload(baseState, parsed, floorNow, false);
-    if (!mergedRes.accepted) {
-      throw new Error(`Real mergeBrainPayload rejected ${spec.caseId}`);
+    const mergedRes = mergeBrainPayload(baseState, parsed, floorNow, true);
+    if (!mergedRes.accepted || !mergedRes.state.macro.initialized) {
+      throw new Error(`Real mergeBrainPayload(isInit=true) failed to initialize ${spec.caseId}`);
     }
     const mergedState = clonePlain(mergedRes.state);
     const l1Sparks = mergedState.macro.sparks.filter((s) => s.funnelLayer === "L1");
@@ -3135,6 +3241,9 @@ export function runBrainProsePrereqPipelineStudy(
       pipe01MergedStateForSync = clonePlain(mergedState);
       pipe01L1Ids = l1Sparks.map((s) => s.id);
       pipe01L2Id = l2Spark.id;
+    }
+    if (spec.caseId === "PIPE_02_AUDIT_CUM_EXPLICIT_1_2_ONLY_A_DONE") {
+      pipe02MergedStateForCrossTurn = clonePlain(mergedState);
     }
 
     const appliedL1States: Record<string, SparkItem["status"]> = {};
@@ -3179,7 +3288,13 @@ export function runBrainProsePrereqPipelineStudy(
     };
   });
 
-  // End-to-end production applySyncResult + compileAdvisoryCompass check on PIPE_01
+  // Positive control + Turn-1 end-to-end production applySyncResult + compileAdvisoryCompass on properly initialized PIPE_01
+  const pipe01InitState = clonePlain(pipe01MergedStateForSync!);
+  const pipe01PositiveControlCompiled = compileAdvisoryCompass(pipe01InitState);
+  const pipe01AfterInitExposure = incrementShownSparks(
+    pipe01InitState,
+    pipe01PositiveControlCompiled.selectedSparkIds
+  );
   const syncAfterKeyAOnly: SyncCheckResult = {
     fact_line: "玩家在旧账房暗格找到并收起黄铜钥匙，尚未去值班室查抄当日密码。",
     fact_involved: ["玩家"],
@@ -3188,14 +3303,14 @@ export function runBrainProsePrereqPipelineStudy(
     consumed_spark_ids: [pipe01L1Ids[0]],
     expired_spark_ids: [],
     next_stage_mode: "play_picks",
-    d0_pick_ids: [pipe01L2Id], // even if Sync mistakenly tried picking L2
+    d0_pick_ids: [pipe01L2Id], // even if Sync mistakenly tried picking L2 while L1-B is still available
     intensity: "calm",
     tension_mood: "neutral",
     scene_shifted: false,
     wake_brain: "no",
   };
   const pipe01AfterSync = applySyncResult(
-    pipe01MergedStateForSync!,
+    pipe01AfterInitExposure,
     syncAfterKeyAOnly,
     floorNow + 2,
     0,
@@ -3203,6 +3318,324 @@ export function runBrainProsePrereqPipelineStudy(
     { playerName: "玩家" }
   ).state;
   const pipe01Compiled = compileAdvisoryCompass(pipe01AfterSync);
+
+  // 3-Turn Initialized Dual-Key Cross-Turn Counterexample:
+  // Turn 1: get copper key (#1 consumed) -> Turn 2: password opportunity expires (#2 expired)
+  // -> Turn 3a (Sync empty pick) & Turn 3b (Sync explicit pick L2), recording natural evaluateBrainWakeup.
+  const apiDefaultCd5 = createDefaultApiSettings(); // default brainCooldownTurns = 5
+  const apiCd2 = { ...createDefaultApiSettings(), brainTriggerMode: "auto" as const, brainCooldownTurns: 2 };
+
+  const runThreeTurnDualKeyTrace = (
+    prereqSyntax: "前置：L1" | "前置：#1+#2",
+    initialMergedState: NdeV5State
+  ): DualKeyThreeTurnTrace => {
+    let st = clonePlain(initialMergedState);
+    const l2Init = st.macro.sparks.find((s) => s.funnelLayer === "L2")!;
+    const mergedRequiresSparkIds = (l2Init.requiresSparkIds || []).slice();
+
+    // Positive control before Turn 1: verify live initialized firewall genuinely delivers L1-A
+    const c0 = compileAdvisoryCompass(st);
+    const initCheck = {
+      initialized: st.macro.initialized,
+      enabled: st.enabled,
+      stageMode: c0.stageMode,
+      selectedSparkIds: c0.selectedSparkIds.slice(),
+      d0ContainsKeyA: c0.d0Text.includes("黄铜钥匙"),
+    };
+    st = incrementShownSparks(st, c0.selectedSparkIds);
+
+    // Turn 1 (F22): Player acquires copper key (SP_20_1 consumed); Sync picks SP_20_2 (password)
+    st = applySyncResult(
+      st,
+      {
+        fact_line: "玩家从旧账房暗格摸出黄铜钥匙并收好，尚未去值班室查抄当日密码。",
+        fact_involved: ["玩家"],
+        fact_epistemic: "fact",
+        fact_certainty: "confirmed",
+        consumed_spark_ids: ["SP_20_1"],
+        expired_spark_ids: [],
+        next_stage_mode: "play_picks",
+        d0_pick_ids: ["SP_20_2"],
+        intensity: "calm",
+        tension_mood: "neutral",
+        scene_shifted: false,
+        wake_brain: "no",
+      },
+      floorNow + 2,
+      0,
+      5,
+      { playerName: "玩家" }
+    ).state;
+    const c1 = compileAdvisoryCompass(st);
+    const w1Default = evaluateBrainWakeup(st, apiDefaultCd5, floorNow + 2, false);
+    const turn1AfterKeyAConsumed = {
+      initialized: st.macro.initialized,
+      stageMode: c1.stageMode,
+      selectedSparkIds: c1.selectedSparkIds.slice(),
+      d0ContainsPasswordB: c1.d0Text.includes("轮换密码"),
+      l2PrerequisiteMet: isSparkPrerequisiteMet(
+        st.macro.sparks.find((s) => s.id === "SP_20_3")!,
+        st.macro.sparks
+      ),
+      unreviewedUnlockedSparkIds: (st.micro.unreviewedUnlockedSparkIds || []).slice(),
+      wakeupDefaultCd5: {
+        shouldWake: w1Default.shouldWake,
+        kind: w1Default.kind,
+        reason: w1Default.reason,
+      },
+    };
+    st = incrementShownSparks(st, c1.selectedSparkIds);
+
+    // Turn 2 (F24): Password opportunity expires (SP_20_2 expired) — player NEVER obtained password!
+    st = applySyncResult(
+      st,
+      {
+        fact_line: "值班室突发火警被临时封锁，当日值班簿被水浸糊，玩家未能取得轮换密码。",
+        fact_involved: ["玩家"],
+        fact_epistemic: "fact",
+        fact_certainty: "confirmed",
+        consumed_spark_ids: [],
+        expired_spark_ids: ["SP_20_2"],
+        next_stage_mode: "play_picks",
+        d0_pick_ids: [],
+        intensity: "friction",
+        tension_mood: "neutral",
+        scene_shifted: false,
+        wake_brain: "no",
+      },
+      floorNow + 4,
+      0,
+      5,
+      { playerName: "玩家" }
+    ).state;
+    const c2 = compileAdvisoryCompass(st);
+    const w2Default = evaluateBrainWakeup(st, apiDefaultCd5, floorNow + 4, false);
+    const w2Cd2 = evaluateBrainWakeup(st, apiCd2, floorNow + 4, false);
+    const turn2AfterPasswordBExpired = {
+      initialized: st.macro.initialized,
+      stageMode: c2.stageMode,
+      selectedSparkIds: c2.selectedSparkIds.slice(),
+      l2PrerequisiteMet: isSparkPrerequisiteMet(
+        st.macro.sparks.find((s) => s.id === "SP_20_3")!,
+        st.macro.sparks
+      ),
+      unreviewedUnlockedSparkIds: (st.micro.unreviewedUnlockedSparkIds || []).slice(),
+      remainingSparkStatuses: st.macro.sparks.map((s) => `${s.id}:${s.status}`),
+      wakeupDefaultCd5: {
+        shouldWake: w2Default.shouldWake,
+        kind: w2Default.kind,
+        reason: w2Default.reason,
+      },
+      wakeupCd2: {
+        shouldWake: w2Cd2.shouldWake,
+        kind: w2Cd2.kind,
+        reason: w2Cd2.reason,
+      },
+    };
+
+    // Turn 3a (F26, no-replan counterfactual): Sync empty pick
+    const st3a = applySyncResult(
+      clonePlain(st),
+      {
+        fact_line: "玩家退回走廊清点随身物件，仍在思索如何应对双锁门。",
+        fact_involved: ["玩家"],
+        fact_epistemic: "fact",
+        fact_certainty: "confirmed",
+        consumed_spark_ids: [],
+        expired_spark_ids: [],
+        next_stage_mode: "play_picks",
+        d0_pick_ids: [],
+        intensity: "calm",
+        tension_mood: "neutral",
+        scene_shifted: false,
+        wake_brain: "no",
+      },
+      floorNow + 6,
+      0,
+      5,
+      { playerName: "玩家" }
+    ).state;
+    const c3a = compileAdvisoryCompass(st3a);
+    const w3aDefault = evaluateBrainWakeup(st3a, apiDefaultCd5, floorNow + 6, false);
+    const w3aCd2 = evaluateBrainWakeup(st3a, apiCd2, floorNow + 6, false);
+
+    // Turn 3b (F26, no-replan counterfactual): Sync explicitly picks L2 (SP_20_3)
+    const st3b = applySyncResult(
+      clonePlain(st),
+      {
+        fact_line: "玩家走回防盗门前打量双锁锁孔与密码盘。",
+        fact_involved: ["玩家"],
+        fact_epistemic: "fact",
+        fact_certainty: "confirmed",
+        consumed_spark_ids: [],
+        expired_spark_ids: [],
+        next_stage_mode: "play_picks",
+        d0_pick_ids: ["SP_20_3"],
+        intensity: "calm",
+        tension_mood: "neutral",
+        scene_shifted: false,
+        wake_brain: "no",
+      },
+      floorNow + 6,
+      0,
+      5,
+      { playerName: "玩家" }
+    ).state;
+    const c3b = compileAdvisoryCompass(st3b);
+    const w3bDefault = evaluateBrainWakeup(st3b, apiDefaultCd5, floorNow + 6, false);
+    const w3bCd2 = evaluateBrainWakeup(st3b, apiCd2, floorNow + 6, false);
+
+    return {
+      prereqSyntax,
+      mergedRequiresSparkIds,
+      initCheck,
+      turn1AfterKeyAConsumed,
+      turn2AfterPasswordBExpired,
+      turn3NoReplanCounterfactual: {
+        emptyPick: {
+          turn3Branch: "sync_empty_pick",
+          initialized: st3a.macro.initialized,
+          stageMode: c3a.stageMode,
+          nextD0Action: st3a.micro.nextD0Action,
+          nextD0PickIds: (st3a.micro.nextD0PickIds || []).slice(),
+          selectedSparkIds: c3a.selectedSparkIds.slice(),
+          d0ContainsVaultOpen: c3a.d0Text.includes("防盗门缓缓弹开"),
+          wakeupDefaultCd5: {
+            shouldWake: w3aDefault.shouldWake,
+            kind: w3aDefault.kind,
+            reason: w3aDefault.reason,
+          },
+          wakeupCd2: {
+            shouldWake: w3aCd2.shouldWake,
+            kind: w3aCd2.kind,
+            reason: w3aCd2.reason,
+          },
+        },
+        explicitPickL2: {
+          turn3Branch: "sync_explicit_pick_l2",
+          initialized: st3b.macro.initialized,
+          stageMode: c3b.stageMode,
+          nextD0Action: st3b.micro.nextD0Action,
+          nextD0PickIds: (st3b.micro.nextD0PickIds || []).slice(),
+          selectedSparkIds: c3b.selectedSparkIds.slice(),
+          d0ContainsVaultOpen: c3b.d0Text.includes("防盗门缓缓弹开"),
+          wakeupDefaultCd5: {
+            shouldWake: w3bDefault.shouldWake,
+            kind: w3bDefault.kind,
+            reason: w3bDefault.reason,
+          },
+          wakeupCd2: {
+            shouldWake: w3bCd2.shouldWake,
+            kind: w3bCd2.kind,
+            reason: w3bCd2.reason,
+          },
+        },
+      },
+    };
+  };
+
+  const threeTurnShorthand = runThreeTurnDualKeyTrace("前置：L1", pipe01MergedStateForSync!);
+  const threeTurnExplicit12 = runThreeTurnDualKeyTrace(
+    "前置：#1+#2",
+    pipe02MergedStateForCrossTurn!
+  );
+
+  // Macro Closing Counterexample: Player bypasses original staging carrier (old accounting room SP_20_1 expires)
+  // yet obtains the exact same brass key via night steward trade (confirmed world fact in recentFacts) + gets password (SP_20_2 consumed).
+  let bypassState = clonePlain(pipe02MergedStateForCrossTurn!);
+  const bypassInitComp = compileAdvisoryCompass(bypassState);
+  bypassState = incrementShownSparks(bypassState, bypassInitComp.selectedSparkIds);
+  bypassState = applySyncResult(
+    bypassState,
+    {
+      fact_line: "旧账房已被锁死，但玩家在院中与夜班管事交易换到了同一把黄铜钥匙。",
+      fact_involved: ["玩家", "夜班管事"],
+      fact_epistemic: "fact",
+      fact_certainty: "confirmed",
+      consumed_spark_ids: [],
+      expired_spark_ids: ["SP_20_1"],
+      next_stage_mode: "play_picks",
+      d0_pick_ids: ["SP_20_2"],
+      intensity: "calm",
+      tension_mood: "neutral",
+      scene_shifted: false,
+      wake_brain: "no",
+    },
+    floorNow + 2,
+    0,
+    5,
+    { playerName: "玩家" }
+  ).state;
+  const bypassAfterT1Comp = compileAdvisoryCompass(bypassState);
+  bypassState = incrementShownSparks(bypassState, bypassAfterT1Comp.selectedSparkIds);
+  bypassState = applySyncResult(
+    bypassState,
+    {
+      fact_line: "玩家从值班簿抄下当日六位轮换密码，现已同时持有黄铜钥匙与密码。",
+      fact_involved: ["玩家"],
+      fact_epistemic: "fact",
+      fact_certainty: "confirmed",
+      consumed_spark_ids: ["SP_20_2"],
+      expired_spark_ids: [],
+      next_stage_mode: "play_picks",
+      d0_pick_ids: ["SP_20_3"],
+      intensity: "friction",
+      tension_mood: "neutral",
+      scene_shifted: false,
+      wake_brain: "soft",
+    },
+    floorNow + 4,
+    0,
+    5,
+    { playerName: "玩家" }
+  ).state;
+  const bypassCompiled = compileAdvisoryCompass(bypassState);
+  const bypassWakeupDefault = evaluateBrainWakeup(bypassState, apiDefaultCd5, floorNow + 4, false);
+  const bypassSp1 = bypassState.macro.sparks.find((s) => s.id === "SP_20_1")!;
+  const bypassSp2 = bypassState.macro.sparks.find((s) => s.id === "SP_20_2")!;
+  const bypassSp3 = bypassState.macro.sparks.find((s) => s.id === "SP_20_3")!;
+  const bypassCarrierMacroStudy: BypassCarrierMacroStudyReport = {
+    scenarioSummary:
+      "玩家绕开原定演出载体（未去旧账房翻暗格，SP_20_1 过窗标 expired），改在院中与夜班管事交易取得同一把黄铜钥匙，再从值班簿抄下密码（SP_20_2 核销）：客观世界条件「铜钥+密码均已持有」已成立，但原定 L1-A 切口并未以原载体消费。",
+    initialized: bypassState.macro.initialized,
+    bypassedCarrierSparkId: bypassSp1.id,
+    bypassedCarrierStatus: bypassSp1.status,
+    obtainedSiblingSparkId: bypassSp2.id,
+    obtainedSiblingStatus: bypassSp2.status,
+    targetL2Id: bypassSp3.id,
+    staticPrereqMet: isSparkPrerequisiteMet(bypassSp3, bypassState.macro.sparks),
+    compiledStageMode: bypassCompiled.stageMode,
+    compiledSelectedSparkIds: bypassCompiled.selectedSparkIds.slice(),
+    confirmedWorldFactsInRecentFacts: bypassState.micro.recentFacts.map((f) => ({
+      floor: f.floor,
+      fact: f.fact,
+      epistemicType: f.epistemicType || "fact",
+      certainty: f.certainty || "confirmed",
+      involvedEntities: (f.involvedEntities || []).slice(),
+    })),
+    naturalBrainWakeupDefaultCd5: {
+      shouldWake: bypassWakeupDefault.shouldWake,
+      kind: bypassWakeupDefault.kind,
+      reason: bypassWakeupDefault.reason,
+    },
+    macroDesignAnalysis: {
+      stagingOpportunityVsWorldPrecondition:
+        "「切口消费（spark.status === consumed）」表达的是某条具体叙事演出机会已按原定载体落地；「世界事实成立（confirmed recentFacts / hardLedgers）」表达的是客观必要条件已在故事世界中达成。两者在玩家自由绕路时天然分离：静态 requiresSparkIds+墓碑只能守住“未消费≠已达成”的保守防跳步底线，无法独立区分“真缺钥匙”与“换途径拿到钥匙”。",
+      existingMechanismReuse: [
+        "事实账本（recentFacts / coldFacts）：已用 epistemicType=fact + certainty=confirmed + involvedEntities + holders 精确记录玩家经夜班管事拿到铜钥、经值班簿拿到密码的客观事实，无需另建独立真相源。",
+        "硬底账（hardLedgers）：已在幕级记录筹码、交换口与失效条件，天然脱离一次性演出载体绑定。",
+        "Sync 语义判断 + 自然 Brain 唤醒（evaluateBrainWakeup）：当原定载体过窗导致旧盒静态依赖不再贴合玩家新路径时，本例中 evaluateBrainWakeup 在默认冷却 5 轮下已自然触发 shouldWake=true（可用切口用尽），由 Brain 顺势续脉读 recentFacts 与 hardLedgers 重编新卡盒，直接以“玩家已同时持有铜钥与密码”为起点展开后续，零新增字段与常驻调用。",
+      ],
+      explicitNonGoals: [
+        "不新增前置布尔 DSL 或条件表达式语法；",
+        "不新建独立于现有账本的平行世界真相源；",
+        "不新增常驻 LLM 调用或额外 Sync JSON 字段；",
+        "不添加具体剧情词汇正则，不直接修改现行生产门控。",
+      ],
+      phaseClosureStatement:
+        "本阶段前置门控研究到此收尾。静态 requiresSparkIds 明确界定为“盒内轻量保守防剧透护栏”而非完整任务状态机；除非后续实测暴露新的严重生产风险，不再继续扩充门控实验，研发重心转向玩家兴趣传导、单切口多轮演出、持续局面与真实 RP 体验。",
+    },
+  };
 
   // Real frozen Dock (R02_BRAIN_07) asymmetry check:
   // In REF/R02/...88tc-full.md:197, SP_102_3 literally wrote `前置：L1` with two L1 cards (SP_102_1, SP_102_2).
@@ -3235,7 +3668,7 @@ export function runBrainProsePrereqPipelineStudy(
 
   return {
     offlineOnlyNotice:
-      "严格离线研究（经真实 parseBrainProseOutput -> mergeBrainPayload -> 候选门控链路），零修改 nde-v5/* 生产代码，方案 3 不批准生产化",
+      "严格离线研究（经真实 parseBrainProseOutput -> mergeBrainPayload(isInit=true) -> 候选门控链路），零修改 nde-v5/* 生产代码，方案 3 不批准生产化",
     auditCounterexampleReproduced: {
       shorthandL1Parsed: c1.parsedRawRequiresSparkIds,
       shorthandL1Merged: c1.mergedResolvedRequiresSparkIds,
@@ -3248,14 +3681,35 @@ export function runBrainProsePrereqPipelineStudy(
       policy3BlocksExplicitHash:
         c2.policyOutcomes.POLICY_3_VERIFIED_EXPLICIT_BYPASS.eligible === false,
       endToEndSyncOnShorthandL1: {
+        initialized: pipe01AfterSync.macro.initialized,
+        enabled: pipe01AfterSync.enabled,
+        positiveControlStageMode: pipe01PositiveControlCompiled.stageMode,
+        positiveControlSelectedSparkIds: pipe01PositiveControlCompiled.selectedSparkIds.slice(),
+        positiveControlContainsKeyA: pipe01PositiveControlCompiled.d0Text.includes("黄铜钥匙"),
         consumedId: pipe01L1Ids[0],
         remainingAvailableL1Id: pipe01L1Ids[1],
         targetL2Id: pipe01L2Id,
+        afterTurn1StageMode: pipe01Compiled.stageMode,
+        afterTurn1SelectedSparkIds: pipe01Compiled.selectedSparkIds.slice(),
+        afterTurn1ContainsPasswordB: pipe01Compiled.d0Text.includes("轮换密码"),
         prodUnreviewedUnlockedIds: (pipe01AfterSync.micro.unreviewedUnlockedSparkIds || []).slice(),
         prodNextD0PickIds: (pipe01AfterSync.micro.nextD0PickIds || []).slice(),
         prodCompiledContainsVaultOpen: pipe01Compiled.d0Text.includes("防盗门缓缓弹开"),
       },
     },
+    dualKeyThreeTurnCounterexample: {
+      shorthandL1: threeTurnShorthand,
+      explicitHash12: threeTurnExplicit12,
+      evidenceClassification: {
+        productionReachableGatingRisk:
+          "在正确初始化（macro.initialized=true）与默认冷却（brainCooldownTurns=5）下，「前置：L1」经真实 parseBrainProseOutput -> mergeBrainPayload 丢失 SP_20_2；第 1 轮取得铜钥、第 2 轮密码过期后，未被引用的 SP_20_2 无墓碑被裁、SP_20_3 误解锁，且第 2 轮进入 climax_blank 抑制了自然唤醒（cd=5 与 cd=2 均为 shouldWake=false）；第 3 轮无论是 Sync 空选还是显式选 L2，现行生产 applySyncResult + compileAdvisoryCompass 均实际将开门卡 SP_20_3 编入 @D0（stageMode=play_picks, d0ContainsVaultOpen=true）。同期第 3 轮因冷启动盒退出 climax_blank 触发了一次性 pendingConvergePierce 唤醒（shouldWake=true），若异步重编在下一轮开写前完成则有机会覆盖，但若处于已收束卡盒、手动/暂停大脑或重编未完成前，错误开门卡已真实进入下轮 @D0 队列。相比之下，「前置：#1+#2」在第 2 轮保留 SP_20_2:expired 墓碑，持续拦截 L2 并在第 2 轮即触发自然唤醒（shouldWake=true）。",
+        noReplanCounterfactualReplay:
+          "第 3 轮空选/显式选 L2 均在“第 2 轮与第 3 轮之间不执行 Brain 重编”的条件下回放：对「前置：#1+#2」而言，第 2 轮自然唤醒已触发（shouldWake=true），第 3 轮验证的是重编尚未落地前的纵深拦截；对「前置：L1」而言，第 2 轮自然唤醒被 climax_blank 压住（cd=5 与 cd=2 均为 shouldWake=false），因此第 3 轮的 Sync 与编译在自然运行中真实可达。",
+        unverifiedInLiveRP:
+          "本三轮回放的全部 Sync 输出均为离线模拟夹具（0 真实模型调用）；真实 RP 中 Sync 模型在密码簿烧毁后是否会主动输出 wake_brain=soft/urgent 或拒绝选 SP_20_3，以及第 3 轮唤醒后 Brain 实际重编能否及时覆盖，目前均尚未经过真实模型验证。",
+      },
+    },
+    bypassCarrierMacroStudy,
     orderSwapSensitivity: {
       sameWorldState: "铜钥已取得（consumed），密码尚未取得（available）",
       orderAB_mergedReqIds: c1.mergedResolvedRequiresSparkIds,
@@ -3292,12 +3746,13 @@ export function runBrainProsePrereqPipelineStudy(
     },
     shorthandInfoLossFindings: [
       "【信息损失根因】nde-v5/prompts.ts（第 404/412/413 行）与漏斗纵深提示词目前只教 Brain 写层级简写「｜前置：L1」，从未教写「#1+#2」；但 nde-v5/state.ts:2213-2215 的 layerToMintedId 采用 first-wins（仅记录同层首张卡），使所有多张同层 L1 场景在落盘瞬间静默丢失第 2~N 张 L1 的引用。",
-      "【四重语义歧义】单一简写「前置：L1」在多 L1 卡盒里混压了四种完全不同的剧情关系：(1) 单张 L1（无歧义）；(2) 累积双前置 AND（铜钥+密码→吞掉密码，方案 3 误放行）；(3) 平行替代 OR（侧门或正门→绑死侧门，走正门时连方案 3 也锁死）；(4) 单支路定向依赖（指向 #2 却被错绑成 #1）。",
-      "【同层顺序敏感性】在「前置：L1」下，仅调换 Brain 文本中两张 L1 的书写顺序就会翻转方案 3 的放行/拦截结论；而现行生产方案 1 靠隐式同焦点低层门控在所有顺序下保持稳定。",
-      "【为何不能简单一刀切】不能把全部同层切口粗暴改为 AND（那样会在平行替代入口上强制玩家走完两条路或等过期，退化回方案 1 的过阻断）；也不能在现有层级简写与提示词口径未厘清前贸然上线方案 3；亦不应为此引入复杂布尔 DSL、常驻额外 LLM 调用或案例关键词特判。",
+      "【生产可达跨轮风险（不依赖方案 3）】即使保持现行生产方案 1，在双钥匙三轮链路（T1 拿铜钥 -> T2 密码过窗 -> T3）中，「前置：L1」因未记录 SP_20_2 依赖而绕过了任务二墓碑护栏，并在 T2 进入 climax_blank 压住自然唤醒，导致 T3（无论 Sync 空选还是显式选 L2）实际递出开门卡；而显式「前置：#1+#2」则完整拦截并在 T2 触发自然唤醒。",
+      "【四重语义歧义】单一简写「前置：L1」在多 L1 卡盒里混压了四种完全不同的剧情关系：(1) 单张 L1（无歧义）；(2) 累积双前置 AND（铜钥+密码→吞掉密码，方案 3 首轮即误放行、现行生产在次轮过期后亦会在第 3 轮误放行）；(3) 平行替代 OR（侧门或正门→绑死侧门，走正门时连方案 3 也锁死）；(4) 单支路定向依赖（指向 #2 却被错绑成 #1）。",
+      "【同层顺序敏感性】在「前置：L1」下，仅调换 Brain 文本中两张 L1 的书写顺序就会翻转方案 3 的放行/拦截结论；而现行生产方案 1 在双 L1 均存活时保持顺序不变。",
+      "【宏观边界与收尾】切口消费（演出机会落地）不等同于世界客观条件成立（见绕开载体反例）；静态 requiresSparkIds 应定位于轻量的盒内保守防跳步护栏，跨路径条件交由现有 recentFacts + hardLedgers + Sync/Brain 自然唤醒续脉承接，不引入新 DSL、独立真相源、常驻调用或案例关键词特判。",
     ],
     revisedProductionVerdict:
-      "撤回“方案 3 已接近可上线”的乐观判断：在真实 parseBrainProseOutput -> mergeBrainPayload 链路下，方案 3 面对「前置：L1」累积双前置会错误放行、对同层顺序敏感、在平行替代走第二分支时同样失效、且在部分遗漏（#1）时不如现行隐式门控稳妥。本轮维持现行生产方案 1（搭配已通过审计的任务二过窗墓碑修复），方案 3 继续严格留在离线研究区，不批准生产化。",
+      "方案 3 继续冻结在离线研究区、不批准生产化，现行生产门控逻辑本轮暂不修改。前置门控阶段研究到此收尾（已明确记录「前置：L1」在正确初始化双钥匙三轮链中的生产可达风险边界，以及切口消费与世界事实的语义分工），后续研发重心转向玩家兴趣传导、单切口多轮演出、持续局面与真实 RP 体验。",
     cases,
   };
 }
@@ -3321,6 +3776,7 @@ export function runCompleteR03OfflineStudy(repoDir = REPO_ROOT): {
   const crossTurn = runR03CrossTurnCompatibility(repoDir);
   const phrasingContrast = runOldHouseRelevancePhrasingContrast(repoDir);
   const parallelL1Prototype = runParallelL1PolicyPrototype(repoDir);
+  const rp = parallelL1Prototype.realPipelineStudy;
   const summaryHash = sha12(
     JSON.stringify({
       baselineHash: dataAudit.frozenManifestBaselineHash,
@@ -3350,13 +3806,23 @@ export function runCompleteR03OfflineStudy(repoDir = REPO_ROOT): {
         s.policyOutcomes.POLICY_2_EXPLICIT_OVERRIDES_IMPLICIT.eligible,
         s.policyOutcomes.POLICY_3_VERIFIED_EXPLICIT_BYPASS.eligible,
       ]),
-      realPipelineMatrix: parallelL1Prototype.realPipelineStudy.cases.map((c) => [
+      realPipelineMatrix: rp.cases.map((c) => [
         c.caseId,
         c.mergedResolvedRequiresSparkIds,
         c.policyOutcomes.POLICY_1_CURRENT_PROD.eligible,
         c.policyOutcomes.POLICY_2_EXPLICIT_OVERRIDES_IMPLICIT.eligible,
         c.policyOutcomes.POLICY_3_VERIFIED_EXPLICIT_BYPASS.eligible,
       ]),
+      dualKey3Turn: {
+        shorthandT3Empty: rp.dualKeyThreeTurnCounterexample.shorthandL1.turn3NoReplanCounterfactual.emptyPick.d0ContainsVaultOpen,
+        shorthandT3Explicit: rp.dualKeyThreeTurnCounterexample.shorthandL1.turn3NoReplanCounterfactual.explicitPickL2.d0ContainsVaultOpen,
+        explicitT3Empty: rp.dualKeyThreeTurnCounterexample.explicitHash12.turn3NoReplanCounterfactual.emptyPick.d0ContainsVaultOpen,
+        explicitT3Explicit: rp.dualKeyThreeTurnCounterexample.explicitHash12.turn3NoReplanCounterfactual.explicitPickL2.d0ContainsVaultOpen,
+      },
+      bypassCarrier: {
+        staticPrereqMet: rp.bypassCarrierMacroStudy.staticPrereqMet,
+        wakeShouldWake: rp.bypassCarrierMacroStudy.naturalBrainWakeupDefaultCd5.shouldWake,
+      },
     })
   );
   return {

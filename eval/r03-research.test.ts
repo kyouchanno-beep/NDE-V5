@@ -178,13 +178,16 @@ test("R03 Main Task 2: traceability chains, 4-way Dock prerequisite counterfactu
   assert.equal(opt2.spoilerClean, true);
   assert.equal(opt2.negativeSecretHintClean, true);
   assert.equal(opt2.prescriptedActionClean, true);
+  // Historical R03 B02-IN2 fixture regression assertions ONLY (NOT a generalizable semantic safety detector; never promote to prod)
+  assert.ok(opt2.regressionCheckScopeNotice.includes("仅作 R03 历史样本"));
+  assert.ok(opt2.regressionCheckScopeNotice.includes("不具备泛化语义安全检测能力"));
   const opt2SparkSection = opt2.guidanceText.split("💡【台前当轮切口")[1] || "";
   assert.ok(opt2SparkSection.length > 0);
   assert.ok(
     !/不得|不可|严禁|私自|私下|别手|尚未|无法证实|未核实|未公开内容|凭空获知|声称|避嫌|退了两步|定死/.test(
       opt2SparkSection
     ),
-    "OPT2_V3 spark & stance must contain ZERO negative secret hints and ZERO prescripted character actions"
+    "OPT2_V3 B02-IN2 fixture regression check: spark & stance must stay positive and observable-only"
   );
   assert.ok(opt2SparkSection.includes("业内提前招标的风声已传进小研发室"));
   assert.ok(opt2SparkSection.includes("同在套房桌旁的许岚正专注于手头核算文件"));
@@ -354,10 +357,19 @@ test("R03 Audit Counterexample (real parseBrainProseOutput -> mergeBrainPayload 
   assert.equal(audit.policy3FalselyUnlocksShorthand, true, "Policy 3 falsely unlocks L2 under `前置：L1` when only #1 is consumed");
   assert.equal(audit.policy1BlocksExplicitHash, true, "Current prod blocks L2 under `前置：#1+#2` when #2 is available");
   assert.equal(audit.policy3BlocksExplicitHash, true, "Policy 3 blocks L2 under `前置：#1+#2` when #2 is available");
-  // End-to-end Sync + compileAdvisoryCompass on current prod blocks L2 cleanly
-  assert.deepEqual(audit.endToEndSyncOnShorthandL1.prodUnreviewedUnlockedIds, []);
-  assert.equal(audit.endToEndSyncOnShorthandL1.prodNextD0PickIds.includes("SP_20_3"), false);
-  assert.equal(audit.endToEndSyncOnShorthandL1.prodCompiledContainsVaultOpen, false);
+  // End-to-end Sync + compileAdvisoryCompass on current prod (MUST be initialized & live, zero false pass!)
+  const e2e = audit.endToEndSyncOnShorthandL1;
+  assert.equal(e2e.initialized, true, "End-to-end state MUST be initialized via mergeBrainPayload(isInit=true)");
+  assert.equal(e2e.enabled, true);
+  assert.notEqual(e2e.positiveControlStageMode, "uninitialized");
+  assert.deepEqual(e2e.positiveControlSelectedSparkIds, ["SP_20_1"]);
+  assert.equal(e2e.positiveControlContainsKeyA, true, "Positive control must genuinely deliver SP_20_1 into @D0");
+  assert.notEqual(e2e.afterTurn1StageMode, "uninitialized");
+  assert.deepEqual(e2e.afterTurn1SelectedSparkIds, ["SP_20_2"], "Turn 1 live firewall must deliver legal L1-B while blocking L2");
+  assert.equal(e2e.afterTurn1ContainsPasswordB, true);
+  assert.deepEqual(e2e.prodUnreviewedUnlockedIds, []);
+  assert.equal(e2e.prodNextD0PickIds.includes("SP_20_3"), false);
+  assert.equal(e2e.prodCompiledContainsVaultOpen, false);
 
   const byCase = new Map(study.cases.map((c) => [c.caseId, c]));
 
@@ -401,6 +413,83 @@ test("R03 Audit Counterexample (real parseBrainProseOutput -> mergeBrainPayload 
   assert.equal(study.realDockFrozenProseCheck.whenPlayerTakesSecondL1_Sp102_2.policy1Eligible, false);
   assert.equal(study.realDockFrozenProseCheck.whenPlayerTakesSecondL1_Sp102_2.policy2Eligible, false);
   assert.equal(study.realDockFrozenProseCheck.whenPlayerTakesSecondL1_Sp102_2.policy3Eligible, false);
+
+  // 7) 3-turn initialized Dual-Key cross-turn counterexample (`前置：L1` vs `前置：#1+#2`)
+  const dkShort = study.dualKeyThreeTurnCounterexample.shorthandL1;
+  const dkHash = study.dualKeyThreeTurnCounterexample.explicitHash12;
+
+  // Positive control on BOTH tracks proves firewall is initialized and actively delivering cards
+  for (const track of [dkShort, dkHash]) {
+    assert.equal(track.initCheck.initialized, true);
+    assert.equal(track.initCheck.enabled, true);
+    assert.equal(track.initCheck.stageMode, "auto");
+    assert.deepEqual(track.initCheck.selectedSparkIds, ["SP_20_1"]);
+    assert.equal(track.initCheck.d0ContainsKeyA, true);
+    assert.equal(track.turn1AfterKeyAConsumed.stageMode, "play_picks");
+    assert.deepEqual(track.turn1AfterKeyAConsumed.selectedSparkIds, ["SP_20_2"]);
+    assert.equal(track.turn1AfterKeyAConsumed.d0ContainsPasswordB, true);
+    assert.equal(track.turn1AfterKeyAConsumed.l2PrerequisiteMet, false);
+  }
+
+  // `前置：L1`: Turn 2 expiry drops SP_20_2, unlocks SP_20_3, suppresses wakeup via climax_blank, and Turn 3 falsely delivers L2!
+  assert.equal(dkShort.turn2AfterPasswordBExpired.l2PrerequisiteMet, true);
+  assert.deepEqual(dkShort.turn2AfterPasswordBExpired.unreviewedUnlockedSparkIds, ["SP_20_3"]);
+  assert.equal(dkShort.turn2AfterPasswordBExpired.stageMode, "climax_blank");
+  assert.equal(dkShort.turn2AfterPasswordBExpired.wakeupDefaultCd5.shouldWake, false);
+  assert.equal(dkShort.turn2AfterPasswordBExpired.wakeupCd2.shouldWake, false);
+  for (const branch of [
+    dkShort.turn3NoReplanCounterfactual.emptyPick,
+    dkShort.turn3NoReplanCounterfactual.explicitPickL2,
+  ]) {
+    assert.equal(branch.initialized, true);
+    assert.equal(branch.stageMode, "play_picks");
+    assert.deepEqual(branch.selectedSparkIds, ["SP_20_3"]);
+    assert.equal(
+      branch.d0ContainsVaultOpen,
+      true,
+      `Initialized prod with 前置：L1 falsely delivers L2 on Turn 3 (${branch.turn3Branch})`
+    );
+    assert.equal(branch.wakeupDefaultCd5.shouldWake, true);
+    assert.ok(branch.wakeupDefaultCd5.reason.includes("自然收束纵深"));
+  }
+
+  // `前置：#1+#2`: Turn 2 retains SP_20_2:expired tombstone, blocks L2 across T2/T3a/T3b, and fires natural Brain wakeup at T2!
+  assert.equal(dkHash.turn2AfterPasswordBExpired.l2PrerequisiteMet, false);
+  assert.deepEqual(dkHash.turn2AfterPasswordBExpired.unreviewedUnlockedSparkIds, []);
+  assert.ok(dkHash.turn2AfterPasswordBExpired.remainingSparkStatuses.includes("SP_20_2:expired"));
+  assert.equal(dkHash.turn2AfterPasswordBExpired.stageMode, "replan_keep_blank");
+  assert.equal(dkHash.turn2AfterPasswordBExpired.wakeupDefaultCd5.shouldWake, true);
+  assert.equal(dkHash.turn2AfterPasswordBExpired.wakeupCd2.shouldWake, true);
+  for (const branch of [
+    dkHash.turn3NoReplanCounterfactual.emptyPick,
+    dkHash.turn3NoReplanCounterfactual.explicitPickL2,
+  ]) {
+    assert.equal(branch.initialized, true);
+    assert.equal(branch.stageMode, "replan_keep_blank");
+    assert.notEqual(branch.stageMode, "uninitialized");
+    assert.deepEqual(branch.selectedSparkIds, []);
+    assert.equal(branch.d0ContainsVaultOpen, false);
+  }
+
+  // 8) Bypass-carrier macro closing study: player bypasses original carrier yet satisfies world precondition via another route
+  const bypass = study.bypassCarrierMacroStudy;
+  assert.equal(bypass.initialized, true);
+  assert.equal(bypass.bypassedCarrierStatus, "expired");
+  assert.equal(bypass.obtainedSiblingStatus, "consumed");
+  assert.equal(bypass.staticPrereqMet, false, "Static requiresSparkIds cannot tell carrier-bypass apart from missing key");
+  assert.equal(bypass.compiledStageMode, "replan_keep_blank");
+  assert.deepEqual(bypass.compiledSelectedSparkIds, []);
+  assert.equal(bypass.confirmedWorldFactsInRecentFacts.length, 2);
+  assert.ok(
+    bypass.confirmedWorldFactsInRecentFacts.every(
+      (f) => f.epistemicType === "fact" && f.certainty === "confirmed"
+    )
+  );
+  assert.equal(
+    bypass.naturalBrainWakeupDefaultCd5.shouldWake,
+    true,
+    "Existing recentFacts + natural evaluateBrainWakeup bridges carrier-bypass without any new DSL/truth store"
+  );
 });
 
 test("R03 complete offline study aggregator is deterministic with zero mutations", () => {
