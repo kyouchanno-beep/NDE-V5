@@ -2589,6 +2589,7 @@ export function rollbackToFloor(
     : createDefaultSessionMeta();
   const prevLiveNotes = typeof state.macro?.latestBrainNotes === "string" ? state.macro.latestBrainNotes : "";
   const prevLastBrainFloor = state.macro?.lastBrainFloor;
+  const prevBackstageVault = typeof state.macro?.backstageVault === "string" ? state.macro.backstageVault : "";
   const rawCheckpoints = Array.isArray(next.checkpoints) ? next.checkpoints : [];
   const valid = rawCheckpoints.filter((c) => c.floor <= maxValidFloor);
   const prunedFutureCps = valid.length !== rawCheckpoints.length;
@@ -2678,16 +2679,28 @@ export function rollbackToFloor(
     target = valid[valid.length - 1];
   }
 
-  const restoredMacro = clonePlain(target.macro);
+  const restoredMacro: MacroBoard = {
+    ...createDefaultMacroBoard(),
+    ...clonePlain(target.macro),
+  };
   restoredMacro.backstageVault = resolveCheckpointVault(next, target);
   delete restoredMacro.backstageVaultRef;
   if (
     !restoredMacro.latestBrainNotes &&
     prevLiveNotes &&
-    restoredMacro.lastBrainFloor === prevLastBrainFloor
+    restoredMacro.lastBrainFloor === prevLastBrainFloor &&
+    (restoredMacro.lastBrainFloor !== matchFloor ||
+      restoredMacro.backstageVault === prevBackstageVault)
   ) {
     restoredMacro.latestBrainNotes = prevLiveNotes;
   }
+  if (restoredMacro.arcWave && typeof restoredMacro.arcWave.volumeTitle === "string") {
+    restoredMacro.arcWave = {
+      ...restoredMacro.arcWave,
+      volumeTitle: normalizeVolumeTitle(restoredMacro.arcWave.volumeTitle),
+    };
+  }
+  migrateLegacyAmbientTrace(restoredMacro);
   if (Array.isArray(restoredMacro.plantedTraces)) {
     restoredMacro.plantedTraces = restoredMacro.plantedTraces.filter(
       (p) =>
@@ -2700,21 +2713,166 @@ export function rollbackToFloor(
     );
   }
   next.macro = restoredMacro;
-  next.micro = clonePlain(target.micro);
-  next.micro.clockTickedKeys = pruneClockTickedKeysAboveFloor(
-    next.micro.clockTickedKeys,
-    Math.min(maxValidFloor, target.floor)
-  );
+  next.micro = {
+    ...createDefaultMicroLedger(),
+    ...clonePlain(target.micro),
+  };
   next.sessionMeta = preservedSessionMeta;
   next.checkpoints = keptCheckpoints;
-  gcCheckpointVaults(next);
-  return { state: next, rolledBack: true, restoredFloor: target.floor };
+
+  // Ensure restoring a legacy V5.2.7/V5.2.8/V5.3.2 checkpoint never regresses schema fields or recentFacts format
+  let healed = migrateV531StateFields(next).state;
+  healed = migrateV532StateFields(healed).state;
+  healed = migrateV533StateFields(healed).state;
+  healed.micro.clockTickedKeys = pruneClockTickedKeysAboveFloor(
+    healed.micro.clockTickedKeys,
+    Math.min(maxValidFloor, target.floor)
+  );
+  healed.sessionMeta = preservedSessionMeta;
+  healed.checkpoints = keptCheckpoints;
+  gcCheckpointVaults(healed);
+  return { state: healed, rolledBack: true, restoredFloor: target.floor };
+}
+
+function migrateLegacyAmbientTrace(macro: MacroBoard): void {
+  if (
+    macro.ambientTrace &&
+    (macro.ambientTrace.status === "pending" || macro.ambientTrace.status === "staged") &&
+    typeof macro.ambientTrace.motif === "string" &&
+    macro.ambientTrace.motif.trim()
+  ) {
+    const tr = macro.ambientTrace;
+    if (!Array.isArray(macro.sparks)) macro.sparks = [];
+    if (
+      !macro.sparks.some(
+        (s) => s.id === tr.id || (s.sourceType === "trace" && s.status === "available")
+      )
+    ) {
+      macro.sparks.push({
+        id: tr.id || `TR_${Math.max(0, macro.lastBrainFloor || 0)}_1`,
+        sourceType: "trace",
+        sourceId: String(tr.focus || "暗线埋点").trim().slice(0, 48),
+        urgency: "brewing",
+        onstage_spark: tr.motif.trim().slice(0, 600),
+        trigger_hint: String(tr.carrier || "当前场景自然契合时").trim().slice(0, 240),
+        engagement: "neutral",
+        engagedTurns: 0,
+        shownCount: tr.stagedCount || 0,
+        status: "available",
+        createdFloor: tr.createdFloor ?? Math.max(0, macro.lastBrainFloor || 0),
+      });
+    }
+    macro.ambientTrace = null;
+  }
+}
+
+export interface ActiveSwipeMismatchInfo {
+  mismatch: boolean;
+  reason: "none" | "different_swipe" | "restore_saved_swipe";
+  matchFloor: number;
+  recordedSwipeId: number | null;
+  hasTargetCheckpoint: boolean;
+}
+
+/**
+ * Detects whether the persisted active state disagrees with the live host's currently displayed
+ * Swipe on `matchFloor` (without false-positive rollbacks on normal same-Swipe reloads).
+ */
+export function detectActiveSwipeMismatch(
+  state: Pick<NdeV5State, "macro" | "micro" | "checkpoints">,
+  currentLastFloor: number,
+  preferredSwipeId?: number,
+  preferredSwipeFloor?: number
+): ActiveSwipeMismatchInfo {
+  if (
+    typeof preferredSwipeId !== "number" ||
+    !Number.isFinite(preferredSwipeId) ||
+    currentLastFloor < 0
+  ) {
+    return {
+      mismatch: false,
+      reason: "none",
+      matchFloor: -1,
+      recordedSwipeId: null,
+      hasTargetCheckpoint: false,
+    };
+  }
+  const matchFloor =
+    typeof preferredSwipeFloor === "number" && preferredSwipeFloor >= 0
+      ? Math.min(preferredSwipeFloor, currentLastFloor)
+      : currentLastFloor;
+  const cps = Array.isArray(state.checkpoints) ? state.checkpoints : [];
+  const matchFloorCps = cps.filter((c) => c && c.floor === matchFloor);
+  if (matchFloorCps.length === 0) {
+    return {
+      mismatch: false,
+      reason: "none",
+      matchFloor,
+      recordedSwipeId: null,
+      hasTargetCheckpoint: false,
+    };
+  }
+  let latestMatchCp = matchFloorCps[0];
+  for (const cp of matchFloorCps) {
+    if ((cp.savedAt || 0) >= (latestMatchCp.savedAt || 0)) {
+      latestMatchCp = cp;
+    }
+  }
+  const recordedSwipeId = typeof latestMatchCp.swipeId === "number" ? latestMatchCp.swipeId : 0;
+  const targetCp = matchFloorCps
+    .slice()
+    .reverse()
+    .find((c) => (typeof c.swipeId === "number" ? c.swipeId : 0) === preferredSwipeId);
+  const hasTargetCheckpoint = Boolean(targetCp);
+  const activeMaxFloor = Math.max(
+    state.macro?.initializedAtFloor ?? -1,
+    state.macro?.lastBrainFloor ?? -1,
+    state.micro?.lastSyncedFloor ?? -1
+  );
+
+  // Case A: active state holds data at/after matchFloor from a DIFFERENT swipe (either switching to
+  // another saved swipe OR to a brand-new unsynced swipe).
+  if (activeMaxFloor >= matchFloor && recordedSwipeId !== preferredSwipeId) {
+    return {
+      mismatch: true,
+      reason: "different_swipe",
+      matchFloor,
+      recordedSwipeId,
+      hasTargetCheckpoint,
+    };
+  }
+  // Case B: active state was previously rolled back before matchFloor (e.g. while viewing an unsynced
+  // swipe), and the host is now displaying a swipe on matchFloor that HAS a valid checkpoint at matchFloor.
+  if (activeMaxFloor < matchFloor && targetCp) {
+    const targetCpMaxFloor = Math.max(
+      targetCp.macro?.initializedAtFloor ?? -1,
+      targetCp.macro?.lastBrainFloor ?? -1,
+      targetCp.micro?.lastSyncedFloor ?? -1
+    );
+    if (targetCpMaxFloor >= matchFloor) {
+      return {
+        mismatch: true,
+        reason: "restore_saved_swipe",
+        matchFloor,
+        recordedSwipeId,
+        hasTargetCheckpoint,
+      };
+    }
+  }
+  return {
+    mismatch: false,
+    reason: "none",
+    matchFloor,
+    recordedSwipeId,
+    hasTargetCheckpoint,
+  };
 }
 
 export interface ReconcileLoadedResult {
   state: NdeV5State;
   branchDetected: boolean;
   truncated: boolean;
+  swipeReconciled?: boolean;
   needsPersist: boolean;
   notice: string;
 }
@@ -2790,35 +2948,7 @@ export function reconcileLoadedChatState(
       : "";
   }
   // Migrate legacy V5.2.1 ambientTrace into unified sparks card box
-  if (
-    rawMacro.ambientTrace &&
-    (rawMacro.ambientTrace.status === "pending" || rawMacro.ambientTrace.status === "staged") &&
-    typeof rawMacro.ambientTrace.motif === "string" &&
-    rawMacro.ambientTrace.motif.trim()
-  ) {
-    const tr = rawMacro.ambientTrace;
-    if (!Array.isArray(rawMacro.sparks)) rawMacro.sparks = [];
-    if (
-      !rawMacro.sparks.some(
-        (s) => s.id === tr.id || (s.sourceType === "trace" && s.status === "available")
-      )
-    ) {
-      rawMacro.sparks.push({
-        id: tr.id || `TR_${Math.max(0, rawMacro.lastBrainFloor || 0)}_1`,
-        sourceType: "trace",
-        sourceId: String(tr.focus || "暗线埋点").trim().slice(0, 48),
-        urgency: "brewing",
-        onstage_spark: tr.motif.trim().slice(0, 600),
-        trigger_hint: String(tr.carrier || "当前场景自然契合时").trim().slice(0, 240),
-        engagement: "neutral",
-        engagedTurns: 0,
-        shownCount: tr.stagedCount || 0,
-        status: "available",
-        createdFloor: tr.createdFloor ?? Math.max(0, rawMacro.lastBrainFloor || 0),
-      });
-    }
-    rawMacro.ambientTrace = null;
-  }
+  migrateLegacyAmbientTrace(rawMacro);
   const rawMicro = { ...def.micro, ...(raw.micro || {}) };
   const rawMaxFloor = Math.max(
     rawMacro.initializedAtFloor ?? -1,
@@ -2908,6 +3038,32 @@ export function reconcileLoadedChatState(
       };
     }
 
+    const branchSwipeMismatch = detectActiveSwipeMismatch(
+      forked,
+      currentLastFloor,
+      preferredSwipeId,
+      preferredSwipeFloor
+    );
+    if (branchSwipeMismatch.mismatch) {
+      const rb = rollbackToFloor(
+        forked,
+        branchSwipeMismatch.matchFloor,
+        preferredSwipeId,
+        branchSwipeMismatch.matchFloor
+      );
+      return {
+        state: rb.state,
+        branchDetected: true,
+        truncated: false,
+        swipeReconciled: true,
+        needsPersist: true,
+        notice:
+          rb.restoredFloor >= 0
+            ? `🌿 检测到新分支（F${branchSwipeMismatch.matchFloor} Swipe #${(preferredSwipeId ?? 0) + 1}），已隔离会话并同步至 F${rb.restoredFloor} 快照`
+            : `🌿 检测到新分支（F${branchSwipeMismatch.matchFloor} Swipe #${(preferredSwipeId ?? 0) + 1}），已自动隔离会话并清理旧 Swipe 状态`,
+      };
+    }
+
     return {
       state: forked,
       branchDetected: true,
@@ -2984,6 +3140,35 @@ export function reconcileLoadedChatState(
         rb.restoredFloor >= 0
           ? `⏪ 检测到楼层回退至 F${currentLastFloor}，已自动回滚至 F${rb.restoredFloor} 快照`
           : `⏪ 检测到楼层回退至 F${currentLastFloor}，已自动重置超前状态`,
+    };
+  }
+
+  const swipeMismatch = detectActiveSwipeMismatch(
+    merged,
+    currentLastFloor,
+    preferredSwipeId,
+    preferredSwipeFloor
+  );
+  if (swipeMismatch.mismatch) {
+    const rb = rollbackToFloor(
+      merged,
+      swipeMismatch.matchFloor,
+      preferredSwipeId,
+      swipeMismatch.matchFloor
+    );
+    merged = rb.state;
+    return {
+      state: merged,
+      branchDetected: false,
+      truncated: false,
+      swipeReconciled: true,
+      needsPersist: true,
+      notice:
+        rb.restoredFloor === swipeMismatch.matchFloor
+          ? `🔄 检测到 F${swipeMismatch.matchFloor} 切换至 Swipe #${(preferredSwipeId ?? 0) + 1}，已自动恢复对应快照`
+          : rb.restoredFloor >= 0
+            ? `🔄 检测到 F${swipeMismatch.matchFloor} 切换至未记录的 Swipe #${(preferredSwipeId ?? 0) + 1}，已安全回退至 F${rb.restoredFloor} 快照`
+            : `🔄 检测到 F${swipeMismatch.matchFloor} 切换至未记录的 Swipe #${(preferredSwipeId ?? 0) + 1}，已清理旧 Swipe 状态`,
     };
   }
 

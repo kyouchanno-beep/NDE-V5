@@ -72,6 +72,7 @@ import {
   createDefaultApiSettings,
   createDefaultState,
   createDefaultUiConfig,
+  detectActiveSwipeMismatch,
   editDirectedBeatsState,
   evaluateBrainWakeup,
   formatNarrativeProfileSummary,
@@ -751,7 +752,7 @@ export class NdeV5Orchestrator {
    * Self-healing live session check: detects chat/branch switches or floor truncations
    * even if TauriTavern / SillyTavern skipped or delayed a CHAT_CHANGED event.
    */
-  public ensureActiveChatSynced(): boolean {
+  public ensureActiveChatSynced(options?: { skipSwipeReconcile?: boolean }): boolean {
     const identity = this.resolveLiveChatIdentity();
     const isTransientNoAvatarSameChat = Boolean(
       !identity.groupId &&
@@ -779,6 +780,33 @@ export class NdeV5Orchestrator {
       if (ahead) {
         this.loadStateFromChat();
         return true;
+      }
+      const liveChat = options?.skipSwipeReconcile ? null : this.host.getSTContext()?.chat;
+      if (Array.isArray(liveChat) && liveChat.length > 0) {
+        const scanFrom = Math.min(identity.lastFloor, liveChat.length - 1);
+        for (let i = scanFrom; i >= 0; i--) {
+          const m = liveChat[i] as RawChatMessage | undefined;
+          if (m && !m.is_user && !m.is_system) {
+            const liveSwipeId = typeof m.swipe_id === "number" ? m.swipe_id : 0;
+            const sw = detectActiveSwipeMismatch(this.state, identity.lastFloor, liveSwipeId, i);
+            if (sw.mismatch && sw.reason === "different_swipe") {
+              const rb = rollbackToFloor(this.state, sw.matchFloor, liveSwipeId, sw.matchFloor);
+              if (rb.rolledBack) {
+                this.state = rb.state;
+                this.lastSyncedSignature = "";
+                this.lastFailedSyncSignature = "";
+                this.lastSyncedProseByFloor.delete(sw.matchFloor);
+                if (identity.isReliable) {
+                  this.persistState();
+                }
+                this.syncBridgeToTavern(false);
+                this.emit();
+                return true;
+              }
+            }
+            break;
+          }
+        }
       }
     }
     return false;
@@ -2705,7 +2733,7 @@ export class NdeV5Orchestrator {
       return false;
     }
     // Cross-chat race guard: if user switched chats/branches while Brain was running, drop stale result!
-    this.ensureActiveChatSynced();
+    this.ensureActiveChatSynced({ skipSwipeReconcile: true });
     if (this.state.chatBindingKey !== startBindingKey) {
       this.emit();
       return false;
@@ -3169,7 +3197,7 @@ export class NdeV5Orchestrator {
       this.emit();
       return false;
     }
-    this.ensureActiveChatSynced();
+    this.ensureActiveChatSynced({ skipSwipeReconcile: true });
     if (this.state.chatBindingKey !== startBindingKey) {
       this.emit();
       return false;
@@ -4204,16 +4232,25 @@ export class NdeV5Orchestrator {
         this.ensureActiveChatSynced();
         const probe = this.probeLiveChatTimeline({ checkExplicitDirectorNote: true });
         if (this.disposed) return;
-        // Reconcile if user deleted floors outside MESSAGE_DELETED
-        if (
+        // Reconcile if user deleted floors outside MESSAGE_DELETED, or swiped outside MESSAGE_SWIPED
+        const asst = probe.latestAssistant;
+        const aheadFloor =
           this.state.micro.lastSyncedFloor > probe.lastFloor ||
-          this.state.macro.lastBrainFloor > probe.lastFloor
-        ) {
+          this.state.macro.lastBrainFloor > probe.lastFloor;
+        const swipeMismatch =
+          !aheadFloor &&
+          genStr !== "swipe" &&
+          genStr !== "regenerate" &&
+          asst &&
+          asst.floor <= probe.lastFloor
+            ? detectActiveSwipeMismatch(this.state, probe.lastFloor, asst.swipeId, asst.floor)
+            : null;
+        if (aheadFloor || swipeMismatch?.mismatch) {
           this.abortTasks(["brain", "sync"]);
-          const asst = probe.latestAssistant;
+          const rbMaxFloor = aheadFloor ? probe.lastFloor : swipeMismatch!.matchFloor;
           const rb = rollbackToFloor(
             this.state,
-            probe.lastFloor,
+            rbMaxFloor,
             asst && asst.floor <= probe.lastFloor ? asst.swipeId : undefined,
             asst && asst.floor <= probe.lastFloor ? asst.floor : undefined
           );
