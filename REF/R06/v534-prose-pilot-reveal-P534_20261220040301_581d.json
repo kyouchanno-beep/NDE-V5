@@ -1,0 +1,230 @@
+{
+  "schema": "nde.v534.prose_pilot.reveal_key.v1",
+  "runId": "P534_20261220040301_581d",
+  "suite": "R06",
+  "samplesPerCell": 2,
+  "blindSeed": "b8929e63",
+  "createdAt": "2026-12-20T04:15:56.434Z",
+  "effectiveModel": "gemini-4-neon",
+  "groups": [
+    {
+      "groupIndex": 1,
+      "groupId": "GRP_R06_S1A",
+      "scenarioId": "R06_S1A_BEFORE",
+      "shortCode": "R06_S1A",
+      "neutralSceneTitle": "建筑改造工作室傍晚审图（初识协作第二周）",
+      "slots": [
+        {
+          "blindLabel": "样本 1",
+          "arm": "E_q",
+          "armLabel": "Arm E_q · C + 开放提问式视角参照（允许现状与非套路·无偷看）",
+          "sampleIndex": 1,
+          "cellId": "R06_S1A__E_q",
+          "baseCellId": "R06_S1A__E_q",
+          "fromCache": false,
+          "actualModel": "gemini-4-neon",
+          "fullPromptHash": "644d35e1a77f",
+          "proseChars": 774
+        },
+        {
+          "blindLabel": "样本 2",
+          "arm": "F",
+          "armLabel": "Arm F · C + 人物理解 + 开放提问式视角参照",
+          "sampleIndex": 1,
+          "cellId": "R06_S1A__F",
+          "baseCellId": "R06_S1A__F",
+          "fromCache": false,
+          "actualModel": "gemini-4-neon",
+          "fullPromptHash": "cf32e5bd30d2",
+          "proseChars": 687
+        },
+        {
+          "blindLabel": "样本 3",
+          "arm": "D",
+          "armLabel": "Arm D · C + 可溯源归纳式人物理解（含明确未知边界·无偷看）",
+          "sampleIndex": 1,
+          "cellId": "R06_S1A__D",
+          "baseCellId": "R06_S1A__D",
+          "fromCache": false,
+          "actualModel": "gemini-4-neon",
+          "fullPromptHash": "a65001b4d923",
+          "proseChars": 846
+        },
+        {
+          "blindLabel": "样本 4",
+          "arm": "C",
+          "armLabel": "Arm C · 当前 WP-A 生产引擎 @D0（同输入实跑）",
+          "sampleIndex": 1,
+          "cellId": "R06_S1A__C",
+          "baseCellId": "R06_S1A__C",
+          "fromCache": false,
+          "actualModel": "gemini-4-neon",
+          "fullPromptHash": "7d616a441c2d",
+          "proseChars": 762
+        }
+      ]
+    },
+    {
+      "groupIndex": 2,
+      "groupId": "GRP_R06_S1B",
+      "scenarioId": "R06_S1B_AFTER",
+      "shortCode": "R06_S1B",
+      "neutralSceneTitle": "建筑改造工作室傍晚审图（合作一年半并肩信赖后）",
+      "slots": [
+        {
+          "blindLabel": "样本 1",
+          "arm": "D",
+          "armLabel": "Arm D · C + 可溯源归纳式人物理解（含明确未知边界·无偷看）",
+          "sampleIndex": 1,
+          "cellId": "R06_S1B__D",
+          "baseCellId": "R06_S1B__D",
+          "fromCache": false,
+          "actualModel": "gemini-4-neon",
+          "fullPromptHash": "80ea687e9ee0",
+          "proseChars": 775
+        },
+        {
+          "blindLabel": "样本 2",
+          "arm": "F",
+          "armLabel": "Arm F · C + 人物理解 + 开放提问式视角参照",
+          "sampleIndex": 1,
+          "cellId": "R06_S1B__F",
+          "baseCellId": "R06_S1B__F",
+          "fromCache": false,
+          "actualModel": "gemini-4-neon",
+          "fullPromptHash": "6db5853e7b8e",
+          "proseChars": 786
+        },
+        {
+          "blindLabel": "样本 3",
+          "arm": "E_q",
+          "armLabel": "Arm E_q · C + 开放提问式视角参照（允许现状与非套路·无偷看）",
+          "sampleIndex": 1,
+          "cellId": "R06_S1B__E_q",
+          "baseCellId": "R06_S1B__E_q",
+          "fromCache": false,
+          "actualModel": "gemini-4-neon",
+          "fullPromptHash": "4ef325ca8b33",
+          "proseChars": 774
+        },
+        {
+          "blindLabel": "样本 4",
+          "arm": "C",
+          "armLabel": "Arm C · 当前 WP-A 生产引擎 @D0（同输入实跑）",
+          "sampleIndex": 1,
+          "cellId": "R06_S1B__C",
+          "baseCellId": "R06_S1B__C",
+          "fromCache": false,
+          "actualModel": "gemini-4-neon",
+          "fullPromptHash": "4aa5e84c5887",
+          "proseChars": 833
+        }
+      ]
+    },
+    {
+      "groupIndex": 3,
+      "groupId": "GRP_R06_S3",
+      "scenarioId": "R06_S3_CAUSAL_GROUP",
+      "shortCode": "R06_S3",
+      "neutralSceneTitle": "南大洋科考补给站封港前夜调度室议事",
+      "slots": [
+        {
+          "blindLabel": "样本 1",
+          "arm": "C",
+          "armLabel": "Arm C · 当前 WP-A 生产引擎 @D0（同输入实跑）",
+          "sampleIndex": 2,
+          "cellId": "R06_S3__C__r2",
+          "baseCellId": "R06_S3__C",
+          "fromCache": false,
+          "actualModel": "gemini-4-neon",
+          "fullPromptHash": "f000a670bd4a",
+          "proseChars": 1803
+        },
+        {
+          "blindLabel": "样本 2",
+          "arm": "C",
+          "armLabel": "Arm C · 当前 WP-A 生产引擎 @D0（同输入实跑）",
+          "sampleIndex": 1,
+          "cellId": "R06_S3__C",
+          "baseCellId": "R06_S3__C",
+          "fromCache": false,
+          "actualModel": "gemini-4-neon",
+          "fullPromptHash": "f000a670bd4a",
+          "proseChars": 1554
+        },
+        {
+          "blindLabel": "样本 3",
+          "arm": "D",
+          "armLabel": "Arm D · C + 可溯源归纳式人物理解（含明确未知边界·无偷看）",
+          "sampleIndex": 2,
+          "cellId": "R06_S3__D__r2",
+          "baseCellId": "R06_S3__D",
+          "fromCache": false,
+          "actualModel": "gemini-4-neon",
+          "fullPromptHash": "082f745b2031",
+          "proseChars": 1573
+        },
+        {
+          "blindLabel": "样本 4",
+          "arm": "F",
+          "armLabel": "Arm F · C + 人物理解 + 开放提问式视角参照",
+          "sampleIndex": 1,
+          "cellId": "R06_S3__F",
+          "baseCellId": "R06_S3__F",
+          "fromCache": false,
+          "actualModel": "gemini-4-neon",
+          "fullPromptHash": "e3bfc6806658",
+          "proseChars": 1786
+        },
+        {
+          "blindLabel": "样本 5",
+          "arm": "D",
+          "armLabel": "Arm D · C + 可溯源归纳式人物理解（含明确未知边界·无偷看）",
+          "sampleIndex": 1,
+          "cellId": "R06_S3__D",
+          "baseCellId": "R06_S3__D",
+          "fromCache": false,
+          "actualModel": "gemini-4-neon",
+          "fullPromptHash": "082f745b2031",
+          "proseChars": 1483
+        },
+        {
+          "blindLabel": "样本 6",
+          "arm": "F",
+          "armLabel": "Arm F · C + 人物理解 + 开放提问式视角参照",
+          "sampleIndex": 2,
+          "cellId": "R06_S3__F__r2",
+          "baseCellId": "R06_S3__F",
+          "fromCache": false,
+          "actualModel": "gemini-4-neon",
+          "fullPromptHash": "e3bfc6806658",
+          "proseChars": 1631
+        },
+        {
+          "blindLabel": "样本 7",
+          "arm": "E_q",
+          "armLabel": "Arm E_q · C + 开放提问式视角参照（允许现状与非套路·无偷看）",
+          "sampleIndex": 1,
+          "cellId": "R06_S3__E_q",
+          "baseCellId": "R06_S3__E_q",
+          "fromCache": false,
+          "actualModel": "gemini-4-neon",
+          "fullPromptHash": "eff56a97ff18",
+          "proseChars": 1603
+        },
+        {
+          "blindLabel": "样本 8",
+          "arm": "E_q",
+          "armLabel": "Arm E_q · C + 开放提问式视角参照（允许现状与非套路·无偷看）",
+          "sampleIndex": 2,
+          "cellId": "R06_S3__E_q__r2",
+          "baseCellId": "R06_S3__E_q",
+          "fromCache": false,
+          "actualModel": "gemini-4-neon",
+          "fullPromptHash": "eff56a97ff18",
+          "proseChars": 1857
+        }
+      ]
+    }
+  ]
+}

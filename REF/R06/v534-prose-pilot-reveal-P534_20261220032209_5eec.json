@@ -1,0 +1,140 @@
+{
+  "schema": "nde.v534.prose_pilot.reveal_key.v1",
+  "runId": "P534_20261220032209_5eec",
+  "suite": "R06",
+  "samplesPerCell": 2,
+  "blindSeed": "1986c5cc",
+  "createdAt": "2026-12-20T03:28:51.222Z",
+  "effectiveModel": "gemini-4-neon",
+  "groups": [
+    {
+      "groupIndex": 1,
+      "groupId": "GRP_R06_S4",
+      "scenarioId": "R06_S4_LONG_CONTEXT",
+      "shortCode": "R06_S4",
+      "neutralSceneTitle": "山城老街独立书店「拾阶书局」傍晚柜台前",
+      "slots": [
+        {
+          "blindLabel": "样本 1",
+          "arm": "D",
+          "armLabel": "Arm D · C + 可溯源归纳式人物理解（含明确未知边界·无偷看）",
+          "sampleIndex": 1,
+          "cellId": "R06_S4__D",
+          "baseCellId": "R06_S4__D",
+          "fromCache": false,
+          "actualModel": "gemini-4-neon",
+          "fullPromptHash": "f13a58bff589",
+          "proseChars": 1241
+        },
+        {
+          "blindLabel": "样本 2",
+          "arm": "F",
+          "armLabel": "Arm F · C + 人物理解 + 开放提问式视角参照",
+          "sampleIndex": 2,
+          "cellId": "R06_S4__F__r2",
+          "baseCellId": "R06_S4__F",
+          "fromCache": false,
+          "actualModel": "gemini-4-neon",
+          "fullPromptHash": "2ae048d02cd4",
+          "proseChars": 1323
+        },
+        {
+          "blindLabel": "样本 3",
+          "arm": "E_q",
+          "armLabel": "Arm E_q · C + 开放提问式视角参照（允许现状与非套路·无偷看）",
+          "sampleIndex": 2,
+          "cellId": "R06_S4__E_q__r2",
+          "baseCellId": "R06_S4__E_q",
+          "fromCache": false,
+          "actualModel": "gemini-4-neon",
+          "fullPromptHash": "5d336199f6be",
+          "proseChars": 1097
+        },
+        {
+          "blindLabel": "样本 4",
+          "arm": "C",
+          "armLabel": "Arm C · 当前 WP-A 生产引擎 @D0（同输入实跑）",
+          "sampleIndex": 2,
+          "cellId": "R06_S4__C__r2",
+          "baseCellId": "R06_S4__C",
+          "fromCache": false,
+          "actualModel": "gemini-4-neon",
+          "fullPromptHash": "cd1bb40d1dd1",
+          "proseChars": 1191
+        },
+        {
+          "blindLabel": "样本 5",
+          "arm": "A",
+          "armLabel": "Arm A · 无 NDE 基线（仅共享设定+历史+正文主预设）",
+          "sampleIndex": 1,
+          "cellId": "R06_S4__A",
+          "baseCellId": "R06_S4__A",
+          "fromCache": false,
+          "actualModel": "gemini-4-neon",
+          "fullPromptHash": "f156066afcb6",
+          "proseChars": 1277
+        },
+        {
+          "blindLabel": "样本 6",
+          "arm": "C",
+          "armLabel": "Arm C · 当前 WP-A 生产引擎 @D0（同输入实跑）",
+          "sampleIndex": 1,
+          "cellId": "R06_S4__C",
+          "baseCellId": "R06_S4__C",
+          "fromCache": false,
+          "actualModel": "gemini-4-neon",
+          "fullPromptHash": "cd1bb40d1dd1",
+          "proseChars": 1086
+        },
+        {
+          "blindLabel": "样本 7",
+          "arm": "D",
+          "armLabel": "Arm D · C + 可溯源归纳式人物理解（含明确未知边界·无偷看）",
+          "sampleIndex": 2,
+          "cellId": "R06_S4__D__r2",
+          "baseCellId": "R06_S4__D",
+          "fromCache": false,
+          "actualModel": "gemini-4-neon",
+          "fullPromptHash": "f13a58bff589",
+          "proseChars": 1424
+        },
+        {
+          "blindLabel": "样本 8",
+          "arm": "A",
+          "armLabel": "Arm A · 无 NDE 基线（仅共享设定+历史+正文主预设）",
+          "sampleIndex": 2,
+          "cellId": "R06_S4__A__r2",
+          "baseCellId": "R06_S4__A",
+          "fromCache": false,
+          "actualModel": "gemini-4-neon",
+          "fullPromptHash": "f156066afcb6",
+          "proseChars": 1169
+        },
+        {
+          "blindLabel": "样本 9",
+          "arm": "E_q",
+          "armLabel": "Arm E_q · C + 开放提问式视角参照（允许现状与非套路·无偷看）",
+          "sampleIndex": 1,
+          "cellId": "R06_S4__E_q",
+          "baseCellId": "R06_S4__E_q",
+          "fromCache": false,
+          "actualModel": "gemini-4-neon",
+          "fullPromptHash": "5d336199f6be",
+          "proseChars": 1110
+        },
+        {
+          "blindLabel": "样本 10",
+          "arm": "F",
+          "armLabel": "Arm F · C + 人物理解 + 开放提问式视角参照",
+          "sampleIndex": 1,
+          "cellId": "R06_S4__F",
+          "baseCellId": "R06_S4__F",
+          "fromCache": false,
+          "actualModel": "gemini-4-neon",
+          "fullPromptHash": "2ae048d02cd4",
+          "proseChars": 1172
+        }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,140 @@
+{
+  "schema": "nde.v534.prose_pilot.reveal_key.v1",
+  "runId": "P534_20261220034749_d709",
+  "suite": "R06",
+  "samplesPerCell": 2,
+  "blindSeed": "3b0a57f8",
+  "createdAt": "2026-12-20T03:53:13.633Z",
+  "effectiveModel": "gemini-4-neon",
+  "groups": [
+    {
+      "groupIndex": 1,
+      "groupId": "GRP_R06_S2",
+      "scenarioId": "R06_S2_INTIMACY",
+      "shortCode": "R06_S2",
+      "neutralSceneTitle": "初冬夜海滨老公寓客厅独处",
+      "slots": [
+        {
+          "blindLabel": "样本 1",
+          "arm": "A",
+          "armLabel": "Arm A · 无 NDE 基线（仅共享设定+历史+正文主预设）",
+          "sampleIndex": 2,
+          "cellId": "R06_S2__A__r2",
+          "baseCellId": "R06_S2__A",
+          "fromCache": false,
+          "actualModel": "gemini-4-neon",
+          "fullPromptHash": "46a6a3d14166",
+          "proseChars": 693
+        },
+        {
+          "blindLabel": "样本 2",
+          "arm": "F",
+          "armLabel": "Arm F · C + 人物理解 + 开放提问式视角参照",
+          "sampleIndex": 2,
+          "cellId": "R06_S2__F__r2",
+          "baseCellId": "R06_S2__F",
+          "fromCache": false,
+          "actualModel": "gemini-4-neon",
+          "fullPromptHash": "0dbbe39a7cb0",
+          "proseChars": 783
+        },
+        {
+          "blindLabel": "样本 3",
+          "arm": "F",
+          "armLabel": "Arm F · C + 人物理解 + 开放提问式视角参照",
+          "sampleIndex": 1,
+          "cellId": "R06_S2__F",
+          "baseCellId": "R06_S2__F",
+          "fromCache": false,
+          "actualModel": "gemini-4-neon",
+          "fullPromptHash": "0dbbe39a7cb0",
+          "proseChars": 818
+        },
+        {
+          "blindLabel": "样本 4",
+          "arm": "E_q",
+          "armLabel": "Arm E_q · C + 开放提问式视角参照（允许现状与非套路·无偷看）",
+          "sampleIndex": 1,
+          "cellId": "R06_S2__E_q",
+          "baseCellId": "R06_S2__E_q",
+          "fromCache": false,
+          "actualModel": "gemini-4-neon",
+          "fullPromptHash": "10417b607dd6",
+          "proseChars": 722
+        },
+        {
+          "blindLabel": "样本 5",
+          "arm": "D",
+          "armLabel": "Arm D · C + 可溯源归纳式人物理解（含明确未知边界·无偷看）",
+          "sampleIndex": 1,
+          "cellId": "R06_S2__D",
+          "baseCellId": "R06_S2__D",
+          "fromCache": false,
+          "actualModel": "gemini-4-neon",
+          "fullPromptHash": "834c92cdcda8",
+          "proseChars": 881
+        },
+        {
+          "blindLabel": "样本 6",
+          "arm": "C",
+          "armLabel": "Arm C · 当前 WP-A 生产引擎 @D0（同输入实跑）",
+          "sampleIndex": 1,
+          "cellId": "R06_S2__C",
+          "baseCellId": "R06_S2__C",
+          "fromCache": false,
+          "actualModel": "gemini-4-neon",
+          "fullPromptHash": "06335e697b5b",
+          "proseChars": 688
+        },
+        {
+          "blindLabel": "样本 7",
+          "arm": "C",
+          "armLabel": "Arm C · 当前 WP-A 生产引擎 @D0（同输入实跑）",
+          "sampleIndex": 2,
+          "cellId": "R06_S2__C__r2",
+          "baseCellId": "R06_S2__C",
+          "fromCache": false,
+          "actualModel": "gemini-4-neon",
+          "fullPromptHash": "06335e697b5b",
+          "proseChars": 582
+        },
+        {
+          "blindLabel": "样本 8",
+          "arm": "A",
+          "armLabel": "Arm A · 无 NDE 基线（仅共享设定+历史+正文主预设）",
+          "sampleIndex": 1,
+          "cellId": "R06_S2__A",
+          "baseCellId": "R06_S2__A",
+          "fromCache": false,
+          "actualModel": "gemini-4-neon",
+          "fullPromptHash": "46a6a3d14166",
+          "proseChars": 717
+        },
+        {
+          "blindLabel": "样本 9",
+          "arm": "D",
+          "armLabel": "Arm D · C + 可溯源归纳式人物理解（含明确未知边界·无偷看）",
+          "sampleIndex": 2,
+          "cellId": "R06_S2__D__r2",
+          "baseCellId": "R06_S2__D",
+          "fromCache": false,
+          "actualModel": "gemini-4-neon",
+          "fullPromptHash": "834c92cdcda8",
+          "proseChars": 872
+        },
+        {
+          "blindLabel": "样本 10",
+          "arm": "E_q",
+          "armLabel": "Arm E_q · C + 开放提问式视角参照（允许现状与非套路·无偷看）",
+          "sampleIndex": 2,
+          "cellId": "R06_S2__E_q__r2",
+          "baseCellId": "R06_S2__E_q",
+          "fromCache": false,
+          "actualModel": "gemini-4-neon",
+          "fullPromptHash": "10417b607dd6",
+          "proseChars": 704
+        }
+      ]
+    }
+  ]
+}
