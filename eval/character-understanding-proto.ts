@@ -32,6 +32,7 @@ import {
   buildModelFingerprint,
   collectConfigSecrets,
   computeCodeFingerprint,
+  getEvalLocalDir,
   loadEvalConfig,
   prepareRoleCallProfileAndFetch,
   redactSecrets,
@@ -395,7 +396,11 @@ function sha256Short(text: string): string {
   return createHash("sha256").update(text, "utf8").digest("hex").slice(0, 16);
 }
 
-function getCuProtoRunsDir(rootDir?: string): string {
+export function getCuProtoRunsDir(rootDir?: string): string {
+  return join(getEvalLocalDir(rootDir), "cu-proto-runs");
+}
+
+function getLegacyCuProtoRunsDir(rootDir?: string): string {
   return join(rootDir ? resolve(rootDir) : process.cwd(), ".nde-eval", "cu-proto-runs");
 }
 
@@ -3343,8 +3348,7 @@ export function saveCuProtoRunRecord(
   writeFileSync(idxPath, redactSecrets(JSON.stringify(next, null, 2), knownSecrets), "utf-8");
 }
 
-export function listCuProtoRuns(rootDir?: string): CuProtoRunIndexEntry[] {
-  const idxPath = getCuProtoIndexPath(rootDir);
+function readCuProtoIndexFile(idxPath: string): CuProtoRunIndexEntry[] {
   if (!existsSync(idxPath)) return [];
   try {
     const loaded = JSON.parse(readFileSync(idxPath, "utf-8"));
@@ -3354,13 +3358,40 @@ export function listCuProtoRuns(rootDir?: string): CuProtoRunIndexEntry[] {
   }
 }
 
+export function listCuProtoRuns(rootDir?: string): CuProtoRunIndexEntry[] {
+  const primary = readCuProtoIndexFile(getCuProtoIndexPath(rootDir));
+  const legacyDir = getLegacyCuProtoRunsDir(rootDir);
+  const primaryDir = getCuProtoRunsDir(rootDir);
+  const legacy =
+    resolve(legacyDir) === resolve(primaryDir)
+      ? []
+      : readCuProtoIndexFile(join(legacyDir, "index.json"));
+
+  if (legacy.length === 0) return primary;
+  const seen = new Set<string>();
+  const merged: CuProtoRunIndexEntry[] = [];
+  for (const entry of [...primary, ...legacy]) {
+    if (!entry || !entry.runId || seen.has(entry.runId)) continue;
+    seen.add(entry.runId);
+    merged.push(entry);
+  }
+  merged.sort((a, b) => String(b.createdAt || "").localeCompare(String(a.createdAt || "")));
+  return merged.slice(0, 50);
+}
+
 export function loadCuProtoRun(runId: string, rootDir?: string): CuProtoRunRecord | null {
   if (!SAFE_ID_RE.test(runId)) return null;
-  const fp = join(getCuProtoRunsDir(rootDir), `${runId}.json`);
-  if (!existsSync(fp)) return null;
-  try {
-    return JSON.parse(readFileSync(fp, "utf-8")) as CuProtoRunRecord;
-  } catch {
-    return null;
+  const candidates = [
+    join(getCuProtoRunsDir(rootDir), `${runId}.json`),
+    join(getLegacyCuProtoRunsDir(rootDir), `${runId}.json`),
+  ];
+  for (const fp of candidates) {
+    if (!existsSync(fp)) continue;
+    try {
+      return JSON.parse(readFileSync(fp, "utf-8")) as CuProtoRunRecord;
+    } catch {
+      return null;
+    }
   }
+  return null;
 }

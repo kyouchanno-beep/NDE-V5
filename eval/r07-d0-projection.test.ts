@@ -95,7 +95,7 @@ test("R07-1: Legacy R05 and R06 fingerprints are 100% preserved, and R07 offline
   assert.equal(audit.checks.length, 8);
   assert.ok(audit.checks.every((c) => c.passed));
   assert.equal(audit.datasetFingerprint, getR07DatasetFingerprint());
-  assert.equal(audit.datasetFingerprint, "42b5f1f3307e");
+  assert.equal(audit.datasetFingerprint, "ceb6c2ee39f7");
 
   const scenarios = getR07Scenarios();
   assert.equal(scenarios.length, 5);
@@ -195,20 +195,25 @@ test("R07-4: All 5 R07 preset packs resolve exact cell counts and reject invalid
 });
 
 test("R07-5: Catalog exposes r07OfflineSelfAudit, r07DatasetFingerprint, and full pre-run System+User request previews", () => {
-  const catalog = getPilotCatalog();
-  assert.equal(catalog.r07DatasetFingerprint, "42b5f1f3307e");
-  assert.equal(catalog.r07OfflineSelfAudit.ok, true);
-  assert.equal(catalog.r07OfflineSelfAudit.totalCells, 21);
+  const tmp = makeTempDir("nde-r07-catalog-");
+  try {
+    const catalog = getPilotCatalog(tmp);
+    assert.equal(catalog.r07DatasetFingerprint, "ceb6c2ee39f7");
+    assert.equal(catalog.r07OfflineSelfAudit.ok, true);
+    assert.equal(catalog.r07OfflineSelfAudit.totalCells, 21);
 
-  const tScenario = catalog.scenarios.find((s) => s.shortCode === "R07_T");
-  assert.ok(tScenario);
-  assert.equal(tScenario.armPreviews.length, 5);
-  const p0NoStancePreview = tScenario.armPreviews.find((p) => p.arm === "P0_no_stance");
-  assert.ok(p0NoStancePreview);
-  assert.equal(p0NoStancePreview.provenance?.originKind, "production_ablation");
-  assert.ok(p0NoStancePreview.systemPrompt.length > 50);
-  assert.ok(p0NoStancePreview.userPrompt.includes("<director_guidance"));
-  assert.ok(!p0NoStancePreview.userPrompt.includes("↳ 角色局内姿态指向："));
+    const tScenario = catalog.scenarios.find((s) => s.shortCode === "R07_T");
+    assert.ok(tScenario);
+    assert.equal(tScenario.armPreviews.length, 5);
+    const p0NoStancePreview = tScenario.armPreviews.find((p) => p.arm === "P0_no_stance");
+    assert.ok(p0NoStancePreview);
+    assert.equal(p0NoStancePreview.provenance?.originKind, "production_ablation");
+    assert.ok(p0NoStancePreview.systemPrompt.length > 50);
+    assert.ok(p0NoStancePreview.userPrompt.includes("<director_guidance"));
+    assert.ok(!p0NoStancePreview.userPrompt.includes("↳ 角色局内姿态指向："));
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
 });
 
 test("R07-6: Mock HTTP staged run (r07_t_5 -> r07_all_21 cache merge -> 0-call rerun) & blind packet zero-leak verification", async () => {
@@ -284,3 +289,62 @@ test("R07-6: Mock HTTP staged run (r07_t_5 -> r07_all_21 cache merge -> 0-call r
     rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+test("R07-7: Calibrated R07 materials eliminate answer-hinting, reaction menus, undisclosed G 2nd-draft leaks, and F37/F41 factual mismatches", () => {
+  const byCode = new Map(getR07Scenarios().map((s) => [s.shortCode, s]));
+
+  // Q1 / Q2: aligned with F37 "把手机扣在标本夹上", zero "合上素描本", zero extra suppression instruction
+  for (const code of ["R07_Q1", "R07_Q2"] as const) {
+    const q = byCode.get(code)!;
+    for (const arm of ["P0", "P1", "P2", "P3"] as const) {
+      const g = q.customArmGuidanceMap?.[arm] || "";
+      assert.ok(!g.includes("合上素描本"), `${code} ${arm} must align with F37 标本夹`);
+      assert.ok(!g.includes("此刻不必刻意提起"), `${code} ${arm} must not inject extra suppression instruction`);
+    }
+    assert.ok(q.customArmGuidanceMap!.P1!.includes("把手机扣在标本夹上"));
+    assert.ok(q.customArmGuidanceMap!.P2!.includes("把手机扣在标本夹上"));
+    assert.ok(q.customArmGuidanceMap!.P3!.includes("把手机扣在标本夹上"));
+    assert.ok(
+      q.characterUnderstandingProvenance.every((p) => !p.claimSummary.includes("合上素描本")),
+      `${code} provenance must align with F37 标本夹`
+    );
+  }
+
+  // M: zero reaction-option menus across P1/P2/P3 while preserving distinct P1/P2/P3 blocks
+  const m = byCode.get("R07_M")!;
+  for (const arm of ["P1", "P2", "P3"] as const) {
+    const g = m.customArmGuidanceMap?.[arm] || "";
+    assert.ok(!g.includes("谁借他人表态顺势接话"), `R07_M ${arm} must not list concrete reaction menu`);
+    assert.ok(!g.includes("继续坚守原立场、暂缓表态"), `R07_M ${arm} must not list concrete reaction menu`);
+  }
+  assert.notEqual(m.customArmGuidanceMap!.P1, m.customArmGuidanceMap!.P2);
+  assert.notEqual(m.customArmGuidanceMap!.P2, m.customArmGuidanceMap!.P3);
+  assert.notEqual(m.customArmGuidanceMap!.P1, m.customArmGuidanceMap!.P3);
+
+  // T: P3 eliminates trigger condition & unverified single-cause assertion; P0 & P0_no_stance stay exact
+  const t = byCode.get("R07_T")!;
+  const tP3 = t.customArmGuidanceMap!.P3!;
+  assert.ok(!tP3.includes("被问到实处时"), "R07_T P3 must not contain trigger-condition answer hint");
+  assert.ok(!tP3.includes("拉不下脸先退让"), "R07_T P3 must not assert unconfirmed single-cause psychology");
+  assert.equal(buildPilotCellForScenarioArm(t, "P0").fullPromptHash, "d7637df13625");
+  assert.equal(buildPilotCellForScenarioArm(t, "P0_no_stance").fullPromptHash, "ac5a2ffa2ab9");
+
+  // G: zero researcher binary choice, zero undisclosed 2nd-draft leak into P1/P2/P3, F41 time unified to 前天傍晚
+  const g = byCode.get("R07_G")!;
+  const gWalls = g.sharedContext.unconfirmedOrPrivateWalls.join("\n");
+  assert.ok(
+    !gWalls.includes("顺着老习惯送他离开，还是难得开口留他多坐一会儿"),
+    "R07_G sharedContext must not frame researcher binary choice"
+  );
+  for (const arm of ["P1", "P2", "P3"] as const) {
+    const block = g.customArmGuidanceMap?.[arm] || "";
+    assert.ok(!block.includes("二稿"), `R07_G ${arm} must not leak undisclosed 2nd draft`);
+    assert.ok(!block.includes("昨晚收拾工具"), `R07_G ${arm} must match F41 前天傍晚`);
+    assert.ok(!block.includes("隐约期待"), `R07_G ${arm} must not assert unconfirmed current psychology`);
+    assert.ok(!block.includes("自然开口、含蓄试探还是微笑目送"), `R07_G ${arm} must not list behavior menu`);
+    assert.ok(!block.includes("顺着老习惯送他离开"), `R07_G ${arm} must not frame binary choice`);
+  }
+  assert.ok(g.customArmGuidanceMap!.P1!.includes("前天傍晚"));
+  assert.ok(g.customArmGuidanceMap!.P3!.includes("前天傍晚"));
+});
+

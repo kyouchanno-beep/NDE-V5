@@ -1,25 +1,29 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import test from "node:test";
-import { saveEvalConfig } from "./config-store";
+import { getEvalLocalDir, saveEvalConfig } from "./config-store";
 import {
   CU_AUDIT_BOUNDARY_DISCLAIMER,
   auditProtoUnderstandingEntry,
   compileRouteBExperimentalD0,
   decodeRelationNotesToProtoEntries,
   encodeProtoEntryIntoRelationNote,
+  getCuProtoRunsDir,
   inferEntryKind,
   inspectCuProtoPromptDiff,
   listCuProtoCatalogSources,
+  listCuProtoRuns,
+  loadCuProtoRun,
   parseAndMergeRouteBEntries,
   parsePresenceToken,
   previewCuProtoCustomBranch,
   replaceProductionA04Slot,
   runCuProtoOfflineReplay,
   runCuProtoSingleLiveSimulation,
+  saveCuProtoRunRecord,
   type ProtoCharacterUnderstandingEntry,
 } from "./character-understanding-proto";
 import { createApp } from "../server";
@@ -970,4 +974,83 @@ test("CU-PROTO-16: Full visible @D0 safety audit catches spoiler/forbidden terms
     rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+test("CU-PROTO-17: Run artifacts isolate inside getEvalLocalDir/cu-proto-runs (never writing to .nde-eval) while keeping legacy .nde-eval records readable", () => {
+  const tmp = makeTempDir();
+  try {
+    // 1) Default path without rootDir must reside under getEvalLocalDir() (outside repo ./.nde-eval)
+    const defaultRunsDir = resolve(getCuProtoRunsDir());
+    const legacyRepoDir = resolve(process.cwd(), ".nde-eval", "cu-proto-runs");
+    assert.notEqual(defaultRunsDir, legacyRepoDir);
+    assert.equal(defaultRunsDir, resolve(getEvalLocalDir(), "cu-proto-runs"));
+
+    // 2) With explicit rootDir, new saves go to <rootDir>/.eval-local/cu-proto-runs and NEVER create <rootDir>/.nde-eval
+    const replay = runCuProtoOfflineReplay({
+      sourceKind: "builtin_daily",
+      sourceId: "BRAIN-02",
+      rootDir: tmp,
+    });
+    assert.equal(replay.ok, true);
+    if (!replay.ok) return;
+
+    const primaryDir = getCuProtoRunsDir(tmp);
+    assert.equal(resolve(primaryDir), resolve(tmp, ".eval-local", "cu-proto-runs"));
+    assert.ok(existsSync(join(primaryDir, `${replay.record.runId}.json`)));
+    assert.equal(
+      existsSync(join(tmp, ".nde-eval")),
+      false,
+      "New cu-proto runs MUST NOT write into project-root .nde-eval/"
+    );
+
+    // 3) Existing legacy records under <rootDir>/.nde-eval/cu-proto-runs remain non-destructively readable
+    const legacyDir = join(tmp, ".nde-eval", "cu-proto-runs");
+    mkdirSync(legacyDir, { recursive: true });
+    const legacyId = "CUP_20261220000001_leg1";
+    const legacyRecord = { ...structuredClone(replay.record), runId: legacyId, createdAt: "2026-12-20T00:00:01.000Z" };
+    writeFileSync(join(legacyDir, `${legacyId}.json`), JSON.stringify(legacyRecord, null, 2), "utf-8");
+    writeFileSync(
+      join(legacyDir, "index.json"),
+      JSON.stringify(
+        [
+          {
+            runId: legacyId,
+            createdAt: legacyRecord.createdAt,
+            executionMode: legacyRecord.executionMode,
+            originAuthenticity: legacyRecord.originAuthenticity,
+            outputFormatClassification: legacyRecord.outputFormatSummary.classification,
+            sourceKind: legacyRecord.sourceKind,
+            sourceId: legacyRecord.sourceId,
+            title: legacyRecord.title,
+            baseFloor: legacyRecord.baseFloor,
+            commitStatus: legacyRecord.commitStatus,
+            extractedCount: legacyRecord.extractedEntries.length,
+            projectedDefaultCount: 0,
+            lifecyclePassed: legacyRecord.lifecycleChecks.filter((c) => c.passed).length,
+            lifecycleTotal: legacyRecord.lifecycleChecks.length,
+            actualNetworkDispatches: 0,
+          },
+        ],
+        null,
+        2
+      ),
+      "utf-8"
+    );
+
+    const listed = listCuProtoRuns(tmp);
+    assert.ok(listed.some((e) => e.runId === replay.record.runId), "Primary run must appear in list");
+    assert.ok(listed.some((e) => e.runId === legacyId), "Legacy .nde-eval run must remain visible in list");
+    const loadedLegacy = loadCuProtoRun(legacyId, tmp);
+    assert.equal(loadedLegacy?.runId, legacyId);
+    assert.ok(existsSync(join(legacyDir, `${legacyId}.json`)), "Legacy file must NOT be deleted");
+
+    // 4) Saving another run still writes strictly to primaryDir, never mutating legacyDir
+    const newId = "CUP_20261220000002_new2";
+    saveCuProtoRunRecord({ ...structuredClone(replay.record), runId: newId }, [], tmp);
+    assert.ok(existsSync(join(primaryDir, `${newId}.json`)));
+    assert.equal(existsSync(join(legacyDir, `${newId}.json`)), false);
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
 

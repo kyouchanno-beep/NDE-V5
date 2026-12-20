@@ -40,7 +40,7 @@
 - `REF/R06/NDE_V5.3.4_R06_独立盲评与阶段研究结论.md` — **R06 两轮实测独立盲评与阶段研究结论**（只读归档：`gemini-4-neon` 4 批次去重 44 份样本、34 份评分揭盲结论：S3 多人博弈 `D/F` 领先且占实玩前四；S2 亲密独处暴露 `D/F` 4/4 拖入背景画册副作用；S1A/S1B 首轮 `F` 领跑未在次轮复现；S4 未形成长上下文净增益证据）。
 - `DOC/NDE_V5.3.4_人物理解生产端可行性审计与最小原型报告.md` — **【已按 `4be6c42` 独立审查完成 6 项原型缺陷修复 · 开发者离线自测完成，0 真实调用】人物理解生产端 7 项审计、Route B 最小离线原型全部修订记录（统一退场契约与缺省范围保护、同角色在场态统一、活跃优先保底防误删、移除关键词补丁引入 `unknown`、污染快照 HTTP 前硬拦截、含 `subject` 整块安全审计 fail-closed）**。
 - `DOC/NDE_V5.3.4_D0信息传递原则与投影机制专题研究.md` — **【已按 `4be6c42` 审查完成设计纠偏并补充本阶段设计方向】NDE 双重职责（防误判 + 增可能）、提问式 Prompt 优先级调整与 Brain 优先分工、NDE vs SillyTavern 产品职责边界、三问式框架与五项内部评审依据（不进常驻 Prompt）、史官 Curator 原始低频历史治理定位澄清，以及 R07 5 场景 21 单元 `@D0` 投影风格盲评实验与扩展中立量表设计**。
-- `DOC/NDE_V5.3.4_R07_D0投影风格实验离线复核材料.md` — **【本轮新增】R07 `@D0` 投影风格实验（`42b5f1f3307e`）完整 21 单元离线复核材料：5 场景与各臂 provenance、0 调用自检结果、全部 `@D0` 原文与 Prompt 哈希对照、手动分批实跑步骤与匿名盲评导出流程**。
+- `DOC/NDE_V5.3.4_R07_D0投影风格实验离线复核材料.md` — **R07 `@D0` 投影风格实验（校准后指纹 `ceb6c2ee39f7`）完整 21 单元离线复核材料：5 场景与各臂 provenance、0 调用自检结果、全部 `@D0` 原文与 Prompt 哈希对照、手动分批实跑步骤与匿名盲评导出流程**。
 
 ### 历史实测与反事实研究依据
 - `DOC/NDE_V5.3+_R03_Batch0盲评复核与切口改写_路由断点_跨轮兼容离线研究报告.md`
@@ -165,11 +165,11 @@ npm run build
   - `eval/v534-pilot-baselines.ts` — 读取未改动 `NDE-V5.3.3.json` 与当前 WP-A 同输入双引擎复现。
   - `eval/v534-prose-pilot-datasets.ts` — R05 S1/S2 冻结场景（指纹 `feb77b74c533`）、真实冻结哈希、人物理解溯源、`E_q`/`E_s` 与 4 组替代输入。
   - `eval/r06-prose-eval-datasets.ts` — R06 四类原创离线场景（5 场景入口：`R06_S1A_BEFORE`、`R06_S1B_AFTER`、`R06_S2_INTIMACY`、`R06_S3_CAUSAL_GROUP`、`R06_S4_LONG_CONTEXT`，指纹 `3a7298cf35e5`，无伪造 Arm B，Arm C 由当前 WP-A 生产引擎实跑编译，R06-S4 含 40 条历史消息 / 约 20 次双方交互且零人工摘要清单，S3 严守生产防火墙与统一 24 小时时间锚）。
-  - `eval/r07-d0-projection-datasets.ts` & `eval/r07-d0-projection.test.ts` — **【本轮新增】R07 `@D0` 投影风格 5 场景 21 单元受控实验数据集与离线全覆盖回归测试**（指纹 `42b5f1f3307e`，含 `Q1/Q2` 同理解逐字节锁定、`T` 场景真实生产主切口+`characterStance` 与 `P0_no_stance` 单变量消融、`G` 人物成长日常、0 调用离线自检、5 个预设分包与 R07 扩展盲评导出校验）。
+  - `eval/r07-d0-projection-datasets.ts` & `eval/r07-d0-projection.test.ts` — **R07 `@D0` 投影风格 5 场景 21 单元受控实验数据集与离线全覆盖回归测试**（校准后指纹 `ceb6c2ee39f7`，已完成 `c5d4e34` 审查后防答案暗示/去反应菜单/F37与F41事实一致/G私有二稿隔离校准，含 `Q1/Q2` 同理解逐字节锁定、`T` 场景真实生产主切口+`characterStance` 与 `P0_no_stance` 单变量消融、`G` 人物成长日常、0 调用离线自检、5 个预设分包与 R07 扩展盲评导出校验）。
   - `eval/prose-eval-registry.ts` — R05/R06/R07 统一注册与计划解析（`pilot_all_14` 严格保持 14 单元，新增 `r07_all_21` / `r07_q_pair_8` / `r07_m_4` / `r07_t_5` / `r07_g_4` 与严格异构参数校验）。
   - `eval/v534-prose-pilot-runner.ts` — 统一完整请求预算门控、无效计划/预算阻断、`cache.v3` 兼容键、R07 实跑前完整请求预览与自检目录、运行时 `reviewContextSnapshots` 冻结盲评上下文、R07 扩展盲评包（`B1–B6` + `N1–N5` + N/A）与 4 件套导出。
   - `eval/v534-prose-pilot.test.ts` & `eval/r06-prose-eval.test.ts` — R05（WP-B-1 ~ WP-B-8）与 R06（R06-1 ~ R06-7，含 Express HTTP 路由 400 回归）离线全覆盖测试。
-  - `eval/character-understanding-proto.ts` & `eval/character-understanding-proto.test.ts` — **V5.3.4 人物理解生产端 Route B 最小离线原型**（已完成 `4be6c42` 6 项缺陷修复与回归覆盖）。
+  - `eval/character-understanding-proto.ts` & `eval/character-understanding-proto.test.ts` — **V5.3.4 人物理解生产端 Route B 最小离线原型**（已完成 `4be6c42` 6 项缺陷修复与运行产物仓外隔离至 `getEvalLocalDir()/cu-proto-runs` 兼容旧 `.nde-eval` 只读回退）。
   - `server.ts` — Express 后端 API（含 `/api/eval/pilot/*` 与 `/api/eval/cu-proto/*` 路由）。
 - **前端工作台（`src/`）**：
   - `src/utils/evalWorkbenchClient.ts` — R05/R06/R07 及 Route B 人物理解原型 API 客户端与 TypeScript 类型。

@@ -12,6 +12,7 @@ teXt*.MD
 eval/.cache/
 eval/reports/
 .eval-local/
+.nde-eval/
 
 
 

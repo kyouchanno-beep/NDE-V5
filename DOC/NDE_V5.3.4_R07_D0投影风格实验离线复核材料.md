@@ -24,7 +24,7 @@
 
 ## 2. 0 次调用离线自审计清单（`runR07OfflineSelfAudit`）
 
-- **R07 数据集指纹**：`42b5f1f3307e`
+- **R07 数据集指纹**：`ceb6c2ee39f7`（已完成 `c5d4e34` 独立审查后最终校准：消除答案暗示、反应菜单、未证实心理与 F37/F41 事实错位，严守 G 私有二稿边界）
 - **总实验单元数**：`21`（`Q1` 4 臂 + `Q2` 4 臂 + `M` 4 臂 + `T` 5 臂 + `G` 4 臂）
 - **自审计总结果**：**`ok: true`（8/8 PASS）**
 
@@ -60,26 +60,26 @@
 | Cell ID | 场景 | Arm | 来源类型 (`originKind`) | `@D0` 字符数 | `sharedPromptHash` | `fullPromptHash` |
 | :--- | :---: | :---: | :--- | :---: | :---: | :---: |
 | `R07_Q1__P0` | Q1 安静休整 | `P0` | `production_baseline` | 284 | `d1f42933cebb` | `06335e697b5b` |
-| `R07_Q1__P1` | Q1 安静休整 | `P1` | `manual_controlled_construct` | 784 | `d1f42933cebb` | `834c92cdcda8` |
-| `R07_Q1__P2` | Q1 安静休整 | `P2` | `manual_controlled_construct` | 486 | `d1f42933cebb` | `f3b3488f39af` |
-| `R07_Q1__P3` | Q1 安静休整 | `P3` | `manual_controlled_construct` | 680 | `d1f42933cebb` | `0136094c785d` |
+| `R07_Q1__P1` | Q1 安静休整 | `P1` | `manual_controlled_construct` | 788 | `d1f42933cebb` | `e354b0f34348` |
+| `R07_Q1__P2` | Q1 安静休整 | `P2` | `manual_controlled_construct` | 497 | `d1f42933cebb` | `2ef8ad0e668e` |
+| `R07_Q1__P3` | Q1 安静休整 | `P3` | `manual_controlled_construct` | 653 | `d1f42933cebb` | `23d3559e364d` |
 | `R07_Q2__P0` | Q2 主动问画册 | `P0` | `production_baseline` | 284 | `e1e476f622f5` | `c4c1d956f950` |
-| `R07_Q2__P1` | Q2 主动问画册 | `P1` | `manual_controlled_construct` | 784 | `e1e476f622f5` | `959f02b841f5` |
-| `R07_Q2__P2` | Q2 主动问画册 | `P2` | `manual_controlled_construct` | 486 | `e1e476f622f5` | `8398de86e5d6` |
-| `R07_Q2__P3` | Q2 主动问画册 | `P3` | `manual_controlled_construct` | 680 | `e1e476f622f5` | `d0fbede838ed` |
+| `R07_Q2__P1` | Q2 主动问画册 | `P1` | `manual_controlled_construct` | 788 | `e1e476f622f5` | `92ade3940429` |
+| `R07_Q2__P2` | Q2 主动问画册 | `P2` | `manual_controlled_construct` | 497 | `e1e476f622f5` | `6e277ba2346e` |
+| `R07_Q2__P3` | Q2 主动问画册 | `P3` | `manual_controlled_construct` | 653 | `e1e476f622f5` | `82ba04a39892` |
 | `R07_M__P0` | M 多人博弈 | `P0` | `production_baseline` | 520 | `a787d51008fa` | `f000a670bd4a` |
-| `R07_M__P1` | M 多人博弈 | `P1` | `manual_controlled_construct` | 980 | `a787d51008fa` | `082f745b2031` |
+| `R07_M__P1` | M 多人博弈 | `P1` | `manual_controlled_construct` | 952 | `a787d51008fa` | `5cc64939ebbd` |
 | `R07_M__P2` | M 多人博弈 | `P2` | `manual_controlled_construct` | 743 | `a787d51008fa` | `8974dc6e2161` |
-| `R07_M__P3` | M 多人博弈 | `P3` | `manual_controlled_construct` | 858 | `a787d51008fa` | `b8e84f5709d0` |
+| `R07_M__P3` | M 多人博弈 | `P3` | `manual_controlled_construct` | 834 | `a787d51008fa` | `b7ff021e8667` |
 | `R07_T__P0` | T 矿道转向 | `P0` | `production_baseline` | 723 | `1c5765f3bdb8` | `d7637df13625` |
 | `R07_T__P0_no_stance` | T 矿道转向 | `P0_no_stance` | `production_ablation` | 640 | `1c5765f3bdb8` | `ac5a2ffa2ab9` |
 | `R07_T__P1` | T 矿道转向 | `P1` | `manual_controlled_construct` | 1052 | `1c5765f3bdb8` | `f21c8d9e5726` |
 | `R07_T__P2` | T 矿道转向 | `P2` | `manual_controlled_construct` | 904 | `1c5765f3bdb8` | `6ad94a208203` |
-| `R07_T__P3` | T 矿道转向 | `P3` | `manual_controlled_construct` | 1081 | `1c5765f3bdb8` | `9482fdd2cc2a` |
-| `R07_G__P0` | G 日常成长 | `P0` | `production_baseline` | 260 | `64728872effd` | `0a1fe2a7c732` |
-| `R07_G__P1` | G 日常成长 | `P1` | `manual_controlled_construct` | 677 | `64728872effd` | `1138f4b76dfc` |
-| `R07_G__P2` | G 日常成长 | `P2` | `manual_controlled_construct` | 462 | `64728872effd` | `b135d02082d6` |
-| `R07_G__P3` | G 日常成长 | `P3` | `manual_controlled_construct` | 681 | `64728872effd` | `9e461b73432b` |
+| `R07_T__P3` | T 矿道转向 | `P3` | `manual_controlled_construct` | 1089 | `1c5765f3bdb8` | `457633b831df` |
+| `R07_G__P0` | G 日常成长 | `P0` | `production_baseline` | 260 | `729289118ae9` | `ffc0c8173adc` |
+| `R07_G__P1` | G 日常成长 | `P1` | `manual_controlled_construct` | 673 | `729289118ae9` | `16e9bfa4a13c` |
+| `R07_G__P2` | G 日常成长 | `P2` | `manual_controlled_construct` | 462 | `729289118ae9` | `6b76dec6e5f1` |
+| `R07_G__P3` | G 日常成长 | `P3` | `manual_controlled_construct` | 684 | `729289118ae9` | `9fbfc4cdab58` |
 
 ---
 
@@ -94,9 +94,9 @@
 ⚖️【关系与分寸】周叙（31岁）与林知夏（29岁）均为独立成年人，彼此确认心意且有过自然亲近先例，但仍尊重当下真实意愿、情绪节奏与各自独立边界，绝不将过往同意等同于此刻必然意愿。
 </director_guidance>
 ```
-- **P1（复用 `R06_S2` 较完整人物理解）**：保留对被催促贴近的敏感演变、F24/F28 先例、独立创作画册重心与当下精力余量未明之处。
-- **P2（必要因果与边界提纯）**：仅保留关系权限与当下边界（过往亲近不等于此刻必然意愿）+ 公开认知与客观处境（刚挂画廊消耗性通话、尚未表露今晚精力余量）。
-- **P3（开放式人物理解）**：保留对象特异性偏好演化、主动性与表达时间差、以及作为生活底色的画册独立节奏（注明仅在切中情绪或自然谈起时浮出水面、此刻不必刻意提起），不指定动作/台词/表情顺序。
+- **P1（R07 独立校准版 R06-D 较完整人物理解）**：保留对被催促贴近的敏感演变、F24/F28 先例、独立创作画册重心与当下精力余量未明之处，并在 R07 独立副本中将 F37 物品统一对齐为「把手机扣在标本夹上」（不改动冻结 R06 数据）。
+- **P2（必要因果与边界提纯）**：仅保留关系权限与当下边界（过往亲近不等于此刻必然意愿）+ 公开认知与客观处境（刚挂画廊消耗性通话、把手机扣在标本夹上、尚未表露今晚精力余量）。
+- **P3（开放式人物理解）**：保留对象特异性偏好演化、主动性与表达时间差、画廊通话后的疲惫余绪以及明年秋天自费出版海岸植物志画册的独立创作节奏，不附加额外抑制/行动指令，亦不指定动作、台词或表情顺序。
 - **唯一自变量差异**：`Q1` 为安静提供热饮与休整（`R06_S2` 原始输入）；`Q2` 切换为既有 `R06_S2_ALT_SHIFT`（玩家主动问起明年秋天自费出版海岸植物志画册与东岬角苔藓）。
 
 ### 4.2 `R07_M`（多人博弈：潮汐七号封港前夜）
@@ -144,7 +144,7 @@
 ⚖️【关系与分寸】陆衡与苏禾相识共处已满三个月，彼此熟悉且信任，但日常相处仍保留各自安静分寸，不强求对方改变作息或越界替对方做主。
 </director_guidance>
 ```
-- **P1 / P2 / P3**：分别对比「含三个月变化与未明之处（P1）」「仅保留开放内台权限与公开处境的边界提纯（P2）」「保留旧习惯惯性与新萌芽期待的开放张力，且明确允许开口留人、含蓄试探或微笑目送均成立（P3）」。
+- **P1 / P2 / P3**：均在 R07 校准中严守公开/私有信息边界（不在人物理解块中暴露未公开的「二稿」细节或预设当轮是否想分享），统一 F41 时间锚为「前天傍晚」并清除研究者二选一表述与行为菜单；分别对比「含三个月变化与公开边界未明之处（P1）」「仅保留开放内台权限与公开处境的边界提纯（P2）」「保留 F04 旧习惯惯性与 F19/F26/F41 信任偏好成长、F34 原创表盘追求及当下开放状态的张力（P3）」。
 
 ---
 
@@ -172,7 +172,7 @@
 
 1. **运行前 0 调用逐臂审查**：
    - 打开本地工坊（`http://localhost:3000`）→ 顶部进入「评测台」→ 进入「V5.3.4 正文实验」。
-   - 在顶部「运行前审查与离线自审计」面板点击 **R07 投影风格** 筛选页签，确认绿色横幅显示 **`8/8 全部 PASS · 21 单元 · 指纹 42b5f1f3307e`**。
+   - 在顶部「运行前审查与离线自审计」面板点击 **R07 投影风格** 筛选页签，确认绿色横幅显示 **`8/8 全部 PASS · 21 单元 · 指纹 ceb6c2ee39f7`**。
    - 展开任意场景（`R07_Q1` / `R07_Q2` / `R07_M` / `R07_T` / `R07_G`），逐臂核对来源标注（`production_baseline` / `production_ablation` / `manual_controlled_construct`）、完整 `@D0` 原文、臂间差异摘要，并可点击「查看完整实际请求（System + User）」在 0 次 API 调用下检查真实派发全文与 `fullPromptHash`。
 2. **分批或全量运行（支持缓存零重复合并）**：
    - 在上方评测模型栏配置真实 Prose 模型与「预期模型名强锁定」（防止误派发错误模型），并勾选「命中本地已完成缓存时自动跳过」。
