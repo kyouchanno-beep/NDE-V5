@@ -1,0 +1,77 @@
+{
+  "schema": "nde.v534.prose_pilot.reveal_key.v1",
+  "runId": "P534_20261220191535_af37",
+  "suite": "R08",
+  "samplesPerCell": 1,
+  "blindSeed": "846856e4",
+  "createdAt": "2026-12-20T19:17:47.268Z",
+  "effectiveModel": "gemini-4-neon",
+  "groups": [
+    {
+      "groupIndex": 1,
+      "groupId": "GRP_R08_A",
+      "scenarioId": "R08_T_CONTINUE",
+      "shortCode": "R08_A",
+      "neutralSceneTitle": "北山三号旧矿道中段换气室僵持",
+      "slots": [
+        {
+          "blindLabel": "样本 1",
+          "arm": "V0",
+          "armLabel": "Arm V0 · 原版生产 P0（完整保留推箱具体动作、characterStance、trigger_hint 与原版 guided 使用原则）",
+          "sampleIndex": 1,
+          "cellId": "R08_A__V0",
+          "baseCellId": "R08_A__V0",
+          "fromCache": false,
+          "actualModel": "gemini-4-neon",
+          "fullPromptHash": "db850c973e4a",
+          "proseChars": 779
+        },
+        {
+          "blindLabel": "样本 2",
+          "arm": "V3",
+          "armLabel": "Arm V3 · 方案 3 单句实验版（仅替换 guided 🧭【使用原则】单句，完整保留推箱动作、characterStance 与 trigger_hint）",
+          "sampleIndex": 1,
+          "cellId": "R08_A__V3",
+          "baseCellId": "R08_A__V3",
+          "fromCache": false,
+          "actualModel": "gemini-4-neon",
+          "fullPromptHash": "8dd8d703253f",
+          "proseChars": 653
+        }
+      ]
+    },
+    {
+      "groupIndex": 2,
+      "groupId": "GRP_R08_B",
+      "scenarioId": "R08_T_PIVOT",
+      "shortCode": "R08_B",
+      "neutralSceneTitle": "北山三号旧矿道中段换气室僵持",
+      "slots": [
+        {
+          "blindLabel": "样本 1",
+          "arm": "V0",
+          "armLabel": "Arm V0 · 原版生产 P0（完整保留推箱具体动作、characterStance、trigger_hint 与原版 guided 使用原则）",
+          "sampleIndex": 1,
+          "cellId": "R08_B__V0",
+          "baseCellId": "R08_B__V0",
+          "fromCache": false,
+          "actualModel": "gemini-4-neon",
+          "fullPromptHash": "d7637df13625",
+          "proseChars": 1240
+        },
+        {
+          "blindLabel": "样本 2",
+          "arm": "V3",
+          "armLabel": "Arm V3 · 方案 3 单句实验版（仅替换 guided 🧭【使用原则】单句，完整保留推箱动作、characterStance 与 trigger_hint）",
+          "sampleIndex": 1,
+          "cellId": "R08_B__V3",
+          "baseCellId": "R08_B__V3",
+          "fromCache": false,
+          "actualModel": "gemini-4-neon",
+          "fullPromptHash": "5a88810aba20",
+          "proseChars": 1232
+        }
+      ]
+    }
+  ]
+}
