@@ -919,8 +919,8 @@ export function EvalModelConfigPanel({
               </span>
               <input
                 type="number"
-                step="0.5"
-                min="0.05"
+                step="0.01"
+                min="0.001"
                 max="200"
                 value={execDraft.maxBudgetUsd}
                 onChange={(e) =>

@@ -561,8 +561,9 @@ export function EvalHomePanel({
               <span>费用上限 $</span>
               <input
                 type="number"
-                step="0.5"
-                min="0.05"
+                step="0.01"
+                min="0.001"
+                max="200"
                 value={customMaxBudget}
                 onChange={(e) => setCustomMaxBudget(e.target.value)}
                 placeholder={config ? String(config.execution.maxBudgetUsd) : "3"}

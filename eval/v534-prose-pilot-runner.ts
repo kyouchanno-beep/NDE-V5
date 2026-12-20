@@ -12,6 +12,10 @@ import type { RoleModelFingerprint } from "../src/utils/evalWorkbenchClient.ts";
 import {
   collectConfigSecrets,
   computeCodeFingerprint,
+  EVAL_MAX_BUDGET_USD,
+  EVAL_MAX_MAX_CALLS,
+  EVAL_MIN_BUDGET_USD,
+  EVAL_MIN_MAX_CALLS,
   getEvalLocalDir,
   loadEvalConfig,
   redactSecrets,
@@ -23,6 +27,7 @@ import {
 import {
   executeStrictSingleDispatch,
   inspectRolePreflight,
+  redactEndpointUrl,
   type ActualModelConsistencyStatus,
   type RolePreflightSummary,
 } from "./strict-transport.ts";
@@ -68,10 +73,16 @@ export interface PilotPreflightPreview {
   budget: PilotEffectiveBudget;
   effectiveMaxCalls: number;
   effectiveMaxBudgetUsd: number;
+  invalidBudgetErrors: string[];
+  blockedByInvalidBudget: boolean;
   pricingKnown: boolean;
   costEstimable: boolean;
   estimatedMinPromptCostUsd: number | null;
   estimatedPlannedCostUsd: number | null;
+  estimatedExecutableCostUsd: number | null;
+  estimatedMaxGuaranteedTotalCostUsd: number | null;
+  costUpperBoundGuaranteed: boolean;
+  costProtectionNote: string;
   expectedExecutableLiveCalls: number;
   expectedSkippedBudgetUnits: number;
   callsBudgetInsufficient: boolean;
@@ -315,35 +326,46 @@ export function listPilotRuns(rootDir?: string): PilotRunIndexEntry[] {
 }
 
 /**
- * Normalizes an endpoint URL for cache isolation & redacted diagnostics:
- * - Preserves `protocol`, `host` (including port), and clean `pathname` so distinct API routes
- *   on the same host NEVER collide in cache.
- * - Strips userinfo, query parameters (`?key=...`), and hash fragments so secrets NEVER enter
- *   cache metadata, fingerprints, or reports.
+ * Normalizes an endpoint URL for BOTH opaque cache isolation AND fully redacted display:
+ * - `cacheEndpointDigest`: one-way SHA-256 digest of the real unredacted `protocol//host + cleanPath`
+ *   (userinfo/query/hash stripped), so distinct routes or path-embedded channel tokens NEVER collide
+ *   in cache and raw path secrets NEVER appear in cache keys or cache metadata.
+ * - `redactedEndpoint` / `normalizedEndpoint` / `endpointHost`: fully redacted URL with all known
+ *   secrets (both raw and percent-encoded) scrubbed from every path segment, safe for UI/reports/runs.
  */
-export function normalizeSafeEndpoint(rawBaseUrl: string): {
+export function normalizeSafeEndpoint(
+  rawBaseUrl: string,
+  knownSecrets: string[] = []
+): {
+  cacheEndpointDigest: string;
+  redactedEndpoint: string;
   normalizedEndpoint: string;
   endpointHost: string;
 } {
   const clean = String(rawBaseUrl || "").trim();
   if (!clean) {
-    return { normalizedEndpoint: "(unset)", endpointHost: "(unset)" };
+    return {
+      cacheEndpointDigest: sha256Hex("(unset)").slice(0, 24),
+      redactedEndpoint: "(unset)",
+      normalizedEndpoint: "(unset)",
+      endpointHost: "(unset)",
+    };
   }
+  let rawCanonical = "";
   try {
     const u = new URL(clean);
     const cleanPath = u.pathname.replace(/\/+$/, "") || "";
-    const normalizedEndpoint = `${u.protocol.toLowerCase()}//${u.host.toLowerCase()}${cleanPath}`;
-    return {
-      normalizedEndpoint,
-      endpointHost: normalizedEndpoint,
-    };
+    rawCanonical = `${u.protocol.toLowerCase()}//${u.host.toLowerCase()}${cleanPath}`;
   } catch {
-    const stripped = redactSecrets(clean.split("?")[0].split("#")[0].replace(/\/+$/, ""));
-    return {
-      normalizedEndpoint: stripped || "(invalid)",
-      endpointHost: stripped || "(invalid)",
-    };
+    rawCanonical = clean.split("?")[0].split("#")[0].replace(/\/+$/, "") || "(invalid)";
   }
+  const redactedEndpoint = redactEndpointUrl(clean, knownSecrets);
+  return {
+    cacheEndpointDigest: sha256Hex(rawCanonical).slice(0, 24),
+    redactedEndpoint,
+    normalizedEndpoint: redactedEndpoint,
+    endpointHost: redactedEndpoint,
+  };
 }
 
 function hashCustomHeaders(headers?: Record<string, string>): string {
@@ -358,11 +380,12 @@ function hashCustomHeaders(headers?: Record<string, string>): string {
 
 function buildRoleFingerprint(config: EvalWorkbenchStoredConfig): RoleModelFingerprint {
   const eff = resolveEffectiveRoleConfig(config, "prose");
-  const { normalizedEndpoint } = normalizeSafeEndpoint(eff.baseUrl);
+  const knownSecrets = collectConfigSecrets(config);
+  const { redactedEndpoint } = normalizeSafeEndpoint(eff.baseUrl, knownSecrets);
   return {
     role: "prose",
     provider: eff.provider,
-    endpointHost: normalizedEndpoint,
+    endpointHost: redactedEndpoint,
     model: eff.model,
     temperature: eff.temperature,
     maxTokens: eff.maxTokens,
@@ -376,14 +399,14 @@ export function computePilotCellCacheKey(
   roleCfg: EvalRoleModelConfig,
   customHeaders?: Record<string, string>
 ): string {
-  const { normalizedEndpoint } = normalizeSafeEndpoint(roleCfg.baseUrl);
+  const { cacheEndpointDigest } = normalizeSafeEndpoint(roleCfg.baseUrl);
   return sha256Hex(
     JSON.stringify({
-      schema: "nde.v534.prose_pilot.cache.v2",
+      schema: "nde.v534.prose_pilot.cache.v3",
       cellId: cell.cellId,
       fullPromptHash: cell.fullPromptHash,
       provider: roleCfg.provider,
-      normalizedEndpoint,
+      cacheEndpointDigest,
       model: roleCfg.model,
       temperature: roleCfg.temperature,
       maxTokens: roleCfg.maxTokens,
@@ -393,39 +416,122 @@ export function computePilotCellCacheKey(
   ).slice(0, 24);
 }
 
+function isBlankBudgetInput(value: unknown): boolean {
+  return value === undefined || value === null || (typeof value === "string" && value.trim() === "");
+}
+
+export function validatePilotBudgetOverrides(overrides: {
+  maxCalls?: unknown;
+  maxBudgetUsd?: unknown;
+}): {
+  valid: boolean;
+  errors: string[];
+  parsedMaxCalls?: number;
+  parsedMaxBudgetUsd?: number;
+} {
+  const errors: string[] = [];
+  let parsedMaxCalls: number | undefined;
+  let parsedMaxBudgetUsd: number | undefined;
+
+  if (!isBlankBudgetInput(overrides.maxCalls)) {
+    const raw =
+      typeof overrides.maxCalls === "number"
+        ? overrides.maxCalls
+        : Number(String(overrides.maxCalls).trim());
+    if (
+      !Number.isFinite(raw) ||
+      !Number.isInteger(raw) ||
+      raw < EVAL_MIN_MAX_CALLS ||
+      raw > EVAL_MAX_MAX_CALLS
+    ) {
+      errors.push(
+        `本次调用上限输入无效（${String(overrides.maxCalls)}）：留空表示继承全局配置；若填写则必须为 ${EVAL_MIN_MAX_CALLS}～${EVAL_MAX_MAX_CALLS} 的正整数，不会静默回退到全局上限。`
+      );
+    } else {
+      parsedMaxCalls = raw;
+    }
+  }
+
+  if (!isBlankBudgetInput(overrides.maxBudgetUsd)) {
+    const raw =
+      typeof overrides.maxBudgetUsd === "number"
+        ? overrides.maxBudgetUsd
+        : Number(String(overrides.maxBudgetUsd).trim());
+    if (!Number.isFinite(raw) || raw < EVAL_MIN_BUDGET_USD || raw > EVAL_MAX_BUDGET_USD) {
+      errors.push(
+        `本次费用保护上限输入无效（${String(overrides.maxBudgetUsd)}）：留空表示继承全局配置；若填写则必须为 $${EVAL_MIN_BUDGET_USD}～$${EVAL_MAX_BUDGET_USD} 之间的有效数字，不会静默回退到全局上限。`
+      );
+    } else {
+      parsedMaxBudgetUsd = Number(raw.toFixed(6));
+    }
+  }
+
+  return {
+    valid: errors.length === 0,
+    errors,
+    ...(parsedMaxCalls !== undefined ? { parsedMaxCalls } : {}),
+    ...(parsedMaxBudgetUsd !== undefined ? { parsedMaxBudgetUsd } : {}),
+  };
+}
+
 /**
  * Single authoritative effective-budget resolver shared by preflight preview, live execution, and UI.
  * Rules:
  * - Global `config.execution.maxCallsPerRun` and `config.execution.maxBudgetUsd` are HARD upper ceilings.
  * - Never auto-raises user ceilings to pack size (`cells.length`) or hardcoded minimums (like `$1`).
- * - Optional per-run `maxCalls` / `maxBudgetUsd` can tighten the ceiling further; if higher than the
- *   global cap, it is clamped down to the global cap with an explicit warning.
+ * - Explicit invalid values (`0`, negative, `NaN`, non-integer calls, USD `< 0.001`) produce explicit
+ *   blocking errors instead of silently falling back to global ceilings.
+ * - Optional valid per-run `maxCalls` / `maxBudgetUsd` can tighten the ceiling further; if higher than
+ *   the global cap, it is clamped down to the global cap with an explicit warning.
  */
 export function resolvePilotEffectiveBudget(
   config: EvalWorkbenchStoredConfig,
-  overrides: { maxCalls?: number; maxBudgetUsd?: number } = {}
-): { budget: PilotEffectiveBudget; warnings: string[] } {
+  overrides: { maxCalls?: unknown; maxBudgetUsd?: unknown } = {}
+): { budget: PilotEffectiveBudget; warnings: string[]; invalidBudgetErrors: string[] } {
   const warnings: string[] = [];
-  const rawGlobalCalls = Number(config.execution?.maxCallsPerRun);
-  const globalMaxCallsPerRun =
-    Number.isFinite(rawGlobalCalls) && rawGlobalCalls >= 1
-      ? Math.max(1, Math.min(1000, Math.round(rawGlobalCalls)))
-      : 14;
+  const invalidBudgetErrors: string[] = [];
 
-  const rawGlobalUsd = Number(config.execution?.maxBudgetUsd);
-  const globalMaxBudgetUsd =
-    Number.isFinite(rawGlobalUsd) && rawGlobalUsd > 0
-      ? Number(Math.min(200, rawGlobalUsd).toFixed(6))
-      : 3.0;
+  const rawGlobalCallsVal = config.execution?.maxCallsPerRun;
+  let globalMaxCallsPerRun = 14;
+  if (rawGlobalCallsVal !== undefined) {
+    const num = Number(rawGlobalCallsVal);
+    if (
+      !Number.isFinite(num) ||
+      !Number.isInteger(num) ||
+      num < EVAL_MIN_MAX_CALLS ||
+      num > EVAL_MAX_MAX_CALLS
+    ) {
+      invalidBudgetErrors.push(
+        `全局配置中的最大调用次数无效（${String(rawGlobalCallsVal)}）：请先在「模型配置」修正为 ${EVAL_MIN_MAX_CALLS}～${EVAL_MAX_MAX_CALLS} 的正整数。`
+      );
+      globalMaxCallsPerRun = 0;
+    } else {
+      globalMaxCallsPerRun = num;
+    }
+  }
+
+  const rawGlobalUsdVal = config.execution?.maxBudgetUsd;
+  let globalMaxBudgetUsd = 3.0;
+  if (rawGlobalUsdVal !== undefined) {
+    const num = Number(rawGlobalUsdVal);
+    if (!Number.isFinite(num) || num < EVAL_MIN_BUDGET_USD || num > EVAL_MAX_BUDGET_USD) {
+      invalidBudgetErrors.push(
+        `全局配置中的费用保护上限无效（${String(rawGlobalUsdVal)}）：请先在「模型配置」修正为 $${EVAL_MIN_BUDGET_USD}～$${EVAL_MAX_BUDGET_USD} 之间的有效数字。`
+      );
+      globalMaxBudgetUsd = 0;
+    } else {
+      globalMaxBudgetUsd = Number(num.toFixed(6));
+    }
+  }
+
+  const overrideCheck = validatePilotBudgetOverrides(overrides);
+  invalidBudgetErrors.push(...overrideCheck.errors);
 
   let effectiveMaxCalls = globalMaxCallsPerRun;
   let maxCallsSource: PilotEffectiveBudget["maxCallsSource"] = "global_config";
-  const reqCalls =
-    typeof overrides.maxCalls === "number" && Number.isFinite(overrides.maxCalls) && overrides.maxCalls >= 1
-      ? Math.round(overrides.maxCalls)
-      : undefined;
+  const reqCalls = overrideCheck.parsedMaxCalls;
 
-  if (reqCalls !== undefined) {
+  if (reqCalls !== undefined && globalMaxCallsPerRun >= EVAL_MIN_MAX_CALLS) {
     if (reqCalls < globalMaxCallsPerRun) {
       effectiveMaxCalls = reqCalls;
       maxCallsSource = "per_run_lower_cap";
@@ -440,14 +546,9 @@ export function resolvePilotEffectiveBudget(
 
   let effectiveMaxBudgetUsd = globalMaxBudgetUsd;
   let maxBudgetUsdSource: PilotEffectiveBudget["maxBudgetUsdSource"] = "global_config";
-  const reqUsd =
-    typeof overrides.maxBudgetUsd === "number" &&
-    Number.isFinite(overrides.maxBudgetUsd) &&
-    overrides.maxBudgetUsd > 0
-      ? Number(overrides.maxBudgetUsd.toFixed(6))
-      : undefined;
+  const reqUsd = overrideCheck.parsedMaxBudgetUsd;
 
-  if (reqUsd !== undefined) {
+  if (reqUsd !== undefined && globalMaxBudgetUsd >= EVAL_MIN_BUDGET_USD) {
     if (reqUsd < globalMaxBudgetUsd) {
       effectiveMaxBudgetUsd = reqUsd;
       maxBudgetUsdSource = "per_run_lower_cap";
@@ -455,7 +556,7 @@ export function resolvePilotEffectiveBudget(
       effectiveMaxBudgetUsd = globalMaxBudgetUsd;
       maxBudgetUsdSource = "global_ceiling_clamped";
       warnings.push(
-        `单次请求的费用上限（$${reqUsd}）高于全局费用上限（$${globalMaxBudgetUsd}），已严格按全局上限 $${globalMaxBudgetUsd} 封顶。`
+        `单次请求的费用保护上限（$${reqUsd}）高于全局费用上限（$${globalMaxBudgetUsd}），已严格按全局上限 $${globalMaxBudgetUsd} 封顶。`
       );
     }
   }
@@ -472,6 +573,7 @@ export function resolvePilotEffectiveBudget(
       maxBudgetUsdSource,
     },
     warnings,
+    invalidBudgetErrors,
   };
 }
 
@@ -486,16 +588,20 @@ export function isRolePricingKnown(roleCfg: EvalRoleModelConfig): boolean {
   );
 }
 
-export function estimatePilotCellCostBounds(
-  cell: PilotCellSpec,
-  roleCfg: EvalRoleModelConfig
-): {
+export interface PilotCellCostBounds {
   pricingKnown: boolean;
   estPromptTokens: number;
   assumedCompletionTokens: number;
   minPromptCostUsd: number | null;
   expectedCallCostUsd: number | null;
-} {
+  costUpperBoundGuaranteed: boolean;
+  maxGuaranteedCallCostUsd: number | null;
+}
+
+export function estimatePilotCellCostBounds(
+  cell: PilotCellSpec,
+  roleCfg: EvalRoleModelConfig
+): PilotCellCostBounds {
   const estPromptTokens = Math.max(
     1,
     estimateTokens(cell.systemPrompt) + estimateTokens(cell.userPrompt)
@@ -512,6 +618,8 @@ export function estimatePilotCellCostBounds(
       assumedCompletionTokens,
       minPromptCostUsd: null,
       expectedCallCostUsd: null,
+      costUpperBoundGuaranteed: false,
+      maxGuaranteedCallCostUsd: null,
     };
   }
 
@@ -521,6 +629,10 @@ export function estimatePilotCellCostBounds(
   const expectedCallCostUsd = Number(
     (minPromptCostUsd + (assumedCompletionTokens / 1_000_000) * outputPrice).toFixed(6)
   );
+  const costUpperBoundGuaranteed = roleCfg.maxTokens > 0;
+  const maxGuaranteedCallCostUsd = costUpperBoundGuaranteed
+    ? Number((minPromptCostUsd + (roleCfg.maxTokens / 1_000_000) * outputPrice).toFixed(6))
+    : null;
 
   return {
     pricingKnown: true,
@@ -528,7 +640,58 @@ export function estimatePilotCellCostBounds(
     assumedCompletionTokens,
     minPromptCostUsd,
     expectedCallCostUsd,
+    costUpperBoundGuaranteed,
+    maxGuaranteedCallCostUsd,
   };
+}
+
+export interface PilotCellBudgetGateDecision {
+  allowed: boolean;
+  blockKind?: "call_cap" | "spent_usd_cap" | "projected_full_call_usd_cap";
+  reason?: string;
+}
+
+/**
+ * Single shared pre-dispatch budget gate used identically by BOTH preflight preview and runtime execution.
+ * - Enforces hard call count ceiling (`liveDispatchesUsed >= maxCalls`).
+ * - Enforces pre-dispatch USD protection using full estimated upcoming call cost (`expectedCallCostUsd`,
+ *   i.e., estimated prompt cost + assumed completion cost) rather than prompt-only cost, preventing silent
+ *   overspend when even the next complete request is already estimated to exceed remaining USD budget.
+ */
+export function evaluatePilotCellBudgetGate(params: {
+  liveDispatchesUsed: number;
+  maxCalls: number;
+  spentKnownUsd: number;
+  maxBudgetUsd: number;
+  nextBounds: PilotCellCostBounds;
+}): PilotCellBudgetGateDecision {
+  const { liveDispatchesUsed, maxCalls, spentKnownUsd, maxBudgetUsd, nextBounds } = params;
+  if (liveDispatchesUsed >= maxCalls) {
+    return {
+      allowed: false,
+      blockKind: "call_cap",
+      reason: `已达到本次调用次数硬上限（${liveDispatchesUsed}/${maxCalls}）`,
+    };
+  }
+  if (spentKnownUsd >= maxBudgetUsd) {
+    return {
+      allowed: false,
+      blockKind: "spent_usd_cap",
+      reason: `累计实际已花费用（$${spentKnownUsd.toFixed(6)}）已达到费用预估保护阈值（$${maxBudgetUsd}）`,
+    };
+  }
+  if (
+    nextBounds.pricingKnown &&
+    nextBounds.expectedCallCostUsd !== null &&
+    Number((spentKnownUsd + nextBounds.expectedCallCostUsd).toFixed(6)) > maxBudgetUsd
+  ) {
+    return {
+      allowed: false,
+      blockKind: "projected_full_call_usd_cap",
+      reason: `下一完整请求预估费用约 $${nextBounds.expectedCallCostUsd.toFixed(6)}（输入约 $${(nextBounds.minPromptCostUsd ?? 0).toFixed(6)} + 预计输出 ${nextBounds.assumedCompletionTokens} tokens），叠加已花 $${spentKnownUsd.toFixed(6)} 将超出费用保护阈值 $${maxBudgetUsd}，已在派发前保守拦截`,
+    };
+  }
+  return { allowed: true };
 }
 
 function readCachedCell(cacheKey: string, rootDir?: string): PilotCellResult | null {
@@ -763,10 +926,11 @@ export function previewPilotPreflight(params: {
   const effectiveProseCfg = resolveEffectiveRoleConfig(config, "prose");
   const roleFingerprint = buildRoleFingerprint(config);
   const cells = buildPilotCells(pack);
-  const { budget, warnings } = resolvePilotEffectiveBudget(config, {
+  const { budget, warnings, invalidBudgetErrors } = resolvePilotEffectiveBudget(config, {
     maxCalls: params.maxCalls,
     maxBudgetUsd: params.maxBudgetUsd,
   });
+  const blockedByInvalidBudget = invalidBudgetErrors.length > 0;
 
   let cachedCount = 0;
   const liveCells: PilotCellSpec[] = [];
@@ -782,71 +946,101 @@ export function previewPilotPreflight(params: {
   const plannedLiveHttpCalls = liveCells.length;
   const pricingKnown = isRolePricingKnown(effectiveProseCfg);
   const costEstimable = pricingKnown;
+  const costUpperBoundGuaranteed = pricingKnown && effectiveProseCfg.maxTokens > 0;
 
   let estimatedMinPromptCostUsd: number | null = pricingKnown ? 0 : null;
   let estimatedPlannedCostUsd: number | null = pricingKnown ? 0 : null;
+  let estimatedExecutableCostUsd: number | null = pricingKnown ? 0 : null;
+  let estimatedMaxGuaranteedTotalCostUsd: number | null = costUpperBoundGuaranteed ? 0 : null;
   let expectedExecutableLiveCalls = 0;
+  let blockedByProjectedUsdCount = 0;
 
   if (plannedLiveHttpCalls > 0) {
     if (!pricingKnown) {
-      expectedExecutableLiveCalls = Math.min(plannedLiveHttpCalls, budget.effectiveMaxCalls);
+      expectedExecutableLiveCalls = blockedByInvalidBudget
+        ? 0
+        : Math.min(plannedLiveHttpCalls, budget.effectiveMaxCalls);
       warnings.push(
-        `当前 Prose 模型未配置单价（inputUsdPer1M / outputUsdPer1M），无法估算费用也无法靠美元预算硬性兜底；系统仍会严格按调用次数上限（${budget.effectiveMaxCalls} 次）拦截。`
+        `当前 Prose 模型未配置单价（inputUsdPer1M / outputUsdPer1M），无法估算费用也无法靠美元预算预判拦截；系统仍会严格按调用次数硬上限（${budget.effectiveMaxCalls} 次）拦截。`
       );
     } else {
       let simMinPromptTotal = 0;
       let simExpectedTotal = 0;
-      let simSpentMin = 0;
+      let simExecutableExpectedTotal = 0;
+      let simMaxGuaranteedTotal = 0;
       let simCalls = 0;
+      let simSpentExpected = 0;
       for (const cell of liveCells) {
         const est = estimatePilotCellCostBounds(cell, effectiveProseCfg);
         const minC = est.minPromptCostUsd ?? 0;
         const expC = est.expectedCallCostUsd ?? 0;
         simMinPromptTotal += minC;
         simExpectedTotal += expC;
-        if (
-          simCalls < budget.effectiveMaxCalls &&
-          simSpentMin < budget.effectiveMaxBudgetUsd &&
-          simSpentMin + minC <= budget.effectiveMaxBudgetUsd
-        ) {
-          simCalls += 1;
-          simSpentMin += minC;
+        if (costUpperBoundGuaranteed && est.maxGuaranteedCallCostUsd !== null) {
+          simMaxGuaranteedTotal += est.maxGuaranteedCallCostUsd;
+        }
+        if (!blockedByInvalidBudget) {
+          const gate = evaluatePilotCellBudgetGate({
+            liveDispatchesUsed: simCalls,
+            maxCalls: budget.effectiveMaxCalls,
+            spentKnownUsd: simSpentExpected,
+            maxBudgetUsd: budget.effectiveMaxBudgetUsd,
+            nextBounds: est,
+          });
+          if (gate.allowed) {
+            simCalls += 1;
+            simSpentExpected = Number((simSpentExpected + expC).toFixed(6));
+            simExecutableExpectedTotal += expC;
+          } else if (gate.blockKind === "projected_full_call_usd_cap" || gate.blockKind === "spent_usd_cap") {
+            blockedByProjectedUsdCount += 1;
+          }
         }
       }
       estimatedMinPromptCostUsd = Number(simMinPromptTotal.toFixed(6));
       estimatedPlannedCostUsd = Number(simExpectedTotal.toFixed(6));
+      estimatedExecutableCostUsd = Number(simExecutableExpectedTotal.toFixed(6));
+      estimatedMaxGuaranteedTotalCostUsd = costUpperBoundGuaranteed
+        ? Number(simMaxGuaranteedTotal.toFixed(6))
+        : null;
       expectedExecutableLiveCalls = simCalls;
     }
   }
 
   const expectedSkippedBudgetUnits = Math.max(0, plannedLiveHttpCalls - expectedExecutableLiveCalls);
-  const callsBudgetInsufficient = plannedLiveHttpCalls > budget.effectiveMaxCalls;
+  const callsBudgetInsufficient = !blockedByInvalidBudget && plannedLiveHttpCalls > budget.effectiveMaxCalls;
   const usdBudgetInsufficient = Boolean(
-    pricingKnown &&
+    !blockedByInvalidBudget &&
+      pricingKnown &&
       plannedLiveHttpCalls > 0 &&
-      estimatedMinPromptCostUsd !== null &&
-      estimatedMinPromptCostUsd > budget.effectiveMaxBudgetUsd
+      (blockedByProjectedUsdCount > 0 ||
+        (estimatedPlannedCostUsd !== null && estimatedPlannedCostUsd > budget.effectiveMaxBudgetUsd))
   );
 
-  if (callsBudgetInsufficient) {
-    warnings.push(
-      `计划真实调用 ${plannedLiveHttpCalls} 次，超过当前有效调用上限 ${budget.effectiveMaxCalls} 次；本次最多发出 ${budget.effectiveMaxCalls} 次真实请求，其余 ${plannedLiveHttpCalls - budget.effectiveMaxCalls} 项将记为 skipped_budget（绝不会自动抬高上限）。`
-    );
+  if (blockedByInvalidBudget) {
+    warnings.unshift(...invalidBudgetErrors);
+  } else {
+    if (callsBudgetInsufficient) {
+      warnings.push(
+        `计划真实调用 ${plannedLiveHttpCalls} 次，超过当前有效调用次数硬上限 ${budget.effectiveMaxCalls} 次；本次最多发出 ${budget.effectiveMaxCalls} 次真实请求，其余将记为 skipped_budget（绝不会自动抬高上限）。`
+      );
+    }
+    if (usdBudgetInsufficient && estimatedPlannedCostUsd !== null) {
+      warnings.push(
+        `按完整请求预估费用（输入 + 预计输出 ${effectiveProseCfg.maxTokens > 0 ? Math.min(effectiveProseCfg.maxTokens, PILOT_PREFLIGHT_ASSUMED_COMPLETION_TOKENS) : PILOT_PREFLIGHT_ASSUMED_COMPLETION_TOKENS} tokens/次），计划总预估约 $${estimatedPlannedCostUsd.toFixed(5)}，高于费用预估保护阈值 $${budget.effectiveMaxBudgetUsd}；按同一派发前门控预计仅可派发 ${expectedExecutableLiveCalls} 次，其余 ${expectedSkippedBudgetUnits} 项将在派发前拦截为 skipped_budget。`
+      );
+    }
+    if (pricingKnown && !costUpperBoundGuaranteed && plannedLiveHttpCalls > 0) {
+      warnings.push(
+        `当前 maxTokens = 0（不限），单次输出长度无硬封顶：费用预估保护可在派发前按完整请求预估值拦截，但无法承诺绝对不可突破的美元理论硬上界（单次实际响应输出若远超预估仍可能产生偏差）。`
+      );
+    }
   }
-  if (usdBudgetInsufficient && estimatedMinPromptCostUsd !== null) {
-    warnings.push(
-      `仅按输入 Token 估算的最低费用（$${estimatedMinPromptCostUsd.toFixed(5)}）已超过有效费用预算上限（$${budget.effectiveMaxBudgetUsd}）；实际回复还会产生输出 Token 费用，超出预算的单元将被保守拦截为 skipped_budget。`
-    );
-  } else if (
-    pricingKnown &&
-    plannedLiveHttpCalls > 0 &&
-    estimatedPlannedCostUsd !== null &&
-    estimatedPlannedCostUsd > budget.effectiveMaxBudgetUsd
-  ) {
-    warnings.push(
-      `按预计正文输出（约 ${PILOT_PREFLIGHT_ASSUMED_COMPLETION_TOKENS} tokens/次）估算总费用约 $${estimatedPlannedCostUsd.toFixed(5)}，高于有效费用预算上限 $${budget.effectiveMaxBudgetUsd}；运行中累计已花费用达上限后将立即停止后续请求。`
-    );
-  }
+
+  const costProtectionNote = !pricingKnown
+    ? `调用次数硬上限：${budget.effectiveMaxCalls} 次（严格生效）｜费用预估保护：未配置单价，无法估算或按美元拦截｜理论费用上界：不可计算｜实际费用统计：运行后标记为未知。`
+    : costUpperBoundGuaranteed
+      ? `调用次数硬上限：${budget.effectiveMaxCalls} 次（严格生效）｜费用预估保护：$${budget.effectiveMaxBudgetUsd}（派发前按完整请求预估值拦截，单次实际输出仍可能有轻微偏差）｜理论费用上界：已设 maxTokens=${effectiveProseCfg.maxTokens}，计划输出存在理论封顶（约 $${(estimatedMaxGuaranteedTotalCostUsd ?? 0).toFixed(5)}，输入按本地估算）｜实际费用统计：以每次响应 usage 实计为准。`
+      : `调用次数硬上限：${budget.effectiveMaxCalls} 次（严格生效）｜费用预估保护：$${budget.effectiveMaxBudgetUsd}（派发前按完整请求预估值拦截，非绝对不可突破美元硬上限）｜理论费用上界：无保证（maxTokens=0 不限输出长度）｜实际费用统计：以每次响应 usage 实计为准。`;
 
   return {
     pack,
@@ -861,10 +1055,16 @@ export function previewPilotPreflight(params: {
     budget,
     effectiveMaxCalls: budget.effectiveMaxCalls,
     effectiveMaxBudgetUsd: budget.effectiveMaxBudgetUsd,
+    invalidBudgetErrors,
+    blockedByInvalidBudget,
     pricingKnown,
     costEstimable,
     estimatedMinPromptCostUsd,
     estimatedPlannedCostUsd,
+    estimatedExecutableCostUsd,
+    estimatedMaxGuaranteedTotalCostUsd,
+    costUpperBoundGuaranteed,
+    costProtectionNote,
     expectedExecutableLiveCalls,
     expectedSkippedBudgetUnits,
     callsBudgetInsufficient,
@@ -948,11 +1148,15 @@ export async function runV534ProsePilot(options: PilotRunOptions = {}): Promise<
   };
 
   const preflightOk =
+    !preflightPreview.blockedByInvalidBudget &&
     rolePreflight.ready &&
     rolePreflight.expectedModelMatches &&
     !rolePreflight.reuseBrainGuardBlocked;
   if (!preflightOk) {
     const blockingReason =
+      (preflightPreview.blockedByInvalidBudget
+        ? preflightPreview.invalidBudgetErrors.join("；")
+        : "") ||
       rolePreflight.reuseBrainGuardError ||
       rolePreflight.expectedModelError ||
       rolePreflight.readyError ||
@@ -1042,21 +1246,18 @@ export async function runV534ProsePilot(options: PilotRunOptions = {}): Promise<
       }
     }
 
-    // Hard pre-dispatch quota & conservative USD guard
+    // Shared pre-dispatch quota & full-call estimated USD protection gate (identical to preflight)
     const nextBounds = estimatePilotCellCostBounds(spec, effectiveProseCfg);
-    const hitCallCap = liveDispatchesUsed >= maxCalls;
-    const hitSpentUsdCap = spentKnownUsd >= maxBudgetUsd;
-    const hitProjectedMinUsdCap =
-      nextBounds.pricingKnown &&
-      nextBounds.minPromptCostUsd !== null &&
-      spentKnownUsd + nextBounds.minPromptCostUsd > maxBudgetUsd;
+    const gate = evaluatePilotCellBudgetGate({
+      liveDispatchesUsed,
+      maxCalls,
+      spentKnownUsd,
+      maxBudgetUsd,
+      nextBounds,
+    });
 
-    if (hitCallCap || hitSpentUsdCap || hitProjectedMinUsdCap) {
-      const reason = hitCallCap
-        ? `已达到本次调用上限（${liveDispatchesUsed}/${maxCalls}）`
-        : hitSpentUsdCap
-          ? `已达到本次费用预算上限（$${spentKnownUsd.toFixed(6)} / $${maxBudgetUsd}）`
-          : `下一请求仅输入估算费用（$${(nextBounds.minPromptCostUsd ?? 0).toFixed(6)}）叠加已花（$${spentKnownUsd.toFixed(6)}）将超出费用上限 $${maxBudgetUsd}，已保守拦截`;
+    if (!gate.allowed) {
+      const reason = gate.reason || "已触发预算保护拦截";
       record.cells.push({
         cellId: spec.cellId,
         scenarioId: spec.scenarioId,
@@ -1339,10 +1540,10 @@ export function renderPilotFullReportMarkdown(record: PilotRunRecord): string {
     `- **数据集指纹**: \`${record.datasetFingerprint}\``,
     `- **代码指纹**: \`${record.codeFingerprint.combinedHash}\` (git: \`${record.codeFingerprint.gitCommit}${record.codeFingerprint.gitDirty ? "*" : ""}\`)`,
     `- **Prose 模型**: \`${record.roleFingerprint.provider} / ${record.roleFingerprint.model}\` @ \`${record.roleFingerprint.endpointHost}\` (temp=${record.roleFingerprint.temperature}, maxTokens=${record.roleFingerprint.maxTokens}, useArmor=${record.roleFingerprint.useArmor ? "true" : "false"}, reuseBrain=${record.roleFingerprint.reusedBrain ? "true" : "false"})`,
-    `- **生效预算上限**: 调用上限=${record.maxCalls} 次（来源：${record.effectiveBudget?.maxCallsSource || "global_config"}）｜费用上限=$${record.maxBudgetUsd}（来源：${record.effectiveBudget?.maxBudgetUsdSource || "global_config"}）`,
+    `- **调用次数硬上限 / 费用预估保护**: 调用次数硬上限=${record.maxCalls} 次（来源：${record.effectiveBudget?.maxCallsSource || "global_config"}）｜费用预估保护阈值=$${record.maxBudgetUsd}（来源：${record.effectiveBudget?.maxBudgetUsdSource || "global_config"}；派发前按完整请求预估值拦截，${record.roleFingerprint.maxTokens > 0 ? `maxTokens=${record.roleFingerprint.maxTokens} 存在单次输出理论封顶` : "maxTokens=0 不限输出，无绝对可保证美元理论硬上界"}）`,
     `- **实际请求统计**: 总单元 ${record.metrics.totalUnits} ｜ 成功 ${record.metrics.okUnits} ｜ 截断 ${record.metrics.incompleteUnits} ｜ 模型不一致 ${record.metrics.modelMismatchUnits} ｜ 失败 ${record.metrics.failedUnits} ｜ 预算拦截 ${record.metrics.skippedBudgetUnits} ｜ 缓存命中 ${record.metrics.cacheHits}`,
     `- **真实 HTTP 分发**: Prose=${record.metrics.proseHttpDispatches} ｜ Brain=${record.metrics.brainHttpDispatches} ｜ Sync=${record.metrics.syncHttpDispatches} ｜ Judge=${record.metrics.judgeHttpDispatches}`,
-    `- **Token / 费用**: prompt=${record.metrics.totalPromptTokens} / completion=${record.metrics.totalCompletionTokens} / knownCost=$${record.metrics.knownCostUsd.toFixed(6)} / estCost=${record.metrics.estCostUsd === null ? "unknown（存在未定价请求）" : `$${record.metrics.estCostUsd.toFixed(6)}`}`,
+    `- **实际 Token / 费用统计**: prompt=${record.metrics.totalPromptTokens} / completion=${record.metrics.totalCompletionTokens} / knownCost=$${record.metrics.knownCostUsd.toFixed(6)} / estCost=${record.metrics.estCostUsd === null ? "unknown（存在未定价请求）" : `$${record.metrics.estCostUsd.toFixed(6)}`}`,
     ...(record.budgetWarnings?.length
       ? [`- **预算与单价提示**: ${record.budgetWarnings.join("；")}`]
       : []),

@@ -99,6 +99,10 @@ export interface EvalWorkbenchConfigPatch {
 
 export const KEEP_STORED_KEY_SENTINEL = "__KEEP__";
 export const LOCAL_AUTHLESS_SENTINEL = "__NDE_LOCAL_AUTHLESS_PROXY__";
+export const EVAL_MIN_MAX_CALLS = 1;
+export const EVAL_MAX_MAX_CALLS = 1000;
+export const EVAL_MIN_BUDGET_USD = 0.001;
+export const EVAL_MAX_BUDGET_USD = 200;
 
 /**
  * Resolves the private data directory for Eval configs, cache, and run history.
@@ -405,21 +409,42 @@ export function saveEvalConfig(
           15_000
         )
       ),
-      maxCallsPerRun: Math.round(
-        sanitizeNumber(patch.execution?.maxCallsPerRun, current.execution.maxCallsPerRun, 1, 1000)
-      ),
-      maxBudgetUsd: sanitizeNumber(
-        patch.execution?.maxBudgetUsd,
-        current.execution.maxBudgetUsd,
-        0.001,
-        200
-      ),
+      maxCallsPerRun: current.execution.maxCallsPerRun,
+      maxBudgetUsd: current.execution.maxBudgetUsd,
       defaultUseCache:
         typeof patch.execution?.defaultUseCache === "boolean"
           ? patch.execution.defaultUseCache
           : current.execution.defaultUseCache,
     },
   };
+
+  // Strictly validate explicit execution budget patches instead of silently clamping invalid 0 / negative values
+  if (patch.execution && "maxCallsPerRun" in patch.execution && patch.execution.maxCallsPerRun !== undefined) {
+    const rawCalls = Number(patch.execution.maxCallsPerRun);
+    if (
+      !Number.isFinite(rawCalls) ||
+      !Number.isInteger(rawCalls) ||
+      rawCalls < EVAL_MIN_MAX_CALLS ||
+      rawCalls > EVAL_MAX_MAX_CALLS
+    ) {
+      return {
+        ok: false,
+        error: `单次最大调用次数无效：必须为 ${EVAL_MIN_MAX_CALLS}～${EVAL_MAX_MAX_CALLS} 之间的整数（收到：${String(patch.execution.maxCallsPerRun)}）。`,
+      };
+    }
+    next.execution.maxCallsPerRun = rawCalls;
+  }
+
+  if (patch.execution && "maxBudgetUsd" in patch.execution && patch.execution.maxBudgetUsd !== undefined) {
+    const rawUsd = Number(patch.execution.maxBudgetUsd);
+    if (!Number.isFinite(rawUsd) || rawUsd < EVAL_MIN_BUDGET_USD || rawUsd > EVAL_MAX_BUDGET_USD) {
+      return {
+        ok: false,
+        error: `单次费用保护上限无效：必须为 $${EVAL_MIN_BUDGET_USD}～$${EVAL_MAX_BUDGET_USD} 之间的有效数字（收到：${String(patch.execution.maxBudgetUsd)}）。`,
+      };
+    }
+    next.execution.maxBudgetUsd = Number(rawUsd.toFixed(6));
+  }
 
   // Validate non-empty Base URLs before persisting
   const rolesToCheck: Array<[string, EvalRoleModelConfig]> = [
@@ -525,15 +550,30 @@ export function collectConfigSecrets(cfg: EvalWorkbenchStoredConfig): string[] {
   return Array.from(new Set(secrets));
 }
 
+function escapeRegExp(literal: string): string {
+  return literal.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
 /**
- * Redacts all known API keys and common bearer/key token patterns before any text is
- * persisted to reports, logs, or exported diagnostic bundles.
+ * Redacts all known API keys (including percent-encoded forms in URL paths) and common
+ * bearer/key token patterns before any text is persisted to reports, logs, or exported artifacts.
  */
 export function redactSecrets(text: string, knownSecrets: string[] = []): string {
   let out = String(text || "");
   for (const secret of knownSecrets) {
-    if (secret && secret.length >= 6) {
-      out = out.split(secret).join("[REDACTED_KEY]");
+    if (!secret || secret.length < 6) continue;
+    out = out.split(secret).join("[REDACTED_KEY]");
+    const encoded = encodeURIComponent(secret);
+    if (encoded && encoded !== secret) {
+      out = out.replace(new RegExp(escapeRegExp(encoded), "gi"), "[REDACTED_KEY]");
+    }
+    try {
+      const decoded = decodeURIComponent(secret);
+      if (decoded && decoded.length >= 6 && decoded !== secret) {
+        out = out.split(decoded).join("[REDACTED_KEY]");
+      }
+    } catch {
+      // ignore malformed percent sequences in secret
     }
   }
   out = out.replace(/\b(Bearer\s+)[A-Za-z0-9._~+/=-]{10,}\b/gi, "$1[REDACTED_TOKEN]");
@@ -558,12 +598,30 @@ export function buildModelFingerprint(cfg: EvalWorkbenchStoredConfig): {
   hash: string;
   roles: Record<EvalRoleKey, RoleModelFingerprint>;
 } {
+  const knownSecrets = collectConfigSecrets(cfg);
   const hostOf = (raw: string): string => {
     try {
       const u = new URL(raw);
-      return `${u.protocol}//${u.host}${u.pathname.replace(/\/+$/, "")}`;
+      const safePath = u.pathname
+        .replace(/\/+$/, "")
+        .split("/")
+        .map((seg) => {
+          if (!seg) return "";
+          const redactedRaw = redactSecrets(seg, knownSecrets);
+          if (redactedRaw !== seg) return redactedRaw;
+          try {
+            const decoded = decodeURIComponent(seg);
+            const redactedDecoded = redactSecrets(decoded, knownSecrets);
+            if (redactedDecoded !== decoded) return redactedDecoded;
+          } catch {
+            // keep segment as-is if not valid URI encoding
+          }
+          return seg;
+        })
+        .join("/");
+      return redactSecrets(`${u.protocol.toLowerCase()}//${u.host.toLowerCase()}${safePath}`, knownSecrets);
     } catch {
-      return raw || "(unset)";
+      return redactSecrets((raw || "(unset)").split(/[?#]/)[0], knownSecrets);
     }
   };
   const makeRole = (role: EvalRoleKey): RoleModelFingerprint => {

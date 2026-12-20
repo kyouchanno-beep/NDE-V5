@@ -64,20 +64,44 @@ function epistemicTierLabel(tier?: string): string {
   return "已溯源";
 }
 
-function parseOptionalPositiveInt(raw: string): number | undefined {
+const PILOT_PACK_OPTIONS: Array<{ id: PilotPackId; label: string; shortLabel: string }> = [
+  { id: "pilot_all_14", label: "全量 14 次（S1 + S2）", shortLabel: "全量 14 次" },
+  { id: "pilot_s1_7", label: "仅 S1 · 7 次（日常积累）", shortLabel: "仅 S1 · 7 次" },
+  { id: "pilot_s2_7", label: "仅 S2 · 7 次（多人转向）", shortLabel: "仅 S2 · 7 次" },
+];
+
+function validateOptionalMaxCallsInput(raw: string): {
+  valid: boolean;
+  value?: number;
+  error?: string;
+} {
   const trimmed = raw.trim();
-  if (!trimmed) return undefined;
+  if (!trimmed) return { valid: true, value: undefined };
   const n = Number(trimmed);
-  if (!Number.isFinite(n) || n < 1) return undefined;
-  return Math.round(n);
+  if (!Number.isFinite(n) || !Number.isInteger(n) || n < 1 || n > 1000) {
+    return {
+      valid: false,
+      error: `本次调用上限输入无效（${trimmed}）：留空继承全局配置；若填写须为 1～1000 的正整数（不会静默回退到全局上限）。`,
+    };
+  }
+  return { valid: true, value: n };
 }
 
-function parseOptionalPositiveFloat(raw: string): number | undefined {
+function validateOptionalMaxBudgetInput(raw: string): {
+  valid: boolean;
+  value?: number;
+  error?: string;
+} {
   const trimmed = raw.trim();
-  if (!trimmed) return undefined;
+  if (!trimmed) return { valid: true, value: undefined };
   const n = Number(trimmed);
-  if (!Number.isFinite(n) || n <= 0) return undefined;
-  return Number(n.toFixed(6));
+  if (!Number.isFinite(n) || n < 0.001 || n > 200) {
+    return {
+      valid: false,
+      error: `本次费用保护上限输入无效（${trimmed}）：留空继承全局配置；若填写须为 $0.001～$200 之间的有效数字（不会静默回退到全局上限）。`,
+    };
+  }
+  return { valid: true, value: Number(n.toFixed(6)) };
 }
 
 export function EvalProsePilotSection({
@@ -92,7 +116,7 @@ export function EvalProsePilotSection({
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [noticeMsg, setNoticeMsg] = useState<string | null>(null);
 
-  const [previewPack, setPreviewPack] = useState<PilotPackId>("pilot_all_14");
+  const [selectedPack, setSelectedPack] = useState<PilotPackId>("pilot_all_14");
   const [cachePolicy, setCachePolicy] = useState<PilotCachePolicy>("reuse_cached_ok");
   const [expectedModel, setExpectedModel] = useState("");
   const [confirmReuseBrain, setConfirmReuseBrain] = useState(false);
@@ -100,6 +124,9 @@ export function EvalProsePilotSection({
   const [perRunMaxCallsInput, setPerRunMaxCallsInput] = useState("");
   const [perRunMaxUsdInput, setPerRunMaxUsdInput] = useState("");
   const [planPreview, setPlanPreview] = useState<PilotPreflightPreview | null>(null);
+  const [previewLoading, setPreviewLoading] = useState(false);
+  const [loadedPreviewKey, setLoadedPreviewKey] = useState<string | null>(null);
+  const [previewError, setPreviewError] = useState<string | null>(null);
   const [expandedScenarioId, setExpandedScenarioId] = useState<string | null>("PILOT_S1_DAILY");
   const [expandedCellId, setExpandedCellId] = useState<string | null>(null);
 
@@ -128,40 +155,70 @@ export function EvalProsePilotSection({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [accessToken]);
 
-  const parsedMaxCalls = parseOptionalPositiveInt(perRunMaxCallsInput);
-  const parsedMaxUsd = parseOptionalPositiveFloat(perRunMaxUsdInput);
+  const callsValidation = validateOptionalMaxCallsInput(perRunMaxCallsInput);
+  const usdValidation = validateOptionalMaxBudgetInput(perRunMaxUsdInput);
+  const localBudgetErrors = [
+    ...(callsValidation.error ? [callsValidation.error] : []),
+    ...(usdValidation.error ? [usdValidation.error] : []),
+  ];
+  const currentPreviewKey = JSON.stringify({
+    selectedPack,
+    cachePolicy,
+    expectedModel: expectedModel.trim(),
+    confirmReuseBrain,
+    maxCalls: callsValidation.value ?? null,
+    maxBudgetUsd: usdValidation.value ?? null,
+    cachedOkTotal: catalog?.cachedOkTotal ?? 0,
+  });
 
   useEffect(() => {
+    if (localBudgetErrors.length > 0) {
+      setPreviewLoading(false);
+      setLoadedPreviewKey(null);
+      setPreviewError(null);
+      return;
+    }
     let cancelled = false;
+    setPreviewLoading(true);
+    setPreviewError(null);
     void previewPilotPlan(
       {
-        pack: previewPack,
+        pack: selectedPack,
         cachePolicy,
         expectedModel: expectedModel.trim() || undefined,
         confirmReuseBrain,
-        maxCalls: parsedMaxCalls,
-        maxBudgetUsd: parsedMaxUsd,
+        maxCalls: callsValidation.value,
+        maxBudgetUsd: usdValidation.value,
       },
       accessToken
     )
       .then((res) => {
-        if (!cancelled) setPlanPreview(res.preview);
+        if (!cancelled) {
+          setPlanPreview(res.preview);
+          setLoadedPreviewKey(currentPreviewKey);
+          setPreviewLoading(false);
+        }
       })
-      .catch(() => {
-        // ignore transient preview error
+      .catch((err) => {
+        if (!cancelled) {
+          setLoadedPreviewKey(null);
+          setPreviewLoading(false);
+          setPreviewError(err instanceof Error ? err.message : "刷新预检失败，请稍后重试。");
+        }
       });
     return () => {
       cancelled = true;
     };
   }, [
     accessToken,
-    previewPack,
+    selectedPack,
     cachePolicy,
     expectedModel,
     confirmReuseBrain,
-    parsedMaxCalls,
-    parsedMaxUsd,
-    catalog?.cachedOkTotal,
+    callsValidation.value,
+    usdValidation.value,
+    localBudgetErrors.length,
+    currentPreviewKey,
   ]);
 
   useEffect(() => {
@@ -181,21 +238,40 @@ export function EvalProsePilotSection({
     return () => window.clearInterval(timer);
   }, [activeRun, accessToken]);
 
-  const handleLaunch = async (pack: PilotPackId) => {
-    setPreviewPack(pack);
+  const previewFresh =
+    !previewLoading &&
+    localBudgetErrors.length === 0 &&
+    !previewError &&
+    loadedPreviewKey === currentPreviewKey &&
+    planPreview !== null &&
+    planPreview.pack === selectedPack;
+
+  const handleLaunchSelectedPack = async () => {
+    if (localBudgetErrors.length > 0) {
+      setErrorMsg(localBudgetErrors.join("；"));
+      return;
+    }
+    if (!previewFresh || !planPreview) {
+      setErrorMsg("当前执行包预检尚未同步完成，请等待预检刷新后再启动。");
+      return;
+    }
+    if (planPreview.blockedByInvalidBudget) {
+      setErrorMsg(planPreview.invalidBudgetErrors.join("；") || "预算参数无效，已拦截。");
+      return;
+    }
     setLaunching(true);
     setErrorMsg(null);
     setNoticeMsg(null);
     try {
       const res = await startPilotRun(
         {
-          pack,
+          pack: selectedPack,
           cachePolicy,
           expectedModel: expectedModel.trim() || undefined,
           confirmReuseBrain,
           blindSeed: blindSeed.trim() || undefined,
-          maxCalls: parsedMaxCalls,
-          maxBudgetUsd: parsedMaxUsd,
+          maxCalls: callsValidation.value,
+          maxBudgetUsd: usdValidation.value,
         },
         accessToken
       );
@@ -204,7 +280,7 @@ export function EvalProsePilotSection({
         setErrorMsg(res.run.stopReason || "预检拦截（0 次网络请求）。");
       } else {
         setNoticeMsg(
-          `已启动先导实验 ${res.run.runId}（仅调用 Prose，有效上限 ${res.run.maxCalls} 次 / $${res.run.maxBudgetUsd}，0 Brain / 0 Sync / 0 Judge）。`
+          `已启动先导实验 ${res.run.runId}（仅调用 Prose，调用次数硬上限 ${res.run.maxCalls} 次 / 费用预估保护阈值 $${res.run.maxBudgetUsd}，0 Brain / 0 Sync / 0 Judge）。`
         );
       }
       const cat = await fetchPilotCatalog(accessToken);
@@ -324,32 +400,44 @@ export function EvalProsePilotSection({
               {planPreview && (
                 <>
                   <div className="flex items-center justify-between gap-2">
-                    <span style={{ color: t.inkMuted }}>有效硬上限（绝不自动抬高）</span>
+                    <span style={{ color: t.inkMuted }}>调用次数硬上限（绝不抬高）</span>
                     <span style={{ color: t.inkPrimary }}>
-                      {planPreview.effectiveMaxCalls} 次（全局 {planPreview.budget.globalMaxCallsPerRun}）｜ $
-                      {planPreview.effectiveMaxBudgetUsd}（全局 ${planPreview.budget.globalMaxBudgetUsd}）
+                      {planPreview.effectiveMaxCalls} 次（全局 {planPreview.budget.globalMaxCallsPerRun}）
                     </span>
                   </div>
                   <div className="flex items-center justify-between gap-2">
-                    <span style={{ color: t.inkMuted }}>预检执行规划（{planPreview.pack}）</span>
+                    <span style={{ color: t.inkMuted }}>费用预估保护阈值（派发前）</span>
+                    <span style={{ color: t.inkPrimary }}>
+                      ${planPreview.effectiveMaxBudgetUsd}（全局 ${planPreview.budget.globalMaxBudgetUsd}）
+                    </span>
+                  </div>
+                  <div className="flex items-center justify-between gap-2">
+                    <span style={{ color: t.inkMuted }}>
+                      预检执行规划（{planPreview.packLabel}
+                      {previewLoading ? " · 刷新中..." : ""}）
+                    </span>
                     <span
                       style={{
                         color:
                           planPreview.expectedSkippedBudgetUnits > 0 ? t.danger : t.inkPrimary,
                       }}
                     >
-                      待发 {planPreview.plannedLiveHttpCalls} ｜ 预计可执行 {planPreview.expectedExecutableLiveCalls} ｜
-                      预算跳过 {planPreview.expectedSkippedBudgetUnits}
+                      待发 {planPreview.plannedLiveHttpCalls} ｜ 预计可派发 {planPreview.expectedExecutableLiveCalls} ｜
+                      预算拦截 {planPreview.expectedSkippedBudgetUnits}
                     </span>
                   </div>
                   <div className="flex items-center justify-between gap-2">
-                    <span style={{ color: t.inkMuted }}>费用估算状态</span>
+                    <span style={{ color: t.inkMuted }}>预估费用 / 理论输出上界</span>
                     <span style={{ color: planPreview.pricingKnown ? t.inkSecondary : t.danger }}>
                       {planPreview.pricingKnown
-                        ? `最低输入 $${(planPreview.estimatedMinPromptCostUsd ?? 0).toFixed(5)} · 预计含输出 $${(
-                            planPreview.estimatedPlannedCostUsd ?? 0
-                          ).toFixed(5)}`
-                        : "单价未配置（无法估算美元，仍按次数上限硬控）"}
+                        ? `计划预估 $${(planPreview.estimatedPlannedCostUsd ?? 0).toFixed(5)}（输入 $${(
+                            planPreview.estimatedMinPromptCostUsd ?? 0
+                          ).toFixed(5)}）· ${
+                            planPreview.costUpperBoundGuaranteed
+                              ? `理论上界约 $${(planPreview.estimatedMaxGuaranteedTotalCostUsd ?? 0).toFixed(5)}`
+                              : "无保证理论上界（maxTokens=0）"
+                          }`
+                        : "单价未配置（无法估算美元，仍按次数硬上限保护）"}
                     </span>
                   </div>
                 </>
@@ -464,67 +552,113 @@ export function EvalProsePilotSection({
           </div>
         )}
 
-        {/* Unified Preflight Budget Warnings */}
-        {planPreview && planPreview.budgetWarnings.length > 0 && (
+        {/* Honest 4-tier Protection Note */}
+        {planPreview && localBudgetErrors.length === 0 && (
+          <div
+            className="mt-2 px-3 py-1.5 rounded text-[11px] leading-relaxed"
+            style={{ backgroundColor: t.surfaceSubtle, color: t.inkSecondary }}
+          >
+            {planPreview.costProtectionNote}
+          </div>
+        )}
+
+        {/* Inline Validation / Preflight Error / Budget Warnings */}
+        {(localBudgetErrors.length > 0 ||
+          previewError ||
+          (planPreview && planPreview.budgetWarnings.length > 0)) && (
           <div
             className="mt-2 px-3 py-2 border rounded text-[11px] flex flex-col gap-1"
             style={{ borderColor: t.danger, backgroundColor: t.surfaceSubtle, color: t.danger }}
           >
-            {planPreview.budgetWarnings.map((warning, idx) => (
-              <div key={idx} className="flex items-start gap-1.5">
+            {localBudgetErrors.map((err, idx) => (
+              <div key={`local-${idx}`} className="flex items-start gap-1.5">
                 <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
-                <span>{warning}</span>
+                <span>{err}</span>
               </div>
             ))}
+            {previewError && (
+              <div className="flex items-start gap-1.5">
+                <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+                <span>{previewError}</span>
+              </div>
+            )}
+            {localBudgetErrors.length === 0 &&
+              planPreview?.budgetWarnings.map((warning, idx) => (
+                <div key={`warn-${idx}`} className="flex items-start gap-1.5">
+                  <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+                  <span>{warning}</span>
+                </div>
+              ))}
           </div>
         )}
 
-        {/* Launch Buttons */}
-        <div className="mt-2 pt-3 border-t flex flex-wrap items-center gap-2" style={{ borderColor: t.hairline }}>
-          <button
-            type="button"
-            disabled={launching || isRunning}
-            onMouseEnter={() => setPreviewPack("pilot_all_14")}
-            onClick={() => void handleLaunch("pilot_all_14")}
-            className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded cursor-pointer disabled:opacity-50"
-            style={{ backgroundColor: t.accent, color: t.accentTextOnSolid }}
-          >
-            <Play className="w-3.5 h-3.5" />
-            一键运行全量 14 次（S1 + S2）
-          </button>
-          <button
-            type="button"
-            disabled={launching || isRunning}
-            onMouseEnter={() => setPreviewPack("pilot_s1_7")}
-            onClick={() => void handleLaunch("pilot_s1_7")}
-            className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs border rounded cursor-pointer disabled:opacity-50"
-            style={{ borderColor: t.hairline, color: t.inkPrimary }}
-          >
-            <Play className="w-3 h-3" />
-            仅运行 S1 · 7 次（日常积累）
-          </button>
-          <button
-            type="button"
-            disabled={launching || isRunning}
-            onMouseEnter={() => setPreviewPack("pilot_s2_7")}
-            onClick={() => void handleLaunch("pilot_s2_7")}
-            className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs border rounded cursor-pointer disabled:opacity-50"
-            style={{ borderColor: t.hairline, color: t.inkPrimary }}
-          >
-            <Play className="w-3 h-3" />
-            仅运行 S2 · 7 次（多人转向）
-          </button>
-          {isRunning && (
+        {/* Explicit Non-Hover Pack Selector + Single Launch Action */}
+        <div
+          className="mt-2 pt-3 border-t flex flex-wrap items-center justify-between gap-3"
+          style={{ borderColor: t.hairline }}
+        >
+          <div className="flex flex-wrap items-center gap-1.5" role="radiogroup" aria-label="选择先导实验执行包">
+            <span className="text-[11px] mr-1" style={{ color: t.inkMuted }}>
+              执行包：
+            </span>
+            {PILOT_PACK_OPTIONS.map((opt) => {
+              const active = selectedPack === opt.id;
+              return (
+                <button
+                  key={opt.id}
+                  type="button"
+                  role="radio"
+                  aria-checked={active}
+                  disabled={launching || isRunning}
+                  onClick={() => setSelectedPack(opt.id)}
+                  className="px-2.5 py-1.5 text-[11px] border rounded cursor-pointer disabled:opacity-50"
+                  style={{
+                    borderColor: active ? t.accent : t.hairline,
+                    backgroundColor: active ? t.surfaceSubtle : "transparent",
+                    color: active ? t.inkPrimary : t.inkSecondary,
+                    fontWeight: active ? 600 : 400,
+                  }}
+                >
+                  {opt.label}
+                </button>
+              );
+            })}
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            {previewLoading && (
+              <span className="text-[11px]" style={{ color: t.inkMuted }}>
+                正在刷新预检...
+              </span>
+            )}
             <button
               type="button"
-              onClick={() => void handleStop()}
-              className="inline-flex items-center gap-1 px-3 py-1.5 text-xs border rounded cursor-pointer"
-              style={{ borderColor: t.danger, color: t.danger }}
+              disabled={
+                launching ||
+                isRunning ||
+                localBudgetErrors.length > 0 ||
+                !previewFresh ||
+                Boolean(planPreview?.blockedByInvalidBudget)
+              }
+              onClick={() => void handleLaunchSelectedPack()}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded cursor-pointer disabled:opacity-50"
+              style={{ backgroundColor: t.accent, color: t.accentTextOnSolid }}
             >
-              <Square className="w-3 h-3" />
-              中止运行
+              <Play className="w-3.5 h-3.5" />
+              启动已选执行包（{PILOT_PACK_OPTIONS.find((o) => o.id === selectedPack)?.shortLabel}）
             </button>
-          )}
+            {isRunning && (
+              <button
+                type="button"
+                onClick={() => void handleStop()}
+                className="inline-flex items-center gap-1 px-3 py-1.5 text-xs border rounded cursor-pointer"
+                style={{ borderColor: t.danger, color: t.danger }}
+              >
+                <Square className="w-3 h-3" />
+                中止运行
+              </button>
+            )}
+          </div>
         </div>
       </div>
 

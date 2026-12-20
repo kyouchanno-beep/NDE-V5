@@ -167,8 +167,24 @@ export function redactEndpointUrl(rawUrl: string, knownSecrets: string[] = []): 
   if (!clean) return "(未配置)";
   try {
     const u = new URL(clean);
-    const safePath = u.pathname.replace(/\/+$/, "");
-    return redactSecrets(`${u.protocol}//${u.host}${safePath}`, knownSecrets);
+    const safePath = u.pathname
+      .replace(/\/+$/, "")
+      .split("/")
+      .map((seg) => {
+        if (!seg) return "";
+        const redactedRaw = redactSecrets(seg, knownSecrets);
+        if (redactedRaw !== seg) return redactedRaw;
+        try {
+          const decoded = decodeURIComponent(seg);
+          const redactedDecoded = redactSecrets(decoded, knownSecrets);
+          if (redactedDecoded !== decoded) return redactedDecoded;
+        } catch {
+          // ignore malformed percent encoding
+        }
+        return seg;
+      })
+      .join("/");
+    return redactSecrets(`${u.protocol.toLowerCase()}//${u.host.toLowerCase()}${safePath}`, knownSecrets);
   } catch {
     return redactSecrets(clean.split(/[?#]/)[0] || "(地址格式无效)", knownSecrets);
   }

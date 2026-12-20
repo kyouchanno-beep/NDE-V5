@@ -1894,26 +1894,28 @@ export async function createApp(options?: { rootDir?: string; disableVite?: bool
         rawPack === "pilot_s1_7" || rawPack === "pilot_s2_7" ? rawPack : "pilot_all_14";
       const cachePolicy =
         req.body?.cachePolicy === "force_resample" ? "force_resample" : "reuse_cached_ok";
-      const maxCalls =
-        typeof req.body?.maxCalls === "number" && Number.isFinite(req.body.maxCalls) && req.body.maxCalls >= 1
-          ? Math.max(1, Math.min(1000, Math.round(req.body.maxCalls)))
-          : undefined;
-      const maxBudgetUsd =
-        typeof req.body?.maxBudgetUsd === "number" &&
-        Number.isFinite(req.body.maxBudgetUsd) &&
-        req.body.maxBudgetUsd > 0
-          ? Number(Math.max(0.001, Math.min(200, req.body.maxBudgetUsd)).toFixed(6))
-          : undefined;
+      const budgetCheck = v534ProsePilot.validatePilotBudgetOverrides({
+        maxCalls: req.body?.maxCalls,
+        maxBudgetUsd: req.body?.maxBudgetUsd,
+      });
       const preview = v534ProsePilot.previewPilotPreflight({
         pack,
         cachePolicy,
         expectedModel:
           typeof req.body?.expectedModel === "string" ? req.body.expectedModel : undefined,
         confirmReuseBrain: Boolean(req.body?.confirmReuseBrain),
-        maxCalls,
-        maxBudgetUsd,
+        maxCalls: req.body?.maxCalls,
+        maxBudgetUsd: req.body?.maxBudgetUsd,
         rootDir,
       });
+      if (!budgetCheck.valid) {
+        res.status(400).json({
+          ok: false,
+          error: budgetCheck.errors.join("；"),
+          preview,
+        });
+        return;
+      }
       res.json({ ok: true, preview });
     } catch (err) {
       res.status(400).json({
@@ -1945,16 +1947,19 @@ export async function createApp(options?: { rootDir?: string; disableVite?: bool
       const confirmReuseBrain = Boolean(req.body?.confirmReuseBrain);
       const blindSeed =
         typeof req.body?.blindSeed === "string" ? req.body.blindSeed.trim() : undefined;
-      const maxCalls =
-        typeof req.body?.maxCalls === "number" && Number.isFinite(req.body.maxCalls) && req.body.maxCalls >= 1
-          ? Math.max(1, Math.min(1000, Math.round(req.body.maxCalls)))
-          : undefined;
-      const maxBudgetUsd =
-        typeof req.body?.maxBudgetUsd === "number" &&
-        Number.isFinite(req.body.maxBudgetUsd) &&
-        req.body.maxBudgetUsd > 0
-          ? Number(Math.max(0.001, Math.min(200, req.body.maxBudgetUsd)).toFixed(6))
-          : undefined;
+      const budgetCheck = v534ProsePilot.validatePilotBudgetOverrides({
+        maxCalls: req.body?.maxCalls,
+        maxBudgetUsd: req.body?.maxBudgetUsd,
+      });
+      if (!budgetCheck.valid) {
+        res.status(400).json({
+          ok: false,
+          error: budgetCheck.errors.join("；"),
+        });
+        return;
+      }
+      const maxCalls = budgetCheck.parsedMaxCalls;
+      const maxBudgetUsd = budgetCheck.parsedMaxBudgetUsd;
 
       const abortController = new AbortController();
       let initialResolved = false;

@@ -2096,10 +2096,16 @@ export interface PilotPreflightPreview {
   budget: PilotEffectiveBudget;
   effectiveMaxCalls: number;
   effectiveMaxBudgetUsd: number;
+  invalidBudgetErrors: string[];
+  blockedByInvalidBudget: boolean;
   pricingKnown: boolean;
   costEstimable: boolean;
   estimatedMinPromptCostUsd: number | null;
   estimatedPlannedCostUsd: number | null;
+  estimatedExecutableCostUsd: number | null;
+  estimatedMaxGuaranteedTotalCostUsd: number | null;
+  costUpperBoundGuaranteed: boolean;
+  costProtectionNote: string;
   expectedExecutableLiveCalls: number;
   expectedSkippedBudgetUnits: number;
   callsBudgetInsufficient: boolean;

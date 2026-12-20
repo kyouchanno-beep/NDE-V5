@@ -1,10 +1,14 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import test from "node:test";
-import { createDefaultEvalConfig, type EvalWorkbenchStoredConfig } from "./config-store.ts";
+import {
+  createDefaultEvalConfig,
+  saveEvalConfig,
+  type EvalWorkbenchStoredConfig,
+} from "./config-store.ts";
 import {
   FROZEN_V533_BUNDLE_SHA256,
   reproduceAllPilotBaselines,
@@ -165,24 +169,24 @@ test("WP-B-1 (Authentic Frozen V5.3.3 Arm B & WP-A Arm C Reproduction, Independe
 
     // Arm C has zero character-understanding or thinking-prompt additions
     const armC = scCells.find((c) => c.arm === "C")!;
-    assert.ok(!armC.guidanceBlock.includes("人物与关系归纳参考"));
-    assert.ok(!armC.guidanceBlock.includes("开放视角参照"));
+    assert.ok(!armC.guidanceBlock.includes("人物与关系参考"));
+    assert.ok(!armC.guidanceBlock.includes("写前视角参照"));
 
     // Arm D adds character understanding only; E_q & E_s add thinking support only; F combines D + E_q
     const armD = scCells.find((c) => c.arm === "D")!;
     const armEq = scCells.find((c) => c.arm === "E_q")!;
     const armEs = scCells.find((c) => c.arm === "E_s")!;
     const armF = scCells.find((c) => c.arm === "F")!;
-    assert.ok(armD.guidanceBlock.includes("人物与关系归纳参考"));
-    assert.ok(!armD.guidanceBlock.includes("开放视角参照"));
-    assert.ok(!armEq.guidanceBlock.includes("人物与关系归纳参考"));
-    assert.ok(armEq.guidanceBlock.includes("开放视角参照"));
+    assert.ok(armD.guidanceBlock.includes("人物与关系参考"));
+    assert.ok(!armD.guidanceBlock.includes("写前视角参照"));
+    assert.ok(!armEq.guidanceBlock.includes("人物与关系参考"));
+    assert.ok(armEq.guidanceBlock.includes("写前视角参照"));
     assert.ok(armEq.guidanceBlock.includes("？"), "E_q must use interrogative syntax");
-    assert.ok(!armEs.guidanceBlock.includes("人物与关系归纳参考"));
-    assert.ok(armEs.guidanceBlock.includes("开放视角参照"));
+    assert.ok(!armEs.guidanceBlock.includes("人物与关系参考"));
+    assert.ok(armEs.guidanceBlock.includes("写前视角参照"));
     assert.ok(!armEs.guidanceBlock.includes("？"), "E_s must use declarative syntax without question marks");
-    assert.ok(armF.guidanceBlock.includes("人物与关系归纳参考"));
-    assert.ok(armF.guidanceBlock.includes("开放视角参照"));
+    assert.ok(armF.guidanceBlock.includes("人物与关系参考"));
+    assert.ok(armF.guidanceBlock.includes("写前视角参照"));
 
     // Zero backstage provenance or arm label leakage into ANY prose prompt (default + all 4 alternative inputs)
     for (const cell of scCells) {
@@ -553,33 +557,76 @@ test("WP-B-4 (P0 Budget Guard): strict maxCalls < pack size, strict maxBudgetUsd
     assert.equal(runResume.metrics.okUnits, 3);
     assert.equal(runResume.metrics.skippedBudgetUnits, 11);
 
-    // Case 4: Strict maxBudgetUsd < $1 (e.g. $0.01) MUST NEVER be raised to $1!
-    // Price at $10 / 1M input + $30 / 1M output -> 1 call of (1000 prompt + 200 completion) = $0.016 > $0.01.
-    // Wait: let's set pricing so minPromptCostUsd per cell (~1200 tokens * $4/1M ≈ $0.0048) allows 1 call ($0.0048 <= $0.01)
-    // and actual spent after 1 call (prompt 1200 * $4/1M + completion 300 * $20/1M = $0.0048 + $0.006 = $0.0108 >= $0.01) stops before call 2!
+    // Case 4: Strict maxBudgetUsd < $1 MUST NEVER be raised to $1, AND preflight + runtime MUST gate on full expected call cost!
     const tmpUsd = makeTempDir();
     try {
-      const lowUsdConfig = makeTestConfig(
-        { inputUsdPer1M: 4.0, outputUsdPer1M: 20.0 },
-        { maxCallsPerRun: 20, maxBudgetUsd: 0.01 }
+      // Case 4a (Independent-review exact reproduction):
+      // maxBudgetUsd = 0.005, inputUsdPer1M = 1, outputUsdPer1M = 10 ->
+      // First cell min input ~$0.0012, full expected call (input + 900 assumed output tokens) ~$0.0102 > $0.005!
+      // BOTH preflight and runtime MUST predict & dispatch 0 HTTP calls!
+      const reproOverspendCfg = makeTestConfig(
+        { inputUsdPer1M: 1.0, outputUsdPer1M: 10.0, maxTokens: 2048 },
+        { maxCallsPerRun: 14, maxBudgetUsd: 0.005 }
       );
-      const usdPreflight = previewPilotPreflight({
+      const reproPreflight = previewPilotPreflight({
+        pack: "pilot_all_14",
+        cachePolicy: "force_resample",
+        localDir: tmpUsd,
+        configOverride: reproOverspendCfg,
+      });
+      assert.equal(reproPreflight.effectiveMaxBudgetUsd, 0.005);
+      assert.equal(reproPreflight.pricingKnown, true);
+      assert.equal(reproPreflight.costUpperBoundGuaranteed, true);
+      assert.ok(reproPreflight.estimatedMaxGuaranteedTotalCostUsd !== null && reproPreflight.estimatedMaxGuaranteedTotalCostUsd > 0);
+      assert.equal(
+        reproPreflight.expectedExecutableLiveCalls,
+        0,
+        "Preflight must predict 0 executable calls when call #1 full expected cost > $0.005"
+      );
+      assert.equal(reproPreflight.expectedSkippedBudgetUnits, 14);
+      assert.equal(reproPreflight.usdBudgetInsufficient, true);
+
+      let reproHttpCalls = 0;
+      const reproRun = await runV534ProsePilot({
+        pack: "pilot_all_14",
+        cachePolicy: "force_resample",
+        localDir: tmpUsd,
+        configOverride: reproOverspendCfg,
+        fetchImpl: (async () => {
+          reproHttpCalls += 1;
+          return makeMockOpenAiResponse(
+            "should not overspend",
+            "mock-prose-v1",
+            "stop",
+            { prompt_tokens: 1200, completion_tokens: 1000, total_tokens: 2200 }
+          );
+        }) as typeof fetch,
+      });
+      assert.equal(reproHttpCalls, 0, "Runtime MUST dispatch 0 HTTP calls when call #1 full expected cost > $0.005");
+      assert.equal(reproRun.metrics.actualHttpDispatches, 0);
+      assert.equal(reproRun.metrics.skippedBudgetUnits, 14);
+
+      // Case 4b: Budget allowing 1 complete call ($0.025 with input=4/1M, output=20/1M -> call #1 expected ~$0.0228 <= $0.025)
+      // executes exactly 1 HTTP call and stops before call #2!
+      const oneCallUsdCfg = makeTestConfig(
+        { inputUsdPer1M: 4.0, outputUsdPer1M: 20.0, maxTokens: 2048 },
+        { maxCallsPerRun: 20, maxBudgetUsd: 0.025 }
+      );
+      const oneCallPreflight = previewPilotPreflight({
         pack: "pilot_s1_7",
         cachePolicy: "force_resample",
         localDir: tmpUsd,
-        configOverride: lowUsdConfig,
+        configOverride: oneCallUsdCfg,
       });
-      assert.equal(usdPreflight.effectiveMaxBudgetUsd, 0.01, "maxBudgetUsd=0.01 MUST NOT be raised to $1");
-      assert.equal(usdPreflight.pricingKnown, true);
-      assert.ok(usdPreflight.estimatedMinPromptCostUsd !== null && usdPreflight.estimatedMinPromptCostUsd > 0);
-      assert.ok(usdPreflight.usdBudgetInsufficient || usdPreflight.budgetWarnings.length > 0);
+      assert.equal(oneCallPreflight.expectedExecutableLiveCalls, 1);
+      assert.equal(oneCallPreflight.expectedSkippedBudgetUnits, 6);
 
       let httpUsdCalls = 0;
-      const runLowUsd = await runV534ProsePilot({
+      const runOneCallUsd = await runV534ProsePilot({
         pack: "pilot_s1_7",
         cachePolicy: "force_resample",
         localDir: tmpUsd,
-        configOverride: lowUsdConfig,
+        configOverride: oneCallUsdCfg,
         fetchImpl: (async () => {
           httpUsdCalls += 1;
           return makeMockOpenAiResponse(
@@ -590,29 +637,25 @@ test("WP-B-4 (P0 Budget Guard): strict maxCalls < pack size, strict maxBudgetUsd
           );
         }) as typeof fetch,
       });
-      assert.equal(runLowUsd.maxBudgetUsd, 0.01);
-      assert.equal(httpUsdCalls, 1, "Must stop immediately after 1st call pushes spent cost >= $0.01");
-      assert.equal(runLowUsd.metrics.skippedBudgetUnits, 6);
-      assert.ok((runLowUsd.stopReason || "").includes("费用预算上限"));
+      assert.equal(runOneCallUsd.maxBudgetUsd, 0.025);
+      assert.equal(httpUsdCalls, 1, "Must execute 1st call and intercept 2nd call before projected overspend");
+      assert.equal(runOneCallUsd.metrics.skippedBudgetUnits, 6);
 
-      // Case 4b: Ultra-tiny USD budget ($0.001) where even 1st cell minPromptCostUsd > $0.001 -> 0 HTTP dispatches!
-      const tinyUsdConfig = makeTestConfig(
-        { inputUsdPer1M: 4.0, outputUsdPer1M: 20.0 },
-        { maxCallsPerRun: 20, maxBudgetUsd: 0.001 }
+      // Case 4c: maxTokens = 0 (unbounded output) must explicitly report costUpperBoundGuaranteed = false
+      const unboundedCfg = makeTestConfig(
+        { inputUsdPer1M: 1.0, outputUsdPer1M: 10.0, maxTokens: 0 },
+        { maxCallsPerRun: 14, maxBudgetUsd: 1.0 }
       );
-      let httpTinyCalls = 0;
-      const runTinyUsd = await runV534ProsePilot({
+      const unboundedPreflight = previewPilotPreflight({
         pack: "pilot_s1_7",
         cachePolicy: "force_resample",
         localDir: tmpUsd,
-        configOverride: tinyUsdConfig,
-        fetchImpl: (async () => {
-          httpTinyCalls += 1;
-          return makeMockOpenAiResponse("should not dispatch");
-        }) as typeof fetch,
+        configOverride: unboundedCfg,
       });
-      assert.equal(httpTinyCalls, 0, "Conservative min prompt cost guard must block even 1st call if > maxBudgetUsd");
-      assert.equal(runTinyUsd.metrics.skippedBudgetUnits, 7);
+      assert.equal(unboundedPreflight.costUpperBoundGuaranteed, false);
+      assert.equal(unboundedPreflight.estimatedMaxGuaranteedTotalCostUsd, null);
+      assert.ok(unboundedPreflight.budgetWarnings.some((w) => w.includes("maxTokens = 0")));
+      assert.ok(unboundedPreflight.costProtectionNote.includes("无保证"));
     } finally {
       rmSync(tmpUsd, { recursive: true, force: true });
     }
@@ -803,4 +846,225 @@ test("WP-B-5 (P0 Cache Isolation & Secret Hygiene): same host + different path m
   } finally {
     rmSync(tmp, { recursive: true, force: true });
   }
+});
+
+test("WP-B-6 (Strict Invalid Budget Validation): maxCalls=0 / negative / non-integer & maxBudgetUsd=0 / <0.001 explicitly block with 0 HTTP calls", async () => {
+  const tmp = makeTempDir();
+  try {
+    const validCfg = makeTestConfig({}, { maxCallsPerRun: 14, maxBudgetUsd: 5 });
+
+    // saveEvalConfig rejects explicit invalid global limits rather than silently clamping
+    const badGlobalCalls = saveEvalConfig({ execution: { maxCallsPerRun: 0 } }, tmp);
+    assert.equal(badGlobalCalls.ok, false);
+    const badGlobalNegUsd = saveEvalConfig({ execution: { maxBudgetUsd: 0 } }, tmp);
+    assert.equal(badGlobalNegUsd.ok, false);
+    const badGlobalTinyUsd = saveEvalConfig({ execution: { maxBudgetUsd: 0.0001 } }, tmp);
+    assert.equal(badGlobalTinyUsd.ok, false);
+    const okGlobalMinUsd = saveEvalConfig({ execution: { maxCallsPerRun: 1, maxBudgetUsd: 0.001 } }, tmp);
+    assert.equal(okGlobalMinUsd.ok, true);
+
+    const invalidCases: Array<{ label: string; maxCalls?: number; maxBudgetUsd?: number }> = [
+      { label: "maxCalls=0", maxCalls: 0 },
+      { label: "maxCalls=-2", maxCalls: -2 },
+      { label: "maxCalls=1.5", maxCalls: 1.5 },
+      { label: "maxCalls=NaN", maxCalls: Number.NaN },
+      { label: "maxBudgetUsd=0", maxBudgetUsd: 0 },
+      { label: "maxBudgetUsd=-1", maxBudgetUsd: -1 },
+      { label: "maxBudgetUsd=0.0001", maxBudgetUsd: 0.0001 },
+      { label: "maxBudgetUsd=NaN", maxBudgetUsd: Number.NaN },
+    ];
+
+    for (const c of invalidCases) {
+      const pre = previewPilotPreflight({
+        pack: "pilot_s1_7",
+        maxCalls: c.maxCalls,
+        maxBudgetUsd: c.maxBudgetUsd,
+        localDir: tmp,
+        configOverride: validCfg,
+      });
+      assert.equal(pre.blockedByInvalidBudget, true, `${c.label}: preflight must block`);
+      assert.ok(pre.invalidBudgetErrors.length > 0, `${c.label}: must return explicit error`);
+      assert.equal(pre.expectedExecutableLiveCalls, 0, `${c.label}: must predict 0 executable calls`);
+
+      let dispatched = 0;
+      const run = await runV534ProsePilot({
+        pack: "pilot_s1_7",
+        maxCalls: c.maxCalls,
+        maxBudgetUsd: c.maxBudgetUsd,
+        localDir: tmp,
+        configOverride: validCfg,
+        fetchImpl: (async () => {
+          dispatched += 1;
+          return makeMockOpenAiResponse("must never execute");
+        }) as typeof fetch,
+      });
+      assert.equal(dispatched, 0, `${c.label}: MUST dispatch 0 HTTP calls (never fall back to global ceiling)`);
+      assert.equal(run.status, "failed_preflight", `${c.label}: status must be failed_preflight`);
+      assert.ok((run.stopReason || "").includes("无效"), `${c.label}: stopReason must explain invalid input`);
+    }
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("WP-B-7 (URL Path Secret Redaction & Opaque Cache Isolation): path-embedded mock API keys never leak yet distinct secret paths miss cache", async () => {
+  const tmp = makeTempDir();
+  try {
+    const mockCnSecret = "模拟API密钥";
+    const mockCnSecretEncoded = encodeURIComponent(mockCnSecret);
+    const mockSkSecret = "sk-mock-path-secret-xyz987";
+
+    const cnPathCfg = makeTestConfig({
+      baseUrl: `https://mock-prose.example.com/route/${mockCnSecret}/v1`,
+      apiKey: mockCnSecret,
+      model: "mock-prose-v1",
+    });
+
+    let callsCn = 0;
+    const runCn = await runV534ProsePilot({
+      pack: "pilot_s1_7",
+      cachePolicy: "reuse_cached_ok",
+      maxCalls: 1,
+      localDir: tmp,
+      configOverride: cnPathCfg,
+      fetchImpl: (async () => {
+        callsCn += 1;
+        return makeMockOpenAiResponse(`脱敏测试正文 #${callsCn}。`);
+      }) as typeof fetch,
+    });
+    assert.equal(callsCn, 1);
+
+    // Zero raw OR percent-encoded secret across fingerprints, preflight, run record, exports, and disk cache!
+    const allTextsToAudit: Array<[string, string]> = [
+      ["roleFingerprint.endpointHost", runCn.roleFingerprint.endpointHost],
+      ["rolePreflight.endpointRedacted", runCn.rolePreflight.endpointRedacted],
+      ["runRecordJson", JSON.stringify(runCn)],
+      ...(["report_md", "blind_packet_md", "reveal_key_json", "raw_json"] as const).map(
+        (fmt) => [fmt, exportPilotRunArtifact(runCn, fmt).content] as [string, string]
+      ),
+    ];
+    const cacheDir = join(tmp, ".eval-local", "v534-prose-pilot", "cache");
+    const runsDir = join(tmp, ".eval-local", "v534-prose-pilot", "runs");
+    const cacheFiles = readdirSync(cacheDir);
+    const runFiles = readdirSync(runsDir);
+    assert.ok(cacheFiles.length >= 1, "Expected at least 1 saved cache file on disk");
+    assert.ok(runFiles.length >= 1, "Expected at least 1 saved run file on disk");
+    for (const file of cacheFiles) {
+      allTextsToAudit.push([`cacheFile:${file}`, readFileSync(join(cacheDir, file), "utf-8")]);
+    }
+    for (const file of runFiles) {
+      allTextsToAudit.push([`runFile:${file}`, readFileSync(join(runsDir, file), "utf-8")]);
+    }
+
+    for (const [label, text] of allTextsToAudit) {
+      assert.ok(!text.includes(mockCnSecret), `Raw path secret leaked into ${label}`);
+      assert.ok(
+        !text.toLowerCase().includes(mockCnSecretEncoded.toLowerCase()),
+        `Percent-encoded path secret leaked into ${label}`
+      );
+    }
+    assert.ok(runCn.roleFingerprint.endpointHost.includes("[REDACTED_KEY]"));
+
+    // Also verify sk-... path secret redaction even when apiKey is a different token
+    const skPathCfg = makeTestConfig({
+      baseUrl: `https://mock-prose.example.com/route/${mockSkSecret}/v1`,
+      apiKey: "sk-different-header-key-999999",
+      model: "mock-prose-v1",
+    });
+    const skPreflight = previewPilotPreflight({
+      pack: "pilot_s1_7",
+      localDir: tmp,
+      configOverride: skPathCfg,
+    });
+    assert.ok(!skPreflight.roleFingerprint.endpointHost.includes(mockSkSecret));
+    assert.ok(!skPreflight.preflight.endpointRedacted.includes(mockSkSecret));
+
+    // Distinct path secrets MUST produce different opaque cache keys and MISS cache!
+    const cell = buildPilotCells("pilot_s1_7")[0];
+    const cfgRoute1 = makeTestConfig({
+      baseUrl: "https://mock-prose.example.com/route/mock-secret-aaa111/v1",
+      apiKey: "mock-secret-aaa111",
+    });
+    const cfgRoute2 = makeTestConfig({
+      baseUrl: "https://mock-prose.example.com/route/mock-secret-bbb222/v1",
+      apiKey: "mock-secret-bbb222",
+    });
+    assert.notEqual(
+      computePilotCellCacheKey(cell, cfgRoute1.prose),
+      computePilotCellCacheKey(cell, cfgRoute2.prose),
+      "Distinct path-token routes MUST produce different opaque cache keys"
+    );
+
+    let callsRoute2 = 0;
+    const runRoute2 = await runV534ProsePilot({
+      pack: "pilot_s1_7",
+      cachePolicy: "reuse_cached_ok",
+      maxCalls: 1,
+      localDir: tmp,
+      configOverride: cfgRoute2,
+      fetchImpl: (async () => {
+        callsRoute2 += 1;
+        return makeMockOpenAiResponse("不同路径独立缓存正文。");
+      }) as typeof fetch,
+    });
+    assert.equal(runRoute2.metrics.cacheHits, 0, "Different path secret must NOT collide with previous cached route");
+    assert.equal(callsRoute2, 1);
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("WP-B-8 (S1/S2 Dataset Final Polish Checks): S1 timeline & F24 factuality, purified D/F, open E_q/E_s, and S2 secret deduplication", () => {
+  const scenarios = getPilotScenarios();
+  const s1 = scenarios.find((s) => s.shortCode === "S1")!;
+  const s2 = scenarios.find((s) => s.shortCode === "S2")!;
+  assert.ok(s1 && s2);
+
+  // S1 Section III: F24 (去年秋末) before F30 (去年冬初), and NO "互留...钥匙"
+  const s1Milestones = s1.sharedContext.longTermHistoryMilestones.join("\n");
+  assert.ok(s1Milestones.includes("F24（去年秋末暴雨夜）"), "S1 F24 must be 去年秋末暴雨夜");
+  assert.ok(s1Milestones.includes("F30（去年冬初一次日常小事）"), "S1 F30 must be 去年冬初");
+  const s1AllText = [
+    s1Milestones,
+    s1.characterUnderstandingBlock,
+    ...s1.characterUnderstandingProvenance.map((p) => `${p.claimSummary} ${p.supportingEvidence}`),
+  ].join("\n");
+  assert.ok(!/互留.*钥匙/.test(s1AllText), "S1 must state 许微 left her key with 林恪, NOT 互留钥匙");
+  assert.ok(s1.characterUnderstandingBlock.includes("将铺子后门备用钥匙寄放在林恪茶行"));
+
+  // Section IV: Purified D/F — no researcher disclaimers or reaction menus in front-stage characterUnderstandingBlock
+  for (const sc of [s1, s2]) {
+    const cu = sc.characterUnderstandingBlock;
+    assert.ok(!cu.includes("不必固化成"), `${sc.shortCode} D/F must not contain researcher meta-disclaimer`);
+    assert.ok(!cu.includes("是继续紧咬公测窗口"), `${sc.shortCode} D/F must not contain reaction menu`);
+    assert.ok(!cu.includes("是直陈美术管线压力"), `${sc.shortCode} D/F must not contain reaction menu`);
+    assert.ok(!cu.includes("有既往依据"), `${sc.shortCode} D/F must not contain backstage evidence labels`);
+    assert.ok(!cu.includes("非必然反应"), `${sc.shortCode} D/F must not contain backstage meta labels`);
+  }
+
+  // Section V: Open E_q / E_s — remove half-step cap & flatness nudge; keep E_q and E_s closely balanced
+  for (const sc of [s1, s2]) {
+    for (const blk of [sc.interrogativeThinkingBlock, sc.declarativeThinkingBlock]) {
+      assert.ok(!blk.includes("推进半步"), `${sc.shortCode} E_q/E_s must not cap turns to half a step`);
+      assert.ok(!blk.includes("什么多余的心事或反转也不必生发"), `${sc.shortCode} E_q/E_s must not nudge toward flatness`);
+      assert.ok(!blk.includes("自然往前流淌就已足够"), `${sc.shortCode} E_q/E_s must not nudge toward flatness`);
+    }
+    const lenRatio = sc.interrogativeThinkingBlock.length / sc.declarativeThinkingBlock.length;
+    assert.ok(
+      lenRatio >= 0.85 && lenRatio <= 1.15,
+      `${sc.shortCode} E_q and E_s lengths must stay closely matched (ratio=${lenRatio.toFixed(3)})`
+    );
+  }
+
+  // Section VI: S2 secret repetition bounded (avoid repeating 北岸创投 4-5+ times across prompt)
+  const s2ArmF = buildPilotCells("pilot_s2_7").find((c) => c.arm === "F")!;
+  const beianMatches = s2ArmF.userPrompt.match(/北岸创投/g) || [];
+  assert.ok(
+    beianMatches.length >= 1 && beianMatches.length <= 2,
+    `S2 Arm F prompt should keep 北岸创投 mentions concise (1-2 occurrences), got ${beianMatches.length}`
+  );
+  assert.ok(
+    s2.sharedContext.longTermHistoryMilestones.some((m) => m.includes("北岸创投") && m.includes("完全不知情")),
+    "S2 must still accurately preserve F23 original history and epistemic boundaries"
+  );
 });

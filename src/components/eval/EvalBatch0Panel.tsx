@@ -909,8 +909,9 @@ export function EvalBatch0Panel({
                 maxBudgetUsd（默认继承 ${catalog.inheritedBudget?.maxBudgetUsd ?? 5}）
                 <input
                   type="number"
-                  min={0.01}
-                  step={0.5}
+                  min={0.001}
+                  max={200}
+                  step={0.01}
                   value={maxBudgetUsdOverride}
                   onChange={(e) => setMaxBudgetUsdOverride(e.target.value)}
                   placeholder={String(catalog.inheritedBudget?.maxBudgetUsd ?? 5)}

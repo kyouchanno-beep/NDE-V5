@@ -42,53 +42,42 @@
 
 ---
 
-## 3. 已完成并经早期/前置独立复核的成果（历史稳固基线）
+## 3. 已通过独立复核的稳固成果
 
-- **V5.3.3 披萨模型第一阶段**：进行中切口保护、Candidate 焦点归属修复、跨盒候场简目、D0 动态承接、前置依赖保护、长输入尾部 OOC 保留、FN-01～FN-15 专项评测（此前独立复核通过，并已封存至 `NDE-V5.3.3.json`）。
-- **Eval 工作台主干与单次模拟**：统一模型配置中心、strict-transport 单次派发守卫（拦截重定向/禁止自动重试）、Batch 0 与 Phase 2 评测工具、官方 Brain 单次模拟与零调用玩家输入分支预览（此前独立复核通过）。
-- **R03 / R04 真实模型实测与反事实研究**：定位了退路卡冷静期误抓上台、空选诊断丢失、`decelerate(tabletop_profile)` 误静音有效在场 A02 等真实工程缺陷（作为本轮 WP-A 施工输入）。
+- **V5.3.3 披萨模型第一阶段**：进行中切口保护、Candidate 焦点归属修复、跨盒候场简目、D0 动态承接、前置依赖保护、长输入尾部 OOC 保留、FN-01～FN-15 专项评测（封存于 `NDE-V5.3.3.json`）。
+- **Eval 工作台主干与单次模拟**：统一模型配置中心、strict-transport 单次派发守卫（拦截重定向/禁止自动重试）、Batch 0 与 Phase 2 评测工具、官方 Brain 单次模拟与零调用玩家输入分支预览。
+- **V5.3.4 第一批专项修订（独立审查基线 `b01dd76` 已通过复核）**：
+  - 289/289 项自动化测试、类型检查、工坊构建与生产引擎隔离构建通过；`NDE-V5.3.3.json` 保持原样。
+  - **WP-A 生产引擎确定性修复主体通过**：退路卡职责与唤醒解耦、多卡混合选退路卡单张降权（`safe_exit_mixed_pick_demoted`）、结构化 `nextD0ReasonCode` 替代脆弱中文字符串判定、无损空选诊断、`decelerate(tabletop_profile)` C 轨恢复在场 A02 边界（本轮收口已冻结 `nde-v5/*`，未再改动）。
+  - **WP-B 核心基础能力通过**：使用 `5ff450d` 旧版生产源码独立回放确认 S1/S2 的 Arm B/C 与实验材料逐字一致；14 份完整 Prompt 与模拟 HTTP 实发一致；8 个备选玩家输入新旧基线复算通过；`maxCallsPerRun=1` 防抬高、同域名不同路径缓存隔离、S1(7)+S2(7)→全量(14) 零新增合并均独立复现通过。
 
 ---
 
-## 4. 本轮新增完成项（开发者离线自测完成，**待独立审查**）
+## 4. 本轮最终小范围收口（开发者离线自测完成，**待独立审查**）
 
-> **注意**：以下全部条目均在本轮完成修改并通过开发者本地离线单测、打包与浏览器自查，**尚未经过独立代码审查，也尚未执行任何真实模型 API 调用**。
+> **注意**：以下条目针对基线 `b01dd76` 独立审查指出的收口点实施了小范围修复，均已通过开发者本地 292 项离线单测、类型检查、构建与浏览器自查，**尚未经过独立审查，也未发起任何真实模型 API 调用**。本次收口**未触碰** WP-A 生产引擎（`nde-v5/*`）、`eval/v534-pilot-baselines.ts`、Arm B/C 文本与 SHA-256 哈希或 `NDE-V5.3.3.json`。
 
-### 4.1 WP-A 确定性工程修复（含小范围收口）
-1. **退路卡（`isSafeExit`）职责、混合选卡降权与唤醒四层解耦**（`nde-v5/state.ts`, `nde-v5/firewall.ts`）：
-   - 换盒首轮与冷静期自动兜底严格排除退路卡；冷静期仅余退路卡时干净转入 `replan_keep_blank`，不污染 `staleOnstageDirection`；
-   - 冷却后补货按普通切口数量判断，不再被退路卡永久卡死；
-   - 自动仅选退路卡自动压级上限锁为 `subtle`；
-   - **WP-A-5**：`d0MaxPlotSparks >= 2` 且自动模式混合选中“普通切口 + 退路卡”时，仅将退路卡单张降权为 `[可选退路（轻托备选）]`（`safe_exit_mixed_pick_demoted`），普通切口保持原有推进力度，手动选卡与手动压级覆盖权完整保留。
-2. **结构化 `nextD0ReasonCode` 替代脆弱中文字符串判定（WP-A-6）**（`nde-v5/types.ts`, `nde-v5/snapshot-export.ts`, `nde-v5/state.ts`, `nde-v5/firewall.ts`, `nde-v5/orchestrator.ts`）：
-   - 引入 `D0ReasonCode` 枚举并写入所有 producer；`firewall.ts` / `state.ts` / `orchestrator.ts` 全部改用结构化谓词，仅在读取无该字段的旧档时回退旧中文文案兼容。
-3. **无损空选原因诊断 & 6 类零卡路径全链路一致**（`nde-v5/state.ts`, `nde-v5/firewall.ts`）。
-4. **`decelerate` C 轨恢复有效在场 A02 `⚔️` 边界**（`nde-v5/firewall.ts`）：`tabletop_profile`（C 轨）与 `decelerate_preempted` 恢复有效在场 A02；`air_aftermath`（A 轨）与 `inward_trace`（B 轨）继续静默并记录 `decelerate_a02_muted`。
-
-### 4.2 WP-B 先导实验专项修订（真实基线、P0 预算/缓存与公平性）
-1. **真实冻结 V5.3.3 Arm B 与当前 WP-A Arm C 双引擎离线复现**（`eval/v534-pilot-baselines.ts`, `eval/v534-prose-pilot-datasets.ts`）：
-   - 彻底废除手写 Arm B，改为读取未改动 `NDE-V5.3.3.json` 在隔离 VM 实跑产出 Arm B，并在完全相同夹具上实跑当前 WP-A 产出 Arm C；两者均配独立硬编码 SHA-256 常量校验，且 `armCMatchesActualWpA === true`。
-2. **实验样本公平性与严格防偷看修订**（`eval/v534-prose-pilot-datasets.ts`）：
-   - 清除 S1/S2 共享上下文中的人为导演禁令；补充 S1 共享历史 F30 事实；
-   - 重写 S1/S2 人物理解（明确分级：已确认事实/模式、合理非必然倾向、明确仍未明之处），剔除偷看 F46/F32 或无依据脑补；
-   - 重写对称的 `E_q`（提问式）与 `E_s`（陈述式），显式允许维持现状、不起新波澜、或出现出人意料却合乎情理的反应；
-   - 为 S1/S2 各增加 4 组离线替代玩家输入（延续、转向、离开、意外创意）并完成防偷看评估。
-3. **P0 预算保护与 `cache.v2` 隔离修复**（`eval/v534-prose-pilot-runner.ts`, `eval/config-store.ts`, `server.ts`, `src/utils/evalWorkbenchClient.ts`, `src/components/eval/EvalProsePilotSection.tsx`）：
-   - 统一 `resolvePilotEffectiveBudget`，严格尊重全局 `maxCallsPerRun` 与 `maxBudgetUsd` 硬上限（支持低至 `$0.001`，绝不抬升至 14 次或 `$1` 或 `$0.1`）；
-   - 预检与运行期共享预算计算、保守输入成本拦截与未知单价显式告警；缓存命中 0 配额/0 费用，失败 HTTP 500 准确计入已派发次数且绝不自动重试；
-   - 缓存键 `cache.v2` 纳入脱敏后的完整端点路径（区分同 Host 不同路径）、模型、采样、Armor 与自定义头哈希；独立 Prose 模式修改 Sync/Brain 不误失效 Prose 缓存；任何 API Key / Query 密钥均不落盘、不进报告。
-4. **匿名盲评包与离线复核文档完善**：
-   - `renderPilotBlindPacketMarkdown` 已包含完整共享评审上下文与中性 5 维评分表，严格零泄露臂名、`@D0` 与后台出处；
-   - 生成 `DOC/NDE_V5.3.4_先导实验离线复核材料.md`；
-   - 修正 `DOC/NDE_V5.3.4_第一批施工与先导实验准备报告.md` 中的文件名与轨道名笔误。
+1. **美元预估保护统一门控与无效输入严格拦截**（`eval/v534-prose-pilot-runner.ts`, `eval/config-store.ts`, `server.ts`, `src/utils/evalWorkbenchClient.ts`, `src/components/eval/EvalProsePilotSection.tsx`, `EvalModelConfigPanel.tsx`, `EvalHomePanel.tsx`, `EvalBatch0Panel.tsx`）：
+   - 预检与运行期共用 `evaluatePilotCellBudgetGate`，派发前按**完整请求预估费用**（输入 + 预计输出 Token）判定；复现用例 `maxBudgetUsd = 0.005`（`input=1 / output=10`）现于预检与运行期一致拦截为 `0` 次真实 HTTP 调用。
+   - 明确区分四层概念：**调用次数硬上限**、**费用预估保护（诚实标注单次实际响应仍可能存在偏差）**、**理论费用上界（仅 `pricingKnown && maxTokens > 0` 可计算，`maxTokens = 0` 显式标明无保证）**与**实际费用统计**。
+   - 显式非法输入（`maxCalls = 0` / 负数 / 小数 / `NaN`；`maxBudgetUsd = 0` / 负数 / `< 0.001`）在配置保存、API 与前端统一直接报错拦截（0 请求），不再静默回退到全局上限；留空仍继承全局；统一各面板美元输入下限为 `0.001`。
+   - `EvalProsePilotSection` 移除 `onMouseEnter` 悬停预检，改为显式执行包选择器（`全量 14 次` / `仅 S1 · 7 次` / `仅 S2 · 7 次`）+ 单一启动按钮，并在预检异步刷新中或参数失效时禁用启动。
+2. **URL 路径密钥脱敏与不透明哈希缓存隔离**（`eval/config-store.ts`, `eval/strict-transport.ts`, `eval/v534-prose-pilot-runner.ts`）：
+   - 升级 `cache.v3`：缓存键改用未脱敏规范路径的单向 SHA-256 摘要 `cacheEndpointDigest`，既确保不同路径密钥渠道绝不撞缓存，又避免任何明文密钥进入缓存键或落盘文件。
+   - `redactSecrets`、`redactEndpointUrl` 与 `buildModelFingerprint` 同时对原始与 URL 百分号编码形式（覆盖如中文模拟密钥）逐段脱敏，全链路零泄露。
+3. **S1/S2 先导实验材料收口与复核文档重生成**（`eval/v534-prose-pilot-datasets.ts`, `DOC/NDE_V5.3.4_先导实验离线复核材料.md`）：
+   - S1 修正 F24 仅为许微将铺子后门备用钥匙寄放在林恪茶行（不再写“互留钥匙”），并将 F24（去年秋末暴雨夜）与 F30（去年冬初）理顺为自然时间线；F30 先例仅如实陈述不过度泛化。
+   - 提纯 S1/S2 Arm D/F 人物与关系参考，清除研究者免责声明与枚举式反应菜单（溯源与反偷看说明保留在后台）。
+   - 重修 S1/S2 `E_q` 与 `E_s`：移除 S2“推进半步”限制与 S1 压平倾向，围绕“同一局面落在各人身上意味着什么 / 过往与当下如何影响理解 / 站进实际知情与立场内部合乎本人的回应”重构，两者严格保持长度与开放度匹配。
+   - 收敛 S2「北岸创投」冗余复述（全 Prompt 仅保留 2 处，同时完整保持原历史与不对称知情边界）。
+   - 重新离线导出 `DOC/NDE_V5.3.4_先导实验离线复核材料.md`（最新数据集指纹：`70adb7329e02`），新增 `WP-B-6`～`WP-B-8` 离线回归测试（全仓 292/292 通过）。
 
 ---
 
 ## 5. 待审事项与待完成任务（明确队列）
 
-1. **【下一步 · 必做】独立审查本轮修订代码与离线材料**：
-   - 审阅 `nde-v5/*`（WP-A-5 / WP-A-6 补齐）、`eval/v534-pilot-baselines.ts`、`eval/v534-prose-pilot-datasets.ts`、`eval/v534-prose-pilot-runner.ts`、`server.ts` 与 `DOC/NDE_V5.3.4_先导实验离线复核材料.md`。
-   - 重点复核 14 份完整 Prompt、S1/S2 4 组替代输入防偷看判断、匿名盲评包结构与 8 项 P0 预算/缓存单测。
+1. **【下一步 · 必做】独立审查本轮最终小范围收口改动**：
+   - 重点复核：`$0.005` 美元预估门控与 4 层说明、无效输入 `0`/负数拦截、路径密钥脱敏与不透明缓存隔离、非悬停显式执行包选择 UI、以及重生成的 `DOC/NDE_V5.3.4_先导实验离线复核材料.md`（S1 事实/时序、D/F 提纯、`E_q`/`E_s` 开放度、S2 秘密控频）。
 2. **【独立审查通过后 · 由作者执行】14 次真实正文先导实验（Prose only）**：
    - 使用工作台 `V5.3.4 正文先导 (14次)` 面板，按 S1（7 次）→ S2（7 次）→ 全量缓存合并（0 额外请求）流程运行真实正文模型；
    - 导出 4 件套，先基于匿名盲评包完成盲读打分，再对照独立揭盲映射归因。
@@ -160,12 +149,12 @@ npm run build
 - **V5.3.4 先导实验与 Eval 后端（`eval/` & `server.ts`）**：
   - `eval/v534-pilot-baselines.ts` — 读取未改动 `NDE-V5.3.3.json` 与当前 WP-A 同输入双引擎复现。
   - `eval/v534-prose-pilot-datasets.ts` — S1/S2 场景、真实冻结哈希、人物理解溯源、`E_q`/`E_s` 与 4 组替代输入。
-  - `eval/v534-prose-pilot-runner.ts` — 统一预算守卫、`cache.v2` 隔离、严格单次派发与 4 件套导出。
-  - `eval/v534-prose-pilot.test.ts` — WP-B-1 ~ WP-B-5 离线全覆盖测试。
-  - `server.ts` — Express 后端 API（`/api/eval/pilot/*` 路由）。
+  - `eval/v534-prose-pilot-runner.ts` — 统一完整请求预算门控、无效输入阻断、`cache.v3` 不透明路径哈希隔离、严格单次派发与 4 件套导出。
+  - `eval/v534-prose-pilot.test.ts` — WP-B-1 ~ WP-B-8 离线全覆盖测试。
+  - `server.ts` — Express 后端 API（`/api/eval/pilot/*` 严格参数校验与执行路由）。
 - **前端工作台（`src/`）**：
   - `src/utils/evalWorkbenchClient.ts` — API 客户端与 TypeScript 类型。
-  - `src/components/eval/EvalProsePilotSection.tsx` — V5.3.4 14 次先导实验面板（预检硬上限、告警、单轮收紧上限、真实哈希与 4 组防偷看核查）。
+  - `src/components/eval/EvalProsePilotSection.tsx` — V5.3.4 14 次先导实验面板（非悬停显式执行包选择器、预检刷新锁、严格输入校验、四层保护说明与真实哈希核查）。
 
 ---
 
