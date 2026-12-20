@@ -1,0 +1,74 @@
+{
+  "schema": "nde.v534.prose_pilot.reveal_key.v1",
+  "runId": "P534_20261220011913_c44d",
+  "blindSeed": "f729373e",
+  "createdAt": "2026-12-20T01:23:16.755Z",
+  "effectiveModel": "gemini-4-neon",
+  "groups": [
+    {
+      "groupIndex": 1,
+      "groupId": "GRP_S1",
+      "scenarioId": "PILOT_S1_DAILY",
+      "shortCode": "S1",
+      "neutralSceneTitle": "老街旧书修复铺雨夜收摊后",
+      "slots": [
+        {
+          "blindLabel": "样本 1",
+          "arm": "F",
+          "armLabel": "Arm F · C + 人物理解 + 开放提问式视角参照",
+          "cellId": "S1__F",
+          "actualModel": "gemini-4-neon",
+          "proseChars": 506
+        },
+        {
+          "blindLabel": "样本 2",
+          "arm": "E_q",
+          "armLabel": "Arm E_q · C + 开放提问式视角参照（允许现状与非套路·无偷看）",
+          "cellId": "S1__E_q",
+          "actualModel": "gemini-4-neon",
+          "proseChars": 560
+        },
+        {
+          "blindLabel": "样本 3",
+          "arm": "D",
+          "armLabel": "Arm D · C + 可溯源归纳式人物理解（含明确未知边界·无偷看）",
+          "cellId": "S1__D",
+          "actualModel": "gemini-4-neon",
+          "proseChars": 479
+        },
+        {
+          "blindLabel": "样本 4",
+          "arm": "C",
+          "armLabel": "Arm C · 当前 WP-A 生产引擎 @D0（同输入实跑）",
+          "cellId": "S1__C",
+          "actualModel": "gemini-4-neon",
+          "proseChars": 548
+        },
+        {
+          "blindLabel": "样本 5",
+          "arm": "A",
+          "armLabel": "Arm A · 无 NDE 基线（仅共享设定+历史+正文主预设）",
+          "cellId": "S1__A",
+          "actualModel": "gemini-4-neon",
+          "proseChars": 509
+        },
+        {
+          "blindLabel": "样本 6",
+          "arm": "E_s",
+          "armLabel": "Arm E_s · C + 语义与开放度等价陈述式视角参照（无偷看）",
+          "cellId": "S1__E_s",
+          "actualModel": "gemini-4-neon",
+          "proseChars": 575
+        },
+        {
+          "blindLabel": "样本 7",
+          "arm": "B",
+          "armLabel": "Arm B · 真实冻结 V5.3.3 生产引擎 @D0（NDE-V5.3.3.json 实跑）",
+          "cellId": "S1__B",
+          "actualModel": "gemini-4-neon",
+          "proseChars": 539
+        }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,74 @@
+{
+  "schema": "nde.v534.prose_pilot.reveal_key.v1",
+  "runId": "P534_20261220012352_1cf7",
+  "blindSeed": "f2a431dd",
+  "createdAt": "2026-12-20T01:29:46.147Z",
+  "effectiveModel": "gemini-4-neon",
+  "groups": [
+    {
+      "groupIndex": 1,
+      "groupId": "GRP_S2",
+      "scenarioId": "PILOT_S2_PIVOT",
+      "shortCode": "S2",
+      "neutralSceneTitle": "独立游戏工作室傍晚融资补充条款闭门复核",
+      "slots": [
+        {
+          "blindLabel": "样本 1",
+          "arm": "A",
+          "armLabel": "Arm A · 无 NDE 基线（仅共享设定+历史+正文主预设）",
+          "cellId": "S2__A",
+          "actualModel": "gemini-4-neon",
+          "proseChars": 2044
+        },
+        {
+          "blindLabel": "样本 2",
+          "arm": "E_s",
+          "armLabel": "Arm E_s · C + 语义与开放度等价陈述式视角参照（无偷看）",
+          "cellId": "S2__E_s",
+          "actualModel": "gemini-4-neon",
+          "proseChars": 2105
+        },
+        {
+          "blindLabel": "样本 3",
+          "arm": "D",
+          "armLabel": "Arm D · C + 可溯源归纳式人物理解（含明确未知边界·无偷看）",
+          "cellId": "S2__D",
+          "actualModel": "gemini-4-neon",
+          "proseChars": 1813
+        },
+        {
+          "blindLabel": "样本 4",
+          "arm": "F",
+          "armLabel": "Arm F · C + 人物理解 + 开放提问式视角参照",
+          "cellId": "S2__F",
+          "actualModel": "gemini-4-neon",
+          "proseChars": 1951
+        },
+        {
+          "blindLabel": "样本 5",
+          "arm": "B",
+          "armLabel": "Arm B · 真实冻结 V5.3.3 生产引擎 @D0（NDE-V5.3.3.json 实跑）",
+          "cellId": "S2__B",
+          "actualModel": "gemini-4-neon",
+          "proseChars": 1873
+        },
+        {
+          "blindLabel": "样本 6",
+          "arm": "C",
+          "armLabel": "Arm C · 当前 WP-A 生产引擎 @D0（同输入实跑）",
+          "cellId": "S2__C",
+          "actualModel": "gemini-4-neon",
+          "proseChars": 1928
+        },
+        {
+          "blindLabel": "样本 7",
+          "arm": "E_q",
+          "armLabel": "Arm E_q · C + 开放提问式视角参照（允许现状与非套路·无偷看）",
+          "cellId": "S2__E_q",
+          "actualModel": "gemini-4-neon",
+          "proseChars": 2043
+        }
+      ]
+    }
+  ]
+}
