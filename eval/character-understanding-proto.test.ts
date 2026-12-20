@@ -132,7 +132,8 @@ test("CU-PROTO-3: R04-EXP2-P1A uses exact F100 baseline (zero F102 contamination
     assert.equal(rec.executionMode, "offline_r04_archive");
     assert.equal(rec.originAuthenticity, "exact_r04_f100_input_current_sys");
     assert.equal(rec.r04BaselineVerification?.archivePromptHash, "145a185f09b89c64");
-    assert.equal(rec.r04BaselineVerification?.userPromptExactMatch, true);
+    assert.equal(rec.r04BaselineVerification?.inputPayloadExactMatch, true);
+    assert.equal(rec.r04BaselineVerification?.userPromptExactMatch, false);
     assert.equal(rec.r04BaselineVerification?.systemPromptExactMatch, false);
     assert.equal(rec.futureContaminationAudit.passed, true);
     assert.ok(

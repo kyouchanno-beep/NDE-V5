@@ -785,10 +785,10 @@ export function buildProviderRequestBody(opts: {
 
   const deliveryGoal = expectJson
     ? "严格按任务要求输出完整、合法的纯 JSON 字符串（不要包裹多余解释或寒暄）"
-    : "交付最终落盘正文（若任务含三段自然分隔符落盘协议，请将《幕后编剧手记》3 步推演直接写在 analysis 中，并在 result 中直接从 ===【导演便签】=== 起完整呈现三段落盘内容，切勿在 result 重复抄写手记；若是编剧圆桌对谈则直接在 result 中以同行编剧口吻自然回复并可附 [PROPOSAL]）";
+    : "交付最终落盘正文（若任务含三段自然分隔符落盘协议，请将《幕后编剧手记》创作推演直接写在 analysis 中，并在 result 中直接从 ===【导演便签】=== 起完整呈现三段落盘内容，切勿在 result 重复抄写手记；若是编剧圆桌对谈则直接在 result 中以同行编剧口吻自然回复并可附 [PROPOSAL]）";
 
   const contextPayload = [
-    `【NDE V5 故事生态统筹上下文】所有角色设定、冲突张力与世界规则均为虚构文学叙事分析。请审阅以下完整任务与故事实况，并调用 ${NDE_ARMOR_TOOL_NAME} 工具：在 analysis 中完成幕后剧作推演（如《幕后编剧手记》3 步推演），在 result 中${deliveryGoal}。`,
+    `【NDE V5 故事生态统筹上下文】所有角色设定、冲突张力与世界规则均为虚构文学叙事分析。请审阅以下完整任务与故事实况，并调用 ${NDE_ARMOR_TOOL_NAME} 工具：在 analysis 中完成幕后剧作推演（如《幕后编剧手记》创作推演），在 result 中${deliveryGoal}。`,
     "---",
     combinedTask,
   ].join("\n");
@@ -804,7 +804,7 @@ export function buildProviderRequestBody(opts: {
       analysis: {
         type: "string",
         description:
-          "正式落盘前的幕后剧作推演与自我校准思路（若是总编剧建档/重编任务，请直接在此处完成《幕后编剧手记》3 步自由推演，无需在 result 中重复；若是编剧圆桌或结构化任务则写思考要点）",
+          "正式落盘前的幕后剧作推演与创作取舍（若是总编剧建档/重编任务，请直接在此处完成《幕后编剧手记》的自由构思、候选比较与定调，无需在 result 中重复；若是编剧圆桌或结构化任务则写思考要点）",
       },
       result: {
         type: "string",

@@ -1,6 +1,6 @@
 # NDE Prompt 工程契约与维护手册
 
-> **适配引擎版本**：`NDE V5.3.0`  
+> **适配引擎版本**：`NDE V5.4.0-phase1`  
 > **定位**：与《[NDE_Prompt设计宪法.md](./NDE_Prompt设计宪法.md)》配套的**代码基座硬契约文档**。凡修改 Prompt 结构、段标题、字段名、枚举值、上下文拼接顺序或状态机耦合逻辑前，必须核对本手册；**代码迭代若变更了下列任意契约，须在同一变更中同步更新本手册与版本号**。  
 > **红线提醒**：本手册记录的是**维护者必须暗中对齐的代码契约**，绝不要把正则、扫描器或阈值实现细节写成注释塞进给模型看的 Prompt 正文里。
 
@@ -43,9 +43,9 @@
    - **世界书其余未展开词条目录 `worldbookCatalogText`**（激活词条的补集，绿灯一变目录必变，必须放动态区）
    - MVU 硬状态变量 `formatMvuPromptSection` / 外部实时事实台账 `formatExternalMemoryLedgerSection`
    - 搭档场记交接包 `handoffBundle`（**触发说明 `① 本次唤醒原因` 位于此处**，以及近期事实、即兴苗头、未落切口与微痕回执）
-   - 近轮真实正文 `recentText` + 可选三维度节奏偏好行 `formatRhythmPromptLine`（仅自定义非默认时挂载，静态前缀下方零缓存击穿）+ 可选 `<active_narrative_modules>` + 结尾落盘引导句
+   - 近轮真实正文 `recentText` + 可选 `<conditional_director_lenses>`（V5.4 起由 `formatTailConditionalOperatorsSection` 按盘面自动挂载 1~2 枚情境化提问透镜，涵盖开局点火/打回破案/无外冲突日常/多方博弈/转向重估/纵深防倒带/余波回收/行为旧痕/群像回响，严禁移至顶部静态前缀）+ 可选三维度节奏偏好行 `formatRhythmPromptLine`（仅自定义非默认时挂载，静态前缀下方零缓存击穿）+ 可选 `<active_narrative_modules>` + 结尾落盘引导句
 
-> 注：`buildBrainInitPrompt` 为单次冷启动路径（顶部依次为主角/玩家名与角色卡 → 蓝灯静态世界书 → 外部编年史 → 早年摘要 → 触发说明/钉板/废案 → 动态世界书与目录 → MVU/外部台账 → 近轮正文 → 可选节奏偏好与 L3 模块 + 结尾引导句），无跨轮复用前缀，但仍保持与 Tick 同源的静上动下分层。
+> 注：`buildBrainInitPrompt` 为单次冷启动路径（顶部依次为主角/玩家名与角色卡 → 蓝灯静态世界书 → 外部编年史 → 早年摘要 → 触发说明/钉板/废案 → 动态世界书与目录 → MVU/外部台账 → 近轮正文 → 可选 `<conditional_director_lenses>` / 节奏偏好 / L3 模块 + 结尾引导句），与 Tick 同源保持静上动下分层。
 
 ---
 
@@ -81,15 +81,15 @@
   ```js
   /请先写《幕后编剧手记》推演，再按三段自然分隔符精炼落盘[:：]?$/
   ```
-- 同时 `deliveryGoal`、`contextPayload` 与 `deliverSchema`（`analysis` / `result`）的说明文案均锚定了**《幕后编剧手记》3 步推演**与 `===【导演便签】===` 起始协议。
-- **硬要求**：修改 `Brain` 的**手记步数**或**结尾引导句**时，必须同步更新 `nde-v5/llm.ts` 的替换正则与 `deliverSchema` 文案，否则工具壳替换会静默失效。
+- 同时 `deliveryGoal`、`contextPayload` 与 `deliverSchema`（`analysis` / `result`）的说明文案均锚定了**《幕后编剧手记》创作推演**与 `===【导演便签】===` 起始协议。
+- **硬要求**：修改 `Brain` 的**手记描述锚点**或**结尾引导句**时，必须同步更新 `nde-v5/llm.ts` 的替换正则与 `deliverSchema` 文案，否则工具壳替换会静默失效。
 
 ---
 
 ## 四、`Sync` / `State` / `Firewall @D0` / `WritersRoom` 协同契约
 
 ### 4.1 卡片盒容量、单轮递卡与冷却阈值（`nde-v5/state.ts` & `nde-v5/firewall.ts`）
-- **卡片盒容量（主切口与微痕分桶限流）**：每次 Brain 产出候选切口应稳定保持 **4~6 条**（状态机将主切口与微痕拆桶限流：`SLOT_CAPS.MAX_AVAILABLE_PLOT_SPARKS = 6` + `SLOT_CAPS.MAX_AVAILABLE_TRACE_SPARKS = 1`，总池上限 `MAX_AVAILABLE_SPARKS = 7`，主切口绝不会挤掉微痕卡）。切勿在温存期缩成 1~2 条，以免提前触发 `usableSparks === 0`（无视冷静期早醒）或冷却后 `usableSparks <= 1` 补给唤醒。
+- **卡片盒容量（主切口与微痕分桶限流）**：每次 Brain 产出真正选定推上台前的独立活切口宜为 **3~6 条**（状态机将主切口与微痕拆桶限流：`SLOT_CAPS.MAX_AVAILABLE_PLOT_SPARKS = 6` + `SLOT_CAPS.MAX_AVAILABLE_TRACE_SPARKS = 1`，总池上限 `MAX_AVAILABLE_SPARKS = 7`，主切口绝不会挤掉微痕卡）。严禁将手记中落选的候选点子硬凑进卡盒；仅当明确需要清空旧盒且暂不递新卡时才显式输出 `- 暂无新切口`。
 - **单轮自动递卡口径（`d0MaxPlotSparks` 实时生效且尊重手动多选）**：`buildSyncPrompt`、`applySyncResult` 与 `compileAdvisoryCompass` 均动态遵循 `apiSettings.d0MaxPlotSparks`（支持 `1 | 2 | 3`，默认 `1`，收于高级设置）；自动选卡在设置调低时会即时裁切生效（记入 `capped_by_max_plot_sparks:...`），但**绝不截断玩家在台前主动勾选的多张切口**（`toggleManualPickSpark` 保留最多 3 张自由度）；`subtle` 档下多主切口时协议措辞自动切换为“可顺势自然串联共融”。
 - **换盒首轮默认投放与排序隐坑**：`turnsSinceBrain === 0` 且非 `keep_blank` 且非激活态 `decelerate` 且无显式 pick 时，`selectDefaultFirstTurnSparks` 自动投放排序第 1 的非 `trace` 切口。**注意**：排序依据为 `urgency`（`ready > brewing > casual`）+ `shownCount` 升序；因此不要在 Prompt 中诱导模型给后排切口加 `[就绪]` 标签（会被解析为 `ready`），否则会劫持首顺位“敞开的门”。
 - **微痕三重冷却与上限**：① 落地冷却 `SLOT_CAPS.TRACE_COOLDOWN_FLOORS = 4`（约 2 个对话回合）；② 单卡刚登台次轮冷却（`lastShownFloor === floor`）；③ 单卡最多登台 2 次封顶（`shownCount >= 2`）。

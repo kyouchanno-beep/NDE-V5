@@ -8,6 +8,7 @@ import type {
   FunnelMode,
   LedgerFactRecord,
   NarrativeFunnelState,
+  NarrativeProfile,
   NdeV5State,
   PlantedTraceRecord,
   PlayerStance,
@@ -1627,15 +1628,24 @@ export interface TailConditionalOperatorLens {
   prompt: string;
 }
 
+export interface TailConditionalOperatorOptions {
+  isInit?: boolean;
+  isRejected?: boolean;
+  hasImprovSeeds?: boolean;
+  narrativeProfile?: NarrativeProfile | null;
+  hasWorldbook?: boolean;
+}
+
 /**
- * V5.3.2 Brain Tail Recency Conditional Operator Slot:
- * Deterministically selects AT MOST 2 compact, plain-language actionable director lenses
+ * V5.3.2 / V5.4 Brain Tail Recency Conditional Operator Slot:
+ * Deterministically selects AT MOST 2 compact, plain-language interrogative director lenses
  * to mount in Segment 5 (after recent prose) without busting Segments 1-3 KV prefix cache.
  * Strictly obeys DOC Red Line 6: zero abstract jargon, zero Table-B trope lists.
  */
 export function selectTailConditionalOperators(
   state: NdeV5State,
-  currentFloor: number
+  currentFloor: number,
+  options?: TailConditionalOperatorOptions
 ): TailConditionalOperatorLens[] {
   const lenses: TailConditionalOperatorLens[] = [];
   const funnel = sanitizeFunnelState(state.macro.funnel);
@@ -1651,6 +1661,9 @@ export function selectTailConditionalOperators(
   const activeClocks = (state.macro.clocks || []).filter(
     (c) => c.status === "ticking" || c.status === "ready"
   );
+  const activeHardLedgers = (state.macro.hardLedgers || []).filter(
+    (l) => l && l.status === "active"
+  );
   const activeRelNotes = (state.macro.relationNotes || []).filter((n) => n.status === "active");
   const dormantFacts: LedgerFactRecord[] = Array.isArray(state.macro.dormantFacts)
     ? state.macro.dormantFacts
@@ -1661,17 +1674,90 @@ export function selectTailConditionalOperators(
       : Math.max(0, state.macro.initializedAtFloor);
   const volElapsed = Math.max(0, currentFloor - volStart);
 
+  const recentTension = (state.micro.tensionHistory || []).slice(-3);
+  const latestTension = recentTension[recentTension.length - 1];
+  const isCalmOrIntimateMood =
+    latestTension?.mood === "intimate" ||
+    (recentTension.length > 0 && recentTension.every((t) => t.level === "calm")) ||
+    options?.narrativeProfile?.tone === "slow_healing" ||
+    options?.narrativeProfile?.tone === "light_humor";
+  const hasMultiPartyProfile = Boolean(
+    options?.narrativeProfile?.focuses?.includes("scheme_tactics") ||
+      options?.narrativeProfile?.focuses?.includes("social_depth") ||
+      options?.narrativeProfile?.tone === "dark_pressure"
+  );
+  const latestClosedFocus = (funnel.recentClosedFocuses || []).at(-1);
+  const hasRecentPivot = Boolean(
+    state.micro.pendingTopologyChange ||
+      state.micro.staleOnstageDirection ||
+      (latestClosedFocus &&
+        currentFloor - latestClosedFocus.floor <= 4 &&
+        (latestClosedFocus.outcome === "pivoted" || latestClosedFocus.outcome === "aborted"))
+  );
+
+  // 0a. Rejected Replan Breakout Lens (highest priority when breaking out of a rejected draft)
+  if (options?.isRejected) {
+    lenses.push({
+      id: "C02_REJECTED_BREAKOUT",
+      title: "破案换路追问",
+      prompt:
+        "旧草案究竟卡在方向乏味、越权代决，还是人物失真？如果把发起方、互动方式或当下最值得体验的切面整个换掉，哪一个完全不同的新局面能既避开旧病灶、又立刻让眼前这一拍活起来？",
+    });
+  }
+
+  // 0b. Cold-Start Opening Lens (Init only: proactively ignite early character charm & playable experience)
+  if (options?.isInit) {
+    lenses.push({
+      id: "C01_OPENING_SPARK",
+      title: "开局立人设与体验点火",
+      prompt:
+        "新档不必等几十轮才出彩：眼下角色设定、世界土壤与开局实况里，哪一个只属于眼前人物的癖好、立场、手头麻烦或未尽好奇，能在不替玩家编造过往与情感的前提下，立刻长出让玩家愿意接招、试探或同行的鲜活首幕局面？同时审视：开局这一刻是需要一个主动抛球的小桥段，还是先留出干净的相处与观察空间？",
+    });
+    if (lenses.length < 2 && (activeHardLedgers.length > 0 || hasMultiPartyProfile || options.hasWorldbook)) {
+      lenses.push({
+        id: "C04_MULTIPARTY_STAKES",
+        title: "初局多方与世界玩点",
+        prompt:
+          "除眼前主互动外，世界里哪几方正按各自利益、规则或信息差自行运转？哪些只需在后台立住暗流、哪一处小渗漏适合在不喧宾夺主的前提下埋下首轮可探的钩子？",
+      });
+    }
+    return lenses.slice(0, 2);
+  }
+
   // 1. Converged Depth & Anti-Rewind Lens (highest priority whenever actively converged)
-  if (funnel.mode === "converged" && funnel.converged) {
+  if (lenses.length < 2 && funnel.mode === "converged" && funnel.converged) {
     const cv = funnel.converged;
     lenses.push({
       id: "A09_CONVERGE_DEPTH",
       title: `主轴展开与防倒带（当前聚焦：${cv.focus}）`,
-      prompt: `玩家已围绕「${cv.focus}」连续实质推进（已落地 L0：${cv.landedL0Summary || "前两轮已演完"}），切忌重演已发生的铺垫或原地试探。请以玩家真实选择为新起点，顺着该焦点原本的题材气质把更多构思权重投向当前主轴（日常相处就写更细的相处质感，悬疑/博弈就推进实质新维度，绝不把普通互动强行扭成恋爱锁线或大阴谋）：盒内主轴切口可按剧情需要自然选用纵向深化（存在明确先后前置时才用 [L1]/[L2]/[L3] 与 [前置：L1] 标出层级）、围绕当前选择的多向横向分支，或保留 1~2 枚有价值的平行方向与它们组合，不强求每次都排成机械直线阶梯；并保留 1~2 枚标 [退路] 的低重力换气/转场切口，方便玩家随时无痛抽身。`,
+      prompt: `玩家已围绕「${cv.focus}」连续实质推进（已落地 L0：${cv.landedL0Summary || "前两轮已演完"}），切忌重演已发生的铺垫或只做同场景表层换皮。请追问：顺着玩家真实选择往下走，哪一层更深的关系变化、新筹码结构、人物未露侧面或意外后果正要浮出水面？盒内主轴切口可按剧情需要自然选用纵向深化（存在明确先后前置时才用 [L1]/[L2]/[L3] 与 [前置：L1] 标出层级）、围绕当前选择的多向横向分支，或保留 1~2 枚有价值的平行方向与它们组合，绝不把普通互动强行扭成恋爱锁线或大阴谋；同时留 1~2 枚标 [退路] 的低重力换气/转场切口，若玩家换方式推进或抽身，检验其背后体验价值是该换载体承接还是体面松手。`,
     });
   }
 
-  // 2. Aftermath & Mature Foreshadowing Payoff Lens
+  // 2. Pivot / Topology Drift / Fresh Improv Reframe Lens
+  if (lenses.length < 2 && (hasRecentPivot || options?.hasImprovSeeds)) {
+    lenses.push({
+      id: "C05_PIVOT_REFRAME",
+      title: "转向承接与旧案重估",
+      prompt:
+        "玩家刚转了向或正文冒出了新即兴苗头：这个新动向里藏着什么比原计划更有潜力的互动可能？若它比旧预案更鲜活，就主动让位、吸收融合与重编，绝不因旧布局复杂而执着护案；再判断原先构思的体验价值能否顺眼下新场景/新载体自然承接，不能则干脆让旧预案退回后台休眠或止损。",
+    });
+  }
+
+  // 3. Multi-Party Stakes / Active Ledgers / Active Clocks Lens
+  if (
+    lenses.length < 2 &&
+    (activeHardLedgers.length > 0 || readyClocks.length > 0 || (activeClocks.length > 0 && hasMultiPartyProfile))
+  ) {
+    lenses.push({
+      id: "C04_MULTIPARTY_STAKES",
+      title: "多方利益与筹码纵深",
+      prompt:
+        "在当前多方拉扯里，谁因信息不全而误判了局势？各方彼此有什么互相依存或不敢直接掀桌的掣肘？除了正面对峙，有没有更贴合各方算盘的局部交换口、次生风波或信息落差，能把真正的筹码取舍权交到玩家手里？",
+    });
+  }
+
+  // 4. Aftermath & Mature Foreshadowing Payoff Lens
   if (
     lenses.length < 2 &&
     (phase === "aftermath" ||
@@ -1681,8 +1767,8 @@ export function selectTailConditionalOperators(
   ) {
     const matureHint =
       matureUnpaidTraces.length > 0
-        ? `当前已有 ${matureUnpaidTraces.length} 条早年落笔微痕（如 F${matureUnpaidTraces[0].floor}「${matureUnpaidTraces[0].focus}」）进入自然回响窗；若与眼下局势顺路，请借具体物件、来客或言行反差自然回收并在后台写 \`- [伏笔回收] 焦点｜回收结果\`。`
-        : "大节点前后请留出实在的代价回响与余波沉淀，勿仓促跳进毫无关联的新危机。";
+        ? `当前已有 ${matureUnpaidTraces.length} 条早年落笔微痕（如 F${matureUnpaidTraces[0].floor}「${matureUnpaidTraces[0].focus}」）进入自然回响窗；哪一条与眼下局势顺路、值得借具体物件或言行反差自然回收（并在后台写 \`- [伏笔回收] 焦点｜回收结果\`）？`
+        : "大事刚落或节点临近时，玩家和角色最需要消化哪一笔实在代价与情绪余震，而非仓促跳进毫无关联的新危机？";
     lenses.push({
       id: "A03_AFTERMATH_PAYOFF",
       title: "因果余波与旧痕回收",
@@ -1690,23 +1776,42 @@ export function selectTailConditionalOperators(
     });
   }
 
-  // 3. Non-Offsetting Behavioral Boundary & Scar Continuity Lens
+  // 5. Daily / Calm / Intimate Low-Conflict Texture Lens
+  const hasActiveFriction = recentTension.some(
+    (t) => t.level === "friction" || t.level === "peak"
+  );
+  if (
+    lenses.length < 2 &&
+    activeHardLedgers.length === 0 &&
+    readyClocks.length === 0 &&
+    !hasActiveFriction &&
+    (isCalmOrIntimateMood || (phase === "seeding" && recentTension.length === 0))
+  ) {
+    lenses.push({
+      id: "C03_DAILY_TEXTURE",
+      title: "无外冲突日常与留白质地",
+      prompt:
+        "眼下未必需要外部风波或人为反派：单靠人物各自的脾性标准、共享经历的默契、一件顺手共做的小事或未挑明的小分寸，能不能撑起一段真正有意思、显人物魅力的相处体验？同时自问：此刻是轻抛一个有生命力的小互动更佳，还是克制留白、顺着自然收束边界让双方安稳呼吸更有价值？",
+    });
+  }
+
+  // 6. Non-Offsetting Behavioral Boundary & Scar Continuity Lens
   if (lenses.length < 2 && (activeRelNotes.length > 0 || volElapsed >= 8)) {
     lenses.push({
       id: "A04_SCAR_BOUNDARY",
       title: "行为分寸与旧痕留存",
       prompt:
-        "关系拉近或风波翻篇后，过往刻下的戒心、代价与称谓/权限变化不会凭空清零；请用具体可观测的日常细节（如留哪扇门、交什么钥匙、避讳什么话题）体现角色真实演变，而非抽象态度突变。",
+        "关系拉近或风波翻篇后，过往刻下的戒心、代价与称谓/权限变化不会凭空清零；眼下哪一个可观测的日常细节或具体尺度变化，最能体现角色真实演变而非抽象态度突变？",
     });
   }
 
-  // 4. Delayed Offstage Group Echo Lens
+  // 7. Delayed Offstage Group Echo Lens
   if (lenses.length < 2 && (dormantFacts.length >= 3 || activeClocks.length >= 2)) {
     lenses.push({
       id: "A06_GROUP_ECHO",
       title: "场外群像与延迟回响",
       prompt:
-        "检查休眠冷库与活跃态势时钟：按各角色/势力各自真正知情的拼图（切勿把异地秘密当公开情报）推演他们的延迟反应，让早期埋下的冷事实或小人情在当下自然传回一丝余波。",
+        "检查休眠冷库与活跃态势时钟：按各角色/势力各自真正知情的拼图（切勿把异地秘密当公开情报）推演他们的延迟反应，哪一桩早期冷事实或小人情最适合在此时自然传回一丝余波？",
     });
   }
 
@@ -1715,9 +1820,10 @@ export function selectTailConditionalOperators(
 
 export function formatTailConditionalOperatorsSection(
   state: NdeV5State,
-  currentFloor: number
+  currentFloor: number,
+  options?: TailConditionalOperatorOptions
 ): string {
-  const lenses = selectTailConditionalOperators(state, currentFloor);
+  const lenses = selectTailConditionalOperators(state, currentFloor, options);
   if (lenses.length === 0) return "";
   const lines = [
     "<conditional_director_lenses>",

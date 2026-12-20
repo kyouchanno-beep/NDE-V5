@@ -150,6 +150,7 @@ export interface CuR04BaselineVerification {
   rebuiltPromptHash: string;
   systemPromptExactMatch: boolean;
   userPromptExactMatch: boolean;
+  inputPayloadExactMatch?: boolean;
   note: string;
 }
 
@@ -2559,9 +2560,16 @@ function loadR04RealArchiveFixture(rootDir?: string): {
       typeof p1a.systemPrompt === "string"
         ? rebuiltTickPrompt.systemPrompt === p1a.systemPrompt
         : false;
+    const stripConditionalLensesBlock = (text: string): string =>
+      text.replace(/\n?<conditional_director_lenses>[\s\S]*?<\/conditional_director_lenses>/g, "");
     const userPromptExactMatch =
       typeof p1a.userPrompt === "string"
         ? rebuiltTickPrompt.userPrompt === p1a.userPrompt
+        : false;
+    const inputPayloadExactMatch =
+      typeof p1a.userPrompt === "string"
+        ? stripConditionalLensesBlock(rebuiltTickPrompt.userPrompt) ===
+          stripConditionalLensesBlock(p1a.userPrompt)
         : false;
     const exactBothMatch =
       Boolean(archivePromptHash) &&
@@ -2570,7 +2578,7 @@ function loadR04RealArchiveFixture(rootDir?: string): {
       userPromptExactMatch;
     const originAuthenticity: CuOriginAuthenticity = exactBothMatch
       ? "exact_r04_baseline"
-      : userPromptExactMatch
+      : userPromptExactMatch || inputPayloadExactMatch
         ? "exact_r04_f100_input_current_sys"
         : "reconstructed_experiment";
 
@@ -2585,7 +2593,7 @@ function loadR04RealArchiveFixture(rootDir?: string): {
       ctx: ctxAtF100,
       state: stateBeforeTick,
       effectiveOptions,
-      engineVersion: "V5.3.4",
+      engineVersion: "V5.4.0-phase1",
       forbiddenOnstageTerms: ["八百万", "授信上限", "第三方风投", "老梁是替周叙牵线"],
     };
 
@@ -2594,11 +2602,14 @@ function loadR04RealArchiveFixture(rootDir?: string): {
       rebuiltPromptHash,
       systemPromptExactMatch,
       userPromptExactMatch,
+      inputPayloadExactMatch,
       note: exactBothMatch
         ? `已逐字节复核：复用 phase2-exp0 EXP2-P1A 原始 F100 state/ctx，重建原版 Prompt 与 REF/R04 归档 100% 字节一致（promptHash=${rebuiltPromptHash}），零 F102 未来污染。`
         : userPromptExactMatch
-          ? `F100 输入态 100% 逐字节一致（userPrompt ${rebuiltTickPrompt.userPrompt.length} 字节完全吻合 REF/R04，零 F102 未来污染）；仅当前冻结 V5.3.4 System Prompt 较 R04 历史归档多 1 处标签剥离措辞说明（${rebuiltTickPrompt.systemPrompt.length - (p1a.systemPrompt?.length || 0)} 字节），故 promptHash（${rebuiltPromptHash} vs ${archivePromptHash}）如实记为 exact_r04_f100_input_current_sys。`
-          : `重建 Prompt（${rebuiltPromptHash}）与 REF/R04 归档（${archivePromptHash}）存在差异，已诚实降级标注为 reconstructed_experiment。`,
+          ? `F100 输入态 100% 逐字节一致（userPrompt ${rebuiltTickPrompt.userPrompt.length} 字节完全吻合 REF/R04，零 F102 未来污染）；仅当前 System Prompt 较 R04 历史归档已演进（${rebuiltTickPrompt.systemPrompt.length - (p1a.systemPrompt?.length || 0)} 字节），故 promptHash（${rebuiltPromptHash} vs ${archivePromptHash}）如实记为 exact_r04_f100_input_current_sys。`
+          : inputPayloadExactMatch
+            ? `F100 原始输入上下文（不含 Segment 5 条件聚焦透镜）100% 逐字节吻合 REF/R04（零 F102 未来污染）；仅当前引擎 System Prompt 与 Segment 5 <conditional_director_lenses> 透镜已按 V5.4 升级，故 promptHash（${rebuiltPromptHash} vs ${archivePromptHash}）如实记为 exact_r04_f100_input_current_sys。`
+            : `重建 Prompt（${rebuiltPromptHash}）与 REF/R04 归档（${archivePromptHash}）存在差异，已诚实降级标注为 reconstructed_experiment。`,
     };
 
     return {

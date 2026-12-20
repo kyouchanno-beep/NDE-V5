@@ -294,7 +294,12 @@ export type ConditionalOperatorId =
   | "A03_AFTERMATH_PAYOFF"
   | "A04_SCAR_BOUNDARY"
   | "A06_GROUP_ECHO"
-  | "A09_CONVERGE_DEPTH";
+  | "A09_CONVERGE_DEPTH"
+  | "C01_OPENING_SPARK"
+  | "C02_REJECTED_BREAKOUT"
+  | "C03_DAILY_TEXTURE"
+  | "C04_MULTIPARTY_STAKES"
+  | "C05_PIVOT_REFRAME";
 
 export interface FunnelCandidateState {
   focus: string;

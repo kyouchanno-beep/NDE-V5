@@ -637,7 +637,7 @@ test("Fix 1 & 2: All 6 built-in daily cases pass @D0 anti-spoiler check without 
       tmp
     );
 
-    assert.equal(L1_BRAIN_EVAL_CASES.length, 7);
+    assert.equal(L1_BRAIN_EVAL_CASES.length, 11);
     for (const c of L1_BRAIN_EVAL_CASES) {
       const res = await runSingleBrainSimulation({
         sourceKind: "builtin_daily",
@@ -2003,5 +2003,72 @@ test("Pre-live Patch 3: BRAIN-07 4-way counterfactual scheduling & scene_shifted
     "Untagged REF box with improv_seed-only F98 clue + F102 scene_shifted=true drops Candidate back to spread"
   );
 });
+
+test("V5.4 Single-Brain Eval Cases (BRAIN-08..BRAIN-11): clean discovery, zero rubric leakage, authentic state & situational lenses", () => {
+  const sources = listDailyBrainSources();
+  const mustResolve = (id: string) => {
+    const r = resolveDailyBrainSource("builtin_daily", id);
+    if (!r.ok) {
+      assert.fail(`${id} must resolve cleanly: ${r.error}`);
+    }
+    return r.source;
+  };
+  for (const id of ["BRAIN-08", "BRAIN-09", "BRAIN-10", "BRAIN-11"]) {
+    assert.ok(
+      sources.some((s) => s.sourceKind === "builtin_daily" && s.sourceId === id),
+      `${id} must be listed in daily Brain simulation sources`
+    );
+    const resolved = mustResolve(id);
+    const prompt =
+      resolved.recommendedMode === "init"
+        ? buildBrainInitPrompt(resolved.ctx, resolved.state, resolved.wakeReason, {
+            narrativeProfile: resolved.effectiveOptions.narrativeProfile,
+            rhythmProfile: resolved.effectiveOptions.rhythmProfile,
+          })
+        : buildBrainTickPrompt(resolved.ctx, resolved.state, resolved.wakeReason, {
+            narrativeProfile: resolved.effectiveOptions.narrativeProfile,
+            rhythmProfile: resolved.effectiveOptions.rhythmProfile,
+          });
+    const combined = `${prompt.systemPrompt}\n${prompt.userPrompt}`;
+    const c = L1_BRAIN_EVAL_CASES.find((x) => x.id === id)!;
+    assert.equal(combined.includes(c.rubric.referenceOrigin), false, `${id} must not leak referenceOrigin`);
+    assert.equal(combined.includes(c.rubric.antiTemplateNote), false, `${id} must not leak antiTemplateNote`);
+    assert.ok(prompt.userPrompt.includes("<conditional_director_lenses>"), `${id} must mount situational lenses`);
+  }
+
+  const b08 = mustResolve("BRAIN-08");
+  assert.equal(b08.recommendedMode, "init");
+  const p08 = buildBrainInitPrompt(b08.ctx, b08.state, b08.wakeReason, {
+    narrativeProfile: b08.effectiveOptions.narrativeProfile,
+    rhythmProfile: b08.effectiveOptions.rhythmProfile,
+  });
+  assert.ok(p08.userPrompt.includes("开局立人设与体验点火"), "BRAIN-08 should mount C01_OPENING_SPARK");
+
+  const b09 = mustResolve("BRAIN-09");
+  assert.equal(b09.recommendedMode, "tick");
+  const p09 = buildBrainTickPrompt(b09.ctx, b09.state, b09.wakeReason, {
+    narrativeProfile: b09.effectiveOptions.narrativeProfile,
+    rhythmProfile: b09.effectiveOptions.rhythmProfile,
+  });
+  assert.ok(p09.userPrompt.includes("无外冲突日常与留白质地"), "BRAIN-09 should mount C03_DAILY_TEXTURE");
+
+  const b10 = mustResolve("BRAIN-10");
+  assert.equal(b10.recommendedMode, "tick");
+  const p10 = buildBrainTickPrompt(b10.ctx, b10.state, b10.wakeReason, {
+    narrativeProfile: b10.effectiveOptions.narrativeProfile,
+    rhythmProfile: b10.effectiveOptions.rhythmProfile,
+  });
+  assert.ok(p10.userPrompt.includes("多方利益与筹码纵深"), "BRAIN-10 should mount C04_MULTIPARTY_STAKES");
+
+  const b11 = mustResolve("BRAIN-11");
+  assert.equal(b11.recommendedMode, "tick");
+  assert.equal(b11.state.macro.funnel?.mode, "converged", "BRAIN-11 must arrive in authentic converged state");
+  const p11 = buildBrainTickPrompt(b11.ctx, b11.state, b11.wakeReason, {
+    narrativeProfile: b11.effectiveOptions.narrativeProfile,
+    rhythmProfile: b11.effectiveOptions.rhythmProfile,
+  });
+  assert.ok(p11.userPrompt.includes("主轴展开与防倒带"), "BRAIN-11 should mount A09_CONVERGE_DEPTH");
+});
+
 
 

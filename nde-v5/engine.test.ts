@@ -8236,7 +8236,7 @@ test("63. V5.2.0 Macro-Plot & Macro-DQ Dual-Track Engine: multi-modal stance, cr
       useArmor: true,
     })
   );
-  assert.ok(armorReq.includes("将《幕后编剧手记》3 步推演直接写在 analysis 中"));
+  assert.ok(armorReq.includes("将《幕后编剧手记》创作推演直接写在 analysis 中"));
   assert.ok(armorReq.includes("直接从 ===【导演便签】=== 起完整呈现三段落盘内容，切勿在 result 重复抄写手记"));
 
   const armorResultOnly = [
@@ -14019,7 +14019,7 @@ test("Landing Pipeline & World Gravity: split plot(6)/trace(1) caps never evict 
   assert.ok(tickP.userPrompt.includes("上期世界重力："));
   assert.ok(wrP.userPrompt.includes("【当前规则与成长重力】"));
   assert.ok(tickP.systemPrompt.includes("把推演折成台前可演的抓手"));
-  assert.ok(tickP.systemPrompt.includes("温存/日常沉浸期则直接贴近轮互动与人物毛边取切面"));
+  assert.ok(tickP.systemPrompt.includes("平静、日常与留白本身具有独立叙事价值"));
   assert.ok(tickP.systemPrompt.includes("沿用上期请照写或改写，无需或纯日常/情感本直接留空即撤下"));
   assert.ok(!initP.systemPrompt.includes("沿用上期请照写或改写"));
   assert.ok(tickP.systemPrompt.includes("按当下气氛按需选用以下切口类型，不必凑齐"));
@@ -19594,3 +19594,194 @@ test("105. V5.3.2 Hardening: Funnel P1/P2 fixes, API Error Placeholder Guard, Ou
     "Strict CoT shell + 1 trailing punctuation char triggers empty-prose placeholder"
   );
 });
+
+test("V5.4 Phase 1 Brain Creative Upgrade: dual-direction workflow, 5-layer separation, situational interrogative lenses, and KV prefix integrity", () => {
+  const baseCtx = harvestContext({
+    chatId: "v54_creative_chat",
+    charName: "苏明徽",
+    userName: "玩家",
+    charDescription: "苏明徽是港务测绘局的年轻工程师，表面严谨爱较真，私下保留着半张老码头潮汐图。",
+    worldbookEntries: [
+      {
+        name: "东港潮汐测绘规程",
+        constant: true,
+        enabled: true,
+        content: "东港潮汐测绘规程与三家航运公会的水道配额旧约。",
+      },
+    ],
+    chat: [
+      { is_user: false, mes: "海风把测绘图纸吹得哗啦作响，苏明徽按住纸角抬头看了你一眼。" },
+      { is_user: true, mes: "我递过去一把铜尺帮她压住图纸，问她今天测哪个泊位。" },
+      { is_user: false, mes: "她把铜尺挪了半寸压在三号闸口那一行，嘴上说着例行复核，目光却停在旧水痕标记上。" },
+    ],
+  });
+
+  // 1) All 4 Brain prompt modes (Init / Init+Rejected / Tick / Tick+Rejected) reflect V5.4 workflow without obsolete card-factory rules
+  const stBase = createDefaultState("v54_creative_chat");
+  const stTick = createDefaultState("v54_creative_chat");
+  stTick.micro.tensionHistory = [{ floor: 2, level: "calm", mood: "neutral" }];
+  const stRejected = createDefaultState("v54_creative_chat");
+  stRejected.macro.pendingRejectedReplan = true;
+  stRejected.macro.rejectedDrafts = [
+    { floor: 2, summary: "例行巡检复核", reason: "上版太像例行公事，节奏略平。", timestamp: 1700000000000 },
+  ];
+
+  const initP = buildBrainInitPrompt(baseCtx, stBase);
+  const initRejP = buildBrainInitPrompt(baseCtx, stRejected);
+  const tickP = buildBrainTickPrompt(baseCtx, stTick);
+  const tickRejP = buildBrainTickPrompt(baseCtx, stRejected);
+
+  for (const [label, prompt] of [
+    ["init", initP],
+    ["init+rejected", initRejP],
+    ["tick", tickP],
+    ["tick+rejected", tickRejP],
+  ] as const) {
+    assert.ok(
+      prompt.systemPrompt.includes("你是这部交互故事的幕后总编剧与桥段策展人"),
+      `${label}: must establish creative showrunner & curator role`
+    );
+    assert.ok(
+      prompt.systemPrompt.includes("双向互校与创意继承"),
+      `${label}: must include dual-direction ideation & creative inheritance`
+    );
+    assert.ok(
+      prompt.systemPrompt.includes("平静、日常与留白本身具有独立叙事价值"),
+      `${label}: must preserve quiet-restraint judgment`
+    );
+    assert.ok(
+      prompt.systemPrompt.includes("严守五层边界（不增额外标签）"),
+      `${label}: must state 5-layer separation`
+    );
+    assert.ok(
+      prompt.systemPrompt.includes("跨题材自洽与留白价值"),
+      `${label}: must keep cross-genre neutrality`
+    );
+    assert.ok(
+      prompt.systemPrompt.includes("主动编排不等于必须凭空原创"),
+      `${label}: must cover open co-creation appreciation/inheritance`
+    );
+    assert.ok(
+      prompt.systemPrompt.includes("清醒承认构思复杂度或逻辑自洽不等于玩家趣味"),
+      `${label}: must cover editorial humility`
+    );
+    assert.ok(
+      prompt.systemPrompt.includes("绝不因旧布局复杂或投入较多而执着维护旧案"),
+      `${label}: must cover adaptive yielding to better player/prose sparks`
+    );
+    assert.ok(
+      prompt.systemPrompt.includes("无钉板或圆桌时全权自主策划，共创是自由而非玩家作业"),
+      `${label}: must preserve zero mandatory authoring labor for ordinary players`
+    );
+    // Obsolete card-factory rules must be completely gone
+    assert.ok(!prompt.systemPrompt.includes("4~6 枚引子提纲"), `${label}: old Step 3 card draft quota must be removed`);
+    assert.ok(!prompt.systemPrompt.includes("15~25 字关键词"), `${label}: old 15~25 char draft instruction must be removed`);
+    assert.ok(!prompt.systemPrompt.includes("前 3~4 枚"), `${label}: old rigid per-atmosphere card count quota must be removed`);
+    assert.ok(!prompt.systemPrompt.includes("仅末枚留"), `${label}: old rigid last-slot quota must be removed`);
+    assert.ok(!prompt.systemPrompt.includes("只做大纲不写长文"), `${label}: old Step 3 anti-creative wording must be removed`);
+  }
+
+  // Init-specific proactive opening & player-history boundary; Tick-specific continuation
+  assert.ok(initP.systemPrompt.includes("本次任务【开卷建盘与首幕点火】"));
+  assert.ok(initP.systemPrompt.includes("新档不必等几十轮才出彩"));
+  assert.ok(initP.systemPrompt.includes("绝不替玩家编造未经正文/设定确认的过往、关系或感受"));
+  assert.ok(!tickP.systemPrompt.includes("本次任务【开卷建盘与首幕点火】"));
+
+  // 2) Segment-5 volatile tail placement for <conditional_director_lenses> (both Init & Tick, strictly after recentProse)
+  for (const [label, prompt] of [
+    ["init", initP],
+    ["init+rejected", initRejP],
+    ["tick", tickP],
+    ["tick+rejected", tickRejP],
+  ] as const) {
+    const proseIdx = prompt.userPrompt.indexOf("【近轮真实正文");
+    const lensIdx = prompt.userPrompt.indexOf("<conditional_director_lenses>");
+    assert.ok(proseIdx >= 0, `${label}: userPrompt must include recentProse`);
+    assert.ok(lensIdx > proseIdx, `${label}: <conditional_director_lenses> must sit strictly after recentProse in Segment 5`);
+  }
+
+  // 3) Situational lens selection matrix (capped <= 2, interrogative, tailored to situation)
+  const opsInit = selectTailConditionalOperators(stBase, 2, { isInit: true, hasWorldbook: true });
+  assert.ok(opsInit.length >= 1 && opsInit.length <= 2);
+  assert.equal(opsInit[0].id, "C01_OPENING_SPARK");
+
+  const opsRej = selectTailConditionalOperators(stRejected, 4, { isInit: false, isRejected: true });
+  assert.ok(opsRej.length >= 1 && opsRej.length <= 2);
+  assert.equal(opsRej[0].id, "C02_REJECTED_BREAKOUT");
+
+  const stConverged = createDefaultState("v54_converged");
+  stConverged.macro.funnel = {
+    mode: "converged",
+    candidate: null,
+    converged: {
+      focus: "三号闸口旧潮位差",
+      entities: ["苏明徽"],
+      enteredFloor: 6,
+      lastActiveFloor: 10,
+      landedL0Summary: "已核对三号闸口旧水痕",
+      landedL0Floors: [6, 8],
+      unengagedBoxes: 0,
+      engagedInCurrentBox: true,
+      pierceConsumed: false,
+    },
+    directed: null,
+    recentClosedFocuses: [],
+  };
+  const opsConv = selectTailConditionalOperators(stConverged, 10, { isInit: false });
+  assert.ok(opsConv.length <= 2);
+  assert.ok(opsConv.some((o) => o.id === "A09_CONVERGE_DEPTH"));
+
+  const stPivot = createDefaultState("v54_pivot");
+  stPivot.micro.improvSeeds = [{ floor: 8, detail: "玩家顺手提起旧档案室失火案" }];
+  const opsPivot = selectTailConditionalOperators(stPivot, 8, { isInit: false, hasImprovSeeds: true });
+  assert.ok(opsPivot.length <= 2);
+  assert.ok(opsPivot.some((o) => o.id === "C05_PIVOT_REFRAME"));
+
+  const stMultiParty = createDefaultState("v54_multiparty");
+  stMultiParty.macro.clocks = [
+    {
+      id: "CLK_QUOTA",
+      title: "航道配额复审",
+      clockKind: "event_pressure",
+      progress: 2,
+      maxSteps: 4,
+      onstage_sign: "航道复审通告贴上测绘局公告栏",
+      status: "ticking",
+      trigger_hint: "三家公会递交异议",
+      secret_consequence: "临时冻结配额",
+    },
+  ];
+  stMultiParty.macro.hardLedgers = [
+    {
+      id: "HL_QUOTA",
+      title: "东港航道配额博弈",
+      parties: ["测绘局", "东港船运会长"],
+      coreInterests: ["各自锁住三号闸口通行权"],
+      redLines: ["绝不让渡旧测绘原始底稿"],
+      chipsAndLeverage: ["旧潮位差记录与复审签字权"],
+      exchangeTerms: ["允许联合复测换取暂缓冻结"],
+      invalidationTriggers: ["配额复审尘埃落定"],
+      onstageBoundary: "当面只谈公文流程与复测标准",
+      onstageMuted: false,
+      status: "active",
+      createdFloor: 4,
+      lastUpdatedFloor: 6,
+      staleBoxes: 0,
+    },
+  ];
+  const opsMulti = selectTailConditionalOperators(stMultiParty, 8, { isInit: false, hasWorldbook: true });
+  assert.ok(opsMulti.length <= 2);
+  assert.ok(opsMulti.some((o) => o.id === "C04_MULTIPARTY_STAKES"));
+
+  const stDaily = createDefaultState("v54_daily");
+  stDaily.micro.tensionHistory = [{ floor: 6, level: "calm", mood: "neutral" }];
+  const opsDaily = selectTailConditionalOperators(stDaily, 6, { isInit: false });
+  assert.ok(opsDaily.length <= 2);
+  assert.ok(opsDaily.some((o) => o.id === "C03_DAILY_TEXTURE"));
+
+  // 4) No hardcoded illustrative example strings leak into production prompt
+  const combinedAll = `${initP.systemPrompt}\n${initP.userPrompt}\n${tickP.systemPrompt}\n${tickP.userPrompt}`;
+  assert.ok(!combinedAll.includes("盲辨"), "Illustrative brief example must NEVER be hardcoded in production prompt");
+  assert.ok(!combinedAll.includes("药铺"), "Illustrative brief example must NEVER be hardcoded in production prompt");
+});
+

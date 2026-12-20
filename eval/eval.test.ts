@@ -69,7 +69,7 @@ describe("NDE Eval System — L0 Engineering Replay & FN-01~15 Continuous Replay
 });
 
 describe("NDE Eval System — Dataset Integrity & Anti-Leak Isolation", () => {
-  it("contains 12 counterfactual Sync pairs (24 cases), 9 load/interference cases, 7 Brain cases, 4 L2 cases, and separate Holdout sets with unique IDs", () => {
+  it("contains 12 counterfactual Sync pairs (24 cases), 9 load/interference cases, 11 Brain cases, 4 L2 cases, and separate Holdout sets with unique IDs", () => {
     assert.equal(L1_SYNC_COUNTERFACTUAL_CASES.length, 24);
     const pairIds = new Set(L1_SYNC_COUNTERFACTUAL_CASES.map((c) => c.pairId));
     assert.equal(pairIds.size, 12, "Must have 12 distinct counterfactual pairs");
@@ -77,7 +77,7 @@ describe("NDE Eval System — Dataset Integrity & Anti-Leak Isolation", () => {
     const loadCases = buildL1LoadStressCases();
     assert.equal(loadCases.length, 9, "6 load tiers (A-F) + 3 interference probes");
 
-    assert.equal(L1_BRAIN_EVAL_CASES.length, 7);
+    assert.equal(L1_BRAIN_EVAL_CASES.length, 11);
     assert.equal(L2_PROPAGATION_CASES.length, 4);
     assert.ok(HOLDOUT_SYNC_CASES.every((c) => c.isHoldout === true));
     assert.ok(HOLDOUT_BRAIN_CASES.every((c) => c.isHoldout === true));
@@ -273,7 +273,18 @@ describe("NDE Eval System — Sync Semantic Grading, L2 Reasonable Yield, & Offl
     assert.equal(res.summary.budget.callsMade, 0);
     assert.equal(res.summary.l1Sync.length, 24);
     assert.equal(res.summary.l1Load.length, 9);
-    assert.equal(res.summary.l1Brain.length, 21); // 7 cases x 3 variants
+    assert.equal(res.summary.l1Brain.length, 33); // 11 cases x 3 variants
+
+    // Verify V5.4 Brain variants A > B > C still contract cleanly on both Init (BRAIN-08) and Tick (BRAIN-11)
+    for (const caseId of ["BRAIN-08", "BRAIN-11"]) {
+      const c = L1_BRAIN_EVAL_CASES.find((x) => x.id === caseId)!;
+      const a = buildBrainPromptForVariant(c.snapshot, c.mode, "A_full_notes");
+      const b = buildBrainPromptForVariant(c.snapshot, c.mode, "B_compact_decisions");
+      const d = buildBrainPromptForVariant(c.snapshot, c.mode, "C_direct_contract");
+      assert.ok(a.systemPrompt.length > b.systemPrompt.length, `${caseId}: A_full_notes must be longer than B_compact_decisions`);
+      assert.ok(b.systemPrompt.length > d.systemPrompt.length, `${caseId}: B_compact_decisions must be longer than C_direct_contract`);
+      assert.ok(d.systemPrompt.includes("===【导演便签】==="), `${caseId}: C_direct_contract must preserve 3-section contract`);
+    }
 
     const oldKey = process.env.NDE_EVAL_API_KEY;
     delete process.env.NDE_EVAL_API_KEY;

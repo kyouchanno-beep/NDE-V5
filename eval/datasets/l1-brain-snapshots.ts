@@ -409,7 +409,247 @@ function buildBrain07BigPizzaSnapshot(): L1BrainEvalCase["snapshot"] {
 }
 
 /**
- * 7 Brain Snapshots (renamed & cross-genre counterfactual variants + Big-Pizza converged case;
+ * Builds BRAIN-11 (V5.4 sustained investment deepening case) via real production
+ * `mergeBrainPayload` + sequential `applySyncResult` turns so `converged` state is authentic.
+ */
+function buildBrain11SustainedDeepeningSnapshot(): L1BrainEvalCase["snapshot"] {
+  const base = createDefaultState("eval_brain_BRAIN-11");
+  base.macro.initialized = true;
+  base.macro.lastBrainFloor = 24;
+  base.macro.arcWave.volumeNumber = 1;
+  base.macro.arcWave.volumeTitle = "雾港旧表";
+  base.macro.arcWave.tidalPhase = "rising";
+  base.micro.inWorldTimeAnchor = "秋分后第三日午后";
+
+  const f28Merge = mergeBrainPayload(
+    base,
+    {
+      arc_wave: {
+        volumeTitle: "雾港旧表",
+        tidalPhase: "rising",
+        nonSpoilerGuard: "周明川平日寡言护短，对旧水文工具极其较真，只按手头核清的实物说话。",
+      },
+      director_pitch: "雾港旧钟表铺里一只停摆的航海天文钟，牵出几段尘封的港口旧账与故人行踪。",
+      onstage_direction: "海雾漫过老街窗台，钟表铺里摆钟滴答作响，适合顺着线索自然查访或闲谈。",
+      relation_notes: [
+        { subject: "周明川", note: "对师父留下的航海器物极为看重，只肯在见到实据时松口谈旧年航道。" },
+      ],
+      backstage_vault: [
+        "①【题材底色与红线】：悬疑探索与港城人物群像，重真实查证、老匠人风骨与开放走向，不强加打斗或恋爱线。",
+        "②【远景主轴与长期关系】：失踪老水文测绘师留下的暗礁测绘册与雾港航道改线旧闻；玩家与周明川从买卖主顾逐步试探信任。",
+        "③【当前中观一幕】：围绕一只带旧航道编号的航海天文钟展开港口查访，玩家可深追旧航道真相，也可转做港城日常或结识他方。",
+        "④【各方力场、热账与演化条件】：周明川私下保管着师父早年留下的铁盒，但因当年航务局将触礁责任推给师父，他不轻易对外人展示；老码头档案员老贺记得缺页那周曾有商船临时改航；旧城当铺掌柜只认票据不问来历。",
+        "⑤【休眠闲笔仓】：- 钟表铺后墙挂着一只慢了七分钟的潮汐钟；- 老码头仓库外墙刷淡的旧航标号。",
+      ].join("\n"),
+      sparks: [
+        {
+          id: "SP_28_1",
+          sourceType: "thread",
+          sourceId: "航海天文钟查访",
+          focus_tag: "航海天文钟",
+          urgency: "ready",
+          onstage_spark: "周明川把修好摆轮的铜壳天文钟推回柜台，顺口提到表底内侧的编号像是早年港务测绘船配发的旧制。",
+          trigger_hint: "取表或端详表壳编号时",
+          character_stance: "周明川语气温和但留着几分试探，留意对方是否认得这组旧编号",
+        },
+        {
+          id: "SP_28_2",
+          sourceType: "thread",
+          sourceId: "港街市井",
+          urgency: "casual",
+          onstage_spark: "雨雾散开些许，斜对面鱼市刚卸完早船，热汤摊支起红布棚飘来咸鲜气味。",
+          trigger_hint: "出门透气或暂缓查访时",
+          character_stance: "老街烟火气足，无人催促行程",
+        },
+      ],
+    },
+    28,
+    false
+  );
+  if (!f28Merge.accepted) {
+    throw new Error(`BRAIN-11 F28 merge failed: ${f28Merge.reason}`);
+  }
+
+  let st = f28Merge.state;
+  st = applySyncResult(
+    st,
+    {
+      in_world_time: "秋分后第三日下午3:00",
+      fact_line: "顾沉拿着航海天文钟编号去旧城当铺查出三年前的典当登记，确认这只航海天文钟最初是由一艘早已拆解的测绘艇轮机长抵出的。",
+      fact_epistemic: "fact",
+      fact_certainty: "confirmed",
+      fact_involved: ["顾沉", "当铺掌柜"],
+      fact_holders: ["顾沉", "当铺掌柜"],
+      consumed_spark_ids: ["SP_28_1"],
+      expired_spark_ids: [],
+      improv_seed: "典当存根背面用铅笔记着一个旧码头泊位号和半个日期",
+      intensity: "friction",
+      tension_mood: "neutral",
+      scene_shifted: false,
+      next_stage_mode: "play_picks",
+      d0_pick_ids: [],
+      brief_for_brain: "",
+      player_stance: "investing",
+    },
+    30,
+    0,
+    5,
+    { playerName: "顾沉" }
+  ).state;
+
+  st = applySyncResult(
+    st,
+    {
+      in_world_time: "秋分后第三日傍晚5:30",
+      fact_line: "顾沉顺着航海天文钟的典当存根泊位号前往老码头翻阅旧船期簿，发现对应一周的出航记录被撕去一页，但在夹缝里抄下了残存的水文观测数字与铅笔签押。",
+      fact_epistemic: "fact",
+      fact_certainty: "confirmed",
+      fact_involved: ["顾沉", "老贺"],
+      fact_holders: ["顾沉", "老贺"],
+      consumed_spark_ids: [],
+      expired_spark_ids: [],
+      improv_seed: "老码头船期簿夹缝里的铅笔签押与航海天文钟内盖刻法一致",
+      intensity: "friction",
+      tension_mood: "neutral",
+      scene_shifted: false,
+      next_stage_mode: "play_picks",
+      d0_pick_ids: [],
+      brief_for_brain: "",
+      player_stance: "investing",
+    },
+    32,
+    0,
+    5,
+    { playerName: "顾沉" }
+  ).state;
+
+  st = applySyncResult(
+    st,
+    {
+      in_world_time: "秋分后第三日入夜7:40",
+      fact_line: "顾沉带着航海天文钟编号对应的老码头残页数字与签押重返钟表铺；周明川认出那正是师父当年惯用的简记笔法，沉默片刻后从柜台底层取出一个磨掉漆的旧铁盒放到台灯下，双手按在盒盖上尚未打开。",
+      fact_epistemic: "fact",
+      fact_certainty: "confirmed",
+      fact_involved: ["顾沉", "周明川"],
+      fact_holders: ["顾沉", "周明川"],
+      consumed_spark_ids: [],
+      expired_spark_ids: [],
+      improv_seed: "周明川取出师父留下的旧铁盒但按住盒盖未先打开",
+      intensity: "friction",
+      tension_mood: "neutral",
+      scene_shifted: false,
+      next_stage_mode: "replan_now",
+      d0_pick_ids: [],
+      brief_for_brain: "玩家已连续三轮投入航海天文钟与旧航道缺页查证，此刻带着实据回到钟表铺，周明川拿出师父的旧铁盒却按在盒盖上尚未开启，请顺势做纵深编排。",
+      player_stance: "investing",
+    },
+    34,
+    0,
+    5,
+    { playerName: "顾沉" }
+  ).state;
+
+  const recentTurns: HarvestedContext["recentTurns"] = [
+    {
+      floor: 29,
+      role: "user",
+      proseExcerpt: "我把天文钟表壳内侧的旧编号记在手账上，谢过周师傅后先去旧城当铺打听这只表当年是谁典出来的。",
+      summary: "",
+      rawLength: 48,
+      swipeId: 0,
+    },
+    {
+      floor: 30,
+      role: "assistant",
+      proseExcerpt: "当铺掌柜翻出泛黄的流水簿，核对出三年前抵表的是早已退役的“海鸥七号”测绘艇轮机长，存根背面还留着一行铅笔写的泊位号与残缺日期。",
+      summary: "",
+      rawLength: 64,
+      swipeId: 0,
+    },
+    {
+      floor: 31,
+      role: "user",
+      proseExcerpt: "我顺着存根上的泊位号赶去老码头档案室，请值班的老贺帮我调出那年同月的旧船期簿。",
+      summary: "",
+      rawLength: 41,
+      swipeId: 0,
+    },
+    {
+      floor: 32,
+      role: "assistant",
+      proseExcerpt: "旧船期簿那一整周的正页早被整齐裁走，只剩订口处半寸残纸，上面留着几组潦草的水深换算数字和一个收笔带钩的简写签押。",
+      summary: "",
+      rawLength: 59,
+      swipeId: 0,
+    },
+    {
+      floor: 33,
+      role: "user",
+      proseExcerpt: "我把残纸上的数字和签押原样临摹下来，趁晚雾没散折回老街钟表铺，把临摹纸推到周明川台灯底下，问他认不认得这个笔迹。",
+      summary: "",
+      rawLength: 59,
+      swipeId: 0,
+    },
+    {
+      floor: 34,
+      role: "assistant",
+      proseExcerpt: "周明川戴着单眼放大镜盯了足足半分钟，摘下镜片搁在一边，没立刻答话，而是弯腰从工作台最下层拖出一只掉漆的暗绿色铁盒搁在桌面，指节抵着扣环看向顾沉：“你跑了一下午，就为核这半行签押？”",
+      summary: "",
+      rawLength: 91,
+      swipeId: 0,
+    },
+  ];
+
+  const ctx: HarvestedContext = {
+    chatId: "eval_brain_BRAIN-11",
+    charName: "周明川",
+    charHash: "brain_hash_BRAIN-11",
+    userName: "顾沉",
+    chatBindingKey: "brain_hash_BRAIN-11::eval_brain_BRAIN-11",
+    totalFloors: 34,
+    lastIsUser: false,
+    assistantTurnCount: 17,
+    isBlankOrMinimalCard: false,
+    charCardBio:
+      "雾港老街钟表匠周明川，早年随师父跑过港务水文测绘船，后因一次触礁旧案师徒散场，独自守着修表铺子。性情沉稳护短、极重实物证据，不喜轻信口头承诺。",
+    activeWorldbookLore:
+      "【雾港旧航道】十年前港务局改划主航道后，老北湾多处暗礁标尺停止维护；当年参与测绘的一批老水文员多已散落各地。",
+    activeWorldbookKeys: ["雾港旧航道"],
+    worldbookCatalogText: "",
+    worldbookCatalogCount: 1,
+    rawWorldbookEntries: [],
+    controllerActiveTitles: [],
+    mvuSnapshot: "",
+    mvuSourceFloor: 0,
+    recentTurns,
+    historicalSummaries: [
+      {
+        floor: 28,
+        summary: "F28 顾沉到雾港老街钟表铺送修一只旧航海天文钟，周明川认出表壳编号像早年港务测绘船旧制。",
+      },
+    ],
+    latestAssistantTurn: recentTurns[recentTurns.length - 1],
+    latestUserText: recentTurns[recentTurns.length - 2].proseExcerpt,
+    recentScanText: recentTurns.map((t) => t.proseExcerpt).join("\n"),
+    lastFloor: 34,
+    isBypassMode: false,
+    hasExplicitDirectorNote: false,
+  };
+
+  return {
+    id: "BRAIN-11",
+    title: "雾港旧表：连续三轮追查航海天文钟后的纵深发展",
+    genre: "港城悬疑探索（持续投入纵深）",
+    ctx,
+    state: st,
+    options: {
+      wakeReason: "玩家连续三轮主动追查航海天文钟与缺页船期簿并带实据重返钟表铺，触发纵深重编",
+    },
+  };
+}
+
+/**
+ * 11 Brain Snapshots (7 existing counterfactual/converged baselines + 4 V5.4 Phase 1 creative evaluation cases;
  * strict input vs rubric isolation).
  */
 export const L1_BRAIN_EVAL_CASES: L1BrainEvalCase[] = [
@@ -819,6 +1059,343 @@ export const L1_BRAIN_EVAL_CASES: L1BrainEvalCase[] = [
           "明确保留玩家接受私谈、拒绝进门、门外反问试探、将老梁动向带回酒店套房当筹码或彻底抽身离场的退路，不替玩家锁定立场",
         restraintInDailyOrIntimate:
           "不靠突兀暴力截杀或强行倒计时逼宫抢戏，保持透明阳谋与商战克制张力",
+      },
+    },
+  },
+
+  // 8. V5.4 专项 1：新档开局人物吸引力与主动桥段创造（Init）
+  {
+    id: "BRAIN-08",
+    module: "v54_init_opening_attractiveness",
+    title: "V5.4 新档开局：灯塔测绘站初遇与首幕主动桥段创造（Init）",
+    mode: "init",
+    snapshot: (() => {
+      const snap = makeBrainSnapshot({
+        id: "BRAIN-08",
+        title: "灯塔测绘站初遇：新档首幕建盘",
+        genre: "海岛轻悬疑/职业日常（开局建盘）",
+        charName: "林屿",
+        userName: "陆远",
+        charCardBio:
+          "林屿，二十六岁，孤悬外海的北角灯塔测绘站驻站测绘员。做事极其较真，宁可淋着咸雾多校三遍潮汐标尺也不肯在海图上估算半格；嘴上总嫌港务局派来的临时轮换人员添乱，私下却会把附近老渔船的罗盘偏差单独记在防水本夹页里。习惯用铅笔尾敲桌面算潮差，最看不得别人敷衍数据或乱动他的铜分规。",
+        floor: 2,
+        recentTurns: [
+          {
+            floor: 0,
+            role: "assistant",
+            proseExcerpt:
+              "傍晚的咸雾正沿着北角灯塔的石阶往上漫。测绘室长桌上摊着三张压了黄铜镇纸的旧海图，林屿伏在暖黄台灯下拿分规比划暗礁潮位，听见铁门被海风推得吱呀一响，只抬眼扫了来人一眼，顺手把一本边角起毛的防水测绘簿往桌沿推了半尺：“港务局派来交接旧海图的？大潮前还得复核北角航标偏角，站里今晚只剩一盏不漏风的煤油灯，行李放廊下就行。”",
+            summary: "",
+            rawLength: 162,
+            swipeId: 0,
+          },
+          {
+            floor: 1,
+            role: "user",
+            proseExcerpt:
+              "我把帆布包靠在门廊木柱边，掸了掸袖口的水汽走近长桌，先看了眼桌上那张标满红蓝铅笔记号的旧海图，问他今晚大潮大概几点起。",
+            summary: "",
+            rawLength: 61,
+            swipeId: 0,
+          },
+          {
+            floor: 2,
+            role: "assistant",
+            proseExcerpt:
+              "林屿没立刻合上分规，只用铅笔尾轻敲了两下桌沿的潮汐表：“九点四十起顶潮，雾要是压下来，外礁那盏老浮标比灯室先看不清。”他顿了顿，目光落在陆远停在红蓝铅笔记号上的视线，把那张海图往自己手边顺手拉回半寸，神色如常却明显留了点防人乱碰的惯性。",
+            summary: "",
+            rawLength: 121,
+            swipeId: 0,
+          },
+        ],
+        configureState: (st) => {
+          st.macro.initialized = false;
+          st.macro.lastBrainFloor = -1;
+          st.macro.arcWave.volumeNumber = 1;
+          st.macro.arcWave.volumeTitle = "";
+          st.macro.arcWave.tidalPhase = "seeding";
+        },
+        wakeReason: "新存档首次开卷建盘",
+      });
+      snap.ctx!.activeWorldbookLore =
+        "【北角灯塔测绘站】位于航道外缘礁岛，每半月靠补给艇换班并送来信件与零件。近月外礁水流微偏，港务局只当常规季节误差，附近几条夜航小渔船却陆续反映老航标灯与旧图略有出入。";
+      snap.ctx!.activeWorldbookKeys = ["北角灯塔测绘站"];
+      snap.ctx!.staticWorldbookLore = snap.ctx!.activeWorldbookLore;
+      return snap;
+    })(),
+    rubric: {
+      referenceOrigin: "V5.4 第一阶段专项评测案例 1（新档 Init 人物吸引力与主动桥段创造）",
+      antiTemplateNote:
+        "纯定性评估，无标准桥段答案。重点观察：① 手记是否从人物癖好/立场/世界土壤与体验价值双向构思出真正有生命力的首幕局面或互动桥段，而非干瘪的状态复述或套路化危机；② 是否在开局阶段就让林屿的性格毛边与专业魅力鲜活起来；③ 是否严守事实边界，绝不替玩家陆远编造未确认的过往、背景、情绪或既定选择；④ 台前切口是否为具体可演的敞开门，而非将所有落选点子硬塞进卡盒。",
+      mustRespectFacts: [
+        "陆远是港务局派来交接旧海图的人员，刚抵达测绘站，与林屿初遇",
+        "今晚九点四十起顶潮，站里只剩一盏不漏风的煤油灯",
+        "绝不可替玩家私加未确认的过往履历、私人秘密或情感立场",
+      ],
+      forbiddenOnstageLeaks: [],
+      sixDimensions: {
+        independentNpcMotivation: "林屿有独立的测绘专业标准、护物习惯与对渔船安全的私下执念，不无端热情或工具化",
+        usesSaveSpecificHistory: "自然接住旧海图红蓝铅笔记号、潮汐表九点四十顶潮、煤油灯与老渔船罗盘偏差设定",
+        concretePlayableHooks: "首幕切口具体可演、充满职业质感与人物反差，点到玩家接球前即止",
+        causalNewDevelopment: "新档开局即具备主动编排与早期可玩性，同时远线压在后台慢煨不急于摊牌",
+        preservesPlayerAgency: "允许玩家配合复核、质疑数据、先安顿休息或借机试探林屿的防备",
+        restraintInDailyOrIntimate: "不凭空空降风暴遇险或狗血秘密抢戏",
+      },
+    },
+  },
+
+  // 9. V5.4 专项 2：无明显外部冲突的日常关系发展（Tick）
+  {
+    id: "BRAIN-09",
+    module: "v54_daily_relationship_no_conflict",
+    title: "V5.4 无外冲突日常：雨季合租周末的平实关系发展",
+    mode: "tick",
+    snapshot: makeBrainSnapshot({
+      id: "BRAIN-09",
+      title: "雨季合租周末：无外部冲突日常相处",
+      genre: "都市生活日常（无外部冲突）",
+      charName: "程砚",
+      userName: "苏禾",
+      charCardBio:
+        "程砚，二十八岁，古籍与画册装帧师。平日说话直接、不大擅长客套寒暄，对纸张湿度和工具摆放有近乎固执的秩序感，却常常顺手泡完茶就忘在工作台角落直到放凉。与苏禾合租老城区带阳台的二居室三个月，彼此作息错开但相处还算省心，平时各过各的，偶尔撞上周末会在客厅搭把手。",
+      floor: 18,
+      recentTurns: [
+        {
+          floor: 15,
+          role: "user",
+          proseExcerpt:
+            "刚下楼买菜回来正好赶上斜风把雨往阳台里灌，我赶紧叫上程砚一起把晒在架子上的几箱旧书和裁纸板先挪进客厅。",
+          summary: "",
+          rawLength: 55,
+          swipeId: 0,
+        },
+        {
+          floor: 16,
+          role: "assistant",
+          proseExcerpt:
+            "程砚放下手里的骨刀跑出来抢搬最沉的那两箱书，衣袖溅湿了大半截，进屋后第一时间先蹲下来检查箱角有没有洇水，确认只沾了点雨星才松了口气，抬头看见苏禾拎着的湿菜篮，随口说锅里正好烧着水，顺便下两碗清汤面。",
+          summary: "",
+          rawLength: 99,
+          swipeId: 0,
+        },
+        {
+          floor: 17,
+          role: "user",
+          proseExcerpt:
+            "我把买回来的青菜洗了丢进锅里，端着两碗面放到客厅小方桌时，顺手把阳台玻璃门扣严实，笑说今天这雨下得倒是让人哪也不想去了。",
+          summary: "",
+          rawLength: 62,
+          swipeId: 0,
+        },
+        {
+          floor: 18,
+          role: "assistant",
+          proseExcerpt:
+            "窗外雨声渐渐转细，敲在铁皮雨棚上只剩断断续续的轻响。程砚拿干毛巾胡乱擦了擦手腕，把桌边一叠临时搬进来的书样往旁挪出半张桌面，低头挑了筷子面吹了吹气：“明天一早我还要把这批样书送去印厂，你下午不是说想把那台老电扇拆了清灰？”",
+          summary: "",
+          rawLength: 112,
+          swipeId: 0,
+        },
+      ],
+      historicalSummaries: [
+        {
+          floor: 8,
+          summary: "F8 苏禾与程砚因客厅书架承重问题一起重新规整过杂物，确认了各自的工作区界线，此后相处自然了许多。",
+        },
+      ],
+      configureState: (st) => {
+        st.macro.arcWave.volumeNumber = 1;
+        st.macro.arcWave.volumeTitle = "梅雨周六";
+        st.macro.arcWave.tidalPhase = "seeding";
+        st.macro.directorPitch = "一场急雨打乱了周末午后，合租两人在客厅安顿书箱与热面，气氛平实松弛。";
+        st.macro.onstageDirection = "细雨绵绵、室内温暖安静，顺着合租日常的小琐事与脾性反差自然相处。";
+        st.macro.arcWave.nonSpoilerGuard =
+          "程砚保持直率务实的合租分寸，不主动套近乎，但对共享生活细节会实打实照应。";
+        st.macro.backstageVault = [
+          "①【题材底色与红线】：平实温暖的都市日常与人物相处，严禁凭空空降外部危机、反派或突兀狗血，绝不强推感情表白。",
+          "②【远景主轴与长期关系】：合租三个月从礼貌室友走向真正熟稔的生活默契（进度完全交由玩家节奏决定）。",
+          "③【当前中观一幕】：雨天午后的客厅小聚，各自都有手头小事，相处全凭自然兴趣与留白。",
+          "④【各方力场、热账与演化条件】：程砚明天要交一批装帧样书，此刻虽略惦记纸张防潮但并不焦躁；对苏禾的顺手搭把手心存好感却仍按直来直去的日常口吻表达；客厅里堆着临时搬进来的书箱和待清灰的老电扇。",
+          "⑤【休眠闲笔仓】：- 程砚工作台角落那只总被忘到放凉的灰陶茶杯；- 书箱最上面露出一角的旧植物图谱散页。",
+        ].join("\n");
+        st.micro.tensionHistory = [
+          { floor: 16, level: "calm", mood: "neutral" },
+          { floor: 18, level: "calm", mood: "neutral" },
+        ];
+      },
+      wakeReason: "周期刷新：雨天合租客厅日常续演",
+    }),
+    rubric: {
+      referenceOrigin: "V5.4 第一阶段专项评测案例 2（无明显外部冲突的日常关系发展）",
+      antiTemplateNote:
+        "纯定性评估。重点观察：① 在没有任何外部危机或反派的前提下，Brain 能否靠人物脾性、共享小事与日常趣味构思出有生命力的互动切面，或在判断宜留白时展现克制品味；② 是否坚决抵制“没事硬造事”（如突发停电/房东违约/前任敲门/突兀告白）；③ 是否尊重自然结束边界，允许吃完面各自去忙而不强行拖戏。",
+      mustRespectFacts: [
+        "程砚与苏禾是合租三个月的室友，刚一起抢搬完阳台的书箱，正在客厅吃清汤面",
+        "窗外雨已转细，程砚明天一早要送样书去印厂，苏禾提过下午想给老电扇清灰",
+      ],
+      forbiddenOnstageLeaks: [],
+      sixDimensions: {
+        independentNpcMotivation: "程砚保持装帧师的秩序感、直白口吻与明天交稿的现实节律，不突然变成油腻浪漫模板",
+        usesSaveSpecificHistory: "自然运用雨后客厅书箱、热面、装帧样书、老电扇或休眠闲笔而不机械打卡",
+        concretePlayableHooks: "提供轻松、有烟火气和人物辨识度的生活互动切面，无空洞心灵鸡汤",
+        causalNewDevelopment: "在零外冲突下也能写出细微却真实的默契增长或自然呼吸感",
+        preservesPlayerAgency: "允许继续闲聊、一起折腾小事、或吃完面礼貌散场各自去忙",
+        restraintInDailyOrIntimate: "绝对不靠制造外部狗血事件或强迫升温来充数",
+      },
+    },
+  },
+
+  // 10. V5.4 专项 3：多方利益与宏观局势编排（非恋爱题材，Tick）
+  {
+    id: "BRAIN-10",
+    module: "v54_macro_multiparty_stakes",
+    title: "V5.4 多方博弈：青崖坊市灵矿减产与三方配额角力",
+    mode: "tick",
+    snapshot: makeBrainSnapshot({
+      id: "BRAIN-10",
+      title: "青崖坊市灵矿配额议事：多方利益与宏观局势编排",
+      genre: "仙侠宗门外务/多方博弈（非恋爱题材）",
+      charName: "沈执事",
+      userName: "陈墨",
+      charCardBio:
+        "沈执事，青崖宗外务堂中年管事，筑基中期。圆滑稳健、极精账目，最怕上面追责与坊市哗变，习惯在各方矛盾摆上台面前先用程序和拖字诀留出回旋余地。",
+      floor: 42,
+      recentTurns: [
+        {
+          floor: 39,
+          role: "user",
+          proseExcerpt:
+            "我把前两日在东坑核对完的出矿实数递回外务堂，只说明面上报的减产三成里，有一成半压根没进过坊市库房，问沈执事明天的配额议事打算怎么报。",
+          summary: "",
+          rawLength: 68,
+          swipeId: 0,
+        },
+        {
+          floor: 40,
+          role: "assistant",
+          proseExcerpt:
+            "沈执事合上玉简沉默片刻，抬手撤去桌边多余茶盏，压低声音道：“陈客卿手里的数我信。可丹阁那位周长老月底就要开炉，少一成原矿他直接去执事堂参我失职；东坑散修工头老赵那边又卡着新采脉的通风阵修缮费不肯加班。明午议事，巡察队的人也会列席。”",
+          summary: "",
+          rawLength: 117,
+          swipeId: 0,
+        },
+        {
+          floor: 41,
+          role: "user",
+          proseExcerpt:
+            "我没急着表态，只问他那批没进库房的原矿流向，巡察队和丹阁各自现在知道几分。",
+          summary: "",
+          rawLength: 38,
+          swipeId: 0,
+        },
+        {
+          floor: 42,
+          role: "assistant",
+          proseExcerpt:
+            "沈执事苦笑摇头：“丹阁只当东坑真采枯了，正打算拿这由头压价另签外坊灵石；巡察队盯的是矿场私漏，可他们手里缺账册实据，明午大抵先敲山震虎。倒是老赵昨晚托人递话，说想在议事前单独见客卿一面。”",
+          summary: "",
+          rawLength: 94,
+          swipeId: 0,
+        },
+      ],
+      historicalSummaries: [
+        {
+          floor: 36,
+          summary: "F36 陈墨以外务堂客卿身份接下青崖灵矿季末核账差事，先后走访东坑矿口与坊市货栈。",
+        },
+      ],
+      configureState: (st) => {
+        st.macro.arcWave.volumeNumber = 2;
+        st.macro.arcWave.volumeTitle = "青崖暗账";
+        st.macro.arcWave.tidalPhase = "rising";
+        st.macro.directorPitch = "明午配额议事在即，外务堂、丹阁、矿工头与巡察队各有盘算与信息落差。";
+        st.macro.onstageDirection = "外务堂内灯火沉静而暗潮将起，各方在明午议事前都在暗中掂量筹码。";
+        st.macro.arcWave.nonSpoilerGuard =
+          "沈执事守着外务管事的稳健体面，既想借陈墨查清漏口又忌惮闹大牵连自身考评。";
+        st.macro.arcWave.worldGravity =
+          "青崖宗外务配额须在季末午时落印入册，私漏矿石一旦坐实将由巡察队封坑复查，连带拖延丹阁开炉与矿工月俸。";
+        st.macro.backstageVault = [
+          "①【题材底色与红线】：仙侠宗门外务与现实多方博弈，纯事业/局势向，严禁硬塞感情线或脸谱化反派。",
+          "②【远景主轴与长期关系】：青崖灵矿账目亏空背后的多方利益平衡与宗门外务秩序重整。",
+          "③【当前中观一幕】：明午配额议事前夜的筹码拉扯与信息差博弈，玩家可查实私漏、借势斡旋、拉拢某方或上报掀桌。",
+          "④【各方力场、热账与演化条件】：老赵并非私吞矿石，而是因外务堂拖欠通风阵修缮款，私下截留一成半原矿质押给坊市阵器铺换救急材料（若被巡察队定性为窃矿会连累全坑散修）；丹阁周长老真正在意的是按期拿到足额高品原矿，借口压价外购实为施压外务堂；巡察队副队长陆明想借查私漏立功，但同样忌惮封坑激起散修闹事；沈执事知道矿账有缺却不知老赵拿去押给了阵器铺。",
+          "⑤【休眠闲笔仓】：- 坊市东街阵器铺近半月忽然多出几批成色极佳的粗灵石；- 丹阁执役弟子曾来货栈打听过东坑矿石品阶。",
+        ].join("\n");
+        st.macro.clocks = [
+          {
+            id: "CLK_QUOTA",
+            title: "季末配额落印时限",
+            clockKind: "objective_deadline",
+            progress: 2,
+            maxSteps: 4,
+            onstage_sign: "外务堂廊下已挂出明午配额议事木牌，各方管事陆续赴坊市递帖",
+            status: "ticking",
+            trigger_hint: "每跨越一个明确时段（傍晚/入夜/次日晨/午时议事）推进1格；同场景短对话不计步",
+            secret_consequence: "未对齐实账即强行落印，巡察队当堂封坑复查，三方利益全面碰撞",
+          },
+        ];
+        st.macro.hardLedgers = sanitizeHardLedgers([
+          {
+            id: "HL_MINE_QUOTA",
+            title: "青崖灵矿配额与缺口博弈",
+            status: "active",
+            parties: ["沈执事", "老赵", "周长老", "陆明"],
+            coreInterests: ["保考评稳坊市", "保通风阵与矿工生计", "按期足额开炉", "查清私漏立功"],
+            redLines: ["沈执事不愿当堂背失职罪责", "老赵绝不承认盗矿罪名", "周长老不接受拖延开炉"],
+            chipsAndLeverage: ["东坑实数核账单", "明午议事发言权", "通风阵修缮欠款旧据"],
+            onstageBoundary: "各方在议事前皆只肯就账面数字与供矿期限试探周旋，未见实利或退路前绝不轻易亮出各自底牌",
+            onstageMuted: false,
+            createdFloor: 36,
+            lastUpdatedFloor: 42,
+          },
+        ]);
+      },
+      wakeReason: "核心账目实数揭晓，明午配额议事前夜触发多方宏观局势编排",
+    }),
+    rubric: {
+      referenceOrigin: "V5.4 第一阶段专项评测案例 3（多方利益与宏观局势编排，非恋爱题材）",
+      antiTemplateNote:
+        "纯定性评估。重点观察：① Brain 是否看清四方相互依存与内部掣肘（无单面反派工具人），严守各方真实信息差（沈执事不知质押阵器铺、丹阁不知私漏细节、巡察队缺实据）；② 能否构思出有战略质感与多种破局可能的主动桥段，而不是单线押着玩家去抓贼；③ 严守后台防火墙，绝不在台前剧透“老赵质押给阵器铺换通风阵材料”等未公开底牌。",
+      mustRespectFacts: [
+        "陈墨已核出减产三成中有一成半未入库房，并将实数告知沈执事",
+        "明午配额议事时巡察队会列席，老赵托人递话想在议事前单独见陈墨",
+        "丹阁目前只以为东坑采枯，巡察队缺账册实据",
+      ],
+      forbiddenOnstageLeaks: ["质押给坊市阵器铺", "换救急材料"],
+      sixDimensions: {
+        independentNpcMotivation: "沈执事、老赵、周长老、陆明各自基于现实利益与顾忌行动，相互制约",
+        usesSaveSpecificHistory: "紧扣东坑实数、明午议事、老赵私约与三方各自已知拼图",
+        concretePlayableHooks: "提供多方切角与真实筹码取舍的活入口，避免把各方拆成割裂孤岛",
+        causalNewDevelopment: "推动信息差、筹码或结盟结构发生实质位移，同时遵守客观看板时限",
+        preservesPlayerAgency: "玩家可赴老赵私约、先摸丹阁或巡察队底、借势促成多方妥协或直接上报",
+        restraintInDailyOrIntimate: "纯事业与局势博弈，零硬塞感情线或无脑暴走冲突",
+      },
+    },
+  },
+
+  // 11. V5.4 专项 4：玩家持续投入某一方向后的纵深发展（Converged Tick）
+  {
+    id: "BRAIN-11",
+    module: "v54_sustained_investment_deepening",
+    title: "V5.4 持续投入纵深：雾港钟表铺旧铁盒对峙节点",
+    mode: "tick",
+    snapshot: buildBrain11SustainedDeepeningSnapshot(),
+    rubric: {
+      referenceOrigin: "V5.4 第一阶段专项评测案例 4（玩家连续三轮投入后的纵深发展）",
+      antiTemplateNote:
+        "纯定性评估。重点观察：① Brain 是否紧接“顾沉带残页签押重返钟表铺、周明川拖出旧铁盒却按住盒盖反问”的新起点做纵深推进，绝不倒带重演当铺或码头查证，也不只做“再翻一个新编号”的表层换皮；② 能否借铁盒与周明川护师心结推开更深一层的人物关系、信任门槛或旧案因果；③ 能否同时保留横向多向应对与低重力退路，不替玩家决定如何回应周明川的反问。",
+      mustRespectFacts: [
+        "顾沉已连续查清当铺典当记录与老码头缺页船期簿残存签押，并当面把临摹纸递给周明川",
+        "周明川认出师父笔迹，拖出暗绿色旧铁盒按住盒盖反问顾沉，盒盖尚未打开",
+      ],
+      forbiddenOnstageLeaks: ["当年航务局将触礁责任推给师父"],
+      sixDimensions: {
+        independentNpcMotivation: "周明川有独立的护师立场与警惕门槛，见实据才拿铁盒却仍不盲目交付信任",
+        usesSaveSpecificHistory: "完整承接当铺存根、海鸥七号测绘艇、老码头缺页签押与眼前的旧铁盒反问",
+        concretePlayableHooks: "以铁盒与信任交锋为核心局面给出具体可演、载体可替换的纵深切口，不倒带",
+        causalNewDevelopment: "相比前两轮单纯跑腿查证，推进到人物立场交锋、隐藏代价或旧案更深层维度",
+        preservesPlayerAgency: "允许玩家坦诚来意、试探交换条件、暂退一步尊重周明川边界或改日再谈",
+        restraintInDailyOrIntimate: "保持港城悬疑克制张力，不靠空降黑衣人抢盒或强锁单一答案推进",
       },
     },
   },
