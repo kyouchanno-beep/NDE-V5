@@ -33,15 +33,11 @@ export interface ProseEvalPackMeta {
 }
 
 export interface ProseEvalSelectionInput {
-  pack?: PilotPackId | string;
-  scenarioIds?: string[];
-  arms?: string[];
+  pack?: unknown;
+  scenarioIds?: unknown;
+  arms?: unknown;
   samplesPerCell?: unknown;
-  entries?: Array<{
-    scenarioId?: unknown;
-    arms?: unknown;
-    samplesPerCell?: unknown;
-  }>;
+  entries?: unknown;
 }
 
 export interface ResolvedProseEvalPlan {
@@ -62,7 +58,7 @@ function sha12(text: string): string {
 }
 
 export const PROSE_EVAL_PRESET_PACKS: ProseEvalPackMeta[] = [
-  // ---- R05 Frozen Legacy Packs (strictly preserved; NEVER silently expanded) ----
+  // ---- R05 Frozen Legacy Packs (strictly preserved; fixed unit count; NEVER silently expanded) ----
   {
     pack: "pilot_all_14",
     suite: "R05",
@@ -91,12 +87,13 @@ export const PROSE_EVAL_PRESET_PACKS: ProseEvalPackMeta[] = [
     entries: [{ scenarioId: "PILOT_S2_PIVOT", arms: [...PILOT_ARM_ORDER], samplesPerCell: 1 }],
   },
 
-  // ---- R06 Research Execution Slices (strictly heterogeneous per-scenario arms & repeats) ----
+  // ---- R06 Research Execution Slices (fixed unit count & heterogeneous per-scenario arms/repeats) ----
   {
     pack: "r06_slice_a_18",
     suite: "R06",
-    label: "R06 切片 A · 18 次（S4 长上下文 A/C/D/E_q/F×2 + S2 亲密倾向 C/D/E_q/F×2）",
-    description: "优先验证真实长上下文接收端收益（R06-S4，10 次）与成人亲密倾向分寸（R06-S2，8 次），均双次独立采样。",
+    label: "R06 切片 A · 18 次（S4 多轮注意力竞争 A/C/D/E_q/F×2 + S2 亲密倾向 C/D/E_q/F×2）",
+    description:
+      "优先验证多轮原始历史与注意力竞争接收端收益（R06-S4，10 次）与成人亲密偏好演化分寸（R06-S2，8 次），均双次独立采样。",
     unitCount: 18,
     entries: [
       { scenarioId: "R06_S4_LONG_CONTEXT", arms: ["A", "C", "D", "E_q", "F"], samplesPerCell: 2 },
@@ -107,7 +104,7 @@ export const PROSE_EVAL_PRESET_PACKS: ProseEvalPackMeta[] = [
     pack: "r06_slice_b_16",
     suite: "R06",
     label: "R06 切片 B · 16 次（S1a/S1b 关系前后 C/D/E_q/F×1 + S3 因果群像 C/D/E_q/F×2）",
-    description: "验证配对关系阶段对照（R06-S1a/S1b，各 4 次）与三人因果群像互相改写条件（R06-S3，8 次）。",
+    description: "验证配对关系阶段对照（R06-S1a/S1b，各 4 次）与三人因果群像实务博弈（R06-S3，8 次）。",
     unitCount: 16,
     entries: [
       { scenarioId: "R06_S1A_BEFORE", arms: ["C", "D", "E_q", "F"], samplesPerCell: 1 },
@@ -119,7 +116,8 @@ export const PROSE_EVAL_PRESET_PACKS: ProseEvalPackMeta[] = [
     pack: "r06_slice_c_12",
     suite: "R06",
     label: "R06 切片 C · 12 单元（S2/S3 补齐 E_q/E_s × 3 次配对；复用 A/B 缓存仅新增 8 次）",
-    description: "将 S2 与 S3 的 E_q / E_s 提升至 3 次完整配对盲评；若切片 A/B 已缓存，4 个既有 E_q 命中缓存不计新增调用，仅需 8 次新调用。",
+    description:
+      "将 S2 与 S3 的 E_q / E_s 提升至 3 次完整配对盲评；若切片 A/B 已缓存，4 个既有 E_q 命中缓存不计新增调用，仅需 8 次新调用。",
     unitCount: 12,
     entries: [
       { scenarioId: "R06_S2_INTIMACY", arms: ["E_q", "E_s"], samplesPerCell: 3 },
@@ -132,7 +130,7 @@ export const PROSE_EVAL_PACK_LABELS: Record<PilotPackId, string> = {
   pilot_all_14: "R05 全量先导 14 次（S1 × 7 臂 + S2 × 7 臂）",
   pilot_s1_7: "R05 单场景 S1 · 7 次（长期关系日常 × 7 臂）",
   pilot_s2_7: "R05 单场景 S2 · 7 次（多人局面转向 × 7 臂）",
-  r06_slice_a_18: "R06 切片 A · 18 次（S4 长上下文 A/C/D/E_q/F×2 + S2 亲密倾向 C/D/E_q/F×2）",
+  r06_slice_a_18: "R06 切片 A · 18 次（S4 多轮注意力竞争 A/C/D/E_q/F×2 + S2 亲密倾向 C/D/E_q/F×2）",
   r06_slice_b_16: "R06 切片 B · 16 次（S1a/S1b 关系前后 C/D/E_q/F×1 + S3 因果群像 C/D/E_q/F×2）",
   r06_slice_c_12: "R06 切片 C · 12 单元（S2/S3 补齐 E_q/E_s × 3 次配对；复用 A/B 缓存仅新增 8 次）",
   custom: "自定义选择（按场景 / 按臂 / 重复采样）",
@@ -179,9 +177,19 @@ export function getR06DatasetFingerprint(): string {
   );
 }
 
-function parseSamplesPerCell(raw: unknown, fieldLabel: string, errors: string[]): number {
-  if (raw === undefined || raw === null || raw === "") return 1;
-  const num = typeof raw === "number" ? raw : Number(String(raw).trim());
+function parseStrictSamplesPerCell(raw: unknown, fieldLabel: string, errors: string[]): number {
+  if (raw === null || raw === "" || typeof raw === "boolean" || typeof raw === "object") {
+    errors.push(
+      `${fieldLabel}无效（${String(raw)}）：仅允许 ${PROSE_EVAL_MIN_SAMPLES_PER_CELL}～${PROSE_EVAL_MAX_SAMPLES_PER_CELL} 的整数（不会静默改写或忽略）。`
+    );
+    return 0;
+  }
+  const num =
+    typeof raw === "number"
+      ? raw
+      : typeof raw === "string" && raw.trim().length > 0
+        ? Number(raw.trim())
+        : Number.NaN;
   if (
     !Number.isFinite(num) ||
     !Number.isInteger(num) ||
@@ -189,14 +197,17 @@ function parseSamplesPerCell(raw: unknown, fieldLabel: string, errors: string[])
     num > PROSE_EVAL_MAX_SAMPLES_PER_CELL
   ) {
     errors.push(
-      `${fieldLabel}无效（${String(raw)}）：仅允许 ${PROSE_EVAL_MIN_SAMPLES_PER_CELL}～${PROSE_EVAL_MAX_SAMPLES_PER_CELL} 的整数（不会静默改写）。`
+      `${fieldLabel}无效（${String(raw)}）：仅允许 ${PROSE_EVAL_MIN_SAMPLES_PER_CELL}～${PROSE_EVAL_MAX_SAMPLES_PER_CELL} 的整数（不会静默改写或忽略）。`
     );
     return 0;
   }
   return num;
 }
 
-function inferSuite(scenarioIds: PilotScenarioId[], map: Map<PilotScenarioId, PilotScenarioSpec>): PilotSuiteId | "MIXED" {
+function inferSuite(
+  scenarioIds: PilotScenarioId[],
+  map: Map<PilotScenarioId, PilotScenarioSpec>
+): PilotSuiteId | "MIXED" {
   const suites = new Set<PilotSuiteId>();
   for (const id of scenarioIds) {
     const sc = map.get(id);
@@ -222,25 +233,56 @@ function dedupeOrdered<T>(items: T[]): T[] {
 
 /**
  * Single authoritative planner shared by preflight preview, runtime execution, server validation, and UI.
- * Supports:
- * 1. Preset packs (`pilot_all_14`, `pilot_s1_7`, `pilot_s2_7`, `r06_slice_a_18`, `r06_slice_b_16`, `r06_slice_c_12`)
- * 2. Custom uniform selection (`pack: "custom"` or explicit `scenarioIds` + `arms` + `samplesPerCell`)
- * 3. Custom heterogeneous per-scenario selection (`entries: [{ scenarioId, arms, samplesPerCell }]`)
- * Strictly rejects unknown scenarios/arms, unsupported Arm B on R06, invalid repeat counts, or empty plans.
+ * Safety invariants:
+ * 1. Fixed preset packs (`pilot_all_14`, `pilot_s1_7`, `pilot_s2_7`, `r06_slice_a_18`, `r06_slice_b_16`,
+ *    `r06_slice_c_12`) strictly preserve their declared unit counts. Conflicting `samplesPerCell` or custom
+ *    fields on a fixed preset pack are explicitly rejected (never silently expanded or silently ignored).
+ * 2. Explicitly supplied invalid types (`entries`, `scenarioIds`, `arms`, `pack`, `samplesPerCell`) are
+ *    strictly rejected with 0 executable cells and NEVER silently fall back to the default 14-unit pack.
+ * 3. All `scenarioId` and `arm` values are normalized (trimmed) and validated BEFORE deduplication,
+ *    guaranteeing every generated `cellId` is strictly unique.
  */
 export function resolveProseEvalPlan(input: ProseEvalSelectionInput = {}): ResolvedProseEvalPlan {
   const scenarioMap = getProseEvalScenarioMap();
   const errors: string[] = [];
 
-  const hasExplicitEntries = Array.isArray(input.entries);
-  const hasExplicitScenarioIds = Array.isArray(input.scenarioIds);
-  const hasExplicitArms = Array.isArray(input.arms);
-  const hasCustomFields = hasExplicitEntries || hasExplicitScenarioIds || hasExplicitArms;
+  const packProvided = input.pack !== undefined;
+  const entriesProvided = input.entries !== undefined;
+  const scenarioIdsProvided = input.scenarioIds !== undefined;
+  const armsProvided = input.arms !== undefined;
+  const samplesProvided = input.samplesPerCell !== undefined;
+  const hasAnyCustomField = entriesProvided || scenarioIdsProvided || armsProvided;
 
-  const rawPack = typeof input.pack === "string" && input.pack.trim() ? input.pack.trim() : undefined;
-  const effectivePack: PilotPackId = rawPack
-    ? (rawPack as PilotPackId)
-    : hasCustomFields
+  let normalizedPack: string | undefined;
+  if (packProvided) {
+    if (typeof input.pack !== "string" || input.pack.trim().length === 0) {
+      errors.push(
+        `pack 参数无效（${String(input.pack)}）：必须为有效的非空执行包标识字符串（绝不回退默认付费包）。`
+      );
+    } else {
+      normalizedPack = input.pack.trim();
+    }
+  }
+
+  if (entriesProvided && !Array.isArray(input.entries)) {
+    errors.push(
+      `entries 参数类型无效（实际类型：${input.entries === null ? "null" : typeof input.entries}）：必须为数组（绝不回退默认付费包）。`
+    );
+  }
+  if (scenarioIdsProvided && !Array.isArray(input.scenarioIds)) {
+    errors.push(
+      `scenarioIds 参数类型无效（实际类型：${input.scenarioIds === null ? "null" : typeof input.scenarioIds}）：必须为字符串数组（绝不回退默认付费包）。`
+    );
+  }
+  if (armsProvided && !Array.isArray(input.arms)) {
+    errors.push(
+      `arms 参数类型无效（实际类型：${input.arms === null ? "null" : typeof input.arms}）：必须为字符串数组（绝不回退默认付费包）。`
+    );
+  }
+
+  const effectivePack: PilotPackId = normalizedPack
+    ? (normalizedPack as PilotPackId)
+    : hasAnyCustomField
       ? "custom"
       : "pilot_all_14";
 
@@ -249,159 +291,216 @@ export function resolveProseEvalPlan(input: ProseEvalSelectionInput = {}): Resol
   let entries: ProseEvalPlanEntry[] = [];
   let topSamplesPerCell = 1;
 
-  if (effectivePack !== "custom" && !preset) {
-    errors.push(`未知的执行包标识：${String(effectivePack)}。`);
-  } else if (preset && !hasCustomFields) {
-    // Allow optional samplesPerCell override ONLY when explicitly provided AND valid on preset?
-    // Keep preset unit counts exact unless custom override requested.
-    if (input.samplesPerCell !== undefined && input.samplesPerCell !== null && input.samplesPerCell !== "") {
-      const parsed = parseSamplesPerCell(input.samplesPerCell, "重复采样次数", errors);
-      if (parsed >= 1) {
-        // Preset slices already encode their exact repeat counts; if caller explicitly passes a matching or custom repeat, only allow override on non-mixed uniform presets or reject mismatch?
-        // Actually for R05 packs (`pilot_all_14`/`pilot_s1_7`/`pilot_s2_7`), allowing samplesPerCell 1..3 is super convenient, while for R06 slices if caller doesn't pass samplesPerCell we keep exact slice repeats.
-        if (preset.suite === "R05") {
-          topSamplesPerCell = parsed;
-          entries = preset.entries.map((e) => ({ ...e, arms: [...e.arms], samplesPerCell: parsed }));
-        } else {
-          // R06 preset slices have exact planned repeats per entry
-          entries = preset.entries.map((e) => ({ ...e, arms: [...e.arms] }));
-          topSamplesPerCell = Math.max(...entries.map((e) => e.samplesPerCell));
+  if (errors.length === 0) {
+    if (effectivePack !== "custom" && !preset) {
+      errors.push(`未知的执行包标识：${String(effectivePack)}。`);
+    } else if (preset) {
+      if (hasAnyCustomField) {
+        errors.push(
+          `固定预设包 ${preset.pack} 不可同时传入自定义 entries / scenarioIds / arms；如需自定义场景、实验臂或重复次数，请明确切换为 pack="custom"。`
+        );
+      } else if (samplesProvided) {
+        const parsed = parseStrictSamplesPerCell(input.samplesPerCell, "重复采样次数", errors);
+        if (parsed >= 1) {
+          const presetRepeats = Array.from(new Set(preset.entries.map((e) => e.samplesPerCell)));
+          if (presetRepeats.length !== 1 || presetRepeats[0] !== parsed) {
+            errors.push(
+              `固定预设包 ${preset.pack} 固定为 ${preset.unitCount} 单元（预设重复次数：${presetRepeats.join("/")}），与传入的 samplesPerCell=${parsed} 冲突（禁止静默扩容或静默忽略）；如需修改重复次数，请明确切换为 pack="custom"。`
+            );
+          } else {
+            entries = preset.entries.map((e) => ({ ...e, arms: [...e.arms] }));
+            topSamplesPerCell = parsed;
+          }
         }
+      } else {
+        entries = preset.entries.map((e) => ({ ...e, arms: [...e.arms] }));
+        topSamplesPerCell = Math.max(...entries.map((e) => e.samplesPerCell));
       }
     } else {
-      entries = preset.entries.map((e) => ({ ...e, arms: [...e.arms] }));
-      topSamplesPerCell = Math.max(...entries.map((e) => e.samplesPerCell));
-    }
-  } else if (hasExplicitEntries) {
-    const defaultSamples = parseSamplesPerCell(input.samplesPerCell, "默认重复采样次数", errors);
-    const seenScenario = new Set<string>();
-    if ((input.entries || []).length === 0) {
-      errors.push("自定义计划 entries 不能为空，至少需要选择一个场景与一个实验臂。");
-    }
-    for (let idx = 0; idx < (input.entries || []).length; idx++) {
-      const rawEntry = input.entries![idx];
-      const scId = typeof rawEntry?.scenarioId === "string" ? rawEntry.scenarioId.trim() : "";
-      const sc = scenarioMap.get(scId as PilotScenarioId);
-      if (!sc) {
-        errors.push(`第 ${idx + 1} 项包含未知场景 ID：${String(rawEntry?.scenarioId ?? "")}。`);
-        continue;
-      }
-      if (seenScenario.has(sc.scenarioId)) {
-        errors.push(`场景 ${sc.shortCode} 在计划中重复出现，请合并为同一项。`);
-        continue;
-      }
-      seenScenario.add(sc.scenarioId);
-
-      const rawArms = Array.isArray(rawEntry?.arms) ? rawEntry.arms : [];
-      if (rawArms.length === 0) {
-        errors.push(`场景 ${sc.shortCode} 至少需要勾选一个实验臂。`);
-        continue;
-      }
-      const supported = getScenarioSupportedArms(sc);
-      const validArms: PilotArmId[] = [];
-      for (const a of rawArms) {
-        const armStr = typeof a === "string" ? a.trim() : String(a);
-        if (!VALID_ARM_SET.has(armStr)) {
-          errors.push(`场景 ${sc.shortCode} 包含未知实验臂：${armStr}。`);
-          continue;
+      // Custom mode (`effectivePack === "custom"`)
+      if (entriesProvided && (scenarioIdsProvided || armsProvided)) {
+        errors.push("自定义模式不可同时传入 entries 与 scenarioIds / arms，请只选择一种自定义结构。");
+      } else if (entriesProvided) {
+        const rawEntries = input.entries as unknown[];
+        const defaultSamples = samplesProvided
+          ? parseStrictSamplesPerCell(input.samplesPerCell, "默认重复采样次数", errors)
+          : 1;
+        const seenScenario = new Set<string>();
+        if (rawEntries.length === 0) {
+          errors.push("自定义计划 entries 不能为空，至少需要选择一个场景与一个实验臂。");
         }
-        if (!supported.includes(armStr as PilotArmId)) {
-          errors.push(
-            `场景 ${sc.shortCode} 不支持实验臂 ${armStr}（R06 场景无冻结 V5.3.3 Arm B 对照，禁止伪造）。`
-          );
-          continue;
+        for (let idx = 0; idx < rawEntries.length; idx++) {
+          const rawEntry = rawEntries[idx] as Record<string, unknown> | null | undefined;
+          if (!rawEntry || typeof rawEntry !== "object" || Array.isArray(rawEntry)) {
+            errors.push(`第 ${idx + 1} 项 entry 格式无效：必须为包含 scenarioId 与 arms 的对象。`);
+            continue;
+          }
+          if (typeof rawEntry.scenarioId !== "string" || rawEntry.scenarioId.trim().length === 0) {
+            errors.push(`第 ${idx + 1} 项缺少有效的字符串 scenarioId。`);
+            continue;
+          }
+          const scId = rawEntry.scenarioId.trim();
+          const sc = scenarioMap.get(scId as PilotScenarioId);
+          if (!sc) {
+            errors.push(`第 ${idx + 1} 项包含未知场景 ID：${scId}。`);
+            continue;
+          }
+          if (seenScenario.has(sc.scenarioId)) {
+            errors.push(`场景 ${sc.shortCode} 在计划中重复出现，请合并为同一项。`);
+            continue;
+          }
+          seenScenario.add(sc.scenarioId);
+
+          if (!Array.isArray(rawEntry.arms) || rawEntry.arms.length === 0) {
+            errors.push(`场景 ${sc.shortCode} 至少需要提供包含一个实验臂的非空 arms 数组。`);
+            continue;
+          }
+          const supported = getScenarioSupportedArms(sc);
+          const normalizedArmsSet = new Set<PilotArmId>();
+          for (const a of rawEntry.arms) {
+            if (typeof a !== "string" || a.trim().length === 0) {
+              errors.push(`场景 ${sc.shortCode} 包含无效实验臂类型：${String(a)}。`);
+              continue;
+            }
+            const armStr = a.trim();
+            if (!VALID_ARM_SET.has(armStr)) {
+              errors.push(`场景 ${sc.shortCode} 包含未知实验臂：${armStr}。`);
+              continue;
+            }
+            if (!supported.includes(armStr as PilotArmId)) {
+              errors.push(
+                `场景 ${sc.shortCode} 不支持实验臂 ${armStr}（R06 场景无冻结 V5.3.3 Arm B 对照，禁止伪造）。`
+              );
+              continue;
+            }
+            normalizedArmsSet.add(armStr as PilotArmId);
+          }
+          const orderedArms = PILOT_ARM_ORDER.filter((a) => normalizedArmsSet.has(a));
+          const entrySamples =
+            rawEntry.samplesPerCell !== undefined
+              ? parseStrictSamplesPerCell(
+                  rawEntry.samplesPerCell,
+                  `场景 ${sc.shortCode} 重复采样次数`,
+                  errors
+                )
+              : defaultSamples;
+          if (orderedArms.length > 0 && entrySamples >= 1) {
+            entries.push({
+              scenarioId: sc.scenarioId,
+              arms: orderedArms,
+              samplesPerCell: entrySamples,
+            });
+          }
         }
-        validArms.push(armStr as PilotArmId);
-      }
-      const orderedArms = PILOT_ARM_ORDER.filter((a) => validArms.includes(a));
-      const entrySamples =
-        rawEntry?.samplesPerCell !== undefined
-          ? parseSamplesPerCell(rawEntry.samplesPerCell, `场景 ${sc.shortCode} 重复采样次数`, errors)
-          : defaultSamples;
-      if (orderedArms.length > 0 && entrySamples >= 1) {
-        entries.push({
-          scenarioId: sc.scenarioId,
-          arms: orderedArms,
-          samplesPerCell: entrySamples,
-        });
-      }
-    }
-    if (entries.length > 0) {
-      topSamplesPerCell = Math.max(...entries.map((e) => e.samplesPerCell));
-    }
-  } else {
-    // Custom uniform selection via scenarioIds + arms + samplesPerCell
-    const parsedSamples = parseSamplesPerCell(input.samplesPerCell, "重复采样次数", errors);
-    topSamplesPerCell = parsedSamples || 1;
-    const rawScenarioIds = Array.isArray(input.scenarioIds) ? input.scenarioIds : [];
-    const rawArms = Array.isArray(input.arms) ? input.arms : [];
+        if (entries.length > 0) {
+          topSamplesPerCell = Math.max(...entries.map((e) => e.samplesPerCell));
+        }
+      } else if (scenarioIdsProvided || armsProvided) {
+        const parsedSamples = samplesProvided
+          ? parseStrictSamplesPerCell(input.samplesPerCell, "重复采样次数", errors)
+          : 1;
+        topSamplesPerCell = parsedSamples || 1;
+        const rawScenarioIds = Array.isArray(input.scenarioIds) ? input.scenarioIds : [];
+        const rawArms = Array.isArray(input.arms) ? input.arms : [];
 
-    if (rawScenarioIds.length === 0) {
-      errors.push("自定义模式至少需要勾选一个场景。");
-    }
-    if (rawArms.length === 0) {
-      errors.push("自定义模式至少需要勾选一个实验臂。");
-    }
+        if (rawScenarioIds.length === 0) {
+          errors.push("自定义模式至少需要勾选一个场景。");
+        }
+        if (rawArms.length === 0) {
+          errors.push("自定义模式至少需要勾选一个实验臂。");
+        }
 
-    const validatedScenarios: PilotScenarioSpec[] = [];
-    for (const rawId of dedupeOrdered(rawScenarioIds)) {
-      const scId = typeof rawId === "string" ? rawId.trim() : String(rawId);
-      const sc = scenarioMap.get(scId as PilotScenarioId);
-      if (!sc) {
-        errors.push(`包含未知场景 ID：${scId}。`);
+        // Normalize and validate FIRST, then deduplicate on canonical scenarioId!
+        const validatedScenarios: PilotScenarioSpec[] = [];
+        const seenScenarioIds = new Set<PilotScenarioId>();
+        for (const rawId of rawScenarioIds) {
+          if (typeof rawId !== "string" || rawId.trim().length === 0) {
+            errors.push(`包含无效场景 ID：${String(rawId)}。`);
+            continue;
+          }
+          const scId = rawId.trim();
+          const sc = scenarioMap.get(scId as PilotScenarioId);
+          if (!sc) {
+            errors.push(`包含未知场景 ID：${scId}。`);
+            continue;
+          }
+          if (!seenScenarioIds.has(sc.scenarioId)) {
+            seenScenarioIds.add(sc.scenarioId);
+            validatedScenarios.push(sc);
+          }
+        }
+
+        // Normalize and validate FIRST, then deduplicate on canonical arm ID!
+        const validatedArmsSet = new Set<PilotArmId>();
+        for (const rawArm of rawArms) {
+          if (typeof rawArm !== "string" || rawArm.trim().length === 0) {
+            errors.push(`包含无效实验臂：${String(rawArm)}。`);
+            continue;
+          }
+          const armStr = rawArm.trim();
+          if (!VALID_ARM_SET.has(armStr)) {
+            errors.push(`包含未知实验臂：${armStr}。`);
+            continue;
+          }
+          validatedArmsSet.add(armStr as PilotArmId);
+        }
+        const orderedArms = PILOT_ARM_ORDER.filter((a) => validatedArmsSet.has(a));
+
+        for (const sc of validatedScenarios) {
+          const supported = getScenarioSupportedArms(sc);
+          const unsupported = orderedArms.filter((a) => !supported.includes(a));
+          if (unsupported.length > 0) {
+            errors.push(
+              `场景 ${sc.shortCode} 不支持实验臂 ${unsupported.join("、")}（R06 场景无冻结 V5.3.3 Arm B 对照，请取消 Arm B 或使用按场景单独选臂）。`
+            );
+          } else if (orderedArms.length > 0 && parsedSamples >= 1) {
+            entries.push({
+              scenarioId: sc.scenarioId,
+              arms: [...orderedArms],
+              samplesPerCell: parsedSamples,
+            });
+          }
+        }
       } else {
-        validatedScenarios.push(sc);
-      }
-    }
-
-    const validatedArms: PilotArmId[] = [];
-    for (const rawArm of dedupeOrdered(rawArms)) {
-      const armStr = typeof rawArm === "string" ? rawArm.trim() : String(rawArm);
-      if (!VALID_ARM_SET.has(armStr)) {
-        errors.push(`包含未知实验臂：${armStr}。`);
-      } else {
-        validatedArms.push(armStr as PilotArmId);
-      }
-    }
-    const orderedArms = PILOT_ARM_ORDER.filter((a) => validatedArms.includes(a));
-
-    for (const sc of validatedScenarios) {
-      const supported = getScenarioSupportedArms(sc);
-      const unsupported = orderedArms.filter((a) => !supported.includes(a));
-      if (unsupported.length > 0) {
-        errors.push(
-          `场景 ${sc.shortCode} 不支持实验臂 ${unsupported.join("、")}（R06 场景无冻结 V5.3.3 Arm B 对照，请取消 Arm B 或使用按场景单独选臂）。`
-        );
-      } else if (orderedArms.length > 0 && parsedSamples >= 1) {
-        entries.push({
-          scenarioId: sc.scenarioId,
-          arms: [...orderedArms],
-          samplesPerCell: parsedSamples,
-        });
+        errors.push("自定义模式必须提供 entries 或 scenarioIds + arms，不能为空。");
       }
     }
   }
 
-  const cells: PilotCellSpec[] = [];
+  let cells: PilotCellSpec[] = [];
   if (errors.length === 0) {
+    const seenCellIds = new Set<string>();
     for (const entry of entries) {
       const sc = scenarioMap.get(entry.scenarioId)!;
       for (const arm of entry.arms) {
         for (let sampleIdx = 1; sampleIdx <= entry.samplesPerCell; sampleIdx++) {
-          cells.push(buildPilotCellForScenarioArm(sc, arm, sampleIdx));
+          const cell = buildPilotCellForScenarioArm(sc, arm, sampleIdx);
+          if (seenCellIds.has(cell.cellId)) {
+            errors.push(`计划解析产生了重复的单元标识 ${cell.cellId}，已拦截。`);
+          } else {
+            seenCellIds.add(cell.cellId);
+            cells.push(cell);
+          }
         }
       }
     }
-    if (cells.length === 0) {
+    if (errors.length > 0) {
+      cells = [];
+    } else if (cells.length === 0) {
       errors.push("当前未解析出任何可执行单元，请检查场景与实验臂选择。");
     }
+  }
+
+  if (errors.length > 0) {
+    entries = [];
+    cells = [];
   }
 
   const selectedScenarioIds = dedupeOrdered(entries.map((e) => e.scenarioId));
   const selectedArms = PILOT_ARM_ORDER.filter((arm) => entries.some((e) => e.arms.includes(arm)));
   const suite = inferSuite(selectedScenarioIds, scenarioMap);
 
-  const packForLabel: PilotPackId = preset && !hasCustomFields ? preset.pack : "custom";
+  const packForLabel: PilotPackId = preset && !hasAnyCustomField ? preset.pack : "custom";
   let packLabel = PROSE_EVAL_PACK_LABELS[packForLabel];
   if (packForLabel === "custom" && cells.length > 0) {
     const scShorts = selectedScenarioIds.map((id) => scenarioMap.get(id)?.shortCode || id).join("+");
@@ -411,8 +510,6 @@ export function resolveProseEvalPlan(input: ProseEvalSelectionInput = {}): Resol
         ? `×${Array.from(uniqueRepeats)[0]}次`
         : `×${Math.min(...uniqueRepeats)}~${Math.max(...uniqueRepeats)}次`;
     packLabel = `自定义 ${cells.length} 单元（${scShorts}｜${selectedArms.join("/")} ${repeatLabel}）`;
-  } else if (preset && !hasCustomFields && preset.suite === "R05" && topSamplesPerCell > 1) {
-    packLabel = `${preset.label} × ${topSamplesPerCell} 次重复（共 ${cells.length} 单元）`;
   }
 
   return {

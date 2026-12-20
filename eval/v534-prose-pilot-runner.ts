@@ -285,10 +285,9 @@ export interface PilotRunIndexEntry {
 }
 
 export interface PilotRunOptions extends ProseEvalSelectionInput {
-  pack?: PilotPackId;
   cachePolicy?: PilotCachePolicy;
-  maxCalls?: number;
-  maxBudgetUsd?: number;
+  maxCalls?: unknown;
+  maxBudgetUsd?: unknown;
   expectedModel?: string;
   confirmReuseBrain?: boolean;
   blindSeed?: string;
@@ -1907,7 +1906,10 @@ export function renderPilotFullReportMarkdown(record: PilotRunRecord): string {
           ]),
       ...(sc.contextStats
         ? [
-            `- **真实长上下文规模统计**：原始历史对话 ${sc.contextStats.rawDialogueTurns} 轮（${sc.contextStats.rawDialogueChars} 字符）｜共享提示词总长 ${sc.contextStats.sharedPromptChars} 字符｜估算 Prompt Tokens ≈ ${sc.contextStats.estimatedPromptTokens}｜窗口占用：32k=${sc.contextStats.contextWindowOccupancy.window32kPct}% / 128k=${sc.contextStats.contextWindowOccupancy.window128kPct}% / 200k=${sc.contextStats.contextWindowOccupancy.window200kPct}% / 1M=${sc.contextStats.contextWindowOccupancy.window1mPct}%`,
+            `- **多轮原始历史规模统计**：${sc.contextStats.rawMessageCount ?? sc.contextStats.rawDialogueTurns} 条历史消息（约 ${sc.contextStats.dialogueExchangeCount ?? Math.floor(sc.contextStats.rawDialogueTurns / 2)} 次双方交互，原始正文 ${sc.contextStats.rawDialogueChars} 字符）｜共享提示词总长 ${sc.contextStats.sharedPromptChars} 字符｜估算 Prompt Tokens ≈ ${sc.contextStats.estimatedPromptTokens}｜窗口占用：32k=${sc.contextStats.contextWindowOccupancy.window32kPct}% / 128k=${sc.contextStats.contextWindowOccupancy.window128kPct}% / 200k=${sc.contextStats.contextWindowOccupancy.window200kPct}% / 1M=${sc.contextStats.contextWindowOccupancy.window1mPct}%`,
+            ...(sc.contextStats.scaleHonestyNote
+              ? [`- **规模定位说明**：${sc.contextStats.scaleHonestyNote}`]
+              : []),
             `- **注意力竞争说明**：${sc.contextStats.attentionCompetitionNote}`,
           ]
         : []),

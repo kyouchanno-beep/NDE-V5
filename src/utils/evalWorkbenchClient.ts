@@ -1971,6 +1971,8 @@ export interface PilotPlanEntry {
 
 export interface PilotScenarioContextStats {
   rawDialogueTurns: number;
+  rawMessageCount?: number;
+  dialogueExchangeCount?: number;
   rawDialogueChars: number;
   sharedPromptChars: number;
   estimatedPromptTokens: number;
@@ -1980,6 +1982,7 @@ export interface PilotScenarioContextStats {
     window200kPct: number;
     window1mPct: number;
   };
+  scaleHonestyNote?: string;
   attentionCompetitionNote: string;
 }
 

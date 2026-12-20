@@ -1888,25 +1888,39 @@ export async function createApp(options?: { rootDir?: string; disableVite?: bool
   app.post("/api/eval/pilot/preflight", async (req: Request, res: Response) => {
     if (!requireEvalAccess(req, res)) return;
     try {
+      if (
+        req.body !== undefined &&
+        (typeof req.body !== "object" || req.body === null || Array.isArray(req.body))
+      ) {
+        res.status(400).json({ ok: false, error: "请求体必须为 JSON 对象。" });
+        return;
+      }
+      const body = (req.body ?? {}) as Record<string, unknown>;
+      if (
+        body.cachePolicy !== undefined &&
+        body.cachePolicy !== "reuse_cached_ok" &&
+        body.cachePolicy !== "force_resample"
+      ) {
+        res.status(400).json({
+          ok: false,
+          error: `无效的 cachePolicy 参数：${String(body.cachePolicy)}。`,
+        });
+        return;
+      }
       const { v534ProsePilot } = await loadEvalBackendModules();
-      const rawPack =
-        typeof req.body?.pack === "string" && req.body.pack.trim()
-          ? req.body.pack.trim()
-          : undefined;
       const cachePolicy =
-        req.body?.cachePolicy === "force_resample" ? "force_resample" : "reuse_cached_ok";
+        body.cachePolicy === "force_resample" ? "force_resample" : "reuse_cached_ok";
       const preview = v534ProsePilot.previewPilotPreflight({
-        pack: rawPack,
-        scenarioIds: Array.isArray(req.body?.scenarioIds) ? req.body.scenarioIds : undefined,
-        arms: Array.isArray(req.body?.arms) ? req.body.arms : undefined,
-        samplesPerCell: req.body?.samplesPerCell,
-        entries: Array.isArray(req.body?.entries) ? req.body.entries : undefined,
+        pack: body.pack,
+        scenarioIds: body.scenarioIds,
+        arms: body.arms,
+        samplesPerCell: body.samplesPerCell,
+        entries: body.entries,
         cachePolicy,
-        expectedModel:
-          typeof req.body?.expectedModel === "string" ? req.body.expectedModel : undefined,
-        confirmReuseBrain: Boolean(req.body?.confirmReuseBrain),
-        maxCalls: req.body?.maxCalls,
-        maxBudgetUsd: req.body?.maxBudgetUsd,
+        expectedModel: typeof body.expectedModel === "string" ? body.expectedModel : undefined,
+        confirmReuseBrain: Boolean(body.confirmReuseBrain),
+        maxCalls: body.maxCalls,
+        maxBudgetUsd: body.maxBudgetUsd,
         rootDir,
       });
       if (preview.blockedByInvalidPlan || preview.blockedByInvalidBudget) {
@@ -1938,34 +1952,44 @@ export async function createApp(options?: { rootDir?: string; disableVite?: bool
       return;
     }
     try {
+      if (
+        req.body !== undefined &&
+        (typeof req.body !== "object" || req.body === null || Array.isArray(req.body))
+      ) {
+        res.status(400).json({ ok: false, error: "请求体必须为 JSON 对象。" });
+        return;
+      }
+      const body = (req.body ?? {}) as Record<string, unknown>;
+      if (
+        body.cachePolicy !== undefined &&
+        body.cachePolicy !== "reuse_cached_ok" &&
+        body.cachePolicy !== "force_resample"
+      ) {
+        res.status(400).json({
+          ok: false,
+          error: `无效的 cachePolicy 参数：${String(body.cachePolicy)}。`,
+        });
+        return;
+      }
       const { v534ProsePilot } = await loadEvalBackendModules();
-      const rawPack =
-        typeof req.body?.pack === "string" && req.body.pack.trim()
-          ? req.body.pack.trim()
-          : undefined;
-      const scenarioIds = Array.isArray(req.body?.scenarioIds) ? req.body.scenarioIds : undefined;
-      const arms = Array.isArray(req.body?.arms) ? req.body.arms : undefined;
-      const entries = Array.isArray(req.body?.entries) ? req.body.entries : undefined;
-      const samplesPerCell = req.body?.samplesPerCell;
       const cachePolicy =
-        req.body?.cachePolicy === "force_resample" ? "force_resample" : "reuse_cached_ok";
+        body.cachePolicy === "force_resample" ? "force_resample" : "reuse_cached_ok";
       const expectedModel =
-        typeof req.body?.expectedModel === "string" ? req.body.expectedModel.trim() : undefined;
-      const confirmReuseBrain = Boolean(req.body?.confirmReuseBrain);
-      const blindSeed =
-        typeof req.body?.blindSeed === "string" ? req.body.blindSeed.trim() : undefined;
+        typeof body.expectedModel === "string" ? body.expectedModel.trim() : undefined;
+      const confirmReuseBrain = Boolean(body.confirmReuseBrain);
+      const blindSeed = typeof body.blindSeed === "string" ? body.blindSeed.trim() : undefined;
 
       const precheck = v534ProsePilot.previewPilotPreflight({
-        pack: rawPack,
-        scenarioIds,
-        arms,
-        samplesPerCell,
-        entries,
+        pack: body.pack,
+        scenarioIds: body.scenarioIds,
+        arms: body.arms,
+        samplesPerCell: body.samplesPerCell,
+        entries: body.entries,
         cachePolicy,
         expectedModel,
         confirmReuseBrain,
-        maxCalls: req.body?.maxCalls,
-        maxBudgetUsd: req.body?.maxBudgetUsd,
+        maxCalls: body.maxCalls,
+        maxBudgetUsd: body.maxBudgetUsd,
         rootDir,
       });
       if (precheck.blockedByInvalidPlan || precheck.blockedByInvalidBudget) {
@@ -1978,8 +2002,8 @@ export async function createApp(options?: { rootDir?: string; disableVite?: bool
       }
 
       const budgetCheck = v534ProsePilot.validatePilotBudgetOverrides({
-        maxCalls: req.body?.maxCalls,
-        maxBudgetUsd: req.body?.maxBudgetUsd,
+        maxCalls: body.maxCalls,
+        maxBudgetUsd: body.maxBudgetUsd,
       });
       const maxCalls = budgetCheck.parsedMaxCalls;
       const maxBudgetUsd = budgetCheck.parsedMaxBudgetUsd;
@@ -1993,11 +2017,11 @@ export async function createApp(options?: { rootDir?: string; disableVite?: bool
 
       const jobPromise = v534ProsePilot
         .runV534ProsePilot({
-          pack: rawPack as any,
-          scenarioIds,
-          arms,
-          samplesPerCell,
-          entries,
+          pack: body.pack,
+          scenarioIds: body.scenarioIds,
+          arms: body.arms,
+          samplesPerCell: body.samplesPerCell,
+          entries: body.entries,
           cachePolicy,
           expectedModel,
           confirmReuseBrain,

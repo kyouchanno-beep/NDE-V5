@@ -516,7 +516,7 @@ export function EvalProsePilotSection({
             </h3>
             <p className="text-[11px] mt-1 leading-relaxed" style={{ color: t.inkSecondary }}>
               保留冻结 R05（2 场景 × 7 臂 = 14 单元，兼容既有缓存），新增 R06 四类核心场景（5 场景入口：关系变化前后配对
-              S1a/S1b、成人亲密倾向 S2、三人因果群像 S3、26 轮真实长上下文 S4；无伪造 Arm B）。支持按切片、按场景/按臂异构勾选与
+              S1a/S1b、成人亲密偏好演化 S2、三人因果群像 S3、40 条消息/20 次交互多轮注意力竞争 S4；无伪造 Arm B）。支持按切片、按场景/按臂异构勾选与
               1～3 次独立重复采样。默认仅调用 <strong>Prose</strong> 角色（0 Brain / 0 Sync / 0 Judge），每单元严格单次 HTTP
               守卫、禁止自动重试，预算上限绝不静默抬高。
             </p>
@@ -1327,10 +1327,11 @@ export function EvalProsePilotSection({
                         }}
                       >
                         <div className="font-sans font-semibold text-[11px] mb-1">
-                          R06-S4 真实长上下文规模与窗口占用统计（Arm A 顶部无人工摘要清单）
+                          R06-S4 多轮原始历史规模与窗口占用统计（Arm A 顶部无人工摘要清单）
                         </div>
                         <div>
-                          原始历史对话：{sc.contextStats.rawDialogueTurns} 轮（
+                          原始历史对话：{sc.contextStats.rawMessageCount ?? sc.contextStats.rawDialogueTurns} 条消息（约{" "}
+                          {sc.contextStats.dialogueExchangeCount ?? Math.floor(sc.contextStats.rawDialogueTurns / 2)} 次双方交互 ·{" "}
                           {sc.contextStats.rawDialogueChars} 字符）｜ 共享 Prompt 总长：
                           {sc.contextStats.sharedPromptChars} 字符 ｜ 估算 Prompt Tokens：≈{" "}
                           {sc.contextStats.estimatedPromptTokens}
@@ -1341,6 +1342,11 @@ export function EvalProsePilotSection({
                           {sc.contextStats.contextWindowOccupancy.window200kPct}% ｜ 1M ={" "}
                           {sc.contextStats.contextWindowOccupancy.window1mPct}%
                         </div>
+                        {sc.contextStats.scaleHonestyNote && (
+                          <div className="font-sans mt-1" style={{ color: t.inkPrimary }}>
+                            {sc.contextStats.scaleHonestyNote}
+                          </div>
+                        )}
                         <div className="font-sans mt-1" style={{ color: t.inkSecondary }}>
                           {sc.contextStats.attentionCompetitionNote}
                         </div>
