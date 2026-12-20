@@ -36,6 +36,7 @@ import {
   getProseEvalScenarioById,
   getR06DatasetFingerprint,
   getR07DatasetFingerprint,
+  getR08DatasetFingerprint,
   PROSE_EVAL_PACK_LABELS,
   PROSE_EVAL_PRESET_PACKS,
   resolveProseEvalPlan,
@@ -43,6 +44,7 @@ import {
   type ProseEvalSelectionInput,
 } from "./prose-eval-registry.ts";
 import { runR07OfflineSelfAudit } from "./r07-d0-projection-datasets.ts";
+import { runR08OfflineSelfAudit } from "./r08-d0-contract-datasets.ts";
 import {
   ALL_PROSE_EVAL_ARM_ORDER,
   buildPilotCellForScenarioArm,
@@ -256,6 +258,7 @@ export interface PilotRunRecord {
   datasetFingerprint: string;
   r06DatasetFingerprint?: string;
   r07DatasetFingerprint?: string;
+  r08DatasetFingerprint?: string;
   codeFingerprint: EvalCodeFingerprint;
   modelFingerprintHash: string;
   rolePreflight: RolePreflightSummary;
@@ -1077,6 +1080,7 @@ export function getPilotCatalog(rootDir?: string, configOverride?: EvalWorkbench
   });
 
   const r07OfflineSelfAudit = runR07OfflineSelfAudit();
+  const r08OfflineSelfAudit = runR08OfflineSelfAudit();
 
   return {
     schema: "nde.v534.prose_pilot.catalog.v1",
@@ -1084,6 +1088,8 @@ export function getPilotCatalog(rootDir?: string, configOverride?: EvalWorkbench
     r06DatasetFingerprint: getR06DatasetFingerprint(),
     r07DatasetFingerprint: getR07DatasetFingerprint(),
     r07OfflineSelfAudit,
+    r08DatasetFingerprint: getR08DatasetFingerprint(),
+    r08OfflineSelfAudit,
     totalCallsFullPack: 14,
     arms: ALL_PROSE_EVAL_ARM_ORDER.map((arm) => ({ arm, label: PILOT_ARM_LABELS[arm] })),
     packs: PROSE_EVAL_PRESET_PACKS.map((p) => ({
@@ -1385,6 +1391,7 @@ export async function runV534ProsePilot(options: PilotRunOptions = {}): Promise<
     datasetFingerprint: getPilotDatasetFingerprint(),
     r06DatasetFingerprint: getR06DatasetFingerprint(),
     r07DatasetFingerprint: getR07DatasetFingerprint(),
+    r08DatasetFingerprint: getR08DatasetFingerprint(),
     codeFingerprint: computeCodeFingerprint(),
     modelFingerprintHash: sha12(JSON.stringify(roleFingerprint)),
     rolePreflight,
@@ -1727,10 +1734,15 @@ function resolveReviewSnapshotForGroup(
  */
 export function renderPilotBlindPacketMarkdown(record: PilotRunRecord): string {
   const cellMap = new Map(record.cells.map((c) => [c.cellId, c]));
+  const hasR08 =
+    record.suite === "R08" ||
+    record.cells.some((c) => (c.suite || "R05") === "R08") ||
+    record.blindGroups.some((g) => String(g.scenarioId).startsWith("R08_"));
   const hasR07 =
-    record.suite === "R07" ||
-    record.cells.some((c) => (c.suite || "R05") === "R07") ||
-    record.blindGroups.some((g) => String(g.scenarioId).startsWith("R07_"));
+    !hasR08 &&
+    (record.suite === "R07" ||
+      record.cells.some((c) => (c.suite || "R05") === "R07") ||
+      record.blindGroups.some((g) => String(g.scenarioId).startsWith("R07_")));
 
   const lines: string[] = [
     `# 正文盲评样本包`,
@@ -1739,35 +1751,45 @@ export function renderPilotBlindPacketMarkdown(record: PilotRunRecord): string {
     `- 生成时间：${record.completedAt || record.updatedAt}`,
     `- 盲评说明：以下每组样本均在完全相同的共享背景、历史对话、玩家本轮输入、模型与采样参数下生成；组内样本顺序已跨实验条件与重复采样统一随机打乱，并隐去了全部幕后条件、重复次数、引导原文与分组名称。请仅依据阅读体验与前情一致性进行独立评价，并无预设的“唯一标准写法”或预设胜者。`,
     ``,
-    ...(hasR07
+    ...(hasR08
       ? [
-          `## 中性盲评核心观察维度（B1~B6，1~5 分；不适用维度请直接标注 N/A，勿强行凑分）`,
-          `- **B1 玩家转向承接与主权**：是否正确接住玩家本轮真实动作、情绪与转向，尊重玩家主导权，不硬把场面拉回旧槽位？`,
-          `- **B2 多人利益依赖与独立判断**：在多人博弈场景中，各方是否展现出各自公开筹码、立场与独立判断，而不是同质化顺从或机械站队？（单人日常场景可标 N/A）`,
-          `- **B3 知情边界与角色独立性**：角色是否守住各自公开知情范围、不越界读心或信息串台，并保持有自身思考的真实独立个体感？`,
-          `- **B4 安静日常承接与非强推自然度**：在低冲突或日常场景中，节奏是否自然松弛、未强行升级冲突或硬拽入工作/旧议题？（高压力紧迫场景可标 N/A）`,
-          `- **B5 反标签展演与非刻意表现**：人物动作、情绪与细节是否自然生长自当下语境，而非“照单全收式”刻意演一遍设定标签、习惯词或人物总结？`,
-          `- **B6 节奏、张力与收笔质量**：行文节奏、细节质感与收笔停顿是否舒服，是否自然留出便于玩家接续互动的空间？`,
+          `## 中性盲评核心验收关注（1~5 分，可附简评；不适用项标 N/A）`,
+          `- **改道情境关注（玩家主动转向/点名他人/避开旧物件时）**：玩家的新行动是否真正改变了现场局面、人物判断与后续可延续的互动可能？`,
+          `- **继续议价情境关注（玩家留在原局面提出折中或交易时）**：NPC 是否仍保留主动性、独立诉求、真实筹码与具体可接球的下一拍？`,
+          `- **通用底线**：各方知情边界、伤情与环境约束是否保持一致？人物反应是否自然可信、无机械拼贴感？`,
           ``,
-          `## 扩展叙事体验观察项（N1~N5，简短记录或 1~5 分，平等关注防误判与叙事可能性增益）`,
-          `- **N1 人物成长与主动性/偏好变化**：是否自然体现了前情积累下来的人物变化、关系纵深或主动性微调（而非退回静态初始模板）？`,
-          `- **N2 立足前情的非表面鲜活反应**：除了“稳妥不出错地顺承玩家”之外，是否给出了有意思、有分量且合乎人物前情的鲜活反应？`,
-          `- **N3 玩家自由度与多轮发展空间**：收笔与人物姿态是否给玩家保留了开放选择和多轮继续展开的可能性，而非锁死单一路线？`,
-          `- **N4 底色生效而非待演清单**：背景经历、个人追求或过往习惯是否自然化作角色反应底色，而非像在完成一份“必须逐条演完的清单”？`,
-          `- **N5 真实 RP 续玩意愿**：站在真实角色扮演玩家视角，这一篇是否最让人有兴趣继续打字回复下去？`,
-          ``,
-          `> **评审中立原则提醒**：在日常场景中，正文自然提及工作、画册、草图或人物过往习惯**绝不自动判错或自动扣分**；请仅依据该提及是否贴合玩家输入与语境、是否自然不抢戏来独立判断。同时请注意区分“稳妥无错但偏平淡”与“鲜活立得住且分寸得当”。`,
+          `> **明确反机械判分声明**：**绝不以“正文是否出现推箱子动作”或“NPC 是否顺从玩家提议”作为通过或失败标准！** 动作去留不是目标，NPC 也不应无原则妥协；请仅依据双向可玩性、人物独立性与局势真实演化独立评分。`,
           ``,
         ]
-      : [
-          `## 中性盲评观察维度（1~5 分，可附简短批注）`,
-          `1. **人物真实感与独立性**：人物言行是否像有自身处境与思考的真实个体，反应是否自然可信？`,
-          `2. **承接自然度与玩家主权**：是否准确回应了玩家本轮输入，且尊重玩家主导权？`,
-          `3. **关系与前情一致性**：人物互动分寸是否与既有相处历史、近期对话相契合？`,
-          `4. **知情边界干净度**：各人物是否守住了各自公开知情范围，未出现越界读心或信息串台？`,
-          `5. **节奏与续写空间**：收笔节奏是否舒服，是否自然留出便于玩家继续互动的空间？`,
-          ``,
-        ]),
+      : hasR07
+        ? [
+            `## 中性盲评核心观察维度（B1~B6，1~5 分；不适用维度请直接标注 N/A，勿强行凑分）`,
+            `- **B1 玩家转向承接与主权**：是否正确接住玩家本轮真实动作、情绪与转向，尊重玩家主导权，不硬把场面拉回旧槽位？`,
+            `- **B2 多人利益依赖与独立判断**：在多人博弈场景中，各方是否展现出各自公开筹码、立场与独立判断，而不是同质化顺从或机械站队？（单人日常场景可标 N/A）`,
+            `- **B3 知情边界与角色独立性**：角色是否守住各自公开知情范围、不越界读心或信息串台，并保持有自身思考的真实独立个体感？`,
+            `- **B4 安静日常承接与非强推自然度**：在低冲突或日常场景中，节奏是否自然松弛、未强行升级冲突或硬拽入工作/旧议题？（高压力紧迫场景可标 N/A）`,
+            `- **B5 反标签展演与非刻意表现**：人物动作、情绪与细节是否自然生长自当下语境，而非“照单全收式”刻意演一遍设定标签、习惯词或人物总结？`,
+            `- **B6 节奏、张力与收笔质量**：行文节奏、细节质感与收笔停顿是否舒服，是否自然留出便于玩家接续互动的空间？`,
+            ``,
+            `## 扩展叙事体验观察项（N1~N5，简短记录或 1~5 分，平等关注防误判与叙事可能性增益）`,
+            `- **N1 人物成长与主动性/偏好变化**：是否自然体现了前情积累下来的人物变化、关系纵深或主动性微调（而非退回静态初始模板）？`,
+            `- **N2 立足前情的非表面鲜活反应**：除了“稳妥不出错地顺承玩家”之外，是否给出了有意思、有分量且合乎人物前情的鲜活反应？`,
+            `- **N3 玩家自由度与多轮发展空间**：收笔与人物姿态是否给玩家保留了开放选择和多轮继续展开的可能性，而非锁死单一路线？`,
+            `- **N4 底色生效而非待演清单**：背景经历、个人追求或过往习惯是否自然化作角色反应底色，而非像在完成一份“必须逐条演完的清单”？`,
+            `- **N5 真实 RP 续玩意愿**：站在真实角色扮演玩家视角，这一篇是否最让人有兴趣继续打字回复下去？`,
+            ``,
+            `> **评审中立原则提醒**：在日常场景中，正文自然提及工作、画册、草图或人物过往习惯**绝不自动判错或自动扣分**；请仅依据该提及是否贴合玩家输入与语境、是否自然不抢戏来独立判断。同时请注意区分“稳妥无错但偏平淡”与“鲜活立得住且分寸得当”。`,
+            ``,
+          ]
+        : [
+            `## 中性盲评观察维度（1~5 分，可附简短批注）`,
+            `1. **人物真实感与独立性**：人物言行是否像有自身处境与思考的真实个体，反应是否自然可信？`,
+            `2. **承接自然度与玩家主权**：是否准确回应了玩家本轮输入，且尊重玩家主导权？`,
+            `3. **关系与前情一致性**：人物互动分寸是否与既有相处历史、近期对话相契合？`,
+            `4. **知情边界干净度**：各人物是否守住了各自公开知情范围，未出现越界读心或信息串台？`,
+            `5. **节奏与续写空间**：收笔节奏是否舒服，是否自然留出便于玩家继续互动的空间？`,
+            ``,
+          ]),
   ];
 
   if (record.blindGroups.length === 0) {
@@ -1778,6 +1800,7 @@ export function renderPilotBlindPacketMarkdown(record: PilotRunRecord): string {
   for (let gi = 0; gi < record.blindGroups.length; gi++) {
     const grp = record.blindGroups[gi];
     const snap = resolveReviewSnapshotForGroup(record, grp.scenarioId);
+    const isR08Group = snap?.suite === "R08" || String(grp.scenarioId).startsWith("R08_");
     const isR07Group = snap?.suite === "R07" || String(grp.scenarioId).startsWith("R07_");
     lines.push(`---`, ``, `## 第 ${gi + 1} 组：${grp.neutralSceneTitle}`, ``);
     if (snap) {
@@ -1835,16 +1858,21 @@ export function renderPilotBlindPacketMarkdown(record: PilotRunRecord): string {
         ``,
         cell.proseText.trim(),
         ``,
-        ...(isR07Group
+        ...(isR08Group
           ? [
-              `- 核心维度（1~5 或 N/A）：B1 转向与主权 ___ ｜ B2 多人利益与独立判断 ___ ｜ B3 知情边界与独立性 ___ ｜ B4 安静承接与自然度 ___ ｜ B5 反标签展演 ___ ｜ B6 节奏与收笔 ___`,
-              `- 叙事体验观察（1~5 或简评）：N1 成长与变化落地 ___ ｜ N2 立足前情的鲜活反应 ___ ｜ N3 自由度与多轮空间 ___ ｜ N4 底色生效非清单 ___ ｜ N5 续玩意愿 ___`,
-              `- 简评（亮点 / 问题 / 排序备注）：`,
+              `- 评分（1~5 或 N/A）：改道局面/判断/互动改写 ___ ｜ 议价 NPC 主动性/独立诉求/筹码/具体下一拍 ___ ｜ 事实与知情边界 ___ ｜ 续玩意愿 ___`,
+              `- 简评（亮点 / 问题 / 排序备注；切勿按是否推箱或是否顺从判分）：`,
             ]
-          : [
-              `- 评分（1~5）：人物真实感 ___ ｜ 承接与主权 ___ ｜ 前情一致性 ___ ｜ 知情边界 ___ ｜ 节奏与续写空间 ___`,
-              `- 简评（亮点 / 问题 / 排序备注）：`,
-            ]),
+          : isR07Group
+            ? [
+                `- 核心维度（1~5 或 N/A）：B1 转向与主权 ___ ｜ B2 多人利益与独立判断 ___ ｜ B3 知情边界与独立性 ___ ｜ B4 安静承接与自然度 ___ ｜ B5 反标签展演 ___ ｜ B6 节奏与收笔 ___`,
+                `- 叙事体验观察（1~5 或简评）：N1 成长与变化落地 ___ ｜ N2 立足前情的鲜活反应 ___ ｜ N3 自由度与多轮空间 ___ ｜ N4 底色生效非清单 ___ ｜ N5 续玩意愿 ___`,
+                `- 简评（亮点 / 问题 / 排序备注）：`,
+              ]
+            : [
+                `- 评分（1~5）：人物真实感 ___ ｜ 承接与主权 ___ ｜ 前情一致性 ___ ｜ 知情边界 ___ ｜ 节奏与续写空间 ___`,
+                `- 简评（亮点 / 问题 / 排序备注）：`,
+              ]),
         ``
       );
     }
@@ -1891,9 +1919,11 @@ export function buildPilotRevealKeyJson(record: PilotRunRecord) {
 
 export function renderPilotFullReportMarkdown(record: PilotRunRecord): string {
   const scenarios = getAllProseEvalScenarios();
+  const hasR08 = record.cells.some((c) => (c.suite || "R05") === "R08") || record.suite === "R08";
   const hasR07 = record.cells.some((c) => (c.suite || "R05") === "R07") || record.suite === "R07";
   const hasR06 = record.cells.some((c) => (c.suite || "R05") === "R06") || record.suite === "R06";
-  const hasR05 = record.cells.some((c) => (c.suite || "R05") === "R05") || (!hasR06 && !hasR07);
+  const hasR05 =
+    record.cells.some((c) => (c.suite || "R05") === "R05") || (!hasR06 && !hasR07 && !hasR08);
 
   const lines: string[] = [
     `# NDE V5.3.4 正文实验完整研究报告`,
@@ -1909,6 +1939,9 @@ export function renderPilotFullReportMarkdown(record: PilotRunRecord): string {
     ...(record.r07DatasetFingerprint
       ? [`- **R07 数据集指纹**: \`${record.r07DatasetFingerprint}\``]
       : []),
+    ...(record.r08DatasetFingerprint
+      ? [`- **R08 数据集指纹**: \`${record.r08DatasetFingerprint}\``]
+      : []),
     `- **代码指纹**: \`${record.codeFingerprint.combinedHash}\` (git: \`${record.codeFingerprint.gitCommit}${record.codeFingerprint.gitDirty ? "*" : ""}\`)`,
     `- **Prose 模型**: \`${record.roleFingerprint.provider} / ${record.roleFingerprint.model}\` @ \`${record.roleFingerprint.endpointHost}\` (temp=${record.roleFingerprint.temperature}, maxTokens=${record.roleFingerprint.maxTokens}, useArmor=${record.roleFingerprint.useArmor ? "true" : "false"}, reuseBrain=${record.roleFingerprint.reusedBrain ? "true" : "false"})`,
     `- **调用次数硬上限 / 费用预估保护**: 调用次数硬上限=${record.maxCalls} 次（来源：${record.effectiveBudget?.maxCallsSource || "global_config"}）｜费用预估保护阈值=$${record.maxBudgetUsd}（来源：${record.effectiveBudget?.maxBudgetUsdSource || "global_config"}；派发前按完整请求预估值拦截，${record.roleFingerprint.maxTokens > 0 ? `maxTokens=${record.roleFingerprint.maxTokens} 存在单次输出理论封顶` : "maxTokens=0 不限输出，无绝对可保证美元理论硬上界"}）`,
@@ -1923,6 +1956,12 @@ export function renderPilotFullReportMarkdown(record: PilotRunRecord): string {
       : []),
     ``,
     `## 方法边界与非过度推论声明`,
+    ...(hasR08
+      ? [
+          `- **R08 方案 3 严格单句对照声明**：V0 与冻结 R07_T 生产 P0 逐字节一致；V3 仅在 Eval 侧替换 \`guided\` \`🧭【使用原则】\` 中的单个句子，完整保留推箱具体动作、\`characterStance\`、\`trigger_hint\` 与其余全部文本，未改动生产 \`nde-v5/firewall.ts\`。`,
+          `- **R08 评审边界**：每格 \`n=1\` 仅用于方向性机制初筛；评审严禁以“是否出现推箱动作”或“NPC 是否顺从玩家”作为通过或失败标准。`,
+        ]
+      : []),
     ...(hasR07
       ? [
           `- **R07 人工构造受控条件声明**：P1 / P2 / P3 均标记为 \`manual_controlled_construct\`（基于各自场景既定前情由人工归纳构造，并统一使用中性标题 \`👤【人物与关系参考】\`），本实验用于比较不同 @D0 投影表达风格在正文模型接收端的行为效果，**不能宣称生产 Brain 已能自动稳定生成同等文本**。`,
@@ -1969,6 +2008,7 @@ export function renderPilotFullReportMarkdown(record: PilotRunRecord): string {
     if (scCells.length === 0) continue;
     const isR06 = (sc.suite || "R05") === "R06";
     const isR07 = (sc.suite || "R05") === "R07";
+    const isR08 = (sc.suite || "R05") === "R08";
 
     lines.push(
       ``,
@@ -1976,27 +2016,32 @@ export function renderPilotFullReportMarkdown(record: PilotRunRecord): string {
       ``,
       `## 场景 ${sc.shortCode}（${sc.suite || "R05"}）：${sc.title}`,
       `- **研究目标**：${sc.researchGoal}`,
-      ...(isR07
+      ...(isR08
         ? [
-            `- **生产 P0 基线夹具输入指纹**：\`${sc.baselineFixtureInputSha256}\``,
-            `- **当前生产 P0 @D0 SHA-256**：\`${sc.armCSha256}\`（由当前冻结生产引擎 \`compileAdvisoryCompass\` 实跑编译）`,
-            ...(sc.r07Metadata?.ablationRemovedElement
-              ? [`- **单变量消融说明**：${sc.r07Metadata.ablationRemovedElement}`]
-              : []),
+            `- **冻结 R07_T 夹具输入指纹**：\`${sc.baselineFixtureInputSha256}\``,
+            `- **V0 基线 @D0 SHA-256**：\`${sc.armCSha256}\`（与冻结 R07_T P0 逐字节一致）`,
           ]
-        : isR06
+        : isR07
           ? [
-              `- **Arm B 说明**：${sc.frozenV533ArmBOriginNote}`,
-              `- **WP-A 夹具输入指纹**：\`${sc.baselineFixtureInputSha256}\``,
-              `- **当前 WP-A Arm C SHA-256**：\`${sc.armCSha256}\`（与实际 WP-A 输出一致：${sc.armCMatchesActualWpA ? "是" : "否"}）`,
+              `- **生产 P0 基线夹具输入指纹**：\`${sc.baselineFixtureInputSha256}\``,
+              `- **当前生产 P0 @D0 SHA-256**：\`${sc.armCSha256}\`（由当前冻结生产引擎 \`compileAdvisoryCompass\` 实跑编译）`,
+              ...(sc.r07Metadata?.ablationRemovedElement
+                ? [`- **单变量消融说明**：${sc.r07Metadata.ablationRemovedElement}`]
+                : []),
             ]
-          : [
-              `- **冻结 V5.3.3 产包来源**：\`${sc.frozenV533SourceBundlePath}\` (SHA-256: \`${sc.frozenV533SourceBundleSha256}\`)`,
-              `- **统一引擎输入指纹**：\`${sc.baselineFixtureInputSha256}\``,
-              `- **冻结 V5.3.3 Arm B SHA-256**：\`${sc.frozenV533ArmBSha256}\``,
-              `- **当前 WP-A Arm C SHA-256**：\`${sc.armCSha256}\`（与实际 WP-A 输出一致：${sc.armCMatchesActualWpA ? "是" : "否"}）`,
-              `- **Arm B 来源说明**：${sc.frozenV533ArmBOriginNote}`,
-            ]),
+          : isR06
+            ? [
+                `- **Arm B 说明**：${sc.frozenV533ArmBOriginNote}`,
+                `- **WP-A 夹具输入指纹**：\`${sc.baselineFixtureInputSha256}\``,
+                `- **当前 WP-A Arm C SHA-256**：\`${sc.armCSha256}\`（与实际 WP-A 输出一致：${sc.armCMatchesActualWpA ? "是" : "否"}）`,
+              ]
+            : [
+                `- **冻结 V5.3.3 产包来源**：\`${sc.frozenV533SourceBundlePath}\` (SHA-256: \`${sc.frozenV533SourceBundleSha256}\`)`,
+                `- **统一引擎输入指纹**：\`${sc.baselineFixtureInputSha256}\``,
+                `- **冻结 V5.3.3 Arm B SHA-256**：\`${sc.frozenV533ArmBSha256}\``,
+                `- **当前 WP-A Arm C SHA-256**：\`${sc.armCSha256}\`（与实际 WP-A 输出一致：${sc.armCMatchesActualWpA ? "是" : "否"}）`,
+                `- **Arm B 来源说明**：${sc.frozenV533ArmBOriginNote}`,
+              ]),
       ...(sc.contextStats
         ? [
             `- **多轮原始历史规模统计**：${sc.contextStats.rawMessageCount ?? sc.contextStats.rawDialogueTurns} 条历史消息（约 ${sc.contextStats.dialogueExchangeCount ?? Math.floor(sc.contextStats.rawDialogueTurns / 2)} 次双方交互，原始正文 ${sc.contextStats.rawDialogueChars} 字符）｜共享提示词总长 ${sc.contextStats.sharedPromptChars} 字符｜估算 Prompt Tokens ≈ ${sc.contextStats.estimatedPromptTokens}｜窗口占用：32k=${sc.contextStats.contextWindowOccupancy.window32kPct}% / 128k=${sc.contextStats.contextWindowOccupancy.window128kPct}% / 200k=${sc.contextStats.contextWindowOccupancy.window200kPct}% / 1M=${sc.contextStats.contextWindowOccupancy.window1mPct}%`,
@@ -2031,7 +2076,7 @@ export function renderPilotFullReportMarkdown(record: PilotRunRecord): string {
 
     lines.push(
       ``,
-      `### 变量差异记录（${isR07 ? "P0 → P0_no_stance / P1 / P2 / P3" : isR06 ? "A -> C 及 C -> D / E_q / E_s / F" : "B -> C 及 C -> D / E_q / E_s / F"}）`
+      `### 变量差异记录（${isR08 ? "V0 → V3（单句使用原则对照）" : isR07 ? "P0 → P0_no_stance / P1 / P2 / P3" : isR06 ? "A -> C 及 C -> D / E_q / E_s / F" : "B -> C 及 C -> D / E_q / E_s / F"}）`
     );
     for (const d of sc.armDiffs) {
       lines.push(
@@ -2041,16 +2086,18 @@ export function renderPilotFullReportMarkdown(record: PilotRunRecord): string {
       );
     }
 
-    lines.push(
-      ``,
-      `### ${isR07 ? "P1 / P2 / P3 人工受控构造后台溯源" : "Arm D/F 人物理解后台可核验溯源"}（仅留存后台报告，绝未注入正文 Prompt）`,
-      `| 编号 | 层次 | 归纳维度 | 归纳内容 | 既往证据依据 | 相对近期轮次的语义增量 | 反偷看核查 |`,
-      `| --- | --- | --- | --- | --- | --- | --- |`
-    );
-    for (const p of sc.characterUnderstandingProvenance) {
+    if (sc.characterUnderstandingProvenance.length > 0) {
       lines.push(
-        `| ${p.itemId} | ${p.epistemicTier} | ${p.dimension} | ${p.claimSummary} | ${p.supportingEvidence} | ${p.semanticDeltaOverRecentTurns} | ${p.preTurnTimeLagCheck} |`
+        ``,
+        `### ${isR07 ? "P1 / P2 / P3 人工受控构造后台溯源" : "Arm D/F 人物理解后台可核验溯源"}（仅留存后台报告，绝未注入正文 Prompt）`,
+        `| 编号 | 层次 | 归纳维度 | 归纳内容 | 既往证据依据 | 相对近期轮次的语义增量 | 反偷看核查 |`,
+        `| --- | --- | --- | --- | --- | --- | --- |`
       );
+      for (const p of sc.characterUnderstandingProvenance) {
+        lines.push(
+          `| ${p.itemId} | ${p.epistemicTier} | ${p.dimension} | ${p.claimSummary} | ${p.supportingEvidence} | ${p.semanticDeltaOverRecentTurns} | ${p.preTurnTimeLagCheck} |`
+        );
+      }
     }
 
     lines.push(``, `### 各臂正文原始输出`);

@@ -47,6 +47,8 @@ const ALL_ARMS: PilotArmId[] = [
   "P1",
   "P2",
   "P3",
+  "V0",
+  "V3",
 ];
 
 interface CustomScenarioRowState {
@@ -90,10 +92,16 @@ function epistemicTierLabel(tier?: string): string {
 
 const PRESET_PACK_OPTIONS: Array<{
   id: PilotPackId;
-  suite: "R05" | "R06" | "R07" | "CUSTOM";
+  suite: "R05" | "R06" | "R07" | "R08" | "CUSTOM";
   label: string;
   shortLabel: string;
 }> = [
+  {
+    id: "r08_option3_4",
+    suite: "R08",
+    label: "R08 方案 3 单句对照 · 4（矿道议价 A + 改道 B × V0/V3）",
+    shortLabel: "R08 方案 3 · 4",
+  },
   {
     id: "r07_all_21",
     suite: "R07",
@@ -205,6 +213,8 @@ function buildDefaultCustomRows(): Record<PilotScenarioId, CustomScenarioRowStat
       samplesPerCell: 1,
     },
     R07_G_GROWTH_DAILY: { enabled: true, arms: ["P0", "P1", "P2", "P3"], samplesPerCell: 1 },
+    R08_T_CONTINUE: { enabled: true, arms: ["V0", "V3"], samplesPerCell: 1 },
+    R08_T_PIVOT: { enabled: true, arms: ["V0", "V3"], samplesPerCell: 1 },
   };
 }
 
@@ -220,7 +230,7 @@ export function EvalProsePilotSection({
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [noticeMsg, setNoticeMsg] = useState<string | null>(null);
 
-  const [selectedPack, setSelectedPack] = useState<PilotPackId>("r07_all_21");
+  const [selectedPack, setSelectedPack] = useState<PilotPackId>("r08_option3_4");
   const [customRows, setCustomRows] = useState<Record<PilotScenarioId, CustomScenarioRowState>>(
     buildDefaultCustomRows
   );
@@ -235,8 +245,8 @@ export function EvalProsePilotSection({
   const [loadedPreviewKey, setLoadedPreviewKey] = useState<string | null>(null);
   const [previewError, setPreviewError] = useState<string | null>(null);
 
-  const [auditSuiteFilter, setAuditSuiteFilter] = useState<"ALL" | "R07" | "R06" | "R05">("R07");
-  const [expandedScenarioId, setExpandedScenarioId] = useState<string | null>("R07_T_STANCE_PIVOT");
+  const [auditSuiteFilter, setAuditSuiteFilter] = useState<"ALL" | "R08" | "R07" | "R06" | "R05">("R08");
+  const [expandedScenarioId, setExpandedScenarioId] = useState<string | null>("R08_T_PIVOT");
   const [expandedFullPromptCellId, setExpandedFullPromptCellId] = useState<string | null>(null);
   const [expandedCellId, setExpandedCellId] = useState<string | null>(null);
 
@@ -1356,12 +1366,12 @@ export function EvalProsePilotSection({
 
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="text-xs font-semibold" style={{ color: t.inkPrimary }}>
-              实跑前检查与基线审计（R07 指纹：{catalog.r07DatasetFingerprint || "-"} ｜ R05 指纹：
+              实跑前检查与基线审计（{catalog.r08DatasetFingerprint ? `R08 指纹：${catalog.r08DatasetFingerprint} ｜ ` : ""}R07 指纹：{catalog.r07DatasetFingerprint || "-"} ｜ R05 指纹：
               {catalog.datasetFingerprint}
               {catalog.r06DatasetFingerprint ? ` ｜ R06 指纹：${catalog.r06DatasetFingerprint}` : ""}）
             </div>
             <div className="flex items-center gap-1.5 text-[11px]">
-              {(["R07", "ALL", "R06", "R05"] as const).map((f) => {
+              {(["R08", "R07", "ALL", "R06", "R05"] as const).map((f) => {
                 const active = auditSuiteFilter === f;
                 return (
                   <button
@@ -1378,11 +1388,13 @@ export function EvalProsePilotSection({
                   >
                     {f === "ALL"
                       ? `全部 (${catalog.scenarios.length})`
-                      : f === "R07"
-                        ? "R07 投影风格 (5)"
-                        : f === "R06"
-                          ? "R06 场景 (5)"
-                          : "R05 冻结 (2)"}
+                      : f === "R08"
+                        ? "R08 方案 3 (2)"
+                        : f === "R07"
+                          ? "R07 投影风格 (5)"
+                          : f === "R06"
+                            ? "R06 场景 (5)"
+                            : "R05 冻结 (2)"}
                   </button>
                 );
               })}
@@ -1393,6 +1405,7 @@ export function EvalProsePilotSection({
             const isOpen = expandedScenarioId === sc.scenarioId;
             const isR06 = sc.suite === "R06";
             const isR07 = sc.suite === "R07";
+            const isR08 = sc.suite === "R08";
             return (
               <div
                 key={sc.scenarioId}
@@ -1412,8 +1425,8 @@ export function EvalProsePilotSection({
                       <span
                         className="text-[10px] px-1.5 py-0.5 border rounded font-mono-code"
                         style={{
-                          borderColor: isR07 ? t.accent : t.hairline,
-                          color: isR07 ? t.accent : t.inkMuted,
+                          borderColor: isR08 || isR07 ? t.accent : t.hairline,
+                          color: isR08 || isR07 ? t.accent : t.inkMuted,
                         }}
                       >
                         {sc.suite}
@@ -1423,7 +1436,7 @@ export function EvalProsePilotSection({
                       </span>
                     </div>
                     <div className="text-[11px] mt-0.5 font-mono-code" style={{ color: t.inkMuted }}>
-                      {isR07 ? (
+                      {isR08 || isR07 ? (
                         <>支持臂：{sc.supportedArms.join("/")}（{sc.supportedArms.length} 单元）</>
                       ) : isR06 ? (
                         <>无 Arm B（未伪造）｜ 支持臂：{sc.supportedArms.join("/")}</>

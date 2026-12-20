@@ -7,6 +7,11 @@ import {
   R07_T_ARMS,
 } from "./r07-d0-projection-datasets.ts";
 import {
+  getR08DatasetFingerprint,
+  getR08Scenarios,
+  R08_ARMS,
+} from "./r08-d0-contract-datasets.ts";
+import {
   ALL_PROSE_EVAL_ARM_ORDER,
   buildPilotCellForScenarioArm,
   getPilotScenarios,
@@ -21,7 +26,7 @@ import {
   type PilotSuiteId,
 } from "./v534-prose-pilot-datasets.ts";
 
-export { getR07DatasetFingerprint };
+export { getR07DatasetFingerprint, getR08DatasetFingerprint };
 
 export const PROSE_EVAL_MIN_SAMPLES_PER_CELL = 1;
 export const PROSE_EVAL_MAX_SAMPLES_PER_CELL = 3;
@@ -188,6 +193,20 @@ export const PROSE_EVAL_PRESET_PACKS: ProseEvalPackMeta[] = [
     unitCount: 4,
     entries: [{ scenarioId: "R07_G_GROWTH_DAILY", arms: [...R07_MAIN_ARMS], samplesPerCell: 1 }],
   },
+
+  // ---- R08 Option 3 Direct Validation Pack (4 cells: 2 frozen R07_T inputs × V0/V3) ----
+  {
+    pack: "r08_option3_4",
+    suite: "R08",
+    label: "R08 方案 3 单句对照 · 4 次（矿道继续议价 A + 主动改道 B × V0/V3）",
+    description:
+      "沿用冻结 R07_T 完整前情、推箱具体动作与 characterStance，仅替换 guided 🧭【使用原则】单句（V0 vs V3），双输入各 2 单元共 4 次调用。",
+    unitCount: 4,
+    entries: [
+      { scenarioId: "R08_T_CONTINUE", arms: [...R08_ARMS], samplesPerCell: 1 },
+      { scenarioId: "R08_T_PIVOT", arms: [...R08_ARMS], samplesPerCell: 1 },
+    ],
+  },
 ];
 
 export const PROSE_EVAL_PACK_LABELS: Record<PilotPackId, string> = {
@@ -202,6 +221,7 @@ export const PROSE_EVAL_PACK_LABELS: Record<PilotPackId, string> = {
   r07_m_4: "R07 多人博弈 M · 4 次（潮汐七号 P0/P1/P2/P3）",
   r07_t_5: "R07 转向消融 T · 5 次（北山矿道 P0/P0_no_stance/P1/P2/P3）",
   r07_g_4: "R07 人物成长 G · 4 次（松针修钟铺 P0/P1/P2/P3）",
+  r08_option3_4: "R08 方案 3 单句对照 · 4 次（矿道继续议价 A + 主动改道 B × V0/V3）",
   custom: "自定义选择（按场景 / 按臂 / 重复采样）",
 };
 
@@ -216,7 +236,8 @@ export function getAllProseEvalScenarios(): PilotScenarioSpec[] {
   }));
   const r06 = getR06Scenarios();
   const r07 = getR07Scenarios();
-  return [...r05, ...r06, ...r07];
+  const r08 = getR08Scenarios();
+  return [...r05, ...r06, ...r07, ...r08];
 }
 
 export function getProseEvalScenarioMap(): Map<PilotScenarioId, PilotScenarioSpec> {

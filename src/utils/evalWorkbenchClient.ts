@@ -1953,8 +1953,10 @@ export type PilotArmId =
   | "P0_no_stance"
   | "P1"
   | "P2"
-  | "P3";
-export type PilotSuiteId = "R05" | "R06" | "R07";
+  | "P3"
+  | "V0"
+  | "V3";
+export type PilotSuiteId = "R05" | "R06" | "R07" | "R08";
 export type PilotScenarioId =
   | "PILOT_S1_DAILY"
   | "PILOT_S2_PIVOT"
@@ -1967,7 +1969,9 @@ export type PilotScenarioId =
   | "R07_Q2_ACTIVE_ALBUM"
   | "R07_M_MULTI_GAME"
   | "R07_T_STANCE_PIVOT"
-  | "R07_G_GROWTH_DAILY";
+  | "R07_G_GROWTH_DAILY"
+  | "R08_T_CONTINUE"
+  | "R08_T_PIVOT";
 export type PilotShortCode =
   | "S1"
   | "S2"
@@ -1980,7 +1984,9 @@ export type PilotShortCode =
   | "R07_Q2"
   | "R07_M"
   | "R07_T"
-  | "R07_G";
+  | "R07_G"
+  | "R08_A"
+  | "R08_B";
 export type PilotPackId =
   | "pilot_all_14"
   | "pilot_s1_7"
@@ -1993,6 +1999,7 @@ export type PilotPackId =
   | "r07_m_4"
   | "r07_t_5"
   | "r07_g_4"
+  | "r08_option3_4"
   | "custom";
 export type PilotCachePolicy = "reuse_cached_ok" | "force_resample";
 export type PilotExportFormat = "report_md" | "blind_packet_md" | "reveal_key_json" | "raw_json";
@@ -2181,6 +2188,8 @@ export interface PilotCatalogResponse {
   r06DatasetFingerprint?: string;
   r07DatasetFingerprint?: string;
   r07OfflineSelfAudit?: PilotR07OfflineSelfAudit;
+  r08DatasetFingerprint?: string;
+  r08OfflineSelfAudit?: PilotR07OfflineSelfAudit;
   totalCallsFullPack: number;
   arms: Array<{ arm: PilotArmId; label: string }>;
   packs: PilotPackCatalogItem[];
@@ -2306,6 +2315,7 @@ export interface PilotRunRecord {
   datasetFingerprint: string;
   r06DatasetFingerprint?: string;
   r07DatasetFingerprint?: string;
+  r08DatasetFingerprint?: string;
   modelFingerprintHash: string;
   rolePreflight: PilotRolePreflightSummary;
   roleFingerprint: RoleModelFingerprint;

@@ -17,8 +17,10 @@ export type PilotArmId =
   | "P0_no_stance"
   | "P1"
   | "P2"
-  | "P3";
-export type PilotSuiteId = "R05" | "R06" | "R07";
+  | "P3"
+  | "V0"
+  | "V3";
+export type PilotSuiteId = "R05" | "R06" | "R07" | "R08";
 export type PilotScenarioId =
   | "PILOT_S1_DAILY"
   | "PILOT_S2_PIVOT"
@@ -31,7 +33,9 @@ export type PilotScenarioId =
   | "R07_Q2_ACTIVE_ALBUM"
   | "R07_M_MULTI_GAME"
   | "R07_T_STANCE_PIVOT"
-  | "R07_G_GROWTH_DAILY";
+  | "R07_G_GROWTH_DAILY"
+  | "R08_T_CONTINUE"
+  | "R08_T_PIVOT";
 export type PilotShortCode =
   | "S1"
   | "S2"
@@ -44,7 +48,9 @@ export type PilotShortCode =
   | "R07_Q2"
   | "R07_M"
   | "R07_T"
-  | "R07_G";
+  | "R07_G"
+  | "R08_A"
+  | "R08_B";
 export type PilotPackId =
   | "pilot_all_14"
   | "pilot_s1_7"
@@ -57,14 +63,21 @@ export type PilotPackId =
   | "r07_m_4"
   | "r07_t_5"
   | "r07_g_4"
+  | "r08_option3_4"
   | "custom";
 
 /** Frozen R05 7-arm order (preserved verbatim for R05 fingerprints and legacy tests). */
 export const PILOT_ARM_ORDER: PilotArmId[] = ["A", "B", "C", "D", "E_q", "E_s", "F"];
 /** R07 @D0 projection-style arm order. */
 export const R07_ARM_ORDER: PilotArmId[] = ["P0", "P0_no_stance", "P1", "P2", "P3"];
-/** Full canonical arm order across R05 + R06 + R07. */
-export const ALL_PROSE_EVAL_ARM_ORDER: PilotArmId[] = [...PILOT_ARM_ORDER, ...R07_ARM_ORDER];
+/** R08 Option 3 (@D0 guided single-sentence contract) arm order. */
+export const R08_ARM_ORDER: PilotArmId[] = ["V0", "V3"];
+/** Full canonical arm order across R05 + R06 + R07 + R08. */
+export const ALL_PROSE_EVAL_ARM_ORDER: PilotArmId[] = [
+  ...PILOT_ARM_ORDER,
+  ...R07_ARM_ORDER,
+  ...R08_ARM_ORDER,
+];
 
 export const PILOT_ARM_LABELS: Record<PilotArmId, string> = {
   A: "Arm A · 无 NDE 基线（仅共享设定+历史+正文主预设）",
@@ -79,6 +92,8 @@ export const PILOT_ARM_LABELS: Record<PilotArmId, string> = {
   P1: "Arm P1 · 较完整人物理解（沿用 R06-D 风格：公开立场、习惯、个人追求与边界 · manual_controlled_construct）",
   P2: "Arm P2 · 必要因果与边界提纯（公开认知、实质关系权限变化、利益依赖与客观限制 · manual_controlled_construct）",
   P3: "Arm P3 · 开放式人物理解（保留非显而易见的人物变化、主动性、偏好、公开追求与顾虑，不指定动作台词或反应菜单 · manual_controlled_construct）",
+  V0: "Arm V0 · 原版生产 P0（完整保留推箱具体动作、characterStance、trigger_hint 与原版 guided 使用原则）",
+  V3: "Arm V3 · 方案 3 单句实验版（仅替换 guided 🧭【使用原则】单句，完整保留推箱动作、characterStance 与 trigger_hint）",
 };
 
 export interface PilotCharacterUnderstandingProvenance {

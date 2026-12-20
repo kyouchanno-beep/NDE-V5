@@ -191,7 +191,7 @@ test("R07-4: All 5 R07 preset packs resolve exact cell counts and reject invalid
   });
   assert.equal(badLegacy.valid, false);
 
-  assert.equal(getAllProseEvalScenarios().length, 12);
+  assert.equal(getAllProseEvalScenarios().length, 14);
 });
 
 test("R07-5: Catalog exposes r07OfflineSelfAudit, r07DatasetFingerprint, and full pre-run System+User request previews", () => {

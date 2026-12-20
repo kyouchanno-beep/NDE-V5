@@ -189,9 +189,9 @@ test("R06-1: R05 legacy scenarios, 14-unit pilot_all_14, fingerprint, and cache.
 
 test("R06-2: All 5 R06 scenario entries have unique IDs/shortCodes, zero fabricated Arm B, live WP-A Arm C match, and all 4 alt inputs pass leak/non-peeking guards", () => {
   const all = getAllProseEvalScenarios();
-  assert.equal(all.length, 12);
-  assert.equal(new Set(all.map((s) => s.scenarioId)).size, 12);
-  assert.equal(new Set(all.map((s) => s.shortCode)).size, 12);
+  assert.equal(all.length, 14);
+  assert.equal(new Set(all.map((s) => s.scenarioId)).size, 14);
+  assert.equal(new Set(all.map((s) => s.shortCode)).size, 14);
 
   const r06 = getR06Scenarios();
   assert.equal(r06.length, 5);
@@ -526,8 +526,8 @@ test("R06-6: Duplicate prose across repeats emits warning WITHOUT auto-retry; bl
     assert.equal(blindMd.includes("已确认长期经历与关系演变"), false);
 
     const catalog = getPilotCatalog(dir, cfg);
-    assert.equal(catalog.scenarios.length, 12);
-    assert.equal(catalog.packs.length, 11);
+    assert.equal(catalog.scenarios.length, 14);
+    assert.equal(catalog.packs.length, 12);
     assert.equal(catalog.cachedRepeatCountsByScenario.R06_S4_LONG_CONTEXT.r1, 1);
     assert.equal(catalog.cachedRepeatCountsByScenario.R06_S4_LONG_CONTEXT.r2, 1);
     assert.equal(catalog.cachedRepeatCountsByScenario.R06_S4_LONG_CONTEXT.r3, 0);
