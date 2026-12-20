@@ -1305,6 +1305,10 @@ export async function createApp(options?: { rootDir?: string; disableVite?: bool
       const mutedSubjects = Array.isArray(req.body?.mutedSubjects)
         ? req.body.mutedSubjects.filter((s: unknown): s is string => typeof s === "string")
         : undefined;
+      const nonSpoilerGuardPolicy =
+        req.body?.nonSpoilerGuardPolicy === "ablation_suppress_guard"
+          ? "ablation_suppress_guard"
+          : "coexist_auditable";
       const out = cuProto.previewCuProtoCustomBranch({
         record,
         branchLabel:
@@ -1318,6 +1322,7 @@ export async function createApp(options?: { rootDir?: string; disableVite?: bool
         playerWithdrawing:
           typeof req.body?.playerWithdrawing === "boolean" ? req.body.playerWithdrawing : undefined,
         mutedSubjects,
+        nonSpoilerGuardPolicy,
       });
       if (!out.ok) {
         res.status(400).json({ ok: false, error: out.error });

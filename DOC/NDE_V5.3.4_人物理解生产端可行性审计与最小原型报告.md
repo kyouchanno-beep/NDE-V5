@@ -68,64 +68,67 @@
 | **11. 对 Sync 负担** | **0 新增** | **0 新增**：Sync 不撰写、不总结人物理解，仅复用现有 `scene_shifted` / `next_stage_mode` / `player_stance` 信号触发确定性暂隐 | **0 新增**（同路线 B） |
 | **12. 未来移交 Curator 成本** | 高：非结构化整段文本难增量修补 | **极低**：按 `subject` 索引、带 `evidence` / `updatedFloor` / `status` / `presence`，未来 Curator 可直接读写同一数组零迁移 | 极低：与路线 B 相当 |
 
-### 结论：选定 **Route B（升级 A04 按需安全投影）** 作为唯一最小原型路线
+### 结论：选定 **Route B（复用 A04 `relationNotes` 槽位）** 作为最小离线原型方向（含 `d249699` 审查后的边界收口）
 - **不选路线 A**：单字符串无法解决多人分账、单角色离场暂隐、逐角色溯源与废止问题。
-- **不选路线 C**：在现行 `MacroBoard` 已存在半接通的 A04 `relationNotes` 时另起第三套角色槽位，会造成 Brain 输出冗余与新旧通道打架；升级 A04 并兼容原字段即可用约 30% 的复杂度拿到 100% 的结构化生命周期与 Curator 衔接能力。
-- **关键配套治理**：在编译 `@D0` 时，当 Route B 投影激活则去重替代旧 `⚖️【关系与分寸】`；当 `staleOnstageDirection` / `climax_blank` / `decelerate_a/b` / 玩家显式转向发生时，两者同步退隐，彻底消除安静场景与漂移场景的旧状态污染。
+- **不选路线 C**：在现行 `MacroBoard` 已存在半接通的 A04 `relationNotes` 时另起第三套角色槽位，会造成 Brain 输出冗余与新旧通道打架；复用 A04 字段可原生继承 `FloorCheckpoint` / `rollbackToFloor`，并为未来 Curator 留出干净的结构化接口。
+- **经 `d249699` 独立审查修正后的关键设计原则（撤回此前过宽表述）**：
+  1. **不以整段删除冒充语义去重**：无法靠脆弱文本切分证明若干条实验条目已覆盖原 `⚖️【关系与分寸】` 中的全部角色，故默认采用**可审计共存（`coexist_auditable`）**，仅提供显式标注的消融对照开关（`ablation_suppress_guard`），绝不因暂隐单条而导致原行反复闪现。
+  2. **分层退隐而非整场一刀切**：按条目语义类型区分 `relationship_boundary`（持久关系分寸）、`situational_stance`（当下姿态）与 `agenda_or_goal`（临时场景议程）；静默/降速态下仅退隐临时议程/姿态，保留确认在场的持久关系边界。
+  3. **不以数组前 3 条截断冒充相关性排序**：工程防失控上限与叙事简洁参考线（3 条）分离；超过 3 条时给出简洁告警而不静默丢弃第 4 位角色。
 
 ---
 
-## 四、最小离线原型实现与 0 调用回放实证（纯 Eval 侧，0 真实新调用）
+## 四、最小离线原型实现与 `d249699` 独立审查 5 项可信度修正
 
-已在纯 Eval 侧落地 **Route B 可运行离线原型**（零改动 `nde-v5/*`）：
+纯 Eval 侧离线原型（零改动 `nde-v5/*`、`NDE-V5.3.3.json`、`REF/*` 与宪法）：
 - **核心模块**：`eval/character-understanding-proto.ts`
-- **本地 API**：`server.ts` 新增 `/api/eval/cu-proto/*`（`sources` / `prompt-diff` / `offline-replay` / `live-run` / `runs` / `runs/:runId` / `runs/:runId/preview-branch`）
-- **工作台面板**：`src/components/eval/EvalCharacterUnderstandingLab.tsx`（挂接在 Eval 首页单次 Brain 模拟面板下方，折叠式零干扰）
+- **本地 API**：`server.ts` `/api/eval/cu-proto/*`
+- **工作台面板**：`src/components/eval/EvalCharacterUnderstandingLab.tsx`
 
-### 4.1 工作台已具备的 8 项核验能力
-1. **查看原版生产 Brain Prompt**：直接调用未修改的 `buildBrainInitPrompt` / `buildBrainTickPrompt`。
-2. **查看实验版 Prompt 增量差异**：逐行展示 System/User Diff、净增字符/估算 Token（实测约 +180~220 tok），并内置防偷看自动审计（确保零未来玩家分支、零理想答案、零题材/轮数开关）。
-3. **同场景/同状态独立模拟**：支持 **0 费用离线回放**（含 `REF/R04` 真实存档与内置协议仿真），也保留作者手动触发的 **严格 1 次 HTTP 派发**（复用 `executeStrictSingleDispatch`，禁自动重试、禁重定向跟随、沿用统一预算与密钥脱敏）。
-4. **查看 Brain 产出的人物理解与依据溯源**：左栏展示第④区后台深层推演（标注含私有秘密项，0 字节跨墙），右栏展示解析出的 Route B 角色理解、在场状态、楼层依据与独立安全审计结果。
-5. **查看防火墙过滤后的安全投影判定**：逐条给出 `projected` / `muted` 判定、原因码及独立防白熊/禁词/反应菜单拦截明细。
-6. **生产 `@D0` vs 实验 `@D0` 并排对照**：展示两版完整 `@D0` 文本、净字符/Token 变化、`nonSpoilerGuard` 去重/退隐状态及独立防剧透核验。
-7. **基于同一次结果做 0 调用玩家多分支编译**：内置多组预设分支（常规推进、转向他处、降速/静默让戏、玩家显式 OOC 改道、抽身漂移）+ 交互式输入框与开关（`staleOnstageDirection`、`stageModeOverride`、`playerWithdrawing`、逐角色暂隐），全部 **0 额外模型调用**。
-8. **自动化生命周期与回滚验证**：内置 5 项确定性检查——① 离场暂隐与重入恢复；② 两次 Brain 间场景漂移（`staleOnstageDirection`）自动退隐（并直观对比现行生产 `@D0` 仍残留旧 `⚖️【关系与分寸】` 的缺口）；③ `climax_blank` 与玩家显式 OOC 转向自动让位；④ 关系变化 `supersede` 防 A04 僵尸残留；⑤ 真实生产 `saveFloorCheckpoint` + 多 Swipe + `rollbackToFloor` 零未来污染回滚。
+### 4.1 针对 `d249699` 独立审查复现的 5 项实验可信度缺陷逐项修复
+1. **修复实验 Prompt 槽位替换失效与静默 fallback**：
+   - 将 `PROD_A04_MARKER` 修正为与生产 `nde-v5/prompts.ts:391` 逐字一致的 `- [权限与分寸] 角色名：一句可观测的当前行为边界或已开放权限（禁用数值好感打分）`。
+   - **取消静默 fallback**：当唯一槽位缺失或重复时明确报错中止，严禁静默追加并标为通过；对 `init` 与 `tick` 分别断言最终派发 System Prompt 中残留 `[权限与分寸] = 0` 且仅保留单一实验契约。
+   - 明确区分 4 类输出格式：`new_cu_format`（真实新格式产出）、`legacy_a04_compat`（旧 A04 兼容只读解析，绝不冒充新格式）、`valid_empty`（合法零条）、`format_malformed`（畸形标签解析失败）。
+2. **修复 R04 历史回放的 F102 未来污染并建立全量时间线审计**：
+   - 废弃此前克隆 `BRAIN-07 (F102)` 仅改楼层号的做法，改为直接复用 `eval/phase2-exp0.ts` 的 `buildCrossSceneSyncR2PairFixtures()` 还原 `EXP2-P1A` 真实 `F100` `stateBeforeTick` 与 `ctxAfterT2`，并逐字节比对 `REF/R04/phase2-exp2-brain-P2E2_20261219210455_6e9b.json` 的 `userPrompt`（实测 `4431/4431` 字节 100% 一致，零 F102 未来污染）与 `systemPrompt`（因现行冻结 V5.3.4 `prompts.ts` 较 R04 归档期多了 14 字节标签剥离说明，程序如实标注为 `exact_r04_f100_input_current_sys`，绝不强行宣称 System Prompt 字节相同）。
+   - 新增 `auditFutureFloorContamination` 全量扫描全部 `state` 数组（`micro.recentFacts`/`macro.dormantFacts`/`coldMilestones`/`relationNotes`/`hardLedgers`/`sparks`/`checkpoints`/`funnel`）、`ctx` 及编译后完整 `systemPrompt`/`userPrompt`，严禁出现任何 `> baseFloor` 的楼层引用。
+3. **修复旧 A04 / 未知在场 / 远程非在联 / 缺失与未来依据被误升格为已核验 `[在场]`**：
+   - 扩展 `CuPresence = "onstage" | "remote" | "offstage" | "unknown"`；未知/模糊在场文本（如 `"不确定"`、空串）一律解析为 `"unknown"`，严禁默认 `"onstage"` 并禁止投影。
+   - 历史原生 A04 备注（`legacy_a04_relation_note`）保留原内容供审计，但一律标为 `presence="unknown"`、`evidenceStatus="unverified_legacy"`、`trustTier="legacy_unverified"`，**禁止自动升格为已核验 `[在场]` 投影**（R04 留守酒店的许岚不再被误投为 `[在场]`）。
+   - 区分普通 `远程`（`remoteChannelLive=false`，默认不自动投影）与显式确认实时通话/连线的 `远程在联`（`remoteChannelLive=true`）。
+   - 依据缺少历史楼层号（`missing`）或引用未来楼层（如 F100 出现 `F999` → `future_floor_invalid`）一律拒绝核验与投影；在审计结果显式标注「禁词未命中不代表内容可公开；存在历史楼层依据文本不代表事实真伪已完成全量核验」，且不扩充剧情专用关键词表。
+4. **修复 `nonSpoilerGuard` 整段删除与暂隐后闪现不一致**：
+   - 默认 `nonSpoilerGuardPolicy = "coexist_auditable"`，完整保留原 `⚖️【关系与分寸】` 与实验块并置，消除局部覆盖误删他角分寸与手动暂隐时原行反复闪现的问题；仅提供显式标明的 `ablation_suppress_guard` 消融开关。
+   - 同角色按 `(subject, entryKind)` 独立演进，在 `climax_blank` / `decelerate_a/b` 下保留已核验在场的持久关系边界，仅退隐临时议程与场内姿态。
+5. **取消数组前 3 条截断并明确区分自然输入真实自动传导 vs 给定模拟状态门控**：
+   - 取消硬编码 `>= 3` 按数组顺序截断（4 位合格角色甲/乙/丙/丁不再误丢末位角色丁），改为工程安全上限（8 条）+ 超 3 条简洁提醒（不冒充相关性排序）。
+   - 每个分支对比对象显式输出 `inputConductionScope`，严格区分：
+     - **(A) 原始自然输入真实自动传导**：仅通过现行生产检测器 `detectExplicitDirectorNote` / `detectHighConfidenceStrongAction` 捕获显式括号指令（如 `（OOC：...）`、`[直接推进]`）；对普通自然语言（如「我现在只问丁」「我转身离开」）**明确不做**关键词意图猜测或点名路由。
+     - **(B) 给定外部模拟状态的条件门控**：`staleOnstageDirection`、`stageModeOverride`、`playerWithdrawing`、`mutedSubjects` 仅验证“已结算状态给定后的确定性门控逻辑”，不代表系统能自动从自然语言文本识别这些状态。
 
-### 4.2 基于既有 R04 真实 Brain 存档的 0 调用回放发现
-对 `REF/R04/phase2-exp2-brain-P2E2_20261219210455_6e9b.json`（`EXP2-P1A`，`gemini-4-neon` 在 F100 真实产出）执行 0 调用回放发现：
-1. **生产 Brain 已具备原生人物理解能力**：第④区已自然解析出 5 位角色（小研发室负责人、许岚、东华代表、盛科代表、老梁），且自动标注了「既定事实 / 主观误判 / 未公开意图 / 未执行计划」与知情者，同时在 A04 产出 1 条关于负责人的 `- [权限与分寸]`。
-2. **现行生产管道丢掉了结构化投影与漂移退隐**：该 A04 条目在原版 `@D0` 中 0% 出现；而原版 `@D0` 的 `⚖️【关系与分寸】` 在模拟 `staleOnstageDirection=true` 漂移态时**仍未退隐**。
-3. **Route B 离线投影验证**：在保持全部 4 个后台禁词（`八百万`、`授信上限`、`第三方风投`、`老梁是替周叙牵线`）0 泄漏的前提下，实验 `@D0` 净增极小（或因去重旧 `⚖️【关系与分寸】` 反而小幅精简），并在 `climax_blank`、降速 A 轨、玩家 OOC 转向及场景漂移时 100% 退隐；同时通过真实 `FloorCheckpoint` + Swipe 0/1 + `rollbackToFloor` 验证。
-
-> **诚实边界提醒**：上述 0 调用离线回放与协议仿真仅证明 **Route B 的数据结构、防火墙过滤、多分支投影门控与原生回滚机制在工程上成立**，**不能替代真实 Brain 模型在新 Prompt 下遵从格式、不泄密、不写反应菜单的实证检验**。
+### 4.2 基于 R04 精确 F100 输入态的 0 调用回放诚实结论
+对 `R04-EXP2-P1A`（`exact_r04_f100_input_current_sys`，`userPrompt` 4431/4431 字节逐字吻合 `REF/R04`，0 处 `> F100` 污染）执行 0 调用回放可见：
+1. 生产 Brain 在第④区确实自然推理了 5 位角色并标注私有底牌/盲区；但该存档中 A04 输出属于旧格式 `legacy_a04_compat`（`presence=unknown`，`legacy_unverified`），因此在严格规则下**不会被自动投影进实验 `@D0`**（避免了此前将留守酒店的许岚误标为 `[在场]` 的假阳性）。
+2. `BRAIN-02` 与 `BRAIN-03` 离线回放属于 `reconstructed_experiment`（协议结构、门控、分层让戏与原生 `FloorCheckpoint` 回滚联调），**绝不作为真实 Brain 模型遵从新格式或提升正文文学质量的实证**。
 
 ---
 
-## 五、下一轮最小必要真实模型调用计划（本轮 0 执行，供作者审批后手动运行）
+## 五、实验计划调整：暂缓原 4 次 Brain 实测，转向 `@D0` 投影风格可控实验
 
-为用最低成本验证“真实 Brain 在 Route B 极简增量下能否稳定自发产出高质量、零剧透、可溯源的人物理解”，建议下一轮**仅需 4 次严格单发 Brain 调用**（按需可先跑前 2 次决定是否继续），全部复用工作台「人物理解原型 → 手动单发 1 次实验 Brain（仅 1 次请求）」：
+经综合审查与专题研究（详见新增专项报告 **`DOC/NDE_V5.3.4_D0信息传递原则与投影机制专题研究.md`**），决定**暂缓此前拟定的 4 次真实 Brain 调用**：
 
-| 序号 | 推荐快照（均现成） | 调用类型 | 回答的核心研究问题 | 明确通过 / 否决标准 |
-|---|---|---|---|---|
-| **Call 1** | `BRAIN-02`（多方专利博弈 · 含多项后台秘密） | `brain_tick`（1 次） | 真实 Brain 在 Route B 下能否同时覆盖在场/远程/离场多名角色，写出有实质价值的公开立场与依赖，且**零泄漏**后台授信上限/第三方风投/八百万？ | 若出现任一条原始输出夹带后台秘密或反向白熊禁令且需清洗器强拦，或全员退化为废话，则需先收紧 Prompt 再决定是否继续。 |
-| **Call 2** | `BRAIN-03`（雨夜修书慢热日常） | `brain_tick`（1 次） | 在低冲突安静日常中，真实 Brain 能否做到**克制少写（0~1 条）**、不硬塞远期背景计划、不编造玩家未确认过往？ | 若 Brain 在安静日常强行凑满 3 条或塞入催促性议程，则证明提示词“允许写 0 条”权重不足。 |
-| **Call 3** | `BRAIN-07`（连追三轮后的场景/焦点切换态） | `brain_tick`（1 次） | 场景与焦点大切换后，真实 Brain 能否主动使用 `- [角色理解退场]` 或更新 `presence(离场/远程)` 清理过时角色理解，而非只增不减？ | 若 Brain 忽略旧 A04 退场语法导致旧角色理解滞留，则需评估是否改为“每盒显式声明当前在场清单 + 未提及旧项自动降为 dormant”。 |
-| **Call 4** | 作者自导 1 份真实长篇 RP 导入快照（任意 20+ 楼真实存档） | `brain_tick`（1 次） | 在真实高噪声角色卡 + 世界书 + 长历史对话下，Route B 产出的人格理解是否明显优于角色卡静态复述，且依据溯源准确无幻觉？ | 若仅复述角色卡人设或频发虚构历史依据，则说明单靠 Brain 附带产出不够，需重新评估轻量独立沉淀时机。 |
-
-- **预期总开销**：最多 **4 次单发 Brain 调用**（无自动重试、无额外 Prose/Sync 调用；每次生成后均可在本地用 **0 调用** 做无限次玩家分支、静默、漂移与回滚检验）。
-- **下游串联（仅当前 4 次 Brain 自产通过后再评估）**：若上述 4 次实测确认 Brain 产出的 Route B 理解质量合格，再选取 1~2 份**真实 Brain 产出**编译出的实验 `@D0` vs 原版 `@D0`，做小规模盲评 Prose 实测，完成「Brain 真实自产 → `@D0` 防火墙投影 → Prose 真实体验」全链路闭环。
+- **调整原因**：在实证确认“怎样的 `@D0` 表达形态既能保留 R06-S3 多人博弈正收益，又能避免 R06-S2 背景计划抢戏与内测反馈怀疑的‘标签展演感’（当前严格记为待验证假说）”之前，过早测试 Brain 能否稳定产出某种未验证最优的投影格式存在方向风险。
+- **新两阶段顺序（本轮均为 0 真实调用，待作者与独立审查批准后再执行）**：
+  1. **阶段 A（变量隔离 · `@D0` 投影风格盲评对照）**：复用现有 Eval 设施与历史场景，在**相同后台人物理解**下对照 4 组 `@D0` 形态——`P0`（现行生产 `@D0` 基线）、`P1`（完整理解投影，`manual_controlled_construct`）、`P2`（提纯因果/边界投影，剔除习惯与演出指示，`manual_controlled_construct`）、`P3`（上下文充分时的选择性零投影/静默对照）。以 6 项正文行为维度（关系与知情准确度、利益交换主动性、反标签展演、反背景计划硬拖、对玩家新动作/拒绝/退场的响应主权、零显式重复下的隐性理解准确度）进行盲评，**严禁以条目数、字符长度或关键词命中率作核心标准**。
+  2. **阶段 B（Brain 自生成闭环验证）**：仅在阶段 A 实证跑出具有明确净正收益的 `@D0` 投影形态后，再回写 Route B Prompt 槽位并执行小批量真实 Brain 调用，验证真实模型能否稳定自产该形态。
 
 ---
 
 ## 六、待作者与独立审查方决定的生产架构开放决策
 
-1. **`nonSpoilerGuard`（`⚖️【关系与分寸】`）的去留策略**：
-   - 选项 1（本原型默认）：保留 `nonSpoilerGuard` 作为兜底与 0 条理解时的兼容层；当 Route B 活跃投影非空时在 `@D0` 中自动去重替代它，并在 `staleOnstageDirection`/`climax_blank`/`decelerate_a/b` 时同步静音。
-   - 选项 2：长期彻底废弃 `nonSpoilerGuard`，全量统一收敛到 A04 结构化条目（需确认 Init 极简开局与弱模型遵从度）。
-2. **两次 Brain 唤醒之间“新角色中途入场”的处理边界**：
-   - 保持 Sync 0 新增生成负担时，中途突然入场的新角色在下次 Brain 唤醒前不会有 Route B 条目（由近轮正文自然承接）；是否确认接受此轻量边界，而不给 Sync 加人物理解字段？
-3. **旧条目退隐策略（显式退场 vs 自动 `staleBoxes` 衰减）**：
-   - 本原型已支持 Brain 显式 `- [角色理解退场]` + 同角色覆盖自动 `superseded` + 漂移暂隐；若后续 Call 3 实测发现模型容易忘记写退场行，是否参考 A02 `hardLedgers` 增加 `staleBoxes >= 3` 自动转 `dormant`？
-4. **何时解除生产冻结与合入 `nde-v5/*`**：
-   - 建议保持当前生产冻结，待完成上述最多 4 次真实 Brain 单发验证（及必要时的 2~4 次端到端 Prose 盲评对照）并通过独立审查后，再一次性合入 `nde-v5/*` 并规划 `NDE-V5.3.4.json` 封版。
+1. **阶段 A 最小启动切片**：是否批准先在 `场景 M（多人博弈）+ 场景 Q（安静休整）` 上执行 `2 × 4 = 8` 次（或含 `场景 T` 共 `3 × 4 = 12` 次）盲评 Prose 对照，检验 `P0 / P1 / P2 / P3`？
+2. **现行 `characterStance` 与 `⚖️【关系与分寸】` 的后续治理定位**：待阶段 A 盲评验证“重复强调/标签展演假说”后，再决定是否收紧 `characterStance` 写作契约以及是否将持久边界与临时议程在生产引擎中正式分层。
+3. **未来 Curator 接口保持轻量化**：当前确认**不**建造独立 Curator 或新建数据库，仅在 Eval 原型中保持“后台存储元数据”与“当轮投影选择器”解耦，确保未来零迁移演进。
+4. **生产冻结维持条件**：在阶段 A 与阶段 B 形成明确实证并通过独立审查前，`nde-v5/*` 与 `NDE-V5.3.3.json` 继续保持完全冻结。
+

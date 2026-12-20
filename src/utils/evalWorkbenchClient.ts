@@ -2362,8 +2362,30 @@ export async function exportPilotArtifact(
 // ---------------------------------------------------------------------------
 
 export type CuProtoSourceKind = SingleBrainSourceKind | "r04_real_archive";
-export type CuProtoPresence = "onstage" | "remote" | "offstage";
+export type CuProtoPresence = "onstage" | "remote" | "offstage" | "unknown";
+export type CuProtoEntryKind = "relationship_boundary" | "situational_stance" | "agenda_or_goal";
 export type CuProtoStatus = "active" | "dormant" | "superseded";
+export type CuProtoEvidenceStatus =
+  | "grounded_floor"
+  | "missing"
+  | "future_floor_invalid"
+  | "unverified_legacy";
+export type CuProtoTrustTier =
+  | "format_and_floor_checked"
+  | "legacy_unverified"
+  | "unverified_missing_evidence"
+  | "invalid_future_evidence";
+export type CuProtoOutputFormatClassification =
+  | "new_cu_format"
+  | "legacy_a04_compat"
+  | "valid_empty"
+  | "format_malformed";
+export type CuProtoOriginAuthenticity =
+  | "exact_r04_baseline"
+  | "exact_r04_f100_input_current_sys"
+  | "reconstructed_experiment"
+  | "imported_snapshot";
+export type CuProtoNonSpoilerGuardPolicy = "coexist_auditable" | "ablation_suppress_guard";
 export type CuProtoExecutionMode =
   | "offline_r04_archive"
   | "offline_fixture_replay"
@@ -2376,6 +2398,30 @@ export interface CuProtoPromptLineDiffItem {
   text: string;
 }
 
+export interface CuProtoSlotReplacementAudit {
+  ok: boolean;
+  matchedCount: number;
+  fallbackUsed: boolean;
+  residualProdContractCount: number;
+  expContractCount: number;
+  error?: string;
+}
+
+export interface CuProtoFutureContaminationAudit {
+  passed: boolean;
+  baseFloor: number;
+  maxObservedFloor: number;
+  violations: Array<{ location: string; floor: number; excerpt: string }>;
+}
+
+export interface CuProtoR04BaselineVerification {
+  archivePromptHash: string;
+  rebuiltPromptHash: string;
+  systemPromptExactMatch: boolean;
+  userPromptExactMatch: boolean;
+  note: string;
+}
+
 export interface CuProtoPromptComparison {
   productionSystemPrompt: string;
   productionUserPrompt: string;
@@ -2385,6 +2431,8 @@ export interface CuProtoPromptComparison {
   userDeltaChars: number;
   estAddedTokens: number;
   diffItems: CuProtoPromptLineDiffItem[];
+  slotReplacementAudit: CuProtoSlotReplacementAudit;
+  futureContaminationAudit: CuProtoFutureContaminationAudit;
   antiCheatCheck: {
     passed: boolean;
     notes: string[];
@@ -2395,8 +2443,13 @@ export interface CuProtoUnderstandingEntry {
   id: string;
   subject: string;
   presence: CuProtoPresence;
+  remoteChannelLive: boolean;
+  entryKind: CuProtoEntryKind;
   understanding: string;
   evidence: string;
+  evidenceStatus: CuProtoEvidenceStatus;
+  evidenceFloors: number[];
+  trustTier: CuProtoTrustTier;
   updatedFloor: number;
   status: CuProtoStatus;
   sourceChannel: "cu_tag" | "legacy_a04_relation_note";
@@ -2419,20 +2472,37 @@ export interface CuProtoSafetyAuditIssue {
 export interface CuProtoEntryAuditResult {
   entryId: string;
   subject: string;
+  sourceChannel: "cu_tag" | "legacy_a04_relation_note";
+  presence: CuProtoPresence;
+  remoteChannelLive: boolean;
+  entryKind: CuProtoEntryKind;
+  evidenceStatus: CuProtoEvidenceStatus;
+  trustTier: CuProtoTrustTier;
   safeProjectionText: string;
   passedFirewall: boolean;
+  projectionEligible: boolean;
   issues: CuProtoSafetyAuditIssue[];
+  auditDisclaimer: string;
 }
 
 export interface CuProtoProjectionDecision {
   entryId: string;
   subject: string;
   presence: CuProtoPresence;
+  entryKind: CuProtoEntryKind;
+  trustTier: CuProtoTrustTier;
   status: CuProtoStatus;
   projected: boolean;
   reasonCode: string;
   reasonText: string;
   projectedLine: string;
+}
+
+export interface CuProtoInputConductionScope {
+  rawNaturalInputSignal: "explicit_director_note" | "strong_action_override" | "none";
+  automaticConductionActive: boolean;
+  externalSimulatedFlagsUsed: string[];
+  honestyNote: string;
 }
 
 export interface CuProtoD0Comparison {
@@ -2443,11 +2513,18 @@ export interface CuProtoD0Comparison {
     stageModeOverride?: "auto" | "climax_blank" | "decelerate_a" | "decelerate_c";
     playerWithdrawing?: boolean;
     mutedSubjects?: string[];
+    nonSpoilerGuardPolicy: CuProtoNonSpoilerGuardPolicy;
   };
+  inputConductionScope: CuProtoInputConductionScope;
   productionD0: SingleBrainD0Preview;
   experimentalD0Text: string;
   experimentalProjectedBlock: string;
-  nonSpoilerGuardDisposition: "kept" | "deduplicated_by_cu" | "muted_stale_or_quiet";
+  nonSpoilerGuardDisposition:
+    | "coexist_auditable_kept"
+    | "ablation_suppressed_explicit"
+    | "absent_in_prod";
+  guardPolicyNote: string;
+  concisenessWarning: string | null;
   decisions: CuProtoProjectionDecision[];
   d0CharDelta: number;
   d0EstTokenDelta: number;
@@ -2465,6 +2542,15 @@ export interface CuProtoLifecycleCheckItem {
   details: string[];
 }
 
+export interface CuProtoFormatClassificationSummary {
+  classification: CuProtoOutputFormatClassification;
+  newCuTagCount: number;
+  retireTagCount: number;
+  legacyA04NoteCount: number;
+  malformedCuLines: string[];
+  summary: string;
+}
+
 export interface CuProtoCatalogSource {
   sourceKind: CuProtoSourceKind;
   sourceId: string;
@@ -2472,6 +2558,7 @@ export interface CuProtoCatalogSource {
   genre: string;
   recommendedMode: "init" | "tick";
   baseFloor: number;
+  originAuthenticity: CuProtoOriginAuthenticity;
   hasOfflineReplay: boolean;
   offlineReplayNote: string;
   estProdPromptTokens: number;
@@ -2482,6 +2569,8 @@ export interface CuProtoRunIndexEntry {
   runId: string;
   createdAt: string;
   executionMode: CuProtoExecutionMode;
+  originAuthenticity: CuProtoOriginAuthenticity;
+  outputFormatClassification: CuProtoOutputFormatClassification;
   sourceKind: CuProtoSourceKind;
   sourceId: string;
   title: string;
@@ -2498,6 +2587,8 @@ export interface CuProtoRunRecord {
   runId: string;
   createdAt: string;
   executionMode: CuProtoExecutionMode;
+  originAuthenticity: CuProtoOriginAuthenticity;
+  r04BaselineVerification?: CuProtoR04BaselineVerification;
   routeId: "route_b_a04_safe_projection";
   routeLabel: string;
   sourceKind: CuProtoSourceKind;
@@ -2523,6 +2614,8 @@ export interface CuProtoRunRecord {
     costKnown: boolean;
   };
   promptComparison: CuProtoPromptComparison;
+  futureContaminationAudit: CuProtoFutureContaminationAudit;
+  outputFormatSummary: CuProtoFormatClassificationSummary;
   rawOutput: {
     rawText: string;
     thinking: string;
@@ -2555,6 +2648,8 @@ export async function fetchCuProtoPromptDiff(
   title: string;
   mode: "init" | "tick";
   baseFloor: number;
+  originAuthenticity: CuProtoOriginAuthenticity;
+  r04BaselineVerification?: CuProtoR04BaselineVerification;
   promptComparison: CuProtoPromptComparison;
 }> {
   return fetchJson("/api/eval/cu-proto/prompt-diff", {
@@ -2622,6 +2717,7 @@ export async function previewCuProtoCustomBranchApi(
     stageModeOverride?: "auto" | "climax_blank" | "decelerate_a" | "decelerate_c";
     playerWithdrawing?: boolean;
     mutedSubjects?: string[];
+    nonSpoilerGuardPolicy?: CuProtoNonSpoilerGuardPolicy;
   },
   accessToken?: string
 ): Promise<{ ok: boolean; comparison: CuProtoD0Comparison }> {

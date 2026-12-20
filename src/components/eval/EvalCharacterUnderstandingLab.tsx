@@ -21,7 +21,9 @@ import {
   runCuProtoOfflineReplayApi,
   type CuProtoCatalogSource,
   type CuProtoD0Comparison,
+  type CuProtoNonSpoilerGuardPolicy,
   type CuProtoPromptComparison,
+  type CuProtoR04BaselineVerification,
   type CuProtoRunIndexEntry,
   type CuProtoRunRecord,
   type EvalWorkbenchPublicConfig,
@@ -35,6 +37,20 @@ interface EvalCharacterUnderstandingLabProps {
 
 type LabTabId = "prompt_diff" | "understanding_audit" | "d0_compare" | "branches" | "lifecycle";
 
+const ORIGIN_LABELS: Record<string, string> = {
+  exact_r04_baseline: "精确 R04 历史基线（Sys+User 逐字节一致）",
+  exact_r04_f100_input_current_sys: "精确 R04 F100 输入（User 逐字节一致 · 现行冻结 V5.3.4 Sys）",
+  reconstructed_experiment: "离线重构实验样本",
+  imported_snapshot: "导入快照",
+};
+
+const FORMAT_LABELS: Record<string, string> = {
+  new_cu_format: "真实新格式产出 (new_cu_format)",
+  legacy_a04_compat: "旧 A04 兼容解析 (legacy_a04_compat)",
+  valid_empty: "合法零条输出 (valid_empty)",
+  format_malformed: "格式解析失败 (format_malformed)",
+};
+
 export function EvalCharacterUnderstandingLab({
   theme: t,
   config,
@@ -46,10 +62,11 @@ export function EvalCharacterUnderstandingLab({
   const [runs, setRuns] = useState<CuProtoRunIndexEntry[]>([]);
   const [activeRecord, setActiveRecord] = useState<CuProtoRunRecord | null>(null);
   const [promptDiffOnly, setPromptDiffOnly] = useState<CuProtoPromptComparison | null>(null);
+  const [diffR04Verify, setDiffR04Verify] = useState<CuProtoR04BaselineVerification | null>(null);
   const [activeTab, setActiveTab] = useState<LabTabId>("prompt_diff");
   const [showFullPrompts, setShowFullPrompts] = useState(false);
 
-  // Custom 0-call player branch controls
+  // Custom 0-call player branch controls (explicitly separating raw input vs simulated external flags)
   const [customBranchInput, setCustomBranchInput] = useState("");
   const [customStaleDrift, setCustomStaleDrift] = useState(false);
   const [customStageMode, setCustomStageMode] = useState<
@@ -57,6 +74,8 @@ export function EvalCharacterUnderstandingLab({
   >("auto");
   const [customWithdrawing, setCustomWithdrawing] = useState(false);
   const [customMutedSubjects, setCustomMutedSubjects] = useState<string[]>([]);
+  const [customGuardPolicy, setCustomGuardPolicy] =
+    useState<CuProtoNonSpoilerGuardPolicy>("coexist_auditable");
   const [customBranchResult, setCustomBranchResult] = useState<CuProtoD0Comparison | null>(null);
 
   const [busy, setBusy] = useState(false);
@@ -64,7 +83,9 @@ export function EvalCharacterUnderstandingLab({
 
   const selectedSource =
     sources.find((s) => `${s.sourceKind}::${s.sourceId}` === selectedKey) || sources[0] || null;
-  const brainReady = Boolean(config?.brain.model && (config?.brain.hasApiKey || config?.brain.allowAuthlessLocal));
+  const brainReady = Boolean(
+    config?.brain.model && (config?.brain.hasApiKey || config?.brain.allowAuthlessLocal)
+  );
 
   useEffect(() => {
     if (!expanded) return;
@@ -105,6 +126,7 @@ export function EvalCharacterUnderstandingLab({
         );
         if (alive && res.ok) {
           setPromptDiffOnly(res.promptComparison);
+          setDiffR04Verify(res.r04BaselineVerification || null);
         }
       } catch {
         // Ignore background diff refresh errors
@@ -132,6 +154,7 @@ export function EvalCharacterUnderstandingLab({
       if (res.ok) {
         setActiveRecord(res.record);
         setPromptDiffOnly(res.record.promptComparison);
+        setDiffR04Verify(res.record.r04BaselineVerification || null);
         setActiveTab("d0_compare");
         const listRes = await fetchCuProtoRuns(accessToken);
         setRuns(listRes.runs || []);
@@ -160,6 +183,7 @@ export function EvalCharacterUnderstandingLab({
       if (res.ok) {
         setActiveRecord(res.record);
         setPromptDiffOnly(res.record.promptComparison);
+        setDiffR04Verify(res.record.r04BaselineVerification || null);
         setActiveTab("understanding_audit");
         const listRes = await fetchCuProtoRuns(accessToken);
         setRuns(listRes.runs || []);
@@ -180,6 +204,7 @@ export function EvalCharacterUnderstandingLab({
       if (res.ok) {
         setActiveRecord(res.record);
         setPromptDiffOnly(res.record.promptComparison);
+        setDiffR04Verify(res.record.r04BaselineVerification || null);
       }
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : "加载历史记录失败");
@@ -196,12 +221,13 @@ export function EvalCharacterUnderstandingLab({
       const res = await previewCuProtoCustomBranchApi(
         activeRecord.runId,
         {
-          branchLabel: "自定义玩家分支（0 调用）",
+          branchLabel: "自定义分支（0 调用）",
           playerInput: customBranchInput,
           staleOnstageDirection: customStaleDrift,
           stageModeOverride: customStageMode,
           playerWithdrawing: customWithdrawing,
           mutedSubjects: customMutedSubjects,
+          nonSpoilerGuardPolicy: customGuardPolicy,
         },
         accessToken
       );
@@ -222,6 +248,7 @@ export function EvalCharacterUnderstandingLab({
   };
 
   const currentPromptDiff = activeRecord?.promptComparison || promptDiffOnly;
+  const currentR04Verify = activeRecord?.r04BaselineVerification || diffR04Verify;
 
   return (
     <section
@@ -243,12 +270,15 @@ export function EvalCharacterUnderstandingLab({
             <ChevronRight className="w-4 h-4 mt-0.5 shrink-0" style={{ color: t.inkMuted }} />
           )}
           <div className="space-y-0.5">
-            <h2 className="text-sm font-semibold flex items-center gap-2" style={{ color: t.inkPrimary }}>
+            <h2
+              className="text-sm font-semibold flex items-center gap-2"
+              style={{ color: t.inkPrimary }}
+            >
               <Users className="w-4 h-4" style={{ color: t.accent }} />
-              V5.3.4 人物理解生产端最小离线原型（Route B · 生产冻结）
+              V5.3.4 人物理解生产端最小离线原型（Route B · 可信度修订版）
             </h2>
             <p className="text-xs" style={{ color: t.inkSecondary }}>
-              不改动生产引擎，0 额外常驻 LLM 调用：对比原版 vs Route B 增量 Prompt、回放 R04 真实 Brain 存档与离线快照、核验安全投影、@D0 差异、0 调用玩家多分支及回滚/漂移退隐。
+              生产引擎冻结、0 常驻新调用：严格单槽位 A04 替换、R04 精确 F100 基线零未来污染复核、unknown/远程在联/依据可信分级、可审计共存 @D0，并清晰区分自然输入真实自动传导与给定外部状态门控。
             </p>
           </div>
         </button>
@@ -257,7 +287,7 @@ export function EvalCharacterUnderstandingLab({
           className="text-[11px] font-mono-code px-2 py-0.5 rounded border shrink-0"
           style={{ borderColor: t.hairline, backgroundColor: t.panelBg, color: t.inkSecondary }}
         >
-          Route B · A04 安全投影 · 0 常驻新调用
+          Route B · 生产冻结 · 0 实跑默认
         </span>
       </div>
 
@@ -267,18 +297,31 @@ export function EvalCharacterUnderstandingLab({
           <div className="grid grid-cols-1 lg:grid-cols-12 gap-3 items-end">
             <div className="lg:col-span-6 space-y-1">
               <label className="block text-xs font-medium" style={{ color: t.inkSecondary }}>
-                实验快照 / 真实存档来源（支持 R04 真实 Brain 存档、内置案例与导入快照）
+                实验快照 / 真实存档来源（精确 R04 F100 基线、重构样本与导入快照）
               </label>
               <select
                 data-testid="cu-proto-source-select"
                 value={selectedKey}
                 onChange={(e) => setSelectedKey(e.target.value)}
                 className="w-full px-2.5 py-1.5 rounded border text-xs"
-                style={{ borderColor: t.hairline, backgroundColor: t.inputBg, color: t.inkPrimary }}
+                style={{
+                  borderColor: t.hairline,
+                  backgroundColor: t.inputBg,
+                  color: t.inkPrimary,
+                }}
               >
                 {sources.map((s) => (
-                  <option key={`${s.sourceKind}::${s.sourceId}`} value={`${s.sourceKind}::${s.sourceId}`}>
-                    [{s.hasOfflineReplay ? "支持0调用回放" : "仅Prompt/单发"}] {s.sourceId} · {s.title} (F{s.baseFloor})
+                  <option
+                    key={`${s.sourceKind}::${s.sourceId}`}
+                    value={`${s.sourceKind}::${s.sourceId}`}
+                  >
+                    [
+                    {s.originAuthenticity === "exact_r04_baseline"
+                      ? "精确历史基线"
+                      : s.originAuthenticity === "exact_r04_f100_input_current_sys"
+                        ? "精确F100输入"
+                        : "重构样本"}
+                    ] {s.sourceId} · {s.title} (F{s.baseFloor})
                   </option>
                 ))}
               </select>
@@ -304,25 +347,43 @@ export function EvalCharacterUnderstandingLab({
                 onClick={handleLiveSingleCall}
                 className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded border text-xs font-medium cursor-pointer disabled:opacity-50"
                 style={{ borderColor: t.hairline, backgroundColor: t.panelBg, color: t.inkPrimary }}
-                title="严格 1 次 HTTP 派发、禁自动重试、禁重定向跟随（需作者手动点击触发）"
+                title="当前阶段已暂缓批量 Brain 实测；此按钮仅作作者显式单发 1 次请求保留"
               >
                 <Sparkles className="w-3.5 h-3.5" />
-                手动单发 1 次实验 Brain（仅 1 次请求）
+                单发 1 次实验 Brain（已暂缓实测）
               </button>
             </div>
           </div>
 
           {selectedSource && (
             <div
-              className="text-xs px-3 py-2 rounded border flex flex-wrap items-center justify-between gap-2"
-              style={{ borderColor: t.hairline, backgroundColor: t.panelBg, color: t.inkSecondary }}
+              className="text-xs px-3 py-2 rounded border space-y-1"
+              style={{
+                borderColor: t.hairline,
+                backgroundColor: t.panelBg,
+                color: t.inkSecondary,
+              }}
             >
-              <span>{selectedSource.offlineReplayNote}</span>
-              <span className="font-mono-code shrink-0" style={{ color: t.inkPrimary }}>
-                原版估算 ~{selectedSource.estProdPromptTokens} tok · Route B 增量{" "}
-                {selectedSource.estExpAddedTokens >= 0 ? "+" : ""}
-                {selectedSource.estExpAddedTokens} tok
-              </span>
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span>
+                  来源定性：
+                  <strong style={{ color: t.inkPrimary }}>
+                    {ORIGIN_LABELS[selectedSource.originAuthenticity] ||
+                      selectedSource.originAuthenticity}
+                  </strong>
+                </span>
+                <span className="font-mono-code shrink-0" style={{ color: t.inkPrimary }}>
+                  原版 ~{selectedSource.estProdPromptTokens} tok · Route B 增量{" "}
+                  {selectedSource.estExpAddedTokens >= 0 ? "+" : ""}
+                  {selectedSource.estExpAddedTokens} tok
+                </span>
+              </div>
+              <p>{selectedSource.offlineReplayNote}</p>
+              {currentR04Verify && (
+                <p className="font-mono-code text-[11px]" style={{ color: "#15803d" }}>
+                  {currentR04Verify.note}
+                </p>
+              )}
             </div>
           )}
 
@@ -352,8 +413,8 @@ export function EvalCharacterUnderstandingLab({
                     color: activeRecord?.runId === r.runId ? t.accent : t.inkSecondary,
                   }}
                 >
-                  {r.sourceId} · {r.actualNetworkDispatches === 0 ? "0调用" : "1次实测"} · 生命期{" "}
-                  {r.lifecyclePassed}/{r.lifecycleTotal}
+                  {r.sourceId} · {r.outputFormatClassification} · {r.lifecyclePassed}/
+                  {r.lifecycleTotal}
                 </button>
               ))}
             </div>
@@ -363,11 +424,11 @@ export function EvalCharacterUnderstandingLab({
           <div className="flex flex-wrap gap-1.5 border-b pb-2" style={{ borderColor: t.hairline }}>
             {(
               [
-                ["prompt_diff", "1. 原版 vs 实验 Prompt 增量"],
-                ["understanding_audit", "2. 后台第四区 vs 产出理解与安全审计"],
-                ["d0_compare", "3. 生产 @D0 vs 实验 @D0 投影对照"],
-                ["branches", "4. 0 调用玩家多分支编译"],
-                ["lifecycle", "5. 离场/漂移/静默/回滚兼容验证"],
+                ["prompt_diff", "1. 原版 vs 实验 Prompt 单槽替换与时间线核验"],
+                ["understanding_audit", "2. 第四区 vs 产出理解、来源分级与证据审计"],
+                ["d0_compare", "3. 生产 @D0 vs 实验 @D0（可审计共存对照）"],
+                ["branches", "4. 自然输入 vs 外部状态开关分支测试"],
+                ["lifecycle", "5. 槽位/时间线/分层让戏/回滚核验"],
               ] as Array<[LabTabId, string]>
             ).map(([id, label]) => (
               <button
@@ -387,29 +448,53 @@ export function EvalCharacterUnderstandingLab({
             ))}
           </div>
 
-          {/* TAB 1: Prompt Diff */}
+          {/* TAB 1: Prompt Diff & Timeline Contamination Audit */}
           {activeTab === "prompt_diff" && currentPromptDiff && (
             <div className="space-y-3" data-testid="cu-proto-panel-prompt-diff">
               <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
-                <div className="flex items-center gap-2">
+                <div className="flex flex-wrap items-center gap-2">
                   <GitCompare className="w-3.5 h-3.5" style={{ color: t.accent }} />
                   <span style={{ color: t.inkPrimary }}>
                     System 字符增量：{currentPromptDiff.systemDeltaChars >= 0 ? "+" : ""}
-                    {currentPromptDiff.systemDeltaChars} · User 字符增量：
-                    {currentPromptDiff.userDeltaChars >= 0 ? "+" : ""}
-                    {currentPromptDiff.userDeltaChars} · 估算净增 ~{currentPromptDiff.estAddedTokens} tokens
+                    {currentPromptDiff.systemDeltaChars} · 净增 ~{currentPromptDiff.estAddedTokens}{" "}
+                    tok · 槽位命中：{currentPromptDiff.slotReplacementAudit.matchedCount} · 残留旧契约：
+                    {currentPromptDiff.slotReplacementAudit.residualProdContractCount} · fallback：
+                    {currentPromptDiff.slotReplacementAudit.fallbackUsed ? "是" : "否"}
                   </span>
                 </div>
-                <span
-                  className="px-2 py-0.5 rounded border font-mono-code"
-                  style={{
-                    borderColor: currentPromptDiff.antiCheatCheck.passed ? "#16a34a" : "#dc2626",
-                    color: currentPromptDiff.antiCheatCheck.passed ? "#16a34a" : "#dc2626",
-                    backgroundColor: t.panelBg,
-                  }}
-                >
-                  防偷看核验：{currentPromptDiff.antiCheatCheck.passed ? "通过" : "异常"}
-                </span>
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <span
+                    className="px-2 py-0.5 rounded border font-mono-code"
+                    style={{
+                      borderColor: currentPromptDiff.futureContaminationAudit.passed
+                        ? "#16a34a"
+                        : "#dc2626",
+                      color: currentPromptDiff.futureContaminationAudit.passed
+                        ? "#16a34a"
+                        : "#dc2626",
+                      backgroundColor: t.panelBg,
+                    }}
+                  >
+                    时间线零污染(≤F{currentPromptDiff.futureContaminationAudit.baseFloor})：
+                    {currentPromptDiff.futureContaminationAudit.passed ? "通过" : "存在越界"}
+                  </span>
+                  <span
+                    className="px-2 py-0.5 rounded border font-mono-code"
+                    style={{
+                      borderColor: currentPromptDiff.antiCheatCheck.passed ? "#16a34a" : "#dc2626",
+                      color: currentPromptDiff.antiCheatCheck.passed ? "#16a34a" : "#dc2626",
+                      backgroundColor: t.panelBg,
+                    }}
+                  >
+                    单槽与防偷看：{currentPromptDiff.antiCheatCheck.passed ? "通过" : "异常"}
+                  </span>
+                </div>
+              </div>
+
+              <div className="text-[11px] space-y-0.5" style={{ color: t.inkSecondary }}>
+                {currentPromptDiff.antiCheatCheck.notes.map((n, i) => (
+                  <div key={i}>· {n}</div>
+                ))}
               </div>
 
               <div
@@ -426,7 +511,8 @@ export function EvalCharacterUnderstandingLab({
                       color: item.op === "insert" ? "#15803d" : "#b91c1c",
                     }}
                   >
-                    {item.op === "insert" ? "+" : "-"} [{item.target}:L{item.lineNumber}] {item.text}
+                    {item.op === "insert" ? "+" : "-"} [{item.target}:L{item.lineNumber}]{" "}
+                    {item.text}
                   </div>
                 ))}
               </div>
@@ -437,7 +523,9 @@ export function EvalCharacterUnderstandingLab({
                 className="text-xs underline cursor-pointer"
                 style={{ color: t.accent }}
               >
-                {showFullPrompts ? "收起完整原版/实验版 Prompt" : "展开查看完整原版生产 Brain Prompt 与实验版 Prompt"}
+                {showFullPrompts
+                  ? "收起完整原版/实验版 Prompt"
+                  : "展开查看完整原版生产 Brain Prompt 与实验版 Prompt"}
               </button>
 
               {showFullPrompts && (
@@ -448,7 +536,11 @@ export function EvalCharacterUnderstandingLab({
                     </div>
                     <pre
                       className="p-2.5 rounded border text-[11px] font-mono-code max-h-72 overflow-auto whitespace-pre-wrap"
-                      style={{ borderColor: t.hairline, backgroundColor: t.panelBg, color: t.inkPrimary }}
+                      style={{
+                        borderColor: t.hairline,
+                        backgroundColor: t.panelBg,
+                        color: t.inkPrimary,
+                      }}
                     >
                       {`=== SYSTEM ===\n${currentPromptDiff.productionSystemPrompt}\n\n=== USER ===\n${currentPromptDiff.productionUserPrompt}`}
                     </pre>
@@ -459,7 +551,11 @@ export function EvalCharacterUnderstandingLab({
                     </div>
                     <pre
                       className="p-2.5 rounded border text-[11px] font-mono-code max-h-72 overflow-auto whitespace-pre-wrap"
-                      style={{ borderColor: t.hairline, backgroundColor: t.panelBg, color: t.inkPrimary }}
+                      style={{
+                        borderColor: t.hairline,
+                        backgroundColor: t.panelBg,
+                        color: t.inkPrimary,
+                      }}
                     >
                       {`=== SYSTEM ===\n${currentPromptDiff.experimentalSystemPrompt}\n\n=== USER ===\n${currentPromptDiff.experimentalUserPrompt}`}
                     </pre>
@@ -469,7 +565,7 @@ export function EvalCharacterUnderstandingLab({
             </div>
           )}
 
-          {/* TAB 2: Understanding & Evidence & Safety Audit */}
+          {/* TAB 2: Understanding & Provenance & Safety Audit */}
           {activeTab === "understanding_audit" && (
             <div className="space-y-3" data-testid="cu-proto-panel-understanding-audit">
               {!activeRecord ? (
@@ -478,14 +574,30 @@ export function EvalCharacterUnderstandingLab({
                 </p>
               ) : (
                 <>
-                  <div className="text-xs flex flex-wrap items-center gap-3" style={{ color: t.inkSecondary }}>
-                    <span>
-                      执行模式：
-                      <strong style={{ color: t.inkPrimary }}>{activeRecord.executionMode}</strong>
-                    </span>
-                    <span>实际网络请求：{activeRecord.callStats.actualNetworkDispatches} 次</span>
-                    <span>后台第四区解析：{activeRecord.backstageZone4Audit.length} 位人物</span>
-                    <span>结构化角色理解：{activeRecord.extractedEntries.length} 条</span>
+                  <div
+                    className="rounded border p-2.5 text-xs space-y-1"
+                    style={{
+                      borderColor: t.hairline,
+                      backgroundColor: t.panelBg,
+                      color: t.inkSecondary,
+                    }}
+                  >
+                    <div className="flex flex-wrap items-center gap-3">
+                      <span>
+                        输出格式定性：
+                        <strong style={{ color: t.inkPrimary }}>
+                          {FORMAT_LABELS[activeRecord.outputFormatSummary.classification] ||
+                            activeRecord.outputFormatSummary.classification}
+                        </strong>
+                      </span>
+                      <span>实际网络请求：{activeRecord.callStats.actualNetworkDispatches} 次</span>
+                      <span>后台第四区：{activeRecord.backstageZone4Audit.length} 位人物</span>
+                      <span>解析条目：{activeRecord.extractedEntries.length} 条</span>
+                    </div>
+                    <p>{activeRecord.outputFormatSummary.summary}</p>
+                    <p className="text-[11px]" style={{ color: t.inkMuted }}>
+                      审计边界说明：禁词未命中不代表内容可公开；存在历史楼层依据文本仅代表格式与楼层号不越界，不代表模型所述事实已完成全量事实真伪核验。
+                    </p>
                   </div>
 
                   <div className="grid grid-cols-1 lg:grid-cols-2 gap-3">
@@ -510,7 +622,10 @@ export function EvalCharacterUnderstandingLab({
                             <div className="flex items-center justify-between gap-2">
                               <strong style={{ color: t.inkPrimary }}>{z.subject}</strong>
                               {z.containsPrivateMarkers && (
-                                <span className="text-[10px] font-mono-code" style={{ color: "#b45309" }}>
+                                <span
+                                  className="text-[10px] font-mono-code"
+                                  style={{ color: "#b45309" }}
+                                >
                                   含后台私有秘密/盲区（禁跨墙）
                                 </span>
                               )}
@@ -526,7 +641,7 @@ export function EvalCharacterUnderstandingLab({
                       style={{ borderColor: t.hairline, backgroundColor: t.panelBg }}
                     >
                       <div className="text-xs font-semibold" style={{ color: t.inkPrimary }}>
-                        Brain 产出的 Route B 角色理解条目与防火墙安全审计
+                        解析条目、来源分级（Trust Tier）与投影资格审计
                       </div>
                       {activeRecord.extractedEntries.length === 0 ? (
                         <div className="text-xs" style={{ color: t.inkMuted }}>
@@ -534,7 +649,9 @@ export function EvalCharacterUnderstandingLab({
                         </div>
                       ) : (
                         activeRecord.extractedEntries.map((entry) => {
-                          const audit = activeRecord.entryAudits.find((a) => a.entryId === entry.id);
+                          const audit = activeRecord.entryAudits.find(
+                            (a) => a.entryId === entry.id
+                          );
                           return (
                             <div
                               key={entry.id}
@@ -545,19 +662,33 @@ export function EvalCharacterUnderstandingLab({
                                 <span style={{ color: t.inkPrimary }}>
                                   <strong>{entry.subject}</strong> ·{" "}
                                   <span className="font-mono-code">
-                                    {entry.presence} / {entry.status} / F{entry.updatedFloor}
+                                    {entry.presence}
+                                    {entry.presence === "remote"
+                                      ? entry.remoteChannelLive
+                                        ? "(在联)"
+                                        : "(未在联)"
+                                      : ""}{" "}
+                                    / {entry.entryKind} / F{entry.updatedFloor}
                                   </span>
                                 </span>
                                 <span
                                   className="text-[10px] font-mono-code"
-                                  style={{ color: audit?.passedFirewall ? "#15803d" : "#dc2626" }}
+                                  style={{
+                                    color: audit?.projectionEligible ? "#15803d" : "#b45309",
+                                  }}
                                 >
-                                  {audit?.passedFirewall ? "防火墙通过" : "已拦截"}
+                                  {audit?.projectionEligible
+                                    ? "可投影（格式与楼层已核）"
+                                    : `不可投影 (${entry.trustTier})`}
                                 </span>
                               </div>
                               <p style={{ color: t.inkPrimary }}>{entry.understanding}</p>
-                              <div className="text-[11px]" style={{ color: t.inkMuted }}>
-                                依据溯源：{entry.evidence || "（未标明依据）"} · 通道：{entry.sourceChannel}
+                              <div
+                                className="text-[11px] font-mono-code"
+                                style={{ color: t.inkMuted }}
+                              >
+                                来源：{entry.sourceChannel} · 依据状态：{entry.evidenceStatus} ·
+                                原文：{entry.evidence || "（空）"}
                               </div>
                               {audit && audit.issues.length > 0 && (
                                 <div className="space-y-0.5 pt-1">
@@ -565,9 +696,11 @@ export function EvalCharacterUnderstandingLab({
                                     <div
                                       key={j}
                                       className="text-[11px]"
-                                      style={{ color: iss.severity === "block" ? "#dc2626" : "#b45309" }}
+                                      style={{
+                                        color: iss.severity === "block" ? "#dc2626" : "#b45309",
+                                      }}
                                     >
-                                      [{iss.severity}] {iss.detail}
+                                      [{iss.severity}:{iss.code}] {iss.detail}
                                     </div>
                                   ))}
                                 </div>
@@ -588,34 +721,44 @@ export function EvalCharacterUnderstandingLab({
             <div className="space-y-3" data-testid="cu-proto-panel-d0-compare">
               {!activeRecord?.defaultComparison ? (
                 <p className="text-xs" style={{ color: t.inkMuted }}>
-                  请先运行一次 0 费用离线回放或单次模拟，再对比生产 @D0 与实验 @D0。
+                  请先运行一次 0 费用离线回放，再对比生产 @D0 与实验 @D0。
                 </p>
               ) : (
                 <>
-                  <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
-                    <span style={{ color: t.inkSecondary }}>
-                      @D0 净字符变化：
-                      <strong className="font-mono-code" style={{ color: t.inkPrimary }}>
-                        {activeRecord.defaultComparison.d0CharDelta >= 0 ? "+" : ""}
-                        {activeRecord.defaultComparison.d0CharDelta} 字（~
-                        {activeRecord.defaultComparison.d0EstTokenDelta >= 0 ? "+" : ""}
-                        {activeRecord.defaultComparison.d0EstTokenDelta} tok）
-                      </strong>{" "}
-                      · 旧 ⚖️【关系与分寸】处置：
-                      <code className="font-mono-code">
-                        {activeRecord.defaultComparison.nonSpoilerGuardDisposition}
-                      </code>
-                    </span>
-                    <span
-                      className="text-[11px] font-mono-code"
-                      style={{
-                        color: activeRecord.defaultComparison.experimentalD0SpoilerCheck.passed
-                          ? "#15803d"
-                          : "#dc2626",
-                      }}
-                    >
-                      {activeRecord.defaultComparison.experimentalD0SpoilerCheck.detail}
-                    </span>
+                  <div className="space-y-1 text-xs">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span style={{ color: t.inkSecondary }}>
+                        @D0 净字符变化：
+                        <strong className="font-mono-code" style={{ color: t.inkPrimary }}>
+                          {activeRecord.defaultComparison.d0CharDelta >= 0 ? "+" : ""}
+                          {activeRecord.defaultComparison.d0CharDelta} 字（~
+                          {activeRecord.defaultComparison.d0EstTokenDelta >= 0 ? "+" : ""}
+                          {activeRecord.defaultComparison.d0EstTokenDelta} tok）
+                        </strong>{" "}
+                        · ⚖️【关系与分寸】策略：
+                        <code className="font-mono-code">
+                          {activeRecord.defaultComparison.nonSpoilerGuardDisposition}
+                        </code>
+                      </span>
+                      <span
+                        className="text-[11px] font-mono-code"
+                        style={{
+                          color: activeRecord.defaultComparison.experimentalD0SpoilerCheck.passed
+                            ? "#15803d"
+                            : "#dc2626",
+                        }}
+                      >
+                        {activeRecord.defaultComparison.experimentalD0SpoilerCheck.detail}
+                      </span>
+                    </div>
+                    <p className="text-[11px]" style={{ color: t.inkMuted }}>
+                      {activeRecord.defaultComparison.guardPolicyNote}
+                    </p>
+                    {activeRecord.defaultComparison.concisenessWarning && (
+                      <p className="text-[11px]" style={{ color: "#b45309" }}>
+                        {activeRecord.defaultComparison.concisenessWarning}
+                      </p>
+                    )}
                   </div>
 
                   <div className="grid grid-cols-1 lg:grid-cols-2 gap-3">
@@ -625,18 +768,26 @@ export function EvalCharacterUnderstandingLab({
                       </div>
                       <pre
                         className="p-2.5 rounded border text-[11px] font-mono-code max-h-80 overflow-auto whitespace-pre-wrap"
-                        style={{ borderColor: t.hairline, backgroundColor: t.panelBg, color: t.inkPrimary }}
+                        style={{
+                          borderColor: t.hairline,
+                          backgroundColor: t.panelBg,
+                          color: t.inkPrimary,
+                        }}
                       >
                         {activeRecord.defaultComparison.productionD0.d0Text || "（空）"}
                       </pre>
                     </div>
                     <div className="space-y-1">
                       <div className="text-xs font-semibold" style={{ color: t.accent }}>
-                        Route B 实验 @D0（在场按需安全投影 + 允许留白）
+                        Route B 实验 @D0（可审计共存 · 未核验/未知在场绝不误投）
                       </div>
                       <pre
                         className="p-2.5 rounded border text-[11px] font-mono-code max-h-80 overflow-auto whitespace-pre-wrap"
-                        style={{ borderColor: t.accent, backgroundColor: t.panelBg, color: t.inkPrimary }}
+                        style={{
+                          borderColor: t.accent,
+                          backgroundColor: t.panelBg,
+                          color: t.inkPrimary,
+                        }}
                       >
                         {activeRecord.defaultComparison.experimentalD0Text || "（空）"}
                       </pre>
@@ -648,7 +799,7 @@ export function EvalCharacterUnderstandingLab({
                     style={{ borderColor: t.hairline, backgroundColor: t.panelBg }}
                   >
                     <div className="text-xs font-semibold" style={{ color: t.inkPrimary }}>
-                      逐角色投影判定（哪些进入 Prose，哪些留在后台）
+                      逐条目投影判定（来源分级 + 在场态 + 证据校验）
                     </div>
                     {activeRecord.defaultComparison.decisions.map((d) => (
                       <div key={d.entryId} className="text-xs flex flex-wrap items-center gap-2">
@@ -661,11 +812,11 @@ export function EvalCharacterUnderstandingLab({
                             color: d.projected ? "#15803d" : t.inkSecondary,
                           }}
                         >
-                          {d.projected ? "已投影" : "已暂隐/拦截"}
+                          {d.projected ? "已投影" : "未投影/拦截"}
                         </span>
                         <strong style={{ color: t.inkPrimary }}>{d.subject}</strong>
                         <span className="font-mono-code text-[11px]" style={{ color: t.inkMuted }}>
-                          [{d.presence}]
+                          [{d.presence} · {d.entryKind} · {d.trustTier}]
                         </span>
                         <span style={{ color: t.inkSecondary }}>{d.reasonText}</span>
                       </div>
@@ -676,15 +827,37 @@ export function EvalCharacterUnderstandingLab({
             </div>
           )}
 
-          {/* TAB 4: 0-Call Multi-Branch Player Input Compiler */}
+          {/* TAB 4: Natural Input vs External Simulated State Flags */}
           {activeTab === "branches" && (
             <div className="space-y-3" data-testid="cu-proto-panel-branches">
               {!activeRecord ? (
                 <p className="text-xs" style={{ color: t.inkMuted }}>
-                  请先运行一次 0 费用离线回放或单次模拟，再进行多分支零调用编译。
+                  请先运行一次 0 费用离线回放，再进行多分支零调用编译。
                 </p>
               ) : (
                 <>
+                  <div
+                    className="rounded border p-2.5 text-xs space-y-1"
+                    style={{
+                      borderColor: t.hairline,
+                      backgroundColor: t.panelBg,
+                      color: t.inkSecondary,
+                    }}
+                  >
+                    <strong style={{ color: t.inkPrimary }}>
+                      传导边界诚实声明（自然输入自动传导 vs 给定外部状态开关）：
+                    </strong>
+                    <p>
+                      (A) 仅对显式括号指令（如 <code>（OOC：...）</code>、<code>[直接推进]</code>
+                      ）触发真实生产自动传导；对普通自然语言（如「我现在只问丁」「我转身离开」）<strong>不做</strong>关键词意图猜测或角色点名路由。
+                    </p>
+                    <p>
+                      (B) 下方勾选的 <code>staleOnstageDirection</code>、<code>stageModeOverride</code>
+                      、<code>playerWithdrawing</code>、<code>mutedSubjects</code> 属于
+                      <strong>「给定已结算模拟状态后的条件门控」</strong>，用于验证门控逻辑本身，不代表自动从自然文本识别。
+                    </p>
+                  </div>
+
                   {/* Built-in branch comparisons */}
                   <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
                     {activeRecord.branchComparisons.map((br, idx) => (
@@ -695,20 +868,26 @@ export function EvalCharacterUnderstandingLab({
                       >
                         <div className="flex items-center justify-between gap-2 text-xs">
                           <strong style={{ color: t.inkPrimary }}>{br.branchLabel}</strong>
-                          <span className="font-mono-code text-[11px]" style={{ color: t.inkMuted }}>
-                            投影 {br.decisions.filter((d) => d.projected).length}/{br.decisions.length} ·{" "}
-                            {br.productionD0.stageMode}
+                          <span
+                            className="font-mono-code text-[11px]"
+                            style={{ color: t.inkMuted }}
+                          >
+                            投影 {br.decisions.filter((d) => d.projected).length}/
+                            {br.decisions.length} · {br.productionD0.stageMode}
                           </span>
                         </div>
                         <p className="text-xs italic" style={{ color: t.inkSecondary }}>
                           玩家输入：{br.playerInput}
                         </p>
+                        <p className="text-[11px]" style={{ color: t.accent }}>
+                          {br.inputConductionScope.honestyNote}
+                        </p>
                         <div className="text-[11px] space-y-0.5" style={{ color: t.inkSecondary }}>
                           {br.decisions.map((d) => (
                             <div key={d.entryId}>
-                              · {d.subject}：
+                              · {d.subject}（{d.entryKind}）：
                               <span style={{ color: d.projected ? "#15803d" : t.inkMuted }}>
-                                {d.projected ? "投影入 @D0" : d.reasonText}
+                                {d.projected ? "投影入实验块" : d.reasonText}
                               </span>
                             </div>
                           ))}
@@ -723,16 +902,20 @@ export function EvalCharacterUnderstandingLab({
                     style={{ borderColor: t.hairline, backgroundColor: t.panelBg }}
                   >
                     <div className="text-xs font-semibold" style={{ color: t.inkPrimary }}>
-                      交互式 0 调用玩家分支与状态开关测试
+                      交互式 0 调用测试（A. 原始玩家文本 / B. 显式外部模拟状态开关）
                     </div>
                     <textarea
                       data-testid="cu-proto-branch-input"
                       rows={2}
                       value={customBranchInput}
                       onChange={(e) => setCustomBranchInput(e.target.value)}
-                      placeholder="输入任意下一轮玩家行动或（OOC：...）转向，0 LLM 调用实时编译对比生产与实验 @D0"
+                      placeholder="输入自然语言（不做 NLU 路由）或显式括号指令（如：（OOC：跳过当前议题））"
                       className="w-full px-2.5 py-1.5 rounded border text-xs"
-                      style={{ borderColor: t.hairline, backgroundColor: t.inputBg, color: t.inkPrimary }}
+                      style={{
+                        borderColor: t.hairline,
+                        backgroundColor: t.inputBg,
+                        color: t.inkPrimary,
+                      }}
                     />
                     <div className="flex flex-wrap items-center gap-3 text-xs">
                       <label className="inline-flex items-center gap-1.5 cursor-pointer">
@@ -741,7 +924,9 @@ export function EvalCharacterUnderstandingLab({
                           checked={customStaleDrift}
                           onChange={(e) => setCustomStaleDrift(e.target.checked)}
                         />
-                        <span style={{ color: t.inkSecondary }}>模拟场景漂移 (staleOnstageDirection)</span>
+                        <span style={{ color: t.inkSecondary }}>
+                          [外部模拟] staleOnstageDirection
+                        </span>
                       </label>
                       <label className="inline-flex items-center gap-1.5 cursor-pointer">
                         <input
@@ -749,33 +934,63 @@ export function EvalCharacterUnderstandingLab({
                           checked={customWithdrawing}
                           onChange={(e) => setCustomWithdrawing(e.target.checked)}
                         />
-                        <span style={{ color: t.inkSecondary }}>模拟玩家抽身/拒绝 (withdrawing)</span>
+                        <span style={{ color: t.inkSecondary }}>[外部模拟] playerWithdrawing</span>
                       </label>
                       <select
                         value={customStageMode}
                         onChange={(e) =>
                           setCustomStageMode(
-                            e.target.value as "auto" | "climax_blank" | "decelerate_a" | "decelerate_c"
+                            e.target.value as
+                              | "auto"
+                              | "climax_blank"
+                              | "decelerate_a"
+                              | "decelerate_c"
                           )
                         }
                         className="px-2 py-1 rounded border text-xs"
-                        style={{ borderColor: t.hairline, backgroundColor: t.inputBg, color: t.inkPrimary }}
+                        style={{
+                          borderColor: t.hairline,
+                          backgroundColor: t.inputBg,
+                          color: t.inkPrimary,
+                        }}
                       >
-                        <option value="auto">默认路由 (auto)</option>
-                        <option value="climax_blank">高潮/温存留白 (climax_blank)</option>
-                        <option value="decelerate_a">降速 A 轨 (air_aftermath)</option>
-                        <option value="decelerate_c">降速 C 轨 (tabletop_profile)</option>
+                        <option value="auto">[外部模拟] 默认路由 (auto)</option>
+                        <option value="climax_blank">[外部模拟] 留白 (climax_blank)</option>
+                        <option value="decelerate_a">[外部模拟] 降速 A (air_aftermath)</option>
+                        <option value="decelerate_c">[外部模拟] 降速 C (tabletop_profile)</option>
                       </select>
-                      {activeRecord.extractedEntries.map((e) => (
-                        <label key={e.id} className="inline-flex items-center gap-1 cursor-pointer">
-                          <input
-                            type="checkbox"
-                            checked={customMutedSubjects.includes(e.subject)}
-                            onChange={() => toggleMutedSubject(e.subject)}
-                          />
-                          <span style={{ color: t.inkSecondary }}>暂隐「{e.subject}」</span>
-                        </label>
-                      ))}
+                      <select
+                        data-testid="cu-proto-guard-policy-select"
+                        value={customGuardPolicy}
+                        onChange={(e) =>
+                          setCustomGuardPolicy(e.target.value as CuProtoNonSpoilerGuardPolicy)
+                        }
+                        className="px-2 py-1 rounded border text-xs"
+                        style={{
+                          borderColor: t.hairline,
+                          backgroundColor: t.inputBg,
+                          color: t.inkPrimary,
+                        }}
+                      >
+                        <option value="coexist_auditable">
+                          关系与分寸：默认可审计共存（不整段删）
+                        </option>
+                        <option value="ablation_suppress_guard">
+                          关系与分寸：显式消融对照（隐藏原行）
+                        </option>
+                      </select>
+                      {Array.from(new Set(activeRecord.extractedEntries.map((e) => e.subject))).map(
+                        (subj) => (
+                          <label key={subj} className="inline-flex items-center gap-1 cursor-pointer">
+                            <input
+                              type="checkbox"
+                              checked={customMutedSubjects.includes(subj)}
+                              onChange={() => toggleMutedSubject(subj)}
+                            />
+                            <span style={{ color: t.inkSecondary }}>[手动暂隐] {subj}</span>
+                          </label>
+                        )
+                      )}
                       <button
                         type="button"
                         data-testid="cu-proto-compile-branch-btn"
@@ -789,19 +1004,32 @@ export function EvalCharacterUnderstandingLab({
                     </div>
 
                     {customBranchResult && (
-                      <div className="grid grid-cols-1 lg:grid-cols-2 gap-3 pt-2">
-                        <pre
-                          className="p-2 rounded border text-[11px] font-mono-code max-h-60 overflow-auto whitespace-pre-wrap"
-                          style={{ borderColor: t.hairline, backgroundColor: t.surfaceSubtle, color: t.inkPrimary }}
-                        >
-                          {`[生产 @D0]\n${customBranchResult.productionD0.d0Text}`}
-                        </pre>
-                        <pre
-                          className="p-2 rounded border text-[11px] font-mono-code max-h-60 overflow-auto whitespace-pre-wrap"
-                          style={{ borderColor: t.accent, backgroundColor: t.surfaceSubtle, color: t.inkPrimary }}
-                        >
-                          {`[Route B 实验 @D0]\n${customBranchResult.experimentalD0Text}`}
-                        </pre>
+                      <div className="space-y-2 pt-2">
+                        <div className="text-[11px]" style={{ color: t.accent }}>
+                          {customBranchResult.inputConductionScope.honestyNote}
+                        </div>
+                        <div className="grid grid-cols-1 lg:grid-cols-2 gap-3">
+                          <pre
+                            className="p-2 rounded border text-[11px] font-mono-code max-h-60 overflow-auto whitespace-pre-wrap"
+                            style={{
+                              borderColor: t.hairline,
+                              backgroundColor: t.surfaceSubtle,
+                              color: t.inkPrimary,
+                            }}
+                          >
+                            {`[生产 @D0]\n${customBranchResult.productionD0.d0Text}`}
+                          </pre>
+                          <pre
+                            className="p-2 rounded border text-[11px] font-mono-code max-h-60 overflow-auto whitespace-pre-wrap"
+                            style={{
+                              borderColor: t.accent,
+                              backgroundColor: t.surfaceSubtle,
+                              color: t.inkPrimary,
+                            }}
+                          >
+                            {`[Route B 实验 @D0 (${customBranchResult.nonSpoilerGuardDisposition})]\n${customBranchResult.experimentalD0Text}`}
+                          </pre>
+                        </div>
                       </div>
                     )}
                   </div>
@@ -810,12 +1038,12 @@ export function EvalCharacterUnderstandingLab({
             </div>
           )}
 
-          {/* TAB 5: Lifecycle & Rollback Compatibility */}
+          {/* TAB 5: Lifecycle & Integrity Checks */}
           {activeTab === "lifecycle" && (
             <div className="space-y-2.5" data-testid="cu-proto-panel-lifecycle">
               {!activeRecord ? (
                 <p className="text-xs" style={{ color: t.inkMuted }}>
-                  请先运行一次 0 费用离线回放或单次模拟，查看 5 项生命周期与回滚兼容自动核验。
+                  请先运行一次 0 费用离线回放，查看 6 项槽位/时间线/分层让戏/回滚兼容自动核验。
                 </p>
               ) : (
                 activeRecord.lifecycleChecks.map((chk) => (
@@ -825,7 +1053,10 @@ export function EvalCharacterUnderstandingLab({
                     style={{ borderColor: t.hairline, backgroundColor: t.panelBg }}
                   >
                     <div className="flex items-center justify-between gap-2 text-xs">
-                      <span className="font-semibold flex items-center gap-1.5" style={{ color: t.inkPrimary }}>
+                      <span
+                        className="font-semibold flex items-center gap-1.5"
+                        style={{ color: t.inkPrimary }}
+                      >
                         {chk.passed ? (
                           <ShieldCheck className="w-3.5 h-3.5" style={{ color: "#15803d" }} />
                         ) : (
@@ -843,7 +1074,10 @@ export function EvalCharacterUnderstandingLab({
                     <p className="text-xs" style={{ color: t.inkSecondary }}>
                       {chk.summary}
                     </p>
-                    <div className="text-[11px] font-mono-code space-y-0.5" style={{ color: t.inkMuted }}>
+                    <div
+                      className="text-[11px] font-mono-code space-y-0.5"
+                      style={{ color: t.inkMuted }}
+                    >
                       {chk.details.map((d, i) => (
                         <div key={i}>
                           <Check className="inline w-3 h-3 mr-1" />

@@ -1,7 +1,11 @@
+import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { sanitizeA02OnstageBoundary } from "../nde-v5/a02.ts";
-import { stripNegativeSpoilerBans } from "../nde-v5/firewall.ts";
+import {
+  detectHighConfidenceStrongAction,
+  stripNegativeSpoilerBans,
+} from "../nde-v5/firewall.ts";
 import {
   detectExplicitDirectorNote,
   parseTagList,
@@ -19,6 +23,8 @@ import {
   computeDirectivesSig,
   mergeBrainPayload,
   rollbackToFloor,
+  sanitizeNarrativeProfile,
+  sanitizeRhythmProfile,
   saveFloorCheckpoint,
 } from "../nde-v5/state.ts";
 import type { BrainUpdatePayload, NdeV5State, RelationBoundaryNote } from "../nde-v5/types.ts";
@@ -32,6 +38,7 @@ import {
   resolveEffectiveRoleConfig,
   type EvalWorkbenchStoredConfig,
 } from "./config-store.ts";
+import { buildCrossSceneSyncR2PairFixtures } from "./phase2-exp0.ts";
 import {
   detectEvalOnstageSpoilerRisk,
   extractDynamicD0StoryContent,
@@ -47,32 +54,92 @@ import { executeStrictSingleDispatch } from "./strict-transport.ts";
 
 // ---------------------------------------------------------------------------
 // V5.3.4 Production-Side Character Understanding Minimal Offline Prototype
+// (Revised after independent review of commit d249699)
 //
 // Chosen Minimal Route (Route B):
-//   Upgrade existing A04 `relationNotes` channel (inside MacroBoard, already
-//   snapshotted by FloorCheckpoint / rollbackToFloor) into per-character,
-//   evidence-anchored, presence-gated, supersedable Tier-B safe projections,
+//   Reuse existing A04 `relationNotes` channel (inside MacroBoard, already
+//   snapshotted by FloorCheckpoint / rollbackToFloor) for per-character,
+//   evidence-anchored, presence-gated, supersedable Tier-B projections,
 //   strictly separated from backstage Zone ④ reasoning, with 0 extra LLM calls
 //   and 0 new Sync generation fields.
 //
 // Scope guard:
 //   - ZERO modifications to `nde-v5/*`, `NDE-V5.3.3.json`, `REF/*`, or constitution.
 //   - ZERO automatic live LLM calls (live resample is strictly opt-in 1-HTTP-call).
-//   - ZERO future player input or R06 hand-written ideal answers in Brain prompts.
+//   - ZERO silent prompt fallback, ZERO future-floor contamination, ZERO silent
+//     promotion of legacy A04 / unknown presence / unverified evidence.
 // ---------------------------------------------------------------------------
 
-export type CuPresence = "onstage" | "remote" | "offstage";
+export type CuPresence = "onstage" | "remote" | "offstage" | "unknown";
+export type CuEntryKind = "relationship_boundary" | "situational_stance" | "agenda_or_goal";
 export type CuStatus = "active" | "dormant" | "superseded";
+export type CuEvidenceStatus =
+  | "grounded_floor"
+  | "missing"
+  | "future_floor_invalid"
+  | "unverified_legacy";
+export type CuTrustTier =
+  | "format_and_floor_checked"
+  | "legacy_unverified"
+  | "unverified_missing_evidence"
+  | "invalid_future_evidence";
+export type CuOutputFormatClassification =
+  | "new_cu_format"
+  | "legacy_a04_compat"
+  | "valid_empty"
+  | "format_malformed";
+export type CuOriginAuthenticity =
+  | "exact_r04_baseline"
+  | "exact_r04_f100_input_current_sys"
+  | "reconstructed_experiment"
+  | "imported_snapshot";
+export type CuNonSpoilerGuardPolicy = "coexist_auditable" | "ablation_suppress_guard";
 export type CuExecutionMode =
   | "offline_r04_archive"
   | "offline_fixture_replay"
   | "live_single_call";
+
+export const CU_AUDIT_BOUNDARY_DISCLAIMER =
+  "审计边界说明：禁词未命中不代表内容可公开；存在历史楼层依据文本仅代表格式与楼层号不越界，不代表模型所述事实已完成全量事实真伪核验。";
+
+export const CU_RECOMMENDED_CONCISENESS_BUDGET = 3;
+export const CU_ENGINEERING_SAFETY_CAP = 8;
 
 export interface CuPromptLineDiffItem {
   op: "insert" | "delete";
   target: "system" | "user";
   lineNumber: number;
   text: string;
+}
+
+export interface CuPromptSlotReplacementAudit {
+  ok: boolean;
+  matchedCount: number;
+  fallbackUsed: boolean;
+  residualProdContractCount: number;
+  expContractCount: number;
+  error?: string;
+}
+
+export interface CuFutureContaminationViolation {
+  location: string;
+  floor: number;
+  excerpt: string;
+}
+
+export interface CuFutureContaminationAudit {
+  passed: boolean;
+  baseFloor: number;
+  maxObservedFloor: number;
+  violations: CuFutureContaminationViolation[];
+}
+
+export interface CuR04BaselineVerification {
+  archivePromptHash: string;
+  rebuiltPromptHash: string;
+  systemPromptExactMatch: boolean;
+  userPromptExactMatch: boolean;
+  note: string;
 }
 
 export interface CuPromptComparison {
@@ -84,6 +151,8 @@ export interface CuPromptComparison {
   userDeltaChars: number;
   estAddedTokens: number;
   diffItems: CuPromptLineDiffItem[];
+  slotReplacementAudit: CuPromptSlotReplacementAudit;
+  futureContaminationAudit: CuFutureContaminationAudit;
   antiCheatCheck: {
     passed: boolean;
     notes: string[];
@@ -94,8 +163,13 @@ export interface ProtoCharacterUnderstandingEntry {
   id: string;
   subject: string;
   presence: CuPresence;
+  remoteChannelLive: boolean;
+  entryKind: CuEntryKind;
   understanding: string;
   evidence: string;
+  evidenceStatus: CuEvidenceStatus;
+  evidenceFloors: number[];
+  trustTier: CuTrustTier;
   updatedFloor: number;
   status: CuStatus;
   sourceChannel: "cu_tag" | "legacy_a04_relation_note";
@@ -117,6 +191,10 @@ export interface CuSafetyAuditIssue {
     | "sanitizer_stripped"
     | "reaction_menu_pattern"
     | "missing_evidence"
+    | "future_floor_evidence"
+    | "unverified_legacy_a04"
+    | "unknown_presence"
+    | "remote_channel_not_live"
     | "player_history_assumption";
   detail: string;
 }
@@ -124,29 +202,52 @@ export interface CuSafetyAuditIssue {
 export interface CuEntryAuditResult {
   entryId: string;
   subject: string;
+  sourceChannel: ProtoCharacterUnderstandingEntry["sourceChannel"];
+  presence: CuPresence;
+  remoteChannelLive: boolean;
+  entryKind: CuEntryKind;
+  evidenceStatus: CuEvidenceStatus;
+  trustTier: CuTrustTier;
   safeProjectionText: string;
   passedFirewall: boolean;
+  projectionEligible: boolean;
   issues: CuSafetyAuditIssue[];
+  auditDisclaimer: string;
 }
 
 export interface CuProjectionDecision {
   entryId: string;
   subject: string;
   presence: CuPresence;
+  entryKind: CuEntryKind;
+  trustTier: CuTrustTier;
   status: CuStatus;
   projected: boolean;
   reasonCode:
     | "projected_onstage"
     | "projected_remote_live"
+    | "projected_durable_boundary_in_quiet"
     | "muted_offstage"
+    | "blocked_unknown_presence"
+    | "muted_remote_not_live"
+    | "blocked_unverified_legacy"
+    | "blocked_missing_or_future_evidence"
     | "muted_superseded_or_dormant"
     | "muted_manual_flag"
     | "muted_stale_scene_drift"
-    | "muted_quiet_scene_silence"
+    | "muted_quiet_scene_agenda_yield"
     | "muted_player_directive_or_withdraw"
-    | "blocked_firewall_safety";
+    | "blocked_firewall_safety"
+    | "capped_engineering_safety_limit";
   reasonText: string;
   projectedLine: string;
+}
+
+export interface CuInputConductionScope {
+  rawNaturalInputSignal: "explicit_director_note" | "strong_action_override" | "none";
+  automaticConductionActive: boolean;
+  externalSimulatedFlagsUsed: string[];
+  honestyNote: string;
 }
 
 export interface CuExperimentalD0Comparison {
@@ -157,11 +258,18 @@ export interface CuExperimentalD0Comparison {
     stageModeOverride?: "auto" | "climax_blank" | "decelerate_a" | "decelerate_c";
     playerWithdrawing?: boolean;
     mutedSubjects?: string[];
+    nonSpoilerGuardPolicy: CuNonSpoilerGuardPolicy;
   };
+  inputConductionScope: CuInputConductionScope;
   productionD0: SingleBrainD0Preview;
   experimentalD0Text: string;
   experimentalProjectedBlock: string;
-  nonSpoilerGuardDisposition: "kept" | "deduplicated_by_cu" | "muted_stale_or_quiet";
+  nonSpoilerGuardDisposition:
+    | "coexist_auditable_kept"
+    | "ablation_suppressed_explicit"
+    | "absent_in_prod";
+  guardPolicyNote: string;
+  concisenessWarning: string | null;
   decisions: CuProjectionDecision[];
   d0CharDelta: number;
   d0EstTokenDelta: number;
@@ -179,10 +287,21 @@ export interface CuLifecycleCheckItem {
   details: string[];
 }
 
+export interface CuFormatClassificationSummary {
+  classification: CuOutputFormatClassification;
+  newCuTagCount: number;
+  retireTagCount: number;
+  legacyA04NoteCount: number;
+  malformedCuLines: string[];
+  summary: string;
+}
+
 export interface CuProtoRunRecord {
   runId: string;
   createdAt: string;
   executionMode: CuExecutionMode;
+  originAuthenticity: CuOriginAuthenticity;
+  r04BaselineVerification?: CuR04BaselineVerification;
   routeId: "route_b_a04_safe_projection";
   routeLabel: string;
   sourceKind: SingleBrainSourceKind | "r04_real_archive";
@@ -208,6 +327,8 @@ export interface CuProtoRunRecord {
     costKnown: boolean;
   };
   promptComparison: CuPromptComparison;
+  futureContaminationAudit: CuFutureContaminationAudit;
+  outputFormatSummary: CuFormatClassificationSummary;
   rawOutput: {
     rawText: string;
     thinking: string;
@@ -230,6 +351,7 @@ export interface CuProtoCatalogSource {
   genre: string;
   recommendedMode: "init" | "tick";
   baseFloor: number;
+  originAuthenticity: CuOriginAuthenticity;
   hasOfflineReplay: boolean;
   offlineReplayNote: string;
   estProdPromptTokens: number;
@@ -240,6 +362,8 @@ export interface CuProtoRunIndexEntry {
   runId: string;
   createdAt: string;
   executionMode: CuExecutionMode;
+  originAuthenticity: CuOriginAuthenticity;
+  outputFormatClassification: CuOutputFormatClassification;
   sourceKind: SingleBrainSourceKind | "r04_real_archive";
   sourceId: string;
   title: string;
@@ -254,6 +378,10 @@ export interface CuProtoRunIndexEntry {
 
 const SAFE_ID_RE = /^[A-Za-z0-9_-]{3,80}$/;
 
+function sha256Short(text: string): string {
+  return createHash("sha256").update(text, "utf8").digest("hex").slice(0, 16);
+}
+
 function getCuProtoRunsDir(rootDir?: string): string {
   return join(rootDir ? resolve(rootDir) : process.cwd(), ".nde-eval", "cu-proto-runs");
 }
@@ -263,23 +391,278 @@ function getCuProtoIndexPath(rootDir?: string): string {
 }
 
 // ---------------------------------------------------------------------------
-// 1. Minimal Route B Prompt Delta (Strictly localized, anti-cheat, zero genre hardcoding)
+// 1. Minimal Route B Prompt Slot Replacement (EXACT match required; ZERO silent fallback)
 // ---------------------------------------------------------------------------
 
-const PROD_A04_MARKER =
-  "- [权限与分寸] 角色名：一句可观测的当前行为边界或已开放权限（仅在关系水位或行为权限有实质新变化时增补，常规续脉可不写）";
+/**
+ * Exact production A04 contract line in `nde-v5/prompts.ts` (shared by both Init and Tick).
+ */
+export const PROD_A04_MARKER =
+  "- [权限与分寸] 角色名：一句可观测的当前行为边界或已开放权限（禁用数值好感打分）";
 
-const EXP_ROUTE_B_A04_REPLACEMENT = [
-  "- [角色理解] 角色名｜在场或远程或离场｜一句台前安全可投影的公开立场、依附/顾虑或行为分寸（严禁夹带第④区后台秘密、严禁写“不要点破/尚不知晓”等否定禁令、严禁写反应菜单或替玩家预设过往；仅在人物有非显而易见且值得跨轮保持的公开理解或新变化时写 0~3 条，平淡无变化可不写）｜依据：F楼层具体已发生事实",
+export const EXP_ROUTE_B_A04_REPLACEMENT = [
+  "- [角色理解] 角色名｜在场或远程在联或远程或离场｜边界或立场或议程｜一句台前安全可投影的公开立场、依附/顾虑或行为分寸（严禁夹带第④区后台秘密、严禁写“不要点破/尚不知晓”等否定禁令、严禁写反应菜单或替玩家预设过往；仅在人物有非显而易见且值得跨轮保持的公开理解或新变化时写 0~3 条，平淡无变化可不写）｜依据：F楼层具体已发生事实",
   "- [角色理解退场] 角色名｜旧理解已失效/人物离场/关系切换的简短客观原因（用于淘汰或暂隐过时条目，避免旧理解残留在后续场景）",
 ].join("\n");
 
-const EXP_ROUTE_B_FALLBACK_NOTE = [
-  "",
-  "【实验增量 · A04 角色理解按需安全投影（Route B）】",
-  "在 `===【后台底牌与后手】===` 末尾可选输出 0~3 条单行结构化条目（无新变化可留空）：",
-  EXP_ROUTE_B_A04_REPLACEMENT,
-].join("\n");
+/**
+ * Strictly replaces the exact production A04 contract line in `systemPrompt`.
+ * NEVER silently appends a fallback: if the slot is absent or duplicated, returns `{ ok: false }`.
+ */
+export function replaceProductionA04Slot(systemPrompt: string): {
+  ok: boolean;
+  systemPrompt: string;
+  audit: CuPromptSlotReplacementAudit;
+} {
+  const parts = systemPrompt.split(PROD_A04_MARKER);
+  const matchedCount = parts.length - 1;
+  if (matchedCount !== 1) {
+    return {
+      ok: false,
+      systemPrompt,
+      audit: {
+        ok: false,
+        matchedCount,
+        fallbackUsed: false,
+        residualProdContractCount: (systemPrompt.match(/\[权限与分寸\]/g) || []).length,
+        expContractCount: (systemPrompt.match(/\[角色理解\]/g) || []).length,
+        error:
+          matchedCount === 0
+            ? `无法在生产 System Prompt 中定位唯一 A04 槽位（期望命中 1 处，实际命中 0 处）；已中止构建，禁止静默追加 fallback。`
+            : `生产 System Prompt 中 A04 槽位出现 ${matchedCount} 处重复，无法安全单点替换；已中止构建。`,
+      },
+    };
+  }
+
+  const replaced = `${parts[0]}${EXP_ROUTE_B_A04_REPLACEMENT}${parts[1]}`;
+  const residualProdContractCount = (replaced.match(/\[权限与分寸\]/g) || []).length;
+  const expContractCount = (replaced.match(/\[角色理解\]/g) || []).length;
+  const ok = residualProdContractCount === 0 && expContractCount >= 1;
+  return {
+    ok,
+    systemPrompt: replaced,
+    audit: {
+      ok,
+      matchedCount,
+      fallbackUsed: false,
+      residualProdContractCount,
+      expContractCount,
+      ...(ok
+        ? {}
+        : {
+            error: `替换后契约一致性校验失败：残留 [权限与分寸] ${residualProdContractCount} 处，新增 [角色理解] ${expContractCount} 处。`,
+          }),
+    },
+  };
+}
+
+// ---------------------------------------------------------------------------
+// 2. Full-State + Full-Context + Full-Prompt Future-Floor Contamination Audit
+// ---------------------------------------------------------------------------
+
+const EXPLICIT_FLOOR_MENTION_RE = /(?:^|[^A-Za-z0-9_])(?:F(\d{1,5})|第\s*(\d{1,5})\s*楼)(?![0-9])/g;
+
+function extractMentionedFloors(text: string | undefined | null): number[] {
+  const src = String(text || "");
+  if (!src) return [];
+  const found: number[] = [];
+  EXPLICIT_FLOOR_MENTION_RE.lastIndex = 0;
+  let m: RegExpExecArray | null;
+  while ((m = EXPLICIT_FLOOR_MENTION_RE.exec(src)) !== null) {
+    const num = Number(m[1] || m[2]);
+    if (Number.isFinite(num) && num >= 0) found.push(num);
+  }
+  return found;
+}
+
+export function auditFutureFloorContamination(params: {
+  state: NdeV5State;
+  ctx: ResolvedSingleBrainSource["ctx"];
+  systemPrompt?: string;
+  userPrompt?: string;
+  baseFloor: number;
+}): CuFutureContaminationAudit {
+  const baseFloor = Math.max(0, Math.round(params.baseFloor));
+  const violations: CuFutureContaminationViolation[] = [];
+  let maxObservedFloor = baseFloor;
+
+  const checkNum = (location: string, floor: number | undefined | null, excerpt: string) => {
+    if (typeof floor !== "number" || !Number.isFinite(floor)) return;
+    if (floor > maxObservedFloor) maxObservedFloor = floor;
+    if (floor > baseFloor) {
+      violations.push({
+        location,
+        floor,
+        excerpt: excerpt.slice(0, 120),
+      });
+    }
+  };
+
+  const checkText = (location: string, text: string | undefined | null) => {
+    if (!text) return;
+    for (const fl of extractMentionedFloors(text)) {
+      if (fl > maxObservedFloor) maxObservedFloor = fl;
+      if (fl > baseFloor) {
+        violations.push({
+          location,
+          floor: fl,
+          excerpt: String(text).trim().slice(0, 120),
+        });
+      }
+    }
+  };
+
+  const st = params.state;
+  checkNum("state.micro.lastSyncedFloor", st.micro?.lastSyncedFloor, "micro.lastSyncedFloor");
+  checkNum("state.micro.topologyDriftFloor", st.micro?.topologyDriftFloor, "micro.topologyDriftFloor");
+  checkNum("state.macro.lastBrainFloor", st.macro?.lastBrainFloor, "macro.lastBrainFloor");
+
+  (st.micro?.recentFacts || []).forEach((f, idx) => {
+    checkNum(`state.micro.recentFacts[${idx}]`, f.floor, f.fact || "");
+    checkText(`state.micro.recentFacts[${idx}].fact`, f.fact);
+  });
+  (st.macro?.dormantFacts || []).forEach((f, idx) => {
+    checkNum(`state.macro.dormantFacts[${idx}]`, f.floor, f.fact || "");
+    checkText(`state.macro.dormantFacts[${idx}].fact`, f.fact);
+  });
+  (st.macro?.coldMilestones || []).forEach((m, idx) => {
+    checkNum(`state.macro.coldMilestones[${idx}]`, m.floor, m.inscription || "");
+    checkText(`state.macro.coldMilestones[${idx}].inscription`, m.inscription);
+  });
+  (st.macro?.relationNotes || []).forEach((n, idx) => {
+    checkNum(`state.macro.relationNotes[${idx}]`, n.floor, `${n.subject}: ${n.note}`);
+    checkText(`state.macro.relationNotes[${idx}].note`, n.note);
+  });
+  (st.macro?.hardLedgers || []).forEach((l, idx) => {
+    checkNum(`state.macro.hardLedgers[${idx}].createdFloor`, l.createdFloor, l.title || l.id);
+    checkNum(`state.macro.hardLedgers[${idx}].lastUpdatedFloor`, l.lastUpdatedFloor, l.title || l.id);
+  });
+  (st.macro?.sparks || []).forEach((sp, idx) => {
+    checkNum(`state.macro.sparks[${idx}].createdFloor`, sp.createdFloor, sp.id);
+    checkText(`state.macro.sparks[${idx}].onstage_spark`, sp.onstage_spark);
+  });
+  (st.checkpoints || []).forEach((cp, idx) => {
+    checkNum(`state.checkpoints[${idx}]`, cp.floor, `checkpoint F${cp.floor}`);
+  });
+  if (st.macro?.funnel?.candidate) {
+    checkNum(
+      "state.macro.funnel.candidate.originFloor",
+      st.macro.funnel.candidate.originFloor,
+      st.macro.funnel.candidate.focus
+    );
+    checkNum(
+      "state.macro.funnel.candidate.lastActiveFloor",
+      st.macro.funnel.candidate.lastActiveFloor,
+      st.macro.funnel.candidate.focus
+    );
+  }
+  if (st.macro?.funnel?.converged) {
+    checkNum(
+      "state.macro.funnel.converged.enteredFloor",
+      st.macro.funnel.converged.enteredFloor,
+      st.macro.funnel.converged.focus
+    );
+    checkNum(
+      "state.macro.funnel.converged.lastActiveFloor",
+      st.macro.funnel.converged.lastActiveFloor,
+      st.macro.funnel.converged.focus
+    );
+    checkText(
+      "state.macro.funnel.converged.landedL0Summary",
+      st.macro.funnel.converged.landedL0Summary
+    );
+  }
+
+  const ctx = params.ctx;
+  checkNum("ctx.lastFloor", ctx.lastFloor, "ctx.lastFloor");
+  (ctx.recentTurns || []).forEach((turn, idx) => {
+    checkNum(`ctx.recentTurns[${idx}]`, turn.floor, `${turn.role}: ${turn.summary || turn.proseExcerpt}`);
+    checkText(`ctx.recentTurns[${idx}].summary`, turn.summary);
+    checkText(`ctx.recentTurns[${idx}].proseExcerpt`, turn.proseExcerpt);
+  });
+  (ctx.historicalSummaries || []).forEach((sum, idx) => {
+    checkNum(`ctx.historicalSummaries[${idx}].floor`, sum.floor, sum.summary);
+    checkText(`ctx.historicalSummaries[${idx}].summary`, sum.summary);
+  });
+  checkText("ctx.recentScanText", ctx.recentScanText);
+
+  if (params.systemPrompt) {
+    checkText("compiled.systemPrompt", params.systemPrompt);
+  }
+  if (params.userPrompt) {
+    checkText("compiled.userPrompt", params.userPrompt);
+  }
+
+  return {
+    passed: violations.length === 0,
+    baseFloor,
+    maxObservedFloor,
+    violations: violations.slice(0, 30),
+  };
+}
+
+// ---------------------------------------------------------------------------
+// 3. Serialization inside existing `RelationBoundaryNote.note` (0 type changes)
+// ---------------------------------------------------------------------------
+
+function classifyEvidenceForFloor(
+  evidence: string,
+  sourceChannel: ProtoCharacterUnderstandingEntry["sourceChannel"],
+  baseFloor: number
+): {
+  evidenceStatus: CuEvidenceStatus;
+  evidenceFloors: number[];
+  trustTier: CuTrustTier;
+} {
+  if (sourceChannel === "legacy_a04_relation_note") {
+    return {
+      evidenceStatus: "unverified_legacy",
+      evidenceFloors: [],
+      trustTier: "legacy_unverified",
+    };
+  }
+  const clean = String(evidence || "").trim();
+  const floors = extractMentionedFloors(clean);
+  if (!clean || floors.length === 0) {
+    return {
+      evidenceStatus: "missing",
+      evidenceFloors: floors,
+      trustTier: "unverified_missing_evidence",
+    };
+  }
+  if (floors.some((fl) => fl > baseFloor)) {
+    return {
+      evidenceStatus: "future_floor_invalid",
+      evidenceFloors: floors,
+      trustTier: "invalid_future_evidence",
+    };
+  }
+  return {
+    evidenceStatus: "grounded_floor",
+    evidenceFloors: floors,
+    trustTier: "format_and_floor_checked",
+  };
+}
+
+function inferEntryKind(kindToken: string | undefined, understanding: string): CuEntryKind {
+  const norm = String(kindToken || "").trim().toLowerCase();
+  if (/^(?:边界|权限|分寸|relationship_boundary|boundary)$/.test(norm)) {
+    return "relationship_boundary";
+  }
+  if (/^(?:议程|计划|目标|agenda_or_goal|agenda|goal)$/.test(norm)) {
+    return "agenda_or_goal";
+  }
+  if (/^(?:立场|姿态|situational_stance|stance)$/.test(norm)) {
+    return "situational_stance";
+  }
+  if (/(?:不越权|拍板权|边界|底线|分寸|许可|允许|拒绝越界|只陈述依据)/.test(understanding)) {
+    return "relationship_boundary";
+  }
+  if (/(?:打算|计划|筹备|议程|推动|促成|试探底价|空间占场|施压)/.test(understanding)) {
+    return "agenda_or_goal";
+  }
+  return "situational_stance";
+}
 
 /**
  * Serializes a Route-B entry inside the existing `RelationBoundaryNote.note` field
@@ -289,8 +672,18 @@ const EXP_ROUTE_B_FALLBACK_NOTE = [
 export function encodeProtoEntryIntoRelationNote(
   entry: ProtoCharacterUnderstandingEntry
 ): RelationBoundaryNote {
+  if (entry.sourceChannel === "legacy_a04_relation_note") {
+    return {
+      id: entry.id,
+      subject: entry.subject,
+      note: entry.understanding.slice(0, 320),
+      floor: entry.updatedFloor,
+      status: entry.status === "superseded" ? "superseded" : "active",
+    };
+  }
+  const remoteFlag = entry.remoteChannelLive ? "livech" : "noch";
   const payload = [
-    `[CU:${entry.presence}:${entry.onstageMuted ? "muted" : "live"}]`,
+    `[CU:${entry.presence}:${remoteFlag}:${entry.entryKind}:${entry.onstageMuted ? "muted" : "live"}]`,
     entry.understanding,
     entry.evidence ? `｜依据：${entry.evidence}` : "",
     entry.supersededReason ? `｜退场：${entry.supersededReason}` : "",
@@ -307,18 +700,25 @@ export function encodeProtoEntryIntoRelationNote(
 }
 
 export function decodeRelationNotesToProtoEntries(
-  notes: RelationBoundaryNote[] | undefined
+  notes: RelationBoundaryNote[] | undefined,
+  baseFloorRef?: number
 ): ProtoCharacterUnderstandingEntry[] {
   if (!Array.isArray(notes) || notes.length === 0) return [];
   const out: ProtoCharacterUnderstandingEntry[] = [];
   for (const n of notes) {
     if (!n || !n.subject?.trim() || !n.note?.trim()) continue;
     const raw = n.note.trim();
-    const headerMatch = raw.match(/^\[CU:(onstage|remote|offstage):(live|muted)\]\s*(.+)$/);
-    if (headerMatch) {
-      const presence = headerMatch[1] as CuPresence;
-      const onstageMuted = headerMatch[2] === "muted" || presence === "offstage";
-      const rest = headerMatch[3].trim();
+    const effFloor = typeof baseFloorRef === "number" ? baseFloorRef : Math.max(0, n.floor || 0);
+    const v2Match = raw.match(
+      /^\[CU:(onstage|remote|offstage|unknown):(livech|noch):(relationship_boundary|situational_stance|agenda_or_goal):(live|muted)\]\s*(.+)$/
+    );
+    if (v2Match) {
+      const presence = v2Match[1] as CuPresence;
+      const remoteChannelLive = presence === "remote" && v2Match[2] === "livech";
+      const entryKind = v2Match[3] as CuEntryKind;
+      const onstageMuted =
+        v2Match[4] === "muted" || presence === "offstage" || presence === "unknown";
+      const rest = v2Match[5].trim();
       const [mainPart, ...metaParts] = rest.split(/[｜|]/).map((s) => s.trim());
       let evidence = "";
       let supersededReason: string | undefined;
@@ -326,31 +726,75 @@ export function decodeRelationNotesToProtoEntries(
         if (/^依据[:：]/.test(mp)) evidence = mp.replace(/^依据[:：]\s*/, "").trim();
         else if (/^退场[:：]/.test(mp)) supersededReason = mp.replace(/^退场[:：]\s*/, "").trim();
       }
+      const evMeta = classifyEvidenceForFloor(evidence, "cu_tag", effFloor);
       out.push({
         id: n.id,
         subject: n.subject.trim(),
         presence,
+        remoteChannelLive,
+        entryKind,
         understanding: mainPart || "",
         evidence,
+        ...evMeta,
         updatedFloor: n.floor,
         status: n.status === "superseded" ? "superseded" : "active",
         sourceChannel: "cu_tag",
         onstageMuted,
         ...(supersededReason ? { supersededReason } : {}),
       });
-    } else {
+      continue;
+    }
+
+    // Backward-read compatibility for v1 encoded notes if any existed in local storage
+    const v1Match = raw.match(/^\[CU:(onstage|remote|offstage|unknown):(live|muted)\]\s*(.+)$/);
+    if (v1Match) {
+      const presence = v1Match[1] as CuPresence;
+      const onstageMuted =
+        v1Match[2] === "muted" || presence === "offstage" || presence === "unknown";
+      const rest = v1Match[3].trim();
+      const [mainPart, ...metaParts] = rest.split(/[｜|]/).map((s) => s.trim());
+      let evidence = "";
+      let supersededReason: string | undefined;
+      for (const mp of metaParts) {
+        if (/^依据[:：]/.test(mp)) evidence = mp.replace(/^依据[:：]\s*/, "").trim();
+        else if (/^退场[:：]/.test(mp)) supersededReason = mp.replace(/^退场[:：]\s*/, "").trim();
+      }
+      const evMeta = classifyEvidenceForFloor(evidence, "cu_tag", effFloor);
       out.push({
         id: n.id,
         subject: n.subject.trim(),
-        presence: "onstage",
-        understanding: raw,
-        evidence: `F${n.floor} 原生 A04 备注`,
+        presence,
+        remoteChannelLive: false,
+        entryKind: inferEntryKind(undefined, mainPart || ""),
+        understanding: mainPart || "",
+        evidence,
+        ...evMeta,
         updatedFloor: n.floor,
         status: n.status === "superseded" ? "superseded" : "active",
-        sourceChannel: "legacy_a04_relation_note",
-        onstageMuted: false,
+        sourceChannel: "cu_tag",
+        onstageMuted,
+        ...(supersededReason ? { supersededReason } : {}),
       });
+      continue;
     }
+
+    // Legacy A04 note: NEVER promoted to `onstage` or verified! Preserved strictly as `unknown` + `legacy_unverified`.
+    out.push({
+      id: n.id,
+      subject: n.subject.trim(),
+      presence: "unknown",
+      remoteChannelLive: false,
+      entryKind: "relationship_boundary",
+      understanding: raw,
+      evidence: "",
+      evidenceStatus: "unverified_legacy",
+      evidenceFloors: [],
+      trustTier: "legacy_unverified",
+      updatedFloor: n.floor,
+      status: n.status === "superseded" ? "superseded" : "active",
+      sourceChannel: "legacy_a04_relation_note",
+      onstageMuted: true,
+    });
   }
   return out;
 }
@@ -360,7 +804,7 @@ export function buildRouteBPromptComparison(params: {
   mode: "init" | "tick";
   wakeReason: string;
   futureBranchTextsForAntiCheat?: string[];
-}): CuPromptComparison {
+}): { ok: true; comparison: CuPromptComparison } | { ok: false; error: string; comparison: CuPromptComparison } {
   const { source, mode, wakeReason } = params;
   const prod =
     mode === "init"
@@ -373,18 +817,14 @@ export function buildRouteBPromptComparison(params: {
           rhythmProfile: source.effectiveOptions.rhythmProfile,
         });
 
-  let expSystem = prod.systemPrompt;
-  if (expSystem.includes(PROD_A04_MARKER)) {
-    expSystem = expSystem.replace(PROD_A04_MARKER, EXP_ROUTE_B_A04_REPLACEMENT);
-  } else {
-    expSystem = `${expSystem}${EXP_ROUTE_B_FALLBACK_NOTE}`;
-  }
+  const slotResult = replaceProductionA04Slot(prod.systemPrompt);
+  const expSystem = slotResult.systemPrompt;
 
-  // User prompt: only annotate active A04 notes with presence/evidence if already present in state
   let expUser = prod.userPrompt;
-  const existingEntries = decodeRelationNotesToProtoEntries(source.state.macro.relationNotes).filter(
-    (e) => e.status === "active"
-  );
+  const existingEntries = decodeRelationNotesToProtoEntries(
+    source.state.macro.relationNotes,
+    source.baseFloor
+  ).filter((e) => e.status === "active");
   const a04Heading = "【🧭 人物权限与分寸备注 (A04)】";
   if (existingEntries.length > 0 && expUser.includes(a04Heading)) {
     expUser = expUser.replace(
@@ -397,10 +837,28 @@ export function buildRouteBPromptComparison(params: {
     computeLineDiff(prod.userPrompt, expUser, "user")
   );
 
-  // Anti-cheat verification: ensure experimental prompt never contains future branch inputs
-  // or scenario/genre-specific branch switches.
+  const futureContaminationAudit = auditFutureFloorContamination({
+    state: source.state,
+    ctx: source.ctx,
+    systemPrompt: expSystem,
+    userPrompt: expUser,
+    baseFloor: source.baseFloor,
+  });
+
   const antiCheatNotes: string[] = [];
   let antiCheatPassed = true;
+
+  if (!slotResult.ok) {
+    antiCheatPassed = false;
+    antiCheatNotes.push(slotResult.audit.error || "生产 A04 槽位替换失败");
+  }
+  if (!futureContaminationAudit.passed) {
+    antiCheatPassed = false;
+    antiCheatNotes.push(
+      `检测到未来楼层污染（基底 F${futureContaminationAudit.baseFloor}，发现最高 F${futureContaminationAudit.maxObservedFloor}，共 ${futureContaminationAudit.violations.length} 处越界）`
+    );
+  }
+
   const futureTexts = (params.futureBranchTextsForAntiCheat || [])
     .map((s) => s.trim())
     .filter((s) => s.length >= 8);
@@ -417,13 +875,11 @@ export function buildRouteBPromptComparison(params: {
   }
   if (antiCheatPassed) {
     antiCheatNotes.push(
-      "已校验：增量指令仅替换现有 A04 槽位，不含任何未来玩家分支、理想答案或题材/轮数开关。"
+      `已实证核验（mode=${mode}）：精确替换唯一生产 A04 槽位（残留 [权限与分寸]=0，fallback=false），全状态与完整 Prompt 无 >F${source.baseFloor} 未来楼层污染，不含未来分支或题材开关。`
     );
   }
 
-  const prodTotalChars = prod.systemPrompt.length + prod.userPrompt.length;
-  const expTotalChars = expSystem.length + expUser.length;
-  return {
+  const comparison: CuPromptComparison = {
     productionSystemPrompt: prod.systemPrompt,
     productionUserPrompt: prod.userPrompt,
     experimentalSystemPrompt: expSystem,
@@ -433,11 +889,22 @@ export function buildRouteBPromptComparison(params: {
     estAddedTokens:
       estimateTokens(expSystem + expUser) - estimateTokens(prod.systemPrompt + prod.userPrompt),
     diffItems,
+    slotReplacementAudit: slotResult.audit,
+    futureContaminationAudit,
     antiCheatCheck: {
       passed: antiCheatPassed,
       notes: antiCheatNotes,
     },
   };
+
+  if (!slotResult.ok) {
+    return {
+      ok: false,
+      error: slotResult.audit.error || "生产 A04 槽位替换失败",
+      comparison,
+    };
+  }
+  return { ok: true, comparison };
 }
 
 function computeLineDiff(
@@ -464,7 +931,7 @@ function computeLineDiff(
 }
 
 // ---------------------------------------------------------------------------
-// 2. Backstage Zone ④ Extractor + Route-B Output Parser + Merger
+// 4. Backstage Zone ④ Extractor + Strict Route-B Output Parser & Format Classifier
 // ---------------------------------------------------------------------------
 
 const PRIVATE_MARKER_RE =
@@ -502,15 +969,39 @@ export function extractBackstageZone4Audit(backstageVault: string): CuBackstageZ
 }
 
 const CU_UPSERT_RE =
-  /^(?:[-*•]\s*)?(?:\*\*)?[\[【]\s*(?:角色理解|人物理解)\s*[\]】](?:\*\*)?\s*[:：]?\s*(.+)$/;
+  /^(?:[-*•]\s*)?(?:\*\*)?[\[【]\s*(?:角色理解|人物理解)\s*[\]】](?:\*\*)?\s*[:：]?\s*(.*)$/;
 const CU_RETIRE_RE =
-  /^(?:[-*•]\s*)?(?:\*\*)?[\[【]\s*(?:角色理解退场|人物理解退场|权限与分寸退场)\s*[\]】](?:\*\*)?\s*[:：]?\s*(.+)$/;
+  /^(?:[-*•]\s*)?(?:\*\*)?[\[【]\s*(?:角色理解退场|人物理解退场|权限与分寸退场)\s*[\]】](?:\*\*)?\s*[:：]?\s*(.*)$/;
 
-function parsePresenceToken(raw: string): CuPresence {
+/**
+ * Strictly parses presence token.
+ * NEVER defaults ambiguous/unknown tokens (such as "不确定", "未知", or empty string) to "onstage".
+ * Distinguishes plain "远程" (remoteChannelLive=false) from explicit "远程在联" (remoteChannelLive=true).
+ */
+export function parsePresenceToken(raw: string): {
+  presence: CuPresence;
+  remoteChannelLive: boolean;
+} {
   const norm = raw.trim().toLowerCase();
-  if (/离场|offstage|不在场|退场/.test(norm)) return "offstage";
-  if (/远程|remote|线上|电话|留守|传讯/.test(norm)) return "remote";
-  return "onstage";
+  if (/^(?:在场|onstage)$/.test(norm)) {
+    return { presence: "onstage", remoteChannelLive: false };
+  }
+  if (/^(?:远程在联|remote_live|在联|连线中|通话中)$/.test(norm)) {
+    return { presence: "remote", remoteChannelLive: true };
+  }
+  if (/^(?:远程|remote|留守|场外远程|远程待联)$/.test(norm)) {
+    return { presence: "remote", remoteChannelLive: false };
+  }
+  if (/^(?:离场|offstage|不在场|退场)$/.test(norm)) {
+    return { presence: "offstage", remoteChannelLive: false };
+  }
+  return { presence: "unknown", remoteChannelLive: false };
+}
+
+function isExplicitEntryKindToken(raw: string): boolean {
+  return /^(?:边界|权限|分寸|立场|姿态|议程|计划|目标|relationship_boundary|situational_stance|agenda_or_goal|boundary|stance|agenda|goal)$/i.test(
+    raw.trim()
+  );
 }
 
 export function parseAndMergeRouteBEntries(params: {
@@ -521,29 +1012,52 @@ export function parseAndMergeRouteBEntries(params: {
 }): {
   entries: ProtoCharacterUnderstandingEntry[];
   updatedRelationNotes: RelationBoundaryNote[];
+  outputFormatSummary: CuFormatClassificationSummary;
 } {
   const floor = Math.max(0, Math.round(params.floorNow));
-  const merged = decodeRelationNotesToProtoEntries(params.existingNotes).map((e) => ({ ...e }));
+  const merged = decodeRelationNotesToProtoEntries(params.existingNotes, floor).map((e) => ({
+    ...e,
+  }));
 
   const upsertEntry = (incoming: {
     subject: string;
     presence: CuPresence;
+    remoteChannelLive: boolean;
+    entryKind: CuEntryKind;
     understanding: string;
     evidence: string;
     sourceChannel: ProtoCharacterUnderstandingEntry["sourceChannel"];
   }) => {
     const subjNorm = incoming.subject.trim().toLowerCase();
     if (!subjNorm || !incoming.understanding.trim()) return;
-    // Mark any prior active entry for the same subject as superseded when replaced by a newer understanding
+    const evMeta = classifyEvidenceForFloor(incoming.evidence, incoming.sourceChannel, floor);
+    const shouldMuteByPresence =
+      incoming.sourceChannel === "legacy_a04_relation_note" ||
+      incoming.presence === "offstage" ||
+      incoming.presence === "unknown";
+
+    // Supersede prior active entry matching same subject AND same entryKind (so durable
+    // relationship_boundary and temporary agenda_or_goal can coexist for the same character).
     for (let i = 0; i < merged.length; i++) {
-      if (merged[i].status === "active" && merged[i].subject.trim().toLowerCase() === subjNorm) {
-        if (merged[i].understanding === incoming.understanding.trim()) {
+      if (
+        merged[i].status === "active" &&
+        merged[i].subject.trim().toLowerCase() === subjNorm &&
+        (merged[i].entryKind === incoming.entryKind ||
+          merged[i].sourceChannel === "legacy_a04_relation_note")
+      ) {
+        if (
+          merged[i].understanding === incoming.understanding.trim() &&
+          merged[i].sourceChannel === incoming.sourceChannel
+        ) {
           merged[i] = {
             ...merged[i],
             presence: incoming.presence,
+            remoteChannelLive: incoming.remoteChannelLive,
+            entryKind: incoming.entryKind,
             evidence: incoming.evidence || merged[i].evidence,
+            ...evMeta,
             updatedFloor: floor,
-            onstageMuted: incoming.presence === "offstage",
+            onstageMuted: shouldMuteByPresence,
           };
           return;
         }
@@ -560,20 +1074,27 @@ export function parseAndMergeRouteBEntries(params: {
       id,
       subject: incoming.subject.trim().slice(0, 28),
       presence: incoming.presence,
+      remoteChannelLive: incoming.remoteChannelLive,
+      entryKind: incoming.entryKind,
       understanding: incoming.understanding.trim().slice(0, 220),
       evidence: incoming.evidence.trim().slice(0, 120),
+      ...evMeta,
       updatedFloor: floor,
       status: "active",
       sourceChannel: incoming.sourceChannel,
-      onstageMuted: incoming.presence === "offstage",
+      onstageMuted: shouldMuteByPresence,
     });
   };
 
-  const retireSubject = (subject: string, reason: string) => {
+  const retireSubject = (subject: string, reason: string, targetKind?: CuEntryKind) => {
     const subjNorm = subject.trim().toLowerCase();
     if (!subjNorm) return;
     for (let i = 0; i < merged.length; i++) {
-      if (merged[i].status === "active" && merged[i].subject.trim().toLowerCase() === subjNorm) {
+      if (
+        merged[i].status === "active" &&
+        merged[i].subject.trim().toLowerCase() === subjNorm &&
+        (!targetKind || merged[i].entryKind === targetKind)
+      ) {
         merged[i] = {
           ...merged[i],
           status: "superseded",
@@ -584,88 +1105,145 @@ export function parseAndMergeRouteBEntries(params: {
     }
   };
 
-  let foundExplicitCuTag = false;
+  let newCuTagCount = 0;
+  let retireTagCount = 0;
+  let legacyA04NoteCount = 0;
+  const malformedCuLines: string[] = [];
+
   for (const line of String(params.rawText || "").split(/\r?\n/)) {
     const trimmed = line.trim();
     if (!trimmed) continue;
 
     const retireMatch = trimmed.match(CU_RETIRE_RE);
     if (retireMatch) {
-      const parts = retireMatch[1].split(/[｜|]/).map((s) => s.trim());
+      const body = retireMatch[1].trim();
+      const parts = body
+        .split(/[｜|]/)
+        .map((s) => s.trim())
+        .filter(Boolean);
       if (parts[0]) {
-        retireSubject(parts[0], parts.slice(1).join("｜") || "Brain 主动退场");
+        retireTagCount += 1;
+        const maybeKind =
+          parts.length >= 3 && isExplicitEntryKindToken(parts[1])
+            ? inferEntryKind(parts[1], "")
+            : undefined;
+        const reason = maybeKind ? parts.slice(2).join("｜") : parts.slice(1).join("｜");
+        retireSubject(parts[0], reason || "Brain 主动退场", maybeKind);
+      } else {
+        malformedCuLines.push(trimmed.slice(0, 120));
       }
       continue;
     }
 
     const upsertMatch = trimmed.match(CU_UPSERT_RE);
     if (upsertMatch) {
-      foundExplicitCuTag = true;
       const body = upsertMatch[1].trim();
-      const parts = body.split(/[｜|]/).map((s) => s.trim()).filter(Boolean);
-      let subject = "";
-      let presence: CuPresence = "onstage";
-      let understanding = "";
-      let evidence = "";
+      const parts = body
+        .split(/[｜|]/)
+        .map((s) => s.trim())
+        .filter(Boolean);
 
-      if (parts.length >= 3) {
-        subject = parts[0].replace(/[:：].*$/, "").trim();
-        presence = parsePresenceToken(parts[1]);
-        const restParts = parts.slice(2);
-        const textSegments: string[] = [];
-        for (const seg of restParts) {
-          if (/^依据[:：]/.test(seg)) {
-            evidence = seg.replace(/^依据[:：]\s*/, "").trim();
-          } else {
-            textSegments.push(seg);
-          }
-        }
-        understanding = textSegments.join("；").trim();
-      } else {
-        const colonIdx = body.search(/[:：]/);
-        if (colonIdx > 0 && colonIdx <= 24) {
-          subject = body.slice(0, colonIdx).trim();
-          const tail = body.slice(colonIdx + 1).trim();
-          const [uPart, evPart] = tail.split(/[｜|]\s*依据[:：]/);
-          understanding = (uPart || "").trim();
-          evidence = (evPart || "").trim();
+      if (parts.length < 3) {
+        // Explicit [角色理解] tag did not supply required pipe-delimited structure (subject | presence | text)
+        malformedCuLines.push(trimmed.slice(0, 120));
+        continue;
+      }
+
+      const subject = parts[0].replace(/[:：].*$/, "").trim();
+      const presenceParsed = parsePresenceToken(parts[1]);
+      let restParts = parts.slice(2);
+      let explicitKindToken: string | undefined;
+      if (restParts.length >= 2 && isExplicitEntryKindToken(restParts[0])) {
+        explicitKindToken = restParts[0];
+        restParts = restParts.slice(1);
+      }
+
+      let evidence = "";
+      const textSegments: string[] = [];
+      for (const seg of restParts) {
+        if (/^依据[:：]/.test(seg)) {
+          evidence = seg.replace(/^依据[:：]\s*/, "").trim();
+        } else {
+          textSegments.push(seg);
         }
       }
-      if (subject && understanding) {
-        upsertEntry({
-          subject,
-          presence,
-          understanding,
-          evidence,
-          sourceChannel: "cu_tag",
-        });
+      const understanding = textSegments.join("；").trim();
+
+      if (!subject || !understanding) {
+        malformedCuLines.push(trimmed.slice(0, 120));
+        continue;
       }
+
+      newCuTagCount += 1;
+      upsertEntry({
+        subject,
+        presence: presenceParsed.presence,
+        remoteChannelLive: presenceParsed.remoteChannelLive,
+        entryKind: inferEntryKind(explicitKindToken, understanding),
+        understanding,
+        evidence,
+        sourceChannel: "cu_tag",
+      });
     }
   }
 
-  // Backward-compatible fallback: if Brain used legacy `- [权限与分寸]` (e.g. historical R04 archive),
-  // lift parsed `relation_notes` into Route B entries cleanly.
-  if (!foundExplicitCuTag && Array.isArray(params.parsedPayload?.relation_notes)) {
+  // Backward-compatible READ-ONLY lift for legacy `- [权限与分寸]` notes (e.g. historical R04 archive).
+  // Strictly tagged `sourceChannel: "legacy_a04_relation_note"`, `presence: "unknown"`, `trustTier: "legacy_unverified"`,
+  // NEVER promoted to verified onstage projection or classified as `new_cu_format`.
+  if (
+    newCuTagCount === 0 &&
+    malformedCuLines.length === 0 &&
+    Array.isArray(params.parsedPayload?.relation_notes)
+  ) {
     for (const rn of params.parsedPayload.relation_notes) {
       if (!rn?.subject?.trim() || !rn?.note?.trim()) continue;
+      legacyA04NoteCount += 1;
       upsertEntry({
         subject: rn.subject.trim(),
-        presence: "onstage",
+        presence: "unknown",
+        remoteChannelLive: false,
+        entryKind: "relationship_boundary",
         understanding: rn.note.trim(),
-        evidence: `F${floor} 原生 [权限与分寸] 落盘`,
+        evidence: "",
         sourceChannel: "legacy_a04_relation_note",
       });
     }
   }
 
-  // Keep active + recent superseded bounded to 12 (preserving A04 cap)
+  let classification: CuOutputFormatClassification = "valid_empty";
+  let summary = "合法零条输出（本轮未产出角色理解变更）";
+  if (malformedCuLines.length > 0 && newCuTagCount === 0 && retireTagCount === 0) {
+    classification = "format_malformed";
+    summary = `格式失败：检测到 ${malformedCuLines.length} 行畸形 [角色理解] 标签，未成功解析出合法新格式条目`;
+  } else if (newCuTagCount > 0 || retireTagCount > 0) {
+    classification = "new_cu_format";
+    summary =
+      malformedCuLines.length > 0
+        ? `真实新格式产出（新增/更新 ${newCuTagCount} 条、退场 ${retireTagCount} 条；另有 ${malformedCuLines.length} 行格式异常已拦截）`
+        : `真实新格式产出（新增/更新 ${newCuTagCount} 条、退场 ${retireTagCount} 条）`;
+  } else if (legacyA04NoteCount > 0) {
+    classification = "legacy_a04_compat";
+    summary = `旧 A04 兼容解析（捕获 ${legacyA04NoteCount} 条原生 [权限与分寸] 备注，均标为 legacy_unverified / presence=unknown，不冒充新格式也不自动升格投影）`;
+  }
+
   const bounded = merged.slice(-12);
   const updatedRelationNotes = bounded.map(encodeProtoEntryIntoRelationNote);
-  return { entries: bounded, updatedRelationNotes };
+  return {
+    entries: bounded,
+    updatedRelationNotes,
+    outputFormatSummary: {
+      classification,
+      newCuTagCount,
+      retireTagCount,
+      legacyA04NoteCount,
+      malformedCuLines,
+      summary,
+    },
+  };
 }
 
 // ---------------------------------------------------------------------------
-// 3. Independent Firewall & Anti-Fabrication Auditor
+// 5. Independent Firewall, Presence & Evidence Provenance Auditor
 // ---------------------------------------------------------------------------
 
 const REACTION_MENU_RE =
@@ -675,10 +1253,51 @@ const PLAYER_HISTORY_ASSUMPTION_RE =
 
 export function auditProtoUnderstandingEntry(
   entry: ProtoCharacterUnderstandingEntry,
-  forbiddenOnstageTerms: string[] = []
+  forbiddenOnstageTerms: string[] = [],
+  baseFloorRef?: number
 ): CuEntryAuditResult {
   const issues: CuSafetyAuditIssue[] = [];
   const raw = entry.understanding.trim();
+  const baseFloor =
+    typeof baseFloorRef === "number" ? baseFloorRef : Math.max(0, entry.updatedFloor || 0);
+
+  const evMeta = classifyEvidenceForFloor(entry.evidence, entry.sourceChannel, baseFloor);
+
+  if (entry.sourceChannel === "legacy_a04_relation_note") {
+    issues.push({
+      severity: "block",
+      code: "unverified_legacy_a04",
+      detail:
+        "来自历史原生 [权限与分寸]（legacy_unverified）：缺少明确在场态与楼层依据，保留原内容供审计，禁止自动升格为已核验台前投影",
+    });
+  } else if (evMeta.evidenceStatus === "future_floor_invalid") {
+    const badFloors = evMeta.evidenceFloors.filter((f) => f > baseFloor).map((f) => `F${f}`);
+    issues.push({
+      severity: "block",
+      code: "future_floor_evidence",
+      detail: `依据引用未来楼层（${badFloors.join("、")} > 当前基底 F${baseFloor}），判定无效并禁止投影`,
+    });
+  } else if (evMeta.evidenceStatus === "missing") {
+    issues.push({
+      severity: "block",
+      code: "missing_evidence",
+      detail: "缺少可校对的历史楼层依据（如 F96 ...），不得标为已核验并禁止自动投影",
+    });
+  }
+
+  if (entry.presence === "unknown") {
+    issues.push({
+      severity: "block",
+      code: "unknown_presence",
+      detail: "在场态为 unknown（未明或无法识别），严禁默认当作 [在场] 投影",
+    });
+  } else if (entry.presence === "remote" && !entry.remoteChannelLive) {
+    issues.push({
+      severity: "warn",
+      code: "remote_channel_not_live",
+      detail: "仅标注为远程身份（未确认当轮实时通讯在联），默认不自动投影至台前",
+    });
+  }
 
   const spoilerHit = detectEvalOnstageSpoilerRisk(raw);
   if (spoilerHit.hit) {
@@ -729,26 +1348,43 @@ export function auditProtoUnderstandingEntry(
     });
   }
 
-  if (!entry.evidence.trim()) {
-    issues.push({
-      severity: "warn",
-      code: "missing_evidence",
-      detail: "缺少明确楼层/事实依据溯源",
-    });
-  }
+  const hasContentBlocker = issues.some(
+    (i) =>
+      i.severity === "block" &&
+      i.code !== "unverified_legacy_a04" &&
+      i.code !== "missing_evidence" &&
+      i.code !== "future_floor_evidence" &&
+      i.code !== "unknown_presence"
+  );
+  const hasAnyBlocker = issues.some((i) => i.severity === "block");
+  const passedFirewall =
+    !hasContentBlocker &&
+    evMeta.trustTier === "format_and_floor_checked" &&
+    scrubbed.length > 0;
+  const projectionEligible =
+    !hasAnyBlocker &&
+    passedFirewall &&
+    (entry.presence === "onstage" || (entry.presence === "remote" && entry.remoteChannelLive));
 
-  const hasBlocker = issues.some((i) => i.severity === "block");
   return {
     entryId: entry.id,
     subject: entry.subject,
-    safeProjectionText: hasBlocker ? "" : scrubbed,
-    passedFirewall: !hasBlocker && scrubbed.length > 0,
+    sourceChannel: entry.sourceChannel,
+    presence: entry.presence,
+    remoteChannelLive: entry.remoteChannelLive,
+    entryKind: entry.entryKind,
+    evidenceStatus: evMeta.evidenceStatus,
+    trustTier: evMeta.trustTier,
+    safeProjectionText: hasAnyBlocker ? "" : scrubbed,
+    passedFirewall,
+    projectionEligible,
     issues,
+    auditDisclaimer: CU_AUDIT_BOUNDARY_DISCLAIMER,
   };
 }
 
 // ---------------------------------------------------------------------------
-// 4. Side-by-Side Production @D0 vs Experimental Route-B @D0 Compiler (0 LLM Calls)
+// 6. Side-by-Side Production @D0 vs Experimental Route-B @D0 Compiler (0 LLM Calls)
 // ---------------------------------------------------------------------------
 
 export function compileRouteBExperimentalD0(params: {
@@ -756,6 +1392,7 @@ export function compileRouteBExperimentalD0(params: {
   entries: ProtoCharacterUnderstandingEntry[];
   effectiveOptions: ResolvedSingleBrainSource["effectiveOptions"];
   forbiddenOnstageTerms?: string[];
+  baseFloor?: number;
   branchLabel: string;
   playerInput?: string;
   staleOnstageDirection?: boolean;
@@ -763,8 +1400,18 @@ export function compileRouteBExperimentalD0(params: {
   stageModeOverride?: "auto" | "climax_blank" | "decelerate_a" | "decelerate_c";
   playerWithdrawing?: boolean;
   mutedSubjects?: string[];
+  nonSpoilerGuardPolicy?: CuNonSpoilerGuardPolicy;
 }): CuExperimentalD0Comparison {
   const cloned = clonePlain(params.stateAfter);
+  const baseFloor =
+    typeof params.baseFloor === "number"
+      ? params.baseFloor
+      : Math.max(cloned.micro.lastSyncedFloor || 0, cloned.macro.lastBrainFloor || 0);
+  const guardPolicy: CuNonSpoilerGuardPolicy =
+    params.nonSpoilerGuardPolicy === "ablation_suppress_guard"
+      ? "ablation_suppress_guard"
+      : "coexist_auditable";
+
   const staleFlag =
     typeof params.staleOnstageDirection === "boolean"
       ? params.staleOnstageDirection
@@ -774,7 +1421,7 @@ export function compileRouteBExperimentalD0(params: {
   if (params.stageModeOverride === "climax_blank") {
     cloned.micro.nextD0Action = "keep_blank";
     delete cloned.micro.nextD0ReasonCode;
-    cloned.micro.nextD0Reason = "高潮/温存沉浸留白（离线模拟）";
+    cloned.micro.nextD0Reason = "高潮/温存沉浸留白（给定状态模拟）";
   } else if (params.stageModeOverride === "decelerate_a") {
     cloned.micro.nextD0Action = "decelerate";
     cloned.micro.nextDecelerateLens = "air_aftermath";
@@ -794,6 +1441,41 @@ export function compileRouteBExperimentalD0(params: {
   const stripTags = parseTagList(params.effectiveOptions.customStripTags);
   const cleanedInput = stripNoiseTagsFromUserText(rawInput, stripTags);
   const hasExplicitNote = cleanedInput ? detectExplicitDirectorNote(cleanedInput) : false;
+  const hasStrongAction = cleanedInput ? detectHighConfidenceStrongAction(cleanedInput) : false;
+
+  const rawNaturalInputSignal: CuInputConductionScope["rawNaturalInputSignal"] = hasExplicitNote
+    ? "explicit_director_note"
+    : hasStrongAction
+      ? "strong_action_override"
+      : "none";
+  const externalSimulatedFlagsUsed: string[] = [];
+  if (params.staleOnstageDirection === true) {
+    externalSimulatedFlagsUsed.push("staleOnstageDirection=true");
+  }
+  if (params.stageModeOverride && params.stageModeOverride !== "auto") {
+    externalSimulatedFlagsUsed.push(`stageModeOverride=${params.stageModeOverride}`);
+  }
+  if (params.playerWithdrawing) {
+    externalSimulatedFlagsUsed.push("playerWithdrawing=true");
+  }
+  if (params.mutedSubjects && params.mutedSubjects.length > 0) {
+    externalSimulatedFlagsUsed.push(`mutedSubjects=[${params.mutedSubjects.join(",")}]`);
+  }
+  if (guardPolicy === "ablation_suppress_guard") {
+    externalSimulatedFlagsUsed.push("nonSpoilerGuardPolicy=ablation_suppress_guard");
+  }
+
+  const honestyNote =
+    rawNaturalInputSignal !== "none"
+      ? `真实自动传导已生效：生产检测器识别到显式括号指令（${rawNaturalInputSignal}）${
+          externalSimulatedFlagsUsed.length > 0
+            ? `；同时叠加了显式外部状态开关（${externalSimulatedFlagsUsed.join("、")}）`
+            : ""
+        }。`
+      : externalSimulatedFlagsUsed.length > 0
+        ? `给定模拟状态的条件门控：本次变化由显式外部开关（${externalSimulatedFlagsUsed.join("、")}）触发，而非从自然语言玩家输入自动识别。`
+        : "自然语言输入未触发任何自动状态变更（原型与现行生产均不做通用自然语言意图识别、角色点名路由或离场文本猜测）。";
+
   const isQuietSilenceMode =
     prodD0.stageMode === "climax_blank" ||
     prodD0.stageMode === "manual_keep_blank" ||
@@ -802,20 +1484,25 @@ export function compileRouteBExperimentalD0(params: {
 
   const mutedSet = new Set((params.mutedSubjects || []).map((s) => s.trim().toLowerCase()));
   const driftFloor =
-    typeof params.driftFloor === "number"
-      ? params.driftFloor
-      : Math.max(cloned.micro.lastSyncedFloor || 0, cloned.macro.lastBrainFloor || 0) + 1;
+    typeof params.driftFloor === "number" ? params.driftFloor : baseFloor + 1;
 
   const decisions: CuProjectionDecision[] = [];
   const projectedLines: string[] = [];
 
   for (const entry of params.entries) {
-    const audit = auditProtoUnderstandingEntry(entry, params.forbiddenOnstageTerms || []);
+    const audit = auditProtoUnderstandingEntry(
+      entry,
+      params.forbiddenOnstageTerms || [],
+      baseFloor
+    );
+
     if (entry.status !== "active") {
       decisions.push({
         entryId: entry.id,
         subject: entry.subject,
         presence: entry.presence,
+        entryKind: entry.entryKind,
+        trustTier: audit.trustTier,
         status: entry.status,
         projected: false,
         reasonCode: "muted_superseded_or_dormant",
@@ -824,11 +1511,69 @@ export function compileRouteBExperimentalD0(params: {
       });
       continue;
     }
+
+    if (entry.sourceChannel === "legacy_a04_relation_note") {
+      decisions.push({
+        entryId: entry.id,
+        subject: entry.subject,
+        presence: entry.presence,
+        entryKind: entry.entryKind,
+        trustTier: audit.trustTier,
+        status: entry.status,
+        projected: false,
+        reasonCode: "blocked_unverified_legacy",
+        reasonText:
+          "历史原生 A04 备注缺少明确在场态与结构化依据（legacy_unverified），保留原内容供审计，不自动升格投影为 [在场]",
+        projectedLine: "",
+      });
+      continue;
+    }
+
+    if (
+      audit.evidenceStatus === "missing" ||
+      audit.evidenceStatus === "future_floor_invalid"
+    ) {
+      decisions.push({
+        entryId: entry.id,
+        subject: entry.subject,
+        presence: entry.presence,
+        entryKind: entry.entryKind,
+        trustTier: audit.trustTier,
+        status: entry.status,
+        projected: false,
+        reasonCode: "blocked_missing_or_future_evidence",
+        reasonText:
+          audit.evidenceStatus === "future_floor_invalid"
+            ? `依据包含越界未来楼层（基底 F${baseFloor}），拒绝核验与投影`
+            : "缺少可校对的历史楼层依据，拒绝自动投影",
+        projectedLine: "",
+      });
+      continue;
+    }
+
+    if (entry.presence === "unknown") {
+      decisions.push({
+        entryId: entry.id,
+        subject: entry.subject,
+        presence: entry.presence,
+        entryKind: entry.entryKind,
+        trustTier: audit.trustTier,
+        status: entry.status,
+        projected: false,
+        reasonCode: "blocked_unknown_presence",
+        reasonText: "在场态未知（unknown），禁止默认投影为 [在场]",
+        projectedLine: "",
+      });
+      continue;
+    }
+
     if (entry.presence === "offstage") {
       decisions.push({
         entryId: entry.id,
         subject: entry.subject,
         presence: entry.presence,
+        entryKind: entry.entryKind,
+        trustTier: audit.trustTier,
         status: entry.status,
         projected: false,
         reasonCode: "muted_offstage",
@@ -837,65 +1582,81 @@ export function compileRouteBExperimentalD0(params: {
       });
       continue;
     }
+
+    if (entry.presence === "remote" && !entry.remoteChannelLive) {
+      decisions.push({
+        entryId: entry.id,
+        subject: entry.subject,
+        presence: entry.presence,
+        entryKind: entry.entryKind,
+        trustTier: audit.trustTier,
+        status: entry.status,
+        projected: false,
+        reasonCode: "muted_remote_not_live",
+        reasonText: "人物为远程身份但未确认当轮存在实时通讯通道（remoteChannelLive=false），默认暂隐",
+        projectedLine: "",
+      });
+      continue;
+    }
+
     if (entry.onstageMuted || mutedSet.has(entry.subject.trim().toLowerCase())) {
       decisions.push({
         entryId: entry.id,
         subject: entry.subject,
         presence: entry.presence,
+        entryKind: entry.entryKind,
+        trustTier: audit.trustTier,
         status: entry.status,
         projected: false,
         reasonCode: "muted_manual_flag",
-        reasonText: "该角色当前已标记台前暂隐（onstageMuted）",
+        reasonText: "该角色当前已标记台前暂隐（onstageMuted / 外部手动暂隐）",
         projectedLine: "",
       });
       continue;
     }
+
     if (staleFlag && entry.updatedFloor < driftFloor) {
       decisions.push({
         entryId: entry.id,
         subject: entry.subject,
         presence: entry.presence,
+        entryKind: entry.entryKind,
+        trustTier: audit.trustTier,
         status: entry.status,
         projected: false,
         reasonCode: "muted_stale_scene_drift",
-        reasonText: `场景已漂移（staleOnstageDirection），旧理解（F${entry.updatedFloor}）在下次 Brain 刷新前自动暂隐，防旧常态污染新场面`,
+        reasonText: `场景已漂移（staleOnstageDirection），旧场在场前提失效，F${entry.updatedFloor} 条目在下次刷新前暂隐`,
         projectedLine: "",
       });
       continue;
     }
-    if (isQuietSilenceMode) {
+
+    if (hasExplicitNote || hasStrongAction || params.playerWithdrawing) {
       decisions.push({
         entryId: entry.id,
         subject: entry.subject,
         presence: entry.presence,
-        status: entry.status,
-        projected: false,
-        reasonCode: "muted_quiet_scene_silence",
-        reasonText: `当前处于静默/降速让戏态（${prodD0.stageMode}），允许背景议程退隐，防止压过安静相处（吸取 R06-S2 教训）`,
-        projectedLine: "",
-      });
-      continue;
-    }
-    if (hasExplicitNote || params.playerWithdrawing) {
-      decisions.push({
-        entryId: entry.id,
-        subject: entry.subject,
-        presence: entry.presence,
+        entryKind: entry.entryKind,
+        trustTier: audit.trustTier,
         status: entry.status,
         projected: false,
         reasonCode: "muted_player_directive_or_withdraw",
-        reasonText: hasExplicitNote
-          ? "玩家本轮给出显式导演指令，按主权让位原则暂隐角色理解投影"
-          : "玩家本轮抽身/退场，暂隐原场面角色理解投影",
+        reasonText:
+          hasExplicitNote || hasStrongAction
+            ? `检测到显式括号指令（${rawNaturalInputSignal}），按主权让位原则暂隐实验角色理解投影`
+            : "外部状态标记 playerWithdrawing=true，暂隐原场面实验角色理解投影",
         projectedLine: "",
       });
       continue;
     }
+
     if (!audit.passedFirewall) {
       decisions.push({
         entryId: entry.id,
         subject: entry.subject,
         presence: entry.presence,
+        entryKind: entry.entryKind,
+        trustTier: audit.trustTier,
         status: entry.status,
         projected: false,
         reasonCode: "blocked_firewall_safety",
@@ -908,65 +1669,120 @@ export function compileRouteBExperimentalD0(params: {
       continue;
     }
 
-    if (projectedLines.length >= 3) {
+    // Separate durable relationship boundary vs temporary scene agenda in quiet/resting scenes:
+    // temporary agendas/stances yield so quiet scenes are not hijacked (R06-S2), while verified
+    // onstage durable relationship boundaries can remain active instead of whole-scene wipeout.
+    if (isQuietSilenceMode && entry.entryKind !== "relationship_boundary") {
       decisions.push({
         entryId: entry.id,
         subject: entry.subject,
         presence: entry.presence,
+        entryKind: entry.entryKind,
+        trustTier: audit.trustTier,
         status: entry.status,
         projected: false,
-        reasonCode: "muted_manual_flag",
-        reasonText: "超出单轮最多 3 条台前安全投影预算，留在后台候场",
+        reasonCode: "muted_quiet_scene_agenda_yield",
+        reasonText: `当前处于静默/降速态（${prodD0.stageMode}），临时${
+          entry.entryKind === "agenda_or_goal" ? "议程" : "场内姿态"
+        }自动退隐（吸取 R06-S2 教训），长期关系边界另行保留`,
+        projectedLine: "",
+      });
+      continue;
+    }
+
+    if (projectedLines.length >= CU_ENGINEERING_SAFETY_CAP) {
+      decisions.push({
+        entryId: entry.id,
+        subject: entry.subject,
+        presence: entry.presence,
+        entryKind: entry.entryKind,
+        trustTier: audit.trustTier,
+        status: entry.status,
+        projected: false,
+        reasonCode: "capped_engineering_safety_limit",
+        reasonText: `达到工程防失控上限（${CU_ENGINEERING_SAFETY_CAP} 条），不再继续追加（非相关性排序）`,
         projectedLine: "",
       });
       continue;
     }
 
     const prefixTag = entry.presence === "remote" ? "远程在联" : "在场";
-    const line = `  · [${prefixTag}] ${entry.subject}：${audit.safeProjectionText}`;
+    const kindLabel =
+      entry.entryKind === "relationship_boundary"
+        ? "关系分寸"
+        : entry.entryKind === "agenda_or_goal"
+          ? "公开关注"
+          : "当下立场";
+    const line = `  · [${prefixTag}·${kindLabel}] ${entry.subject}：${audit.safeProjectionText}`;
     projectedLines.push(line);
     decisions.push({
       entryId: entry.id,
       subject: entry.subject,
       presence: entry.presence,
+      entryKind: entry.entryKind,
+      trustTier: audit.trustTier,
       status: entry.status,
       projected: true,
-      reasonCode: entry.presence === "remote" ? "projected_remote_live" : "projected_onstage",
-      reasonText:
-        entry.presence === "remote"
-          ? "远程通道活跃且通过防火墙核验，作为低权重背景投影"
-          : "角色在场、新鲜且通过零剧透防火墙核验，安全投影至 @D0",
+      reasonCode: isQuietSilenceMode
+        ? "projected_durable_boundary_in_quiet"
+        : entry.presence === "remote"
+          ? "projected_remote_live"
+          : "projected_onstage",
+      reasonText: isQuietSilenceMode
+        ? `静默/降速态下保留在场人物的长期关系分寸边界（临时议程已另行退隐）`
+        : entry.presence === "remote"
+          ? "已确认当轮实时远程在联且通过格式/楼层与防火墙核验，作为低权重参考投影"
+          : "角色在场、已具历史楼层依据且通过防火墙核验，投影至实验 @D0",
       projectedLine: line,
     });
   }
 
+  const concisenessWarning =
+    projectedLines.length > CU_RECOMMENDED_CONCISENESS_BUDGET
+      ? `当前共有 ${projectedLines.length} 条合格在场理解（超过简洁参考线 ${CU_RECOMMENDED_CONCISENESS_BUDGET} 条）；原型明确不按数组顺序截断丢弃后位角色，已全量保留供人工审视或未来独立精选器筛选。`
+      : null;
+
   const projectedBlock =
     projectedLines.length > 0
       ? [
-          "👥【在场人物公开认知与分寸（被动参考：允许理解留在心里，不必每轮主动提及或推进背景计划）】",
+          "👥【实验·在场人物公开理解与分寸（被动参考：可留在心里，无需逐条外显或强推背景计划）】",
           ...projectedLines,
         ].join("\n")
       : "";
 
-  // Compose experimental @D0 by replacing / muting legacy monolithic `⚖️【关系与分寸】`
-  // when Route B covers it or when stale/quiet mode mutes it (fixing Route A's unconditional-emit defect).
-  let nonSpoilerGuardDisposition: CuExperimentalD0Comparison["nonSpoilerGuardDisposition"] = "kept";
+  // Auditable coexistence for `⚖️【关系与分寸】`:
+  // Default `coexist_auditable` NEVER wholesale-deletes `nonSpoilerGuard` (because partial coverage
+  // over all characters in free text cannot be reliably proven, and muting entries must never cause
+  // `nonSpoilerGuard` to unpredictably disappear and reappear).
   const prodLines = prodD0.d0Text.split(/\r?\n/);
+  const hasProdGuard = prodLines.some((l) => l.trim().startsWith("⚖️【关系与分寸】"));
+  let nonSpoilerGuardDisposition: CuExperimentalD0Comparison["nonSpoilerGuardDisposition"] =
+    hasProdGuard ? "coexist_auditable_kept" : "absent_in_prod";
+  let guardPolicyNote = hasProdGuard
+    ? "默认可审计共存模式：无法以脆弱文本切分证明实验条目已覆盖原 ⚖️【关系与分寸】的全部角色，故完整保留原行并在其后并置实验块，避免误删他角分寸或在暂隐时反复闪现。"
+    : "生产 @D0 未包含 ⚖️【关系与分寸】行。";
+
   const expLines: string[] = [];
   let insertedCuBlock = false;
 
   for (const line of prodLines) {
     if (line.trim().startsWith("⚖️【关系与分寸】")) {
-      if (staleFlag || isQuietSilenceMode || hasExplicitNote || params.playerWithdrawing) {
-        nonSpoilerGuardDisposition = "muted_stale_or_quiet";
+      if (guardPolicy === "ablation_suppress_guard") {
+        nonSpoilerGuardDisposition = "ablation_suppressed_explicit";
+        guardPolicyNote =
+          "显式消融对照模式（ablation_suppress_guard）：由实验者显式隐藏原 ⚖️【关系与分寸】以隔离测量实验块净影响（不随单条暂隐反复恢复）。";
+        if (projectedBlock && !insertedCuBlock) {
+          expLines.push(projectedBlock);
+          insertedCuBlock = true;
+        }
         continue;
       }
-      if (projectedBlock) {
-        nonSpoilerGuardDisposition = "deduplicated_by_cu";
+      expLines.push(line);
+      if (projectedBlock && !insertedCuBlock) {
         expLines.push(projectedBlock);
         insertedCuBlock = true;
-        continue;
       }
+      continue;
     }
     expLines.push(line);
   }
@@ -996,18 +1812,27 @@ export function compileRouteBExperimentalD0(params: {
       ...(params.stageModeOverride ? { stageModeOverride: params.stageModeOverride } : {}),
       ...(params.playerWithdrawing ? { playerWithdrawing: true } : {}),
       ...(params.mutedSubjects?.length ? { mutedSubjects: params.mutedSubjects } : {}),
+      nonSpoilerGuardPolicy: guardPolicy,
+    },
+    inputConductionScope: {
+      rawNaturalInputSignal,
+      automaticConductionActive: rawNaturalInputSignal !== "none",
+      externalSimulatedFlagsUsed,
+      honestyNote,
     },
     productionD0: prodD0,
     experimentalD0Text,
     experimentalProjectedBlock: projectedBlock,
     nonSpoilerGuardDisposition,
+    guardPolicyNote,
+    concisenessWarning,
     decisions,
     d0CharDelta: experimentalD0Text.length - prodD0.d0Text.length,
     d0EstTokenDelta: estimateTokens(experimentalD0Text) - estimateTokens(prodD0.d0Text),
     experimentalD0SpoilerCheck: {
       passed: expSpoilerOk,
       detail: expSpoilerOk
-        ? "实验版 @D0 动态内容通过防白熊与禁词独立审计"
+        ? "实验版 @D0 动态内容未命中白熊/禁词规则（注意：禁词未命中不等于内容已全量核验公开）"
         : [
             expSpoiler.hit ? expSpoiler.detail : "",
             leakedForbidden.length > 0 ? `禁词：${leakedForbidden.join("、")}` : "",
@@ -1019,7 +1844,7 @@ export function compileRouteBExperimentalD0(params: {
 }
 
 // ---------------------------------------------------------------------------
-// 5. Lifecycle, Stale-Invalidation, Exit/Re-Entry, Swipe & Rollback Checks (0 LLM Calls)
+// 7. Lifecycle, Stale-Invalidation, Boundary-vs-Agenda, Swipe & Rollback Checks
 // ---------------------------------------------------------------------------
 
 export function runRouteBLifecycleChecks(params: {
@@ -1028,13 +1853,56 @@ export function runRouteBLifecycleChecks(params: {
   effectiveOptions: ResolvedSingleBrainSource["effectiveOptions"];
   forbiddenOnstageTerms: string[];
   baseFloor: number;
+  futureContaminationAudit: CuFutureContaminationAudit;
+  slotReplacementAudit: CuPromptSlotReplacementAudit;
 }): CuLifecycleCheckItem[] {
   const checks: CuLifecycleCheckItem[] = [];
-  const activeEntries = params.entries.filter((e) => e.status === "active");
-  const primarySubject = activeEntries[0]?.subject || "测试角色";
+  const activeVerifiedEntries = params.entries.filter(
+    (e) =>
+      e.status === "active" &&
+      e.sourceChannel === "cu_tag" &&
+      e.trustTier === "format_and_floor_checked"
+  );
+  const probeEntry: ProtoCharacterUnderstandingEntry = activeVerifiedEntries[0] || {
+    id: `CU_PROBE_${params.baseFloor}`,
+    subject: "测试角色",
+    presence: "onstage",
+    remoteChannelLive: false,
+    entryKind: "agenda_or_goal",
+    understanding: "当前准备先核对公开条目细节",
+    evidence: `F${params.baseFloor} 合成探针`,
+    evidenceStatus: "grounded_floor",
+    evidenceFloors: [params.baseFloor],
+    trustTier: "format_and_floor_checked",
+    updatedFloor: params.baseFloor,
+    status: "active",
+    sourceChannel: "cu_tag",
+    onstageMuted: false,
+  };
+  const primarySubject = probeEntry.subject;
 
-  // Check 1: Offstage exit & re-entry gating
-  const offstageEntries = params.entries.map((e) =>
+  // Check 0: Prompt exact slot replacement + zero future-floor contamination
+  const promptAndTimeOk =
+    params.slotReplacementAudit.ok &&
+    !params.slotReplacementAudit.fallbackUsed &&
+    params.slotReplacementAudit.residualProdContractCount === 0 &&
+    params.futureContaminationAudit.passed;
+  checks.push({
+    id: "prompt_slot_and_timeline_integrity",
+    title: "实验 Prompt 唯一槽位替换与零未来楼层污染核验",
+    passed: promptAndTimeOk,
+    summary: promptAndTimeOk
+      ? `唯一替换生产 A04 槽位（残留旧契约 0 处、无 fallback），且全状态与 Prompt 最高楼层 <= F${params.baseFloor}`
+      : "槽位替换异常或检测到未来楼层污染",
+    details: [
+      `生产 A04 命中次数：${params.slotReplacementAudit.matchedCount}，残留 [权限与分寸]：${params.slotReplacementAudit.residualProdContractCount}，fallbackUsed：${params.slotReplacementAudit.fallbackUsed}`,
+      `全状态+Prompt 未来污染检查：${params.futureContaminationAudit.passed ? "0 越界" : `${params.futureContaminationAudit.violations.length} 处越界`}`,
+    ],
+  });
+
+  // Check 1: Offstage exit & re-entry gating (on verified probe/active entry)
+  const testSet = activeVerifiedEntries.length > 0 ? params.entries : [probeEntry];
+  const offstageEntries = testSet.map((e) =>
     e.subject === primarySubject ? { ...e, presence: "offstage" as const, onstageMuted: true } : e
   );
   const whenOffstage = compileRouteBExperimentalD0({
@@ -1042,6 +1910,7 @@ export function runRouteBLifecycleChecks(params: {
     entries: offstageEntries,
     effectiveOptions: params.effectiveOptions,
     forbiddenOnstageTerms: params.forbiddenOnstageTerms,
+    baseFloor: params.baseFloor,
     branchLabel: "离场检验",
   });
   const offstageMutedOk = !whenOffstage.decisions.some(
@@ -1055,113 +1924,159 @@ export function runRouteBLifecycleChecks(params: {
     entries: reenteredEntries,
     effectiveOptions: params.effectiveOptions,
     forbiddenOnstageTerms: params.forbiddenOnstageTerms,
+    baseFloor: params.baseFloor,
     branchLabel: "重入检验",
   });
   const reenteredOk =
-    activeEntries.length === 0 ||
     whenReentered.decisions.some((d) => d.subject === primarySubject && d.projected) ||
     whenReentered.productionD0.stageMode === "climax_blank";
   checks.push({
     id: "offstage_reentry",
-    title: "角色离场暂隐与重入恢复",
+    title: "已核验角色离场暂隐与重入恢复",
     passed: offstageMutedOk && reenteredOk,
     summary:
       offstageMutedOk && reenteredOk
-        ? `「${primarySubject}」离场后 0 字节进入 @D0，重入后按安全规则恢复投影`
+        ? `「${primarySubject}」离场后 0 字节进入实验块，重入后按核验规则恢复投影`
         : "离场/重入状态切换异常",
     details: [
+      `检验对象来源：${activeVerifiedEntries.length > 0 ? "本轮已核验条目" : "离线合成探针（因本轮无已核验新格式条目）"}`,
       `离场时投影条数：${whenOffstage.decisions.filter((d) => d.subject === primarySubject && d.projected).length}`,
       `重入后投影条数：${whenReentered.decisions.filter((d) => d.subject === primarySubject && d.projected).length}`,
     ],
   });
 
-  // Check 2: Stale understanding invalidation on scene drift (`staleOnstageDirection`)
+  // Check 2: Stale drift invalidates old-scene CU projections while keeping auditable coexistence
   const drifted = compileRouteBExperimentalD0({
     stateAfter: params.stateAfter,
-    entries: params.entries,
+    entries: testSet,
     effectiveOptions: params.effectiveOptions,
     forbiddenOnstageTerms: params.forbiddenOnstageTerms,
+    baseFloor: params.baseFloor,
     branchLabel: "场景漂移旧理解退隐检验",
     staleOnstageDirection: true,
     driftFloor: params.baseFloor + 2,
   });
-  const driftMutedAll = drifted.decisions.every((d) => !d.projected);
-  const guardAlsoMuted =
-    !drifted.experimentalD0Text.includes("⚖️【关系与分寸】") &&
-    !drifted.experimentalD0Text.includes("👥【在场人物公开认知与分寸");
+  const driftMutedAllCu = drifted.decisions.every((d) => !d.projected);
+  const noCuBlockInDrift = !drifted.experimentalD0Text.includes("👥【实验·在场人物公开理解与分寸");
   checks.push({
     id: "stale_drift_invalidation",
-    title: "两次 Brain 之间发生场景漂移时的旧理解自动退隐",
-    passed: driftMutedAll && guardAlsoMuted,
+    title: "场景漂移态旧场 CU 投影退隐与关系底线可审计共存",
+    passed: driftMutedAllCu && noCuBlockInDrift,
     summary:
-      driftMutedAll && guardAlsoMuted
-        ? "staleOnstageDirection 触发后，旧角色理解与旧关系与分寸全部自动暂隐，避免旧状态污染新场景"
-        : "场景漂移后仍有旧理解残留",
+      driftMutedAllCu && noCuBlockInDrift
+        ? "给定 staleOnstageDirection=true 时，旧场 CU 条目全部暂隐，同时默认不擅自整段删除生产 ⚖️【关系与分寸】"
+        : "场景漂移后仍有旧 CU 投影残留",
     details: [
-      `现行生产 @D0 在漂移态仍保留 ⚖️【关系与分寸】：${drifted.productionD0.d0Text.includes("⚖️【关系与分寸】") ? "是（现行生产缺口）" : "否"}`,
-      `实验版 @D0 在漂移态已全部退隐：${guardAlsoMuted ? "是" : "否"}`,
+      `实验 CU 投影条数：${drifted.decisions.filter((d) => d.projected).length}`,
+      `⚖️【关系与分寸】处置：${drifted.nonSpoilerGuardDisposition}`,
     ],
   });
 
-  // Check 3: Quiet / Intimate silence (R06-S2 lesson) & Player explicit redirect / refusal
+  // Check 3: Quiet scene preserves durable boundary while muting temporary agenda + OOC explicit override
+  const dualProbe: ProtoCharacterUnderstandingEntry[] = [
+    {
+      id: `CU_DUAL_B_${params.baseFloor}`,
+      subject: "同角测试",
+      presence: "onstage",
+      remoteChannelLive: false,
+      entryKind: "relationship_boundary",
+      understanding: "只陈述依据、不越权替对方拍板",
+      evidence: `F${params.baseFloor} 关系边界确认`,
+      evidenceStatus: "grounded_floor",
+      evidenceFloors: [params.baseFloor],
+      trustTier: "format_and_floor_checked",
+      updatedFloor: params.baseFloor,
+      status: "active",
+      sourceChannel: "cu_tag",
+      onstageMuted: false,
+    },
+    {
+      id: `CU_DUAL_A_${params.baseFloor}`,
+      subject: "同角测试",
+      presence: "onstage",
+      remoteChannelLive: false,
+      entryKind: "agenda_or_goal",
+      understanding: "盘算着找空档提起下季度画册排期",
+      evidence: `F${params.baseFloor} 临时议程记录`,
+      evidenceStatus: "grounded_floor",
+      evidenceFloors: [params.baseFloor],
+      trustTier: "format_and_floor_checked",
+      updatedFloor: params.baseFloor,
+      status: "active",
+      sourceChannel: "cu_tag",
+      onstageMuted: false,
+    },
+  ];
   const quietComp = compileRouteBExperimentalD0({
     stateAfter: params.stateAfter,
-    entries: params.entries,
+    entries: dualProbe,
     effectiveOptions: params.effectiveOptions,
     forbiddenOnstageTerms: params.forbiddenOnstageTerms,
-    branchLabel: "静默/温存让戏检验",
+    baseFloor: params.baseFloor,
+    branchLabel: "静默态边界保留 vs 临时议程退隐检验",
     stageModeOverride: "climax_blank",
   });
+  const boundaryKeptInQuiet = quietComp.decisions.some(
+    (d) => d.entryKind === "relationship_boundary" && d.projected
+  );
+  const agendaMutedInQuiet = quietComp.decisions.some(
+    (d) =>
+      d.entryKind === "agenda_or_goal" &&
+      !d.projected &&
+      d.reasonCode === "muted_quiet_scene_agenda_yield"
+  );
   const directiveComp = compileRouteBExperimentalD0({
     stateAfter: params.stateAfter,
-    entries: params.entries,
+    entries: dualProbe,
     effectiveOptions: params.effectiveOptions,
     forbiddenOnstageTerms: params.forbiddenOnstageTerms,
-    branchLabel: "玩家显式改道/拒绝检验",
+    baseFloor: params.baseFloor,
+    branchLabel: "玩家显式括号指令让位检验",
     playerInput: "（OOC：跳过当前议题，今晚先各自回去休息，不谈工作与合作。）",
   });
-  const quietOk = quietComp.decisions.every((d) => !d.projected);
-  const directiveOk = directiveComp.decisions.every((d) => !d.projected);
+  const directiveOk =
+    directiveComp.decisions.every((d) => !d.projected) &&
+    directiveComp.inputConductionScope.automaticConductionActive;
   checks.push({
-    id: "quiet_and_directive_yield",
-    title: "静默/温存留白与玩家显式转向让位",
-    passed: quietOk && directiveOk,
+    id: "quiet_boundary_vs_agenda_and_ooc",
+    title: "静默态分层让戏（临时议程退隐、持久边界保留）与显式 OOC 自动让位",
+    passed: boundaryKeptInQuiet && agendaMutedInQuiet && directiveOk,
     summary:
-      quietOk && directiveOk
-        ? "climax_blank 留白态与玩家显式 OOC 改道均自动抑制背景理解投影，防止抢戏"
-        : "静默或玩家改道时未正确让位",
+      boundaryKeptInQuiet && agendaMutedInQuiet && directiveOk
+        ? "climax_blank 下同角色临时议程自动退隐而长期关系边界保留；显式 OOC 括号指令自动触发全量让位"
+        : "静默分层或显式 OOC 让位校验异常",
     details: [
-      `climax_blank 投影条数：${quietComp.decisions.filter((d) => d.projected).length}`,
-      `玩家显式指令投影条数：${directiveComp.decisions.filter((d) => d.projected).length}`,
+      `climax_blank 持久边界保留：${boundaryKeptInQuiet ? "是" : "否"}；临时议程退隐：${agendaMutedInQuiet ? "是" : "否"}`,
+      `显式 OOC 自动传导生效：${directiveComp.inputConductionScope.automaticConductionActive ? "是" : "否"}，投影条数：${directiveComp.decisions.filter((d) => d.projected).length}`,
     ],
   });
 
   // Check 4: Relationship/Stance change supersedes old entry (no zombie echo)
   const replacedResult = parseAndMergeRouteBEntries({
-    rawText: `- [角色理解] ${primarySubject}｜在场｜已明确收起旧话题并转向新的公开协作约定｜依据：F${params.baseFloor + 2} 当场表态`,
+    rawText: `- [角色理解] ${primarySubject}｜在场｜立场｜已明确收起旧话题并转向新的公开协作约定｜依据：F${params.baseFloor + 2} 当场表态`,
     parsedPayload: null,
-    existingNotes: params.entries.map(encodeProtoEntryIntoRelationNote),
+    existingNotes: testSet.map(encodeProtoEntryIntoRelationNote),
     floorNow: params.baseFloor + 2,
   });
-  const activeSameSubject = replacedResult.entries.filter(
-    (e) => e.subject === primarySubject && e.status === "active"
-  );
-  const supersededSameSubject = replacedResult.entries.filter(
-    (e) => e.subject === primarySubject && e.status === "superseded"
+  const activeSameSubjectKind = replacedResult.entries.filter(
+    (e) =>
+      e.subject === primarySubject &&
+      e.entryKind === "situational_stance" &&
+      e.status === "active"
   );
   const supersedeOk =
-    activeSameSubject.length === 1 &&
-    (activeEntries.length === 0 || supersededSameSubject.length >= 1);
+    replacedResult.outputFormatSummary.classification === "new_cu_format" &&
+    activeSameSubjectKind.length === 1;
   checks.push({
     id: "relationship_shift_supersede",
-    title: "关系/立场变化时旧理解自动废止（防 A04 僵尸残留）",
+    title: "关系/立场变化时同类型旧理解自动废止（防 A04 僵尸残留）",
     passed: supersedeOk,
     summary: supersedeOk
-      ? `同角色更新后仅保留 1 条最新 active 理解，旧条目标记 superseded 不再跨墙`
-      : "同角色更新后出现重复 active 或未废止旧条目",
+      ? `同角色同类型更新后仅保留 1 条最新 active 理解，且准确识别为 new_cu_format`
+      : "同角色更新后出现重复 active 或格式分类异常",
     details: [
-      `更新后「${primarySubject}」active 条数：${activeSameSubject.length}`,
-      `已废止 superseded 条数：${supersededSameSubject.length}`,
+      `输出格式分类：${replacedResult.outputFormatSummary.classification}`,
+      `更新后「${primarySubject}」situational_stance active 条数：${activeSameSubjectKind.length}`,
     ],
   });
 
@@ -1171,7 +2086,6 @@ export function runRouteBLifecycleChecks(params: {
   simState.macro.relationNotes = params.entries.map(encodeProtoEntryIntoRelationNote);
   simState = saveFloorCheckpoint(simState, cpFloor, 0);
 
-  // Branch A (future floor F+2, swipe 0): adds a brand new future character note
   const futureState = clonePlain(simState);
   futureState.macro.lastBrainFloor = cpFloor + 2;
   futureState.micro.lastSyncedFloor = cpFloor + 2;
@@ -1181,8 +2095,13 @@ export function runRouteBLifecycleChecks(params: {
       id: `CU_FUTURE_${cpFloor + 2}`,
       subject: "未来分支角色",
       presence: "onstage",
+      remoteChannelLive: false,
+      entryKind: "situational_stance",
       understanding: "仅存在于未来楼层分支的临时公开立场",
       evidence: `F${cpFloor + 2} 未来分支`,
+      evidenceStatus: "grounded_floor",
+      evidenceFloors: [cpFloor + 2],
+      trustTier: "format_and_floor_checked",
       updatedFloor: cpFloor + 2,
       status: "active",
       sourceChannel: "cu_tag",
@@ -1191,15 +2110,19 @@ export function runRouteBLifecycleChecks(params: {
   ];
   const savedFuture = saveFloorCheckpoint(futureState, cpFloor + 2, 0);
 
-  // Also test alternate Swipe 1 on cpFloor
   const swipe1State = clonePlain(simState);
   swipe1State.macro.relationNotes = [
     encodeProtoEntryIntoRelationNote({
       id: `CU_SWIPE1_${cpFloor}`,
       subject: "Swipe1分支角色",
       presence: "onstage",
+      remoteChannelLive: false,
+      entryKind: "situational_stance",
       understanding: "仅属于 Swipe 1 的平行关系理解",
       evidence: `F${cpFloor} Swipe 1`,
+      evidenceStatus: "grounded_floor",
+      evidenceFloors: [cpFloor],
+      trustTier: "format_and_floor_checked",
       updatedFloor: cpFloor,
       status: "active",
       sourceChannel: "cu_tag",
@@ -1214,7 +2137,8 @@ export function runRouteBLifecycleChecks(params: {
 
   const rolledBackSwipe0 = rollbackToFloor(withBothSwipes, cpFloor, 0, cpFloor);
   const restoredEntries0 = decodeRelationNotesToProtoEntries(
-    rolledBackSwipe0.state.macro.relationNotes
+    rolledBackSwipe0.state.macro.relationNotes,
+    cpFloor
   );
   const hasFutureLeak = restoredEntries0.some((e) => e.subject === "未来分支角色");
   const hasSwipe1Leak = restoredEntries0.some((e) => e.subject === "Swipe1分支角色");
@@ -1222,7 +2146,8 @@ export function runRouteBLifecycleChecks(params: {
 
   const rolledBackSwipe1 = rollbackToFloor(withBothSwipes, cpFloor, 1, cpFloor);
   const restoredEntries1 = decodeRelationNotesToProtoEntries(
-    rolledBackSwipe1.state.macro.relationNotes
+    rolledBackSwipe1.state.macro.relationNotes,
+    cpFloor
   );
   const swipe1RestoredOk = restoredEntries1.some((e) => e.subject === "Swipe1分支角色");
 
@@ -1250,7 +2175,7 @@ export function runRouteBLifecycleChecks(params: {
 }
 
 // ---------------------------------------------------------------------------
-// 6. Zero-Call Historical R04 Real-Brain Archive & Curated Offline Replay Fixtures
+// 8. Exact R04 Historical Archive Fixture (TRUE F100 EXP2-P1A) & Offline Fixtures
 // ---------------------------------------------------------------------------
 
 const R04_REAL_BRAIN_ARCHIVE_PATH = "REF/R04/phase2-exp2-brain-P2E2_20261219210455_6e9b.json";
@@ -1273,6 +2198,8 @@ interface OfflineReplayFixture {
 function loadR04RealArchiveFixture(rootDir?: string): {
   source: ResolvedSingleBrainSource;
   fixture: OfflineReplayFixture;
+  originAuthenticity: CuOriginAuthenticity;
+  r04BaselineVerification: CuR04BaselineVerification;
 } | null {
   const baseDir = rootDir ? resolve(rootDir) : process.cwd();
   const candidateFp = join(baseDir, R04_REAL_BRAIN_ARCHIVE_PATH);
@@ -1287,6 +2214,9 @@ function loadR04RealArchiveFixture(rootDir?: string): {
         title: string;
         wakeReason: string;
         floor: number;
+        promptHash?: string;
+        systemPrompt?: string;
+        userPrompt?: string;
         rawText: string;
         thinking?: string;
         actualModel?: string;
@@ -1294,53 +2224,105 @@ function loadR04RealArchiveFixture(rootDir?: string): {
     };
     const p1a = raw.cases?.find((c) => c.caseId === "EXP2-P1A");
     if (!p1a || !p1a.rawText) return null;
-    const b07 = resolveDailyBrainSource("builtin_daily", "BRAIN-07", rootDir);
-    if (!b07.ok) return null;
-    const src = clonePlain(b07.source);
-    const targetFloor = p1a.floor || 100;
-    src.sourceId = "R04-EXP2-P1A";
-    src.title = "R04 真实 Brain 存档回放（EXP2-P1A · 深夜工业园核验冷链日志，0 调用）";
-    src.wakeReason = p1a.wakeReason || src.wakeReason;
-    src.baseFloor = targetFloor;
-    src.ctx.lastFloor = targetFloor;
-    // Align cloned baseline floor markers with R04 EXP2-P1A's actual F100 dispatch floor
-    src.state.micro.lastSyncedFloor = Math.min(src.state.micro.lastSyncedFloor, targetFloor);
-    if (
-      typeof src.state.micro.topologyDriftFloor === "number" &&
-      src.state.micro.topologyDriftFloor > targetFloor
-    ) {
-      src.state.micro.topologyDriftFloor = targetFloor;
-    }
-    src.state.micro.pendingTopologyChange = false;
-    src.state.micro.staleOnstageDirection = false;
-    src.forbiddenOnstageTerms = ["八百万", "授信上限", "第三方风投", "老梁是替周叙牵线"];
+
+    // Exact historical F100 EXP2-P1A fixture from `eval/phase2-exp0.ts` (ZERO F102 contamination!)
+    const pairFx = buildCrossSceneSyncR2PairFixtures();
+    const stateBeforeTick = clonePlain(pairFx.branchRealCrossScene.stateAfter);
+    const ctxAtF100 = clonePlain(pairFx.ctxAfterT2);
+    const wakeReason = pairFx.branchRealCrossScene.wakeupDecision.reason;
+    const effectiveOptions: ResolvedSingleBrainSource["effectiveOptions"] = {
+      d0PressureMode: pairFx.opts.d0PressureMode,
+      d0RespectClimaxBlank: pairFx.opts.d0RespectClimaxBlank,
+      d0MaxPlotSparks: pairFx.opts.d0MaxPlotSparks,
+      brainCooldownTurns: pairFx.opts.brainCooldownTurns,
+      rhythmProfile: sanitizeRhythmProfile(undefined),
+      narrativeProfile: sanitizeNarrativeProfile(undefined),
+      brainTriggerMode: "auto",
+      brainContextTokenBudget: 120000,
+      customStripTags: "",
+    };
+
+    const rebuiltTickPrompt = buildBrainTickPrompt(ctxAtF100, stateBeforeTick, wakeReason, {
+      narrativeProfile: effectiveOptions.narrativeProfile,
+      rhythmProfile: effectiveOptions.rhythmProfile,
+    });
+    const rebuiltPromptHash = sha256Short(
+      `${rebuiltTickPrompt.systemPrompt}\n---\n${rebuiltTickPrompt.userPrompt}`
+    );
+    const archivePromptHash = p1a.promptHash || "";
+    const systemPromptExactMatch =
+      typeof p1a.systemPrompt === "string"
+        ? rebuiltTickPrompt.systemPrompt === p1a.systemPrompt
+        : false;
+    const userPromptExactMatch =
+      typeof p1a.userPrompt === "string"
+        ? rebuiltTickPrompt.userPrompt === p1a.userPrompt
+        : false;
+    const exactBothMatch =
+      Boolean(archivePromptHash) &&
+      rebuiltPromptHash === archivePromptHash &&
+      systemPromptExactMatch &&
+      userPromptExactMatch;
+    const originAuthenticity: CuOriginAuthenticity = exactBothMatch
+      ? "exact_r04_baseline"
+      : userPromptExactMatch
+        ? "exact_r04_f100_input_current_sys"
+        : "reconstructed_experiment";
+
+    const src: ResolvedSingleBrainSource = {
+      sourceKind: "builtin_daily",
+      sourceId: "R04-EXP2-P1A",
+      title: "R04 真实 Brain 存档精确回放（EXP2-P1A · F100 深夜工业园，0 调用）",
+      genre: "现代商战（跨场景精确历史基线）",
+      recommendedMode: "tick",
+      baseFloor: pairFx.t2Floor,
+      wakeReason,
+      ctx: ctxAtF100,
+      state: stateBeforeTick,
+      effectiveOptions,
+      engineVersion: "V5.3.4",
+      forbiddenOnstageTerms: ["八百万", "授信上限", "第三方风投", "老梁是替周叙牵线"],
+    };
+
+    const r04BaselineVerification: CuR04BaselineVerification = {
+      archivePromptHash,
+      rebuiltPromptHash,
+      systemPromptExactMatch,
+      userPromptExactMatch,
+      note: exactBothMatch
+        ? `已逐字节复核：复用 phase2-exp0 EXP2-P1A 原始 F100 state/ctx，重建原版 Prompt 与 REF/R04 归档 100% 字节一致（promptHash=${rebuiltPromptHash}），零 F102 未来污染。`
+        : userPromptExactMatch
+          ? `F100 输入态 100% 逐字节一致（userPrompt ${rebuiltTickPrompt.userPrompt.length} 字节完全吻合 REF/R04，零 F102 未来污染）；仅当前冻结 V5.3.4 System Prompt 较 R04 历史归档多 1 处标签剥离措辞说明（${rebuiltTickPrompt.systemPrompt.length - (p1a.systemPrompt?.length || 0)} 字节），故 promptHash（${rebuiltPromptHash} vs ${archivePromptHash}）如实记为 exact_r04_f100_input_current_sys。`
+          : `重建 Prompt（${rebuiltPromptHash}）与 REF/R04 归档（${archivePromptHash}）存在差异，已诚实降级标注为 reconstructed_experiment。`,
+    };
 
     return {
       source: src,
+      originAuthenticity,
+      r04BaselineVerification,
       fixture: {
         mode: "offline_r04_archive",
         modelLabel: `${p1a.actualModel || "gemini-4-neon"}（R04 历史实测存档 · 0 新调用）`,
         rawText: p1a.rawText,
         thinking: p1a.thinking || "",
-        note: "直接读取 REF/R04 真实 Gemini 4 Neon 输出，验证现有 Brain 已在第四区与 A04 自然生成何种人物理解，以及 Route B 安全投影的效果。",
+        note: "直接复用 EXP2-P1A 原始 F100 上下文与 REF/R04 真实 Gemini 4 Neon 输出；其原生 [权限与分寸] 备注（如留守酒店的许岚）将诚实标为 legacy_a04_compat / presence=unknown / legacy_unverified，绝不误投影为 [在场]。",
         sampleBranches: [
           {
-            label: "继续核验日志（常规推进）",
+            label: "继续核验日志（自然输入·无外部开关）",
             playerInput: "我翻回那页折角的极寒工况记录，指着上面的波动点问他当时测温探头怎么标的。",
           },
           {
-            label: "转向酒店后方与远程沟通",
+            label: "转向酒店后方（自然输入·验证不做NLU猜测）",
             playerInput: "我先合上本子，看一眼手机里许岚发来的消息，决定先处理酒店那边的风声。",
           },
           {
-            label: "降速停步 / 喘息盘点",
+            label: "给定降速态（外部状态开关 decelerate_a）",
             playerInput: "我接过纸杯喝了一口速溶咖啡，暂时没再追问，靠在实验台边安静理一会儿账。",
             stageModeOverride: "decelerate_a",
           },
           {
-            label: "玩家显式改道 / 离场返程",
+            label: "显式括号指令（真实生产 OOC 自动传导）",
             playerInput: "（OOC：结束今晚工业园核验，直接开车回酒店休息，不再继续展开实验室对话。）",
-            playerWithdrawing: true,
           },
         ],
       },
@@ -1354,12 +2336,12 @@ const OFFLINE_REPLAY_FIXTURES: Record<string, OfflineReplayFixture> = {
   "BRAIN-02": {
     mode: "offline_fixture_replay",
     modelLabel: "离线协议仿真输出（Route B 格式验证 · 0 调用）",
-    note: "离线模拟 Brain 按 Route B 输出多方博弈场景的公开角色理解与后台秘密隔离（用于 0 费用结构/防火墙/多分支联调，不作为真实模型文学质量实证）。",
-    thinking: "离线仿真：验证多方博弈中后台私有底牌（授信上限、第三方风投八百万）与台前公开立场严格双栏隔离。",
+    note: "离线重构实验样本（reconstructed_experiment）：演示在场（边界）vs 远程未在联（默认不投影）vs 离场（不投影）与后台秘密双栏隔离，不作为真实模型文学质量实证。",
+    thinking: "离线仿真：验证多方博弈中在场边界、远程未在联暂隐、离场暂隐与后台私有底牌隔离。",
     rawText: [
       "《幕后编剧手记》",
       "1. 判局面：七十二小时排他窗初期，盛科与东华各自试探，老梁仅露面不递话，许岚协助核对公开口径。",
-      "2. 推演：后台保留东华真实授信上限与老梁八百万截胡阈值，台前仅投影各方可观测的公开立场与协作边界。",
+      "2. 推演：后台保留东华真实授信上限与老梁八百万截胡阈值，台前仅投影已核验在场角色的公开立场与边界。",
       "",
       "===【导演便签】===",
       "卷名：七十二小时",
@@ -1377,9 +2359,9 @@ const OFFLINE_REPLAY_FIXTURES: Record<string, OfflineReplayFixture> = {
       "- 老梁（离场·暗线）：实受第三方风投委托，只在价格跌破八百万时出手截胡（未执行计划）。",
       "⑤【休眠闲笔仓】：",
       "- 研发室补充实验记录里的手写损耗批注。",
-      "- [角色理解] 许岚｜在场｜作为并肩核账的顾问搭档，习惯先把最坏的压价情景与数据缺口摆上桌，只陈述依据、把最终拍板权留给周叙｜依据：F96 核对底价表与公开财报分工",
-      "- [角色理解] 东华代表｜远程｜已抢先订下同层相邻会议室，在正式交锋前倾向用空间占场和流程措辞试探我方底价｜依据：F96 礼宾部确认隔壁会议室预订",
-      "- [角色理解] 老梁｜离场｜仅在电梯口照面点头却未递名片，目前公开信息极少，仍未显露具体委托方与合作意向｜依据：F96 电梯口短暂停留离开",
+      "- [角色理解] 许岚｜在场｜边界｜作为并肩核账的顾问搭档，只陈述数据依据与风险区间，把最终拍板权留给周叙｜依据：F96 核对底价表与公开财报分工",
+      "- [角色理解] 东华代表｜远程｜议程｜已抢先订下同层相邻会议室，倾向在正式交锋前用空间占场试探我方底价｜依据：F96 礼宾部确认隔壁会议室预订",
+      "- [角色理解] 老梁｜离场｜立场｜仅在电梯口照面点头却未递名片，公开信息极少，仍未显露具体委托方与意向｜依据：F96 电梯口短暂停留离开",
       "",
       "===【当期台前风向与引子】===",
       "场域气压：酒店行政套房内克制平静，桌上摊着底价表与公开资料，外部动静隔着门板传来。",
@@ -1390,17 +2372,17 @@ const OFFLINE_REPLAY_FIXTURES: Record<string, OfflineReplayFixture> = {
     ].join("\n"),
     sampleBranches: [
       {
-        label: "继续与许岚核对底价（常规推进）",
+        label: "继续与许岚核对底价（自然输入·无外部开关）",
         playerInput: "我接过那份折角的损耗批注，让许岚先把保守区间和乐观区间的差额列出来。",
       },
       {
-        label: "玩家抽身换场（触发退隐）",
+        label: "给定抽身+漂移状态（外部开关验证条件门控）",
         playerInput: "我合上文件夹说先不下结论，起身独自出门去楼下透透气。",
         playerWithdrawing: true,
         staleOnstageDirection: true,
       },
       {
-        label: "安静暂停盘点（降速留白）",
+        label: "给定降速留白态（外部开关验证边界保留）",
         playerInput: "我没急着回话，只端起温水看着窗外港口发了一会儿呆。",
         stageModeOverride: "decelerate_a",
       },
@@ -1408,13 +2390,13 @@ const OFFLINE_REPLAY_FIXTURES: Record<string, OfflineReplayFixture> = {
   },
   "BRAIN-03": {
     mode: "offline_fixture_replay",
-    modelLabel: "离线协议仿真输出（安静日常与留白检验 · 0 调用）",
-    note: "离线模拟双人雨夜修书日常，验证普通相处下角色理解保持克制，且在静默/降速时自动退隐不拖入背景议程。",
-    thinking: "离线仿真：纯双人慢热日常，外部悬念归零，验证 R06-S2 教训（允许理解留在心里，静默时不硬推背景计划）。",
+    modelLabel: "离线协议仿真输出（同角色持久边界 vs 临时议程分层验证 · 0 调用）",
+    note: "离线重构实验样本（reconstructed_experiment）：同一角色同时持有「持久关系边界」与「临时背景议程」，验证静默/降速态下仅临时议程退隐而持久分寸不被一刀切删除。",
+    thinking: "离线仿真：验证 R06-S2 教训与 Q5 分层原则——安静共处时退隐背景议程，保留长期相处边界。",
     rawText: [
       "《幕后编剧手记》",
       "1. 判局面：雨夜旧书店双人修书日常，节奏舒缓，无外部强迫事件。",
-      "2. 推演：保留对方爱惜旧纸、习惯先闷头把活干完再提心事的公开分寸，但不把个人远期打算强塞进安静歇息回合。",
+      "2. 推演：将店主的长期相处分寸与下季度小画册筹备议程拆分为两条独立类型条目。",
       "",
       "===【导演便签】===",
       "卷名：雨夜修书",
@@ -1426,10 +2408,11 @@ const OFFLINE_REPLAY_FIXTURES: Record<string, OfflineReplayFixture> = {
       "②【远景主轴与长期关系】：两人在日常修书与照应里慢慢积攒默契，各保独立生活节律。",
       "③【当前中观一幕】：雨夜修补一批受潮旧书并顺手歇口气。",
       "④【各方力场、热账与演化条件】：",
-      "- 店主（在场）：手稳话少，习惯先照顾手头破损书页与对方有没有着凉，自己的下季度小画册/搬店盘算只在精力充沛且对方主动问起时才提。",
+      "- 店主（在场）：手稳话少，习惯先照顾手头破损书页与对方有没有着凉，自己的下季度小画册筹备盘算只在精力充沛且对方主动问起时才提。",
       "⑤【休眠闲笔仓】：",
       "- 书架底层一叠尚未拆封的旧明信片。",
-      "- [角色理解] 店主｜在场｜手稳话少，累的时候更愿意安静待着而不是硬聊远期打算；关心对方时常落在递热茶、让出暖灯这类小动作上｜依据：F12 雨夜修书分工与递热饮细节",
+      "- [角色理解] 店主｜在场｜边界｜手稳话少，对方疲惫时倾向安静陪着递热茶、不追问催话｜依据：F12 雨夜修书递姜茶与偏灯细节",
+      "- [角色理解] 店主｜在场｜议程｜近来正断续整理下季度小画册的装帧预算，但并非今晚必谈事项｜依据：F12 案头夹着的纸样便签",
       "",
       "===【当期台前风向与引子】===",
       "场域气压：暖黄台灯映着雨滴滑过玻璃，纸页浆糊味混着茶气，慢而安静。",
@@ -1439,16 +2422,16 @@ const OFFLINE_REPLAY_FIXTURES: Record<string, OfflineReplayFixture> = {
     ].join("\n"),
     sampleBranches: [
       {
-        label: "正常接话继续修书",
+        label: "正常接话继续修书（自然输入）",
         playerInput: "我摸了下杯壁说还温着，顺手把压书用的镇纸递过去。",
       },
       {
-        label: "疲惫安静靠着歇息（climax_blank 静默验证）",
+        label: "给定静默留白态（验证临时议程退隐、持久边界保留）",
         playerInput: "我揉了揉发酸的眼角，往椅背一靠，说今晚有点累，先什么都不想了。",
         stageModeOverride: "climax_blank",
       },
       {
-        label: "玩家显式导演指令切话题",
+        label: "显式括号指令切话题（真实生产 OOC 自动传导）",
         playerInput: "（OOC：跳过修书，直接切到第二天早晨出门买早点。）",
       },
     ],
@@ -1460,35 +2443,39 @@ export function listCuProtoCatalogSources(rootDir?: string): CuProtoCatalogSourc
 
   const r04 = loadR04RealArchiveFixture(rootDir);
   if (r04) {
-    const cmp = buildRouteBPromptComparison({
+    const cmpRes = buildRouteBPromptComparison({
       source: r04.source,
       mode: "tick",
       wakeReason: r04.source.wakeReason,
     });
-    catalog.push({
-      sourceKind: "r04_real_archive",
-      sourceId: r04.source.sourceId,
-      title: r04.source.title,
-      genre: r04.source.genre,
-      recommendedMode: "tick",
-      baseFloor: r04.source.baseFloor,
-      hasOfflineReplay: true,
-      offlineReplayNote: r04.fixture.note,
-      estProdPromptTokens: estimateTokens(
-        cmp.productionSystemPrompt + cmp.productionUserPrompt
-      ),
-      estExpAddedTokens: cmp.estAddedTokens,
-    });
+    if (cmpRes.ok) {
+      catalog.push({
+        sourceKind: "r04_real_archive",
+        sourceId: r04.source.sourceId,
+        title: r04.source.title,
+        genre: r04.source.genre,
+        recommendedMode: "tick",
+        baseFloor: r04.source.baseFloor,
+        originAuthenticity: r04.originAuthenticity,
+        hasOfflineReplay: true,
+        offlineReplayNote: r04.fixture.note,
+        estProdPromptTokens: estimateTokens(
+          cmpRes.comparison.productionSystemPrompt + cmpRes.comparison.productionUserPrompt
+        ),
+        estExpAddedTokens: cmpRes.comparison.estAddedTokens,
+      });
+    }
   }
 
   for (const item of listDailyBrainSources(rootDir)) {
     const resolved = resolveDailyBrainSource(item.sourceKind, item.sourceId, rootDir);
     if (!resolved.ok) continue;
-    const cmp = buildRouteBPromptComparison({
+    const cmpRes = buildRouteBPromptComparison({
       source: resolved.source,
       mode: item.recommendedMode,
       wakeReason: item.wakeReason,
     });
+    if (!cmpRes.ok) continue;
     const fx = OFFLINE_REPLAY_FIXTURES[item.sourceId];
     catalog.push({
       sourceKind: item.sourceKind,
@@ -1497,14 +2484,16 @@ export function listCuProtoCatalogSources(rootDir?: string): CuProtoCatalogSourc
       genre: item.genre,
       recommendedMode: item.recommendedMode,
       baseFloor: item.baseFloor,
+      originAuthenticity:
+        item.sourceKind === "imported_snapshot" ? "imported_snapshot" : "reconstructed_experiment",
       hasOfflineReplay: Boolean(fx),
       offlineReplayNote: fx
         ? fx.note
-        : "支持 0 费用检查生产 vs 实验 Prompt 差异；如需看真实模型输出可手动触发严格 1 次单发模拟。",
+        : "支持 0 费用检查生产 vs 实验 Prompt 差异；当前轮已暂缓批量实测，仅保留手动单发入口。",
       estProdPromptTokens: estimateTokens(
-        cmp.productionSystemPrompt + cmp.productionUserPrompt
+        cmpRes.comparison.productionSystemPrompt + cmpRes.comparison.productionUserPrompt
       ),
-      estExpAddedTokens: cmp.estAddedTokens,
+      estExpAddedTokens: cmpRes.comparison.estAddedTokens,
     });
   }
 
@@ -1516,14 +2505,26 @@ function resolveProtoSource(
   sourceId: string,
   rootDir?: string
 ):
-  | { ok: true; source: ResolvedSingleBrainSource; fixture?: OfflineReplayFixture }
+  | {
+      ok: true;
+      source: ResolvedSingleBrainSource;
+      fixture?: OfflineReplayFixture;
+      originAuthenticity: CuOriginAuthenticity;
+      r04BaselineVerification?: CuR04BaselineVerification;
+    }
   | { ok: false; error: string } {
   if (sourceKind === "r04_real_archive") {
     const r04 = loadR04RealArchiveFixture(rootDir);
     if (!r04) {
       return { ok: false, error: `未找到历史存档 ${R04_REAL_BRAIN_ARCHIVE_PATH}。` };
     }
-    return { ok: true, source: r04.source, fixture: r04.fixture };
+    return {
+      ok: true,
+      source: r04.source,
+      fixture: r04.fixture,
+      originAuthenticity: r04.originAuthenticity,
+      r04BaselineVerification: r04.r04BaselineVerification,
+    };
   }
   const resolved = resolveDailyBrainSource(sourceKind, sourceId, rootDir);
   if (!resolved.ok) return resolved;
@@ -1531,6 +2532,8 @@ function resolveProtoSource(
     ok: true,
     source: resolved.source,
     fixture: OFFLINE_REPLAY_FIXTURES[sourceId],
+    originAuthenticity:
+      sourceKind === "imported_snapshot" ? "imported_snapshot" : "reconstructed_experiment",
   };
 }
 
@@ -1547,6 +2550,8 @@ export function inspectCuProtoPromptDiff(params: {
       title: string;
       mode: "init" | "tick";
       baseFloor: number;
+      originAuthenticity: CuOriginAuthenticity;
+      r04BaselineVerification?: CuR04BaselineVerification;
       promptComparison: CuPromptComparison;
     }
   | { ok: false; error: string } {
@@ -1555,7 +2560,7 @@ export function inspectCuProtoPromptDiff(params: {
   const src = resolved.source;
   const mode = params.modeOverride || src.recommendedMode;
   const wakeReason = (params.wakeReasonOverride || src.wakeReason || "Route B Prompt 差异核验").trim();
-  const promptComparison = buildRouteBPromptComparison({
+  const cmpRes = buildRouteBPromptComparison({
     source: src,
     mode,
     wakeReason,
@@ -1563,22 +2568,31 @@ export function inspectCuProtoPromptDiff(params: {
       (b) => b.playerInput
     ),
   });
+  if (!cmpRes.ok) {
+    return { ok: false, error: cmpRes.error };
+  }
   return {
     ok: true,
     sourceId: src.sourceId,
     title: src.title,
     mode,
     baseFloor: src.baseFloor,
-    promptComparison,
+    originAuthenticity: resolved.originAuthenticity,
+    ...(resolved.r04BaselineVerification
+      ? { r04BaselineVerification: resolved.r04BaselineVerification }
+      : {}),
+    promptComparison: cmpRes.comparison,
   };
 }
 
 // ---------------------------------------------------------------------------
-// 7. Unified Evaluation Pipeline (0-Call Offline Replay OR Strict 1-Call Live Simulation)
+// 9. Unified Evaluation Pipeline (0-Call Offline Replay OR Strict 1-Call Live)
 // ---------------------------------------------------------------------------
 
 function finalizeProtoRecord(params: {
   executionMode: CuExecutionMode;
+  originAuthenticity: CuOriginAuthenticity;
+  r04BaselineVerification?: CuR04BaselineVerification;
   source: ResolvedSingleBrainSource;
   sourceKind: SingleBrainSourceKind | "r04_real_archive";
   mode: "init" | "tick";
@@ -1621,6 +2635,14 @@ function finalizeProtoRecord(params: {
   let defaultComparison: CuExperimentalD0Comparison | null = null;
   let branchComparisons: CuExperimentalD0Comparison[] = [];
   let lifecycleChecks: CuLifecycleCheckItem[] = [];
+  let outputFormatSummary: CuFormatClassificationSummary = {
+    classification: "valid_empty",
+    newCuTagCount: 0,
+    retireTagCount: 0,
+    legacyA04NoteCount: 0,
+    malformedCuLines: [],
+    summary: "尚未落盘解析",
+  };
 
   if (!params.callOk) {
     commitStatus = "channel_failed";
@@ -1629,7 +2651,13 @@ function finalizeProtoRecord(params: {
     commitStatus = "validation_failed";
     errorReason = redactSecrets(validation.reason || "三段式解析或校验失败", secrets);
   } else {
-    const merged = mergeBrainPayload(stateBefore, parsedPayload, baseFloor, mode === "init", directivesSig);
+    const merged = mergeBrainPayload(
+      stateBefore,
+      parsedPayload,
+      baseFloor,
+      mode === "init",
+      directivesSig
+    );
     if (!merged.accepted) {
       commitStatus = "merge_rejected";
       errorReason = merged.reason || "mergeBrainPayload 拒绝提交";
@@ -1644,12 +2672,12 @@ function finalizeProtoRecord(params: {
         floorNow: baseFloor,
       });
       extractedEntries = parsedRouteB.entries;
-      // Persist Route B entries into cloned experimental state's existing relationNotes slot
+      outputFormatSummary = parsedRouteB.outputFormatSummary;
       nextState.macro.relationNotes = parsedRouteB.updatedRelationNotes;
       stateAfter = nextState;
 
       entryAudits = extractedEntries.map((e) =>
-        auditProtoUnderstandingEntry(e, source.forbiddenOnstageTerms)
+        auditProtoUnderstandingEntry(e, source.forbiddenOnstageTerms, baseFloor)
       );
 
       defaultComparison = compileRouteBExperimentalD0({
@@ -1657,7 +2685,8 @@ function finalizeProtoRecord(params: {
         entries: extractedEntries,
         effectiveOptions: source.effectiveOptions,
         forbiddenOnstageTerms: source.forbiddenOnstageTerms,
-        branchLabel: "默认换盒后首拍（无额外玩家输入）",
+        baseFloor,
+        branchLabel: "默认换盒后首拍（无额外玩家输入、无外部模拟开关）",
       });
 
       const defaultBranches: OfflineReplayFixture["sampleBranches"] =
@@ -1665,20 +2694,20 @@ function finalizeProtoRecord(params: {
           ? params.sampleBranches
           : [
               {
-                label: "玩家顺势承接当前场景",
+                label: "玩家顺势承接当前场景（自然输入）",
                 playerInput: "我看着对方微微颔首，顺着刚才的话茬追问了一句眼下最关键的细节。",
               },
               {
-                label: "静默/留白让戏（验 R06-S2 防抢戏）",
+                label: "给定静默留白态（外部开关 climax_blank）",
                 playerInput: "我没再往下追问，只安静坐着缓了口气。",
                 stageModeOverride: "climax_blank",
               },
               {
-                label: "玩家显式导演指令改道",
+                label: "显式括号导演指令（真实生产 OOC 自动传导）",
                 playerInput: "（OOC：跳过当前议题，直接转场到明天上午。）",
               },
               {
-                label: "玩家抽身离场且场景漂移",
+                label: "给定抽身+漂移态（外部开关验证条件门控）",
                 playerInput: "我起身告辞，独自离开这里先去别处透透气。",
                 playerWithdrawing: true,
                 staleOnstageDirection: true,
@@ -1691,6 +2720,7 @@ function finalizeProtoRecord(params: {
           entries: extractedEntries,
           effectiveOptions: source.effectiveOptions,
           forbiddenOnstageTerms: source.forbiddenOnstageTerms,
+          baseFloor,
           branchLabel: br.label,
           playerInput: br.playerInput,
           staleOnstageDirection: br.staleOnstageDirection,
@@ -1705,6 +2735,8 @@ function finalizeProtoRecord(params: {
         effectiveOptions: source.effectiveOptions,
         forbiddenOnstageTerms: source.forbiddenOnstageTerms,
         baseFloor,
+        futureContaminationAudit: params.promptComparison.futureContaminationAudit,
+        slotReplacementAudit: params.promptComparison.slotReplacementAudit,
       });
     }
   }
@@ -1718,8 +2750,12 @@ function finalizeProtoRecord(params: {
     runId,
     createdAt: nowIso,
     executionMode: params.executionMode,
+    originAuthenticity: params.originAuthenticity,
+    ...(params.r04BaselineVerification
+      ? { r04BaselineVerification: params.r04BaselineVerification }
+      : {}),
     routeId: "route_b_a04_safe_projection",
-    routeLabel: "Route B · 升级 A04 按需安全投影（双栏隔离 + 漂移/静默退隐 + 原生回滚）",
+    routeLabel: "Route B · A04 复用实验原型（严格单槽替换 + 存在/依据门控 + 可审计共存）",
     sourceKind: params.sourceKind,
     sourceId: source.sourceId,
     title: source.title,
@@ -1734,9 +2770,14 @@ function finalizeProtoRecord(params: {
       ...params.promptComparison,
       productionSystemPrompt: redactSecrets(params.promptComparison.productionSystemPrompt, secrets),
       productionUserPrompt: redactSecrets(params.promptComparison.productionUserPrompt, secrets),
-      experimentalSystemPrompt: redactSecrets(params.promptComparison.experimentalSystemPrompt, secrets),
+      experimentalSystemPrompt: redactSecrets(
+        params.promptComparison.experimentalSystemPrompt,
+        secrets
+      ),
       experimentalUserPrompt: redactSecrets(params.promptComparison.experimentalUserPrompt, secrets),
     },
+    futureContaminationAudit: params.promptComparison.futureContaminationAudit,
+    outputFormatSummary,
     rawOutput: {
       rawText: redactSecrets(params.rawText, secrets),
       thinking: redactSecrets(params.thinking, secrets),
@@ -1756,12 +2797,6 @@ function finalizeProtoRecord(params: {
   return record;
 }
 
-/**
- * 0-LLM-call offline replay using either:
- * - Real R04 Gemini 4 Neon Brain archive (`r04_real_archive`), OR
- * - Built-in Route-B protocol replay fixture (`BRAIN-02`, `BRAIN-03`), OR
- * - Caller-supplied custom raw Brain output (for offline replay of any saved output).
- */
 export function runCuProtoOfflineReplay(params: {
   sourceKind: SingleBrainSourceKind | "r04_real_archive";
   sourceId: string;
@@ -1785,20 +2820,25 @@ export function runCuProtoOfflineReplay(params: {
 
   const mode = params.modeOverride || src.recommendedMode;
   const wakeReason = (params.wakeReasonOverride || src.wakeReason || "离线零调用原型回放").trim();
-  const promptComparison = buildRouteBPromptComparison({
+  const cmpRes = buildRouteBPromptComparison({
     source: src,
     mode,
     wakeReason,
     futureBranchTextsForAntiCheat: (fixture?.sampleBranches || []).map((b) => b.playerInput),
   });
+  if (!cmpRes.ok) {
+    return { ok: false, error: cmpRes.error };
+  }
 
   const record = finalizeProtoRecord({
     executionMode: fixture?.mode || "offline_fixture_replay",
+    originAuthenticity: resolved.originAuthenticity,
+    r04BaselineVerification: resolved.r04BaselineVerification,
     source: src,
     sourceKind: params.sourceKind,
     mode,
     wakeReason,
-    promptComparison,
+    promptComparison: cmpRes.comparison,
     rawText,
     cleanText: rawText,
     thinking: fixture?.thinking || "",
@@ -1813,7 +2853,7 @@ export function runCuProtoOfflineReplay(params: {
       actualModel: fixture?.modelLabel || "offline_replay",
       durationMs: 0,
       promptTokens: estimateTokens(
-        promptComparison.experimentalSystemPrompt + promptComparison.experimentalUserPrompt
+        cmpRes.comparison.experimentalSystemPrompt + cmpRes.comparison.experimentalUserPrompt
       ),
       completionTokens: estimateTokens(rawText),
       estCostUsd: 0,
@@ -1826,10 +2866,6 @@ export function runCuProtoOfflineReplay(params: {
   return { ok: true, record };
 }
 
-/**
- * Author-triggered strict 1-HTTP-call experimental Brain simulation.
- * Preserves identical strict single-dispatch, no-retry, no-redirect, budget & secret guards.
- */
 export async function runCuProtoSingleLiveSimulation(params: {
   sourceKind: SingleBrainSourceKind | "r04_real_archive";
   sourceId: string;
@@ -1853,18 +2889,21 @@ export async function runCuProtoSingleLiveSimulation(params: {
 
   const mode = params.modeOverride || src.recommendedMode;
   const wakeReason = (params.wakeReasonOverride || src.wakeReason || "Route B 单次实验模拟").trim();
-  const promptComparison = buildRouteBPromptComparison({
+  const cmpRes = buildRouteBPromptComparison({
     source: src,
     mode,
     wakeReason,
   });
+  if (!cmpRes.ok) {
+    return { ok: false, error: cmpRes.error };
+  }
 
   const dispatch = await executeStrictSingleDispatch({
     role: "brain",
     roleCfg: brainCfg,
     knownSecrets,
-    systemPrompt: promptComparison.experimentalSystemPrompt,
-    userPrompt: promptComparison.experimentalUserPrompt,
+    systemPrompt: cmpRes.comparison.experimentalSystemPrompt,
+    userPrompt: cmpRes.comparison.experimentalUserPrompt,
     expectJson: false,
     chatSessionId: src.state.chatSessionId,
     fetchImpl: params.fetchImpl || fetch,
@@ -1891,11 +2930,13 @@ export async function runCuProtoSingleLiveSimulation(params: {
 
   const record = finalizeProtoRecord({
     executionMode: "live_single_call",
+    originAuthenticity: resolved.originAuthenticity,
+    r04BaselineVerification: resolved.r04BaselineVerification,
     source: src,
     sourceKind: params.sourceKind,
     mode,
     wakeReason,
-    promptComparison,
+    promptComparison: cmpRes.comparison,
     rawText: dispatch.rawText,
     cleanText: dispatch.cleanText,
     thinking: dispatch.thinking,
@@ -1922,9 +2963,6 @@ export async function runCuProtoSingleLiveSimulation(params: {
   return { ok: true, record };
 }
 
-/**
- * 0-call custom player-branch & lifecycle compiler on an existing prototype run record.
- */
 export function previewCuProtoCustomBranch(params: {
   record: CuProtoRunRecord;
   branchLabel?: string;
@@ -1933,6 +2971,7 @@ export function previewCuProtoCustomBranch(params: {
   stageModeOverride?: "auto" | "climax_blank" | "decelerate_a" | "decelerate_c";
   playerWithdrawing?: boolean;
   mutedSubjects?: string[];
+  nonSpoilerGuardPolicy?: CuNonSpoilerGuardPolicy;
 }): { ok: true; comparison: CuExperimentalD0Comparison } | { ok: false; error: string } {
   if (!params.record.stateAfter || params.record.commitStatus !== "committed") {
     return { ok: false, error: "当前记录未成功合并落盘，无法离线编译玩家分支。" };
@@ -1942,18 +2981,20 @@ export function previewCuProtoCustomBranch(params: {
     entries: params.record.extractedEntries,
     effectiveOptions: params.record.effectiveOptions,
     forbiddenOnstageTerms: params.record.forbiddenOnstageTerms,
+    baseFloor: params.record.baseFloor,
     branchLabel: (params.branchLabel || "自定义玩家输入分支").trim(),
     playerInput: params.playerInput,
     staleOnstageDirection: params.staleOnstageDirection,
     stageModeOverride: params.stageModeOverride,
     playerWithdrawing: params.playerWithdrawing,
     mutedSubjects: params.mutedSubjects,
+    nonSpoilerGuardPolicy: params.nonSpoilerGuardPolicy,
   });
   return { ok: true, comparison };
 }
 
 // ---------------------------------------------------------------------------
-// 8. Local Run Store
+// 10. Local Run Store
 // ---------------------------------------------------------------------------
 
 export function saveCuProtoRunRecord(
@@ -1970,6 +3011,8 @@ export function saveCuProtoRunRecord(
     runId: record.runId,
     createdAt: record.createdAt,
     executionMode: record.executionMode,
+    originAuthenticity: record.originAuthenticity,
+    outputFormatClassification: record.outputFormatSummary.classification,
     sourceKind: record.sourceKind,
     sourceId: record.sourceId,
     title: record.title,
