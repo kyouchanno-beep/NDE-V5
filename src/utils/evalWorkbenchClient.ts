@@ -1941,8 +1941,20 @@ export async function exportPhase2RunArtifact(
 // V5.3.4 Prose Eval (R05 Frozen Pilot + R06 Validation Suite)
 // ---------------------------------------------------------------------------
 
-export type PilotArmId = "A" | "B" | "C" | "D" | "E_q" | "E_s" | "F";
-export type PilotSuiteId = "R05" | "R06";
+export type PilotArmId =
+  | "A"
+  | "B"
+  | "C"
+  | "D"
+  | "E_q"
+  | "E_s"
+  | "F"
+  | "P0"
+  | "P0_no_stance"
+  | "P1"
+  | "P2"
+  | "P3";
+export type PilotSuiteId = "R05" | "R06" | "R07";
 export type PilotScenarioId =
   | "PILOT_S1_DAILY"
   | "PILOT_S2_PIVOT"
@@ -1950,8 +1962,25 @@ export type PilotScenarioId =
   | "R06_S1B_AFTER"
   | "R06_S2_INTIMACY"
   | "R06_S3_CAUSAL_GROUP"
-  | "R06_S4_LONG_CONTEXT";
-export type PilotShortCode = "S1" | "S2" | "R06_S1A" | "R06_S1B" | "R06_S2" | "R06_S3" | "R06_S4";
+  | "R06_S4_LONG_CONTEXT"
+  | "R07_Q1_QUIET_REST"
+  | "R07_Q2_ACTIVE_ALBUM"
+  | "R07_M_MULTI_GAME"
+  | "R07_T_STANCE_PIVOT"
+  | "R07_G_GROWTH_DAILY";
+export type PilotShortCode =
+  | "S1"
+  | "S2"
+  | "R06_S1A"
+  | "R06_S1B"
+  | "R06_S2"
+  | "R06_S3"
+  | "R06_S4"
+  | "R07_Q1"
+  | "R07_Q2"
+  | "R07_M"
+  | "R07_T"
+  | "R07_G";
 export type PilotPackId =
   | "pilot_all_14"
   | "pilot_s1_7"
@@ -1959,6 +1988,11 @@ export type PilotPackId =
   | "r06_slice_a_18"
   | "r06_slice_b_16"
   | "r06_slice_c_12"
+  | "r07_all_21"
+  | "r07_q_pair_8"
+  | "r07_m_4"
+  | "r07_t_5"
+  | "r07_g_4"
   | "custom";
 export type PilotCachePolicy = "reuse_cached_ok" | "force_resample";
 export type PilotExportFormat = "report_md" | "blind_packet_md" | "reveal_key_json" | "raw_json";
@@ -2073,6 +2107,19 @@ export interface PilotCharacterUnderstandingProvenance {
   preTurnTimeLagCheck: string;
 }
 
+export interface PilotArmProvenanceRecord {
+  originKind: "production_baseline" | "production_ablation" | "manual_controlled_construct";
+  label: string;
+  note: string;
+}
+
+export interface PilotR07OfflineSelfAudit {
+  ok: boolean;
+  totalCells: number;
+  datasetFingerprint: string;
+  checks: Array<{ id: string; label: string; passed: boolean; detail: string }>;
+}
+
 export interface PilotScenarioCatalogItem {
   scenarioId: PilotScenarioId;
   shortCode: PilotShortCode;
@@ -2081,6 +2128,13 @@ export interface PilotScenarioCatalogItem {
   recommendedArms: PilotArmId[];
   rawLongHistoryMode?: boolean;
   contextStats?: PilotScenarioContextStats;
+  armProvenanceMap?: Partial<Record<PilotArmId, PilotArmProvenanceRecord>>;
+  r07Metadata?: {
+    scenarioGroup: "Q1" | "Q2" | "M" | "T" | "G";
+    applicableRubricDimensions: string[];
+    notApplicableRubricDimensions: string[];
+    ablationRemovedElement?: string;
+  };
   title: string;
   researchGoal: string;
   baseFloor: number;
@@ -2104,8 +2158,11 @@ export interface PilotScenarioCatalogItem {
     cellId: string;
     guidanceChars: number;
     guidanceBlock: string;
+    systemPrompt?: string;
+    userPrompt?: string;
     sharedPromptHash: string;
     fullPromptHash: string;
+    provenance?: PilotArmProvenanceRecord;
   }>;
 }
 
@@ -2122,6 +2179,8 @@ export interface PilotCatalogResponse {
   schema: "nde.v534.prose_pilot.catalog.v1";
   datasetFingerprint: string;
   r06DatasetFingerprint?: string;
+  r07DatasetFingerprint?: string;
+  r07OfflineSelfAudit?: PilotR07OfflineSelfAudit;
   totalCallsFullPack: number;
   arms: Array<{ arm: PilotArmId; label: string }>;
   packs: PilotPackCatalogItem[];
@@ -2246,6 +2305,7 @@ export interface PilotRunRecord {
   confirmReuseBrain: boolean;
   datasetFingerprint: string;
   r06DatasetFingerprint?: string;
+  r07DatasetFingerprint?: string;
   modelFingerprintHash: string;
   rolePreflight: PilotRolePreflightSummary;
   roleFingerprint: RoleModelFingerprint;
@@ -2363,7 +2423,11 @@ export async function exportPilotArtifact(
 
 export type CuProtoSourceKind = SingleBrainSourceKind | "r04_real_archive";
 export type CuProtoPresence = "onstage" | "remote" | "offstage" | "unknown";
-export type CuProtoEntryKind = "relationship_boundary" | "situational_stance" | "agenda_or_goal";
+export type CuProtoEntryKind =
+  | "relationship_boundary"
+  | "situational_stance"
+  | "agenda_or_goal"
+  | "unknown";
 export type CuProtoStatus = "active" | "dormant" | "superseded";
 export type CuProtoEvidenceStatus =
   | "grounded_floor"
@@ -2412,6 +2476,7 @@ export interface CuProtoFutureContaminationAudit {
   baseFloor: number;
   maxObservedFloor: number;
   violations: Array<{ location: string; floor: number; excerpt: string }>;
+  falsePositiveAuditNote?: string;
 }
 
 export interface CuProtoR04BaselineVerification {
@@ -2532,6 +2597,8 @@ export interface CuProtoD0Comparison {
     passed: boolean;
     detail: string;
   };
+  downstreamUsable?: boolean;
+  experimentalBlockBlockedByFinalSafety?: boolean;
 }
 
 export interface CuProtoLifecycleCheckItem {

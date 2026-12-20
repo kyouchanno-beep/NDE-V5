@@ -34,7 +34,20 @@ interface EvalProsePilotSectionProps {
   onOpenConfig: () => void;
 }
 
-const ALL_ARMS: PilotArmId[] = ["A", "B", "C", "D", "E_q", "E_s", "F"];
+const ALL_ARMS: PilotArmId[] = [
+  "A",
+  "B",
+  "C",
+  "D",
+  "E_q",
+  "E_s",
+  "F",
+  "P0",
+  "P0_no_stance",
+  "P1",
+  "P2",
+  "P3",
+];
 
 interface CustomScenarioRowState {
   enabled: boolean;
@@ -77,10 +90,40 @@ function epistemicTierLabel(tier?: string): string {
 
 const PRESET_PACK_OPTIONS: Array<{
   id: PilotPackId;
-  suite: "R05" | "R06" | "CUSTOM";
+  suite: "R05" | "R06" | "R07" | "CUSTOM";
   label: string;
   shortLabel: string;
 }> = [
+  {
+    id: "r07_all_21",
+    suite: "R07",
+    label: "R07 全量 21（@D0 投影风格 Q1/Q2/M/T/G）",
+    shortLabel: "R07 全量 21",
+  },
+  {
+    id: "r07_q_pair_8",
+    suite: "R07",
+    label: "R07 安静配对 Q1+Q2 · 8",
+    shortLabel: "R07 Q1+Q2 · 8",
+  },
+  {
+    id: "r07_m_4",
+    suite: "R07",
+    label: "R07 多人博弈 M · 4",
+    shortLabel: "R07 M · 4",
+  },
+  {
+    id: "r07_t_5",
+    suite: "R07",
+    label: "R07 转向消融 T · 5（含 P0_no_stance）",
+    shortLabel: "R07 T · 5",
+  },
+  {
+    id: "r07_g_4",
+    suite: "R07",
+    label: "R07 人物成长 G · 4",
+    shortLabel: "R07 G · 4",
+  },
   { id: "pilot_all_14", suite: "R05", label: "R05 全量 14（S1+S2×7臂）", shortLabel: "R05 全量 14" },
   { id: "pilot_s1_7", suite: "R05", label: "R05 仅 S1 · 7", shortLabel: "R05 S1 · 7" },
   { id: "pilot_s2_7", suite: "R05", label: "R05 仅 S2 · 7", shortLabel: "R05 S2 · 7" },
@@ -150,9 +193,18 @@ function buildDefaultCustomRows(): Record<PilotScenarioId, CustomScenarioRowStat
     PILOT_S2_PIVOT: { enabled: false, arms: ["C", "D", "E_q", "F"], samplesPerCell: 1 },
     R06_S1A_BEFORE: { enabled: false, arms: ["C", "D", "E_q", "F"], samplesPerCell: 1 },
     R06_S1B_AFTER: { enabled: false, arms: ["C", "D", "E_q", "F"], samplesPerCell: 1 },
-    R06_S2_INTIMACY: { enabled: true, arms: ["C", "D", "E_q", "F"], samplesPerCell: 2 },
+    R06_S2_INTIMACY: { enabled: false, arms: ["C", "D", "E_q", "F"], samplesPerCell: 2 },
     R06_S3_CAUSAL_GROUP: { enabled: false, arms: ["C", "D", "E_q", "F"], samplesPerCell: 2 },
-    R06_S4_LONG_CONTEXT: { enabled: true, arms: ["A", "C", "D", "E_q", "F"], samplesPerCell: 2 },
+    R06_S4_LONG_CONTEXT: { enabled: false, arms: ["A", "C", "D", "E_q", "F"], samplesPerCell: 2 },
+    R07_Q1_QUIET_REST: { enabled: true, arms: ["P0", "P1", "P2", "P3"], samplesPerCell: 1 },
+    R07_Q2_ACTIVE_ALBUM: { enabled: true, arms: ["P0", "P1", "P2", "P3"], samplesPerCell: 1 },
+    R07_M_MULTI_GAME: { enabled: true, arms: ["P0", "P1", "P2", "P3"], samplesPerCell: 1 },
+    R07_T_STANCE_PIVOT: {
+      enabled: true,
+      arms: ["P0", "P0_no_stance", "P1", "P2", "P3"],
+      samplesPerCell: 1,
+    },
+    R07_G_GROWTH_DAILY: { enabled: true, arms: ["P0", "P1", "P2", "P3"], samplesPerCell: 1 },
   };
 }
 
@@ -168,7 +220,7 @@ export function EvalProsePilotSection({
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [noticeMsg, setNoticeMsg] = useState<string | null>(null);
 
-  const [selectedPack, setSelectedPack] = useState<PilotPackId>("pilot_all_14");
+  const [selectedPack, setSelectedPack] = useState<PilotPackId>("r07_all_21");
   const [customRows, setCustomRows] = useState<Record<PilotScenarioId, CustomScenarioRowState>>(
     buildDefaultCustomRows
   );
@@ -183,8 +235,9 @@ export function EvalProsePilotSection({
   const [loadedPreviewKey, setLoadedPreviewKey] = useState<string | null>(null);
   const [previewError, setPreviewError] = useState<string | null>(null);
 
-  const [auditSuiteFilter, setAuditSuiteFilter] = useState<"ALL" | "R06" | "R05">("ALL");
-  const [expandedScenarioId, setExpandedScenarioId] = useState<string | null>("R06_S4_LONG_CONTEXT");
+  const [auditSuiteFilter, setAuditSuiteFilter] = useState<"ALL" | "R07" | "R06" | "R05">("R07");
+  const [expandedScenarioId, setExpandedScenarioId] = useState<string | null>("R07_T_STANCE_PIVOT");
+  const [expandedFullPromptCellId, setExpandedFullPromptCellId] = useState<string | null>(null);
   const [expandedCellId, setExpandedCellId] = useState<string | null>(null);
 
   const loadCatalog = useCallback(async () => {
@@ -455,12 +508,22 @@ export function EvalProsePilotSection({
     });
   };
 
-  const applyCustomPresetTemplate = (kind: "r06_core" | "r06_eq_es" | "clear") => {
+  const applyCustomPresetTemplate = (kind: "r07_all" | "r06_core" | "r06_eq_es" | "clear") => {
     setCustomRows((prev) => {
       const next = { ...prev };
       for (const key of Object.keys(next) as PilotScenarioId[]) {
         if (kind === "clear") {
           next[key] = { ...next[key], enabled: false };
+        } else if (kind === "r07_all") {
+          const isR07 = key.startsWith("R07_");
+          next[key] = {
+            enabled: isR07,
+            arms:
+              key === "R07_T_STANCE_PIVOT"
+                ? ["P0", "P0_no_stance", "P1", "P2", "P3"]
+                : ["P0", "P1", "P2", "P3"],
+            samplesPerCell: 1,
+          };
         } else if (kind === "r06_core") {
           const isR06 = key.startsWith("R06_");
           next[key] = {
@@ -512,12 +575,13 @@ export function EvalProsePilotSection({
         <div className="flex flex-wrap items-start justify-between gap-3">
           <div>
             <h3 className="text-xs font-semibold" style={{ color: t.inkPrimary }}>
-              V5.3.4 正文实验工作台（R05 冻结先导组 · R06 四类核心验证场景）
+              V5.3.4 正文实验工作台（R07 @D0 投影风格 21 单元 · R06 核心验证 · R05 冻结先导）
             </h3>
             <p className="text-[11px] mt-1 leading-relaxed" style={{ color: t.inkSecondary }}>
-              保留冻结 R05（2 场景 × 7 臂 = 14 单元，兼容既有缓存），新增 R06 四类核心场景（5 场景入口：关系变化前后配对
-              S1a/S1b、成人亲密偏好演化 S2、三人因果群像 S3、40 条消息/20 次交互多轮注意力竞争 S4；无伪造 Arm B）。支持按切片、按场景/按臂异构勾选与
-              1～3 次独立重复采样。默认仅调用 <strong>Prose</strong> 角色（0 Brain / 0 Sync / 0 Judge），每单元严格单次 HTTP
+              新增 <strong>R07 @D0 投影风格受控实验</strong>（5 场景 = 21 单元：安静配对 Q1/Q2、多人博弈 M、矿道转向与
+              characterStance 单变量消融 T、修钟铺人物成长 G；支持按场景分批运行与 1～3 次重复采样，全部 P1/P2/P3
+              明确标注为人工受控构造，零预设胜者），并完整保留冻结 R05 与 R06。默认仅调用{" "}
+              <strong>Prose</strong> 角色（0 Brain / 0 Sync / 0 Judge），每单元严格单次 HTTP
               守卫、禁止自动重试，预算上限绝不静默抬高。
             </p>
           </div>
@@ -564,8 +628,16 @@ export function EvalProsePilotSection({
               <div className="flex items-center justify-between gap-2">
                 <span style={{ color: t.inkMuted }}>本地缓存命中（r1；按路径/模型隔离）</span>
                 <span style={{ color: t.inkPrimary }}>
-                  R05 S1:{catalog?.cachedOkByScenario.PILOT_S1_DAILY || 0}/7 · S2:
-                  {catalog?.cachedOkByScenario.PILOT_S2_PIVOT || 0}/7 ｜ R06 合计:
+                  R07:{" "}
+                  {(catalog?.cachedOkByScenario.R07_Q1_QUIET_REST || 0) +
+                    (catalog?.cachedOkByScenario.R07_Q2_ACTIVE_ALBUM || 0) +
+                    (catalog?.cachedOkByScenario.R07_M_MULTI_GAME || 0) +
+                    (catalog?.cachedOkByScenario.R07_T_STANCE_PIVOT || 0) +
+                    (catalog?.cachedOkByScenario.R07_G_GROWTH_DAILY || 0)}
+                  /21 ｜ R05:{" "}
+                  {(catalog?.cachedOkByScenario.PILOT_S1_DAILY || 0) +
+                    (catalog?.cachedOkByScenario.PILOT_S2_PIVOT || 0)}
+                  /14 ｜ R06:{" "}
                   {(catalog?.cachedOkByScenario.R06_S1A_BEFORE || 0) +
                     (catalog?.cachedOkByScenario.R06_S1B_AFTER || 0) +
                     (catalog?.cachedOkByScenario.R06_S2_INTIMACY || 0) +
@@ -861,6 +933,14 @@ export function EvalProsePilotSection({
                       ×{k}
                     </button>
                   ))}
+                  <button
+                    type="button"
+                    onClick={() => applyCustomPresetTemplate("r07_all")}
+                    className="px-2 py-0.5 text-[10px] border rounded cursor-pointer"
+                    style={{ borderColor: t.accent, color: t.inkPrimary }}
+                  >
+                    载入 R07 全量 21
+                  </button>
                   <button
                     type="button"
                     onClick={() => applyCustomPresetTemplate("r06_core")}
@@ -1230,21 +1310,64 @@ export function EvalProsePilotSection({
         </div>
       )}
 
-      {/* Scenarios, Real Arm B/C Provenance, R06-S4 Stats, Diffs, Anti-Peeking & Backstage Provenance Audit */}
+      {/* Scenarios, Pre-Run Full Request / @D0 Inspection, Diffs & Provenance Audit */}
       {catalog && (
         <div className="flex flex-col gap-3">
+          {catalog.r07OfflineSelfAudit && (
+            <div
+              data-testid="r07-self-audit-banner"
+              className="p-3 border rounded-md flex flex-col gap-1.5 text-[11px]"
+              style={{
+                borderColor: catalog.r07OfflineSelfAudit.ok ? t.hairline : t.danger,
+                backgroundColor: t.panelBg,
+              }}
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <strong style={{ color: t.inkPrimary }}>
+                  R07 0 调用实跑前自检：
+                  <span
+                    className="ml-1 font-mono-code"
+                    style={{ color: catalog.r07OfflineSelfAudit.ok ? t.success : t.danger }}
+                  >
+                    {catalog.r07OfflineSelfAudit.ok ? "全部通过" : "发现异常"}
+                  </span>
+                </strong>
+                <span className="font-mono-code text-[10px]" style={{ color: t.inkMuted }}>
+                  共 {catalog.r07OfflineSelfAudit.totalCells} 单元 · R07 指纹：
+                  {catalog.r07OfflineSelfAudit.datasetFingerprint}
+                </span>
+              </div>
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-1 font-mono-code text-[10px]">
+                {catalog.r07OfflineSelfAudit.checks.map((chk) => (
+                  <div
+                    key={chk.id}
+                    className="px-2 py-1 rounded"
+                    style={{
+                      backgroundColor: t.surfaceSubtle,
+                      color: chk.passed ? t.inkSecondary : t.danger,
+                    }}
+                  >
+                    [{chk.passed ? "PASS" : "FAIL"}] {chk.label}
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="text-xs font-semibold" style={{ color: t.inkPrimary }}>
-              实验场景与基线复现审计（R05 指纹：{catalog.datasetFingerprint}
+              实跑前检查与基线审计（R07 指纹：{catalog.r07DatasetFingerprint || "-"} ｜ R05 指纹：
+              {catalog.datasetFingerprint}
               {catalog.r06DatasetFingerprint ? ` ｜ R06 指纹：${catalog.r06DatasetFingerprint}` : ""}）
             </div>
             <div className="flex items-center gap-1.5 text-[11px]">
-              {(["ALL", "R06", "R05"] as const).map((f) => {
+              {(["R07", "ALL", "R06", "R05"] as const).map((f) => {
                 const active = auditSuiteFilter === f;
                 return (
                   <button
                     key={f}
                     type="button"
+                    data-testid={`prose-audit-filter-${f}`}
                     onClick={() => setAuditSuiteFilter(f)}
                     className="px-2 py-1 border rounded cursor-pointer"
                     style={{
@@ -1253,7 +1376,13 @@ export function EvalProsePilotSection({
                       color: active ? t.inkPrimary : t.inkSecondary,
                     }}
                   >
-                    {f === "ALL" ? `全部 (${catalog.scenarios.length})` : f === "R06" ? "R06 场景 (5)" : "R05 冻结 (2)"}
+                    {f === "ALL"
+                      ? `全部 (${catalog.scenarios.length})`
+                      : f === "R07"
+                        ? "R07 投影风格 (5)"
+                        : f === "R06"
+                          ? "R06 场景 (5)"
+                          : "R05 冻结 (2)"}
                   </button>
                 );
               })}
@@ -1263,6 +1392,7 @@ export function EvalProsePilotSection({
           {filteredAuditScenarios.map((sc) => {
             const isOpen = expandedScenarioId === sc.scenarioId;
             const isR06 = sc.suite === "R06";
+            const isR07 = sc.suite === "R07";
             return (
               <div
                 key={sc.scenarioId}
@@ -1275,10 +1405,16 @@ export function EvalProsePilotSection({
                   className="w-full px-4 py-3 flex items-center justify-between gap-2 text-left cursor-pointer"
                 >
                   <div>
-                    <div className="text-xs font-semibold flex flex-wrap items-center gap-1.5" style={{ color: t.inkPrimary }}>
+                    <div
+                      className="text-xs font-semibold flex flex-wrap items-center gap-1.5"
+                      style={{ color: t.inkPrimary }}
+                    >
                       <span
                         className="text-[10px] px-1.5 py-0.5 border rounded font-mono-code"
-                        style={{ borderColor: t.hairline, color: t.inkMuted }}
+                        style={{
+                          borderColor: isR07 ? t.accent : t.hairline,
+                          color: isR07 ? t.accent : t.inkMuted,
+                        }}
                       >
                         {sc.suite}
                       </span>
@@ -1287,13 +1423,16 @@ export function EvalProsePilotSection({
                       </span>
                     </div>
                     <div className="text-[11px] mt-0.5 font-mono-code" style={{ color: t.inkMuted }}>
-                      {isR06 ? (
+                      {isR07 ? (
+                        <>支持臂：{sc.supportedArms.join("/")}（{sc.supportedArms.length} 单元）</>
+                      ) : isR06 ? (
                         <>无 Arm B（未伪造）｜ 支持臂：{sc.supportedArms.join("/")}</>
                       ) : (
                         <>V5.3.3 Arm B: {sc.frozenV533ArmBSha256.slice(0, 12)}…</>
                       )}{" "}
-                      ｜ WP-A Arm C: {sc.armCSha256 ? `${sc.armCSha256.slice(0, 12)}…` : "-"}
-                      {sc.armCMatchesActualWpA ? "（逐字节一致）" : ""} ｜ 在场：
+                      ｜ {isR07 ? "P0 生产 @D0" : "WP-A Arm C"}:{" "}
+                      {sc.armCSha256 ? `${sc.armCSha256.slice(0, 12)}…` : "-"}
+                      {sc.armCMatchesActualWpA ? "（实跑一致）" : ""} ｜ 在场：
                       {sc.presentCharacters.join("、")}
                     </div>
                   </div>
@@ -1361,7 +1500,7 @@ export function EvalProsePilotSection({
                         color: t.inkSecondary,
                       }}
                     >
-                      {!isR06 && (
+                      {!isR06 && !isR07 && (
                         <>
                           <div>
                             冻结产包来源：{sc.frozenV533SourceBundlePath || "NDE-V5.3.3.json"}（SHA-256:{" "}
@@ -1371,13 +1510,120 @@ export function EvalProsePilotSection({
                         </>
                       )}
                       <div>同输入夹具 SHA-256：{sc.baselineFixtureInputSha256 || "-"}</div>
-                      <div>Arm C（当前 WP-A 实跑）SHA-256：{sc.armCSha256 || "-"}</div>
+                      <div>
+                        {isR07 ? "P0（当前冻结生产引擎实跑）" : "Arm C（当前 WP-A 实跑）"} SHA-256：
+                        {sc.armCSha256 || "-"}
+                      </div>
+                      {sc.r07Metadata && (
+                        <div>
+                          盲评适用维度：{sc.r07Metadata.applicableRubricDimensions.join("、")} ｜ N/A：
+                          {sc.r07Metadata.notApplicableRubricDimensions.join("；")}
+                        </div>
+                      )}
                     </div>
                     <div style={{ color: t.inkMuted }}>{sc.frozenV533ArmBOriginNote}</div>
 
+                    {/* Full Pre-Run @D0 & Complete Request Preview per Arm */}
                     <div>
                       <div className="font-semibold mb-1.5" style={{ color: t.inkPrimary }}>
-                        变量差异（{isR06 ? "A → C 与 C → D / E_q / E_s / F" : "B → C 与 C → D / E_q / E_s / F"}）
+                        实跑前各臂 @D0 全文、来源标记、Prompt 哈希与完整请求预览（0 调用）
+                      </div>
+                      <div className="flex flex-col gap-2">
+                        {sc.armPreviews.map((ap) => {
+                          const showFull = expandedFullPromptCellId === ap.cellId;
+                          return (
+                            <div
+                              key={ap.cellId}
+                              className="p-2.5 border rounded flex flex-col gap-1.5"
+                              style={{ borderColor: t.hairline, backgroundColor: t.surfaceSubtle }}
+                            >
+                              <div className="flex flex-wrap items-center justify-between gap-2">
+                                <div className="flex flex-wrap items-center gap-1.5">
+                                  <span
+                                    className="font-mono-code font-semibold"
+                                    style={{ color: t.inkPrimary }}
+                                  >
+                                    {ap.arm}
+                                  </span>
+                                  <span style={{ color: t.inkSecondary }}>{ap.armLabel}</span>
+                                  {ap.provenance && (
+                                    <span
+                                      className="text-[10px] px-1.5 py-0.5 border rounded font-mono-code"
+                                      style={{
+                                        borderColor:
+                                          ap.provenance.originKind === "manual_controlled_construct"
+                                            ? t.accent
+                                            : t.hairline,
+                                        color:
+                                          ap.provenance.originKind === "manual_controlled_construct"
+                                            ? t.accent
+                                            : t.inkMuted,
+                                      }}
+                                    >
+                                      {ap.provenance.originKind}
+                                    </span>
+                                  )}
+                                </div>
+                                <div className="flex items-center gap-2 font-mono-code text-[10px]">
+                                  <span style={{ color: t.inkMuted }}>
+                                    @D0 {ap.guidanceChars}字 · hash:{ap.fullPromptHash}
+                                  </span>
+                                  {ap.userPrompt && (
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        setExpandedFullPromptCellId(showFull ? null : ap.cellId)
+                                      }
+                                      className="underline font-sans cursor-pointer"
+                                      style={{ color: t.accent }}
+                                    >
+                                      {showFull ? "收起完整请求" : "查看完整请求"}
+                                    </button>
+                                  )}
+                                </div>
+                              </div>
+                              {ap.provenance && (
+                                <div className="text-[10px]" style={{ color: t.inkMuted }}>
+                                  {ap.provenance.label}：{ap.provenance.note}
+                                </div>
+                              )}
+                              <pre
+                                className="p-2 border rounded font-mono-code text-[10px] whitespace-pre-wrap max-h-56 overflow-auto"
+                                style={{
+                                  borderColor: t.hairline,
+                                  backgroundColor: t.panelBg,
+                                  color: t.inkPrimary,
+                                }}
+                              >
+                                {ap.guidanceBlock || "（本臂无 <director_guidance> 注入）"}
+                              </pre>
+                              {showFull && ap.userPrompt && (
+                                <pre
+                                  className="p-2 border rounded font-mono-code text-[10px] whitespace-pre-wrap max-h-72 overflow-auto"
+                                  style={{
+                                    borderColor: t.accent,
+                                    backgroundColor: t.panelBg,
+                                    color: t.inkSecondary,
+                                  }}
+                                >
+                                  {`=== SYSTEM PROMPT ===\n${ap.systemPrompt || ""}\n\n=== USER PROMPT（实际派发原文） ===\n${ap.userPrompt}`}
+                                </pre>
+                              )}
+                            </div>
+                          );
+                        })}
+                      </div>
+                    </div>
+
+                    <div>
+                      <div className="font-semibold mb-1.5" style={{ color: t.inkPrimary }}>
+                        变量差异（
+                        {isR07
+                          ? "P0 → P0_no_stance / P1 / P2 / P3"
+                          : isR06
+                            ? "A → C 与 C → D / E_q / E_s / F"
+                            : "B → C 与 C → D / E_q / E_s / F"}
+                        ）
                       </div>
                       <div className="flex flex-col gap-1.5">
                         {sc.armDiffs.map((d) => (

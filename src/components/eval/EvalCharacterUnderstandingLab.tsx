@@ -495,6 +495,11 @@ export function EvalCharacterUnderstandingLab({
                 {currentPromptDiff.antiCheatCheck.notes.map((n, i) => (
                   <div key={i}>· {n}</div>
                 ))}
+                {currentPromptDiff.futureContaminationAudit.falsePositiveAuditNote && (
+                  <div style={{ color: t.inkMuted }}>
+                    · {currentPromptDiff.futureContaminationAudit.falsePositiveAuditNote}
+                  </div>
+                )}
               </div>
 
               <div
@@ -757,6 +762,11 @@ export function EvalCharacterUnderstandingLab({
                     {activeRecord.defaultComparison.concisenessWarning && (
                       <p className="text-[11px]" style={{ color: "#b45309" }}>
                         {activeRecord.defaultComparison.concisenessWarning}
+                      </p>
+                    )}
+                    {activeRecord.defaultComparison.downstreamUsable === false && (
+                      <p className="text-[11px] font-medium" style={{ color: "#dc2626" }}>
+                        ⚠ 最终整块安全审计未通过（downstreamUsable=false）：已自动撤回实验人物理解块，不作为有效下游 @D0 放行。
                       </p>
                     )}
                   </div>

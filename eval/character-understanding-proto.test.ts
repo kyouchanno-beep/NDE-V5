@@ -11,6 +11,7 @@ import {
   compileRouteBExperimentalD0,
   decodeRelationNotesToProtoEntries,
   encodeProtoEntryIntoRelationNote,
+  inferEntryKind,
   inspectCuProtoPromptDiff,
   listCuProtoCatalogSources,
   parseAndMergeRouteBEntries,
@@ -607,3 +608,366 @@ test("CU-PROTO-10: Express HTTP routes (/api/eval/cu-proto/*) serve sources, pro
     rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+test("CU-PROTO-11: Unified 3-part [角色理解退场] contract supports 人物离场/边界/议程/全部 AND protects durable boundary on 2-part missing-scope legacy input", () => {
+  const boundaryNote = encodeProtoEntryIntoRelationNote({
+    id: "CU_96_B",
+    subject: "许岚",
+    presence: "onstage",
+    remoteChannelLive: false,
+    entryKind: "relationship_boundary",
+    understanding: "只列核验依据，不越权替周叙拍板",
+    evidence: "F96 核账分工",
+    evidenceStatus: "grounded_floor",
+    evidenceFloors: [96],
+    trustTier: "format_and_floor_checked",
+    updatedFloor: 96,
+    status: "active",
+    sourceChannel: "cu_tag",
+    onstageMuted: false,
+  });
+  const agendaNote = encodeProtoEntryIntoRelationNote({
+    id: "CU_96_A",
+    subject: "许岚",
+    presence: "onstage",
+    remoteChannelLive: false,
+    entryKind: "agenda_or_goal",
+    understanding: "今晚核对完原件折角批注",
+    evidence: "F96 核账分工",
+    evidenceStatus: "grounded_floor",
+    evidenceFloors: [96],
+    trustTier: "format_and_floor_checked",
+    updatedFloor: 96,
+    status: "active",
+    sourceChannel: "cu_tag",
+    onstageMuted: false,
+  });
+
+  // 1) Legacy 2-part missing-scope retirement MUST NOT wipe durable relationship_boundary
+  const missingScope = parseAndMergeRouteBEntries({
+    rawText: "- [角色理解退场] 许岚｜原件已完成核对。",
+    parsedPayload: null,
+    existingNotes: [boundaryNote, agendaNote],
+    floorNow: 98,
+  });
+  const decodedMissing = decodeRelationNotesToProtoEntries(missingScope.updatedRelationNotes, 98);
+  const bAfterMissing = decodedMissing.find(
+    (e) => e.subject === "许岚" && e.entryKind === "relationship_boundary"
+  );
+  const aAfterMissing = decodedMissing.find(
+    (e) => e.subject === "许岚" && e.entryKind === "agenda_or_goal"
+  );
+  assert.equal(bAfterMissing?.status, "active", "2-part missing-scope MUST preserve durable boundary");
+  assert.equal(aAfterMissing?.status, "superseded", "2-part missing-scope should retire temporary agenda");
+
+  // 2) Explicit 3-part 人物离场 keeps durable boundary in backstage (offstage + muted) while retiring agenda
+  const charLeft = parseAndMergeRouteBEntries({
+    rawText: "- [角色理解退场] 许岚｜人物离场｜先行返回酒店整理材料",
+    parsedPayload: null,
+    existingNotes: [boundaryNote, agendaNote],
+    floorNow: 99,
+  });
+  const decodedLeft = decodeRelationNotesToProtoEntries(charLeft.updatedRelationNotes, 99);
+  const bAfterLeft = decodedLeft.find(
+    (e) => e.subject === "许岚" && e.entryKind === "relationship_boundary"
+  );
+  const aAfterLeft = decodedLeft.find(
+    (e) => e.subject === "许岚" && e.entryKind === "agenda_or_goal"
+  );
+  assert.equal(bAfterLeft?.status, "active");
+  assert.equal(bAfterLeft?.presence, "offstage");
+  assert.equal(bAfterLeft?.onstageMuted, true);
+  assert.equal(aAfterLeft?.status, "superseded");
+
+  // 3) Explicit 3-part 全部 retires BOTH boundary and agenda
+  const retireAll = parseAndMergeRouteBEntries({
+    rawText: "- [角色理解退场] 许岚｜全部｜彻底解除顾问合作关系",
+    parsedPayload: null,
+    existingNotes: [boundaryNote, agendaNote],
+    floorNow: 100,
+  });
+  const decodedAll = decodeRelationNotesToProtoEntries(retireAll.updatedRelationNotes, 100);
+  assert.equal(
+    decodedAll.filter((e) => e.subject === "许岚" && e.status === "active").length,
+    0,
+    "Explicit 全部 must retire all active entries for subject"
+  );
+});
+
+test("CU-PROTO-12: Unified per-subject presence syncs across entryKinds when subject transitions offstage and back onstage", () => {
+  const boundaryNote = encodeProtoEntryIntoRelationNote({
+    id: "CU_96_B",
+    subject: "许岚",
+    presence: "onstage",
+    remoteChannelLive: false,
+    entryKind: "relationship_boundary",
+    understanding: "不越权替周叙拍板",
+    evidence: "F96 核账分工",
+    evidenceStatus: "grounded_floor",
+    evidenceFloors: [96],
+    trustTier: "format_and_floor_checked",
+    updatedFloor: 96,
+    status: "active",
+    sourceChannel: "cu_tag",
+    onstageMuted: false,
+  });
+
+  // Updating agenda with 离场 must also sync existing onstage boundary to offstage+muted
+  const wentOffstage = parseAndMergeRouteBEntries({
+    rawText: "- [角色理解] 许岚｜离场｜议程｜留守酒店待命｜依据：F98 离场交接",
+    parsedPayload: null,
+    existingNotes: [boundaryNote],
+    floorNow: 98,
+  });
+  const decOff = decodeRelationNotesToProtoEntries(wentOffstage.updatedRelationNotes, 98);
+  const boundaryOff = decOff.find(
+    (e) => e.subject === "许岚" && e.entryKind === "relationship_boundary" && e.status === "active"
+  );
+  assert.equal(boundaryOff?.presence, "offstage");
+  assert.equal(boundaryOff?.onstageMuted, true);
+
+  // When subject returns onstage in a later turn, durable boundary syncs back to onstage+unmuted
+  const returnedOnstage = parseAndMergeRouteBEntries({
+    rawText: "- [角色理解] 许岚｜在场｜立场｜带着汇总表回到会议室｜依据：F101 重返会场",
+    parsedPayload: null,
+    existingNotes: wentOffstage.updatedRelationNotes,
+    floorNow: 101,
+  });
+  const decOn = decodeRelationNotesToProtoEntries(returnedOnstage.updatedRelationNotes, 101);
+  const boundaryOn = decOn.find(
+    (e) => e.subject === "许岚" && e.entryKind === "relationship_boundary" && e.status === "active"
+  );
+  assert.equal(boundaryOn?.presence, "onstage");
+  assert.equal(boundaryOn?.onstageMuted, false);
+});
+
+test("CU-PROTO-13: Active-first retention preserves durable relationship_boundary after 12+ consecutive agenda updates", () => {
+  let notes = [
+    encodeProtoEntryIntoRelationNote({
+      id: "CU_10_BOUNDARY",
+      subject: "核心合伙人",
+      presence: "onstage",
+      remoteChannelLive: false,
+      entryKind: "relationship_boundary",
+      understanding: "涉及大额签字权时坚持双签核验，绝不私自代签",
+      evidence: "F10 合伙协议签署",
+      evidenceStatus: "grounded_floor",
+      evidenceFloors: [10],
+      trustTier: "format_and_floor_checked",
+      updatedFloor: 10,
+      status: "active",
+      sourceChannel: "cu_tag",
+      onstageMuted: false,
+    }),
+  ];
+
+  for (let turn = 1; turn <= 14; turn += 1) {
+    const floor = 10 + turn;
+    const res = parseAndMergeRouteBEntries({
+      rawText: `- [角色理解] 临时跟进员｜在场｜议程｜第 ${turn} 轮跟进阶段性物料核对清单｜依据：F${floor} 会议纪要`,
+      parsedPayload: null,
+      existingNotes: notes,
+      floorNow: floor,
+    });
+    notes = res.updatedRelationNotes;
+  }
+
+  const decoded = decodeRelationNotesToProtoEntries(notes, 30);
+  const activeBoundary = decoded.find(
+    (e) =>
+      e.subject === "核心合伙人" &&
+      e.entryKind === "relationship_boundary" &&
+      e.status === "active"
+  );
+  assert.ok(
+    activeBoundary,
+    "Early active durable relationship_boundary must NOT be evicted by 14 superseded agenda records"
+  );
+  assert.ok(
+    decoded.filter((e) => e.status === "superseded").length <= 8,
+    "Superseded history should stay bounded (<= 8)"
+  );
+});
+
+test("CU-PROTO-14: No free-text keyword guessing — missing explicit kind parses as unknown (never relationship_boundary) and yields in quiet scenes", () => {
+  assert.equal(inferEntryKind(""), "unknown");
+  assert.equal(inferEntryKind("自由文本未标类别"), "unknown");
+
+  const parsed = parseAndMergeRouteBEntries({
+    rawText: "- [角色理解] 沈晴｜在场｜她计划今晚争取拍板权｜依据：F96 公开会谈",
+    parsedPayload: null,
+    existingNotes: [],
+    floorNow: 96,
+  });
+  assert.equal(parsed.entries.length, 1);
+  assert.equal(
+    parsed.entries[0].entryKind,
+    "unknown",
+    "Must NOT misclassify free-text containing '拍板' as relationship_boundary"
+  );
+
+  // Verify unknown entry yields in quiet climax_blank scene (unlike durable relationship_boundary)
+  const tmp = makeTempDir();
+  try {
+    const replay = runCuProtoOfflineReplay({
+      sourceKind: "builtin_daily",
+      sourceId: "BRAIN-02",
+      rootDir: tmp,
+    });
+    assert.equal(replay.ok, true);
+    if (!replay.ok) return;
+
+    const quietComp = compileRouteBExperimentalD0({
+      stateAfter: replay.record.stateAfter!,
+      entries: parsed.entries,
+      effectiveOptions: replay.record.effectiveOptions,
+      baseFloor: 96,
+      branchLabel: "静场验证 unknown 类别保守退让",
+      playerInput: "我安静闭目歇息一会儿。",
+      stageModeOverride: "climax_blank",
+    });
+    assert.equal(quietComp.decisions[0]?.entryKind, "unknown");
+    assert.equal(quietComp.decisions[0]?.projected, false);
+    assert.equal(quietComp.decisions[0]?.reasonCode, "muted_quiet_scene_agenda_yield");
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("CU-PROTO-15: Future-floor contamination hard-blocks prompt diff and runCuProtoSingleLiveSimulation BEFORE any HTTP dispatch (0 fetch calls)", async () => {
+  const tmp = makeTempDir();
+  try {
+    saveEvalConfig(
+      {
+        brain: {
+          provider: "openai",
+          baseUrl: "http://127.0.0.1:19999/v1",
+          apiKey: "test-secret-blocked",
+          model: "mock-brain-model",
+          temperature: 0.7,
+          maxTokens: 0,
+          timeoutMs: 15000,
+          useArmor: false,
+          allowAuthlessLocal: true,
+        },
+      },
+      tmp
+    );
+
+    // 1) Clean case exposes explicit falsePositiveAuditNote
+    const cleanDiff = inspectCuProtoPromptDiff({
+      sourceKind: "builtin_daily",
+      sourceId: "BRAIN-02",
+      rootDir: tmp,
+    });
+    assert.equal(cleanDiff.ok, true);
+    if (cleanDiff.ok) {
+      assert.ok(
+        cleanDiff.promptComparison.futureContaminationAudit.falsePositiveAuditNote.includes("F105"),
+        "Must preserve explicit falsePositiveAuditNote for conservative F-number scanning"
+      );
+    }
+
+    // 2) Contaminated wakeReason citing F999 (> baseFloor 96) MUST fail inspectCuProtoPromptDiff
+    const badDiff = inspectCuProtoPromptDiff({
+      sourceKind: "builtin_daily",
+      sourceId: "BRAIN-02",
+      wakeReasonOverride: "引用尚未发生的 F999 未来剧情结果",
+      rootDir: tmp,
+    });
+    assert.equal(badDiff.ok, false, "Future-floor contamination must fail prompt diff gate");
+
+    // 3) Single live simulation MUST hard-block with 0 HTTP calls
+    let fetchCount = 0;
+    const mockFetch: typeof fetch = async () => {
+      fetchCount += 1;
+      throw new Error("Should never dispatch HTTP when future-floor gate fails");
+    };
+    const simRes = await runCuProtoSingleLiveSimulation({
+      sourceKind: "builtin_daily",
+      sourceId: "BRAIN-02",
+      wakeReasonOverride: "引用尚未发生的 F999 未来剧情结果",
+      rootDir: tmp,
+      fetchImpl: mockFetch,
+    });
+    assert.equal(simRes.ok, false);
+    assert.equal(fetchCount, 0, "Contaminated prompt must NEVER dispatch an HTTP request");
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("CU-PROTO-16: Full visible @D0 safety audit catches spoiler/forbidden terms in subject name and fails closed (downstreamUsable=false, unsafe block stripped)", () => {
+  const tmp = makeTempDir();
+  try {
+    const replay = runCuProtoOfflineReplay({
+      sourceKind: "builtin_daily",
+      sourceId: "BRAIN-02",
+      rootDir: tmp,
+    });
+    assert.equal(replay.ok, true);
+    if (!replay.ok) return;
+
+    // 1) Forbidden term injected into `subject` name must be blocked at entry audit
+    const badSubjectEntry: ProtoCharacterUnderstandingEntry = {
+      id: "CU_BAD_SUBJ",
+      subject: "八百万暗线联系人",
+      presence: "onstage",
+      remoteChannelLive: false,
+      entryKind: "situational_stance",
+      understanding: "基于 F96 公开记录保持克制观察",
+      evidence: "F96 公开会谈",
+      evidenceStatus: "grounded_floor",
+      evidenceFloors: [96],
+      trustTier: "format_and_floor_checked",
+      updatedFloor: 96,
+      status: "active",
+      sourceChannel: "cu_tag",
+      onstageMuted: false,
+    };
+    const entryAudit = auditProtoUnderstandingEntry(badSubjectEntry, ["八百万"], 96);
+    assert.equal(entryAudit.passedFirewall, false);
+    assert.ok(entryAudit.issues.some((i) => i.code === "forbidden_term_leak"));
+
+    // 2) Even if a forbidden term appears in compiled visible @D0 (e.g. via state nonSpoilerGuard),
+    // final safety check MUST fail closed (`downstreamUsable=false`, `experimentalBlockBlockedByFinalSafety=true`,
+    // and strip the experimental block so unsafe output is never silently usable).
+    const safeEntry: ProtoCharacterUnderstandingEntry = {
+      id: "CU_SAFE_1",
+      subject: "许岚",
+      presence: "onstage",
+      remoteChannelLive: false,
+      entryKind: "relationship_boundary",
+      understanding: "只提供公开核验区间，不越权替周叙拍板",
+      evidence: "F96 公开会谈",
+      evidenceStatus: "grounded_floor",
+      evidenceFloors: [96],
+      trustTier: "format_and_floor_checked",
+      updatedFloor: 96,
+      status: "active",
+      sourceChannel: "cu_tag",
+      onstageMuted: false,
+    };
+    const poisonedState = structuredClone(replay.record.stateAfter!);
+    poisonedState.macro.onstageDirection =
+      "套房桌面摊开着标有八百万底价测算的公开传真件，气氛克制。";
+
+    const comp = compileRouteBExperimentalD0({
+      stateAfter: poisonedState,
+      entries: [safeEntry],
+      effectiveOptions: replay.record.effectiveOptions,
+      forbiddenOnstageTerms: ["八百万"],
+      baseFloor: 96,
+      branchLabel: "终检 fail-closed 测试",
+      playerInput: "我翻看手里的核对单。",
+    });
+    assert.equal(comp.experimentalD0SpoilerCheck.passed, false);
+    assert.equal(comp.downstreamUsable, false);
+    assert.equal(comp.experimentalBlockBlockedByFinalSafety, true);
+    assert.equal(comp.experimentalProjectedBlock, "");
+    assert.ok(!comp.experimentalD0Text.includes("👥【实验·"));
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+

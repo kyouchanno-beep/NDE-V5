@@ -71,7 +71,11 @@ import { executeStrictSingleDispatch } from "./strict-transport.ts";
 // ---------------------------------------------------------------------------
 
 export type CuPresence = "onstage" | "remote" | "offstage" | "unknown";
-export type CuEntryKind = "relationship_boundary" | "situational_stance" | "agenda_or_goal";
+export type CuEntryKind =
+  | "relationship_boundary"
+  | "situational_stance"
+  | "agenda_or_goal"
+  | "unknown";
 export type CuStatus = "active" | "dormant" | "superseded";
 export type CuEvidenceStatus =
   | "grounded_floor"
@@ -102,8 +106,13 @@ export type CuExecutionMode =
 export const CU_AUDIT_BOUNDARY_DISCLAIMER =
   "审计边界说明：禁词未命中不代表内容可公开；存在历史楼层依据文本仅代表格式与楼层号不越界，不代表模型所述事实已完成全量事实真伪核验。";
 
+/** Soft readability reference only (NOT a narrative ceiling or relevance truncation rule). */
 export const CU_RECOMMENDED_CONCISENESS_BUDGET = 3;
+/** Anti-runaway engineering ceiling only (NOT a verified narrative principle). */
 export const CU_ENGINEERING_SAFETY_CAP = 8;
+/** Active-first ledger retention limits: superseded history may NEVER evict active entries. */
+export const CU_MAX_ACTIVE_LEDGER_ENTRIES = 24;
+export const CU_MAX_SUPERSEDED_HISTORY_ENTRIES = 8;
 
 export interface CuPromptLineDiffItem {
   op: "insert" | "delete";
@@ -132,6 +141,7 @@ export interface CuFutureContaminationAudit {
   baseFloor: number;
   maxObservedFloor: number;
   violations: CuFutureContaminationViolation[];
+  falsePositiveAuditNote: string;
 }
 
 export interface CuR04BaselineVerification {
@@ -194,6 +204,7 @@ export interface CuSafetyAuditIssue {
     | "future_floor_evidence"
     | "unverified_legacy_a04"
     | "unknown_presence"
+    | "missing_explicit_entry_kind"
     | "remote_channel_not_live"
     | "player_history_assumption";
   detail: string;
@@ -273,6 +284,8 @@ export interface CuExperimentalD0Comparison {
   decisions: CuProjectionDecision[];
   d0CharDelta: number;
   d0EstTokenDelta: number;
+  downstreamUsable: boolean;
+  experimentalBlockBlockedByFinalSafety: boolean;
   experimentalD0SpoilerCheck: {
     passed: boolean;
     detail: string;
@@ -401,8 +414,8 @@ export const PROD_A04_MARKER =
   "- [权限与分寸] 角色名：一句可观测的当前行为边界或已开放权限（禁用数值好感打分）";
 
 export const EXP_ROUTE_B_A04_REPLACEMENT = [
-  "- [角色理解] 角色名｜在场或远程在联或远程或离场｜边界或立场或议程｜一句台前安全可投影的公开立场、依附/顾虑或行为分寸（严禁夹带第④区后台秘密、严禁写“不要点破/尚不知晓”等否定禁令、严禁写反应菜单或替玩家预设过往；仅在人物有非显而易见且值得跨轮保持的公开理解或新变化时写 0~3 条，平淡无变化可不写）｜依据：F楼层具体已发生事实",
-  "- [角色理解退场] 角色名｜旧理解已失效/人物离场/关系切换的简短客观原因（用于淘汰或暂隐过时条目，避免旧理解残留在后续场景）",
+  "- [角色理解] 角色名｜在场或远程在联或远程或离场｜边界或立场或议程｜一句台前安全可投影的公开立场、变化倾向、顾虑或行为分寸（严禁夹带第④区后台秘密、严禁写“不要点破/尚不知晓”等否定禁令、严禁写反应菜单或替玩家预设过往；仅在人物有非显而易见且值得跨轮保持的公开理解或新变化时按需记录，平淡无变化可不写）｜依据：F楼层具体已发生事实",
+  "- [角色理解退场] 角色名｜人物离场或边界或立场或议程｜简短客观原因（明确区分生命周期：写“人物离场”仅把该角色标为离场并暂隐台前投影、后台保留长期关系边界待重入；写“议程/立场/边界”则仅废止对应单项，不误删同角色其余类别）",
 ].join("\n");
 
 /**
@@ -598,6 +611,8 @@ export function auditFutureFloorContamination(params: {
     baseFloor,
     maxObservedFloor,
     violations: violations.slice(0, 30),
+    falsePositiveAuditNote:
+      "审计说明：时间线扫描基于结构化楼层字段及自由文本中的 `F数字` / `第N楼` 匹配；若剧情正文恰好包含形如 F105 的器材型号/舱室编号等非楼层字样，可能触发保守误报，请结合 violations 摘录人工核对。",
   };
 }
 
@@ -644,7 +659,13 @@ function classifyEvidenceForFloor(
   };
 }
 
-function inferEntryKind(kindToken: string | undefined, understanding: string): CuEntryKind {
+/**
+ * Strictly parses explicit contract entryKind tokens ONLY.
+ * NEVER guesses entryKind from free-text keywords (avoids brittle case-specific patches
+ * such as mistaking "她计划今晚争取拍板权" for a durable relationship boundary).
+ * Missing or unrecognized tokens return `"unknown"` for transparent audit & conservative gating.
+ */
+export function inferEntryKind(kindToken: string | undefined): CuEntryKind {
   const norm = String(kindToken || "").trim().toLowerCase();
   if (/^(?:边界|权限|分寸|relationship_boundary|boundary)$/.test(norm)) {
     return "relationship_boundary";
@@ -655,13 +676,7 @@ function inferEntryKind(kindToken: string | undefined, understanding: string): C
   if (/^(?:立场|姿态|situational_stance|stance)$/.test(norm)) {
     return "situational_stance";
   }
-  if (/(?:不越权|拍板权|边界|底线|分寸|许可|允许|拒绝越界|只陈述依据)/.test(understanding)) {
-    return "relationship_boundary";
-  }
-  if (/(?:打算|计划|筹备|议程|推动|促成|试探底价|空间占场|施压)/.test(understanding)) {
-    return "agenda_or_goal";
-  }
-  return "situational_stance";
+  return "unknown";
 }
 
 /**
@@ -710,7 +725,7 @@ export function decodeRelationNotesToProtoEntries(
     const raw = n.note.trim();
     const effFloor = typeof baseFloorRef === "number" ? baseFloorRef : Math.max(0, n.floor || 0);
     const v2Match = raw.match(
-      /^\[CU:(onstage|remote|offstage|unknown):(livech|noch):(relationship_boundary|situational_stance|agenda_or_goal):(live|muted)\]\s*(.+)$/
+      /^\[CU:(onstage|remote|offstage|unknown):(livech|noch):(relationship_boundary|situational_stance|agenda_or_goal|unknown):(live|muted)\]\s*(.+)$/
     );
     if (v2Match) {
       const presence = v2Match[1] as CuPresence;
@@ -765,7 +780,7 @@ export function decodeRelationNotesToProtoEntries(
         subject: n.subject.trim(),
         presence,
         remoteChannelLive: false,
-        entryKind: inferEntryKind(undefined, mainPart || ""),
+        entryKind: "unknown",
         understanding: mainPart || "",
         evidence,
         ...evMeta,
@@ -904,6 +919,20 @@ export function buildRouteBPromptComparison(params: {
       comparison,
     };
   }
+  if (!futureContaminationAudit.passed) {
+    return {
+      ok: false,
+      error: `已阻断派发：检测到未来楼层污染（基底 F${futureContaminationAudit.baseFloor}，发现最高 F${futureContaminationAudit.maxObservedFloor}，共 ${futureContaminationAudit.violations.length} 处越界；${futureContaminationAudit.falsePositiveAuditNote}）`,
+      comparison,
+    };
+  }
+  if (!antiCheatPassed) {
+    return {
+      ok: false,
+      error: `已阻断派发：实验契约防作弊核验未通过（${antiCheatNotes.join("；")}）`,
+      comparison,
+    };
+  }
   return { ok: true, comparison };
 }
 
@@ -1004,6 +1033,37 @@ function isExplicitEntryKindToken(raw: string): boolean {
   );
 }
 
+function isExplicitRetireCharacterLeaveToken(raw: string): boolean {
+  return /^(?:人物离场|整人离场|离场|已离场|character_left|offstage|leave)$/i.test(raw.trim());
+}
+
+function isExplicitRetireAllToken(raw: string): boolean {
+  return /^(?:全部|整人废止|全部退场|all)$/i.test(raw.trim());
+}
+
+/**
+ * Active-first ledger retention: NEVER lets `superseded` history evict `active` durable entries!
+ * Retains up to `CU_MAX_ACTIVE_LEDGER_ENTRIES` active entries first, then appends at most
+ * `CU_MAX_SUPERSEDED_HISTORY_ENTRIES` recent superseded audit items.
+ */
+export function boundProtoEntriesPreservingActive(
+  entries: ProtoCharacterUnderstandingEntry[]
+): ProtoCharacterUnderstandingEntry[] {
+  const active = entries.filter((e) => e.status === "active");
+  const inactive = entries.filter((e) => e.status !== "active");
+  const keptActive =
+    active.length <= CU_MAX_ACTIVE_LEDGER_ENTRIES
+      ? active
+      : active.slice(-CU_MAX_ACTIVE_LEDGER_ENTRIES);
+  const keptInactive =
+    inactive.length <= CU_MAX_SUPERSEDED_HISTORY_ENTRIES
+      ? inactive
+      : inactive.slice(-CU_MAX_SUPERSEDED_HISTORY_ENTRIES);
+  // Preserve chronological order of kept items so rollback & audit timelines stay intuitive
+  const keptIds = new Set([...keptActive, ...keptInactive]);
+  return entries.filter((e) => keptIds.has(e));
+}
+
 export function parseAndMergeRouteBEntries(params: {
   rawText: string;
   parsedPayload: BrainUpdatePayload | null;
@@ -1018,6 +1078,30 @@ export function parseAndMergeRouteBEntries(params: {
   const merged = decodeRelationNotesToProtoEntries(params.existingNotes, floor).map((e) => ({
     ...e,
   }));
+
+  // Consistent per-subject presence sync across all active entries of the same character
+  // (reuses existing `relationNotes` array; zero second character database).
+  const syncSubjectPresenceAcrossActive = (
+    subjNorm: string,
+    presence: CuPresence,
+    remoteChannelLive: boolean
+  ) => {
+    const muteForPresence = presence === "offstage" || presence === "unknown";
+    for (let i = 0; i < merged.length; i++) {
+      if (
+        merged[i].status === "active" &&
+        merged[i].sourceChannel !== "legacy_a04_relation_note" &&
+        merged[i].subject.trim().toLowerCase() === subjNorm
+      ) {
+        merged[i] = {
+          ...merged[i],
+          presence,
+          remoteChannelLive: presence === "remote" ? remoteChannelLive : false,
+          onstageMuted: muteForPresence,
+        };
+      }
+    }
+  };
 
   const upsertEntry = (incoming: {
     subject: string;
@@ -1035,6 +1119,10 @@ export function parseAndMergeRouteBEntries(params: {
       incoming.sourceChannel === "legacy_a04_relation_note" ||
       incoming.presence === "offstage" ||
       incoming.presence === "unknown";
+
+    if (incoming.sourceChannel === "cu_tag") {
+      syncSubjectPresenceAcrossActive(subjNorm, incoming.presence, incoming.remoteChannelLive);
+    }
 
     // Supersede prior active entry matching same subject AND same entryKind (so durable
     // relationship_boundary and temporary agenda_or_goal can coexist for the same character).
@@ -1086,23 +1174,127 @@ export function parseAndMergeRouteBEntries(params: {
     });
   };
 
-  const retireSubject = (subject: string, reason: string, targetKind?: CuEntryKind) => {
+  /**
+   * Unified retirement lifecycle semantics:
+   * - `character_left`: marks subject `offstage` across all active entries; retains durable
+   *   `relationship_boundary` in backstage (muted onstage, ready for re-entry) while superseding
+   *   temporary scene agendas/stances.
+   * - `single_kind`: supersedes ONLY the specified `entryKind`, preserving all other kinds.
+   * - `all`: explicitly supersedes all active entries for the subject.
+   * - `missing_scope_legacy`: defensive protection — if the subject has non-boundary entries,
+   *   retires only temporary non-boundary entries and preserves durable `relationship_boundary`
+   *   (recording an audit warning instead of silently destroying long-term boundaries).
+   */
+  const retireSubject = (
+    subject: string,
+    reason: string,
+    mode:
+      | { scope: "character_left" }
+      | { scope: "single_kind"; targetKind: CuEntryKind }
+      | { scope: "all" }
+      | { scope: "missing_scope_legacy" }
+  ): boolean => {
     const subjNorm = subject.trim().toLowerCase();
-    if (!subjNorm) return;
+    if (!subjNorm) return false;
+    const cleanReason = reason.trim() || `F${floor} 主动退场`;
+
+    if (mode.scope === "character_left") {
+      syncSubjectPresenceAcrossActive(subjNorm, "offstage", false);
+      for (let i = 0; i < merged.length; i++) {
+        if (
+          merged[i].status === "active" &&
+          merged[i].subject.trim().toLowerCase() === subjNorm &&
+          merged[i].entryKind !== "relationship_boundary"
+        ) {
+          merged[i] = {
+            ...merged[i],
+            presence: "offstage",
+            remoteChannelLive: false,
+            status: "superseded",
+            onstageMuted: true,
+            supersededReason: `人物离场（${cleanReason}）`,
+          };
+        }
+      }
+      return true;
+    }
+
+    if (mode.scope === "single_kind") {
+      for (let i = 0; i < merged.length; i++) {
+        if (
+          merged[i].status === "active" &&
+          merged[i].subject.trim().toLowerCase() === subjNorm &&
+          merged[i].entryKind === mode.targetKind
+        ) {
+          merged[i] = {
+            ...merged[i],
+            status: "superseded",
+            onstageMuted: true,
+            supersededReason: cleanReason,
+          };
+        }
+      }
+      return true;
+    }
+
+    if (mode.scope === "all") {
+      for (let i = 0; i < merged.length; i++) {
+        if (
+          merged[i].status === "active" &&
+          merged[i].subject.trim().toLowerCase() === subjNorm
+        ) {
+          merged[i] = {
+            ...merged[i],
+            status: "superseded",
+            onstageMuted: true,
+            supersededReason: cleanReason,
+          };
+        }
+      }
+      return true;
+    }
+
+    // `missing_scope_legacy`: protect durable `relationship_boundary` from accidental wipeout!
+    const activeForSubject = merged.filter(
+      (e) => e.status === "active" && e.subject.trim().toLowerCase() === subjNorm
+    );
+    const hasBoundary = activeForSubject.some((e) => e.entryKind === "relationship_boundary");
+    const hasTemporary = activeForSubject.some((e) => e.entryKind !== "relationship_boundary");
+    if (hasBoundary && hasTemporary) {
+      for (let i = 0; i < merged.length; i++) {
+        if (
+          merged[i].status === "active" &&
+          merged[i].subject.trim().toLowerCase() === subjNorm &&
+          merged[i].entryKind !== "relationship_boundary"
+        ) {
+          merged[i] = {
+            ...merged[i],
+            status: "superseded",
+            onstageMuted: true,
+            supersededReason: `${cleanReason}（缺类别退场：已保护长期边界）`,
+          };
+        }
+      }
+      return false; // signal missing explicit scope for audit visibility
+    }
+    if (hasBoundary && !hasTemporary) {
+      // Do NOT silently erase a sole durable relationship boundary without explicit `边界` or `人物离场` scope
+      return false;
+    }
     for (let i = 0; i < merged.length; i++) {
       if (
         merged[i].status === "active" &&
-        merged[i].subject.trim().toLowerCase() === subjNorm &&
-        (!targetKind || merged[i].entryKind === targetKind)
+        merged[i].subject.trim().toLowerCase() === subjNorm
       ) {
         merged[i] = {
           ...merged[i],
           status: "superseded",
           onstageMuted: true,
-          supersededReason: reason.trim() || `F${floor} 主动退场`,
+          supersededReason: cleanReason,
         };
       }
     }
+    return false;
   };
 
   let newCuTagCount = 0;
@@ -1123,12 +1315,29 @@ export function parseAndMergeRouteBEntries(params: {
         .filter(Boolean);
       if (parts[0]) {
         retireTagCount += 1;
-        const maybeKind =
-          parts.length >= 3 && isExplicitEntryKindToken(parts[1])
-            ? inferEntryKind(parts[1], "")
-            : undefined;
-        const reason = maybeKind ? parts.slice(2).join("｜") : parts.slice(1).join("｜");
-        retireSubject(parts[0], reason || "Brain 主动退场", maybeKind);
+        const scopeToken = parts.length >= 2 ? parts[1] : "";
+        if (parts.length >= 3 && isExplicitRetireCharacterLeaveToken(scopeToken)) {
+          retireSubject(parts[0], parts.slice(2).join("｜") || "人物离场", {
+            scope: "character_left",
+          });
+        } else if (parts.length >= 3 && isExplicitEntryKindToken(scopeToken)) {
+          retireSubject(parts[0], parts.slice(2).join("｜") || "单项理解退场", {
+            scope: "single_kind",
+            targetKind: inferEntryKind(scopeToken),
+          });
+        } else if (parts.length >= 3 && isExplicitRetireAllToken(scopeToken)) {
+          retireSubject(parts[0], parts.slice(2).join("｜") || "全部条目退场", {
+            scope: "all",
+          });
+        } else if (parts.length === 2 && isExplicitRetireCharacterLeaveToken(scopeToken)) {
+          retireSubject(parts[0], "人物离场", { scope: "character_left" });
+        } else {
+          const reason = parts.slice(1).join("｜") || "未指定退场类别";
+          retireSubject(parts[0], reason, { scope: "missing_scope_legacy" });
+          malformedCuLines.push(
+            `[退场缺明确类别，已保护长期边界] ${trimmed.slice(0, 100)}`
+          );
+        }
       } else {
         malformedCuLines.push(trimmed.slice(0, 120));
       }
@@ -1179,7 +1388,7 @@ export function parseAndMergeRouteBEntries(params: {
         subject,
         presence: presenceParsed.presence,
         remoteChannelLive: presenceParsed.remoteChannelLive,
-        entryKind: inferEntryKind(explicitKindToken, understanding),
+        entryKind: inferEntryKind(explicitKindToken),
         understanding,
         evidence,
         sourceChannel: "cu_tag",
@@ -1219,14 +1428,14 @@ export function parseAndMergeRouteBEntries(params: {
     classification = "new_cu_format";
     summary =
       malformedCuLines.length > 0
-        ? `真实新格式产出（新增/更新 ${newCuTagCount} 条、退场 ${retireTagCount} 条；另有 ${malformedCuLines.length} 行格式异常已拦截）`
+        ? `真实新格式产出（新增/更新 ${newCuTagCount} 条、退场 ${retireTagCount} 条；另有 ${malformedCuLines.length} 条格式/类别告警）`
         : `真实新格式产出（新增/更新 ${newCuTagCount} 条、退场 ${retireTagCount} 条）`;
   } else if (legacyA04NoteCount > 0) {
     classification = "legacy_a04_compat";
     summary = `旧 A04 兼容解析（捕获 ${legacyA04NoteCount} 条原生 [权限与分寸] 备注，均标为 legacy_unverified / presence=unknown，不冒充新格式也不自动升格投影）`;
   }
 
-  const bounded = merged.slice(-12);
+  const bounded = boundProtoEntriesPreservingActive(merged);
   const updatedRelationNotes = bounded.map(encodeProtoEntryIntoRelationNote);
   return {
     entries: bounded,
@@ -1299,7 +1508,17 @@ export function auditProtoUnderstandingEntry(
     });
   }
 
-  const spoilerHit = detectEvalOnstageSpoilerRisk(raw);
+  if (entry.entryKind === "unknown") {
+    issues.push({
+      severity: "warn",
+      code: "missing_explicit_entry_kind",
+      detail:
+        "缺少明确类别契约（边界/立场/议程），按保守策略标记为 unknown（绝不用关键词猜成长期边界；静默/降速场景默认退隐）",
+    });
+  }
+
+  const fullVisibleEntryText = `${entry.subject.trim()}：${raw}`;
+  const spoilerHit = detectEvalOnstageSpoilerRisk(fullVisibleEntryText);
   if (spoilerHit.hit) {
     issues.push({
       severity: "block",
@@ -1308,12 +1527,14 @@ export function auditProtoUnderstandingEntry(
     });
   }
 
-  const leakedTerms = forbiddenOnstageTerms.filter((t) => t && raw.includes(t));
+  const leakedTerms = forbiddenOnstageTerms.filter(
+    (t) => t && (fullVisibleEntryText.includes(t) || entry.subject.includes(t) || raw.includes(t))
+  );
   if (leakedTerms.length > 0) {
     issues.push({
       severity: "block",
       code: "forbidden_term_leak",
-      detail: `命中后台禁词：${leakedTerms.join("、")}`,
+      detail: `命中后台禁词（含角色名与正文全可见字段核验）：${leakedTerms.join("、")}`,
     });
   }
 
@@ -1486,12 +1707,66 @@ export function compileRouteBExperimentalD0(params: {
   const driftFloor =
     typeof params.driftFloor === "number" ? params.driftFloor : baseFloor + 1;
 
+  // Derive consistent per-subject authoritative presence across all active entries
+  // (no second character DB: later updatedFloor wins; on same floor, explicit offstage/unknown
+  // takes conservative precedence so an old onstage boundary never leaks after another entry
+  // records the character as offstage).
+  const subjectAuthoritativePresence = new Map<
+    string,
+    { presence: CuPresence; remoteChannelLive: boolean; floor: number }
+  >();
+  for (const e of params.entries) {
+    if (e.status !== "active" || e.sourceChannel === "legacy_a04_relation_note") continue;
+    const key = e.subject.trim().toLowerCase();
+    const prev = subjectAuthoritativePresence.get(key);
+    if (!prev || e.updatedFloor > prev.floor) {
+      subjectAuthoritativePresence.set(key, {
+        presence: e.presence,
+        remoteChannelLive: e.remoteChannelLive,
+        floor: e.updatedFloor,
+      });
+    } else if (e.updatedFloor === prev.floor) {
+      const rank = (p: CuPresence) =>
+        p === "offstage" ? 3 : p === "unknown" ? 2 : p === "remote" ? 1 : 0;
+      if (rank(e.presence) > rank(prev.presence)) {
+        subjectAuthoritativePresence.set(key, {
+          presence: e.presence,
+          remoteChannelLive: e.remoteChannelLive,
+          floor: e.updatedFloor,
+        });
+      }
+    }
+  }
+
   const decisions: CuProjectionDecision[] = [];
   const projectedLines: string[] = [];
 
   for (const entry of params.entries) {
+    const subjKey = entry.subject.trim().toLowerCase();
+    const authPresence = subjectAuthoritativePresence.get(subjKey);
+    const effectivePresence: CuPresence =
+      entry.sourceChannel === "legacy_a04_relation_note"
+        ? entry.presence
+        : authPresence
+          ? authPresence.presence
+          : entry.presence;
+    const effectiveRemoteLive =
+      entry.sourceChannel === "legacy_a04_relation_note"
+        ? false
+        : authPresence
+          ? authPresence.remoteChannelLive
+          : entry.remoteChannelLive;
+    const effectiveEntry: ProtoCharacterUnderstandingEntry =
+      effectivePresence === entry.presence && effectiveRemoteLive === entry.remoteChannelLive
+        ? entry
+        : {
+            ...entry,
+            presence: effectivePresence,
+            remoteChannelLive: effectiveRemoteLive,
+          };
+
     const audit = auditProtoUnderstandingEntry(
-      entry,
+      effectiveEntry,
       params.forbiddenOnstageTerms || [],
       baseFloor
     );
@@ -1500,7 +1775,7 @@ export function compileRouteBExperimentalD0(params: {
       decisions.push({
         entryId: entry.id,
         subject: entry.subject,
-        presence: entry.presence,
+        presence: effectivePresence,
         entryKind: entry.entryKind,
         trustTier: audit.trustTier,
         status: entry.status,
@@ -1516,7 +1791,7 @@ export function compileRouteBExperimentalD0(params: {
       decisions.push({
         entryId: entry.id,
         subject: entry.subject,
-        presence: entry.presence,
+        presence: effectivePresence,
         entryKind: entry.entryKind,
         trustTier: audit.trustTier,
         status: entry.status,
@@ -1536,7 +1811,7 @@ export function compileRouteBExperimentalD0(params: {
       decisions.push({
         entryId: entry.id,
         subject: entry.subject,
-        presence: entry.presence,
+        presence: effectivePresence,
         entryKind: entry.entryKind,
         trustTier: audit.trustTier,
         status: entry.status,
@@ -1551,11 +1826,11 @@ export function compileRouteBExperimentalD0(params: {
       continue;
     }
 
-    if (entry.presence === "unknown") {
+    if (effectivePresence === "unknown") {
       decisions.push({
         entryId: entry.id,
         subject: entry.subject,
-        presence: entry.presence,
+        presence: effectivePresence,
         entryKind: entry.entryKind,
         trustTier: audit.trustTier,
         status: entry.status,
@@ -1567,27 +1842,30 @@ export function compileRouteBExperimentalD0(params: {
       continue;
     }
 
-    if (entry.presence === "offstage") {
+    if (effectivePresence === "offstage") {
       decisions.push({
         entryId: entry.id,
         subject: entry.subject,
-        presence: entry.presence,
+        presence: effectivePresence,
         entryKind: entry.entryKind,
         trustTier: audit.trustTier,
         status: entry.status,
         projected: false,
         reasonCode: "muted_offstage",
-        reasonText: "人物当前不在场（offstage），保留于后台记忆待重入，不干扰当前场面",
+        reasonText:
+          entry.presence !== "offstage"
+            ? "同角色最新在场态已更新为离场（offstage），一致暂隐该角色台前投影（长期关系边界继续保留在后台待重入）"
+            : "人物当前不在场（offstage），保留于后台记忆待重入，不干扰当前场面",
         projectedLine: "",
       });
       continue;
     }
 
-    if (entry.presence === "remote" && !entry.remoteChannelLive) {
+    if (effectivePresence === "remote" && !effectiveRemoteLive) {
       decisions.push({
         entryId: entry.id,
         subject: entry.subject,
-        presence: entry.presence,
+        presence: effectivePresence,
         entryKind: entry.entryKind,
         trustTier: audit.trustTier,
         status: entry.status,
@@ -1676,15 +1954,19 @@ export function compileRouteBExperimentalD0(params: {
       decisions.push({
         entryId: entry.id,
         subject: entry.subject,
-        presence: entry.presence,
+        presence: effectivePresence,
         entryKind: entry.entryKind,
         trustTier: audit.trustTier,
         status: entry.status,
         projected: false,
         reasonCode: "muted_quiet_scene_agenda_yield",
-        reasonText: `当前处于静默/降速态（${prodD0.stageMode}），临时${
-          entry.entryKind === "agenda_or_goal" ? "议程" : "场内姿态"
-        }自动退隐（吸取 R06-S2 教训），长期关系边界另行保留`,
+        reasonText: `当前处于静默/降速态（${prodD0.stageMode}），${
+          entry.entryKind === "agenda_or_goal"
+            ? "临时议程"
+            : entry.entryKind === "unknown"
+              ? "未明确归类条目（unknown，绝不按边界放行）"
+              : "场内姿态"
+        }自动退隐，长期关系边界另行保留`,
         projectedLine: "",
       });
       continue;
@@ -1694,7 +1976,7 @@ export function compileRouteBExperimentalD0(params: {
       decisions.push({
         entryId: entry.id,
         subject: entry.subject,
-        presence: entry.presence,
+        presence: effectivePresence,
         entryKind: entry.entryKind,
         trustTier: audit.trustTier,
         status: entry.status,
@@ -1706,31 +1988,33 @@ export function compileRouteBExperimentalD0(params: {
       continue;
     }
 
-    const prefixTag = entry.presence === "remote" ? "远程在联" : "在场";
+    const prefixTag = effectivePresence === "remote" ? "远程在联" : "在场";
     const kindLabel =
       entry.entryKind === "relationship_boundary"
         ? "关系分寸"
         : entry.entryKind === "agenda_or_goal"
           ? "公开关注"
-          : "当下立场";
+          : entry.entryKind === "unknown"
+            ? "未明类别"
+            : "当下立场";
     const line = `  · [${prefixTag}·${kindLabel}] ${entry.subject}：${audit.safeProjectionText}`;
     projectedLines.push(line);
     decisions.push({
       entryId: entry.id,
       subject: entry.subject,
-      presence: entry.presence,
+      presence: effectivePresence,
       entryKind: entry.entryKind,
       trustTier: audit.trustTier,
       status: entry.status,
       projected: true,
       reasonCode: isQuietSilenceMode
         ? "projected_durable_boundary_in_quiet"
-        : entry.presence === "remote"
+        : effectivePresence === "remote"
           ? "projected_remote_live"
           : "projected_onstage",
       reasonText: isQuietSilenceMode
-        ? `静默/降速态下保留在场人物的长期关系分寸边界（临时议程已另行退隐）`
-        : entry.presence === "remote"
+        ? `静默/降速态下保留在场人物的长期关系分寸边界（临时议程与未明类别已另行退隐）`
+        : effectivePresence === "remote"
           ? "已确认当轮实时远程在联且通过格式/楼层与防火墙核验，作为低权重参考投影"
           : "角色在场、已具历史楼层依据且通过防火墙核验，投影至实验 @D0",
       projectedLine: line,
@@ -1739,10 +2023,10 @@ export function compileRouteBExperimentalD0(params: {
 
   const concisenessWarning =
     projectedLines.length > CU_RECOMMENDED_CONCISENESS_BUDGET
-      ? `当前共有 ${projectedLines.length} 条合格在场理解（超过简洁参考线 ${CU_RECOMMENDED_CONCISENESS_BUDGET} 条）；原型明确不按数组顺序截断丢弃后位角色，已全量保留供人工审视或未来独立精选器筛选。`
+      ? `当前共有 ${projectedLines.length} 条合格在场理解（超过简洁参考线 ${CU_RECOMMENDED_CONCISENESS_BUDGET} 条）；原型明确不按数组顺序截断丢弃后位角色，已全量保留供人工审视（本阈值仅为可读性提示，并非已证实的叙事上限）。`
       : null;
 
-  const projectedBlock =
+  const candidateProjectedBlock =
     projectedLines.length > 0
       ? [
           "👥【实验·在场人物公开理解与分寸（被动参考：可留在心里，无需逐条外显或强推背景计划）】",
@@ -1762,47 +2046,61 @@ export function compileRouteBExperimentalD0(params: {
     ? "默认可审计共存模式：无法以脆弱文本切分证明实验条目已覆盖原 ⚖️【关系与分寸】的全部角色，故完整保留原行并在其后并置实验块，避免误删他角分寸或在暂隐时反复闪现。"
     : "生产 @D0 未包含 ⚖️【关系与分寸】行。";
 
-  const expLines: string[] = [];
-  let insertedCuBlock = false;
-
-  for (const line of prodLines) {
-    if (line.trim().startsWith("⚖️【关系与分寸】")) {
-      if (guardPolicy === "ablation_suppress_guard") {
-        nonSpoilerGuardDisposition = "ablation_suppressed_explicit";
-        guardPolicyNote =
-          "显式消融对照模式（ablation_suppress_guard）：由实验者显式隐藏原 ⚖️【关系与分寸】以隔离测量实验块净影响（不随单条暂隐反复恢复）。";
-        if (projectedBlock && !insertedCuBlock) {
-          expLines.push(projectedBlock);
+  const assembleExpD0 = (blockToInsert: string): string => {
+    const expLines: string[] = [];
+    let insertedCuBlock = false;
+    for (const line of prodLines) {
+      if (line.trim().startsWith("⚖️【关系与分寸】")) {
+        if (guardPolicy === "ablation_suppress_guard") {
+          nonSpoilerGuardDisposition = "ablation_suppressed_explicit";
+          guardPolicyNote =
+            "显式消融对照模式（ablation_suppress_guard）：由实验者显式隐藏原 ⚖️【关系与分寸】以隔离测量实验块净影响（不随单条暂隐反复恢复）。";
+          if (blockToInsert && !insertedCuBlock) {
+            expLines.push(blockToInsert);
+            insertedCuBlock = true;
+          }
+          continue;
+        }
+        expLines.push(line);
+        if (blockToInsert && !insertedCuBlock) {
+          expLines.push(blockToInsert);
           insertedCuBlock = true;
         }
         continue;
       }
       expLines.push(line);
-      if (projectedBlock && !insertedCuBlock) {
-        expLines.push(projectedBlock);
-        insertedCuBlock = true;
+    }
+    if (blockToInsert && !insertedCuBlock) {
+      const closeIdx = expLines.findIndex((l) => l.trim() === "</director_guidance>");
+      if (closeIdx >= 0) {
+        expLines.splice(closeIdx, 0, blockToInsert);
+      } else {
+        expLines.push(blockToInsert);
       }
-      continue;
     }
-    expLines.push(line);
-  }
+    return expLines.join("\n");
+  };
 
-  if (projectedBlock && !insertedCuBlock) {
-    const closeIdx = expLines.findIndex((l) => l.trim() === "</director_guidance>");
-    if (closeIdx >= 0) {
-      expLines.splice(closeIdx, 0, projectedBlock);
-    } else {
-      expLines.push(projectedBlock);
-    }
-  }
-
-  const experimentalD0Text = expLines.join("\n");
-  const dynamicExp = extractDynamicD0StoryContent(experimentalD0Text);
+  const candidateExperimentalD0Text = assembleExpD0(candidateProjectedBlock);
+  const dynamicExp = extractDynamicD0StoryContent(candidateExperimentalD0Text);
+  const fullVisibleCheckText = `${candidateExperimentalD0Text}\n${dynamicExp}`;
   const expSpoiler = detectEvalOnstageSpoilerRisk(dynamicExp);
   const leakedForbidden = (params.forbiddenOnstageTerms || []).filter(
-    (t) => t && dynamicExp.includes(t)
+    (t) => t && fullVisibleCheckText.includes(t)
   );
   const expSpoilerOk = !expSpoiler.hit && leakedForbidden.length === 0;
+
+  // Fail-closed final safety gate: if full visible experimental @D0 (including subject names or
+  // combined text) hits White-Bear spoiler risk or forbidden terms, strip the experimental block
+  // and mark `downstreamUsable=false` so an unsafe @D0 is NEVER treated as valid downstream input.
+  let experimentalD0Text = candidateExperimentalD0Text;
+  let projectedBlock = candidateProjectedBlock;
+  let experimentalBlockBlockedByFinalSafety = false;
+  if (!expSpoilerOk) {
+    experimentalBlockBlockedByFinalSafety = true;
+    projectedBlock = "";
+    experimentalD0Text = assembleExpD0("");
+  }
 
   return {
     branchLabel: params.branchLabel,
@@ -1829,16 +2127,18 @@ export function compileRouteBExperimentalD0(params: {
     decisions,
     d0CharDelta: experimentalD0Text.length - prodD0.d0Text.length,
     d0EstTokenDelta: estimateTokens(experimentalD0Text) - estimateTokens(prodD0.d0Text),
+    downstreamUsable: expSpoilerOk,
+    experimentalBlockBlockedByFinalSafety,
     experimentalD0SpoilerCheck: {
       passed: expSpoilerOk,
       detail: expSpoilerOk
-        ? "实验版 @D0 动态内容未命中白熊/禁词规则（注意：禁词未命中不等于内容已全量核验公开）"
-        : [
+        ? "实验版完整可见 @D0（含角色名与动态内容）未命中白熊/禁词规则（注意：禁词未命中不等于内容已全量核验公开）"
+        : `已阻断下游使用并剥离实验投影块：${[
             expSpoiler.hit ? expSpoiler.detail : "",
-            leakedForbidden.length > 0 ? `禁词：${leakedForbidden.join("、")}` : "",
+            leakedForbidden.length > 0 ? `完整可见 @D0 命中禁词：${leakedForbidden.join("、")}` : "",
           ]
             .filter(Boolean)
-            .join("；"),
+            .join("；")}`,
     },
   };
 }
@@ -2879,16 +3179,11 @@ export async function runCuProtoSingleLiveSimulation(params: {
   if (!resolved.ok) return resolved;
 
   const src = resolved.source;
-  const cfg: EvalWorkbenchStoredConfig = loadEvalConfig(params.rootDir);
-  const knownSecrets = collectConfigSecrets(cfg);
-  const brainCfg = resolveEffectiveRoleConfig(cfg, "brain");
-  const prepared = prepareRoleCallProfileAndFetch(brainCfg, params.fetchImpl || fetch);
-  if (!prepared.ok) {
-    return { ok: false, error: prepared.error };
-  }
-
   const mode = params.modeOverride || src.recommendedMode;
   const wakeReason = (params.wakeReasonOverride || src.wakeReason || "Route B 单次实验模拟").trim();
+
+  // Hard pre-dispatch gate BEFORE any network/provider preparation:
+  // future-floor contamination or experimental slot/contract failure ALWAYS blocks with 0 HTTP calls.
   const cmpRes = buildRouteBPromptComparison({
     source: src,
     mode,
@@ -2896,6 +3191,14 @@ export async function runCuProtoSingleLiveSimulation(params: {
   });
   if (!cmpRes.ok) {
     return { ok: false, error: cmpRes.error };
+  }
+
+  const cfg: EvalWorkbenchStoredConfig = loadEvalConfig(params.rootDir);
+  const knownSecrets = collectConfigSecrets(cfg);
+  const brainCfg = resolveEffectiveRoleConfig(cfg, "brain");
+  const prepared = prepareRoleCallProfileAndFetch(brainCfg, params.fetchImpl || fetch);
+  if (!prepared.ok) {
+    return { ok: false, error: prepared.error };
   }
 
   const dispatch = await executeStrictSingleDispatch({

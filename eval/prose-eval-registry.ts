@@ -1,6 +1,13 @@
 import { createHash } from "node:crypto";
 import { getR06Scenarios } from "./r06-prose-eval-datasets.ts";
 import {
+  getR07DatasetFingerprint,
+  getR07Scenarios,
+  R07_MAIN_ARMS,
+  R07_T_ARMS,
+} from "./r07-d0-projection-datasets.ts";
+import {
+  ALL_PROSE_EVAL_ARM_ORDER,
   buildPilotCellForScenarioArm,
   getPilotScenarios,
   getScenarioSupportedArms,
@@ -13,6 +20,8 @@ import {
   type PilotScenarioSpec,
   type PilotSuiteId,
 } from "./v534-prose-pilot-datasets.ts";
+
+export { getR07DatasetFingerprint };
 
 export const PROSE_EVAL_MIN_SAMPLES_PER_CELL = 1;
 export const PROSE_EVAL_MAX_SAMPLES_PER_CELL = 3;
@@ -124,6 +133,61 @@ export const PROSE_EVAL_PRESET_PACKS: ProseEvalPackMeta[] = [
       { scenarioId: "R06_S3_CAUSAL_GROUP", arms: ["E_q", "E_s"], samplesPerCell: 3 },
     ],
   },
+
+  // ---- R07 @D0 Projection Style Controlled Experiment Packs (21 total cells, per-scenario staged runs) ----
+  {
+    pack: "r07_all_21",
+    suite: "R07",
+    label: "R07 全量 @D0 投影风格 21 次（Q1/Q2/M/G × 4 臂 + T × 5 臂）",
+    description:
+      "完整覆盖安静日常配对（Q1/Q2）、科考站多人博弈（M）、矿道僵持转向与 characterStance 单变量消融（T，含 P0_no_stance）及修钟铺人物成长日常（G）；全部 P1/P2/P3 明确标记为人工构造受控条件。",
+    unitCount: 21,
+    entries: [
+      { scenarioId: "R07_Q1_QUIET_REST", arms: [...R07_MAIN_ARMS], samplesPerCell: 1 },
+      { scenarioId: "R07_Q2_ACTIVE_ALBUM", arms: [...R07_MAIN_ARMS], samplesPerCell: 1 },
+      { scenarioId: "R07_M_MULTI_GAME", arms: [...R07_MAIN_ARMS], samplesPerCell: 1 },
+      { scenarioId: "R07_T_STANCE_PIVOT", arms: [...R07_T_ARMS], samplesPerCell: 1 },
+      { scenarioId: "R07_G_GROWTH_DAILY", arms: [...R07_MAIN_ARMS], samplesPerCell: 1 },
+    ],
+  },
+  {
+    pack: "r07_q_pair_8",
+    suite: "R07",
+    label: "R07 安静配对 Q1+Q2 · 8 次（同理解逐字节一致 × 休息/点亮双输入）",
+    description:
+      "单独运行 Q1（安静休息）与 Q2（玩家主动点亮画册）配对组，检验相同人工人物理解在休息与点亮两种玩家输入下的分寸感。",
+    unitCount: 8,
+    entries: [
+      { scenarioId: "R07_Q1_QUIET_REST", arms: [...R07_MAIN_ARMS], samplesPerCell: 1 },
+      { scenarioId: "R07_Q2_ACTIVE_ALBUM", arms: [...R07_MAIN_ARMS], samplesPerCell: 1 },
+    ],
+  },
+  {
+    pack: "r07_m_4",
+    suite: "R07",
+    label: "R07 多人博弈 M · 4 次（潮汐七号 P0/P1/P2/P3）",
+    description: "单独运行多人利益依赖与独立判断场景（潮汐七号封港前夜），检验 P2 与 P3 相对 P0/P1 的局势传导差异。",
+    unitCount: 4,
+    entries: [{ scenarioId: "R07_M_MULTI_GAME", arms: [...R07_MAIN_ARMS], samplesPerCell: 1 }],
+  },
+  {
+    pack: "r07_t_5",
+    suite: "R07",
+    label: "R07 转向消融 T · 5 次（北山矿道 P0/P0_no_stance/P1/P2/P3）",
+    description:
+      "单独运行矿道僵持转向与点名次位角色场景，含生产主切口+characterStance 基线 P0 与仅移除 characterStance 的单变量消融 P0_no_stance。",
+    unitCount: 5,
+    entries: [{ scenarioId: "R07_T_STANCE_PIVOT", arms: [...R07_T_ARMS], samplesPerCell: 1 }],
+  },
+  {
+    pack: "r07_g_4",
+    suite: "R07",
+    label: "R07 人物成长 G · 4 次（松针修钟铺 P0/P1/P2/P3）",
+    description:
+      "单独运行关系积累与人物主动性变化日常场景（静态人设无错但可能漏掉成长），检验 P2 与 P3 的叙事可能性增益与防刻意展演平衡。",
+    unitCount: 4,
+    entries: [{ scenarioId: "R07_G_GROWTH_DAILY", arms: [...R07_MAIN_ARMS], samplesPerCell: 1 }],
+  },
 ];
 
 export const PROSE_EVAL_PACK_LABELS: Record<PilotPackId, string> = {
@@ -133,10 +197,15 @@ export const PROSE_EVAL_PACK_LABELS: Record<PilotPackId, string> = {
   r06_slice_a_18: "R06 切片 A · 18 次（S4 多轮注意力竞争 A/C/D/E_q/F×2 + S2 亲密倾向 C/D/E_q/F×2）",
   r06_slice_b_16: "R06 切片 B · 16 次（S1a/S1b 关系前后 C/D/E_q/F×1 + S3 因果群像 C/D/E_q/F×2）",
   r06_slice_c_12: "R06 切片 C · 12 单元（S2/S3 补齐 E_q/E_s × 3 次配对；复用 A/B 缓存仅新增 8 次）",
+  r07_all_21: "R07 全量 @D0 投影风格 21 次（Q1/Q2/M/G × 4 臂 + T × 5 臂）",
+  r07_q_pair_8: "R07 安静配对 Q1+Q2 · 8 次（同理解逐字节一致 × 休息/点亮双输入）",
+  r07_m_4: "R07 多人博弈 M · 4 次（潮汐七号 P0/P1/P2/P3）",
+  r07_t_5: "R07 转向消融 T · 5 次（北山矿道 P0/P0_no_stance/P1/P2/P3）",
+  r07_g_4: "R07 人物成长 G · 4 次（松针修钟铺 P0/P1/P2/P3）",
   custom: "自定义选择（按场景 / 按臂 / 重复采样）",
 };
 
-const VALID_ARM_SET = new Set<string>(PILOT_ARM_ORDER);
+const VALID_ARM_SET = new Set<string>(ALL_PROSE_EVAL_ARM_ORDER);
 
 export function getAllProseEvalScenarios(): PilotScenarioSpec[] {
   const r05 = getPilotScenarios().map((sc) => ({
@@ -146,7 +215,8 @@ export function getAllProseEvalScenarios(): PilotScenarioSpec[] {
     recommendedArms: [...PILOT_ARM_ORDER],
   }));
   const r06 = getR06Scenarios();
-  return [...r05, ...r06];
+  const r07 = getR07Scenarios();
+  return [...r05, ...r06, ...r07];
 }
 
 export function getProseEvalScenarioMap(): Map<PilotScenarioId, PilotScenarioSpec> {
@@ -369,13 +439,13 @@ export function resolveProseEvalPlan(input: ProseEvalSelectionInput = {}): Resol
             }
             if (!supported.includes(armStr as PilotArmId)) {
               errors.push(
-                `场景 ${sc.shortCode} 不支持实验臂 ${armStr}（R06 场景无冻结 V5.3.3 Arm B 对照，禁止伪造）。`
+                `场景 ${sc.shortCode} 不支持实验臂 ${armStr}（本场景仅支持：${supported.join("/")}，禁止伪造或跨套组混配）。`
               );
               continue;
             }
             normalizedArmsSet.add(armStr as PilotArmId);
           }
-          const orderedArms = PILOT_ARM_ORDER.filter((a) => normalizedArmsSet.has(a));
+          const orderedArms = ALL_PROSE_EVAL_ARM_ORDER.filter((a) => normalizedArmsSet.has(a));
           const entrySamples =
             rawEntry.samplesPerCell !== undefined
               ? parseStrictSamplesPerCell(
@@ -444,14 +514,14 @@ export function resolveProseEvalPlan(input: ProseEvalSelectionInput = {}): Resol
           }
           validatedArmsSet.add(armStr as PilotArmId);
         }
-        const orderedArms = PILOT_ARM_ORDER.filter((a) => validatedArmsSet.has(a));
+        const orderedArms = ALL_PROSE_EVAL_ARM_ORDER.filter((a) => validatedArmsSet.has(a));
 
         for (const sc of validatedScenarios) {
           const supported = getScenarioSupportedArms(sc);
           const unsupported = orderedArms.filter((a) => !supported.includes(a));
           if (unsupported.length > 0) {
             errors.push(
-              `场景 ${sc.shortCode} 不支持实验臂 ${unsupported.join("、")}（R06 场景无冻结 V5.3.3 Arm B 对照，请取消 Arm B 或使用按场景单独选臂）。`
+              `场景 ${sc.shortCode} 不支持实验臂 ${unsupported.join("、")}（本场景仅支持：${supported.join("/")}，请取消不支持的实验臂或使用按场景单独选臂）。`
             );
           } else if (orderedArms.length > 0 && parsedSamples >= 1) {
             entries.push({
@@ -497,7 +567,9 @@ export function resolveProseEvalPlan(input: ProseEvalSelectionInput = {}): Resol
   }
 
   const selectedScenarioIds = dedupeOrdered(entries.map((e) => e.scenarioId));
-  const selectedArms = PILOT_ARM_ORDER.filter((arm) => entries.some((e) => e.arms.includes(arm)));
+  const selectedArms = ALL_PROSE_EVAL_ARM_ORDER.filter((arm) =>
+    entries.some((e) => e.arms.includes(arm))
+  );
   const suite = inferSuite(selectedScenarioIds, scenarioMap);
 
   const packForLabel: PilotPackId = preset && !hasAnyCustomField ? preset.pack : "custom";

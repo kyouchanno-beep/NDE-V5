@@ -1,0 +1,19 @@
+[
+  {
+    "runId": "CUP_20261220141242_6k6i",
+    "createdAt": "2026-12-20T14:12:42.757Z",
+    "executionMode": "offline_fixture_replay",
+    "originAuthenticity": "reconstructed_experiment",
+    "outputFormatClassification": "new_cu_format",
+    "sourceKind": "builtin_daily",
+    "sourceId": "BRAIN-02",
+    "title": "BRAIN-02 · FR-095/096 跨题材变体：三方盯紧稀缺专利拍卖的透明阳谋",
+    "baseFloor": 96,
+    "commitStatus": "committed",
+    "extractedCount": 3,
+    "projectedDefaultCount": 1,
+    "lifecyclePassed": 6,
+    "lifecycleTotal": 6,
+    "actualNetworkDispatches": 0
+  }
+]

@@ -5,8 +5,20 @@ import {
   FROZEN_V533_BUNDLE_SHA256,
 } from "./v534-pilot-baselines.ts";
 
-export type PilotArmId = "A" | "B" | "C" | "D" | "E_q" | "E_s" | "F";
-export type PilotSuiteId = "R05" | "R06";
+export type PilotArmId =
+  | "A"
+  | "B"
+  | "C"
+  | "D"
+  | "E_q"
+  | "E_s"
+  | "F"
+  | "P0"
+  | "P0_no_stance"
+  | "P1"
+  | "P2"
+  | "P3";
+export type PilotSuiteId = "R05" | "R06" | "R07";
 export type PilotScenarioId =
   | "PILOT_S1_DAILY"
   | "PILOT_S2_PIVOT"
@@ -14,8 +26,25 @@ export type PilotScenarioId =
   | "R06_S1B_AFTER"
   | "R06_S2_INTIMACY"
   | "R06_S3_CAUSAL_GROUP"
-  | "R06_S4_LONG_CONTEXT";
-export type PilotShortCode = "S1" | "S2" | "R06_S1A" | "R06_S1B" | "R06_S2" | "R06_S3" | "R06_S4";
+  | "R06_S4_LONG_CONTEXT"
+  | "R07_Q1_QUIET_REST"
+  | "R07_Q2_ACTIVE_ALBUM"
+  | "R07_M_MULTI_GAME"
+  | "R07_T_STANCE_PIVOT"
+  | "R07_G_GROWTH_DAILY";
+export type PilotShortCode =
+  | "S1"
+  | "S2"
+  | "R06_S1A"
+  | "R06_S1B"
+  | "R06_S2"
+  | "R06_S3"
+  | "R06_S4"
+  | "R07_Q1"
+  | "R07_Q2"
+  | "R07_M"
+  | "R07_T"
+  | "R07_G";
 export type PilotPackId =
   | "pilot_all_14"
   | "pilot_s1_7"
@@ -23,9 +52,19 @@ export type PilotPackId =
   | "r06_slice_a_18"
   | "r06_slice_b_16"
   | "r06_slice_c_12"
+  | "r07_all_21"
+  | "r07_q_pair_8"
+  | "r07_m_4"
+  | "r07_t_5"
+  | "r07_g_4"
   | "custom";
 
+/** Frozen R05 7-arm order (preserved verbatim for R05 fingerprints and legacy tests). */
 export const PILOT_ARM_ORDER: PilotArmId[] = ["A", "B", "C", "D", "E_q", "E_s", "F"];
+/** R07 @D0 projection-style arm order. */
+export const R07_ARM_ORDER: PilotArmId[] = ["P0", "P0_no_stance", "P1", "P2", "P3"];
+/** Full canonical arm order across R05 + R06 + R07. */
+export const ALL_PROSE_EVAL_ARM_ORDER: PilotArmId[] = [...PILOT_ARM_ORDER, ...R07_ARM_ORDER];
 
 export const PILOT_ARM_LABELS: Record<PilotArmId, string> = {
   A: "Arm A · 无 NDE 基线（仅共享设定+历史+正文主预设）",
@@ -35,6 +74,11 @@ export const PILOT_ARM_LABELS: Record<PilotArmId, string> = {
   E_q: "Arm E_q · C + 开放提问式视角参照（允许现状与非套路·无偷看）",
   E_s: "Arm E_s · C + 语义与开放度等价陈述式视角参照（无偷看）",
   F: "Arm F · C + 人物理解 + 开放提问式视角参照",
+  P0: "Arm P0 · 生产基线（compileAdvisoryCompass 原生实际输出）",
+  P0_no_stance: "Arm P0_no_stance · 单变量消融（仅移除 characterStance，其余与 P0 逐字节一致）",
+  P1: "Arm P1 · 较完整人物理解（沿用 R06-D 风格：公开立场、习惯、个人追求与边界 · manual_controlled_construct）",
+  P2: "Arm P2 · 必要因果与边界提纯（公开认知、实质关系权限变化、利益依赖与客观限制 · manual_controlled_construct）",
+  P3: "Arm P3 · 开放式人物理解（保留非显而易见的人物变化、主动性、偏好、公开追求与顾虑，不指定动作台词或反应菜单 · manual_controlled_construct）",
 };
 
 export interface PilotCharacterUnderstandingProvenance {
@@ -148,7 +192,29 @@ export interface PilotScenarioSpec {
   interrogativeThinkingBlock: string;
   /** Semantically & openness-equivalent declarative perspective block (Arm E_s). */
   declarativeThinkingBlock: string;
-  /** Explicit structured diff records for B->C (or A->C on R06) and C->D/E_q/E_s/F. */
+  /** Optional explicit per-arm @D0 guidance map (used by R07 P0 / P0_no_stance / P1 / P2 / P3). */
+  customArmGuidanceMap?: Partial<Record<PilotArmId, string>>;
+  /** Optional explicit provenance metadata per arm (e.g. production_baseline vs manual_controlled_construct). */
+  armProvenanceMap?: Partial<
+    Record<
+      PilotArmId,
+      {
+        originKind: "production_baseline" | "production_ablation" | "manual_controlled_construct";
+        label: string;
+        note: string;
+      }
+    >
+  >;
+  /** Optional R07 study metadata for scenario-aware blind rubrics and preflight audit. */
+  r07Metadata?: {
+    scenarioGroup: "Q1" | "Q2" | "M" | "T" | "G";
+    applicableRubricDimensions: string[];
+    notApplicableRubricDimensions: string[];
+    sharedManualUnderstandingGroupId?: string;
+    dynamicProductionDeltaNote?: string;
+    ablationRemovedElement?: string;
+  };
+  /** Explicit structured diff records for B->C (or A->C on R06) and C->D/E_q/E_s/F or P0->P1/P2/P3. */
   armDiffs: PilotArmDiffRecord[];
   /** Forbidden backstage/meta strings that must never leak into prose prompts or blind review packets. */
   backstageLeakGuards: string[];
@@ -241,6 +307,9 @@ export function buildPilotArmGuidance(scenario: PilotScenarioSpec, arm: PilotArm
   if (!supported.includes(arm)) {
     throw new Error(`场景 ${scenario.shortCode} 不支持实验臂 ${arm}（禁止伪造不存在的对照臂）`);
   }
+  if (scenario.customArmGuidanceMap && typeof scenario.customArmGuidanceMap[arm] === "string") {
+    return scenario.customArmGuidanceMap[arm]!.trim();
+  }
   switch (arm) {
     case "A":
       return "";
@@ -264,6 +333,8 @@ export function buildPilotArmGuidance(scenario: PilotScenarioSpec, arm: PilotArm
         scenario.characterUnderstandingBlock,
         scenario.interrogativeThinkingBlock,
       ]);
+    default:
+      throw new Error(`场景 ${scenario.shortCode} 缺少实验臂 ${arm} 的 @D0 投影定义`);
   }
 }
 
