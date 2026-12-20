@@ -512,6 +512,7 @@ export function createDefaultMicroLedger(): MicroLedger {
     nextD0PickId: "",
     nextD0PickIds: [],
     nextD0Reason: "",
+    nextD0ReasonCode: undefined,
     nextDecelerateLens: undefined,
     nextNonEventAnchor: "",
     nextDecelerateReason: "",
@@ -1456,6 +1457,8 @@ export function applySyncResult(
     .filter((s): s is SparkItem => Boolean(s && s.sourceType !== "trace"));
   const isSafeExitOnlyPick =
     pickedPlotSparks.length > 0 && pickedPlotSparks.every((s) => Boolean(s.isSafeExit));
+  const isMixedSafeExitAutoPick =
+    !isSafeExitOnlyPick && pickedPlotSparks.some((s) => Boolean(s.isSafeExit));
 
   if (pressureMode === "auto") {
     if (stageMode === "play_picks" && !holdingForUnreviewedUnlock) {
@@ -1467,8 +1470,13 @@ export function applySyncResult(
             ? normalizedSyncPressureReason
             : "退路卡自动降档轻托";
       } else {
+        // In mixed auto picks (`[ordinary, safeExit]`), ordinary advancing card retains its legitimate pressure;
+        // firewall.ts independently demotes the accompanying safe-exit card to optional low-pressure framing.
         next.micro.lastD0Pressure = normalizedSyncPressure;
-        next.micro.lastD0PressureReason = normalizedSyncPressureReason;
+        next.micro.lastD0PressureReason =
+          isMixedSafeExitAutoPick && normalizedSyncPressure !== "subtle" && !normalizedSyncPressureReason
+            ? "主推进保持原档，同轮退路卡单卡轻托"
+            : normalizedSyncPressureReason;
       }
     } else {
       next.micro.lastD0Pressure = "subtle";
@@ -1483,6 +1491,7 @@ export function applySyncResult(
   next.micro.nextNonEventAnchor = "";
   next.micro.nextDecelerateReason = "";
   next.micro.nextD0Reason = "";
+  next.micro.nextD0ReasonCode = undefined;
 
   if (stageMode === "replan_now") {
     const safeWakeReason = typeof sync.wake_reason === "string" ? sync.wake_reason.trim() : "";
@@ -1545,6 +1554,7 @@ export function applySyncResult(
       next.micro.nextD0PickId = "";
       next.micro.nextD0Action = "keep_blank";
       next.micro.nextD0Reason = "盒内仅余退路或待审切口，冷静期内暂留白待换盒";
+      next.micro.nextD0ReasonCode = "cooldown_reserve_hold";
     } else {
       const prevWakeWasUrgent = state.micro.lastPartnerWakeDecision === "urgent";
       next.micro.lastPartnerWakeDecision = isUrgentReplan || prevWakeWasUrgent ? "urgent" : "soft";
@@ -1643,6 +1653,7 @@ export function applySyncResult(
     next.micro.nextD0PickId = "";
     next.micro.nextD0Action = "keep_blank";
     next.micro.nextD0Reason = "新解锁切口待下轮场记核验，本轮暂留白";
+    next.micro.nextD0ReasonCode = "unreviewed_unlock_hold";
   } else {
     if (!isStaleBoxPendingReplan) {
       next.micro.lastPartnerWakeDecision = "no";
@@ -1672,12 +1683,12 @@ export function applySyncResult(
     next.micro.nextNonEventAnchor = "";
     next.micro.nextDecelerateReason = "";
     next.micro.nextD0Reason = "新钉板方向待重编，暂缓旧切口";
+    next.micro.nextD0ReasonCode = "directive_freeze";
   }
 
   // V5.3.2/V5.3.3 Unified Narrative Funnel (Spread / Candidate / Converged / Directed + sparse player_stance)
   const wasManualPickOrBlank =
-    (state.micro.nextD0Action === "pick" || state.micro.nextD0Action === "keep_blank") &&
-    Boolean(state.micro.nextD0Reason?.includes("手动"));
+    isManualPickReason(state.micro) || isManualBlankReason(state.micro);
   const funnelOutcome = advanceFunnelOnSync({
     funnel: next.macro.funnel,
     sparks: next.macro.sparks,
@@ -1769,6 +1780,7 @@ function retireExitedFocusSparks(
     if (next.micro.nextD0Action === "pick" && keptPicks.length === 0) {
       next.micro.nextD0Action = "keep_blank";
       next.micro.nextD0Reason = blankReason;
+      next.micro.nextD0ReasonCode = "focus_exit_blank";
     }
   }
 }
@@ -1858,6 +1870,7 @@ export function mergeBrainPayload(
       next.micro.nextD0PickId = "";
       next.micro.nextD0PickIds = [];
       next.micro.nextD0Reason = "新钉板方向待重编，暂缓旧切口";
+      next.micro.nextD0ReasonCode = "directive_freeze";
       next.micro.nextDecelerateLens = undefined;
       next.micro.nextNonEventAnchor = "";
       next.micro.nextDecelerateReason = "";
@@ -1887,6 +1900,7 @@ export function mergeBrainPayload(
     next.micro.nextD0PickId = "";
     next.micro.nextD0PickIds = [];
     next.micro.nextD0Reason = "";
+    next.micro.nextD0ReasonCode = undefined;
     next.micro.nextDecelerateLens = undefined;
     next.micro.nextNonEventAnchor = "";
     next.micro.nextDecelerateReason = "";
@@ -1923,6 +1937,7 @@ export function mergeBrainPayload(
     next.micro.nextD0PickId = "";
     next.micro.nextD0PickIds = [];
     next.micro.nextD0Reason = "新钉板方向待重编，暂缓旧切口";
+    next.micro.nextD0ReasonCode = "directive_freeze";
     next.micro.nextDecelerateLens = undefined;
     next.micro.nextNonEventAnchor = "";
     next.micro.nextDecelerateReason = "";
@@ -1961,11 +1976,13 @@ export function mergeBrainPayload(
     next.micro.nextD0PickId = "";
     next.micro.nextD0PickIds = [];
     next.micro.nextD0Reason = "新钉板方向待重编，暂缓旧切口";
+    next.micro.nextD0ReasonCode = "directive_freeze";
   } else {
     next.micro.nextD0Action = "auto";
     next.micro.nextD0PickId = "";
     next.micro.nextD0PickIds = [];
     next.micro.nextD0Reason = "";
+    next.micro.nextD0ReasonCode = undefined;
   }
   next.micro.nextDecelerateLens = undefined;
   next.micro.nextNonEventAnchor = "";
@@ -3516,6 +3533,53 @@ export function isDirectiveFreezeBlankReason(reason?: string | null): boolean {
   return r.includes("新钉板") || r.includes("暂缓旧切口");
 }
 
+type D0ReasonFields = Pick<MicroLedger, "nextD0Action" | "nextD0Reason" | "nextD0ReasonCode">;
+
+/**
+ * Structured reason predicates: when `nextD0ReasonCode` is populated, decisions rely strictly
+ * on the enum code so edits to Chinese display text never affect state machine or firewall logic.
+ * When loading legacy saves without `nextD0ReasonCode`, falls back cleanly to historical reason text.
+ */
+export function isManualBlankReason(micro: D0ReasonFields): boolean {
+  if (micro.nextD0Action !== "keep_blank") return false;
+  if (micro.nextD0ReasonCode !== undefined) {
+    return micro.nextD0ReasonCode === "manual_keep_blank";
+  }
+  return Boolean(micro.nextD0Reason?.includes("手动"));
+}
+
+export function isManualPickReason(micro: D0ReasonFields): boolean {
+  if (micro.nextD0Action !== "pick") return false;
+  if (micro.nextD0ReasonCode !== undefined) {
+    return micro.nextD0ReasonCode === "manual_pick";
+  }
+  return Boolean(micro.nextD0Reason?.includes("手动"));
+}
+
+export function isDirectiveFreezeBlank(micro: D0ReasonFields): boolean {
+  if (micro.nextD0Action !== "keep_blank") return false;
+  if (micro.nextD0ReasonCode !== undefined) {
+    return micro.nextD0ReasonCode === "directive_freeze";
+  }
+  return isDirectiveFreezeBlankReason(micro.nextD0Reason);
+}
+
+export function isCooldownReserveHold(micro: D0ReasonFields): boolean {
+  if (micro.nextD0Action !== "keep_blank") return false;
+  if (micro.nextD0ReasonCode !== undefined) {
+    return micro.nextD0ReasonCode === "cooldown_reserve_hold";
+  }
+  return Boolean(micro.nextD0Reason?.includes("仅余退路或待审切口"));
+}
+
+export function isUnreviewedUnlockHold(micro: D0ReasonFields): boolean {
+  if (micro.nextD0Action !== "keep_blank") return false;
+  if (micro.nextD0ReasonCode !== undefined) {
+    return micro.nextD0ReasonCode === "unreviewed_unlock_hold";
+  }
+  return Boolean(micro.nextD0Reason?.includes("待下轮场记核验"));
+}
+
 export function evaluateBrainWakeup(
   state: NdeV5State,
   apiSettings: ApiSettings,
@@ -3587,21 +3651,15 @@ export function evaluateBrainWakeup(
   // soft replan requests (`"soft"`) and new-directive stale-spark freezes must pass through so
   // empty-ammo, directive-update, or post-cooldown wakeups never deadlock.
   // When user disabled `d0RespectClimaxBlank`, only Sync climax_blank is bypassed; explicit manual empty still holds.
-  const isManualKeepBlank =
-    state.micro.nextD0Action === "keep_blank" &&
-    Boolean(state.micro.nextD0Reason?.includes("手动"));
-  const isDirectiveFreezeBlank =
+  const isManualKeepBlank = isManualBlankReason(state.micro);
+  const isDirectiveFreezeBlankNow =
     (hasUnappliedDirectiveChange(state) && !isManualKeepBlank) ||
-    (state.micro.nextD0Action === "keep_blank" &&
-      !isManualKeepBlank &&
-      isDirectiveFreezeBlankReason(state.micro.nextD0Reason));
-  const isCooldownReserveHoldBlank = Boolean(
-    state.micro.nextD0Reason?.includes("仅余退路或待审切口")
-  );
+    (!isManualKeepBlank && isDirectiveFreezeBlank(state.micro));
+  const isCooldownReserveHoldBlank = isCooldownReserveHold(state.micro);
   if (
     state.micro.nextD0Action === "keep_blank" &&
     state.micro.lastPartnerWakeDecision === "no" &&
-    !isDirectiveFreezeBlank &&
+    !isDirectiveFreezeBlankNow &&
     !isCooldownReserveHoldBlank &&
     (apiSettings.d0RespectClimaxBlank !== false || isManualKeepBlank)
   ) {
@@ -4116,6 +4174,7 @@ export function adoptDirectedDraftState(
   next.micro.nextD0PickId = "";
   next.micro.nextD0PickIds = [];
   next.micro.nextD0Reason = "已采纳圆桌授权序列，即时切换至第 1 拍";
+  next.micro.nextD0ReasonCode = "directed_adopt";
   next.micro.pendingConvergePierce = false;
   next.micro.convergePierceReason = "";
   if (sourceMessageId && Array.isArray(next.writersRoom)) {

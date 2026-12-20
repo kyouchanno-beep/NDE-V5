@@ -80,7 +80,7 @@ import {
   hasUnappliedDirectiveChange,
   incrementShownSparks,
   isCompatibleLegacyBindingKey,
-  isDirectiveFreezeBlankReason,
+  isDirectiveFreezeBlank,
   matchesBindingKeyOrLegacy,
   mergeBrainPayload,
   NARRATIVE_FOCUS_LABELS,
@@ -1910,6 +1910,7 @@ export class NdeV5Orchestrator {
     micro.nextNonEventAnchor = undefined;
     micro.nextDecelerateReason = undefined;
     micro.nextD0Reason = "新钉板方向待重编，暂缓旧切口";
+    micro.nextD0ReasonCode = "directive_freeze";
     return true;
   }
 
@@ -1920,6 +1921,7 @@ export class NdeV5Orchestrator {
     this.state.micro.nextNonEventAnchor = undefined;
     this.state.micro.nextDecelerateReason = undefined;
     this.state.micro.nextD0Reason = "玩家手动恢复自然节奏";
+    this.state.micro.nextD0ReasonCode = "manual_resume_auto";
     this.statusBanner = "已恢复自然节奏，解除本轮降速建议";
     this.persistState();
     this.syncBridgeToTavern(false);
@@ -1932,12 +1934,10 @@ export class NdeV5Orchestrator {
       return this.freezeStaleStageForNewDirective();
     }
     const micro = this.state.micro;
-    if (
-      micro.nextD0Action === "keep_blank" &&
-      isDirectiveFreezeBlankReason(micro.nextD0Reason)
-    ) {
+    if (isDirectiveFreezeBlank(micro)) {
       micro.nextD0Action = "auto";
       micro.nextD0Reason = "";
+      micro.nextD0ReasonCode = undefined;
       return true;
     }
     return false;
@@ -2162,12 +2162,14 @@ export class NdeV5Orchestrator {
           const isTurn0 = (this.state.micro.turnsSinceBrain || 0) === 0;
           this.state.micro.nextD0Action = isTurn0 ? "keep_blank" : "auto";
           this.state.micro.nextD0Reason = isTurn0 ? "玩家手动清空下轮预推" : "";
+          this.state.micro.nextD0ReasonCode = isTurn0 ? "manual_keep_blank" : undefined;
         }
       } else if (this.state.micro.nextD0PickId === id) {
         const isTurn0 = (this.state.micro.turnsSinceBrain || 0) === 0;
         this.state.micro.nextD0Action = isTurn0 ? "keep_blank" : "auto";
         this.state.micro.nextD0PickId = "";
         this.state.micro.nextD0Reason = isTurn0 ? "玩家手动清空下轮预推" : "";
+        this.state.micro.nextD0ReasonCode = isTurn0 ? "manual_keep_blank" : undefined;
       }
     } else if (collection === "coldMilestones") {
       this.state.macro.coldMilestones = this.state.macro.coldMilestones.filter((x) => x.id !== id);
@@ -2225,13 +2227,16 @@ export class NdeV5Orchestrator {
       if (nextPicks.length > 0) {
         micro.nextD0Action = "pick";
         micro.nextD0Reason = "玩家手动下轮预推";
+        micro.nextD0ReasonCode = "manual_pick";
       } else if ((micro.turnsSinceBrain || 0) === 0 || keepBlankState.isClimaxBlank) {
         // Turn-0 or overridden climax manual empty must settle to keep_blank so compileAdvisoryCompass doesn't resurrect default fallback
         micro.nextD0Action = "keep_blank";
         micro.nextD0Reason = "玩家手动清空下轮预推";
+        micro.nextD0ReasonCode = "manual_keep_blank";
       } else {
         micro.nextD0Action = "auto";
         micro.nextD0Reason = "";
+        micro.nextD0ReasonCode = undefined;
       }
       this.statusBanner = `已取消下轮预推 ${sparkId}`;
     } else {
@@ -2240,6 +2245,7 @@ export class NdeV5Orchestrator {
       micro.nextD0PickId = nextPicks[0] || "";
       micro.nextD0Action = "pick";
       micro.nextD0Reason = "玩家手动下轮预推";
+      micro.nextD0ReasonCode = "manual_pick";
       this.statusBanner = `已加入下轮台前切口 ${nextPicks.join("、")}`;
     }
     this.persistState();
@@ -3433,6 +3439,7 @@ export class NdeV5Orchestrator {
         this.state.micro.nextD0PickIds = [];
         this.state.micro.nextD0PickId = "";
         this.state.micro.nextD0Reason = "新钉板方向待重编，暂缓旧切口";
+        this.state.micro.nextD0ReasonCode = "directive_freeze";
         this.state.micro.nextDecelerateLens = undefined;
         this.state.micro.nextNonEventAnchor = undefined;
         this.state.micro.nextDecelerateReason = undefined;
@@ -3445,6 +3452,7 @@ export class NdeV5Orchestrator {
         this.state.micro.nextD0PickIds = [];
         this.state.micro.nextD0PickId = "";
         this.state.micro.nextD0Reason = "";
+        this.state.micro.nextD0ReasonCode = undefined;
         this.state.micro.nextDecelerateLens = undefined;
         this.state.micro.nextNonEventAnchor = undefined;
         this.state.micro.nextDecelerateReason = undefined;

@@ -1894,12 +1894,24 @@ export async function createApp(options?: { rootDir?: string; disableVite?: bool
         rawPack === "pilot_s1_7" || rawPack === "pilot_s2_7" ? rawPack : "pilot_all_14";
       const cachePolicy =
         req.body?.cachePolicy === "force_resample" ? "force_resample" : "reuse_cached_ok";
+      const maxCalls =
+        typeof req.body?.maxCalls === "number" && Number.isFinite(req.body.maxCalls) && req.body.maxCalls >= 1
+          ? Math.max(1, Math.min(1000, Math.round(req.body.maxCalls)))
+          : undefined;
+      const maxBudgetUsd =
+        typeof req.body?.maxBudgetUsd === "number" &&
+        Number.isFinite(req.body.maxBudgetUsd) &&
+        req.body.maxBudgetUsd > 0
+          ? Number(Math.max(0.001, Math.min(200, req.body.maxBudgetUsd)).toFixed(6))
+          : undefined;
       const preview = v534ProsePilot.previewPilotPreflight({
         pack,
         cachePolicy,
         expectedModel:
           typeof req.body?.expectedModel === "string" ? req.body.expectedModel : undefined,
         confirmReuseBrain: Boolean(req.body?.confirmReuseBrain),
+        maxCalls,
+        maxBudgetUsd,
         rootDir,
       });
       res.json({ ok: true, preview });
@@ -1934,12 +1946,14 @@ export async function createApp(options?: { rootDir?: string; disableVite?: bool
       const blindSeed =
         typeof req.body?.blindSeed === "string" ? req.body.blindSeed.trim() : undefined;
       const maxCalls =
-        typeof req.body?.maxCalls === "number" && Number.isFinite(req.body.maxCalls)
-          ? Math.max(1, Math.min(28, Math.round(req.body.maxCalls)))
+        typeof req.body?.maxCalls === "number" && Number.isFinite(req.body.maxCalls) && req.body.maxCalls >= 1
+          ? Math.max(1, Math.min(1000, Math.round(req.body.maxCalls)))
           : undefined;
       const maxBudgetUsd =
-        typeof req.body?.maxBudgetUsd === "number" && Number.isFinite(req.body.maxBudgetUsd)
-          ? Math.max(0.1, req.body.maxBudgetUsd)
+        typeof req.body?.maxBudgetUsd === "number" &&
+        Number.isFinite(req.body.maxBudgetUsd) &&
+        req.body.maxBudgetUsd > 0
+          ? Number(Math.max(0.001, Math.min(200, req.body.maxBudgetUsd)).toFixed(6))
           : undefined;
 
       const abortController = new AbortController();

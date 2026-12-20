@@ -1,7 +1,11 @@
 import {
   hasCustomRhythmProfile,
   hasUnappliedDirectiveChange,
-  isDirectiveFreezeBlankReason,
+  isCooldownReserveHold,
+  isDirectiveFreezeBlank,
+  isManualBlankReason,
+  isManualPickReason,
+  isUnreviewedUnlockHold,
   normalizeVolumeTitle,
   sanitizeD0MaxPlotSparks,
   sanitizeRhythmProfile,
@@ -116,38 +120,33 @@ export function getKeepBlankState(
   isKeepBlank: boolean;
 } {
   const rawKeepBlank = state.micro.nextD0Action === "keep_blank";
-  const isManualKeepBlank =
-    rawKeepBlank && Boolean(state.micro.nextD0Reason?.includes("手动"));
-  const isManualPick =
-    state.micro.nextD0Action === "pick" &&
-    Boolean(state.micro.nextD0Reason?.includes("手动"));
+  const isManualKeepBlank = isManualBlankReason(state.micro);
+  const isManualPick = isManualPickReason(state.micro);
   const hasPendingDirectiveFreeze =
     hasUnappliedDirectiveChange(state) && !isManualKeepBlank && !isManualPick;
-  const isDirectiveFreezeBlank =
+  const isDirectiveFreezeBlankNow =
     hasPendingDirectiveFreeze ||
-    (rawKeepBlank &&
-      !isManualKeepBlank &&
-      isDirectiveFreezeBlankReason(state.micro.nextD0Reason));
+    (!isManualKeepBlank && isDirectiveFreezeBlank(state.micro));
   const isReplanKeepBlank =
     rawKeepBlank &&
     !isManualKeepBlank &&
-    !isDirectiveFreezeBlank &&
+    !isDirectiveFreezeBlankNow &&
     state.micro.lastPartnerWakeDecision !== "no";
   const isUnreviewedHoldBlank =
     rawKeepBlank &&
     !isManualKeepBlank &&
-    !isDirectiveFreezeBlank &&
+    !isDirectiveFreezeBlankNow &&
     !isReplanKeepBlank &&
-    Boolean(state.micro.nextD0Reason?.includes("待下轮场记核验"));
+    isUnreviewedUnlockHold(state.micro);
   const isClimaxBlank =
     rawKeepBlank &&
     !isManualKeepBlank &&
-    !isDirectiveFreezeBlank &&
+    !isDirectiveFreezeBlankNow &&
     !isReplanKeepBlank &&
     !isUnreviewedHoldBlank;
   const respectClimaxBlank = options.d0RespectClimaxBlank !== false;
   const isKeepBlank =
-    isDirectiveFreezeBlank ||
+    isDirectiveFreezeBlankNow ||
     (rawKeepBlank &&
       (respectClimaxBlank ||
         isManualKeepBlank ||
@@ -155,7 +154,7 @@ export function getKeepBlankState(
         isUnreviewedHoldBlank));
   return {
     isManualKeepBlank,
-    isDirectiveFreezeBlank,
+    isDirectiveFreezeBlank: isDirectiveFreezeBlankNow,
     isReplanKeepBlank,
     isUnreviewedHoldBlank,
     isClimaxBlank,
@@ -486,9 +485,7 @@ export function compileAdvisoryCompass(
         ? [state.micro.nextD0PickId]
         : [];
 
-  const isManualPick =
-    state.micro.nextD0Action === "pick" &&
-    Boolean(state.micro.nextD0Reason?.includes("手动"));
+  const isManualPick = isManualPickReason(state.micro);
   const manualCandidates = isManualPick
     ? getEligibleSortedCards(sparks, { ignorePrerequisites: true })
     : candidates;
@@ -581,6 +578,15 @@ export function compileAdvisoryCompass(
     effectivePressure = "subtle";
   }
   const protocolPressure: D0PressureLevel = isKeepBlank ? "subtle" : effectivePressure;
+  // V5.3.4 Mixed auto pick (`d0MaxPlotSparks >= 2`, `[ordinary, safeExit]`): ordinary advancing sparks
+  // keep their legitimate guided/assertive push, while auto-picked safe-exit cards are individually
+  // demoted to optional low-pressure framing so they are never upgraded to pushed recommendations.
+  const hasMixedAutoSafeExitDemotion =
+    options.d0PressureMode === "auto" &&
+    !isManualPick &&
+    !isAutoSafeExitOnlySelection &&
+    protocolPressure !== "subtle" &&
+    selectedSparks.some((s) => Boolean(s.isSafeExit));
 
   // V5.3.3/V5.3.4 A02 Tier B zero-spoiler behavioral boundaries (0 bytes when no active ledgers; max 1 line alongside Directed).
   const a02Boundaries =
@@ -744,9 +750,14 @@ export function compileAdvisoryCompass(
         ? `\n     ↳ 角色局内姿态指向：${cleanStance}`
         : "";
       const cleanTrigger = stripNegativeSpoilerBans(sp.trigger_hint);
-      const tag = cleanTrigger ? `[${sparkLabel} | 适用时机:${cleanTrigger}]` : `[${sparkLabel}]`;
+      const isDemotedMixedSafeExit = hasMixedAutoSafeExitDemotion && Boolean(sp.isSafeExit);
+      const cardLabel = isDemotedMixedSafeExit ? "可选退路（轻托备选）" : sparkLabel;
+      const tag = cleanTrigger ? `[${cardLabel} | 适用时机:${cleanTrigger}]` : `[${cardLabel}]`;
       const cleanSparkText = stripNegativeSpoilerBans(sp.onstage_spark);
-      const row = `  ${i + 1}. ${tag} ${cleanSparkText}${stancePart}`;
+      const demoteNote = isDemotedMixedSafeExit
+        ? "（仅作低压力退路备选，切勿按主推进强推）"
+        : "";
+      const row = `  ${i + 1}. ${tag} ${cleanSparkText}${demoteNote}${stancePart}`;
       cueLines.push(row);
       scanCueLines.push(row);
     });
@@ -811,7 +822,7 @@ export function compileAdvisoryCompass(
     suppressionReasons.push("directive_freeze_blank");
   } else if (isReplanKeepBlank) {
     suppressionReasons.push("replan_keep_blank");
-    if (state.micro.nextD0Reason?.includes("仅余退路或待审切口")) {
+    if (isCooldownReserveHold(state.micro)) {
       suppressionReasons.push("safe_exit_or_unreviewed_reserve_held_in_cooldown");
     }
   } else if (isUnreviewedHoldBlank) {
@@ -824,6 +835,9 @@ export function compileAdvisoryCompass(
   }
   if (safeExitAutoPressureCapped) {
     suppressionReasons.push("safe_exit_auto_pressure_capped");
+  }
+  if (hasMixedAutoSafeExitDemotion) {
+    suppressionReasons.push("safe_exit_mixed_pick_demoted");
   }
   if (
     !isManualKeepBlank &&

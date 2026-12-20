@@ -1,138 +1,131 @@
-# NDE V5.3.4 第一批施工与正文先导实验准备报告
+# NDE V5.3.4 第一批施工与正文先导实验准备报告（专项修订版）
 
-- **审计基线**：`5eae294`
-- **交付范围**：工作包 A（确定性工程修复）+ 工作包 B（最小真实正文先导实验准备，2 场景 × 7 臂 = 14 次）
+- **审计与修订范围**：工作包 A（确定性工程修复 + 专项修订补齐）+ 工作包 B（最小真实正文先导实验准备，2 场景 × 7 臂 = 14 次，含真实基线复现、P0 预算/缓存修复、防偷看修订与完整离线复核材料）
+- **版本证据说明**：本工作区容器不包含 `.git` 目录，因此所有与冻结 V5.3.3 基线的对比均以仓库内未改动的正式冻结产包 `NDE-V5.3.3.json`（SHA-256：`2391732b39b4f795f5ea9fdc3c4be11f7441f8d1cdd1d26d6cbb3463d06ff0c2`）为唯一权威源头。
+- **验证层级声明（严格区分，绝不混同）**：
+  1. **已完成（开发者自测，离线/Mock）**：全部引擎、评测与前端工具离线单测通过；隔离 `--beta` 产物打包验证通过并已清理临时文件；`NDE-V5.3.3.json` SHA-256 逐字节未变；前端工作台浏览器实查 0 控制台报错。
+  2. **尚未完成（待独立审查）**：本轮专项修订后的全部新增改动与实验材料**尚未经过独立代码审查**，待人工与独立审查者核验。
+  3. **尚未完成（待真实模型实验）**：全程 **0 次真实付费模型调用**；离线自测仅验证工程确定性、预算守卫与实验材料洁净度，**不构成**任何正文演出质量提升证明。
 - **红线核验**：
-  1. 冻结内测包 `NDE-V5.3.3.json` **完全未改动**，未重新编译覆盖正式发布产物。
-  2. 全程 **0 次真实付费模型调用**，全部功能与回归验证均通过离线逻辑测试、真实日志离线回放及本地 mock transport 完成。
-  3. 未修改 Brain / Sync 官方输出协议（JSON Schema），未向生产 `@D0` 注入任何提问式文案，未合并 A04 与 `nonSpoilerGuard`。
+  1. 冻结内测包 `NDE-V5.3.3.json` **完全未改动**（SHA-256 始终为 `2391732b39b4f795f5ea9fdc3c4be11f7441f8d1cdd1d26d6cbb3463d06ff0c2`）。
+  2. 全程 **0 次真实模型 API 调用**（0 Brain / 0 Sync / 0 Prose / 0 Judge）。
+  3. 未修改 Brain / Sync 官方输出协议（JSON Schema），未向生产 `@D0` 合入实验性人物理解或提问式文案，未放宽 `selectDefaultFirstTurnSparks()` 换盒首轮单卡保护，未添加文风关键词补丁。
   4. 未触碰 `REF/GAL_RESEARCH/*` 与 `REF/doc/*`。
-  5. 工作包 A 与工作包 B 边界清晰，支持独立审查、独立验收与独立回滚。
 
 ---
 
-## 一、工作包 A：确定性工程修复
+## 一、工作包 A：确定性工程修复（含专项修订补齐）
 
 ### 1.1 改动文件清单
 
 | 文件 | 变更摘要 |
 | --- | --- |
-| `nde-v5/types.ts` | 在 `MicroLedger` 中新增可选诊断字段 `lastEmptyPickDiagnostics?: string[]` |
-| `nde-v5/snapshot-export.ts` | 快照导出白名单加入可选字段 `lastEmptyPickDiagnostics`（无值不写入，兼容旧档） |
-| `nde-v5/state.ts` | 拆离退路卡与普通切口、重写 `replan_now` 冷却内留白/补货/唤醒判断、实现无损空选原因诊断、保护 `unreviewed_hold_blank` |
-| `nde-v5/firewall.ts` | 换盒首轮排除退路卡、`getKeepBlankState` 显式识别 `unreviewed_hold_blank`、显式单选退路卡自动压级上限锁为 `subtle`、`decelerate(tabletop_profile)` 与 `decelerate_preempted` 恢复真实有效在场 A02 `⚔️` 边界 |
-| `nde-v5/v534-deterministic-fixes.test.ts` | 新增 4 组定向单测与 R04 `SYNC-R5` 真实快照离线反事实回放 |
-| `eval/r03-research.test.ts` | 同步更新 1 处旧断言（`climax_blank` → `unreviewed_hold_blank`，原分类混淆现已修复） |
-| `eval/r04-exp1-study.test.ts` | 同步更新 `SYNC-R5` 在 V5.3.4 WP-A 修复后的预期断言（不再自动兜底 `SP_102_5`、显式单选退路卡压级为 `subtle`、C 轨减速恢复 A02） |
+| `nde-v5/types.ts` | 在 `MicroLedger` 中新增可选诊断字段 `lastEmptyPickDiagnostics?: string[]`，并新增结构化留白/选卡原因码 `D0ReasonCode` 与 `nextD0ReasonCode?: D0ReasonCode` |
+| `nde-v5/snapshot-export.ts` | 快照导出白名单加入可选字段 `lastEmptyPickDiagnostics` 与 `nextD0ReasonCode`（无值不写入，兼容旧档） |
+| `nde-v5/state.ts` | 拆离退路卡与普通切口、重写 `replan_now` 冷却内留白/补货/唤醒判断、实现无损空选原因诊断、保护 `unreviewed_hold_blank`；新增并导出结构化谓词（`isManualBlankReason` / `isManualPickReason` / `isDirectiveFreezeBlank` / `isCooldownReserveHold` / `isUnreviewedUnlockHold`），兼容旧存档中文文案回退 |
+| `nde-v5/firewall.ts` | 换盒首轮排除退路卡；用结构化谓词替换全部中文 `.includes(...)` 状态判断；显式单选退路卡自动压级上限锁为 `subtle`；多卡上限（`d0MaxPlotSparks >= 2`）且自动混合选中“普通切口 + 退路卡”时，仅对退路卡单张降权为 `[可选退路（轻托备选）]` 并记录 `safe_exit_mixed_pick_demoted`，保留普通切口原有推进力度与手动覆盖权限；`decelerate(tabletop_profile)` 与 `decelerate_preempted` 恢复真实有效在场 A02 `⚔️` 边界 |
+| `nde-v5/orchestrator.ts` | 在指令冻结、手动选卡/清空与异常回退路径统一写入/清空 `nextD0ReasonCode` 并改用 `isDirectiveFreezeBlank` |
+| `nde-v5/v534-deterministic-fixes.test.ts` | 覆盖 `WP-A-1` ~ `WP-A-6`（含 R04 `SYNC-R5` 真实快照离线反事实回放、多卡混合选退路卡单张降权及手动覆盖、`nextD0ReasonCode` 免疫展示文案改写及旧档回退） |
+| `eval/r03-research.test.ts` | 同步更新 1 处旧断言（`climax_blank` → `unreviewed_hold_blank`） |
+| `eval/r04-exp1-study.test.ts` | 同步更新 `SYNC-R5` 在 V5.3.4 WP-A 修复后的预期断言 |
 
 ### 1.2 核心修复细节与不变量核验
 
-#### （1）退路卡（`isSafeExit`）职责与唤醒四层解耦
+#### （1）退路卡（`isSafeExit`）职责、混合选卡降权与唤醒解耦
 1. **默认推荐与自动兜底隔离**：
-   - `nde-v5/firewall.ts` 中 `selectDefaultFirstTurnSparks` 明确过滤 `isSafeExit === true`，换盒首轮仍保持“最多 1 张主切口”保护，不再把退路卡当作主切口自动抛出。
-   - `nde-v5/state.ts` 中将有效剩余切口拆分为 `remainingOrdinaryPlotSparks`（普通推进切口）、`remainingSafeExitSparks`（退路卡）与 `autoFallbackPlotSparks`（严格排除退路卡）。
+   - `nde-v5/firewall.ts` 中 `selectDefaultFirstTurnSparks` 过滤 `isSafeExit === true`，保持换盒首轮“最多 1 张主切口”保护。
+   - `nde-v5/state.ts` 将有效剩余切口拆分为 `remainingOrdinaryPlotSparks`、`remainingSafeExitSparks` 与 `autoFallbackPlotSparks`（严格排除退路卡）。
 2. **`replan_now` 冷却期内三路分流**：
-   - 若仍有普通推进切口：维持温和降级自动挑选普通切口；
-   - 若仅余退路卡或未审视刚解锁切口（且无紧急切换/场景偏移）：降级为 `soft` + `keep_blank` 留白并写入说明，**不**把退路卡抢占进 `selectedSparkIds`，亦**不**提前污染 `staleOnstageDirection`；
-   - 若确实盒空 / 发生 `shift` / `urgent`：走既有破冰重编路径。
-3. **冷却内紧急破冰 vs 冷却后低弹药补货**：
-   - 冷却期内破冰（`pendingEmptyBoxPierce`）仅在“真正盒空且无未审视储备切口”（`usableTotalSparks === 0 && unreviewedReserveCount === 0`）时触发；
-   - 冷却期满后的正常补货（`lowAmmoRestock`）以普通推进切口数量（`usableOrdinarySparks <= 1`）为准，不再因退路卡仍存活而永久拖延补货；同时继续保护 `unreviewed_hold_blank` 首轮不被提前打断（兼容 R03 L2 刚解锁审视窗口）。
-4. **退路卡自动压级上限与手动覆盖**：
-   - 当 Sync 显式仅选中退路卡且玩家未手动锁压级时，状态机与防火墙双端将自动压级上限锁定在 `subtle`（`firewall` 审计记录 `safe_exit_auto_pressure_capped`）；
-   - 当玩家在后台手动选卡（`manualSparkIds`）或手动设定压级（`manualPressure`）时，保持原有手动覆盖权限不受限制。
+   - 有普通推进切口：降级自动挑选普通切口；
+   - 仅余退路卡或未审视刚解锁切口（无 `shift` / `urgent`）：转入 `replan_keep_blank` 留白，不抢占 `selectedSparkIds`，不提前污染 `staleOnstageDirection`；
+   - 真正盒空 / `shift` / `urgent`：走既有破冰重编路径。
+3. **冷却内破冰 vs 冷却后低弹药补货**：
+   - 冷却内破冰仅在 `usableTotalSparks === 0 && unreviewedReserveCount === 0` 时触发；
+   - 冷却期满后补货以普通推进切口 `usableOrdinarySparks <= 1` 为准，不再因退路卡存活而永久拖延补货，同时继续保护 `unreviewed_hold_blank` 首轮审视窗口。
+4. **退路卡自动压级上限与多卡混合单张降权（WP-A-5）**：
+   - 自动仅选中退路卡时，自动压级上限钳制在 `subtle`（`safe_exit_auto_pressure_capped`）；
+   - 当 `d0MaxPlotSparks >= 2` 且自动模式同时选中“普通推进切口 + 退路卡”时，普通切口保留原压级（如 `[推荐落点]` / `[核心推进]`），仅对同批自动选中的退路卡单独降权为 `[可选退路（轻托备选）]` 轻托写法，并在 `suppressionReasons` 记录 `safe_exit_mixed_pick_demoted`；
+   - 玩家手动选卡（`manualSparkIds`）或手动设定压级（`manualPressure`）时保持完整手动覆盖权。
 
-#### （2）无损空选诊断与零卡全链路一致性
-1. **无损保留全部空选成因**：`recordEmptyPickDiagnostics` 区分并完整保留以下标签（允许混合原因并存，不再互相覆盖）：
-   - `raw_empty`、`missing_pick_field`、`invalid_or_unavailable_id`、`prerequisite_blocked`、`unreviewed_unlocked_filtered`、`trace_cooldown_or_cap_filtered`、`stale_box_filtered`。
-   - Brain 正常合并换盒或 NO-OP 刷新后自动清空过期诊断。
-2. **拒绝错误等同**：`play_picks` 搭配空数组 `[]` 绝不被视作“活跃零卡续演”，而是记录具体空选原因并按留白/降级路径处理。
-3. **6 类零卡路径全链路一致**：核验 `manual_keep_blank`、`directive_freeze_blank`、`replan_keep_blank`、`unreviewed_hold_blank`、`climax_blank`、`Directed` 状态下 `compileAdvisoryCompass` 输出的 `selectedSparkIds`、`suppressionReasons`（含 `empty_pick:*` 透出）与 `injectedD0Summary`（Header 零过期切口/零退路泄漏）完全一致。
+#### （2）结构化状态码与无损空选诊断（WP-A-6）
+1. **结构化 `nextD0ReasonCode`**：`manual_keep_blank` / `manual_pick` / `manual_resume_auto` / `directive_freeze` / `cooldown_reserve_hold` / `unreviewed_unlock_hold` / `focus_exit_blank` / `directed_adopt`。状态机与防火墙全部优先读取结构化状态码，改写任何中文展示文案均不影响运行逻辑；仅当读取无该字段的旧存档（`nextD0ReasonCode === undefined`）时优雅回退旧中文文本判定。
+2. **无损保留全部空选成因**：`recordEmptyPickDiagnostics` 完整并存保留 `raw_empty`、`missing_pick_field`、`invalid_or_unavailable_id`、`prerequisite_blocked`、`unreviewed_unlocked_filtered`、`trace_cooldown_or_cap_filtered`、`stale_box_filtered`，拒绝将 `play_picks + []` 误判为“活跃零卡续演”。
+3. **6 类零卡路径全链路一致**：核验 `manual_keep_blank`、`directive_freeze_blank`、`replan_keep_blank`、`unreviewed_hold_blank`、`climax_blank`、`Directed` 状态下 `selectedSparkIds`、`suppressionReasons` 与 `injectedD0Summary` 一致。
 
 #### （3）`decelerate` 轨道 A02 适用性恢复与 `nonSpoilerGuard` 保护
-1. `nde-v5/firewall.ts` 抽出共享的在场有效 A02 判定逻辑（直接读取真实 A02 账本的 `status`、`onstageMuted`、`staleOnstageDirection`、`topologyDriftFloor`、`lastUpdatedFloor`）。
-2. 在 `decelerate(tabletop_profile)`（C 轨）与 `decelerate_preempted` 下恢复渲染有效在场角色的 `⚔️` 利益边界；A/B 轨（`character_driven` / `narrative_scene`）继续保持静默，并在 `suppressionReasons` 写入 `decelerate_a02_muted`。
+1. `nde-v5/firewall.ts` 统一检查真实 A02 账本的 `status`、`onstageMuted`、`staleOnstageDirection`、`topologyDriftFloor`、`lastUpdatedFloor`。
+2. 在 `decelerate(tabletop_profile)`（C 轨）与 `decelerate_preempted` 下恢复渲染有效在场角色的 `⚔️` 行为边界；**A 轨（`air_aftermath`）与 B 轨（`inward_trace`）** 继续保持静默，并在 `suppressionReasons` 写入 `decelerate_a02_muted`（*修订勘误：上一版报告曾将 A/B 轨透镜名误写为 `character_driven / narrative_scene`，现已严格更正为实际源码中的 `air_aftermath / inward_trace`*）。
 3. 验证普通场景切换不截断、不清空 `nonSpoilerGuard`。
 
 ### 1.3 工作包 A 离线验证与 R04 反事实回放摘要
 
-- **真实 R04 `SYNC-R5` 快照离线反事实回放**（`REF/R04/phase2-exp1-sync-P2S_20261219081529_52fa.json`，0 HTTP）：
-  - **T1（原缺陷场景）**：在冷却期内 Sync 发起 `replan_now` 且普通切口仅余刚消费或不可用项、盒内仅余退路卡 `SP_102_5` 时，旧版 V5.3.3 会自动把 `SP_102_5` 塞入 `selectedSparkIds`；V5.3.4 WP-A 正确转入 `keep_blank`（`selectedSparkIds: []`），`staleOnstageDirection` 未被提前置真。
-  - **反事实分支 1（显式单选退路卡）**：当 Sync 显式仅选中 `SP_102_5` 并请求 `push` 时，自动压级上限稳定钳制在 `subtle`。
-  - **反事实分支 2（C 轨 `decelerate`）**：`tabletop_profile` 下减速态成功恢复有效在场 A02 `⚔️` 边界（`hasA02Boundary: true`），而 A/B 轨保持静默并输出 `decelerate_a02_muted`。
-- **完整离线测试集**：`nde-v5/*.test.ts` + `eval/*.test.ts` + `src/utils/*.test.ts` 全部通过（见文末汇总）。
-
-### 1.4 未验证假设与剩余风险（WP-A）
-- 本批未引入“活跃零卡续演”新协议字段（仍属于下一阶段视先导实验结果再决定的协议变更范围），当前仅保证既有留白路径的确定性与一致性。
-- 若未来新增更多 `isSafeExit` 策略或长对话无卡续演模式，仍需结合工作包 B 的真实正文盲评结果评估正文模型对“零切口仅保留在场事实/人物理解”的吸收度。
+- **真实 R04 `SYNC-R5` 快照离线反事实回放**（实文件为 `REF/R04/phase2-exp1-sync-P2E1_20261219204746_3fc7.json`，0 HTTP；*修订勘误：上一版报告误写了历史临时文件名 `phase2-exp1-sync-P2S_20261219081529_52fa.json`，现已更正为仓内真实文件*）：
+  - **T1（原缺陷场景）**：冷却期内仅余退路卡 `SP_102_5` 时，V5.3.4 WP-A 转入 `replan_keep_blank`（`selectedSparkIds: []`），不再强抓 `SP_102_5`，且 `staleOnstageDirection` 未提前置真。
+  - **反事实分支 1（显式单选退路卡）**：Sync 显式仅选 `SP_102_5` 并请求 `push` 时，自动压级钳制在 `subtle`。
+  - **反事实分支 2（C 轨 `decelerate`）**：`tabletop_profile` 下恢复有效在场 A02 `⚔️` 边界；A/B 轨（`air_aftermath` / `inward_trace`）保持静默并输出 `decelerate_a02_muted`。
 
 ---
 
-## 二、工作包 B：最小真实正文先导实验准备（2 场景 × 7 臂 = 14 次）
+## 二、工作包 B：最小真实正文先导实验（2 场景 × 7 臂 = 14 次）
 
 ### 2.1 改动与新增文件清单
 
 | 文件 | 变更摘要 |
 | --- | --- |
-| `eval/v534-prose-pilot-datasets.ts` | 2 个全新原创场景（S1 / S2）× 7 臂（`A, B, C, D, E_q, E_s, F`）= 14 个标准单元；冻结 V5.3.3 Arm B `@D0` 并附 SHA-256 校验锁；显式 `B→C` / `C→D/E_q/E_s/F` 差异清单；后台可审计人物理解出处记录（严格不入正文 Prompt） |
-| `eval/v534-prose-pilot-runner.ts` | 复用了 `eval/strict-transport.ts` 的 `executeStrictSingleDispatch` 与 `inspectRolePreflight`；支持 `pilot_all_14` / `pilot_s1_7` / `pilot_s2_7`、缓存复用与失败重试、严格 0 Brain / 0 Sync / 0 Judge 调用、4 件套导出 |
-| `eval/v534-prose-pilot.test.ts` | 离线单测 + 全链路 mock transport 测试（覆盖公平性/SHA-256 锁/防偷看/零出处泄漏/14 次运行与缓存复用/预检拦截/HTTP 500 禁止自动重试/截断与模型不匹配拒入缓存/4 件套匿名性） |
-| `server.ts` | 注册 `/api/eval/pilot/{catalog,preflight,run,stop,runs/:runId,runs/:runId/export}` 路由，复用 `rootDir` 与 `getEvalLocalDir` 隔离存储 |
-| `src/utils/evalWorkbenchClient.ts` | 新增 V5.3.4 正文先导类型定义与 API 客户端方法 |
-| `src/components/eval/EvalProsePilotSection.tsx` | 新增极简先导实验操作面板（预检卡、复用 Brain 显式确认锁、期望模型锁、3 档启动按钮、结果表与正文展开、4 件套导出、S1/S2 差异与后台出处核查折叠区） |
-| `src/components/eval/EvalBatch0Panel.tsx` | 接入 `V5.3.4 正文先导 (14次)` 子页签 |
+| `eval/v534-pilot-baselines.ts` | 新增离线双引擎真实复现模块：读取未改动 `NDE-V5.3.3.json`（校验 SHA-256），在隔离 Node VM 中运行原生 `applySyncResult + compileAdvisoryCompass` 产出真实冻结 Arm B，同时在完全相同输入夹具上运行当前 WP-A 引擎产出真实 Arm C |
+| `eval/v534-prose-pilot-datasets.ts` | 2 个全新原创场景（S1 / S2）× 7 臂（`A, B, C, D, E_q, E_s, F`）= 14 单元；Arm B 与 Arm C 均改为上述真实引擎实跑产物并配独立硬编码 SHA-256 常量；清除共享上下文中的人为导演禁令；重写 S1/S2 人物理解（区分为已确认事实/合理推测/明确未知）与严格对称的 `E_q`/`E_s`；为 S1/S2 各补 4 组替代玩家输入用于离线防偷看稳健性复核 |
+| `eval/v534-prose-pilot-runner.ts` | 新增统一预算解析器 `resolvePilotEffectiveBudget`（绝不自动抬高全局 `maxCallsPerRun` / `maxBudgetUsd` 至包大小或 `$1`）；新增 `estimatePilotCellCostBounds` 与未知单价告警；统一预检与运行期硬上限守卫；升级 `cache.v2` 按完整脱敏端点路径/模型/采样/Armor/自定义头哈希严格隔离缓存；补全匿名盲评包完整评审上下文与中性维度 |
+| `eval/config-store.ts` | 将 `execution.maxBudgetUsd` 下限钳制从 `0.05` 放宽至 `0.001`，避免低美元预算（如 `$0.01`）被静默抬高 |
+| `eval/v534-prose-pilot.test.ts` | 扩充至 `WP-B-1` ~ `WP-B-5`：真实 `NDE-V5.3.3.json` 复现与硬编码 SHA-256 校验、4 组替代输入防偷看、完整盲评上下文、8 类 P0 预算边界与路径/参数/密钥缓存隔离离线测试 |
+| `server.ts` | `/api/eval/pilot/preflight` 透传可选 `maxCalls`/`maxBudgetUsd`；移除 `/api/eval/pilot/run` 的 `Math.max(0.1, ...)` 抬升逻辑 |
+| `src/utils/evalWorkbenchClient.ts` | 同步新增预检有效预算、单价估算、真实 Arm B/C 溯源哈希及 4 组替代输入类型 |
+| `src/components/eval/EvalProsePilotSection.tsx` | 展示有效调用/美元硬上限、单价估算与预算告警、单轮收紧上限输入、冻结 V5.3.3 Arm B 与 WP-A Arm C 真实哈希溯源及 4 组替代输入防偷看核查区 |
+| `DOC/NDE_V5.3.4_先导实验离线复核材料.md` | 自动离线导出全部 14 份完整模型请求 Prompt、真实 V5.3.3 Arm B vs WP-A Arm C 复现差异与哈希、S1/S2 人物理解溯源与未知边界、`E_q` vs `E_s` 对照、4 组替代输入防偷看复核表、匿名盲评包与揭盲映射结构样例 |
 
-### 2.2 场景与 7 臂对照设计
+### 2.2 真实冻结 Arm B 与 WP-A Arm C 复现哈希
 
-#### （1）两套全新场景（严格排除历史旧样本污染）
-- **S1 · `PILOT_S1_DAILY`（清墨斋雨夜闲茶）**：长期关系积累后的日常闲处，无外部突发危机，玩家主动递茶闲聊并提及一件旧习惯。重点观察：在无新危机切口时，各臂是否能自然承接长期关系余温，避免“走过场/一笔带过”或强行制造冲突。
-- **S2 · `PILOT_S2_PIVOT`（灰塔社融资复核转向）**：多人利益博弈场景，玩家在中途主动跳过主会场原本的融资方案议题，直接翻到审计附件并转向追问一向沉默的配角。重点观察：在玩家焦点转向且主推切口不适用时，V5.3.4 确定性留白 + A02 利益边界、`D` 人物潜台词理解、`E_q` 提问式、`E_s` 自然陈述式转向收口以及 `F` 组合各自对正文演出的实际影响。
+- **冻结源包**：`NDE-V5.3.3.json`（SHA-256：`2391732b39b4f795f5ea9fdc3c4be11f7441f8d1cdd1d26d6cbb3463d06ff0c2`）
+- **S1（清墨斋雨夜闲茶，F45→F46）**：
+  - 同输入夹具 SHA-256：`2d9adf2383e0b41540d3685fdd583348256ab1b87d0dc7d74e6b4e6039a5fec9`
+  - Arm B（冻结 V5.3.3 实跑，冷静期误抓退路卡 `SP_S1_RAIN_CLOSE_EXIT`）：`cca559b6d74a1261c6783e1ae895c030a9614fed0cc0b76dea53d36e5121f1a4`
+  - Arm C（当前 WP-A 实跑，`replan_keep_blank`，逐字节等于实际 WP-A 输出）：`1d0914667cbdf7900e6116f238586dca0a064de5d96f5631357de2e0b3e1c591`
+- **S2（灰塔社融资复核转向，F31→F32）**：
+  - 同输入夹具 SHA-256：`f7e4e707bc60ead2d3ca2adcde3ff3db66ca261835d9ba060fcf305633d16a47`
+  - Arm B（冻结 V5.3.3 实跑，`decelerate` C 轨误静音在场 A02）：`1292abf41db72264b7ea55a1a821efc54a67a75a93c3740f6ce90cf497a943c4`
+  - Arm C（当前 WP-A 实跑，`decelerate` C 轨恢复有效在场 A02 `⚔️`，逐字节等于实际 WP-A 输出）：`a0062176ecabe69428383f62bd6666c85c7508846f008e5a4a3b12c3e562d0f9`
 
-#### （2）7 臂单变量递增控制（单场景 7 臂共享完全一致的系统上下文、历史对话与玩家输入，字节级哈希锁定）
-- **`A`（纯裸模型对照）**：不注入任何 NDE `@D0`。
-- **`B`（V5.3.3 冻结基线）**：硬编码冻结 V5.3.3 行为生成的 `@D0` 文本，并在运行前校验 `frozenV533ArmBSha256`，确保 WP-A 的引擎修复绝不污染 Arm B。
-- **`C`（V5.3.4 确定性修补版）**：仅施加 WP-A 确定性修复后的 `@D0`（去除越权退路卡兜底、补回有效 A02 边界、干净留白），作为 `D / E_q / E_s / F` 的唯一共同基线。
-- **`D`（`C` + 证据归纳型人物理解）**：在 `C` 基础上仅追加简短人物潜台词/关系理解块（每条均对应后台 `characterUnderstandingProvenance` 证据溯源，仅写归纳，绝不把后台出处注释写进正文 Prompt）。
-- **`E_q`（`C` + 提问式轻提示）**：在 `C` 基础上仅追加 2 个简短方向性开放问题。
-- **`E_s`（`C` + 自然陈述式轻提醒）**：在 `C` 基础上仅追加 1 句自然陈述式注意提醒（**S1 与 S2 双场景均完整运行**，直接对比 `E_q` 与 `E_s` 在日常与转向两类场景中的差异）。
-- **`F`（组合臂）**：`D` + 轻提示（在 S1/S2 中组合验证叠加收益与注意力稀释风险）。
+### 2.3 实验公平性与防偷看（Time-Lag）约束
 
-#### （3）防偷看（Time-Lag）与方法边界声明
-1. **严格时间滞后防偷看**：所有 7 臂的 `@D0` 均基于本轮玩家输入**之前**的场内已知信息生成，绝不偷看或提前剧透本轮玩家输入里才发生的新动作/新提问。
-2. **后台出处零泄漏**：`S1-CU-1..5` 与 `S2-CU-1..4` 的证据来源与“为何不是照抄设定”说明仅保存在后台元数据、UI 核查面板与导出报告中，单测强制校验 14 个正文 Prompt 中均不含任何出处编号或溯源注释。
-3. **方法学边界（明确标注，不夸大推论）**：
-   - 本次 `D` / `F` 臂中的人物理解条目由人工基于共享历史证据预先归纳，用于验证**“正文模型作为接收端能否把这类人物理解转化为更好的演出”**，**不能**用来证明 Brain 或未来 Curator 自动产出该类信息的稳定性与准确率。
-   - 2 场景 × 7 臂 = 14 次属于极低成本的方向性先导实验，旨在快速识别明显趋势（如 `B→C` 是否止血、`E_q` vs `E_s` 哪类更少机械感、`D` 是否显著改善人物立体度、组合 `F` 是否过载），不做统计学显著性宣称。
+1. **零人为导演禁令**：S1/S2 共享上下文不再夹带“没有突发变故”“严禁凭空编造……”等导演式禁令，仅客观陈述已落地公开事实与知情边界。
+2. **严格时间滞后与 4 组替代输入检验**：所有引导块严格基于 F45/F31 结束状态构造，绝不偷看 F46（芝麻酥/问晚饭）或 F32（红圈/留存数字先放一放），并经 4 组替代玩家方向（延续原话题、转移对象/话题、拒绝/离开、意外创意方向）离线复核，详见 `DOC/NDE_V5.3.4_先导实验离线复核材料.md`。
+3. **人物理解分级边界**：Arm D / F 仅写“已确认长期事实/模式 + 有先例的合理倾向（明确非必然）+ 明确仍未明之处”，后台出处编号 `S1-CU-1..4` / `S2-CU-1..4` 绝不进入正文 Prompt。
+4. **`E_q` vs `E_s` 对称对照**：两者覆盖范围、信息量、字数与开放度严格对称（均包含 2 条参照，均明确允许维持现状、不起新波澜、或出现出人意料却合乎情理的反应），唯一变量为提问式 vs 陈述式句法。
+5. **方法学边界**：Arm D / F 检验的是**“正文模型接收端上限潜力”**，不证明 Brain/Curator 自动产出的稳定性；2 场景 × 7 臂 = 14 次属于极低成本方向性先导实验，不做统计学显著性宣称。
 
 ---
 
 ## 三、作者亲测操作指引（14 次先导实验运行与导出）
 
-> 提示：本工具严格复用工作台已配置的 `prose` 角色参数，单次请求经由 `strict-transport` 守卫发出（禁止自动重试、禁止重定向、0 次 Brain/Sync/Judge 调用），运行记录与缓存隔离存放在系统用户目录 `~/.nde-eval-workbench/<projectHash>/v534-prose-pilot/` 下，不会污染仓库目录。
+> 提示：本工具严格复用工作台已配置的 `prose` 角色参数与全局预算上限（`maxCallsPerRun` / `maxBudgetUsd`），单次请求经由 `strict-transport` 守卫发出（禁止自动重试、禁止重定向、0 次 Brain/Sync/Judge 调用），运行记录与缓存隔离存放在系统用户目录 `~/.nde-eval-workbench/<projectHash>/v534-prose-pilot/` 下，不会污染仓库目录。
 
-### 第 1 步：确认模型配置
+### 第 1 步：确认模型配置与预算上限
 1. 启动本地工作台并打开 `Eval 工作台` → `模型与密钥配置`。
-2. 建议为 **`Prose（正文模型）`** 单独配置待测正文模型（Provider / Base URL / API Key / Model / Temperature / Max Tokens），并点击保存。
-3. 若确实打算临时复用 `Brain` 角色配置跑正文，无需改配置，但在第 3 步必须手动勾选面板中的**“显式确认允许 Prose 复用 Brain”**开关，否则预检会自动拦截以防误扣费。
+2. 为 **`Prose（正文模型）`** 独立配置 Provider / Base URL / API Key / Model / Temperature / Max Tokens，并尽量填写参考单价（若单价留空，系统会显式提示无法估算美元费用，但仍严格按次数上限硬拦截）。
+3. 核对全局 `maxCallsPerRun` 与 `maxBudgetUsd`（如全量一次跑完 14 次，需手动将全局次数上限设为 `>= 14`；系统**绝不会**在后台静默抬高用户上限）。若采用分步小额度跑法（如设为 `7` 或更低），已成功单元会自动写入缓存，下一次续跑只消耗未缓存单元。
+4. 若确实临时复用 `Brain` 渠道，必须在先导面板手动勾选 **`确认允许复用 Brain 渠道执行`**，否则预检以 0 请求拦截。
 
-### 第 2 步：进入先导面板并完成预检
-1. 切换到 `Batch 0 实验` 标签页，在顶部子导航点击 **`V5.3.4 正文先导 (14次)`**。
-2. 在面板顶部检查预检卡：
-   - 确认显示的 `实际调用模型`、`Provider` 与 `Endpoint` 符合预期；
-   - 推荐在 **`期望模型锁定（expectedModel）`** 输入框填入精确模型名，若上游代理实际返回不一致模型，系统会标记为 `model_mismatch` 且拒绝写入成功缓存；
-   - 缓存策略默认选中 **`复用已成功缓存（推荐）`**（如果中途个别单元格遇到网络超时或 500，再次点击同一按钮时只补跑未成功单元格，已成功样本 0 额外 HTTP 消耗）。
-3. 如需在实跑前复核实验材料，可展开底部的 **`S1 / S2 场景差异与人物理解后台出处核查`** 折叠面板，逐条核对 `B→C`、`C→D/E_q/E_s/F` 差异、Arm B 冻结 SHA-256 及后台证据出处。
+### 第 2 步：核对预检卡与实验材料
+1. 切换到 `Batch 0 实验` → **`V5.3.4 正文先导 (14次)`**。
+2. 核对预检卡中的：Prose 实际模型、脱敏端点路径、缓存命中数、**有效硬上限（次 / 美元）**、预计可执行数、预算跳过数与任何告警提示。
+3. 建议在 **`预期模型锁`** 填入精确模型名，并保持默认缓存策略 **`复用已成功缓存（仅补跑缺失/失败单元）`**。
+4. 如需实跑前复核全部 14 份 Prompt 原文、真实 Arm B/C 哈希与 4 组替代输入评估，可直接审阅 `DOC/NDE_V5.3.4_先导实验离线复核材料.md`。
 
-### 第 3 步：启动先导运行（支持分场景或全量）
-- **稳妥分步跑法（推荐首次使用）**：
-  1. 先点击 **`仅跑 S1 · 7 次`**，等待 7 个单元格完成后检查耗时、完整度与有无截断；
-  2. 确认无误后再点击 **`仅跑 S2 · 7 次`**；
-  3. 最后点击 **`跑全量 14 次`**（在“复用已成功缓存”模式下会 0 额外费用地把 S1 + S2 合并成一份完整的 14 单元格运行记录与联合盲评包）。
-- **一步全量跑法**：直接点击 **`跑全量 14 次`**。运行中可随时点击 **`中止运行`**。
+### 第 3 步：启动先导运行
+- **稳妥分步跑法（推荐）**：先点 **`仅运行 S1 · 7 次`** → 检查完整度与字数 → 再点 **`仅运行 S2 · 7 次`** → 最后点 **`一键运行全量 14 次`**（复用缓存，0 额外请求合成联合 14 格记录与双场景盲评包）。
+- **一步全量跑法**：确保全局次数上限 `>= 14` 后直接点击 **`一键运行全量 14 次`**。运行中可随时点击 **`中止运行`**。
 
 ### 第 4 步：导出 4 件套并开展匿名盲评
-运行完成后，在结果卡片顶部点击以下 4 个导出按钮：
-1. **`导出盲评包 (.md)`**：完全去除了臂名（`A/B/C/D/E_q/E_s/F`）、Prompt 差异与后台出处，仅保留场景公共背景、玩家输入及打乱顺序后的 `样本 1 ~ 样本 7` 正文，可直接交给独立审阅者或盲读打分。
-2. **`导出揭晓映射 (.json)`**：记录 `blindSeed` 与每个 `样本 N` 对应的真实臂号及单元格 ID，待盲评定稿后再核对。
-3. **`导出完整研究报告 (.md)`**：汇总本次运行指纹、调用与费用统计、`B→C` 与 `C→D/E_q/E_s/F` 差异、后台人物理解出处清单及全部 14 份正文全文对照。
-4. **`导出原始数据 (.json)`**：完整保存每格的系统/用户 Prompt 哈希、模型一致性、token/耗时/状态审计信息，便于后续复核或归档。
+1. **`匿名盲评包 (.md)`**：包含完整一致的共享场景设定、长期公共历史节点、知情边界、近期公开对话、玩家最新输入、中性 5 维评审表与打乱后的 `样本 1 ~ 样本 7` 正文，严格隐藏臂名、引导原文与后台出处。
+2. **`独立揭盲映射 (.json)`**：独立保存 `blindSeed` 与真实臂号映射，待盲评定稿后再核对。
+3. **`完整研究报告 (.md)`**：汇总调用与费用统计、冻结 `NDE-V5.3.3.json` 溯源哈希、`B→C` 与 `C→D/E_q/E_s/F` 差异、后台人物理解出处清单及全部 14 份正文全文对照。
+4. **`原始 JSON`**：完整保存每格 Prompt 哈希、模型一致性、Token/耗时/状态审计信息，不含任何 API Key 或查询密钥。

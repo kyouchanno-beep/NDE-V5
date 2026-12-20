@@ -1998,9 +1998,33 @@ export interface PilotArmDiffRecord {
   unchangedElements: string[];
 }
 
+export interface PilotEffectiveBudget {
+  globalMaxCallsPerRun: number;
+  globalMaxBudgetUsd: number;
+  requestedMaxCalls?: number;
+  requestedMaxBudgetUsd?: number;
+  effectiveMaxCalls: number;
+  effectiveMaxBudgetUsd: number;
+  maxCallsSource: "global_config" | "per_run_lower_cap" | "global_ceiling_clamped";
+  maxBudgetUsdSource: "global_config" | "per_run_lower_cap" | "global_ceiling_clamped";
+}
+
+export interface PilotAlternativePlayerInput {
+  inputId: string;
+  directionKind:
+    | "continue_topic"
+    | "shift_focus"
+    | "refuse_or_exit"
+    | "creative_unexpected";
+  directionLabel: string;
+  text: string;
+  offlineAntiPeekingAssessment: string;
+}
+
 export interface PilotCharacterUnderstandingProvenance {
   itemId: string;
   dimension: string;
+  epistemicTier?: "confirmed_fact_or_pattern" | "reasonable_inference" | "explicit_unknown";
   claimSummary: string;
   supportingEvidence: string;
   semanticDeltaOverRecentTurns: string;
@@ -2017,8 +2041,14 @@ export interface PilotScenarioCatalogItem {
   neutralGenre: string;
   presentCharacters: string[];
   latestPlayerInput: { floor: number; label: string; text: string };
+  alternativePlayerInputs?: PilotAlternativePlayerInput[];
   frozenV533ArmBSha256: string;
+  frozenV533SourceBundlePath?: string;
+  frozenV533SourceBundleSha256?: string;
+  baselineFixtureInputSha256?: string;
   frozenV533ArmBOriginNote: string;
+  armCSha256?: string;
+  armCMatchesActualWpA?: boolean;
   armDiffs: PilotArmDiffRecord[];
   characterUnderstandingProvenance: PilotCharacterUnderstandingProvenance[];
   armPreviews: Array<{
@@ -2044,6 +2074,7 @@ export interface PilotCatalogResponse {
   }>;
   prosePreflight: PilotRolePreflightSummary;
   roleFingerprint: RoleModelFingerprint;
+  effectiveBudget?: PilotEffectiveBudget;
   cachedOkByScenario: Record<"PILOT_S1_DAILY" | "PILOT_S2_PIVOT", number>;
   cachedOkTotal: number;
   scenarios: PilotScenarioCatalogItem[];
@@ -2062,6 +2093,18 @@ export interface PilotPreflightPreview {
   brainCalls: 0;
   syncCalls: 0;
   judgeCalls: 0;
+  budget: PilotEffectiveBudget;
+  effectiveMaxCalls: number;
+  effectiveMaxBudgetUsd: number;
+  pricingKnown: boolean;
+  costEstimable: boolean;
+  estimatedMinPromptCostUsd: number | null;
+  estimatedPlannedCostUsd: number | null;
+  expectedExecutableLiveCalls: number;
+  expectedSkippedBudgetUnits: number;
+  callsBudgetInsufficient: boolean;
+  usdBudgetInsufficient: boolean;
+  budgetWarnings: string[];
   preflight: PilotRolePreflightSummary;
   roleFingerprint: RoleModelFingerprint;
 }
@@ -2120,6 +2163,8 @@ export interface PilotRunRecord {
   cachePolicy: PilotCachePolicy;
   maxCalls: number;
   maxBudgetUsd: number;
+  effectiveBudget?: PilotEffectiveBudget;
+  budgetWarnings?: string[];
   expectedModel?: string;
   confirmReuseBrain: boolean;
   datasetFingerprint: string;
@@ -2168,6 +2213,8 @@ export async function previewPilotPlan(
     cachePolicy?: PilotCachePolicy;
     expectedModel?: string;
     confirmReuseBrain?: boolean;
+    maxCalls?: number;
+    maxBudgetUsd?: number;
   },
   accessToken?: string
 ): Promise<{ ok: boolean; preview: PilotPreflightPreview }> {

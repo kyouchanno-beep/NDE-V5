@@ -57,6 +57,29 @@ function statusTone(status: string, t: PromptStudioTheme): string {
   return t.inkMuted;
 }
 
+function epistemicTierLabel(tier?: string): string {
+  if (tier === "confirmed_fact_or_pattern") return "已确认事实/模式";
+  if (tier === "reasonable_inference") return "合理倾向推测";
+  if (tier === "explicit_unknown") return "明确仍未明之处";
+  return "已溯源";
+}
+
+function parseOptionalPositiveInt(raw: string): number | undefined {
+  const trimmed = raw.trim();
+  if (!trimmed) return undefined;
+  const n = Number(trimmed);
+  if (!Number.isFinite(n) || n < 1) return undefined;
+  return Math.round(n);
+}
+
+function parseOptionalPositiveFloat(raw: string): number | undefined {
+  const trimmed = raw.trim();
+  if (!trimmed) return undefined;
+  const n = Number(trimmed);
+  if (!Number.isFinite(n) || n <= 0) return undefined;
+  return Number(n.toFixed(6));
+}
+
 export function EvalProsePilotSection({
   theme: t,
   accessToken,
@@ -69,10 +92,13 @@ export function EvalProsePilotSection({
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [noticeMsg, setNoticeMsg] = useState<string | null>(null);
 
+  const [previewPack, setPreviewPack] = useState<PilotPackId>("pilot_all_14");
   const [cachePolicy, setCachePolicy] = useState<PilotCachePolicy>("reuse_cached_ok");
   const [expectedModel, setExpectedModel] = useState("");
   const [confirmReuseBrain, setConfirmReuseBrain] = useState(false);
   const [blindSeed, setBlindSeed] = useState("");
+  const [perRunMaxCallsInput, setPerRunMaxCallsInput] = useState("");
+  const [perRunMaxUsdInput, setPerRunMaxUsdInput] = useState("");
   const [planPreview, setPlanPreview] = useState<PilotPreflightPreview | null>(null);
   const [expandedScenarioId, setExpandedScenarioId] = useState<string | null>("PILOT_S1_DAILY");
   const [expandedCellId, setExpandedCellId] = useState<string | null>(null);
@@ -102,14 +128,19 @@ export function EvalProsePilotSection({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [accessToken]);
 
+  const parsedMaxCalls = parseOptionalPositiveInt(perRunMaxCallsInput);
+  const parsedMaxUsd = parseOptionalPositiveFloat(perRunMaxUsdInput);
+
   useEffect(() => {
     let cancelled = false;
     void previewPilotPlan(
       {
-        pack: "pilot_all_14",
+        pack: previewPack,
         cachePolicy,
         expectedModel: expectedModel.trim() || undefined,
         confirmReuseBrain,
+        maxCalls: parsedMaxCalls,
+        maxBudgetUsd: parsedMaxUsd,
       },
       accessToken
     )
@@ -122,7 +153,16 @@ export function EvalProsePilotSection({
     return () => {
       cancelled = true;
     };
-  }, [accessToken, cachePolicy, expectedModel, confirmReuseBrain, catalog?.cachedOkTotal]);
+  }, [
+    accessToken,
+    previewPack,
+    cachePolicy,
+    expectedModel,
+    confirmReuseBrain,
+    parsedMaxCalls,
+    parsedMaxUsd,
+    catalog?.cachedOkTotal,
+  ]);
 
   useEffect(() => {
     if (!activeRun || activeRun.status !== "running") return;
@@ -142,6 +182,7 @@ export function EvalProsePilotSection({
   }, [activeRun, accessToken]);
 
   const handleLaunch = async (pack: PilotPackId) => {
+    setPreviewPack(pack);
     setLaunching(true);
     setErrorMsg(null);
     setNoticeMsg(null);
@@ -153,6 +194,8 @@ export function EvalProsePilotSection({
           expectedModel: expectedModel.trim() || undefined,
           confirmReuseBrain,
           blindSeed: blindSeed.trim() || undefined,
+          maxCalls: parsedMaxCalls,
+          maxBudgetUsd: parsedMaxUsd,
         },
         accessToken
       );
@@ -160,7 +203,9 @@ export function EvalProsePilotSection({
       if (res.run.status === "failed_preflight") {
         setErrorMsg(res.run.stopReason || "预检拦截（0 次网络请求）。");
       } else {
-        setNoticeMsg(`已启动先导实验 ${res.run.runId}（仅调用 Prose，0 Brain / 0 Sync / 0 Judge）。`);
+        setNoticeMsg(
+          `已启动先导实验 ${res.run.runId}（仅调用 Prose，有效上限 ${res.run.maxCalls} 次 / $${res.run.maxBudgetUsd}，0 Brain / 0 Sync / 0 Judge）。`
+        );
       }
       const cat = await fetchPilotCatalog(accessToken);
       setCatalog(cat.catalog);
@@ -224,9 +269,9 @@ export function EvalProsePilotSection({
               V5.3.4 最小正文先导实验（2 全新场景 × 7 臂 = 14 次 Prose 调用）
             </h3>
             <p className="text-[11px] mt-1 leading-relaxed" style={{ color: t.inkSecondary }}>
-              对比 A（无 NDE）/ B（冻结 V5.3.3 原生产 @D0）/ C（清理后干净 @D0）/ D（C+高语义增量人物理解）/
-              E_q（C+提问式思考支持）/ E_s（C+语义等价陈述式）/ F（C+人物理解+提问式）。
-              默认仅调用 <strong>Prose</strong> 角色（0 Brain / 0 Sync / 0 Judge），每单元严格单次 HTTP 守卫、禁止自动重试。
+              对比 A（无 NDE）/ B（冻结 V5.3.3 原产包实跑 @D0）/ C（当前 WP-A 实跑 @D0）/
+              D（C+可溯源人物理解）/ E_q（C+提问式思考支持）/ E_s（C+语义等价陈述式）/ F（C+人物理解+提问式）。
+              默认仅调用 <strong>Prose</strong> 角色（0 Brain / 0 Sync / 0 Judge），每单元严格单次 HTTP 守卫、禁止自动重试，预算上限绝不静默抬高。
             </p>
           </div>
           <div className="flex items-center gap-2">
@@ -250,7 +295,7 @@ export function EvalProsePilotSection({
           </div>
         </div>
 
-        {/* Preflight & Lock Row */}
+        {/* Preflight, Budget & Lock Row */}
         {preflight && (
           <div
             className="mt-2 pt-3 border-t grid grid-cols-1 lg:grid-cols-2 gap-3 text-[11px]"
@@ -270,16 +315,48 @@ export function EvalProsePilotSection({
                 </span>
               </div>
               <div className="flex items-center justify-between gap-2">
-                <span style={{ color: t.inkMuted }}>本地已缓存成功单元</span>
+                <span style={{ color: t.inkMuted }}>本地缓存命中（按当前路径/模型隔离）</span>
                 <span style={{ color: t.inkPrimary }}>
                   S1: {catalog?.cachedOkByScenario.PILOT_S1_DAILY || 0}/7 ｜ S2:{" "}
-                  {catalog?.cachedOkByScenario.PILOT_S2_PIVOT || 0}/7 ｜ 预计全量真实请求:{" "}
-                  {planPreview ? planPreview.plannedLiveHttpCalls : "-"}
+                  {catalog?.cachedOkByScenario.PILOT_S2_PIVOT || 0}/7
                 </span>
               </div>
+              {planPreview && (
+                <>
+                  <div className="flex items-center justify-between gap-2">
+                    <span style={{ color: t.inkMuted }}>有效硬上限（绝不自动抬高）</span>
+                    <span style={{ color: t.inkPrimary }}>
+                      {planPreview.effectiveMaxCalls} 次（全局 {planPreview.budget.globalMaxCallsPerRun}）｜ $
+                      {planPreview.effectiveMaxBudgetUsd}（全局 ${planPreview.budget.globalMaxBudgetUsd}）
+                    </span>
+                  </div>
+                  <div className="flex items-center justify-between gap-2">
+                    <span style={{ color: t.inkMuted }}>预检执行规划（{planPreview.pack}）</span>
+                    <span
+                      style={{
+                        color:
+                          planPreview.expectedSkippedBudgetUnits > 0 ? t.danger : t.inkPrimary,
+                      }}
+                    >
+                      待发 {planPreview.plannedLiveHttpCalls} ｜ 预计可执行 {planPreview.expectedExecutableLiveCalls} ｜
+                      预算跳过 {planPreview.expectedSkippedBudgetUnits}
+                    </span>
+                  </div>
+                  <div className="flex items-center justify-between gap-2">
+                    <span style={{ color: t.inkMuted }}>费用估算状态</span>
+                    <span style={{ color: planPreview.pricingKnown ? t.inkSecondary : t.danger }}>
+                      {planPreview.pricingKnown
+                        ? `最低输入 $${(planPreview.estimatedMinPromptCostUsd ?? 0).toFixed(5)} · 预计含输出 $${(
+                            planPreview.estimatedPlannedCostUsd ?? 0
+                          ).toFixed(5)}`
+                        : "单价未配置（无法估算美元，仍按次数上限硬控）"}
+                    </span>
+                  </div>
+                </>
+              )}
               {preflight.reusedBrain && (
                 <label
-                  className="inline-flex items-center gap-1.5 mt-1 cursor-pointer"
+                  className="inline-flex items-center gap-1.5 mt-1 cursor-pointer font-sans"
                   style={{ color: t.danger }}
                 >
                   <input
@@ -324,6 +401,37 @@ export function EvalProsePilotSection({
                 )}
               </div>
 
+              <div className="grid grid-cols-2 gap-2">
+                <label className="flex items-center gap-1.5" style={{ color: t.inkMuted }}>
+                  <span className="whitespace-nowrap">本轮次数收紧</span>
+                  <input
+                    type="number"
+                    min={1}
+                    max={1000}
+                    step={1}
+                    value={perRunMaxCallsInput}
+                    onChange={(e) => setPerRunMaxCallsInput(e.target.value)}
+                    placeholder={`全局 ${catalog?.effectiveBudget?.globalMaxCallsPerRun ?? "-"}`}
+                    className="w-full min-w-0 px-2 py-1 text-[11px] font-mono-code border rounded bg-transparent"
+                    style={{ borderColor: t.hairline, color: t.inkPrimary }}
+                  />
+                </label>
+                <label className="flex items-center gap-1.5" style={{ color: t.inkMuted }}>
+                  <span className="whitespace-nowrap">本轮美元收紧</span>
+                  <input
+                    type="number"
+                    min={0.001}
+                    max={200}
+                    step={0.01}
+                    value={perRunMaxUsdInput}
+                    onChange={(e) => setPerRunMaxUsdInput(e.target.value)}
+                    placeholder={`全局 $${catalog?.effectiveBudget?.globalMaxBudgetUsd ?? "-"}`}
+                    className="w-full min-w-0 px-2 py-1 text-[11px] font-mono-code border rounded bg-transparent"
+                    style={{ borderColor: t.hairline, color: t.inkPrimary }}
+                  />
+                </label>
+              </div>
+
               <div className="flex flex-wrap items-center gap-3">
                 <label className="inline-flex items-center gap-1.5 cursor-pointer" style={{ color: t.inkSecondary }}>
                   <input
@@ -356,11 +464,27 @@ export function EvalProsePilotSection({
           </div>
         )}
 
+        {/* Unified Preflight Budget Warnings */}
+        {planPreview && planPreview.budgetWarnings.length > 0 && (
+          <div
+            className="mt-2 px-3 py-2 border rounded text-[11px] flex flex-col gap-1"
+            style={{ borderColor: t.danger, backgroundColor: t.surfaceSubtle, color: t.danger }}
+          >
+            {planPreview.budgetWarnings.map((warning, idx) => (
+              <div key={idx} className="flex items-start gap-1.5">
+                <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+                <span>{warning}</span>
+              </div>
+            ))}
+          </div>
+        )}
+
         {/* Launch Buttons */}
         <div className="mt-2 pt-3 border-t flex flex-wrap items-center gap-2" style={{ borderColor: t.hairline }}>
           <button
             type="button"
             disabled={launching || isRunning}
+            onMouseEnter={() => setPreviewPack("pilot_all_14")}
             onClick={() => void handleLaunch("pilot_all_14")}
             className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded cursor-pointer disabled:opacity-50"
             style={{ backgroundColor: t.accent, color: t.accentTextOnSolid }}
@@ -371,6 +495,7 @@ export function EvalProsePilotSection({
           <button
             type="button"
             disabled={launching || isRunning}
+            onMouseEnter={() => setPreviewPack("pilot_s1_7")}
             onClick={() => void handleLaunch("pilot_s1_7")}
             className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs border rounded cursor-pointer disabled:opacity-50"
             style={{ borderColor: t.hairline, color: t.inkPrimary }}
@@ -381,6 +506,7 @@ export function EvalProsePilotSection({
           <button
             type="button"
             disabled={launching || isRunning}
+            onMouseEnter={() => setPreviewPack("pilot_s2_7")}
             onClick={() => void handleLaunch("pilot_s2_7")}
             className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs border rounded cursor-pointer disabled:opacity-50"
             style={{ borderColor: t.hairline, color: t.inkPrimary }}
@@ -436,7 +562,8 @@ export function EvalProsePilotSection({
               </span>
               <span className="text-[11px] font-mono-code" style={{ color: t.inkSecondary }}>
                 成功 {activeRun.metrics.okUnits}/{activeRun.metrics.totalUnits} ｜ HTTP{" "}
-                {activeRun.metrics.actualHttpDispatches} ｜ 缓存 {activeRun.metrics.cacheHits} ｜ 异常{" "}
+                {activeRun.metrics.actualHttpDispatches}/{activeRun.maxCalls} ｜ 缓存{" "}
+                {activeRun.metrics.cacheHits} ｜ 预算跳过 {activeRun.metrics.skippedBudgetUnits} ｜ 异常{" "}
                 {failedOrBadCount} ｜ Brain/Sync/Judge: 0/0/0
               </span>
             </div>
@@ -569,11 +696,11 @@ export function EvalProsePilotSection({
         </div>
       )}
 
-      {/* Frozen Scenarios, B->C/C->D/E/F Diffs & Backstage Provenance Audit */}
+      {/* Frozen Scenarios, Real Arm B/C Provenance, Diffs, Anti-Peeking & Backstage Provenance Audit */}
       {catalog && (
         <div className="flex flex-col gap-3">
           <div className="text-xs font-semibold" style={{ color: t.inkPrimary }}>
-            冻结实验样本与变量差异审计（数据集指纹：{catalog.datasetFingerprint}）
+            冻结实验样本与真实基线复现审计（数据集指纹：{catalog.datasetFingerprint}）
           </div>
           {catalog.scenarios.map((sc) => {
             const isOpen = expandedScenarioId === sc.scenarioId;
@@ -592,9 +719,10 @@ export function EvalProsePilotSection({
                     <div className="text-xs font-semibold" style={{ color: t.inkPrimary }}>
                       {sc.shortCode} · {sc.title}
                     </div>
-                    <div className="text-[11px] mt-0.5" style={{ color: t.inkMuted }}>
-                      冻结 V5.3.3 Arm B SHA-256: <span className="font-mono-code">{sc.frozenV533ArmBSha256.slice(0, 16)}…</span> ｜ 在场：
-                      {sc.presentCharacters.join("、")}
+                    <div className="text-[11px] mt-0.5 font-mono-code" style={{ color: t.inkMuted }}>
+                      V5.3.3 Arm B: {sc.frozenV533ArmBSha256.slice(0, 12)}… ｜ WP-A Arm C:{" "}
+                      {sc.armCSha256 ? `${sc.armCSha256.slice(0, 12)}…` : "-"}
+                      {sc.armCMatchesActualWpA ? "（逐字节一致）" : ""} ｜ 在场：{sc.presentCharacters.join("、")}
                     </div>
                   </div>
                   {isOpen ? (
@@ -609,8 +737,20 @@ export function EvalProsePilotSection({
                     style={{ borderColor: t.hairline }}
                   >
                     <div style={{ color: t.inkSecondary }}>
-                      <strong>玩家最新输入（F{sc.latestPlayerInput.floor}）：</strong>
+                      <strong>默认测试输入（F{sc.latestPlayerInput.floor}）：</strong>
                       {sc.latestPlayerInput.text}
+                    </div>
+                    <div
+                      className="p-2 border rounded font-mono-code text-[10px] leading-relaxed"
+                      style={{ borderColor: t.hairline, backgroundColor: t.surfaceSubtle, color: t.inkSecondary }}
+                    >
+                      <div>
+                        冻结产包来源：{sc.frozenV533SourceBundlePath || "NDE-V5.3.3.json"}（SHA-256:{" "}
+                        {sc.frozenV533SourceBundleSha256 || "-"}）
+                      </div>
+                      <div>同输入夹具 SHA-256：{sc.baselineFixtureInputSha256 || "-"}</div>
+                      <div>Arm B（冻结 V5.3.3 实跑）SHA-256：{sc.frozenV533ArmBSha256}</div>
+                      <div>Arm C（当前 WP-A 实跑）SHA-256：{sc.armCSha256 || "-"}</div>
                     </div>
                     <div style={{ color: t.inkMuted }}>{sc.frozenV533ArmBOriginNote}</div>
 
@@ -646,7 +786,7 @@ export function EvalProsePilotSection({
                             style={{ borderColor: t.hairline, backgroundColor: t.surfaceSubtle }}
                           >
                             <div className="font-medium" style={{ color: t.inkPrimary }}>
-                              [{p.itemId}] {p.dimension}：{p.claimSummary}
+                              [{p.itemId}] {p.dimension}（{epistemicTierLabel(p.epistemicTier)}）：{p.claimSummary}
                             </div>
                             <div className="mt-0.5" style={{ color: t.inkSecondary }}>
                               证据：{p.supportingEvidence} ｜ 语义增量：{p.semanticDeltaOverRecentTurns}
@@ -655,6 +795,33 @@ export function EvalProsePilotSection({
                         ))}
                       </div>
                     </div>
+
+                    {sc.alternativePlayerInputs && sc.alternativePlayerInputs.length > 0 && (
+                      <div>
+                        <div className="font-semibold mb-1.5" style={{ color: t.inkPrimary }}>
+                          离线防偷看多输入稳健性复核（4 组替代玩家方向，均复用同一份本轮前引导，0 次模型调用）
+                        </div>
+                        <div className="flex flex-col gap-1.5">
+                          {sc.alternativePlayerInputs.map((alt) => (
+                            <div
+                              key={alt.inputId}
+                              className="p-2 border rounded"
+                              style={{ borderColor: t.hairline, backgroundColor: t.surfaceSubtle }}
+                            >
+                              <div className="font-medium" style={{ color: t.inkPrimary }}>
+                                [{alt.inputId}] {alt.directionLabel}
+                              </div>
+                              <div className="mt-0.5" style={{ color: t.inkSecondary }}>
+                                替代输入：{alt.text}
+                              </div>
+                              <div className="mt-0.5" style={{ color: t.inkMuted }}>
+                                防偷看评估：{alt.offlineAntiPeekingAssessment}
+                              </div>
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+                    )}
                   </div>
                 )}
               </div>

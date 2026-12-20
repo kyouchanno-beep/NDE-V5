@@ -124,6 +124,7 @@ export interface WhitelistedSnapshotState {
     | "nextD0PickId"
     | "nextD0PickIds"
     | "nextD0Reason"
+    | "nextD0ReasonCode"
     | "nextDecelerateLens"
     | "nextNonEventAnchor"
     | "nextDecelerateReason"
@@ -230,6 +231,7 @@ function pickWhitelistedMicro(micro: MicroLedger): WhitelistedSnapshotState["mic
     nextD0PickId: String(micro.nextD0PickId || ""),
     ...(Array.isArray(micro.nextD0PickIds) ? { nextD0PickIds: micro.nextD0PickIds } : {}),
     nextD0Reason: String(micro.nextD0Reason || ""),
+    ...(micro.nextD0ReasonCode ? { nextD0ReasonCode: micro.nextD0ReasonCode } : {}),
     ...(micro.nextDecelerateLens ? { nextDecelerateLens: micro.nextDecelerateLens } : {}),
     ...(typeof micro.nextNonEventAnchor === "string"
       ? { nextNonEventAnchor: micro.nextNonEventAnchor }

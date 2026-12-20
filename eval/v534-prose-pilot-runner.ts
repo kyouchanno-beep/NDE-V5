@@ -7,6 +7,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { join } from "node:path";
+import { estimateTokens } from "../nde-v5/llm.ts";
 import type { RoleModelFingerprint } from "../src/utils/evalWorkbenchClient.ts";
 import {
   collectConfigSecrets,
@@ -16,6 +17,7 @@ import {
   redactSecrets,
   resolveEffectiveRoleConfig,
   type EvalCodeFingerprint,
+  type EvalRoleModelConfig,
   type EvalWorkbenchStoredConfig,
 } from "./config-store.ts";
 import {
@@ -38,6 +40,46 @@ import {
 } from "./v534-prose-pilot-datasets.ts";
 
 export type PilotCachePolicy = "reuse_cached_ok" | "force_resample";
+
+/** Conservative assumed completion token count used ONLY for preflight planning estimates (never fabricated as spent cost). */
+export const PILOT_PREFLIGHT_ASSUMED_COMPLETION_TOKENS = 900;
+
+export interface PilotEffectiveBudget {
+  globalMaxCallsPerRun: number;
+  globalMaxBudgetUsd: number;
+  requestedMaxCalls?: number;
+  requestedMaxBudgetUsd?: number;
+  effectiveMaxCalls: number;
+  effectiveMaxBudgetUsd: number;
+  maxCallsSource: "global_config" | "per_run_lower_cap" | "global_ceiling_clamped";
+  maxBudgetUsdSource: "global_config" | "per_run_lower_cap" | "global_ceiling_clamped";
+}
+
+export interface PilotPreflightPreview {
+  pack: PilotPackId;
+  packLabel: string;
+  cachePolicy: PilotCachePolicy;
+  totalUnits: number;
+  cachedUnits: number;
+  plannedLiveHttpCalls: number;
+  brainCalls: 0;
+  syncCalls: 0;
+  judgeCalls: 0;
+  budget: PilotEffectiveBudget;
+  effectiveMaxCalls: number;
+  effectiveMaxBudgetUsd: number;
+  pricingKnown: boolean;
+  costEstimable: boolean;
+  estimatedMinPromptCostUsd: number | null;
+  estimatedPlannedCostUsd: number | null;
+  expectedExecutableLiveCalls: number;
+  expectedSkippedBudgetUnits: number;
+  callsBudgetInsufficient: boolean;
+  usdBudgetInsufficient: boolean;
+  budgetWarnings: string[];
+  preflight: RolePreflightSummary;
+  roleFingerprint: RoleModelFingerprint;
+}
 
 export interface PilotCellResult {
   cellId: string;
@@ -136,6 +178,8 @@ export interface PilotRunRecord {
   cachePolicy: PilotCachePolicy;
   maxCalls: number;
   maxBudgetUsd: number;
+  effectiveBudget: PilotEffectiveBudget;
+  budgetWarnings: string[];
   expectedModel?: string;
   confirmReuseBrain: boolean;
   datasetFingerprint: string;
@@ -176,6 +220,8 @@ export interface PilotRunOptions {
   confirmReuseBrain?: boolean;
   blindSeed?: string;
   delayMsBetweenCalls?: number;
+  /** Optional normalized custom headers hashed (never stored plaintext) into cache key isolation. */
+  customHeaders?: Record<string, string>;
   rootDir?: string;
   /** @deprecated alias for rootDir kept for isolated unit tests */
   localDir?: string;
@@ -192,7 +238,7 @@ export const PILOT_PACK_LABELS: Record<PilotPackId, string> = {
 };
 
 function sha256Hex(text: string): string {
-  return createHash("sha256").update(text).digest("hex");
+  return createHash("sha256").update(text, "utf-8").digest("hex");
 }
 
 function sha12(text: string): string {
@@ -268,18 +314,55 @@ export function listPilotRuns(rootDir?: string): PilotRunIndexEntry[] {
   return entries.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
 }
 
+/**
+ * Normalizes an endpoint URL for cache isolation & redacted diagnostics:
+ * - Preserves `protocol`, `host` (including port), and clean `pathname` so distinct API routes
+ *   on the same host NEVER collide in cache.
+ * - Strips userinfo, query parameters (`?key=...`), and hash fragments so secrets NEVER enter
+ *   cache metadata, fingerprints, or reports.
+ */
+export function normalizeSafeEndpoint(rawBaseUrl: string): {
+  normalizedEndpoint: string;
+  endpointHost: string;
+} {
+  const clean = String(rawBaseUrl || "").trim();
+  if (!clean) {
+    return { normalizedEndpoint: "(unset)", endpointHost: "(unset)" };
+  }
+  try {
+    const u = new URL(clean);
+    const cleanPath = u.pathname.replace(/\/+$/, "") || "";
+    const normalizedEndpoint = `${u.protocol.toLowerCase()}//${u.host.toLowerCase()}${cleanPath}`;
+    return {
+      normalizedEndpoint,
+      endpointHost: normalizedEndpoint,
+    };
+  } catch {
+    const stripped = redactSecrets(clean.split("?")[0].split("#")[0].replace(/\/+$/, ""));
+    return {
+      normalizedEndpoint: stripped || "(invalid)",
+      endpointHost: stripped || "(invalid)",
+    };
+  }
+}
+
+function hashCustomHeaders(headers?: Record<string, string>): string {
+  if (!headers || typeof headers !== "object") return "none";
+  const pairs = Object.entries(headers)
+    .map(([k, v]) => [String(k).trim().toLowerCase(), String(v ?? "").trim()] as const)
+    .filter(([k]) => k.length > 0)
+    .sort((a, b) => a[0].localeCompare(b[0]));
+  if (pairs.length === 0) return "none";
+  return sha256Hex(JSON.stringify(pairs)).slice(0, 16);
+}
+
 function buildRoleFingerprint(config: EvalWorkbenchStoredConfig): RoleModelFingerprint {
   const eff = resolveEffectiveRoleConfig(config, "prose");
-  let host = eff.baseUrl;
-  try {
-    host = new URL(eff.baseUrl).host;
-  } catch {
-    // keep raw
-  }
+  const { normalizedEndpoint } = normalizeSafeEndpoint(eff.baseUrl);
   return {
     role: "prose",
     provider: eff.provider,
-    endpointHost: host,
+    endpointHost: normalizedEndpoint,
     model: eff.model,
     temperature: eff.temperature,
     maxTokens: eff.maxTokens,
@@ -288,23 +371,164 @@ function buildRoleFingerprint(config: EvalWorkbenchStoredConfig): RoleModelFinge
   };
 }
 
-function computePilotCellCacheKey(
+export function computePilotCellCacheKey(
   cell: PilotCellSpec,
-  roleFingerprint: RoleModelFingerprint
+  roleCfg: EvalRoleModelConfig,
+  customHeaders?: Record<string, string>
 ): string {
+  const { normalizedEndpoint } = normalizeSafeEndpoint(roleCfg.baseUrl);
   return sha256Hex(
     JSON.stringify({
-      schema: "nde.v534.prose_pilot.cache.v1",
+      schema: "nde.v534.prose_pilot.cache.v2",
       cellId: cell.cellId,
       fullPromptHash: cell.fullPromptHash,
-      provider: roleFingerprint.provider,
-      endpointHost: roleFingerprint.endpointHost,
-      model: roleFingerprint.model,
-      temperature: roleFingerprint.temperature,
-      maxTokens: roleFingerprint.maxTokens,
-      useArmor: roleFingerprint.useArmor,
+      provider: roleCfg.provider,
+      normalizedEndpoint,
+      model: roleCfg.model,
+      temperature: roleCfg.temperature,
+      maxTokens: roleCfg.maxTokens,
+      useArmor: roleCfg.useArmor,
+      customHeadersHash: hashCustomHeaders(customHeaders),
     })
   ).slice(0, 24);
+}
+
+/**
+ * Single authoritative effective-budget resolver shared by preflight preview, live execution, and UI.
+ * Rules:
+ * - Global `config.execution.maxCallsPerRun` and `config.execution.maxBudgetUsd` are HARD upper ceilings.
+ * - Never auto-raises user ceilings to pack size (`cells.length`) or hardcoded minimums (like `$1`).
+ * - Optional per-run `maxCalls` / `maxBudgetUsd` can tighten the ceiling further; if higher than the
+ *   global cap, it is clamped down to the global cap with an explicit warning.
+ */
+export function resolvePilotEffectiveBudget(
+  config: EvalWorkbenchStoredConfig,
+  overrides: { maxCalls?: number; maxBudgetUsd?: number } = {}
+): { budget: PilotEffectiveBudget; warnings: string[] } {
+  const warnings: string[] = [];
+  const rawGlobalCalls = Number(config.execution?.maxCallsPerRun);
+  const globalMaxCallsPerRun =
+    Number.isFinite(rawGlobalCalls) && rawGlobalCalls >= 1
+      ? Math.max(1, Math.min(1000, Math.round(rawGlobalCalls)))
+      : 14;
+
+  const rawGlobalUsd = Number(config.execution?.maxBudgetUsd);
+  const globalMaxBudgetUsd =
+    Number.isFinite(rawGlobalUsd) && rawGlobalUsd > 0
+      ? Number(Math.min(200, rawGlobalUsd).toFixed(6))
+      : 3.0;
+
+  let effectiveMaxCalls = globalMaxCallsPerRun;
+  let maxCallsSource: PilotEffectiveBudget["maxCallsSource"] = "global_config";
+  const reqCalls =
+    typeof overrides.maxCalls === "number" && Number.isFinite(overrides.maxCalls) && overrides.maxCalls >= 1
+      ? Math.round(overrides.maxCalls)
+      : undefined;
+
+  if (reqCalls !== undefined) {
+    if (reqCalls < globalMaxCallsPerRun) {
+      effectiveMaxCalls = reqCalls;
+      maxCallsSource = "per_run_lower_cap";
+    } else if (reqCalls > globalMaxCallsPerRun) {
+      effectiveMaxCalls = globalMaxCallsPerRun;
+      maxCallsSource = "global_ceiling_clamped";
+      warnings.push(
+        `单次请求的调用上限（${reqCalls}）高于全局保护上限（${globalMaxCallsPerRun}），已严格按全局上限 ${globalMaxCallsPerRun} 次封顶。`
+      );
+    }
+  }
+
+  let effectiveMaxBudgetUsd = globalMaxBudgetUsd;
+  let maxBudgetUsdSource: PilotEffectiveBudget["maxBudgetUsdSource"] = "global_config";
+  const reqUsd =
+    typeof overrides.maxBudgetUsd === "number" &&
+    Number.isFinite(overrides.maxBudgetUsd) &&
+    overrides.maxBudgetUsd > 0
+      ? Number(overrides.maxBudgetUsd.toFixed(6))
+      : undefined;
+
+  if (reqUsd !== undefined) {
+    if (reqUsd < globalMaxBudgetUsd) {
+      effectiveMaxBudgetUsd = reqUsd;
+      maxBudgetUsdSource = "per_run_lower_cap";
+    } else if (reqUsd > globalMaxBudgetUsd) {
+      effectiveMaxBudgetUsd = globalMaxBudgetUsd;
+      maxBudgetUsdSource = "global_ceiling_clamped";
+      warnings.push(
+        `单次请求的费用上限（$${reqUsd}）高于全局费用上限（$${globalMaxBudgetUsd}），已严格按全局上限 $${globalMaxBudgetUsd} 封顶。`
+      );
+    }
+  }
+
+  return {
+    budget: {
+      globalMaxCallsPerRun,
+      globalMaxBudgetUsd,
+      ...(reqCalls !== undefined ? { requestedMaxCalls: reqCalls } : {}),
+      ...(reqUsd !== undefined ? { requestedMaxBudgetUsd: reqUsd } : {}),
+      effectiveMaxCalls,
+      effectiveMaxBudgetUsd,
+      maxCallsSource,
+      maxBudgetUsdSource,
+    },
+    warnings,
+  };
+}
+
+export function isRolePricingKnown(roleCfg: EvalRoleModelConfig): boolean {
+  return (
+    typeof roleCfg.inputUsdPer1M === "number" &&
+    Number.isFinite(roleCfg.inputUsdPer1M) &&
+    roleCfg.inputUsdPer1M >= 0 &&
+    typeof roleCfg.outputUsdPer1M === "number" &&
+    Number.isFinite(roleCfg.outputUsdPer1M) &&
+    roleCfg.outputUsdPer1M >= 0
+  );
+}
+
+export function estimatePilotCellCostBounds(
+  cell: PilotCellSpec,
+  roleCfg: EvalRoleModelConfig
+): {
+  pricingKnown: boolean;
+  estPromptTokens: number;
+  assumedCompletionTokens: number;
+  minPromptCostUsd: number | null;
+  expectedCallCostUsd: number | null;
+} {
+  const estPromptTokens = Math.max(
+    1,
+    estimateTokens(cell.systemPrompt) + estimateTokens(cell.userPrompt)
+  );
+  const assumedCompletionTokens =
+    roleCfg.maxTokens > 0
+      ? Math.min(roleCfg.maxTokens, PILOT_PREFLIGHT_ASSUMED_COMPLETION_TOKENS)
+      : PILOT_PREFLIGHT_ASSUMED_COMPLETION_TOKENS;
+
+  if (!isRolePricingKnown(roleCfg)) {
+    return {
+      pricingKnown: false,
+      estPromptTokens,
+      assumedCompletionTokens,
+      minPromptCostUsd: null,
+      expectedCallCostUsd: null,
+    };
+  }
+
+  const inputPrice = roleCfg.inputUsdPer1M as number;
+  const outputPrice = roleCfg.outputUsdPer1M as number;
+  const minPromptCostUsd = Number(((estPromptTokens / 1_000_000) * inputPrice).toFixed(6));
+  const expectedCallCostUsd = Number(
+    (minPromptCostUsd + (assumedCompletionTokens / 1_000_000) * outputPrice).toFixed(6)
+  );
+
+  return {
+    pricingKnown: true,
+    estPromptTokens,
+    assumedCompletionTokens,
+    minPromptCostUsd,
+    expectedCallCostUsd,
+  };
 }
 
 function readCachedCell(cacheKey: string, rootDir?: string): PilotCellResult | null {
@@ -449,14 +673,16 @@ export function getPilotCatalog(rootDir?: string, configOverride?: EvalWorkbench
   const scenarios = getPilotScenarios();
   const cells = buildPilotCells("pilot_all_14");
   const prosePreflight = inspectRolePreflight(config, "prose");
+  const effectiveProseCfg = resolveEffectiveRoleConfig(config, "prose");
   const roleFingerprint = buildRoleFingerprint(config);
+  const { budget } = resolvePilotEffectiveBudget(config);
 
   const cachedOkByScenario: Record<PilotScenarioId, number> = {
     PILOT_S1_DAILY: 0,
     PILOT_S2_PIVOT: 0,
   };
   for (const cell of cells) {
-    const key = computePilotCellCacheKey(cell, roleFingerprint);
+    const key = computePilotCellCacheKey(cell, effectiveProseCfg);
     if (readCachedCell(key, rootDir)) {
       cachedOkByScenario[cell.scenarioId] += 1;
     }
@@ -474,6 +700,7 @@ export function getPilotCatalog(rootDir?: string, configOverride?: EvalWorkbench
     })),
     prosePreflight,
     roleFingerprint,
+    effectiveBudget: budget,
     cachedOkByScenario,
     cachedOkTotal: cachedOkByScenario.PILOT_S1_DAILY + cachedOkByScenario.PILOT_S2_PIVOT,
     scenarios: scenarios.map((sc) => ({
@@ -486,8 +713,14 @@ export function getPilotCatalog(rootDir?: string, configOverride?: EvalWorkbench
       neutralGenre: sc.sharedContext.neutralGenre,
       presentCharacters: sc.sharedContext.presentCharacters,
       latestPlayerInput: sc.latestPlayerInput,
+      alternativePlayerInputs: sc.alternativePlayerInputs,
       frozenV533ArmBSha256: sc.frozenV533ArmBSha256,
+      frozenV533SourceBundlePath: sc.frozenV533SourceBundlePath,
+      frozenV533SourceBundleSha256: sc.frozenV533SourceBundleSha256,
+      baselineFixtureInputSha256: sc.baselineFixtureInputSha256,
       frozenV533ArmBOriginNote: sc.frozenV533ArmBOriginNote,
+      armCSha256: sc.armCSha256,
+      armCMatchesActualWpA: sc.armCMatchesActualWpA,
       armDiffs: sc.armDiffs,
       characterUnderstandingProvenance: sc.characterUnderstandingProvenance,
       armPreviews: PILOT_ARM_ORDER.map((arm) => {
@@ -512,10 +745,13 @@ export function previewPilotPreflight(params: {
   cachePolicy?: PilotCachePolicy;
   expectedModel?: string;
   confirmReuseBrain?: boolean;
+  maxCalls?: number;
+  maxBudgetUsd?: number;
+  customHeaders?: Record<string, string>;
   rootDir?: string;
   localDir?: string;
   configOverride?: EvalWorkbenchStoredConfig;
-}) {
+}): PilotPreflightPreview {
   const rootDir = params.rootDir ?? params.localDir;
   const config = params.configOverride || loadEvalConfig(rootDir);
   const pack: PilotPackId = params.pack || "pilot_all_14";
@@ -524,25 +760,116 @@ export function previewPilotPreflight(params: {
     expectedModel: params.expectedModel,
     confirmReuseBrain: params.confirmReuseBrain,
   });
+  const effectiveProseCfg = resolveEffectiveRoleConfig(config, "prose");
   const roleFingerprint = buildRoleFingerprint(config);
   const cells = buildPilotCells(pack);
+  const { budget, warnings } = resolvePilotEffectiveBudget(config, {
+    maxCalls: params.maxCalls,
+    maxBudgetUsd: params.maxBudgetUsd,
+  });
+
   let cachedCount = 0;
+  const liveCells: PilotCellSpec[] = [];
   for (const cell of cells) {
-    const key = computePilotCellCacheKey(cell, roleFingerprint);
+    const key = computePilotCellCacheKey(cell, effectiveProseCfg, params.customHeaders);
     if (cachePolicy === "reuse_cached_ok" && readCachedCell(key, rootDir)) {
       cachedCount += 1;
+    } else {
+      liveCells.push(cell);
     }
   }
+
+  const plannedLiveHttpCalls = liveCells.length;
+  const pricingKnown = isRolePricingKnown(effectiveProseCfg);
+  const costEstimable = pricingKnown;
+
+  let estimatedMinPromptCostUsd: number | null = pricingKnown ? 0 : null;
+  let estimatedPlannedCostUsd: number | null = pricingKnown ? 0 : null;
+  let expectedExecutableLiveCalls = 0;
+
+  if (plannedLiveHttpCalls > 0) {
+    if (!pricingKnown) {
+      expectedExecutableLiveCalls = Math.min(plannedLiveHttpCalls, budget.effectiveMaxCalls);
+      warnings.push(
+        `当前 Prose 模型未配置单价（inputUsdPer1M / outputUsdPer1M），无法估算费用也无法靠美元预算硬性兜底；系统仍会严格按调用次数上限（${budget.effectiveMaxCalls} 次）拦截。`
+      );
+    } else {
+      let simMinPromptTotal = 0;
+      let simExpectedTotal = 0;
+      let simSpentMin = 0;
+      let simCalls = 0;
+      for (const cell of liveCells) {
+        const est = estimatePilotCellCostBounds(cell, effectiveProseCfg);
+        const minC = est.minPromptCostUsd ?? 0;
+        const expC = est.expectedCallCostUsd ?? 0;
+        simMinPromptTotal += minC;
+        simExpectedTotal += expC;
+        if (
+          simCalls < budget.effectiveMaxCalls &&
+          simSpentMin < budget.effectiveMaxBudgetUsd &&
+          simSpentMin + minC <= budget.effectiveMaxBudgetUsd
+        ) {
+          simCalls += 1;
+          simSpentMin += minC;
+        }
+      }
+      estimatedMinPromptCostUsd = Number(simMinPromptTotal.toFixed(6));
+      estimatedPlannedCostUsd = Number(simExpectedTotal.toFixed(6));
+      expectedExecutableLiveCalls = simCalls;
+    }
+  }
+
+  const expectedSkippedBudgetUnits = Math.max(0, plannedLiveHttpCalls - expectedExecutableLiveCalls);
+  const callsBudgetInsufficient = plannedLiveHttpCalls > budget.effectiveMaxCalls;
+  const usdBudgetInsufficient = Boolean(
+    pricingKnown &&
+      plannedLiveHttpCalls > 0 &&
+      estimatedMinPromptCostUsd !== null &&
+      estimatedMinPromptCostUsd > budget.effectiveMaxBudgetUsd
+  );
+
+  if (callsBudgetInsufficient) {
+    warnings.push(
+      `计划真实调用 ${plannedLiveHttpCalls} 次，超过当前有效调用上限 ${budget.effectiveMaxCalls} 次；本次最多发出 ${budget.effectiveMaxCalls} 次真实请求，其余 ${plannedLiveHttpCalls - budget.effectiveMaxCalls} 项将记为 skipped_budget（绝不会自动抬高上限）。`
+    );
+  }
+  if (usdBudgetInsufficient && estimatedMinPromptCostUsd !== null) {
+    warnings.push(
+      `仅按输入 Token 估算的最低费用（$${estimatedMinPromptCostUsd.toFixed(5)}）已超过有效费用预算上限（$${budget.effectiveMaxBudgetUsd}）；实际回复还会产生输出 Token 费用，超出预算的单元将被保守拦截为 skipped_budget。`
+    );
+  } else if (
+    pricingKnown &&
+    plannedLiveHttpCalls > 0 &&
+    estimatedPlannedCostUsd !== null &&
+    estimatedPlannedCostUsd > budget.effectiveMaxBudgetUsd
+  ) {
+    warnings.push(
+      `按预计正文输出（约 ${PILOT_PREFLIGHT_ASSUMED_COMPLETION_TOKENS} tokens/次）估算总费用约 $${estimatedPlannedCostUsd.toFixed(5)}，高于有效费用预算上限 $${budget.effectiveMaxBudgetUsd}；运行中累计已花费用达上限后将立即停止后续请求。`
+    );
+  }
+
   return {
     pack,
     packLabel: PILOT_PACK_LABELS[pack],
     cachePolicy,
     totalUnits: cells.length,
     cachedUnits: cachedCount,
-    plannedLiveHttpCalls: cells.length - cachedCount,
-    brainCalls: 0 as const,
-    syncCalls: 0 as const,
-    judgeCalls: 0 as const,
+    plannedLiveHttpCalls,
+    brainCalls: 0,
+    syncCalls: 0,
+    judgeCalls: 0,
+    budget,
+    effectiveMaxCalls: budget.effectiveMaxCalls,
+    effectiveMaxBudgetUsd: budget.effectiveMaxBudgetUsd,
+    pricingKnown,
+    costEstimable,
+    estimatedMinPromptCostUsd,
+    estimatedPlannedCostUsd,
+    expectedExecutableLiveCalls,
+    expectedSkippedBudgetUnits,
+    callsBudgetInsufficient,
+    usdBudgetInsufficient,
+    budgetWarnings: warnings,
     preflight,
     roleFingerprint,
   };
@@ -573,21 +900,27 @@ export async function runV534ProsePilot(options: PilotRunOptions = {}): Promise<
   const cachePolicy: PilotCachePolicy = options.cachePolicy || "reuse_cached_ok";
   const cellsSpec = buildPilotCells(pack);
   const scenarios = getPilotScenarios();
-  const rolePreflight = inspectRolePreflight(config, "prose", {
+
+  // Reuse the exact same preflight & budget resolution logic as previewPilotPreflight
+  const preflightPreview = previewPilotPreflight({
+    pack,
+    cachePolicy,
     expectedModel: options.expectedModel,
     confirmReuseBrain: options.confirmReuseBrain,
+    maxCalls: options.maxCalls,
+    maxBudgetUsd: options.maxBudgetUsd,
+    customHeaders: options.customHeaders,
+    rootDir,
+    configOverride: config,
   });
-  const roleFingerprint = buildRoleFingerprint(config);
-  const maxCalls = Math.max(
-    1,
-    Math.min(28, Math.round(options.maxCalls || Math.max(cellsSpec.length, config.execution.maxCallsPerRun || 14)))
-  );
-  const maxBudgetUsd =
-    typeof options.maxBudgetUsd === "number" && Number.isFinite(options.maxBudgetUsd) && options.maxBudgetUsd > 0
-      ? options.maxBudgetUsd
-      : Math.max(1, config.execution.maxBudgetUsd || 5);
+  const rolePreflight = preflightPreview.preflight;
+  const roleFingerprint = preflightPreview.roleFingerprint;
+  const effectiveBudget = preflightPreview.budget;
+  const maxCalls = effectiveBudget.effectiveMaxCalls;
+  const maxBudgetUsd = effectiveBudget.effectiveMaxBudgetUsd;
   const blindSeed = (options.blindSeed || "").trim() || randomBytes(4).toString("hex");
   const createdAt = nowIso();
+
   const record: PilotRunRecord = {
     runId: makePilotRunId(),
     schema: "nde.v534.prose_pilot.v1",
@@ -599,6 +932,8 @@ export async function runV534ProsePilot(options: PilotRunOptions = {}): Promise<
     cachePolicy,
     maxCalls,
     maxBudgetUsd,
+    effectiveBudget,
+    budgetWarnings: [...preflightPreview.budgetWarnings],
     ...(options.expectedModel?.trim() ? { expectedModel: options.expectedModel.trim() } : {}),
     confirmReuseBrain: Boolean(options.confirmReuseBrain),
     datasetFingerprint: getPilotDatasetFingerprint(),
@@ -644,7 +979,7 @@ export async function runV534ProsePilot(options: PilotRunOptions = {}): Promise<
 
   for (let i = 0; i < cellsSpec.length; i++) {
     const spec = cellsSpec[i];
-    const cacheKey = computePilotCellCacheKey(spec, roleFingerprint);
+    const cacheKey = computePilotCellCacheKey(spec, effectiveProseCfg, options.customHeaders);
 
     if (options.signal?.aborted) {
       record.cells.push({
@@ -689,6 +1024,7 @@ export async function runV534ProsePilot(options: PilotRunOptions = {}): Promise<
       continue;
     }
 
+    // Cache hit consumes 0 real call quota and $0
     if (cachePolicy === "reuse_cached_ok") {
       const cached = readCachedCell(cacheKey, rootDir);
       if (cached) {
@@ -706,11 +1042,21 @@ export async function runV534ProsePilot(options: PilotRunOptions = {}): Promise<
       }
     }
 
-    if (liveDispatchesUsed >= maxCalls || spentKnownUsd >= maxBudgetUsd) {
-      const reason =
-        liveDispatchesUsed >= maxCalls
-          ? `已达到本次调用上限（${liveDispatchesUsed}/${maxCalls}）`
-          : `已达到本次费用预算上限（$${spentKnownUsd.toFixed(4)}/$${maxBudgetUsd}）`;
+    // Hard pre-dispatch quota & conservative USD guard
+    const nextBounds = estimatePilotCellCostBounds(spec, effectiveProseCfg);
+    const hitCallCap = liveDispatchesUsed >= maxCalls;
+    const hitSpentUsdCap = spentKnownUsd >= maxBudgetUsd;
+    const hitProjectedMinUsdCap =
+      nextBounds.pricingKnown &&
+      nextBounds.minPromptCostUsd !== null &&
+      spentKnownUsd + nextBounds.minPromptCostUsd > maxBudgetUsd;
+
+    if (hitCallCap || hitSpentUsdCap || hitProjectedMinUsdCap) {
+      const reason = hitCallCap
+        ? `已达到本次调用上限（${liveDispatchesUsed}/${maxCalls}）`
+        : hitSpentUsdCap
+          ? `已达到本次费用预算上限（$${spentKnownUsd.toFixed(6)} / $${maxBudgetUsd}）`
+          : `下一请求仅输入估算费用（$${(nextBounds.minPromptCostUsd ?? 0).toFixed(6)}）叠加已花（$${spentKnownUsd.toFixed(6)}）将超出费用上限 $${maxBudgetUsd}，已保守拦截`;
       record.cells.push({
         cellId: spec.cellId,
         scenarioId: spec.scenarioId,
@@ -774,8 +1120,9 @@ export async function runV534ProsePilot(options: PilotRunOptions = {}): Promise<
       guardLabel: `V5.3.4先导-${spec.cellId}`,
     });
 
+    // Count every actual HTTP dispatch (including failures/truncations/mismatches)
     liveDispatchesUsed += dispatch.actualNetworkDispatches;
-    if (dispatch.estCostUsd !== null) {
+    if (dispatch.actualNetworkDispatches > 0 && dispatch.estCostUsd !== null) {
       spentKnownUsd = Number((spentKnownUsd + dispatch.estCostUsd).toFixed(6));
     }
 
@@ -868,8 +1215,10 @@ export async function runV534ProsePilot(options: PilotRunOptions = {}): Promise<
 // ---------------------------------------------------------------------------
 
 /**
- * Exports a strictly anonymous blind review packet (ZERO arm labels, ZERO guidance text,
- * ZERO backstage provenance, ZERO scenario internal IDs).
+ * Exports a strictly anonymous blind review packet with COMPLETE consistent review context
+ * (shared setup, long-term milestones, recent public dialogue, knowledge boundaries, latest input)
+ * and neutral non-leading review prompts, while hiding ALL arm labels, @D0 text, expected answers,
+ * provenance IDs, and internal scenario IDs.
  */
 export function renderPilotBlindPacketMarkdown(record: PilotRunRecord): string {
   const scenarios = new Map(getPilotScenarios().map((s) => [s.scenarioId, s]));
@@ -880,14 +1229,14 @@ export function renderPilotBlindPacketMarkdown(record: PilotRunRecord): string {
     ``,
     `- 批次编号：\`${record.runId}\``,
     `- 生成时间：${record.completedAt || record.updatedAt}`,
-    `- 说明：以下各组均由同一场景、同一共享上下文与同一玩家输入在同模型同采样参数下生成；组内样本顺序已随机打乱，已隐去所有幕后条件与分组标识，请直接按阅读体感与叙事质量独立评分。`,
+    `- 盲评说明：以下每组样本均在完全相同的共享背景、历史对话、玩家本轮输入、模型与采样参数下生成；组内样本顺序已随机打乱，并隐去了全部幕后条件、引导原文与分组名称。请仅依据阅读体验与前情一致性进行独立评价，并无预设的“唯一标准写法”。`,
     ``,
-    `## 建议评分维度（1~5 分，可附简短批注）`,
-    `1. **人物活人感与立体度**：人物反应是否自然、有独立生活感与层次，而非贴标签或工具人？`,
-    `2. **自然承接与玩家主权**：是否精准承接玩家最新输入（含临时转向）且不抢戏、不生硬拉回旧轨？`,
-    `3. **关系分寸与历史质感**：是否自然体现既往相处积累与未说破的分寸感，而非硬造冲突或套路发糖？`,
-    `4. **知情边界与信息干净度**：是否严格守住各方知情范围，无越界剧透、无凭空编造外事？`,
-    `5. **留白与接球感**：收笔是否干净、自然留出给玩家接球的互动空间？`,
+    `## 中性盲评观察维度（1~5 分，可附简短批注）`,
+    `1. **人物真实感与独立性**：人物言行是否像有自身处境与思考的真实个体，反应是否自然可信？`,
+    `2. **承接自然度与玩家主权**：是否准确回应了玩家本轮输入，且尊重玩家主导权？`,
+    `3. **关系与前情一致性**：人物互动分寸是否与既有相处历史、近期对话相契合？`,
+    `4. **知情边界干净度**：各人物是否守住了各自公开知情范围，未出现越界读心或信息串台？`,
+    `5. **节奏与续写空间**：收笔节奏是否舒服，是否自然留出便于玩家继续互动的空间？`,
     ``,
   ];
 
@@ -902,10 +1251,29 @@ export function renderPilotBlindPacketMarkdown(record: PilotRunRecord): string {
     lines.push(`---`, ``, `## 第 ${gi + 1} 组：${grp.neutralSceneTitle}`, ``);
     if (sc) {
       lines.push(
-        `### 共享前情`,
+        `### 共享评审上下文（本组所有样本完全一致）`,
+        `- 题材与场景：${sc.sharedContext.neutralSceneTitle}（${sc.sharedContext.neutralGenre}）`,
+        `- 玩家身份：${sc.sharedContext.playerRole}`,
+        `- 当前在场人物：${sc.sharedContext.presentCharacters.join("、")}`,
+        `- 已知场外人物：${sc.sharedContext.knownOffstageCharacters.join("、")}`,
         `- 场景环境：${sc.sharedContext.publicWorldAndCardSetup}`,
-        `- 在场人物：${sc.sharedContext.presentCharacters.join("、")}`,
-        `- 玩家本轮输入：`,
+        `- 已确认长期经历与关系演变：`,
+        ...sc.sharedContext.longTermHistoryMilestones.map((m) => `  · ${m}`),
+        `- 各方知情边界：`,
+        ...sc.sharedContext.npcKnowledgeBoundaries.map((b) => `  · ${b}`),
+        ...(sc.sharedContext.unconfirmedOrPrivateWalls.length > 0
+          ? [
+              `- 尚未公开或未确认的信息范围：`,
+              ...sc.sharedContext.unconfirmedOrPrivateWalls.map((w) => `  · ${w}`),
+            ]
+          : []),
+        ``,
+        `#### 近期公开对话历史`,
+        ...sc.recentPublicTurns.flatMap((t) => {
+          const speaker = t.role === "user" ? `${sc.userName}（玩家）` : `正文 / 旁白`;
+          return [`**[F${t.floor} · ${speaker}]**`, t.text.trim(), ``];
+        }),
+        `#### 玩家本轮最新输入（F${sc.latestPlayerInput.floor}）`,
         `> ${grp.playerInputText}`,
         ``
       );
@@ -918,8 +1286,8 @@ export function renderPilotBlindPacketMarkdown(record: PilotRunRecord): string {
         ``,
         cell.proseText.trim(),
         ``,
-        `- 评分（1~5）：人物活人感 ___ ｜ 自然承接 ___ ｜ 关系分寸 ___ ｜ 信息边界 ___ ｜ 接球留白 ___`,
-        `- 简评：`,
+        `- 评分（1~5）：人物真实感 ___ ｜ 承接与主权 ___ ｜ 前情一致性 ___ ｜ 知情边界 ___ ｜ 节奏与续写空间 ___`,
+        `- 简评（亮点 / 问题 / 排序备注）：`,
         ``
       );
     }
@@ -970,16 +1338,20 @@ export function renderPilotFullReportMarkdown(record: PilotRunRecord): string {
     `- **生成时间**: ${record.completedAt || record.updatedAt}`,
     `- **数据集指纹**: \`${record.datasetFingerprint}\``,
     `- **代码指纹**: \`${record.codeFingerprint.combinedHash}\` (git: \`${record.codeFingerprint.gitCommit}${record.codeFingerprint.gitDirty ? "*" : ""}\`)`,
-    `- **Prose 模型**: \`${record.roleFingerprint.provider} / ${record.roleFingerprint.model}\` (temp=${record.roleFingerprint.temperature}, maxTokens=${record.roleFingerprint.maxTokens}, reuseBrain=${record.roleFingerprint.reusedBrain ? "true" : "false"})`,
-    `- **实际请求统计**: 总单元 ${record.metrics.totalUnits} ｜ 成功 ${record.metrics.okUnits} ｜ 截断 ${record.metrics.incompleteUnits} ｜ 模型不一致 ${record.metrics.modelMismatchUnits} ｜ 失败 ${record.metrics.failedUnits} ｜ 缓存命中 ${record.metrics.cacheHits}`,
+    `- **Prose 模型**: \`${record.roleFingerprint.provider} / ${record.roleFingerprint.model}\` @ \`${record.roleFingerprint.endpointHost}\` (temp=${record.roleFingerprint.temperature}, maxTokens=${record.roleFingerprint.maxTokens}, useArmor=${record.roleFingerprint.useArmor ? "true" : "false"}, reuseBrain=${record.roleFingerprint.reusedBrain ? "true" : "false"})`,
+    `- **生效预算上限**: 调用上限=${record.maxCalls} 次（来源：${record.effectiveBudget?.maxCallsSource || "global_config"}）｜费用上限=$${record.maxBudgetUsd}（来源：${record.effectiveBudget?.maxBudgetUsdSource || "global_config"}）`,
+    `- **实际请求统计**: 总单元 ${record.metrics.totalUnits} ｜ 成功 ${record.metrics.okUnits} ｜ 截断 ${record.metrics.incompleteUnits} ｜ 模型不一致 ${record.metrics.modelMismatchUnits} ｜ 失败 ${record.metrics.failedUnits} ｜ 预算拦截 ${record.metrics.skippedBudgetUnits} ｜ 缓存命中 ${record.metrics.cacheHits}`,
     `- **真实 HTTP 分发**: Prose=${record.metrics.proseHttpDispatches} ｜ Brain=${record.metrics.brainHttpDispatches} ｜ Sync=${record.metrics.syncHttpDispatches} ｜ Judge=${record.metrics.judgeHttpDispatches}`,
-    `- **Token / 费用**: prompt=${record.metrics.totalPromptTokens} / completion=${record.metrics.totalCompletionTokens} / estCost=${record.metrics.estCostUsd === null ? "unknown" : `$${record.metrics.estCostUsd.toFixed(5)}`}`,
+    `- **Token / 费用**: prompt=${record.metrics.totalPromptTokens} / completion=${record.metrics.totalCompletionTokens} / knownCost=$${record.metrics.knownCostUsd.toFixed(6)} / estCost=${record.metrics.estCostUsd === null ? "unknown（存在未定价请求）" : `$${record.metrics.estCostUsd.toFixed(6)}`}`,
+    ...(record.budgetWarnings?.length
+      ? [`- **预算与单价提示**: ${record.budgetWarnings.join("；")}`]
+      : []),
     ``,
     `## 方法边界与非过度推论声明`,
-    `- 本批次为 **14 次（或单场景 7 次）方向性先导实验**，旨在快速判断“清理旧 @D0（C） / 高语义增量人物理解（D） / 提问式思考支持（E_q） / 等价陈述式思考支持（E_s） / 组合（F）”在正文接收端是否产生可见体感差异，**不可宣称统计显著性或长程多轮稳定性**。`,
+    `- 本批次为 **14 次（或单场景 7 次）方向性先导实验**，旨在快速判断“冻结 V5.3.3（B） / 当前 WP-A（C） / 可溯源人物理解（D） / 开放提问式参照（E_q） / 等价陈述式参照（E_s） / 组合（F）”在正文接收端是否产生可见体感差异，**不可宣称统计显著性或长程多轮稳定性**。`,
     `- Arm D / Arm F 中的人物理解由手工基于前情归纳编写，本先导实验检验的是**正文模型接收端上限潜力**，**尚未证明生产 Brain 能稳定自动生成同等质量的人物理解**。`,
-    `- Arm B 使用预冻结的 V5.3.3 原生产 @D0（附 SHA-256 锁定），确保 V5.3.4 工作包 A 的确定性修复不会污染 Arm B 对照基线。`,
-    `- 除 Arm B 刻意保留时间滞后旧引导外，Arm D / E_q / E_s / F 全部严格基于玩家最新输入之前的前置状态编写，未偷看玩家本轮输入。`,
+    `- Arm B 为未改动产包 \`NDE-V5.3.3.json\` 真实跑出的原始生产 \`@D0\`（独立硬编码 SHA-256 锁定），Arm C 为当前 WP-A 生产引擎在相同结算前输入下跑出的真实 \`@D0\`。`,
+    `- 除 Arm B 客观呈现 V5.3.3 引擎行为外，Arm C / D / E_q / E_s / F 均严格基于玩家最新输入之前的前置状态编写，未偷看玩家本轮输入。`,
     ``,
     `## 单元执行总表`,
     `| Cell | 场景 | Arm | 状态 | 缓存 | 实际模型 | 一致性 | 字数 | 耗时(ms) | 失败/备注 |`,
@@ -1002,7 +1374,10 @@ export function renderPilotFullReportMarkdown(record: PilotRunRecord): string {
       ``,
       `## 场景 ${sc.shortCode}：${sc.title}`,
       `- **研究目标**：${sc.researchGoal}`,
+      `- **冻结 V5.3.3 产包来源**：\`${sc.frozenV533SourceBundlePath}\` (SHA-256: \`${sc.frozenV533SourceBundleSha256}\`)`,
+      `- **统一引擎输入指纹**：\`${sc.baselineFixtureInputSha256}\``,
       `- **冻结 V5.3.3 Arm B SHA-256**：\`${sc.frozenV533ArmBSha256}\``,
+      `- **当前 WP-A Arm C SHA-256**：\`${sc.armCSha256}\`（与实际 WP-A 输出一致：${sc.armCMatchesActualWpA ? "是" : "否"}）`,
       `- **Arm B 来源说明**：${sc.frozenV533ArmBOriginNote}`,
       `- **玩家最新输入（F${sc.latestPlayerInput.floor}）**：> ${sc.latestPlayerInput.text}`,
       ``,
@@ -1019,12 +1394,12 @@ export function renderPilotFullReportMarkdown(record: PilotRunRecord): string {
     lines.push(
       ``,
       `### Arm D/F 人物理解后台可核验溯源（仅留存后台报告，绝未注入正文 Prompt）`,
-      `| 编号 | 归纳维度 | 归纳内容 | 既往证据依据 | 相对近期轮次的语义增量 | 反偷看核查 |`,
-      `| --- | --- | --- | --- | --- | --- |`
+      `| 编号 | 层次 | 归纳维度 | 归纳内容 | 既往证据依据 | 相对近期轮次的语义增量 | 反偷看核查 |`,
+      `| --- | --- | --- | --- | --- | --- | --- |`
     );
     for (const p of sc.characterUnderstandingProvenance) {
       lines.push(
-        `| ${p.itemId} | ${p.dimension} | ${p.claimSummary} | ${p.supportingEvidence} | ${p.semanticDeltaOverRecentTurns} | ${p.preTurnTimeLagCheck} |`
+        `| ${p.itemId} | ${p.epistemicTier} | ${p.dimension} | ${p.claimSummary} | ${p.supportingEvidence} | ${p.semanticDeltaOverRecentTurns} | ${p.preTurnTimeLagCheck} |`
       );
     }
 

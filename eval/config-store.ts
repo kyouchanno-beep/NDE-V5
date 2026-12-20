@@ -356,7 +356,7 @@ export function loadEvalConfig(rootDir?: string): EvalWorkbenchStoredConfig {
         maxBudgetUsd: sanitizeNumber(
           raw.execution?.maxBudgetUsd,
           defaults.execution.maxBudgetUsd,
-          0.05,
+          0.001,
           200
         ),
         defaultUseCache:
@@ -411,7 +411,7 @@ export function saveEvalConfig(
       maxBudgetUsd: sanitizeNumber(
         patch.execution?.maxBudgetUsd,
         current.execution.maxBudgetUsd,
-        0.05,
+        0.001,
         200
       ),
       defaultUseCache:

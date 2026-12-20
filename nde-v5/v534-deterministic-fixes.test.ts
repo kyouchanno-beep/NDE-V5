@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { compileAdvisoryCompass, selectDefaultFirstTurnSparks } from "./firewall";
+import { compileAdvisoryCompass, getKeepBlankState, selectDefaultFirstTurnSparks } from "./firewall";
 import {
   applySyncResult,
   clonePlain,
@@ -441,3 +441,233 @@ test("WP-A-4 (A02 applicability in decelerate & stale-content discipline): C-tra
   assert.ok(preempted.d0Text.includes("六小时空窗"), "Preempted decelerate retains valid onstage A02");
   assert.ok(preempted.injectedD0Summary.includes("A02边界(1)"));
 });
+
+test("WP-A-5 (Mixed Safe-Exit Pick at d0MaxPlotSparks=2): demotes auto-picked safe-exit card individually without weakening ordinary card or breaking manual overrides", () => {
+  const base = createDefaultState("wp_a_mixed_safe_exit");
+  base.macro.initialized = true;
+  base.macro.lastBrainFloor = 10;
+  base.micro.turnsSinceBrain = 1;
+  base.macro.sparks = [
+    makeSpark({
+      id: "SP_ORD",
+      onstage_spark: "柜台后的伙计压低声音提醒，方才有人打听过这批货的下落",
+      trigger_hint: "继续问询线索时",
+      urgency: "ready",
+    }),
+    makeSpark({
+      id: "SP_SAFE",
+      onstage_spark: "如果不想深究，可以先收起账单回厢房歇脚",
+      trigger_hint: "玩家表露想暂缓时",
+      urgency: "brewing",
+      isSafeExit: true,
+    }),
+  ];
+
+  // 1) Auto pressure = guided with mixed pick [SP_ORD, SP_SAFE] under d0MaxPlotSparks=2
+  const mixedGuided = applySyncResult(
+    base,
+    {
+      consumed_spark_ids: [],
+      intensity: "calm",
+      fact_line: "双方刚查完头一页账目",
+      next_stage_mode: "play_picks",
+      d0_pick_ids: ["SP_ORD", "SP_SAFE"],
+      d0_pressure: "guided",
+      d0_pressure_reason: "线索刚露头适合顺势推进",
+    },
+    12,
+    0,
+    5,
+    { d0PressureMode: "auto", d0MaxPlotSparks: 2 }
+  ).state;
+
+  assert.equal(mixedGuided.micro.lastD0Pressure, "guided", "Ordinary spark retains guided pressure");
+  const d0Guided = compileAdvisoryCompass(mixedGuided, {
+    d0PressureMode: "auto",
+    d0MaxPlotSparks: 2,
+  });
+  assert.equal(d0Guided.effectivePressure, "guided");
+  assert.deepEqual(d0Guided.selectedSparkIds, ["SP_ORD", "SP_SAFE"]);
+  assert.ok(d0Guided.suppressionReasons.includes("safe_exit_mixed_pick_demoted"));
+  assert.ok(
+    d0Guided.d0Text.includes("[推荐落点 | 适用时机:继续问询线索时] 柜台后的伙计压低声音提醒"),
+    "Ordinary spark keeps full guided recommendation tag"
+  );
+  assert.ok(
+    d0Guided.d0Text.includes("[可选退路（轻托备选） | 适用时机:玩家表露想暂缓时] 如果不想深究"),
+    "Safe-exit card in mixed auto pick must be demoted to optional fallback framing"
+  );
+  assert.ok(
+    !d0Guided.d0Text.includes("[推荐落点 | 适用时机:玩家表露想暂缓时]"),
+    "Safe-exit card must NEVER receive guided recommendation tag in auto mode"
+  );
+
+  // 2) Auto pressure = assertive with mixed pick [SP_ORD, SP_SAFE] under d0MaxPlotSparks=2
+  const mixedAssertive = applySyncResult(
+    base,
+    {
+      consumed_spark_ids: [],
+      intensity: "friction",
+      fact_line: "伙计话音未落门外已有脚步声逼近",
+      next_stage_mode: "play_picks",
+      d0_pick_ids: ["SP_ORD", "SP_SAFE"],
+      d0_pressure: "assertive",
+      d0_pressure_reason: "窗口收紧适合推进",
+    },
+    12,
+    0,
+    5,
+    { d0PressureMode: "auto", d0MaxPlotSparks: 2 }
+  ).state;
+  const d0Assertive = compileAdvisoryCompass(mixedAssertive, {
+    d0PressureMode: "auto",
+    d0MaxPlotSparks: 2,
+  });
+  assert.equal(d0Assertive.effectivePressure, "assertive");
+  assert.ok(d0Assertive.suppressionReasons.includes("safe_exit_mixed_pick_demoted"));
+  assert.ok(d0Assertive.d0Text.includes("[核心推进 | 适用时机:继续问询线索时]"));
+  assert.ok(d0Assertive.d0Text.includes("[可选退路（轻托备选） | 适用时机:玩家表露想暂缓时]"));
+  assert.ok(!d0Assertive.d0Text.includes("[核心推进 | 适用时机:玩家表露想暂缓时]"));
+
+  // 3) Single-card cap (`d0MaxPlotSparks = 1`) still trims the second card cleanly
+  const d0SingleCap = compileAdvisoryCompass(mixedGuided, {
+    d0PressureMode: "auto",
+    d0MaxPlotSparks: 1,
+  });
+  assert.deepEqual(d0SingleCap.selectedSparkIds, ["SP_ORD"]);
+  assert.ok(!d0SingleCap.suppressionReasons.includes("safe_exit_mixed_pick_demoted"));
+
+  // 4) Manual pick & explicit manual pressure override remain 100% respected
+  const manualMixed = clonePlain(mixedAssertive);
+  manualMixed.micro.nextD0Reason = "玩家手动下轮预推";
+  manualMixed.micro.nextD0ReasonCode = "manual_pick";
+  const d0ManualPick = compileAdvisoryCompass(manualMixed, {
+    d0PressureMode: "auto",
+    d0MaxPlotSparks: 2,
+  });
+  assert.ok(
+    !d0ManualPick.suppressionReasons.includes("safe_exit_mixed_pick_demoted"),
+    "Explicit manual pick must not be silently demoted"
+  );
+  const d0ManualPressure = compileAdvisoryCompass(mixedAssertive, {
+    d0PressureMode: "assertive",
+    d0MaxPlotSparks: 2,
+  });
+  assert.ok(
+    !d0ManualPressure.suppressionReasons.includes("safe_exit_mixed_pick_demoted"),
+    "Explicit manual assertive pressure mode must remain respected"
+  );
+});
+
+test("WP-A-6 (Structured nextD0ReasonCode): changing display text nextD0Reason never alters state/firewall logic while legacy saves remain compatible", () => {
+  const apiSettings = createDefaultApiSettings();
+  apiSettings.brainCooldownTurns = 5;
+
+  // 1) cooldown_reserve_hold produced by applySyncResult works even if nextD0Reason display text is overwritten
+  const reserveBase = createDefaultState("wp_a_reason_code_reserve");
+  reserveBase.macro.initialized = true;
+  reserveBase.macro.lastBrainFloor = 10;
+  reserveBase.micro.turnsSinceBrain = 1;
+  reserveBase.macro.sparks = [
+    makeSpark({ id: "SP_EXIT", isSafeExit: true, onstage_spark: "顺势道别离场" }),
+  ];
+  const reserveAfter = applySyncResult(
+    reserveBase,
+    {
+      consumed_spark_ids: [],
+      intensity: "calm",
+      fact_line: "二人聊起日常",
+      next_stage_mode: "replan_now",
+      d0_pick_ids: [],
+    },
+    12,
+    0,
+    5
+  ).state;
+  assert.equal(reserveAfter.micro.nextD0ReasonCode, "cooldown_reserve_hold");
+  // Mutate display text to completely unrelated non-Chinese wording
+  reserveAfter.micro.nextD0Reason = "arbitrary ui copy #1";
+  const d0Reserve = compileAdvisoryCompass(reserveAfter);
+  assert.equal(d0Reserve.stageMode, "replan_keep_blank");
+  assert.ok(
+    d0Reserve.suppressionReasons.includes("safe_exit_or_unreviewed_reserve_held_in_cooldown"),
+    "Firewall must rely on nextD0ReasonCode rather than Chinese substring"
+  );
+  // Even if lastPartnerWakeDecision were flipped to "no", cooldown_reserve_hold still bypasses climax lock
+  const wakeCheckState = clonePlain(reserveAfter);
+  wakeCheckState.micro.lastPartnerWakeDecision = "no";
+  wakeCheckState.micro.turnsSinceBrain = 5;
+  const wakeRes = evaluateBrainWakeup(wakeCheckState, apiSettings, 18, false);
+  assert.equal(wakeRes.shouldWake, true, "cooldown_reserve_hold must not be mistaken for climax_blank");
+
+  // 2) unreviewed_unlock_hold produced by applySyncResult works even when display text is overwritten
+  const unrevBase = createDefaultState("wp_a_reason_code_unrev");
+  unrevBase.macro.initialized = true;
+  unrevBase.macro.lastBrainFloor = 10;
+  unrevBase.micro.turnsSinceBrain = 1;
+  unrevBase.macro.sparks = [
+    makeSpark({ id: "SP_PRE", onstage_spark: "先递出钥匙" }),
+    makeSpark({
+      id: "SP_DEP",
+      requiresSparkIds: ["SP_PRE"],
+      onstage_spark: "打开密室抽屉",
+    }),
+  ];
+  const unrevAfter = applySyncResult(
+    unrevBase,
+    {
+      fact_line: "钥匙已经递出",
+      consumed_spark_ids: ["SP_PRE"],
+      intensity: "calm",
+      next_stage_mode: "play_picks",
+      d0_pick_ids: ["SP_DEP"],
+    },
+    12,
+    0,
+    5
+  ).state;
+  assert.equal(unrevAfter.micro.nextD0ReasonCode, "unreviewed_unlock_hold");
+  unrevAfter.micro.nextD0Reason = "display text edited in English";
+  const kbUnrev = getKeepBlankState(unrevAfter, { d0RespectClimaxBlank: false });
+  assert.equal(kbUnrev.isUnreviewedHoldBlank, true);
+  assert.equal(kbUnrev.isClimaxBlank, false);
+  assert.equal(kbUnrev.isKeepBlank, true);
+  const d0Unrev = compileAdvisoryCompass(unrevAfter, { d0RespectClimaxBlank: false });
+  assert.equal(d0Unrev.stageMode, "unreviewed_hold_blank");
+  assert.ok(d0Unrev.suppressionReasons.includes("unreviewed_hold_blank"));
+
+  // 3) manual_keep_blank & directive_freeze rely on structured code regardless of display text
+  const manualBlank = createDefaultState("wp_a_reason_code_manual");
+  manualBlank.macro.initialized = true;
+  manualBlank.micro.nextD0Action = "keep_blank";
+  manualBlank.micro.nextD0ReasonCode = "manual_keep_blank";
+  manualBlank.micro.nextD0Reason = "user cleared stage"; // no "手动" substring
+  const kbManual = getKeepBlankState(manualBlank, { d0RespectClimaxBlank: false });
+  assert.equal(kbManual.isManualKeepBlank, true);
+  assert.equal(kbManual.isKeepBlank, true);
+
+  const dirFreeze = createDefaultState("wp_a_reason_code_dir");
+  dirFreeze.macro.initialized = true;
+  dirFreeze.micro.nextD0Action = "keep_blank";
+  dirFreeze.micro.nextD0ReasonCode = "directive_freeze";
+  dirFreeze.micro.nextD0Reason = "pending replan"; // no "新钉板" substring
+  const kbDir = getKeepBlankState(dirFreeze, { d0RespectClimaxBlank: false });
+  assert.equal(kbDir.isDirectiveFreezeBlank, true);
+  assert.equal(kbDir.isKeepBlank, true);
+
+  // 4) Legacy saves without nextD0ReasonCode keep 100% backwards compatibility
+  const legacyUnrev = clonePlain(unrevAfter);
+  delete legacyUnrev.micro.nextD0ReasonCode;
+  legacyUnrev.micro.nextD0Reason = "新解锁切口待下轮场记核验，本轮暂留白";
+  assert.equal(getKeepBlankState(legacyUnrev, { d0RespectClimaxBlank: false }).isUnreviewedHoldBlank, true);
+
+  const legacyReserve = clonePlain(reserveAfter);
+  delete legacyReserve.micro.nextD0ReasonCode;
+  legacyReserve.micro.nextD0Reason = "盒内仅余退路或待审切口，冷静期内暂留白待换盒";
+  assert.ok(
+    compileAdvisoryCompass(legacyReserve).suppressionReasons.includes(
+      "safe_exit_or_unreviewed_reserve_held_in_cooldown"
+    )
+  );
+});
+

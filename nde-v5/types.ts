@@ -583,6 +583,16 @@ export interface TensionSample {
   mood?: TensionMood;
 }
 
+export type D0ReasonCode =
+  | "manual_keep_blank"
+  | "manual_pick"
+  | "manual_resume_auto"
+  | "directive_freeze"
+  | "cooldown_reserve_hold"
+  | "unreviewed_unlock_hold"
+  | "focus_exit_blank"
+  | "directed_adopt";
+
 export interface MicroLedger {
   lastSyncedFloor: number;
   lastSummaryFloor: number;
@@ -612,6 +622,8 @@ export interface MicroLedger {
   nextD0PickId: string;
   nextD0PickIds?: string[];
   nextD0Reason: string;
+  /** V5.3.4 structured internal reason code for nextD0Action (eliminates Chinese display-text state checks while preserving legacy save fallback). */
+  nextD0ReasonCode?: D0ReasonCode;
   /** Active lens when nextD0Action === "decelerate" (A: air/aftermath, B: inward/old-trace, C: tabletop/side-profile). */
   nextDecelerateLens?: DecelerateLens;
   /** Optional elastic non-event ambient anchor for decelerate turns (never mechanical boilerplate). */
