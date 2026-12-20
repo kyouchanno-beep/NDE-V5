@@ -1889,17 +1889,18 @@ export async function createApp(options?: { rootDir?: string; disableVite?: bool
     if (!requireEvalAccess(req, res)) return;
     try {
       const { v534ProsePilot } = await loadEvalBackendModules();
-      const rawPack = String(req.body?.pack || "pilot_all_14");
-      const pack =
-        rawPack === "pilot_s1_7" || rawPack === "pilot_s2_7" ? rawPack : "pilot_all_14";
+      const rawPack =
+        typeof req.body?.pack === "string" && req.body.pack.trim()
+          ? req.body.pack.trim()
+          : undefined;
       const cachePolicy =
         req.body?.cachePolicy === "force_resample" ? "force_resample" : "reuse_cached_ok";
-      const budgetCheck = v534ProsePilot.validatePilotBudgetOverrides({
-        maxCalls: req.body?.maxCalls,
-        maxBudgetUsd: req.body?.maxBudgetUsd,
-      });
       const preview = v534ProsePilot.previewPilotPreflight({
-        pack,
+        pack: rawPack,
+        scenarioIds: Array.isArray(req.body?.scenarioIds) ? req.body.scenarioIds : undefined,
+        arms: Array.isArray(req.body?.arms) ? req.body.arms : undefined,
+        samplesPerCell: req.body?.samplesPerCell,
+        entries: Array.isArray(req.body?.entries) ? req.body.entries : undefined,
         cachePolicy,
         expectedModel:
           typeof req.body?.expectedModel === "string" ? req.body.expectedModel : undefined,
@@ -1908,10 +1909,11 @@ export async function createApp(options?: { rootDir?: string; disableVite?: bool
         maxBudgetUsd: req.body?.maxBudgetUsd,
         rootDir,
       });
-      if (!budgetCheck.valid) {
+      if (preview.blockedByInvalidPlan || preview.blockedByInvalidBudget) {
+        const allErrors = [...preview.invalidPlanErrors, ...preview.invalidBudgetErrors];
         res.status(400).json({
           ok: false,
-          error: budgetCheck.errors.join("；"),
+          error: allErrors.join("；"),
           preview,
         });
         return;
@@ -1920,7 +1922,7 @@ export async function createApp(options?: { rootDir?: string; disableVite?: bool
     } catch (err) {
       res.status(400).json({
         ok: false,
-        error: err instanceof Error ? err.message : "计算先导实验预检失败。",
+        error: err instanceof Error ? err.message : "计算正文实验预检失败。",
       });
     }
   });
@@ -1930,16 +1932,21 @@ export async function createApp(options?: { rootDir?: string; disableVite?: bool
     if (activePilotJob) {
       res.status(409).json({
         ok: false,
-        error: `已有先导实验正在运行（${activePilotJob.runId}），请等待完成或先点击中止。`,
+        error: `已有正文实验正在运行（${activePilotJob.runId}），请等待完成或先点击中止。`,
         activeRunId: activePilotJob.runId,
       });
       return;
     }
     try {
       const { v534ProsePilot } = await loadEvalBackendModules();
-      const rawPack = String(req.body?.pack || "pilot_all_14");
-      const pack =
-        rawPack === "pilot_s1_7" || rawPack === "pilot_s2_7" ? rawPack : "pilot_all_14";
+      const rawPack =
+        typeof req.body?.pack === "string" && req.body.pack.trim()
+          ? req.body.pack.trim()
+          : undefined;
+      const scenarioIds = Array.isArray(req.body?.scenarioIds) ? req.body.scenarioIds : undefined;
+      const arms = Array.isArray(req.body?.arms) ? req.body.arms : undefined;
+      const entries = Array.isArray(req.body?.entries) ? req.body.entries : undefined;
+      const samplesPerCell = req.body?.samplesPerCell;
       const cachePolicy =
         req.body?.cachePolicy === "force_resample" ? "force_resample" : "reuse_cached_ok";
       const expectedModel =
@@ -1947,17 +1954,33 @@ export async function createApp(options?: { rootDir?: string; disableVite?: bool
       const confirmReuseBrain = Boolean(req.body?.confirmReuseBrain);
       const blindSeed =
         typeof req.body?.blindSeed === "string" ? req.body.blindSeed.trim() : undefined;
+
+      const precheck = v534ProsePilot.previewPilotPreflight({
+        pack: rawPack,
+        scenarioIds,
+        arms,
+        samplesPerCell,
+        entries,
+        cachePolicy,
+        expectedModel,
+        confirmReuseBrain,
+        maxCalls: req.body?.maxCalls,
+        maxBudgetUsd: req.body?.maxBudgetUsd,
+        rootDir,
+      });
+      if (precheck.blockedByInvalidPlan || precheck.blockedByInvalidBudget) {
+        const allErrors = [...precheck.invalidPlanErrors, ...precheck.invalidBudgetErrors];
+        res.status(400).json({
+          ok: false,
+          error: allErrors.join("；"),
+        });
+        return;
+      }
+
       const budgetCheck = v534ProsePilot.validatePilotBudgetOverrides({
         maxCalls: req.body?.maxCalls,
         maxBudgetUsd: req.body?.maxBudgetUsd,
       });
-      if (!budgetCheck.valid) {
-        res.status(400).json({
-          ok: false,
-          error: budgetCheck.errors.join("；"),
-        });
-        return;
-      }
       const maxCalls = budgetCheck.parsedMaxCalls;
       const maxBudgetUsd = budgetCheck.parsedMaxBudgetUsd;
 
@@ -1970,7 +1993,11 @@ export async function createApp(options?: { rootDir?: string; disableVite?: bool
 
       const jobPromise = v534ProsePilot
         .runV534ProsePilot({
-          pack,
+          pack: rawPack as any,
+          scenarioIds,
+          arms,
+          samplesPerCell,
+          entries,
           cachePolicy,
           expectedModel,
           confirmReuseBrain,

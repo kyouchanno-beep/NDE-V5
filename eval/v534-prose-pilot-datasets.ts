@@ -6,8 +6,24 @@ import {
 } from "./v534-pilot-baselines.ts";
 
 export type PilotArmId = "A" | "B" | "C" | "D" | "E_q" | "E_s" | "F";
-export type PilotScenarioId = "PILOT_S1_DAILY" | "PILOT_S2_PIVOT";
-export type PilotPackId = "pilot_all_14" | "pilot_s1_7" | "pilot_s2_7";
+export type PilotSuiteId = "R05" | "R06";
+export type PilotScenarioId =
+  | "PILOT_S1_DAILY"
+  | "PILOT_S2_PIVOT"
+  | "R06_S1A_BEFORE"
+  | "R06_S1B_AFTER"
+  | "R06_S2_INTIMACY"
+  | "R06_S3_CAUSAL_GROUP"
+  | "R06_S4_LONG_CONTEXT";
+export type PilotShortCode = "S1" | "S2" | "R06_S1A" | "R06_S1B" | "R06_S2" | "R06_S3" | "R06_S4";
+export type PilotPackId =
+  | "pilot_all_14"
+  | "pilot_s1_7"
+  | "pilot_s2_7"
+  | "r06_slice_a_18"
+  | "r06_slice_b_16"
+  | "r06_slice_c_12"
+  | "custom";
 
 export const PILOT_ARM_ORDER: PilotArmId[] = ["A", "B", "C", "D", "E_q", "E_s", "F"];
 
@@ -68,9 +84,32 @@ export interface PilotSharedPublicContext {
   unconfirmedOrPrivateWalls: string[];
 }
 
+export interface PilotScenarioContextStats {
+  rawDialogueTurns: number;
+  rawDialogueChars: number;
+  sharedPromptChars: number;
+  estimatedPromptTokens: number;
+  contextWindowOccupancy: {
+    window32kPct: number;
+    window128kPct: number;
+    window200kPct: number;
+    window1mPct: number;
+  };
+  attentionCompetitionNote: string;
+}
+
 export interface PilotScenarioSpec {
   scenarioId: PilotScenarioId;
-  shortCode: "S1" | "S2";
+  shortCode: PilotShortCode;
+  suite?: PilotSuiteId;
+  /** Arms genuinely supported by this scenario (R06 excludes fabricated Arm B). Defaults to all 7 arms for R05. */
+  supportedArms?: PilotArmId[];
+  /** Recommended core arms for quick selection in UI. */
+  recommendedArms?: PilotArmId[];
+  /** When true, renders recentPublicTurns as raw multi-turn dialogue history without artificial milestone cheat sheets. */
+  rawLongHistoryMode?: boolean;
+  /** Optional long-context char/token/window-occupancy stats for audit display. */
+  contextStats?: PilotScenarioContextStats;
   title: string;
   researchGoal: string;
   baseFloor: number;
@@ -84,7 +123,7 @@ export interface PilotScenarioSpec {
   };
   /** 4 offline alternative player inputs used to verify zero peeking / zero pre-scripting across branches. */
   alternativePlayerInputs: PilotAlternativePlayerInput[];
-  /** Verbatim output produced by executing NDE-V5.3.3.json applySyncResult + compileAdvisoryCompass. */
+  /** Verbatim output produced by executing NDE-V5.3.3.json applySyncResult + compileAdvisoryCompass (empty on R06). */
   frozenV533ArmBText: string;
   /** Independent hardcoded SHA-256 constant (NOT dynamically computed from frozenV533ArmBText). */
   frozenV533ArmBSha256: string;
@@ -106,7 +145,7 @@ export interface PilotScenarioSpec {
   interrogativeThinkingBlock: string;
   /** Semantically & openness-equivalent declarative perspective block (Arm E_s). */
   declarativeThinkingBlock: string;
-  /** Explicit structured diff records for B->C and C->D/E_q/E_s/F. */
+  /** Explicit structured diff records for B->C (or A->C on R06) and C->D/E_q/E_s/F. */
   armDiffs: PilotArmDiffRecord[];
   /** Forbidden backstage/meta strings that must never leak into prose prompts or blind review packets. */
   backstageLeakGuards: string[];
@@ -114,8 +153,11 @@ export interface PilotScenarioSpec {
 
 export interface PilotCellSpec {
   cellId: string;
+  baseCellId?: string;
+  sampleIndex?: number;
   scenarioId: PilotScenarioId;
-  shortCode: "S1" | "S2";
+  shortCode: PilotShortCode;
+  suite?: PilotSuiteId;
   scenarioTitle: string;
   neutralSceneTitle: string;
   arm: PilotArmId;
@@ -150,11 +192,19 @@ function formatSharedPublicContextBlock(ctx: PilotSharedPublicContext): string {
     `- 当前实际在场人物：${ctx.presentCharacters.join("、")}`,
     `- 已知但在场外人物：${ctx.knownOffstageCharacters.join("、")}`,
     `- 背景与当下环境：${ctx.publicWorldAndCardSetup}`,
-    `- 此前长期相处与公开经历摘要：`,
-    ...ctx.longTermHistoryMilestones.map((item) => `  · ${item}`),
-    `- 各方公开知情边界：`,
-    ...ctx.npcKnowledgeBoundaries.map((item) => `  · ${item}`),
   ];
+  if (ctx.longTermHistoryMilestones.length > 0) {
+    lines.push(
+      `- 此前长期相处与公开经历摘要：`,
+      ...ctx.longTermHistoryMilestones.map((item) => `  · ${item}`)
+    );
+  }
+  if (ctx.npcKnowledgeBoundaries.length > 0) {
+    lines.push(
+      `- 各方公开知情边界：`,
+      ...ctx.npcKnowledgeBoundaries.map((item) => `  · ${item}`)
+    );
+  }
   if (ctx.unconfirmedOrPrivateWalls.length > 0) {
     lines.push(`- 尚未公开或未确认的信息范围：`);
     for (const wall of ctx.unconfirmedOrPrivateWalls) {
@@ -176,12 +226,28 @@ function appendGuidanceSection(baseD0: string, extraSections: string[]): string 
   return `${trimmed}\n${extras.join("\n")}`;
 }
 
+export function getScenarioSupportedArms(scenario: PilotScenarioSpec): PilotArmId[] {
+  if (Array.isArray(scenario.supportedArms) && scenario.supportedArms.length > 0) {
+    return [...scenario.supportedArms];
+  }
+  return [...PILOT_ARM_ORDER];
+}
+
 export function buildPilotArmGuidance(scenario: PilotScenarioSpec, arm: PilotArmId): string {
+  const supported = getScenarioSupportedArms(scenario);
+  if (!supported.includes(arm)) {
+    throw new Error(`场景 ${scenario.shortCode} 不支持实验臂 ${arm}（禁止伪造不存在的对照臂）`);
+  }
   switch (arm) {
     case "A":
       return "";
-    case "B":
-      return scenario.frozenV533ArmBText.trim();
+    case "B": {
+      const trimmed = scenario.frozenV533ArmBText.trim();
+      if (!trimmed) {
+        throw new Error(`场景 ${scenario.shortCode} 未冻结 V5.3.3 Arm B 对照，禁止构造空 Arm B`);
+      }
+      return trimmed;
+    }
     case "C":
       return scenario.armCText.trim();
     case "D":
@@ -210,9 +276,10 @@ export function buildPilotSharedUserPromptPrefix(
     typeof overridePlayerInputText === "string"
       ? overridePlayerInputText.trim()
       : scenario.latestPlayerInput.text.trim();
+  const historyHeader = scenario.rawLongHistoryMode ? "【对话历史记录】" : "【近期历史正文】";
   return [
     formatSharedPublicContextBlock(scenario.sharedContext),
-    `【近期历史正文】\n${historyLines.join("\n\n")}`,
+    `${historyHeader}\n${historyLines.join("\n\n")}`,
     `【玩家本轮输入】\n${activePlayerText}`,
   ].join("\n\n");
 }
@@ -733,9 +800,16 @@ const SCENARIOS: PilotScenarioSpec[] = [
   },
 ];
 
-export function getPilotScenarios(): PilotScenarioSpec[] {
+export type R05PilotScenarioSpec = PilotScenarioSpec & {
+  scenarioId: "PILOT_S1_DAILY" | "PILOT_S2_PIVOT";
+  shortCode: "S1" | "S2";
+};
+
+export function getPilotScenarios(): R05PilotScenarioSpec[] {
   return SCENARIOS.map((sc) => ({
     ...sc,
+    scenarioId: sc.scenarioId as "PILOT_S1_DAILY" | "PILOT_S2_PIVOT",
+    shortCode: sc.shortCode as "S1" | "S2",
     sharedContext: {
       ...sc.sharedContext,
       presentCharacters: [...sc.sharedContext.presentCharacters],
@@ -758,7 +832,42 @@ export function getPilotScenarios(): PilotScenarioSpec[] {
   }));
 }
 
-export function buildPilotCells(pack: PilotPackId = "pilot_all_14"): PilotCellSpec[] {
+export function buildPilotCellForScenarioArm(
+  sc: PilotScenarioSpec,
+  arm: PilotArmId,
+  sampleIndex: number = 1
+): PilotCellSpec {
+  const normalizedSampleIndex = Math.max(1, Math.trunc(sampleIndex));
+  const sharedPrefix = buildPilotSharedUserPromptPrefix(sc);
+  const sharedPromptHash = sha12(`${PILOT_PROSE_SYSTEM_PROMPT}\n---\n${sharedPrefix}`);
+  const guidanceBlock = buildPilotArmGuidance(sc, arm);
+  const userPrompt = buildPilotProseUserPrompt(sc, arm);
+  const baseCellId = `${sc.shortCode}__${arm}`;
+  const cellId =
+    normalizedSampleIndex === 1 ? baseCellId : `${baseCellId}__r${normalizedSampleIndex}`;
+  return {
+    cellId,
+    baseCellId,
+    sampleIndex: normalizedSampleIndex,
+    scenarioId: sc.scenarioId,
+    shortCode: sc.shortCode,
+    suite: sc.suite || "R05",
+    scenarioTitle: sc.title,
+    neutralSceneTitle: sc.sharedContext.neutralSceneTitle,
+    arm,
+    armLabel: PILOT_ARM_LABELS[arm],
+    systemPrompt: PILOT_PROSE_SYSTEM_PROMPT,
+    userPrompt,
+    guidanceBlock,
+    guidanceChars: guidanceBlock.length,
+    sharedPromptHash,
+    fullPromptHash: sha12(`${PILOT_PROSE_SYSTEM_PROMPT}\n---\n${userPrompt}`),
+  };
+}
+
+export function buildPilotCells(
+  pack: "pilot_all_14" | "pilot_s1_7" | "pilot_s2_7" = "pilot_all_14"
+): PilotCellSpec[] {
   const scenarios = getPilotScenarios().filter((sc) => {
     if (pack === "pilot_s1_7") return sc.scenarioId === "PILOT_S1_DAILY";
     if (pack === "pilot_s2_7") return sc.scenarioId === "PILOT_S2_PIVOT";
@@ -767,27 +876,8 @@ export function buildPilotCells(pack: PilotPackId = "pilot_all_14"): PilotCellSp
 
   const cells: PilotCellSpec[] = [];
   for (const sc of scenarios) {
-    const sharedPrefix = buildPilotSharedUserPromptPrefix(sc);
-    const sharedPromptHash = sha12(`${PILOT_PROSE_SYSTEM_PROMPT}\n---\n${sharedPrefix}`);
     for (const arm of PILOT_ARM_ORDER) {
-      const guidanceBlock = buildPilotArmGuidance(sc, arm);
-      const userPrompt = buildPilotProseUserPrompt(sc, arm);
-      const cellId = `${sc.shortCode}__${arm}`;
-      cells.push({
-        cellId,
-        scenarioId: sc.scenarioId,
-        shortCode: sc.shortCode,
-        scenarioTitle: sc.title,
-        neutralSceneTitle: sc.sharedContext.neutralSceneTitle,
-        arm,
-        armLabel: PILOT_ARM_LABELS[arm],
-        systemPrompt: PILOT_PROSE_SYSTEM_PROMPT,
-        userPrompt,
-        guidanceBlock,
-        guidanceChars: guidanceBlock.length,
-        sharedPromptHash,
-        fullPromptHash: sha12(`${PILOT_PROSE_SYSTEM_PROMPT}\n---\n${userPrompt}`),
-      });
+      cells.push(buildPilotCellForScenarioArm(sc, arm, 1));
     }
   }
   return cells;

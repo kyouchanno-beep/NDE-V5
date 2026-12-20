@@ -32,16 +32,29 @@ import {
   type RolePreflightSummary,
 } from "./strict-transport.ts";
 import {
-  buildPilotCells,
+  getAllProseEvalScenarios,
+  getProseEvalScenarioById,
+  getR06DatasetFingerprint,
+  PROSE_EVAL_PACK_LABELS,
+  PROSE_EVAL_PRESET_PACKS,
+  resolveProseEvalPlan,
+  type ProseEvalPlanEntry,
+  type ProseEvalSelectionInput,
+} from "./prose-eval-registry.ts";
+import {
+  buildPilotCellForScenarioArm,
   getPilotDatasetFingerprint,
-  getPilotScenarios,
+  getScenarioSupportedArms,
   PILOT_ARM_LABELS,
   PILOT_ARM_ORDER,
   type PilotArmId,
   type PilotCellSpec,
   type PilotPackId,
+  type PilotScenarioContextStats,
   type PilotScenarioId,
   type PilotScenarioSpec,
+  type PilotShortCode,
+  type PilotSuiteId,
 } from "./v534-prose-pilot-datasets.ts";
 
 export type PilotCachePolicy = "reuse_cached_ok" | "force_resample";
@@ -60,9 +73,40 @@ export interface PilotEffectiveBudget {
   maxBudgetUsdSource: "global_config" | "per_run_lower_cap" | "global_ceiling_clamped";
 }
 
+export interface PilotReviewContextSnapshot {
+  scenarioId: PilotScenarioId;
+  shortCode: PilotShortCode;
+  suite: PilotSuiteId;
+  neutralSceneTitle: string;
+  neutralGenre: string;
+  userName: string;
+  playerRole: string;
+  presentCharacters: string[];
+  knownOffstageCharacters: string[];
+  publicWorldAndCardSetup: string;
+  longTermHistoryMilestones: string[];
+  npcKnowledgeBoundaries: string[];
+  unconfirmedOrPrivateWalls: string[];
+  rawLongHistoryMode: boolean;
+  recentPublicTurns: Array<{ floor: number; role: "user" | "assistant"; text: string }>;
+  latestPlayerInput: {
+    floor: number;
+    label: string;
+    text: string;
+  };
+  contextStats?: PilotScenarioContextStats;
+}
+
 export interface PilotPreflightPreview {
   pack: PilotPackId;
   packLabel: string;
+  suite: PilotSuiteId | "MIXED";
+  samplesPerCell: number;
+  selectedScenarioIds: PilotScenarioId[];
+  selectedArms: PilotArmId[];
+  planEntries: ProseEvalPlanEntry[];
+  invalidPlanErrors: string[];
+  blockedByInvalidPlan: boolean;
   cachePolicy: PilotCachePolicy;
   totalUnits: number;
   cachedUnits: number;
@@ -94,8 +138,11 @@ export interface PilotPreflightPreview {
 
 export interface PilotCellResult {
   cellId: string;
+  baseCellId?: string;
+  sampleIndex?: number;
   scenarioId: PilotScenarioId;
-  shortCode: "S1" | "S2";
+  shortCode: PilotShortCode;
+  suite?: PilotSuiteId;
   scenarioTitle: string;
   neutralSceneTitle: string;
   arm: PilotArmId;
@@ -109,6 +156,7 @@ export interface PilotCellResult {
     | "aborted";
   fromCache: boolean;
   cacheKey: string;
+  duplicateOfCellId?: string;
   actualNetworkDispatches: number;
   blockedAutoRetry: boolean;
   blockedRedirect: boolean;
@@ -142,12 +190,13 @@ export interface PilotCellResult {
 export interface PilotBlindGroup {
   groupId: string;
   scenarioId: PilotScenarioId;
-  shortCode: "S1" | "S2";
+  shortCode: PilotShortCode;
   neutralSceneTitle: string;
   playerInputText: string;
   slots: Array<{
     blindLabel: string;
     arm: PilotArmId;
+    sampleIndex?: number;
     cellId: string;
   }>;
 }
@@ -156,6 +205,8 @@ export interface PilotRunMetrics {
   totalUnits: number;
   completedUnits: number;
   okUnits: number;
+  /** Strictly live newly sampled OK units (excludes cached OK hits). */
+  newIndependentOkUnits: number;
   incompleteUnits: number;
   modelMismatchUnits: number;
   failedUnits: number;
@@ -181,6 +232,11 @@ export interface PilotRunRecord {
   schema: "nde.v534.prose_pilot.v1";
   pack: PilotPackId;
   packLabel: string;
+  suite?: PilotSuiteId | "MIXED";
+  samplesPerCell?: number;
+  selectedScenarioIds?: PilotScenarioId[];
+  selectedArms?: PilotArmId[];
+  planEntries?: ProseEvalPlanEntry[];
   createdAt: string;
   updatedAt: string;
   completedAt?: string;
@@ -191,13 +247,17 @@ export interface PilotRunRecord {
   maxBudgetUsd: number;
   effectiveBudget: PilotEffectiveBudget;
   budgetWarnings: string[];
+  duplicateProseWarnings?: string[];
   expectedModel?: string;
   confirmReuseBrain: boolean;
   datasetFingerprint: string;
+  r06DatasetFingerprint?: string;
   codeFingerprint: EvalCodeFingerprint;
   modelFingerprintHash: string;
   rolePreflight: RolePreflightSummary;
   roleFingerprint: RoleModelFingerprint;
+  /** Runtime frozen review context snapshots per scenario so blind packets never drift if datasets change later. */
+  reviewContextSnapshots?: Record<string, PilotReviewContextSnapshot>;
   blindSeed: string;
   blindGroups: PilotBlindGroup[];
   cells: PilotCellResult[];
@@ -208,6 +268,8 @@ export interface PilotRunIndexEntry {
   runId: string;
   pack: PilotPackId;
   packLabel: string;
+  suite?: PilotSuiteId | "MIXED";
+  samplesPerCell?: number;
   createdAt: string;
   updatedAt: string;
   status: PilotRunRecord["status"];
@@ -222,7 +284,7 @@ export interface PilotRunIndexEntry {
   cacheHits: number;
 }
 
-export interface PilotRunOptions {
+export interface PilotRunOptions extends ProseEvalSelectionInput {
   pack?: PilotPackId;
   cachePolicy?: PilotCachePolicy;
   maxCalls?: number;
@@ -242,11 +304,7 @@ export interface PilotRunOptions {
   onUpdate?: (record: PilotRunRecord) => void;
 }
 
-export const PILOT_PACK_LABELS: Record<PilotPackId, string> = {
-  pilot_all_14: "全量先导 14 次（S1 × 7 臂 + S2 × 7 臂）",
-  pilot_s1_7: "单场景 S1 · 7 次（长期关系日常 × 7 臂）",
-  pilot_s2_7: "单场景 S2 · 7 次（多人局面转向 × 7 臂）",
-};
+export const PILOT_PACK_LABELS: Record<PilotPackId, string> = PROSE_EVAL_PACK_LABELS;
 
 function sha256Hex(text: string): string {
   return createHash("sha256").update(text, "utf-8").digest("hex");
@@ -305,6 +363,8 @@ export function listPilotRuns(rootDir?: string): PilotRunIndexEntry[] {
         runId: rec.runId,
         pack: rec.pack,
         packLabel: rec.packLabel,
+        ...(rec.suite ? { suite: rec.suite } : {}),
+        ...(typeof rec.samplesPerCell === "number" ? { samplesPerCell: rec.samplesPerCell } : {}),
         createdAt: rec.createdAt,
         updatedAt: rec.updatedAt,
         status: rec.status,
@@ -394,26 +454,50 @@ function buildRoleFingerprint(config: EvalWorkbenchStoredConfig): RoleModelFinge
   };
 }
 
+/**
+ * Computes a deterministic cache key for a single cell + model/sampling config.
+ * CRITICAL R05 BACKWARD COMPATIBILITY:
+ * - For `sampleIndex === 1` (or omitted), the hashed JSON object is BYTE-FOR-BYTE IDENTICAL
+ *   to the frozen `nde.v534.prose_pilot.cache.v3` schema (no extra `sampleIndex` field),
+ *   preserving 100% cache-hit compatibility with existing R05 local cache files.
+ * - For `sampleIndex > 1`, `sampleIndex` is explicitly included (along with `cellId = "${shortCode}__${arm}__r${sampleIndex}"`)
+ *   so every repeat sample gets a strictly independent cache slot and never collides with r1.
+ */
 export function computePilotCellCacheKey(
   cell: PilotCellSpec,
   roleCfg: EvalRoleModelConfig,
   customHeaders?: Record<string, string>
 ): string {
   const { cacheEndpointDigest } = normalizeSafeEndpoint(roleCfg.baseUrl);
-  return sha256Hex(
-    JSON.stringify({
-      schema: "nde.v534.prose_pilot.cache.v3",
-      cellId: cell.cellId,
-      fullPromptHash: cell.fullPromptHash,
-      provider: roleCfg.provider,
-      cacheEndpointDigest,
-      model: roleCfg.model,
-      temperature: roleCfg.temperature,
-      maxTokens: roleCfg.maxTokens,
-      useArmor: roleCfg.useArmor,
-      customHeadersHash: hashCustomHeaders(customHeaders),
-    })
-  ).slice(0, 24);
+  const sampleIndex = cell.sampleIndex ?? 1;
+  const payload =
+    sampleIndex === 1
+      ? {
+          schema: "nde.v534.prose_pilot.cache.v3",
+          cellId: cell.cellId,
+          fullPromptHash: cell.fullPromptHash,
+          provider: roleCfg.provider,
+          cacheEndpointDigest,
+          model: roleCfg.model,
+          temperature: roleCfg.temperature,
+          maxTokens: roleCfg.maxTokens,
+          useArmor: roleCfg.useArmor,
+          customHeadersHash: hashCustomHeaders(customHeaders),
+        }
+      : {
+          schema: "nde.v534.prose_pilot.cache.v3",
+          cellId: cell.cellId,
+          sampleIndex,
+          fullPromptHash: cell.fullPromptHash,
+          provider: roleCfg.provider,
+          cacheEndpointDigest,
+          model: roleCfg.model,
+          temperature: roleCfg.temperature,
+          maxTokens: roleCfg.maxTokens,
+          useArmor: roleCfg.useArmor,
+          customHeadersHash: hashCustomHeaders(customHeaders),
+        };
+  return sha256Hex(JSON.stringify(payload)).slice(0, 24);
 }
 
 function isBlankBudgetInput(value: unknown): boolean {
@@ -740,10 +824,74 @@ function deterministicShuffle<T>(items: T[], seed: string): T[] {
   return arr;
 }
 
+function captureReviewContextSnapshots(
+  scenarios: PilotScenarioSpec[],
+  selectedScenarioIds: PilotScenarioId[]
+): Record<string, PilotReviewContextSnapshot> {
+  const map = new Map(scenarios.map((s) => [s.scenarioId, s]));
+  const out: Record<string, PilotReviewContextSnapshot> = {};
+  for (const id of selectedScenarioIds) {
+    const sc = map.get(id);
+    if (!sc) continue;
+    out[id] = {
+      scenarioId: sc.scenarioId,
+      shortCode: sc.shortCode,
+      suite: sc.suite || "R05",
+      neutralSceneTitle: sc.sharedContext.neutralSceneTitle,
+      neutralGenre: sc.sharedContext.neutralGenre,
+      userName: sc.userName,
+      playerRole: sc.sharedContext.playerRole,
+      presentCharacters: [...sc.sharedContext.presentCharacters],
+      knownOffstageCharacters: [...sc.sharedContext.knownOffstageCharacters],
+      publicWorldAndCardSetup: sc.sharedContext.publicWorldAndCardSetup,
+      longTermHistoryMilestones: [...sc.sharedContext.longTermHistoryMilestones],
+      npcKnowledgeBoundaries: [...sc.sharedContext.npcKnowledgeBoundaries],
+      unconfirmedOrPrivateWalls: [...sc.sharedContext.unconfirmedOrPrivateWalls],
+      rawLongHistoryMode: Boolean(sc.rawLongHistoryMode),
+      recentPublicTurns: sc.recentPublicTurns.map((t) => ({ ...t })),
+      latestPlayerInput: { ...sc.latestPlayerInput },
+      ...(sc.contextStats
+        ? {
+            contextStats: {
+              ...sc.contextStats,
+              contextWindowOccupancy: { ...sc.contextStats.contextWindowOccupancy },
+            },
+          }
+        : {}),
+    };
+  }
+  return out;
+}
+
+function annotateDuplicateProseAcrossRepeats(cells: PilotCellResult[]): string[] {
+  const warnings: string[] = [];
+  const seenByGroup = new Map<string, Map<string, string>>();
+  for (const cell of cells) {
+    delete cell.duplicateOfCellId;
+    if (cell.status !== "ok" || cell.truncated || cell.modelConsistency === "mismatch") continue;
+    const normalized = cell.proseText.replace(/\s+/g, " ").trim();
+    if (!normalized) continue;
+    const groupKey = `${cell.scenarioId}::${cell.arm}`;
+    const seen = seenByGroup.get(groupKey) || new Map<string, string>();
+    const existingCellId = seen.get(normalized);
+    if (existingCellId) {
+      cell.duplicateOfCellId = existingCellId;
+      warnings.push(
+        `重复采样文本完全一致提醒：${cell.cellId} 与 ${existingCellId} 正文内容完全一致（可能由极低 temperature 或上游网关缓存引起；已保留原始结果并标注，严禁自动重试或追加付费调用）。`
+      );
+    } else {
+      seen.set(normalized, cell.cellId);
+    }
+    seenByGroup.set(groupKey, seen);
+  }
+  return warnings;
+}
+
 function buildBlindGroups(
   cells: PilotCellResult[],
   scenarios: PilotScenarioSpec[],
-  seed: string
+  seed: string,
+  snapshots?: Record<string, PilotReviewContextSnapshot>
 ): PilotBlindGroup[] {
   const scenarioMap = new Map(scenarios.map((s) => [s.scenarioId, s]));
   const byScenario = new Map<PilotScenarioId, PilotCellResult[]>();
@@ -756,18 +904,23 @@ function buildBlindGroups(
 
   const groups: PilotBlindGroup[] = [];
   for (const [scenarioId, list] of byScenario.entries()) {
+    const snap = snapshots?.[scenarioId];
     const sc = scenarioMap.get(scenarioId);
-    if (!sc || list.length === 0) continue;
+    if ((!snap && !sc) || list.length === 0) continue;
+    const shortCode = snap?.shortCode || sc!.shortCode;
+    const neutralSceneTitle = snap?.neutralSceneTitle || sc!.sharedContext.neutralSceneTitle;
+    const playerInputText = snap?.latestPlayerInput.text || sc!.latestPlayerInput.text;
     const shuffled = deterministicShuffle(list, `${seed}::${scenarioId}`);
     groups.push({
-      groupId: `GRP_${sc.shortCode}`,
+      groupId: `GRP_${shortCode}`,
       scenarioId,
-      shortCode: sc.shortCode,
-      neutralSceneTitle: sc.sharedContext.neutralSceneTitle,
-      playerInputText: sc.latestPlayerInput.text,
+      shortCode,
+      neutralSceneTitle,
+      playerInputText,
       slots: shuffled.map((cell, idx) => ({
         blindLabel: `样本 ${idx + 1}`,
         arm: cell.arm,
+        sampleIndex: cell.sampleIndex ?? 1,
         cellId: cell.cellId,
       })),
     });
@@ -780,6 +933,7 @@ function emptyMetrics(totalUnits: number): PilotRunMetrics {
     totalUnits,
     completedUnits: 0,
     okUnits: 0,
+    newIndependentOkUnits: 0,
     incompleteUnits: 0,
     modelMismatchUnits: 0,
     failedUnits: 0,
@@ -805,8 +959,10 @@ function recomputeMetrics(cells: PilotCellResult[], totalUnits: number): PilotRu
   const m = emptyMetrics(totalUnits);
   for (const c of cells) {
     m.completedUnits += 1;
-    if (c.status === "ok") m.okUnits += 1;
-    else if (c.status === "incomplete") m.incompleteUnits += 1;
+    if (c.status === "ok") {
+      m.okUnits += 1;
+      if (!c.fromCache) m.newIndependentOkUnits += 1;
+    } else if (c.status === "incomplete") m.incompleteUnits += 1;
     else if (c.status === "model_mismatch") m.modelMismatchUnits += 1;
     else if (c.status === "failed") m.failedUnits += 1;
     else if (c.status === "skipped_budget") m.skippedBudgetUnits += 1;
@@ -833,42 +989,55 @@ function recomputeMetrics(cells: PilotCellResult[], totalUnits: number): PilotRu
 
 export function getPilotCatalog(rootDir?: string, configOverride?: EvalWorkbenchStoredConfig) {
   const config = configOverride || loadEvalConfig(rootDir);
-  const scenarios = getPilotScenarios();
-  const cells = buildPilotCells("pilot_all_14");
+  const scenarios = getAllProseEvalScenarios();
   const prosePreflight = inspectRolePreflight(config, "prose");
   const effectiveProseCfg = resolveEffectiveRoleConfig(config, "prose");
   const roleFingerprint = buildRoleFingerprint(config);
   const { budget } = resolvePilotEffectiveBudget(config);
 
-  const cachedOkByScenario: Record<PilotScenarioId, number> = {
-    PILOT_S1_DAILY: 0,
-    PILOT_S2_PIVOT: 0,
-  };
-  for (const cell of cells) {
-    const key = computePilotCellCacheKey(cell, effectiveProseCfg);
-    if (readCachedCell(key, rootDir)) {
-      cachedOkByScenario[cell.scenarioId] += 1;
-    }
-  }
+  const cachedOkByScenario: Record<string, number> = {};
+  const cachedRepeatCountsByScenario: Record<string, { r1: number; r2: number; r3: number }> = {};
+  let cachedOkTotal = 0;
 
-  return {
-    schema: "nde.v534.prose_pilot.catalog.v1",
-    datasetFingerprint: getPilotDatasetFingerprint(),
-    totalCallsFullPack: cells.length,
-    arms: PILOT_ARM_ORDER.map((arm) => ({ arm, label: PILOT_ARM_LABELS[arm] })),
-    packs: (["pilot_all_14", "pilot_s1_7", "pilot_s2_7"] as PilotPackId[]).map((pack) => ({
-      pack,
-      label: PILOT_PACK_LABELS[pack],
-      unitCount: pack === "pilot_all_14" ? 14 : 7,
-    })),
-    prosePreflight,
-    roleFingerprint,
-    effectiveBudget: budget,
-    cachedOkByScenario,
-    cachedOkTotal: cachedOkByScenario.PILOT_S1_DAILY + cachedOkByScenario.PILOT_S2_PIVOT,
-    scenarios: scenarios.map((sc) => ({
+  const scenarioSummaries = scenarios.map((sc) => {
+    const supportedArms = getScenarioSupportedArms(sc);
+    const armPreviews = supportedArms.map((arm) => {
+      const cell = buildPilotCellForScenarioArm(sc, arm, 1);
+      return {
+        arm,
+        armLabel: cell.armLabel,
+        cellId: cell.cellId,
+        guidanceChars: cell.guidanceChars,
+        guidanceBlock: cell.guidanceBlock,
+        sharedPromptHash: cell.sharedPromptHash,
+        fullPromptHash: cell.fullPromptHash,
+      };
+    });
+
+    const repeatCounts = { r1: 0, r2: 0, r3: 0 };
+    for (const arm of supportedArms) {
+      for (const sampleIdx of [1, 2, 3] as const) {
+        const cell = buildPilotCellForScenarioArm(sc, arm, sampleIdx);
+        const key = computePilotCellCacheKey(cell, effectiveProseCfg);
+        if (readCachedCell(key, rootDir)) {
+          if (sampleIdx === 1) repeatCounts.r1 += 1;
+          else if (sampleIdx === 2) repeatCounts.r2 += 1;
+          else repeatCounts.r3 += 1;
+        }
+      }
+    }
+    cachedOkByScenario[sc.scenarioId] = repeatCounts.r1;
+    cachedRepeatCountsByScenario[sc.scenarioId] = repeatCounts;
+    cachedOkTotal += repeatCounts.r1;
+
+    return {
       scenarioId: sc.scenarioId,
       shortCode: sc.shortCode,
+      suite: sc.suite || "R05",
+      supportedArms,
+      recommendedArms: sc.recommendedArms ? [...sc.recommendedArms] : supportedArms,
+      rawLongHistoryMode: Boolean(sc.rawLongHistoryMode),
+      ...(sc.contextStats ? { contextStats: sc.contextStats } : {}),
       title: sc.title,
       researchGoal: sc.researchGoal,
       baseFloor: sc.baseFloor,
@@ -886,55 +1055,76 @@ export function getPilotCatalog(rootDir?: string, configOverride?: EvalWorkbench
       armCMatchesActualWpA: sc.armCMatchesActualWpA,
       armDiffs: sc.armDiffs,
       characterUnderstandingProvenance: sc.characterUnderstandingProvenance,
-      armPreviews: PILOT_ARM_ORDER.map((arm) => {
-        const cell = cells.find((c) => c.scenarioId === sc.scenarioId && c.arm === arm)!;
-        return {
-          arm,
-          armLabel: cell.armLabel,
-          cellId: cell.cellId,
-          guidanceChars: cell.guidanceChars,
-          guidanceBlock: cell.guidanceBlock,
-          sharedPromptHash: cell.sharedPromptHash,
-          fullPromptHash: cell.fullPromptHash,
-        };
-      }),
+      armPreviews,
+    };
+  });
+
+  return {
+    schema: "nde.v534.prose_pilot.catalog.v1",
+    datasetFingerprint: getPilotDatasetFingerprint(),
+    r06DatasetFingerprint: getR06DatasetFingerprint(),
+    totalCallsFullPack: 14,
+    arms: PILOT_ARM_ORDER.map((arm) => ({ arm, label: PILOT_ARM_LABELS[arm] })),
+    packs: PROSE_EVAL_PRESET_PACKS.map((p) => ({
+      pack: p.pack,
+      suite: p.suite,
+      label: p.label,
+      description: p.description,
+      unitCount: p.unitCount,
+      entries: p.entries,
     })),
+    prosePreflight,
+    roleFingerprint,
+    effectiveBudget: budget,
+    cachedOkByScenario,
+    cachedRepeatCountsByScenario,
+    cachedOkTotal,
+    scenarios: scenarioSummaries,
     recentRuns: listPilotRuns(rootDir),
   };
 }
 
-export function previewPilotPreflight(params: {
-  pack?: PilotPackId;
-  cachePolicy?: PilotCachePolicy;
-  expectedModel?: string;
-  confirmReuseBrain?: boolean;
-  maxCalls?: number;
-  maxBudgetUsd?: number;
-  customHeaders?: Record<string, string>;
-  rootDir?: string;
-  localDir?: string;
-  configOverride?: EvalWorkbenchStoredConfig;
-}): PilotPreflightPreview {
+export function previewPilotPreflight(
+  params: ProseEvalSelectionInput & {
+    cachePolicy?: PilotCachePolicy;
+    expectedModel?: string;
+    confirmReuseBrain?: boolean;
+    maxCalls?: unknown;
+    maxBudgetUsd?: unknown;
+    customHeaders?: Record<string, string>;
+    rootDir?: string;
+    localDir?: string;
+    configOverride?: EvalWorkbenchStoredConfig;
+  }
+): PilotPreflightPreview {
   const rootDir = params.rootDir ?? params.localDir;
   const config = params.configOverride || loadEvalConfig(rootDir);
-  const pack: PilotPackId = params.pack || "pilot_all_14";
   const cachePolicy: PilotCachePolicy = params.cachePolicy || "reuse_cached_ok";
+  const plan = resolveProseEvalPlan({
+    pack: params.pack,
+    scenarioIds: params.scenarioIds,
+    arms: params.arms,
+    samplesPerCell: params.samplesPerCell,
+    entries: params.entries,
+  });
+
   const preflight = inspectRolePreflight(config, "prose", {
     expectedModel: params.expectedModel,
     confirmReuseBrain: params.confirmReuseBrain,
   });
   const effectiveProseCfg = resolveEffectiveRoleConfig(config, "prose");
   const roleFingerprint = buildRoleFingerprint(config);
-  const cells = buildPilotCells(pack);
   const { budget, warnings, invalidBudgetErrors } = resolvePilotEffectiveBudget(config, {
     maxCalls: params.maxCalls,
     maxBudgetUsd: params.maxBudgetUsd,
   });
+  const blockedByInvalidPlan = !plan.valid;
   const blockedByInvalidBudget = invalidBudgetErrors.length > 0;
+  const blockedBeforeDispatch = blockedByInvalidPlan || blockedByInvalidBudget;
 
   let cachedCount = 0;
   const liveCells: PilotCellSpec[] = [];
-  for (const cell of cells) {
+  for (const cell of plan.cells) {
     const key = computePilotCellCacheKey(cell, effectiveProseCfg, params.customHeaders);
     if (cachePolicy === "reuse_cached_ok" && readCachedCell(key, rootDir)) {
       cachedCount += 1;
@@ -957,7 +1147,7 @@ export function previewPilotPreflight(params: {
 
   if (plannedLiveHttpCalls > 0) {
     if (!pricingKnown) {
-      expectedExecutableLiveCalls = blockedByInvalidBudget
+      expectedExecutableLiveCalls = blockedBeforeDispatch
         ? 0
         : Math.min(plannedLiveHttpCalls, budget.effectiveMaxCalls);
       warnings.push(
@@ -979,7 +1169,7 @@ export function previewPilotPreflight(params: {
         if (costUpperBoundGuaranteed && est.maxGuaranteedCallCostUsd !== null) {
           simMaxGuaranteedTotal += est.maxGuaranteedCallCostUsd;
         }
-        if (!blockedByInvalidBudget) {
+        if (!blockedBeforeDispatch) {
           const gate = evaluatePilotCellBudgetGate({
             liveDispatchesUsed: simCalls,
             maxCalls: budget.effectiveMaxCalls,
@@ -991,7 +1181,10 @@ export function previewPilotPreflight(params: {
             simCalls += 1;
             simSpentExpected = Number((simSpentExpected + expC).toFixed(6));
             simExecutableExpectedTotal += expC;
-          } else if (gate.blockKind === "projected_full_call_usd_cap" || gate.blockKind === "spent_usd_cap") {
+          } else if (
+            gate.blockKind === "projected_full_call_usd_cap" ||
+            gate.blockKind === "spent_usd_cap"
+          ) {
             blockedByProjectedUsdCount += 1;
           }
         }
@@ -1007,18 +1200,23 @@ export function previewPilotPreflight(params: {
   }
 
   const expectedSkippedBudgetUnits = Math.max(0, plannedLiveHttpCalls - expectedExecutableLiveCalls);
-  const callsBudgetInsufficient = !blockedByInvalidBudget && plannedLiveHttpCalls > budget.effectiveMaxCalls;
+  const callsBudgetInsufficient =
+    !blockedBeforeDispatch && plannedLiveHttpCalls > budget.effectiveMaxCalls;
   const usdBudgetInsufficient = Boolean(
-    !blockedByInvalidBudget &&
+    !blockedBeforeDispatch &&
       pricingKnown &&
       plannedLiveHttpCalls > 0 &&
       (blockedByProjectedUsdCount > 0 ||
         (estimatedPlannedCostUsd !== null && estimatedPlannedCostUsd > budget.effectiveMaxBudgetUsd))
   );
 
+  if (blockedByInvalidPlan) {
+    warnings.unshift(...plan.errors);
+  }
   if (blockedByInvalidBudget) {
     warnings.unshift(...invalidBudgetErrors);
-  } else {
+  }
+  if (!blockedBeforeDispatch) {
     if (callsBudgetInsufficient) {
       warnings.push(
         `计划真实调用 ${plannedLiveHttpCalls} 次，超过当前有效调用次数硬上限 ${budget.effectiveMaxCalls} 次；本次最多发出 ${budget.effectiveMaxCalls} 次真实请求，其余将记为 skipped_budget（绝不会自动抬高上限）。`
@@ -1043,10 +1241,17 @@ export function previewPilotPreflight(params: {
       : `调用次数硬上限：${budget.effectiveMaxCalls} 次（严格生效）｜费用预估保护：$${budget.effectiveMaxBudgetUsd}（派发前按完整请求预估值拦截，非绝对不可突破美元硬上限）｜理论费用上界：无保证（maxTokens=0 不限输出长度）｜实际费用统计：以每次响应 usage 实计为准。`;
 
   return {
-    pack,
-    packLabel: PILOT_PACK_LABELS[pack],
+    pack: plan.pack,
+    packLabel: plan.packLabel,
+    suite: plan.suite,
+    samplesPerCell: plan.samplesPerCell,
+    selectedScenarioIds: plan.selectedScenarioIds,
+    selectedArms: plan.selectedArms,
+    planEntries: plan.entries,
+    invalidPlanErrors: plan.errors,
+    blockedByInvalidPlan,
     cachePolicy,
-    totalUnits: cells.length,
+    totalUnits: plan.cells.length,
     cachedUnits: cachedCount,
     plannedLiveHttpCalls,
     brainCalls: 0,
@@ -1096,14 +1301,28 @@ export async function runV534ProsePilot(options: PilotRunOptions = {}): Promise<
   const rootDir = options.rootDir ?? options.localDir;
   const config = options.configOverride || loadEvalConfig(rootDir);
   const secrets = collectConfigSecrets(config);
-  const pack: PilotPackId = options.pack || "pilot_all_14";
   const cachePolicy: PilotCachePolicy = options.cachePolicy || "reuse_cached_ok";
-  const cellsSpec = buildPilotCells(pack);
-  const scenarios = getPilotScenarios();
+  const plan = resolveProseEvalPlan({
+    pack: options.pack,
+    scenarioIds: options.scenarioIds,
+    arms: options.arms,
+    samplesPerCell: options.samplesPerCell,
+    entries: options.entries,
+  });
+  const cellsSpec = plan.cells;
+  const allScenarios = getAllProseEvalScenarios();
+  const reviewContextSnapshots = captureReviewContextSnapshots(
+    allScenarios,
+    plan.selectedScenarioIds
+  );
 
   // Reuse the exact same preflight & budget resolution logic as previewPilotPreflight
   const preflightPreview = previewPilotPreflight({
-    pack,
+    pack: options.pack,
+    scenarioIds: options.scenarioIds,
+    arms: options.arms,
+    samplesPerCell: options.samplesPerCell,
+    entries: options.entries,
     cachePolicy,
     expectedModel: options.expectedModel,
     confirmReuseBrain: options.confirmReuseBrain,
@@ -1124,8 +1343,13 @@ export async function runV534ProsePilot(options: PilotRunOptions = {}): Promise<
   const record: PilotRunRecord = {
     runId: makePilotRunId(),
     schema: "nde.v534.prose_pilot.v1",
-    pack,
-    packLabel: PILOT_PACK_LABELS[pack],
+    pack: plan.pack,
+    packLabel: plan.packLabel,
+    suite: plan.suite,
+    samplesPerCell: plan.samplesPerCell,
+    selectedScenarioIds: plan.selectedScenarioIds,
+    selectedArms: plan.selectedArms,
+    planEntries: plan.entries,
     createdAt,
     updatedAt: createdAt,
     status: "running",
@@ -1134,13 +1358,16 @@ export async function runV534ProsePilot(options: PilotRunOptions = {}): Promise<
     maxBudgetUsd,
     effectiveBudget,
     budgetWarnings: [...preflightPreview.budgetWarnings],
+    duplicateProseWarnings: [],
     ...(options.expectedModel?.trim() ? { expectedModel: options.expectedModel.trim() } : {}),
     confirmReuseBrain: Boolean(options.confirmReuseBrain),
     datasetFingerprint: getPilotDatasetFingerprint(),
+    r06DatasetFingerprint: getR06DatasetFingerprint(),
     codeFingerprint: computeCodeFingerprint(),
     modelFingerprintHash: sha12(JSON.stringify(roleFingerprint)),
     rolePreflight,
     roleFingerprint,
+    reviewContextSnapshots,
     blindSeed,
     blindGroups: [],
     cells: [],
@@ -1148,12 +1375,16 @@ export async function runV534ProsePilot(options: PilotRunOptions = {}): Promise<
   };
 
   const preflightOk =
+    !preflightPreview.blockedByInvalidPlan &&
     !preflightPreview.blockedByInvalidBudget &&
     rolePreflight.ready &&
     rolePreflight.expectedModelMatches &&
     !rolePreflight.reuseBrainGuardBlocked;
   if (!preflightOk) {
     const blockingReason =
+      (preflightPreview.blockedByInvalidPlan
+        ? preflightPreview.invalidPlanErrors.join("；")
+        : "") ||
       (preflightPreview.blockedByInvalidBudget
         ? preflightPreview.invalidBudgetErrors.join("；")
         : "") ||
@@ -1183,13 +1414,18 @@ export async function runV534ProsePilot(options: PilotRunOptions = {}): Promise<
 
   for (let i = 0; i < cellsSpec.length; i++) {
     const spec = cellsSpec[i];
+    const sampleIndex = spec.sampleIndex ?? 1;
+    const baseCellId = spec.baseCellId || `${spec.shortCode}__${spec.arm}`;
     const cacheKey = computePilotCellCacheKey(spec, effectiveProseCfg, options.customHeaders);
 
     if (options.signal?.aborted) {
       record.cells.push({
         cellId: spec.cellId,
+        baseCellId,
+        sampleIndex,
         scenarioId: spec.scenarioId,
         shortCode: spec.shortCode,
+        suite: spec.suite || "R05",
         scenarioTitle: spec.scenarioTitle,
         neutralSceneTitle: spec.neutralSceneTitle,
         arm: spec.arm,
@@ -1228,12 +1464,16 @@ export async function runV534ProsePilot(options: PilotRunOptions = {}): Promise<
       continue;
     }
 
-    // Cache hit consumes 0 real call quota and $0
+    // Cache hit consumes 0 real call quota and $0 (and is NEVER counted as a new independent live sample)
     if (cachePolicy === "reuse_cached_ok") {
       const cached = readCachedCell(cacheKey, rootDir);
       if (cached) {
         record.cells.push({
           ...cached,
+          cellId: spec.cellId,
+          baseCellId,
+          sampleIndex,
+          suite: spec.suite || cached.suite || "R05",
           fromCache: true,
           actualNetworkDispatches: 0,
           estCostUsd: 0,
@@ -1260,8 +1500,11 @@ export async function runV534ProsePilot(options: PilotRunOptions = {}): Promise<
       const reason = gate.reason || "已触发预算保护拦截";
       record.cells.push({
         cellId: spec.cellId,
+        baseCellId,
+        sampleIndex,
         scenarioId: spec.scenarioId,
         shortCode: spec.shortCode,
+        suite: spec.suite || "R05",
         scenarioTitle: spec.scenarioTitle,
         neutralSceneTitle: spec.neutralSceneTitle,
         arm: spec.arm,
@@ -1318,7 +1561,7 @@ export async function runV534ProsePilot(options: PilotRunOptions = {}): Promise<
       expectedModel: options.expectedModel,
       fetchImpl: options.fetchImpl,
       signal: options.signal,
-      guardLabel: `V5.3.4先导-${spec.cellId}`,
+      guardLabel: `V5.3.4正文实验-${spec.cellId}`,
     });
 
     // Count every actual HTTP dispatch (including failures/truncations/mismatches)
@@ -1340,8 +1583,11 @@ export async function runV534ProsePilot(options: PilotRunOptions = {}): Promise<
 
     const cellRes: PilotCellResult = {
       cellId: spec.cellId,
+      baseCellId,
+      sampleIndex,
       scenarioId: spec.scenarioId,
       shortCode: spec.shortCode,
+      suite: spec.suite || "R05",
       scenarioTitle: spec.scenarioTitle,
       neutralSceneTitle: spec.neutralSceneTitle,
       arm: spec.arm,
@@ -1390,7 +1636,13 @@ export async function runV534ProsePilot(options: PilotRunOptions = {}): Promise<
     options.onUpdate?.(record);
   }
 
-  record.blindGroups = buildBlindGroups(record.cells, scenarios, record.blindSeed);
+  record.duplicateProseWarnings = annotateDuplicateProseAcrossRepeats(record.cells);
+  record.blindGroups = buildBlindGroups(
+    record.cells,
+    allScenarios,
+    record.blindSeed,
+    record.reviewContextSnapshots
+  );
   record.metrics = recomputeMetrics(record.cells, cellsSpec.length);
   if (record.metrics.abortedUnits > 0) {
     record.status = "stopped";
@@ -1415,14 +1667,42 @@ export async function runV534ProsePilot(options: PilotRunOptions = {}): Promise<
 // 4 Clean Export Formats: Blind Packet (.md), Reveal Key (.json), Full Report (.md), Raw (.json)
 // ---------------------------------------------------------------------------
 
+function resolveReviewSnapshotForGroup(
+  record: PilotRunRecord,
+  scenarioId: PilotScenarioId
+): PilotReviewContextSnapshot | null {
+  const stored = record.reviewContextSnapshots?.[scenarioId];
+  if (stored) return stored;
+  const fallback = getProseEvalScenarioById(scenarioId);
+  if (!fallback) return null;
+  return {
+    scenarioId: fallback.scenarioId,
+    shortCode: fallback.shortCode,
+    suite: fallback.suite || "R05",
+    neutralSceneTitle: fallback.sharedContext.neutralSceneTitle,
+    neutralGenre: fallback.sharedContext.neutralGenre,
+    userName: fallback.userName,
+    playerRole: fallback.sharedContext.playerRole,
+    presentCharacters: [...fallback.sharedContext.presentCharacters],
+    knownOffstageCharacters: [...fallback.sharedContext.knownOffstageCharacters],
+    publicWorldAndCardSetup: fallback.sharedContext.publicWorldAndCardSetup,
+    longTermHistoryMilestones: [...fallback.sharedContext.longTermHistoryMilestones],
+    npcKnowledgeBoundaries: [...fallback.sharedContext.npcKnowledgeBoundaries],
+    unconfirmedOrPrivateWalls: [...fallback.sharedContext.unconfirmedOrPrivateWalls],
+    rawLongHistoryMode: Boolean(fallback.rawLongHistoryMode),
+    recentPublicTurns: fallback.recentPublicTurns.map((t) => ({ ...t })),
+    latestPlayerInput: { ...fallback.latestPlayerInput },
+    ...(fallback.contextStats ? { contextStats: fallback.contextStats } : {}),
+  };
+}
+
 /**
- * Exports a strictly anonymous blind review packet with COMPLETE consistent review context
- * (shared setup, long-term milestones, recent public dialogue, knowledge boundaries, latest input)
- * and neutral non-leading review prompts, while hiding ALL arm labels, @D0 text, expected answers,
+ * Exports a strictly anonymous blind review packet using the runtime frozen scenario snapshot
+ * saved on `PilotRunRecord` (preventing historical drift if datasets are later edited),
+ * hiding ALL arm labels, sampleIndex/repeat indices, @D0 text, expected answers,
  * provenance IDs, and internal scenario IDs.
  */
 export function renderPilotBlindPacketMarkdown(record: PilotRunRecord): string {
-  const scenarios = new Map(getPilotScenarios().map((s) => [s.scenarioId, s]));
   const cellMap = new Map(record.cells.map((c) => [c.cellId, c]));
 
   const lines: string[] = [
@@ -1430,7 +1710,7 @@ export function renderPilotBlindPacketMarkdown(record: PilotRunRecord): string {
     ``,
     `- 批次编号：\`${record.runId}\``,
     `- 生成时间：${record.completedAt || record.updatedAt}`,
-    `- 盲评说明：以下每组样本均在完全相同的共享背景、历史对话、玩家本轮输入、模型与采样参数下生成；组内样本顺序已随机打乱，并隐去了全部幕后条件、引导原文与分组名称。请仅依据阅读体验与前情一致性进行独立评价，并无预设的“唯一标准写法”。`,
+    `- 盲评说明：以下每组样本均在完全相同的共享背景、历史对话、玩家本轮输入、模型与采样参数下生成；组内样本顺序已跨实验条件与重复采样统一随机打乱，并隐去了全部幕后条件、重复次数、引导原文与分组名称。请仅依据阅读体验与前情一致性进行独立评价，并无预设的“唯一标准写法”。`,
     ``,
     `## 中性盲评观察维度（1~5 分，可附简短批注）`,
     `1. **人物真实感与独立性**：人物言行是否像有自身处境与思考的真实个体，反应是否自然可信？`,
@@ -1448,33 +1728,41 @@ export function renderPilotBlindPacketMarkdown(record: PilotRunRecord): string {
 
   for (let gi = 0; gi < record.blindGroups.length; gi++) {
     const grp = record.blindGroups[gi];
-    const sc = scenarios.get(grp.scenarioId);
+    const snap = resolveReviewSnapshotForGroup(record, grp.scenarioId);
     lines.push(`---`, ``, `## 第 ${gi + 1} 组：${grp.neutralSceneTitle}`, ``);
-    if (sc) {
+    if (snap) {
       lines.push(
         `### 共享评审上下文（本组所有样本完全一致）`,
-        `- 题材与场景：${sc.sharedContext.neutralSceneTitle}（${sc.sharedContext.neutralGenre}）`,
-        `- 玩家身份：${sc.sharedContext.playerRole}`,
-        `- 当前在场人物：${sc.sharedContext.presentCharacters.join("、")}`,
-        `- 已知场外人物：${sc.sharedContext.knownOffstageCharacters.join("、")}`,
-        `- 场景环境：${sc.sharedContext.publicWorldAndCardSetup}`,
-        `- 已确认长期经历与关系演变：`,
-        ...sc.sharedContext.longTermHistoryMilestones.map((m) => `  · ${m}`),
-        `- 各方知情边界：`,
-        ...sc.sharedContext.npcKnowledgeBoundaries.map((b) => `  · ${b}`),
-        ...(sc.sharedContext.unconfirmedOrPrivateWalls.length > 0
+        `- 题材与场景：${snap.neutralSceneTitle}（${snap.neutralGenre}）`,
+        `- 玩家身份：${snap.playerRole}`,
+        `- 当前在场人物：${snap.presentCharacters.join("、")}`,
+        `- 已知场外人物：${snap.knownOffstageCharacters.join("、")}`,
+        `- 场景环境：${snap.publicWorldAndCardSetup}`,
+        ...(snap.longTermHistoryMilestones.length > 0
+          ? [
+              `- 已确认长期经历与关系演变：`,
+              ...snap.longTermHistoryMilestones.map((m) => `  · ${m}`),
+            ]
+          : []),
+        ...(snap.npcKnowledgeBoundaries.length > 0
+          ? [
+              `- 各方知情边界：`,
+              ...snap.npcKnowledgeBoundaries.map((b) => `  · ${b}`),
+            ]
+          : []),
+        ...(snap.unconfirmedOrPrivateWalls.length > 0
           ? [
               `- 尚未公开或未确认的信息范围：`,
-              ...sc.sharedContext.unconfirmedOrPrivateWalls.map((w) => `  · ${w}`),
+              ...snap.unconfirmedOrPrivateWalls.map((w) => `  · ${w}`),
             ]
           : []),
         ``,
-        `#### 近期公开对话历史`,
-        ...sc.recentPublicTurns.flatMap((t) => {
-          const speaker = t.role === "user" ? `${sc.userName}（玩家）` : `正文 / 旁白`;
+        snap.rawLongHistoryMode ? `#### 公开对话历史` : `#### 近期公开对话历史`,
+        ...snap.recentPublicTurns.flatMap((t) => {
+          const speaker = t.role === "user" ? `${snap.userName}（玩家）` : `正文 / 旁白`;
           return [`**[F${t.floor} · ${speaker}]**`, t.text.trim(), ``];
         }),
-        `#### 玩家本轮最新输入（F${sc.latestPlayerInput.floor}）`,
+        `#### 玩家本轮最新输入（F${snap.latestPlayerInput.floor}）`,
         `> ${grp.playerInputText}`,
         ``
       );
@@ -1502,6 +1790,8 @@ export function buildPilotRevealKeyJson(record: PilotRunRecord) {
   return {
     schema: "nde.v534.prose_pilot.reveal_key.v1",
     runId: record.runId,
+    suite: record.suite || "R05",
+    samplesPerCell: record.samplesPerCell ?? 1,
     blindSeed: record.blindSeed,
     createdAt: record.completedAt || record.updatedAt,
     effectiveModel: record.roleFingerprint.model,
@@ -1517,9 +1807,14 @@ export function buildPilotRevealKeyJson(record: PilotRunRecord) {
           blindLabel: slot.blindLabel,
           arm: slot.arm,
           armLabel: PILOT_ARM_LABELS[slot.arm],
+          sampleIndex: slot.sampleIndex ?? cell?.sampleIndex ?? 1,
           cellId: slot.cellId,
+          baseCellId: cell?.baseCellId || `${grp.shortCode}__${slot.arm}`,
+          fromCache: Boolean(cell?.fromCache),
           actualModel: cell?.actualModel || "",
+          fullPromptHash: cell?.fullPromptHash || "",
           proseChars: cell?.proseChars || 0,
+          ...(cell?.duplicateOfCellId ? { duplicateOfCellId: cell.duplicateOfCellId } : {}),
         };
       }),
     })),
@@ -1527,62 +1822,121 @@ export function buildPilotRevealKeyJson(record: PilotRunRecord) {
 }
 
 export function renderPilotFullReportMarkdown(record: PilotRunRecord): string {
-  const scenarios = getPilotScenarios();
-  const cellMap = new Map(record.cells.map((c) => [c.cellId, c]));
+  const scenarios = getAllProseEvalScenarios();
+  const hasR06 = record.cells.some((c) => (c.suite || "R05") === "R06") || record.suite === "R06" || record.suite === "MIXED";
+  const hasR05 = record.cells.some((c) => (c.suite || "R05") === "R05") || !hasR06;
 
   const lines: string[] = [
-    `# NDE V5.3.4 正文先导实验完整研究报告`,
+    `# NDE V5.3.4 正文实验完整研究报告`,
     ``,
     `- **Run ID**: \`${record.runId}\``,
-    `- **执行包**: ${record.packLabel} (\`${record.pack}\`)`,
+    `- **执行包**: ${record.packLabel} (\`${record.pack}\`｜套组：\`${record.suite || "R05"}\`｜最大重复次数：${record.samplesPerCell ?? 1})`,
     `- **状态**: \`${record.status}\`${record.stopReason ? `（${record.stopReason}）` : ""}`,
     `- **生成时间**: ${record.completedAt || record.updatedAt}`,
-    `- **数据集指纹**: \`${record.datasetFingerprint}\``,
+    `- **R05 数据集指纹**: \`${record.datasetFingerprint}\``,
+    ...(record.r06DatasetFingerprint
+      ? [`- **R06 数据集指纹**: \`${record.r06DatasetFingerprint}\``]
+      : []),
     `- **代码指纹**: \`${record.codeFingerprint.combinedHash}\` (git: \`${record.codeFingerprint.gitCommit}${record.codeFingerprint.gitDirty ? "*" : ""}\`)`,
     `- **Prose 模型**: \`${record.roleFingerprint.provider} / ${record.roleFingerprint.model}\` @ \`${record.roleFingerprint.endpointHost}\` (temp=${record.roleFingerprint.temperature}, maxTokens=${record.roleFingerprint.maxTokens}, useArmor=${record.roleFingerprint.useArmor ? "true" : "false"}, reuseBrain=${record.roleFingerprint.reusedBrain ? "true" : "false"})`,
     `- **调用次数硬上限 / 费用预估保护**: 调用次数硬上限=${record.maxCalls} 次（来源：${record.effectiveBudget?.maxCallsSource || "global_config"}）｜费用预估保护阈值=$${record.maxBudgetUsd}（来源：${record.effectiveBudget?.maxBudgetUsdSource || "global_config"}；派发前按完整请求预估值拦截，${record.roleFingerprint.maxTokens > 0 ? `maxTokens=${record.roleFingerprint.maxTokens} 存在单次输出理论封顶` : "maxTokens=0 不限输出，无绝对可保证美元理论硬上界"}）`,
-    `- **实际请求统计**: 总单元 ${record.metrics.totalUnits} ｜ 成功 ${record.metrics.okUnits} ｜ 截断 ${record.metrics.incompleteUnits} ｜ 模型不一致 ${record.metrics.modelMismatchUnits} ｜ 失败 ${record.metrics.failedUnits} ｜ 预算拦截 ${record.metrics.skippedBudgetUnits} ｜ 缓存命中 ${record.metrics.cacheHits}`,
+    `- **实际请求统计**: 总单元 ${record.metrics.totalUnits} ｜ 成功 ${record.metrics.okUnits}（新增独立实测 ${record.metrics.newIndependentOkUnits ?? Math.max(0, record.metrics.okUnits - record.metrics.cacheHits)} ｜ 缓存命中 ${record.metrics.cacheHits}，缓存命中绝不计作新增独立采样）｜ 截断 ${record.metrics.incompleteUnits} ｜ 模型不一致 ${record.metrics.modelMismatchUnits} ｜ 失败 ${record.metrics.failedUnits} ｜ 预算拦截 ${record.metrics.skippedBudgetUnits}`,
     `- **真实 HTTP 分发**: Prose=${record.metrics.proseHttpDispatches} ｜ Brain=${record.metrics.brainHttpDispatches} ｜ Sync=${record.metrics.syncHttpDispatches} ｜ Judge=${record.metrics.judgeHttpDispatches}`,
     `- **实际 Token / 费用统计**: prompt=${record.metrics.totalPromptTokens} / completion=${record.metrics.totalCompletionTokens} / knownCost=$${record.metrics.knownCostUsd.toFixed(6)} / estCost=${record.metrics.estCostUsd === null ? "unknown（存在未定价请求）" : `$${record.metrics.estCostUsd.toFixed(6)}`}`,
     ...(record.budgetWarnings?.length
       ? [`- **预算与单价提示**: ${record.budgetWarnings.join("；")}`]
       : []),
+    ...(record.duplicateProseWarnings?.length
+      ? [`- **重复采样重合提示（严禁自动重试）**: ${record.duplicateProseWarnings.join("；")}`]
+      : []),
     ``,
     `## 方法边界与非过度推论声明`,
-    `- 本批次为 **14 次（或单场景 7 次）方向性先导实验**，旨在快速判断“冻结 V5.3.3（B） / 当前 WP-A（C） / 可溯源人物理解（D） / 开放提问式参照（E_q） / 等价陈述式参照（E_s） / 组合（F）”在正文接收端是否产生可见体感差异，**不可宣称统计显著性或长程多轮稳定性**。`,
-    `- Arm D / Arm F 中的人物理解由手工基于前情归纳编写，本先导实验检验的是**正文模型接收端上限潜力**，**尚未证明生产 Brain 能稳定自动生成同等质量的人物理解**。`,
-    `- Arm B 为未改动产包 \`NDE-V5.3.3.json\` 真实跑出的原始生产 \`@D0\`（独立硬编码 SHA-256 锁定），Arm C 为当前 WP-A 生产引擎在相同结算前输入下跑出的真实 \`@D0\`。`,
-    `- 除 Arm B 客观呈现 V5.3.3 引擎行为外，Arm C / D / E_q / E_s / F 均严格基于玩家最新输入之前的前置状态编写，未偷看玩家本轮输入。`,
+    `- Arm D / Arm F 中的人物理解由可核验溯源的人工归纳编写，本实验检验的是**优质理解交付后的正文模型接收端上限潜力（接收端收益）**，**尚未证明生产端 Brain 能稳定自主提取、筛选并更新同等质量的人物理解**。`,
+    ...(hasR05
+      ? [
+          `- R05 批次为方向性先导实验，旨在快速判断各实验臂在正文接收端是否产生可见体感差异，**不可宣称统计显著性或长程多轮稳定性**。`,
+          `- R05 场景中 Arm B 为未改动产包 \`NDE-V5.3.3.json\` 真实跑出的原始生产 \`@D0\`（独立硬编码 SHA-256 锁定），Arm C 为当前 WP-A 生产引擎在相同结算前输入下跑出的真实 \`@D0\`。`,
+        ]
+      : []),
+    ...(hasR06
+      ? [
+          `- R06 场景无冻结 V5.3.3 Arm B 对照，绝不伪造 Arm B；Arm C 为当前 WP-A 生产引擎按同场景结算前夹具实跑编译出的真实 \`@D0\`。`,
+          `- R06 重复采样采用独立缓存键（\`r1\` 沿用既有缓存键，\`r2/r3\` 独立隔离）；盲评时跨臂与跨重复统一匿名随机打乱，重复重合仅作提示，绝不自动重试消耗付费额度。`,
+        ]
+      : []),
+    `- 除 R05 Arm B 客观呈现 V5.3.3 引擎行为外，Arm C / D / E_q / E_s / F 均严格基于玩家最新输入之前的前置状态编写，未偷看玩家本轮输入。`,
     ``,
     `## 单元执行总表`,
-    `| Cell | 场景 | Arm | 状态 | 缓存 | 实际模型 | 一致性 | 字数 | 耗时(ms) | 失败/备注 |`,
-    `| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |`,
+    `| Cell | 场景 | Arm | 重复 | 状态 | 来源 | 实际模型 | 一致性 | 字数 | 耗时(ms) | 失败/备注 |`,
+    `| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |`,
   ];
 
   for (const c of record.cells) {
+    const noteParts = [
+      c.error || c.modelConsistencyNote || "",
+      c.duplicateOfCellId ? `正文与 ${c.duplicateOfCellId} 完全一致` : "",
+    ].filter(Boolean);
     lines.push(
-      `| ${c.cellId} | ${c.shortCode} | ${c.arm} | ${c.status} | ${c.fromCache ? "hit" : "live"} | \`${c.actualModel || "-"}\` | ${c.modelConsistency} | ${c.proseChars} | ${c.durationMs} | ${(c.error || c.modelConsistencyNote || "").replace(/\|/g, "/")} |`
+      `| ${c.cellId} | ${c.shortCode} | ${c.arm} | r${c.sampleIndex ?? 1} | ${c.status} | ${c.fromCache ? "cache_hit" : "live"} | \`${c.actualModel || "-"}\` | ${c.modelConsistency} | ${c.proseChars} | ${c.durationMs} | ${noteParts.join("；").replace(/\|/g, "/")} |`
     );
   }
 
   for (const sc of scenarios) {
     const scCells = record.cells.filter((c) => c.scenarioId === sc.scenarioId);
     if (scCells.length === 0) continue;
+    const isR06 = (sc.suite || "R05") === "R06";
 
     lines.push(
       ``,
       `---`,
       ``,
-      `## 场景 ${sc.shortCode}：${sc.title}`,
+      `## 场景 ${sc.shortCode}（${sc.suite || "R05"}）：${sc.title}`,
       `- **研究目标**：${sc.researchGoal}`,
-      `- **冻结 V5.3.3 产包来源**：\`${sc.frozenV533SourceBundlePath}\` (SHA-256: \`${sc.frozenV533SourceBundleSha256}\`)`,
-      `- **统一引擎输入指纹**：\`${sc.baselineFixtureInputSha256}\``,
-      `- **冻结 V5.3.3 Arm B SHA-256**：\`${sc.frozenV533ArmBSha256}\``,
-      `- **当前 WP-A Arm C SHA-256**：\`${sc.armCSha256}\`（与实际 WP-A 输出一致：${sc.armCMatchesActualWpA ? "是" : "否"}）`,
-      `- **Arm B 来源说明**：${sc.frozenV533ArmBOriginNote}`,
+      ...(isR06
+        ? [
+            `- **Arm B 说明**：${sc.frozenV533ArmBOriginNote}`,
+            `- **WP-A 夹具输入指纹**：\`${sc.baselineFixtureInputSha256}\``,
+            `- **当前 WP-A Arm C SHA-256**：\`${sc.armCSha256}\`（与实际 WP-A 输出一致：${sc.armCMatchesActualWpA ? "是" : "否"}）`,
+          ]
+        : [
+            `- **冻结 V5.3.3 产包来源**：\`${sc.frozenV533SourceBundlePath}\` (SHA-256: \`${sc.frozenV533SourceBundleSha256}\`)`,
+            `- **统一引擎输入指纹**：\`${sc.baselineFixtureInputSha256}\``,
+            `- **冻结 V5.3.3 Arm B SHA-256**：\`${sc.frozenV533ArmBSha256}\``,
+            `- **当前 WP-A Arm C SHA-256**：\`${sc.armCSha256}\`（与实际 WP-A 输出一致：${sc.armCMatchesActualWpA ? "是" : "否"}）`,
+            `- **Arm B 来源说明**：${sc.frozenV533ArmBOriginNote}`,
+          ]),
+      ...(sc.contextStats
+        ? [
+            `- **真实长上下文规模统计**：原始历史对话 ${sc.contextStats.rawDialogueTurns} 轮（${sc.contextStats.rawDialogueChars} 字符）｜共享提示词总长 ${sc.contextStats.sharedPromptChars} 字符｜估算 Prompt Tokens ≈ ${sc.contextStats.estimatedPromptTokens}｜窗口占用：32k=${sc.contextStats.contextWindowOccupancy.window32kPct}% / 128k=${sc.contextStats.contextWindowOccupancy.window128kPct}% / 200k=${sc.contextStats.contextWindowOccupancy.window200kPct}% / 1M=${sc.contextStats.contextWindowOccupancy.window1mPct}%`,
+            `- **注意力竞争说明**：${sc.contextStats.attentionCompetitionNote}`,
+          ]
+        : []),
       `- **玩家最新输入（F${sc.latestPlayerInput.floor}）**：> ${sc.latestPlayerInput.text}`,
       ``,
-      `### 变量差异记录（B -> C 及 C -> D / E_q / E_s / F）`
+      `### 按实验臂聚合汇总`,
+      `| Arm | 单元数 | OK | 新增实测 | 缓存命中 | 平均正文字数 | 重合提示 |`,
+      `| --- | --- | --- | --- | --- | --- | --- |`
+    );
+
+    for (const arm of PILOT_ARM_ORDER) {
+      const armCells = scCells.filter((c) => c.arm === arm);
+      if (armCells.length === 0) continue;
+      const okCells = armCells.filter((c) => c.status === "ok");
+      const liveOk = okCells.filter((c) => !c.fromCache).length;
+      const cacheHitCount = armCells.filter((c) => c.fromCache).length;
+      const avgChars =
+        okCells.length > 0
+          ? Math.round(okCells.reduce((s, c) => s + c.proseChars, 0) / okCells.length)
+          : 0;
+      const dupCount = armCells.filter((c) => Boolean(c.duplicateOfCellId)).length;
+      lines.push(
+        `| ${arm} | ${armCells.length} | ${okCells.length} | ${liveOk} | ${cacheHitCount} | ${avgChars} | ${dupCount > 0 ? `${dupCount} 处重复文本一致` : "-"} |`
+      );
+    }
+
+    lines.push(
+      ``,
+      `### 变量差异记录（${isR06 ? "A -> C 及 C -> D / E_q / E_s / F" : "B -> C 及 C -> D / E_q / E_s / F"}）`
     );
     for (const d of sc.armDiffs) {
       lines.push(
@@ -1606,18 +1960,29 @@ export function renderPilotFullReportMarkdown(record: PilotRunRecord): string {
 
     lines.push(``, `### 各臂正文原始输出`);
     for (const arm of PILOT_ARM_ORDER) {
-      const cell = cellMap.get(`${sc.shortCode}__${arm}`);
-      if (!cell) continue;
-      lines.push(
-        ``,
-        `#### ${cell.cellId} · ${cell.armLabel}`,
-        `- 状态：\`${cell.status}\` ｜ 引导字数：${cell.guidanceChars} ｜ 正文字数：${cell.proseChars} ｜ 实际模型：\`${cell.actualModel || "-"}\``,
-        ...(cell.guidanceBlock
-          ? [`<details><summary>本臂注入的 @D0 引导原文</summary>`, ``, "```text", cell.guidanceBlock, "```", `</details>`, ``]
-          : [`- 本臂无 \`<director_guidance>\` 注入。`, ``]),
-        cell.proseText ? cell.proseText : `> （无可用正文：${cell.error || cell.status}）`,
-        ``
-      );
+      const armCells = scCells
+        .filter((c) => c.arm === arm)
+        .sort((a, b) => (a.sampleIndex ?? 1) - (b.sampleIndex ?? 1));
+      for (const cell of armCells) {
+        lines.push(
+          ``,
+          `#### ${cell.cellId} · ${cell.armLabel}（第 ${cell.sampleIndex ?? 1} 次采样）`,
+          `- 状态：\`${cell.status}\` ｜ 来源：${cell.fromCache ? "cache_hit" : "live"} ｜ 引导字数：${cell.guidanceChars} ｜ 正文字数：${cell.proseChars} ｜ 实际模型：\`${cell.actualModel || "-"}\`${cell.duplicateOfCellId ? ` ｜ ⚠ 与 \`${cell.duplicateOfCellId}\` 正文重合` : ""}`,
+          ...(cell.guidanceBlock
+            ? [
+                `<details><summary>本臂注入的 @D0 引导原文</summary>`,
+                ``,
+                "```text",
+                cell.guidanceBlock,
+                "```",
+                `</details>`,
+                ``,
+              ]
+            : [`- 本臂无 \`<director_guidance>\` 注入。`, ``]),
+          cell.proseText ? cell.proseText : `> （无可用正文：${cell.error || cell.status}）`,
+          ``
+        );
+      }
     }
   }
 

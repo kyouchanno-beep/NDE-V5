@@ -1938,13 +1938,50 @@ export async function exportPhase2RunArtifact(
 }
 
 // ---------------------------------------------------------------------------
-// V5.3.4 Minimal Real Prose Pilot Experiment (2 Scenarios x 7 Arms = 14 Calls)
+// V5.3.4 Prose Eval (R05 Frozen Pilot + R06 Validation Suite)
 // ---------------------------------------------------------------------------
 
 export type PilotArmId = "A" | "B" | "C" | "D" | "E_q" | "E_s" | "F";
-export type PilotPackId = "pilot_all_14" | "pilot_s1_7" | "pilot_s2_7";
+export type PilotSuiteId = "R05" | "R06";
+export type PilotScenarioId =
+  | "PILOT_S1_DAILY"
+  | "PILOT_S2_PIVOT"
+  | "R06_S1A_BEFORE"
+  | "R06_S1B_AFTER"
+  | "R06_S2_INTIMACY"
+  | "R06_S3_CAUSAL_GROUP"
+  | "R06_S4_LONG_CONTEXT";
+export type PilotShortCode = "S1" | "S2" | "R06_S1A" | "R06_S1B" | "R06_S2" | "R06_S3" | "R06_S4";
+export type PilotPackId =
+  | "pilot_all_14"
+  | "pilot_s1_7"
+  | "pilot_s2_7"
+  | "r06_slice_a_18"
+  | "r06_slice_b_16"
+  | "r06_slice_c_12"
+  | "custom";
 export type PilotCachePolicy = "reuse_cached_ok" | "force_resample";
 export type PilotExportFormat = "report_md" | "blind_packet_md" | "reveal_key_json" | "raw_json";
+
+export interface PilotPlanEntry {
+  scenarioId: PilotScenarioId;
+  arms: PilotArmId[];
+  samplesPerCell: number;
+}
+
+export interface PilotScenarioContextStats {
+  rawDialogueTurns: number;
+  rawDialogueChars: number;
+  sharedPromptChars: number;
+  estimatedPromptTokens: number;
+  contextWindowOccupancy: {
+    window32kPct: number;
+    window128kPct: number;
+    window200kPct: number;
+    window1mPct: number;
+  };
+  attentionCompetitionNote: string;
+}
 
 export interface PilotRolePreflightSummary {
   role: "prose" | "brain" | "sync" | "judge";
@@ -1975,6 +2012,8 @@ export interface PilotRunIndexEntry {
   runId: string;
   pack: PilotPackId;
   packLabel: string;
+  suite?: PilotSuiteId | "MIXED";
+  samplesPerCell?: number;
   createdAt: string;
   updatedAt: string;
   status: "running" | "completed" | "stopped" | "failed_preflight" | "partial";
@@ -2032,8 +2071,13 @@ export interface PilotCharacterUnderstandingProvenance {
 }
 
 export interface PilotScenarioCatalogItem {
-  scenarioId: "PILOT_S1_DAILY" | "PILOT_S2_PIVOT";
-  shortCode: "S1" | "S2";
+  scenarioId: PilotScenarioId;
+  shortCode: PilotShortCode;
+  suite: PilotSuiteId;
+  supportedArms: PilotArmId[];
+  recommendedArms: PilotArmId[];
+  rawLongHistoryMode?: boolean;
+  contextStats?: PilotScenarioContextStats;
   title: string;
   researchGoal: string;
   baseFloor: number;
@@ -2062,20 +2106,27 @@ export interface PilotScenarioCatalogItem {
   }>;
 }
 
+export interface PilotPackCatalogItem {
+  pack: Exclude<PilotPackId, "custom">;
+  suite: PilotSuiteId;
+  label: string;
+  description?: string;
+  unitCount: number;
+  entries?: PilotPlanEntry[];
+}
+
 export interface PilotCatalogResponse {
   schema: "nde.v534.prose_pilot.catalog.v1";
   datasetFingerprint: string;
+  r06DatasetFingerprint?: string;
   totalCallsFullPack: number;
   arms: Array<{ arm: PilotArmId; label: string }>;
-  packs: Array<{
-    pack: PilotPackId;
-    label: string;
-    unitCount: number;
-  }>;
+  packs: PilotPackCatalogItem[];
   prosePreflight: PilotRolePreflightSummary;
   roleFingerprint: RoleModelFingerprint;
   effectiveBudget?: PilotEffectiveBudget;
-  cachedOkByScenario: Record<"PILOT_S1_DAILY" | "PILOT_S2_PIVOT", number>;
+  cachedOkByScenario: Record<string, number>;
+  cachedRepeatCountsByScenario?: Record<string, { r1: number; r2: number; r3: number }>;
   cachedOkTotal: number;
   scenarios: PilotScenarioCatalogItem[];
   recentRuns: PilotRunIndexEntry[];
@@ -2086,6 +2137,13 @@ export type PilotCatalog = PilotCatalogResponse;
 export interface PilotPreflightPreview {
   pack: PilotPackId;
   packLabel: string;
+  suite: PilotSuiteId | "MIXED";
+  samplesPerCell: number;
+  selectedScenarioIds: PilotScenarioId[];
+  selectedArms: PilotArmId[];
+  planEntries: PilotPlanEntry[];
+  invalidPlanErrors: string[];
+  blockedByInvalidPlan: boolean;
   cachePolicy: PilotCachePolicy;
   totalUnits: number;
   cachedUnits: number;
@@ -2117,8 +2175,11 @@ export interface PilotPreflightPreview {
 
 export interface PilotCellResult {
   cellId: string;
-  scenarioId: "PILOT_S1_DAILY" | "PILOT_S2_PIVOT";
-  shortCode: "S1" | "S2";
+  baseCellId?: string;
+  sampleIndex?: number;
+  scenarioId: PilotScenarioId;
+  shortCode: PilotShortCode;
+  suite?: PilotSuiteId;
   scenarioTitle: string;
   neutralSceneTitle: string;
   arm: PilotArmId;
@@ -2126,6 +2187,7 @@ export interface PilotCellResult {
   status: "ok" | "incomplete" | "model_mismatch" | "failed" | "skipped_budget" | "aborted";
   fromCache: boolean;
   cacheKey: string;
+  duplicateOfCellId?: string;
   actualNetworkDispatches: number;
   blockedAutoRetry: boolean;
   blockedRedirect: boolean;
@@ -2161,6 +2223,11 @@ export interface PilotRunRecord {
   schema: "nde.v534.prose_pilot.v1";
   pack: PilotPackId;
   packLabel: string;
+  suite?: PilotSuiteId | "MIXED";
+  samplesPerCell?: number;
+  selectedScenarioIds?: PilotScenarioId[];
+  selectedArms?: PilotArmId[];
+  planEntries?: PilotPlanEntry[];
   createdAt: string;
   updatedAt: string;
   completedAt?: string;
@@ -2171,9 +2238,11 @@ export interface PilotRunRecord {
   maxBudgetUsd: number;
   effectiveBudget?: PilotEffectiveBudget;
   budgetWarnings?: string[];
+  duplicateProseWarnings?: string[];
   expectedModel?: string;
   confirmReuseBrain: boolean;
   datasetFingerprint: string;
+  r06DatasetFingerprint?: string;
   modelFingerprintHash: string;
   rolePreflight: PilotRolePreflightSummary;
   roleFingerprint: RoleModelFingerprint;
@@ -2183,6 +2252,7 @@ export interface PilotRunRecord {
     totalUnits: number;
     completedUnits: number;
     okUnits: number;
+    newIndependentOkUnits?: number;
     incompleteUnits: number;
     modelMismatchUnits: number;
     failedUnits: number;
@@ -2204,6 +2274,19 @@ export interface PilotRunRecord {
   };
 }
 
+export interface PilotPlanRequestPayload {
+  pack?: PilotPackId;
+  scenarioIds?: PilotScenarioId[];
+  arms?: PilotArmId[];
+  samplesPerCell?: number;
+  entries?: PilotPlanEntry[];
+  cachePolicy?: PilotCachePolicy;
+  expectedModel?: string;
+  confirmReuseBrain?: boolean;
+  maxCalls?: number;
+  maxBudgetUsd?: number;
+}
+
 export async function fetchPilotCatalog(
   accessToken?: string
 ): Promise<{ ok: boolean; catalog: PilotCatalogResponse; activeRunId: string | null }> {
@@ -2214,14 +2297,7 @@ export async function fetchPilotCatalog(
 }
 
 export async function previewPilotPlan(
-  payload: {
-    pack?: PilotPackId;
-    cachePolicy?: PilotCachePolicy;
-    expectedModel?: string;
-    confirmReuseBrain?: boolean;
-    maxCalls?: number;
-    maxBudgetUsd?: number;
-  },
+  payload: PilotPlanRequestPayload,
   accessToken?: string
 ): Promise<{ ok: boolean; preview: PilotPreflightPreview }> {
   return fetchJson("/api/eval/pilot/preflight", {
@@ -2232,14 +2308,10 @@ export async function previewPilotPlan(
 }
 
 export async function startPilotRun(
-  payload: {
+  payload: PilotPlanRequestPayload & {
     pack: PilotPackId;
     cachePolicy: PilotCachePolicy;
-    expectedModel?: string;
-    confirmReuseBrain?: boolean;
     blindSeed?: string;
-    maxCalls?: number;
-    maxBudgetUsd?: number;
   },
   accessToken?: string
 ): Promise<{ ok: boolean; run: PilotRunRecord }> {
