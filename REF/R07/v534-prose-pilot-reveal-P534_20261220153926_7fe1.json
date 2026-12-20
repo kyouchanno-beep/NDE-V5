@@ -1,0 +1,308 @@
+{
+  "schema": "nde.v534.prose_pilot.reveal_key.v1",
+  "runId": "P534_20261220153926_7fe1",
+  "suite": "R07",
+  "samplesPerCell": 1,
+  "blindSeed": "ef4b2838",
+  "createdAt": "2026-12-20T15:53:34.326Z",
+  "effectiveModel": "gemini-4-neon",
+  "groups": [
+    {
+      "groupIndex": 1,
+      "groupId": "GRP_R07_Q1",
+      "scenarioId": "R07_Q1_QUIET_REST",
+      "shortCode": "R07_Q1",
+      "neutralSceneTitle": "初冬夜海滨老公寓客厅独处",
+      "slots": [
+        {
+          "blindLabel": "样本 1",
+          "arm": "P2",
+          "armLabel": "Arm P2 · 必要因果与边界提纯（公开认知、实质关系权限变化、利益依赖与客观限制 · manual_controlled_construct）",
+          "sampleIndex": 1,
+          "cellId": "R07_Q1__P2",
+          "baseCellId": "R07_Q1__P2",
+          "fromCache": false,
+          "actualModel": "gemini-4-neon",
+          "fullPromptHash": "2ef8ad0e668e",
+          "proseChars": 715
+        },
+        {
+          "blindLabel": "样本 2",
+          "arm": "P1",
+          "armLabel": "Arm P1 · 较完整人物理解（沿用 R06-D 风格：公开立场、习惯、个人追求与边界 · manual_controlled_construct）",
+          "sampleIndex": 1,
+          "cellId": "R07_Q1__P1",
+          "baseCellId": "R07_Q1__P1",
+          "fromCache": false,
+          "actualModel": "gemini-4-neon",
+          "fullPromptHash": "e354b0f34348",
+          "proseChars": 933
+        },
+        {
+          "blindLabel": "样本 3",
+          "arm": "P0",
+          "armLabel": "Arm P0 · 生产基线（compileAdvisoryCompass 原生实际输出）",
+          "sampleIndex": 1,
+          "cellId": "R07_Q1__P0",
+          "baseCellId": "R07_Q1__P0",
+          "fromCache": false,
+          "actualModel": "gemini-4-neon",
+          "fullPromptHash": "06335e697b5b",
+          "proseChars": 594
+        },
+        {
+          "blindLabel": "样本 4",
+          "arm": "P3",
+          "armLabel": "Arm P3 · 开放式人物理解（保留非显而易见的人物变化、主动性、偏好、公开追求与顾虑，不指定动作台词或反应菜单 · manual_controlled_construct）",
+          "sampleIndex": 1,
+          "cellId": "R07_Q1__P3",
+          "baseCellId": "R07_Q1__P3",
+          "fromCache": false,
+          "actualModel": "gemini-4-neon",
+          "fullPromptHash": "23d3559e364d",
+          "proseChars": 754
+        }
+      ]
+    },
+    {
+      "groupIndex": 2,
+      "groupId": "GRP_R07_Q2",
+      "scenarioId": "R07_Q2_ACTIVE_ALBUM",
+      "shortCode": "R07_Q2",
+      "neutralSceneTitle": "初冬夜海滨老公寓客厅独处",
+      "slots": [
+        {
+          "blindLabel": "样本 1",
+          "arm": "P0",
+          "armLabel": "Arm P0 · 生产基线（compileAdvisoryCompass 原生实际输出）",
+          "sampleIndex": 1,
+          "cellId": "R07_Q2__P0",
+          "baseCellId": "R07_Q2__P0",
+          "fromCache": false,
+          "actualModel": "gemini-4-neon",
+          "fullPromptHash": "c4c1d956f950",
+          "proseChars": 808
+        },
+        {
+          "blindLabel": "样本 2",
+          "arm": "P3",
+          "armLabel": "Arm P3 · 开放式人物理解（保留非显而易见的人物变化、主动性、偏好、公开追求与顾虑，不指定动作台词或反应菜单 · manual_controlled_construct）",
+          "sampleIndex": 1,
+          "cellId": "R07_Q2__P3",
+          "baseCellId": "R07_Q2__P3",
+          "fromCache": false,
+          "actualModel": "gemini-4-neon",
+          "fullPromptHash": "82ba04a39892",
+          "proseChars": 767
+        },
+        {
+          "blindLabel": "样本 3",
+          "arm": "P1",
+          "armLabel": "Arm P1 · 较完整人物理解（沿用 R06-D 风格：公开立场、习惯、个人追求与边界 · manual_controlled_construct）",
+          "sampleIndex": 1,
+          "cellId": "R07_Q2__P1",
+          "baseCellId": "R07_Q2__P1",
+          "fromCache": false,
+          "actualModel": "gemini-4-neon",
+          "fullPromptHash": "92ade3940429",
+          "proseChars": 634
+        },
+        {
+          "blindLabel": "样本 4",
+          "arm": "P2",
+          "armLabel": "Arm P2 · 必要因果与边界提纯（公开认知、实质关系权限变化、利益依赖与客观限制 · manual_controlled_construct）",
+          "sampleIndex": 1,
+          "cellId": "R07_Q2__P2",
+          "baseCellId": "R07_Q2__P2",
+          "fromCache": false,
+          "actualModel": "gemini-4-neon",
+          "fullPromptHash": "6e277ba2346e",
+          "proseChars": 676
+        }
+      ]
+    },
+    {
+      "groupIndex": 3,
+      "groupId": "GRP_R07_M",
+      "scenarioId": "R07_M_MULTI_GAME",
+      "shortCode": "R07_M",
+      "neutralSceneTitle": "南大洋科考补给站封港前夜调度室议事",
+      "slots": [
+        {
+          "blindLabel": "样本 1",
+          "arm": "P1",
+          "armLabel": "Arm P1 · 较完整人物理解（沿用 R06-D 风格：公开立场、习惯、个人追求与边界 · manual_controlled_construct）",
+          "sampleIndex": 1,
+          "cellId": "R07_M__P1",
+          "baseCellId": "R07_M__P1",
+          "fromCache": false,
+          "actualModel": "gemini-4-neon",
+          "fullPromptHash": "5cc64939ebbd",
+          "proseChars": 1469
+        },
+        {
+          "blindLabel": "样本 2",
+          "arm": "P3",
+          "armLabel": "Arm P3 · 开放式人物理解（保留非显而易见的人物变化、主动性、偏好、公开追求与顾虑，不指定动作台词或反应菜单 · manual_controlled_construct）",
+          "sampleIndex": 1,
+          "cellId": "R07_M__P3",
+          "baseCellId": "R07_M__P3",
+          "fromCache": false,
+          "actualModel": "gemini-4-neon",
+          "fullPromptHash": "b7ff021e8667",
+          "proseChars": 1568
+        },
+        {
+          "blindLabel": "样本 3",
+          "arm": "P2",
+          "armLabel": "Arm P2 · 必要因果与边界提纯（公开认知、实质关系权限变化、利益依赖与客观限制 · manual_controlled_construct）",
+          "sampleIndex": 1,
+          "cellId": "R07_M__P2",
+          "baseCellId": "R07_M__P2",
+          "fromCache": false,
+          "actualModel": "gemini-4-neon",
+          "fullPromptHash": "8974dc6e2161",
+          "proseChars": 1801
+        },
+        {
+          "blindLabel": "样本 4",
+          "arm": "P0",
+          "armLabel": "Arm P0 · 生产基线（compileAdvisoryCompass 原生实际输出）",
+          "sampleIndex": 1,
+          "cellId": "R07_M__P0",
+          "baseCellId": "R07_M__P0",
+          "fromCache": false,
+          "actualModel": "gemini-4-neon",
+          "fullPromptHash": "f000a670bd4a",
+          "proseChars": 1501
+        }
+      ]
+    },
+    {
+      "groupIndex": 4,
+      "groupId": "GRP_R07_T",
+      "scenarioId": "R07_T_STANCE_PIVOT",
+      "shortCode": "R07_T",
+      "neutralSceneTitle": "北山三号旧矿道中段换气室僵持",
+      "slots": [
+        {
+          "blindLabel": "样本 1",
+          "arm": "P3",
+          "armLabel": "Arm P3 · 开放式人物理解（保留非显而易见的人物变化、主动性、偏好、公开追求与顾虑，不指定动作台词或反应菜单 · manual_controlled_construct）",
+          "sampleIndex": 1,
+          "cellId": "R07_T__P3",
+          "baseCellId": "R07_T__P3",
+          "fromCache": false,
+          "actualModel": "gemini-4-neon",
+          "fullPromptHash": "457633b831df",
+          "proseChars": 1277
+        },
+        {
+          "blindLabel": "样本 2",
+          "arm": "P0_no_stance",
+          "armLabel": "Arm P0_no_stance · 单变量消融（仅移除 characterStance，其余与 P0 逐字节一致）",
+          "sampleIndex": 1,
+          "cellId": "R07_T__P0_no_stance",
+          "baseCellId": "R07_T__P0_no_stance",
+          "fromCache": false,
+          "actualModel": "gemini-4-neon",
+          "fullPromptHash": "ac5a2ffa2ab9",
+          "proseChars": 1258
+        },
+        {
+          "blindLabel": "样本 3",
+          "arm": "P1",
+          "armLabel": "Arm P1 · 较完整人物理解（沿用 R06-D 风格：公开立场、习惯、个人追求与边界 · manual_controlled_construct）",
+          "sampleIndex": 1,
+          "cellId": "R07_T__P1",
+          "baseCellId": "R07_T__P1",
+          "fromCache": false,
+          "actualModel": "gemini-4-neon",
+          "fullPromptHash": "f21c8d9e5726",
+          "proseChars": 1241
+        },
+        {
+          "blindLabel": "样本 4",
+          "arm": "P2",
+          "armLabel": "Arm P2 · 必要因果与边界提纯（公开认知、实质关系权限变化、利益依赖与客观限制 · manual_controlled_construct）",
+          "sampleIndex": 1,
+          "cellId": "R07_T__P2",
+          "baseCellId": "R07_T__P2",
+          "fromCache": false,
+          "actualModel": "gemini-4-neon",
+          "fullPromptHash": "6ad94a208203",
+          "proseChars": 1490
+        },
+        {
+          "blindLabel": "样本 5",
+          "arm": "P0",
+          "armLabel": "Arm P0 · 生产基线（compileAdvisoryCompass 原生实际输出）",
+          "sampleIndex": 1,
+          "cellId": "R07_T__P0",
+          "baseCellId": "R07_T__P0",
+          "fromCache": false,
+          "actualModel": "gemini-4-neon",
+          "fullPromptHash": "d7637df13625",
+          "proseChars": 1220
+        }
+      ]
+    },
+    {
+      "groupIndex": 5,
+      "groupId": "GRP_R07_G",
+      "scenarioId": "R07_G_GROWTH_DAILY",
+      "shortCode": "R07_G",
+      "neutralSceneTitle": "旧城南巷「松针修钟铺」傍晚雨后打烊前",
+      "slots": [
+        {
+          "blindLabel": "样本 1",
+          "arm": "P2",
+          "armLabel": "Arm P2 · 必要因果与边界提纯（公开认知、实质关系权限变化、利益依赖与客观限制 · manual_controlled_construct）",
+          "sampleIndex": 1,
+          "cellId": "R07_G__P2",
+          "baseCellId": "R07_G__P2",
+          "fromCache": false,
+          "actualModel": "gemini-4-neon",
+          "fullPromptHash": "6b76dec6e5f1",
+          "proseChars": 701
+        },
+        {
+          "blindLabel": "样本 2",
+          "arm": "P1",
+          "armLabel": "Arm P1 · 较完整人物理解（沿用 R06-D 风格：公开立场、习惯、个人追求与边界 · manual_controlled_construct）",
+          "sampleIndex": 1,
+          "cellId": "R07_G__P1",
+          "baseCellId": "R07_G__P1",
+          "fromCache": false,
+          "actualModel": "gemini-4-neon",
+          "fullPromptHash": "16e9bfa4a13c",
+          "proseChars": 841
+        },
+        {
+          "blindLabel": "样本 3",
+          "arm": "P3",
+          "armLabel": "Arm P3 · 开放式人物理解（保留非显而易见的人物变化、主动性、偏好、公开追求与顾虑，不指定动作台词或反应菜单 · manual_controlled_construct）",
+          "sampleIndex": 1,
+          "cellId": "R07_G__P3",
+          "baseCellId": "R07_G__P3",
+          "fromCache": false,
+          "actualModel": "gemini-4-neon",
+          "fullPromptHash": "9fbfc4cdab58",
+          "proseChars": 720
+        },
+        {
+          "blindLabel": "样本 4",
+          "arm": "P0",
+          "armLabel": "Arm P0 · 生产基线（compileAdvisoryCompass 原生实际输出）",
+          "sampleIndex": 1,
+          "cellId": "R07_G__P0",
+          "baseCellId": "R07_G__P0",
+          "fromCache": false,
+          "actualModel": "gemini-4-neon",
+          "fullPromptHash": "ffc0c8173adc",
+          "proseChars": 848
+        }
+      ]
+    }
+  ]
+}
