@@ -2357,6 +2357,277 @@ export async function exportPilotArtifact(
   });
 }
 
+// ---------------------------------------------------------------------------
+// V5.3.4 Production-Side Character Understanding Minimal Prototype Client API
+// ---------------------------------------------------------------------------
 
+export type CuProtoSourceKind = SingleBrainSourceKind | "r04_real_archive";
+export type CuProtoPresence = "onstage" | "remote" | "offstage";
+export type CuProtoStatus = "active" | "dormant" | "superseded";
+export type CuProtoExecutionMode =
+  | "offline_r04_archive"
+  | "offline_fixture_replay"
+  | "live_single_call";
 
+export interface CuProtoPromptLineDiffItem {
+  op: "insert" | "delete";
+  target: "system" | "user";
+  lineNumber: number;
+  text: string;
+}
 
+export interface CuProtoPromptComparison {
+  productionSystemPrompt: string;
+  productionUserPrompt: string;
+  experimentalSystemPrompt: string;
+  experimentalUserPrompt: string;
+  systemDeltaChars: number;
+  userDeltaChars: number;
+  estAddedTokens: number;
+  diffItems: CuProtoPromptLineDiffItem[];
+  antiCheatCheck: {
+    passed: boolean;
+    notes: string[];
+  };
+}
+
+export interface CuProtoUnderstandingEntry {
+  id: string;
+  subject: string;
+  presence: CuProtoPresence;
+  understanding: string;
+  evidence: string;
+  updatedFloor: number;
+  status: CuProtoStatus;
+  sourceChannel: "cu_tag" | "legacy_a04_relation_note";
+  onstageMuted: boolean;
+  supersededReason?: string;
+}
+
+export interface CuProtoBackstageZone4Item {
+  subject: string;
+  rawLine: string;
+  containsPrivateMarkers: boolean;
+}
+
+export interface CuProtoSafetyAuditIssue {
+  severity: "block" | "warn";
+  code: string;
+  detail: string;
+}
+
+export interface CuProtoEntryAuditResult {
+  entryId: string;
+  subject: string;
+  safeProjectionText: string;
+  passedFirewall: boolean;
+  issues: CuProtoSafetyAuditIssue[];
+}
+
+export interface CuProtoProjectionDecision {
+  entryId: string;
+  subject: string;
+  presence: CuProtoPresence;
+  status: CuProtoStatus;
+  projected: boolean;
+  reasonCode: string;
+  reasonText: string;
+  projectedLine: string;
+}
+
+export interface CuProtoD0Comparison {
+  branchLabel: string;
+  playerInput: string;
+  simulatedFlags: {
+    staleOnstageDirection: boolean;
+    stageModeOverride?: "auto" | "climax_blank" | "decelerate_a" | "decelerate_c";
+    playerWithdrawing?: boolean;
+    mutedSubjects?: string[];
+  };
+  productionD0: SingleBrainD0Preview;
+  experimentalD0Text: string;
+  experimentalProjectedBlock: string;
+  nonSpoilerGuardDisposition: "kept" | "deduplicated_by_cu" | "muted_stale_or_quiet";
+  decisions: CuProtoProjectionDecision[];
+  d0CharDelta: number;
+  d0EstTokenDelta: number;
+  experimentalD0SpoilerCheck: {
+    passed: boolean;
+    detail: string;
+  };
+}
+
+export interface CuProtoLifecycleCheckItem {
+  id: string;
+  title: string;
+  passed: boolean;
+  summary: string;
+  details: string[];
+}
+
+export interface CuProtoCatalogSource {
+  sourceKind: CuProtoSourceKind;
+  sourceId: string;
+  title: string;
+  genre: string;
+  recommendedMode: "init" | "tick";
+  baseFloor: number;
+  hasOfflineReplay: boolean;
+  offlineReplayNote: string;
+  estProdPromptTokens: number;
+  estExpAddedTokens: number;
+}
+
+export interface CuProtoRunIndexEntry {
+  runId: string;
+  createdAt: string;
+  executionMode: CuProtoExecutionMode;
+  sourceKind: CuProtoSourceKind;
+  sourceId: string;
+  title: string;
+  baseFloor: number;
+  commitStatus: SingleBrainCommitStatus;
+  extractedCount: number;
+  projectedDefaultCount: number;
+  lifecyclePassed: number;
+  lifecycleTotal: number;
+  actualNetworkDispatches: number;
+}
+
+export interface CuProtoRunRecord {
+  runId: string;
+  createdAt: string;
+  executionMode: CuProtoExecutionMode;
+  routeId: "route_b_a04_safe_projection";
+  routeLabel: string;
+  sourceKind: CuProtoSourceKind;
+  sourceId: string;
+  title: string;
+  genre: string;
+  mode: "init" | "tick";
+  baseFloor: number;
+  wakeReason: string;
+  commitStatus: SingleBrainCommitStatus;
+  errorReason?: string;
+  callStats: {
+    actualNetworkDispatches: number;
+    maxAllowedDispatches: number;
+    blockedAutoRetry: boolean;
+    blockedRedirect: boolean;
+    requestedModel: string;
+    actualModel: string;
+    durationMs: number;
+    promptTokens: number;
+    completionTokens: number;
+    estCostUsd: number | null;
+    costKnown: boolean;
+  };
+  promptComparison: CuProtoPromptComparison;
+  rawOutput: {
+    rawText: string;
+    thinking: string;
+  };
+  backstageZone4Audit: CuProtoBackstageZone4Item[];
+  extractedEntries: CuProtoUnderstandingEntry[];
+  entryAudits: CuProtoEntryAuditResult[];
+  defaultComparison: CuProtoD0Comparison | null;
+  branchComparisons: CuProtoD0Comparison[];
+  lifecycleChecks: CuProtoLifecycleCheckItem[];
+}
+
+export async function fetchCuProtoSources(
+  accessToken?: string
+): Promise<{ ok: boolean; sources: CuProtoCatalogSource[] }> {
+  return fetchJson("/api/eval/cu-proto/sources", { method: "GET", accessToken });
+}
+
+export async function fetchCuProtoPromptDiff(
+  params: {
+    sourceKind: CuProtoSourceKind;
+    sourceId: string;
+    modeOverride?: "init" | "tick";
+    wakeReasonOverride?: string;
+  },
+  accessToken?: string
+): Promise<{
+  ok: boolean;
+  sourceId: string;
+  title: string;
+  mode: "init" | "tick";
+  baseFloor: number;
+  promptComparison: CuProtoPromptComparison;
+}> {
+  return fetchJson("/api/eval/cu-proto/prompt-diff", {
+    method: "POST",
+    body: JSON.stringify(params),
+    accessToken,
+  });
+}
+
+export async function runCuProtoOfflineReplayApi(
+  params: {
+    sourceKind: CuProtoSourceKind;
+    sourceId: string;
+    modeOverride?: "init" | "tick";
+    wakeReasonOverride?: string;
+    customRawText?: string;
+  },
+  accessToken?: string
+): Promise<{ ok: boolean; record: CuProtoRunRecord }> {
+  return fetchJson("/api/eval/cu-proto/offline-replay", {
+    method: "POST",
+    body: JSON.stringify(params),
+    accessToken,
+  });
+}
+
+export async function runCuProtoLiveSingleCallApi(
+  params: {
+    sourceKind: CuProtoSourceKind;
+    sourceId: string;
+    modeOverride?: "init" | "tick";
+    wakeReasonOverride?: string;
+  },
+  accessToken?: string
+): Promise<{ ok: boolean; record: CuProtoRunRecord }> {
+  return fetchJson("/api/eval/cu-proto/live-run", {
+    method: "POST",
+    body: JSON.stringify(params),
+    accessToken,
+  });
+}
+
+export async function fetchCuProtoRuns(
+  accessToken?: string
+): Promise<{ ok: boolean; runs: CuProtoRunIndexEntry[] }> {
+  return fetchJson("/api/eval/cu-proto/runs", { method: "GET", accessToken });
+}
+
+export async function fetchCuProtoRunDetail(
+  runId: string,
+  accessToken?: string
+): Promise<{ ok: boolean; record: CuProtoRunRecord }> {
+  return fetchJson(`/api/eval/cu-proto/runs/${encodeURIComponent(runId)}`, {
+    method: "GET",
+    accessToken,
+  });
+}
+
+export async function previewCuProtoCustomBranchApi(
+  runId: string,
+  params: {
+    branchLabel?: string;
+    playerInput: string;
+    staleOnstageDirection?: boolean;
+    stageModeOverride?: "auto" | "climax_blank" | "decelerate_a" | "decelerate_c";
+    playerWithdrawing?: boolean;
+    mutedSubjects?: string[];
+  },
+  accessToken?: string
+): Promise<{ ok: boolean; comparison: CuProtoD0Comparison }> {
+  return fetchJson(`/api/eval/cu-proto/runs/${encodeURIComponent(runId)}/preview-branch`, {
+    method: "POST",
+    body: JSON.stringify(params),
+    accessToken,
+  });
+}

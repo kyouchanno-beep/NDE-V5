@@ -1,0 +1,863 @@
+import React, { useEffect, useState } from "react";
+import {
+  AlertTriangle,
+  Check,
+  ChevronDown,
+  ChevronRight,
+  GitCompare,
+  Play,
+  ShieldCheck,
+  Sparkles,
+  Users,
+} from "lucide-react";
+import type { PromptStudioTheme } from "../PromptPreviewStudio";
+import {
+  fetchCuProtoPromptDiff,
+  fetchCuProtoRunDetail,
+  fetchCuProtoRuns,
+  fetchCuProtoSources,
+  previewCuProtoCustomBranchApi,
+  runCuProtoLiveSingleCallApi,
+  runCuProtoOfflineReplayApi,
+  type CuProtoCatalogSource,
+  type CuProtoD0Comparison,
+  type CuProtoPromptComparison,
+  type CuProtoRunIndexEntry,
+  type CuProtoRunRecord,
+  type EvalWorkbenchPublicConfig,
+} from "../../utils/evalWorkbenchClient";
+
+interface EvalCharacterUnderstandingLabProps {
+  theme: PromptStudioTheme;
+  config: EvalWorkbenchPublicConfig | null;
+  accessToken: string;
+}
+
+type LabTabId = "prompt_diff" | "understanding_audit" | "d0_compare" | "branches" | "lifecycle";
+
+export function EvalCharacterUnderstandingLab({
+  theme: t,
+  config,
+  accessToken,
+}: EvalCharacterUnderstandingLabProps) {
+  const [expanded, setExpanded] = useState(false);
+  const [sources, setSources] = useState<CuProtoCatalogSource[]>([]);
+  const [selectedKey, setSelectedKey] = useState<string>("");
+  const [runs, setRuns] = useState<CuProtoRunIndexEntry[]>([]);
+  const [activeRecord, setActiveRecord] = useState<CuProtoRunRecord | null>(null);
+  const [promptDiffOnly, setPromptDiffOnly] = useState<CuProtoPromptComparison | null>(null);
+  const [activeTab, setActiveTab] = useState<LabTabId>("prompt_diff");
+  const [showFullPrompts, setShowFullPrompts] = useState(false);
+
+  // Custom 0-call player branch controls
+  const [customBranchInput, setCustomBranchInput] = useState("");
+  const [customStaleDrift, setCustomStaleDrift] = useState(false);
+  const [customStageMode, setCustomStageMode] = useState<
+    "auto" | "climax_blank" | "decelerate_a" | "decelerate_c"
+  >("auto");
+  const [customWithdrawing, setCustomWithdrawing] = useState(false);
+  const [customMutedSubjects, setCustomMutedSubjects] = useState<string[]>([]);
+  const [customBranchResult, setCustomBranchResult] = useState<CuProtoD0Comparison | null>(null);
+
+  const [busy, setBusy] = useState(false);
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
+
+  const selectedSource =
+    sources.find((s) => `${s.sourceKind}::${s.sourceId}` === selectedKey) || sources[0] || null;
+  const brainReady = Boolean(config?.brain.model && (config?.brain.hasApiKey || config?.brain.allowAuthlessLocal));
+
+  useEffect(() => {
+    if (!expanded) return;
+    let alive = true;
+    (async () => {
+      try {
+        const [srcRes, runRes] = await Promise.all([
+          fetchCuProtoSources(accessToken),
+          fetchCuProtoRuns(accessToken),
+        ]);
+        if (!alive) return;
+        setSources(srcRes.sources || []);
+        setRuns(runRes.runs || []);
+        if (!selectedKey && srcRes.sources?.length) {
+          const first = srcRes.sources[0];
+          setSelectedKey(`${first.sourceKind}::${first.sourceId}`);
+        }
+      } catch (err) {
+        if (alive) setErrorMsg(err instanceof Error ? err.message : "加载原型数据源失败");
+      }
+    })();
+    return () => {
+      alive = false;
+    };
+  }, [expanded, accessToken]);
+
+  useEffect(() => {
+    if (!expanded || !selectedSource) return;
+    let alive = true;
+    (async () => {
+      try {
+        const res = await fetchCuProtoPromptDiff(
+          {
+            sourceKind: selectedSource.sourceKind,
+            sourceId: selectedSource.sourceId,
+          },
+          accessToken
+        );
+        if (alive && res.ok) {
+          setPromptDiffOnly(res.promptComparison);
+        }
+      } catch {
+        // Ignore background diff refresh errors
+      }
+    })();
+    return () => {
+      alive = false;
+    };
+  }, [expanded, selectedSource?.sourceKind, selectedSource?.sourceId, accessToken]);
+
+  const handleOfflineReplay = async () => {
+    if (!selectedSource) return;
+    setBusy(true);
+    setErrorMsg(null);
+    setCustomBranchResult(null);
+    setCustomMutedSubjects([]);
+    try {
+      const res = await runCuProtoOfflineReplayApi(
+        {
+          sourceKind: selectedSource.sourceKind,
+          sourceId: selectedSource.sourceId,
+        },
+        accessToken
+      );
+      if (res.ok) {
+        setActiveRecord(res.record);
+        setPromptDiffOnly(res.record.promptComparison);
+        setActiveTab("d0_compare");
+        const listRes = await fetchCuProtoRuns(accessToken);
+        setRuns(listRes.runs || []);
+      }
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : "离线零调用回放失败");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleLiveSingleCall = async () => {
+    if (!selectedSource) return;
+    setBusy(true);
+    setErrorMsg(null);
+    setCustomBranchResult(null);
+    setCustomMutedSubjects([]);
+    try {
+      const res = await runCuProtoLiveSingleCallApi(
+        {
+          sourceKind: selectedSource.sourceKind,
+          sourceId: selectedSource.sourceId,
+        },
+        accessToken
+      );
+      if (res.ok) {
+        setActiveRecord(res.record);
+        setPromptDiffOnly(res.record.promptComparison);
+        setActiveTab("understanding_audit");
+        const listRes = await fetchCuProtoRuns(accessToken);
+        setRuns(listRes.runs || []);
+      }
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : "单次实验模拟失败");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleLoadRun = async (runId: string) => {
+    setBusy(true);
+    setErrorMsg(null);
+    setCustomBranchResult(null);
+    try {
+      const res = await fetchCuProtoRunDetail(runId, accessToken);
+      if (res.ok) {
+        setActiveRecord(res.record);
+        setPromptDiffOnly(res.record.promptComparison);
+      }
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : "加载历史记录失败");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleCompileCustomBranch = async () => {
+    if (!activeRecord) return;
+    setBusy(true);
+    setErrorMsg(null);
+    try {
+      const res = await previewCuProtoCustomBranchApi(
+        activeRecord.runId,
+        {
+          branchLabel: "自定义玩家分支（0 调用）",
+          playerInput: customBranchInput,
+          staleOnstageDirection: customStaleDrift,
+          stageModeOverride: customStageMode,
+          playerWithdrawing: customWithdrawing,
+          mutedSubjects: customMutedSubjects,
+        },
+        accessToken
+      );
+      if (res.ok) {
+        setCustomBranchResult(res.comparison);
+      }
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : "离线分支编译失败");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const toggleMutedSubject = (subj: string) => {
+    setCustomMutedSubjects((prev) =>
+      prev.includes(subj) ? prev.filter((s) => s !== subj) : [...prev, subj]
+    );
+  };
+
+  const currentPromptDiff = activeRecord?.promptComparison || promptDiffOnly;
+
+  return (
+    <section
+      data-testid="cu-proto-lab-section"
+      className="rounded-lg border p-4 sm:p-5 space-y-4"
+      style={{ borderColor: t.hairline, backgroundColor: t.surfaceSubtle }}
+    >
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <button
+          type="button"
+          data-testid="cu-proto-toggle-btn"
+          onClick={() => setExpanded((v) => !v)}
+          aria-expanded={expanded}
+          className="flex items-start gap-2 text-left cursor-pointer"
+        >
+          {expanded ? (
+            <ChevronDown className="w-4 h-4 mt-0.5 shrink-0" style={{ color: t.inkMuted }} />
+          ) : (
+            <ChevronRight className="w-4 h-4 mt-0.5 shrink-0" style={{ color: t.inkMuted }} />
+          )}
+          <div className="space-y-0.5">
+            <h2 className="text-sm font-semibold flex items-center gap-2" style={{ color: t.inkPrimary }}>
+              <Users className="w-4 h-4" style={{ color: t.accent }} />
+              V5.3.4 人物理解生产端最小离线原型（Route B · 生产冻结）
+            </h2>
+            <p className="text-xs" style={{ color: t.inkSecondary }}>
+              不改动生产引擎，0 额外常驻 LLM 调用：对比原版 vs Route B 增量 Prompt、回放 R04 真实 Brain 存档与离线快照、核验安全投影、@D0 差异、0 调用玩家多分支及回滚/漂移退隐。
+            </p>
+          </div>
+        </button>
+
+        <span
+          className="text-[11px] font-mono-code px-2 py-0.5 rounded border shrink-0"
+          style={{ borderColor: t.hairline, backgroundColor: t.panelBg, color: t.inkSecondary }}
+        >
+          Route B · A04 安全投影 · 0 常驻新调用
+        </span>
+      </div>
+
+      {expanded && (
+        <div className="space-y-4 pt-2 border-t" style={{ borderColor: t.hairline }}>
+          {/* Source Selector & Action Bar */}
+          <div className="grid grid-cols-1 lg:grid-cols-12 gap-3 items-end">
+            <div className="lg:col-span-6 space-y-1">
+              <label className="block text-xs font-medium" style={{ color: t.inkSecondary }}>
+                实验快照 / 真实存档来源（支持 R04 真实 Brain 存档、内置案例与导入快照）
+              </label>
+              <select
+                data-testid="cu-proto-source-select"
+                value={selectedKey}
+                onChange={(e) => setSelectedKey(e.target.value)}
+                className="w-full px-2.5 py-1.5 rounded border text-xs"
+                style={{ borderColor: t.hairline, backgroundColor: t.inputBg, color: t.inkPrimary }}
+              >
+                {sources.map((s) => (
+                  <option key={`${s.sourceKind}::${s.sourceId}`} value={`${s.sourceKind}::${s.sourceId}`}>
+                    [{s.hasOfflineReplay ? "支持0调用回放" : "仅Prompt/单发"}] {s.sourceId} · {s.title} (F{s.baseFloor})
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            <div className="lg:col-span-6 flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                data-testid="cu-proto-offline-replay-btn"
+                disabled={busy || !selectedSource || !selectedSource.hasOfflineReplay}
+                onClick={handleOfflineReplay}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded text-xs font-medium cursor-pointer disabled:opacity-50"
+                style={{ backgroundColor: t.accent, color: t.accentTextOnSolid }}
+              >
+                <Play className="w-3.5 h-3.5" />
+                运行 0 费用离线回放与全量核验
+              </button>
+
+              <button
+                type="button"
+                data-testid="cu-proto-live-run-btn"
+                disabled={busy || !selectedSource || !brainReady}
+                onClick={handleLiveSingleCall}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded border text-xs font-medium cursor-pointer disabled:opacity-50"
+                style={{ borderColor: t.hairline, backgroundColor: t.panelBg, color: t.inkPrimary }}
+                title="严格 1 次 HTTP 派发、禁自动重试、禁重定向跟随（需作者手动点击触发）"
+              >
+                <Sparkles className="w-3.5 h-3.5" />
+                手动单发 1 次实验 Brain（仅 1 次请求）
+              </button>
+            </div>
+          </div>
+
+          {selectedSource && (
+            <div
+              className="text-xs px-3 py-2 rounded border flex flex-wrap items-center justify-between gap-2"
+              style={{ borderColor: t.hairline, backgroundColor: t.panelBg, color: t.inkSecondary }}
+            >
+              <span>{selectedSource.offlineReplayNote}</span>
+              <span className="font-mono-code shrink-0" style={{ color: t.inkPrimary }}>
+                原版估算 ~{selectedSource.estProdPromptTokens} tok · Route B 增量{" "}
+                {selectedSource.estExpAddedTokens >= 0 ? "+" : ""}
+                {selectedSource.estExpAddedTokens} tok
+              </span>
+            </div>
+          )}
+
+          {errorMsg && (
+            <div
+              className="px-3 py-2 rounded border text-xs flex items-center gap-2"
+              style={{ borderColor: "#dc2626", backgroundColor: t.panelBg, color: "#dc2626" }}
+            >
+              <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+              <span>{errorMsg}</span>
+            </div>
+          )}
+
+          {/* Recent Runs Strip */}
+          {runs.length > 0 && (
+            <div className="flex flex-wrap items-center gap-2 text-xs">
+              <span style={{ color: t.inkMuted }}>近期记录：</span>
+              {runs.slice(0, 5).map((r) => (
+                <button
+                  key={r.runId}
+                  type="button"
+                  onClick={() => handleLoadRun(r.runId)}
+                  className="px-2 py-0.5 rounded border font-mono-code cursor-pointer"
+                  style={{
+                    borderColor: activeRecord?.runId === r.runId ? t.accent : t.hairline,
+                    backgroundColor: t.panelBg,
+                    color: activeRecord?.runId === r.runId ? t.accent : t.inkSecondary,
+                  }}
+                >
+                  {r.sourceId} · {r.actualNetworkDispatches === 0 ? "0调用" : "1次实测"} · 生命期{" "}
+                  {r.lifecyclePassed}/{r.lifecycleTotal}
+                </button>
+              ))}
+            </div>
+          )}
+
+          {/* Sub-tabs */}
+          <div className="flex flex-wrap gap-1.5 border-b pb-2" style={{ borderColor: t.hairline }}>
+            {(
+              [
+                ["prompt_diff", "1. 原版 vs 实验 Prompt 增量"],
+                ["understanding_audit", "2. 后台第四区 vs 产出理解与安全审计"],
+                ["d0_compare", "3. 生产 @D0 vs 实验 @D0 投影对照"],
+                ["branches", "4. 0 调用玩家多分支编译"],
+                ["lifecycle", "5. 离场/漂移/静默/回滚兼容验证"],
+              ] as Array<[LabTabId, string]>
+            ).map(([id, label]) => (
+              <button
+                key={id}
+                type="button"
+                data-testid={`cu-proto-tab-${id}`}
+                onClick={() => setActiveTab(id)}
+                className="px-2.5 py-1 rounded text-xs font-medium cursor-pointer border"
+                style={{
+                  borderColor: activeTab === id ? t.accent : t.hairline,
+                  backgroundColor: activeTab === id ? t.accent : t.panelBg,
+                  color: activeTab === id ? t.accentTextOnSolid : t.inkPrimary,
+                }}
+              >
+                {label}
+              </button>
+            ))}
+          </div>
+
+          {/* TAB 1: Prompt Diff */}
+          {activeTab === "prompt_diff" && currentPromptDiff && (
+            <div className="space-y-3" data-testid="cu-proto-panel-prompt-diff">
+              <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                <div className="flex items-center gap-2">
+                  <GitCompare className="w-3.5 h-3.5" style={{ color: t.accent }} />
+                  <span style={{ color: t.inkPrimary }}>
+                    System 字符增量：{currentPromptDiff.systemDeltaChars >= 0 ? "+" : ""}
+                    {currentPromptDiff.systemDeltaChars} · User 字符增量：
+                    {currentPromptDiff.userDeltaChars >= 0 ? "+" : ""}
+                    {currentPromptDiff.userDeltaChars} · 估算净增 ~{currentPromptDiff.estAddedTokens} tokens
+                  </span>
+                </div>
+                <span
+                  className="px-2 py-0.5 rounded border font-mono-code"
+                  style={{
+                    borderColor: currentPromptDiff.antiCheatCheck.passed ? "#16a34a" : "#dc2626",
+                    color: currentPromptDiff.antiCheatCheck.passed ? "#16a34a" : "#dc2626",
+                    backgroundColor: t.panelBg,
+                  }}
+                >
+                  防偷看核验：{currentPromptDiff.antiCheatCheck.passed ? "通过" : "异常"}
+                </span>
+              </div>
+
+              <div
+                className="rounded border p-3 space-y-1.5 font-mono-code text-[11px] overflow-x-auto"
+                style={{ borderColor: t.hairline, backgroundColor: t.panelBg }}
+              >
+                {currentPromptDiff.diffItems.map((item, idx) => (
+                  <div
+                    key={idx}
+                    className="whitespace-pre-wrap break-all px-2 py-1 rounded"
+                    style={{
+                      backgroundColor:
+                        item.op === "insert" ? "rgba(22,163,74,0.08)" : "rgba(220,38,38,0.08)",
+                      color: item.op === "insert" ? "#15803d" : "#b91c1c",
+                    }}
+                  >
+                    {item.op === "insert" ? "+" : "-"} [{item.target}:L{item.lineNumber}] {item.text}
+                  </div>
+                ))}
+              </div>
+
+              <button
+                type="button"
+                onClick={() => setShowFullPrompts((v) => !v)}
+                className="text-xs underline cursor-pointer"
+                style={{ color: t.accent }}
+              >
+                {showFullPrompts ? "收起完整原版/实验版 Prompt" : "展开查看完整原版生产 Brain Prompt 与实验版 Prompt"}
+              </button>
+
+              {showFullPrompts && (
+                <div className="grid grid-cols-1 lg:grid-cols-2 gap-3">
+                  <div className="space-y-1">
+                    <div className="text-xs font-medium" style={{ color: t.inkSecondary }}>
+                      原版生产 Brain Prompt（System + User）
+                    </div>
+                    <pre
+                      className="p-2.5 rounded border text-[11px] font-mono-code max-h-72 overflow-auto whitespace-pre-wrap"
+                      style={{ borderColor: t.hairline, backgroundColor: t.panelBg, color: t.inkPrimary }}
+                    >
+                      {`=== SYSTEM ===\n${currentPromptDiff.productionSystemPrompt}\n\n=== USER ===\n${currentPromptDiff.productionUserPrompt}`}
+                    </pre>
+                  </div>
+                  <div className="space-y-1">
+                    <div className="text-xs font-medium" style={{ color: t.inkSecondary }}>
+                      Route B 实验 Brain Prompt（System + User）
+                    </div>
+                    <pre
+                      className="p-2.5 rounded border text-[11px] font-mono-code max-h-72 overflow-auto whitespace-pre-wrap"
+                      style={{ borderColor: t.hairline, backgroundColor: t.panelBg, color: t.inkPrimary }}
+                    >
+                      {`=== SYSTEM ===\n${currentPromptDiff.experimentalSystemPrompt}\n\n=== USER ===\n${currentPromptDiff.experimentalUserPrompt}`}
+                    </pre>
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* TAB 2: Understanding & Evidence & Safety Audit */}
+          {activeTab === "understanding_audit" && (
+            <div className="space-y-3" data-testid="cu-proto-panel-understanding-audit">
+              {!activeRecord ? (
+                <p className="text-xs" style={{ color: t.inkMuted }}>
+                  请先点击上方「运行 0 费用离线回放与全量核验」或加载历史记录。
+                </p>
+              ) : (
+                <>
+                  <div className="text-xs flex flex-wrap items-center gap-3" style={{ color: t.inkSecondary }}>
+                    <span>
+                      执行模式：
+                      <strong style={{ color: t.inkPrimary }}>{activeRecord.executionMode}</strong>
+                    </span>
+                    <span>实际网络请求：{activeRecord.callStats.actualNetworkDispatches} 次</span>
+                    <span>后台第四区解析：{activeRecord.backstageZone4Audit.length} 位人物</span>
+                    <span>结构化角色理解：{activeRecord.extractedEntries.length} 条</span>
+                  </div>
+
+                  <div className="grid grid-cols-1 lg:grid-cols-2 gap-3">
+                    <div
+                      className="rounded border p-3 space-y-2"
+                      style={{ borderColor: t.hairline, backgroundColor: t.panelBg }}
+                    >
+                      <div className="text-xs font-semibold" style={{ color: t.inkPrimary }}>
+                        后台底牌第④区（严格 0 字节跨墙，仅幕后推演）
+                      </div>
+                      {activeRecord.backstageZone4Audit.length === 0 ? (
+                        <div className="text-xs" style={{ color: t.inkMuted }}>
+                          未检测到第④区条目
+                        </div>
+                      ) : (
+                        activeRecord.backstageZone4Audit.map((z, i) => (
+                          <div
+                            key={i}
+                            className="text-xs p-2 rounded border space-y-0.5"
+                            style={{ borderColor: t.hairline, backgroundColor: t.surfaceSubtle }}
+                          >
+                            <div className="flex items-center justify-between gap-2">
+                              <strong style={{ color: t.inkPrimary }}>{z.subject}</strong>
+                              {z.containsPrivateMarkers && (
+                                <span className="text-[10px] font-mono-code" style={{ color: "#b45309" }}>
+                                  含后台私有秘密/盲区（禁跨墙）
+                                </span>
+                              )}
+                            </div>
+                            <p style={{ color: t.inkSecondary }}>{z.rawLine}</p>
+                          </div>
+                        ))
+                      )}
+                    </div>
+
+                    <div
+                      className="rounded border p-3 space-y-2"
+                      style={{ borderColor: t.hairline, backgroundColor: t.panelBg }}
+                    >
+                      <div className="text-xs font-semibold" style={{ color: t.inkPrimary }}>
+                        Brain 产出的 Route B 角色理解条目与防火墙安全审计
+                      </div>
+                      {activeRecord.extractedEntries.length === 0 ? (
+                        <div className="text-xs" style={{ color: t.inkMuted }}>
+                          本轮无结构化角色理解条目（0 字节安静跳过）
+                        </div>
+                      ) : (
+                        activeRecord.extractedEntries.map((entry) => {
+                          const audit = activeRecord.entryAudits.find((a) => a.entryId === entry.id);
+                          return (
+                            <div
+                              key={entry.id}
+                              className="text-xs p-2 rounded border space-y-1"
+                              style={{ borderColor: t.hairline, backgroundColor: t.surfaceSubtle }}
+                            >
+                              <div className="flex flex-wrap items-center justify-between gap-2">
+                                <span style={{ color: t.inkPrimary }}>
+                                  <strong>{entry.subject}</strong> ·{" "}
+                                  <span className="font-mono-code">
+                                    {entry.presence} / {entry.status} / F{entry.updatedFloor}
+                                  </span>
+                                </span>
+                                <span
+                                  className="text-[10px] font-mono-code"
+                                  style={{ color: audit?.passedFirewall ? "#15803d" : "#dc2626" }}
+                                >
+                                  {audit?.passedFirewall ? "防火墙通过" : "已拦截"}
+                                </span>
+                              </div>
+                              <p style={{ color: t.inkPrimary }}>{entry.understanding}</p>
+                              <div className="text-[11px]" style={{ color: t.inkMuted }}>
+                                依据溯源：{entry.evidence || "（未标明依据）"} · 通道：{entry.sourceChannel}
+                              </div>
+                              {audit && audit.issues.length > 0 && (
+                                <div className="space-y-0.5 pt-1">
+                                  {audit.issues.map((iss, j) => (
+                                    <div
+                                      key={j}
+                                      className="text-[11px]"
+                                      style={{ color: iss.severity === "block" ? "#dc2626" : "#b45309" }}
+                                    >
+                                      [{iss.severity}] {iss.detail}
+                                    </div>
+                                  ))}
+                                </div>
+                              )}
+                            </div>
+                          );
+                        })
+                      )}
+                    </div>
+                  </div>
+                </>
+              )}
+            </div>
+          )}
+
+          {/* TAB 3: Side-by-Side Prod @D0 vs Exp @D0 */}
+          {activeTab === "d0_compare" && (
+            <div className="space-y-3" data-testid="cu-proto-panel-d0-compare">
+              {!activeRecord?.defaultComparison ? (
+                <p className="text-xs" style={{ color: t.inkMuted }}>
+                  请先运行一次 0 费用离线回放或单次模拟，再对比生产 @D0 与实验 @D0。
+                </p>
+              ) : (
+                <>
+                  <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                    <span style={{ color: t.inkSecondary }}>
+                      @D0 净字符变化：
+                      <strong className="font-mono-code" style={{ color: t.inkPrimary }}>
+                        {activeRecord.defaultComparison.d0CharDelta >= 0 ? "+" : ""}
+                        {activeRecord.defaultComparison.d0CharDelta} 字（~
+                        {activeRecord.defaultComparison.d0EstTokenDelta >= 0 ? "+" : ""}
+                        {activeRecord.defaultComparison.d0EstTokenDelta} tok）
+                      </strong>{" "}
+                      · 旧 ⚖️【关系与分寸】处置：
+                      <code className="font-mono-code">
+                        {activeRecord.defaultComparison.nonSpoilerGuardDisposition}
+                      </code>
+                    </span>
+                    <span
+                      className="text-[11px] font-mono-code"
+                      style={{
+                        color: activeRecord.defaultComparison.experimentalD0SpoilerCheck.passed
+                          ? "#15803d"
+                          : "#dc2626",
+                      }}
+                    >
+                      {activeRecord.defaultComparison.experimentalD0SpoilerCheck.detail}
+                    </span>
+                  </div>
+
+                  <div className="grid grid-cols-1 lg:grid-cols-2 gap-3">
+                    <div className="space-y-1">
+                      <div className="text-xs font-semibold" style={{ color: t.inkPrimary }}>
+                        现行生产 @D0（完全未改）
+                      </div>
+                      <pre
+                        className="p-2.5 rounded border text-[11px] font-mono-code max-h-80 overflow-auto whitespace-pre-wrap"
+                        style={{ borderColor: t.hairline, backgroundColor: t.panelBg, color: t.inkPrimary }}
+                      >
+                        {activeRecord.defaultComparison.productionD0.d0Text || "（空）"}
+                      </pre>
+                    </div>
+                    <div className="space-y-1">
+                      <div className="text-xs font-semibold" style={{ color: t.accent }}>
+                        Route B 实验 @D0（在场按需安全投影 + 允许留白）
+                      </div>
+                      <pre
+                        className="p-2.5 rounded border text-[11px] font-mono-code max-h-80 overflow-auto whitespace-pre-wrap"
+                        style={{ borderColor: t.accent, backgroundColor: t.panelBg, color: t.inkPrimary }}
+                      >
+                        {activeRecord.defaultComparison.experimentalD0Text || "（空）"}
+                      </pre>
+                    </div>
+                  </div>
+
+                  <div
+                    className="rounded border p-3 space-y-1.5"
+                    style={{ borderColor: t.hairline, backgroundColor: t.panelBg }}
+                  >
+                    <div className="text-xs font-semibold" style={{ color: t.inkPrimary }}>
+                      逐角色投影判定（哪些进入 Prose，哪些留在后台）
+                    </div>
+                    {activeRecord.defaultComparison.decisions.map((d) => (
+                      <div key={d.entryId} className="text-xs flex flex-wrap items-center gap-2">
+                        <span
+                          className="font-mono-code text-[11px] px-1.5 py-0.5 rounded"
+                          style={{
+                            backgroundColor: d.projected
+                              ? "rgba(22,163,74,0.12)"
+                              : "rgba(100,116,139,0.12)",
+                            color: d.projected ? "#15803d" : t.inkSecondary,
+                          }}
+                        >
+                          {d.projected ? "已投影" : "已暂隐/拦截"}
+                        </span>
+                        <strong style={{ color: t.inkPrimary }}>{d.subject}</strong>
+                        <span className="font-mono-code text-[11px]" style={{ color: t.inkMuted }}>
+                          [{d.presence}]
+                        </span>
+                        <span style={{ color: t.inkSecondary }}>{d.reasonText}</span>
+                      </div>
+                    ))}
+                  </div>
+                </>
+              )}
+            </div>
+          )}
+
+          {/* TAB 4: 0-Call Multi-Branch Player Input Compiler */}
+          {activeTab === "branches" && (
+            <div className="space-y-3" data-testid="cu-proto-panel-branches">
+              {!activeRecord ? (
+                <p className="text-xs" style={{ color: t.inkMuted }}>
+                  请先运行一次 0 费用离线回放或单次模拟，再进行多分支零调用编译。
+                </p>
+              ) : (
+                <>
+                  {/* Built-in branch comparisons */}
+                  <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                    {activeRecord.branchComparisons.map((br, idx) => (
+                      <div
+                        key={idx}
+                        className="rounded border p-3 space-y-2"
+                        style={{ borderColor: t.hairline, backgroundColor: t.panelBg }}
+                      >
+                        <div className="flex items-center justify-between gap-2 text-xs">
+                          <strong style={{ color: t.inkPrimary }}>{br.branchLabel}</strong>
+                          <span className="font-mono-code text-[11px]" style={{ color: t.inkMuted }}>
+                            投影 {br.decisions.filter((d) => d.projected).length}/{br.decisions.length} ·{" "}
+                            {br.productionD0.stageMode}
+                          </span>
+                        </div>
+                        <p className="text-xs italic" style={{ color: t.inkSecondary }}>
+                          玩家输入：{br.playerInput}
+                        </p>
+                        <div className="text-[11px] space-y-0.5" style={{ color: t.inkSecondary }}>
+                          {br.decisions.map((d) => (
+                            <div key={d.entryId}>
+                              · {d.subject}：
+                              <span style={{ color: d.projected ? "#15803d" : t.inkMuted }}>
+                                {d.projected ? "投影入 @D0" : d.reasonText}
+                              </span>
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+
+                  {/* Interactive 0-call custom branch tester */}
+                  <div
+                    className="rounded border p-3 space-y-2.5"
+                    style={{ borderColor: t.hairline, backgroundColor: t.panelBg }}
+                  >
+                    <div className="text-xs font-semibold" style={{ color: t.inkPrimary }}>
+                      交互式 0 调用玩家分支与状态开关测试
+                    </div>
+                    <textarea
+                      data-testid="cu-proto-branch-input"
+                      rows={2}
+                      value={customBranchInput}
+                      onChange={(e) => setCustomBranchInput(e.target.value)}
+                      placeholder="输入任意下一轮玩家行动或（OOC：...）转向，0 LLM 调用实时编译对比生产与实验 @D0"
+                      className="w-full px-2.5 py-1.5 rounded border text-xs"
+                      style={{ borderColor: t.hairline, backgroundColor: t.inputBg, color: t.inkPrimary }}
+                    />
+                    <div className="flex flex-wrap items-center gap-3 text-xs">
+                      <label className="inline-flex items-center gap-1.5 cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={customStaleDrift}
+                          onChange={(e) => setCustomStaleDrift(e.target.checked)}
+                        />
+                        <span style={{ color: t.inkSecondary }}>模拟场景漂移 (staleOnstageDirection)</span>
+                      </label>
+                      <label className="inline-flex items-center gap-1.5 cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={customWithdrawing}
+                          onChange={(e) => setCustomWithdrawing(e.target.checked)}
+                        />
+                        <span style={{ color: t.inkSecondary }}>模拟玩家抽身/拒绝 (withdrawing)</span>
+                      </label>
+                      <select
+                        value={customStageMode}
+                        onChange={(e) =>
+                          setCustomStageMode(
+                            e.target.value as "auto" | "climax_blank" | "decelerate_a" | "decelerate_c"
+                          )
+                        }
+                        className="px-2 py-1 rounded border text-xs"
+                        style={{ borderColor: t.hairline, backgroundColor: t.inputBg, color: t.inkPrimary }}
+                      >
+                        <option value="auto">默认路由 (auto)</option>
+                        <option value="climax_blank">高潮/温存留白 (climax_blank)</option>
+                        <option value="decelerate_a">降速 A 轨 (air_aftermath)</option>
+                        <option value="decelerate_c">降速 C 轨 (tabletop_profile)</option>
+                      </select>
+                      {activeRecord.extractedEntries.map((e) => (
+                        <label key={e.id} className="inline-flex items-center gap-1 cursor-pointer">
+                          <input
+                            type="checkbox"
+                            checked={customMutedSubjects.includes(e.subject)}
+                            onChange={() => toggleMutedSubject(e.subject)}
+                          />
+                          <span style={{ color: t.inkSecondary }}>暂隐「{e.subject}」</span>
+                        </label>
+                      ))}
+                      <button
+                        type="button"
+                        data-testid="cu-proto-compile-branch-btn"
+                        disabled={busy}
+                        onClick={handleCompileCustomBranch}
+                        className="px-3 py-1 rounded text-xs font-medium cursor-pointer"
+                        style={{ backgroundColor: t.accent, color: t.accentTextOnSolid }}
+                      >
+                        0 调用实时编译对比
+                      </button>
+                    </div>
+
+                    {customBranchResult && (
+                      <div className="grid grid-cols-1 lg:grid-cols-2 gap-3 pt-2">
+                        <pre
+                          className="p-2 rounded border text-[11px] font-mono-code max-h-60 overflow-auto whitespace-pre-wrap"
+                          style={{ borderColor: t.hairline, backgroundColor: t.surfaceSubtle, color: t.inkPrimary }}
+                        >
+                          {`[生产 @D0]\n${customBranchResult.productionD0.d0Text}`}
+                        </pre>
+                        <pre
+                          className="p-2 rounded border text-[11px] font-mono-code max-h-60 overflow-auto whitespace-pre-wrap"
+                          style={{ borderColor: t.accent, backgroundColor: t.surfaceSubtle, color: t.inkPrimary }}
+                        >
+                          {`[Route B 实验 @D0]\n${customBranchResult.experimentalD0Text}`}
+                        </pre>
+                      </div>
+                    )}
+                  </div>
+                </>
+              )}
+            </div>
+          )}
+
+          {/* TAB 5: Lifecycle & Rollback Compatibility */}
+          {activeTab === "lifecycle" && (
+            <div className="space-y-2.5" data-testid="cu-proto-panel-lifecycle">
+              {!activeRecord ? (
+                <p className="text-xs" style={{ color: t.inkMuted }}>
+                  请先运行一次 0 费用离线回放或单次模拟，查看 5 项生命周期与回滚兼容自动核验。
+                </p>
+              ) : (
+                activeRecord.lifecycleChecks.map((chk) => (
+                  <div
+                    key={chk.id}
+                    className="rounded border p-3 space-y-1"
+                    style={{ borderColor: t.hairline, backgroundColor: t.panelBg }}
+                  >
+                    <div className="flex items-center justify-between gap-2 text-xs">
+                      <span className="font-semibold flex items-center gap-1.5" style={{ color: t.inkPrimary }}>
+                        {chk.passed ? (
+                          <ShieldCheck className="w-3.5 h-3.5" style={{ color: "#15803d" }} />
+                        ) : (
+                          <AlertTriangle className="w-3.5 h-3.5" style={{ color: "#dc2626" }} />
+                        )}
+                        {chk.title}
+                      </span>
+                      <span
+                        className="font-mono-code text-[11px]"
+                        style={{ color: chk.passed ? "#15803d" : "#dc2626" }}
+                      >
+                        {chk.passed ? "PASS" : "FAIL"}
+                      </span>
+                    </div>
+                    <p className="text-xs" style={{ color: t.inkSecondary }}>
+                      {chk.summary}
+                    </p>
+                    <div className="text-[11px] font-mono-code space-y-0.5" style={{ color: t.inkMuted }}>
+                      {chk.details.map((d, i) => (
+                        <div key={i}>
+                          <Check className="inline w-3 h-3 mr-1" />
+                          {d}
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                ))
+              )}
+            </div>
+          )}
+        </div>
+      )}
+    </section>
+  );
+}

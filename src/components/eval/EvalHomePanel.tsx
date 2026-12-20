@@ -14,6 +14,7 @@ import {
   Wrench,
 } from "lucide-react";
 import { EvalSingleBrainPanel } from "./EvalSingleBrainPanel";
+import { EvalCharacterUnderstandingLab } from "./EvalCharacterUnderstandingLab";
 import type { PromptStudioTheme } from "../PromptPreviewStudio";
 import {
   CACHE_POLICY_LABELS,
@@ -373,6 +374,9 @@ export function EvalHomePanel({
 
         {/* 2. Daily Tier — Official Single-Call Brain Simulation */}
         <EvalSingleBrainPanel theme={t} config={config} accessToken={accessToken} />
+
+        {/* 2b. V5.3.4 Production-Side Character Understanding Minimal Offline Prototype (Route B) */}
+        <EvalCharacterUnderstandingLab theme={t} config={config} accessToken={accessToken} />
 
         {/* 3. Daily Tier — Zero-Cost Offline Engineering Replay */}
         <section

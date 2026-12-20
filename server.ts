@@ -170,6 +170,7 @@ type EvalBackendModules = {
   phase2Exp0: typeof import("./eval/phase2-exp0.ts");
   phase2Exp1Exp2: typeof import("./eval/phase2-exp1-exp2.ts");
   v534ProsePilot: typeof import("./eval/v534-prose-pilot-runner.ts");
+  cuProto: typeof import("./eval/character-understanding-proto.ts");
 };
 
 let evalBackendPromise: Promise<EvalBackendModules> | null = null;
@@ -187,6 +188,7 @@ async function loadEvalBackendModules(): Promise<EvalBackendModules> {
         phase2Exp0,
         phase2Exp1Exp2,
         v534ProsePilot,
+        cuProto,
       ] = await Promise.all([
         import("./eval/config-store.ts"),
         import("./eval/history-store.ts"),
@@ -196,6 +198,7 @@ async function loadEvalBackendModules(): Promise<EvalBackendModules> {
         import("./eval/phase2-exp0.ts"),
         import("./eval/phase2-exp1-exp2.ts"),
         import("./eval/v534-prose-pilot-runner.ts"),
+        import("./eval/character-understanding-proto.ts"),
       ]);
       return {
         configStore,
@@ -206,6 +209,7 @@ async function loadEvalBackendModules(): Promise<EvalBackendModules> {
         phase2Exp0,
         phase2Exp1Exp2,
         v534ProsePilot,
+        cuProto,
       };
     };
     try {
@@ -225,6 +229,7 @@ async function loadEvalBackendModules(): Promise<EvalBackendModules> {
             phase2Exp0,
             phase2Exp1Exp2,
             v534ProsePilot,
+            cuProto,
           ] = await Promise.all([
             tsxApi.tsImport("./eval/config-store.ts", import.meta.url),
             tsxApi.tsImport("./eval/history-store.ts", import.meta.url),
@@ -234,6 +239,7 @@ async function loadEvalBackendModules(): Promise<EvalBackendModules> {
             tsxApi.tsImport("./eval/phase2-exp0.ts", import.meta.url),
             tsxApi.tsImport("./eval/phase2-exp1-exp2.ts", import.meta.url),
             tsxApi.tsImport("./eval/v534-prose-pilot-runner.ts", import.meta.url),
+            tsxApi.tsImport("./eval/character-understanding-proto.ts", import.meta.url),
           ]);
           return {
             configStore: configStore as EvalBackendModules["configStore"],
@@ -244,6 +250,7 @@ async function loadEvalBackendModules(): Promise<EvalBackendModules> {
             phase2Exp0: phase2Exp0 as EvalBackendModules["phase2Exp0"],
             phase2Exp1Exp2: phase2Exp1Exp2 as EvalBackendModules["phase2Exp1Exp2"],
             v534ProsePilot: v534ProsePilot as EvalBackendModules["v534ProsePilot"],
+            cuProto: cuProto as EvalBackendModules["cuProto"],
           };
         }
       }
@@ -1085,6 +1092,242 @@ export async function createApp(options?: { rootDir?: string; disableVite?: bool
       res.status(500).json({
         ok: false,
         error: err instanceof Error ? err.message : "导出单次 Brain 模拟报告失败。",
+      });
+    }
+  });
+
+  // -------------------------------------------------------------------------
+  // V5.3.4 Production-Side Character Understanding Minimal Prototype Routes
+  // (Route B · Isolated Eval-Only; 0-Call Offline Replay + Strict 1-Call Live)
+  // -------------------------------------------------------------------------
+
+  const VALID_CU_SOURCE_KINDS = new Set(["builtin_daily", "imported_snapshot", "r04_real_archive"]);
+
+  app.get("/api/eval/cu-proto/sources", async (req: Request, res: Response) => {
+    if (!requireEvalAccess(req, res)) return;
+    try {
+      const { cuProto } = await loadEvalBackendModules();
+      const sources = cuProto.listCuProtoCatalogSources(rootDir);
+      res.json({ ok: true, sources });
+    } catch (err) {
+      res.status(500).json({
+        ok: false,
+        error: err instanceof Error ? err.message : "加载人物理解原型数据源失败。",
+      });
+    }
+  });
+
+  app.post("/api/eval/cu-proto/prompt-diff", async (req: Request, res: Response) => {
+    if (!requireEvalAccess(req, res)) return;
+    try {
+      const sourceKind = String(req.body?.sourceKind || "");
+      const sourceId = String(req.body?.sourceId || "").trim();
+      if (!VALID_CU_SOURCE_KINDS.has(sourceKind) || !sourceId) {
+        res.status(400).json({ ok: false, error: "无效的 sourceKind 或 sourceId。" });
+        return;
+      }
+      const modeOverride =
+        req.body?.modeOverride === "init" || req.body?.modeOverride === "tick"
+          ? req.body.modeOverride
+          : undefined;
+      const wakeReasonOverride =
+        typeof req.body?.wakeReasonOverride === "string"
+          ? req.body.wakeReasonOverride.slice(0, 240)
+          : undefined;
+      const { cuProto } = await loadEvalBackendModules();
+      const out = cuProto.inspectCuProtoPromptDiff({
+        sourceKind: sourceKind as "builtin_daily" | "imported_snapshot" | "r04_real_archive",
+        sourceId,
+        modeOverride,
+        wakeReasonOverride,
+        rootDir,
+      });
+      if (!out.ok) {
+        res.status(400).json({ ok: false, error: out.error });
+        return;
+      }
+      res.json(out);
+    } catch (err) {
+      res.status(500).json({
+        ok: false,
+        error: err instanceof Error ? err.message : "计算 Prompt 差异失败。",
+      });
+    }
+  });
+
+  app.post("/api/eval/cu-proto/offline-replay", async (req: Request, res: Response) => {
+    if (!requireEvalAccess(req, res)) return;
+    try {
+      const sourceKind = String(req.body?.sourceKind || "");
+      const sourceId = String(req.body?.sourceId || "").trim();
+      if (!VALID_CU_SOURCE_KINDS.has(sourceKind) || !sourceId) {
+        res.status(400).json({ ok: false, error: "无效的 sourceKind 或 sourceId。" });
+        return;
+      }
+      const modeOverride =
+        req.body?.modeOverride === "init" || req.body?.modeOverride === "tick"
+          ? req.body.modeOverride
+          : undefined;
+      const wakeReasonOverride =
+        typeof req.body?.wakeReasonOverride === "string"
+          ? req.body.wakeReasonOverride.slice(0, 240)
+          : undefined;
+      const customRawText =
+        typeof req.body?.customRawText === "string" ? req.body.customRawText : undefined;
+
+      const { cuProto } = await loadEvalBackendModules();
+      const out = cuProto.runCuProtoOfflineReplay({
+        sourceKind: sourceKind as "builtin_daily" | "imported_snapshot" | "r04_real_archive",
+        sourceId,
+        modeOverride,
+        wakeReasonOverride,
+        customRawText,
+        rootDir,
+      });
+      if (!out.ok) {
+        res.status(400).json({ ok: false, error: out.error });
+        return;
+      }
+      res.json({ ok: true, record: out.record });
+    } catch (err) {
+      res.status(500).json({
+        ok: false,
+        error: err instanceof Error ? err.message : "离线原型回放失败。",
+      });
+    }
+  });
+
+  app.post("/api/eval/cu-proto/live-run", async (req: Request, res: Response) => {
+    if (!requireEvalAccess(req, res)) return;
+    try {
+      const sourceKind = String(req.body?.sourceKind || "");
+      const sourceId = String(req.body?.sourceId || "").trim();
+      if (!VALID_CU_SOURCE_KINDS.has(sourceKind) || !sourceId) {
+        res.status(400).json({ ok: false, error: "无效的 sourceKind 或 sourceId。" });
+        return;
+      }
+      const modeOverride =
+        req.body?.modeOverride === "init" || req.body?.modeOverride === "tick"
+          ? req.body.modeOverride
+          : undefined;
+      const wakeReasonOverride =
+        typeof req.body?.wakeReasonOverride === "string"
+          ? req.body.wakeReasonOverride.slice(0, 240)
+          : undefined;
+
+      const { cuProto } = await loadEvalBackendModules();
+      const out = await cuProto.runCuProtoSingleLiveSimulation({
+        sourceKind: sourceKind as "builtin_daily" | "imported_snapshot" | "r04_real_archive",
+        sourceId,
+        modeOverride,
+        wakeReasonOverride,
+        rootDir,
+      });
+      if (!out.ok) {
+        res.status(400).json({ ok: false, error: out.error });
+        return;
+      }
+      res.json({ ok: true, record: out.record });
+    } catch (err) {
+      res.status(500).json({
+        ok: false,
+        error: err instanceof Error ? err.message : "人物理解原型单次模拟失败。",
+      });
+    }
+  });
+
+  app.get("/api/eval/cu-proto/runs", async (req: Request, res: Response) => {
+    if (!requireEvalAccess(req, res)) return;
+    try {
+      const { cuProto } = await loadEvalBackendModules();
+      res.json({ ok: true, runs: cuProto.listCuProtoRuns(rootDir) });
+    } catch (err) {
+      res.status(500).json({
+        ok: false,
+        error: err instanceof Error ? err.message : "读取人物理解原型历史列表失败。",
+      });
+    }
+  });
+
+  app.get("/api/eval/cu-proto/runs/:runId", async (req: Request, res: Response) => {
+    if (!requireEvalAccess(req, res)) return;
+    const runId = String(req.params.runId || "");
+    if (!SAFE_RUN_ID_RE.test(runId)) {
+      res.status(400).json({ ok: false, error: "无效的记录编号。" });
+      return;
+    }
+    try {
+      const { cuProto } = await loadEvalBackendModules();
+      const record = cuProto.loadCuProtoRun(runId, rootDir);
+      if (!record) {
+        res.status(404).json({ ok: false, error: "未找到指定的原型记录。" });
+        return;
+      }
+      res.json({ ok: true, record });
+    } catch (err) {
+      res.status(500).json({
+        ok: false,
+        error: err instanceof Error ? err.message : "读取原型记录详情失败。",
+      });
+    }
+  });
+
+  app.post("/api/eval/cu-proto/runs/:runId/preview-branch", async (req: Request, res: Response) => {
+    if (!requireEvalAccess(req, res)) return;
+    const runId = String(req.params.runId || "");
+    if (!SAFE_RUN_ID_RE.test(runId)) {
+      res.status(400).json({ ok: false, error: "无效的记录编号。" });
+      return;
+    }
+    if (
+      req.body?.playerInput !== undefined &&
+      req.body?.playerInput !== null &&
+      typeof req.body.playerInput !== "string"
+    ) {
+      res.status(400).json({ ok: false, error: "playerInput 必须为字符串。" });
+      return;
+    }
+    try {
+      const { cuProto } = await loadEvalBackendModules();
+      const record = cuProto.loadCuProtoRun(runId, rootDir);
+      if (!record) {
+        res.status(404).json({ ok: false, error: "未找到指定的原型记录。" });
+        return;
+      }
+      const stageOverrideRaw = req.body?.stageModeOverride;
+      const stageModeOverride =
+        stageOverrideRaw === "auto" ||
+        stageOverrideRaw === "climax_blank" ||
+        stageOverrideRaw === "decelerate_a" ||
+        stageOverrideRaw === "decelerate_c"
+          ? stageOverrideRaw
+          : undefined;
+      const mutedSubjects = Array.isArray(req.body?.mutedSubjects)
+        ? req.body.mutedSubjects.filter((s: unknown): s is string => typeof s === "string")
+        : undefined;
+      const out = cuProto.previewCuProtoCustomBranch({
+        record,
+        branchLabel:
+          typeof req.body?.branchLabel === "string" ? req.body.branchLabel.slice(0, 80) : undefined,
+        playerInput: typeof req.body?.playerInput === "string" ? req.body.playerInput : "",
+        staleOnstageDirection:
+          typeof req.body?.staleOnstageDirection === "boolean"
+            ? req.body.staleOnstageDirection
+            : undefined,
+        stageModeOverride,
+        playerWithdrawing:
+          typeof req.body?.playerWithdrawing === "boolean" ? req.body.playerWithdrawing : undefined,
+        mutedSubjects,
+      });
+      if (!out.ok) {
+        res.status(400).json({ ok: false, error: out.error });
+        return;
+      }
+      res.json({ ok: true, comparison: out.comparison });
+    } catch (err) {
+      res.status(500).json({
+        ok: false,
+        error: err instanceof Error ? err.message : "离线分支对比编译失败。",
       });
     }
   });
