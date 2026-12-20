@@ -1067,4 +1067,18 @@ test("WP-B-8 (S1/S2 Dataset Final Polish Checks): S1 timeline & F24 factuality, 
     s2.sharedContext.longTermHistoryMilestones.some((m) => m.includes("北岸创投") && m.includes("完全不知情")),
     "S2 must still accurately preserve F23 original history and epistemic boundaries"
   );
+
+  // S2 epistemic boundary regression: Gu Qinghe MUST NOT be merged with Cheng Mingyuan's cash-flow knowledge
+  assert.ok(
+    !/程明远与顾清和.*现金流/.test(s2.characterUnderstandingBlock),
+    "S2 D/F must NOT merge Gu Qinghe into Cheng Mingyuan's cash-flow knowledge"
+  );
+  assert.ok(
+    s2.characterUnderstandingBlock.includes("程明远基于本轮谈判桌面信息、星垣季度节奏与已知的账面现金流判断"),
+    "S2 D/F must keep Cheng Mingyuan's cash-flow knowledge boundary"
+  );
+  assert.ok(
+    s2.characterUnderstandingBlock.includes("顾清和仅基于审阅过的本轮补充协议、附件条款与公开研发排期判断"),
+    "S2 D/F must restrict Gu Qinghe strictly to reviewed agreements, annexes, and public schedule"
+  );
 });
