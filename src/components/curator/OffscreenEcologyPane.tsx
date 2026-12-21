@@ -15,9 +15,10 @@ import {
   type OffscreenEcologyStore,
 } from "../../../curator/types";
 import {
-  runIsolatedOffscreenSimulation,
+  runDeterministicOffscreenReadinessCheck,
   updateReunionCandidateStatus,
 } from "../../../curator/offscreen";
+import { runOfflineDemoOffscreenPreview } from "../../../curator/demo-simulator";
 import type { CuratorThemeTokens } from "./types";
 
 interface OffscreenEcologyPaneProps {
@@ -27,11 +28,25 @@ interface OffscreenEcologyPaneProps {
   onUpdateStore: (next: OffscreenEcologyStore) => void;
 }
 
-const ELAPSED_PRESETS = [
-  { days: 3, label: "离别 3 日（中期推进 · 优先保留参与入口）" },
-  { days: 8, label: "离别 8 日（期限逼近 · 允许客观窗口不可逆代价）" },
-  { days: 14, label: "离别 14 日（长程变动 · 重逢新局面）" },
+type DemoPresetKey = "short_gap" | "deadline_near" | "long_reunion";
+
+const DEMO_PRESETS: Array<{ key: DemoPresetKey; label: string }> = [
+  { key: "short_gap", label: "演示情景 A：短暂离别（优先保留参与入口）" },
+  { key: "deadline_near", label: "演示情景 B：期限已过（展示客观窗口代价）" },
+  { key: "long_reunion", label: "演示情景 C：长程重逢（多方各自转向）" },
 ];
+
+const READINESS_LABEL: Record<string, string> = {
+  grounded_ready: "证据较充分（可供未来模型推演）",
+  partial_gaps: "部分依据 + 明确信息缺口",
+  insufficient_cannot_simulate: "依据不足（诚实留白 · 暂不推演）",
+};
+
+const ACTOR_READINESS_LABEL: Record<string, string> = {
+  grounded_candidate: "依据较完整",
+  partial_evidence: "部分依据",
+  insufficient_context: "依据不足",
+};
 
 export function OffscreenEcologyPane({
   theme: t,
@@ -39,18 +54,29 @@ export function OffscreenEcologyPane({
   store,
   onUpdateStore,
 }: OffscreenEcologyPaneProps) {
-  const [selectedDays, setSelectedDays] = useState<number>(3);
+  const [selectedPreset, setSelectedPreset] = useState<DemoPresetKey>("short_gap");
   const [showPromptPreview, setShowPromptPreview] = useState(false);
 
   const latestRun = store.runs[0] || null;
+  const isBuiltinDemo = scenario.sourceOrigin === "builtin_demo" && store.demoActors.length > 0;
+  const { derivedEvidence } = store;
 
   const handleRunSimulation = () => {
-    const preset = ELAPSED_PRESETS.find((p) => p.days === selectedDays) || ELAPSED_PRESETS[0];
-    const shortLabel = `离别 ${preset.days} 日`;
-    const { store: nextStore } = runIsolatedOffscreenSimulation(scenario, store, {
-      elapsedDays: preset.days,
-      elapsedTimeLabel: shortLabel,
-    });
+    if (isBuiltinDemo) {
+      const preset = DEMO_PRESETS.find((p) => p.key === selectedPreset) || DEMO_PRESETS[0];
+      const { store: nextStore } = runOfflineDemoOffscreenPreview(scenario, store, {
+        presetKey: preset.key,
+        elapsedTimeLabel: preset.label,
+      });
+      onUpdateStore(nextStore);
+      return;
+    }
+
+    const { store: nextStore } = runDeterministicOffscreenReadinessCheck(
+      scenario,
+      store,
+      "真实快照上下文证据核验（不编造场外剧情）"
+    );
     onUpdateStore(nextStore);
   };
 
@@ -76,29 +102,31 @@ export function OffscreenEcologyPane({
               场外生态与世界推演（隔离草稿）
             </h2>
             <p className="text-[13px] mt-1 leading-relaxed max-w-3xl" style={{ color: t.inkSecondary }}>
-              与玩家侧绘卷物理分轨。依据场外人物自身目标、能力、信息盲区、资源与流逝时间推导其自主生活，
-              并显式区分「保留玩家参与入口」「可自然发现的变化」「错过窗口的真实代价」与「安静略过」。
+              与玩家侧绘卷物理分轨。优先从真实生产状态账直接提取场外人物依据与信息缺口，绝不用固定天数公式或模板伪造剧情；
+              内置场景额外提供明确标注为「离线演示脚本」的效果示例。
             </p>
           </div>
 
           <div className="flex flex-wrap items-center gap-2.5 shrink-0">
-            <select
-              aria-label="模拟故事内流逝时间"
-              value={selectedDays}
-              onChange={(e) => setSelectedDays(Number(e.target.value))}
-              className="px-3 py-2 rounded-md border text-xs cursor-pointer"
-              style={{
-                backgroundColor: t.inputBg,
-                borderColor: t.hairline,
-                color: t.inkPrimary,
-              }}
-            >
-              {ELAPSED_PRESETS.map((p) => (
-                <option key={p.days} value={p.days}>
-                  {p.label}
-                </option>
-              ))}
-            </select>
+            {isBuiltinDemo && (
+              <select
+                aria-label="选择离线演示情景"
+                value={selectedPreset}
+                onChange={(e) => setSelectedPreset(e.target.value as DemoPresetKey)}
+                className="px-3 py-2 rounded-md border text-xs cursor-pointer"
+                style={{
+                  backgroundColor: t.inputBg,
+                  borderColor: t.hairline,
+                  color: t.inkPrimary,
+                }}
+              >
+                {DEMO_PRESETS.map((p) => (
+                  <option key={p.key} value={p.key}>
+                    {p.label}
+                  </option>
+                ))}
+              </select>
+            )}
             <button
               type="button"
               onClick={handleRunSimulation}
@@ -109,7 +137,7 @@ export function OffscreenEcologyPane({
               }}
             >
               <Play className="w-3.5 h-3.5" />
-              运行隔离离线推演
+              {isBuiltinDemo ? "运行离线演示预览（Mock）" : "运行真实快照证据核验"}
             </button>
           </div>
         </div>
@@ -128,7 +156,12 @@ export function OffscreenEcologyPane({
             </span>
           </div>
           {latestRun && (
-            <span className="font-mono-code" style={{ color: latestRun.isolationReceipt.productionStateMutated ? t.danger : t.success }}>
+            <span
+              className="font-mono-code"
+              style={{
+                color: latestRun.isolationReceipt.productionStateMutated ? t.danger : t.success,
+              }}
+            >
               状态哈希核验：{latestRun.isolationReceipt.productionStateDigestBefore} →{" "}
               {latestRun.isolationReceipt.productionStateDigestAfter}（
               {latestRun.isolationReceipt.productionStateMutated ? "检测到变更" : "0 字段写回"}）
@@ -137,115 +170,145 @@ export function OffscreenEcologyPane({
         </div>
       </section>
 
-      {/* Actor Dossiers & Attention Allocation */}
+      {/* REAL EVIDENCE-GROUNDED CONTEXT EXTRACTION (works on real NdeEvalSnapshotV1 too!) */}
       <section className="flex flex-col gap-3">
-        <div className="flex items-center justify-between gap-2">
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b pb-2" style={{ borderColor: t.hairline }}>
           <h3 className="font-editorial text-lg font-medium" style={{ color: t.inkPrimary }}>
-            场外人物档案与注意力分配（{store.actors.length} 位）
+            生产状态账场外证据提取（真实确定性 · {derivedEvidence.actors.length} 位人物）
           </h3>
-          <span className="text-xs" style={{ color: t.inkMuted }}>
-            仅对存在未竟牵连或活跃态势者投入主推演，无关路人主动安静略过
+          <span
+            className="font-mono-code text-xs font-medium"
+            style={{
+              color:
+                derivedEvidence.overallReadiness === "grounded_ready"
+                  ? t.success
+                  : derivedEvidence.overallReadiness === "partial_gaps"
+                    ? t.accent
+                    : t.danger,
+            }}
+          >
+            {READINESS_LABEL[derivedEvidence.overallReadiness] || derivedEvidence.overallReadiness}
           </span>
         </div>
 
-        {store.actors.length === 0 ? (
-          <div
-            className="rounded-lg border p-6 text-center text-xs"
-            style={{ borderColor: t.hairline, color: t.inkMuted }}
-          >
-            当前导入的快照未附带场外人物扩展档案。可切回内置场景《雾港旧约》或《雨夜书店》体验完整场外生态推演。
+        <div
+          className="rounded-lg border px-4 py-3 text-xs flex flex-col gap-1.5"
+          style={{ backgroundColor: t.surfaceSubtle, borderColor: t.hairline }}
+        >
+          <p style={{ color: t.inkPrimary }}>{derivedEvidence.summaryReason}</p>
+          <div className="font-mono-code" style={{ color: t.inkMuted }}>
+            基准 F{derivedEvidence.baseFloor} · 活跃时钟 {derivedEvidence.activeClocksCount} · 活跃硬底账{" "}
+            {derivedEvidence.activeHardLedgersCount} · 时间锚点：
+            {derivedEvidence.inWorldTimeAnchor || "（缺失）"}
           </div>
-        ) : (
+          {derivedEvidence.globalMissingInformation.length > 0 && (
+            <div style={{ color: t.danger }}>
+              全局信息缺口：{derivedEvidence.globalMissingInformation.join("；")}
+            </div>
+          )}
+        </div>
+
+        {derivedEvidence.actors.length > 0 && (
           <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-            {store.actors.map((actor) => {
-              const decision = latestRun?.attentionPlan.find((d) => d.actorId === actor.id);
-              return (
-                <article
-                  key={actor.id}
-                  className="rounded-lg border p-4 flex flex-col gap-2.5"
-                  style={{ backgroundColor: t.panelBg, borderColor: t.panelBorder }}
-                >
-                  <div className="flex items-baseline justify-between gap-2 border-b pb-2" style={{ borderColor: t.hairline }}>
-                    <div>
-                      <h4 className="font-editorial text-base font-medium" style={{ color: t.inkPrimary }}>
-                        {actor.name}
-                      </h4>
-                      <div className="text-[11px] font-mono-code mt-0.5" style={{ color: t.inkMuted }}>
-                        离开于 F{actor.departedAtFloor} · {actor.lastKnownLocation}
-                      </div>
+            {derivedEvidence.actors.map((actor) => (
+              <article
+                key={actor.id}
+                className="rounded-lg border p-4 flex flex-col gap-2 text-xs"
+                style={{ backgroundColor: t.panelBg, borderColor: t.panelBorder }}
+              >
+                <div className="flex items-baseline justify-between gap-2 border-b pb-2" style={{ borderColor: t.hairline }}>
+                  <div>
+                    <h4 className="font-editorial text-base font-medium" style={{ color: t.inkPrimary }}>
+                      {actor.name}
+                    </h4>
+                    <div className="font-mono-code text-[11px]" style={{ color: t.inkMuted }}>
+                      初见 F{actor.firstSeenFloor} · 末见 F{actor.lastSeenFloor} · 距今 {actor.floorsSinceLastSeen} 楼
+                      {actor.likelyOffscreen ? " · 疑似已离场" : " · 近期在场"}
                     </div>
-                    {decision && (
-                      <span
-                        className="font-mono-code text-xs font-medium shrink-0"
-                        style={{
-                          color:
-                            decision.action === "simulate"
-                              ? t.accent
-                              : decision.action === "quiet_skip"
-                                ? t.inkMuted
-                                : t.inkSecondary,
-                        }}
-                      >
-                        {decision.action === "simulate"
-                          ? "主推演"
-                          : decision.action === "light_check"
-                            ? "轻量位移"
-                            : "安静略过"}
-                      </span>
-                    )}
                   </div>
+                  <span
+                    className="font-mono-code text-[11px] font-medium shrink-0"
+                    style={{
+                      color:
+                        actor.readiness === "grounded_candidate"
+                          ? t.success
+                          : actor.readiness === "partial_evidence"
+                            ? t.accent
+                            : t.danger,
+                    }}
+                  >
+                    {ACTOR_READINESS_LABEL[actor.readiness] || actor.readiness}
+                  </span>
+                </div>
 
-                  <dl className="grid grid-cols-1 gap-1.5 text-xs">
-                    <div>
-                      <dt className="inline font-medium" style={{ color: t.inkPrimary }}>自身目标：</dt>
-                      <dd className="inline" style={{ color: t.inkSecondary }}>{actor.ownGoals.join("；")}</dd>
-                    </div>
-                    <div>
-                      <dt className="inline font-medium" style={{ color: t.inkPrimary }}>资源与能力：</dt>
-                      <dd className="inline" style={{ color: t.inkSecondary }}>
-                        {[...actor.capabilities, ...actor.resources].join("；")}
-                      </dd>
-                    </div>
-                    <div>
-                      <dt className="inline font-medium" style={{ color: t.inkPrimary }}>信息盲区：</dt>
-                      <dd className="inline" style={{ color: t.inkMuted }}>{actor.blindSpots.join("；")}</dd>
-                    </div>
-                    <div>
-                      <dt className="inline font-medium" style={{ color: t.inkPrimary }}>与主角未竟牵连：</dt>
-                      <dd className="inline" style={{ color: actor.unresolvedStakesWithPc.length > 0 ? t.accent : t.inkMuted }}>
-                        {actor.unresolvedStakesWithPc.length > 0
-                          ? actor.unresolvedStakesWithPc.join("；")
-                          : "无（不围绕主角强行造戏）"}
-                      </dd>
-                    </div>
-                  </dl>
-
-                  {decision && (
-                    <div
-                      className="text-xs pt-2 border-t"
-                      style={{ borderColor: t.hairline, color: t.inkMuted }}
-                    >
-                      调度理由：{decision.rationale}
-                    </div>
-                  )}
-                </article>
-              );
-            })}
+                {actor.evidencedArcNotes.length > 0 && (
+                  <div>
+                    <span className="font-medium" style={{ color: t.inkPrimary }}>弧光依据：</span>
+                    <span style={{ color: t.inkSecondary }}>{actor.evidencedArcNotes.join("；")}</span>
+                  </div>
+                )}
+                {actor.evidencedRelationNotes.length > 0 && (
+                  <div>
+                    <span className="font-medium" style={{ color: t.inkPrimary }}>关系注记：</span>
+                    <span style={{ color: t.inkSecondary }}>{actor.evidencedRelationNotes.join("；")}</span>
+                  </div>
+                )}
+                {(actor.linkedClockTitles.length > 0 || actor.linkedHardLedgerTitles.length > 0) && (
+                  <div>
+                    <span className="font-medium" style={{ color: t.inkPrimary }}>绑定时钟/硬底账：</span>
+                    <span style={{ color: t.accent }}>
+                      {[...actor.linkedClockTitles, ...actor.linkedHardLedgerTitles].join("；")}
+                    </span>
+                  </div>
+                )}
+                {actor.missingInformation.length > 0 && (
+                  <div className="pt-1.5 border-t" style={{ borderColor: t.hairline, color: t.inkMuted }}>
+                    明确信息缺口：{actor.missingInformation.join("；")}
+                  </div>
+                )}
+              </article>
+            ))}
           </div>
         )}
       </section>
 
-      {/* Simulation Results */}
+      {/* Demo-only supplementary actor dossiers (ONLY shown for built-in demo scenarios) */}
+      {isBuiltinDemo && (
+        <details className="rounded-lg border p-4 text-xs" style={{ borderColor: t.hairline, backgroundColor: t.surfaceSubtle }}>
+          <summary className="cursor-pointer font-medium" style={{ color: t.inkPrimary }}>
+            展开查看内置演示补充档案（{store.demoActors.length} 位 · 仅用于演示模拟，真实存档默认为空）
+          </summary>
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-3 mt-3">
+            {store.demoActors.map((actor) => (
+              <div
+                key={actor.id}
+                className="rounded border p-3 flex flex-col gap-1.5"
+                style={{ backgroundColor: t.panelBg, borderColor: t.hairline }}
+              >
+                <div className="font-medium" style={{ color: t.inkPrimary }}>
+                  {actor.name} · 离场 F{actor.departedAtFloor} · {actor.lastKnownLocation}
+                </div>
+                <div style={{ color: t.inkSecondary }}>自身目标：{actor.ownGoals.join("；")}</div>
+                <div style={{ color: t.inkMuted }}>信息盲区：{actor.blindSpots.join("；")}</div>
+              </div>
+            ))}
+          </div>
+        </details>
+      )}
+
+      {/* Simulation / Readiness Check Results */}
       {latestRun && (
         <section className="flex flex-col gap-4">
           <div className="flex flex-wrap items-center justify-between gap-2 border-b pb-2.5" style={{ borderColor: t.hairline }}>
-            <div className="flex items-center gap-2">
+            <div className="flex flex-wrap items-center gap-2">
               <Compass className="w-4 h-4" style={{ color: t.accent }} />
               <h3 className="font-editorial text-lg font-medium" style={{ color: t.inkPrimary }}>
-                最新隔离推演结果 · {latestRun.elapsedTimeLabel}
+                {latestRun.runMode === "offline_demo_mock"
+                  ? `离线演示预览（Mock 脚本 · 非真实模型）· ${latestRun.elapsedTimeLabel}`
+                  : `真实快照证据核验记录 · 基准 F${latestRun.baseFloor}`}
               </h3>
               <span className="font-mono-code text-xs" style={{ color: t.inkMuted }}>
-                基准 F{latestRun.baseFloor} · {latestRun.runId}
+                {latestRun.runId}
               </span>
             </div>
             <button
@@ -281,28 +344,29 @@ export function OffscreenEcologyPane({
               const policyMeta = PARTICIPATION_POLICY_META[ev.participationPolicy];
               return (
                 <article key={ev.id} className="py-4 first:pt-1 flex flex-col gap-2">
-                  <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
-                    <div className="flex items-center gap-2 font-mono-code">
-                      <span
-                        className="font-sans font-medium"
-                        style={{
-                          color:
-                            ev.participationPolicy === "irreversible_cost"
-                              ? t.danger
-                              : ev.participationPolicy === "preserve_entry"
-                                ? t.accent
-                                : ev.participationPolicy === "discoverable_shift"
-                                  ? t.success
-                                  : t.inkMuted,
-                        }}
-                      >
-                        {policyMeta.label}
-                      </span>
-                      <span style={{ color: t.inkMuted }}>·</span>
-                      <span style={{ color: t.inkMuted }}>幕后未揭（不入绘卷）</span>
-                      <span style={{ color: t.inkMuted }}>·</span>
-                      <span style={{ color: t.inkMuted }}>{ev.elapsedTimeLabel}</span>
-                    </div>
+                  <div className="flex flex-wrap items-center gap-2 text-xs font-mono-code">
+                    <span
+                      className="font-sans font-medium"
+                      style={{
+                        color:
+                          ev.participationPolicy === "irreversible_cost" ||
+                          ev.participationPolicy === "insufficient_info"
+                            ? t.danger
+                            : ev.participationPolicy === "preserve_entry"
+                              ? t.accent
+                              : ev.participationPolicy === "discoverable_shift"
+                                ? t.success
+                                : t.inkMuted,
+                      }}
+                    >
+                      {policyMeta.label}
+                    </span>
+                    <span style={{ color: t.inkMuted }}>·</span>
+                    <span style={{ color: t.inkMuted }}>
+                      来源：{ev.origin === "offline_demo_mock" ? "离线演示模拟" : "确定性依据核验"}
+                    </span>
+                    <span style={{ color: t.inkMuted }}>·</span>
+                    <span style={{ color: t.inkMuted }}>幕后未揭（不入绘卷）</span>
                   </div>
 
                   <h4 className="font-editorial text-base font-medium" style={{ color: t.inkPrimary }}>
@@ -314,7 +378,7 @@ export function OffscreenEcologyPane({
                   </p>
 
                   <div className="text-xs leading-relaxed" style={{ color: t.inkPrimary }}>
-                    <span className="font-medium" style={{ color: t.accent }}>未来参与入口设计：</span>
+                    <span className="font-medium" style={{ color: t.accent }}>未来参与入口：</span>
                     {ev.futurePlayerEntryHook}
                   </div>
 
@@ -340,14 +404,16 @@ export function OffscreenEcologyPane({
             </h3>
           </div>
           <span className="text-xs" style={{ color: t.inkMuted }}>
-            第一版草稿仅作人工审阅队列，不自动注入生产 Brain 或 @D0
+            仅作人工审阅队列，不自动注入生产 Brain 或 @D0
           </span>
         </div>
 
         {store.reunionCandidates.length === 0 ? (
           <p className="text-xs py-3 flex items-center gap-1.5" style={{ color: t.inkMuted }}>
             <Clock className="w-3.5 h-3.5" />
-            点击上方「运行隔离离线推演」后，系统会在此生成至多 2 条高价值重逢提案供审阅。
+            {isBuiltinDemo
+              ? "点击上方「运行离线演示预览（Mock）」可查看带来源标识的示例重逢提案。"
+              : "真实快照需待后续授权模型推演后生成重逢提案；当前保持隔离空队列。"}
           </p>
         ) : (
           <div className="grid grid-cols-1 md:grid-cols-2 gap-4">

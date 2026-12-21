@@ -26,6 +26,7 @@ import {
 } from "../../../curator/types";
 import {
   auditPayloadForSecretLeaks,
+  buildPlayerSafeChronicleInput,
   extractCuratorChatTurns,
 } from "../../../curator/isolation";
 import {
@@ -35,10 +36,10 @@ import {
   measureChronicleFootprint,
   mergeCharacterAliasOverride,
   projectChronicleAtFloor,
-  simulateOfflineChronicleCuration,
   toggleBookmarkChronicleEvent,
   toggleHideChronicleEvent,
 } from "../../../curator/chronicle";
+import { runOfflineDemoChronicleCuration } from "../../../curator/demo-simulator";
 import type { CuratorThemeTokens } from "./types";
 
 type ChronicleTab = "timeline" | "characters" | "promises";
@@ -105,39 +106,63 @@ export function WorldChroniclePane({
     [store, effectiveViewFloor, epistemicFilter, showHidden, searchQuery, onlyBookmarked]
   );
 
+  // Time-bounded safe input & Track A prompt strictly synchronized to effectiveViewFloor
+  const viewSafeInput = useMemo(
+    () => buildPlayerSafeChronicleInput(scenario, { asOfFloor: effectiveViewFloor }),
+    [scenario, effectiveViewFloor]
+  );
+
   const promptPreview = useMemo(
-    () => buildPlayerChroniclePrompt(safeInput, store),
-    [safeInput, store]
+    () => buildPlayerChroniclePrompt(viewSafeInput, store),
+    [viewSafeInput, store]
   );
 
   const secretLeakCheck = useMemo(() => {
     const markers = scenario.auditSecretMarkers || [];
     const inputLeaks = auditPayloadForSecretLeaks(safeInput, markers);
+    const viewInputLeaks = auditPayloadForSecretLeaks(viewSafeInput, markers);
     const promptLeaks = auditPayloadForSecretLeaks(promptPreview, markers);
     const viewLeaks = auditPayloadForSecretLeaks(projected, markers);
     return {
       markerCount: markers.length,
-      totalLeaks: inputLeaks.length + promptLeaks.length + viewLeaks.length,
+      totalLeaks:
+        inputLeaks.length + viewInputLeaks.length + promptLeaks.length + viewLeaks.length,
     };
-  }, [scenario.auditSecretMarkers, safeInput, promptPreview, projected]);
+  }, [scenario.auditSecretMarkers, safeInput, viewSafeInput, promptPreview, projected]);
 
   const footprint = useMemo(() => measureChronicleFootprint(store), [store]);
 
   const inspectedTurn = useMemo(() => {
     if (inspectedFloor === null) return null;
+    if (inspectedFloor > effectiveViewFloor) return null;
     return store.turns.find((tr) => tr.floor === inspectedFloor) || null;
-  }, [inspectedFloor, store.turns]);
+  }, [inspectedFloor, store.turns, effectiveViewFloor]);
 
   const runIncrementalCuration = () => {
-    const res = simulateOfflineChronicleCuration(scenario, store);
+    if (scenario.sourceOrigin !== "builtin_demo") {
+      setLastFeedback(
+        "当前为真实导入快照：确定性 L0 基线已严格按公开证据投影，不再使用关键词正则伪造约定或因果；语义整理需等待后续授权模型接入。"
+      );
+      return;
+    }
+    const res = runOfflineDemoChronicleCuration(scenario, store, {
+      jobAnchorFloor: effectiveViewFloor,
+    });
     const compacted = compactChronicleStore(res.store);
     onUpdateStore(compacted);
-    setViewFloor(compacted.latestObservedFloor);
-    setLastFeedback(res.validation.reason);
+    setLastFeedback(
+      `【离线演示模拟提案（非真实模型推理）】锚定 F${effectiveViewFloor} · ${res.validation.reason}`
+    );
   };
 
   const runConcurrencySimulation = (
-    mode: "continue_hot_merge" | "swipe_reject" | "rollback_reject" | "fork_reject"
+    mode:
+      | "continue_hot_merge"
+      | "anchor_continue_reject"
+      | "tail_rewrite_reject"
+      | "swipe_reject"
+      | "rollback_reject"
+      | "fork_reject"
   ) => {
     const baseTurns = extractCuratorChatTurns(scenario.chat);
     const anchorFloor = Math.min(24, maxFloor);
@@ -160,7 +185,7 @@ export function WorldChroniclePane({
           prose: "窗外天色微明，旧物边缘露出此前未留意的一行细小日期刻痕。",
         },
       ];
-      const res = simulateOfflineChronicleCuration(scenario, store, {
+      const res = runOfflineDemoChronicleCuration(scenario, store, {
         jobAnchorFloor: anchorFloor,
         simulatedLiveTimeline: {
           chatBindingKey: scenario.chatBindingKey,
@@ -169,6 +194,49 @@ export function WorldChroniclePane({
       });
       onUpdateStore(res.store);
       setViewFloor(res.store.latestObservedFloor);
+      setLastFeedback(res.validation.reason);
+      return;
+    }
+
+    if (mode === "anchor_continue_reject") {
+      const continued = baseTurns.map((tr) =>
+        tr.floor === anchorFloor
+          ? {
+              ...tr,
+              prose: `${tr.prose}\n（玩家在同一楼层点了 Continue 续写：她最终摇头收回了先前的话。）`,
+            }
+          : tr
+      );
+      const res = runOfflineDemoChronicleCuration(scenario, store, {
+        jobAnchorFloor: anchorFloor,
+        simulatedLiveTimeline: {
+          chatBindingKey: scenario.chatBindingKey,
+          turns: continued,
+        },
+      });
+      onUpdateStore(res.store);
+      setLastFeedback(res.validation.reason);
+      return;
+    }
+
+    if (mode === "tail_rewrite_reject") {
+      const targetTurn = baseTurns.find((tr) => tr.floor <= anchorFloor && tr.prose.length >= 20) || baseTurns[0];
+      const rewritten = baseTurns.map((tr) =>
+        targetTurn && tr.floor === targetTurn.floor
+          ? {
+              ...tr,
+              prose: `${tr.prose.slice(0, Math.max(0, tr.prose.length - 4))}【尾句已改写为拒绝】`,
+            }
+          : tr
+      );
+      const res = runOfflineDemoChronicleCuration(scenario, store, {
+        jobAnchorFloor: anchorFloor,
+        simulatedLiveTimeline: {
+          chatBindingKey: scenario.chatBindingKey,
+          turns: rewritten,
+        },
+      });
+      onUpdateStore(res.store);
       setLastFeedback(res.validation.reason);
       return;
     }
@@ -183,7 +251,7 @@ export function WorldChroniclePane({
             }
           : tr
       );
-      const res = simulateOfflineChronicleCuration(scenario, store, {
+      const res = runOfflineDemoChronicleCuration(scenario, store, {
         jobAnchorFloor: anchorFloor,
         simulatedLiveTimeline: {
           chatBindingKey: scenario.chatBindingKey,
@@ -197,7 +265,7 @@ export function WorldChroniclePane({
 
     if (mode === "rollback_reject") {
       const truncated = baseTurns.filter((tr) => tr.floor <= Math.max(0, anchorFloor - 6));
-      const res = simulateOfflineChronicleCuration(scenario, store, {
+      const res = runOfflineDemoChronicleCuration(scenario, store, {
         jobAnchorFloor: anchorFloor,
         simulatedLiveTimeline: {
           chatBindingKey: scenario.chatBindingKey,
@@ -209,7 +277,7 @@ export function WorldChroniclePane({
       return;
     }
 
-    const res = simulateOfflineChronicleCuration(scenario, store, {
+    const res = runOfflineDemoChronicleCuration(scenario, store, {
       jobAnchorFloor: anchorFloor,
       simulatedLiveTimeline: {
         chatBindingKey: `${scenario.chatBindingKey}::fork_branch_b`,
@@ -230,10 +298,16 @@ export function WorldChroniclePane({
   const saveEditEvent = (eventId: string) => {
     if (!editSummaryDraft.trim()) return;
     onUpdateStore(
-      correctChronicleEventOverride(store, eventId, editSummaryDraft, editNoteDraft)
+      correctChronicleEventOverride(
+        store,
+        eventId,
+        editSummaryDraft,
+        editNoteDraft,
+        effectiveViewFloor
+      )
     );
     setEditingEventId(null);
-    setLastFeedback("已保存绘卷勘误（仅作用于绘卷视图，未改动生产事实账）。");
+    setLastFeedback(`已保存绘卷勘误（生效楼层 F${effectiveViewFloor}，仅作用于绘卷视图，未改动生产事实账）。`);
   };
 
   const handleAliasMerge = (e: React.FormEvent) => {
@@ -290,7 +364,9 @@ export function WorldChroniclePane({
               }}
             >
               <RefreshCw className="w-3.5 h-3.5" />
-              离线增量梳理
+              {scenario.sourceOrigin === "builtin_demo"
+                ? `演示模拟梳理（Mock · F${effectiveViewFloor}）`
+                : "L0 确定性基线（待模型）"}
             </button>
             <button
               type="button"
@@ -413,7 +489,10 @@ export function WorldChroniclePane({
                 伏笔真相：{store.strippedBackstageStats.seedSecretsStripped} · 时钟后果：{store.strippedBackstageStats.clockSecretsStripped} · 硬底账裁决：{store.strippedBackstageStats.hardLedgerVerdictsStripped}
               </span>
               <span style={{ color: t.inkSecondary }}>
-                未落切口：{store.strippedBackstageStats.unlandedSparksStripped} · 未发计划（第 5 层）：{store.strippedBackstageStats.unoccurredPlansStripped}
+                未落切口：{viewSafeInput.strippedBackstageStats.unlandedSparksStripped} · 未发计划：{viewSafeInput.strippedBackstageStats.unoccurredPlansStripped}
+              </span>
+              <span style={{ color: t.inkSecondary }}>
+                保守暂存无公开正文依据条目：{viewSafeInput.withheldFactsAudit.length} · 剥离更晚回响：{viewSafeInput.strippedBackstageStats.futurePayoffsWithheld}
               </span>
             </div>
 
@@ -425,13 +504,13 @@ export function WorldChroniclePane({
                 {(footprint.totalBytes / 1024).toFixed(1)} KB · {footprint.eventsCount} 事件 · {footprint.charactersCount} 人物 · {footprint.causalLinksCount} 因果边
               </span>
               <span style={{ color: t.inkMuted }}>
-                水位线 lastCuratedFloor = F{store.lastCuratedFloor} · 当前观察 F{store.latestObservedFloor}
+                全文指纹：{viewSafeInput.fingerprint.fullProseDigest} · 状态输入哈希：{viewSafeInput.fingerprint.stateInputDigest}
               </span>
             </div>
 
             <div className="flex flex-col gap-2 border-t pt-2.5" style={{ borderColor: t.hairline }}>
               <span className="font-medium" style={{ color: t.inkPrimary }}>
-                异步并发 / Swipe / 删楼 / 分支防错演练
+                异步并发 / Continue / 尾部改写 / Swipe 防错演练
               </span>
               <div className="flex flex-wrap gap-1.5">
                 <button
@@ -440,7 +519,23 @@ export function WorldChroniclePane({
                   className="px-2.5 py-1 rounded border text-[11px] cursor-pointer whitespace-nowrap"
                   style={{ borderColor: t.hairline, color: t.inkPrimary, backgroundColor: t.surfaceSubtle }}
                 >
-                  中途续玩 +2 楼（冷热合入）
+                  纯追加 +2 楼（冷热合入）
+                </button>
+                <button
+                  type="button"
+                  onClick={() => runConcurrencySimulation("anchor_continue_reject")}
+                  className="px-2.5 py-1 rounded border text-[11px] cursor-pointer whitespace-nowrap"
+                  style={{ borderColor: t.hairline, color: t.inkPrimary, backgroundColor: t.surfaceSubtle }}
+                >
+                  Continue 续写锚点（拦截）
+                </button>
+                <button
+                  type="button"
+                  onClick={() => runConcurrencySimulation("tail_rewrite_reject")}
+                  className="px-2.5 py-1 rounded border text-[11px] cursor-pointer whitespace-nowrap"
+                  style={{ borderColor: t.hairline, color: t.inkPrimary, backgroundColor: t.surfaceSubtle }}
+                >
+                  旧楼尾部改写（拦截）
                 </button>
                 <button
                   type="button"
@@ -499,7 +594,7 @@ export function WorldChroniclePane({
               style={{ color: t.accent }}
             >
               <FileCode2 className="w-3.5 h-3.5" />
-              展开检视 Track A 玩家侧 Prompt 输入（确认 0 幕后信息）
+              展开检视 Track A 玩家侧 Prompt 输入（严格截至 F{effectiveViewFloor} · 0 幕后信息）
             </summary>
             <div className="mt-2.5 grid grid-cols-1 lg:grid-cols-2 gap-3">
               <pre
@@ -1030,7 +1125,7 @@ export function WorldChroniclePane({
                 </h3>
                 {projected.causalLinks.length === 0 ? (
                   <p className="text-xs py-4" style={{ color: t.inkMuted }}>
-                    暂无已落地的因果连线；点击上方「离线增量梳理」可从公开事件中提取实线因果与虚线呼应。
+                    当前楼层前暂无已落地的源账因果连线（确定性层不靠人物共现强行拼凑因果）。
                   </p>
                 ) : (
                   <div className="flex flex-col gap-3">

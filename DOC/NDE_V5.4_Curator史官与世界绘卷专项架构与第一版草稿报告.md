@@ -145,3 +145,40 @@
 2. **触发节奏默认策略**：Track A 默认“玩家打开绘卷手动增量更新”已基本确定；Track B 场外推演是否绑定在“明确场景切换/时间大幅流逝（如离别数日）后由 Brain 或玩家显式触发”，而非按固定楼层数机械触发？
 3. **SillyTavern 宿主机位**：世界绘卷在酒馆内更适合作为现有 NDE 浮窗的新增顶级入口，还是独立全屏抽屉（移动端优先阅读体验）？
 4. **真模型离线评测样本**：下一阶段启动真模型小规模验证时，建议从主开发者现有 `REF/` 或新导出快照中挑选 2–3 份覆盖“长篇多人物悬疑 + 慢热日常 + 中途离别重逢”的真实聊天快照作为共享评测基准。
+
+---
+
+## 十、独立顾问首轮审查整改记录（第二轮加固）
+
+针对独立顾问审查意见（基线 `bc7f07b` / `fcbb521`），本轮在不触碰 `nde-v5/*` 生产代码、不执行真实模型调用的前提下，完成了以下 7 项结构性修复：
+
+1. **主干工程健康恢复**：
+   - 核对确认 `nde-v5/v533-freeze-migration.test.ts` 的有效 Swipe/迁移覆盖已全部被现行 `nde-v5/swipe-migration-rc.test.ts` 承接，清理该历史残留测试及百分号编码旧文档副本 `DOC/NDE_V5.3.3_%E5%86...md`。
+   - 未改动任何 `nde-v5/*` 生产接口，未关闭类型检查，未跳过任何测试；`NDE-V5.3.3.json` 冻结包 SHA-256 保持不变。
+2. **数据构造层统一时间权限边界（`asOfFloor` 防回流）**：
+   - `buildPlayerSafeChronicleInput(source, { asOfFloor })` 在数据构造层统一裁切对话、事实、前向 `relatedIds`/`supersededById`、关系状态覆盖与 `plantedTraces` 的 `payoffFloor`/`payoffNote`。
+   - `ingestChronicleBaseline` 将落地痕迹初现（`TR_${id}`）与后期呼应（`TR_PAYOFF_${id}`）彻底拆分为独立时间点事件；`buildPlayerChroniclePrompt` 先对 `existingStore` 按 `safeInput.asOfFloor` 投影再拼装目录与正文，杜绝 `jobAnchorFloor=8` 泄露 F24 真名/回响或 F26 正文。
+   - `projectChronicleAtFloor` 对 `supersededAtFloor`、`resolvedAtFloor`、玩家勘误 `effectiveAtFloor`、人物 `lastSeenFloor` 及搜索索引均执行严格 `<= viewFloor` 投影。
+3. **客观真相、PC 已知与读者旁观的保守边界**：
+   - `assessPublicFactVisibility` 与 `verifyProseGrounding` 剥离实体名本身重叠，以结构化正文依据校验公开性；绝不截取无关同楼层正文冒充 `evidenceQuote`。
+   - 无公开正文依据的纯 NPC 私有 `dormantFact` 与未在正文流露的私下 `belief` 均保守暂存至无敏感文本的 `withheldFactsAudit`，严禁升格为 `reader_observed`；同时明确保留正文中真实出现的第三人称/切镜旁观片段（如《雾港旧约》F12 周叙藏盐票切镜）作为 `reader_observed`。
+4. **全文与状态输入级分支指纹校验**：
+   - `computeChronicleFingerprint` 升级为对 `F0..anchorFloor` **全部楼层完整正文与摘要**以及**结构化公开状态输入**计算双哈希，并显式记录 `anchorFloorProseLength`。
+   - `validateAsyncCommitAgainstLiveTimeline` 完整覆盖：旧楼尾部改写（超过第 180 字）、锚点楼层 `Continue` 续写（`rejected_anchor_continued`）、状态账输入漂移（`rejected_state_input_diverged`）、Swipe、删楼回滚、分支切换，以及纯追加场景下的安全冷热合入。
+5. **移除越权确定性推理并物理拆离演示模拟器**：
+   - 从 `curator/chronicle.ts` 彻底移除关键词正则猜约定/兑现/澄清/真名与“同人物跨 4 楼共现即标 `confirmed_solid`”启发式；L0 确定性基线只投影显式源账关系（`origin: "deterministic_l0"`）。
+   - 从 `curator/offscreen.ts` 彻底移除“3 天推进 1 格 / 满 6 天不可逆代价”等机械天数公式与硬编码模板。
+   - 所有演示模拟收口至独立模块 `curator/demo-simulator.ts`，全部产出显式标记 `origin: "offline_demo_mock"`，与确定性 L0 及未来真实模型提案物理分层。
+6. **真实导入快照（`NdeEvalSnapshotV1`）的场外上下文证据提取与诚实留白**：
+   - `deriveOffscreenContextFromSnapshot` 直接从真实 `NdeV5State`（`characterArcs`、`relationNotes`、`recentFacts`/`dormantFacts`、`clocks`、`hardLedgers`）与聊天楼层提取有据可查的场外人物摘要，并显式列出每名角色及全局的 `missingInformation` 与 `overallReadiness`（`grounded_ready` / `partial_gaps` / `insufficient_cannot_simulate`）。
+   - 真实导入快照不伪造 `demoOffscreenActors`，在离线或依据不足时诚实输出 `insufficient_info`（暂不推演），不编造场外剧情或重逢提案。
+
+### 能力边界对照表（诚实口径）
+
+| 能力模块 | 当前真实实现状态 | 是否为演示模拟 | 离线验证情况 | 仍待真实模型验证项 |
+| --- | --- | --- | --- | --- |
+| Track A 输入防火墙、时间边界 `asOfFloor`、5 层认知隔离与保守暂存 | **已真实实现**（`isolation.ts` / `chronicle.ts`） | 否（确定性实现） | 已通过自动化单测（含 F6/F8/F23/F24 回流、NPC 私密暂存、F12 切镜保留） | 真实长存档下正文依据阈值是否误杀/漏放 |
+| 全文 + 状态输入级分支指纹与冷热合入护栏 | **已真实实现**（`isolation.ts` / `chronicle.ts`） | 否（确定性实现） | 已通过自动化单测（尾部改写、Continue、Swipe、删楼、分叉、纯追加） | 接入真实宿主持久化时的长聊性能开销 |
+| 真实 `NdeEvalSnapshotV1` 导入与场外证据/缺口提取 | **已真实实现**（`chronicle.ts` / `offscreen.ts`） | 否（确定性实现） | 已用 `L1_BRAIN_EVAL_CASES` 真实快照与极简空快照完成离线回归 | 真实模型在 `partial_gaps` 下是否遵守不编造约束 |
+| Track A 约定/澄清/别名增量梳理 & Track B 场外变化推演 | **仅框架 + Prompt + 校验层已实现** | **内置场景预览为 `offline_demo_mock`**（`demo-simulator.ts`） | 已验证协议校验、来源标记与零写回隔离 | 需授权后用真实长上下文模型在真实存档上评测语义质量、零剧透与重逢自然度 |
+

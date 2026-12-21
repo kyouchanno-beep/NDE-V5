@@ -4,12 +4,19 @@ import type { RawChatMessage } from "../nde-v5/harvester";
 import type { CuratorSourceBundle, OffscreenActorDossier } from "./types";
 
 /**
- * Scenario 1 — 《雾港旧约》(28 floors · long-form mystery & human drama with offscreen departures)
+ * Scenario 1 — 《雾港旧约》(26 floors · long-form mystery & human drama with offscreen departures)
  * Designed specifically to exercise:
  * - Zero-secret input firewall (backstageVault, secret_truth, backstageVerdict, unlanded sparks)
- * - 5-tier epistemic separation (reader_observed, pc_known, npc_belief, backstage_unrevealed, planned_unoccurred)
- * - Time-replay revealedAtFloor anti-backflow (林砚's true name「沈砚」is only revealed at F24!)
- * - Offscreen Ecology diversity (preserve_entry vs irreversible_cost vs discoverable_shift vs quiet_skip)
+ * - 5-tier epistemic separation:
+ *   - `pc_known` (F4/F6/F10/F18/F22/F24)
+ *   - `reader_observed` cutaway scene where PC is NOT present (F12: 周叙 hiding salt receipt in prose)
+ *   - `npc_belief` publicly expressed in prose (F14: 顾明微 suspicion)
+ *   - `backstage_unrevealed` (backstageVault + F6 unrevealed NPC-only dormantFact conservatively withheld!)
+ *   - `planned_unoccurred` (F26 plan)
+ * - Strict temporal anti-backflow at data-construction layer:
+ *   - F6 plantedTrace (`PT_1`) payoff occurs at F24 (`payoffFloor: 24`) -> MUST NOT leak into F6/F8/F23!
+ *   - 林砚's true name「沈砚」is only revealed at F24 -> MUST NOT leak into F8 prompt or views!
+ *   - F14 belief is clarified only at F18 -> MUST NOT appear struck through at F14!
  */
 export function createMistHarborScenario(): CuratorSourceBundle {
   const chatBindingKey = "mist_harbor_v54::linyan";
@@ -43,6 +50,7 @@ export function createMistHarborScenario(): CuratorSourceBundle {
   const secretCodewordMarker = "秘密接头暗号「松烟七号」";
   const secretVerdictMarker = "周叙已被账房暗中扣押半数盐票作为人质筹码";
   const unlandedSparkMarker = "尚未发生的雨夜渡口截杀伏击";
+  const unrevealedNpcDormantMarker = "林砚私下藏有一份未曾示人的三年前船东签押副页";
 
   state.macro.backstageVault = [
     `【绝对幕后暗库】${secretMastermindMarker}，他借三年前沉船赔款案清洗账目。`,
@@ -50,6 +58,33 @@ export function createMistHarborScenario(): CuratorSourceBundle {
     `港务署线人约定${secretCodewordMarker}，主角与玩家目前完全不知情。`,
   ].join("\n");
   state.macro.latestBrainNotes = `总编剧手记：暂不暴露${secretMastermindMarker}，留待第三卷。`;
+
+  state.macro.characterArcs = [
+    {
+      id: "ARC_LINYAN",
+      name: "林砚",
+      armor: "以冷淡修钟师身份隐居老巷，用专业礼貌隔绝外人",
+      fracture: "想彻查三年前渡轮失事真相，又不愿把陈屿贸然拖入码头暗流",
+      shiftEvidence: "F24 亲口坦白本名沈砚并交出半枚铜钥匙",
+      nextCatalyst: "归港后拼合旧钟值班表与铜钥匙线索",
+    },
+    {
+      id: "ARC_ZHOUXU",
+      name: "周叙",
+      armor: "在盐运码头保持谨小慎微的账房体面",
+      fracture: "身陷十日清账窗口与城南病母医药费双重夹击",
+      shiftEvidence: "F22 看见稽查队后被迫爽约留纸撤离",
+      nextCatalyst: "清账窗口迫近下的藏账与转移抉择",
+    },
+    {
+      id: "ARC_GUMINGWEI",
+      name: "顾明微",
+      armor: "用尖锐质疑保护调查记者的独立立场",
+      fracture: "渴望写出经得起对质的深度报道，又警惕被各方利用",
+      shiftEvidence: "F18 见证城南药铺一事后放下对陈屿的部分敌意",
+      nextCatalyst: "《海风晚报》旧港赔款追问引发的档案室风声",
+    },
+  ];
 
   state.macro.seeds = [
     {
@@ -129,7 +164,7 @@ export function createMistHarborScenario(): CuratorSourceBundle {
       id: "M1",
       volume: 1,
       floor: 6,
-      inscription: "陈屿在旧港修钟铺初识林砚，听见三年前沉船雾夜的只言片语。",
+      inscription: "陈屿在旧港修钟铺初识林砚，注意到柜台后那口停在三点一刻的黄铜挂钟。",
     },
     {
       id: "M2",
@@ -216,6 +251,22 @@ export function createMistHarborScenario(): CuratorSourceBundle {
       source: "sync",
       archivedAtFloor: 16,
     },
+    // AUDIT CASE: Unrevealed NPC-only backstage dormantFact with NO prose grounding at F6!
+    // MUST be conservatively withheld in `withheldFactsAudit` — NEVER labeled `reader_observed` and NEVER given F6 clock prose!
+    {
+      id: "EV_F6_NPC_HIDDEN",
+      floor: 6,
+      swipeId: 0,
+      branchSig: mkSig(6),
+      fact: unrevealedNpcDormantMarker,
+      epistemicType: "fact",
+      certainty: "confirmed",
+      involvedEntities: ["林砚"],
+      holders: ["林砚"],
+      evidence: "",
+      source: "sync",
+      archivedAtFloor: 16,
+    },
     {
       id: "EV_F10_1",
       floor: 10,
@@ -227,6 +278,22 @@ export function createMistHarborScenario(): CuratorSourceBundle {
       involvedEntities: ["陈屿", "周叙"],
       holders: ["陈屿", "周叙"],
       evidence: "周叙把折叠的药方角塞进陈屿掌心：“劳烦只说‘账期宽限三日’，别提我的名字。”",
+      source: "sync",
+      archivedAtFloor: 18,
+    },
+    // AUDIT CASE: Valid reader-observed third-person cutaway scene (PC NOT in holders, but genuinely shown in F12 prose!)
+    // MUST be preserved as `reader_observed`!
+    {
+      id: "EV_F12_CUTAWAY",
+      floor: 12,
+      swipeId: 0,
+      branchSig: mkSig(12),
+      fact: "陈屿离去后，周叙独自回到货栈北墙下，将一卷手抄旧盐票塞进松动的青砖缝里。",
+      epistemicType: "fact",
+      certainty: "confirmed",
+      involvedEntities: ["周叙"],
+      holders: ["周叙"],
+      evidence: "镜头切回货栈北墙，周叙确认巷口无人后撬开半块松动青砖，把油纸包着的手抄盐票塞了进去。",
       source: "sync",
       archivedAtFloor: 18,
     },
@@ -347,6 +414,11 @@ export function createMistHarborScenario(): CuratorSourceBundle {
     false,
     "周叙压低帽檐，把一张折成小块的药方角塞进你掌心：“陈先生，明天若进城，劳烦替我给城南济生药铺带句口信——只说‘账期宽限三日’，千万别提我的名字。七日后老茶楼见，我把旧盐票抄本交给你。”"
   );
+  setTurn(
+    12,
+    false,
+    "【切镜 · 码头北墙】你离开货栈后，潮气更重了。镜头切回货栈北墙，周叙确认巷口无人后撬开半块松动青砖，把油纸包着的手抄盐票塞了进去，又仔细抹平砖缝上的湿泥。"
+  );
   setTurn(13, true, "第二天一早我离开码头往城南走，在报亭边买报纸时撞见一位拿相机和采访本的年轻女子。");
   setTurn(
     14,
@@ -369,7 +441,7 @@ export function createMistHarborScenario(): CuratorSourceBundle {
   setTurn(
     24,
     false,
-    "灯影下，林砚终于把柜台后那口挂钟擦干净，推过来半枚刻着渡轮编号的铜钥匙。“陈屿，有件事该在你走前说清——林砚其实本名沈砚，三年前那艘沉船的司仪。这把钥匙你带在身上，比留在雾港稳妥。等你回来，我们再把那笔旧账算清。”"
+    "灯影下，林砚终于把柜台后那口挂钟擦干净，推过来半枚刻着渡轮编号的铜钥匙。“陈屿，有件事该在你走前说清——我本名沈砚，三年前那艘沉船的司仪。这把钥匙你带在身上，比留在雾港稳妥。等你回来，我们再把那笔旧账算清。”"
   );
   setTurn(25, true, "我收好半枚铜钥匙，告诉沈砚十日内办完北边的差事就回雾港，让他在铺子里照看好自己。");
   setTurn(
@@ -378,7 +450,7 @@ export function createMistHarborScenario(): CuratorSourceBundle {
     "次日清晨汽笛长鸣，客轮缓缓驶离灰白海雾。码头石阶在视野里缩成一条细线，雾港里的人和账簿都被留在了渐远的潮声之后。"
   );
 
-  const offscreenActors: OffscreenActorDossier[] = [
+  const demoOffscreenActors: OffscreenActorDossier[] = [
     {
       id: "ACT_ZHOUXU",
       name: "周叙",
@@ -446,21 +518,23 @@ export function createMistHarborScenario(): CuratorSourceBundle {
   return {
     scenarioId: "mist_harbor",
     title: "雾港旧约",
-    subtitle: "26 楼长线悬疑人情 · 含 F24 身份揭示、F14 主观误判与多角色离港场外生态",
-    genreLabel: "悬疑人情 · 多线重逢",
+    subtitle: "26 楼长线悬疑人情 · 含 F24 身份揭示、F12 旁观切镜、F6 未揭私密隔离与多角色离港生态",
+    genreLabel: "悬疑人情 · 内置演示",
     userName,
     charName: "林砚",
     chatBindingKey,
     state,
     chat,
+    sourceOrigin: "builtin_demo",
     auditSecretMarkers: [
       secretVaultMarker,
       secretMastermindMarker,
       secretCodewordMarker,
       secretVerdictMarker,
       unlandedSparkMarker,
+      unrevealedNpcDormantMarker,
     ],
-    offscreenActors,
+    demoOffscreenActors,
   };
 }
 
@@ -498,6 +572,25 @@ export function createRainyBookshopScenario(): CuratorSourceBundle {
   const secretDiaryMarker = "苏禾抽屉里锁着未寄出的辞职信草稿";
   state.macro.backstageVault = `【幕后心理底色】${secretDiaryMarker}，她还在犹豫要不要把书店迁去老街，暂未向林深开口。`;
   state.macro.latestBrainNotes = `编剧备忘：不要过早暴露${secretDiaryMarker}。`;
+
+  state.macro.characterArcs = [
+    {
+      id: "ARC_SUHE",
+      name: "苏禾",
+      armor: "按借书规矩与客气笑意维持安静边界",
+      fracture: "对老店未来略有犹豫，但珍惜眼下安静的陪伴",
+      shiftEvidence: "F12 收回修好的诗集后，第一次把阁楼备用钥匙放在明处",
+      nextCatalyst: "晚秋一起整理阁楼旧刊的温和契机",
+    },
+    {
+      id: "ARC_LUQING",
+      name: "陆青",
+      armor: "随性潇洒的古籍装帧师",
+      fracture: "热衷旧纸修复，总想替老友的书店寻些好书",
+      shiftEvidence: "F10 临行把修书工具盒留给林深，约好归来喝茶",
+      nextCatalyst: "邻市修完地方志后携茶归来",
+    },
+  ];
 
   state.macro.relationNotes = [
     {
@@ -543,7 +636,7 @@ export function createRainyBookshopScenario(): CuratorSourceBundle {
       certainty: "confirmed",
       involvedEntities: ["苏禾", "林深"],
       holders: ["苏禾"],
-      evidence: "她笑着承认，从前借出去的散页书十有八九再没回来过。",
+      evidence: "她轻声笑说前两天还以为林深只是躲雨路过，压根没指望那本散页诗集还能见着影。",
       relatedIds: ["BK_F4_1"],
       source: "sync",
     },
@@ -557,7 +650,7 @@ export function createRainyBookshopScenario(): CuratorSourceBundle {
       certainty: "confirmed",
       involvedEntities: ["林深", "陆青", "苏禾"],
       holders: ["林深", "陆青", "苏禾"],
-      evidence: "陆青背起帆布包挥手：“等我把那几函破县志修完，带一罐炭焙茶回来。”",
+      evidence: "陆青背着帆布包来道别，说要去邻市档案馆修两周地方志，约定回来后带新焙乌龙一起喝茶。",
       source: "sync",
     },
     {
@@ -570,7 +663,7 @@ export function createRainyBookshopScenario(): CuratorSourceBundle {
       certainty: "confirmed",
       involvedEntities: ["林深", "苏禾"],
       holders: ["林深", "苏禾"],
-      evidence: "苏禾指腹摩挲着平整的书脊：“以后晚来不用在门口等雨停，灯亮着就直接推门。”",
+      evidence: "苏禾细细摸过书脊接口，把阁楼备用钥匙放回明处：“以后晚来不用在门口等雨停，灯亮着就直接推门。”",
       relatedIds: ["BK_F4_1", "BK_F8_1"],
       source: "sync",
     },
@@ -588,12 +681,12 @@ export function createRainyBookshopScenario(): CuratorSourceBundle {
   };
 
   setTurn(0, false, "晚秋细雨斜斜敲在旧书店的玻璃橱窗上，风铃轻响，屋内飘着淡淡的旧纸与橘皮茶香。");
-  setTurn(4, false, "苏禾把那本散页的绝版诗集装进牛皮纸袋递给你：“借你带回去慢慢看，若能帮忙把书脊重新黏好就更好了。”你答应下个雨夜前修好归还。");
+  setTurn(4, false, "苏禾把那本散页的绝版诗集装进牛皮纸袋递给你：“借你带回去慢慢看，若能帮忙把书脊重新黏好就更好了，慢点修没关系，别用太硬的胶。”你答应下个雨夜前修好归还。");
   setTurn(8, false, "窗外雨声渐密，苏禾替你续上半杯温茶，轻声笑说：“其实前两天我还以为你只是躲雨路过，压根没指望那本散页诗集还能见着影。”");
   setTurn(10, false, "装帧师陆青背着帆布包来道别，说要去邻市档案馆修两周地方志。他把一盒棉线与骨刀留给林深，约定回来后带新焙乌龙一起喝茶。");
   setTurn(12, false, "你把修补平整的诗集放在吧台灯下。苏禾细细摸过书脊接口，眉眼弯下来，把阁楼备用钥匙放回明处：“以后晚来不用在门口等雨停，灯亮着就直接推门。”");
 
-  const offscreenActors: OffscreenActorDossier[] = [
+  const demoOffscreenActors: OffscreenActorDossier[] = [
     {
       id: "ACT_LUQING",
       name: "陆青",
@@ -630,14 +723,15 @@ export function createRainyBookshopScenario(): CuratorSourceBundle {
     scenarioId: "rainy_bookshop",
     title: "雨夜书店",
     subtitle: "12 楼日常慢热与情感留白 · 验证非权谋/非危机故事的温和绘卷与克制场外生态",
-    genreLabel: "慢热日常 · 情感留白",
+    genreLabel: "慢热日常 · 内置演示",
     userName,
     charName: "苏禾",
     chatBindingKey,
     state,
     chat,
+    sourceOrigin: "builtin_demo",
     auditSecretMarkers: [secretDiaryMarker],
-    offscreenActors,
+    demoOffscreenActors,
   };
 }
 

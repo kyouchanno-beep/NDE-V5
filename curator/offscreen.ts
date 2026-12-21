@@ -1,386 +1,524 @@
-import { clonePlain } from "../nde-v5/state";
-import { buildBackstageOffscreenInput, computeProductionStateDigest } from "./isolation";
+import {
+  buildBackstageOffscreenInput,
+  computeProductionStateDigest,
+  extractCuratorChatTurns,
+} from "./isolation";
 import type {
   BackstageOffscreenInput,
   BrainReunionCandidate,
   CuratorSourceBundle,
-  OffscreenActorDossier,
+  DerivedOffscreenActorEvidence,
+  DerivedOffscreenContextReport,
   OffscreenAttentionDecision,
   OffscreenEcologyStore,
   OffscreenEvolutionItem,
   OffscreenSimulationRun,
-  ParticipationPolicy,
   ProductionIsolationReceipt,
 } from "./types";
 
-function mintId(prefix: string, seed: string): string {
+function slugify(prefix: string, raw: string): string {
   let h = 2166136261;
-  for (let i = 0; i < seed.length; i++) {
-    h ^= seed.charCodeAt(i);
+  for (let i = 0; i < raw.length; i++) {
+    h ^= raw.charCodeAt(i);
     h = Math.imul(h, 16777619);
   }
   return `${prefix}_${(h >>> 0).toString(36)}`;
 }
 
 /**
- * Attention Allocation Engine for Track B (Offscreen Ecology):
- * Decides WHICH offscreen NPCs/situations deserve evolution during a period of elapsed in-world time,
- * without freezing everything mechanically and without generating mundane filler for unrelated passerby.
+ * Evidence-grounded offscreen context extractor for real production `NdeV5State` + `chat`
+ * (including imported `NdeEvalSnapshotV1`).
  *
- * Principles:
- * - Unrelated background passersby with no active goals/stakes -> `quiet_skip`.
- * - Actors with active own goals + unresolved stakes or ticking world clocks -> `simulate` (capped to top 2~3 per run).
- * - Actors with independent life momentum but lower immediate tension -> `light_check` (subtle life shift only).
+ * Strictly extracts ONLY what is actually present in production ledgers:
+ * - `macro.characterArcs`
+ * - `macro.relationNotes`
+ * - `macro.dormantFacts` + `micro.recentFacts`
+ * - `macro.clocks` & `macro.hardLedgers`
+ * - `chat` floor recency
+ *
+ * Explicitly enumerates `missingInformation` for every actor and overall readiness
+ * (`grounded_ready` | `partial_gaps` | `insufficient_cannot_simulate`) —
+ * NEVER invents character goals, blind spots, or resources!
  */
-export function evaluateOffscreenAttention(
-  actors: OffscreenActorDossier[],
-  elapsedDays: number,
-  activeClocks: BackstageOffscreenInput["activeClocks"],
-  maxPrimarySimulations = 2
-): OffscreenAttentionDecision[] {
-  const clockById = new Map(activeClocks.map((c) => [c.id, c]));
-  const elapsedFactor = Math.min(3, Math.max(0.5, elapsedDays / 3));
+export function deriveOffscreenContextFromSnapshot(
+  source: CuratorSourceBundle
+): DerivedOffscreenContextReport {
+  const macro = source.state.macro;
+  const micro = source.state.micro;
+  const turns = extractCuratorChatTurns(source.chat);
+  const baseFloor =
+    turns.length > 0 ? turns[turns.length - 1].floor : Math.max(0, micro.lastSyncedFloor || 0);
+  const userNorm = source.userName.trim().toLowerCase();
 
-  const scored: OffscreenAttentionDecision[] = actors.map((actor) => {
-    const hasUnresolvedStake = actor.unresolvedStakesWithPc.length > 0;
-    const linkedClock = actor.linkedClockId ? clockById.get(actor.linkedClockId) : undefined;
-    const hasActiveClock = Boolean(
-      linkedClock && (linkedClock.status === "ticking" || linkedClock.status === "ready")
-    );
-    const autonomyAgencyFactor =
-      (actor.ownGoals.length > 0 ? 2 : 0) + (actor.resources.length > 0 ? 1 : 0);
+  const isPlayerName = (raw: string): boolean => {
+    const low = raw.trim().toLowerCase();
+    return !low || low === userNorm || low === "玩家" || low === "主角" || low === "pc" || low === "你";
+  };
 
-    if (actor.playerRelevance === "background_passerby" && !hasUnresolvedStake && !hasActiveClock) {
-      return {
-        actorId: actor.id,
-        actorName: actor.name,
-        action: "quiet_skip" as const,
-        priorityScore: 0,
-        rationale: "仅为过场熟人且无未竟纠葛或关联态势时钟，安静略过，避免编造无关流水账。",
-        signals: {
-          hasUnresolvedStake,
-          hasActiveClock,
-          elapsedDaysFactor: Number(elapsedFactor.toFixed(2)),
-          autonomyAgencyFactor,
-        },
-      };
+  interface ActorAccumulator {
+    name: string;
+    firstSeenFloor: number;
+    lastSeenFloor: number;
+    arcNotes: string[];
+    relationNotes: string[];
+    factSummaries: string[];
+    clockTitles: string[];
+    hardLedgerTitles: string[];
+  }
+
+  const accMap = new Map<string, ActorAccumulator>();
+  const ensure = (rawName: string, floor: number): ActorAccumulator | null => {
+    const name = rawName.trim();
+    if (isPlayerName(name)) return null;
+    const existing = accMap.get(name);
+    if (existing) {
+      existing.firstSeenFloor = Math.min(existing.firstSeenFloor, floor);
+      existing.lastSeenFloor = Math.max(existing.lastSeenFloor, floor);
+      return existing;
     }
-
-    const baseScore =
-      (actor.playerRelevance === "high_unresolved" ? 4 : 2) +
-      (hasUnresolvedStake ? 3 : 0) +
-      (hasActiveClock ? 3 : 0) +
-      autonomyAgencyFactor +
-      elapsedFactor;
-
-    return {
-      actorId: actor.id,
-      actorName: actor.name,
-      action: "light_check" as const,
-      priorityScore: Number(baseScore.toFixed(2)),
-      rationale: "",
-      signals: {
-        hasUnresolvedStake,
-        hasActiveClock,
-        elapsedDaysFactor: Number(elapsedFactor.toFixed(2)),
-        autonomyAgencyFactor,
-      },
+    const created: ActorAccumulator = {
+      name,
+      firstSeenFloor: floor,
+      lastSeenFloor: floor,
+      arcNotes: [],
+      relationNotes: [],
+      factSummaries: [],
+      clockTitles: [],
+      hardLedgerTitles: [],
     };
-  });
+    accMap.set(name, created);
+    return created;
+  };
 
-  // Allocate primary simulation budget to highest-priority non-skipped actors
-  const candidates = scored
-    .filter((d) => d.action !== "quiet_skip")
-    .sort((a, b) => b.priorityScore - a.priorityScore);
+  const allFacts = [
+    ...(Array.isArray(macro.dormantFacts) ? macro.dormantFacts : []),
+    ...(Array.isArray(micro.recentFacts) ? micro.recentFacts : []),
+  ];
 
-  let primaryUsed = 0;
-  for (const dec of candidates) {
-    if (primaryUsed < maxPrimarySimulations && dec.priorityScore >= 7) {
-      dec.action = "simulate";
-      primaryUsed += 1;
-      dec.rationale = dec.signals.hasActiveClock
-        ? `拥有明确自主目标、未竟牵连且关联活跃时钟，在流逝 ${elapsedDays} 天内必然继续行动。`
-        : `存在未竟约定/矛盾与独立诉求，流逝 ${elapsedDays} 天后值得推演其自主选择与新处境。`;
-    } else {
-      dec.action = "light_check";
-      dec.rationale = `保留其独立生活轨迹，但当前注意力配额优先给主矛盾，仅做轻量状态位移，不强行制造戏剧化转折。`;
+  for (const f of allFacts) {
+    if (!f || !f.fact) continue;
+    for (const ent of f.involvedEntities || []) {
+      const a = ensure(ent, f.floor);
+      if (a && a.factSummaries.length < 4 && !a.factSummaries.includes(f.fact)) {
+        a.factSummaries.push(`[F${f.floor}] ${f.fact}`);
+      }
     }
   }
 
-  return scored;
-}
+  for (const rn of macro.relationNotes || []) {
+    if (!rn || !rn.subject) continue;
+    const a = ensure(rn.subject, rn.floor);
+    if (a && !a.relationNotes.includes(rn.note)) {
+      a.relationNotes.push(`[F${rn.floor}${rn.status === "superseded" ? "·旧" : ""}] ${rn.note}`);
+    }
+  }
 
-/**
- * Builds the inspectable Track B (Backstage Offscreen Ecology) prompt.
- * Physically separate from Track A World Chronicle; enforces NPC autonomy + player participation entry rules.
- */
-export function buildOffscreenEcologyPrompt(
-  backstageInput: BackstageOffscreenInput,
-  attentionPlan: OffscreenAttentionDecision[]
-): {
-  systemPrompt: string;
-  userPrompt: string;
-} {
-  const systemPrompt = [
-    "你是 NDE V5「幕后场外生态推演器（Track B · 隔离草稿）」。",
-    "【隔离声明】你的输出仅落盘到隔离区（OffscreenEcologyStore），严禁直接写入生产 recentFacts、MacroBoard、@D0 或玩家侧世界绘卷。",
-    "【推导原则】场外人物的变化必须严格从其自身目标、能力、掌握信息、信息盲区、资源、关系网与已流逝的故事时间自然推出，禁止为了制造悬念而让人物强行围绕玩家旋转。",
-    "【参与入口与代价平衡】每项推演必须明确归类以下四种策略之一：",
-    "1) preserve_entry（保留参与入口）：让人物按自身逻辑推进到关键节点/前夜，留出未来重逢时玩家介入、合作、误解澄清或正面交锋的入口，绝不替玩家在场外把高光对手戏演完。",
-    "2) discoverable_shift（可自然发现的变化）：人物沿着自己的生活/处境发生真实改变，重逢时可通过衣着细节、口风、口碑或旧物自然察觉。",
-    "3) irreversible_cost（错过窗口的真实代价）：若明确的客观期限已过或他人已做出不可逆抉择，如实结算代价，不机械冻结世界，但仍为重逢留出善后与新局。",
-    "4) quiet_skip（安静略过）：对无未竟牵连的路人/无关线程明确留白，严禁编造流水账。",
-  ].join("\n");
+  for (const arc of macro.characterArcs || []) {
+    if (!arc || !arc.name) continue;
+    const name = arc.name.trim();
+    if (isPlayerName(name)) continue;
+    const a = accMap.get(name) ?? ensure(name, 0);
+    if (!a) continue;
+    const note = [
+      arc.armor ? `外在盔甲：${arc.armor}` : "",
+      arc.fracture ? `内在裂隙：${arc.fracture}` : "",
+      arc.shiftEvidence ? `近期变化依据：${arc.shiftEvidence}` : "",
+      arc.nextCatalyst ? `幕后催化：${arc.nextCatalyst}` : "",
+    ]
+      .filter(Boolean)
+      .join("；");
+    if (note && !a.arcNotes.includes(note)) {
+      a.arcNotes.push(note);
+    }
+  }
 
-  const clockLines =
-    backstageInput.activeClocks.length > 0
-      ? backstageInput.activeClocks
-          .map(
-            (c) =>
-              `- [${c.id}] ${c.title}（${c.progress}/${c.maxSteps} · ${c.status}）｜台面征兆：${c.onstageSign}｜幕后后果：${c.secretConsequence}`
-          )
-          .join("\n")
-      : "（当前无活跃态势时钟）";
+  // Check recent chat mentions to refine lastSeenFloor
+  for (const t of turns) {
+    for (const a of accMap.values()) {
+      if (t.prose.includes(a.name)) {
+        a.firstSeenFloor = Math.min(a.firstSeenFloor, t.floor);
+        a.lastSeenFloor = Math.max(a.lastSeenFloor, t.floor);
+      }
+    }
+  }
 
-  const actorLines = backstageInput.actors
+  const activeClocks = (macro.clocks || []).filter((c) => c.status === "ticking");
+  const activeHardLedgers = (macro.hardLedgers || []).filter((h) => h.status === "active");
+
+  // Link active clocks & hardLedgers strictly by explicit name/party match
+  for (const a of accMap.values()) {
+    for (const clk of activeClocks) {
+      const blob = `${clk.title} ${clk.onstage_sign} ${clk.secret_consequence} ${clk.spilloverHint || ""}`;
+      if (blob.includes(a.name)) {
+        a.clockTitles.push(`${clk.title}（${clk.progress}/${clk.maxSteps}）`);
+      }
+    }
+    for (const hl of activeHardLedgers) {
+      const partyMatch = (hl.parties || []).some((p) => p.includes(a.name) || a.name.includes(p));
+      const textMatch = `${hl.title} ${hl.onstageBoundary} ${hl.backstageVerdict || ""}`.includes(a.name);
+      if (partyMatch || textMatch) {
+        a.hardLedgerTitles.push(hl.title);
+      }
+    }
+  }
+
+  const actors: DerivedOffscreenActorEvidence[] = Array.from(accMap.values())
     .map((a) => {
-      const dec = attentionPlan.find((d) => d.actorId === a.id);
-      return [
-        `### ${a.name}（离开于 F${a.departedAtFloor} · 最后已知位置：${a.lastKnownLocation} · 调度判定：${dec?.action || "light_check"}）`,
-        `- 自身目标：${a.ownGoals.join("；") || "无"}`,
-        `- 能力与资源：${[...a.capabilities, ...a.resources].join("；") || "常规"}`,
-        `- 已知信息：${a.knownInfo.join("；") || "有限"}`,
-        `- 信息盲区：${a.blindSpots.join("；") || "无明确标注"}`,
-        `- 与主角未竟牵连：${a.unresolvedStakesWithPc.join("；") || "无（安静略过候选）"}`,
-        `- 当前轨迹：${a.currentTrajectory}`,
-      ].join("\n");
+      const floorsSinceLastSeen = Math.max(0, baseFloor - a.lastSeenFloor);
+      const likelyOffscreen = floorsSinceLastSeen >= 4;
+      const missingInformation: string[] = [];
+
+      if (a.arcNotes.length === 0) {
+        missingInformation.push("缺少该人物的独立弧光/内在动机记录（characterArcs 为空）");
+      }
+      if (a.relationNotes.length === 0) {
+        missingInformation.push("缺少该人物与主角的关系分寸注记（relationNotes 无条目）");
+      }
+      if (a.clockTitles.length === 0 && a.hardLedgerTitles.length === 0) {
+        missingInformation.push("未绑定活跃世界时钟或硬底账约束，缺乏明确的外部期限/筹码依据");
+      }
+      if (a.factSummaries.length === 0) {
+        missingInformation.push("事实账中缺少该人物的落地事件依据");
+      }
+
+      let readiness: DerivedOffscreenActorEvidence["readiness"] = "insufficient_context";
+      const evidenceDimensions =
+        (a.arcNotes.length > 0 ? 1 : 0) +
+        (a.relationNotes.length > 0 ? 1 : 0) +
+        (a.factSummaries.length > 0 ? 1 : 0) +
+        (a.clockTitles.length > 0 || a.hardLedgerTitles.length > 0 ? 1 : 0);
+
+      if (evidenceDimensions >= 3) {
+        readiness = "grounded_candidate";
+      } else if (evidenceDimensions >= 2) {
+        readiness = "partial_evidence";
+      }
+
+      return {
+        id: slugify("DRV_ACT", a.name),
+        name: a.name,
+        firstSeenFloor: a.firstSeenFloor,
+        lastSeenFloor: a.lastSeenFloor,
+        floorsSinceLastSeen,
+        likelyOffscreen,
+        evidencedArcNotes: a.arcNotes,
+        evidencedRelationNotes: a.relationNotes,
+        evidencedFactSummaries: a.factSummaries,
+        linkedClockTitles: a.clockTitles,
+        linkedHardLedgerTitles: a.hardLedgerTitles,
+        missingInformation,
+        readiness,
+      };
     })
-    .join("\n\n");
+    .sort((a, b) => {
+      const rank = { grounded_candidate: 0, partial_evidence: 1, insufficient_context: 2 };
+      return rank[a.readiness] - rank[b.readiness] || b.floorsSinceLastSeen - a.floorsSinceLastSeen;
+    });
 
-  const userPrompt = [
-    `【基准楼层与时间流逝】F${backstageInput.baseFloor}｜当前锚点：${backstageInput.inWorldTimeAnchor || "未标注"}｜本次场外流逝：${backstageInput.elapsedTimeLabel}（约 ${backstageInput.elapsedDays} 天）`,
-    "",
-    "【授权幕后暗库摘要（仅 Track B 可见）】",
-    backstageInput.backstageVaultSummary || "（无额外幕后暗库）",
-    "",
-    "【关联态势时钟】",
-    clockLines,
-    "",
-    "【场外人物档案与注意力分配】",
-    actorLines,
-    "",
-    "请为非 quiet_skip 人物生成结构化场外演化草稿（含 participationPolicy、futurePlayerEntryHook、discoverableCues）以及最多 2 条隔离待审的 Brain 重逢提案。",
-  ].join("\n");
+  const globalMissingInformation: string[] = [];
+  if (!micro.inWorldTimeAnchor?.trim()) {
+    globalMissingInformation.push("缺少故事内明确时间锚点（inWorldTimeAnchor 为空），难以校准真实流逝时间。");
+  }
+  if ((macro.characterArcs || []).length === 0) {
+    globalMissingInformation.push("当前快照未携带 characterArcs，人物独立目标与内在张力需人工补充或等待后续模型提取。");
+  }
+  if (actors.length === 0) {
+    globalMissingInformation.push("当前快照未提取出任何非主角实体，无法进行场外生态推演。");
+  }
 
-  return { systemPrompt, userPrompt };
+  const groundedCount = actors.filter((a) => a.readiness === "grounded_candidate").length;
+  const partialCount = actors.filter((a) => a.readiness === "partial_evidence").length;
+
+  let overallReadiness: DerivedOffscreenContextReport["overallReadiness"] =
+    "insufficient_cannot_simulate";
+  let summaryReason = "";
+
+  if (groundedCount > 0) {
+    overallReadiness = "grounded_ready";
+    summaryReason = `已从真实状态账提取 ${actors.length} 位人物依据，其中 ${groundedCount} 位具备较完整的动机/关系/事实或时钟支撑，可作为未来模型场外推演的输入候选。`;
+  } else if (partialCount > 0) {
+    overallReadiness = "partial_gaps";
+    summaryReason = `已提取 ${actors.length} 位人物（${partialCount} 位具备部分依据），但普遍存在目标、资源或时间锚点缺口；未来模型推演时须显式受限于缺口并允许保守留白。`;
+  } else {
+    overallReadiness = "insufficient_cannot_simulate";
+    summaryReason = `当前快照缺乏足够的场外人物动机、关系或事实依据（${actors.length} 位实体均未达推演门槛），系统诚实判定为「依据不足，暂不推演」。`;
+  }
+
+  return {
+    baseFloor,
+    inWorldTimeAnchor: micro.inWorldTimeAnchor || "",
+    overallReadiness,
+    summaryReason,
+    actors,
+    activeClocksCount: activeClocks.length,
+    activeHardLedgersCount: activeHardLedgers.length,
+    globalMissingInformation,
+  };
 }
 
-export function createInitialOffscreenStore(
-  source: CuratorSourceBundle
-): OffscreenEcologyStore {
+export function createInitialOffscreenStore(source: CuratorSourceBundle): OffscreenEcologyStore {
   return {
-    schemaVersion: "curator_offscreen_v1",
+    schemaVersion: "curator_offscreen_v2",
     chatBindingKey: source.chatBindingKey,
-    actors: clonePlain(source.offscreenActors || []),
+    derivedEvidence: deriveOffscreenContextFromSnapshot(source),
+    demoActors: source.demoOffscreenActors ? [...source.demoOffscreenActors] : [],
     runs: [],
     reunionCandidates: [],
   };
 }
 
 /**
- * Isolated Offline Offscreen Ecology Simulation Runner (0 LLM calls, 0 production state writes).
- * Proves mathematically via before/after SHA-style digest that `source.state` is untouched.
+ * Builds the authorized Track B backstage prompt for future Curator model evaluation.
+ * Instructs the model to derive offscreen life from evidence (never mechanical formulas)
+ * and explicitly permits `insufficient_info` / `quiet_skip` when evidence is lacking.
  */
-export function runIsolatedOffscreenSimulation(
+export function buildOffscreenEcologyPrompt(input: BackstageOffscreenInput): {
+  systemPrompt: string;
+  userPrompt: string;
+} {
+  const systemPrompt = [
+    "你是 NDE V5.4「场外生态推演官（Track B · Isolated Backstage World Simulator）」。",
+    "本通道与玩家侧世界绘卷物理隔离。你的输出仅保存在幕后隔离草稿区，严禁直接写回生产 recentFacts / MacroBoard / Brain / Sync / @D0。",
+    "",
+    "【核心原则】",
+    "1. 你推演的是“曾经遇见的人在离开玩家视野后过着自己的人生”，而不是“专门围绕主角演戏的后台剧本”。",
+    "2. 严禁套用任何机械天数公式（例如每满 X 天必推进 Y 格或强制触发不可逆灾难）；一切变化必须有真实人物动机、资源、信息盲区与世界状态的因果依据。",
+    "3. 若某个角色的独立目标、去向、筹码或时间流逝依据不足，必须诚实输出 `insufficient_info`（暂不推演），严禁凭空编造人物设定。",
+    "4. 注意力分配必须克制：只对与当前故事存在未竟牵连或活跃冲突的人物投入推演，无关路人标记 `quiet_skip`。",
+    "5. 若某条场外变化适合未来重逢，只生成隔离区 `BrainReunionCandidate` 草案，保留玩家真实的介入/交锋/善后入口。",
+  ].join("\n");
+
+  const clocksText =
+    input.activeClocks
+      .map(
+        (c) =>
+          `- [${c.id}] ${c.title}（${c.progress}/${c.maxSteps} · ${c.status}）| 台面征兆：${c.onstageSign} | 幕后后果：${c.secretConsequence}`
+      )
+      .join("\n") || "（无活跃时钟）";
+
+  const derivedActorsText =
+    input.derivedEvidence.actors
+      .map(
+        (a) =>
+          `- ${a.name}（末见 F${a.lastSeenFloor} · 距今 ${a.floorsSinceLastSeen} 楼 · 就绪度=${a.readiness}）\n` +
+          `  弧光依据：${a.evidencedArcNotes.join("；") || "（缺失）"}\n` +
+          `  关系依据：${a.evidencedRelationNotes.join("；") || "（缺失）"}\n` +
+          `  事实依据：${a.evidencedFactSummaries.slice(0, 2).join("；") || "（缺失）"}\n` +
+          `  绑定时钟/硬底账：${[...a.linkedClockTitles, ...a.linkedHardLedgerTitles].join("；") || "（无）"}\n` +
+          `  明确信息缺口：${a.missingInformation.join("；") || "无"}`
+      )
+      .join("\n") || "（未从状态账提取到场外人物依据）";
+
+  const demoSection =
+    input.demoActorDossiers.length > 0
+      ? [
+          "",
+          "【补充示例人物档案（仅内置演示场景携带，真实存档默认为空）】",
+          input.demoActorDossiers
+            .map(
+              (a) =>
+                `- ${a.name}（离场 F${a.departedAtFloor} · ${a.lastKnownLocation}）目标：${a.ownGoals.join("；")}｜盲区：${a.blindSpots.join("；")}｜未竟牵连：${a.unresolvedStakesWithPc.join("；") || "无"}`
+            )
+            .join("\n"),
+        ].join("\n")
+      : "";
+
+  const userPrompt = [
+    `基准楼层：F${input.baseFloor} · 故事内时间锚点：${input.inWorldTimeAnchor || "未标注"} · 推演跨度：${input.elapsedTimeLabel}`,
+    `上下文证据就绪评估：${input.derivedEvidence.overallReadiness} — ${input.derivedEvidence.summaryReason}`,
+    `全局缺失项：${input.derivedEvidence.globalMissingInformation.join("；") || "无"}`,
+    "",
+    "【幕后暗库摘要（仅 Track B 可见）】",
+    input.backstageVaultSummary || "（空）",
+    "",
+    "【活跃时钟】",
+    clocksText,
+    "",
+    "【从生产状态账直接提取的场外证据】",
+    derivedActorsText,
+    demoSection,
+    "",
+    "请严格依据已有证据输出隔离区 OffscreenSimulationProposal（若依据不足请诚实标注 insufficient_info）。",
+  ].join("\n");
+
+  return { systemPrompt, userPrompt };
+}
+
+export interface OffscreenSimulationProposal {
+  runId: string;
+  elapsedTimeLabel: string;
+  runMode: OffscreenSimulationRun["runMode"];
+  attentionPlan: OffscreenAttentionDecision[];
+  evolutions: OffscreenEvolutionItem[];
+  reunionCandidates: BrainReunionCandidate[];
+}
+
+/**
+ * Deterministic validation & quarantined commit layer for Track B.
+ * Enforces:
+ * - Zero mutation of `source.state` (verified by before/after full SHA-like state digest)
+ * - Every evolution record locked to `epistemicTier: "backstage_unrevealed"` and `promotedToChronicle: false`
+ * - Every reunion candidate locked to `quarantined_draft` on initial commit (never auto-injected into Brain/@D0)
+ */
+export function commitOffscreenSimulationProposal(
   source: CuratorSourceBundle,
   existingStore: OffscreenEcologyStore,
-  params: {
-    elapsedDays: number;
-    elapsedTimeLabel: string;
-  }
+  proposal: OffscreenSimulationProposal
 ): {
   store: OffscreenEcologyStore;
-  latestRun: OffscreenSimulationRun;
+  run: OffscreenSimulationRun;
 } {
-  const productionStateDigestBefore = computeProductionStateDigest(source.state);
-  const runId = mintId(
-    "OFFRUN",
-    `${source.chatBindingKey}:${params.elapsedDays}:${existingStore.runs.length + 1}`
-  );
-
-  // Build isolated read-only backstage input from deep-cloned state snapshot
-  const readonlySourceClone: CuratorSourceBundle = {
-    ...source,
-    state: clonePlain(source.state),
-    chat: clonePlain(source.chat),
-  };
-
-  const actors = existingStore.actors.length > 0
-    ? clonePlain(existingStore.actors)
-    : clonePlain(source.offscreenActors || []);
-
+  const digestBefore = computeProductionStateDigest(source.state);
+  const derivedEvidence = deriveOffscreenContextFromSnapshot(source);
   const backstageInput = buildBackstageOffscreenInput(
-    readonlySourceClone,
-    actors,
-    params.elapsedDays,
-    params.elapsedTimeLabel
+    source,
+    derivedEvidence,
+    existingStore.demoActors,
+    proposal.elapsedTimeLabel
   );
+  const promptPreview = buildOffscreenEcologyPrompt(backstageInput);
 
-  const attentionPlan = evaluateOffscreenAttention(
-    backstageInput.actors,
-    params.elapsedDays,
-    backstageInput.activeClocks
-  );
+  // Enforce hard quarantine invariants on every evolution & reunion candidate
+  const safeEvolutions: OffscreenEvolutionItem[] = proposal.evolutions.map((ev) => ({
+    ...ev,
+    runId: proposal.runId,
+    epistemicTier: "backstage_unrevealed",
+    promotedToChronicle: false,
+  }));
 
-  const promptPreview = buildOffscreenEcologyPrompt(backstageInput, attentionPlan);
-  const clockById = new Map(backstageInput.activeClocks.map((c) => [c.id, c]));
+  const safeCandidates: BrainReunionCandidate[] = proposal.reunionCandidates
+    .slice(0, 2)
+    .map((c) => ({
+      ...c,
+      reviewStatus: "quarantined_draft",
+    }));
 
-  const evolutions: OffscreenEvolutionItem[] = [];
-  const newCandidates: BrainReunionCandidate[] = [];
-
-  for (const actor of backstageInput.actors) {
-    const dec = attentionPlan.find((d) => d.actorId === actor.id);
-    if (!dec) continue;
-
-    if (dec.action === "quiet_skip") {
-      evolutions.push({
-        id: mintId("EVOL", `${runId}:${actor.id}`),
-        runId,
-        actorIds: [actor.id],
-        actorNames: [actor.name],
-        title: `${actor.name}：维持安静留白`,
-        elapsedTimeLabel: params.elapsedTimeLabel,
-        derivedFrom: {
-          goals: actor.ownGoals,
-          resources: actor.resources,
-          information: actor.knownInfo,
-          elapsedTime: params.elapsedTimeLabel,
-        },
-        offscreenChange: `${actor.name}继续过着与当前主线无关的日常生计，未发生需要记录的剧变。`,
-        participationPolicy: "quiet_skip",
-        futurePlayerEntryHook: "无需预设重逢钩子；仅当玩家主动回到原地点闲逛时，仍可作为熟悉的市井底色自然出现。",
-        discoverableCues: [],
-        epistemicTier: "backstage_unrevealed",
-        promotedToChronicle: false,
-      });
-      continue;
-    }
-
-    const linkedClock = actor.linkedClockId ? clockById.get(actor.linkedClockId) : undefined;
-    const isDeadlineOverflow =
-      Boolean(linkedClock) &&
-      (linkedClock!.status === "ready" ||
-        linkedClock!.progress + Math.floor(params.elapsedDays / 3) >= linkedClock!.maxSteps);
-
-    let policy: ParticipationPolicy;
-    let offscreenChange: string;
-    let entryHook: string;
-    let cues: string[];
-
-    if (dec.action === "simulate" && isDeadlineOverflow && params.elapsedDays >= 6) {
-      policy = "irreversible_cost";
-      offscreenChange =
-        `${params.elapsedTimeLabel}过去，因「${linkedClock!.title}」窗口届满，${actor.name}在「${actor.blindSpots[0] || "未等到回音"}」的处境下被迫先自行止损：` +
-        `动用了手头有限资源（${actor.resources[0] || "旧日人脉"}）改走备选退路，原本最稳妥的旧渠道已关闭。`;
-      entryHook =
-        `旧窗口已不可逆地错过，但${actor.name}尚未彻底撤离——重逢时不再是“等玩家来救急”，而是面对善后残局、解释失约与决定是否改换合作方式的新局面。`;
-      cues = [
-        `${actor.lastKnownLocation}原本的联络记号已经撤下，只留下一笔匆忙结清的旧账。`,
-        `若再遇${actor.name}，其措辞会明显转向审慎防备，不再轻易交付核心筹码。`,
-      ];
-    } else if (dec.action === "simulate") {
-      policy = "preserve_entry";
-      offscreenChange =
-        `在未依赖主角的 ${params.elapsedTimeLabel} 里，${actor.name}按自身目标（${actor.ownGoals[0] || actor.currentTrajectory}）` +
-        `凭借「${actor.capabilities[0] || "固有手段"}」自行推进了外围准备，现已摸到关键门槛，但因「${actor.blindSpots[0] || "缺关键拼图"}」仍卡在最后一步之前。`;
-      entryHook =
-        `推进停在决策与交锋前夜：未来重逢时，玩家可直接补上信息缺口、提出不同条件，或与${actor.name}围绕各自目标产生真实博弈，不会出现“精彩冲突已在场外自动演完”的落空感。`;
-      cues = [
-        `旁人闲谈中偶尔提及${actor.name}近来频繁出入「${actor.lastKnownLocation}」附近打听动静。`,
-        `重逢开场时，${actor.name}手里已多出自行查到的一半筹码，言行带着赶时间前的紧绷感。`,
-      ];
-    } else {
-      policy = "discoverable_shift";
-      offscreenChange =
-        `${params.elapsedTimeLabel}间，${actor.name}沿着自己的生活节奏推进了「${actor.ownGoals[0] || actor.currentTrajectory}」，` +
-        `处境与心气都有了细微而真实的位移，但并未强行把生活重心绑在主角身上。`;
-      entryHook =
-        `下次自然碰面时，可作为“故人亦有自己的人生”的鲜活切口——无需强行派发任务，玩家顺口一问即可聊出对方这段日子的变化。`;
-      cues = [
-        `${actor.name}手边换了新物件或改了旧习惯，熟人一眼就能看出这阵子并不清闲。`,
-      ];
-    }
-
-    const evolId = mintId("EVOL", `${runId}:${actor.id}`);
-    evolutions.push({
-      id: evolId,
-      runId,
-      actorIds: [actor.id],
-      actorNames: [actor.name],
-      title: `${actor.name} · ${policy === "irreversible_cost" ? "窗口届满后的自主止损" : policy === "preserve_entry" ? "独立推进至关键前夜" : "独立生活的悄然位移"}`,
-      elapsedTimeLabel: params.elapsedTimeLabel,
-      derivedFrom: {
-        goals: actor.ownGoals,
-        resources: actor.resources,
-        information: actor.knownInfo,
-        elapsedTime: params.elapsedTimeLabel,
-      },
-      offscreenChange,
-      participationPolicy: policy,
-      futurePlayerEntryHook: entryHook,
-      discoverableCues: cues,
-      epistemicTier: "backstage_unrevealed",
-      promotedToChronicle: false,
-    });
-
-    if (dec.action === "simulate" && newCandidates.length < 2) {
-      newCandidates.push({
-        id: mintId("REU", `${evolId}:brain`),
-        evolutionId: evolId,
-        targetFocus: `${actor.name}（${actor.lastKnownLocation}）`,
-        naturalTriggerCondition: `当玩家返回「${actor.lastKnownLocation}」、打听${actor.name}消息，或故事进入可自然重逢/收信的场景窗口时。`,
-        spoilerSafeSurfaceCue: cues[0] || `${actor.name}近来行踪与神态已有明显变化。`,
-        backstageContextForBrain: `${offscreenChange}｜保留入口：${entryHook}`,
-        reviewStatus: "quarantined_draft",
-      });
-    }
-  }
-
-  // Verify mathematical zero-mutation against live production state object
-  const productionStateDigestAfter = computeProductionStateDigest(source.state);
+  const digestAfter = computeProductionStateDigest(source.state);
   const isolationReceipt: ProductionIsolationReceipt = {
-    runId,
+    runId: proposal.runId,
     checkedAt: Date.now(),
-    productionStateDigestBefore,
-    productionStateDigestAfter,
-    productionStateMutated: productionStateDigestBefore !== productionStateDigestAfter,
+    productionStateDigestBefore: digestBefore,
+    productionStateDigestAfter: digestAfter,
+    productionStateMutated: digestBefore !== digestAfter,
     writtenProductionFields: [],
   };
 
-  const latestRun: OffscreenSimulationRun = {
-    runId,
+  const run: OffscreenSimulationRun = {
+    runId: proposal.runId,
     timestamp: Date.now(),
     baseFloor: backstageInput.baseFloor,
-    elapsedDays: params.elapsedDays,
-    elapsedTimeLabel: params.elapsedTimeLabel,
-    attentionPlan,
-    evolutions,
-    reunionCandidates: newCandidates,
+    elapsedTimeLabel: proposal.elapsedTimeLabel,
+    runMode: proposal.runMode,
+    attentionPlan: proposal.attentionPlan,
+    evolutions: safeEvolutions,
+    reunionCandidates: safeCandidates,
     isolationReceipt,
     promptPreview,
   };
 
-  const nextStore = clonePlain(existingStore);
-  nextStore.actors = actors;
-  nextStore.runs = [latestRun, ...nextStore.runs].slice(0, 10);
-  nextStore.reunionCandidates = [
-    ...newCandidates,
-    ...nextStore.reunionCandidates.filter(
-      (old) => !newCandidates.some((n) => n.targetFocus === old.targetFocus)
+  const mergedCandidates = [
+    ...safeCandidates,
+    ...existingStore.reunionCandidates.filter(
+      (old) => !safeCandidates.some((n) => n.targetFocus === old.targetFocus)
     ),
-  ].slice(0, 12);
+  ].slice(0, 8);
 
-  return { store: nextStore, latestRun };
+  return {
+    store: {
+      ...existingStore,
+      derivedEvidence,
+      runs: [run, ...existingStore.runs].slice(0, 10),
+      reunionCandidates: mergedCandidates,
+    },
+    run,
+  };
+}
+
+/**
+ * Deterministic evidence-readiness check & honest abstention for real imported snapshots
+ * when no live Curator model is connected (or when snapshot evidence is insufficient).
+ * NEVER invents offscreen stories or character goals!
+ */
+export function runDeterministicOffscreenReadinessCheck(
+  source: CuratorSourceBundle,
+  existingStore: OffscreenEcologyStore,
+  elapsedTimeLabel: string
+): {
+  store: OffscreenEcologyStore;
+  run: OffscreenSimulationRun;
+} {
+  const derived = deriveOffscreenContextFromSnapshot(source);
+  const runId = slugify("OFF_CHK", `${source.chatBindingKey}_${elapsedTimeLabel}_${Date.now()}`);
+
+  const attentionPlan: OffscreenAttentionDecision[] = derived.actors.map((a) => {
+    if (a.readiness === "grounded_candidate") {
+      return {
+        actorId: a.id,
+        actorName: a.name,
+        action: "simulate",
+        rationale: `已具备 ${a.evidencedArcNotes.length} 条弧光、${a.evidencedRelationNotes.length} 条关系、${a.evidencedFactSummaries.length} 条事实与 ${a.linkedClockTitles.length + a.linkedHardLedgerTitles.length} 条时钟/底账依据；待接入真实模型后可作为主推演对象。`,
+        origin: "deterministic_readiness_check",
+      };
+    }
+    if (a.readiness === "partial_evidence") {
+      return {
+        actorId: a.id,
+        actorName: a.name,
+        action: "light_check",
+        rationale: `仅有部分状态账依据，存在信息缺口（${a.missingInformation[0] || "缺独立目标"}）；离线确定性层不编造具体去向。`,
+        origin: "deterministic_readiness_check",
+      };
+    }
+    return {
+      actorId: a.id,
+      actorName: a.name,
+      action: "cannot_simulate",
+      rationale: `依据不足（${a.missingInformation.slice(0, 2).join("；")}），按原则诚实留白，不伪造场外剧情。`,
+      origin: "deterministic_readiness_check",
+    };
+  });
+
+  const evolutions: OffscreenEvolutionItem[] = [
+    {
+      id: slugify("ABST", runId),
+      runId,
+      actorIds: derived.actors.map((a) => a.id),
+      actorNames: derived.actors.map((a) => a.name),
+      title:
+        derived.overallReadiness === "insufficient_cannot_simulate"
+          ? "依据不足 · 诚实留白（未触发场外编造）"
+          : "已完成真实快照证据提取 · 等待授权模型推演（离线层不编造剧情）",
+      elapsedTimeLabel,
+      derivedFrom: {
+        goals: derived.actors.flatMap((a) => a.evidencedArcNotes).slice(0, 4),
+        resources: derived.actors
+          .flatMap((a) => [...a.linkedClockTitles, ...a.linkedHardLedgerTitles])
+          .slice(0, 4),
+        information: derived.actors.flatMap((a) => a.evidencedRelationNotes).slice(0, 4),
+        elapsedTime: elapsedTimeLabel,
+      },
+      offscreenChange:
+        derived.overallReadiness === "insufficient_cannot_simulate"
+          ? `${derived.summaryReason} 缺失信息：${derived.globalMissingInformation.join("；") || "场外角色目标与关系依据不足"}。`
+          : `${derived.summaryReason} 确定性层仅完成证据提取与 Track B Prompt 组装，绝不用固定天数公式或模板替代未来模型推演。`,
+      participationPolicy: "insufficient_info",
+      futurePlayerEntryHook:
+        "可检视下方真实提取的场外证据与 Track B Prompt 预览；待获准执行真实模型实验后，由模型基于这些证据生成场外提案。",
+      discoverableCues: [],
+      epistemicTier: "backstage_unrevealed",
+      promotedToChronicle: false,
+      origin: "deterministic_abstention",
+    },
+  ];
+
+  return commitOffscreenSimulationProposal(source, existingStore, {
+    runId,
+    elapsedTimeLabel,
+    runMode: "insufficient_context_abstained",
+    attentionPlan,
+    evolutions,
+    reunionCandidates: [],
+  });
 }
 
 export function updateReunionCandidateStatus(
@@ -388,12 +526,10 @@ export function updateReunionCandidateStatus(
   candidateId: string,
   status: BrainReunionCandidate["reviewStatus"]
 ): OffscreenEcologyStore {
-  const next = clonePlain(store);
-  const target = next.reunionCandidates.find((c) => c.id === candidateId);
-  if (target) target.reviewStatus = status;
-  for (const run of next.runs) {
-    const rTarget = run.reunionCandidates.find((c) => c.id === candidateId);
-    if (rTarget) rTarget.reviewStatus = status;
-  }
-  return next;
+  return {
+    ...store,
+    reunionCandidates: store.reunionCandidates.map((c) =>
+      c.id === candidateId ? { ...c, reviewStatus: status } : c
+    ),
+  };
 }

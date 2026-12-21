@@ -8,13 +8,11 @@ import type { RawChatMessage } from "../nde-v5/harvester";
 
 /**
  * 5-tier epistemic separation for NDE V5.4 Curator & World Chronicle:
- * 1) reader_observed      — Content already read by the player in chat prose.
- * 2) pc_known             — Information explicitly held/known/experienced by the player character.
- * 3) npc_belief           — Subjective judgment, misreading, or rumor held by an NPC (never promoted to fact).
- * 4) backstage_unrevealed — Backstage established facts/secrets/offscreen states not yet revealed in prose
- *                           (physically excluded from player-side Chronicle inputs).
- * 5) planned_unoccurred   — Unlanded future sparks, plans, or hypothetical trajectories
- *                           (never written as occurred history).
+ * 1) reader_observed      — Content already read by the player in chat prose (including cutaway/third-person prose PC didn't witness).
+ * 2) pc_known             — Information explicitly held/known/experienced by the player character AND grounded in public history.
+ * 3) npc_belief           — Subjective judgment, misreading, or rumor publicly expressed by an NPC in prose (never promoted to objective fact).
+ * 4) backstage_unrevealed — Backstage established facts/secrets, unexpressed private NPC knowledge, or offscreen states (physically excluded from Track A).
+ * 5) planned_unoccurred   — Unlanded future sparks, plans, or hypothetical trajectories (never written as occurred history).
  */
 export type CuratorEpistemicTier =
   | "reader_observed"
@@ -39,25 +37,25 @@ export const EPISTEMIC_TIER_META: Record<
     label: "正文已读",
     shortLabel: "正文已读",
     playerAllowed: true,
-    description: "玩家已在聊天正文中亲眼读到的既成经过与公开细节。",
+    description: "玩家已在聊天正文中亲眼读到的公开经过或旁观视角内容（即便主角本人未必知情）。",
   },
   pc_known: {
     label: "角色已知",
     shortLabel: "角色已知",
     playerAllowed: true,
-    description: "主角本人亲历、确认掌握或直接立下的约定与证据。",
+    description: "主角本人亲历、确认掌握或直接参与，且有公开历史依据的既定信息。",
   },
   npc_belief: {
     label: "他人主观判断",
     shortLabel: "主观认知",
     playerAllowed: true,
-    description: "特定人物在正文流露的看法、猜疑或误读，不等同于客观真相。",
+    description: "特定人物在正文公开流露的看法、猜疑或误读，不等同于客观真相。",
   },
   backstage_unrevealed: {
     label: "幕后未揭事实",
     shortLabel: "幕后未揭",
     playerAllowed: false,
-    description: "仅存于幕后暗库、秘密裁决或场外推演的未披露事实，玩家侧输入物理隔离。",
+    description: "仅存于幕后暗库、秘密裁决、未在正文揭示的私下事实或场外推演，玩家侧输入物理隔离。",
   },
   planned_unoccurred: {
     label: "未发生计划",
@@ -67,12 +65,42 @@ export const EPISTEMIC_TIER_META: Record<
   },
 };
 
+export type PublicGroundingStatus =
+  | "prose_grounded"
+  | "historical_unverified_prose_missing";
+
+export type WithheldFactReason =
+  | "planned_unoccurred"
+  | "npc_only_no_public_prose_grounding"
+  | "npc_belief_unexpressed_in_prose"
+  | "ungrounded_against_present_floor_prose"
+  | "missing_prose_and_evidence";
+
+export interface WithheldFactAuditEntry {
+  id: string;
+  floor: number;
+  reason: WithheldFactReason;
+}
+
+/**
+ * Full-input branch fingerprint guarding async Curator jobs against:
+ * - chat/branch switching (`chatBindingKey`)
+ * - floor deletion / rollback (`anchorFloor`)
+ * - Swipe / reroll (`swipeId`, `branchSig`)
+ * - tail prose rewrites & Continue growth on anchor floor (`fullProseDigest`, `anchorFloorProseLength`)
+ * - ledger state revisions up to `anchorFloor` (`stateInputDigest`)
+ */
 export interface ChronicleBranchFingerprint {
   chatBindingKey: string;
   anchorFloor: number;
   swipeId: number;
   branchSig: string;
-  proseDigest: string;
+  /** Full dual-hash over ALL turns <= anchorFloor (entire prose + summary, never prefix-truncated). */
+  fullProseDigest: string;
+  /** Exact cleaned prose length at anchorFloor (explicitly catches Continue growth on anchorFloor). */
+  anchorFloorProseLength: number;
+  /** Digest over structured public ledger inputs <= anchorFloor (facts/milestones/relations/traces). */
+  stateInputDigest: string;
 }
 
 export type AsyncCommitOutcome =
@@ -81,7 +109,9 @@ export type AsyncCommitOutcome =
   | "rejected_binding_mismatch"
   | "rejected_floor_rollback"
   | "rejected_swipe_mismatch"
-  | "rejected_prose_diverged";
+  | "rejected_anchor_continued"
+  | "rejected_prose_diverged"
+  | "rejected_state_input_diverged";
 
 export interface AsyncCommitValidation {
   ok: boolean;
@@ -109,21 +139,26 @@ export interface CuratorSourceBundle {
   chatBindingKey: string;
   state: NdeV5State;
   chat: RawChatMessage[];
+  /** Explicit flag indicating whether this bundle is a built-in demo fixture or an imported real snapshot. */
+  sourceOrigin: "builtin_demo" | "imported_snapshot";
   /** Optional explicit secret strings used ONLY by offline safety audits to prove zero leakage. */
   auditSecretMarkers?: string[];
-  /** Optional curated offscreen actor dossiers for Track B isolated simulation draft. */
-  offscreenActors?: OffscreenActorDossier[];
+  /** Optional demo-only scripted offscreen actor dossiers (only for built-in demo fixtures, never fabricated for real snapshots). */
+  demoOffscreenActors?: OffscreenActorDossier[];
 }
 
 /**
- * Physically sanitized Track A input passed to player-side Chronicle extraction & prompt builder.
- * Contains ZERO backstageVault, secret_truth, backstageVerdict, future sparks, or next-beat plans.
+ * Physically sanitized, time-bounded (`<= asOfFloor`) Track A input passed to player-side
+ * Chronicle extraction & prompt builder.
+ * Contains ZERO backstageVault, secret_truth, backstageVerdict, future sparks, future payoffs,
+ * ungrounded NPC-only facts, or next-beat plans.
  */
 export interface PlayerSafeChronicleInput {
   channel: "player_chronicle_safe";
   chatBindingKey: string;
   userName: string;
   charName: string;
+  asOfFloor: number;
   fingerprint: ChronicleBranchFingerprint;
   volumeNumber: number;
   volumeTitle: string;
@@ -138,11 +173,13 @@ export interface PlayerSafeChronicleInput {
     epistemicTier: PlayerVisibleEpistemicTier;
     originalEpistemicType: EpistemicType;
     certainty: FactCertainty;
+    groundingStatus: PublicGroundingStatus;
     involvedEntities: string[];
     holders: string[];
     evidence: string;
     relatedIds: string[];
     supersededById?: string;
+    supersededAtFloor?: number;
   }>;
   milestones: Array<{
     id: string;
@@ -150,7 +187,13 @@ export interface PlayerSafeChronicleInput {
     floor: number;
     inscription: string;
   }>;
-  relationNotes: RelationBoundaryNote[];
+  relationNotes: Array<
+    RelationBoundaryNote & {
+      /** Floor where a newer note superseded this one (if superseded <= asOfFloor). */
+      supersededAtFloor?: number;
+    }
+  >;
+  /** Strictly time-bounded landed traces: payoffFloor & payoffNote are stripped if payoffFloor > asOfFloor. */
   landedTraces: Array<{
     id: string;
     focus: string;
@@ -162,7 +205,9 @@ export interface PlayerSafeChronicleInput {
     payoffNote?: string;
     relatedFactIds: string[];
   }>;
-  /** Counts of items physically stripped at the input firewall (for transparent audit only, never content). */
+  /** Non-sensitive audit metadata for facts conservatively withheld due to missing public evidence. */
+  withheldFactsAudit: WithheldFactAuditEntry[];
+  /** Counts of items physically stripped at the input firewall (never raw secret text). */
   strippedBackstageStats: {
     backstageVaultChars: number;
     brainNotesChars: number;
@@ -171,8 +216,15 @@ export interface PlayerSafeChronicleInput {
     hardLedgerVerdictsStripped: number;
     unlandedSparksStripped: number;
     unoccurredPlansStripped: number;
+    ungroundedFactsWithheld: number;
+    futurePayoffsWithheld: number;
   };
 }
+
+export type RecordProvenanceOrigin =
+  | "deterministic_l0"
+  | "curator_model_proposal"
+  | "offline_demo_mock";
 
 export interface ChronicleEventRecord {
   id: string;
@@ -187,11 +239,22 @@ export interface ChronicleEventRecord {
   summary: string;
   epistemicTier: PlayerVisibleEpistemicTier;
   certainty: FactCertainty;
+  groundingStatus: PublicGroundingStatus;
   involvedEntities: string[];
   holders: string[];
+  /** Strictly grounded prose excerpt; empty string if no genuine excerpt exists (never random same-floor prose). */
   evidenceQuote: string;
-  sourceKind: "fact_ledger" | "milestone" | "planted_trace" | "curated_delta" | "hot_tail_prose";
+  sourceKind:
+    | "fact_ledger"
+    | "milestone"
+    | "planted_trace"
+    | "trace_payoff"
+    | "curated_delta"
+    | "hot_tail_prose";
+  origin: RecordProvenanceOrigin;
   supersededById?: string;
+  /** Floor where supersession/clarification actually occurred (guards time-replay). */
+  supersededAtFloor?: number;
   correctionNote?: string;
 }
 
@@ -199,6 +262,7 @@ export interface ChronicleCharacterIdentity {
   label: string;
   revealedAtFloor: number;
   evidenceFloor: number;
+  origin: RecordProvenanceOrigin;
 }
 
 export interface ChronicleRelationshipShift {
@@ -208,6 +272,8 @@ export interface ChronicleRelationshipShift {
   summary: string;
   evidenceQuote?: string;
   status: "active" | "superseded";
+  supersededAtFloor?: number;
+  origin: RecordProvenanceOrigin;
 }
 
 export interface ChronicleCharacterRecord {
@@ -218,7 +284,7 @@ export interface ChronicleCharacterRecord {
   lastSeenFloor: number;
   presenceStatus: "active_onstage" | "departed_offscreen" | "referenced_only";
   publicRoles: ChronicleCharacterIdentity[];
-  notableTraits: Array<{ trait: string; revealedAtFloor: number }>;
+  notableTraits: Array<{ trait: string; revealedAtFloor: number; origin: RecordProvenanceOrigin }>;
   /** Strictly qualitative natural-language boundary & relationship shifts (zero numeric meters). */
   relationshipArc: ChronicleRelationshipShift[];
   relatedEventIds: string[];
@@ -234,9 +300,12 @@ export interface ChroniclePromiseRecord {
   revealedAtFloor: number;
   status: PromiseStatus;
   resolvedAtFloor?: number;
+  resolvedSummary?: string;
   summary: string;
   evidenceQuote: string;
   epistemicTier: PlayerVisibleEpistemicTier;
+  /** Promises are semantic judgments — must come from a Curator model proposal or clearly marked demo mock, never keyword regex. */
+  origin: "curator_model_proposal" | "offline_demo_mock";
 }
 
 export type CausalLinkKind = "confirmed_solid" | "echo_dashed";
@@ -249,20 +318,24 @@ export interface ChronicleCausalLink {
   rationale: string;
   evidenceFloor: number;
   revealedAtFloor: number;
+  origin: RecordProvenanceOrigin;
 }
 
 export interface ChronicleUserOverrides {
-  /** alias -> canonicalName overrides chosen manually by player */
+  /** alias -> { targetName, effectiveAtFloor } overrides chosen manually by player */
   mergedAliases: Record<string, string>;
   hiddenEventIds: string[];
   bookmarkedEventIds: string[];
-  factCorrections: Record<string, { correctedSummary: string; note: string; updatedAt: number }>;
+  factCorrections: Record<
+    string,
+    { correctedSummary: string; note: string; effectiveAtFloor: number; updatedAt: number }
+  >;
 }
 
 export interface ChronicleCurationAudit {
   id: string;
   timestamp: number;
-  mode: "baseline_l0" | "incremental_curate" | "stale_reject_check";
+  mode: "baseline_l0" | "incremental_curate" | "offline_demo_mock" | "stale_reject_check";
   anchorFloor: number;
   liveMaxFloor: number;
   outcome: AsyncCommitOutcome;
@@ -274,7 +347,7 @@ export interface ChronicleCurationAudit {
 }
 
 export interface WorldChronicleStore {
-  schemaVersion: "curator_chronicle_v1";
+  schemaVersion: "curator_chronicle_v2";
   chatBindingKey: string;
   storyTitle: string;
   userName: string;
@@ -289,12 +362,14 @@ export interface WorldChronicleStore {
   promises: ChroniclePromiseRecord[];
   causalLinks: ChronicleCausalLink[];
   userOverrides: ChronicleUserOverrides;
+  withheldFactsAudit: WithheldFactAuditEntry[];
   strippedBackstageStats: PlayerSafeChronicleInput["strippedBackstageStats"];
   curationLog: ChronicleCurationAudit[];
 }
 
 export interface ChronicleCurationPatch {
   patchId: string;
+  origin: "curator_model_proposal" | "offline_demo_mock";
   anchorFingerprint: ChronicleBranchFingerprint;
   coveredUpToFloor: number;
   newEvents?: ChronicleEventRecord[];
@@ -302,7 +377,7 @@ export interface ChronicleCurationPatch {
     canonicalName: string;
     aliases?: ChronicleCharacterIdentity[];
     publicRoles?: ChronicleCharacterIdentity[];
-    notableTraits?: Array<{ trait: string; revealedAtFloor: number }>;
+    notableTraits?: Array<{ trait: string; revealedAtFloor: number; origin: RecordProvenanceOrigin }>;
     presenceStatus?: ChronicleCharacterRecord["presenceStatus"];
     relationshipShifts?: ChronicleRelationshipShift[];
   }>;
@@ -311,6 +386,7 @@ export interface ChronicleCurationPatch {
   factSupersessions?: Array<{
     targetEventId: string;
     supersededById: string;
+    supersededAtFloor: number;
     correctionNote: string;
   }>;
 }
@@ -330,49 +406,65 @@ export interface OffscreenActorDossier {
   name: string;
   departedAtFloor: number;
   lastKnownLocation: string;
-  /** Actor's own goals independent of the player. */
   ownGoals: string[];
   capabilities: string[];
   knownInfo: string[];
   blindSpots: string[];
   resources: string[];
   relationships: string[];
-  /** Concrete unfinished stakes/promises/tensions involving the player (empty for unrelated passerby). */
   unresolvedStakesWithPc: string[];
   playerRelevance: OffscreenRelevanceBand;
   currentTrajectory: string;
-  /** Optional linked world clock ID in backstage state (read-only). */
   linkedClockId?: string;
 }
 
-export type OffscreenAttentionAction = "simulate" | "light_check" | "quiet_skip";
+/**
+ * Evidence-grounded offscreen actor summary derived strictly from real production state & chat.
+ * Explicitly lists what IS evidenced vs. what is MISSING (never invents goals/resources).
+ */
+export interface DerivedOffscreenActorEvidence {
+  id: string;
+  name: string;
+  firstSeenFloor: number;
+  lastSeenFloor: number;
+  floorsSinceLastSeen: number;
+  likelyOffscreen: boolean;
+  evidencedArcNotes: string[];
+  evidencedRelationNotes: string[];
+  evidencedFactSummaries: string[];
+  linkedClockTitles: string[];
+  linkedHardLedgerTitles: string[];
+  missingInformation: string[];
+  readiness: "grounded_candidate" | "partial_evidence" | "insufficient_context";
+}
+
+export interface DerivedOffscreenContextReport {
+  baseFloor: number;
+  inWorldTimeAnchor: string;
+  overallReadiness: "grounded_ready" | "partial_gaps" | "insufficient_cannot_simulate";
+  summaryReason: string;
+  actors: DerivedOffscreenActorEvidence[];
+  activeClocksCount: number;
+  activeHardLedgersCount: number;
+  globalMissingInformation: string[];
+}
+
+export type OffscreenAttentionAction = "simulate" | "light_check" | "quiet_skip" | "cannot_simulate";
 
 export interface OffscreenAttentionDecision {
   actorId: string;
   actorName: string;
   action: OffscreenAttentionAction;
-  priorityScore: number;
   rationale: string;
-  signals: {
-    hasUnresolvedStake: boolean;
-    hasActiveClock: boolean;
-    elapsedDaysFactor: number;
-    autonomyAgencyFactor: number;
-  };
+  origin: "deterministic_readiness_check" | "offline_demo_mock";
 }
 
-/**
- * Policy governing how an offscreen development balances NPC autonomy with player agency:
- * - preserve_entry     : Advances the NPC's own effort up to a hinge point so the player can still participate on reunion.
- * - discoverable_shift : Genuine offscreen life change that the player discovers naturally via signs/rumors/reunion.
- * - irreversible_cost  : Genuine missed-window cost (world does not freeze), leaving aftermath & new ground instead of stealing climax.
- * - quiet_skip         : Deliberately skipped — avoids fabricating mundane filler history.
- */
 export type ParticipationPolicy =
   | "preserve_entry"
   | "discoverable_shift"
   | "irreversible_cost"
-  | "quiet_skip";
+  | "quiet_skip"
+  | "insufficient_info";
 
 export const PARTICIPATION_POLICY_META: Record<
   ParticipationPolicy,
@@ -394,6 +486,10 @@ export const PARTICIPATION_POLICY_META: Record<
     label: "安静略过（不造流水账）",
     summary: "与当前故事无实质未竟纠葛，无需消耗推演注意力，也不编造无意义日常。",
   },
+  insufficient_info: {
+    label: "依据不足（暂不推演）",
+    summary: "现有存档缺少该人物的独立动机、去向或时间流逝依据，诚实留白而非凭空编造。",
+  },
 };
 
 export interface OffscreenEvolutionItem {
@@ -414,8 +510,8 @@ export interface OffscreenEvolutionItem {
   futurePlayerEntryHook: string;
   discoverableCues: string[];
   epistemicTier: "backstage_unrevealed";
-  /** Strictly false in v1 isolated draft — never auto-promoted into player Chronicle. */
   promotedToChronicle: false;
+  origin: "curator_model_proposal" | "offline_demo_mock" | "deterministic_abstention";
 }
 
 export interface BrainReunionCandidate {
@@ -426,6 +522,7 @@ export interface BrainReunionCandidate {
   spoilerSafeSurfaceCue: string;
   backstageContextForBrain: string;
   reviewStatus: "quarantined_draft" | "approved_for_future_brain" | "dismissed";
+  origin: "curator_model_proposal" | "offline_demo_mock";
 }
 
 export interface ProductionIsolationReceipt {
@@ -442,7 +539,6 @@ export interface BackstageOffscreenInput {
   chatBindingKey: string;
   baseFloor: number;
   inWorldTimeAnchor: string;
-  elapsedDays: number;
   elapsedTimeLabel: string;
   backstageVaultSummary: string;
   activeClocks: Array<{
@@ -461,15 +557,18 @@ export interface BackstageOffscreenInput {
     status: string;
     backstageVerdict: string;
   }>;
-  actors: OffscreenActorDossier[];
+  /** Evidence-grounded actor summaries extracted directly from production state & chat. */
+  derivedEvidence: DerivedOffscreenContextReport;
+  /** Optional demo-only supplementary actor dossiers (empty for real imported snapshots). */
+  demoActorDossiers: OffscreenActorDossier[];
 }
 
 export interface OffscreenSimulationRun {
   runId: string;
   timestamp: number;
   baseFloor: number;
-  elapsedDays: number;
   elapsedTimeLabel: string;
+  runMode: "offline_demo_mock" | "model_proposal_validated" | "insufficient_context_abstained";
   attentionPlan: OffscreenAttentionDecision[];
   evolutions: OffscreenEvolutionItem[];
   reunionCandidates: BrainReunionCandidate[];
@@ -481,9 +580,10 @@ export interface OffscreenSimulationRun {
 }
 
 export interface OffscreenEcologyStore {
-  schemaVersion: "curator_offscreen_v1";
+  schemaVersion: "curator_offscreen_v2";
   chatBindingKey: string;
-  actors: OffscreenActorDossier[];
+  derivedEvidence: DerivedOffscreenContextReport;
+  demoActors: OffscreenActorDossier[];
   runs: OffscreenSimulationRun[];
   reunionCandidates: BrainReunionCandidate[];
 }
