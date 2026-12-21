@@ -1,0 +1,147 @@
+# NDE V5.4 Curator 史官与世界绘卷专项架构与第一版草稿报告
+
+> 专项工作线：Curator 史官 & 世界绘卷（并行隔离实验轨道）
+> 状态：第一版可运行离线草稿与安全/隔离验证完成（0 真实模型调用，0 生产引擎修改）
+> 冻结基线核验：`NDE-V5.3.3.json` 未改动（SHA-256 维持 `2391732b39b4f795f5ea9fdc3c4be11f7441f8d1cdd1d26d6cbb3463d06ff0c2`）
+
+---
+
+## 一、基于源码核验的独立职责与架构审视
+
+在阅读五份参考设计文档并逐项核查 `nde-v5/types.ts`、`nde-v5/ledger.ts`、`nde-v5/harvester.ts`、`nde-v5/state.ts`、`nde-v5/firewall.ts`、`nde-v5/orchestrator.ts` 与 `nde-v5/snapshot-export.ts` 后，本专项对旧提案（`DOC/NDE_V5.3+_扩展提案_世界绘卷与史官Curator设计.md`）提出以下关键架构修正：
+
+### 1. 核心修正：禁止将「玩家侧绘卷整理」与「幕后场外生态推演」混在同一次模型调用或同一模块中
+
+旧提案虽已提出“玩家侧无剧透”与“幕后侧推演”双模式概念，但仍将其合称为单一的 Curator 角色。基于信息安全与认知隔离原则，第一版草稿将其**物理拆分为两条互不交叉的轨道**：
+
+- **Track A（玩家侧史官 · 世界绘卷 / `curator/chronicle.ts` + `curator/isolation.ts`）**：
+  - **输入侧物理防火墙**先于任何整理逻辑与 Prompt 组装，彻底剥离 `backstageVault`、`latestBrainNotes`、`seeds[].secret_truth`、`clocks[].secret_consequence`、`hardLedgers[].backstageVerdict`、未落地的 `sparks` 以及 `epistemicType === "plan"` 的未发生计划。
+  - 绝不采用“把幕后发给模型再靠提示词/正则过滤输出”的脆弱方案。
+- **Track B（幕后侧场外生态推演器 · 隔离草稿 / `curator/offscreen.ts`）**：
+  - 拥有独立的授权幕后输入通道（`channel: "backstage_isolated_only"`），读取离场人物自身目标、能力、资源、盲区、关联态势时钟与故事内流逝时间。
+  - 结果仅写入隔离的 `OffscreenEcologyStore`，带有运行前/后生产状态摘要校验（`ProductionIsolationReceipt`），**严禁写回生产 `recentFacts`、`MacroBoard`、Brain、Sync、`@D0` 或玩家侧世界绘卷**。
+
+### 2. 并非所有能力都需要 LLM：先立 L0 确定性基线，再做低频手动增量梳理
+
+源码核验表明，V5.3.1–V5.4 生产数据结构已经具备大量高信噪比结构化锚点：
+- `LedgerFactRecord`（含 `id`、`floor`、`swipeId`、`branchSig`、`epistemicType`、`certainty`、`involvedEntities`、`holders`、`evidence`、`relatedIds`、`supersededById`）
+- `RelationBoundaryNote`（A04 非数值可观察行为边界注记）
+- `PlantedTraceRecord`（含 `echo`、`payoffFloor`、`payoffNote`、`relatedFactIds`）
+- `ColdMilestone` 与 `computeBranchSig`
+
+因此，**世界绘卷第一层（L0）应当是 0 Token、0 幻觉的确定性投影**：直接消费现有正文与公开事实账即可呈现可浏览、可溯源、防剧透的绘卷基线；仅在玩家手动触发或长篇积累达到增量窗口时，才对 `lastCuratedFloor` 之后的增量区间发起低频异步语义整理（实体别名合并、关系阶段归纳、约定履约核销、因果边补全）。
+
+### 3. 七大核心职责与各模块边界矩阵
+
+| 职责域 | L0 确定性引擎 (`nde-v5/*`) | Sync 场记 | Brain 总编剧 | Track A 玩家侧绘卷 | Track B 幕后场外生态 |
+|---|---|---|---|---|---|
+| 1. 长期历史治理与防膨胀 | 维护 `recentFacts` + `dormantFacts` 与 `branchSig` 单一事实源 | 逐轮记录公开事实、主观认知与证据锚点 | 归档重要旧事实、做单点纠偏 | **独立事件流存储（不进 Checkpoint）**，按水位线增量索引与去重压缩 | 只读消费，不写回生产事实账 |
+| 2. 人物连续性与成长 | 保存 `relationNotes`（A04）与实体出现楼层 | 捕捉当下在场言行变化 | 规划当前弧线张力与暗面 | 汇总**非数值自然语言关系演变**，按 `revealedAtFloor` 门控别名/真名揭示 | 追踪离场人物的独立处境变化 |
+| 3. 跨阶段因果、承诺与伏笔 | 维护 `relatedIds` 与 `plantedTraces` | 确认正文落地回响 | 调度可自然呼应的旧债与伏笔 | 显式呈现未竟约定状态与**实线因果 / 虚线呼应**溯源 | 结合未竟约定与客观期限推导场外后果 |
+| 4. NPC 场外人生 | 仅维护客观时钟进度（A03） | 仅记录台面已显露征兆 | 聚焦当前舞台与近景规划 | 仅标注人物暂离镜头，**绝不剧透场外未揭动态** | **主责**：基于人物自身目标/能力/资源/信息盲区/时间流逝推导自主变化 |
+| 5. 未参与世界演变 | 维护全局态势时钟 | 记录时间与地点跳转 | 在需要时将外部变故带入台面 | 仅在变化通过正文流露后补录为历史 | **主责**：高相关推进 + 无关路人 `quiet_skip`，拒绝流水账 |
+| 6. 为未来 Brain 提炼重逢机会 | 无 | 递交近景现场简报 | 消费精简后的重逢候选（未来阶段） | 不向 Brain 注入幕后内容 | 输出**隔离待审的 `BrainReunionCandidate`**（v1 仅人工审阅，不自动注入） |
+| 7. 面向玩家的世界绘卷 | 提供只读数据源与 `NdeEvalSnapshotV1` | 无 | 无（Brain 的 `backstageVault` 物理禁入绘卷） | **主责**：时间线、人物档案、约定与因果、防倒灌回放、非破坏性勘误 | 物理隔离，严禁直接呈现给玩家 |
+
+---
+
+## 二、世界绘卷 v1 可操作草稿设计（Track A）
+
+### 1. 五层认知权限模型（`CuratorEpistemicTier`）
+
+| 认知层级 | 标识 | 玩家绘卷可见性 | 工程处理规则 |
+|---|---|---|---|
+| 1. 正文已读 | `reader_observed` | 允许 | 玩家在正文亲眼读到的公开经过、里程碑与已落细痕 |
+| 2. 角色已知 | `pc_known` | 允许 | 主角亲历、直接持有或立约的事实与物件 |
+| 3. 他人主观判断 | `npc_belief` | 允许（强区分） | 来自 `belief`/`hypothesis`，必须附带 `holders`（观点持有者），严禁升格为既定事实；后续澄清以 `supersededById` 保留追溯链 |
+| 4. 幕后已立未揭事实 | `backstage_unrevealed` | **物理禁止进入 Track A** | 存于 `backstageVault`、`secret_truth`、`backstageVerdict` 与 Track B 场外演化中 |
+| 5. 未发生计划与可能 | `planned_unoccurred` | **物理禁止写入历史** | 未落地 `sparks`、`nextCatalyst`、`nextShift` 以及 `epistemicType === "plan"` 记录均在输入防火墙剔除 |
+
+### 2. 防倒灌、并发分支保护与非破坏性编辑
+
+- **时间回放防倒灌（`projectChronicleAtFloor`）**：所有事件、角色别名/身份揭示、关系演变节点、约定结算状态与因果连线均携带 `revealedAtFloor`。玩家拖动回放滑块至早期楼层（如 `F12`）时，晚于 `F12` 才在正文揭示的真名（如 `F24` 的「沈砚」）或后续澄清不会倒灌到早期视图。
+- **分支指纹与冷热分区合入（`validateAsyncCommitAgainstLiveTimeline`）**：
+  - 每次异步整理均锚定五元组指纹：`chatBindingKey + anchorFloor + swipeId + branchSig + proseDigest`。
+  - 若整理期间玩家继续推进新楼层（`liveMaxFloor > anchorFloor` 且 `F0..anchorFloor` 指纹一致）：触发**冷热合入**（`accepted_cold_hot_merge`），安全写入冷段并保留全部热尾楼层；
+  - 若期间发生 **Swipe 重抽**（`swipeId` 变化）、**删楼/回滚**（`liveMaxFloor < anchorFloor`）、**切换聊天/分叉**（`chatBindingKey` 变化）或**手改旧楼层正文**（`proseDigest` 变化）：直接拦截过期提交并写入审计记录，绝不污染当前分支。
+- **非破坏性玩家修正**：支持手动合并重复人物别名、勘误条目摘要、收藏高光时刻与折叠隐藏无关枝节，全部记录在 `WorldChronicleStore.userOverrides` 视图层，**0 写入生产 `NdeV5State`**。
+- **独立存储与压缩治理**：采用独立结构 `curator_chronicle_v1`，绝不塞入 `FloorCheckpoint`；提供 `compactChronicleStore` 去重与审计日志上限控制。
+
+---
+
+## 三、场外生态与世界推演隔离草稿设计（Track B）
+
+为避免“打开绘卷发现错过一堆精彩剧情”“NPC 在场外把本该玩家参与的对手戏演完”以及“生成成吨无关流水账”三类典型失真，Track B 确立以下四项机制：
+
+1. **注意力分配与预算约束（`evaluateOffscreenAttention`）**：
+   - 不采用“全部场外人物同步推演”，也不采用“一刀切机械冻结”。
+   - 依据「未竟牵连」「关联活跃态势时钟」「自身目标与资源能动性」「流逝故事时间」动态分配有限的主推演配额（默认单次至多 2 条主推演），其余低紧迫熟人仅做轻量生活位移（`light_check`），无未竟牵连的市井过客（如《雾港旧约》中的茶摊阿婆、《雨夜书店》中的邮差）直接标记 `quiet_skip`，**主动留白，拒绝造流水账**。
+2. **基于自身处境而非“围绕玩家旋转”的推演推导**：
+   - 每个离场人物以独立档案建模：`ownGoals`（自身目标）、`capabilities`（能力）、`knownInfo`（已知信息）、`blindSpots`（信息盲区）、`resources`（资源）、`relationships`（关系网）与 `elapsedTime`（故事内流逝时间）。
+3. **四类参与策略显式分层（`ParticipationPolicy`）**：
+   - `preserve_entry`（保留参与入口）：让人物沿自身目标把外围筹备推进至关键门槛前夜，重逢时玩家仍有实质介入、协作、博弈或误解澄清空间，绝不替玩家在场外把高光冲突演完；
+   - `discoverable_shift`（可自然发现的变化）：体现“故人亦有自己的人生”，重逢时可通过言行细节、旧物或口碑自然察觉；
+   - `irreversible_cost`（错过窗口的真实代价）：当明确的客观期限（如 `CLK_SALT_AUDIT`）在长时间离别中溢出时，如实结算人物的自主止损与旧通道关闭——世界不因玩家离开而静止，但仍为重逢留出善后残局与新选择；
+   - `quiet_skip`（安静略过）：防止无意义背景噪音膨胀。
+4. **隔离待审队列与零写回核验**：
+   - 推演完成后至多提炼 2 条 `BrainReunionCandidate`（含自然触发条件、无剧透台面征兆与幕后上下文），默认状态 `quarantined_draft`，仅供人工审阅；
+   - 每次推演自动生成 `ProductionIsolationReceipt`，比对运行前后的生产 `NdeV5State` 完整摘要，证明 `productionStateMutated === false` 与 `writtenProductionFields === []`。
+
+---
+
+## 四、离线验证证据与能力边界
+
+### 1. 已通过的离线自动化验证（`curator/curator.test.ts`，0 真实模型调用）
+
+通过 `npx --yes tsx --test curator/curator.test.ts` 验证全部 7 组核心测试：
+1. **输入侧物理零剧透隔离**：在《雾港旧约》与《雨夜书店》双场景下，`PlayerSafeChronicleInput`、Track A Prompt、`WorldChronicleStore` 与渲染投影视图对全部敏感幕后标记（暗库密道、幕后主使、接头暗号、硬底账幕后裁决、未落地切口）泄漏数为 `0`。
+2. **五层认知严格区分**：`EV_F14_1`（顾明微主观误判）保持 `npc_belief` 且锁定持有者，不被升格为客观事实；`EV_F26_PLAN`（未发生计划）在防火墙被剥离为第 5 层，不进入绘卷历史。
+3. **时间回放 `revealedAtFloor` 防倒灌**：增量梳理提取 `F24` 真名揭示「沈砚」后，滑块回退至 `F12` 视图时「沈砚」别名与后期事件完全不可见（整包检索 0 命中）。
+4. **并发与分支指纹保护**：验证 `F24 -> F28` 续玩冷热安全合入（保留热尾 `F25–F28`），以及 Swipe 切换、删楼回滚、分支切换、早楼层正文手改四类场景的精准拦截与 0 污染。
+5. **非破坏性修正与存储治理**：验证旧误读 `supersededById` 澄清链路、手动别名合并/勘误/收藏/隐藏与去重压缩，生产 `NdeV5State` 摘要与 `checkpoints` 长度 0 变更。
+6. **场外生态隔离与策略平衡**：验证 3 日离别保留 `preserve_entry`、8 日期限溢出转入 `irreversible_cost`、路人茶摊阿婆自动 `quiet_skip`、`promotedToChronicle === false` 与 `productionStateMutated === false`。
+7. **真实 `NdeEvalSnapshotV1` 导出/导入闭环**：调用生产 `harvestContext` + `buildEvalSnapshotV1` 生成真实快照并由 `importEvalSnapshotForCurator` 解析入卷，验证 0 剧透与错误 JSON 拦截。
+
+### 2. 诚实的能力边界（待下一阶段授权真模型验证）
+
+本轮严格遵守“0 真实模型调用”约束，因此以下能力属于**离线架构与确定性模拟器验证**，尚未经过真实 LLM 长文本压测：
+- 真实长篇 RP（50–200 楼）中隐晦代称、外号与跨卷指代在真实模型下的实体消歧准确率；
+- Track A 增量 Prompt 在不同档位小模型上的严格 JSON 遵循率与防脑补稳定性；
+- Track B 场外推演 Prompt 在真实模型下对“留出参与入口但不显刻意等玩家”的文风与分寸把控；
+- 真实 SillyTavern 宿主环境中的存储配额表现与超长聊天初次导入耗时。
+
+---
+
+## 五、本专项文件清单（并行隔离边界）
+
+- **纯逻辑核心（新增，0 修改 `nde-v5/*`）**：
+  - `curator/types.ts`（双轨数据结构、五层认知类型、分支指纹与隔离回执）
+  - `curator/isolation.ts`（输入侧物理防火墙、分支指纹校验、冷热合入判定、密文泄漏审计）
+  - `curator/chronicle.ts`（L0 确定性投影、Track A Prompt 构建、增量 Patch 合入、防倒灌回放、用户修正与 `NdeEvalSnapshotV1` 导入）
+  - `curator/offscreen.ts`（Track B 注意力分配、独立幕后 Prompt、离线隔离推演器、重逢提案审阅队列）
+  - `curator/demo-fixtures.ts`（《雾港旧约》与《雨夜书店》双对照离线场景）
+  - `curator/curator.test.ts`（7 组离线自动化验证测试）
+- **交互式界面草稿（新增独立目录）**：
+  - `src/components/curator/types.ts`
+  - `src/components/curator/CuratorStudio.tsx`
+  - `src/components/curator/WorldChroniclePane.tsx`
+  - `src/components/curator/OffscreenEcologyPane.tsx`
+- **主界面唯一最小入口接入**：
+  - `src/App.tsx`：仅在顶栏 `WorkspaceMode` 新增 1 个 `"世界绘卷"`（`curator`）切换项及 `?mode=curator` 查询参数支持；默认首页仍保持 `"评测台"`，未改动评测台、Prompt 预览、UI 草案或任何生产引擎代码。
+
+---
+
+## 六、面向主开发者的下一阶段接口与协商清单
+
+若本轮草稿审阅通过、准备推进至 V5.4 后续联调与真模型离线评测，建议与主开发者对齐以下最小接口与边界问题：
+
+### 1. 建议的最小只读接入接口（无需大改现有 `nde-v5/*`）
+1. **只读数据读取桥**：直接复用现有 `NdeEvalSnapshotV1` 或 `orchestrator` 暴露只读方法 `getReadonlyCuratorSource(): { state, chat, chatBindingKey, userName, charName }`，严禁 Curator 持有可写 `this.state` 引用。
+2. **独立存储命名空间**：建议在 SillyTavern `chatMetadata` 之外采用按 `chatBindingKey` 分片的独立存储键（例如 `localStorage` / IndexedDB 键 `nde_v5_chronicle::${bindingHash}` 与 `nde_v5_offscreen::${bindingHash}`），**绝不并入 `NdeV5State.checkpoints`**，避免存档体积与序列化延迟膨胀。
+3. **可选的 Brain 重逢输入口（需二期批准后再接）**：若未来允许 Track B 经审阅的重逢提案供给 Brain，建议仅在 `buildBrainTickPrompt` 新增一个可开关的只读可选段 `approvedReunionDigests?: BrainReunionCandidate[]`（每次最多 1–2 条、带自然触发条件），由 Brain 自主决定是否采纳，**严禁绕过 Brain 直插 `@D0`**。
+
+### 2. 待主开发者共同拍板的 4 个开放问题
+1. **模型配置归属**：Track A（绘卷整理）与 Track B（场外推演）未来是复用现有 Brain/Sync 配置中的某一路，还是提供可选的第三路独立便宜长上下文模型配置？
+2. **触发节奏默认策略**：Track A 默认“玩家打开绘卷手动增量更新”已基本确定；Track B 场外推演是否绑定在“明确场景切换/时间大幅流逝（如离别数日）后由 Brain 或玩家显式触发”，而非按固定楼层数机械触发？
+3. **SillyTavern 宿主机位**：世界绘卷在酒馆内更适合作为现有 NDE 浮窗的新增顶级入口，还是独立全屏抽屉（移动端优先阅读体验）？
+4. **真模型离线评测样本**：下一阶段启动真模型小规模验证时，建议从主开发者现有 `REF/` 或新导出快照中挑选 2–3 份覆盖“长篇多人物悬疑 + 慢热日常 + 中途离别重逢”的真实聊天快照作为共享评测基准。

@@ -26,8 +26,9 @@ import {
 import { TokenBudgetMeter } from "./components/TokenBudgetMeter";
 import { PromptPreviewStudio } from "./components/PromptPreviewStudio";
 import { EvalWorkbenchStudio } from "./components/EvalWorkbenchStudio";
+import { CuratorStudio } from "./components/curator/CuratorStudio";
 
-type WorkspaceMode = "eval" | "prompts" | "ui_draft";
+type WorkspaceMode = "eval" | "prompts" | "curator" | "ui_draft";
 type ThemeId = "obsidian" | "velvet" | "slate" | "parchment";
 type TabId = "stage" | "board" | "room" | "settings";
 type SettingsSectionId = "appearance" | "models" | "cadence" | "telemetry";
@@ -270,7 +271,15 @@ const RAW_D0_SAMPLE = `<director_guidance version="5.0" mode="advisory_compass">
 </director_guidance>`;
 
 export default function App() {
-  const [workspaceMode, setWorkspaceMode] = useState<WorkspaceMode>("eval");
+  const [workspaceMode, setWorkspaceMode] = useState<WorkspaceMode>(() => {
+    if (typeof window !== "undefined") {
+      const m = new URLSearchParams(window.location.search).get("mode");
+      if (m === "curator" || m === "prompts" || m === "ui_draft" || m === "eval") {
+        return m;
+      }
+    }
+    return "eval";
+  });
   const [themeId, setThemeId] = useState<ThemeId>("obsidian");
   const [viewport, setViewport] = useState<"desktop" | "mobile">("desktop");
   const [activeTab, setActiveTab] = useState<TabId>("stage");
@@ -442,8 +451,8 @@ export default function App() {
         className="w-full px-6 py-3 flex flex-wrap items-center justify-between gap-4 border-b transition-colors duration-300"
         style={{ backgroundColor: t.topBarBg, borderColor: t.topBarBorder }}
       >
-        <div className="flex items-center gap-6 shrink-0">
-          <div className="flex items-center gap-2.5 shrink-0">
+        <div className="flex flex-wrap items-center gap-x-4 sm:gap-x-6 gap-y-2 min-w-0">
+          <div className="flex items-center gap-2 shrink-0">
             <FolioEmblem className="w-[18px] h-[18px]" color={t.accent} />
             <span
               className="text-[13px] font-medium tracking-[0.02em] whitespace-nowrap"
@@ -453,11 +462,12 @@ export default function App() {
             </span>
           </div>
 
-          <nav aria-label="工坊模式" className="flex items-center gap-5 text-[13px] font-medium">
+          <nav aria-label="工坊模式" className="flex flex-wrap items-center gap-x-4 sm:gap-x-5 gap-y-1.5 text-[13px] font-medium">
             {(
               [
                 ["eval", "评测台"],
                 ["prompts", "Prompt 预览"],
+                ["curator", "世界绘卷"],
                 ["ui_draft", "UI 草案"],
               ] as [WorkspaceMode, string][]
             ).map(([mode, label]) => {
@@ -556,6 +566,10 @@ export default function App() {
       ) : workspaceMode === "prompts" ? (
         <main className="flex-1 flex flex-col min-h-0">
           <PromptPreviewStudio theme={t} />
+        </main>
+      ) : workspaceMode === "curator" ? (
+        <main className="flex-1 flex flex-col min-h-0">
+          <CuratorStudio theme={t} />
         </main>
       ) : (
         <main className="flex-1 w-full max-w-[1140px] mx-auto px-4 sm:px-8 py-6 sm:py-9 flex flex-col items-center gap-5">
