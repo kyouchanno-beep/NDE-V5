@@ -1,6 +1,6 @@
 # NDE Prompt 工程契约与维护手册
 
-> **适配引擎版本**：`NDE V5.4.0-phase2`  
+> **适配引擎版本**：`NDE V5.4.0-phase3`  
 > **定位**：与《[NDE_Prompt设计宪法.md](./NDE_Prompt设计宪法.md)》配套的**代码基座硬契约文档**。凡修改 Prompt 结构、段标题、字段名、枚举值、上下文拼接顺序或状态机耦合逻辑前，必须核对本手册；**代码迭代若变更了下列任意契约，须在同一变更中同步更新本手册与版本号**。  
 > **红线提醒**：本手册记录的是**维护者必须暗中对齐的代码契约**，绝不要把正则、扫描器或阈值实现细节写成注释塞进给模型看的 Prompt 正文里。
 
@@ -42,8 +42,8 @@
    - **绿灯动态触发世界书与动态控制器 `dynamicWorldbookLore`**（动态生效标题 `controllerActiveTitles` 拼在此处）
    - **世界书其余未展开词条目录 `worldbookCatalogText`**（激活词条的补集，绿灯一变目录必变，必须放动态区）
    - MVU 硬状态变量 `formatMvuPromptSection` / 外部实时事实台账 `formatExternalMemoryLedgerSection`
-   - 搭档场记交接包 `handoffBundle`（**触发说明 `① 本次唤醒原因` 位于此处**，以及近期事实、即兴苗头、未落切口与微痕回执）
-   - 近轮真实正文 `recentText` + 可选 `<conditional_director_lenses>`（V5.4 起由 `formatTailConditionalOperatorsSection` 按盘面自动挂载 1~2 枚情境化提问透镜，涵盖开局点火/打回破案/无外冲突日常/多方博弈/转向重估/纵深防倒带/余波回收/行为旧痕/群像回响；严格避免仅凭“有世界书”在开局误挂多方博弈、或仅凭平静日常的普通到期时钟误挂多方博弈/余波而挤掉日常质地，各条件追问均显式允许否定前提并区分“已实质兑现→写 `[伏笔回收]`”与“准备后续呼应”，严禁移至顶部静态前缀）+ 可选三维度节奏偏好行 `formatRhythmPromptLine`（仅自定义非默认时挂载，静态前缀下方零缓存击穿）+ 可选 `<active_narrative_modules>` + 结尾落盘引导句
+   - 搭档场记交接包 `handoffBundle`（**触发说明 `① 本次唤醒原因` 位于此处**，以及近期事实、即兴苗头、未落切口、微痕回执，以及活跃/休眠/本阶段刚结案或失效的硬底账与时钟台账；本阶段 `resolved`/`invalidated` 且 `lastUpdatedFloor > lastBrainFloor` 的硬底账会以 `【✅ 本阶段已结案/失效硬底账】` 显式透传，防止换盒后复活旧限制）
+   - 近轮真实正文 `recentText` + 可选 `<conditional_director_lenses>`（V5.4 起由 `formatTailConditionalOperatorsSection` 按盘面自动挂载 1~2 枚情境化提问透镜，涵盖开局点火/打回破案/无外冲突日常/多方因果与博弈/转向重估/纵深防倒带/余波回收/行为旧痕/群像回响；严格区分冲突张力与高强度亲密/余波情绪、区分普通 `objective_deadline` 时钟与 `event_pressure` 时钟、区分普通人情 `social_depth` 与对抗向 `scheme_tactics`/`dark_pressure`，避免仅凭“有世界书”“平静日常+普通到期时钟”“高强亲密+普通到期时钟”或“平静日常+`social_depth`”误挂 `C04`/`A03` 或错误挤掉 `C03`；各条件追问均显式允许否定前提并区分“已实质兑现→写 `[伏笔回收]`”与“准备后续呼应”，严禁移至顶部静态前缀）+ 可选三维度节奏偏好行 `formatRhythmPromptLine`（仅自定义非默认时挂载，静态前缀下方零缓存击穿）+ 可选 `<active_narrative_modules>` + 结尾落盘引导句
 
 > 注：`buildBrainInitPrompt` 为单次冷启动路径（顶部依次为主角/玩家名与角色卡 → 蓝灯静态世界书 → 外部编年史 → 早年摘要 → 触发说明/钉板/废案 → 动态世界书与目录 → MVU/外部台账 → 近轮正文 → 可选 `<conditional_director_lenses>` / 节奏偏好 / L3 模块 + 结尾引导句），与 Tick 同源保持静上动下分层。
 
@@ -128,7 +128,7 @@
   - 轨 3 静默让戏（`getKeepBlankState` 统一驱动）：严格区分 `manual_keep_blank`（玩家手动清空）、`directive_freeze_blank`（新增/启用/编辑钉板自动暂缓旧切口，无视 `d0RespectClimaxBlank` 始终暂缓）、`replan_keep_blank`（换盒窗口）与 `climax_blank`（高潮/温存让戏，受 `d0RespectClimaxBlank` 开关控制）。
 - **100% 轮次输出头段**：`🧭【使用原则】`（降速轨则输出条件化的对应镜原则）；自定义非自适应 `rhythmProfile` 时在头段追加单行 `⏱️【节奏偏好】`。
 - **条件最高优先段**：`【⚡ 玩家本轮显式指令最高优先】`（仅 `hasExplicitDirectorNote === true` 时输出，并同步压制本轮 `trace` 微痕投放与 `decelerate`）。
-- **常驻关系段**：`⚖️【关系与分寸】`（只要 `stripNegativeSpoilerBans(arcWave.nonSpoilerGuard)` 非空即输出，包括 `keep_blank` 与 `decelerate` 轨）。
+- **常驻关系段与多轮延迟最新事实优先协议**：`⚖️【关系与分寸】`（只要 `stripNegativeSpoilerBans(arcWave.nonSpoilerGuard)` 非空即输出，包括 `keep_blank` 与 `decelerate` 轨）。当 Brain 尚未重编、但自 `lastBrainFloor` 后已沉淀 `>=2` 条已确认事实（或在 `climax_blank` 下连续 `turnsSinceBrain >= 2` 且已沉淀 `>=1` 条已确认事实）时，确定性防火墙**严禁做自然语言关键词裁剪或直接清空长期底线**，而是完整保留 `safeGuard` 原文并附加前序参考基线与最新已确认正文优先声明（记入 `suppressionReasons: "relation_guard_aged_precedence"`）：双向覆盖称谓/态度变更、权限放宽与边界收紧，同时明示“单次亲近或松口不自动视为永久授权，仍在生效的长期底线照常保留”；待 Brain 下次重编推进 `lastBrainFloor` 后自动恢复常规形态。
 - **可选规则重力段**：`⛰️【规则与成长重力】`（来自 Brain 台前可选字段 `世界重力：` → `arcWave.worldGravity`；`keep_blank` 与 `decelerate` 自动静音，非静默期仅当非空且经 `stripNegativeSpoilerBans` 过滤后仍有内容时输出；纯日常/纯情感本留空 0 字输出）。
 - **非常驻段与情感/冲突解耦**：
   - `🌊【宏观气压】`：`keep_blank` / `decelerate` 自动静音；正常期按 `onstageDirection → pacingNote → TIDAL_LABELS` 回退；`staleOnstageDirection === true` 时屏蔽旧风向回退至 `TIDAL_LABELS`；连续 3 轮 `peak`/`friction` 时按 `tensionHistory.mood` 解耦——冲突僵局追 `needsConflictBreathingDip`（建议暂缓外线压迫），亲密/余波情感高潮追 `needsEmotionalImmersionDip`（不插无关外线，顺势留温存余温）。

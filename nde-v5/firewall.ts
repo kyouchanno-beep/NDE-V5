@@ -325,6 +325,33 @@ export function compileAdvisoryCompass(
 
   const { arcWave, sparks, clocks, pacingNote, onstageDirection } = state.macro;
   const safeGuard = stripNegativeSpoilerBans(arcWave.nonSpoilerGuard);
+  // V5.4 Phase 3 Aged-Guard Precedence:
+  // When multiple confirmed objective facts have settled AFTER `lastBrainFloor` (e.g., consecutive `climax_blank`
+  // or multi-turn play before Brain wakes), preserve durable boundaries (`safeGuard`) without wiping them,
+  // while explicitly prioritizing newer confirmed prose facts (covering both boundary tightening and loosening,
+  // and forbidding inferring permanent permission from one-turn closeness). Zero new Sync fields or keyword regexes.
+  const lastBrainFloor =
+    typeof state.macro.lastBrainFloor === "number" ? state.macro.lastBrainFloor : -1;
+  const postBrainConfirmedFacts = (state.micro.recentFacts || []).filter(
+    (f) =>
+      typeof f.floor === "number" &&
+      f.floor > lastBrainFloor &&
+      (f.epistemicType ?? "fact") === "fact" &&
+      (f.certainty ?? "confirmed") === "confirmed"
+  );
+  const isRelationGuardAged = Boolean(
+    safeGuard &&
+      lastBrainFloor >= 0 &&
+      (postBrainConfirmedFacts.length >= 2 ||
+        (isClimaxBlank &&
+          postBrainConfirmedFacts.length >= 1 &&
+          (state.micro.turnsSinceBrain || 0) >= 2))
+  );
+  const formattedGuardLine = safeGuard
+    ? isRelationGuardAged
+      ? `⚖️【关系与分寸】（F${lastBrainFloor} 前序参考基线 · 最新已确认正文优先：若近轮正文已明确改变称谓、态度、权限放宽或边界收紧，一律以最新正文为准；单次亲近或松口不自动视为永久授权，仍在生效的长期底线照常保留）${safeGuard}`
+      : `⚖️【关系与分寸】${safeGuard}`
+    : "";
   const rhythmLine = formatRhythmD0Line(options.rhythmProfile);
 
   // V5.3.4 Shared Real-State A02 Stage Eligibility (reused across decelerate C-track, preempted decelerate, and normal path):
@@ -364,8 +391,8 @@ export function compileAdvisoryCompass(
     if (rhythmLine) {
       headerLines.push(rhythmLine);
     }
-    if (safeGuard) {
-      headerLines.push(`⚖️【关系与分寸】${safeGuard}`);
+    if (formattedGuardLine) {
+      headerLines.push(formattedGuardLine);
     }
     if (decelA02Boundaries.length > 0) {
       headerLines.push(`⚔️【局内行为边界】${decelA02Boundaries.join("；")}`);
@@ -396,6 +423,9 @@ export function compileAdvisoryCompass(
     }
     const injectedD0Summary = `mode=decelerate(${lensStageMode}), ${d0Text.length}字 | ${decelSummaryParts.join(" ; ")}`;
 
+    if (isRelationGuardAged) {
+      decelSuppressionReasons.push("relation_guard_aged_precedence");
+    }
     return {
       d0Text,
       d0HeaderText,
@@ -425,8 +455,8 @@ export function compileAdvisoryCompass(
     if (rhythmLine) {
       headerLines.push(rhythmLine);
     }
-    if (safeGuard) {
-      headerLines.push(`⚖️【关系与分寸】${safeGuard}`);
+    if (formattedGuardLine) {
+      headerLines.push(formattedGuardLine);
     }
     if (activeStageA02Boundaries.length > 0) {
       headerLines.push(`⚔️【局内行为边界】${activeStageA02Boundaries.join("；")}`);
@@ -435,6 +465,10 @@ export function compileAdvisoryCompass(
     const preemptionReason = decelPreemptedByNote
       ? "decelerate_preempted_by_explicit_note"
       : "decelerate_preempted_by_strong_action";
+    const preemptSuppressionReasons = [preemptionReason];
+    if (isRelationGuardAged) {
+      preemptSuppressionReasons.push("relation_guard_aged_precedence");
+    }
     return {
       d0Text,
       d0HeaderText: d0Text,
@@ -444,7 +478,7 @@ export function compileAdvisoryCompass(
       effectivePressure: "subtle",
       plannedSparkIds: [],
       stageMode: "decelerate_preempted",
-      suppressionReasons: [preemptionReason],
+      suppressionReasons: preemptSuppressionReasons,
       injectedD0Summary: `mode=advisory_compass, ${d0Text.length}字, 降速已被玩家抢占退让 | ${
         activeStageA02Boundaries.length > 0
           ? `A02边界(${activeStageA02Boundaries.length})`
@@ -636,7 +670,9 @@ export function compileAdvisoryCompass(
     }
   } else if (isKeepBlank) {
     lines.push(
-      `🧭【使用原则】以下为幕后场记提供的当轮关系底线参考（幕后便签与符号勿在正文回显）：本轮正处高潮、亲密温存、日常沉浸或换盒让戏窗口，不投放额外剧情切口与宏观风向；请完全顺应玩家本轮输入与当下戏眼自然推进，仅守住下方关系与分寸底线。`
+      isRelationGuardAged
+        ? `🧭【使用原则】以下为幕后场记提供的当轮关系参考（幕后便签与符号勿在正文回显）：本轮正处高潮、亲密温存、日常沉浸或换盒让戏窗口，不投放额外剧情切口与宏观风向；请完全顺应玩家本轮输入与最新已确认正文事实自然推进，下方前序关系基线中仍生效的长期底线照常保留，与最新正文变化冲突的旧习惯或旧称呼以最新正文为准。`
+        : `🧭【使用原则】以下为幕后场记提供的当轮关系底线参考（幕后便签与符号勿在正文回显）：本轮正处高潮、亲密温存、日常沉浸或换盒让戏窗口，不投放额外剧情切口与宏观风向；请完全顺应玩家本轮输入与当下戏眼自然推进，仅守住下方关系与分寸底线。`
     );
   } else {
     lines.push(
@@ -674,9 +710,9 @@ export function compileAdvisoryCompass(
     lines.push(`🌊【宏观气压】${volLabel} · ${headerCore}${breathingTag}`);
   }
 
-  // 1b. Top-level Relationship Waterline & Stance Guard (always kept even in keep_blank)
-  if (safeGuard) {
-    lines.push(`⚖️【关系与分寸】${safeGuard}`);
+  // 1b. Top-level Relationship Waterline & Stance Guard (always kept even in keep_blank; aged precedence when post-Brain facts advance)
+  if (formattedGuardLine) {
+    lines.push(formattedGuardLine);
   }
   // 1c. Optional Public World-Rule & Progression Gravity Guardrail (muted during keep_blank climax/intimacy silence; empty no-op on pure daily/romance chats)
   const safeGravity = stripNegativeSpoilerBans(arcWave.worldGravity);
@@ -888,6 +924,9 @@ export function compileAdvisoryCompass(
     }
   }
 
+  if (isRelationGuardAged) {
+    suppressionReasons.push("relation_guard_aged_precedence");
+  }
   if (!isKeepBlank && state.micro.staleOnstageDirection) {
     suppressionReasons.push("stale_onstage_muted");
   }

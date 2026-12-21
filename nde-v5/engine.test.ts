@@ -14805,8 +14805,8 @@ test("V5.2.6 Upgrades: Chinese-comma worldbook key splitting, pure-WB blankCardH
   assert.ok(darkIntimacyBlock.includes("上位者/高压体系"));
   assert.ok(darkIntimacyBlock.includes("传讯/旧物"));
   assert.equal(darkIntimacyBlock.includes("来电"), false, "dark_pressure must avoid modern-only '来电' phrasing");
-  assert.ok(darkIntimacyBlock.includes("按角色本色择契合处发力"));
-  assert.ok(darkIntimacyBlock.includes("再慢节奏重置"));
+  assert.ok(darkIntimacyBlock.includes("绝不预设单一审美模板"));
+  assert.ok(darkIntimacyBlock.includes("亲近可供性"));
 
   // Multi-select Focus modules MUST remain statement toolboxes (0 question marks) to avoid tail questionnaire bombardment
   const allFocusBlock = formatActiveNarrativeModulesSection({
@@ -19867,6 +19867,81 @@ test("V5.4 Phase 1 Fixes & Phase 2 Character Believability: lens false-positive 
     "Calm daily save with a generic ready clock must NOT trigger A03_AFTERMATH_PAYOFF"
   );
 
+  // 2b) High-intensity intimate (friction / peak + mood:"intimate") with a ready objective_deadline clock
+  // MUST NOT falsely trigger C04_MULTIPARTY_STAKES or A03_AFTERMATH_PAYOFF (tension intensity != adversarial conflict)
+  for (const intimateLevel of ["friction", "peak"] as const) {
+    const stIntimateClock = structuredClone(stDailyWithClock);
+    stIntimateClock.macro.arcWave.tidalPhase = intimateLevel === "peak" ? "peak" : "rising";
+    stIntimateClock.micro.tensionHistory = [
+      { floor: 12, level: intimateLevel, mood: "intimate" },
+      { floor: 14, level: intimateLevel, mood: "intimate" },
+    ];
+    const opsIntimateClock = selectTailConditionalOperators(stIntimateClock, 14, { isInit: false });
+    assert.ok(
+      !opsIntimateClock.some((o) => o.id === "C04_MULTIPARTY_STAKES"),
+      `${intimateLevel}+intimate with objective_deadline clock must NOT trigger C04_MULTIPARTY_STAKES`
+    );
+    assert.ok(
+      !opsIntimateClock.some((o) => o.id === "A03_AFTERMATH_PAYOFF"),
+      `${intimateLevel}+intimate with objective_deadline clock must NOT trigger A03_AFTERMATH_PAYOFF`
+    );
+    assert.ok(
+      !opsIntimateClock.some((o) => o.id === "C03_DAILY_TEXTURE"),
+      `${intimateLevel}+intimate should not be forced back into calm C03_DAILY_TEXTURE`
+    );
+  }
+
+  // 2c) Calm daily save with NO ledgers and NO clocks + social_depth enabled
+  // MUST keep C03_DAILY_TEXTURE and MUST NOT falsely trigger C04_MULTIPARTY_STAKES (both Tick and Init)
+  const stCalmSocial = createDefaultState("v54_calm_social_depth");
+  stCalmSocial.macro.initialized = true;
+  stCalmSocial.macro.arcWave.tidalPhase = "seeding";
+  stCalmSocial.micro.tensionHistory = [
+    { floor: 6, level: "calm", mood: "neutral" },
+    { floor: 8, level: "calm", mood: "neutral" },
+  ];
+  const socialProfile = { tone: "auto" as const, focuses: ["social_depth" as const], customNote: "" };
+  const opsCalmSocialTick = selectTailConditionalOperators(stCalmSocial, 8, {
+    isInit: false,
+    narrativeProfile: socialProfile,
+  });
+  assert.ok(
+    opsCalmSocialTick.some((o) => o.id === "C03_DAILY_TEXTURE"),
+    "Calm daily save with social_depth (no ledgers/clocks) must retain C03_DAILY_TEXTURE"
+  );
+  assert.ok(
+    !opsCalmSocialTick.some((o) => o.id === "C04_MULTIPARTY_STAKES"),
+    "Calm daily save with social_depth alone must NOT trigger C04_MULTIPARTY_STAKES"
+  );
+  const opsSocialInit = selectTailConditionalOperators(createDefaultState("v54_social_init"), 2, {
+    isInit: true,
+    hasWorldbook: true,
+    narrativeProfile: socialProfile,
+  });
+  assert.ok(
+    !opsSocialInit.some((o) => o.id === "C04_MULTIPARTY_STAKES"),
+    "Ordinary Init with social_depth alone must NOT trigger C04_MULTIPARTY_STAKES"
+  );
+
+  // 2d) Real multi-party / conflict cases STILL mount C04_MULTIPARTY_STAKES cleanly
+  const stConflictDeadline = structuredClone(stDailyWithClock);
+  stConflictDeadline.macro.arcWave.tidalPhase = "rising";
+  stConflictDeadline.micro.tensionHistory = [{ floor: 14, level: "friction", mood: "conflict" }];
+  assert.ok(
+    selectTailConditionalOperators(stConflictDeadline, 14, { isInit: false }).some(
+      (o) => o.id === "C04_MULTIPARTY_STAKES"
+    ),
+    "Conflict friction + ready deadline clock must mount C04_MULTIPARTY_STAKES"
+  );
+  const stEventPressureClock = structuredClone(stDailyWithClock);
+  stEventPressureClock.macro.clocks[0].clockKind = "event_pressure";
+  assert.ok(
+    selectTailConditionalOperators(stEventPressureClock, 14, { isInit: false }).some(
+      (o) => o.id === "C04_MULTIPARTY_STAKES"
+    ),
+    "Ready event_pressure clock must mount C04_MULTIPARTY_STAKES"
+  );
+
   // 3) C05_PIVOT_REFRAME explicitly allows null premise ("并非真正改道")
   const stImprov = createDefaultState("v54_improv_null");
   stImprov.macro.initialized = true;
@@ -19897,9 +19972,13 @@ test("V5.4 Phase 1 Fixes & Phase 2 Character Believability: lens false-positive 
     "A03 must unify trace payoff semantics with Brain schema (no premature [伏笔回收] on future prep)"
   );
 
-  // 5) Mechanical creation quotas removed & V5.4 Phase 2 Character Believability & Autonomy present
-  const initP = buildBrainInitPrompt(ctx, createDefaultState("v54_p2_init"), "开卷");
-  const tickP = buildBrainTickPrompt(ctx, stBase, "续脉");
+  // 5) Mechanical creation quotas removed (incl. 0~2 question quota) & V5.4 Phase 2/3 capabilities present
+  const initP = buildBrainInitPrompt(ctx, createDefaultState("v54_p2_init"), "开卷", {
+    narrativeProfile: { tone: "auto", focuses: ["intimacy"], customNote: "" },
+  });
+  const tickP = buildBrainTickPrompt(ctx, stBase, "续脉", {
+    narrativeProfile: { tone: "auto", focuses: ["intimacy"], customNote: "" },
+  });
   for (const [label, prompt] of [
     ["init", initP],
     ["tick", tickP],
@@ -19908,9 +19987,10 @@ test("V5.4 Phase 1 Fixes & Phase 2 Character Believability: lens false-positive 
     assert.ok(!prompt.systemPrompt.includes("3~6 条独立活切口"), `${label}: rigid spark count quota removed`);
     assert.ok(!prompt.systemPrompt.includes("延展至 3~6 条"), `${label}: rigid 4-slot extension quota removed`);
     assert.ok(!prompt.systemPrompt.includes("保留 1~2 条标 [退路]"), `${label}: rigid safe-exit count quota removed`);
+    assert.ok(!prompt.systemPrompt.includes("0~2 问"), `${label}: mechanical 0~2 question quota removed`);
     assert.ok(prompt.systemPrompt.includes("不设硬性条数配额"), `${label}: value-driven card selection stated`);
     assert.ok(prompt.systemPrompt.includes("最多收纳 6 条"), `${label}: engine capacity cap separated clearly`);
-    // Phase 2 character believability & autonomy core angles + anti-post-hoc rationalization + self-invoked palette
+    // Phase 2 character believability & autonomy core angles + anti-post-hoc rationalization
     assert.ok(prompt.systemPrompt.includes("普通日常的主动举动"), `${label}: ordinary daily self-initiative present`);
     assert.ok(
       prompt.systemPrompt.includes("特质何时被眼前之事激活、何时自然退回底色休息"),
@@ -19920,7 +20000,32 @@ test("V5.4 Phase 1 Fixes & Phase 2 Character Believability: lens false-positive 
       prompt.systemPrompt.includes("防事后合理化") && prompt.systemPrompt.includes("重审甚至改写你原本的导演体验目标"),
       `${label}: bidirectional cross-check revising director goal when character conflicts`
     );
-    assert.ok(prompt.systemPrompt.includes("自选深思视角（按需自取 0~2 问借力，绝非必答问卷）"), `${label}: lightweight self-invoked thinking angles present`);
+    // Phase 3 world causality, non-hostile emergent dynamics & macro beat orchestration
+    assert.ok(
+      prompt.systemPrompt.includes("各方不必互相敌对") && prompt.systemPrompt.includes("涌现局面"),
+      `${label}: non-hostile multi-party causality and emergent situations present`
+    );
+    assert.ok(
+      prompt.systemPrompt.includes("无算计的平实生活"),
+      `${label}: symmetric goodwill / scheming-free life allowed`
+    );
+    assert.ok(
+      prompt.systemPrompt.includes("价值先于重量") && prompt.systemPrompt.includes("绝不只为“换换节奏”而强行打断"),
+      `${label}: macro beat orchestration (value-before-weight & respect engagement) present`
+    );
+    assert.ok(
+      prompt.systemPrompt.includes("自愿调整、软化、强化或放弃原先打算") && prompt.systemPrompt.includes("绝不硬造替代触发"),
+      `${label}: voluntary plan revision/discard & clean premise invalidation present`
+    );
+    // De-templated intimacy optional module
+    assert.ok(
+      prompt.userPrompt.includes("绝不预设单一审美模板") && prompt.userPrompt.includes("亲近可供性"),
+      `${label}: de-templated intimacy focus emphasizes affordances & style diversity`
+    );
+    assert.ok(
+      !prompt.userPrompt.includes("动情反羞") && !prompt.userPrompt.includes("局促露怯"),
+      `${label}: old single-aesthetic shyness/embarrassment template removed from intimacy focus`
+    );
   }
 
   // 6) Intentional empty box (`- 暂无新切口`) respects cooldown without thrashing, while depleted sparse box still wakes

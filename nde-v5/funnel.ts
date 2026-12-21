@@ -1680,27 +1680,30 @@ export function selectTailConditionalOperators(
 
   const recentTension = (state.micro.tensionHistory || []).slice(-3);
   const latestTension = recentTension[recentTension.length - 1];
-  const hasActiveFriction = recentTension.some(
-    (t) => t.level === "friction" || t.level === "peak"
+  // Separate confrontational conflict tension from emotional/intimate/aftermath intensity:
+  // `friction`/`peak` with `mood === "intimate"` or `"aftermath"` reflects emotional density, NOT conflict stakes.
+  const hasConflictTension = recentTension.some(
+    (t) =>
+      t.mood === "conflict" ||
+      ((t.level === "friction" || t.level === "peak") &&
+        t.mood !== "intimate" &&
+        t.mood !== "aftermath")
   );
-  const hasConflictMood = recentTension.some((t) => t.mood === "conflict");
-  const isCalmOrIntimateMood =
-    latestTension?.mood === "intimate" ||
-    (recentTension.length > 0 && recentTension.every((t) => t.level === "calm")) ||
-    options?.narrativeProfile?.tone === "slow_healing" ||
-    options?.narrativeProfile?.tone === "light_humor";
-  const hasMultiPartyProfile = Boolean(
+  const hasAftermathMood = latestTension?.mood === "aftermath";
+  const isCalmNonConflictTension =
+    recentTension.length > 0 &&
+    recentTension.every((t) => t.level === "calm" && t.mood !== "conflict");
+  const isCalmDailyContext =
+    isCalmNonConflictTension ||
+    (recentTension.length === 0 &&
+      (phase === "seeding" ||
+        options?.narrativeProfile?.tone === "slow_healing" ||
+        options?.narrativeProfile?.tone === "light_humor"));
+  // Separate adversarial/high-stakes user preferences from social/relationship texture preferences:
+  // `social_depth` (人物关系与组织人情) does NOT imply adversarial multiparty plotting and must not suppress C03 in calm daily saves.
+  const hasAdversarialProfile = Boolean(
     options?.narrativeProfile?.focuses?.includes("scheme_tactics") ||
-      options?.narrativeProfile?.focuses?.includes("social_depth") ||
       options?.narrativeProfile?.tone === "dark_pressure"
-  );
-  const hasHighStakesPressure = Boolean(
-    activeHardLedgers.length > 0 ||
-      hasMultiPartyProfile ||
-      hasActiveFriction ||
-      hasConflictMood ||
-      phase === "rising" ||
-      phase === "peak"
   );
   const latestClosedFocus = (funnel.recentClosedFocuses || []).at(-1);
   const hasRecentPivot = Boolean(
@@ -1722,20 +1725,20 @@ export function selectTailConditionalOperators(
   }
 
   // 0b. Cold-Start Opening Lens (Init only: proactively ignite early character charm & playable experience)
-  // NOTE: Never mount C04_MULTIPARTY_STAKES merely because an ordinary save has a worldbook!
+  // NOTE: Never mount C04_MULTIPARTY_STAKES merely because an ordinary save has a worldbook or social_depth!
   if (options?.isInit) {
     lenses.push({
       id: "C01_OPENING_SPARK",
       title: "开局立人设与体验点火",
       prompt:
-        "新档不必等几十轮才出彩：眼下角色设定、世界土壤与开局实况里，哪一个只属于眼前人物的生活重心、具体偏好、手头小事或待解好奇，能借真实选择与自然互动（而非硬演性格标签或替玩家编造过往与情感），立刻长出让玩家愿意接招、试探或同行的鲜活首幕？同时审视：开局这一刻更适合主动抛出一拍有生命力的桥段，还是先留出干净自在的相处与观察空间？",
+        "新档不必等几十轮才出彩：眼下角色设定、世界土壤与开局实况里，哪一个只属于眼前人物的生活重心、做事标准、具体偏好、手头小事或待解好奇，能借真实选择与自然互动（而非硬演性格标签或替玩家编造过往与情感），立刻长出让玩家愿意接招、试探或同行的鲜活首幕？同时审视：开局这一刻更适合主动抛出一拍有生命力的桥段，还是先留出干净自在的相处与观察空间？",
     });
-    if (lenses.length < 2 && (activeHardLedgers.length > 0 || hasMultiPartyProfile)) {
+    if (lenses.length < 2 && (activeHardLedgers.length > 0 || hasAdversarialProfile)) {
       lenses.push({
         id: "C04_MULTIPARTY_STAKES",
         title: "初局多方与世界玩点",
         prompt:
-          "先核对眼下世界土壤与设定里是否真存在多方利益牵动或信息差（若其实只是平实生活或单线初遇，直接按原样展开，不强造阴谋与对立）；若确有多方运转，哪些只需在后台立住暗流、哪一处小渗漏适合在不喧宾夺主的前提下埋下首轮可探的钩子？",
+          "先核对眼下世界土壤与设定里是否真存在多方利益牵动、职责交错或信息差（若其实只是平实生活或单线初遇，或立场一致的善意相处，直接按原样展开，绝不硬造阴谋与对立）；若确有多方运转，哪些只需在后台立住暗流、哪一处小渗漏适合在不喧宾夺主的前提下埋下首轮可探的钩子？",
       });
     }
     return lenses.slice(0, 2);
@@ -1747,7 +1750,7 @@ export function selectTailConditionalOperators(
     lenses.push({
       id: "A09_CONVERGE_DEPTH",
       title: `主轴展开与防倒带（当前聚焦：${cv.focus}）`,
-      prompt: `玩家已围绕「${cv.focus}」连续实质推进（已落地 L0：${cv.landedL0Summary || "前两轮已演完"}），切忌重演已发生的铺垫或只做同场景表层换皮。请追问：顺着玩家真实选择往下走，哪一层更深的关系变化、新筹码结构、人物未露侧面或意外后果正要浮出水面？盒内主轴切口可按剧情价值自然选用纵向深化（存在明确先后前置时才用 [L1]/[L2]/[L3] 与 [前置：L1] 标出层级）、围绕当前选择的多向横向分支，或按需保留少量有价值的平行方向与它们组合，绝不把普通互动强行扭成恋爱锁线或大阴谋；同时按需留出标 [退路] 的低重力换气/转场空间（不设死板条数配额），若玩家换方式推进或抽身，检验其背后体验价值是该换载体承接还是体面松手。`,
+      prompt: `玩家已围绕「${cv.focus}」连续实质推进（已落地 L0：${cv.landedL0Summary || "前两轮已演完"}），切忌重演已发生的铺垫或只做同场景表层换皮，也不要为了刻意“换节奏”打断玩家依然投入的戏。请追问：顺着玩家真实选择往下走，哪一层更深的关系变化、新筹码结构、人物未露侧面或意外后果正要浮出水面？盒内主轴切口可按剧情价值自然选用纵向深化（存在明确先后前置时才用 [L1]/[L2]/[L3] 与 [前置：L1] 标出层级）、围绕当前选择的多向横向分支，或按需保留少量有价值的平行方向与它们组合，绝不把普通互动强行扭成恋爱锁线或大阴谋；同时按需留出标 [退路] 的低重力换气/转场空间（不设死板条数配额），若玩家换方式推进、提前解决或抽身，请分清哪些底层动机与现实约束仍在、哪些旧载体或安排已随前提消失，顺势承接或体面松手。`,
     });
   }
 
@@ -1757,40 +1760,43 @@ export function selectTailConditionalOperators(
       id: "C05_PIVOT_REFRAME",
       title: "转向承接与旧案重估",
       prompt:
-        "先判断：眼下的场景变动或正文新冒出的即兴细节，究竟说明玩家已经转向或长出了比旧预案更有潜力的新方向，还是只是原线里的顺手插曲与自然延续？若确是更有生命力的新动向，就果断让位、吸收重编，并检视旧构思的价值该换载体承接还是退回后台止损，绝不因投入较多而硬护旧案；若并非真正改道，就按原脉络顺推，不必强行另起炉灶。",
+        "先判断：眼下的场景变动或正文新冒出的即兴细节，究竟说明玩家已经转向、改换做法、提前解决旧题或长出了更有潜力的新方向，还是只是原线里的顺手插曲与自然延续？若旧前提已经变化或出现更有生命力的新动向，请分清哪些底层人物动机与现实约束依然成立、哪些旧安排已随前提失效而应体面退场，果断让位重编而不硬护旧案或强造替代巧合；若并非真正改道，就按原脉络顺推，不必强行另起炉灶。",
     });
   }
 
-  // 3. Multi-Party Stakes / Active Ledgers / High-Stakes Clocks Lens
-  // Cross-genre structural guard: a generic/daily clock in a calm slice-of-life save MUST NOT trigger multiparty stakes.
+  // 3. Multi-Party Stakes / Active Ledgers / Conflict-Backed Clocks Lens
+  // Cross-genre structural guard: intensity, intimate mood, and social_depth alone NEVER prove multiparty stakes;
+  // an ordinary objective_deadline clock only signals multiparty stakes when backed by genuine conflict or adversarial world state.
   const hasGenuineMultiPartySignal = Boolean(
     activeHardLedgers.length > 0 ||
-      (activeClocks.length > 0 && hasMultiPartyProfile) ||
-      (readyEventPressureClocks.length > 0 && hasHighStakesPressure) ||
-      (readyClocks.length > 0 && (hasActiveFriction || hasConflictMood || hasMultiPartyProfile))
+      readyEventPressureClocks.length > 0 ||
+      (activeClocks.length > 0 && hasAdversarialProfile) ||
+      (readyClocks.length > 0 && hasConflictTension)
   );
   if (lenses.length < 2 && hasGenuineMultiPartySignal) {
     lenses.push({
       id: "C04_MULTIPARTY_STAKES",
       title: "多方利益与筹码纵深",
       prompt:
-        "先核对眼下是否真存在多方利益拉扯或信息差博弈（若其实只是单线事务或平静日常，按原样处理即可，绝不硬造阴谋或对立）；若确有多方牵动，再追问：谁因信息不全而误判了局势？各方彼此有什么互相依存或不敢直接掀桌的掣肘？除了正面对峙，有没有更贴合各方算盘的局部交换口、次生风波或信息落差，能把真正的筹码取舍权交到玩家手里？",
+        "先核对眼下是否真存在多方利益拉扯、职责碰撞或信息差博弈（若其实只是立场一致的顺畅合作、单纯善意或平静日常，按原样展开即可，绝不硬造阴谋或反派）；若确有多方牵动，再追问：各方哪怕并无敌意，各自合理的行动、信息盲区与现实掣肘会共同造成怎样的合作、摩擦或无一方完整策划过的局势？除了正面对峙，有没有更贴合各方处境的局部交换口、次生后果或信息落差，把真正的取舍权交到玩家手里？",
     });
   }
 
   // 4. Aftermath & Mature Foreshadowing Payoff Lens
-  // Strictly separates "already substantively landed in prose -> - [伏笔回收]" from "ripe to echo in upcoming turns".
+  // Strictly separates "already substantively landed in prose -> - [伏笔回收]" from "preparing future echo / object reappearance".
+  // Intimate friction/peak with an ordinary objective_deadline clock does NOT falsely trigger crisis aftermath.
   const hasGenuineAftermathSignal = Boolean(
     phase === "aftermath" ||
-      phase === "peak" ||
+      hasAftermathMood ||
       matureUnpaidTraces.length > 0 ||
-      (readyClocks.length > 0 &&
-        (hasActiveFriction || hasConflictMood || activeHardLedgers.length > 0 || phase === "rising"))
+      (phase === "peak" && (hasConflictTension || activeHardLedgers.length > 0)) ||
+      readyEventPressureClocks.length > 0 ||
+      (readyClocks.length > 0 && (hasConflictTension || activeHardLedgers.length > 0))
   );
   if (lenses.length < 2 && hasGenuineAftermathSignal) {
     const matureHint =
       matureUnpaidTraces.length > 0
-        ? `当前有 ${matureUnpaidTraces.length} 条早年已落笔微痕（如 F${matureUnpaidTraces[0].floor}「${matureUnpaidTraces[0].focus}」）进入自然回响窗：先核对是否已有某条微痕的悬念、情感呼应或因果作用在近轮正文里**实质兑现**（仅当已在正文实质兑现时，才在后台写 \`- [伏笔回收] 焦点｜回收结果\`；单纯物件重现或准备下轮再提都不算回收）；其余未兑现微痕若顺路可准备自然呼应载体，不顺路就继续静置不硬凑。`
+        ? `当前有 ${matureUnpaidTraces.length} 条早年已落笔微痕（如 F${matureUnpaidTraces[0].floor}「${matureUnpaidTraces[0].focus}」）进入自然回响窗：先核对是否已有某条微痕的悬念、情感呼应或因果作用在近轮正文里**实质兑现**（仅当已在正文实质兑现时，才在后台写 \`- [伏笔回收] 焦点｜回收结果\`；单纯物件重现或准备下轮再提都不算回收）；其余未兑现微痕若顺路可准备自然呼应载体（同一旧物在新阶段也可改变含义继续保留），不顺路就继续静置不硬凑。`
         : "若眼前刚经历实质风波或关键节点临近，玩家和角色最需要消化哪一笔实在代价与情绪余震，而非仓促跳进毫无关联的新危机？（若并无实质余波待消化，照常推进即可，不硬造沉重感。）";
     lenses.push({
       id: "A03_AFTERMATH_PAYOFF",
@@ -1799,21 +1805,21 @@ export function selectTailConditionalOperators(
     });
   }
 
-  // 5. Daily / Calm / Intimate Low-Conflict Texture Lens
-  // Daily saves with an ordinary schedule/deadline clock MUST still keep C03_DAILY_TEXTURE.
+  // 5. Daily / Calm Low-Conflict Texture Lens
+  // Calm daily saves (even with an ordinary objective_deadline clock OR social_depth enabled) retain C03_DAILY_TEXTURE.
+  // High-intensity intimate turns (`friction`/`peak` + `intimate`) are NOT forced into C03 either.
   if (
     lenses.length < 2 &&
     activeHardLedgers.length === 0 &&
-    !hasActiveFriction &&
-    !hasConflictMood &&
-    !hasMultiPartyProfile &&
-    (isCalmOrIntimateMood || (phase === "seeding" && recentTension.length === 0))
+    !hasConflictTension &&
+    !hasAdversarialProfile &&
+    isCalmDailyContext
   ) {
     lenses.push({
       id: "C03_DAILY_TEXTURE",
       title: "无外冲突日常与留白质地",
       prompt:
-        "眼下未必需要外部风波或人为反派：人物顺着自己的生活重心、兴致、小习惯与双方已经长出的相处默契，能不能自发带出一段真实有意思、显活人魅力的日常互动？同时自问：此刻是轻抛一个有生命力的小主动更佳，还是克制留白、顺着自然收束边界让双方安稳呼吸更有价值？",
+        "眼下未必需要外部风波或人为反派：人物顺着自己的生活重心、做事标准、生活品味、小习惯与双方已经长出的相处方式，能不能自发带出一段单凭当下本身就完整成立的鲜活互动（不必强求每场日常都留下伏笔或关系剧变）？同时自问：此刻是轻抛一个有生命力的小主动更佳，还是克制留白、顺着自然收束边界让双方安稳呼吸更有价值？",
     });
   }
 
@@ -1833,7 +1839,7 @@ export function selectTailConditionalOperators(
       id: "A06_GROUP_ECHO",
       title: "场外群像与延迟回响",
       prompt:
-        "检查休眠冷库与活跃态势时钟：按各角色/势力各自真正知情的拼图（切勿把异地秘密当公开情报）推演他们的延迟反应，是否确有一桩早期冷事实或小人情适合在此时自然传回一丝余波？（若暂无顺路回响，留在后台静置即可，不强行串联。）",
+        "检查休眠冷库与活跃态势时钟：按各角色/势力各自真正知情的拼图（切勿把异地秘密当公开情报）推演他们在玩家暂未参与时，哪些事按现实条件继续推进、哪些因缺少条件自然停留、哪些机会已变化或失效；是否确有一桩顺理成章的场外涟漪或早期冷事实适合自然传回？（若暂无顺路回响或眼前正宜专注当下，留在后台静置即可，不强行串联。）",
     });
   }
 
