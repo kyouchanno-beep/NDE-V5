@@ -515,6 +515,9 @@ export function WorldChroniclePane({
               <span style={{ color: t.inkSecondary }}>
                 保守暂存无正文依据：{viewSafeInput.strippedBackstageStats.ungroundedFactsWithheld} · 后台语义降级原文：{viewSafeInput.strippedBackstageStats.backendSemanticsStrippedToProse} · 剥离更晚回响：{viewSafeInput.strippedBackstageStats.futurePayoffsWithheld}
               </span>
+              <span style={{ color: t.inkSecondary }}>
+                后台关系备注暂存：{viewSafeInput.strippedBackstageStats.backendRelationNotesWithheld} · 里程碑/微痕剥离：{viewSafeInput.strippedBackstageStats.backendMilestonesWithheld + viewSafeInput.strippedBackstageStats.backendTracesWithheld + viewSafeInput.strippedBackstageStats.traceDesignsStrippedToProse}
+              </span>
             </div>
 
             <div className="flex flex-col gap-1.5 border-t pt-2.5" style={{ borderColor: t.hairline }}>
@@ -956,14 +959,16 @@ export function WorldChroniclePane({
                         </div>
                       )}
 
-                      {ev.evidenceQuote && (
-                        <blockquote
-                          className="text-xs font-editorial italic pt-1.5 border-t max-w-prose"
-                          style={{ borderColor: t.hairline, color: t.inkMuted }}
-                        >
-                          「{ev.evidenceQuote}」
-                        </blockquote>
-                      )}
+                      {ev.evidenceQuote &&
+                        ev.evidenceQuote.trim() !==
+                          (ev.userCorrection?.correctedSummary || ev.summary).trim() && (
+                          <blockquote
+                            className="text-xs font-editorial italic pt-1.5 border-t max-w-prose"
+                            style={{ borderColor: t.hairline, color: t.inkMuted }}
+                          >
+                            「{ev.evidenceQuote}」
+                          </blockquote>
+                        )}
                     </article>
                   );
                 })
@@ -1058,7 +1063,7 @@ export function WorldChroniclePane({
                       </div>
                       {ch.relationshipArc.length === 0 ? (
                         <p className="text-xs" style={{ color: t.inkMuted }}>
-                          当前楼层前尚无明确分寸变动记录，仅保留相遇事件锚点。
+                          当前楼层前暂无经公开正文提炼的关系变动（L0 基线不直出后台关系备注）。
                         </p>
                       ) : (
                         <ol className="flex flex-col gap-2">

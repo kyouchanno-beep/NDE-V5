@@ -1,5 +1,4 @@
 import type {
-  EpistemicType,
   FactCertainty,
   NdeV5State,
   RelationBoundaryNote,
@@ -7,12 +6,66 @@ import type {
 import type { RawChatMessage } from "../nde-v5/harvester";
 
 /**
+ * Unified 7-class source authority taxonomy for NDE V5.4 Curator:
+ * Separates first-hand player-visible sources from backend indexes, judgments, plans, and proposals.
+ */
+export type SourceAuthorityClass =
+  | "player_input_prose"
+  | "public_story_prose"
+  | "historical_summary"
+  | "backend_ledger_record"
+  | "backend_design_and_judgment"
+  | "unexecuted_plan"
+  | "model_proposal";
+
+export const SOURCE_AUTHORITY_META: Record<
+  SourceAuthorityClass,
+  { label: string; directPlayerVisible: boolean; description: string }
+> = {
+  player_input_prose: {
+    label: "玩家亲历输入",
+    directPlayerVisible: true,
+    description: "玩家本人在聊天中发出的原文（第一手亲历证据，可直接归为角色已知）。",
+  },
+  public_story_prose: {
+    label: "公开故事正文",
+    directPlayerVisible: true,
+    description: "清理思维链与内部标签后的正文叙述（第一手读者已读证据，含旁观切镜）。",
+  },
+  historical_summary: {
+    label: "历史压缩摘要",
+    directPlayerVisible: true,
+    description: "快照中缺失原文楼层的压缩摘要，必须显式标注非正文原句，不得为后台记录背书。",
+  },
+  backend_ledger_record: {
+    label: "后台事实账索引",
+    directPlayerVisible: false,
+    description: "Sync/Brain 写入的事实账记录，仅可用于定位同楼层公开正文，不得未经核验继承正文外语义或知情者。",
+  },
+  backend_design_and_judgment: {
+    label: "后台判断与设计记录",
+    directPlayerVisible: false,
+    description: "关系备注、里程碑、微痕原卡、人物弧光与时钟等后台设计/判断，默认仅供 Track B 或原文定位，严禁未经核实直出绘卷。",
+  },
+  unexecuted_plan: {
+    label: "未执行方案与切口",
+    directPlayerVisible: false,
+    description: "尚未落地的切口、未来计划与预演方向，严禁写入历史绘卷。",
+  },
+  model_proposal: {
+    label: "史官语义整理提案",
+    directPlayerVisible: true,
+    description: "仅基于已核验公开正文产出的语义归类、约定、关系变化与因果提案，须经分支指纹与单调水位校验。",
+  },
+};
+
+/**
  * 5-tier epistemic separation for NDE V5.4 Curator & World Chronicle:
  * 1) reader_observed      — Content already read by the player in chat prose (including cutaway/third-person prose PC didn't witness).
- * 2) pc_known             — Information explicitly held/known/experienced by the player character AND grounded in public prose.
+ * 2) pc_known             — Information explicitly experienced/written by PC (player input prose or verified semantic curation).
  * 3) npc_belief           — Subjective judgment, misreading, or rumor publicly expressed by an NPC in prose (never promoted to objective fact).
- * 4) backstage_unrevealed — Backstage established facts/secrets, unexpressed private NPC knowledge, or offscreen states (physically excluded from Track A).
- * 5) planned_unoccurred   — Unlanded future sparks, plans, or hypothetical trajectories (never written as occurred history).
+ * 4) backstage_unrevealed — Backstage established facts/secrets, backend judgments, unexpressed NPC knowledge, or offscreen states (physically excluded from Track A).
+ * 5) planned_unoccurred   — Unlanded future sparks, plans, or unlanded design card details (never written as occurred history).
  */
 export type CuratorEpistemicTier =
   | "reader_observed"
@@ -43,7 +96,7 @@ export const EPISTEMIC_TIER_META: Record<
     label: "角色已知",
     shortLabel: "角色已知",
     playerAllowed: true,
-    description: "主角本人亲历、确认掌握或直接参与，且有明确公开原文出处的既定信息。",
+    description: "主角本人亲历、亲口发出或经公开正文核验由主角直接掌握的既定信息。",
   },
   npc_belief: {
     label: "他人主观判断",
@@ -55,7 +108,7 @@ export const EPISTEMIC_TIER_META: Record<
     label: "幕后未揭事实",
     shortLabel: "幕后未揭",
     playerAllowed: false,
-    description: "仅存于幕后暗库、秘密裁决、未在正文揭示的私下事实或场外推演，玩家侧输入物理隔离。",
+    description: "仅存于幕后暗库、后台关系判断、设计原卡未落地细节或场外推演，玩家侧输入物理隔离。",
   },
   planned_unoccurred: {
     label: "未发生计划",
@@ -67,26 +120,36 @@ export const EPISTEMIC_TIER_META: Record<
 
 /**
  * Explicit source provenance for every piece of text entering Track A.
- * Strictly separates verbatim public chat prose from historical summaries and backend metadata.
+ * Notice: NO backend-only provenance (`backend_milestone`, `backend_trace_echo`, `backend_trace_payoff`)
+ * is permitted to bypass directly into player-visible Chronicle text!
  */
 export type PublicProvenanceKind =
   | "direct_chat_prose"
   | "prose_excerpt_only"
-  | "historical_summary_only"
-  | "backend_milestone"
-  | "backend_trace_echo"
-  | "backend_trace_payoff";
+  | "historical_summary_only";
+
+export type BackendSourceChannel =
+  | "fact_ledger"
+  | "relation_note"
+  | "milestone"
+  | "planted_trace"
+  | "trace_payoff";
 
 export type WithheldFactReason =
   | "planned_unoccurred"
   | "npc_only_no_public_prose_grounding"
   | "npc_belief_unexpressed_in_prose"
   | "unverified_backend_ledger_no_prose"
-  | "backend_semantics_unverified_prose_only_emitted";
+  | "backend_semantics_unverified_prose_only_emitted"
+  | "backend_judgment_no_public_prose_grounding"
+  | "backend_milestone_no_public_prose_grounding"
+  | "trace_design_no_public_prose_grounding"
+  | "trace_design_partially_landed_prose_only";
 
 export interface WithheldFactAuditEntry {
   id: string;
   floor: number;
+  sourceChannel: BackendSourceChannel;
   reason: WithheldFactReason;
 }
 
@@ -139,7 +202,7 @@ export interface ChronicleBranchFingerprint {
   fullProseDigest: string;
   /** Exact cleaned prose length at anchorFloor (explicitly catches Continue growth on anchorFloor). */
   anchorFloorProseLength: number;
-  /** Digest over structured public ledger inputs <= anchorFloor (mandatory when non-"none"). */
+  /** Digest over structured public inputs <= anchorFloor (mandatory when non-"none"). */
   stateInputDigest: string;
 }
 
@@ -194,9 +257,12 @@ export interface CuratorSourceBundle {
 }
 
 /**
- * Physically sanitized, time-bounded (`<= asOfFloor`), provenance-verified Track A input.
- * Contains ZERO backstageVault, secret_truth, backstageVerdict, future sparks, future payoffs,
- * unverified backend commentary, ungrounded NPC-only facts, or next-beat plans.
+ * Physically sanitized, time-bounded (`<= asOfFloor`), unified-provenance Track A input.
+ *
+ * ALL backend channels (`recentFacts`, `dormantFacts`, `relationNotes`, `coldMilestones`,
+ * `plantedTraces.echo`, `plantedTraces.payoffNote`) pass through the SAME public-prose gate:
+ * - Zero unverified backend commentary, judgments, or partial-landing design card details;
+ * - Zero automatic inheritance of backend `epistemicType`, `holders`, or unverified entity-as-character promotions!
  */
 export interface PlayerSafeChronicleInput {
   channel: "player_chronicle_safe";
@@ -209,19 +275,31 @@ export interface PlayerSafeChronicleInput {
   volumeTitle: string;
   inWorldTimeAnchor: string;
   turns: CuratorChatTurn[];
+  /**
+   * Confirmed human character names ONLY (`charName` + `characterArcs[].name`) that
+   * literally appeared in `<= asOfFloor` `chat_prose`.
+   * Shops, items, places, organizations, or unrevealed names are NEVER included here!
+   */
+  confirmedPublicCharacters: string[];
+  /**
+   * Prose-verified records anchored by ledger pointers.
+   * Epistemic tier & holders come STRICTLY from the matched `chat_prose` turn role
+   * (`user` -> `pc_known` + `[userName]`; `assistant` -> `reader_observed` + `[]`),
+   * NEVER inherited blindly from unverified backend metadata!
+   */
   publicFacts: Array<{
     id: string;
     floor: number;
     swipeId: number;
     branchSig: string;
-    /** Strictly verified public text (verbatim chat_prose excerpt; NEVER unverified backend commentary!). */
+    /** Strictly verified verbatim chat_prose text (NEVER unverified backend commentary!). */
     fact: string;
     epistemicTier: PlayerVisibleEpistemicTier;
-    originalEpistemicType: EpistemicType;
     certainty: FactCertainty;
     provenanceKind: "direct_chat_prose" | "prose_excerpt_only";
-    /** Only entities & holders verified against <= floor public prose (or PC). */
+    /** Only confirmed public characters appearing verbatim in this prose excerpt (plus PC if user turn). */
     involvedEntities: string[];
+    /** Strictly provenance-derived holders (`[userName]` for user prose, `[]` for assistant prose). */
     holders: string[];
     /** Exact verbatim excerpt from chat_prose at <= floor. */
     evidence: string;
@@ -229,19 +307,28 @@ export interface PlayerSafeChronicleInput {
     supersededById?: string;
     supersededAtFloor?: number;
   }>;
+  /** ONLY milestones verified against <= floor chat_prose (unverified Brain wording stripped/withheld). */
   milestones: Array<{
     id: string;
     volume: number;
     floor: number;
     inscription: string;
+    provenanceKind: "direct_chat_prose" | "prose_excerpt_only";
+    evidenceQuote: string;
   }>;
+  /** ONLY relation notes verified verbatim in <= floor chat_prose (unverified Brain judgments withheld!). */
   relationNotes: Array<
     RelationBoundaryNote & {
-      /** Floor where a newer note superseded this one (if superseded <= asOfFloor). */
+      provenanceKind: "direct_chat_prose";
       supersededAtFloor?: number;
     }
   >;
-  /** Strictly time-bounded landed traces: payoffFloor & payoffNote are stripped if payoffFloor > asOfFloor. */
+  /**
+   * ONLY planted traces verified against <= floor chat_prose:
+   * - `echo` is STRICTLY the verified verbatim chat_prose excerpt (NEVER unlanded design card text!);
+   * - `payoffNote` is STRICTLY the verified verbatim payoffFloor chat_prose excerpt (and stripped if > asOfFloor);
+   * - `focus` is preserved ONLY as an unclassified topic label if it appears in <= floor prose, NEVER promoted to a Character!
+   */
   landedTraces: Array<{
     id: string;
     focus: string;
@@ -249,11 +336,13 @@ export interface PlayerSafeChronicleInput {
     floor: number;
     swipeId: number;
     status: "planted" | "echoed" | "paid_off" | "retired";
+    provenanceKind: "direct_chat_prose" | "prose_excerpt_only";
     payoffFloor?: number;
     payoffNote?: string;
+    payoffProvenanceKind?: "direct_chat_prose" | "prose_excerpt_only";
     relatedFactIds: string[];
   }>;
-  /** Non-sensitive audit metadata for backend facts withheld or stripped down to verified prose only. */
+  /** Non-sensitive audit metadata across ALL backend channels withheld or stripped down to prose only. */
   withheldFactsAudit: WithheldFactAuditEntry[];
   /** Counts of items physically stripped at the input firewall (never raw secret text). */
   strippedBackstageStats: {
@@ -266,6 +355,10 @@ export interface PlayerSafeChronicleInput {
     unoccurredPlansStripped: number;
     ungroundedFactsWithheld: number;
     backendSemanticsStrippedToProse: number;
+    backendRelationNotesWithheld: number;
+    backendMilestonesWithheld: number;
+    backendTracesWithheld: number;
+    traceDesignsStrippedToProse: number;
     futurePayoffsWithheld: number;
   };
 }
@@ -294,6 +387,7 @@ export interface ChronicleEventRecord {
   /** Strictly verified verbatim prose excerpt; empty string if none (never fabricated). */
   evidenceQuote: string;
   sourceKind:
+    | "direct_prose_turn"
     | "fact_ledger"
     | "milestone"
     | "planted_trace"
@@ -338,7 +432,7 @@ export interface ChronicleCharacterRecord {
   canonicalName: string;
   aliases: ChronicleCharacterIdentity[];
   firstSeenFloor: number;
-  /** Latest floor where this character was mentioned/recorded (NOT a claim of physical onstage presence). */
+  /** Latest floor where this character was mentioned in public prose (NOT a claim of physical onstage presence). */
   lastMentionedFloor: number;
   /** Explicit presence state (NEVER inferred from floor-count gaps or bare name mentions). */
   presenceStatus: CharacterPresenceState;
@@ -416,7 +510,7 @@ export interface ChronicleCurationAudit {
 }
 
 export interface WorldChronicleStore {
-  schemaVersion: "curator_chronicle_v3";
+  schemaVersion: "curator_chronicle_v4";
   chatBindingKey: string;
   storyTitle: string;
   userName: string;
@@ -441,12 +535,24 @@ export interface WorldChronicleStore {
   curationLog: ChronicleCurationAudit[];
 }
 
+export interface ChronicleEventSemanticAnnotation {
+  targetEventId: string;
+  epistemicTier: PlayerVisibleEpistemicTier;
+  holders?: string[];
+  title?: string;
+  summary?: string;
+  annotatedAtFloor: number;
+  origin: "curator_model_proposal" | "offline_demo_mock";
+}
+
 export interface ChronicleCurationPatch {
   patchId: string;
   origin: "curator_model_proposal" | "offline_demo_mock";
   anchorFingerprint: ChronicleBranchFingerprint;
   coveredUpToFloor: number;
   newEvents?: ChronicleEventRecord[];
+  /** Explicit semantic tier / holder / summary refinements from Curator model (or demo mock) reading ONLY public prose. */
+  eventAnnotations?: ChronicleEventSemanticAnnotation[];
   characterUpdates?: Array<{
     canonicalName: string;
     aliases?: ChronicleCharacterIdentity[];

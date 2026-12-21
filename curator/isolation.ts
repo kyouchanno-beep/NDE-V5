@@ -1,9 +1,10 @@
-import { computeBranchSig, sanitizeEpistemicType, sanitizeFactCertainty } from "../nde-v5/ledger";
+import { computeBranchSig, sanitizeEpistemicType } from "../nde-v5/ledger";
 import { extractSummaryFromMessage, stripSillyTavernComments } from "../nde-v5/harvester";
 import type { EpistemicType, LedgerFactRecord, NdeV5State } from "../nde-v5/types";
 import type { RawChatMessage } from "../nde-v5/harvester";
 import type {
   AsyncCommitValidation,
+  BackendSourceChannel,
   BackstageOffscreenInput,
   ChronicleBranchFingerprint,
   CuratorChatTurn,
@@ -98,7 +99,7 @@ export function extractCuratorChatTurns(chat: RawChatMessage[]): CuratorChatTurn
   return turns;
 }
 
-function normalizeForLookup(text: string): string {
+export function normalizeForLookup(text: string): string {
   return String(text || "")
     .replace(/[\s，。！？、：；“”"'（）()【】\[\]—…·\-《》,.!?:;<>]/g, "")
     .toLowerCase();
@@ -135,18 +136,18 @@ function splitProseIntoSentences(prose: string): string[] {
 }
 
 /**
- * CANDIDATE PROSE LOCATOR (NEVER authorizes unverified backend commentary!).
+ * CANDIDATE PROSE LOCATOR (NEVER authorizes unverified backend commentary or semantics!).
  *
  * Strict invariants:
  * 1. Searches ONLY `sourceKind === "chat_prose"` (NEVER `historical_summary_only`!).
  * 2. Searches ONLY `turn.floor === targetFloor` or `(turn.floor === targetFloor - 1 && turn.role === "user")`.
  *    STRICTLY `<= targetFloor` — NEVER looks ahead to `targetFloor + 1`!
  *    This guarantees 100% consistency between `ingest(maxFloor: K)` and `project(ingest().store, K)`.
- * 3. Strips entity/holder names from overlap scoring so pure name mention never matches unrelated prose.
+ * 3. Strips entity/holder/focus names from overlap scoring so pure name mention never matches unrelated prose.
  * 4. Returns:
- *    - `exactFactVerbatimInProse`: true ONLY when the ENTIRE `rec.fact` (normalized) appears verbatim
+ *    - `exactFactVerbatimInProse`: true ONLY when the ENTIRE probe text (normalized) appears verbatim
  *      inside the matched floor's `chat_prose`!
- *    - `verifiedProseExcerpt`: the actual verbatim sentence(s) from `chat_prose` (guaranteed 0 backend secrets!).
+ *    - `verifiedProseExcerpt`: the actual verbatim sentence(s) from `chat_prose` (guaranteed 0 backend text!).
  */
 export function locatePublicProseCandidate(params: {
   evidence: string;
@@ -163,8 +164,6 @@ export function locatePublicProseCandidate(params: {
 } {
   const { evidence, fact, targetFloor, turnsUpToAsOf } = params;
 
-  // STRICT <= targetFloor boundary: ONLY exact targetFloor, or immediately preceding user prompt (targetFloor - 1).
-  // NEVER targetFloor + 1 (eliminates F5 borrowing F6 premature reveal!) and NEVER historical_summary_only!
   const candidateTurns = turnsUpToAsOf
     .filter(
       (t) =>
@@ -172,7 +171,7 @@ export function locatePublicProseCandidate(params: {
         t.prose.length > 0 &&
         (t.floor === targetFloor || (t.floor === targetFloor - 1 && t.role === "user"))
     )
-    .sort((a, b) => b.floor - a.floor); // prefer exact targetFloor first
+    .sort((a, b) => b.floor - a.floor);
 
   if (candidateTurns.length === 0) {
     return {
@@ -279,7 +278,6 @@ export function locatePublicProseCandidate(params: {
     }
 
     if (scoredSentences.length > 0) {
-      // Pick up to 2 best matching verbatim sentences in original reading order
       const best = scoredSentences
         .sort((a, b) => b.score - a.score)
         .slice(0, 2)
@@ -303,31 +301,185 @@ export function locatePublicProseCandidate(params: {
   };
 }
 
+export interface UnifiedPublicVerificationResult {
+  admitted: boolean;
+  exactVerbatimInProse: boolean;
+  /** Strictly verbatim text from <= targetFloor chat_prose (empty when withheld). */
+  publicText: string;
+  verifiedProseExcerpt: string;
+  matchedFloor: number | null;
+  matchedTurnRole: "user" | "assistant" | null;
+  /**
+   * Provenance-derived epistemic tier ONLY (NEVER inherited from unverified backend metadata!):
+   * - matchedTurn.role === "user" -> "pc_known"
+   * - matchedTurn.role === "assistant" -> "reader_observed"
+   */
+  provenanceTier: PlayerVisibleEpistemicTier;
+  provenanceKind: "direct_chat_prose" | "prose_excerpt_only" | null;
+  /** True when the original backend text was stripped down to verbatim prose excerpt only. */
+  backendTextStripped: boolean;
+  auditReason?: WithheldFactReason;
+}
+
 /**
- * PROVENANCE-FIRST PUBLIC EVIDENCE BOUNDARY (Round-3 Redesign):
+ * UNIFIED PLAYER-SIDE PUBLIC EVIDENCE GATE (v4 — Single Gate Across ALL Backend Channels):
  *
- * Core Principle:
- * "A verbatim prose excerpt can ONLY prove ITSELF — it can NEVER authorize unverified
- *  backend motives, secret identities, codewords, or commentary attached to a LedgerFactRecord!"
+ * Every non-prose backend channel (`fact_ledger`, `relation_note`, `milestone`, `planted_trace`,
+ * `trace_payoff`) MUST pass through this single provenance gate before entering Track A.
  *
- * Rules:
- * 1) `plan` -> ALWAYS withheld (`planned_unoccurred`).
- * 2) Locate matching verbatim sentence(s) ONLY in `chat_prose` at `<= rec.floor` (exact floor or floor-1 user turn).
- * 3) If NO matching `chat_prose` sentence exists -> CONSERVATIVELY WITHHOLD entire record!
- *    (Covers private NPC secrets, unexpressed NPC beliefs, F5-borrowing-F6, and summary-only floors.)
- * 4) If a matching `chat_prose` sentence IS found:
- *    - If `rec.fact` itself is verbatim in that floor's `chat_prose`:
- *      admit with `provenanceKind: "direct_chat_prose"` and `publicText: rec.fact`.
- *    - Otherwise (`rec.fact` is backend paraphrase/commentary which COULD carry Trojan-Horse backstage text!):
- *      - STRIP `rec.fact` completely and log `backend_semantics_unverified_prose_only_emitted` in audit!
- *      - Emit ONLY `verifiedProseExcerpt` drawn verbatim from `chat_prose` (`provenanceKind: "prose_excerpt_only"`)!
- *      - Filter `involvedEntities` and `holders` so ONLY names actually present in `<= rec.floor` `chat_prose`
- *        (or PC) are preserved — preventing secret names tucked into metadata from leaking!
+ * Architectural Guarantees:
+ * 1) `requireExactVerbatim` (used for `relation_note` backend judgments): ONLY verbatim `chat_prose`
+ *    passes; all unverified Brain relationship judgments are strictly withheld (`backend_judgment_no_public_prose_grounding`).
+ * 2) For `fact_ledger`, `milestone`, `planted_trace`, `trace_payoff`:
+ *    - If NO `<= targetFloor` `chat_prose` sentence matches -> CONSERVATIVELY WITHHELD.
+ *    - If matched but `exactVerbatimInProse === false` -> backend wording (unlanded trace details,
+ *      backend motives, secret codewords, Brain commentary) is STRIPPED completely; ONLY the
+ *      verified verbatim `chat_prose` excerpt is emitted (`provenanceKind: "prose_excerpt_only"`).
+ * 3) SEPARATION OF PROSE EXTRACTION FROM SEMANTIC AUTHORIZATION:
+ *    - `provenanceTier` is determined STRICTLY by the matched `chat_prose` turn's role
+ *      (`user` -> `"pc_known"`, `assistant` -> `"reader_observed"`).
+ *    - Backend `epistemicType` (`belief`/`hypothesis`), `holders`, `certainty`, and unverified
+ *      entity roles are NEVER automatically inherited onto a prose excerpt!
+ */
+export function verifyBackendCandidateAgainstPublicProse(params: {
+  sourceChannel: BackendSourceChannel;
+  text: string;
+  evidenceHint?: string;
+  targetFloor: number;
+  turnsUpToAsOf: CuratorChatTurn[];
+  entityHints?: string[];
+  requireExactVerbatim?: boolean;
+}): UnifiedPublicVerificationResult {
+  const {
+    sourceChannel,
+    text,
+    evidenceHint = "",
+    targetFloor,
+    turnsUpToAsOf,
+    entityHints = [],
+    requireExactVerbatim = false,
+  } = params;
+
+  const cleanText = String(text || "").trim();
+  const cleanEvidence = String(evidenceHint || "").trim();
+
+  const unmatchedReason: WithheldFactReason =
+    sourceChannel === "relation_note"
+      ? "backend_judgment_no_public_prose_grounding"
+      : sourceChannel === "milestone"
+        ? "backend_milestone_no_public_prose_grounding"
+        : sourceChannel === "planted_trace" || sourceChannel === "trace_payoff"
+          ? "trace_design_no_public_prose_grounding"
+          : "unverified_backend_ledger_no_prose";
+
+  if (!cleanText && !cleanEvidence) {
+    return {
+      admitted: false,
+      exactVerbatimInProse: false,
+      publicText: "",
+      verifiedProseExcerpt: "",
+      matchedFloor: null,
+      matchedTurnRole: null,
+      provenanceTier: "reader_observed",
+      provenanceKind: null,
+      backendTextStripped: false,
+      auditReason: unmatchedReason,
+    };
+  }
+
+  const located = locatePublicProseCandidate({
+    evidence: cleanEvidence,
+    fact: cleanText,
+    targetFloor,
+    turnsUpToAsOf,
+    involvedEntities: entityHints,
+  });
+
+  if (!located.matched || !located.matchedTurn) {
+    return {
+      admitted: false,
+      exactVerbatimInProse: false,
+      publicText: "",
+      verifiedProseExcerpt: "",
+      matchedFloor: null,
+      matchedTurnRole: null,
+      provenanceTier: "reader_observed",
+      provenanceKind: null,
+      backendTextStripped: false,
+      auditReason: unmatchedReason,
+    };
+  }
+
+  const provenanceTier: PlayerVisibleEpistemicTier =
+    located.matchedTurn.role === "user" ? "pc_known" : "reader_observed";
+
+  if (located.exactFactVerbatimInProse) {
+    return {
+      admitted: true,
+      exactVerbatimInProse: true,
+      publicText: cleanText,
+      verifiedProseExcerpt: located.verifiedProseExcerpt,
+      matchedFloor: located.matchedTurn.floor,
+      matchedTurnRole: located.matchedTurn.role,
+      provenanceTier,
+      provenanceKind: "direct_chat_prose",
+      backendTextStripped: false,
+    };
+  }
+
+  // Backend judgments (e.g. Brain relationNotes) must NEVER be replaced with unrelated prose or emitted unverified!
+  if (requireExactVerbatim) {
+    return {
+      admitted: false,
+      exactVerbatimInProse: false,
+      publicText: "",
+      verifiedProseExcerpt: "",
+      matchedFloor: null,
+      matchedTurnRole: null,
+      provenanceTier: "reader_observed",
+      provenanceKind: null,
+      backendTextStripped: false,
+      auditReason: unmatchedReason,
+    };
+  }
+
+  // Partial landing / paraphrased backend record: STRIP backend text completely, emit ONLY verified prose excerpt!
+  const strippedReason: WithheldFactReason =
+    sourceChannel === "planted_trace" || sourceChannel === "trace_payoff"
+      ? "trace_design_partially_landed_prose_only"
+      : "backend_semantics_unverified_prose_only_emitted";
+
+  return {
+    admitted: true,
+    exactVerbatimInProse: false,
+    publicText: located.verifiedProseExcerpt,
+    verifiedProseExcerpt: located.verifiedProseExcerpt,
+    matchedFloor: located.matchedTurn.floor,
+    matchedTurnRole: located.matchedTurn.role,
+    provenanceTier,
+    provenanceKind: "prose_excerpt_only",
+    backendTextStripped: true,
+    auditReason: strippedReason,
+  };
+}
+
+/**
+ * Ledger fact visibility adapter built strictly on top of `verifyBackendCandidateAgainstPublicProse`.
+ *
+ * CRITICAL (Separation of Prose Excerpt from Semantic Authorization):
+ * - NEVER inherits `rec.epistemicType` (`npc_belief`), `rec.holders`, or unverified entity-as-character
+ *   roles onto the matched prose excerpt!
+ * - `tier` is strictly `pc_known` (if matched `chat_prose` turn is `role === "user"`) or
+ *   `reader_observed` (if matched `chat_prose` turn is `role === "assistant"`).
+ * - `verifiedHolders` is strictly `[userName]` for user prose and `[]` for assistant prose.
+ * - `verifiedEntities` includes ONLY names from `confirmedPublicCharacters` appearing verbatim in
+ *   the verified prose excerpt (plus `userName` on user prose).
  */
 export function assessPublicFactVisibility(params: {
   rec: LedgerFactRecord;
   userName: string;
   turnsUpToAsOf: CuratorChatTurn[];
+  confirmedPublicCharacters?: string[];
 }):
   | {
       admitted: true;
@@ -335,6 +487,7 @@ export function assessPublicFactVisibility(params: {
       provenanceKind: "direct_chat_prose" | "prose_excerpt_only";
       publicText: string;
       evidenceQuote: string;
+      matchedFloor: number;
       verifiedEntities: string[];
       verifiedHolders: string[];
       backendSemanticsWithheld: boolean;
@@ -343,15 +496,13 @@ export function assessPublicFactVisibility(params: {
       admitted: false;
       reason: WithheldFactReason;
     } {
-  const { rec, userName, turnsUpToAsOf } = params;
+  const { rec, userName, turnsUpToAsOf, confirmedPublicCharacters = [] } = params;
   const eType: EpistemicType = sanitizeEpistemicType(rec.epistemicType, "fact");
 
   if (eType === "plan") {
     return { admitted: false, reason: "planned_unoccurred" };
   }
 
-  const evidence = String(rec.evidence || "").trim();
-  const fact = String(rec.fact || "").trim();
   const holders = Array.isArray(rec.holders) ? rec.holders : [];
   const normUser = userName.trim().toLowerCase();
   const isPcHolder =
@@ -361,16 +512,19 @@ export function assessPublicFactVisibility(params: {
       return low === normUser || low === "玩家" || low === "主角" || low === "pc" || low === "你";
     });
 
-  const located = locatePublicProseCandidate({
-    evidence,
-    fact,
+  const check = verifyBackendCandidateAgainstPublicProse({
+    sourceChannel: "fact_ledger",
+    text: String(rec.fact || ""),
+    evidenceHint: String(rec.evidence || ""),
     targetFloor: rec.floor,
     turnsUpToAsOf,
-    involvedEntities: rec.involvedEntities,
-    holders: rec.holders,
+    entityHints: [
+      ...(Array.isArray(rec.involvedEntities) ? rec.involvedEntities : []),
+      ...holders,
+    ],
   });
 
-  if (!located.matched || !located.matchedTurn) {
+  if (!check.admitted || !check.provenanceKind || check.matchedFloor === null) {
     if (eType === "belief" || eType === "hypothesis") {
       return { admitted: false, reason: "npc_belief_unexpressed_in_prose" };
     }
@@ -380,57 +534,32 @@ export function assessPublicFactVisibility(params: {
     return { admitted: false, reason: "unverified_backend_ledger_no_prose" };
   }
 
-  // Verify entity & holder names strictly against <= rec.floor chat_prose so unrevealed names can't leak via metadata!
-  const proseUpToRecFloor = turnsUpToAsOf
-    .filter((t) => t.sourceKind === "chat_prose" && t.floor <= rec.floor)
-    .map((t) => t.prose)
-    .join("\n");
-
-  const isPublicEntityName = (name: string): boolean => {
-    const trimmed = name.trim();
-    if (!trimmed) return false;
-    const low = trimmed.toLowerCase();
-    if (low === normUser || low === "玩家" || low === "主角") return true;
-    return proseUpToRecFloor.includes(trimmed);
-  };
-
-  const verifiedEntities = (Array.isArray(rec.involvedEntities) ? rec.involvedEntities : []).filter(
-    isPublicEntityName
-  );
-  const verifiedHolders = holders.filter(isPublicEntityName);
-
-  const tier: PlayerVisibleEpistemicTier =
-    eType === "belief" || eType === "hypothesis"
-      ? "npc_belief"
-      : isPcHolder
-        ? "pc_known"
-        : "reader_observed";
-
-  if (located.exactFactVerbatimInProse) {
-    return {
-      admitted: true,
-      tier,
-      provenanceKind: "direct_chat_prose",
-      publicText: fact,
-      evidenceQuote: located.verifiedProseExcerpt,
-      verifiedEntities,
-      verifiedHolders,
-      backendSemanticsWithheld: false,
-    };
+  // Strictly provenance-derived entities: ONLY confirmed public characters actually present in this verbatim excerpt!
+  const confirmedSet = new Set(confirmedPublicCharacters.map((c) => c.trim()).filter(Boolean));
+  const verifiedEntities: string[] = [];
+  if (check.matchedTurnRole === "user" && userName.trim()) {
+    verifiedEntities.push(userName.trim());
+  }
+  for (const chName of confirmedSet) {
+    if (check.verifiedProseExcerpt.includes(chName) && !verifiedEntities.includes(chName)) {
+      verifiedEntities.push(chName);
+    }
   }
 
-  // ANTI-TROJAN-HORSE GUARANTEE:
-  // Backend `rec.fact` is NOT verbatim in chat_prose -> NEVER expose `rec.fact`!
-  // Expose ONLY the verified verbatim excerpt directly from chat_prose!
+  // Strictly provenance-derived holders (ZERO unverified inheritance from rec.holders or rec.epistemicType!)
+  const verifiedHolders =
+    check.matchedTurnRole === "user" && userName.trim() ? [userName.trim()] : [];
+
   return {
     admitted: true,
-    tier,
-    provenanceKind: "prose_excerpt_only",
-    publicText: located.verifiedProseExcerpt,
-    evidenceQuote: located.verifiedProseExcerpt,
+    tier: check.provenanceTier,
+    provenanceKind: check.provenanceKind,
+    publicText: check.publicText,
+    evidenceQuote: check.verifiedProseExcerpt,
+    matchedFloor: check.matchedFloor,
     verifiedEntities,
     verifiedHolders,
-    backendSemanticsWithheld: true,
+    backendSemanticsWithheld: check.backendTextStripped,
   };
 }
 
@@ -443,8 +572,10 @@ export function buildChronicleStateInputPayload(input: {
   milestones: PlayerSafeChronicleInput["milestones"];
   relationNotes: PlayerSafeChronicleInput["relationNotes"];
   landedTraces: PlayerSafeChronicleInput["landedTraces"];
+  confirmedPublicCharacters?: string[];
 }): unknown {
   return {
+    confirmedPublicCharacters: input.confirmedPublicCharacters || [],
     publicFacts: input.publicFacts.map((f) => ({
       id: f.id,
       floor: f.floor,
@@ -522,16 +653,6 @@ export function computeChronicleFingerprint(input: {
 /**
  * Validates whether an async Chronicle curation patch anchored at `anchor` may be committed
  * against the live chat timeline & live structured state inputs up to `anchor.anchorFloor`.
- *
- * FAIL-CLOSED invariants:
- * 1) Branch / chat switch (`rejected_binding_mismatch`)
- * 2) Floor deletion / rollback (`rejected_floor_rollback`)
- * 3) Swipe / reroll at anchorFloor (`rejected_swipe_mismatch`)
- * 4) Continue growth on anchorFloor (`rejected_anchor_continued`)
- * 5) ANY character edit anywhere in `F0..anchorFloor` (`rejected_prose_diverged`)
- * 6) Required structured state input OMITTED by caller (`rejected_state_input_missing`) — NEVER skipped!
- * 7) Structured state input changed up to `anchorFloor` (`rejected_state_input_diverged`)
- * 8) Pure append (`liveMaxFloor > anchorFloor` with intact `F0..anchorFloor` & state) -> `accepted_cold_hot_merge`
  */
 export function validateAsyncCommitAgainstLiveTimeline(
   anchor: ChronicleBranchFingerprint,
@@ -617,8 +738,6 @@ export function validateAsyncCommitAgainstLiveTimeline(
     };
   }
 
-  // FAIL-CLOSED: If the anchor depends on a structured state digest, omitting `stateInputPayloadAtAnchor`
-  // MUST reject rather than silently passing!
   if (anchor.stateInputDigest !== "none") {
     if (liveAtAnchorFp.stateInputDigest === "none") {
       return {
@@ -664,9 +783,14 @@ export function validateAsyncCommitAgainstLiveTimeline(
 }
 
 /**
- * PHYSICAL INPUT-SIDE PERMISSION, PROVENANCE & TIME-BOUNDARY FIREWALL (Track A):
- * Constructs a strictly player-safe, time-bounded (`<= effectiveAsOfFloor`) input package
- * BEFORE any Chronicle extraction, indexing, or prompt assembly.
+ * PHYSICAL INPUT-SIDE UNIFIED SOURCE-PERMISSION & TIME-BOUNDARY FIREWALL (Track A v4):
+ *
+ * Enforces ONE consistent provenance gate across ALL backend channels:
+ * - `recentFacts` / `dormantFacts` -> `assessPublicFactVisibility` (deduplicated per floor+excerpt, ZERO semantic inheritance!)
+ * - `coldMilestones` -> `verifyBackendCandidateAgainstPublicProse`
+ * - `relationNotes` -> `verifyBackendCandidateAgainstPublicProse({ requireExactVerbatim: true })`
+ * - `plantedTraces.echo` & `plantedTraces.payoffNote` -> `verifyBackendCandidateAgainstPublicProse`
+ * - `confirmedPublicCharacters` -> strictly `charName` + `characterArcs[].name` appearing in `<= asOfFloor` `chat_prose`!
  */
 export function buildPlayerSafeChronicleInput(
   source: CuratorSourceBundle,
@@ -686,6 +810,25 @@ export function buildPlayerSafeChronicleInput(
   const macro = source.state.macro;
   const micro = source.state.micro;
 
+  // Build confirmed public human character registry strictly from explicit character schemas
+  // (`charName` + `characterArcs[].name`) AND require actual presence in `<= effectiveAsOfFloor` `chat_prose`!
+  // Shops (`东街阵器铺`), items (`黄铜挂钟`), organizations, locations, or future unrevealed names NEVER enter!
+  const allPublicProseUpToAsOf = turns
+    .filter((t) => t.sourceKind === "chat_prose")
+    .map((t) => t.prose)
+    .join("\n");
+  const normUser = source.userName.trim().toLowerCase();
+  const candidatePersonNames = new Set<string>();
+  if (source.charName?.trim()) candidatePersonNames.add(source.charName.trim());
+  for (const arc of macro.characterArcs || []) {
+    if (arc?.name?.trim()) candidatePersonNames.add(arc.name.trim());
+  }
+  const confirmedPublicCharacters = Array.from(candidatePersonNames).filter((name) => {
+    const low = name.toLowerCase();
+    if (!name || low === normUser || low === "玩家" || low === "主角") return false;
+    return allPublicProseUpToAsOf.includes(name);
+  });
+
   const allRawFacts: LedgerFactRecord[] = [
     ...(Array.isArray(macro.dormantFacts) ? macro.dormantFacts : []),
     ...(Array.isArray(micro.recentFacts) ? micro.recentFacts : []),
@@ -702,8 +845,15 @@ export function buildPlayerSafeChronicleInput(
   let unoccurredPlansStripped = 0;
   let ungroundedFactsWithheld = 0;
   let backendSemanticsStrippedToProse = 0;
+  let backendRelationNotesWithheld = 0;
+  let backendMilestonesWithheld = 0;
+  let backendTracesWithheld = 0;
+  let traceDesignsStrippedToProse = 0;
+  let futurePayoffsWithheld = 0;
+
   const withheldFactsAudit: WithheldFactAuditEntry[] = [];
   const seenFactKey = new Set<string>();
+  const seenExcerptKey = new Set<string>();
   const publicFacts: PlayerSafeChronicleInput["publicFacts"] = [];
 
   for (let i = 0; i < allRawFacts.length; i++) {
@@ -720,6 +870,7 @@ export function buildPlayerSafeChronicleInput(
       rec,
       userName: source.userName,
       turnsUpToAsOf: turns,
+      confirmedPublicCharacters,
     });
 
     if (!visibility.admitted) {
@@ -728,7 +879,12 @@ export function buildPlayerSafeChronicleInput(
       } else {
         ungroundedFactsWithheld += 1;
       }
-      withheldFactsAudit.push({ id, floor: rec.floor, reason: visibility.reason });
+      withheldFactsAudit.push({
+        id,
+        floor: rec.floor,
+        sourceChannel: "fact_ledger",
+        reason: visibility.reason,
+      });
       continue;
     }
 
@@ -737,9 +893,17 @@ export function buildPlayerSafeChronicleInput(
       withheldFactsAudit.push({
         id,
         floor: rec.floor,
+        sourceChannel: "fact_ledger",
         reason: "backend_semantics_unverified_prose_only_emitted",
       });
     }
+
+    // Deduplicate conflicting backend records that point to the exact same verified prose sentence on the same floor!
+    const excerptDedupeKey = `${visibility.matchedFloor}::${normalizeForLookup(visibility.evidenceQuote)}`;
+    if (seenExcerptKey.has(excerptDedupeKey)) {
+      continue;
+    }
+    seenExcerptKey.add(excerptDedupeKey);
 
     const supFloor = rec.supersededById ? rawFactFloorById.get(rec.supersededById) : undefined;
     const safeSupersededById =
@@ -762,11 +926,10 @@ export function buildPlayerSafeChronicleInput(
           floor: rec.floor,
           swipeId: rec.swipeId ?? 0,
         }),
-      // Strictly verified public prose text (NEVER unverified backend commentary!)
       fact: visibility.publicText,
       epistemicTier: visibility.tier,
-      originalEpistemicType: sanitizeEpistemicType(rec.epistemicType, "fact"),
-      certainty: sanitizeFactCertainty(rec.certainty, "confirmed"),
+      // Confirmed ONLY as "this prose excerpt appeared on screen", never inheriting backend certainty semantics!
+      certainty: "confirmed",
       provenanceKind: visibility.provenanceKind,
       involvedEntities: visibility.verifiedEntities,
       holders: visibility.verifiedHolders,
@@ -788,67 +951,200 @@ export function buildPlayerSafeChronicleInput(
     }
   }
 
-  const milestones = (Array.isArray(macro.coldMilestones) ? macro.coldMilestones : [])
-    .filter((m) => m.floor <= effectiveAsOfFloor)
-    .map((m) => ({
+  // Unified gate for `macro.coldMilestones` (Brain inscriptions NEVER bypass public prose verification!)
+  const milestones: PlayerSafeChronicleInput["milestones"] = [];
+  for (const m of Array.isArray(macro.coldMilestones) ? macro.coldMilestones : []) {
+    if (!m || m.floor > effectiveAsOfFloor) continue;
+    const check = verifyBackendCandidateAgainstPublicProse({
+      sourceChannel: "milestone",
+      text: m.inscription,
+      targetFloor: m.floor,
+      turnsUpToAsOf: turns,
+      entityHints: confirmedPublicCharacters,
+    });
+    if (!check.admitted || !check.provenanceKind) {
+      backendMilestonesWithheld += 1;
+      withheldFactsAudit.push({
+        id: m.id,
+        floor: m.floor,
+        sourceChannel: "milestone",
+        reason: check.auditReason || "backend_milestone_no_public_prose_grounding",
+      });
+      continue;
+    }
+    if (check.backendTextStripped) {
+      backendSemanticsStrippedToProse += 1;
+      withheldFactsAudit.push({
+        id: m.id,
+        floor: m.floor,
+        sourceChannel: "milestone",
+        reason: "backend_semantics_unverified_prose_only_emitted",
+      });
+    }
+    milestones.push({
       id: m.id,
       volume: m.volume,
       floor: m.floor,
-      inscription: m.inscription,
-    }));
+      inscription: check.publicText,
+      provenanceKind: check.provenanceKind,
+      evidenceQuote: check.verifiedProseExcerpt,
+    });
+  }
 
+  // Unified gate for `macro.relationNotes` (Brain relationship judgments MUST NOT leak unverified into Track A!)
   const allRelationNotes = Array.isArray(macro.relationNotes) ? macro.relationNotes : [];
-  const relationNotes = allRelationNotes
-    .filter((r) => r.floor <= effectiveAsOfFloor)
-    .map((r) => {
-      const laterSameSubject = allRelationNotes
-        .filter((other) => other.subject === r.subject && other.floor > r.floor)
-        .sort((a, b) => a.floor - b.floor)[0];
-      const supersededWithinWindow =
-        r.status === "superseded" &&
-        (!laterSameSubject || laterSameSubject.floor <= effectiveAsOfFloor);
-      return {
+  const relationNotes: PlayerSafeChronicleInput["relationNotes"] = [];
+  for (const r of allRelationNotes) {
+    if (!r || r.floor > effectiveAsOfFloor) continue;
+    const check = verifyBackendCandidateAgainstPublicProse({
+      sourceChannel: "relation_note",
+      text: r.note,
+      targetFloor: r.floor,
+      turnsUpToAsOf: turns,
+      entityHints: [r.subject],
+      requireExactVerbatim: true,
+    });
+    if (!check.admitted || !check.exactVerbatimInProse) {
+      backendRelationNotesWithheld += 1;
+      withheldFactsAudit.push({
         id: r.id,
-        subject: r.subject,
-        note: r.note,
         floor: r.floor,
-        status: supersededWithinWindow ? ("superseded" as const) : ("active" as const),
-        supersededAtFloor:
-          supersededWithinWindow && laterSameSubject ? laterSameSubject.floor : undefined,
-      };
+        sourceChannel: "relation_note",
+        reason: "backend_judgment_no_public_prose_grounding",
+      });
+      continue;
+    }
+    const laterSameSubject = allRelationNotes
+      .filter((other) => other.subject === r.subject && other.floor > r.floor)
+      .sort((a, b) => a.floor - b.floor)[0];
+    const supersededWithinWindow =
+      r.status === "superseded" &&
+      (!laterSameSubject || laterSameSubject.floor <= effectiveAsOfFloor);
+    relationNotes.push({
+      id: r.id,
+      subject: r.subject,
+      note: check.publicText,
+      floor: r.floor,
+      status: supersededWithinWindow ? "superseded" : "active",
+      provenanceKind: "direct_chat_prose",
+      supersededAtFloor:
+        supersededWithinWindow && laterSameSubject ? laterSameSubject.floor : undefined,
+    });
+  }
+
+  // Unified gate for `macro.plantedTraces` (`echo` & `payoffNote`):
+  // Sync resolving a trace proves ONLY that its narrative function may have occurred — NEVER that every detail
+  // in the original design card appeared verbatim in prose!
+  const landedTraces: PlayerSafeChronicleInput["landedTraces"] = [];
+  for (const tr of Array.isArray(macro.plantedTraces) ? macro.plantedTraces : []) {
+    if (!tr || tr.floor > effectiveAsOfFloor) continue;
+
+    const echoCheck = verifyBackendCandidateAgainstPublicProse({
+      sourceChannel: "planted_trace",
+      text: tr.echo,
+      targetFloor: tr.floor,
+      turnsUpToAsOf: turns,
+      entityHints: [tr.focus, ...confirmedPublicCharacters],
     });
 
-  let futurePayoffsWithheld = 0;
-  const landedTraces = (Array.isArray(macro.plantedTraces) ? macro.plantedTraces : [])
-    .filter((tr) => tr.floor <= effectiveAsOfFloor)
-    .map((tr) => {
-      const payoffVisible =
-        typeof tr.payoffFloor === "number" && tr.payoffFloor <= effectiveAsOfFloor;
-      if (tr.payoffNote && !payoffVisible) {
-        futurePayoffsWithheld += 1;
-      }
-      const safeRelatedFactIds = (Array.isArray(tr.relatedFactIds) ? tr.relatedFactIds : []).filter(
-        (fid) => {
-          const ff = rawFactFloorById.get(fid);
-          return typeof ff === "number" && ff <= effectiveAsOfFloor && admittedFactIdSet.has(fid);
-        }
-      );
-      return {
+    if (!echoCheck.admitted || !echoCheck.provenanceKind) {
+      backendTracesWithheld += 1;
+      withheldFactsAudit.push({
         id: tr.id,
-        focus: tr.focus,
-        echo: tr.echo,
         floor: tr.floor,
-        swipeId: tr.swipeId,
-        status: payoffVisible
-          ? (tr.status ?? "paid_off")
-          : tr.status === "retired"
-            ? "retired"
-            : ("planted" as const),
-        payoffFloor: payoffVisible ? tr.payoffFloor : undefined,
-        payoffNote: payoffVisible ? tr.payoffNote : undefined,
-        relatedFactIds: safeRelatedFactIds,
-      };
+        sourceChannel: "planted_trace",
+        reason: echoCheck.auditReason || "trace_design_no_public_prose_grounding",
+      });
+      continue;
+    }
+
+    if (echoCheck.backendTextStripped) {
+      traceDesignsStrippedToProse += 1;
+      withheldFactsAudit.push({
+        id: tr.id,
+        floor: tr.floor,
+        sourceChannel: "planted_trace",
+        reason: "trace_design_partially_landed_prose_only",
+      });
+    }
+
+    let safePayoffFloor: number | undefined;
+    let safePayoffNote: string | undefined;
+    let safePayoffProvenance: "direct_chat_prose" | "prose_excerpt_only" | undefined;
+
+    if (tr.payoffNote) {
+      const payoffInWindow =
+        typeof tr.payoffFloor === "number" && tr.payoffFloor <= effectiveAsOfFloor;
+      if (!payoffInWindow) {
+        futurePayoffsWithheld += 1;
+      } else {
+        const payoffCheck = verifyBackendCandidateAgainstPublicProse({
+          sourceChannel: "trace_payoff",
+          text: tr.payoffNote,
+          targetFloor: tr.payoffFloor!,
+          turnsUpToAsOf: turns,
+          entityHints: [tr.focus, ...confirmedPublicCharacters],
+        });
+        if (payoffCheck.admitted && payoffCheck.provenanceKind) {
+          safePayoffFloor = tr.payoffFloor;
+          safePayoffNote = payoffCheck.publicText;
+          safePayoffProvenance = payoffCheck.provenanceKind;
+          if (payoffCheck.backendTextStripped) {
+            traceDesignsStrippedToProse += 1;
+            withheldFactsAudit.push({
+              id: `${tr.id}_PAYOFF`,
+              floor: tr.payoffFloor!,
+              sourceChannel: "trace_payoff",
+              reason: "trace_design_partially_landed_prose_only",
+            });
+          }
+        } else {
+          backendTracesWithheld += 1;
+          withheldFactsAudit.push({
+            id: `${tr.id}_PAYOFF`,
+            floor: tr.payoffFloor!,
+            sourceChannel: "trace_payoff",
+            reason: "trace_design_no_public_prose_grounding",
+          });
+        }
+      }
+    }
+
+    const safeRelatedFactIds = (Array.isArray(tr.relatedFactIds) ? tr.relatedFactIds : []).filter(
+      (fid) => {
+        const ff = rawFactFloorById.get(fid);
+        return typeof ff === "number" && ff <= effectiveAsOfFloor && admittedFactIdSet.has(fid);
+      }
+    );
+
+    // Focus label is kept ONLY if it literally appeared in <= tr.floor public prose (never leaked from backstage!)
+    const proseUpToTraceFloor = turns
+      .filter((t) => t.sourceKind === "chat_prose" && t.floor <= tr.floor)
+      .map((t) => t.prose)
+      .join("\n");
+    const safeFocus =
+      tr.focus?.trim() && proseUpToTraceFloor.includes(tr.focus.trim())
+        ? tr.focus.trim()
+        : "";
+
+    landedTraces.push({
+      id: tr.id,
+      focus: safeFocus,
+      echo: echoCheck.publicText,
+      floor: tr.floor,
+      swipeId: tr.swipeId,
+      status: safePayoffFloor !== undefined
+        ? (tr.status ?? "paid_off")
+        : tr.status === "retired"
+          ? "retired"
+          : "planted",
+      provenanceKind: echoCheck.provenanceKind,
+      payoffFloor: safePayoffFloor,
+      payoffNote: safePayoffNote,
+      payoffProvenanceKind: safePayoffProvenance,
+      relatedFactIds: safeRelatedFactIds,
     });
+  }
 
   const seedSecretsStripped = (macro.seeds || []).filter((s) => Boolean(s.secret_truth?.trim())).length;
   const clockSecretsStripped = (macro.clocks || []).filter((c) =>
@@ -860,6 +1156,7 @@ export function buildPlayerSafeChronicleInput(
   const unlandedSparksStripped = (macro.sparks || []).filter((s) => s.status !== "consumed").length;
 
   const stateInputPayload = buildChronicleStateInputPayload({
+    confirmedPublicCharacters,
     publicFacts,
     milestones,
     relationNotes,
@@ -874,12 +1171,14 @@ export function buildPlayerSafeChronicleInput(
   });
 
   // Anti-backflow for volumeNumber & volumeTitle:
-  // NEVER backfill latest future Volume 2 title/number into an earlier floor view (e.g. F8)!
   const isAtLatestFloor = effectiveAsOfFloor === maxAvailableFloor;
+  const rawMilestonesUpToAsOf = (Array.isArray(macro.coldMilestones) ? macro.coldMilestones : []).filter(
+    (m) => m.floor <= effectiveAsOfFloor
+  );
   const derivedVolumeNumber = isAtLatestFloor
     ? macro.arcWave?.volumeNumber || 1
-    : milestones.length > 0
-      ? Math.max(...milestones.map((m) => m.volume))
+    : rawMilestonesUpToAsOf.length > 0
+      ? Math.max(...rawMilestonesUpToAsOf.map((m) => m.volume))
       : 1;
   const derivedVolumeTitle = isAtLatestFloor
     ? macro.arcWave?.volumeTitle || source.title
@@ -896,6 +1195,7 @@ export function buildPlayerSafeChronicleInput(
     volumeTitle: derivedVolumeTitle,
     inWorldTimeAnchor: isAtLatestFloor ? micro.inWorldTimeAnchor || "" : "",
     turns,
+    confirmedPublicCharacters,
     publicFacts,
     milestones,
     relationNotes,
@@ -911,6 +1211,10 @@ export function buildPlayerSafeChronicleInput(
       unoccurredPlansStripped,
       ungroundedFactsWithheld,
       backendSemanticsStrippedToProse,
+      backendRelationNotesWithheld,
+      backendMilestonesWithheld,
+      backendTracesWithheld,
+      traceDesignsStrippedToProse,
       futurePayoffsWithheld,
     },
   };

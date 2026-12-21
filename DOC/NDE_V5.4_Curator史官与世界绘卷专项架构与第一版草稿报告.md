@@ -219,4 +219,53 @@
 | 真实 `NdeEvalSnapshotV1` 导入与四态在场/材料分离评估 | **已真实实现**（`chronicle.ts` / `offscreen.ts`） | 否（确定性实现） | 已用 `L1_BRAIN_EVAL_CASES` 真实快照、22 楼未见角色与对话提及角色完成离线回归 | 真实模型能否基于分离后的材料与缺口避免编造人物下落 |
 | Track A 约定/澄清/别名增量梳理 & Track B 场外变化推演 | **仅框架 + Prompt + 校验层已实现** | **内置场景预览为 `offline_demo_mock`**（`demo-simulator.ts`） | 已验证协议校验、来源标记与零写回隔离 | 需授权后用真实长上下文模型在真实存档上评测语义质量、零剧透与重逢自然度 |
 
+---
+
+## 十二、独立顾问第三轮审查整改记录（玩家侧公开证据体系阶段性收口）
+
+针对独立顾问第三轮审查意见（基线 `ae55646`，含三份真实 Neon Brain 回包 `BRAIN-10` / `BRAIN-11` / `BRAIN-12` 实测导入复现），本轮不再逐字段打补丁，而是从**统一来源权限模型**与**分层职责解耦**完成玩家侧公开证据体系的阶段性收口（`schemaVersion: "curator_chronicle_v4"`）：
+
+### 1. 统一七类信息来源权限模型与单闸口核验（彻底收口全部后台通道）
+
+- **统一来源分类（`SourceAuthorityClass`）**：
+  1. `player_input_prose`（玩家亲历输入）— 第一手玩家可见，直接归属 `pc_known` + `[userName]`；
+  2. `public_story_prose`（公开故事正文）— 第一手玩家可见，默认 `reader_observed` + `[]`；
+  3. `historical_summary`（历史压缩摘要）— 显式标为 `historical_summary_only`、`evidenceQuote: ""`，绝不冒充正文或为后台记录背书；
+  4. `backend_ledger_record`（后台事实账索引）— 仅作同楼层公开正文定位线索，不得直出未核验后台文本或继承后台语义；
+  5. `backend_design_and_judgment`（后台判断与设计记录：`relationNotes`、`coldMilestones`、`plantedTraces`、弧光、时钟）— 默认仅供 Track B 或原文定位，严禁绕过公开正文闸口直出绘卷；
+  6. `unexecuted_plan`（未执行方案与切口）— 严禁进入历史绘卷；
+  7. `model_proposal`（史官语义整理提案）— 仅基于已核验公开正文产出，经分支指纹与单调水位校验合入。
+- **全通道统一公开正文核验闸口（`verifyBackendCandidateAgainstPublicProse`）**：
+  - `recentFacts` / `dormantFacts`、`relationNotes`（强制 `requireExactVerbatim: true`）、`coldMilestones`、`plantedTraces.echo` 与 `plantedTraces.payoffNote` 全部收口到同一核验函数；
+  - 彻底移除 `PublicProvenanceKind` 中的 `"backend_milestone"` / `"backend_trace_echo"` / `"backend_trace_payoff"` 旁路；
+  - 真实 `BRAIN-11` 中 Brain 在 F28 写入的后台关系判断（`对师父留下的航海器物极为看重，只肯在见到实据时松口谈旧年航道`）不再绕过边界泄漏进玩家绘卷或 Track A Prompt，同时 Track B `deriveOffscreenContextFromSnapshot` 仍可正常读取该后台材料用于幕后推演；
+  - 新增 `direct_prose_turn` 第一手正文直出机制：当后台记录/微痕被保守暂存时，对应楼层的真实公开正文仍直接呈现于绘卷时间线，保证不丢失玩家真实读过的经历。
+
+### 2. 修复“设计卡部分落地”微痕直出漏洞（`BRAIN-10` 复现）
+
+- 明确约束：**Sync 判定某条微痕已落地，仅证明其叙事功能可能触发，绝不证明原设计卡全文逐字出现在正文中**。
+- 在 `BRAIN-10` 复现路径（`TR_42_1` `focus: "东街阵器铺"`，原设计卡含 `掌柜出手阔绰，修补工期缩短一半`，而 F44 正文仅提及 `东街阵器铺最近收了好矿` 或仅落地前半句）下：
+  - 未在正文落地的设计细节（`掌柜出手阔绰`、`修补工期缩短一半`）在 `safeInput`、`store`、`projected`、`evidenceQuote` 与 Track A Prompt 中实现 **0 泄漏**；
+  - 若正文仅部分落地，微痕自动剥离未落地设计文本、降级为 `prose_excerpt_only` 并记录 `trace_design_partially_landed_prose_only`；若未匹配到足够正文证据，则保守暂存 `TR_42_1` 并由 F44 `direct_prose_turn` 直接承载真实正文。
+
+### 3. 解耦“原文摘录”与“后台语义授权” + 实体与人物彻底分家
+
+- **解耦原文提取与语义判断**：
+  - 确定性 L0 层的 `epistemicTier` 与 `holders` **严格仅由命中的 `chat_prose` 发言角色决定**（`user` → `pc_known` + `[userName]`；`assistant` → `reader_observed` + `[]`），不再自动继承后台 `rec.epistemicType`、`rec.holders` 或 `rec.certainty`；
+  - 对指向同一楼层同一原文摘录的多条冲突后台记录执行 `(matchedFloor, normalizeForLookup(publicText))` 去重，确保雾港 F6「拨紧手里的游丝」只产出一条中立的 `reader_observed` 原文摘录；
+  - 主观判断归属（`npc_belief`）、主角明确已知（`pc_known`）、自然语言关系演变（`relationshipShifts`）统一收口至语义整理层（`ChronicleCurationPatch.eventAnnotations` / `characterUpdates`）。
+- **彻底区分人物与非人物实体（零脆弱后缀黑名单）**：
+  - L0 人物档案（`store.characters`）严格限定来自已确认人物 Schema（`charName` + `state.macro.characterArcs[].name`）且**实际在 `<= asOfFloor` 的 `chat_prose` 中出现**的名单（`confirmedPublicCharacters`）；
+  - `involvedEntities` 或 `plantedTraces[].focus` 中的商铺（`东街阵器铺`）、器物（`黄铜挂钟`、`暗绿色铁盒`）、组织（`盐运账房`、`航务局`）与地点（`老巷修钟铺`）彻底不再进入 `人物档案`。
+
+### 能力边界对照表（第四轮阶段性收口 · 诚实口径）
+
+| 能力模块 | 当前真实实现状态 | 是否为演示模拟 | 离线验证情况 | 仍待真实模型验证项 |
+| --- | --- | --- | --- | --- |
+| 统一七类来源权限 + 单闸口公开正文核验（覆盖事实账、关系备注、里程碑、微痕与兑现） | **已真实实现**（`types.ts` / `isolation.ts` / `chronicle.ts`） | 否（确定性实现） | 已用真实 `BRAIN-10`、`BRAIN-11` 标准快照导出导入链路 + 双木马攻击 + 冲突后台标签复现完成离线验证 | 真实长存档上 `direct_prose_turn` 与摘录颗粒度的阅读体验 |
+| 原文摘录与语义授权解耦 + 人物/非人物实体分家 | **已真实实现**（`isolation.ts` / `chronicle.ts`） | 否（确定性实现） | 已验证 F6 冲突后台标签零继承、商铺/器物/组织零混入人物档案 | 真实长上下文模型输出 `eventAnnotations` 与 `characterUpdates` 的准确率与零剧透表现 |
+| 全文 + Fail-Closed 状态指纹、历史水位保护、单调合入、四态在场评估 | **已真实实现**（`isolation.ts` / `chronicle.ts` / `offscreen.ts`） | 否（确定性实现） | 已通过全量离线单测与分支/并发/回滚/别名/卷名防回流验证 | 接入真实宿主持久化与真实生产读链时的端到端稳定性 |
+| Track A 语义整理（约定/认知分层/关系演变） & Track B 场外推演 | **框架 + 统一协议 + 隔离校验已收口** | **内置演示为 `offline_demo_mock`**（`demo-simulator.ts`） | 已验证隔离收口与来源标记 | **下一阶段重点**：授权后执行小规模真实长上下文模型实测，评估摘要质量、零剧透与重逢自然度 |
+
+
 

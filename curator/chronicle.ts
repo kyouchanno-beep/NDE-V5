@@ -38,15 +38,21 @@ function summarizeTitle(text: string, maxLen = 22): string {
 }
 
 /**
- * Deterministic L0 World Chronicle Baseline Projection (0 tokens, 0 LLM calls).
+ * Deterministic L0 World Chronicle Baseline Projection (0 tokens, 0 LLM calls, schema v4).
  *
  * Enforces:
- * 1) Provenance-first Track A firewall via `buildPlayerSafeChronicleInput(source, { asOfFloor })`:
- *    - Backend `LedgerFactRecord` commentary never leaks unverified backstage motives/secrets;
- *    - Historical summaries remain explicitly separated (`historical_summary_only`) and never masquerade as prose;
- *    - `plantedTraces` first-landing (`floor`) and payoff (`payoffFloor`) are strictly separated.
- * 2) ZERO regex heuristics, ZERO co-occurrence causal fabrication, ZERO floor-count offscreen rulings!
- * 3) Tracks `lastBaselineFloor` separately from `lastSemanticCuratedFloor` (-1 at L0).
+ * 1) Unified single-gate Track A firewall via `buildPlayerSafeChronicleInput(source, { asOfFloor })`:
+ *    - ALL backend channels (`recentFacts`, `dormantFacts`, `relationNotes`, `coldMilestones`,
+ *      `plantedTraces.echo`, `plantedTraces.payoffNote`) pass through the same public-prose gate;
+ *    - Zero automatic inheritance of backend `epistemicType`, `holders`, or unlanded design details;
+ *    - Unindexed public `chat_prose` turns enter directly as `direct_prose_turn` so real read-through
+ *      experience is preserved even when backend cards are withheld;
+ *    - `historical_summary_only` turns stay transparently segregated and never masquerade as prose.
+ * 2) Strict Character vs. Non-Person Entity Separation:
+ *    - L0 `characters` derives ONLY from `safeInput.confirmedPublicCharacters` (`charName` +
+ *      `characterArcs[].name` literally present in `<= asOfFloor` `chat_prose`).
+ *    - Shops, items, organizations, locations, or trace focuses NEVER enter `人物档案`!
+ * 3) ZERO regex heuristics, ZERO co-occurrence causal fabrication, ZERO floor-count offscreen rulings!
  */
 export function ingestChronicleBaseline(
   source: CuratorSourceBundle,
@@ -58,10 +64,16 @@ export function ingestChronicleBaseline(
   const safeInput = buildPlayerSafeChronicleInput(source, { asOfFloor: opts?.maxFloor });
   const events: ChronicleEventRecord[] = [];
   const seenEventIds = new Set<string>();
+  const proseCoveredFloors = new Set<number>();
+  const confirmedChars = safeInput.confirmedPublicCharacters;
+
+  const extractConfirmedCharsFromText = (text: string): string[] =>
+    confirmedChars.filter((name) => text.includes(name));
 
   for (const f of safeInput.publicFacts) {
     if (seenEventIds.has(f.id)) continue;
     seenEventIds.add(f.id);
+    proseCoveredFloors.add(f.floor);
     events.push({
       id: f.id,
       floor: f.floor,
@@ -103,7 +115,7 @@ export function ingestChronicleBaseline(
       certainty: "uncertain",
       provenanceKind: "historical_summary_only",
       involvedEntities: [],
-      holders: [safeInput.userName],
+      holders: [],
       // Never masquerade a historical summary as a verbatim prose quote!
       evidenceQuote: "",
       sourceKind: "historical_summary",
@@ -115,6 +127,7 @@ export function ingestChronicleBaseline(
     const id = `MS_${m.id}`;
     if (seenEventIds.has(id)) continue;
     seenEventIds.add(id);
+    proseCoveredFloors.add(m.floor);
     events.push({
       id,
       floor: m.floor,
@@ -126,10 +139,10 @@ export function ingestChronicleBaseline(
       summary: m.inscription,
       epistemicTier: "reader_observed",
       certainty: "confirmed",
-      provenanceKind: "backend_milestone",
-      involvedEntities: [],
-      holders: [safeInput.userName],
-      evidenceQuote: "",
+      provenanceKind: m.provenanceKind,
+      involvedEntities: extractConfirmedCharsFromText(m.evidenceQuote),
+      holders: [],
+      evidenceQuote: m.evidenceQuote,
       sourceKind: "milestone",
       origin: "deterministic_l0",
     });
@@ -148,6 +161,7 @@ export function ingestChronicleBaseline(
     const traceId = `TR_${tr.id}`;
     if (!seenEventIds.has(traceId)) {
       seenEventIds.add(traceId);
+      proseCoveredFloors.add(tr.floor);
       events.push({
         id: traceId,
         floor: tr.floor,
@@ -155,13 +169,14 @@ export function ingestChronicleBaseline(
         branchSig: safeInput.fingerprint.branchSig,
         revealedAtFloor: tr.floor,
         volumeNumber: safeInput.volumeNumber,
-        title: `落地痕迹 · ${tr.focus}`,
+        title: tr.focus ? `落地痕迹 · ${tr.focus}` : `落地痕迹 · F${tr.floor}`,
         summary: tr.echo,
         epistemicTier: "reader_observed",
         certainty: "confirmed",
-        provenanceKind: "backend_trace_echo",
-        involvedEntities: [tr.focus],
-        holders: [safeInput.userName],
+        provenanceKind: tr.provenanceKind,
+        // Strictly confirmed public characters present in verified prose — NEVER promote tr.focus (shops/items) to a character!
+        involvedEntities: extractConfirmedCharsFromText(tr.echo),
+        holders: [],
         evidenceQuote: tr.echo,
         sourceKind: "planted_trace",
         origin: "deterministic_l0",
@@ -176,6 +191,7 @@ export function ingestChronicleBaseline(
       const payoffId = `TR_PAYOFF_${tr.id}`;
       if (!seenEventIds.has(payoffId)) {
         seenEventIds.add(payoffId);
+        proseCoveredFloors.add(tr.payoffFloor);
         events.push({
           id: payoffId,
           floor: tr.payoffFloor,
@@ -183,13 +199,13 @@ export function ingestChronicleBaseline(
           branchSig: safeInput.fingerprint.branchSig,
           revealedAtFloor: tr.payoffFloor,
           volumeNumber: safeInput.volumeNumber,
-          title: `伏笔呼应 · ${tr.focus}`,
+          title: tr.focus ? `伏笔呼应 · ${tr.focus}` : `伏笔呼应 · F${tr.payoffFloor}`,
           summary: tr.payoffNote,
           epistemicTier: "reader_observed",
           certainty: "confirmed",
-          provenanceKind: "backend_trace_payoff",
-          involvedEntities: [tr.focus],
-          holders: [safeInput.userName],
+          provenanceKind: tr.payoffProvenanceKind || "prose_excerpt_only",
+          involvedEntities: extractConfirmedCharsFromText(tr.payoffNote),
+          holders: [],
           evidenceQuote: tr.payoffNote,
           sourceKind: "trace_payoff",
           origin: "deterministic_l0",
@@ -200,12 +216,41 @@ export function ingestChronicleBaseline(
         fromEventId: traceId,
         toEventId: payoffId,
         kind: "confirmed_solid",
-        rationale: `F${tr.floor} 落地痕迹在 F${tr.payoffFloor} 得到明确回收呼应。`,
+        rationale: `F${tr.floor} 落地痕迹在 F${tr.payoffFloor} 正文中存在已核验的呼应锚点。`,
         evidenceFloor: tr.payoffFloor,
         revealedAtFloor: tr.payoffFloor,
         origin: "deterministic_l0",
       });
     }
+  }
+
+  // First-hand public prose preservation: emit unindexed assistant `chat_prose` turns directly as
+  // `direct_prose_turn` so real read-through experience is NEVER lost when backend cards are withheld!
+  for (const t of safeInput.turns) {
+    if (t.sourceKind !== "chat_prose" || t.role !== "assistant" || !t.prose.trim()) continue;
+    if (proseCoveredFloors.has(t.floor)) continue;
+    const id = `PROSE_F${t.floor}`;
+    if (seenEventIds.has(id)) continue;
+    seenEventIds.add(id);
+    proseCoveredFloors.add(t.floor);
+    events.push({
+      id,
+      floor: t.floor,
+      swipeId: t.swipeId,
+      branchSig: safeInput.fingerprint.branchSig,
+      revealedAtFloor: t.floor,
+      volumeNumber: safeInput.volumeNumber,
+      title: summarizeTitle(t.prose),
+      summary: t.prose,
+      epistemicTier: "reader_observed",
+      certainty: "confirmed",
+      provenanceKind: "direct_chat_prose",
+      involvedEntities: extractConfirmedCharsFromText(t.prose),
+      holders: [],
+      evidenceQuote: t.prose,
+      sourceKind: "direct_prose_turn",
+      origin: "deterministic_l0",
+    });
   }
 
   events.sort((a, b) => a.floor - b.floor || a.id.localeCompare(b.id));
@@ -259,54 +304,50 @@ export function ingestChronicleBaseline(
     }
   }
 
-  // Deterministic L0 character registry — NEVER infers offscreen from floor count!
+  // Deterministic L0 character registry:
+  // Seeded STRICTLY from `safeInput.confirmedPublicCharacters` (confirmed human character schemas
+  // appearing verbatim in <= asOfFloor `chat_prose`). Shops, items, organizations, places, and
+  // unverified backend entities NEVER enter `characters` (`人物档案`)!
+  const publicProseTurns = safeInput.turns.filter((t) => t.sourceKind === "chat_prose");
   const charMap = new Map<string, ChronicleCharacterRecord>();
-  const ensureChar = (
-    rawName: string,
-    floor: number,
-    mentionedInPublicEvent: boolean
-  ): ChronicleCharacterRecord | null => {
-    const name = rawName.trim();
-    if (!name || name === safeInput.userName || name === "玩家" || name === "主角") return null;
-    const existing = charMap.get(name);
-    if (existing) {
-      existing.firstSeenFloor = Math.min(existing.firstSeenFloor, floor);
-      existing.lastMentionedFloor = Math.max(existing.lastMentionedFloor, floor);
-      if (mentionedInPublicEvent && existing.presenceStatus === "unknown") {
-        existing.presenceStatus = "recently_mentioned";
-      }
-      return existing;
-    }
-    const created: ChronicleCharacterRecord = {
+
+  for (const name of confirmedChars) {
+    const mentionFloors = publicProseTurns
+      .filter((t) => t.prose.includes(name))
+      .map((t) => t.floor);
+    if (mentionFloors.length === 0) continue;
+
+    const firstSeenFloor = Math.min(...mentionFloors);
+    const lastMentionedFloor = Math.max(...mentionFloors);
+    const relatedEventIds = events
+      .filter(
+        (ev) =>
+          ev.involvedEntities.includes(name) ||
+          ev.evidenceQuote.includes(name) ||
+          ev.summary.includes(name)
+      )
+      .map((ev) => ev.id);
+
+    charMap.set(name, {
       id: slugifyId("CHR", name),
       canonicalName: name,
       aliases: [],
-      firstSeenFloor: floor,
-      lastMentionedFloor: floor,
+      firstSeenFloor,
+      lastMentionedFloor,
       // Honest presence default: NEVER guess "explicitly_offscreen" from floor distance
       // and NEVER claim "explicitly_onstage" solely from name mention!
-      presenceStatus: mentionedInPublicEvent ? "recently_mentioned" : "unknown",
+      presenceStatus: "recently_mentioned",
       presenceHistory: [],
       publicRoles: [],
       notableTraits: [],
       relationshipArc: [],
-      relatedEventIds: [],
-    };
-    charMap.set(name, created);
-    return created;
-  };
-
-  for (const ev of events) {
-    for (const ent of ev.involvedEntities) {
-      const ch = ensureChar(ent, ev.floor, true);
-      if (ch && !ch.relatedEventIds.includes(ev.id)) {
-        ch.relatedEventIds.push(ev.id);
-      }
-    }
+      relatedEventIds,
+    });
   }
 
+  // Attach ONLY prose-verified relationNotes belonging to confirmed public characters
   for (const rn of safeInput.relationNotes) {
-    const ch = ensureChar(rn.subject, rn.floor, false);
+    const ch = charMap.get(rn.subject.trim());
     if (!ch) continue;
     ch.relationshipArc.push({
       id: rn.id,
@@ -327,8 +368,17 @@ export function ingestChronicleBaseline(
     })
     .sort((a, b) => b.lastMentionedFloor - a.lastMentionedFloor || a.firstSeenFloor - b.firstSeenFloor);
 
+  const stats = safeInput.strippedBackstageStats;
+  const totalStrippedOrWithheld =
+    stats.ungroundedFactsWithheld +
+    stats.backendRelationNotesWithheld +
+    stats.backendMilestonesWithheld +
+    stats.backendTracesWithheld;
+  const totalDowngradedToProse =
+    stats.backendSemanticsStrippedToProse + stats.traceDesignsStrippedToProse;
+
   const store: WorldChronicleStore = {
-    schemaVersion: "curator_chronicle_v3",
+    schemaVersion: "curator_chronicle_v4",
     chatBindingKey: safeInput.chatBindingKey,
     storyTitle: source.title,
     userName: safeInput.userName,
@@ -351,7 +401,7 @@ export function ingestChronicleBaseline(
       factCorrections: {},
     },
     withheldFactsAudit: safeInput.withheldFactsAudit,
-    strippedBackstageStats: safeInput.strippedBackstageStats,
+    strippedBackstageStats: stats,
     curationLog: [
       {
         id: slugifyId("AUDIT", `l0_${safeInput.fingerprint.branchSig}_${latestFloor}`),
@@ -360,7 +410,7 @@ export function ingestChronicleBaseline(
         anchorFloor: latestFloor,
         liveMaxFloor: latestFloor,
         outcome: "accepted_exact",
-        reason: `L0 确定性基线已投影（0 Token · F0–F${latestFloor}，含 ${events.length} 条公开依据事件、${characters.length} 位人物；未核验后台语义转原文 ${safeInput.strippedBackstageStats.backendSemanticsStrippedToProse} 条、完全暂存 ${safeInput.strippedBackstageStats.ungroundedFactsWithheld} 条）。`,
+        reason: `L0 统一来源权限基线已投影（0 Token · F0–F${latestFloor}，含 ${events.length} 条公开依据事件、${characters.length} 位已确认人物；未核验后台记录保守暂存 ${totalStrippedOrWithheld} 条，转纯原文节选 ${totalDowngradedToProse} 条）。`,
         addedEvents: events.length,
         addedPromises: 0,
         addedCausalLinks: causalLinks.length,
@@ -419,20 +469,21 @@ export function buildPlayerChroniclePrompt(
     "你的唯一职责：基于玩家已亲眼读到的公开正文（第一手出处），增量维护一份防剧透、可溯源、克制留白的《世界绘卷》。",
     "",
     "【铁律】",
-    "1. 只能依据本次提供的 <= 锚点楼层的公开正文整理，严禁猜测幕后动机、未揭示身份、未发生计划或更晚楼层内容。",
-    "2. 必须严格区分三类玩家可见认知层级：",
+    "1. 只能依据本次提供的 <= 锚点楼层的公开正文整理，严禁猜测幕后动机、后台关系判断、未落地设计细节、未揭示身份或更晚楼层内容。",
+    "2. 必须严格区分三类玩家可见认知层级（通过 eventAnnotations 显式标注，不盲目沿用后台标签）：",
     "   - reader_observed：正文已读（含玩家读到的第三人称切镜/旁观内容，即便主角本人未必知情）",
-    "   - pc_known：主角亲历或明确掌握且有正文原文依据",
+    "   - pc_known：主角亲历、亲口发出或经公开正文核验由主角直接掌握的既定信息",
     "   - npc_belief：人物在正文公开表达的主观猜疑或误判，绝不可升格为客观真相",
     "3. 历史摘要参考（若有）仅作背景线索，不可冒充正文原句引用。",
-    "4. 人物关系演变必须使用克制自然语言定性描述（A04），严禁好感度数值；人物在场状态严禁按未出现楼层数猜测，缺乏依据请标注 recently_mentioned 或 unknown。",
-    "5. 每条约定、身份揭示、澄清覆盖、因果连线必须标注最早可公开楼层 revealedAtFloor / supersededAtFloor <= 本次锚点楼层。",
+    "4. 人物档案（characterUpdates）仅收录真实人类/有自主意志的角色，严禁将店铺、器物、地点、组织或线索焦点的名称写入人物档案。",
+    "5. 人物关系演变必须使用克制自然语言定性描述（A04），严禁好感度数值；人物在场状态严禁按未出现楼层数猜测，缺乏依据请标注 recently_mentioned 或 unknown。",
+    "6. 每条约定、身份揭示、澄清覆盖、因果连线与事件认知标注必须标注最早可公开楼层 <= 本次锚点楼层。",
   ].join("\n");
 
   const existingCatalog = boundedProjection
     ? [
         `已有绘卷边界：<= F${asOf}（可见事件 ${boundedProjection.events.length} 条 · 可见人物 ${boundedProjection.characters.length} 位 · 可见约定 ${boundedProjection.promises.length} 项）`,
-        `截至 F${asOf} 人物名录：${boundedProjection.characters.map((c) => c.canonicalName).join("、") || "（空）"}`,
+        `截至 F${asOf} 已确认人物名录：${boundedProjection.characters.map((c) => c.canonicalName).join("、") || "（空）"}`,
       ].join("\n")
     : "已有绘卷：尚无历史索引（首次整理）。";
 
@@ -454,20 +505,29 @@ export function buildPlayerChroniclePrompt(
     (deltaFacts.length > 0 ? deltaFacts : safeInput.publicFacts.slice(-10))
       .map(
         (f) =>
-          `- [F${f.floor}][${f.epistemicTier}][${f.provenanceKind}][id=${f.id}] ${f.fact}（涉事：${f.involvedEntities.join("、") || "无"}；知情：${f.holders.join("、") || "公开"}）`
+          `- [F${f.floor}][${f.provenanceKind}][id=${f.id}] ${f.fact}`
       )
-      .join("\n") || "（无已核验原文锚点）";
+      .join("\n") || "（无额外摘录锚点，请直接以第一手公开正文为准）";
+
+  const verifiedTraceLines = safeInput.landedTraces
+    .filter((tr) => tr.floor <= asOf)
+    .map((tr) => {
+      const payoffPart =
+        typeof tr.payoffFloor === "number" && tr.payoffNote && tr.payoffFloor <= asOf
+          ? `；F${tr.payoffFloor} 核验回响原文：${tr.payoffNote}`
+          : "";
+      const focusLabel = tr.focus ? `${tr.focus}：` : "";
+      return `- [F${tr.floor}][${tr.id}][${tr.provenanceKind}] ${focusLabel}${tr.echo}${payoffPart}`;
+    });
 
   const tracesBlock =
-    safeInput.landedTraces
-      .map((tr) => {
-        const payoffPart =
-          typeof tr.payoffFloor === "number" && tr.payoffNote && tr.payoffFloor <= asOf
-            ? `；F${tr.payoffFloor} 呼应：${tr.payoffNote}`
-            : "";
-        return `- [F${tr.floor}][${tr.id}] ${tr.focus}：${tr.echo}${payoffPart}`;
-      })
-      .join("\n") || "（无）";
+    verifiedTraceLines.length > 0
+      ? [
+          "",
+          `【四、已核验落地痕迹原文节选（仅保留 <= F${asOf} 正文实际出现片段，未落地设计细节已剥离）】`,
+          verifiedTraceLines.join("\n"),
+        ].join("\n")
+      : "";
 
   const userPrompt = [
     `故事卷目：第 ${safeInput.volumeNumber} 卷《${safeInput.volumeTitle}》`,
@@ -481,10 +541,8 @@ export function buildPlayerChroniclePrompt(
     proseBlock,
     summaryBlock,
     "",
-    `【三、已核验原文锚点与认知视角标注（未核验后台语义已保守暂存）】`,
+    `【三、已核验原文摘录锚点（仅含正文原句，未核验后台语义、关系判断与私密标签已物理剥离）】`,
     factsBlock,
-    "",
-    `【四、已落地痕迹（截至 F${asOf}）】`,
     tracesBlock,
     "",
     "请输出增量 ChronicleCurationPatch JSON（严格限定于 <= F" + asOf + " 的公开依据）。",
@@ -593,6 +651,22 @@ export function applyChronicleCurationPatch(
       nextEvents.push(ev);
       eventMap.set(ev.id, ev);
       addedEvents += 1;
+    }
+  }
+
+  // Semantic annotations from Curator model (or offline demo mock) reading ONLY public prose:
+  // Separates verbatim prose extraction (L0) from semantic tier/holder classification!
+  for (const ann of patch.eventAnnotations || []) {
+    if (ann.annotatedAtFloor > coldCap) continue;
+    const idx = nextEvents.findIndex((e) => e.id === ann.targetEventId);
+    if (idx >= 0 && nextEvents[idx].floor <= coldCap) {
+      nextEvents[idx] = {
+        ...nextEvents[idx],
+        epistemicTier: ann.epistemicTier,
+        holders: ann.holders ? [...ann.holders] : nextEvents[idx].holders,
+        title: ann.title || nextEvents[idx].title,
+        summary: ann.summary || nextEvents[idx].summary,
+      };
     }
   }
 
@@ -773,12 +847,18 @@ export function applyChronicleCurationPatch(
               ? `热段正文 · F${turn.floor}`
               : `热段摘要 · F${turn.floor}`,
           summary: text.slice(0, 96) + (text.length > 96 ? "…" : ""),
-          epistemicTier: "reader_observed",
+          epistemicTier:
+            turn.sourceKind === "chat_prose" && turn.role === "user"
+              ? "pc_known"
+              : "reader_observed",
           certainty: turn.sourceKind === "chat_prose" ? "confirmed" : "uncertain",
           provenanceKind:
             turn.sourceKind === "chat_prose" ? "direct_chat_prose" : "historical_summary_only",
           involvedEntities: [],
-          holders: [existingStore.userName],
+          holders:
+            turn.sourceKind === "chat_prose" && turn.role === "user"
+              ? [existingStore.userName]
+              : [],
           evidenceQuote:
             turn.sourceKind === "chat_prose"
               ? turn.prose.slice(0, 88) + (turn.prose.length > 88 ? "…" : "")
@@ -1041,9 +1121,18 @@ export function projectChronicleAtFloor(
     });
 
     const visibleRelEventIds = ch.relatedEventIds.filter((eid) => baseVisibleEventMap.has(eid));
+    const proseMentionFloorsUpToView = store.turns
+      .filter(
+        (t) =>
+          t.sourceKind === "chat_prose" &&
+          t.floor <= clampedFloor &&
+          t.prose.includes(ch.canonicalName)
+      )
+      .map((t) => t.floor);
     const eventFloors = visibleRelEventIds
       .map((eid) => baseVisibleEventMap.get(eid)!.floor)
-      .concat(visibleArc.map((s) => s.floor));
+      .concat(visibleArc.map((s) => s.floor))
+      .concat(proseMentionFloorsUpToView);
     const clampedLastMentioned =
       eventFloors.length > 0
         ? Math.max(...eventFloors)
@@ -1058,7 +1147,7 @@ export function projectChronicleAtFloor(
     const derivedPresenceStatus: CharacterPresenceState =
       visiblePresenceHistory.length > 0
         ? visiblePresenceHistory[visiblePresenceHistory.length - 1].status
-        : visibleRelEventIds.length > 0
+        : visibleRelEventIds.length > 0 || proseMentionFloorsUpToView.length > 0
           ? "recently_mentioned"
           : "unknown";
 

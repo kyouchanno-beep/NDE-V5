@@ -57,11 +57,50 @@ function buildDemoMockPatch(
 ): ChronicleCurationPatch {
   const promises: ChroniclePromiseRecord[] = [];
   const causalLinks: ChronicleCausalLink[] = [];
+  const eventAnnotations: NonNullable<ChronicleCurationPatch["eventAnnotations"]> = [];
   const factSupersessions: NonNullable<ChronicleCurationPatch["factSupersessions"]> = [];
   const characterUpdates: NonNullable<ChronicleCurationPatch["characterUpdates"]> = [];
 
   if (source.sourceOrigin === "builtin_demo" && source.scenarioId === "mist_harbor") {
+    if (anchorFloor >= 6) {
+      characterUpdates.push({
+        canonicalName: "林砚",
+        relationshipShifts: [
+          {
+            id: "DEMO_RN_MIST_LY_F6",
+            floor: 6,
+            revealedAtFloor: 6,
+            summary:
+              "（离线演示示例）初次登门修表时言语克制、保持礼貌距离，只在提及旧船号时略顿一瞬。",
+            status: anchorFloor >= 24 ? "superseded" : "active",
+            supersededAtFloor: anchorFloor >= 24 ? 24 : undefined,
+            origin: "offline_demo_mock",
+          },
+        ],
+      });
+    }
+
     if (anchorFloor >= 10) {
+      eventAnnotations.push({
+        targetEventId: "EV_F10_1",
+        epistemicTier: "pc_known",
+        holders: ["陈屿"],
+        annotatedAtFloor: 10,
+        origin: "offline_demo_mock",
+      });
+      characterUpdates.push({
+        canonicalName: "周叙",
+        relationshipShifts: [
+          {
+            id: "DEMO_RN_MIST_ZX_F10",
+            floor: 10,
+            revealedAtFloor: 10,
+            summary: "（离线演示示例）在雨巷中托付带口信给城南药铺，显露出谨慎试探中的托付意愿。",
+            status: "active",
+            origin: "offline_demo_mock",
+          },
+        ],
+      });
       const resolvedAt22 = anchorFloor >= 22;
       promises.push({
         id: "DEMO_PRM_MIST_F10",
@@ -82,7 +121,61 @@ function buildDemoMockPatch(
       });
     }
 
+    if (anchorFloor >= 12) {
+      eventAnnotations.push({
+        targetEventId: "EV_F12_CUTAWAY",
+        epistemicTier: "reader_observed",
+        holders: [],
+        annotatedAtFloor: 12,
+        origin: "offline_demo_mock",
+      });
+    }
+
+    if (anchorFloor >= 14) {
+      eventAnnotations.push({
+        targetEventId: "EV_F14_1",
+        epistemicTier: "npc_belief",
+        holders: ["顾明微"],
+        annotatedAtFloor: 14,
+        origin: "offline_demo_mock",
+      });
+      characterUpdates.push({
+        canonicalName: "顾明微",
+        relationshipShifts: [
+          {
+            id: "DEMO_RN_MIST_GMW_F14",
+            floor: 14,
+            revealedAtFloor: 14,
+            summary: "（离线演示示例）报馆采访中误将陈屿疑作盐务署暗访人员，言辞带戒备。",
+            status: anchorFloor >= 18 ? "superseded" : "active",
+            supersededAtFloor: anchorFloor >= 18 ? 18 : undefined,
+            origin: "offline_demo_mock",
+          },
+        ],
+      });
+    }
+
     if (anchorFloor >= 18) {
+      eventAnnotations.push({
+        targetEventId: "EV_F18_1",
+        epistemicTier: "pc_known",
+        holders: ["陈屿"],
+        annotatedAtFloor: 18,
+        origin: "offline_demo_mock",
+      });
+      characterUpdates.push({
+        canonicalName: "顾明微",
+        relationshipShifts: [
+          {
+            id: "DEMO_RN_MIST_GMW_F18",
+            floor: 18,
+            revealedAtFloor: 18,
+            summary: "（离线演示示例）亲眼见到药铺结账后收起误解，改口递出报馆联系方式。",
+            status: "active",
+            origin: "offline_demo_mock",
+          },
+        ],
+      });
       factSupersessions.push({
         targetEventId: "EV_F14_1",
         supersededById: "EV_F18_1",
@@ -91,7 +184,24 @@ function buildDemoMockPatch(
       });
     }
 
+    if (anchorFloor >= 22) {
+      eventAnnotations.push({
+        targetEventId: "EV_F22_1",
+        epistemicTier: "pc_known",
+        holders: ["陈屿"],
+        annotatedAtFloor: 22,
+        origin: "offline_demo_mock",
+      });
+    }
+
     if (anchorFloor >= 24) {
+      eventAnnotations.push({
+        targetEventId: "EV_F24_1",
+        epistemicTier: "pc_known",
+        holders: ["陈屿"],
+        annotatedAtFloor: 24,
+        origin: "offline_demo_mock",
+      });
       characterUpdates.push({
         canonicalName: "林砚",
         aliases: [
@@ -107,6 +217,16 @@ function buildDemoMockPatch(
             label: "三年前沉船案司仪（F24 亲口坦白）",
             revealedAtFloor: 24,
             evidenceFloor: 24,
+            origin: "offline_demo_mock",
+          },
+        ],
+        relationshipShifts: [
+          {
+            id: "DEMO_RN_MIST_LY_F24",
+            floor: 24,
+            revealedAtFloor: 24,
+            summary: "（离线演示示例）临别当面坦白本名沈砚，并托付半枚铜钥匙约定归港共算旧账。",
+            status: "active",
             origin: "offline_demo_mock",
           },
         ],
@@ -141,6 +261,13 @@ function buildDemoMockPatch(
     }
   } else if (source.sourceOrigin === "builtin_demo" && source.scenarioId === "rainy_bookshop") {
     if (anchorFloor >= 4) {
+      eventAnnotations.push({
+        targetEventId: "BK_F4_1",
+        epistemicTier: "pc_known",
+        holders: ["林深"],
+        annotatedAtFloor: 4,
+        origin: "offline_demo_mock",
+      });
       const fulfilledAt12 = anchorFloor >= 12;
       promises.push({
         id: "DEMO_PRM_BOOK_F4",
@@ -160,7 +287,23 @@ function buildDemoMockPatch(
         origin: "offline_demo_mock",
       });
     }
+    if (anchorFloor >= 8) {
+      eventAnnotations.push({
+        targetEventId: "BK_F8_1",
+        epistemicTier: "npc_belief",
+        holders: ["苏禾"],
+        annotatedAtFloor: 8,
+        origin: "offline_demo_mock",
+      });
+    }
     if (anchorFloor >= 10) {
+      eventAnnotations.push({
+        targetEventId: "BK_F10_1",
+        epistemicTier: "pc_known",
+        holders: ["林深"],
+        annotatedAtFloor: 10,
+        origin: "offline_demo_mock",
+      });
       characterUpdates.push({
         canonicalName: "陆青",
         presenceUpdate: {
@@ -169,6 +312,16 @@ function buildDemoMockPatch(
           evidenceNote: "F10 陆青背帆布包明确道别，前往邻市档案馆修补地方志两周。",
           origin: "offline_demo_mock",
         },
+        relationshipShifts: [
+          {
+            id: "DEMO_RN_BOOK_LQ_F10",
+            floor: 10,
+            revealedAtFloor: 10,
+            summary: "（离线演示示例）临行前借出装帧工具盒，并约好回城带炭焙乌龙喝茶。",
+            status: "active",
+            origin: "offline_demo_mock",
+          },
+        ],
       });
       promises.push({
         id: "DEMO_PRM_BOOK_F10",
@@ -184,6 +337,28 @@ function buildDemoMockPatch(
         origin: "offline_demo_mock",
       });
     }
+    if (anchorFloor >= 12) {
+      eventAnnotations.push({
+        targetEventId: "BK_F12_1",
+        epistemicTier: "pc_known",
+        holders: ["林深"],
+        annotatedAtFloor: 12,
+        origin: "offline_demo_mock",
+      });
+      characterUpdates.push({
+        canonicalName: "苏禾",
+        relationshipShifts: [
+          {
+            id: "DEMO_RN_BOOK_SH_F12",
+            floor: 12,
+            revealedAtFloor: 12,
+            summary: "（离线演示示例）接过修平的散页诗集后，把阁楼备用钥匙放回明处挂钩。",
+            status: "active",
+            origin: "offline_demo_mock",
+          },
+        ],
+      });
+    }
   }
 
   return {
@@ -191,6 +366,7 @@ function buildDemoMockPatch(
     origin: "offline_demo_mock",
     anchorFingerprint: safeInput.fingerprint,
     coveredUpToFloor: anchorFloor,
+    eventAnnotations,
     characterUpdates,
     promises,
     causalLinks,
