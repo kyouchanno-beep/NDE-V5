@@ -2434,6 +2434,8 @@ export function mergeBrainPayload(
     }
 
     next.macro.sparks = [...freshSparks, ...retainedConsumed, ...retainedCrossBoxUnmet];
+    next.macro.intentionalEmptyBox =
+      freshSparks.length === 0 && !convergeDirectiveRejected && !directivesChangedMidFlight;
   }
 
   // P1-3: Apply exited-focus spark cleanup on Brain cold-abort/exit AND on rejected
@@ -3703,7 +3705,14 @@ export function evaluateBrainWakeup(
   const unreviewedReserveCount = (state.micro.unreviewedUnlockedSparkIds || []).filter((id) =>
     state.macro.sparks.some((s) => s.id === id && s.status === "available" && !s.blockedLeak)
   ).length;
-  if (usableTotalSparks === 0 && unreviewedReserveCount === 0 && state.micro.turnsSinceBrain >= 1) {
+  // Only pierce cooldown on empty box when the box actually had cards that were depleted
+  // (NOT when Brain explicitly emitted an intentional whitespace box `- 暂无新切口`).
+  if (
+    usableTotalSparks === 0 &&
+    unreviewedReserveCount === 0 &&
+    !state.macro.intentionalEmptyBox &&
+    state.micro.turnsSinceBrain >= 1
+  ) {
     return {
       shouldWake: true,
       kind: "brain_tick",

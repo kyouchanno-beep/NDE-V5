@@ -19785,3 +19785,191 @@ test("V5.4 Phase 1 Brain Creative Upgrade: dual-direction workflow, 5-layer sepa
   assert.ok(!combinedAll.includes("药铺"), "Illustrative brief example must NEVER be hardcoded in production prompt");
 });
 
+test("V5.4 Phase 1 Fixes & Phase 2 Character Believability: lens false-positive guards, A03 payoff unification, zero quotas, intentional empty-box cooldown, and character autonomy cross-check", () => {
+  const ctx = harvestContext({
+    chatId: "v54_p2_checks",
+    charName: "林知秋",
+    userName: "许言",
+    charDescription: "南街拐角绿植铺店主，温和带点冷幽默。",
+    worldbookEntries: [
+      {
+        name: "南街老社区",
+        constant: true,
+        enabled: true,
+        content: "安静的旧居民街区，拐角连着面包房与绿植铺。",
+      },
+    ],
+    chat: [
+      { is_user: false, mes: "阳光斜落进绿植铺玻璃门，林知秋擦了擦指尖的湿泥。" },
+      { is_user: true, mes: "我拎着发黄的小绿萝走进店里，问她有没有耐阴好养的盆栽。" },
+      { is_user: false, mes: "林知秋看了眼盆底透气孔，笑说是水浇勤了闷根。" },
+    ],
+  });
+  const stBase = createDefaultState("v54_p2_checks");
+  stBase.macro.initialized = true;
+  stBase.macro.lastBrainFloor = 2;
+
+  // 1) Ordinary worldbook opening MUST NOT falsely trigger C04_MULTIPARTY_STAKES
+  const opsOrdinaryInit = selectTailConditionalOperators(createDefaultState("v54_ord_init"), 2, {
+    isInit: true,
+    hasWorldbook: true,
+  });
+  assert.equal(opsOrdinaryInit.length, 1, "Ordinary opening with worldbook should mount only C01_OPENING_SPARK");
+  assert.equal(opsOrdinaryInit[0].id, "C01_OPENING_SPARK");
+  assert.ok(
+    !opsOrdinaryInit.some((o) => o.id === "C04_MULTIPARTY_STAKES"),
+    "Having a worldbook alone MUST NOT trigger C04_MULTIPARTY_STAKES on Init"
+  );
+
+  // Explicit multi-party narrativeProfile on Init DOES allow C04_MULTIPARTY_STAKES (with null-premise guard)
+  const opsSchemeInit = selectTailConditionalOperators(createDefaultState("v54_scheme_init"), 2, {
+    isInit: true,
+    hasWorldbook: true,
+    narrativeProfile: { tone: "auto", focuses: ["scheme_tactics"], customNote: "" },
+  });
+  assert.equal(opsSchemeInit.length, 2);
+  assert.equal(opsSchemeInit[1].id, "C04_MULTIPARTY_STAKES");
+  assert.ok(opsSchemeInit[1].prompt.includes("若其实只是平实生活或单线初遇"));
+
+  // 2) Calm daily save with a ready objective_deadline clock (e.g., daily schedule/timer)
+  // MUST keep C03_DAILY_TEXTURE and MUST NOT be crowded out by C04_MULTIPARTY_STAKES or A03_AFTERMATH_PAYOFF
+  const stDailyWithClock = createDefaultState("v54_daily_ready_clock");
+  stDailyWithClock.macro.initialized = true;
+  stDailyWithClock.macro.arcWave.tidalPhase = "seeding";
+  stDailyWithClock.micro.tensionHistory = [
+    { floor: 12, level: "calm", mood: "neutral" },
+    { floor: 14, level: "calm", mood: "neutral" },
+  ];
+  stDailyWithClock.macro.clocks = [
+    {
+      id: "CLK_DAILY_TIMER",
+      title: "下午时段切换",
+      clockKind: "objective_deadline",
+      progress: 2,
+      maxSteps: 2,
+      onstage_sign: "午后日光渐渐斜过窗台",
+      status: "ready",
+      trigger_hint: "跨过两个常规时段",
+      secret_consequence: "傍晚自然打烊收摊",
+    },
+  ];
+  const opsDailyClock = selectTailConditionalOperators(stDailyWithClock, 14, { isInit: false });
+  assert.ok(
+    opsDailyClock.some((o) => o.id === "C03_DAILY_TEXTURE"),
+    "Calm daily save with a ready deadline clock must retain C03_DAILY_TEXTURE"
+  );
+  assert.ok(
+    !opsDailyClock.some((o) => o.id === "C04_MULTIPARTY_STAKES"),
+    "Calm daily save with a generic ready clock must NOT trigger C04_MULTIPARTY_STAKES"
+  );
+  assert.ok(
+    !opsDailyClock.some((o) => o.id === "A03_AFTERMATH_PAYOFF"),
+    "Calm daily save with a generic ready clock must NOT trigger A03_AFTERMATH_PAYOFF"
+  );
+
+  // 3) C05_PIVOT_REFRAME explicitly allows null premise ("并非真正改道")
+  const stImprov = createDefaultState("v54_improv_null");
+  stImprov.macro.initialized = true;
+  const opsImprov = selectTailConditionalOperators(stImprov, 10, { isInit: false, hasImprovSeeds: true });
+  const c05 = opsImprov.find((o) => o.id === "C05_PIVOT_REFRAME");
+  assert.ok(c05, "C05_PIVOT_REFRAME mounts when fresh improv seeds exist");
+  assert.ok(c05!.prompt.includes("若并非真正改道"), "C05 must explicitly allow rejecting pivot presupposition");
+
+  // 4) A03_AFTERMATH_PAYOFF strictly separates already-landed payoff from preparing future echo
+  const stMatureTrace = createDefaultState("v54_mature_trace");
+  stMatureTrace.macro.initialized = true;
+  stMatureTrace.macro.plantedTraces = [
+    {
+      id: "TR_4_1",
+      focus: "铜钥匙",
+      motif: "门框上挂着一把氧化发黑的旧铜钥匙",
+      echo: "门框铁钉上垂着一把磨圆了齿痕的旧铜钥匙",
+      floor: 4,
+      swipeId: 0,
+      status: "planted",
+    },
+  ];
+  const opsTrace = selectTailConditionalOperators(stMatureTrace, 14, { isInit: false });
+  const a03 = opsTrace.find((o) => o.id === "A03_AFTERMATH_PAYOFF");
+  assert.ok(a03, "Mature unpaid trace triggers A03_AFTERMATH_PAYOFF");
+  assert.ok(
+    a03!.prompt.includes("仅当已在正文实质兑现时") && a03!.prompt.includes("单纯物件重现或准备下轮再提都不算回收"),
+    "A03 must unify trace payoff semantics with Brain schema (no premature [伏笔回收] on future prep)"
+  );
+
+  // 5) Mechanical creation quotas removed & V5.4 Phase 2 Character Believability & Autonomy present
+  const initP = buildBrainInitPrompt(ctx, createDefaultState("v54_p2_init"), "开卷");
+  const tickP = buildBrainTickPrompt(ctx, stBase, "续脉");
+  for (const [label, prompt] of [
+    ["init", initP],
+    ["tick", tickP],
+  ] as const) {
+    assert.ok(!prompt.systemPrompt.includes("提出 2~3 个本质不同的候选构思"), `${label}: rigid candidate quota removed`);
+    assert.ok(!prompt.systemPrompt.includes("3~6 条独立活切口"), `${label}: rigid spark count quota removed`);
+    assert.ok(!prompt.systemPrompt.includes("延展至 3~6 条"), `${label}: rigid 4-slot extension quota removed`);
+    assert.ok(!prompt.systemPrompt.includes("保留 1~2 条标 [退路]"), `${label}: rigid safe-exit count quota removed`);
+    assert.ok(prompt.systemPrompt.includes("不设硬性条数配额"), `${label}: value-driven card selection stated`);
+    assert.ok(prompt.systemPrompt.includes("最多收纳 6 条"), `${label}: engine capacity cap separated clearly`);
+    // Phase 2 character believability & autonomy core angles + anti-post-hoc rationalization + self-invoked palette
+    assert.ok(prompt.systemPrompt.includes("普通日常的主动举动"), `${label}: ordinary daily self-initiative present`);
+    assert.ok(
+      prompt.systemPrompt.includes("特质何时被眼前之事激活、何时自然退回底色休息"),
+      `${label}: trait activation vs resting present`
+    );
+    assert.ok(
+      prompt.systemPrompt.includes("防事后合理化") && prompt.systemPrompt.includes("重审甚至改写你原本的导演体验目标"),
+      `${label}: bidirectional cross-check revising director goal when character conflicts`
+    );
+    assert.ok(prompt.systemPrompt.includes("自选深思视角（按需自取 0~2 问借力，绝非必答问卷）"), `${label}: lightweight self-invoked thinking angles present`);
+  }
+
+  // 6) Intentional empty box (`- 暂无新切口`) respects cooldown without thrashing, while depleted sparse box still wakes
+  const autoApi = createDefaultApiSettings();
+  autoApi.brainTriggerMode = "auto";
+  autoApi.brainCooldownTurns = 5;
+
+  const emptyParsed = parseBrainProseOutput(
+    "===【导演便签】===\n卷名：静夜茶话\n潮汐：蓄水铺垫\n当前主调：灯下平实相处。\n\n===【后台底牌与后手】===\n①【题材底色与红线】：平实日常。\n\n===【当期台前风向与引子】===\n场域气压：灯下松弛安静。\n关系与分寸：自然自在。\n- 暂无新切口"
+  );
+  assert.ok(emptyParsed && Array.isArray(emptyParsed.sparks) && emptyParsed.sparks.length === 0);
+  const stEmptyMerged = mergeBrainPayload(createDefaultState("v54_empty_box"), emptyParsed!, 4, true).state;
+  assert.equal(stEmptyMerged.macro.intentionalEmptyBox, true, "Explicit empty box must mark intentionalEmptyBox=true");
+
+  // Turn 1 inside cooldown: MUST NOT falsely pierce cooldown claiming ammo depleted
+  stEmptyMerged.micro.turnsSinceBrain = 1;
+  const wakeEmptyTurn1 = evaluateBrainWakeup(stEmptyMerged, autoApi, 6, false);
+  assert.equal(wakeEmptyTurn1.shouldWake, false, "Intentional empty box must NOT thrash inside cooldown");
+
+  // Urgent topology change STILL pierces cooldown immediately even on intentional empty box
+  const stEmptyUrgent = structuredClone(stEmptyMerged);
+  stEmptyUrgent.micro.pendingTopologyChange = true;
+  stEmptyUrgent.micro.topologyChangeReason = "突发转场";
+  assert.equal(
+    evaluateBrainWakeup(stEmptyUrgent, autoApi, 6, false).shouldWake,
+    true,
+    "Urgent topology change must still pierce cooldown on intentional empty box"
+  );
+
+  // Once cooldown elapses (turnsSinceBrain >= 5), Brain wakes normally to re-evaluate
+  const stEmptyPostCooldown = structuredClone(stEmptyMerged);
+  stEmptyPostCooldown.micro.turnsSinceBrain = 5;
+  assert.equal(
+    evaluateBrainWakeup(stEmptyPostCooldown, autoApi, 14, false).shouldWake,
+    true,
+    "Intentional empty box must wake normally once cooldown elapses"
+  );
+
+  // Sparse box (1 spark): inside cooldown while unconsumed -> hold; once consumed -> wake cleanly
+  const sparseParsed = parseBrainProseOutput(
+    "===【导演便签】===\n卷名：静夜茶话\n潮汐：蓄水铺垫\n当前主调：灯下平实相处。\n\n===【后台底牌与后手】===\n①【题材底色与红线】：平实日常。\n\n===【当期台前风向与引子】===\n场域气压：灯下松弛安静。\n关系与分寸：自然自在。\n1. 窗外细雨转小，她顺手把桌上放凉的茶杯拿去续水。｜适用时机：闲聊停顿时｜角色当下态度：随和自在"
+  );
+  assert.ok(sparseParsed && sparseParsed.sparks?.length === 1);
+  const stSparse = mergeBrainPayload(createDefaultState("v54_sparse_box"), sparseParsed!, 4, true).state;
+  assert.equal(stSparse.macro.intentionalEmptyBox, false, "Sparse 1-card box is NOT an intentional empty box");
+  stSparse.micro.turnsSinceBrain = 1;
+  assert.equal(evaluateBrainWakeup(stSparse, autoApi, 6, false).shouldWake, false, "Unconsumed 1-card sparse box holds inside cooldown");
+  stSparse.macro.sparks[0].status = "consumed";
+  assert.equal(evaluateBrainWakeup(stSparse, autoApi, 8, false).shouldWake, true, "Depleted 1-card sparse box wakes Brain cleanly");
+});
+
+

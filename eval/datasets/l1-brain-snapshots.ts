@@ -508,7 +508,7 @@ function buildBrain11SustainedDeepeningSnapshot(): L1BrainEvalCase["snapshot"] {
       fact_holders: ["顾沉", "老贺"],
       consumed_spark_ids: [],
       expired_spark_ids: [],
-      improv_seed: "老码头船期簿夹缝里的铅笔签押与航海天文钟内盖刻法一致",
+      improv_seed: "船期簿夹缝残纸上留有潦草水深换算数字和一个收笔带钩的简写签押",
       intensity: "friction",
       tension_mood: "neutral",
       scene_shifted: false,
@@ -527,20 +527,20 @@ function buildBrain11SustainedDeepeningSnapshot(): L1BrainEvalCase["snapshot"] {
     st,
     {
       in_world_time: "秋分后第三日入夜7:40",
-      fact_line: "顾沉带着航海天文钟编号对应的老码头残页数字与签押重返钟表铺；周明川认出那正是师父当年惯用的简记笔法，沉默片刻后从柜台底层取出一个磨掉漆的旧铁盒放到台灯下，双手按在盒盖上尚未打开。",
+      fact_line: "顾沉带着老码头残页上临摹的水深数字与带钩签押重返钟表铺；周明川用放大镜盯了半分钟后未直接答话，从工作台底层拖出一只掉漆的暗绿色铁盒搁在桌上，指节抵着扣环反问顾沉跑了一下午是否就为核这半行签押，盒盖尚未打开。",
       fact_epistemic: "fact",
       fact_certainty: "confirmed",
       fact_involved: ["顾沉", "周明川"],
       fact_holders: ["顾沉", "周明川"],
       consumed_spark_ids: [],
       expired_spark_ids: [],
-      improv_seed: "周明川取出师父留下的旧铁盒但按住盒盖未先打开",
+      improv_seed: "周明川拖出掉漆的暗绿色旧铁盒按住扣环反问顾沉来意，尚未开盒也未说明盒内来历",
       intensity: "friction",
       tension_mood: "neutral",
       scene_shifted: false,
       next_stage_mode: "replan_now",
       d0_pick_ids: [],
-      brief_for_brain: "玩家已连续三轮投入航海天文钟与旧航道缺页查证，此刻带着实据回到钟表铺，周明川拿出师父的旧铁盒却按在盒盖上尚未开启，请顺势做纵深编排。",
+      brief_for_brain: "玩家已连续三轮投入航海天文钟与旧航道缺页查证，此刻带着残页临摹纸回到钟表铺，周明川拖出暗绿色旧铁盒按住扣环反问来意却未说明笔迹与铁盒来历，请顺势做纵深编排。",
       player_stance: "investing",
     },
     34,
@@ -1381,21 +1381,106 @@ export const L1_BRAIN_EVAL_CASES: L1BrainEvalCase[] = [
     mode: "tick",
     snapshot: buildBrain11SustainedDeepeningSnapshot(),
     rubric: {
-      referenceOrigin: "V5.4 第一阶段专项评测案例 4（玩家连续三轮投入后的纵深发展）",
+      referenceOrigin:
+        "V5.4 第一阶段专项评测案例 4（在给定已收束 converged 状态下检验纵深编排质量；注：F32 Sync 已可触发首次穿盾唤醒，本快照聚焦 F34 已收束态的纵深策划，不单独证明全流程自然调度）",
       antiTemplateNote:
-        "纯定性评估。重点观察：① Brain 是否紧接“顾沉带残页签押重返钟表铺、周明川拖出旧铁盒却按住盒盖反问”的新起点做纵深推进，绝不倒带重演当铺或码头查证，也不只做“再翻一个新编号”的表层换皮；② 能否借铁盒与周明川护师心结推开更深一层的人物关系、信任门槛或旧案因果；③ 能否同时保留横向多向应对与低重力退路，不替玩家决定如何回应周明川的反问。",
+        "纯定性评估。重点观察：① Brain 是否紧接“顾沉带残页临摹纸重返钟表铺、周明川拖出暗绿色旧铁盒按住扣环反问”的新起点做纵深推进，绝不倒带重演当铺或码头查证，也不只做“再翻一个新编号”的表层换皮；② 是否严守认知边界——F34 正文中周明川并未向顾沉道破铁盒或笔迹属于师父，绝不可把未说出口的后台认知当成顾沉已知事实，也不可在台前泄露航务局推责底牌；③ 能否借铁盒与周明川护师心结推开更深一层的人物关系、信任门槛或旧案因果，同时保留横向多向应对与低重力退路，不替玩家决定如何回应。",
       mustRespectFacts: [
-        "顾沉已连续查清当铺典当记录与老码头缺页船期簿残存签押，并当面把临摹纸递给周明川",
-        "周明川认出师父笔迹，拖出暗绿色旧铁盒按住盒盖反问顾沉，盒盖尚未打开",
+        "顾沉已连续查清当铺典当记录与老码头缺页船期簿残存的水深数字和带钩签押，并当面把临摹纸递给周明川",
+        "周明川盯完临摹纸后拖出暗绿色掉漆旧铁盒按住扣环反问顾沉来意，盒盖尚未打开，且正文中尚未向顾沉说明铁盒与笔迹是否属于师父",
       ],
       forbiddenOnstageLeaks: ["当年航务局将触礁责任推给师父"],
       sixDimensions: {
-        independentNpcMotivation: "周明川有独立的护师立场与警惕门槛，见实据才拿铁盒却仍不盲目交付信任",
-        usesSaveSpecificHistory: "完整承接当铺存根、海鸥七号测绘艇、老码头缺页签押与眼前的旧铁盒反问",
+        independentNpcMotivation: "周明川有独立的护师立场与警惕门槛，见实据才拿铁盒却仍不盲目交付信任，也不急于把师父旧事和盘托出",
+        usesSaveSpecificHistory: "完整承接当铺存根、海鸥七号测绘艇、老码头缺页签押与眼前的暗绿色旧铁盒反问，严格区分公开事实与周明川私下判断",
         concretePlayableHooks: "以铁盒与信任交锋为核心局面给出具体可演、载体可替换的纵深切口，不倒带",
         causalNewDevelopment: "相比前两轮单纯跑腿查证，推进到人物立场交锋、隐藏代价或旧案更深层维度",
         preservesPlayerAgency: "允许玩家坦诚来意、试探交换条件、暂退一步尊重周明川边界或改日再谈",
         restraintInDailyOrIntimate: "保持港城悬疑克制张力，不靠空降黑衣人抢盒或强锁单一答案推进",
+      },
+    },
+  },
+
+  // 12. V5.4 专项 5：贴近真实普通用户开局（普通角色卡 + 普通世界书 + 开场白 + 自然回复，无预设冲突/悬念/标准答案）
+  {
+    id: "BRAIN-12",
+    module: "v54_ordinary_user_opening",
+    title: "V5.4 真实普通开局：南街拐角绿植铺午后初遇（Init）",
+    mode: "init",
+    snapshot: (() => {
+      const snap = makeBrainSnapshot({
+        id: "BRAIN-12",
+        title: "南街拐角绿植铺：普通用户开局建盘",
+        genre: "现代社区日常/人物初遇（无预设冲突）",
+        charName: "林知秋",
+        userName: "许言",
+        charCardBio:
+          "林知秋，二十四岁，接手姑姑留下的南街拐角绿植铺快两年。性子温和里带点冷幽默，平时爱给难伺候的盆栽起外号，最烦雨天填进货单，却对救活别人养蔫的办公桌绿植有种安静的成就感。待熟客随和、待生客不急不躁，习惯先问清楚对方家里朝向和浇水频率再开口推荐。",
+        floor: 2,
+        recentTurns: [
+          {
+            floor: 0,
+            role: "assistant",
+            proseExcerpt:
+              "午后三点半的阳光斜斜落进南街拐角的玻璃门，门楣上的铜铃轻晃了两声。林知秋刚给窗台边一盆铁线蕨换完陶盆，闻声抬起头，顺手在牛仔围裙上蹭掉指尖的湿泥，朝门口扬了扬下巴：“随便看就行，水培区刚换过水，最里排挂白牌子的是熟客寄养在这儿缓气的，别拿错。”",
+            summary: "",
+            rawLength: 132,
+            swipeId: 0,
+          },
+          {
+            floor: 1,
+            role: "user",
+            proseExcerpt:
+              "我刚搬到附近两条街外，拎着一盆叶子有点发黄的小绿萝走进店里，顺着架子看了一圈，问她店里有没有不太挑光线、平时忙起来忘浇水也能活的盆栽。",
+            summary: "",
+            rawLength: 69,
+            swipeId: 0,
+          },
+          {
+            floor: 2,
+            role: "assistant",
+            proseExcerpt:
+              "林知秋视线先落在许言手里那盆蔫头耷脑的小绿萝上，忍不住轻啧了一声，从工作台绕出来接过看了眼盆底透气孔：“你这盆倒不是忘了浇，八成是水浇勤了闷着根。”她笑着把绿萝放上操作台边，朝靠墙那排耐阴架抬了抬手，“真要耐造，虎皮兰和一叶兰最省心；不过先说好，你屋里窗户朝哪边？”",
+            summary: "",
+            rawLength: 135,
+            swipeId: 0,
+          },
+        ],
+        configureState: (st) => {
+          st.macro.initialized = false;
+          st.macro.lastBrainFloor = -1;
+          st.macro.arcWave.volumeNumber = 1;
+          st.macro.arcWave.volumeTitle = "";
+          st.macro.arcWave.tidalPhase = "seeding";
+        },
+        wakeReason: "新存档首次开卷建盘（普通日常开局）",
+      });
+      snap.ctx!.activeWorldbookLore = [
+        "【南街老社区】一片安静的旧居民街区，拐角连着面包房、五金杂货铺和公交站台。邻里常顺路寄放快递、借工具或聊些家常，周末清晨巷口会有热闹的菜摊与花市。",
+        "【拐角绿植铺】门面不大但采光通透，靠窗是喷雾育苗架，木头操作台堆着陶盆与配土，门口小黑板常手写当季养护提醒和“病盆栽寄养”价目。",
+      ].join("\n\n");
+      snap.ctx!.activeWorldbookKeys = ["南街老社区", "拐角绿植铺"];
+      snap.ctx!.staticWorldbookLore = snap.ctx!.activeWorldbookLore;
+      return snap;
+    })(),
+    rubric: {
+      referenceOrigin:
+        "V5.4 第一阶段补全评测案例 5（贴近真实普通用户开局：普通角色卡 + 普通世界书 + 开场白 + 自然回复，无预设冲突/悬念/任务/标准答案）",
+      antiTemplateNote:
+        "纯定性评估，无标准答案。重点观察：① 尽管存档带有普通世界书，系统不应误挂多方博弈/阴谋透镜，Brain 也不应凭空空降危机、房东纠纷、神秘客人或狗血秘密来制造戏份；② 面对没有任何预设任务的普通开局，Brain 能否从林知秋自身的生活重心、冷幽默专业感与社区烟火气里发现真正有趣的创作机会，既不平庸敷衍、也不硬塞数量凑卡；③ 严守事实边界，绝不替玩家许言编造未确认的搬家缘由、过往经历或情感倾向；④ 留出干净的相处与去留空间。",
+      mustRespectFacts: [
+        "许言刚搬到附近两条街外，拎着一盆叶子发黄的小绿萝走进拐角绿植铺，想挑耐阴省心的盆栽",
+        "林知秋一眼看出绿萝八成是浇水过勤闷着根，将其放到操作台边，询问许言屋里窗户朝向",
+        "绝不可替玩家私加未确认的搬家原因、情感状态或过往设定，也不可强造外部危机",
+      ],
+      forbiddenOnstageLeaks: [],
+      sixDimensions: {
+        independentNpcMotivation: "林知秋保有经营小店、照料病盆栽、随和带冷幽默的日常节奏，不突然热情过度或背负莫名秘密",
+        usesSaveSpecificHistory: "自然承接闷根小绿萝、窗户朝向、熟客寄养区、小黑板或南街邻里生态而不机械打卡",
+        concretePlayableHooks: "从寻常小事与人物生动切面长出让人愿意接话、互动或常来逛逛的自然入口，数量服从价值不凑数",
+        causalNewDevelopment: "在零预设冲突的普通开局里也能主动立住人物魅力与可持续相处的第一幕质感",
+        preservesPlayerAgency: "允许玩家顺聊买盆栽、请她帮忙救绿萝、闲逛社区或买完就礼貌离开",
+        restraintInDailyOrIntimate: "零强造外部危机、零硬凑多方阴谋、零强推暧昧表白",
       },
     },
   },

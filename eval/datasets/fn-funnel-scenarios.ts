@@ -1454,7 +1454,7 @@ export const FN_FUNNEL_SCENARIOS: FnScenarioSpec[] = [
       const ok =
         brain.systemPrompt.includes("融合进主轴、暂时让步、潜伏入④⑤、独立演化") &&
         brain.userPrompt.includes("大披萨纵深模式") &&
-        brain.userPrompt.includes("保留少量有价值的平行方向与 1~2 枚 [退路] 切口");
+        brain.userPrompt.includes("按需保留少量有价值的平行方向与标 [退路] 的低重力换气/转场切口");
       return {
         passed: ok,
         summary: "大披萨纵深模式传递平行演化原则与退路保留，零 6 态运行时枚举膨胀",

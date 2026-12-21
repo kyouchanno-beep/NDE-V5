@@ -637,7 +637,7 @@ test("Fix 1 & 2: All 6 built-in daily cases pass @D0 anti-spoiler check without 
       tmp
     );
 
-    assert.equal(L1_BRAIN_EVAL_CASES.length, 11);
+    assert.equal(L1_BRAIN_EVAL_CASES.length, 12);
     for (const c of L1_BRAIN_EVAL_CASES) {
       const res = await runSingleBrainSimulation({
         sourceKind: "builtin_daily",
@@ -2004,7 +2004,7 @@ test("Pre-live Patch 3: BRAIN-07 4-way counterfactual scheduling & scene_shifted
   );
 });
 
-test("V5.4 Single-Brain Eval Cases (BRAIN-08..BRAIN-11): clean discovery, zero rubric leakage, authentic state & situational lenses", () => {
+test("V5.4 Single-Brain Eval Cases (BRAIN-08..BRAIN-12): clean discovery, zero rubric leakage, epistemic grounding & calibrated lenses", () => {
   const sources = listDailyBrainSources();
   const mustResolve = (id: string) => {
     const r = resolveDailyBrainSource("builtin_daily", id);
@@ -2013,7 +2013,7 @@ test("V5.4 Single-Brain Eval Cases (BRAIN-08..BRAIN-11): clean discovery, zero r
     }
     return r.source;
   };
-  for (const id of ["BRAIN-08", "BRAIN-09", "BRAIN-10", "BRAIN-11"]) {
+  for (const id of ["BRAIN-08", "BRAIN-09", "BRAIN-10", "BRAIN-11", "BRAIN-12"]) {
     assert.ok(
       sources.some((s) => s.sourceKind === "builtin_daily" && s.sourceId === id),
       `${id} must be listed in daily Brain simulation sources`
@@ -2043,6 +2043,11 @@ test("V5.4 Single-Brain Eval Cases (BRAIN-08..BRAIN-11): clean discovery, zero r
     rhythmProfile: b08.effectiveOptions.rhythmProfile,
   });
   assert.ok(p08.userPrompt.includes("开局立人设与体验点火"), "BRAIN-08 should mount C01_OPENING_SPARK");
+  assert.equal(
+    p08.userPrompt.includes("初局多方与世界玩点"),
+    false,
+    "BRAIN-08 ordinary worldbook opening must NOT falsely mount C04_MULTIPARTY_STAKES"
+  );
 
   const b09 = mustResolve("BRAIN-09");
   assert.equal(b09.recommendedMode, "tick");
@@ -2063,12 +2068,41 @@ test("V5.4 Single-Brain Eval Cases (BRAIN-08..BRAIN-11): clean discovery, zero r
   const b11 = mustResolve("BRAIN-11");
   assert.equal(b11.recommendedMode, "tick");
   assert.equal(b11.state.macro.funnel?.mode, "converged", "BRAIN-11 must arrive in authentic converged state");
+  const f32Seeds = (b11.state.micro.improvSeeds || []).map((s) => s.detail).join(" ");
+  assert.equal(
+    f32Seeds.includes("航海天文钟内盖刻法一致"),
+    false,
+    "BRAIN-11 F32 improv_seed must NOT hallucinate chronometer-lid engraving match absent from F32 prose"
+  );
+  const f34Fact = (b11.state.micro.recentFacts || []).find((f) => f.floor === 34);
+  assert.ok(f34Fact, "BRAIN-11 must have F34 fact record");
+  assert.equal(
+    f34Fact!.fact.includes("认出那正是师父"),
+    false,
+    "BRAIN-11 F34 public fact shared with Gu Chen must NOT leak Zhou's unspoken master-handwriting recognition"
+  );
   const p11 = buildBrainTickPrompt(b11.ctx, b11.state, b11.wakeReason, {
     narrativeProfile: b11.effectiveOptions.narrativeProfile,
     rhythmProfile: b11.effectiveOptions.rhythmProfile,
   });
   assert.ok(p11.userPrompt.includes("主轴展开与防倒带"), "BRAIN-11 should mount A09_CONVERGE_DEPTH");
+
+  // BRAIN-12: Realistic ordinary user opening (normal card + ordinary worldbook, zero pre-planted conflict)
+  const b12 = mustResolve("BRAIN-12");
+  assert.equal(b12.recommendedMode, "init");
+  assert.ok(b12.ctx.staticWorldbookLore && b12.ctx.staticWorldbookLore.includes("南街老社区"));
+  const p12 = buildBrainInitPrompt(b12.ctx, b12.state, b12.wakeReason, {
+    narrativeProfile: b12.effectiveOptions.narrativeProfile,
+    rhythmProfile: b12.effectiveOptions.rhythmProfile,
+  });
+  assert.ok(p12.userPrompt.includes("开局立人设与体验点火"), "BRAIN-12 should mount C01_OPENING_SPARK");
+  assert.equal(
+    p12.userPrompt.includes("初局多方与世界玩点"),
+    false,
+    "BRAIN-12 ordinary community worldbook MUST NOT falsely mount C04_MULTIPARTY_STAKES"
+  );
 });
+
 
 
 

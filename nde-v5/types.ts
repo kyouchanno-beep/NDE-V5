@@ -537,6 +537,8 @@ export interface MacroBoard {
   seeds: ForeshadowSeed[];
   clocks: WorldClock[];
   sparks: SparkItem[];
+  /** True when Brain explicitly emitted an empty spark box (e.g. `- 暂无新切口`) so cooldown is respected instead of immediately piercing as "ammo depleted". */
+  intentionalEmptyBox?: boolean;
   pacingNote: string;
   /** Spoiler-free 1-sentence Director's Pitch shown to player by default. */
   directorPitch: string;
