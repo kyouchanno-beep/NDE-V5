@@ -12,7 +12,6 @@ import type {
   OffscreenActorDossier,
   PlayerSafeChronicleInput,
   PlayerVisibleEpistemicTier,
-  PublicGroundingStatus,
   WithheldFactAuditEntry,
   WithheldFactReason,
 } from "./types";
@@ -41,23 +40,43 @@ export function computeProductionStateDigest(state: NdeV5State): string {
   return hashFullString(JSON.stringify(state));
 }
 
+const INTERNAL_BLOCK_TAG_NAMES =
+  "think|thinking|thought|reasoning|reflection|scratchpad|cot|analysis|summary|wave_summary|status|statusbar|mvu|nde_state|nde_internal|system_note";
+
 /**
- * Cleans raw chat message prose for player-side Chronicle reading without calling any host globals.
+ * Cleans raw chat message prose for player-side Chronicle reading:
+ * - Strips SillyTavern HTML comments
+ * - Strips ALL reasoning / CoT / internal tags (`<think>`, `<thinking>`, `<thought>`, `<reasoning>`,
+ *   `<scratchpad>`, `<cot>`, `<analysis>`, `<summary>`, `<wave_summary>`, `<status>`, `<mvu>`, etc.)
+ * - Strips CoT `<details><summary>Thinking...</summary>...</details>` wrappers
+ * - Strips unclosed trailing `<think>` / `<thinking>` / `<thought>` blocks
+ * - NEVER duplicates `<summary>` content into chat prose!
  */
 export function cleanChatProseForChronicle(rawMes: string): string {
   const withoutComments = stripSillyTavernComments(String(rawMes || ""));
-  const withoutInternalTags = withoutComments
-    .replace(
-      /<(?:summary|wave_summary|thinking|thought|analysis|status|statusbar|mvu)[^>]*>[\s\S]*?<\/(?:summary|wave_summary|thinking|thought|analysis|status|statusbar|mvu)>/gi,
-      ""
-    )
+  const pairedTagRe = new RegExp(
+    `<(?:${INTERNAL_BLOCK_TAG_NAMES})(?:\\s[^>]*)?>[\\s\\S]*?<\\/(?:${INTERNAL_BLOCK_TAG_NAMES})>`,
+    "gi"
+  );
+  const cotDetailsRe =
+    /<details[^>]*>\s*<summary[^>]*>[^<]*(?:think|thought|reason|cot|思考|推理|思维|内部|摘要|summary)[^<]*<\/summary>[\s\S]*?<\/details>/gi;
+  const unclosedThinkRe = /<(?:think|thinking|thought|reasoning|scratchpad)(?:\s[^>]*)?>[\s\S]*$/gi;
+
+  return withoutComments
+    .replace(cotDetailsRe, "")
+    .replace(pairedTagRe, "")
+    .replace(unclosedThinkRe, "")
     .replace(/<[^>]+>/g, "")
     .replace(/\r\n/g, "\n")
     .replace(/\n{3,}/g, "\n\n")
     .trim();
-  return withoutInternalTags;
 }
 
+/**
+ * Extracts chat turns while strictly preserving source provenance:
+ * - If cleaned public prose exists -> `sourceKind: "chat_prose"`
+ * - If ONLY `<summary>` exists (e.g., imported historicalSummaries) -> `sourceKind: "historical_summary_only"`, `prose: ""`
+ */
 export function extractCuratorChatTurns(chat: RawChatMessage[]): CuratorChatTurn[] {
   const turns: CuratorChatTurn[] = [];
   for (let i = 0; i < chat.length; i++) {
@@ -71,6 +90,7 @@ export function extractCuratorChatTurns(chat: RawChatMessage[]): CuratorChatTurn
       floor: i,
       role: msg.is_user ? "user" : "assistant",
       swipeId: typeof msg.swipe_id === "number" && msg.swipe_id >= 0 ? msg.swipe_id : 0,
+      sourceKind: prose ? "chat_prose" : "historical_summary_only",
       prose,
       summary: summary || undefined,
     });
@@ -78,38 +98,57 @@ export function extractCuratorChatTurns(chat: RawChatMessage[]): CuratorChatTurn
   return turns;
 }
 
-function normalizeForGrounding(text: string): string {
+function normalizeForLookup(text: string): string {
   return String(text || "")
     .replace(/[\s，。！？、：；“”"'（）()【】\[\]—…·\-《》,.!?:;<>]/g, "")
     .toLowerCase();
 }
 
-function extractGroundingTokens(text: string): string[] {
-  const norm = normalizeForGrounding(text);
+function extractLookupTokens(text: string): string[] {
+  const norm = normalizeForLookup(text);
   const tokens = new Set<string>();
-  // CJK contiguous bigrams
   for (let i = 0; i < norm.length - 1; i++) {
     const a = norm.charCodeAt(i);
     const b = norm.charCodeAt(i + 1);
-    const isCjkA = a >= 0x4e00 && a <= 0x9fff;
-    const isCjkB = b >= 0x4e00 && b <= 0x9fff;
-    if (isCjkA && isCjkB) {
+    if (a >= 0x4e00 && a <= 0x9fff && b >= 0x4e00 && b <= 0x9fff) {
       tokens.add(norm.slice(i, i + 2));
     }
   }
-  // Latin / numeric words >= 3 chars
   const latinMatches = String(text || "").toLowerCase().match(/[a-z0-9]{3,}/g) || [];
   for (const w of latinMatches) tokens.add(w);
   return Array.from(tokens);
 }
 
 /**
- * Checks whether a fact's evidence (or fact text) is genuinely grounded in actual chat prose
- * at or adjacent to `targetFloor` (strictly `<= asOfFloor`).
- * Uses structural character-bigram & substring overlap — NEVER keyword lists, NEVER fabricating
- * unrelated same-floor prose as evidence.
+ * Splits a public chat_prose turn into complete readable sentences (preserving quotes/punctuation)
+ * so candidate lookup can return an authentic verbatim prose excerpt.
  */
-export function verifyProseGrounding(params: {
+function splitProseIntoSentences(prose: string): string[] {
+  const rawParts = String(prose || "")
+    .split(/(?<=[。！？!?\n])/)
+    .map((s) => s.trim())
+    .filter((s) => s.length >= 4);
+  if (rawParts.length === 0 && prose.trim()) {
+    return [prose.trim()];
+  }
+  return rawParts;
+}
+
+/**
+ * CANDIDATE PROSE LOCATOR (NEVER authorizes unverified backend commentary!).
+ *
+ * Strict invariants:
+ * 1. Searches ONLY `sourceKind === "chat_prose"` (NEVER `historical_summary_only`!).
+ * 2. Searches ONLY `turn.floor === targetFloor` or `(turn.floor === targetFloor - 1 && turn.role === "user")`.
+ *    STRICTLY `<= targetFloor` — NEVER looks ahead to `targetFloor + 1`!
+ *    This guarantees 100% consistency between `ingest(maxFloor: K)` and `project(ingest().store, K)`.
+ * 3. Strips entity/holder names from overlap scoring so pure name mention never matches unrelated prose.
+ * 4. Returns:
+ *    - `exactFactVerbatimInProse`: true ONLY when the ENTIRE `rec.fact` (normalized) appears verbatim
+ *      inside the matched floor's `chat_prose`!
+ *    - `verifiedProseExcerpt`: the actual verbatim sentence(s) from `chat_prose` (guaranteed 0 backend secrets!).
+ */
+export function locatePublicProseCandidate(params: {
   evidence: string;
   fact: string;
   targetFloor: number;
@@ -117,27 +156,36 @@ export function verifyProseGrounding(params: {
   involvedEntities?: string[];
   holders?: string[];
 }): {
-  grounded: boolean;
-  floorProseExists: boolean;
-  matchedFloor: number | null;
+  matched: boolean;
+  exactFactVerbatimInProse: boolean;
+  verifiedProseExcerpt: string;
+  matchedTurn: CuratorChatTurn | null;
 } {
   const { evidence, fact, targetFloor, turnsUpToAsOf } = params;
-  // Candidate window: exact floor first, then adjacent user/assistant pair (targetFloor - 1 / + 1 <= asOfFloor)
-  const localTurns = turnsUpToAsOf.filter(
-    (t) => Math.abs(t.floor - targetFloor) <= 1
-  );
-  const exactFloorTurn = turnsUpToAsOf.find((t) => t.floor === targetFloor);
-  const floorProseExists = Boolean(exactFloorTurn && (exactFloorTurn.prose || exactFloorTurn.summary));
 
-  if (localTurns.length === 0) {
-    return { grounded: false, floorProseExists: false, matchedFloor: null };
+  // STRICT <= targetFloor boundary: ONLY exact targetFloor, or immediately preceding user prompt (targetFloor - 1).
+  // NEVER targetFloor + 1 (eliminates F5 borrowing F6 premature reveal!) and NEVER historical_summary_only!
+  const candidateTurns = turnsUpToAsOf
+    .filter(
+      (t) =>
+        t.sourceKind === "chat_prose" &&
+        t.prose.length > 0 &&
+        (t.floor === targetFloor || (t.floor === targetFloor - 1 && t.role === "user"))
+    )
+    .sort((a, b) => b.floor - a.floor); // prefer exact targetFloor first
+
+  if (candidateTurns.length === 0) {
+    return {
+      matched: false,
+      exactFactVerbatimInProse: false,
+      verifiedProseExcerpt: "",
+      matchedTurn: null,
+    };
   }
 
-  // Strip pure entity/holder names from overlap denominator so merely mentioning a character name
-  // on the same floor can NEVER falsely ground an unrevealed backstage secret about that character!
   const entityNames = new Set(
     [...(params.involvedEntities || []), ...(params.holders || [])]
-      .map((n) => normalizeForGrounding(n))
+      .map((n) => normalizeForLookup(n))
       .filter((n) => n.length >= 2)
   );
   const isPureEntityToken = (tok: string): boolean => {
@@ -147,79 +195,134 @@ export function verifyProseGrounding(params: {
     return false;
   };
 
-  const scoreAgainstText = (
+  const scoreProbeAgainstSentence = (
     probe: string,
-    corpus: string
-  ): { ratio: number; nonEntityHits: number; directSpan: boolean } => {
-    const normProbe = normalizeForGrounding(probe);
-    const normCorpus = normalizeForGrounding(corpus);
-    if (!normProbe || !normCorpus) {
-      return { ratio: 0, nonEntityHits: 0, directSpan: false };
-    }
-    // Check for any direct verbatim span >= 6 chars (excluding pure entity names)
+    sentence: string
+  ): { score: number; nonEntityHits: number; directSpan: boolean } => {
+    const normProbe = normalizeForLookup(probe);
+    const normSent = normalizeForLookup(sentence);
+    if (!normProbe || !normSent) return { score: 0, nonEntityHits: 0, directSpan: false };
+
     let directSpan = false;
     if (normProbe.length >= 6) {
       for (let i = 0; i <= normProbe.length - 6; i += 2) {
         const seg = normProbe.slice(i, i + 6);
-        if (normCorpus.includes(seg) && !entityNames.has(seg)) {
+        if (normSent.includes(seg) && !entityNames.has(seg)) {
           directSpan = true;
           break;
         }
       }
     }
-    const allTokens = extractGroundingTokens(probe);
-    const substantiveTokens = allTokens.filter((tok) => !isPureEntityToken(tok));
-    if (substantiveTokens.length === 0) {
-      return { ratio: 0, nonEntityHits: 0, directSpan };
+    const tokens = extractLookupTokens(probe).filter((tok) => !isPureEntityToken(tok));
+    if (tokens.length === 0) return { score: directSpan ? 1 : 0, nonEntityHits: 0, directSpan };
+
+    let hits = 0;
+    for (const tok of tokens) {
+      if (normSent.includes(tok)) hits += 1;
     }
-    let nonEntityHits = 0;
-    for (const tok of substantiveTokens) {
-      if (normCorpus.includes(tok)) nonEntityHits += 1;
-    }
+    const ratio = hits / tokens.length;
     return {
-      ratio: nonEntityHits / substantiveTokens.length,
-      nonEntityHits,
+      score: (directSpan ? 1 : 0) + ratio + Math.min(0.5, hits * 0.05),
+      nonEntityHits: hits,
       directSpan,
     };
   };
 
-  for (const turn of localTurns) {
-    const corpus = `${turn.prose}\n${turn.summary || ""}`;
-    if (evidence.trim().length >= 4) {
-      const evScore = scoreAgainstText(evidence, corpus);
-      if (evScore.directSpan || (evScore.nonEntityHits >= 3 && evScore.ratio >= 0.22)) {
-        return { grounded: true, floorProseExists, matchedFloor: turn.floor };
+  const normFact = normalizeForLookup(fact);
+
+  for (const turn of candidateTurns) {
+    const normTurnProse = normalizeForLookup(turn.prose);
+    const exactFactVerbatimInProse =
+      normFact.length >= 4 && normTurnProse.includes(normFact);
+
+    const sentences = splitProseIntoSentences(turn.prose);
+    const scoredSentences: Array<{ idx: number; sentence: string; score: number }> = [];
+
+    for (let i = 0; i < sentences.length; i++) {
+      const sent = sentences[i];
+      const evScore =
+        evidence.trim().length >= 4
+          ? scoreProbeAgainstSentence(evidence, sent)
+          : { score: 0, nonEntityHits: 0, directSpan: false };
+      const factScore =
+        fact.trim().length >= 4
+          ? scoreProbeAgainstSentence(fact, sent)
+          : { score: 0, nonEntityHits: 0, directSpan: false };
+
+      const evOk = evScore.directSpan || evScore.nonEntityHits >= 3;
+      const factOk = factScore.directSpan || factScore.nonEntityHits >= 3;
+      if (evOk || factOk) {
+        scoredSentences.push({
+          idx: i,
+          sentence: sent,
+          score: Math.max(evScore.score, factScore.score),
+        });
       }
     }
-    if (fact.trim().length >= 4) {
-      const factScore = scoreAgainstText(fact, corpus);
-      if (factScore.directSpan || (factScore.nonEntityHits >= 4 && factScore.ratio >= 0.28)) {
-        return { grounded: true, floorProseExists, matchedFloor: turn.floor };
-      }
+
+    if (exactFactVerbatimInProse) {
+      const excerpt =
+        scoredSentences.length > 0
+          ? scoredSentences
+              .sort((a, b) => b.score - a.score)
+              .slice(0, 2)
+              .sort((a, b) => a.idx - b.idx)
+              .map((s) => s.sentence)
+              .join("")
+          : turn.prose.slice(0, 180);
+      return {
+        matched: true,
+        exactFactVerbatimInProse: true,
+        verifiedProseExcerpt: excerpt,
+        matchedTurn: turn,
+      };
+    }
+
+    if (scoredSentences.length > 0) {
+      // Pick up to 2 best matching verbatim sentences in original reading order
+      const best = scoredSentences
+        .sort((a, b) => b.score - a.score)
+        .slice(0, 2)
+        .sort((a, b) => a.idx - b.idx)
+        .map((s) => s.sentence)
+        .join("");
+      return {
+        matched: true,
+        exactFactVerbatimInProse: false,
+        verifiedProseExcerpt: best,
+        matchedTurn: turn,
+      };
     }
   }
 
-  return { grounded: false, floorProseExists, matchedFloor: null };
+  return {
+    matched: false,
+    exactFactVerbatimInProse: false,
+    verifiedProseExcerpt: "",
+    matchedTurn: null,
+  };
 }
 
 /**
- * Separates objective truth, PC knowledge, reader prose observation, public NPC beliefs,
- * and backstage/unverified entries conservatively.
+ * PROVENANCE-FIRST PUBLIC EVIDENCE BOUNDARY (Round-3 Redesign):
+ *
+ * Core Principle:
+ * "A verbatim prose excerpt can ONLY prove ITSELF — it can NEVER authorize unverified
+ *  backend motives, secret identities, codewords, or commentary attached to a LedgerFactRecord!"
  *
  * Rules:
- * - `plan` -> ALWAYS withheld as `planned_unoccurred`.
- * - `belief` / `hypothesis` -> ONLY admitted as `npc_belief` if genuinely grounded in actual prose <= asOfFloor;
- *   unexpressed private NPC thoughts/suspicions are withheld.
- * - `fact`:
- *   - If grounded in chat prose <= asOfFloor:
- *     - PC in holders -> `pc_known`
- *     - PC NOT in holders -> `reader_observed` (preserves cutaway/third-person scenes player read!)
- *   - If NOT grounded in chat prose:
- *     - If PC NOT in holders (NPC-only fact with no prose proof) -> CONSERVATIVELY WITHHOLD!
- *     - If PC IS in holders AND floor prose IS present in chat -> CONSERVATIVELY WITHHOLD (contradicts/unverified against present prose)!
- *     - If PC IS in holders AND floor prose is MISSING (truncated real snapshot) AND explicit non-empty evidence exists ->
- *       admit as `pc_known` with `groundingStatus: "historical_unverified_prose_missing"`.
- *     - Otherwise -> CONSERVATIVELY WITHHOLD.
+ * 1) `plan` -> ALWAYS withheld (`planned_unoccurred`).
+ * 2) Locate matching verbatim sentence(s) ONLY in `chat_prose` at `<= rec.floor` (exact floor or floor-1 user turn).
+ * 3) If NO matching `chat_prose` sentence exists -> CONSERVATIVELY WITHHOLD entire record!
+ *    (Covers private NPC secrets, unexpressed NPC beliefs, F5-borrowing-F6, and summary-only floors.)
+ * 4) If a matching `chat_prose` sentence IS found:
+ *    - If `rec.fact` itself is verbatim in that floor's `chat_prose`:
+ *      admit with `provenanceKind: "direct_chat_prose"` and `publicText: rec.fact`.
+ *    - Otherwise (`rec.fact` is backend paraphrase/commentary which COULD carry Trojan-Horse backstage text!):
+ *      - STRIP `rec.fact` completely and log `backend_semantics_unverified_prose_only_emitted` in audit!
+ *      - Emit ONLY `verifiedProseExcerpt` drawn verbatim from `chat_prose` (`provenanceKind: "prose_excerpt_only"`)!
+ *      - Filter `involvedEntities` and `holders` so ONLY names actually present in `<= rec.floor` `chat_prose`
+ *        (or PC) are preserved — preventing secret names tucked into metadata from leaking!
  */
 export function assessPublicFactVisibility(params: {
   rec: LedgerFactRecord;
@@ -229,8 +332,12 @@ export function assessPublicFactVisibility(params: {
   | {
       admitted: true;
       tier: PlayerVisibleEpistemicTier;
-      groundingStatus: PublicGroundingStatus;
+      provenanceKind: "direct_chat_prose" | "prose_excerpt_only";
+      publicText: string;
       evidenceQuote: string;
+      verifiedEntities: string[];
+      verifiedHolders: string[];
+      backendSemanticsWithheld: boolean;
     }
   | {
       admitted: false;
@@ -254,7 +361,7 @@ export function assessPublicFactVisibility(params: {
       return low === normUser || low === "玩家" || low === "主角" || low === "pc" || low === "你";
     });
 
-  const grounding = verifyProseGrounding({
+  const located = locatePublicProseCandidate({
     evidence,
     fact,
     targetFloor: rec.floor,
@@ -263,56 +370,100 @@ export function assessPublicFactVisibility(params: {
     holders: rec.holders,
   });
 
-  if (eType === "belief" || eType === "hypothesis") {
-    if (grounding.grounded) {
-      return {
-        admitted: true,
-        tier: "npc_belief",
-        groundingStatus: "prose_grounded",
-        evidenceQuote: evidence,
-      };
+  if (!located.matched || !located.matchedTurn) {
+    if (eType === "belief" || eType === "hypothesis") {
+      return { admitted: false, reason: "npc_belief_unexpressed_in_prose" };
     }
-    return { admitted: false, reason: "npc_belief_unexpressed_in_prose" };
+    if (!isPcHolder) {
+      return { admitted: false, reason: "npc_only_no_public_prose_grounding" };
+    }
+    return { admitted: false, reason: "unverified_backend_ledger_no_prose" };
   }
 
-  // Objective fact (`eType === "fact"`)
-  if (grounding.grounded) {
+  // Verify entity & holder names strictly against <= rec.floor chat_prose so unrevealed names can't leak via metadata!
+  const proseUpToRecFloor = turnsUpToAsOf
+    .filter((t) => t.sourceKind === "chat_prose" && t.floor <= rec.floor)
+    .map((t) => t.prose)
+    .join("\n");
+
+  const isPublicEntityName = (name: string): boolean => {
+    const trimmed = name.trim();
+    if (!trimmed) return false;
+    const low = trimmed.toLowerCase();
+    if (low === normUser || low === "玩家" || low === "主角") return true;
+    return proseUpToRecFloor.includes(trimmed);
+  };
+
+  const verifiedEntities = (Array.isArray(rec.involvedEntities) ? rec.involvedEntities : []).filter(
+    isPublicEntityName
+  );
+  const verifiedHolders = holders.filter(isPublicEntityName);
+
+  const tier: PlayerVisibleEpistemicTier =
+    eType === "belief" || eType === "hypothesis"
+      ? "npc_belief"
+      : isPcHolder
+        ? "pc_known"
+        : "reader_observed";
+
+  if (located.exactFactVerbatimInProse) {
     return {
       admitted: true,
-      tier: isPcHolder ? "pc_known" : "reader_observed",
-      groundingStatus: "prose_grounded",
-      evidenceQuote: evidence,
+      tier,
+      provenanceKind: "direct_chat_prose",
+      publicText: fact,
+      evidenceQuote: located.verifiedProseExcerpt,
+      verifiedEntities,
+      verifiedHolders,
+      backendSemanticsWithheld: false,
     };
   }
 
-  // Not grounded in available prose -> apply conservative boundary rules
-  if (!isPcHolder) {
-    // Non-PC-held fact with no public prose grounding MUST NOT be assumed reader_observed!
-    return { admitted: false, reason: "npc_only_no_public_prose_grounding" };
-  }
+  // ANTI-TROJAN-HORSE GUARANTEE:
+  // Backend `rec.fact` is NOT verbatim in chat_prose -> NEVER expose `rec.fact`!
+  // Expose ONLY the verified verbatim excerpt directly from chat_prose!
+  return {
+    admitted: true,
+    tier,
+    provenanceKind: "prose_excerpt_only",
+    publicText: located.verifiedProseExcerpt,
+    evidenceQuote: located.verifiedProseExcerpt,
+    verifiedEntities,
+    verifiedHolders,
+    backendSemanticsWithheld: true,
+  };
+}
 
-  if (grounding.floorProseExists) {
-    // Floor prose IS present, yet neither fact nor evidence grounds in it -> withhold conservatively
-    return { admitted: false, reason: "ungrounded_against_present_floor_prose" };
-  }
-
-  // Real truncated snapshot where early floor prose is absent, but PC explicitly holds a confirmed fact with recorded evidence
-  if (evidence.length >= 4) {
-    return {
-      admitted: true,
-      tier: "pc_known",
-      groundingStatus: "historical_unverified_prose_missing",
-      evidenceQuote: evidence,
-    };
-  }
-
-  return { admitted: false, reason: "missing_prose_and_evidence" };
+/**
+ * Canonical structured state payload builder used for `stateInputDigest` calculation & validation.
+ * Shared across `buildPlayerSafeChronicleInput` and callers verifying live state consistency.
+ */
+export function buildChronicleStateInputPayload(input: {
+  publicFacts: PlayerSafeChronicleInput["publicFacts"];
+  milestones: PlayerSafeChronicleInput["milestones"];
+  relationNotes: PlayerSafeChronicleInput["relationNotes"];
+  landedTraces: PlayerSafeChronicleInput["landedTraces"];
+}): unknown {
+  return {
+    publicFacts: input.publicFacts.map((f) => ({
+      id: f.id,
+      floor: f.floor,
+      fact: f.fact,
+      epistemicTier: f.epistemicTier,
+      provenanceKind: f.provenanceKind,
+      evidence: f.evidence,
+      supersededById: f.supersededById,
+    })),
+    milestones: input.milestones,
+    relationNotes: input.relationNotes,
+    landedTraces: input.landedTraces,
+  };
 }
 
 /**
  * Computes full-input branch fingerprint covering:
  * - `chatBindingKey`, `anchorFloor`, `swipeId`, `branchSig`
- * - `fullProseDigest`: hashes ENTIRE prose & summary of EVERY turn <= anchorFloor (zero prefix truncation!)
+ * - `fullProseDigest`: hashes ENTIRE prose, summary & sourceKind of EVERY turn <= anchorFloor
  * - `anchorFloorProseLength`: detects Continue growth on anchorFloor
  * - `stateInputDigest`: hashes all public structured inputs <= anchorFloor
  */
@@ -341,14 +492,14 @@ export function computeChronicleFingerprint(input: {
     chatBindingKey: input.chatBindingKey,
     floor: actualFloor,
     swipeId,
-    proseAnchor: hashFullString(fullAnchorProse),
+    proseAnchor: hashFullString(`${anchorTurn?.sourceKind || "none"}:${fullAnchorProse}:${anchorTurn?.summary || ""}`),
   });
 
   const prefixChain = sorted
     .filter((t) => t.floor <= actualFloor)
     .map(
       (t) =>
-        `${t.floor}:${t.role}:${t.swipeId}:${hashFullString(t.prose)}:${hashFullString(t.summary || "")}`
+        `${t.floor}:${t.role}:${t.swipeId}:${t.sourceKind}:${hashFullString(t.prose)}:${hashFullString(t.summary || "")}`
     )
     .join("|");
 
@@ -370,16 +521,17 @@ export function computeChronicleFingerprint(input: {
 
 /**
  * Validates whether an async Chronicle curation patch anchored at `anchor` may be committed
- * against the live chat timeline (and optional live structured state inputs up to `anchor.anchorFloor`).
+ * against the live chat timeline & live structured state inputs up to `anchor.anchorFloor`.
  *
- * Strictly catches:
- * 1) Branch / chat switch (`chatBindingKey` mismatch)
- * 2) Floor deletion / rollback (`liveMaxFloor < anchorFloor` or anchor floor missing)
- * 3) Swipe / reroll at anchorFloor (`swipeId` mismatch)
- * 4) Continue growth on anchorFloor (`prose.length !== anchorFloorProseLength` with same swipeId)
- * 5) ANY character edit anywhere in `F0..anchorFloor` (including tail edits past char 180!)
- * 6) Structured public state input drift up to `anchorFloor` (when `liveStateInputDigest` supplied)
- * 7) Pure append (`liveMaxFloor > anchorFloor` with intact `F0..anchorFloor`) -> safe Cold/Hot merge!
+ * FAIL-CLOSED invariants:
+ * 1) Branch / chat switch (`rejected_binding_mismatch`)
+ * 2) Floor deletion / rollback (`rejected_floor_rollback`)
+ * 3) Swipe / reroll at anchorFloor (`rejected_swipe_mismatch`)
+ * 4) Continue growth on anchorFloor (`rejected_anchor_continued`)
+ * 5) ANY character edit anywhere in `F0..anchorFloor` (`rejected_prose_diverged`)
+ * 6) Required structured state input OMITTED by caller (`rejected_state_input_missing`) — NEVER skipped!
+ * 7) Structured state input changed up to `anchorFloor` (`rejected_state_input_diverged`)
+ * 8) Pure append (`liveMaxFloor > anchorFloor` with intact `F0..anchorFloor` & state) -> `accepted_cold_hot_merge`
  */
 export function validateAsyncCommitAgainstLiveTimeline(
   anchor: ChronicleBranchFingerprint,
@@ -439,7 +591,6 @@ export function validateAsyncCommitAgainstLiveTimeline(
     stateInputPayload: live.stateInputPayloadAtAnchor,
   });
 
-  // Explicitly distinguish anchor-floor Continue growth vs general prose rewrite
   if (
     liveAnchorTurn.prose.length > anchor.anchorFloorProseLength &&
     liveAtAnchorFp.fullProseDigest !== anchor.fullProseDigest
@@ -466,18 +617,27 @@ export function validateAsyncCommitAgainstLiveTimeline(
     };
   }
 
-  if (
-    anchor.stateInputDigest !== "none" &&
-    liveAtAnchorFp.stateInputDigest !== "none" &&
-    liveAtAnchorFp.stateInputDigest !== anchor.stateInputDigest
-  ) {
-    return {
-      ok: false,
-      outcome: "rejected_state_input_diverged",
-      reason: `F0–F${anchor.anchorFloor} 依赖的公开状态账输入已变更，已拦截过期异步写入。`,
-      coldBoundaryFloor: anchor.anchorFloor,
-      preservedHotFloors: [],
-    };
+  // FAIL-CLOSED: If the anchor depends on a structured state digest, omitting `stateInputPayloadAtAnchor`
+  // MUST reject rather than silently passing!
+  if (anchor.stateInputDigest !== "none") {
+    if (liveAtAnchorFp.stateInputDigest === "none") {
+      return {
+        ok: false,
+        outcome: "rejected_state_input_missing",
+        reason: `任务锚点依赖 F0–F${anchor.anchorFloor} 结构化公开状态输入校验，但提交方未提供当前状态输入（禁止跳过校验），已拒绝写入。`,
+        coldBoundaryFloor: anchor.anchorFloor,
+        preservedHotFloors: [],
+      };
+    }
+    if (liveAtAnchorFp.stateInputDigest !== anchor.stateInputDigest) {
+      return {
+        ok: false,
+        outcome: "rejected_state_input_diverged",
+        reason: `F0–F${anchor.anchorFloor} 依赖的公开状态账输入已变更，已拦截过期异步写入。`,
+        coldBoundaryFloor: anchor.anchorFloor,
+        preservedHotFloors: [],
+      };
+    }
   }
 
   const preservedHotFloors = sorted
@@ -488,7 +648,7 @@ export function validateAsyncCommitAgainstLiveTimeline(
     return {
       ok: true,
       outcome: "accepted_cold_hot_merge",
-      reason: `纯追加冷热合入成功：F0–F${anchor.anchorFloor} 全文与输入指纹一致，已合入冷段并无损保留新增楼层（${preservedHotFloors.map((f) => `F${f}`).join("、")}）。`,
+      reason: `纯追加冷热合入成功：F0–F${anchor.anchorFloor} 全文与状态输入指纹一致，已合入冷段并无损保留新增楼层（${preservedHotFloors.map((f) => `F${f}`).join("、")}）。`,
       coldBoundaryFloor: anchor.anchorFloor,
       preservedHotFloors,
     };
@@ -497,27 +657,16 @@ export function validateAsyncCommitAgainstLiveTimeline(
   return {
     ok: true,
     outcome: "accepted_exact",
-    reason: `全文与输入指纹完全匹配（F${anchor.anchorFloor} · S${anchor.swipeId} · ${anchor.branchSig}），已安全合入。`,
+    reason: `全文与状态输入指纹完全匹配（F${anchor.anchorFloor} · S${anchor.swipeId} · ${anchor.branchSig}），已安全合入。`,
     coldBoundaryFloor: anchor.anchorFloor,
     preservedHotFloors: [],
   };
 }
 
 /**
- * PHYSICAL INPUT-SIDE PERMISSION & TIME-BOUNDARY FIREWALL (Track A):
+ * PHYSICAL INPUT-SIDE PERMISSION, PROVENANCE & TIME-BOUNDARY FIREWALL (Track A):
  * Constructs a strictly player-safe, time-bounded (`<= effectiveAsOfFloor`) input package
  * BEFORE any Chronicle extraction, indexing, or prompt assembly.
- *
- * Guarantees:
- * 1) Backstage secrets (`backstageVault`, `secret_truth`, `secret_consequence`, `backstageVerdict`,
- *    `latestBrainNotes`, unlanded `sparks`, `nextCatalyst`, `nextShift`, `plan` records) NEVER enter.
- * 2) Temporal anti-backflow at data-construction layer:
- *    - Any turn, fact, milestone, relationNote, or trace with `floor > asOfFloor` is stripped;
- *    - Any `plantedTrace` whose `payoffFloor > asOfFloor` has `payoffFloor` & `payoffNote` physically stripped!
- *    - Any `supersededById` or `relatedIds` pointing to records with `floor > asOfFloor` is stripped!
- * 3) Objective truth vs. player visibility separation:
- *    - Ungrounded NPC-only facts or unexpressed NPC beliefs are conservatively withheld (never promoted to `reader_observed`).
- *    - Valid reader-observed cutaway facts grounded in prose ARE preserved as `reader_observed`.
  */
 export function buildPlayerSafeChronicleInput(
   source: CuratorSourceBundle,
@@ -542,7 +691,6 @@ export function buildPlayerSafeChronicleInput(
     ...(Array.isArray(micro.recentFacts) ? micro.recentFacts : []),
   ];
 
-  // Index floor of every raw fact by ID so we can strip forward-pointing relatedIds / supersededById!
   const rawFactFloorById = new Map<string, number>();
   for (let i = 0; i < allRawFacts.length; i++) {
     const f = allRawFacts[i];
@@ -553,6 +701,7 @@ export function buildPlayerSafeChronicleInput(
 
   let unoccurredPlansStripped = 0;
   let ungroundedFactsWithheld = 0;
+  let backendSemanticsStrippedToProse = 0;
   const withheldFactsAudit: WithheldFactAuditEntry[] = [];
   const seenFactKey = new Set<string>();
   const publicFacts: PlayerSafeChronicleInput["publicFacts"] = [];
@@ -563,7 +712,7 @@ export function buildPlayerSafeChronicleInput(
     if (rec.floor > effectiveAsOfFloor) continue;
 
     const id = rec.id?.trim() || `EV_F${rec.floor}_${i + 1}`;
-    const dedupeKey = `${rec.floor}::${rec.fact.trim()}`;
+    const dedupeKey = `${rec.floor}::${id}`;
     if (seenFactKey.has(dedupeKey)) continue;
     seenFactKey.add(dedupeKey);
 
@@ -583,7 +732,15 @@ export function buildPlayerSafeChronicleInput(
       continue;
     }
 
-    // Time-bound supersededById & relatedIds so future clarifications NEVER leak backward
+    if (visibility.backendSemanticsWithheld) {
+      backendSemanticsStrippedToProse += 1;
+      withheldFactsAudit.push({
+        id,
+        floor: rec.floor,
+        reason: "backend_semantics_unverified_prose_only_emitted",
+      });
+    }
+
     const supFloor = rec.supersededById ? rawFactFloorById.get(rec.supersededById) : undefined;
     const safeSupersededById =
       rec.supersededById && typeof supFloor === "number" && supFloor <= effectiveAsOfFloor
@@ -605,13 +762,14 @@ export function buildPlayerSafeChronicleInput(
           floor: rec.floor,
           swipeId: rec.swipeId ?? 0,
         }),
-      fact: rec.fact.trim(),
+      // Strictly verified public prose text (NEVER unverified backend commentary!)
+      fact: visibility.publicText,
       epistemicTier: visibility.tier,
       originalEpistemicType: sanitizeEpistemicType(rec.epistemicType, "fact"),
       certainty: sanitizeFactCertainty(rec.certainty, "confirmed"),
-      groundingStatus: visibility.groundingStatus,
-      involvedEntities: Array.isArray(rec.involvedEntities) ? [...rec.involvedEntities] : [],
-      holders: Array.isArray(rec.holders) ? [...rec.holders] : [],
+      provenanceKind: visibility.provenanceKind,
+      involvedEntities: visibility.verifiedEntities,
+      holders: visibility.verifiedHolders,
       evidence: visibility.evidenceQuote,
       relatedIds: safeRelatedIds,
       supersededById: safeSupersededById,
@@ -622,7 +780,6 @@ export function buildPlayerSafeChronicleInput(
   publicFacts.sort((a, b) => a.floor - b.floor || a.id.localeCompare(b.id));
   const admittedFactIdSet = new Set(publicFacts.map((f) => f.id));
 
-  // Filter relatedIds to admitted public facts only
   for (const pf of publicFacts) {
     pf.relatedIds = pf.relatedIds.filter((rid) => admittedFactIdSet.has(rid));
     if (pf.supersededById && !admittedFactIdSet.has(pf.supersededById)) {
@@ -640,8 +797,6 @@ export function buildPlayerSafeChronicleInput(
       inscription: m.inscription,
     }));
 
-  // Time-bound relationNotes: if a note was superseded ONLY by a later note > effectiveAsOfFloor,
-  // it was still ACTIVE as of effectiveAsOfFloor!
   const allRelationNotes = Array.isArray(macro.relationNotes) ? macro.relationNotes : [];
   const relationNotes = allRelationNotes
     .filter((r) => r.floor <= effectiveAsOfFloor)
@@ -663,7 +818,6 @@ export function buildPlayerSafeChronicleInput(
       };
     });
 
-  // Time-bound landedTraces: STRICTLY separate first-landing (`floor`) from payoff (`payoffFloor`)!
   let futurePayoffsWithheld = 0;
   const landedTraces = (Array.isArray(macro.plantedTraces) ? macro.plantedTraces : [])
     .filter((tr) => tr.floor <= effectiveAsOfFloor)
@@ -685,7 +839,11 @@ export function buildPlayerSafeChronicleInput(
         echo: tr.echo,
         floor: tr.floor,
         swipeId: tr.swipeId,
-        status: payoffVisible ? (tr.status ?? "paid_off") : tr.status === "retired" ? "retired" : ("planted" as const),
+        status: payoffVisible
+          ? (tr.status ?? "paid_off")
+          : tr.status === "retired"
+            ? "retired"
+            : ("planted" as const),
         payoffFloor: payoffVisible ? tr.payoffFloor : undefined,
         payoffNote: payoffVisible ? tr.payoffNote : undefined,
         relatedFactIds: safeRelatedFactIds,
@@ -701,19 +859,12 @@ export function buildPlayerSafeChronicleInput(
   ).length;
   const unlandedSparksStripped = (macro.sparks || []).filter((s) => s.status !== "consumed").length;
 
-  const stateInputPayload = {
-    publicFacts: publicFacts.map((f) => ({
-      id: f.id,
-      floor: f.floor,
-      fact: f.fact,
-      epistemicTier: f.epistemicTier,
-      evidence: f.evidence,
-      supersededById: f.supersededById,
-    })),
+  const stateInputPayload = buildChronicleStateInputPayload({
+    publicFacts,
     milestones,
     relationNotes,
     landedTraces,
-  };
+  });
 
   const fingerprint = computeChronicleFingerprint({
     chatBindingKey: source.chatBindingKey,
@@ -722,6 +873,18 @@ export function buildPlayerSafeChronicleInput(
     stateInputPayload,
   });
 
+  // Anti-backflow for volumeNumber & volumeTitle:
+  // NEVER backfill latest future Volume 2 title/number into an earlier floor view (e.g. F8)!
+  const isAtLatestFloor = effectiveAsOfFloor === maxAvailableFloor;
+  const derivedVolumeNumber = isAtLatestFloor
+    ? macro.arcWave?.volumeNumber || 1
+    : milestones.length > 0
+      ? Math.max(...milestones.map((m) => m.volume))
+      : 1;
+  const derivedVolumeTitle = isAtLatestFloor
+    ? macro.arcWave?.volumeTitle || source.title
+    : source.title;
+
   return {
     channel: "player_chronicle_safe",
     chatBindingKey: source.chatBindingKey,
@@ -729,9 +892,9 @@ export function buildPlayerSafeChronicleInput(
     charName: source.charName,
     asOfFloor: effectiveAsOfFloor,
     fingerprint,
-    volumeNumber: macro.arcWave?.volumeNumber || 1,
-    volumeTitle: macro.arcWave?.volumeTitle || source.title,
-    inWorldTimeAnchor: effectiveAsOfFloor === maxAvailableFloor ? micro.inWorldTimeAnchor || "" : "",
+    volumeNumber: derivedVolumeNumber,
+    volumeTitle: derivedVolumeTitle,
+    inWorldTimeAnchor: isAtLatestFloor ? micro.inWorldTimeAnchor || "" : "",
     turns,
     publicFacts,
     milestones,
@@ -747,6 +910,7 @@ export function buildPlayerSafeChronicleInput(
       unlandedSparksStripped,
       unoccurredPlansStripped,
       ungroundedFactsWithheld,
+      backendSemanticsStrippedToProse,
       futurePayoffsWithheld,
     },
   };

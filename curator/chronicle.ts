@@ -9,6 +9,7 @@ import {
 } from "./isolation";
 import type {
   AsyncCommitValidation,
+  CharacterPresenceState,
   ChronicleCausalLink,
   ChronicleCharacterRecord,
   ChronicleCurationPatch,
@@ -39,14 +40,13 @@ function summarizeTitle(text: string, maxLen = 22): string {
 /**
  * Deterministic L0 World Chronicle Baseline Projection (0 tokens, 0 LLM calls).
  *
- * Strictly enforces:
- * 1) Reads ONLY through `buildPlayerSafeChronicleInput(source, { asOfFloor: opts?.maxFloor })`,
- *    so backstage secrets, ungrounded NPC-only facts, and future payoffs NEVER enter even L0.
- * 2) Separates plantedTrace first-landing (`floor`) from payoff (`payoffFloor`) as distinct events,
- *    eliminating temporal backflow at the data-construction layer.
- * 3) ZERO regex/keyword inference for promises, fulfillment, clarification, or identity reveals,
- *    and ZERO entity-co-occurrence causal fabrication.
- * 4) NEVER slices unrelated same-floor prose as fake evidence.
+ * Enforces:
+ * 1) Provenance-first Track A firewall via `buildPlayerSafeChronicleInput(source, { asOfFloor })`:
+ *    - Backend `LedgerFactRecord` commentary never leaks unverified backstage motives/secrets;
+ *    - Historical summaries remain explicitly separated (`historical_summary_only`) and never masquerade as prose;
+ *    - `plantedTraces` first-landing (`floor`) and payoff (`payoffFloor`) are strictly separated.
+ * 2) ZERO regex heuristics, ZERO co-occurrence causal fabrication, ZERO floor-count offscreen rulings!
+ * 3) Tracks `lastBaselineFloor` separately from `lastSemanticCuratedFloor` (-1 at L0).
  */
 export function ingestChronicleBaseline(
   source: CuratorSourceBundle,
@@ -73,15 +73,41 @@ export function ingestChronicleBaseline(
       summary: f.fact,
       epistemicTier: f.epistemicTier,
       certainty: f.certainty,
-      groundingStatus: f.groundingStatus,
+      provenanceKind: f.provenanceKind,
       involvedEntities: [...f.involvedEntities],
       holders: [...f.holders],
-      // Strictly use verified evidence only; NEVER fabricate unrelated same-floor prose!
       evidenceQuote: f.evidence,
       sourceKind: "fact_ledger",
       origin: "deterministic_l0",
       supersededById: f.supersededById,
       supersededAtFloor: f.supersededAtFloor,
+    });
+  }
+
+  // Expose historical_summary_only turns transparently (clearly tagged as non-prose historical summaries!)
+  for (const t of safeInput.turns) {
+    if (t.sourceKind !== "historical_summary_only" || !t.summary) continue;
+    const id = `HS_F${t.floor}`;
+    if (seenEventIds.has(id)) continue;
+    seenEventIds.add(id);
+    events.push({
+      id,
+      floor: t.floor,
+      swipeId: t.swipeId,
+      branchSig: safeInput.fingerprint.branchSig,
+      revealedAtFloor: t.floor,
+      volumeNumber: safeInput.volumeNumber,
+      title: `历史摘要（非正文原句）· F${t.floor}`,
+      summary: t.summary,
+      epistemicTier: "reader_observed",
+      certainty: "uncertain",
+      provenanceKind: "historical_summary_only",
+      involvedEntities: [],
+      holders: [safeInput.userName],
+      // Never masquerade a historical summary as a verbatim prose quote!
+      evidenceQuote: "",
+      sourceKind: "historical_summary",
+      origin: "deterministic_l0",
     });
   }
 
@@ -100,7 +126,7 @@ export function ingestChronicleBaseline(
       summary: m.inscription,
       epistemicTier: "reader_observed",
       certainty: "confirmed",
-      groundingStatus: "prose_grounded",
+      provenanceKind: "backend_milestone",
       involvedEntities: [],
       holders: [safeInput.userName],
       evidenceQuote: "",
@@ -118,7 +144,6 @@ export function ingestChronicleBaseline(
     causalLinks.push(link);
   };
 
-  // Separate first-landing trace (`TR_${tr.id}` at `tr.floor`) from payoff (`TR_PAYOFF_${tr.id}` at `tr.payoffFloor`)
   for (const tr of safeInput.landedTraces) {
     const traceId = `TR_${tr.id}`;
     if (!seenEventIds.has(traceId)) {
@@ -131,11 +156,10 @@ export function ingestChronicleBaseline(
         revealedAtFloor: tr.floor,
         volumeNumber: safeInput.volumeNumber,
         title: `落地痕迹 · ${tr.focus}`,
-        // NEVER concatenate tr.payoffNote onto the earlier floor event!
         summary: tr.echo,
         epistemicTier: "reader_observed",
         certainty: "confirmed",
-        groundingStatus: "prose_grounded",
+        provenanceKind: "backend_trace_echo",
         involvedEntities: [tr.focus],
         holders: [safeInput.userName],
         evidenceQuote: tr.echo,
@@ -163,7 +187,7 @@ export function ingestChronicleBaseline(
           summary: tr.payoffNote,
           epistemicTier: "reader_observed",
           certainty: "confirmed",
-          groundingStatus: "prose_grounded",
+          provenanceKind: "backend_trace_payoff",
           involvedEntities: [tr.focus],
           holders: [safeInput.userName],
           evidenceQuote: tr.payoffNote,
@@ -187,8 +211,6 @@ export function ingestChronicleBaseline(
   events.sort((a, b) => a.floor - b.floor || a.id.localeCompare(b.id));
   const eventById = new Map(events.map((e) => [e.id, e]));
 
-  // L0 deterministic causal links come ONLY from explicit source `relatedIds` and `plantedTraces.relatedFactIds`
-  // (NEVER from entity co-occurrence or floor-distance heuristics!)
   for (const f of safeInput.publicFacts) {
     const targetEv = eventById.get(f.id);
     if (!targetEv) continue;
@@ -237,15 +259,22 @@ export function ingestChronicleBaseline(
     }
   }
 
-  // Build deterministic L0 character registry (strictly from <= asOfFloor public facts, relationNotes & traces)
+  // Deterministic L0 character registry — NEVER infers offscreen from floor count!
   const charMap = new Map<string, ChronicleCharacterRecord>();
-  const ensureChar = (rawName: string, floor: number): ChronicleCharacterRecord | null => {
+  const ensureChar = (
+    rawName: string,
+    floor: number,
+    mentionedInPublicEvent: boolean
+  ): ChronicleCharacterRecord | null => {
     const name = rawName.trim();
     if (!name || name === safeInput.userName || name === "玩家" || name === "主角") return null;
     const existing = charMap.get(name);
     if (existing) {
       existing.firstSeenFloor = Math.min(existing.firstSeenFloor, floor);
-      existing.lastSeenFloor = Math.max(existing.lastSeenFloor, floor);
+      existing.lastMentionedFloor = Math.max(existing.lastMentionedFloor, floor);
+      if (mentionedInPublicEvent && existing.presenceStatus === "unknown") {
+        existing.presenceStatus = "recently_mentioned";
+      }
       return existing;
     }
     const created: ChronicleCharacterRecord = {
@@ -253,8 +282,11 @@ export function ingestChronicleBaseline(
       canonicalName: name,
       aliases: [],
       firstSeenFloor: floor,
-      lastSeenFloor: floor,
-      presenceStatus: "active_onstage",
+      lastMentionedFloor: floor,
+      // Honest presence default: NEVER guess "explicitly_offscreen" from floor distance
+      // and NEVER claim "explicitly_onstage" solely from name mention!
+      presenceStatus: mentionedInPublicEvent ? "recently_mentioned" : "unknown",
+      presenceHistory: [],
       publicRoles: [],
       notableTraits: [],
       relationshipArc: [],
@@ -266,7 +298,7 @@ export function ingestChronicleBaseline(
 
   for (const ev of events) {
     for (const ent of ev.involvedEntities) {
-      const ch = ensureChar(ent, ev.floor);
+      const ch = ensureChar(ent, ev.floor, true);
       if (ch && !ch.relatedEventIds.includes(ev.id)) {
         ch.relatedEventIds.push(ev.id);
       }
@@ -274,7 +306,7 @@ export function ingestChronicleBaseline(
   }
 
   for (const rn of safeInput.relationNotes) {
-    const ch = ensureChar(rn.subject, rn.floor);
+    const ch = ensureChar(rn.subject, rn.floor, false);
     if (!ch) continue;
     ch.relationshipArc.push({
       id: rn.id,
@@ -291,18 +323,18 @@ export function ingestChronicleBaseline(
   const characters = Array.from(charMap.values())
     .map((c) => {
       c.relationshipArc.sort((a, b) => a.floor - b.floor);
-      const floorsSinceSeen = latestFloor - c.lastSeenFloor;
-      c.presenceStatus = floorsSinceSeen >= 6 ? "departed_offscreen" : "active_onstage";
       return c;
     })
-    .sort((a, b) => b.lastSeenFloor - a.lastSeenFloor || a.firstSeenFloor - b.firstSeenFloor);
+    .sort((a, b) => b.lastMentionedFloor - a.lastMentionedFloor || a.firstSeenFloor - b.firstSeenFloor);
 
   const store: WorldChronicleStore = {
-    schemaVersion: "curator_chronicle_v2",
+    schemaVersion: "curator_chronicle_v3",
     chatBindingKey: safeInput.chatBindingKey,
     storyTitle: source.title,
     userName: safeInput.userName,
     charName: safeInput.charName,
+    lastBaselineFloor: latestFloor,
+    lastSemanticCuratedFloor: -1,
     lastCuratedFloor: latestFloor,
     latestObservedFloor: latestFloor,
     anchorFingerprint: safeInput.fingerprint,
@@ -310,7 +342,6 @@ export function ingestChronicleBaseline(
     turns: safeInput.turns,
     events,
     characters,
-    // Promises are semantic judgments — L0 deterministic baseline NEVER guesses promises via keyword regex!
     promises: [],
     causalLinks,
     userOverrides: {
@@ -329,7 +360,7 @@ export function ingestChronicleBaseline(
         anchorFloor: latestFloor,
         liveMaxFloor: latestFloor,
         outcome: "accepted_exact",
-        reason: `L0 确定性基线已投影（0 Token · F0–F${latestFloor}，含 ${events.length} 条事件、${characters.length} 位人物、${causalLinks.length} 条显式源账关联；保守暂存 ${safeInput.withheldFactsAudit.length} 条缺乏公开正文依据的条目）。`,
+        reason: `L0 确定性基线已投影（0 Token · F0–F${latestFloor}，含 ${events.length} 条公开依据事件、${characters.length} 位人物；未核验后台语义转原文 ${safeInput.strippedBackstageStats.backendSemanticsStrippedToProse} 条、完全暂存 ${safeInput.strippedBackstageStats.ungroundedFactsWithheld} 条）。`,
         addedEvents: events.length,
         addedPromises: 0,
         addedCausalLinks: causalLinks.length,
@@ -342,13 +373,14 @@ export function ingestChronicleBaseline(
 }
 
 /**
- * Builds the strictly player-safe, time-bounded (`<= safeInput.asOfFloor`) Track A prompt
- * for future Curator model runs.
+ * Builds the strictly player-safe, time-bounded (`<= safeInput.asOfFloor`), provenance-first Track A prompt.
  *
- * CRITICAL anti-backflow rule:
- * Even if `existingStore` has already seen later floors (e.g. F26), it is ALWAYS projected
- * strictly at `safeInput.asOfFloor` (e.g. F8) before assembling the prompt catalog —
- * guaranteeing zero future names, future payoffs, or future prose leak into the model prompt!
+ * Guarantees:
+ * 1) Projects `existingStore` strictly at `safeInput.asOfFloor` (including time-bounded `mergedAliases`!),
+ *    preventing future names, aliases, promises, or payoffs from backflowing into earlier prompts.
+ * 2) Primary source material is `chat_prose` turns; `historical_summary_only` turns are segregated
+ *    into a clearly labeled reference section and never presented as verbatim prose.
+ * 3) `publicFacts` contain ONLY verified verbatim prose excerpts (NEVER unverified backend commentary!).
  */
 export function buildPlayerChroniclePrompt(
   safeInput: PlayerSafeChronicleInput,
@@ -362,46 +394,69 @@ export function buildPlayerChroniclePrompt(
     ? projectChronicleAtFloor(existingStore, asOf, { includeHidden: true })
     : null;
 
-  const isHistoricalReanchor = Boolean(existingStore && existingStore.lastCuratedFloor > asOf);
-  const sinceFloor =
-    existingStore && !isHistoricalReanchor ? existingStore.lastCuratedFloor : -1;
+  const semanticWatermark =
+    existingStore && existingStore.lastSemanticCuratedFloor >= 0
+      ? existingStore.lastSemanticCuratedFloor
+      : -1;
+  const isHistoricalReanchor = semanticWatermark > asOf;
+  const sinceFloor = !isHistoricalReanchor ? semanticWatermark : -1;
+
+  const proseTurnsAll = safeInput.turns.filter(
+    (t) => t.sourceKind === "chat_prose" && t.floor <= asOf
+  );
+  const deltaProseTurns = proseTurnsAll.filter((t) => t.floor > sinceFloor);
+  const proseTurnsToSend =
+    deltaProseTurns.length > 0 ? deltaProseTurns.slice(-14) : proseTurnsAll.slice(-8);
+
+  const summaryOnlyTurns = safeInput.turns.filter(
+    (t) => t.sourceKind === "historical_summary_only" && t.floor <= asOf && t.summary
+  );
 
   const deltaFacts = safeInput.publicFacts.filter((f) => f.floor > sinceFloor && f.floor <= asOf);
-  const rawDeltaTurns = safeInput.turns.filter((t) => t.floor > sinceFloor && t.floor <= asOf);
-  const deltaTurns =
-    rawDeltaTurns.length > 0
-      ? rawDeltaTurns.slice(-12)
-      : safeInput.turns.filter((t) => t.floor <= asOf).slice(-6);
 
   const systemPrompt = [
     "你是 NDE V5.4「玩家侧史官（Track A · World Chronicle Curator）」。",
-    "你的唯一职责：基于玩家已亲眼读到的公开正文与公开事实账，增量维护一份防剧透、可溯源、克制留白的《世界绘卷》。",
+    "你的唯一职责：基于玩家已亲眼读到的公开正文（第一手出处），增量维护一份防剧透、可溯源、克制留白的《世界绘卷》。",
     "",
     "【铁律】",
-    "1. 你只能依据本次提供的 <= 锚点楼层的公开正文与公开事实整理，严禁猜测任何幕后真相、未发生计划或更晚楼层的揭示。",
-    "2. 必须严格保留三类玩家可见认知层级：",
-    "   - reader_observed：正文已读（含玩家读到的旁观视角/切镜内容，即便主角本人未必知情）",
-    "   - pc_known：主角已知且有公开正文依据",
-    "   - npc_belief：他人在正文公开流露的主观判断/误读，绝不可升格为客观真相",
-    "3. 人物关系演变必须使用克制的自然语言定性描述（A04），严禁输出任何好感度、信任值、百分比或分数。",
-    "4. 每条约定、身份揭示、澄清覆盖、因果连线都必须标注最早可公开楼层 revealedAtFloor / supersededAtFloor <= 本次锚点楼层，且附真实原文依据。",
-    "5. 仅输出确认成立的少量必要因果（实线 confirmed_solid / 虚线 echo_dashed），不可把“人物再次同场出现”强行编成因果。",
+    "1. 只能依据本次提供的 <= 锚点楼层的公开正文整理，严禁猜测幕后动机、未揭示身份、未发生计划或更晚楼层内容。",
+    "2. 必须严格区分三类玩家可见认知层级：",
+    "   - reader_observed：正文已读（含玩家读到的第三人称切镜/旁观内容，即便主角本人未必知情）",
+    "   - pc_known：主角亲历或明确掌握且有正文原文依据",
+    "   - npc_belief：人物在正文公开表达的主观猜疑或误判，绝不可升格为客观真相",
+    "3. 历史摘要参考（若有）仅作背景线索，不可冒充正文原句引用。",
+    "4. 人物关系演变必须使用克制自然语言定性描述（A04），严禁好感度数值；人物在场状态严禁按未出现楼层数猜测，缺乏依据请标注 recently_mentioned 或 unknown。",
+    "5. 每条约定、身份揭示、澄清覆盖、因果连线必须标注最早可公开楼层 revealedAtFloor / supersededAtFloor <= 本次锚点楼层。",
   ].join("\n");
 
   const existingCatalog = boundedProjection
     ? [
         `已有绘卷边界：<= F${asOf}（可见事件 ${boundedProjection.events.length} 条 · 可见人物 ${boundedProjection.characters.length} 位 · 可见约定 ${boundedProjection.promises.length} 项）`,
-        `人物名录：${boundedProjection.characters.map((c) => c.canonicalName).join("、") || "（空）"}`,
+        `截至 F${asOf} 人物名录：${boundedProjection.characters.map((c) => c.canonicalName).join("、") || "（空）"}`,
       ].join("\n")
     : "已有绘卷：尚无历史索引（首次整理）。";
+
+  const proseBlock =
+    proseTurnsToSend
+      .map((t) => `[F${t.floor}][${t.role === "user" ? safeInput.userName : "公开正文"}] ${t.prose}`)
+      .join("\n") || "（本段无公开正文）";
+
+  const summaryBlock =
+    summaryOnlyTurns.length > 0
+      ? [
+          "",
+          `【二、历史摘要参考（仅来自快照 historicalSummaries，非正文原句 · <= F${asOf}）】`,
+          summaryOnlyTurns.map((t) => `- [F${t.floor}][摘要] ${t.summary}`).join("\n"),
+        ].join("\n")
+      : "";
 
   const factsBlock =
     (deltaFacts.length > 0 ? deltaFacts : safeInput.publicFacts.slice(-10))
       .map(
         (f) =>
-          `- [F${f.floor}][${f.epistemicTier}][${f.groundingStatus}][id=${f.id}] ${f.fact}（涉事：${f.involvedEntities.join("、") || "无"}；知情：${f.holders.join("、") || "公开"}；原文依据：${f.evidence || "无"}）`
+          `- [F${f.floor}][${f.epistemicTier}][${f.provenanceKind}][id=${f.id}] ${f.fact}（涉事：${f.involvedEntities.join("、") || "无"}；知情：${f.holders.join("、") || "公开"}）`
       )
-      .join("\n") || "（本段无新增公开事实）";
+      .join("\n") || "（无已核验原文锚点）";
 
   const tracesBlock =
     safeInput.landedTraces
@@ -414,11 +469,6 @@ export function buildPlayerChroniclePrompt(
       })
       .join("\n") || "（无）";
 
-  const turnsBlock =
-    deltaTurns
-      .map((t) => `[F${t.floor}][${t.role === "user" ? safeInput.userName : "正文"}] ${t.prose}`)
-      .join("\n") || "（无正文摘录）";
-
   const userPrompt = [
     `故事卷目：第 ${safeInput.volumeNumber} 卷《${safeInput.volumeTitle}》`,
     `时间锚点：${safeInput.inWorldTimeAnchor || "未标注"} · 严格数据边界：F0 — F${asOf}`,
@@ -427,14 +477,15 @@ export function buildPlayerChroniclePrompt(
     "【当前可见绘卷边界】",
     existingCatalog,
     "",
-    `【本次 F0–F${asOf} 公开事实账】`,
+    `【一、玩家已读公开正文（第一手可靠出处 · F0–F${asOf}）】`,
+    proseBlock,
+    summaryBlock,
+    "",
+    `【三、已核验原文锚点与认知视角标注（未核验后台语义已保守暂存）】`,
     factsBlock,
     "",
-    `【本次 F0–F${asOf} 已落地痕迹】`,
+    `【四、已落地痕迹（截至 F${asOf}）】`,
     tracesBlock,
-    "",
-    `【本次 F0–F${asOf} 公开正文摘录】`,
-    turnsBlock,
     "",
     "请输出增量 ChronicleCurationPatch JSON（严格限定于 <= F" + asOf + " 的公开依据）。",
   ].join("\n");
@@ -443,8 +494,14 @@ export function buildPlayerChroniclePrompt(
 }
 
 /**
- * Safely applies a `ChronicleCurationPatch` (from a future Curator model OR an explicitly tagged
- * offline demo mock) with full-input branch fingerprint validation & Cold/Hot split merging.
+ * Safely applies a `ChronicleCurationPatch` with:
+ * 1) Full-input branch fingerprint + fail-closed structured state input validation;
+ * 2) Strict historical watermark guard: if `existingStore.lastSemanticCuratedFloor >= 0` and
+ *    `patch.coveredUpToFloor < existingStore.lastSemanticCuratedFloor`, REJECTS writing back into
+ *    the newer live store (`rejected_historical_watermark_regressed`) so older curation NEVER
+ *    overwrites later progress (e.g., Rainy Bookshop F12->F6 or Mist Harbor F26->F12)!
+ * 3) Defense-in-depth monotonic temporal merge for promises, supersessions, character identities,
+ *    presence history, relationship shifts, and user overrides.
  */
 export function applyChronicleCurationPatch(
   existingStore: WorldChronicleStore,
@@ -458,12 +515,13 @@ export function applyChronicleCurationPatch(
   store: WorldChronicleStore;
   validation: AsyncCommitValidation;
 } {
-  const validation = validateAsyncCommitAgainstLiveTimeline(patch.anchorFingerprint, liveTimeline);
   const liveMaxFloor =
     liveTimeline.turns.length > 0
       ? Math.max(...liveTimeline.turns.map((t) => t.floor))
       : existingStore.latestObservedFloor;
 
+  // Step 1: Full-input fingerprint & fail-closed state-input validation
+  const validation = validateAsyncCommitAgainstLiveTimeline(patch.anchorFingerprint, liveTimeline);
   if (!validation.ok) {
     const auditEntry = {
       id: slugifyId("AUDIT_REJ", `${patch.patchId}_${Date.now()}`),
@@ -488,6 +546,43 @@ export function applyChronicleCurationPatch(
   }
 
   const coldCap = Math.min(patch.anchorFingerprint.anchorFloor, patch.coveredUpToFloor);
+
+  // Step 2: Historical Watermark Guard — older semantic curation MUST NOT overwrite a store
+  // that already committed newer semantic progress!
+  if (
+    existingStore.lastSemanticCuratedFloor >= 0 &&
+    coldCap < existingStore.lastSemanticCuratedFloor
+  ) {
+    const regressedValidation: AsyncCommitValidation = {
+      ok: false,
+      outcome: "rejected_historical_watermark_regressed",
+      reason: `主绘卷已完成至 F${existingStore.lastSemanticCuratedFloor} 的语义整理，拒绝将较早锚点 F${coldCap} 的历史整理写回主库（已保留 F${coldCap + 1}–F${existingStore.lastSemanticCuratedFloor} 的全部后续约定、状态与关系进展；如需回看请使用独立历史预览）。`,
+      coldBoundaryFloor: coldCap,
+      preservedHotFloors: [],
+    };
+    const auditEntry = {
+      id: slugifyId("AUDIT_HIST_REJ", `${patch.patchId}_${Date.now()}`),
+      timestamp: Date.now(),
+      mode: "stale_reject_check" as const,
+      anchorFloor: patch.anchorFingerprint.anchorFloor,
+      liveMaxFloor,
+      outcome: regressedValidation.outcome,
+      reason: regressedValidation.reason,
+      addedEvents: 0,
+      addedPromises: 0,
+      addedCausalLinks: 0,
+      preservedHotFloors: [],
+    };
+    return {
+      store: {
+        ...existingStore,
+        curationLog: [auditEntry, ...existingStore.curationLog].slice(0, 20),
+      },
+      validation: regressedValidation,
+    };
+  }
+
+  // Step 3: Monotonic non-regressive merge into live store (defense-in-depth across every record type)
   const nextEvents = [...existingStore.events];
   const eventMap = new Map(nextEvents.map((e) => [e.id, e]));
   let addedEvents = 0;
@@ -501,11 +596,15 @@ export function applyChronicleCurationPatch(
     }
   }
 
-  // Apply time-bounded fact supersessions (only when supersededAtFloor <= coldCap!)
+  // Monotonic fact supersessions: never downgrade a newer supersession with an older one!
   for (const sup of patch.factSupersessions || []) {
     if (sup.supersededAtFloor > coldCap) continue;
     const idx = nextEvents.findIndex((e) => e.id === sup.targetEventId);
     if (idx >= 0) {
+      const existingSupFloor = nextEvents[idx].supersededAtFloor;
+      if (typeof existingSupFloor === "number" && existingSupFloor > sup.supersededAtFloor) {
+        continue;
+      }
       nextEvents[idx] = {
         ...nextEvents[idx],
         supersededById: sup.supersededById,
@@ -515,13 +614,14 @@ export function applyChronicleCurationPatch(
     }
   }
 
-  // Merge character updates strictly bounded by coldCap
+  // Monotonic character updates: strictly additive union; presenceStatus follows latest observedAtFloor
   const nextChars = existingStore.characters.map((c) => ({
     ...c,
     aliases: [...c.aliases],
     publicRoles: [...c.publicRoles],
     notableTraits: [...c.notableTraits],
     relationshipArc: [...c.relationshipArc],
+    presenceHistory: [...c.presenceHistory],
     relatedEventIds: [...c.relatedEventIds],
   }));
   const charByName = new Map(nextChars.map((c) => [c.canonicalName, c]));
@@ -534,8 +634,9 @@ export function applyChronicleCurationPatch(
         canonicalName: upd.canonicalName,
         aliases: [],
         firstSeenFloor: coldCap,
-        lastSeenFloor: coldCap,
-        presenceStatus: upd.presenceStatus || "active_onstage",
+        lastMentionedFloor: coldCap,
+        presenceStatus: "unknown",
+        presenceHistory: [],
         publicRoles: [],
         notableTraits: [],
         relationshipArc: [],
@@ -564,14 +665,37 @@ export function applyChronicleCurationPatch(
     }
     for (const shift of upd.relationshipShifts || []) {
       if (shift.floor > coldCap || shift.revealedAtFloor > coldCap) continue;
-      if (!ch.relationshipArc.some((x) => x.id === shift.id)) {
+      const existingShiftIdx = ch.relationshipArc.findIndex((x) => x.id === shift.id);
+      if (existingShiftIdx < 0) {
         ch.relationshipArc.push(shift);
+      } else {
+        const cur = ch.relationshipArc[existingShiftIdx];
+        // Never regress a newer superseded status back to older state
+        const curSup = cur.supersededAtFloor ?? -1;
+        const incSup = shift.supersededAtFloor ?? -1;
+        if (incSup >= curSup && shift.floor >= cur.floor) {
+          ch.relationshipArc[existingShiftIdx] = shift;
+        }
       }
     }
-    if (upd.presenceStatus) ch.presenceStatus = upd.presenceStatus;
+    if (upd.presenceUpdate && upd.presenceUpdate.observedAtFloor <= coldCap) {
+      const exists = ch.presenceHistory.some(
+        (p) =>
+          p.observedAtFloor === upd.presenceUpdate!.observedAtFloor &&
+          p.status === upd.presenceUpdate!.status
+      );
+      if (!exists) {
+        ch.presenceHistory.push(upd.presenceUpdate);
+        ch.presenceHistory.sort((a, b) => a.observedAtFloor - b.observedAtFloor);
+      }
+      const latestPresence = ch.presenceHistory[ch.presenceHistory.length - 1];
+      if (latestPresence) {
+        ch.presenceStatus = latestPresence.status;
+      }
+    }
   }
 
-  // Merge promises strictly bounded by coldCap
+  // Monotonic promises merge: NEVER regress a promise observed at a higher floor!
   const nextPromises = [...existingStore.promises];
   let addedPromises = 0;
   for (const prm of patch.promises || []) {
@@ -580,21 +704,38 @@ export function applyChronicleCurationPatch(
       typeof prm.resolvedAtFloor === "number" && prm.resolvedAtFloor > coldCap
         ? {
             ...prm,
+            observedUpToFloor: Math.min(prm.observedUpToFloor, coldCap),
             status: "open",
             resolvedAtFloor: undefined,
             resolvedSummary: undefined,
           }
-        : prm;
+        : {
+            ...prm,
+            observedUpToFloor: Math.min(
+              Math.max(prm.observedUpToFloor ?? coldCap, prm.resolvedAtFloor ?? prm.madeAtFloor),
+              coldCap
+            ),
+          };
     const idx = nextPromises.findIndex((p) => p.id === boundedPrm.id);
     if (idx >= 0) {
-      nextPromises[idx] = boundedPrm;
+      const existingPrm = nextPromises[idx];
+      const existingWatermark = Math.max(
+        existingPrm.observedUpToFloor ?? existingPrm.madeAtFloor,
+        existingPrm.resolvedAtFloor ?? existingPrm.madeAtFloor
+      );
+      const incomingWatermark = Math.max(
+        boundedPrm.observedUpToFloor,
+        boundedPrm.resolvedAtFloor ?? boundedPrm.madeAtFloor
+      );
+      if (incomingWatermark >= existingWatermark) {
+        nextPromises[idx] = boundedPrm;
+      }
     } else {
       nextPromises.push(boundedPrm);
       addedPromises += 1;
     }
   }
 
-  // Merge causal links strictly bounded by coldCap
   const nextLinks = [...existingStore.causalLinks];
   let addedCausalLinks = 0;
   for (const link of patch.causalLinks || []) {
@@ -608,7 +749,6 @@ export function applyChronicleCurationPatch(
     }
   }
 
-  // Cold/Hot merge: preserve newly appended hot floors (> anchorFloor) untouched!
   const sortedLiveTurns = [...liveTimeline.turns].sort((a, b) => a.floor - b.floor);
   if (validation.outcome === "accepted_cold_hot_merge") {
     for (const hotFloor of validation.preservedHotFloors) {
@@ -616,6 +756,7 @@ export function applyChronicleCurationPatch(
       if (!turn) continue;
       const hotId = `HOT_F${turn.floor}_S${turn.swipeId}`;
       if (!nextEvents.some((e) => e.id === hotId)) {
+        const text = turn.sourceKind === "chat_prose" ? turn.prose : turn.summary || "";
         nextEvents.push({
           id: hotId,
           floor: turn.floor,
@@ -627,14 +768,21 @@ export function applyChronicleCurationPatch(
           }).branchSig,
           revealedAtFloor: turn.floor,
           volumeNumber: existingStore.events[existingStore.events.length - 1]?.volumeNumber || 1,
-          title: `热段正文 · F${turn.floor}`,
-          summary: turn.summary || turn.prose.slice(0, 96) + (turn.prose.length > 96 ? "…" : ""),
+          title:
+            turn.sourceKind === "chat_prose"
+              ? `热段正文 · F${turn.floor}`
+              : `热段摘要 · F${turn.floor}`,
+          summary: text.slice(0, 96) + (text.length > 96 ? "…" : ""),
           epistemicTier: "reader_observed",
-          certainty: "confirmed",
-          groundingStatus: "prose_grounded",
+          certainty: turn.sourceKind === "chat_prose" ? "confirmed" : "uncertain",
+          provenanceKind:
+            turn.sourceKind === "chat_prose" ? "direct_chat_prose" : "historical_summary_only",
           involvedEntities: [],
           holders: [existingStore.userName],
-          evidenceQuote: turn.prose.slice(0, 88) + (turn.prose.length > 88 ? "…" : ""),
+          evidenceQuote:
+            turn.sourceKind === "chat_prose"
+              ? turn.prose.slice(0, 88) + (turn.prose.length > 88 ? "…" : "")
+              : "",
           sourceKind: "hot_tail_prose",
           origin: "deterministic_l0",
         });
@@ -653,6 +801,7 @@ export function applyChronicleCurationPatch(
     anchorFloor: liveMaxFloor,
   });
 
+  const nextSemanticWatermark = Math.max(existingStore.lastSemanticCuratedFloor, coldCap);
   const auditEntry = {
     id: slugifyId("AUDIT_OK", `${patch.patchId}_${Date.now()}`),
     timestamp: Date.now(),
@@ -673,7 +822,8 @@ export function applyChronicleCurationPatch(
   return {
     store: {
       ...existingStore,
-      lastCuratedFloor: Math.max(existingStore.lastCuratedFloor, coldCap),
+      lastSemanticCuratedFloor: nextSemanticWatermark,
+      lastCuratedFloor: Math.max(existingStore.lastBaselineFloor, nextSemanticWatermark),
       latestObservedFloor: liveMaxFloor,
       anchorFingerprint: updatedFingerprint,
       turns: sortedLiveTurns,
@@ -713,9 +863,11 @@ export interface ProjectedChronicleView {
  * Projects World Chronicle strictly as of `viewFloor` (`<= viewFloor`).
  * Enforces unified temporal anti-backflow across:
  * - events (`floor`, `revealedAtFloor`)
- * - fact supersessions & clarifications (`supersededAtFloor` + target event visibility)
+ * - fact supersessions (`supersededAtFloor` + target event visibility)
  * - user manual corrections (`effectiveAtFloor`)
- * - character aliases, public roles, traits, relationship shifts (`revealedAtFloor` & `supersededAtFloor`), and `lastSeenFloor`
+ * - user manual alias merges (`effectiveAtFloor` — prevents F24 `林砚 -> 沈砚` leaking into F8!)
+ * - character aliases, public roles, traits, relationship shifts (`revealedAtFloor` & `supersededAtFloor`),
+ *   `lastMentionedFloor`, and explicit `presenceHistory` (ZERO floor-count offscreen rulings!)
  * - promises (`madeAtFloor`, `revealedAtFloor`, AND `resolvedAtFloor`)
  * - causal links (`evidenceFloor`, `revealedAtFloor`, AND both endpoint events visible)
  * - search index (`searchQuery` runs STRICTLY on masked time-bounded visible text)
@@ -733,10 +885,20 @@ export function projectChronicleAtFloor(
   const clampedFloor = Math.max(0, Math.min(viewFloor, store.latestObservedFloor));
   const hiddenSet = new Set(store.userOverrides.hiddenEventIds);
   const bookmarkSet = new Set(store.userOverrides.bookmarkedEventIds);
-  const aliasMerges = store.userOverrides.mergedAliases;
   const query = (opts?.searchQuery || "").trim().toLowerCase();
 
   let deferredFutureRevealCount = 0;
+
+  // Time-bounded alias merge map: ONLY apply merges whose `effectiveAtFloor <= clampedFloor`!
+  const activeAliasMerges: Record<string, string> = {};
+  for (const [aliasKey, override] of Object.entries(store.userOverrides.mergedAliases)) {
+    if (!override) continue;
+    if (override.effectiveAtFloor <= clampedFloor) {
+      activeAliasMerges[aliasKey] = override.targetName;
+    } else {
+      deferredFutureRevealCount += 1;
+    }
+  }
 
   // Step 1: Identify base visible events <= clampedFloor
   const baseVisibleEventMap = new Map<string, ChronicleEventRecord>();
@@ -748,7 +910,7 @@ export function projectChronicleAtFloor(
     baseVisibleEventMap.set(ev.id, ev);
   }
 
-  // Step 2: Apply time-bounded masking of supersessions & user corrections, then filter/search strictly on masked fields
+  // Step 2: Apply time-bounded masking of supersessions & user corrections
   const visibleEvents: ProjectedChronicleView["events"] = [];
   let hiddenCount = 0;
 
@@ -768,7 +930,6 @@ export function projectChronicleAtFloor(
       continue;
     }
 
-    // Mask future supersession / clarification!
     let maskedSupersededById = ev.supersededById;
     let maskedSupersededAtFloor = ev.supersededAtFloor;
     let maskedCorrectionNote = ev.correctionNote;
@@ -784,7 +945,6 @@ export function projectChronicleAtFloor(
       }
     }
 
-    // Mask future user correction!
     const rawUserCorr = store.userOverrides.factCorrections[ev.id];
     const userCorrection =
       rawUserCorr && rawUserCorr.effectiveAtFloor <= clampedFloor ? rawUserCorr : undefined;
@@ -792,11 +952,10 @@ export function projectChronicleAtFloor(
       deferredFutureRevealCount += 1;
     }
 
-    const mappedEntities = ev.involvedEntities.map((ent) => aliasMerges[ent] || ent);
+    const mappedEntities = ev.involvedEntities.map((ent) => activeAliasMerges[ent] || ent);
     const displaySummary = userCorrection?.correctedSummary || ev.summary;
 
     if (query) {
-      // Search strictly over time-bounded visible text (never leaking future notes/summaries!)
       const hay = [
         ev.title,
         displaySummary,
@@ -823,14 +982,14 @@ export function projectChronicleAtFloor(
     });
   }
 
-  // Step 3: Project characters strictly <= clampedFloor
+  // Step 3: Project characters strictly <= clampedFloor (ZERO floor-count offscreen rulings!)
   const visibleCharMap = new Map<string, ChronicleCharacterRecord>();
   for (const ch of store.characters) {
     if (ch.firstSeenFloor > clampedFloor) {
       deferredFutureRevealCount += 1;
       continue;
     }
-    const targetName = aliasMerges[ch.canonicalName] || ch.canonicalName;
+    const targetName = activeAliasMerges[ch.canonicalName] || ch.canonicalName;
 
     const visibleAliases = ch.aliases.filter((a) => {
       if (a.revealedAtFloor > clampedFloor) {
@@ -862,7 +1021,6 @@ export function projectChronicleAtFloor(
         return true;
       })
       .map((s) => {
-        // If a relationship note was superseded ONLY at a later floor > clampedFloor, restore it as active!
         if (
           s.status === "superseded" &&
           typeof s.supersededAtFloor === "number" &&
@@ -874,21 +1032,43 @@ export function projectChronicleAtFloor(
         return s;
       });
 
+    const visiblePresenceHistory = ch.presenceHistory.filter((p) => {
+      if (p.observedAtFloor > clampedFloor) {
+        deferredFutureRevealCount += 1;
+        return false;
+      }
+      return true;
+    });
+
     const visibleRelEventIds = ch.relatedEventIds.filter((eid) => baseVisibleEventMap.has(eid));
     const eventFloors = visibleRelEventIds
       .map((eid) => baseVisibleEventMap.get(eid)!.floor)
       .concat(visibleArc.map((s) => s.floor));
-    const clampedLastSeen =
-      eventFloors.length > 0 ? Math.max(...eventFloors) : Math.min(ch.lastSeenFloor, clampedFloor);
+    const clampedLastMentioned =
+      eventFloors.length > 0
+        ? Math.max(...eventFloors)
+        : Math.min(ch.lastMentionedFloor, clampedFloor);
     const clampedFirstSeen =
       eventFloors.length > 0
         ? Math.min(ch.firstSeenFloor, ...eventFloors)
         : Math.min(ch.firstSeenFloor, clampedFloor);
 
+    // Presence state comes ONLY from explicit `presenceHistory` <= clampedFloor,
+    // otherwise honestly reports `"recently_mentioned"` or `"unknown"` — NEVER floor-count inference!
+    const derivedPresenceStatus: CharacterPresenceState =
+      visiblePresenceHistory.length > 0
+        ? visiblePresenceHistory[visiblePresenceHistory.length - 1].status
+        : visibleRelEventIds.length > 0
+          ? "recently_mentioned"
+          : "unknown";
+
     const existingMerged = visibleCharMap.get(targetName);
     if (existingMerged) {
       existingMerged.firstSeenFloor = Math.min(existingMerged.firstSeenFloor, clampedFirstSeen);
-      existingMerged.lastSeenFloor = Math.max(existingMerged.lastSeenFloor, clampedLastSeen);
+      existingMerged.lastMentionedFloor = Math.max(
+        existingMerged.lastMentionedFloor,
+        clampedLastMentioned
+      );
       if (
         ch.canonicalName !== targetName &&
         !existingMerged.aliases.some((a) => a.label === ch.canonicalName)
@@ -918,19 +1098,27 @@ export function projectChronicleAtFloor(
           existingMerged.relationshipArc.push(s);
         }
       }
+      for (const p of visiblePresenceHistory) {
+        if (!existingMerged.presenceHistory.some((x) => x.observedAtFloor === p.observedAtFloor && x.status === p.status)) {
+          existingMerged.presenceHistory.push(p);
+        }
+      }
+      existingMerged.presenceHistory.sort((a, b) => a.observedAtFloor - b.observedAtFloor);
+      if (existingMerged.presenceHistory.length > 0) {
+        existingMerged.presenceStatus =
+          existingMerged.presenceHistory[existingMerged.presenceHistory.length - 1].status;
+      }
       for (const eid of visibleRelEventIds) {
         if (!existingMerged.relatedEventIds.includes(eid)) existingMerged.relatedEventIds.push(eid);
       }
-      existingMerged.presenceStatus =
-        clampedFloor - existingMerged.lastSeenFloor >= 6 ? "departed_offscreen" : "active_onstage";
     } else {
       visibleCharMap.set(targetName, {
         ...ch,
         canonicalName: targetName,
         firstSeenFloor: clampedFirstSeen,
-        lastSeenFloor: clampedLastSeen,
-        presenceStatus:
-          clampedFloor - clampedLastSeen >= 6 ? "departed_offscreen" : "active_onstage",
+        lastMentionedFloor: clampedLastMentioned,
+        presenceStatus: derivedPresenceStatus,
+        presenceHistory: visiblePresenceHistory,
         aliases: visibleAliases,
         publicRoles: visibleRoles,
         notableTraits: visibleTraits,
@@ -940,7 +1128,7 @@ export function projectChronicleAtFloor(
     }
   }
 
-  // Step 4: Project promises strictly <= clampedFloor (masking future resolutions!)
+  // Step 4: Project promises strictly <= clampedFloor
   const visiblePromises: ChroniclePromiseRecord[] = [];
   for (const p of store.promises) {
     if (p.madeAtFloor > clampedFloor || p.revealedAtFloor > clampedFloor) {
@@ -974,7 +1162,7 @@ export function projectChronicleAtFloor(
     maxFloor: store.latestObservedFloor,
     events: visibleEvents,
     characters: Array.from(visibleCharMap.values()).sort(
-      (a, b) => b.lastSeenFloor - a.lastSeenFloor || a.firstSeenFloor - b.firstSeenFloor
+      (a, b) => b.lastMentionedFloor - a.lastMentionedFloor || a.firstSeenFloor - b.firstSeenFloor
     ),
     promises: visiblePromises,
     causalLinks: visibleCausalLinks,
@@ -1046,21 +1234,57 @@ export function correctChronicleEventOverride(
   };
 }
 
+/**
+ * Non-destructive time-bounded manual alias merge.
+ * Automatically enforces `effectiveAtFloor >= targetEarliestRevealFloor` (and defaults to
+ * `effectiveAtFloor ?? store.latestObservedFloor`) so merging `林砚 -> 沈砚` after F24
+ * NEVER leaks `沈砚` backward into F8 views or F8 Track A prompts!
+ */
 export function mergeCharacterAliasOverride(
   store: WorldChronicleStore,
   aliasName: string,
-  targetCanonicalName: string
+  targetCanonicalName: string,
+  effectiveAtFloor?: number
 ): WorldChronicleStore {
   const from = aliasName.trim();
   const to = targetCanonicalName.trim();
   if (!from || !to || from === to) return store;
+
+  // Find earliest floor where `to` was revealed in characters/aliases/events
+  let targetRevealFloor = 0;
+  for (const ch of store.characters) {
+    if (ch.canonicalName === to) {
+      targetRevealFloor = Math.max(targetRevealFloor, ch.firstSeenFloor);
+    }
+    for (const al of ch.aliases) {
+      if (al.label === to) {
+        targetRevealFloor = Math.max(targetRevealFloor, al.revealedAtFloor);
+      }
+    }
+  }
+  const proseFirstMention = store.turns
+    .filter((t) => t.sourceKind === "chat_prose" && t.prose.includes(to))
+    .map((t) => t.floor);
+  if (proseFirstMention.length > 0) {
+    targetRevealFloor = Math.max(targetRevealFloor, Math.min(...proseFirstMention));
+  }
+
+  const resolvedEffectiveFloor = Math.max(
+    typeof effectiveAtFloor === "number" ? effectiveAtFloor : store.latestObservedFloor,
+    targetRevealFloor
+  );
+
   return {
     ...store,
     userOverrides: {
       ...store.userOverrides,
       mergedAliases: {
         ...store.userOverrides.mergedAliases,
-        [from]: to,
+        [from]: {
+          targetName: to,
+          effectiveAtFloor: resolvedEffectiveFloor,
+          updatedAt: Date.now(),
+        },
       },
     },
   };
@@ -1128,7 +1352,8 @@ export function measureChronicleFootprint(store: WorldChronicleStore): {
 
 /**
  * Imports a real exported `NdeEvalSnapshotV1` JSON into a read-only `CuratorSourceBundle`.
- * Strictly sets `sourceOrigin: "imported_snapshot"` and NEVER fabricates fake offscreen actor dossiers.
+ * Strictly separates `historicalSummaries` (tagged as `<summary>`-only -> `historical_summary_only`)
+ * from `recentTurns` (`chat_prose`), and NEVER fabricates fake offscreen actor dossiers.
  */
 export function importEvalSnapshotForCurator(raw: unknown):
   | { ok: true; bundle: CuratorSourceBundle }
@@ -1174,10 +1399,12 @@ export function importEvalSnapshotForCurator(raw: unknown):
     swipe_id: 0,
   }));
 
+  // CRITICAL: Keep `historicalSummaries` strictly inside `<summary>...</summary>` (NEVER copy into prose!)
+  // so `extractCuratorChatTurns` classifies them honestly as `sourceKind: "historical_summary_only"`.
   for (const hs of obj.ctx.historicalSummaries || []) {
-    if (hs.floor >= 0 && hs.floor <= maxFloor) {
+    if (hs.floor >= 0 && hs.floor <= maxFloor && String(hs.summary || "").trim()) {
       chat[hs.floor] = {
-        mes: `<summary>${hs.summary}</summary>\n${hs.summary}`,
+        mes: `<summary>${String(hs.summary).trim()}</summary>`,
         is_user: false,
         is_system: false,
         swipe_id: 0,
@@ -1186,8 +1413,14 @@ export function importEvalSnapshotForCurator(raw: unknown):
   }
   for (const t of obj.ctx.recentTurns || []) {
     if (t.floor >= 0 && t.floor <= maxFloor) {
+      const prosePart = String(t.proseExcerpt || "").trim();
+      const summaryPart = String(t.summary || "").trim();
       chat[t.floor] = {
-        mes: t.summary ? `<summary>${t.summary}</summary>\n${t.proseExcerpt}` : t.proseExcerpt,
+        mes: summaryPart
+          ? prosePart
+            ? `<summary>${summaryPart}</summary>\n${prosePart}`
+            : `<summary>${summaryPart}</summary>`
+          : prosePart,
         is_user: t.role === "user",
         is_system: false,
         swipe_id: t.swipeId || 0,
@@ -1195,7 +1428,6 @@ export function importEvalSnapshotForCurator(raw: unknown):
     }
   }
 
-  // Re-run clean turn check just to ensure chat array is valid
   extractCuratorChatTurns(chat);
 
   return {
@@ -1216,7 +1448,6 @@ export function importEvalSnapshotForCurator(raw: unknown):
         ...(obj.state.macro.seeds || []).map((s) => s.secret_truth).filter(Boolean),
         ...(obj.state.macro.hardLedgers || []).map((h) => h.backstageVerdict || "").filter(Boolean),
       ],
-      // Strictly undefined for real snapshots — offscreen context is derived honestly from state evidence!
       demoOffscreenActors: undefined,
     },
   };

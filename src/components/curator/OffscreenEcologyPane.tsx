@@ -10,6 +10,7 @@ import {
   X,
 } from "lucide-react";
 import {
+  CHARACTER_PRESENCE_META,
   PARTICIPATION_POLICY_META,
   type CuratorSourceBundle,
   type OffscreenEcologyStore,
@@ -37,15 +38,16 @@ const DEMO_PRESETS: Array<{ key: DemoPresetKey; label: string }> = [
 ];
 
 const READINESS_LABEL: Record<string, string> = {
-  grounded_ready: "证据较充分（可供未来模型推演）",
-  partial_gaps: "部分依据 + 明确信息缺口",
+  materials_ready_whereabouts_pending: "归档材料较充分 · 在场/下落待确认",
+  grounded_ready: "证据与下落较充分（可供未来模型推演）",
+  partial_gaps: "部分归档材料 + 明确信息缺口",
   insufficient_cannot_simulate: "依据不足（诚实留白 · 暂不推演）",
 };
 
-const ACTOR_READINESS_LABEL: Record<string, string> = {
-  grounded_candidate: "依据较完整",
-  partial_evidence: "部分依据",
-  insufficient_context: "依据不足",
+const MATERIAL_READINESS_LABEL: Record<string, string> = {
+  rich_materials: "归档材料较充分",
+  partial_materials: "部分归档材料",
+  insufficient_materials: "归档材料不足",
 };
 
 export function OffscreenEcologyPane({
@@ -182,7 +184,8 @@ export function OffscreenEcologyPane({
               color:
                 derivedEvidence.overallReadiness === "grounded_ready"
                   ? t.success
-                  : derivedEvidence.overallReadiness === "partial_gaps"
+                  : derivedEvidence.overallReadiness === "materials_ready_whereabouts_pending" ||
+                      derivedEvidence.overallReadiness === "partial_gaps"
                     ? t.accent
                     : t.danger,
             }}
@@ -222,23 +225,32 @@ export function OffscreenEcologyPane({
                       {actor.name}
                     </h4>
                     <div className="font-mono-code text-[11px]" style={{ color: t.inkMuted }}>
-                      初见 F{actor.firstSeenFloor} · 末见 F{actor.lastSeenFloor} · 距今 {actor.floorsSinceLastSeen} 楼
-                      {actor.likelyOffscreen ? " · 疑似已离场" : " · 近期在场"}
+                      首次提及 F{actor.firstMentionedFloor} · 最近提及 F{actor.lastMentionedFloor}（距今{" "}
+                      {actor.floorsSinceLastMention} 楼）·{" "}
+                      {CHARACTER_PRESENCE_META[actor.presenceAssessment].label}
                     </div>
                   </div>
                   <span
                     className="font-mono-code text-[11px] font-medium shrink-0"
                     style={{
                       color:
-                        actor.readiness === "grounded_candidate"
+                        actor.materialReadiness === "rich_materials"
                           ? t.success
-                          : actor.readiness === "partial_evidence"
+                          : actor.materialReadiness === "partial_materials"
                             ? t.accent
                             : t.danger,
                     }}
                   >
-                    {ACTOR_READINESS_LABEL[actor.readiness] || actor.readiness}
+                    {MATERIAL_READINESS_LABEL[actor.materialReadiness] || actor.materialReadiness}
                   </span>
+                </div>
+
+                <div>
+                  <span className="font-medium" style={{ color: t.inkPrimary }}>在场与下落核验：</span>
+                  <span style={{ color: actor.whereaboutsKnown ? t.success : t.inkMuted }}>
+                    {actor.whereaboutsKnown ? "已有明确结构化下落" : "在场/离场与下落未确认"}
+                  </span>
+                  <span style={{ color: t.inkMuted }}> · {actor.presenceRationale}</span>
                 </div>
 
                 {actor.evidencedArcNotes.length > 0 && (

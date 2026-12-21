@@ -9,7 +9,7 @@ import type { RawChatMessage } from "../nde-v5/harvester";
 /**
  * 5-tier epistemic separation for NDE V5.4 Curator & World Chronicle:
  * 1) reader_observed      — Content already read by the player in chat prose (including cutaway/third-person prose PC didn't witness).
- * 2) pc_known             — Information explicitly held/known/experienced by the player character AND grounded in public history.
+ * 2) pc_known             — Information explicitly held/known/experienced by the player character AND grounded in public prose.
  * 3) npc_belief           — Subjective judgment, misreading, or rumor publicly expressed by an NPC in prose (never promoted to objective fact).
  * 4) backstage_unrevealed — Backstage established facts/secrets, unexpressed private NPC knowledge, or offscreen states (physically excluded from Track A).
  * 5) planned_unoccurred   — Unlanded future sparks, plans, or hypothetical trajectories (never written as occurred history).
@@ -43,7 +43,7 @@ export const EPISTEMIC_TIER_META: Record<
     label: "角色已知",
     shortLabel: "角色已知",
     playerAllowed: true,
-    description: "主角本人亲历、确认掌握或直接参与，且有公开历史依据的既定信息。",
+    description: "主角本人亲历、确认掌握或直接参与，且有明确公开原文出处的既定信息。",
   },
   npc_belief: {
     label: "他人主观判断",
@@ -65,16 +65,24 @@ export const EPISTEMIC_TIER_META: Record<
   },
 };
 
-export type PublicGroundingStatus =
-  | "prose_grounded"
-  | "historical_unverified_prose_missing";
+/**
+ * Explicit source provenance for every piece of text entering Track A.
+ * Strictly separates verbatim public chat prose from historical summaries and backend metadata.
+ */
+export type PublicProvenanceKind =
+  | "direct_chat_prose"
+  | "prose_excerpt_only"
+  | "historical_summary_only"
+  | "backend_milestone"
+  | "backend_trace_echo"
+  | "backend_trace_payoff";
 
 export type WithheldFactReason =
   | "planned_unoccurred"
   | "npc_only_no_public_prose_grounding"
   | "npc_belief_unexpressed_in_prose"
-  | "ungrounded_against_present_floor_prose"
-  | "missing_prose_and_evidence";
+  | "unverified_backend_ledger_no_prose"
+  | "backend_semantics_unverified_prose_only_emitted";
 
 export interface WithheldFactAuditEntry {
   id: string;
@@ -83,23 +91,55 @@ export interface WithheldFactAuditEntry {
 }
 
 /**
+ * Explicit character presence state — NEVER inferred from floor count (e.g. 4/6 floors unseen)
+ * and NEVER assuming name mention equals physical presence onstage!
+ */
+export type CharacterPresenceState =
+  | "explicitly_onstage"
+  | "explicitly_offscreen"
+  | "recently_mentioned"
+  | "unknown";
+
+export const CHARACTER_PRESENCE_META: Record<
+  CharacterPresenceState,
+  { label: string; description: string }
+> = {
+  explicitly_onstage: {
+    label: "明确在场",
+    description: "有明确在场证据或场景声明表明人物当前就在现场。",
+  },
+  explicitly_offscreen: {
+    label: "明确离场",
+    description: "有明确告别、转移或分道证据表明人物已离开当前场景。",
+  },
+  recently_mentioned: {
+    label: "最近提及（在场未确认）",
+    description: "近期正文或记录提到过该人物，但仅凭姓名出现无法断定人就在现场。",
+  },
+  unknown: {
+    label: "在场未知",
+    description: "现有记录缺少可靠的在场、离场或当前下落依据。",
+  },
+};
+
+/**
  * Full-input branch fingerprint guarding async Curator jobs against:
  * - chat/branch switching (`chatBindingKey`)
  * - floor deletion / rollback (`anchorFloor`)
  * - Swipe / reroll (`swipeId`, `branchSig`)
  * - tail prose rewrites & Continue growth on anchor floor (`fullProseDigest`, `anchorFloorProseLength`)
- * - ledger state revisions up to `anchorFloor` (`stateInputDigest`)
+ * - ledger state revisions up to `anchorFloor` (`stateInputDigest` — fail-closed when missing!)
  */
 export interface ChronicleBranchFingerprint {
   chatBindingKey: string;
   anchorFloor: number;
   swipeId: number;
   branchSig: string;
-  /** Full dual-hash over ALL turns <= anchorFloor (entire prose + summary, never prefix-truncated). */
+  /** Full dual-hash over ALL turns <= anchorFloor (entire prose + summary + sourceKind, never truncated). */
   fullProseDigest: string;
   /** Exact cleaned prose length at anchorFloor (explicitly catches Continue growth on anchorFloor). */
   anchorFloorProseLength: number;
-  /** Digest over structured public ledger inputs <= anchorFloor (facts/milestones/relations/traces). */
+  /** Digest over structured public ledger inputs <= anchorFloor (mandatory when non-"none"). */
   stateInputDigest: string;
 }
 
@@ -111,7 +151,9 @@ export type AsyncCommitOutcome =
   | "rejected_swipe_mismatch"
   | "rejected_anchor_continued"
   | "rejected_prose_diverged"
-  | "rejected_state_input_diverged";
+  | "rejected_state_input_missing"
+  | "rejected_state_input_diverged"
+  | "rejected_historical_watermark_regressed";
 
 export interface AsyncCommitValidation {
   ok: boolean;
@@ -125,7 +167,11 @@ export interface CuratorChatTurn {
   floor: number;
   role: "user" | "assistant";
   swipeId: number;
+  /** Strictly separates actual public chat prose from summary-only historical records. */
+  sourceKind: "chat_prose" | "historical_summary_only";
+  /** Cleaned verbatim public chat prose (empty string when sourceKind === "historical_summary_only"). */
   prose: string;
+  /** Optional summary text extracted from <summary> tags or snapshot historicalSummaries. */
   summary?: string;
 }
 
@@ -148,10 +194,9 @@ export interface CuratorSourceBundle {
 }
 
 /**
- * Physically sanitized, time-bounded (`<= asOfFloor`) Track A input passed to player-side
- * Chronicle extraction & prompt builder.
+ * Physically sanitized, time-bounded (`<= asOfFloor`), provenance-verified Track A input.
  * Contains ZERO backstageVault, secret_truth, backstageVerdict, future sparks, future payoffs,
- * ungrounded NPC-only facts, or next-beat plans.
+ * unverified backend commentary, ungrounded NPC-only facts, or next-beat plans.
  */
 export interface PlayerSafeChronicleInput {
   channel: "player_chronicle_safe";
@@ -169,13 +214,16 @@ export interface PlayerSafeChronicleInput {
     floor: number;
     swipeId: number;
     branchSig: string;
+    /** Strictly verified public text (verbatim chat_prose excerpt; NEVER unverified backend commentary!). */
     fact: string;
     epistemicTier: PlayerVisibleEpistemicTier;
     originalEpistemicType: EpistemicType;
     certainty: FactCertainty;
-    groundingStatus: PublicGroundingStatus;
+    provenanceKind: "direct_chat_prose" | "prose_excerpt_only";
+    /** Only entities & holders verified against <= floor public prose (or PC). */
     involvedEntities: string[];
     holders: string[];
+    /** Exact verbatim excerpt from chat_prose at <= floor. */
     evidence: string;
     relatedIds: string[];
     supersededById?: string;
@@ -205,7 +253,7 @@ export interface PlayerSafeChronicleInput {
     payoffNote?: string;
     relatedFactIds: string[];
   }>;
-  /** Non-sensitive audit metadata for facts conservatively withheld due to missing public evidence. */
+  /** Non-sensitive audit metadata for backend facts withheld or stripped down to verified prose only. */
   withheldFactsAudit: WithheldFactAuditEntry[];
   /** Counts of items physically stripped at the input firewall (never raw secret text). */
   strippedBackstageStats: {
@@ -217,6 +265,7 @@ export interface PlayerSafeChronicleInput {
     unlandedSparksStripped: number;
     unoccurredPlansStripped: number;
     ungroundedFactsWithheld: number;
+    backendSemanticsStrippedToProse: number;
     futurePayoffsWithheld: number;
   };
 }
@@ -239,16 +288,17 @@ export interface ChronicleEventRecord {
   summary: string;
   epistemicTier: PlayerVisibleEpistemicTier;
   certainty: FactCertainty;
-  groundingStatus: PublicGroundingStatus;
+  provenanceKind: PublicProvenanceKind;
   involvedEntities: string[];
   holders: string[];
-  /** Strictly grounded prose excerpt; empty string if no genuine excerpt exists (never random same-floor prose). */
+  /** Strictly verified verbatim prose excerpt; empty string if none (never fabricated). */
   evidenceQuote: string;
   sourceKind:
     | "fact_ledger"
     | "milestone"
     | "planted_trace"
     | "trace_payoff"
+    | "historical_summary"
     | "curated_delta"
     | "hot_tail_prose";
   origin: RecordProvenanceOrigin;
@@ -276,13 +326,23 @@ export interface ChronicleRelationshipShift {
   origin: RecordProvenanceOrigin;
 }
 
+export interface ChronicleCharacterPresenceUpdate {
+  status: CharacterPresenceState;
+  observedAtFloor: number;
+  evidenceNote?: string;
+  origin: RecordProvenanceOrigin;
+}
+
 export interface ChronicleCharacterRecord {
   id: string;
   canonicalName: string;
   aliases: ChronicleCharacterIdentity[];
   firstSeenFloor: number;
-  lastSeenFloor: number;
-  presenceStatus: "active_onstage" | "departed_offscreen" | "referenced_only";
+  /** Latest floor where this character was mentioned/recorded (NOT a claim of physical onstage presence). */
+  lastMentionedFloor: number;
+  /** Explicit presence state (NEVER inferred from floor-count gaps or bare name mentions). */
+  presenceStatus: CharacterPresenceState;
+  presenceHistory: ChronicleCharacterPresenceUpdate[];
   publicRoles: ChronicleCharacterIdentity[];
   notableTraits: Array<{ trait: string; revealedAtFloor: number; origin: RecordProvenanceOrigin }>;
   /** Strictly qualitative natural-language boundary & relationship shifts (zero numeric meters). */
@@ -298,6 +358,8 @@ export interface ChroniclePromiseRecord {
   parties: string[];
   madeAtFloor: number;
   revealedAtFloor: number;
+  /** Highest floor up to which this promise's status has been observed (prevents older jobs from regressing newer status!). */
+  observedUpToFloor: number;
   status: PromiseStatus;
   resolvedAtFloor?: number;
   resolvedSummary?: string;
@@ -321,9 +383,16 @@ export interface ChronicleCausalLink {
   origin: RecordProvenanceOrigin;
 }
 
+export interface ChronicleAliasMergeOverride {
+  targetName: string;
+  /** Earliest floor at which this alias merge is allowed to take effect (prevents future true names backflowing into earlier views!). */
+  effectiveAtFloor: number;
+  updatedAt: number;
+}
+
 export interface ChronicleUserOverrides {
-  /** alias -> { targetName, effectiveAtFloor } overrides chosen manually by player */
-  mergedAliases: Record<string, string>;
+  /** alias -> { targetName, effectiveAtFloor, updatedAt } */
+  mergedAliases: Record<string, ChronicleAliasMergeOverride>;
   hiddenEventIds: string[];
   bookmarkedEventIds: string[];
   factCorrections: Record<
@@ -347,11 +416,16 @@ export interface ChronicleCurationAudit {
 }
 
 export interface WorldChronicleStore {
-  schemaVersion: "curator_chronicle_v2";
+  schemaVersion: "curator_chronicle_v3";
   chatBindingKey: string;
   storyTitle: string;
   userName: string;
   charName: string;
+  /** Highest floor covered by deterministic L0 baseline ingestion. */
+  lastBaselineFloor: number;
+  /** Highest floor covered by a committed semantic curation patch (-1 if only L0 baseline). Prevents historical jobs from regressing newer progress! */
+  lastSemanticCuratedFloor: number;
+  /** Backwards-readable alias equal to Math.max(lastBaselineFloor, lastSemanticCuratedFloor). */
   lastCuratedFloor: number;
   latestObservedFloor: number;
   anchorFingerprint: ChronicleBranchFingerprint;
@@ -378,7 +452,7 @@ export interface ChronicleCurationPatch {
     aliases?: ChronicleCharacterIdentity[];
     publicRoles?: ChronicleCharacterIdentity[];
     notableTraits?: Array<{ trait: string; revealedAtFloor: number; origin: RecordProvenanceOrigin }>;
-    presenceStatus?: ChronicleCharacterRecord["presenceStatus"];
+    presenceUpdate?: ChronicleCharacterPresenceUpdate;
     relationshipShifts?: ChronicleRelationshipShift[];
   }>;
   promises?: ChroniclePromiseRecord[];
@@ -420,28 +494,36 @@ export interface OffscreenActorDossier {
 
 /**
  * Evidence-grounded offscreen actor summary derived strictly from real production state & chat.
- * Explicitly lists what IS evidenced vs. what is MISSING (never invents goals/resources).
+ * Strictly separates TWO orthogonal dimensions:
+ * 1) Archived material richness (`materialReadiness`: arc/relation/fact/clock evidence)
+ * 2) Current physical presence & whereabouts (`presenceAssessment`, `whereaboutsKnown`)
+ * NEVER infers offscreen status from floor-count gaps or assumes name mention = onstage!
  */
 export interface DerivedOffscreenActorEvidence {
   id: string;
   name: string;
-  firstSeenFloor: number;
-  lastSeenFloor: number;
-  floorsSinceLastSeen: number;
-  likelyOffscreen: boolean;
+  firstMentionedFloor: number;
+  lastMentionedFloor: number;
+  floorsSinceLastMention: number;
+  /** Explicit presence assessment — NEVER guessed via "4 floors unseen = offscreen" or "name appears = onstage". */
+  presenceAssessment: CharacterPresenceState;
+  presenceRationale: string;
+  /** Explicitly separates whether actual current whereabouts/departure is confirmed vs. unknown. */
+  whereaboutsKnown: boolean;
   evidencedArcNotes: string[];
   evidencedRelationNotes: string[];
   evidencedFactSummaries: string[];
   linkedClockTitles: string[];
   linkedHardLedgerTitles: string[];
   missingInformation: string[];
-  readiness: "grounded_candidate" | "partial_evidence" | "insufficient_context";
+  /** Strictly measures richness of archived character materials (independent of whereaboutsKnown). */
+  materialReadiness: "rich_materials" | "partial_materials" | "insufficient_materials";
 }
 
 export interface DerivedOffscreenContextReport {
   baseFloor: number;
   inWorldTimeAnchor: string;
-  overallReadiness: "grounded_ready" | "partial_gaps" | "insufficient_cannot_simulate";
+  overallReadiness: "materials_ready_whereabouts_pending" | "grounded_ready" | "partial_gaps" | "insufficient_cannot_simulate";
   summaryReason: string;
   actors: DerivedOffscreenActorEvidence[];
   activeClocksCount: number;
@@ -488,7 +570,7 @@ export const PARTICIPATION_POLICY_META: Record<
   },
   insufficient_info: {
     label: "依据不足（暂不推演）",
-    summary: "现有存档缺少该人物的独立动机、去向或时间流逝依据，诚实留白而非凭空编造。",
+    summary: "现有存档缺少该人物的独立动机、明确下落或时间流逝依据，诚实留白而非凭空编造。",
   },
 };
 
@@ -580,7 +662,7 @@ export interface OffscreenSimulationRun {
 }
 
 export interface OffscreenEcologyStore {
-  schemaVersion: "curator_offscreen_v2";
+  schemaVersion: "curator_offscreen_v3";
   chatBindingKey: string;
   derivedEvidence: DerivedOffscreenContextReport;
   demoActors: OffscreenActorDossier[];

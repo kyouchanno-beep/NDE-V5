@@ -6,6 +6,7 @@ import {
 import type {
   BackstageOffscreenInput,
   BrainReunionCandidate,
+  CharacterPresenceState,
   CuratorSourceBundle,
   DerivedOffscreenActorEvidence,
   DerivedOffscreenContextReport,
@@ -29,16 +30,15 @@ function slugify(prefix: string, raw: string): string {
  * Evidence-grounded offscreen context extractor for real production `NdeV5State` + `chat`
  * (including imported `NdeEvalSnapshotV1`).
  *
- * Strictly extracts ONLY what is actually present in production ledgers:
- * - `macro.characterArcs`
- * - `macro.relationNotes`
- * - `macro.dormantFacts` + `micro.recentFacts`
- * - `macro.clocks` & `macro.hardLedgers`
- * - `chat` floor recency
+ * Strictly separates TWO orthogonal dimensions:
+ * 1) Archived material richness (`materialReadiness`: characterArcs, relationNotes, facts, clocks, hardLedgers)
+ * 2) Physical presence & current whereabouts (`presenceAssessment`, `whereaboutsKnown`)
  *
- * Explicitly enumerates `missingInformation` for every actor and overall readiness
- * (`grounded_ready` | `partial_gaps` | `insufficient_cannot_simulate`) —
- * NEVER invents character goals, blind spots, or resources!
+ * Hard Architectural Rules (Round-3 Audit):
+ * - NEVER infers offscreen status from floor count (e.g. "4 floors unseen = offscreen")!
+ * - NEVER assumes bare name mention in chat prose proves the character is physically onstage!
+ * - Allows `"explicitly_onstage"`, `"explicitly_offscreen"`, `"recently_mentioned"`, and `"unknown"`.
+ * - NEVER invents character goals, blind spots, or resources!
  */
 export function deriveOffscreenContextFromSnapshot(
   source: CuratorSourceBundle
@@ -57,8 +57,9 @@ export function deriveOffscreenContextFromSnapshot(
 
   interface ActorAccumulator {
     name: string;
-    firstSeenFloor: number;
-    lastSeenFloor: number;
+    firstMentionedFloor: number;
+    lastMentionedFloor: number;
+    hasTextOrFactMention: boolean;
     arcNotes: string[];
     relationNotes: string[];
     factSummaries: string[];
@@ -67,19 +68,31 @@ export function deriveOffscreenContextFromSnapshot(
   }
 
   const accMap = new Map<string, ActorAccumulator>();
-  const ensure = (rawName: string, floor: number): ActorAccumulator | null => {
+  const ensure = (
+    rawName: string,
+    floor: number,
+    fromTextOrFact: boolean
+  ): ActorAccumulator | null => {
     const name = rawName.trim();
     if (isPlayerName(name)) return null;
     const existing = accMap.get(name);
     if (existing) {
-      existing.firstSeenFloor = Math.min(existing.firstSeenFloor, floor);
-      existing.lastSeenFloor = Math.max(existing.lastSeenFloor, floor);
+      if (fromTextOrFact) {
+        existing.firstMentionedFloor = existing.hasTextOrFactMention
+          ? Math.min(existing.firstMentionedFloor, floor)
+          : floor;
+        existing.lastMentionedFloor = existing.hasTextOrFactMention
+          ? Math.max(existing.lastMentionedFloor, floor)
+          : floor;
+        existing.hasTextOrFactMention = true;
+      }
       return existing;
     }
     const created: ActorAccumulator = {
       name,
-      firstSeenFloor: floor,
-      lastSeenFloor: floor,
+      firstMentionedFloor: fromTextOrFact ? floor : 0,
+      lastMentionedFloor: fromTextOrFact ? floor : 0,
+      hasTextOrFactMention: fromTextOrFact,
       arcNotes: [],
       relationNotes: [],
       factSummaries: [],
@@ -98,7 +111,7 @@ export function deriveOffscreenContextFromSnapshot(
   for (const f of allFacts) {
     if (!f || !f.fact) continue;
     for (const ent of f.involvedEntities || []) {
-      const a = ensure(ent, f.floor);
+      const a = ensure(ent, f.floor, true);
       if (a && a.factSummaries.length < 4 && !a.factSummaries.includes(f.fact)) {
         a.factSummaries.push(`[F${f.floor}] ${f.fact}`);
       }
@@ -107,7 +120,7 @@ export function deriveOffscreenContextFromSnapshot(
 
   for (const rn of macro.relationNotes || []) {
     if (!rn || !rn.subject) continue;
-    const a = ensure(rn.subject, rn.floor);
+    const a = ensure(rn.subject, rn.floor, true);
     if (a && !a.relationNotes.includes(rn.note)) {
       a.relationNotes.push(`[F${rn.floor}${rn.status === "superseded" ? "·旧" : ""}] ${rn.note}`);
     }
@@ -115,9 +128,7 @@ export function deriveOffscreenContextFromSnapshot(
 
   for (const arc of macro.characterArcs || []) {
     if (!arc || !arc.name) continue;
-    const name = arc.name.trim();
-    if (isPlayerName(name)) continue;
-    const a = accMap.get(name) ?? ensure(name, 0);
+    const a = accMap.get(arc.name.trim()) ?? ensure(arc.name, 0, false);
     if (!a) continue;
     const note = [
       arc.armor ? `外在盔甲：${arc.armor}` : "",
@@ -132,12 +143,18 @@ export function deriveOffscreenContextFromSnapshot(
     }
   }
 
-  // Check recent chat mentions to refine lastSeenFloor
+  // Record factual chat mentions strictly as mention telemetry (NEVER ruling physical onstage presence!)
   for (const t of turns) {
+    if (t.sourceKind !== "chat_prose") continue;
     for (const a of accMap.values()) {
       if (t.prose.includes(a.name)) {
-        a.firstSeenFloor = Math.min(a.firstSeenFloor, t.floor);
-        a.lastSeenFloor = Math.max(a.lastSeenFloor, t.floor);
+        a.firstMentionedFloor = a.hasTextOrFactMention
+          ? Math.min(a.firstMentionedFloor, t.floor)
+          : t.floor;
+        a.lastMentionedFloor = a.hasTextOrFactMention
+          ? Math.max(a.lastMentionedFloor, t.floor)
+          : t.floor;
+        a.hasTextOrFactMention = true;
       }
     }
   }
@@ -145,7 +162,6 @@ export function deriveOffscreenContextFromSnapshot(
   const activeClocks = (macro.clocks || []).filter((c) => c.status === "ticking");
   const activeHardLedgers = (macro.hardLedgers || []).filter((h) => h.status === "active");
 
-  // Link active clocks & hardLedgers strictly by explicit name/party match
   for (const a of accMap.values()) {
     for (const clk of activeClocks) {
       const blob = `${clk.title} ${clk.onstage_sign} ${clk.secret_consequence} ${clk.spilloverHint || ""}`;
@@ -164,8 +180,9 @@ export function deriveOffscreenContextFromSnapshot(
 
   const actors: DerivedOffscreenActorEvidence[] = Array.from(accMap.values())
     .map((a) => {
-      const floorsSinceLastSeen = Math.max(0, baseFloor - a.lastSeenFloor);
-      const likelyOffscreen = floorsSinceLastSeen >= 4;
+      const floorsSinceLastMention = a.hasTextOrFactMention
+        ? Math.max(0, baseFloor - a.lastMentionedFloor)
+        : baseFloor;
       const missingInformation: string[] = [];
 
       if (a.arcNotes.length === 0) {
@@ -181,7 +198,22 @@ export function deriveOffscreenContextFromSnapshot(
         missingInformation.push("事实账中缺少该人物的落地事件依据");
       }
 
-      let readiness: DerivedOffscreenActorEvidence["readiness"] = "insufficient_context";
+      // Presence & whereabouts are strictly separated from archived material richness!
+      // Production NdeV5State has no structured physical-presence field, so deterministic extraction
+      // NEVER guesses `explicitly_offscreen` from floor count and NEVER assumes name mention = onstage!
+      const presenceAssessment: CharacterPresenceState = a.hasTextOrFactMention
+        ? "recently_mentioned"
+        : "unknown";
+      const presenceRationale = a.hasTextOrFactMention
+        ? `最近在 F${a.lastMentionedFloor} 文本或记录中出现提及（距今 ${floorsSinceLastMention} 楼）；仅凭姓名出现不能断定人仍在现场，亦不按未出现楼层数推断离场。`
+        : "现有状态账仅含背景/弧光条目，缺少明确的在场、离场或近期文本提及记录。";
+      const whereaboutsKnown = false;
+      missingInformation.push(
+        "缺少明确在场/离场与当前下落依据（需由正文处境或后续模型结合剧情判断，不按楼层数裁决）"
+      );
+
+      let materialReadiness: DerivedOffscreenActorEvidence["materialReadiness"] =
+        "insufficient_materials";
       const evidenceDimensions =
         (a.arcNotes.length > 0 ? 1 : 0) +
         (a.relationNotes.length > 0 ? 1 : 0) +
@@ -189,30 +221,32 @@ export function deriveOffscreenContextFromSnapshot(
         (a.clockTitles.length > 0 || a.hardLedgerTitles.length > 0 ? 1 : 0);
 
       if (evidenceDimensions >= 3) {
-        readiness = "grounded_candidate";
+        materialReadiness = "rich_materials";
       } else if (evidenceDimensions >= 2) {
-        readiness = "partial_evidence";
+        materialReadiness = "partial_materials";
       }
 
       return {
         id: slugify("DRV_ACT", a.name),
         name: a.name,
-        firstSeenFloor: a.firstSeenFloor,
-        lastSeenFloor: a.lastSeenFloor,
-        floorsSinceLastSeen,
-        likelyOffscreen,
+        firstMentionedFloor: a.firstMentionedFloor,
+        lastMentionedFloor: a.lastMentionedFloor,
+        floorsSinceLastMention,
+        presenceAssessment,
+        presenceRationale,
+        whereaboutsKnown,
         evidencedArcNotes: a.arcNotes,
         evidencedRelationNotes: a.relationNotes,
         evidencedFactSummaries: a.factSummaries,
         linkedClockTitles: a.clockTitles,
         linkedHardLedgerTitles: a.hardLedgerTitles,
         missingInformation,
-        readiness,
+        materialReadiness,
       };
     })
     .sort((a, b) => {
-      const rank = { grounded_candidate: 0, partial_evidence: 1, insufficient_context: 2 };
-      return rank[a.readiness] - rank[b.readiness] || b.floorsSinceLastSeen - a.floorsSinceLastSeen;
+      const rank = { rich_materials: 0, partial_materials: 1, insufficient_materials: 2 };
+      return rank[a.materialReadiness] - rank[b.materialReadiness] || b.lastMentionedFloor - a.lastMentionedFloor;
     });
 
   const globalMissingInformation: string[] = [];
@@ -220,28 +254,34 @@ export function deriveOffscreenContextFromSnapshot(
     globalMissingInformation.push("缺少故事内明确时间锚点（inWorldTimeAnchor 为空），难以校准真实流逝时间。");
   }
   if ((macro.characterArcs || []).length === 0) {
-    globalMissingInformation.push("当前快照未携带 characterArcs，人物独立目标与内在张力需人工补充或等待后续模型提取。");
+    globalMissingInformation.push("当前快照未携带 characterArcs，人物独立目标与内在张力需等待模型从正文归纳或人工补充。");
   }
   if (actors.length === 0) {
     globalMissingInformation.push("当前快照未提取出任何非主角实体，无法进行场外生态推演。");
+  } else {
+    globalMissingInformation.push("当前生产状态账不含结构化在场/离场位置字段，各人物实际下落与是否在场需待模型结合上下文判断。");
   }
 
-  const groundedCount = actors.filter((a) => a.readiness === "grounded_candidate").length;
-  const partialCount = actors.filter((a) => a.readiness === "partial_evidence").length;
+  const richCount = actors.filter((a) => a.materialReadiness === "rich_materials").length;
+  const partialCount = actors.filter((a) => a.materialReadiness === "partial_materials").length;
+  const confirmedOffscreenCount = actors.filter((a) => a.whereaboutsKnown).length;
 
   let overallReadiness: DerivedOffscreenContextReport["overallReadiness"] =
     "insufficient_cannot_simulate";
   let summaryReason = "";
 
-  if (groundedCount > 0) {
+  if (richCount > 0 && confirmedOffscreenCount > 0) {
     overallReadiness = "grounded_ready";
-    summaryReason = `已从真实状态账提取 ${actors.length} 位人物依据，其中 ${groundedCount} 位具备较完整的动机/关系/事实或时钟支撑，可作为未来模型场外推演的输入候选。`;
+    summaryReason = `已提取 ${actors.length} 位人物材料（${richCount} 位材料较充分，${confirmedOffscreenCount} 位下落明确），可供未来模型推演。`;
+  } else if (richCount > 0) {
+    overallReadiness = "materials_ready_whereabouts_pending";
+    summaryReason = `已从生产状态账提取 ${actors.length} 位人物（${richCount} 位归档材料较充分），但当前物理在场/离场状态均未由确定性字段证实（不按未出现楼层数猜测离场），推演前须由上下文或模型先确认实际处境与时间跨度。`;
   } else if (partialCount > 0) {
     overallReadiness = "partial_gaps";
-    summaryReason = `已提取 ${actors.length} 位人物（${partialCount} 位具备部分依据），但普遍存在目标、资源或时间锚点缺口；未来模型推演时须显式受限于缺口并允许保守留白。`;
+    summaryReason = `已提取 ${actors.length} 位人物（${partialCount} 位具备部分归档材料），且普遍缺少明确下落与时间依据；未来模型推演须受限于缺口并允许保守留白。`;
   } else {
     overallReadiness = "insufficient_cannot_simulate";
-    summaryReason = `当前快照缺乏足够的场外人物动机、关系或事实依据（${actors.length} 位实体均未达推演门槛），系统诚实判定为「依据不足，暂不推演」。`;
+    summaryReason = `当前快照缺乏足够的场外人物材料与处境依据（${actors.length} 位实体均未达推演门槛），系统诚实判定为「依据不足，暂不推演」。`;
   }
 
   return {
@@ -258,7 +298,7 @@ export function deriveOffscreenContextFromSnapshot(
 
 export function createInitialOffscreenStore(source: CuratorSourceBundle): OffscreenEcologyStore {
   return {
-    schemaVersion: "curator_offscreen_v2",
+    schemaVersion: "curator_offscreen_v3",
     chatBindingKey: source.chatBindingKey,
     derivedEvidence: deriveOffscreenContextFromSnapshot(source),
     demoActors: source.demoOffscreenActors ? [...source.demoOffscreenActors] : [],
@@ -269,8 +309,6 @@ export function createInitialOffscreenStore(source: CuratorSourceBundle): Offscr
 
 /**
  * Builds the authorized Track B backstage prompt for future Curator model evaluation.
- * Instructs the model to derive offscreen life from evidence (never mechanical formulas)
- * and explicitly permits `insufficient_info` / `quiet_skip` when evidence is lacking.
  */
 export function buildOffscreenEcologyPrompt(input: BackstageOffscreenInput): {
   systemPrompt: string;
@@ -282,10 +320,10 @@ export function buildOffscreenEcologyPrompt(input: BackstageOffscreenInput): {
     "",
     "【核心原则】",
     "1. 你推演的是“曾经遇见的人在离开玩家视野后过着自己的人生”，而不是“专门围绕主角演戏的后台剧本”。",
-    "2. 严禁套用任何机械天数公式（例如每满 X 天必推进 Y 格或强制触发不可逆灾难）；一切变化必须有真实人物动机、资源、信息盲区与世界状态的因果依据。",
-    "3. 若某个角色的独立目标、去向、筹码或时间流逝依据不足，必须诚实输出 `insufficient_info`（暂不推演），严禁凭空编造人物设定。",
-    "4. 注意力分配必须克制：只对与当前故事存在未竟牵连或活跃冲突的人物投入推演，无关路人标记 `quiet_skip`。",
-    "5. 若某条场外变化适合未来重逢，只生成隔离区 `BrainReunionCandidate` 草案，保留玩家真实的介入/交锋/善后入口。",
+    "2. 严禁按“多少楼未出现”裁决离场，也严禁仅凭名字被提及就假定人物仍在现场；必须先结合实际处境、告别/转场事实与时间条件判断人物是否确实处于场外。",
+    "3. 严禁套用任何机械天数公式；一切变化必须有真实人物动机、资源、信息盲区与世界状态的因果依据。",
+    "4. 若某个角色的独立目标、实际去向或时间流逝依据不足，必须诚实输出 `insufficient_info`（暂不推演），严禁凭空编造人物设定。",
+    "5. 若某条场外变化适合未来重逢，只生成隔离区 `BrainReunionCandidate` 草案，保留玩家真实的介入、交锋或善后入口。",
   ].join("\n");
 
   const clocksText =
@@ -300,7 +338,8 @@ export function buildOffscreenEcologyPrompt(input: BackstageOffscreenInput): {
     input.derivedEvidence.actors
       .map(
         (a) =>
-          `- ${a.name}（末见 F${a.lastSeenFloor} · 距今 ${a.floorsSinceLastSeen} 楼 · 就绪度=${a.readiness}）\n` +
+          `- ${a.name}（最近提及 F${a.lastMentionedFloor} · 距今 ${a.floorsSinceLastMention} 楼 · 材料完整度=${a.materialReadiness} · 在场判断=${a.presenceAssessment} · 下落明确=${a.whereaboutsKnown ? "是" : "否"}）\n` +
+          `  在场说明：${a.presenceRationale}\n` +
           `  弧光依据：${a.evidencedArcNotes.join("；") || "（缺失）"}\n` +
           `  关系依据：${a.evidencedRelationNotes.join("；") || "（缺失）"}\n` +
           `  事实依据：${a.evidencedFactSummaries.slice(0, 2).join("；") || "（缺失）"}\n` +
@@ -317,7 +356,7 @@ export function buildOffscreenEcologyPrompt(input: BackstageOffscreenInput): {
           input.demoActorDossiers
             .map(
               (a) =>
-                `- ${a.name}（离场 F${a.departedAtFloor} · ${a.lastKnownLocation}）目标：${a.ownGoals.join("；")}｜盲区：${a.blindSpots.join("；")}｜未竟牵连：${a.unresolvedStakesWithPc.join("；") || "无"}`
+                `- ${a.name}（明确离场 F${a.departedAtFloor} · ${a.lastKnownLocation}）目标：${a.ownGoals.join("；")}｜盲区：${a.blindSpots.join("；")}｜未竟牵连：${a.unresolvedStakesWithPc.join("；") || "无"}`
             )
             .join("\n"),
         ].join("\n")
@@ -334,11 +373,11 @@ export function buildOffscreenEcologyPrompt(input: BackstageOffscreenInput): {
     "【活跃时钟】",
     clocksText,
     "",
-    "【从生产状态账直接提取的场外证据】",
+    "【从生产状态账直接提取的归档材料与在场状态（材料与下落分开评估）】",
     derivedActorsText,
     demoSection,
     "",
-    "请严格依据已有证据输出隔离区 OffscreenSimulationProposal（若依据不足请诚实标注 insufficient_info）。",
+    "请严格依据已有证据输出隔离区 OffscreenSimulationProposal（若下落或动机依据不足请诚实标注 insufficient_info）。",
   ].join("\n");
 
   return { systemPrompt, userPrompt };
@@ -353,13 +392,6 @@ export interface OffscreenSimulationProposal {
   reunionCandidates: BrainReunionCandidate[];
 }
 
-/**
- * Deterministic validation & quarantined commit layer for Track B.
- * Enforces:
- * - Zero mutation of `source.state` (verified by before/after full SHA-like state digest)
- * - Every evolution record locked to `epistemicTier: "backstage_unrevealed"` and `promotedToChronicle: false`
- * - Every reunion candidate locked to `quarantined_draft` on initial commit (never auto-injected into Brain/@D0)
- */
 export function commitOffscreenSimulationProposal(
   source: CuratorSourceBundle,
   existingStore: OffscreenEcologyStore,
@@ -378,7 +410,6 @@ export function commitOffscreenSimulationProposal(
   );
   const promptPreview = buildOffscreenEcologyPrompt(backstageInput);
 
-  // Enforce hard quarantine invariants on every evolution & reunion candidate
   const safeEvolutions: OffscreenEvolutionItem[] = proposal.evolutions.map((ev) => ({
     ...ev,
     runId: proposal.runId,
@@ -434,11 +465,6 @@ export function commitOffscreenSimulationProposal(
   };
 }
 
-/**
- * Deterministic evidence-readiness check & honest abstention for real imported snapshots
- * when no live Curator model is connected (or when snapshot evidence is insufficient).
- * NEVER invents offscreen stories or character goals!
- */
 export function runDeterministicOffscreenReadinessCheck(
   source: CuratorSourceBundle,
   existingStore: OffscreenEcologyStore,
@@ -451,21 +477,23 @@ export function runDeterministicOffscreenReadinessCheck(
   const runId = slugify("OFF_CHK", `${source.chatBindingKey}_${elapsedTimeLabel}_${Date.now()}`);
 
   const attentionPlan: OffscreenAttentionDecision[] = derived.actors.map((a) => {
-    if (a.readiness === "grounded_candidate") {
+    if (a.materialReadiness === "rich_materials") {
       return {
         actorId: a.id,
         actorName: a.name,
-        action: "simulate",
-        rationale: `已具备 ${a.evidencedArcNotes.length} 条弧光、${a.evidencedRelationNotes.length} 条关系、${a.evidencedFactSummaries.length} 条事实与 ${a.linkedClockTitles.length + a.linkedHardLedgerTitles.length} 条时钟/底账依据；待接入真实模型后可作为主推演对象。`,
+        action: a.whereaboutsKnown ? "simulate" : "light_check",
+        rationale: a.whereaboutsKnown
+          ? `归档材料较充分且去向明确；待接入真实模型后可作为主推演对象。`
+          : `归档材料较充分（弧光 ${a.evidencedArcNotes.length}、关系 ${a.evidencedRelationNotes.length}、事实 ${a.evidencedFactSummaries.length}），但当前物理在场/离场未由结构化字段证实，须先由上下文核实处境再推演。`,
         origin: "deterministic_readiness_check",
       };
     }
-    if (a.readiness === "partial_evidence") {
+    if (a.materialReadiness === "partial_materials") {
       return {
         actorId: a.id,
         actorName: a.name,
         action: "light_check",
-        rationale: `仅有部分状态账依据，存在信息缺口（${a.missingInformation[0] || "缺独立目标"}）；离线确定性层不编造具体去向。`,
+        rationale: `仅有部分归档材料，且下落未明（${a.missingInformation[0] || "缺独立动机"}）；离线确定性层不编造具体去向。`,
         origin: "deterministic_readiness_check",
       };
     }
@@ -473,7 +501,7 @@ export function runDeterministicOffscreenReadinessCheck(
       actorId: a.id,
       actorName: a.name,
       action: "cannot_simulate",
-      rationale: `依据不足（${a.missingInformation.slice(0, 2).join("；")}），按原则诚实留白，不伪造场外剧情。`,
+      rationale: `归档材料与下落依据均不足（${a.missingInformation.slice(0, 2).join("；")}），按原则诚实留白。`,
       origin: "deterministic_readiness_check",
     };
   });
@@ -487,7 +515,7 @@ export function runDeterministicOffscreenReadinessCheck(
       title:
         derived.overallReadiness === "insufficient_cannot_simulate"
           ? "依据不足 · 诚实留白（未触发场外编造）"
-          : "已完成真实快照证据提取 · 等待授权模型推演（离线层不编造剧情）",
+          : "已完成真实快照归档材料与在场缺口核验（离线层不编造剧情）",
       elapsedTimeLabel,
       derivedFrom: {
         goals: derived.actors.flatMap((a) => a.evidencedArcNotes).slice(0, 4),
@@ -499,11 +527,11 @@ export function runDeterministicOffscreenReadinessCheck(
       },
       offscreenChange:
         derived.overallReadiness === "insufficient_cannot_simulate"
-          ? `${derived.summaryReason} 缺失信息：${derived.globalMissingInformation.join("；") || "场外角色目标与关系依据不足"}。`
-          : `${derived.summaryReason} 确定性层仅完成证据提取与 Track B Prompt 组装，绝不用固定天数公式或模板替代未来模型推演。`,
+          ? `${derived.summaryReason} 缺失信息：${derived.globalMissingInformation.join("；") || "场外角色材料与下落依据不足"}。`
+          : `${derived.summaryReason} 确定性层仅完成归档材料提取、下落缺口标注与 Track B Prompt 组装，不按楼层数推断离场，亦不用模板替代未来模型推演。`,
       participationPolicy: "insufficient_info",
       futurePlayerEntryHook:
-        "可检视下方真实提取的场外证据与 Track B Prompt 预览；待获准执行真实模型实验后，由模型基于这些证据生成场外提案。",
+        "可检视下方归档材料、在场/下落缺口与 Track B Prompt 预览；待获准执行真实模型实验后，由模型结合实际处境生成场外提案。",
       discoverableCues: [],
       epistemicTier: "backstage_unrevealed",
       promotedToChronicle: false,

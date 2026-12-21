@@ -17,6 +17,7 @@ import {
   X,
 } from "lucide-react";
 import {
+  CHARACTER_PRESENCE_META,
   EPISTEMIC_TIER_META,
   type ChronicleEventRecord,
   type CuratorSourceBundle,
@@ -26,6 +27,7 @@ import {
 } from "../../../curator/types";
 import {
   auditPayloadForSecretLeaks,
+  buildChronicleStateInputPayload,
   buildPlayerSafeChronicleInput,
   extractCuratorChatTurns,
 } from "../../../curator/isolation";
@@ -141,7 +143,7 @@ export function WorldChroniclePane({
   const runIncrementalCuration = () => {
     if (scenario.sourceOrigin !== "builtin_demo") {
       setLastFeedback(
-        "当前为真实导入快照：确定性 L0 基线已严格按公开证据投影，不再使用关键词正则伪造约定或因果；语义整理需等待后续授权模型接入。"
+        "当前为真实导入快照：确定性 L0 基线已严格按公开正文出处投影，不再使用关键词正则或未核验后台语义；语义整理需等待后续授权模型接入。"
       );
       return;
     }
@@ -150,9 +152,15 @@ export function WorldChroniclePane({
     });
     const compacted = compactChronicleStore(res.store);
     onUpdateStore(compacted);
-    setLastFeedback(
-      `【离线演示模拟提案（非真实模型推理）】锚定 F${effectiveViewFloor} · ${res.validation.reason}`
-    );
+    if (res.validation.outcome === "rejected_historical_watermark_regressed") {
+      setLastFeedback(
+        `【历史水位保护已生效】F${effectiveViewFloor} 低于已整理水位 F${store.lastSemanticCuratedFloor}：主绘卷后续进展完整保留，未被历史整理覆盖。`
+      );
+    } else {
+      setLastFeedback(
+        `【离线演示模拟提案（非真实模型推理）】锚定 F${effectiveViewFloor} · ${res.validation.reason}`
+      );
+    }
   };
 
   const runConcurrencySimulation = (
@@ -165,23 +173,28 @@ export function WorldChroniclePane({
       | "fork_reject"
   ) => {
     const baseTurns = extractCuratorChatTurns(scenario.chat);
-    const anchorFloor = Math.min(24, maxFloor);
+    const maxBaseFloor = baseTurns.length > 0 ? baseTurns[baseTurns.length - 1].floor : maxFloor;
+    const anchorFloor = maxBaseFloor;
+    const anchorSafeInput = buildPlayerSafeChronicleInput(scenario, { asOfFloor: anchorFloor });
+    const anchorStatePayload = buildChronicleStateInputPayload(anchorSafeInput);
 
     if (mode === "continue_hot_merge") {
-      const nextF1 = maxFloor + 1;
-      const nextF2 = maxFloor + 2;
+      const nextF1 = maxBaseFloor + 1;
+      const nextF2 = maxBaseFloor + 2;
       const extended = [
         ...baseTurns,
         {
           floor: nextF1,
           role: "user" as const,
           swipeId: 0,
+          sourceKind: "chat_prose" as const,
           prose: "我在旅途间隙取出旧物细看，思索回去后先找谁核对。",
         },
         {
           floor: nextF2,
           role: "assistant" as const,
           swipeId: 0,
+          sourceKind: "chat_prose" as const,
           prose: "窗外天色微明，旧物边缘露出此前未留意的一行细小日期刻痕。",
         },
       ];
@@ -190,6 +203,7 @@ export function WorldChroniclePane({
         simulatedLiveTimeline: {
           chatBindingKey: scenario.chatBindingKey,
           turns: extended,
+          stateInputPayloadAtAnchor: anchorStatePayload,
         },
       });
       onUpdateStore(res.store);
@@ -212,6 +226,7 @@ export function WorldChroniclePane({
         simulatedLiveTimeline: {
           chatBindingKey: scenario.chatBindingKey,
           turns: continued,
+          stateInputPayloadAtAnchor: anchorStatePayload,
         },
       });
       onUpdateStore(res.store);
@@ -234,6 +249,7 @@ export function WorldChroniclePane({
         simulatedLiveTimeline: {
           chatBindingKey: scenario.chatBindingKey,
           turns: rewritten,
+          stateInputPayloadAtAnchor: anchorStatePayload,
         },
       });
       onUpdateStore(res.store);
@@ -256,6 +272,7 @@ export function WorldChroniclePane({
         simulatedLiveTimeline: {
           chatBindingKey: scenario.chatBindingKey,
           turns: swiped,
+          stateInputPayloadAtAnchor: anchorStatePayload,
         },
       });
       onUpdateStore(res.store);
@@ -270,6 +287,7 @@ export function WorldChroniclePane({
         simulatedLiveTimeline: {
           chatBindingKey: scenario.chatBindingKey,
           turns: truncated,
+          stateInputPayloadAtAnchor: anchorStatePayload,
         },
       });
       onUpdateStore(res.store);
@@ -282,6 +300,7 @@ export function WorldChroniclePane({
       simulatedLiveTimeline: {
         chatBindingKey: `${scenario.chatBindingKey}::fork_branch_b`,
         turns: baseTurns,
+        stateInputPayloadAtAnchor: anchorStatePayload,
       },
     });
     onUpdateStore(res.store);
@@ -315,8 +334,10 @@ export function WorldChroniclePane({
     if (!mergeSource.trim() || !mergeTarget.trim() || mergeSource.trim() === mergeTarget.trim()) {
       return;
     }
-    onUpdateStore(mergeCharacterAliasOverride(store, mergeSource, mergeTarget));
-    setLastFeedback(`已将别名「${mergeSource.trim()}」归并到「${mergeTarget.trim()}」（非破坏性视图映射）。`);
+    onUpdateStore(mergeCharacterAliasOverride(store, mergeSource, mergeTarget, effectiveViewFloor));
+    setLastFeedback(
+      `已将别名「${mergeSource.trim()}」归并到「${mergeTarget.trim()}」（非破坏性映射，自 F${effectiveViewFloor} 起生效，不向更早楼层倒灌）。`
+    );
     setMergeSource("");
     setMergeTarget("");
   };
@@ -492,7 +513,7 @@ export function WorldChroniclePane({
                 未落切口：{viewSafeInput.strippedBackstageStats.unlandedSparksStripped} · 未发计划：{viewSafeInput.strippedBackstageStats.unoccurredPlansStripped}
               </span>
               <span style={{ color: t.inkSecondary }}>
-                保守暂存无公开正文依据条目：{viewSafeInput.withheldFactsAudit.length} · 剥离更晚回响：{viewSafeInput.strippedBackstageStats.futurePayoffsWithheld}
+                保守暂存无正文依据：{viewSafeInput.strippedBackstageStats.ungroundedFactsWithheld} · 后台语义降级原文：{viewSafeInput.strippedBackstageStats.backendSemanticsStrippedToProse} · 剥离更晚回响：{viewSafeInput.strippedBackstageStats.futurePayoffsWithheld}
               </span>
             </div>
 
@@ -787,6 +808,22 @@ export function WorldChroniclePane({
                               </span>
                             </>
                           )}
+                          {ev.provenanceKind === "historical_summary_only" && (
+                            <>
+                              <span style={{ color: t.inkMuted }}>·</span>
+                              <span className="font-sans" style={{ color: t.inkMuted }}>
+                                仅历史摘要
+                              </span>
+                            </>
+                          )}
+                          {ev.provenanceKind === "prose_excerpt_only" && (
+                            <>
+                              <span style={{ color: t.inkMuted }}>·</span>
+                              <span className="font-sans" style={{ color: t.inkMuted }}>
+                                核验原文节选
+                              </span>
+                            </>
+                          )}
                           {ev.involvedEntities.length > 0 && (
                             <>
                               <span style={{ color: t.inkMuted }}>·</span>
@@ -989,17 +1026,12 @@ export function WorldChroniclePane({
                         {ch.canonicalName}
                       </h3>
                       <span className="font-mono-code text-xs" style={{ color: t.inkMuted }}>
-                        初见 F{ch.firstSeenFloor} · 末见 F{ch.lastSeenFloor}
+                        初见 F{ch.firstSeenFloor} · 最近提及 F{ch.lastMentionedFloor}
                       </span>
                     </div>
 
                     <div className="text-xs flex flex-wrap items-center gap-x-2 gap-y-1" style={{ color: t.inkSecondary }}>
-                      <span>
-                        状态：
-                        {ch.presenceStatus === "departed_offscreen"
-                          ? "暂离当前镜头（场外生活中）"
-                          : "近期在场"}
-                      </span>
+                      <span>状态：{CHARACTER_PRESENCE_META[ch.presenceStatus].label}</span>
                       {ch.aliases.length > 0 && (
                         <>
                           <span style={{ color: t.inkMuted }}>·</span>
@@ -1208,10 +1240,17 @@ export function WorldChroniclePane({
             <div className="flex items-center justify-between gap-2 border-b pb-2.5" style={{ borderColor: t.hairline }}>
               <div>
                 <div className="font-mono-code text-xs" style={{ color: t.accent }}>
-                  原楼层正文溯源 · F{String(inspectedTurn.floor).padStart(2, "0")} · S{inspectedTurn.swipeId}
+                  {inspectedTurn.sourceKind === "historical_summary_only"
+                    ? "历史摘要记录（非正文原句）"
+                    : "原楼层正文溯源"}{" "}
+                  · F{String(inspectedTurn.floor).padStart(2, "0")} · S{inspectedTurn.swipeId}
                 </div>
                 <div className="text-xs mt-0.5" style={{ color: t.inkMuted }}>
-                  {inspectedTurn.role === "user" ? `玩家（${store.userName}）输入` : "故事正文叙述"}
+                  {inspectedTurn.sourceKind === "historical_summary_only"
+                    ? "导入快照仅含历史摘要，无对应公开正文"
+                    : inspectedTurn.role === "user"
+                      ? `玩家（${store.userName}）输入`
+                      : "故事正文叙述"}
                 </div>
               </div>
               <button
@@ -1228,10 +1267,14 @@ export function WorldChroniclePane({
               className="font-editorial text-sm leading-loose whitespace-pre-wrap"
               style={{ color: t.inkPrimary }}
             >
-              {inspectedTurn.prose}
+              {inspectedTurn.sourceKind === "historical_summary_only"
+                ? inspectedTurn.summary || "（该楼层仅存摘要记录，无原始正文）"
+                : inspectedTurn.prose}
             </p>
             <div className="text-[11px] pt-2 border-t" style={{ borderColor: t.hairline, color: t.inkMuted }}>
-              源楼层文本为只读引用，绘卷中的归纳与勘误均以此处原文为唯一事实依据。
+              {inspectedTurn.sourceKind === "historical_summary_only"
+                ? "此条来自导入快照的压缩历史摘要，不作为正文原句使用，也不会为幕后记录提供公开依据。"
+                : "源楼层文本为只读引用，绘卷中的归纳与勘误均以此处原文为唯一事实依据。"}
             </div>
           </aside>
         )}

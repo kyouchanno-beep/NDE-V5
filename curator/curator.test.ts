@@ -5,7 +5,9 @@ import { buildEvalSnapshotV1 } from "../nde-v5/snapshot-export";
 import { L1_BRAIN_EVAL_CASES } from "../eval/datasets/l1-brain-snapshots";
 import {
   auditPayloadForSecretLeaks,
+  buildChronicleStateInputPayload,
   buildPlayerSafeChronicleInput,
+  cleanChatProseForChronicle,
   computeChronicleFingerprint,
   computeProductionStateDigest,
   extractCuratorChatTurns,
@@ -38,13 +40,12 @@ import {
 import { createMistHarborScenario, createRainyBookshopScenario } from "./demo-fixtures";
 
 /* =========================================================================
- * 1. Temporal Anti-Backflow & Input Time-Permissions (Auditor Repro #1)
+ * 1. Temporal Anti-Backflow & Input Time-Permissions (Round 2 + Round 3)
  * ========================================================================= */
 
 test("Audit Repro #1A: F6 plantedTrace does NOT backflow F24 payoffNote into F6/F8/F23 views or maxFloor=8 safeInput", () => {
   const scenario = createMistHarborScenario();
 
-  // (a) Full baseline store projected at F6, F8, F23 vs F24
   const { store } = ingestChronicleBaseline(scenario);
   const f6Trace = store.events.find((e) => e.id === "TR_PT_1");
   const f24Payoff = store.events.find((e) => e.id === "TR_PAYOFF_PT_1");
@@ -66,12 +67,10 @@ test("Audit Repro #1A: F6 plantedTrace does NOT backflow F24 payoffNote into F6/
       !serialized.includes("沈砚"),
       `projectChronicleAtFloor(store, ${viewFloor}) must NOT contain F24 true name 沈砚`
     );
-    // Searching for F24 text at F8 must return 0 hits!
     const searchAtEarly = projectChronicleAtFloor(store, viewFloor, { searchQuery: "渡轮失事" });
     assert.equal(searchAtEarly.events.length, 0);
   }
 
-  // At F24, F24 payoff and its solid causal link from TR_PT_1 become visible
   const atF24 = projectChronicleAtFloor(store, 24);
   assert.ok(JSON.stringify(atF24).includes("渡轮失事"), "F24 view should reveal F24 payoff");
   assert.ok(
@@ -79,34 +78,27 @@ test("Audit Repro #1A: F6 plantedTrace does NOT backflow F24 payoffNote into F6/
     "F24 view should reveal TR_PT_1 -> TR_PAYOFF_PT_1 link"
   );
 
-  // (b) ingestChronicleBaseline(source, { maxFloor: 8 }) MUST strip F24 payoff from safeInput at data-construction layer
   const earlyIngest = ingestChronicleBaseline(scenario, { maxFloor: 8 });
   assert.ok(
     !JSON.stringify(earlyIngest.safeInput).includes("渡轮失事"),
     "maxFloor=8 safeInput must physically strip F24 payoffNote"
   );
-  assert.equal(
-    earlyIngest.safeInput.landedTraces[0]?.payoffFloor,
-    undefined,
-    "maxFloor=8 landedTrace must not carry future payoffFloor"
-  );
-  assert.equal(
-    earlyIngest.safeInput.landedTraces[0]?.status,
-    "planted",
-    "maxFloor=8 landedTrace status must be 'planted', not future 'paid_off'"
-  );
-  assert.ok(
-    earlyIngest.safeInput.strippedBackstageStats.futurePayoffsWithheld >= 1,
-    "should audit future payoffs stripped"
-  );
-  // F6 relation note RN_1 was only superseded by RN_2 at F24 -> at F8 it must still be active!
+  assert.equal(earlyIngest.safeInput.landedTraces[0]?.payoffFloor, undefined);
+  assert.equal(earlyIngest.safeInput.landedTraces[0]?.status, "planted");
+  assert.ok(earlyIngest.safeInput.strippedBackstageStats.futurePayoffsWithheld >= 1);
   const rn1AtF8 = earlyIngest.safeInput.relationNotes.find((r) => r.id === "RN_1");
   assert.equal(rn1AtF8?.status, "active", "RN_1 must still be active as of F8");
+
+  // Round-3 Anti-Backflow: latest Volume 2 title MUST NOT backflow into F8 safeInput!
+  assert.equal(earlyIngest.safeInput.volumeNumber, 1, "F8 volumeNumber must be 1, not future Volume 2");
+  assert.ok(
+    !earlyIngest.safeInput.volumeTitle.includes("潮落之后"),
+    "F8 volumeTitle must NOT leak latest Volume 2 title"
+  );
 });
 
-test("Audit Repro #1B: jobAnchorFloor=8 curation promptPreview & patch leak ZERO F24 true name, F24 payoff, or F26 prose", () => {
+test("Audit Repro #1B: jobAnchorFloor=8 promptPreview & patch leak ZERO F24/F26 content, and F8 view clamps lastMentionedFloor", () => {
   const scenario = createMistHarborScenario();
-  // Even when passing an existingStore that ALREADY ingested up to F26!
   const { store: fullStore } = ingestChronicleBaseline(scenario);
   const fullCurated = runOfflineDemoChronicleCuration(scenario, fullStore).store;
 
@@ -116,65 +108,302 @@ test("Audit Repro #1B: jobAnchorFloor=8 curation promptPreview & patch leak ZERO
   assert.ok(!promptBlob.includes("沈砚"), "F8 promptPreview must NOT contain F24 true name 沈砚");
   assert.ok(!promptBlob.includes("渡轮失事"), "F8 promptPreview must NOT contain F24 payoffNote");
   assert.ok(!promptBlob.includes("客轮缓缓驶离"), "F8 promptPreview must NOT contain F26 prose");
+  assert.ok(!promptBlob.includes("潮落之后"), "F8 promptPreview must NOT leak latest Volume 2 title");
   assert.ok(!promptBlob.includes("F24"), "F8 promptPreview must NOT reference F24");
   assert.ok(!promptBlob.includes("F26"), "F8 promptPreview must NOT reference F26");
   assert.equal(at8.patch.coveredUpToFloor, 8);
   assert.ok(!JSON.stringify(at8.patch).includes("沈砚"));
 
-  // Also verify F14 belief clarification (which happens at F18) does NOT leak backward into F14 view!
   const viewF14 = projectChronicleAtFloor(fullCurated, 14);
   const ev14At14 = viewF14.events.find((e) => e.id === "EV_F14_1");
   assert.ok(ev14At14, "EV_F14_1 should exist at F14");
-  assert.equal(ev14At14!.supersededById, undefined, "EV_F14_1 must NOT be marked superseded at F14");
-  assert.equal(ev14At14!.correctionNote, undefined, "EV_F14_1 must NOT carry F18 clarification note at F14");
+  assert.equal(ev14At14!.supersededById, undefined);
+  assert.equal(ev14At14!.correctionNote, undefined);
 
   const viewF18 = projectChronicleAtFloor(fullCurated, 18);
-  const ev14At18 = viewF18.events.find((e) => e.id === "EV_F14_1");
-  assert.equal(ev14At18?.supersededById, "EV_F18_1", "EV_F14_1 becomes clarified at F18");
+  assert.equal(viewF18.events.find((e) => e.id === "EV_F14_1")?.supersededById, "EV_F18_1");
 
-  // Also verify promise made at F10 & resolved at F22 appears OPEN at F14 and AMBIGUOUS at F22!
   const prmAt14 = viewF14.promises.find((p) => p.id === "DEMO_PRM_MIST_F10");
-  assert.equal(prmAt14?.status, "open", "F10 promise must still be open at F14 before F22");
+  assert.equal(prmAt14?.status, "open");
   assert.equal(prmAt14?.resolvedAtFloor, undefined);
 
   const viewF22 = projectChronicleAtFloor(fullCurated, 22);
   const prmAt22 = viewF22.promises.find((p) => p.id === "DEMO_PRM_MIST_F10");
-  assert.equal(prmAt22?.status, "ambiguous", "F10 promise updates at F22");
+  assert.equal(prmAt22?.status, "ambiguous");
   assert.equal(prmAt22?.resolvedAtFloor, 22);
 
-  // Also verify character lastSeenFloor clamps to viewFloor (never says 末见 F24 when viewing F8!)
   const viewF8 = projectChronicleAtFloor(fullCurated, 8);
   const linYanAt8 = viewF8.characters.find((c) => c.canonicalName === "林砚");
   assert.ok(linYanAt8);
-  assert.ok(linYanAt8!.lastSeenFloor <= 8, "lastSeenFloor must not leak future floor F24 at F8");
+  assert.ok(linYanAt8!.lastMentionedFloor <= 8, "lastMentionedFloor must not leak future floor F24 at F8");
   assert.equal(linYanAt8!.aliases.length, 0, "F24 alias 沈砚 must be hidden at F8");
-  assert.equal(
-    linYanAt8!.relationshipArc.find((r) => r.id === "RN_1")?.status,
-    "active",
-    "RN_1 superseded at F24 must still be active at F8"
-  );
+  assert.equal(linYanAt8!.relationshipArc.find((r) => r.id === "RN_1")?.status, "active");
 });
 
 /* =========================================================================
- * 2. Objective Truth vs. PC Knowledge vs. Reader Observation (Auditor Repro #2)
+ * 2. Round-3 Core Problem #1: Source-Provenance-First Public Evidence Boundary
+ *    (Anti-Trojan-Horse, <think>, historicalSummaries, Adjacent-Floor, Alias Merge)
  * ========================================================================= */
 
-test("Audit Repro #2: Unrevealed NPC-only dormantFact is withheld (NEVER reader_observed or given unrelated floor prose), while grounded cutaway IS preserved as reader_observed", () => {
+test("Round-3 Audit Repro #1 (Trojan-Horse Secret Laundering): matching prose action NEVER authorizes unverified backend motives/codewords or secret evidence pairings", () => {
+  // Attack A (Auditor's exact repro): F6 private fact combines real F6 prose action + secret codeword!
+  const attackA = createMistHarborScenario();
+  attackA.state.macro.dormantFacts = attackA.state.macro.dormantFacts || [];
+  attackA.state.macro.dormantFacts.push({
+    id: "EV_F6_TROJAN_CODEWORD",
+    floor: 6,
+    swipeId: 0,
+    branchSig: "trojan_a",
+    fact: "林砚头也不抬地拨紧手里的游丝，暗示暗号松烟七号已经启动，准备半夜私放渡轮账册。",
+    epistemicType: "fact",
+    certainty: "confirmed",
+    involvedEntities: ["林砚", "沈砚"], // Also attempts to smuggle F24 true name into F6!
+    holders: ["林砚"],
+    evidence: "",
+    source: "sync",
+  });
+
+  // Attack B (Auditor's second repro): real F6 prose put into `evidence`, while `fact` holds an unrelated secret!
+  attackA.state.macro.dormantFacts.push({
+    id: "EV_F6_TROJAN_EVIDENCE_SMUGGLE",
+    floor: 6,
+    swipeId: 0,
+    branchSig: "trojan_b",
+    fact: "幕后主使陆承业将于明夜三更截杀陈屿并烧毁老盐库。",
+    epistemicType: "fact",
+    certainty: "confirmed",
+    involvedEntities: ["林砚", "陆承业"],
+    holders: ["林砚"],
+    evidence: "林砚头也不抬地拨紧手里的游丝",
+    source: "sync",
+  });
+
+  const { store, safeInput } = ingestChronicleBaseline(attackA);
+  const prompt = buildPlayerChroniclePrompt(safeInput, store);
+  const projectedF6 = projectChronicleAtFloor(store, 6);
+  const projectedF26 = projectChronicleAtFloor(store, 26);
+
+  const combinedTrackA = JSON.stringify({ safeInput, store, prompt, projectedF6, projectedF26 });
+
+  // NONE of the unverified backend secrets may leak into Track A!
+  for (const secret of ["松烟七号", "暗示暗号", "私放渡轮账册", "陆承业", "截杀陈屿", "烧毁老盐库"]) {
+    assert.ok(
+      !combinedTrackA.includes(secret),
+      `Trojan-horse secret "${secret}" MUST NOT leak into Track A!`
+    );
+  }
+
+  // Smuggled future entity name "沈砚" on F6 must be stripped from F6 publicFact & F6 view!
+  const trojanAFact = safeInput.publicFacts.find((f) => f.id === "EV_F6_TROJAN_CODEWORD");
+  assert.ok(trojanAFact, "Verified F6 prose excerpt may enter with prose_excerpt_only provenance");
+  assert.equal(trojanAFact!.provenanceKind, "prose_excerpt_only");
+  assert.ok(!trojanAFact!.involvedEntities.includes("沈砚"), "Unrevealed entity '沈砚' must be stripped at F6");
+  assert.ok(!JSON.stringify(projectedF6).includes("沈砚"), "F6 view must not leak smuggled entity '沈砚'");
+
+  // Audit trail must transparently log `backend_semantics_unverified_prose_only_emitted`
+  assert.ok(
+    safeInput.withheldFactsAudit.some(
+      (w) =>
+        w.id === "EV_F6_TROJAN_CODEWORD" &&
+        w.reason === "backend_semantics_unverified_prose_only_emitted"
+    )
+  );
+  assert.ok(
+    safeInput.withheldFactsAudit.some(
+      (w) =>
+        w.id === "EV_F6_TROJAN_EVIDENCE_SMUGGLE" &&
+        w.reason === "backend_semantics_unverified_prose_only_emitted"
+    )
+  );
+  assert.ok(safeInput.strippedBackstageStats.backendSemanticsStrippedToProse >= 2);
+});
+
+test("Round-3 Audit Repro #2A: <think> tags stripped, historicalSummaries strictly isolated from chat_prose, and F5 NEVER borrows F6 prose", () => {
+  // (a) <think> / <reasoning> / unclosed <think> stripping
+  const dirtyProse =
+    "<think>内部推理：幕后黑手其实是沈砚，准备设局。</think>雨滴敲在修钟铺的玻璃门上。\n<details><summary>Thinking Process</summary>隐藏推演：走私暗号</details>柜台后的油灯亮着。<think>未闭合的内心独白秘密";
+  const cleaned = cleanChatProseForChronicle(dirtyProse);
+  assert.ok(cleaned.includes("雨滴敲在修钟铺的玻璃门上"));
+  assert.ok(cleaned.includes("柜台后的油灯亮着"));
+  for (const leak of ["内部推理", "幕后黑手", "隐藏推演", "走私暗号", "未闭合的内心独白"]) {
+    assert.ok(!cleaned.includes(leak), `CoT tag content "${leak}" must be stripped from prose`);
+  }
+
+  // (b) `importEvalSnapshotForCurator` MUST NOT duplicate `historicalSummaries` into raw `prose`
+  const realCase = L1_BRAIN_EVAL_CASES[0];
+  assert.ok(realCase.snapshot.ctx, "realCase.snapshot.ctx should exist");
+  const realSnapshot = buildEvalSnapshotV1({
+    state: realCase.snapshot.state,
+    apiSettings: createDefaultApiSettings(),
+    hCtx: {
+      ...realCase.snapshot.ctx,
+      historicalSummaries: [
+        { floor: 1, summary: "历史压缩摘要：两人在码头的旧账谈判细节。" },
+      ],
+      recentTurns: [
+        {
+          floor: 6,
+          role: "assistant",
+          summary: "",
+          proseExcerpt: "窗外海雾渐散，桌上的瓷杯已经凉透。",
+          rawLength: 18,
+          swipeId: 0,
+        },
+      ],
+      lastFloor: 6,
+    },
+    wakeupDecision: { shouldWake: true, kind: "brain_tick", reason: "test" },
+    wakeupOptions: {},
+    hasNewWorldbookEntries: false,
+    title: "摘要隔离测试",
+  });
+  // Add a backend record at floor 1 that tries to match the historicalSummary!
+  realSnapshot.state.micro.recentFacts = [
+    {
+      id: "F1_SUMMARY_ONLY_FACT",
+      floor: 1,
+      swipeId: 0,
+      branchSig: "s1",
+      fact: "两人在码头的旧账谈判细节。",
+      epistemicType: "fact",
+      certainty: "confirmed",
+      involvedEntities: [],
+      holders: [],
+      evidence: "两人在码头的旧账谈判细节。",
+      source: "sync",
+    },
+  ];
+
+  const imported = importEvalSnapshotForCurator(realSnapshot);
+  assert.equal(imported.ok, true);
+  if (!imported.ok) return;
+
+  const extractedTurns = extractCuratorChatTurns(imported.bundle.chat);
+  const f1Turn = extractedTurns.find((t) => t.floor === 1);
+  assert.ok(f1Turn, "Floor 1 summary-only turn should be preserved with explicit sourceKind");
+  assert.equal(f1Turn!.sourceKind, "historical_summary_only");
+  assert.equal(f1Turn!.prose, "", "historicalSummaries MUST NEVER be duplicated into prose!");
+  assert.ok(f1Turn!.summary?.includes("历史压缩摘要"));
+
+  const safeImported = buildPlayerSafeChronicleInput(imported.bundle);
+  assert.equal(
+    safeImported.publicFacts.find((f) => f.id === "F1_SUMMARY_ONLY_FACT"),
+    undefined,
+    "historical_summary_only MUST NOT authorize backend facts as chat_prose-grounded!"
+  );
+
+  // (c) Adjacent-floor premature reveal check: F5 fact whose text only appears in F6 prose!
+  const adjState = createDefaultState("adj_floor_test");
+  adjState.micro.lastSyncedFloor = 6;
+  adjState.micro.recentFacts = [
+    {
+      id: "F5_BORROWS_F6",
+      floor: 5,
+      swipeId: 0,
+      branchSig: "s5",
+      fact: "林砚在柜台下按响了暗铃。",
+      epistemicType: "fact",
+      certainty: "confirmed",
+      involvedEntities: ["林砚"],
+      holders: ["林砚"],
+      evidence: "林砚在柜台下按响了暗铃。",
+      source: "sync",
+    },
+  ];
+  const adjChat = Array.from({ length: 7 }, () => ({
+    mes: "",
+    is_user: false,
+    is_system: true,
+    swipe_id: 0,
+  }));
+  adjChat[5] = {
+    mes: "修钟铺里十分安静，只有挂钟轻轻滴答。",
+    is_user: false,
+    is_system: false,
+    swipe_id: 0,
+  };
+  adjChat[6] = {
+    mes: "次日清晨，林砚在柜台下按响了暗铃，提醒伙计闭门。",
+    is_user: false,
+    is_system: false,
+    swipe_id: 0,
+  };
+  const adjBundle = {
+    scenarioId: "adj_test",
+    title: "相邻楼层防提前公开",
+    subtitle: "",
+    genreLabel: "测试",
+    userName: "陈屿",
+    charName: "林砚",
+    chatBindingKey: "adj_floor_test",
+    state: adjState,
+    chat: adjChat,
+    sourceOrigin: "imported_snapshot" as const,
+  };
+
+  const ingestAt5 = ingestChronicleBaseline(adjBundle, { maxFloor: 5 });
+  const ingestFull = ingestChronicleBaseline(adjBundle);
+  const projectFullAt5 = projectChronicleAtFloor(ingestFull.store, 5);
+
+  assert.equal(
+    ingestAt5.store.events.find((e) => e.id === "F5_BORROWS_F6"),
+    undefined,
+    "ingest(maxFloor: 5) must withhold F5 record whose text only exists at F6"
+  );
+  assert.equal(
+    projectFullAt5.events.find((e) => e.id === "F5_BORROWS_F6"),
+    undefined,
+    "project(fullStore, 5) MUST ALSO withhold F5 record (NEVER borrow F6 prose into F5!)"
+  );
+  assert.ok(
+    !JSON.stringify(projectFullAt5).includes("暗铃"),
+    "F5 view from full store must match ingest(maxFloor: 5) with zero F6 premature reveal"
+  );
+});
+
+test("Round-3 Audit Repro #2B: Manual alias merge after F24 (林砚 -> 沈砚) NEVER backflows into F8 view or F8 prompt", () => {
+  const scenario = createMistHarborScenario();
+  const base = ingestChronicleBaseline(scenario).store;
+  const curated = runOfflineDemoChronicleCuration(scenario, base).store;
+
+  // User merges "林砚" -> "沈砚" after F24 reveal
+  const mergedStore = mergeCharacterAliasOverride(curated, "林砚", "沈砚", 24);
+
+  // At F24/F26, the merge takes effect
+  const view24 = projectChronicleAtFloor(mergedStore, 24);
+  assert.ok(
+    view24.characters.some((c) => c.canonicalName === "沈砚"),
+    "Alias merge should apply at F24+"
+  );
+
+  // At F8, the future true name "沈砚" MUST NOT appear in projected view OR Track A prompt!
+  const view8 = projectChronicleAtFloor(mergedStore, 8);
+  assert.ok(
+    !JSON.stringify(view8).includes("沈砚"),
+    "Alias merge at F24 must NOT backflow '沈砚' into F8 projected Chronicle!"
+  );
+  assert.ok(
+    view8.characters.some((c) => c.canonicalName === "林砚"),
+    "At F8 the character must still be listed under '林砚'"
+  );
+
+  const safeAt8 = buildPlayerSafeChronicleInput(scenario, { asOfFloor: 8 });
+  const promptAt8 = buildPlayerChroniclePrompt(safeAt8, mergedStore);
+  assert.ok(
+    !`${promptAt8.systemPrompt}\n${promptAt8.userPrompt}`.includes("沈砚"),
+    "Alias merge at F24 must NOT backflow '沈砚' into F8 Track A Prompt!"
+  );
+});
+
+test("Audit Repro #2 (Epistemic Tiers): Unrevealed NPC-only dormantFact withheld, grounded cutaway preserved as reader_observed, zero secret leaks", () => {
   const scenario = createMistHarborScenario();
   const { store, safeInput } = ingestChronicleBaseline(scenario);
 
-  // (a) Unrevealed NPC-only dormantFact at F6 (`EV_F6_NPC_HIDDEN`) MUST be withheld!
-  assert.equal(
-    store.events.find((e) => e.id === "EV_F6_NPC_HIDDEN"),
-    undefined,
-    "Unrevealed NPC-only dormantFact must NOT enter player Chronicle events"
-  );
+  assert.equal(store.events.find((e) => e.id === "EV_F6_NPC_HIDDEN"), undefined);
   const withheldEntry = safeInput.withheldFactsAudit.find((w) => w.id === "EV_F6_NPC_HIDDEN");
-  assert.ok(withheldEntry, "Withheld fact must be transparently recorded in withheldFactsAudit");
+  assert.ok(withheldEntry);
   assert.equal(withheldEntry!.reason, "npc_only_no_public_prose_grounding");
 
-  // (b) Even if an NPC-only dormantFact tries to mention the character name present on F6,
-  // pure name overlap MUST NOT falsely ground it or attach F6 clock prose!
   const mutated = createMistHarborScenario();
   mutated.state.macro.dormantFacts = mutated.state.macro.dormantFacts || [];
   mutated.state.macro.dormantFacts.push({
@@ -190,7 +419,6 @@ test("Audit Repro #2: Unrevealed NPC-only dormantFact is withheld (NEVER reader_
     evidence: "",
     source: "sync",
   });
-  // Also add an unexpressed private NPC belief never stated in F6 prose
   mutated.state.macro.dormantFacts.push({
     id: "EV_F6_NPC_UNEXPRESSED_BELIEF",
     floor: 6,
@@ -206,39 +434,21 @@ test("Audit Repro #2: Unrevealed NPC-only dormantFact is withheld (NEVER reader_
   });
 
   const safeMutated = buildPlayerSafeChronicleInput(mutated);
-  assert.equal(
-    safeMutated.publicFacts.find((f) => f.id === "EV_F6_NPC_SECRET_WITH_NAME"),
-    undefined,
-    "Ungrounded NPC-only secret mentioning 林砚 must NOT be promoted to reader_observed"
-  );
-  assert.equal(
-    safeMutated.publicFacts.find((f) => f.id === "EV_F6_NPC_UNEXPRESSED_BELIEF"),
-    undefined,
-    "Unexpressed private NPC belief must NOT be admitted as public npc_belief"
-  );
-  assert.ok(
-    !JSON.stringify(safeMutated.publicFacts).includes("灯塔地下密室"),
-    "Unrevealed secret content must not appear anywhere in publicFacts"
-  );
+  assert.equal(safeMutated.publicFacts.find((f) => f.id === "EV_F6_NPC_SECRET_WITH_NAME"), undefined);
+  assert.equal(safeMutated.publicFacts.find((f) => f.id === "EV_F6_NPC_UNEXPRESSED_BELIEF"), undefined);
+  assert.ok(!JSON.stringify(safeMutated.publicFacts).includes("灯塔地下密室"));
 
-  // (c) Valid third-person cutaway scene (`EV_F12_CUTAWAY`: PC NOT in holders, but genuinely in F12 prose)
-  // MUST be preserved as `reader_observed`!
   const cutawayEv = store.events.find((e) => e.id === "EV_F12_CUTAWAY");
   assert.ok(cutawayEv, "Valid prose-grounded cutaway scene must be preserved");
-  assert.equal(
-    cutawayEv!.epistemicTier,
-    "reader_observed",
-    "PC-unaware cutaway shown in prose must be classified as reader_observed"
+  assert.equal(cutawayEv!.epistemicTier, "reader_observed");
+  assert.ok(
+    cutawayEv!.provenanceKind === "direct_chat_prose" ||
+      cutawayEv!.provenanceKind === "prose_excerpt_only"
   );
-  assert.equal(cutawayEv!.groundingStatus, "prose_grounded");
 
-  // (d) Publicly expressed NPC belief (F14 顾明微) is admitted as `npc_belief`, and PC-held grounded facts are `pc_known`
-  const beliefEv = store.events.find((e) => e.id === "EV_F14_1");
-  assert.equal(beliefEv?.epistemicTier, "npc_belief");
-  const pcKnownEv = store.events.find((e) => e.id === "EV_F10_1");
-  assert.equal(pcKnownEv?.epistemicTier, "pc_known");
+  assert.equal(store.events.find((e) => e.id === "EV_F14_1")?.epistemicTier, "npc_belief");
+  assert.equal(store.events.find((e) => e.id === "EV_F10_1")?.epistemicTier, "pc_known");
 
-  // (e) Zero secret markers leak across safeInput, promptPreview, and projected view
   const prompt = buildPlayerChroniclePrompt(safeInput, store);
   const projected = projectChronicleAtFloor(store, 26);
   const markers = scenario.auditSecretMarkers || [];
@@ -248,16 +458,77 @@ test("Audit Repro #2: Unrevealed NPC-only dormantFact is withheld (NEVER reader_
 });
 
 /* =========================================================================
- * 3. Full-Input Branch Fingerprint & Concurrency Guard (Auditor Repro #3)
+ * 3. Round-3 Core Problem #2: Historical Curation Non-Regression &
+ *    Fail-Closed State Input Verification
  * ========================================================================= */
 
-test("Audit Repro #3: Full-prose fingerprint catches tail rewrite past char 180, Continue growth, Swipe, rollback, fork, and state input drift", () => {
-  const longPrefix = "秋雨连绵不断，雾港码头的石阶湿滑得反光，远处轮渡的汽笛在浓雾里拉得很长。".repeat(8); // > 250 chars
+test("Round-3 Audit Repro #3A: Curating F12 then F6 in Rainy Bookshop (and F26 then F12 in Mist Harbor) NEVER overwrites future progress", () => {
+  // (a) Auditor Repro A: Rainy Bookshop F12 -> F6
+  const cozy = createRainyBookshopScenario();
+  const cozyL0 = ingestChronicleBaseline(cozy).store;
+  const afterF12 = runOfflineDemoChronicleCuration(cozy, cozyL0, { jobAnchorFloor: 12 });
+  assert.equal(afterF12.validation.ok, true);
+  assert.equal(afterF12.store.lastSemanticCuratedFloor, 12);
+  assert.equal(
+    afterF12.store.promises.find((p) => p.id === "DEMO_PRM_BOOK_F4")?.status,
+    "fulfilled",
+    "After F12 curation, DEMO_PRM_BOOK_F4 must be fulfilled"
+  );
+
+  // Now run curation at historical floor F6 on the F12-curated store!
+  const afterF6 = runOfflineDemoChronicleCuration(cozy, afterF12.store, { jobAnchorFloor: 6 });
+  assert.equal(afterF6.validation.ok, false, "Historical F6 job must NOT mutate F12-curated live store");
+  assert.equal(afterF6.validation.outcome, "rejected_historical_watermark_regressed");
+  const liveBookPromise = afterF6.store.promises.find((p) => p.id === "DEMO_PRM_BOOK_F4");
+  assert.equal(liveBookPromise?.status, "fulfilled", "Live store MUST retain F12 fulfilled status!");
+  assert.equal(liveBookPromise?.resolvedAtFloor, 12, "Live store MUST retain resolvedAtFloor=12!");
+  assert.equal(afterF6.store.lastSemanticCuratedFloor, 12);
+
+  // Meanwhile, isolated historicalPreviewStore cleanly provides point-in-time F6 view without harming live store
+  assert.ok(afterF6.historicalPreviewStore, "Should return isolated historicalPreviewStore for F6");
+  assert.equal(
+    afterF6.historicalPreviewStore!.promises.find((p) => p.id === "DEMO_PRM_BOOK_F4")?.status,
+    "open"
+  );
+
+  // (b) Auditor Repro B: Mist Harbor F26 -> F12
+  const mist = createMistHarborScenario();
+  const mistL0 = ingestChronicleBaseline(mist).store;
+  const mistF26 = runOfflineDemoChronicleCuration(mist, mistL0, { jobAnchorFloor: 26 });
+  assert.equal(mistF26.validation.ok, true);
+  assert.equal(mistF26.store.lastSemanticCuratedFloor, 26);
+  assert.equal(mistF26.store.promises.find((p) => p.id === "DEMO_PRM_MIST_F10")?.status, "ambiguous");
+
+  const mistF12 = runOfflineDemoChronicleCuration(mist, mistF26.store, { jobAnchorFloor: 12 });
+  assert.equal(mistF12.validation.ok, false);
+  assert.equal(mistF12.validation.outcome, "rejected_historical_watermark_regressed");
+  assert.equal(
+    mistF12.store.promises.find((p) => p.id === "DEMO_PRM_MIST_F10")?.status,
+    "ambiguous",
+    "Mist Harbor live store MUST retain F22 ambiguous promise status!"
+  );
+  assert.equal(mistF12.store.promises.find((p) => p.id === "DEMO_PRM_MIST_F10")?.resolvedAtFloor, 22);
+  assert.ok(
+    mistF12.store.characters
+      .find((c) => c.canonicalName === "林砚")
+      ?.aliases.some((a) => a.label === "沈砚"),
+    "Mist Harbor live store MUST retain F24 alias!"
+  );
+  assert.equal(
+    mistF12.store.characters.find((c) => c.canonicalName === "林砚")?.presenceStatus,
+    "explicitly_offscreen",
+    "Mist Harbor live store MUST retain F26 explicit offscreen presence!"
+  );
+});
+
+test("Round-3 Audit Repro #3B: Full-prose fingerprint + FAIL-CLOSED missing stateInputPayloadAtAnchor", () => {
+  const longPrefix = "秋雨连绵不断，雾港码头的石阶湿滑得反光，远处轮渡的汽笛在浓雾里拉得很长。".repeat(8);
   const baseTurns = [
     {
       floor: 0,
       role: "assistant" as const,
       swipeId: 0,
+      sourceKind: "chat_prose" as const,
       prose: `${longPrefix}最终她答应了你的请求。`,
       summary: "港口初谈",
     },
@@ -265,6 +536,7 @@ test("Audit Repro #3: Full-prose fingerprint catches tail rewrite past char 180,
       floor: 2,
       role: "assistant" as const,
       swipeId: 0,
+      sourceKind: "chat_prose" as const,
       prose: `${longPrefix}账房低声确认了交割地点。`,
       summary: "码头约定",
     },
@@ -286,12 +558,17 @@ test("Audit Repro #3: Full-prose fingerprint catches tail rewrite past char 180,
   assert.equal(exact.ok, true);
   assert.equal(exact.outcome, "accepted_exact");
 
-  // (b) Auditor exact repro: keep first 250+ chars unchanged, change ONLY tail "她答应了" -> "她拒绝了"!
+  // (b) FAIL-CLOSED: omitting stateInputPayloadAtAnchor MUST reject (never silently pass!)
+  const missingState = validateAsyncCommitAgainstLiveTimeline(anchor, {
+    chatBindingKey: "test_chat::branch_1",
+    turns: baseTurns,
+  });
+  assert.equal(missingState.ok, false, "Missing stateInputPayloadAtAnchor must fail closed!");
+  assert.equal(missingState.outcome, "rejected_state_input_missing");
+
+  // (c) Tail rewrite past char 180
   const tailRewrittenTurns = [
-    {
-      ...baseTurns[0],
-      prose: `${longPrefix}最终她拒绝了你的请求。`,
-    },
+    { ...baseTurns[0], prose: `${longPrefix}最终她拒绝了你的请求。` },
     baseTurns[1],
   ];
   const tailRej = validateAsyncCommitAgainstLiveTimeline(anchor, {
@@ -300,19 +577,12 @@ test("Audit Repro #3: Full-prose fingerprint catches tail rewrite past char 180,
     stateInputPayloadAtAnchor: statePayloadV1,
   });
   assert.equal(tailRej.ok, false);
-  assert.equal(
-    tailRej.outcome,
-    "rejected_prose_diverged",
-    "Must reject tail edit past char 180!"
-  );
+  assert.equal(tailRej.outcome, "rejected_prose_diverged");
 
-  // (c) Continue growth on anchorFloor (same floor=2, same swipeId=0, appended text)
+  // (d) Continue growth on anchorFloor
   const continuedAnchorTurns = [
     baseTurns[0],
-    {
-      ...baseTurns[1],
-      prose: `${baseTurns[1].prose}随后他又突然改口取消了约定。`,
-    },
+    { ...baseTurns[1], prose: `${baseTurns[1].prose}随后他又突然改口取消了约定。` },
   ];
   const continueRej = validateAsyncCommitAgainstLiveTimeline(anchor, {
     chatBindingKey: "test_chat::branch_1",
@@ -320,13 +590,9 @@ test("Audit Repro #3: Full-prose fingerprint catches tail rewrite past char 180,
     stateInputPayloadAtAnchor: statePayloadV1,
   });
   assert.equal(continueRej.ok, false);
-  assert.equal(
-    continueRej.outcome,
-    "rejected_anchor_continued",
-    "Must reject Continue growth on anchorFloor!"
-  );
+  assert.equal(continueRej.outcome, "rejected_anchor_continued");
 
-  // (d) Structured public state input changed up to anchorFloor
+  // (e) Structured public state input drift
   const stateDriftRej = validateAsyncCommitAgainstLiveTimeline(anchor, {
     chatBindingKey: "test_chat::branch_1",
     turns: baseTurns,
@@ -335,7 +601,7 @@ test("Audit Repro #3: Full-prose fingerprint catches tail rewrite past char 180,
   assert.equal(stateDriftRej.ok, false);
   assert.equal(stateDriftRej.outcome, "rejected_state_input_diverged");
 
-  // (e) Swipe on anchorFloor
+  // (f) Swipe on anchorFloor
   const swipeRej = validateAsyncCommitAgainstLiveTimeline(anchor, {
     chatBindingKey: "test_chat::branch_1",
     turns: [baseTurns[0], { ...baseTurns[1], swipeId: 1 }],
@@ -344,7 +610,7 @@ test("Audit Repro #3: Full-prose fingerprint catches tail rewrite past char 180,
   assert.equal(swipeRej.ok, false);
   assert.equal(swipeRej.outcome, "rejected_swipe_mismatch");
 
-  // (f) Rollback / floor delete
+  // (g) Rollback / floor delete
   const rollbackRej = validateAsyncCommitAgainstLiveTimeline(anchor, {
     chatBindingKey: "test_chat::branch_1",
     turns: [baseTurns[0]],
@@ -353,7 +619,7 @@ test("Audit Repro #3: Full-prose fingerprint catches tail rewrite past char 180,
   assert.equal(rollbackRej.ok, false);
   assert.equal(rollbackRej.outcome, "rejected_floor_rollback");
 
-  // (g) Branch fork
+  // (h) Branch fork
   const forkRej = validateAsyncCommitAgainstLiveTimeline(anchor, {
     chatBindingKey: "test_chat::branch_2",
     turns: baseTurns,
@@ -362,11 +628,11 @@ test("Audit Repro #3: Full-prose fingerprint catches tail rewrite past char 180,
   assert.equal(forkRej.ok, false);
   assert.equal(forkRej.outcome, "rejected_binding_mismatch");
 
-  // (h) Pure append -> accepted_cold_hot_merge preserving hot tail!
+  // (i) Pure append -> accepted_cold_hot_merge preserving hot tail!
   const appended = [
     ...baseTurns,
-    { floor: 3, role: "user" as const, swipeId: 0, prose: "我决定先去城南药铺。" },
-    { floor: 4, role: "assistant" as const, swipeId: 0, prose: "药铺掌柜递来旧收据。" },
+    { floor: 3, role: "user" as const, swipeId: 0, sourceKind: "chat_prose" as const, prose: "我决定先去城南药铺。" },
+    { floor: 4, role: "assistant" as const, swipeId: 0, sourceKind: "chat_prose" as const, prose: "药铺掌柜递来旧收据。" },
   ];
   const merged = validateAsyncCommitAgainstLiveTimeline(anchor, {
     chatBindingKey: "test_chat::branch_1",
@@ -379,7 +645,107 @@ test("Audit Repro #3: Full-prose fingerprint catches tail rewrite past char 180,
 });
 
 /* =========================================================================
- * 4. Zero Overreaching Regex/Co-occurrence Inference & Strict Demo Separation
+ * 4. Round-3 Core Problem #3: Abolish Floor-Count Presence/Offscreen Rulings
+ *    & Name-Mention = Onstage
+ * ========================================================================= */
+
+test("Round-3 Audit Repro #4: ZERO floor-count offscreen rulings (4/6 floors) and ZERO bare name-mention = onstage rulings", () => {
+  const mist = createMistHarborScenario();
+  const { store } = ingestChronicleBaseline(mist);
+
+  // (a) Track A L0 Chronicle: 茶摊阿婆 was last mentioned 22 floors ago (F4 vs F26),
+  // MUST NOT be automatically labeled `explicitly_offscreen`!
+  const granny = store.characters.find((c) => c.canonicalName === "茶摊阿婆");
+  assert.ok(granny, "茶摊阿婆 should exist in Mist Harbor characters");
+  assert.notEqual(
+    granny!.presenceStatus,
+    "explicitly_offscreen",
+    "L0 Chronicle must NEVER infer explicitly_offscreen solely from floor count!"
+  );
+  assert.equal(granny!.presenceStatus, "recently_mentioned");
+
+  // 林砚 mentioned at F24/F26 MUST NOT be automatically labeled `explicitly_onstage` in L0 either!
+  const linYanL0 = store.characters.find((c) => c.canonicalName === "林砚");
+  assert.ok(linYanL0);
+  assert.notEqual(
+    linYanL0!.presenceStatus,
+    "explicitly_onstage",
+    "L0 Chronicle must NEVER infer explicitly_onstage solely from name appearance!"
+  );
+  assert.equal(linYanL0!.presenceStatus, "recently_mentioned");
+
+  // (b) Track B Derived Offscreen Evidence: separates archived `materialReadiness` from `whereaboutsKnown` & `presenceAssessment`!
+  const derived = deriveOffscreenContextFromSnapshot(mist);
+  assert.equal(
+    derived.overallReadiness,
+    "materials_ready_whereabouts_pending",
+    "When materials are rich but structured presence/whereabouts are unconfirmed, overallReadiness must say so honestly!"
+  );
+
+  const zhou = derived.actors.find((a) => a.name === "周叙");
+  const gu = derived.actors.find((a) => a.name === "顾明微");
+  assert.ok(zhou && gu);
+  assert.equal(zhou!.materialReadiness, "rich_materials");
+  assert.equal(zhou!.whereaboutsKnown, false, "Must NOT claim whereaboutsKnown without structured location/departure!");
+  assert.equal(zhou!.presenceAssessment, "recently_mentioned");
+  assert.notEqual(zhou!.presenceAssessment, "explicitly_offscreen");
+  assert.equal(gu!.lastMentionedFloor, 18);
+  assert.equal(gu!.whereaboutsKnown, false);
+  assert.notEqual(gu!.presenceAssessment, "explicitly_offscreen");
+
+  // (c) Synthetic test: someone mentioned ONLY in dialogue on F26 ("她提到老张上周去了南方")
+  // must NOT be declared explicitly_onstage!
+  const mentionOnlyState = createDefaultState("mention_only_test");
+  mentionOnlyState.micro.lastSyncedFloor = 26;
+  mentionOnlyState.macro.characterArcs = [
+    {
+      id: "ARC_LAOZHANG",
+      name: "老张",
+      armor: "沉默寡言的老修船匠",
+      fracture: "惦记南方船厂旧债",
+      shiftEvidence: "托人打听南方船厂近况",
+      nextCatalyst: "南方来信",
+    },
+  ];
+  const mentionChat = Array.from({ length: 27 }, () => ({
+    mes: "",
+    is_user: false,
+    is_system: true,
+    swipe_id: 0,
+  }));
+  mentionChat[26] = {
+    mes: "我们在茶馆里闲聊时，她随口提到老张的名字，说不知他近来如何。",
+    is_user: false,
+    is_system: false,
+    swipe_id: 0,
+  };
+  const mentionBundle = {
+    scenarioId: "mention_only",
+    title: "仅被提及测试",
+    subtitle: "",
+    genreLabel: "测试",
+    userName: "陈屿",
+    charName: "苏禾",
+    chatBindingKey: "mention_only_test",
+    state: mentionOnlyState,
+    chat: mentionChat,
+    sourceOrigin: "imported_snapshot" as const,
+  };
+  const mentionDerived = deriveOffscreenContextFromSnapshot(mentionBundle);
+  const laoZhang = mentionDerived.actors.find((a) => a.name === "老张");
+  assert.ok(laoZhang);
+  assert.equal(laoZhang!.lastMentionedFloor, 26);
+  assert.equal(laoZhang!.floorsSinceLastMention, 0);
+  assert.equal(
+    laoZhang!.presenceAssessment,
+    "recently_mentioned",
+    "Name appearing in F26 dialogue MUST NOT be classified as explicitly_onstage!"
+  );
+  assert.equal(laoZhang!.whereaboutsKnown, false);
+});
+
+/* =========================================================================
+ * 5. Zero Overreaching Regex/Co-occurrence Inference & Strict Demo Separation
  * ========================================================================= */
 
 test("Audit Repro #4: Deterministic L0 NEVER invents promises via keyword regex or causal links via entity co-occurrence", () => {
@@ -391,7 +757,7 @@ test("Audit Repro #4: Deterministic L0 NEVER invents promises via keyword regex 
       floor: 2,
       swipeId: 0,
       branchSig: "s2",
-      fact: "陈屿在书店答应下周归还旧书，林砚其实本名张三。",
+      fact: "陈屿答应下周归还旧书，林砚其实本名张三。",
       epistemicType: "fact",
       certainty: "confirmed",
       involvedEntities: ["陈屿", "林砚"],
@@ -404,13 +770,12 @@ test("Audit Repro #4: Deterministic L0 NEVER invents promises via keyword regex 
       floor: 8,
       swipeId: 0,
       branchSig: "s8",
-      fact: "六楼之后两人在茶馆偶遇，各自喝茶并未提起旧书。",
+      fact: "两人在茶馆偶遇，各自喝茶并未提起旧书。",
       epistemicType: "fact",
       certainty: "confirmed",
       involvedEntities: ["陈屿", "林砚"],
       holders: ["陈屿"],
       evidence: "两人在茶馆偶遇，各自喝茶并未提起旧书。",
-      // Notice: NO relatedIds!
       source: "sync",
     },
   ];
@@ -420,18 +785,8 @@ test("Audit Repro #4: Deterministic L0 NEVER invents promises via keyword regex 
     is_system: true,
     swipe_id: 0,
   }));
-  chat[2] = {
-    mes: "陈屿答应下周归还旧书，林砚其实本名张三。",
-    is_user: false,
-    is_system: false,
-    swipe_id: 0,
-  };
-  chat[8] = {
-    mes: "两人在茶馆偶遇，各自喝茶并未提起旧书。",
-    is_user: false,
-    is_system: false,
-    swipe_id: 0,
-  };
+  chat[2] = { mes: "陈屿答应下周归还旧书，林砚其实本名张三。", is_user: false, is_system: false, swipe_id: 0 };
+  chat[8] = { mes: "两人在茶馆偶遇，各自喝茶并未提起旧书。", is_user: false, is_system: false, swipe_id: 0 };
 
   const bundle = {
     scenarioId: "pure_l0_test",
@@ -447,68 +802,47 @@ test("Audit Repro #4: Deterministic L0 NEVER invents promises via keyword regex 
   };
 
   const { store } = ingestChronicleBaseline(bundle);
-  assert.equal(store.promises.length, 0, "Deterministic L0 must NOT regex-guess promises from '答应/归还'");
-  assert.equal(
-    store.causalLinks.length,
-    0,
-    "Deterministic L0 must NOT promote entity co-occurrence 6 floors apart into confirmed_solid causal link"
-  );
-  const linYan = store.characters.find((c) => c.canonicalName === "林砚");
-  assert.equal(
-    linYan?.aliases.length ?? 0,
-    0,
-    "Deterministic L0 must NOT regex-extract alias from '其实本名'"
-  );
+  assert.equal(store.promises.length, 0);
+  assert.equal(store.causalLinks.length, 0);
+  assert.equal(store.characters.find((c) => c.canonicalName === "林砚")?.aliases.length ?? 0, 0);
 
-  // Even calling runOfflineDemoChronicleCuration on an imported_snapshot emits 0 fake promises/links!
   const demoAttempt = runOfflineDemoChronicleCuration(bundle, store);
   assert.equal(demoAttempt.store.promises.length, 0);
   assert.equal(demoAttempt.store.causalLinks.length, 0);
 
-  // Meanwhile built-in demo mocks explicitly tag all demo records with `origin: "offline_demo_mock"`
   const mist = createMistHarborScenario();
   const mistL0 = ingestChronicleBaseline(mist).store;
-  assert.equal(mistL0.promises.length, 0, "Mist Harbor L0 baseline has 0 promises until curation");
+  assert.equal(mistL0.promises.length, 0);
   const mistDemo = runOfflineDemoChronicleCuration(mist, mistL0);
   assert.ok(mistDemo.store.promises.length >= 1);
   assert.ok(mistDemo.store.promises.every((p) => p.origin === "offline_demo_mock"));
 });
 
 /* =========================================================================
- * 5. Real NdeEvalSnapshotV1 Import & Evidence-Grounded Offscreen Context
+ * 6. Real NdeEvalSnapshotV1 Import & Evidence-Grounded Offscreen Context
  * ========================================================================= */
 
-test("Audit Repro #5: Real NdeEvalSnapshotV1 from L1_BRAIN_EVAL_CASES derives honest evidence & missingInformation (never fabricates dossiers) and abstains when context is insufficient", () => {
-  // (a) Real production evaluation snapshot from eval/datasets/l1-brain-snapshots.ts (read-only!)
+test("Audit Repro #5: Real NdeEvalSnapshotV1 from L1_BRAIN_EVAL_CASES derives honest evidence & abstains offline", () => {
   const realCase = L1_BRAIN_EVAL_CASES[0];
-  assert.ok(realCase && realCase.snapshot.ctx, "Should have real L1 brain eval case with ctx");
+  assert.ok(realCase && realCase.snapshot.ctx);
 
   const realSnapshot = buildEvalSnapshotV1({
     state: realCase.snapshot.state,
     apiSettings: createDefaultApiSettings(),
     hCtx: realCase.snapshot.ctx,
-    wakeupDecision: {
-      shouldWake: true,
-      kind: "brain_tick",
-      reason: "test_export",
-    },
+    wakeupDecision: { shouldWake: true, kind: "brain_tick", reason: "test_export" },
     wakeupOptions: {},
     hasNewWorldbookEntries: false,
     title: realCase.title,
   });
 
   const imported = importEvalSnapshotForCurator(realSnapshot);
-  assert.equal(imported.ok, true, "Real NdeEvalSnapshotV1 must import cleanly");
+  assert.equal(imported.ok, true);
   if (!imported.ok) return;
 
   assert.equal(imported.bundle.sourceOrigin, "imported_snapshot");
-  assert.equal(
-    imported.bundle.demoOffscreenActors,
-    undefined,
-    "Imported real snapshot must NEVER carry fabricated demoOffscreenActors"
-  );
+  assert.equal(imported.bundle.demoOffscreenActors, undefined);
 
-  // Track A baseline on real snapshot leaks 0 backstage secrets
   const { store: realChronicle, safeInput: realSafeInput } = ingestChronicleBaseline(imported.bundle);
   assert.ok(realChronicle.turns.length > 0);
   assert.deepEqual(
@@ -516,12 +850,12 @@ test("Audit Repro #5: Real NdeEvalSnapshotV1 from L1_BRAIN_EVAL_CASES derives ho
     []
   );
 
-  // Track B evidence-grounded extraction on real snapshot
   const derived = deriveOffscreenContextFromSnapshot(imported.bundle);
   assert.equal(derived.baseFloor, realCase.snapshot.ctx.lastFloor);
   assert.ok(derived.summaryReason.length > 0);
+  // Real snapshot actors never falsely claim confirmed whereabouts when unprovided
+  assert.ok(derived.actors.every((a) => a.whereaboutsKnown === false));
 
-  // Running Track B on imported real snapshot NEVER fabricates demo stories & keeps production state untouched
   const offStore = createInitialOffscreenStore(imported.bundle);
   assert.equal(offStore.demoActors.length, 0);
   const digestBefore = computeProductionStateDigest(imported.bundle.state);
@@ -530,14 +864,13 @@ test("Audit Repro #5: Real NdeEvalSnapshotV1 from L1_BRAIN_EVAL_CASES derives ho
     offStore,
     { elapsedTimeLabel: "离别一周" }
   );
-  const digestAfter = computeProductionStateDigest(imported.bundle.state);
-  assert.equal(digestBefore, digestAfter);
+  assert.equal(computeProductionStateDigest(imported.bundle.state), digestBefore);
   assert.equal(checkRun.isolationReceipt.productionStateMutated, false);
   assert.equal(checkRun.runMode, "insufficient_context_abstained");
-  assert.equal(checkRun.reunionCandidates.length, 0, "Must not fabricate reunion candidates offline for real snapshot");
+  assert.equal(checkRun.reunionCandidates.length, 0);
   assert.equal(checkedStore.runs[0].evolutions[0].origin, "deterministic_abstention");
 
-  // (b) Minimal/empty snapshot MUST honestly yield `insufficient_cannot_simulate`
+  // Minimal empty snapshot -> insufficient_cannot_simulate
   const emptyState = createDefaultState("minimal_empty_snap");
   const minimalBundle = {
     scenarioId: "minimal_empty",
@@ -563,7 +896,7 @@ test("Audit Repro #5: Real NdeEvalSnapshotV1 from L1_BRAIN_EVAL_CASES derives ho
 });
 
 /* =========================================================================
- * 6. Track B Quarantine, Demo Showcase & Non-Destructive User Controls
+ * 7. Track B Quarantine, Demo Showcase & Non-Destructive User Controls
  * ========================================================================= */
 
 test("Track B demo showcase & commitOffscreenSimulationProposal enforce strict zero-writeback and quarantine", () => {
@@ -571,15 +904,11 @@ test("Track B demo showcase & commitOffscreenSimulationProposal enforce strict z
   const digestBefore = computeProductionStateDigest(mist.state);
   const offStore = createInitialOffscreenStore(mist);
 
-  // Built-in Mist Harbor also has real derived evidence from state.macro.characterArcs + relationNotes + clocks!
-  assert.equal(offStore.derivedEvidence.overallReadiness, "grounded_ready");
+  assert.equal(offStore.derivedEvidence.overallReadiness, "materials_ready_whereabouts_pending");
   const zhouEvidence = offStore.derivedEvidence.actors.find((a) => a.name === "周叙");
-  const guEvidence = offStore.derivedEvidence.actors.find((a) => a.name === "顾明微");
   assert.ok(zhouEvidence && zhouEvidence.linkedClockTitles.length > 0);
-  assert.equal(zhouEvidence!.lastSeenFloor, 22);
-  assert.equal(zhouEvidence!.likelyOffscreen, true);
-  assert.equal(guEvidence?.lastSeenFloor, 18);
-  assert.equal(guEvidence?.likelyOffscreen, true);
+  assert.equal(zhouEvidence!.lastMentionedFloor, 22);
+  assert.equal(zhouEvidence!.whereaboutsKnown, false);
 
   const shortRun = runOfflineDemoOffscreenPreview(mist, offStore, { presetKey: "short_gap" });
   const deadlineRun = runOfflineDemoOffscreenPreview(mist, shortRun.store, {
@@ -596,7 +925,6 @@ test("Track B demo showcase & commitOffscreenSimulationProposal enforce strict z
   assert.ok(shortRun.run.attentionPlan.some((a) => a.actorName === "茶摊阿婆" && a.action === "quiet_skip"));
   assert.ok(deadlineRun.run.evolutions.some((e) => e.participationPolicy === "irreversible_cost"));
 
-  // Review status update stays quarantined
   const candId = deadlineRun.store.reunionCandidates[0].id;
   const approved = updateReunionCandidateStatus(deadlineRun.store, candId, "approved_for_future_brain");
   assert.equal(
@@ -605,7 +933,6 @@ test("Track B demo showcase & commitOffscreenSimulationProposal enforce strict z
   );
   assert.equal(computeProductionStateDigest(mist.state), digestBefore);
 
-  // Cozy Rainy Bookshop demo preserves gentle tone without irreversible crisis
   const cozy = createRainyBookshopScenario();
   const cozyOff = runOfflineDemoOffscreenPreview(cozy, createInitialOffscreenStore(cozy), {
     presetKey: "short_gap",
@@ -615,7 +942,6 @@ test("Track B demo showcase & commitOffscreenSimulationProposal enforce strict z
     false
   );
 
-  // Verify direct commitOffscreenSimulationProposal locks quarantine fields even if caller tries to mutate
   const customCommit = commitOffscreenSimulationProposal(mist, offStore, {
     runId: "MODEL_PROP_1",
     elapsedTimeLabel: "模型提案测试",
@@ -630,7 +956,7 @@ test("Track B demo showcase & commitOffscreenSimulationProposal enforce strict z
         naturalTriggerCondition: "回访",
         spoilerSafeSurfaceCue: "新怀表",
         backstageContextForBrain: "幕后上下文",
-        reviewStatus: "approved_for_future_brain", // should be forced back to quarantined_draft!
+        reviewStatus: "approved_for_future_brain",
         origin: "curator_model_proposal",
       },
     ],
@@ -638,12 +964,11 @@ test("Track B demo showcase & commitOffscreenSimulationProposal enforce strict z
   assert.equal(customCommit.run.reunionCandidates[0].reviewStatus, "quarantined_draft");
 });
 
-test("User non-destructive overrides (effectiveAtFloor correction, bookmark, hide, alias merge) + compaction never mutate NdeV5State", () => {
+test("User non-destructive overrides (effectiveAtFloor correction, bookmark, hide, alias merge) + cold/hot merge never mutate NdeV5State", () => {
   const scenario = createMistHarborScenario();
   const digestBefore = computeProductionStateDigest(scenario.state);
   let { store } = ingestChronicleBaseline(scenario);
 
-  // Apply user correction effective at F18 onto F10 event -> must NOT appear when viewing F10!
   store = correctChronicleEventOverride(store, "EV_F10_1", "补充：城南济生药铺旧口信", "玩家于F18勘误", 18);
   const at10 = projectChronicleAtFloor(store, 10);
   assert.equal(at10.events.find((e) => e.id === "EV_F10_1")?.userCorrection, undefined);
@@ -659,26 +984,78 @@ test("User non-destructive overrides (effectiveAtFloor correction, bookmark, hid
   store = toggleHideChronicleEvent(store, "EV_F4_1");
   assert.equal(projectChronicleAtFloor(store, 26).events.find((e) => e.id === "EV_F4_1"), undefined);
 
-  store = mergeCharacterAliasOverride(store, "茶摊阿婆", "旧港阿婆");
+  store = mergeCharacterAliasOverride(store, "茶摊阿婆", "旧港阿婆", 26);
   assert.ok(projectChronicleAtFloor(store, 26).characters.some((c) => c.canonicalName === "旧港阿婆"));
+  assert.ok(!projectChronicleAtFloor(store, 10).characters.some((c) => c.canonicalName === "旧港阿婆"));
 
   const compacted = compactChronicleStore(store);
   assert.ok(measureChronicleFootprint(compacted).totalBytes > 0);
   assert.equal(computeProductionStateDigest(scenario.state), digestBefore);
 
-  // Also test applyChronicleCurationPatch cold/hot merge preserves newly appended floors
+  // Cold/hot merge with explicit stateInputPayloadAtAnchor (fail-closed compliant!)
   const baseTurns = extractCuratorChatTurns(scenario.chat);
+  const anchorSafe = buildPlayerSafeChronicleInput(scenario, { asOfFloor: 24 });
   const appendedTurns = [
     ...baseTurns,
-    { floor: 27, role: "user" as const, swipeId: 0, prose: "北上途中重读旧账笔记。" },
+    {
+      floor: 27,
+      role: "user" as const,
+      swipeId: 0,
+      sourceKind: "chat_prose" as const,
+      prose: "北上途中重读旧账笔记。",
+    },
   ];
   const mergedRes = runOfflineDemoChronicleCuration(scenario, store, {
     jobAnchorFloor: 24,
     simulatedLiveTimeline: {
       chatBindingKey: scenario.chatBindingKey,
       turns: appendedTurns,
+      stateInputPayloadAtAnchor: buildChronicleStateInputPayload(anchorSafe),
     },
   });
   assert.equal(mergedRes.validation.outcome, "accepted_cold_hot_merge");
   assert.ok(mergedRes.store.events.some((e) => e.floor === 27 && e.sourceKind === "hot_tail_prose"));
+
+  // Direct defense-in-depth test on applyChronicleCurationPatch: even if a newer floor patch carries an older
+  // promise observation (`observedUpToFloor: 6`), it MUST NOT regress an existing `fulfilled` promise (`observedUpToFloor: 12`)!
+  const cozy = createRainyBookshopScenario();
+  const cozyCurated12 = runOfflineDemoChronicleCuration(cozy, ingestChronicleBaseline(cozy).store, {
+    jobAnchorFloor: 12,
+  }).store;
+  const safe12 = buildPlayerSafeChronicleInput(cozy, { asOfFloor: 12 });
+  const stalePromisePatchRes = applyChronicleCurationPatch(
+    cozyCurated12,
+    {
+      patchId: "PATCH_STALE_PROMISE",
+      origin: "curator_model_proposal",
+      anchorFingerprint: safe12.fingerprint,
+      coveredUpToFloor: 12,
+      promises: [
+        {
+          id: "DEMO_PRM_BOOK_F4",
+          title: "修补散页绝版诗集书脊并雨夜归还",
+          parties: ["林深", "苏禾"],
+          madeAtFloor: 4,
+          revealedAtFloor: 4,
+          observedUpToFloor: 6, // older observation!
+          status: "open",
+          summary: "旧状态",
+          evidenceQuote: "旧引文",
+          epistemicTier: "pc_known",
+          origin: "curator_model_proposal",
+        },
+      ],
+    },
+    {
+      chatBindingKey: cozy.chatBindingKey,
+      turns: extractCuratorChatTurns(cozy.chat),
+      stateInputPayloadAtAnchor: buildChronicleStateInputPayload(safe12),
+    }
+  );
+  assert.equal(stalePromisePatchRes.validation.ok, true);
+  assert.equal(
+    stalePromisePatchRes.store.promises.find((p) => p.id === "DEMO_PRM_BOOK_F4")?.status,
+    "fulfilled",
+    "Defense-in-depth monotonic merge MUST prevent older observedUpToFloor from regressing fulfilled promise!"
+  );
 });

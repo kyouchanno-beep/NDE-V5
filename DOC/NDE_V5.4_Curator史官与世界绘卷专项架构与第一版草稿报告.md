@@ -173,12 +173,50 @@
    - `deriveOffscreenContextFromSnapshot` 直接从真实 `NdeV5State`（`characterArcs`、`relationNotes`、`recentFacts`/`dormantFacts`、`clocks`、`hardLedgers`）与聊天楼层提取有据可查的场外人物摘要，并显式列出每名角色及全局的 `missingInformation` 与 `overallReadiness`（`grounded_ready` / `partial_gaps` / `insufficient_cannot_simulate`）。
    - 真实导入快照不伪造 `demoOffscreenActors`，在离线或依据不足时诚实输出 `insufficient_info`（暂不推演），不编造场外剧情或重逢提案。
 
-### 能力边界对照表（诚实口径）
+---
+
+## 十一、独立顾问第二轮审查整改记录（第三轮底层加固）
+
+针对独立顾问第二轮审查意见（基线 `e9f2ffe`），本轮在不触碰 `nde-v5/*` 生产代码、不修改冻结包、不执行真实模型调用的前提下，围绕三个底层边界问题完成架构级重构（`schemaVersion: "curator_chronicle_v3"` / `"curator_offscreen_v3"`）：
+
+### 1. 玩家侧公开证据边界重构（来源优先，杜绝木马夹带）
+
+- **彻底废止“文本重合度授权整条后台语义公开”**：
+  - `locatePublicProseCandidate` 仅用于在 `<= rec.floor` 的纯公开正文（`sourceKind === "chat_prose"`）中定位候选原句，**绝不授权附着于动作/台词之后的后台动机、秘密身份、暗号或 `evidence` 夹带的其他幕后事实**。
+  - 除非 `rec.fact` 本身即为同楼层 `chat_prose` 中的逐字原句（`provenanceKind: "direct_chat_prose"`），否则 Track A 一律丢弃未核验的后台 `rec.fact` 文本，仅放出经核验的同楼层逐字原文节选（`provenanceKind: "prose_excerpt_only"`），同时将 `involvedEntities`/`holders` 严格过滤为仅在 `<= rec.floor` 公开正文中出现过的名字（或主角本人），并在 `withheldFactsAudit` 透明记录 `backend_semantics_unverified_prose_only_emitted`。
+- **修复全部来源混淆与回流漏洞**：
+  - **`<think>` 等内部思维链清理**：`cleanChatProseForChronicle` 清理 `<think>`/`<thinking>`/`<thought>`/`<reasoning>`/`<reflection>`/`<scratchpad>`/`<cot>`/`<analysis>`、思维链 `<details>` 及未闭合 `<think>` 尾段。
+  - **`historicalSummaries` 严禁冒充正文**：`importEvalSnapshotForCurator` 将压缩历史摘要独立标为 `sourceKind: "historical_summary_only"`（`prose === ""`），不再复制进 `prose`，也不允许历史摘要为后台记录提供 `chat_prose` 公开依据。
+  - **杜绝相邻楼层（`floor + 1`）提前公开**：正文检索严格限制在 `turn.floor === rec.floor`（或 `turn.floor === rec.floor - 1` 的玩家输入），彻底消除 `project(fullStore, 5)` 借用 F6 正文而与 `ingest(maxFloor: 5)` 不一致的问题。
+  - **别名手动合并按楼层生效（`effectiveAtFloor`）**：`ChronicleUserOverrides.mergedAliases` 升级为 `{ targetName, effectiveAtFloor, updatedAt }`，防止在 F24 后合并 `林砚 → 沈砚` 倒灌回 F8 视图或 F8 Track A Prompt。
+  - **最新卷名防回流**：`buildPlayerSafeChronicleInput` 在 `asOfFloor < maxAvailableFloor` 时按 `<= asOfFloor` 的 `milestones` 推导 `volumeNumber` 且不透传最新卷名 `arcWave.volumeTitle`。
+
+### 2. 历史整理不覆盖未来进展 + 状态哈希 Fail-Closed 校验
+
+- **分离基线水位与语义整理水位**：
+  - `WorldChronicleStore` 新增 `lastBaselineFloor` 与 `lastSemanticCuratedFloor`，历史整理任务（`coveredUpToFloor < existingStore.lastSemanticCuratedFloor`）在 `applyChronicleCurationPatch` 直接以 `rejected_historical_watermark_regressed` 拦截，**绝不覆盖主绘卷已提交的后续约定兑现、身份揭示或人物在场进展**；历史查看通过隔离的只读 `historicalPreviewStore` 提供。
+- **单调不回退合并纵深防线**：
+  - `ChroniclePromiseRecord` 增加 `observedUpToFloor`，合并约定、事实澄清（`supersededAtFloor`）、人物 `presenceHistory`/别名/角色/关系弧线时均按观测楼层单调保留较新进展。
+- **状态输入哈希改为 Fail-Closed**：
+  - 当 `anchor.stateInputDigest !== "none"` 时，若调用方未传入 `live.stateInputPayloadAtAnchor`，`validateAsyncCommitAgainstLiveTimeline` 必返 `rejected_state_input_missing`，严禁静默放行。
+
+### 3. 废止“按楼层数判在场/离场”与“提名字即在场”
+
+- 彻底移除 `floorsSinceSeen >= 6 ? "departed_offscreen" : "active_onstage"` 与 `likelyOffscreen = floorsSinceLastSeen >= 4`，不再以角色名在正文中出现作为本人亲临在场的依据。
+- 统一采用四态 `CharacterPresenceState`：
+  - `explicitly_onstage`（明确在场）
+  - `explicitly_offscreen`（明确离场）
+  - `recently_mentioned`（最近提及 · 在场未确认）
+  - `unknown`（在场未知）
+- Track B `deriveOffscreenContextFromSnapshot` 将**归档材料丰富度**（`materialReadiness`: `rich_materials` / `partial_materials` / `insufficient_materials`）与**当前在场/下落确认度**（`presenceAssessment`、`whereaboutsKnown`）彻底解耦；当人物材料丰富但缺乏结构化在场/离场声明时，诚实报告 `overallReadiness: "materials_ready_whereabouts_pending"`。
+
+### 能力边界对照表（第三轮更新 · 诚实口径）
 
 | 能力模块 | 当前真实实现状态 | 是否为演示模拟 | 离线验证情况 | 仍待真实模型验证项 |
 | --- | --- | --- | --- | --- |
-| Track A 输入防火墙、时间边界 `asOfFloor`、5 层认知隔离与保守暂存 | **已真实实现**（`isolation.ts` / `chronicle.ts`） | 否（确定性实现） | 已通过自动化单测（含 F6/F8/F23/F24 回流、NPC 私密暂存、F12 切镜保留） | 真实长存档下正文依据阈值是否误杀/漏放 |
-| 全文 + 状态输入级分支指纹与冷热合入护栏 | **已真实实现**（`isolation.ts` / `chronicle.ts`） | 否（确定性实现） | 已通过自动化单测（尾部改写、Continue、Swipe、删楼、分叉、纯追加） | 接入真实宿主持久化时的长聊性能开销 |
-| 真实 `NdeEvalSnapshotV1` 导入与场外证据/缺口提取 | **已真实实现**（`chronicle.ts` / `offscreen.ts`） | 否（确定性实现） | 已用 `L1_BRAIN_EVAL_CASES` 真实快照与极简空快照完成离线回归 | 真实模型在 `partial_gaps` 下是否遵守不编造约束 |
+| Track A 来源优先防火墙（反木马夹带、`<think>` 清理、摘要/正文分离、防相邻楼层借阅、别名与卷名防回流） | **已真实实现**（`isolation.ts` / `chronicle.ts`） | 否（确定性实现） | 已通过自动化单测（含双木马夹带攻击、F5/F6 借阅、F24 别名合并、F8 卷名防回流、切镜保留） | 真实长存档下原文节选粒度是否便于阅读与后续模型摘要 |
+| 全文 + Fail-Closed 状态指纹、历史水位保护与单调合入 | **已真实实现**（`isolation.ts` / `chronicle.ts`） | 否（确定性实现） | 已通过自动化单测（雨夜书店 F12→F6、雾港 F26→F12、缺失状态输入 Fail-Closed、尾部改写/Continue/Swipe/回滚/分叉） | 接入真实宿主持久化时的长聊性能开销 |
+| 真实 `NdeEvalSnapshotV1` 导入与四态在场/材料分离评估 | **已真实实现**（`chronicle.ts` / `offscreen.ts`） | 否（确定性实现） | 已用 `L1_BRAIN_EVAL_CASES` 真实快照、22 楼未见角色与对话提及角色完成离线回归 | 真实模型能否基于分离后的材料与缺口避免编造人物下落 |
 | Track A 约定/澄清/别名增量梳理 & Track B 场外变化推演 | **仅框架 + Prompt + 校验层已实现** | **内置场景预览为 `offline_demo_mock`**（`demo-simulator.ts`） | 已验证协议校验、来源标记与零写回隔离 | 需授权后用真实长上下文模型在真实存档上评测语义质量、零剧透与重逢自然度 |
+
 

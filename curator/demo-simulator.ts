@@ -1,25 +1,24 @@
 /**
  * STRICTLY ISOLATED OFFLINE DEMO SIMULATOR (`origin: "offline_demo_mock"`).
  *
- * Purpose:
- * Provides scripted, fixture-scoped illustrative previews for the two built-in demo scenarios
- * (`mist_harbor` and `rainy_bookshop`) so reviewers can interactively inspect the World Chronicle
- * and Track B UI without making any real LLM calls.
- *
  * Hard Architectural Boundary:
- * 1) This module is NOT part of deterministic L0 production projection (`chronicle.ts` / `offscreen.ts`).
+ * 1) NOT part of deterministic L0 production projection (`chronicle.ts` / `offscreen.ts`).
  * 2) Every record emitted here is explicitly tagged `origin: "offline_demo_mock"`.
  * 3) ZERO keyword regexes, ZERO entity co-occurrence causal heuristics, ZERO mechanical day-step formulas.
- * 4) Even demo previews MUST pass through the real `buildPlayerSafeChronicleInput(source, { asOfFloor })`,
- *    `buildPlayerChroniclePrompt`, `applyChronicleCurationPatch`, and `commitOffscreenSimulationProposal`
- *    so all temporal anti-backflow, full-input fingerprint, and zero-writeback invariants are genuinely exercised!
+ * 4) Passes through real `buildPlayerSafeChronicleInput`, `buildPlayerChroniclePrompt`,
+ *    `applyChronicleCurationPatch`, and `commitOffscreenSimulationProposal`.
+ * 5) When run at an earlier historical `jobAnchorFloor` against a store that already committed newer
+ *    semantic progress, the live store is NEVER overwritten (`rejected_historical_watermark_regressed`),
+ *    while an isolated `historicalPreviewStore` is returned separately for read-only inspection!
  */
 
 import {
   applyChronicleCurationPatch,
   buildPlayerChroniclePrompt,
+  ingestChronicleBaseline,
 } from "./chronicle";
 import {
+  buildChronicleStateInputPayload,
   buildPlayerSafeChronicleInput,
   extractCuratorChatTurns,
 } from "./isolation";
@@ -51,48 +50,17 @@ function slugifyDemo(prefix: string, raw: string): string {
   return `${prefix}_${(h >>> 0).toString(36)}`;
 }
 
-/**
- * Generates a fixture-scoped, strictly time-bounded (`<= anchorFloor`) offline demo mock patch
- * for Track A. Every item is gated by `anchorFloor` BEFORE entering the patch, and uses ZERO regexes.
- * For real imported snapshots (`sourceOrigin === "imported_snapshot"`), returns an empty no-op patch
- * (honestly waiting for a real Curator model instead of running fake regex rules!).
- */
-export function runOfflineDemoChronicleCuration(
+function buildDemoMockPatch(
   source: CuratorSourceBundle,
-  existingStore: WorldChronicleStore,
-  opts?: {
-    jobAnchorFloor?: number;
-    simulatedLiveTimeline?: {
-      chatBindingKey: string;
-      turns: CuratorChatTurn[];
-      stateInputPayloadAtAnchor?: unknown;
-    };
-  }
-): {
-  store: WorldChronicleStore;
-  patch: ChronicleCurationPatch;
-  validation: AsyncCommitValidation;
-  promptPreview: { systemPrompt: string; userPrompt: string };
-} {
-  const allTurns = extractCuratorChatTurns(source.chat);
-  const maxTurnFloor =
-    allTurns.length > 0 ? allTurns[allTurns.length - 1].floor : existingStore.latestObservedFloor;
-  const anchorFloor =
-    typeof opts?.jobAnchorFloor === "number"
-      ? Math.max(0, Math.min(opts.jobAnchorFloor, maxTurnFloor))
-      : maxTurnFloor;
-
-  // ALWAYS build time-bounded safeInput & time-bounded prompt strictly at `anchorFloor`!
-  const safeInput = buildPlayerSafeChronicleInput(source, { asOfFloor: anchorFloor });
-  const promptPreview = buildPlayerChroniclePrompt(safeInput, existingStore);
-
+  anchorFloor: number,
+  safeInput: ReturnType<typeof buildPlayerSafeChronicleInput>
+): ChronicleCurationPatch {
   const promises: ChroniclePromiseRecord[] = [];
   const causalLinks: ChronicleCausalLink[] = [];
   const factSupersessions: NonNullable<ChronicleCurationPatch["factSupersessions"]> = [];
   const characterUpdates: NonNullable<ChronicleCurationPatch["characterUpdates"]> = [];
 
   if (source.sourceOrigin === "builtin_demo" && source.scenarioId === "mist_harbor") {
-    // F10: 周叙口信与七日盐票之约 (only when anchorFloor >= 10)
     if (anchorFloor >= 10) {
       const resolvedAt22 = anchorFloor >= 22;
       promises.push({
@@ -101,6 +69,7 @@ export function runOfflineDemoChronicleCuration(
         parties: ["陈屿", "周叙"],
         madeAtFloor: 10,
         revealedAtFloor: 10,
+        observedUpToFloor: anchorFloor,
         status: resolvedAt22 ? "ambiguous" : "open",
         resolvedAtFloor: resolvedAt22 ? 22 : undefined,
         resolvedSummary: resolvedAt22
@@ -113,7 +82,6 @@ export function runOfflineDemoChronicleCuration(
       });
     }
 
-    // F18: 顾明微在药铺雨檐下证实陈屿并非盐务署差役 -> 澄清 F14 主观误判 (only when anchorFloor >= 18)
     if (anchorFloor >= 18) {
       factSupersessions.push({
         targetEventId: "EV_F14_1",
@@ -123,7 +91,6 @@ export function runOfflineDemoChronicleCuration(
       });
     }
 
-    // F24: 林砚坦承本名沈砚并托付半枚铜钥匙 (STRICTLY gated by anchorFloor >= 24!)
     if (anchorFloor >= 24) {
       characterUpdates.push({
         canonicalName: "林砚",
@@ -143,6 +110,20 @@ export function runOfflineDemoChronicleCuration(
             origin: "offline_demo_mock",
           },
         ],
+        presenceUpdate:
+          anchorFloor >= 26
+            ? {
+                status: "explicitly_offscreen",
+                observedAtFloor: 26,
+                evidenceNote: "F26 陈屿乘客轮驶离雾港，与留在雾港修钟铺的沈砚明确分处两地。",
+                origin: "offline_demo_mock",
+              }
+            : {
+                status: "explicitly_onstage",
+                observedAtFloor: 24,
+                evidenceNote: "F24 临行前夜两人在修钟铺柜台当面道别。",
+                origin: "offline_demo_mock",
+              },
       });
       promises.push({
         id: "DEMO_PRM_MIST_F24",
@@ -150,6 +131,7 @@ export function runOfflineDemoChronicleCuration(
         parties: ["陈屿", "林砚"],
         madeAtFloor: 24,
         revealedAtFloor: 24,
+        observedUpToFloor: anchorFloor,
         status: "open",
         summary: "林砚（沈砚）将刻着渡轮编号的半枚铜钥匙交予陈屿带离雾港，约定北上归来后共算三年前旧账。",
         evidenceQuote: "林砚把冰凉的半枚铜钥匙推过柜台：“我本名沈砚。这把钥匙你带在身上，比留在雾港稳妥。”",
@@ -166,6 +148,7 @@ export function runOfflineDemoChronicleCuration(
         parties: ["林深", "苏禾"],
         madeAtFloor: 4,
         revealedAtFloor: 4,
+        observedUpToFloor: anchorFloor,
         status: fulfilledAt12 ? "fulfilled" : "open",
         resolvedAtFloor: fulfilledAt12 ? 12 : undefined,
         resolvedSummary: fulfilledAt12
@@ -178,12 +161,22 @@ export function runOfflineDemoChronicleCuration(
       });
     }
     if (anchorFloor >= 10) {
+      characterUpdates.push({
+        canonicalName: "陆青",
+        presenceUpdate: {
+          status: "explicitly_offscreen",
+          observedAtFloor: 10,
+          evidenceNote: "F10 陆青背帆布包明确道别，前往邻市档案馆修补地方志两周。",
+          origin: "offline_demo_mock",
+        },
+      });
       promises.push({
         id: "DEMO_PRM_BOOK_F10",
         title: "归还装帧工具盒与共饮炭焙乌龙之约",
         parties: ["林深", "陆青", "苏禾"],
         madeAtFloor: 10,
         revealedAtFloor: 10,
+        observedUpToFloor: anchorFloor,
         status: "open",
         summary: "陆青赴邻市修补地方志两周，把装帧工具盒借给林深，约定回来后带新焙乌龙一起喝茶。",
         evidenceQuote: "陆青背起帆布包挥手：“等我把那几函破县志修完，带一罐炭焙茶回来。”",
@@ -193,7 +186,7 @@ export function runOfflineDemoChronicleCuration(
     }
   }
 
-  const patch: ChronicleCurationPatch = {
+  return {
     patchId: slugifyDemo("DEMO_PATCH", `${source.chatBindingKey}_${anchorFloor}_${Date.now()}`),
     origin: "offline_demo_mock",
     anchorFingerprint: safeInput.fingerprint,
@@ -203,30 +196,75 @@ export function runOfflineDemoChronicleCuration(
     causalLinks,
     factSupersessions,
   };
+}
 
-  // Determine live timeline & live stateInputPayload at anchorFloor
+/**
+ * Generates a fixture-scoped, strictly time-bounded (`<= anchorFloor`) offline demo mock patch.
+ *
+ * CRITICAL non-regression behavior:
+ * - If `existingStore` has already committed semantic curation beyond `anchorFloor`
+ *   (e.g., Rainy Bookshop curated at F12 then re-run at F6, or Mist Harbor curated at F26 then F12),
+ *   `applyChronicleCurationPatch` rejects mutating the newer live store (`rejected_historical_watermark_regressed`),
+ *   keeping `store` 100% intact, AND returns a separate read-only `historicalPreviewStore` for F`anchorFloor`!
+ */
+export function runOfflineDemoChronicleCuration(
+  source: CuratorSourceBundle,
+  existingStore: WorldChronicleStore,
+  opts?: {
+    jobAnchorFloor?: number;
+    simulatedLiveTimeline?: {
+      chatBindingKey: string;
+      turns: CuratorChatTurn[];
+      stateInputPayloadAtAnchor?: unknown;
+    };
+  }
+): {
+  store: WorldChronicleStore;
+  /** Non-null ONLY when an older historical anchor was run against a newer store: isolated read-only preview at anchorFloor. */
+  historicalPreviewStore: WorldChronicleStore | null;
+  patch: ChronicleCurationPatch;
+  validation: AsyncCommitValidation;
+  promptPreview: { systemPrompt: string; userPrompt: string };
+} {
+  const allTurns = extractCuratorChatTurns(source.chat);
+  const maxTurnFloor =
+    allTurns.length > 0 ? allTurns[allTurns.length - 1].floor : existingStore.latestObservedFloor;
+  const anchorFloor =
+    typeof opts?.jobAnchorFloor === "number"
+      ? Math.max(0, Math.min(opts.jobAnchorFloor, maxTurnFloor))
+      : maxTurnFloor;
+
+  const safeInput = buildPlayerSafeChronicleInput(source, { asOfFloor: anchorFloor });
+  const promptPreview = buildPlayerChroniclePrompt(safeInput, existingStore);
+  const patch = buildDemoMockPatch(source, anchorFloor, safeInput);
+
+  const canonicalStatePayload = buildChronicleStateInputPayload(safeInput);
   const liveTimeline = opts?.simulatedLiveTimeline ?? {
     chatBindingKey: source.chatBindingKey,
     turns: allTurns,
-    stateInputPayloadAtAnchor: {
-      publicFacts: safeInput.publicFacts.map((f) => ({
-        id: f.id,
-        floor: f.floor,
-        fact: f.fact,
-        epistemicTier: f.epistemicTier,
-        evidence: f.evidence,
-        supersededById: f.supersededById,
-      })),
-      milestones: safeInput.milestones,
-      relationNotes: safeInput.relationNotes,
-      landedTraces: safeInput.landedTraces,
-    },
+    stateInputPayloadAtAnchor: canonicalStatePayload,
   };
 
   const committed = applyChronicleCurationPatch(existingStore, patch, liveTimeline);
 
+  // If rejected solely because the live store is ahead (historical re-curation), build a strictly
+  // isolated point-in-time preview store at `anchorFloor` WITHOUT touching the live store!
+  let historicalPreviewStore: WorldChronicleStore | null = null;
+  if (committed.validation.outcome === "rejected_historical_watermark_regressed") {
+    const isolatedBaseline = ingestChronicleBaseline(source, { maxFloor: anchorFloor });
+    const isolatedCommit = applyChronicleCurationPatch(isolatedBaseline.store, patch, {
+      chatBindingKey: source.chatBindingKey,
+      turns: safeInput.turns,
+      stateInputPayloadAtAnchor: canonicalStatePayload,
+    });
+    if (isolatedCommit.validation.ok) {
+      historicalPreviewStore = isolatedCommit.store;
+    }
+  }
+
   return {
     store: committed.store,
+    historicalPreviewStore,
     patch,
     validation: committed.validation,
     promptPreview,
@@ -236,9 +274,7 @@ export function runOfflineDemoChronicleCuration(
 /**
  * Generates an explicitly tagged (`origin: "offline_demo_mock"`) scripted Track B showcase run
  * ONLY for built-in demo scenarios with `demoOffscreenActors`.
- *
- * For real imported snapshots (`sourceOrigin === "imported_snapshot"`), it NEVER fabricates stories —
- * it delegates directly to `runDeterministicOffscreenReadinessCheck` to report real evidence & gaps honestly!
+ * For real imported snapshots, delegates directly to `runDeterministicOffscreenReadinessCheck`.
  */
 export function runOfflineDemoOffscreenPreview(
   source: CuratorSourceBundle,
@@ -257,7 +293,6 @@ export function runOfflineDemoOffscreenPreview(
         ? "期限迫近（演示档：含客观窗口代价）"
         : "长程重逢（演示档：人物各自转向）");
 
-  // Real imported snapshots NEVER run scripted demo templates!
   if (source.sourceOrigin !== "builtin_demo" || existingStore.demoActors.length === 0) {
     return runDeterministicOffscreenReadinessCheck(source, existingStore, elapsedTimeLabel);
   }
