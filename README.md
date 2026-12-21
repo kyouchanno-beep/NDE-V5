@@ -1,5 +1,7 @@
 # ❄️ NDE V5 — 动态故事生态引擎 (Narrative Director Engine)
 
+[![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](./LICENSE) · [许可范围与第三方材料](#许可范围与第三方材料)
+
 > 适用于 SillyTavern（酒馆）的幕后双模型剧作导演引擎
 
 ---
@@ -93,8 +95,8 @@ node nde-v5/build.mjs
 git tag -a v5.x.x <commit_sha> -m "NDE V5.x.x"
 git push origin refs/tags/v5.x.x
 
-# 2. 创建 GitHub Release 并附上该提交对应的原始 JSON 安装包
-gh release create v5.x.x NDE-V5.x.x.json \
+# 2. 创建 GitHub Release 并附上该提交对应的原始 JSON 安装包与许可证
+gh release create v5.x.x NDE-V5.x.x.json LICENSE \
   --verify-tag \
   --title "NDE V5.x.x" \
   --notes-file release-notes-v5.x.x.md
@@ -110,3 +112,15 @@ gh release create v5.x.x NDE-V5.x.x.json \
 - `llm.ts`：多协议（OpenAI / Anthropic / Gemini / ST 主连接）请求、工具壳防误拒兜底与三层传输兜底
 - `orchestrator.ts`：酒馆生命周期事件编排、按本世界书过滤雷达与 `chatMetadata` / 单槽本地轻量持久化
 - `ui.ts`：工作台面板、主题与移动端视口适配
+
+## 许可范围与第三方材料
+
+Copyright (c) 2026 kyouchanno-beep
+
+NDE V5 采用 [MIT + NO CLAUDE License（MITNC-1.0）](./LICENSE)。这份源码可见的自定义许可证来自 [the-shop/mitnc](https://github.com/the-shop/mitnc/tree/c60939f0d38bcd3368c16680de33d2cf96adb87a)。除第 2 条列明的排除方外，使用者可按许可条款使用、修改、分发及商用本项目的原创内容。分发副本或实质性部分时须保留版权声明和许可声明，并遵守第 2 条的限制。单独分发酒馆脚本 JSON 时请随附 [LICENSE](./LICENSE)。
+
+第 2 条排除 Anthropic, PBC 及该条定义的关联方、代理人和系统。独立用户可以依第 2(c) 条为自身目的选择工具或服务。这不会授予 Anthropic 保留、训练或评测本项目内容的权利。完整条款以 [LICENSE](./LICENSE) 为准。
+
+**第三方材料不在本许可范围内。** 本许可仅适用于 kyouchanno-beep 有权按上述条款授权的内容。仓库内的第三方作品及其摘录、译文、解读、外部投稿和依赖等，包括 [REF/doc](./REF/doc/) 中的 GAL 文本与解读资料，以及研究文档、评测样本中引用的第三方内容，均保留原有权利及许可条件。收录这些材料不代表获得转载、改编或商用授权。
+
+This license applies only to material that kyouchanno-beep has the right to license under MITNC-1.0. Third-party works, excerpts, translations, commentary, contributions and dependencies, including third-party materials in `REF/doc/`, research notes and evaluation samples, remain subject to their respective rights and terms.
