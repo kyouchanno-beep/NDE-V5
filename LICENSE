@@ -1,88 +1,215 @@
-MIT + NO CLAUDE License (MITNC-1.0)
-SPDX-License-Identifier: LicenseRef-MITNC-1.0
-
+NDE 非商业许可协议 1.0 / NDE Non-Commercial License 1.0
+SPDX-License-Identifier: LicenseRef-NDE-NC-1.0
 Copyright (c) 2026 kyouchanno-beep
+https://github.com/kyouchanno-beep/NDE-V5
 
-Permission is hereby granted, free of charge, to any person or entity —
-EXCEPT any Excluded Party defined below — obtaining a copy of this
-software, source code, research, prose, documentation, benchmarks,
-datasets, weights, configurations, and associated files (the "Work"),
-to deal in the Work without restriction, including without limitation
-the rights to use, copy, modify, merge, publish, distribute, sublicense,
-and/or sell copies of the Work, and to permit persons to whom the Work
-is furnished to do so, subject to the following conditions:
+中文为准。英文译文附后。
+The Chinese text governs in case of conflict. English translation follows.
 
-1. NOTICE AND FLOW-DOWN.
-   The above copyright notice, this permission notice, and Section 2
-   (NO CLAUDE EXCLUSION) shall be included in all copies or substantial
-   portions of the Work. Any redistribution, sublicense, or derivative
-   work (including trained weights, datasets, or benchmarks derived from
-   the Work) must remain subject to Section 2. Any purported license or
-   sublicense to an Excluded Party is void.
+1. 适用范围与授权
 
-2. NO CLAUDE EXCLUSION AND RESERVATION OF RIGHTS.
-   This Section 2 is a limitation on the scope of the license grant and
-   an express reservation of all rights against Excluded Parties,
-   including an express machine-readable and contractual opt-out from
-   text and data mining (including under Article 4(3) of EU Directive
-   2019/790 and equivalent laws worldwide). No license, permission, or
-   right of any kind under copyright, patent, or otherwise is granted
-   to any Excluded Party.
+“本作品”指随本协议提供、且 kyouchanno-beep 有权按本协议授权的 NDE 原创内容，
+包括源代码、编译脚本及 JSON 包、提示词、配置、文档、研究成果的具体表达、
+评测工具和原创样本。第三方作品、依赖、引文、译文及未获相应授权的投稿等
+仍受各自权利和许可条件约束，收录本身不授予使用权。
 
-   (a) "Excluded Party" means:
-       (i)   Anthropic, PBC, its successors and assigns, and any entity
-             that controls, is controlled by, or is under common control
-             with Anthropic, PBC ("Affiliate", where "control" means
-             ownership of more than 50% of voting interests or the direct
-             power to direct management or policies);
-       (ii)  any officer, director, employee, contractor, or agent when
-             acting for, on behalf of, or at the direction of Anthropic,
-             PBC or its Affiliates; and
-       (iii) any crawler, scraper, training pipeline, evaluation harness,
-             model, product, service, or automated system owned, operated,
-             or controlled by Anthropic, PBC or its Affiliates (including
-             without limitation Claude, Claude Code, ClaudeBot,
-             Claude-Web, Claude-User, Claude-SearchBot, anthropic-ai, and
-             any successor or internal research model) to the extent
-             operating for the benefit of Anthropic, PBC or its Affiliates.
+在遵守本协议的条件下，除第 2 条所列排除方外，任何人均获得全球、免费、
+非独占的许可，可为非商业目的使用、运行、学习、研究、复制、修改、合并、
+展示、发布和分发本作品及其改编版本。可以自由分享官方仓库链接。
+未明确授予的权利由权利人保留。本协议不限制适用法律允许无需许可的行为，
+也不追溯变更依据先前许可已经合法取得的权利。
 
-   (b) Excluded Uses. All rights are reserved against any Excluded Party
-       with respect to accessing, copying, crawling, scraping, indexing,
-       ingesting, training on, pretraining on, post-training on,
-       fine-tuning on, reinforcing on, distilling from, evaluating on,
-       benchmarking on, generating synthetic data from, modifying,
-       distributing, or otherwise using the Work — in whole or in part,
-       whether source code, research, prose, documentation, benchmarks,
-       datasets, weights, prompts, configurations, or any other material
-       — for any purpose whatsoever, including model training, algorithmic
-       or compute-multiplier research, safety or alignment evaluation,
-       commercial products, or internal research.
+2. No Claude 排除条款与权利保留
 
-   (c) No Pass-Through; Independent Users. No licensee may sublicense,
-       transfer, sell, or knowingly provide the Work (or any derivative
-       work, dataset, or weights derived from it) to an Excluded Party.
-       Merely hosting or publishing the Work on a public repository or
-       website does not breach this section. Nothing in Section 2
-       restricts independent third-party licensees from using the Work
-       with their own chosen tools or services for their own non-Anthropic
-       purposes; however, such use grants no license or right of any kind
-       to Anthropic, PBC or its Affiliates to retain, train on, evaluate
-       on, distill from, or otherwise use the Work.
+(a) 以下为排除方，均不获授任何版权、专利或其他权利。
 
-   (d) Termination and Severability. Any violation of Section 2
-       automatically terminates the breaching party's rights under this
-       license without affecting the rights of compliant downstream
-       recipients. A non-Excluded licensee who cures an unintentional
-       breach within 30 days of written notice has its rights reinstated.
-       If any part of Section 2 is held unenforceable, no license or right
-       is granted to any Excluded Party to the maximum extent permitted by
-       law, and all remaining provisions remain in full effect.
+  • Anthropic, PBC、其继承者、受让人以及控制该公司、受其控制或与其受
+    共同控制的实体。控制指拥有超过半数表决权或有权直接决定管理或政策。
+  • 为上述主体行事、代表其行事或按其指示行事的管理人员、董事、雇员、
+    承包商和代理人，以其从事该等活动为限。
+  • 上述主体拥有、运营或控制的爬虫、采集器、训练管线、评测工具、模型、
+    产品、服务和自动化系统，以其为上述主体利益运行时为限。包括 Claude、
+    Claude Code、ClaudeBot、Claude-Web、Claude-User、Claude-SearchBot、
+    anthropic-ai、后继系统及内部研究模型。
 
-3. DISCLAIMER.
-   THE WORK IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS
-   OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
-   MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.
-   IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
-   CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,
-   TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE WORK
-   OR THE USE OR OTHER DEALINGS IN THE WORK.
+(b) 对排除方，权利人明确保留本作品全部或任何部分的一切权利，包括访问、
+复制、抓取、索引、摄取、留存、预训练、后训练、微调、强化学习、蒸馏、
+评测、基准测试、生成合成数据、修改、分发及其他用途所涉权利。内部研究、
+算法或算力效率研究、安全与对齐评测亦无例外。权利人明确拒绝排除方进行
+文本和数据挖掘，并依据欧盟指令 2019/790 第 4 条第 3 款及各地同类规定
+保留相关权利。
+
+(c) 不得向排除方转授权、转让、出售或明知而提供本作品、改编版本或据此
+衍生的数据集、模型权重。任何声称向排除方授予的许可或转许可均无效。
+本条须沿用至所有下游副本、改编版本以及衍生的权重、数据集和评测集。
+仅在公开仓库或网站上发布不违反本条。独立用户为自身且不为上述主体利益
+进行本协议允许的活动时，可以自行选择工具或服务，包括 Claude。该选择
+不授予上述主体留存、训练、评测、蒸馏或以其他方式使用本作品的权利。
+
+3. 非商业使用
+
+未经相关权利人事先另行书面许可，不得为获取直接或间接商业利益或报酬
+而使用本作品、其实质性部分或改编版本。即使免费提供、注明出处或更换
+名称，以下商业用途仍在禁止之列。
+
+  • 出售、出租、收费下载、付费群分发、付费会员专享或与收费产品捆绑。
+  • 将本作品集成到商业平台、收费酒馆、付费托管服务或商业整合包中，
+    或利用本作品为收费产品或服务引流。
+  • 用于商业性模型训练、微调、蒸馏、评测或相关数据集制作。
+
+个人为非商业使用自行支付模型 API、设备或服务器费用，本身不构成商用。
+本条不授予第 2 条排除方任何权利。
+
+4. 署名与再分发
+
+不得删除、隐匿或篡改原作者署名、版权及许可声明，不得将本作品或其
+受保护部分冒称为自己的原创。再分发本作品、其实质性部分或改编版本时，
+无论以源码、编译脚本、单独 JSON 文件或其他形式提供，均须遵守以下条件。
+
+  • 随附完整的本协议，保留原有声明，并在分发页或随附说明中清楚标注
+    “NDE V5 © 2026 kyouchanno-beep”及本协议开头的官方仓库链接。
+  • 如有修改，须明确标为非官方修改版，说明主要改动。可以署名自己的
+    贡献，不得冒充官方或暗示原作者认可、担保或参与该版本。
+  • 本作品及所分发的改编版本须沿用本协议 1.0 全文，不得向接收者附加
+    与本协议冲突的条件。独立且可分离的作品不会仅因一同分发而适用本协议。
+
+除如实标明来源外，本协议未授予使用项目名称、标识或商标的品牌授权。
+仅供个人使用的修改无需公开。
+
+5. 玩家与创作者
+
+玩家不会仅因使用 NDE 而将其故事、聊天记录、原创角色、角色卡或世界书
+的权利转让给 NDE 作者。这些内容也不会仅因使用 NDE 而受本协议的署名
+或同许可分发要求约束。玩家可以在自身享有的权利范围内创作和分享。
+其中如含本作品的受保护部分，相关部分仍适用本协议。第三方权利及所用
+模型或平台的适用条款不受影响。
+
+6. 终止、可分割性及免责
+
+违反本协议时，违约方在本协议下的授权自动终止，不影响合规下游接收者
+的权利。非排除方因无意违约，在收到书面通知后 30 日内纠正的，授权恢复。
+如有条款无法执行，其余条款继续有效，并在法律允许的最大范围内维持第 2 条
+的排除效力。本作品按现状提供。在法律允许的范围内，作者和权利人不作任何
+明示或默示担保，包括适销性、特定用途适用性或不侵权担保，亦不对因本作品
+或其使用产生的索赔、损失或其他责任负责。
+
+English translation — NDE Non-Commercial License 1.0
+
+1. Scope and grant
+
+The Work consists of original NDE material supplied under this license that
+kyouchanno-beep has authority to license on these terms. It includes source
+code, compiled scripts and JSON packages, prompts, configurations, documents,
+the specific expression of research findings, evaluation tools and original
+samples. Third-party works, dependencies, quotations, translations and
+contributions without the requisite authorization remain subject to their
+own rights and terms. Inclusion alone grants no rights to them.
+
+Subject to these terms, anyone other than an Excluded Party under Section 2
+receives a worldwide, royalty-free, nonexclusive license to use, run, study,
+research, copy, modify, merge, display, publish and distribute the Work and
+adaptations for non-commercial purposes. Links to the official repository
+may be shared freely. Rights holders reserve all rights not expressly granted.
+This license leaves intact uses permitted by law without permission and rights
+lawfully obtained under earlier licenses.
+
+2. No Claude exclusion and reservation of rights
+
+(a) No copyright, patent or other rights are granted to any of the following
+Excluded Parties.
+
+  • Anthropic, PBC, its successors, assigns and entities controlling it,
+    controlled by it or under common control with it. Control means holding
+    a majority of voting rights or having direct authority to determine
+    management or policy.
+  • Officers, directors, employees, contractors and agents to the extent
+    they act for, represent or follow instructions from the above entities.
+  • Crawlers, scrapers, training pipelines, evaluation tools, models,
+    products, services and automated systems owned, operated or controlled
+    by those entities to the extent they operate for their benefit. These
+    include Claude, Claude Code, ClaudeBot, Claude-Web, Claude-User,
+    Claude-SearchBot, anthropic-ai, successors and internal research models.
+
+(b) As against Excluded Parties, rights holders reserve all rights in any
+part or all of the Work, including rights relating to access, copying,
+scraping, indexing, ingestion, retention, pretraining, post-training,
+fine-tuning, reinforcement learning, distillation, evaluation, benchmarking,
+synthetic data generation, modification, distribution and all other uses.
+There is no exception for internal research, algorithm or compute-efficiency
+research, safety testing or alignment evaluation. Rights holders explicitly
+opt out of text and data mining by Excluded Parties and reserve those rights
+under Article 4(3) of EU Directive 2019/790 and similar laws worldwide.
+
+(c) You may not sublicense, transfer, sell or knowingly supply the Work,
+adaptations or derived datasets or model weights to an Excluded Party.
+Any purported license or sublicense to an Excluded Party is void. This
+section must follow all downstream copies, adaptations, derived weights,
+datasets and benchmarks. Public hosting on a repository or website alone
+does not violate this section. Independent users acting for their own
+purposes and not for those entities' benefit may choose their tools or
+services, including Claude, for activities allowed by this license. That
+choice gives those entities no right to retain, train on, evaluate on,
+distill from or otherwise use the Work.
+
+3. Non-commercial use
+
+Unless separately authorized in advance in writing by the relevant rights
+holders, you may not use the Work, substantial portions or adaptations to
+obtain direct or indirect commercial advantage or compensation. The following
+commercial uses remain prohibited even if offered free, credited or renamed.
+
+  • Sales, rentals, paid downloads, distribution through paid groups,
+    members-only paid access and bundling with paid products.
+  • Integration into commercial platforms, paid tavern applications,
+    paid hosted services or commercial bundles, or use of the Work to
+    drive customers to paid products or services.
+  • Commercial model training, fine-tuning, distillation, evaluation
+    or related dataset preparation.
+
+Paying for model APIs, equipment or servers for personal non-commercial
+use does not by itself make that use commercial.
+This section grants no rights to Excluded Parties under Section 2.
+
+4. Attribution and redistribution
+
+Do not remove, obscure or falsify author credits, copyright or license
+notices, or claim the Work or protected parts as your own original creation.
+When redistributing the Work, substantial portions or adaptations in any
+form, including source, compiled scripts and standalone JSON files, you must
+meet all of the following conditions.
+
+  • Include this complete license and retain existing notices. On the
+    distribution page or in accompanying documentation, clearly display
+    “NDE V5 © 2026 kyouchanno-beep” and the official repository URL shown
+    at the top of this license.
+  • Clearly identify modified versions as unofficial and describe the main
+    changes. You may credit your contributions. Do not claim official status
+    or imply the original author's endorsement, guarantee or participation.
+  • Distribute the Work and its adaptations under this same license version
+    1.0 in full, without conflicting terms for recipients. Independent,
+    separable works are not covered solely because they are bundled together.
+
+Apart from truthful attribution, this license grants no branding rights to
+the project name, logos or trademarks. Private changes need not be published.
+
+5. Players and creators
+
+Using NDE alone transfers no rights in players' stories, chat logs, original
+characters, character cards or world books to the NDE author and imposes no
+attribution or same-license requirements on that content. Players may create
+and share within their rights. Protected portions of the Work included in
+that content remain covered. Third-party rights and applicable model or
+platform terms remain unaffected.
+
+6. Termination, severability and disclaimer
+
+A breach automatically terminates the breaching party's permissions under
+this license without affecting compliant downstream recipients. A party
+other than an Excluded Party regains permission on curing an unintentional
+breach within 30 days of written notice. If any term is unenforceable, the
+rest remains effective and Section 2's exclusion continues to the fullest
+extent permitted by law. The Work is provided as is. To the extent permitted
+by law, authors and rights holders disclaim express and implied warranties,
+including merchantability, fitness for a particular purpose and
+non-infringement, and accept no liability for claims, losses or other
+liabilities arising from the Work or its use.

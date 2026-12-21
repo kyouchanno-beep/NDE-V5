@@ -1,6 +1,6 @@
 # ❄️ NDE V5 — 动态故事生态引擎 (Narrative Director Engine)
 
-[![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](./LICENSE) · [许可范围与第三方材料](#许可范围与第三方材料)
+[![License: NDE Non-Commercial 1.0](https://img.shields.io/badge/License-NDE_Non--Commercial_1.0-red.svg)](./LICENSE) **仅限非商业使用** · [许可范围与第三方材料](#许可范围与第三方材料)
 
 > 适用于 SillyTavern（酒馆）的幕后双模型剧作导演引擎
 
@@ -117,10 +117,15 @@ gh release create v5.x.x NDE-V5.x.x.json LICENSE \
 
 Copyright (c) 2026 kyouchanno-beep
 
-NDE V5 采用 [MIT + NO CLAUDE License（MITNC-1.0）](./LICENSE)。这份源码可见的自定义许可证来自 [the-shop/mitnc](https://github.com/the-shop/mitnc/tree/c60939f0d38bcd3368c16680de33d2cf96adb87a)。除第 2 条列明的排除方外，使用者可按许可条款使用、修改、分发及商用本项目的原创内容。分发副本或实质性部分时须保留版权声明和许可声明，并遵守第 2 条的限制。单独分发酒馆脚本 JSON 时请随附 [LICENSE](./LICENSE)。
+NDE V5 采用 [NDE 非商业许可协议 1.0（中英全文）](./LICENSE)。源码公开，未经相关权利人事先书面授权，禁止商用。
 
-第 2 条排除 Anthropic, PBC 及该条定义的关联方、代理人和系统。独立用户可以依第 2(c) 条为自身目的选择工具或服务。这不会授予 Anthropic 保留、训练或评测本项目内容的权利。完整条款以 [LICENSE](./LICENSE) 为准。
+- **玩家**可以免费跑卡、自费调用模型 API、私下修改脚本、分享官方链接。你可以在自己享有的权利范围内分享故事和角色卡。单纯使用 NDE 不会让作者取得你的创作权利，也不要求你为自己的故事附上本协议。
+- **非商业转载和二创**须保留原署名与声明，标注「NDE V5 © 2026 kyouchanno-beep」和[官方仓库](https://github.com/kyouchanno-beep/NDE-V5)，沿用并随附完整 [LICENSE](./LICENSE)，包括单独分发酒馆脚本 JSON 的情况。改版须明确标注非官方并说明主要改动。禁止去署名、冒充原创或假冒官方。
+- **未经授权不得商用**，包括出售、付费群分发、商业整合包、收费托管、为付费产品引流，以及商业模型训练、蒸馏和评测。免费提供或保留署名也不豁免商业用途。
+- **No Claude 条款**沿用对 Anthropic 等排除方的限制。独立玩家可按第 2 条自行选用模型或服务，包括 Claude。这不授予排除方留存、训练或评测本作品的权利。
 
-**第三方材料不在本许可范围内。** 本许可仅适用于 kyouchanno-beep 有权按上述条款授权的内容。仓库内的第三方作品及其摘录、译文、解读、外部投稿和依赖等，包括 [REF/doc](./REF/doc/) 中的 GAL 文本与解读资料，以及研究文档、评测样本中引用的第三方内容，均保留原有权利及许可条件。收录这些材料不代表获得转载、改编或商用授权。
+**第三方材料不在本许可范围内。** [REF/doc](./REF/doc/) 中的 GAL 原文、第三方解读，以及其他第三方作品、摘录、译文、外部投稿及依赖，仍适用各自的权利与许可条件。收录本身不授予转载、改编或商用权。
 
-This license applies only to material that kyouchanno-beep has the right to license under MITNC-1.0. Third-party works, excerpts, translations, commentary, contributions and dependencies, including third-party materials in `REF/doc/`, research notes and evaluation samples, remain subject to their respective rights and terms.
+本协议适用于随附该协议的版本，不追溯改变依据旧许可合法取得的权利。第 2 条参考了 [The Shop 的 No Claude 条款](https://github.com/the-shop/mitnc/tree/c60939f0d38bcd3368c16680de33d2cf96adb87a)。完整条件以 [LICENSE](./LICENSE) 中文正文为准。
+
+**English.** The [NDE Non-Commercial License 1.0](./LICENSE) permits non-commercial use and modification. Redistribution requires credit, the official repository link, the full text of this same license and clear identification of unofficial changes. Commercial use requires prior written permission. The No Claude exclusion in Section 2 applies. Players may choose their own model services for independent personal use. Third-party materials retain their own terms. Rights lawfully obtained under earlier licenses are unaffected.
