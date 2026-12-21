@@ -581,6 +581,7 @@ export function runR03DataAudit(repoDir = REPO_ROOT): R03DataAuditReport {
       d0PressureMode: fc.effectiveOptions.d0PressureMode,
       d0RespectClimaxBlank: fc.effectiveOptions.d0RespectClimaxBlank,
       d0MaxPlotSparks: fc.effectiveOptions.d0MaxPlotSparks,
+      legacyV534RelationFormat: true,
     });
     const compiledFromFresh = fresh
       ? compileAdvisoryCompass(clonePlain(fresh.mergedState), {
@@ -588,6 +589,7 @@ export function runR03DataAudit(repoDir = REPO_ROOT): R03DataAuditReport {
           d0PressureMode: fresh.effectiveOptions.d0PressureMode,
           d0RespectClimaxBlank: fresh.effectiveOptions.d0RespectClimaxBlank,
           d0MaxPlotSparks: fresh.effectiveOptions.d0MaxPlotSparks,
+          legacyV534RelationFormat: true,
         })
       : { d0Text: "" };
 
@@ -893,6 +895,7 @@ export function buildR03ArmEComparison(repoDir = REPO_ROOT): R03ArmEComparisonRe
       d0PressureMode: fc.effectiveOptions.d0PressureMode,
       d0RespectClimaxBlank: fc.effectiveOptions.d0RespectClimaxBlank,
       d0MaxPlotSparks: fc.effectiveOptions.d0MaxPlotSparks,
+      legacyV534RelationFormat: true,
     };
     const compiledB = compileAdvisoryCompass(baseState, compileOpts);
     const compiledE = compileAdvisoryCompass(armEState, compileOpts);

@@ -19,6 +19,7 @@ import {
   hasUnappliedDirectiveChange,
   incrementShownSparks,
   mergeBrainPayload,
+  NDE_DISPLAY_VERSION,
   normalizeVolumeTitle,
   reconcileLoadedChatState,
   recordApiUsage,
@@ -1743,7 +1744,11 @@ test("Phase 2: @D0 Firewall respects KEEP_BLANK, verbatim pick, blockedLeak susp
   assert.deepEqual(blankRes.selectedSparkIds, []);
   assert.equal(blankRes.d0Text.includes("灯芯爆了个灯花"), false);
   assert.equal(blankRes.d0Text.includes("🌊【宏观气压】"), false);
-  assert.ok(blankRes.d0Text.includes("⚖️【关系与分寸】双方仍维持克制体面"));
+  assert.ok(
+    blankRes.d0Text.includes(
+      "⚖️【关系与分寸】（参考基线 · 最新明确正文变化优先，既有长期边界继续有效，单次许可不自动外推）双方仍维持克制体面"
+    )
+  );
 
   // 3) Partner pick -> selects exact spark ID verbatim; ignores leaked pick
   st.micro.nextD0Action = "pick";
@@ -2017,7 +2022,11 @@ test("@D0 3-state firewall surfaces Turn-0 defaults, respects Sync routing on tu
   assert.deepEqual(resBlank.selectedSparkIds, []);
   assert.equal(resBlank.d0Text.includes("师姐借递茶试探昨夜禁药去向"), false);
   assert.equal(resBlank.d0Text.includes("🌊【宏观气压】"), false);
-  assert.ok(resBlank.d0Text.includes("⚖️【关系与分寸】师姐保持清冷试探分寸"));
+  assert.ok(
+    resBlank.d0Text.includes(
+      "⚖️【关系与分寸】（参考基线 · 最新明确正文变化优先，既有长期边界继续有效，单次许可不自动外推）师姐保持清冷试探分寸"
+    )
+  );
 });
 
 test("Same-floor Swipe rollback reverts to strictly earlier floor checkpoint instead of reusing discarded swipe state", () => {
@@ -5859,7 +5868,7 @@ test("V5.1.1 External Memory Bridge: reads ST-BaiBai-Book, ACU, and native Summa
     charName: "林雪",
     userName: "玩家",
   });
-  assert.ok(diagMd.includes("NDE V5.3.3"), "Diagnostic report must report NDE V5.3.3");
+  assert.ok(diagMd.includes(`NDE V${NDE_DISPLAY_VERSION}`), `Diagnostic report must report NDE V${NDE_DISPLAY_VERSION}`);
   assert.ok(diagMd.includes("外部记忆只读桥接"), "Diagnostic report must include external memory bridge status");
   assert.ok(diagMd.includes("柏宝书"));
 
@@ -8835,7 +8844,7 @@ test("65. V5.2.2 Audit Fixes & UX-vs-LLM Naming Split: floor-stamped drift guard
     apiSettings: createDefaultApiSettings(),
     lastD0Text: normalCompass.d0Text,
   });
-  assert.ok(diag.includes("NDE V5.3.3"));
+  assert.ok(diag.includes(`NDE V${NDE_DISPLAY_VERSION}`));
   assert.ok(diag.includes("伏笔埋线"));
   assert.ok(diag.includes("已埋伏笔台账"));
 
@@ -14877,7 +14886,7 @@ test("V5.2.6 Upgrades: Chinese-comma worldbook key splitting, pure-WB blankCardH
     apiSettings: mergedSettings,
     lastD0Text: "",
   });
-  assert.ok(diagL3.includes("NDE V5.3.3"));
+  assert.ok(diagL3.includes(`NDE V${NDE_DISPLAY_VERSION}`));
   assert.ok(diagL3.includes("叙事基调与重点加强 (L3)"));
   assert.ok(diagL3.includes("写实深沉 · 权谋交锋与硬核智斗"));
   assert.ok(diagL3.includes("当前聊天独立设定"));
@@ -15588,7 +15597,7 @@ test("91. V5.2.8 Error Taxonomy (safety_refusal vs parse_failed), Zombie Consume
       truncatedFloors: [152, 156],
     },
   });
-  assert.ok(diagMd.includes("NDE V5.3.3"));
+  assert.ok(diagMd.includes(`NDE V${NDE_DISPLAY_VERSION}`));
   assert.ok(diagMd.includes("未剔除标签 1 个（~5400 tok）"));
   assert.ok(diagMd.includes("触发单楼截断上限 2 轮（F152、F156）"));
   assert.ok(diagMd.includes("曾送检补核销卡片/微痕的漏跑楼层**: F154"));

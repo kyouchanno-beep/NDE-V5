@@ -325,6 +325,7 @@ function hydrateMergedStateFromRef(
     d0MaxPlotSparks: effectiveOptions.d0MaxPlotSparks,
     hasExplicitDirectorNote: false,
     latestUserInput: "",
+    legacyV534RelationFormat: true,
   });
 
   return {

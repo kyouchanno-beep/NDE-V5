@@ -29,6 +29,7 @@ import {
   clonePlain,
   computeDirectivesSig,
   mergeBrainPayload,
+  NDE_DISPLAY_VERSION,
   sanitizeD0MaxPlotSparks,
   sanitizeNarrativeProfile,
   sanitizeRhythmProfile,
@@ -488,7 +489,7 @@ export function resolveDailyBrainSource(
       forbiddenOnstageTerms: Array.isArray(builtin.rubric?.forbiddenOnstageLeaks)
         ? [...builtin.rubric.forbiddenOnstageLeaks]
         : [],
-      engineVersion: "5.3.3",
+      engineVersion: NDE_DISPLAY_VERSION,
     },
   };
 }

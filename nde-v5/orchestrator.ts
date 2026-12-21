@@ -85,6 +85,7 @@ import {
   mergeBrainPayload,
   NARRATIVE_FOCUS_LABELS,
   NARRATIVE_TONE_LABELS,
+  NDE_DISPLAY_VERSION,
   pauseDirectedState,
   reconcileLoadedChatState,
   recordApiUsage,
@@ -1803,6 +1804,16 @@ export class NdeV5Orchestrator {
       if (!Array.isArray(this.state.d0AuditTrail)) {
         this.state.d0AuditTrail = [];
       }
+      const rawUserInputExcerpt = String(opts.latestUserInput || "").trim();
+      const userInputExcerpt =
+        rawUserInputExcerpt.length > 280
+          ? `${rawUserInputExcerpt.slice(0, 280)}…`
+          : rawUserInputExcerpt;
+      const rawD0Text = String(d0Text || "").trim();
+      const d0TextExcerpt =
+        rawD0Text.length > 2200
+          ? `${rawD0Text.slice(0, 2200)}\n…[审计截断，共 ${rawD0Text.length} 字]`
+          : rawD0Text;
       this.state.d0AuditTrail.unshift({
         generationId,
         floor: targetFloor,
@@ -1816,6 +1827,8 @@ export class NdeV5Orchestrator {
         suppressionReasons: compiled.suppressionReasons,
         scopedWorldbookScan: Boolean(d0Text && enableScopedScan),
         injectedD0Summary: compiled.injectedD0Summary,
+        ...(userInputExcerpt ? { userInputExcerpt } : {}),
+        ...(d0TextExcerpt ? { d0TextExcerpt } : {}),
       });
       if (this.state.d0AuditTrail.length > SLOT_CAPS.MAX_D0_AUDIT_ENTRIES) {
         this.state.d0AuditTrail = this.state.d0AuditTrail.slice(0, SLOT_CAPS.MAX_D0_AUDIT_ENTRIES);
@@ -2471,6 +2484,7 @@ export class NdeV5Orchestrator {
       wakeupDecision,
       wakeupOptions,
       hasNewWorldbookEntries,
+      engineVersion: NDE_DISPLAY_VERSION,
     });
     return {
       ok: true,
@@ -3393,6 +3407,9 @@ export class NdeV5Orchestrator {
           this.state.d0AuditTrail.find((e) => e.floor === latest.floor);
         if (linkedAudit) {
           linkedAudit.floor = latest.floor;
+          const rawProseExcerpt = String(latest.proseExcerpt || "").trim();
+          const proseExcerpt =
+            rawProseExcerpt.length > 320 ? `${rawProseExcerpt.slice(0, 320)}…` : rawProseExcerpt;
           linkedAudit.syncOutcome = {
             ok: true,
             floor: latest.floor,
@@ -3401,6 +3418,7 @@ export class NdeV5Orchestrator {
             expiredIds: Array.isArray(syncObj.expired_spark_ids) ? [...syncObj.expired_spark_ids] : [],
             nextStageMode: syncObj.next_stage_mode,
             factLine: typeof syncObj.fact_line === "string" ? syncObj.fact_line : "",
+            ...(proseExcerpt ? { proseExcerpt } : {}),
           };
         }
         this.activeGenerationAuditId = "";
@@ -3481,12 +3499,16 @@ export class NdeV5Orchestrator {
           this.state.d0AuditTrail.find((e) => e.floor === latest.floor);
         if (linkedAudit) {
           linkedAudit.floor = latest.floor;
+          const rawProseExcerpt = String(latest.proseExcerpt || "").trim();
+          const proseExcerpt =
+            rawProseExcerpt.length > 320 ? `${rawProseExcerpt.slice(0, 320)}…` : rawProseExcerpt;
           linkedAudit.syncOutcome = {
             ok: false,
             floor: latest.floor,
             swipeId: latest.swipeId,
             consumedIds: [],
             expiredIds: [],
+            ...(proseExcerpt ? { proseExcerpt } : {}),
             errorKind: syncLogErrorKind,
             error: syncLogErrorDetail,
           };

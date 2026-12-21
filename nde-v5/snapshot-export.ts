@@ -1,6 +1,7 @@
 import {
   clonePlain,
   createDefaultState,
+  NDE_DISPLAY_VERSION,
   resolveEffectiveD0PressureMode,
   resolveEffectiveNarrativeProfile,
   resolveEffectiveRhythmProfile,
@@ -369,7 +370,7 @@ export function buildEvalSnapshotV1(params: {
     schemaVersion: EVAL_SNAPSHOT_SCHEMA_VERSION,
     kind: EVAL_SNAPSHOT_KIND,
     exportedAt: now.toISOString(),
-    engineVersion: params.engineVersion || "5.3.3",
+    engineVersion: params.engineVersion || NDE_DISPLAY_VERSION,
     snapshotId,
     title: (params.title || defaultTitle).trim().slice(0, 96),
     nodePurpose: "current_node_replan",

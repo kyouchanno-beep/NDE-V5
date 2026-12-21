@@ -1,6 +1,6 @@
 # NDE Prompt 工程契约与维护手册
 
-> **适配引擎版本**：`NDE V5.4.0-phase3`  
+> **适配引擎版本**：`NDE V5.4.0-playtest1`  
 > **定位**：与《[NDE_Prompt设计宪法.md](./NDE_Prompt设计宪法.md)》配套的**代码基座硬契约文档**。凡修改 Prompt 结构、段标题、字段名、枚举值、上下文拼接顺序或状态机耦合逻辑前，必须核对本手册；**代码迭代若变更了下列任意契约，须在同一变更中同步更新本手册与版本号**。  
 > **红线提醒**：本手册记录的是**维护者必须暗中对齐的代码契约**，绝不要把正则、扫描器或阈值实现细节写成注释塞进给模型看的 Prompt 正文里。
 
@@ -128,7 +128,7 @@
   - 轨 3 静默让戏（`getKeepBlankState` 统一驱动）：严格区分 `manual_keep_blank`（玩家手动清空）、`directive_freeze_blank`（新增/启用/编辑钉板自动暂缓旧切口，无视 `d0RespectClimaxBlank` 始终暂缓）、`replan_keep_blank`（换盒窗口）与 `climax_blank`（高潮/温存让戏，受 `d0RespectClimaxBlank` 开关控制）。
 - **100% 轮次输出头段**：`🧭【使用原则】`（降速轨则输出条件化的对应镜原则）；自定义非自适应 `rhythmProfile` 时在头段追加单行 `⏱️【节奏偏好】`。
 - **条件最高优先段**：`【⚡ 玩家本轮显式指令最高优先】`（仅 `hasExplicitDirectorNote === true` 时输出，并同步压制本轮 `trace` 微痕投放与 `decelerate`）。
-- **常驻关系段与多轮延迟最新事实优先协议**：`⚖️【关系与分寸】`（只要 `stripNegativeSpoilerBans(arcWave.nonSpoilerGuard)` 非空即输出，包括 `keep_blank` 与 `decelerate` 轨）。当 Brain 尚未重编、但自 `lastBrainFloor` 后已沉淀 `>=2` 条已确认事实（或在 `climax_blank` 下连续 `turnsSinceBrain >= 2` 且已沉淀 `>=1` 条已确认事实）时，确定性防火墙**严禁做自然语言关键词裁剪或直接清空长期底线**，而是完整保留 `safeGuard` 原文并附加前序参考基线与最新已确认正文优先声明（记入 `suppressionReasons: "relation_guard_aged_precedence"`）：双向覆盖称谓/态度变更、权限放宽与边界收紧，同时明示“单次亲近或松口不自动视为永久授权，仍在生效的长期底线照常保留”；待 Brain 下次重编推进 `lastBrainFloor` 后自动恢复常规形态。
+- **常驻关系段与条件参考口径**：`⚖️【关系与分寸】`（只要 `stripNegativeSpoilerBans(arcWave.nonSpoilerGuard)` 非空即输出，包括 `keep_blank` 与 `decelerate` 轨）。生产路径不以累计确认事实条数或轮数猜测关系指引是否过期，也不做关键词裁剪或重复解释，而是在 `⚖️【关系与分寸】` 本行直接以简短条件参考标明“参考基线 · 最新明确正文变化优先，既有长期边界继续有效，单次许可不自动外推”，并由 `🧭【使用原则】` 配合保持克制引用（不将其表述为压倒最新正文的绝对硬底线）。同时在 Brain 生成契约中厘清：`关系与分寸：` 优先保留跨场成立的真实关系基线与个人边界，单场临时业务/签字/交易门槛由 `[硬底账]` 或当期切口承接。
 - **可选规则重力段**：`⛰️【规则与成长重力】`（来自 Brain 台前可选字段 `世界重力：` → `arcWave.worldGravity`；`keep_blank` 与 `decelerate` 自动静音，非静默期仅当非空且经 `stripNegativeSpoilerBans` 过滤后仍有内容时输出；纯日常/纯情感本留空 0 字输出）。
 - **非常驻段与情感/冲突解耦**：
   - `🌊【宏观气压】`：`keep_blank` / `decelerate` 自动静音；正常期按 `onstageDirection → pacingNote → TIDAL_LABELS` 回退；`staleOnstageDirection === true` 时屏蔽旧风向回退至 `TIDAL_LABELS`；连续 3 轮 `peak`/`friction` 时按 `tensionHistory.mood` 解耦——冲突僵局追 `needsConflictBreathingDip`（建议暂缓外线压迫），亲密/余波情感高潮追 `needsEmotionalImmersionDip`（不插无关外线，顺势留温存余温）。

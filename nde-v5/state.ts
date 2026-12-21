@@ -79,10 +79,10 @@ import {
 import type { DirectedSequenceDraft } from "./types";
 
 declare const __NDE_BUILD_VERSION__: string | undefined;
-const NDE_DISPLAY_VERSION =
+export const NDE_DISPLAY_VERSION =
   typeof __NDE_BUILD_VERSION__ === "string" && __NDE_BUILD_VERSION__.trim()
     ? __NDE_BUILD_VERSION__.trim()
-    : "5.3.3";
+    : "5.4.0-playtest1";
 
 export const NARRATIVE_TONE_LABELS: Record<NarrativeToneId, string> = {
   auto: "跟随原卡",
@@ -4089,7 +4089,21 @@ export function buildDiagnosticReportMarkdown(params: {
               ? `OK(F${entry.syncOutcome.floor}·S${entry.syncOutcome.swipeId}, 核销:${entry.syncOutcome.consumedIds.join("、") || "无"}, 过期:${entry.syncOutcome.expiredIds.join("、") || "无"}, 下轮:${entry.syncOutcome.nextStageMode || "auto"}${entry.syncOutcome.factLine ? `, 实绩:${entry.syncOutcome.factLine}` : ""})`
               : `FAIL(${entry.syncOutcome.errorKind || "error"}: ${entry.syncOutcome.error || "未知"})`
             : "待 Sync 核销";
-          return `- **F${entry.floor} · \`${entry.generationId}\`** (${entry.genType}) | stageMode=\`${entry.stageMode}\` | 推力=\`${entry.effectivePressure}\`${entry.hasExplicitDirectorNote ? " (含显式指令)" : ""} | 计划:\`${planned}\` → 实注:\`${injected}\` | 抑制:\`${supp}\` | 绿灯分块=${entry.scopedWorldbookScan ? "是" : "否"}\n  - **实注摘要**: ${entry.injectedD0Summary}\n  - **Sync 回执**: ${outcome}`;
+          const extraLines: string[] = [];
+          if (entry.userInputExcerpt) {
+            extraLines.push(`  - **玩家输入节选**: ${entry.userInputExcerpt.replace(/\s+/g, " ").trim()}`);
+          }
+          if (entry.d0TextExcerpt) {
+            extraLines.push(
+              `  - <details><summary>当轮实注 @D0 原文（${entry.d0TextExcerpt.length} 字）</summary>\n\n\`\`\`xml\n${entry.d0TextExcerpt}\n\`\`\`\n</details>`
+            );
+          }
+          if (entry.syncOutcome?.proseExcerpt) {
+            extraLines.push(
+              `  - **正文节选**: ${entry.syncOutcome.proseExcerpt.replace(/\s+/g, " ").trim()}`
+            );
+          }
+          return `- **F${entry.floor} · \`${entry.generationId}\`** (${entry.genType}) | stageMode=\`${entry.stageMode}\` | 推力=\`${entry.effectivePressure}\`${entry.hasExplicitDirectorNote ? " (含显式指令)" : ""} | 计划:\`${planned}\` → 实注:\`${injected}\` | 抑制:\`${supp}\` | 绿灯分块=${entry.scopedWorldbookScan ? "是" : "否"}\n  - **实注摘要**: ${entry.injectedD0Summary}${extraLines.length > 0 ? `\n${extraLines.join("\n")}` : ""}\n  - **Sync 回执**: ${outcome}`;
         })
       : [`- （暂无逐轮 @D0 审计流水，下次正文生成后自动记录）`]),
     ``,

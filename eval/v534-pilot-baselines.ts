@@ -388,7 +388,10 @@ function runSnapshotOnEngine(
     clonePlain(fixture.applyOptions)
   ).state;
 
-  const compiled = compileFn(afterSync, clonePlain(fixture.compileOptions));
+  const compiled = compileFn(afterSync, {
+    ...clonePlain(fixture.compileOptions),
+    ...(engineLabel === "current_wp_a_engine" ? { legacyV534RelationFormat: true } : {}),
+  });
   return {
     engineLabel,
     stageMode: compiled.stageMode,

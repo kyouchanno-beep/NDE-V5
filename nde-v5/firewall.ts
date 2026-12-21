@@ -87,6 +87,8 @@ export interface CompileCompassOptions {
   rhythmProfile?: RhythmProfile;
   latestUserInput?: string;
   narrativeProfile?: NarrativeProfile;
+  /** Internal archival flag used ONLY by frozen V5.3.4 R05/R06/R07 baseline reproductions. Never set in production. */
+  legacyV534RelationFormat?: boolean;
 }
 
 export interface CompiledCompass {
@@ -325,32 +327,10 @@ export function compileAdvisoryCompass(
 
   const { arcWave, sparks, clocks, pacingNote, onstageDirection } = state.macro;
   const safeGuard = stripNegativeSpoilerBans(arcWave.nonSpoilerGuard);
-  // V5.4 Phase 3 Aged-Guard Precedence:
-  // When multiple confirmed objective facts have settled AFTER `lastBrainFloor` (e.g., consecutive `climax_blank`
-  // or multi-turn play before Brain wakes), preserve durable boundaries (`safeGuard`) without wiping them,
-  // while explicitly prioritizing newer confirmed prose facts (covering both boundary tightening and loosening,
-  // and forbidding inferring permanent permission from one-turn closeness). Zero new Sync fields or keyword regexes.
-  const lastBrainFloor =
-    typeof state.macro.lastBrainFloor === "number" ? state.macro.lastBrainFloor : -1;
-  const postBrainConfirmedFacts = (state.micro.recentFacts || []).filter(
-    (f) =>
-      typeof f.floor === "number" &&
-      f.floor > lastBrainFloor &&
-      (f.epistemicType ?? "fact") === "fact" &&
-      (f.certainty ?? "confirmed") === "confirmed"
-  );
-  const isRelationGuardAged = Boolean(
-    safeGuard &&
-      lastBrainFloor >= 0 &&
-      (postBrainConfirmedFacts.length >= 2 ||
-        (isClimaxBlank &&
-          postBrainConfirmedFacts.length >= 1 &&
-          (state.micro.turnsSinceBrain || 0) >= 2))
-  );
   const formattedGuardLine = safeGuard
-    ? isRelationGuardAged
-      ? `⚖️【关系与分寸】（F${lastBrainFloor} 前序参考基线 · 最新已确认正文优先：若近轮正文已明确改变称谓、态度、权限放宽或边界收紧，一律以最新正文为准；单次亲近或松口不自动视为永久授权，仍在生效的长期底线照常保留）${safeGuard}`
-      : `⚖️【关系与分寸】${safeGuard}`
+    ? options.legacyV534RelationFormat
+      ? `⚖️【关系与分寸】${safeGuard}`
+      : `⚖️【关系与分寸】（参考基线 · 最新明确正文变化优先，既有长期边界继续有效，单次许可不自动外推）${safeGuard}`
     : "";
   const rhythmLine = formatRhythmD0Line(options.rhythmProfile);
 
@@ -423,9 +403,6 @@ export function compileAdvisoryCompass(
     }
     const injectedD0Summary = `mode=decelerate(${lensStageMode}), ${d0Text.length}字 | ${decelSummaryParts.join(" ; ")}`;
 
-    if (isRelationGuardAged) {
-      decelSuppressionReasons.push("relation_guard_aged_precedence");
-    }
     return {
       d0Text,
       d0HeaderText,
@@ -445,7 +422,9 @@ export function compileAdvisoryCompass(
   if (isDecelPreempted) {
     const headerLines: string[] = [
       `<director_guidance version="5.0" mode="advisory_compass">`,
-      `🧭【使用原则】以下为幕后场记提供的当轮关系底线参考（幕后便签与符号勿在正文回显）：已检测到玩家本轮主动发力或显式指令，原降速建议已自动退让失效；请 100% 顺应玩家本轮行动与推进节奏自然展开，仅守住下方关系与分寸底线。`,
+      options.legacyV534RelationFormat
+        ? `🧭【使用原则】以下为幕后场记提供的当轮关系底线参考（幕后便签与符号勿在正文回显）：已检测到玩家本轮主动发力或显式指令，原降速建议已自动退让失效；请 100% 顺应玩家本轮行动与推进节奏自然展开，仅守住下方关系与分寸底线。`
+        : `🧭【使用原则】以下为幕后场记提供的当轮关系与分寸参考（幕后便签与符号勿在正文回显）：已检测到玩家本轮主动发力或显式指令，原降速建议已自动退让失效；请 100% 顺应玩家本轮行动与推进节奏自然展开，参考下方关系与分寸。`,
     ];
     if (options.hasExplicitDirectorNote) {
       headerLines.push(
@@ -466,9 +445,6 @@ export function compileAdvisoryCompass(
       ? "decelerate_preempted_by_explicit_note"
       : "decelerate_preempted_by_strong_action";
     const preemptSuppressionReasons = [preemptionReason];
-    if (isRelationGuardAged) {
-      preemptSuppressionReasons.push("relation_guard_aged_precedence");
-    }
     return {
       d0Text,
       d0HeaderText: d0Text,
@@ -670,13 +646,15 @@ export function compileAdvisoryCompass(
     }
   } else if (isKeepBlank) {
     lines.push(
-      isRelationGuardAged
-        ? `🧭【使用原则】以下为幕后场记提供的当轮关系参考（幕后便签与符号勿在正文回显）：本轮正处高潮、亲密温存、日常沉浸或换盒让戏窗口，不投放额外剧情切口与宏观风向；请完全顺应玩家本轮输入与最新已确认正文事实自然推进，下方前序关系基线中仍生效的长期底线照常保留，与最新正文变化冲突的旧习惯或旧称呼以最新正文为准。`
-        : `🧭【使用原则】以下为幕后场记提供的当轮关系底线参考（幕后便签与符号勿在正文回显）：本轮正处高潮、亲密温存、日常沉浸或换盒让戏窗口，不投放额外剧情切口与宏观风向；请完全顺应玩家本轮输入与当下戏眼自然推进，仅守住下方关系与分寸底线。`
+      options.legacyV534RelationFormat
+        ? `🧭【使用原则】以下为幕后场记提供的当轮关系底线参考（幕后便签与符号勿在正文回显）：本轮正处高潮、亲密温存、日常沉浸或换盒让戏窗口，不投放额外剧情切口与宏观风向；请完全顺应玩家本轮输入与当下戏眼自然推进，仅守住下方关系与分寸底线。`
+        : `🧭【使用原则】以下为幕后场记提供的当轮关系与分寸参考（幕后便签与符号勿在正文回显）：本轮正处高潮、亲密温存、日常沉浸或换盒让戏窗口，不投放额外剧情切口与宏观风向；请完全顺应玩家本轮输入与当下戏眼自然推进，参考下方关系与分寸。`
     );
   } else {
     lines.push(
-      `🧭【使用原则】以下为幕后场记提供的当轮场域与关系底线参考（幕后便签与符号勿在正文回显）：本轮暂无额外候选切口，玩家意图绝对优先，顺应当下互动自然推进即可。`
+      options.legacyV534RelationFormat
+        ? `🧭【使用原则】以下为幕后场记提供的当轮场域与关系底线参考（幕后便签与符号勿在正文回显）：本轮暂无额外候选切口，玩家意图绝对优先，顺应当下互动自然推进即可。`
+        : `🧭【使用原则】以下为幕后场记提供的当轮场域与关系参考（幕后便签与符号勿在正文回显）：本轮暂无额外候选切口，玩家意图绝对优先，顺应当下互动自然推进即可。`
     );
   }
 
@@ -924,9 +902,6 @@ export function compileAdvisoryCompass(
     }
   }
 
-  if (isRelationGuardAged) {
-    suppressionReasons.push("relation_guard_aged_precedence");
-  }
   if (!isKeepBlank && state.micro.staleOnstageDirection) {
     suppressionReasons.push("stale_onstage_muted");
   }

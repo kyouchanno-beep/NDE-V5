@@ -752,6 +752,10 @@ export interface D0AuditEntry {
   scopedWorldbookScan: boolean;
   /** Concise 1-line summary of the @D0 payload actually injected into the main model. */
   injectedD0Summary: string;
+  /** Optional trimmed player input excerpt at GENERATION_STARTED for chronological playtest tracing. */
+  userInputExcerpt?: string;
+  /** Optional actual injected @D0 excerpt at GENERATION_STARTED (bounded for storage safety). */
+  d0TextExcerpt?: string;
   /** Back-linked outcome recorded once Sync completes (or fails) for this floor. */
   syncOutcome?: {
     ok: boolean;
@@ -761,6 +765,7 @@ export interface D0AuditEntry {
     expiredIds: string[];
     nextStageMode?: string;
     factLine?: string;
+    proseExcerpt?: string;
     errorKind?: LlmErrorKind;
     error?: string;
   };

@@ -1,31 +1,45 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
+import { existsSync, readFileSync } from "node:fs";
+import { resolve } from "node:path";
+import vm from "node:vm";
 import { harvestContext } from "./harvester";
-import { parseBrainProseOutput, validateAndSanitizeSyncResult } from "./llm";
+import {
+  parseBrainProseOutput,
+  validateAndSanitizeSyncResult,
+  validateBrainCommitPayload,
+} from "./llm";
 import { buildBrainInitPrompt, buildBrainTickPrompt } from "./prompts";
 import {
   applySyncResult,
+  buildDiagnosticReportMarkdown,
+  buildSlimBackupState,
   clonePlain,
   createDefaultApiSettings,
   createDefaultState,
   evaluateBrainWakeup,
   mergeBrainPayload,
+  NDE_DISPLAY_VERSION,
+  reconcileLoadedChatState,
+  rollbackToFloor,
+  saveFloorCheckpoint,
 } from "./state";
 import { compileAdvisoryCompass } from "./firewall";
 import { selectTailConditionalOperators } from "./funnel";
 import type { ApiSettings, NdeV5State } from "./types";
 
 /**
- * V5.4 Phase 3 Minimal Continuous Offline Replay & Multi-Turn Guard Precedence Suite.
+ * V5.4 Phase 3 Closeout: Continuous Offline Replay & Conditional Relation Guidance Suite.
  *
  * STRICT EVIDENCE BOUNDARY:
  * - [SIMULATED_INPUT]: Canned player turns, Sync JSON outputs, and Brain prose drafts.
  * - [PRODUCTION_RUNTIME]: Real production code paths (`harvestContext`, `parseBrainProseOutput`,
- *   `validateAndSanitizeSyncResult`, `mergeBrainPayload`, `applySyncResult`,
- *   `evaluateBrainWakeup`, `buildBrainInitPrompt`, `buildBrainTickPrompt`,
+ *   `validateBrainCommitPayload`, `validateAndSanitizeSyncResult`, `mergeBrainPayload`,
+ *   `applySyncResult`, `evaluateBrainWakeup`, `buildBrainInitPrompt`, `buildBrainTickPrompt`,
  *   `compileAdvisoryCompass`, `selectTailConditionalOperators`).
  * - This suite verifies deterministic multi-turn state propagation, wakeup gating,
- *   prompt construction, and `@D0` firewall projection WITHOUT live LLM calls.
+ *   prompt construction, Brain commit validation, and full `@D0` firewall projection WITHOUT live LLM calls.
  *   It MUST NOT be cited as proof of real LLM creative writing quality.
  */
 
@@ -61,6 +75,27 @@ function runSyncStep(
   return applied.state;
 }
 
+function commitBrainStep(
+  state: NdeV5State,
+  rawProse: string,
+  floor: number,
+  isInit: boolean
+): NdeV5State {
+  // [PRODUCTION_RUNTIME] Parse + run real Brain commit gate before merging into state
+  const parsed = parseBrainProseOutput(rawProse);
+  assert.ok(parsed, `Brain prose at F${floor} (isInit=${isInit}) must parse cleanly`);
+  const validation = validateBrainCommitPayload(parsed, {
+    existingBackstageVault: state.macro.backstageVault,
+    isInit,
+  });
+  assert.equal(
+    validation.ok,
+    true,
+    `Brain payload at F${floor} must pass validateBrainCommitPayload: ${validation.reason || ""}`
+  );
+  return mergeBrainPayload(state, parsed!, floor, isInit).state;
+}
+
 function compileD0(state: NdeV5State, api: ApiSettings) {
   return compileAdvisoryCompass(state, {
     d0PressureMode: api.d0PressureMode,
@@ -69,7 +104,12 @@ function compileD0(state: NdeV5State, api: ApiSettings) {
   });
 }
 
-test("V5.4-P3-1: multi-turn climax_blank nonSpoilerGuard staleness & latest-fact precedence (consultant 3-turn reproduction)", () => {
+function countOccurrences(text: string, needle: string): number {
+  if (!needle) return 0;
+  return text.split(needle).length - 1;
+}
+
+test("V5.4-P3-1: relation guidance stays a single concise conditional reference across F4/F6/F8 and Brain NO-OP at F10", () => {
   const api = makeAutoApi();
 
   // [SIMULATED_INPUT] Initial Brain output at F4 setting an old nickname habit + durable boundary
@@ -92,20 +132,36 @@ test("V5.4-P3-1: multi-turn climax_blank nonSpoilerGuard staleness & latest-fact
     "1. 桌上的红茶晾得刚好，沈砚顺手把热杯往对方手边推了半寸。｜适用时机：闲聊停顿时｜角色当下态度：放松温和",
   ].join("\n");
 
-  // [PRODUCTION_RUNTIME] Parse + Merge Init
-  const parsedInit = parseBrainProseOutput(initBrainProse);
-  assert.ok(parsedInit, "Init Brain prose must parse cleanly");
-  let state = mergeBrainPayload(createDefaultState("v54_p3_guard_staleness"), parsedInit!, 4, true).state;
+  let state = commitBrainStep(createDefaultState("v54_p3_guard_conditional"), initBrainProse, 4, true);
 
-  // Turn 0 baseline right after Brain Init: NOT aged
-  const d0Init = compileD0(state, api);
-  assert.ok(d0Init.d0Text.includes("⚖️【关系与分寸】"), "Baseline @D0 includes nonSpoilerGuard");
-  assert.ok(
-    !d0Init.suppressionReasons.includes("relation_guard_aged_precedence"),
-    "Fresh Brain guard must NOT trigger aged precedence immediately after Init"
-  );
+  const assertSingleConciseConditionalRelation = (d0Text: string, suppressionReasons: string[], label: string) => {
+    assert.ok(
+      d0Text.includes(
+        "⚖️【关系与分寸】（参考基线 · 最新明确正文变化优先，既有长期边界继续有效，单次许可不自动外推）"
+      ),
+      `${label}: ⚖️【关系与分寸】 must carry concise conditional reference`
+    );
+    assert.equal(
+      countOccurrences(d0Text, "最新明确正文变化优先"),
+      1,
+      `${label}: precedence note must appear exactly ONCE (zero duplicate paragraphs)`
+    );
+    assert.ok(
+      !d0Text.includes("仅守住下方关系与分寸底线"),
+      `${label}: 🧭【使用原则】 must NOT treat relation baseline as an absolute hard floor overriding newer prose`
+    );
+    assert.ok(
+      !suppressionReasons.includes("relation_guard_aged_precedence"),
+      `${label}: fact-count/turn-count aged-guard heuristic must be completely removed`
+    );
+  };
 
-  // [SIMULATED_INPUT] Turn 1 (F6): Player asks to switch from nickname to full name; Sync chooses climax_blank
+  // F4 (immediately after Init)
+  const d0F4 = compileD0(state, api);
+  assertSingleConciseConditionalRelation(d0F4.d0Text, d0F4.suppressionReasons, "F4 init");
+  assert.ok(d0F4.d0Text.includes("未获明确同意绝不擅自翻看对方锁着的工作笔记本"));
+
+  // [SIMULATED_INPUT] F6 (Turn 1): Player switches from nickname to full name; Sync chooses climax_blank
   state = runSyncStep(
     state,
     {
@@ -123,10 +179,22 @@ test("V5.4-P3-1: multi-turn climax_blank nonSpoilerGuard staleness & latest-fact
     6,
     api
   );
-  // [PRODUCTION_RUNTIME] Real wakeup gate must stay asleep (climax_blank + inside cooldown)
-  assert.equal(evaluateBrainWakeup(state, api, 6, false).shouldWake, false, "Turn 1 climax_blank keeps Brain asleep");
+  assert.equal(evaluateBrainWakeup(state, api, 6, false).shouldWake, false, "F6 climax_blank keeps Brain asleep");
 
-  // [SIMULATED_INPUT] Turn 2 (F8): Second consecutive climax_blank turn; full name is already in use
+  // Inspect F6 @D0 immediately after nickname -> full name switch (fixes consultant F6 defect!)
+  const d0F6 = compileD0(state, api);
+  assert.equal(d0F6.stageMode, "climax_blank");
+  assertSingleConciseConditionalRelation(d0F6.d0Text, d0F6.suppressionReasons, "F6 immediate switch");
+  assert.ok(
+    d0F6.d0Text.includes("未获明确同意绝不擅自翻看对方锁着的工作笔记本"),
+    "F6 durable boundary remains intact"
+  );
+  assert.ok(
+    d0F6.d0Text.includes("参考下方关系与分寸"),
+    "F6 keep_blank policy references relation guidance softly without duplicating precedence wording"
+  );
+
+  // [SIMULATED_INPUT] F8 (Turn 2): Second consecutive climax_blank turn; full name in use
   state = runSyncStep(
     state,
     {
@@ -144,30 +212,15 @@ test("V5.4-P3-1: multi-turn climax_blank nonSpoilerGuard staleness & latest-fact
     8,
     api
   );
-  assert.equal(evaluateBrainWakeup(state, api, 8, false).shouldWake, false, "Turn 2 climax_blank keeps Brain asleep");
+  assert.equal(evaluateBrainWakeup(state, api, 8, false).shouldWake, false, "F8 climax_blank keeps Brain asleep");
 
-  // [PRODUCTION_RUNTIME] Compile @D0 on Turn 2: aged guard precedence MUST activate without deleting durable boundary
-  const d0Turn2 = compileD0(state, api);
-  assert.equal(d0Turn2.stageMode, "climax_blank");
-  assert.ok(
-    d0Turn2.suppressionReasons.includes("relation_guard_aged_precedence"),
-    "2nd post-Brain turn with settled facts must activate relation_guard_aged_precedence"
-  );
-  assert.ok(d0Turn2.d0Text.includes("⚖️【关系与分寸】"), "Aged guard keeps standard section anchor");
-  assert.ok(
-    d0Turn2.d0Text.includes("未获明确同意绝不擅自翻看对方锁着的工作笔记本"),
-    "Durable boundary MUST remain intact (no regex slicing or blanket deletion)"
-  );
-  assert.ok(
-    d0Turn2.d0Text.includes("F4 前序参考基线") && d0Turn2.d0Text.includes("最新已确认正文优先"),
-    "@D0 explicitly states latest-confirmed-prose precedence over aged F4 baseline"
-  );
-  assert.ok(
-    d0Turn2.d0Text.includes("权限放宽或边界收紧") && d0Turn2.d0Text.includes("单次亲近或松口不自动视为永久授权"),
-    "@D0 covers both loosening & tightening and forbids treating one-turn closeness as permanent blanket permission"
-  );
+  // Inspect F8 @D0: still single non-duplicated conditional reference (fixes consultant F8 duplication defect!)
+  const d0F8 = compileD0(state, api);
+  assert.equal(d0F8.stageMode, "climax_blank");
+  assertSingleConciseConditionalRelation(d0F8.d0Text, d0F8.suppressionReasons, "F8 2nd climax_blank");
+  assert.ok(d0F8.d0Text.includes("未获明确同意绝不擅自翻看对方锁着的工作笔记本"));
 
-  // [SIMULATED_INPUT] Turn 3 (F10): Third consecutive climax_blank turn
+  // [SIMULATED_INPUT] F10: Simulate a Brain NO-OP reply advancing lastBrainFloor to 10 while old nonSpoilerGuard stays
   state = runSyncStep(
     state,
     {
@@ -185,12 +238,23 @@ test("V5.4-P3-1: multi-turn climax_blank nonSpoilerGuard staleness & latest-fact
     10,
     api
   );
-  assert.equal(evaluateBrainWakeup(state, api, 10, false).shouldWake, false, "Turn 3 climax_blank keeps Brain asleep");
-  const d0Turn3 = compileD0(state, api);
-  assert.ok(d0Turn3.suppressionReasons.includes("relation_guard_aged_precedence"));
-  assert.ok(d0Turn3.d0Text.includes("未获明确同意绝不擅自翻看对方锁着的工作笔记本"));
+  const noopBrainProse = [
+    "===【导演便签】===",
+    "[NO-OP] 当前节奏平稳，暂无需重写底牌与切口。",
+  ].join("\n");
+  state = commitBrainStep(state, noopBrainProse, 10, false);
+  assert.equal(state.macro.lastBrainFloor, 10, "NO-OP Brain reply advances lastBrainFloor to F10");
 
-  // [SIMULATED_INPUT] Later Brain replan at F14 updates nonSpoilerGuard cleanly
+  // Inspect F10 @D0 after NO-OP: conditional reference MUST NOT vanish! (fixes consultant NO-OP defect!)
+  const d0F10AfterNoop = compileD0(state, api);
+  assertSingleConciseConditionalRelation(
+    d0F10AfterNoop.d0Text,
+    d0F10AfterNoop.suppressionReasons,
+    "F10 after Brain NO-OP"
+  );
+  assert.ok(d0F10AfterNoop.d0Text.includes("未获明确同意绝不擅自翻看对方锁着的工作笔记本"));
+
+  // [SIMULATED_INPUT] F14: Real Brain replan updates nonSpoilerGuard cleanly
   const replanBrainProse = [
     "===【导演便签】===",
     "卷名：冬夜灯下",
@@ -205,23 +269,33 @@ test("V5.4-P3-1: multi-turn climax_blank nonSpoilerGuard staleness & latest-fact
     "关系与分寸：在家已自然改口叫全名“林辞”，仍守住不擅动对方锁着的工作笔记本的分寸。",
     "- 暂无新切口",
   ].join("\n");
-  const parsedReplan = parseBrainProseOutput(replanBrainProse);
-  assert.ok(parsedReplan);
-  state = mergeBrainPayload(state, parsedReplan!, 14, false).state;
+  state = commitBrainStep(state, replanBrainProse, 14, false);
 
-  // [PRODUCTION_RUNTIME] Aged precedence resets immediately once Brain updates lastBrainFloor
-  const d0PostReplan = compileD0(state, api);
-  assert.ok(
-    !d0PostReplan.suppressionReasons.includes("relation_guard_aged_precedence"),
-    "Brain replan must reset aged guard precedence cleanly"
+  const d0F14PostReplan = compileD0(state, api);
+  assertSingleConciseConditionalRelation(
+    d0F14PostReplan.d0Text,
+    d0F14PostReplan.suppressionReasons,
+    "F14 post-replan"
   );
-  assert.ok(d0PostReplan.d0Text.includes("已自然改口叫全名“林辞”"));
-  assert.ok(d0PostReplan.d0Text.includes("不擅动对方锁着的工作笔记本"));
+  assert.ok(d0F14PostReplan.d0Text.includes("已自然改口叫全名“林辞”"));
+  assert.ok(d0F14PostReplan.d0Text.includes("不擅动对方锁着的工作笔记本"));
 });
 
-test("V5.4-P3-2: minimal continuous 4-branch offline replay from one shared initial situation (engage / pivot / early-resolve / withdraw)", () => {
+test("V5.4-P3-2: complete 4-branch offline replay with full context, Brain commit validation, and pre/post-replan @D0 inspection", () => {
   const api = makeAutoApi();
   const SECRET_BACKSTAGE_FACT = "去年船坞私下漏报过一笔老旧货驳的船检缺口";
+
+  const sharedCharDescription =
+    "青川船坞老调度长，讲究流程与责任留痕，对港务核查格外谨慎；与顾宁是共事多年的老熟人，私下公道但公事分明。";
+  const sharedWorldbookEntries = [
+    {
+      comment: "青川船坞放行规程",
+      keys: ["青川船坞", "放行", "船检"],
+      content: "出坞驳船需核验船检原件或港务市政豁免回执，潮位窗口按两个班次结算。",
+      constant: true,
+      enabled: true,
+    },
+  ];
 
   // [SIMULATED_INPUT] Shared realistic non-romance dockside opening (F0-F2)
   const baseChat = [
@@ -234,25 +308,24 @@ test("V5.4-P3-2: minimal continuous 4-branch offline replay from one shared init
     chatId: "v54_p3_replay_shared",
     charName: "周慎行",
     userName: "顾宁",
-    charDescription: "青川船坞老调度长，讲究流程与责任留痕，对港务核查格外谨慎。",
-    worldbookEntries: [
-      {
-        comment: "青川船坞放行规程",
-        keys: ["青川船坞", "放行", "船检"],
-        content: "出坞驳船需核验船检原件或港务市政豁免回执，潮位窗口按两个班次结算。",
-        constant: true,
-        enabled: true,
-      },
-    ],
+    charDescription: sharedCharDescription,
+    worldbookEntries: sharedWorldbookEntries,
     chat: baseChat,
   });
 
-  // [PRODUCTION_RUNTIME] Verify Init Prompt constructs cleanly without leaking nonexistent Tick blocks
+  // [PRODUCTION_RUNTIME] Verify Init Prompt constructs cleanly & carries clarified relation vs situational contract
   const initPrompt = buildBrainInitPrompt(baseCtx, createDefaultState("v54_p3_replay_init"), "开卷建盘");
   assert.ok(initPrompt.systemPrompt.includes("各方不必互相敌对"), "Phase 3 non-hostile multi-party prompt active");
+  assert.ok(
+    initPrompt.systemPrompt.includes("临时业务/签字/交易门槛放进 [硬底账] 或当期切口"),
+    "Brain output contract keeps temporary business/signing thresholds out of 关系与分寸"
+  );
   assert.ok(initPrompt.userPrompt.includes("青川船坞放行规程"), "Init prompt harvests shared worldbook");
+  assert.ok(initPrompt.userPrompt.includes("青川船坞老调度长"), "Init prompt harvests shared character card");
 
-  // [SIMULATED_INPUT] Shared Brain Init prose draft (with active A02 hard ledger + objective_deadline clock + 3 sparks)
+  // [SIMULATED_INPUT] Shared Brain Init prose draft:
+  // - Cross-scene relational baseline ONLY in `关系与分寸：`
+  // - Temporary dockside signing threshold strictly inside `[硬底账] HL_CLEAR`
   const sharedInitBrainProse = [
     "===【导演便签】===",
     "卷名：潮前放行单",
@@ -270,16 +343,14 @@ test("V5.4-P3-2: minimal continuous 4-branch offline replay from one shared init
     "",
     "===【当期台前风向与引子】===",
     "场域气压：调度室算盘声与潮风交错，各方按规矩讲条件但不撕破脸。",
-    "关系与分寸：周慎行对顾宁保持老同事式的公事分寸，话留三分余地，签字前绝不松口违规。",
+    "关系与分寸：周慎行与顾宁保持老同事式的公事分寸，私下客气留余地，公事素来重规程留痕。",
     "1. 周慎行把未签字的放行联推回桌中，顺口提到港务复核科两点半前还收补充回执。｜适用时机：玩家继续留在调度室谈放行条件时｜角色当下态度：按章办事、留出合规窗口",
     "2. 车间外林小满拎着沾油的旧工具箱路过窗边，低头翻看去年留底的检修薄。｜适用时机：对话出现停顿或玩家留意窗外动静时｜角色当下态度：热心帮衬但怕添乱",
     "3. [退路] 码头坡口的老茶摊刚揭开竹蒸笼，水汽漫过石阶，正好能先喘口气再定去留。｜适用时机：玩家想暂离调度室换气或另作打算时｜角色当下态度：摊主随和招呼、不问船务",
   ].join("\n");
 
-  // [PRODUCTION_RUNTIME] Parse & merge shared initial state at F2
-  const parsedSharedInit = parseBrainProseOutput(sharedInitBrainProse);
-  assert.ok(parsedSharedInit, "Shared Init Brain prose must parse cleanly");
-  const sharedState = mergeBrainPayload(createDefaultState("v54_p3_shared"), parsedSharedInit!, 2, true).state;
+  // [PRODUCTION_RUNTIME] Parse + validateBrainCommitPayload + merge shared initial state at F2
+  const sharedState = commitBrainStep(createDefaultState("v54_p3_shared"), sharedInitBrainProse, 2, true);
   assert.equal(sharedState.macro.sparks.length, 3, "Shared box has 3 sparks (2 active + 1 safe-exit)");
   assert.equal((sharedState.macro.hardLedgers || []).length, 1, "Shared box registers 1 active A02 hard ledger");
 
@@ -291,15 +362,16 @@ test("V5.4-P3-2: minimal continuous 4-branch offline replay from one shared init
   // Verify Turn-0 shared @D0 baseline: single-card protection + A02 onstage boundary + zero secret leak
   const d0Shared = compileD0(sharedState, api);
   assert.equal(d0Shared.selectedSparkIds.length, 1, "Turn-0 single-card protection holds");
-  assert.ok(d0Shared.d0Text.includes("⚔️【局内行为边界】"), "Shared @D0 projects onstage A02 boundary");
+  assert.ok(d0Shared.d0Text.includes("⚔️【局内行为边界】"), "Shared @D0 projects onstage A02 signing boundary");
+  assert.ok(d0Shared.d0Text.includes("⚖️【关系与分寸】"), "Shared @D0 projects cross-scene relation baseline");
   assert.ok(!d0Shared.d0Text.includes(SECRET_BACKSTAGE_FACT), "Backstage secret MUST NEVER leak to @D0");
 
   // =========================================================================
-  // BRANCH A: Normal Engagement -> Candidate -> Converged -> Natural Wakeup -> Deepened Box
+  // BRANCH A: Normal Engagement -> Candidate (F4) -> Converged (F6) -> Natural Wakeup -> Deepened Box
   // =========================================================================
   {
     let stA = clonePlain(sharedState);
-    // [SIMULATED_INPUT] Turn A1 (F4): Player engages with Zhou's clearance ledger -> Candidate focus
+    // [SIMULATED_INPUT] Turn A1 (F3-F4): Player engages with Zhou's clearance ledger -> Candidate focus
     stA = runSyncStep(
       stA,
       {
@@ -326,7 +398,12 @@ test("V5.4-P3-2: minimal continuous 4-branch offline replay from one shared init
     assert.equal(stA.macro.funnel?.mode, "candidate", "Branch A Turn 1 enters candidate focus");
     assert.equal(evaluateBrainWakeup(stA, api, 4, false).shouldWake, false, "Branch A Turn 1 respects cooldown");
 
-    // [SIMULATED_INPUT] Turn A2 (F6): Player keeps digging into the inspection gap -> Converged!
+    // Pre-replan F4 @D0 check: keeps active A02 boundary + in-progress spark
+    const d0A_F4 = compileD0(stA, api);
+    assert.ok(d0A_F4.d0Text.includes("⚔️【局内行为边界】"), "Branch A F4 keeps active onstage A02 boundary");
+    assert.ok(d0A_F4.selectedSparkIds.includes(sp1Id), "Branch A F4 continues picked spark");
+
+    // [SIMULATED_INPUT] Turn A2 (F5-F6): Player keeps digging into the inspection gap -> Converged!
     stA = runSyncStep(
       stA,
       {
@@ -351,29 +428,43 @@ test("V5.4-P3-2: minimal continuous 4-branch offline replay from one shared init
     );
     assert.equal(stA.macro.funnel?.mode, "converged", "Branch A Turn 2 converges naturally");
 
+    // Pre-replan F6 @D0 check (before Brain deepens the box)
+    const d0BeforeA = compileD0(stA, api);
+    assert.ok(d0BeforeA.d0Text.includes("⚔️【局内行为边界】"), "Branch A pre-replan F6 keeps active A02 boundary");
+    assert.ok(d0BeforeA.d0Text.includes("林小满"), "Branch A pre-replan F6 surfaces Sync-picked sp2");
+    assert.ok(!d0BeforeA.d0Text.includes(SECRET_BACKSTAGE_FACT), "Branch A pre-replan F6 leaks zero secret");
+
     // [PRODUCTION_RUNTIME] Real evaluateBrainWakeup wakes naturally on first converge pierce
     const wakeA = evaluateBrainWakeup(stA, api, 6, false);
     assert.equal(wakeA.shouldWake, true, "Branch A MUST wake Brain naturally via evaluateBrainWakeup");
     assert.ok(wakeA.reason.includes("收束纵深"), `Wake reason should cite converge pierce: ${wakeA.reason}`);
 
-    // [PRODUCTION_RUNTIME] Real Tick prompt mounts A09_CONVERGE_DEPTH and preserves HL_CLEAR
+    // [PRODUCTION_RUNTIME] Complete F0..F6 chat + charDescription + sharedWorldbookEntries
     const ctxA = harvestContext({
       chatId: "v54_p3_replay_a",
       charName: "周慎行",
       userName: "顾宁",
+      charDescription: sharedCharDescription,
+      worldbookEntries: sharedWorldbookEntries,
       chat: [
         ...baseChat,
-        { is_user: true, mes: "我翻开台账对比去年编号，问他缺少的那张检验证是不是留在旧档柜里。" },
-        { is_user: false, mes: "周慎行顿了顿，把柜门钥匙推到桌角，说可以先查联签底稿。" },
+        { is_user: true, mes: "我拉过椅子坐下，把工单与旧台账并排摊开，请周慎行一栏栏核对缺漏项。" },
+        { is_user: false, mes: "周慎行推了推眼镜，指着去年的复检栏低声提醒我先看编号顺序。" },
+        { is_user: true, mes: "我顺着编号翻到缺页处，追问去年那张检验证是不是还压在老档柜里。" },
+        { is_user: false, mes: "周慎行顿了顿，把柜门钥匙推到桌角，改口说可以先调码头联签底稿对照。" },
       ],
     });
+    assert.equal(ctxA.lastFloor, 6, "Branch A chat context reaches full F6");
     const lensesA = selectTailConditionalOperators(stA, 6, { isInit: false });
     assert.ok(lensesA.some((o) => o.id === "A09_CONVERGE_DEPTH"), "Branch A Tick mounts A09_CONVERGE_DEPTH");
     const tickPromptA = buildBrainTickPrompt(ctxA, stA, wakeA.reason);
     assert.ok(tickPromptA.userPrompt.includes("主轴展开与防倒带"));
     assert.ok(tickPromptA.userPrompt.includes("HL_CLEAR｜活跃"));
+    assert.ok(tickPromptA.userPrompt.includes("青川船坞放行规程"), "Branch A Tick includes worldbook");
+    assert.ok(tickPromptA.userPrompt.includes("青川船坞老调度长"), "Branch A Tick includes character card");
+    assert.ok(tickPromptA.userPrompt.includes("码头联签底稿"), "Branch A Tick includes full F6 dialogue");
 
-    // [SIMULATED_INPUT] Deepened Brain Tick box (L1 / L2[前置：L1] / [退路])
+    // [SIMULATED_INPUT] Deepened Brain Tick box (L1 / L2[前置：L1] / [退路]) validated through real commit gate
     const brainAProse = [
       "===【导演便签】===",
       "卷名：潮前放行单",
@@ -386,20 +477,19 @@ test("V5.4-P3-2: minimal continuous 4-branch offline replay from one shared init
       "",
       "===【当期台前风向与引子】===",
       "场域气压：档案柜打开后空气更凝实，每翻一页都牵动签字权。",
-      "关系与分寸：周慎行愿意在顾宁面前翻旧联签底稿，但仍要求所有补充签注走明面流程。",
+      "关系与分寸：周慎行愿意在顾宁面前翻旧联签底稿，公事上仍讲明面留痕。",
       "1. [L1] 旧档柜里压着一份盖有船厂与港务双章的联签副本，日期刚好卡在去年梅雨季前。｜适用时机：翻看档案柜时｜角色当下态度：嘴上克制、暗自留意顾宁是否看出端倪",
       "2. [L2][前置：L1] 若顾宁核对出联签日期与现行驳船编号的出入，周慎行会提出由双方共同补签现场验船单。｜适用时机：指出联签日期出入后｜角色当下态度：务实找折中方案",
       "3. [退路] 窗外拖轮汽笛响起，周慎行借口去盯二号泊位系缆，把安静核对的空间留给顾宁。｜适用时机：玩家想暂缓追问单独消化时｜角色当下态度：体面给台阶",
     ].join("\n");
-    const parsedA = parseBrainProseOutput(brainAProse);
-    assert.ok(parsedA);
-    stA = mergeBrainPayload(stA, parsedA!, 6, false).state;
+    stA = commitBrainStep(stA, brainAProse, 6, false);
 
-    const d0A = compileD0(stA, api);
-    assert.equal(d0A.selectedSparkIds.length, 1, "Deepened box Turn-0 delivers single L1 card");
-    assert.ok(d0A.d0Text.includes("双章的联签副本"), "Deepened L1 card projected to @D0");
-    assert.ok(d0A.d0Text.includes("⚔️【局内行为边界】"), "Active onstage A02 boundary preserved");
-    assert.ok(!d0A.d0Text.includes(SECRET_BACKSTAGE_FACT), "Backstage secret never leaks on deepened Turn-0");
+    const d0AfterA = compileD0(stA, api);
+    assert.equal(d0AfterA.selectedSparkIds.length, 1, "Branch A post-replan Turn-0 delivers single L1 card");
+    assert.ok(d0AfterA.d0Text.includes("双章的联签副本"), "Branch A post-replan L1 card projected to @D0");
+    assert.ok(d0AfterA.d0Text.includes("⚔️【局内行为边界】"), "Branch A post-replan preserves active A02 boundary");
+    assert.ok(d0AfterA.d0Text.includes("⚖️【关系与分寸】"), "Branch A post-replan updates relation guidance");
+    assert.ok(!d0AfterA.d0Text.includes(SECRET_BACKSTAGE_FACT), "Branch A post-replan leaks zero secret");
   }
 
   // =========================================================================
@@ -407,7 +497,7 @@ test("V5.4-P3-2: minimal continuous 4-branch offline replay from one shared init
   // =========================================================================
   {
     let stB = clonePlain(sharedState);
-    // [SIMULATED_INPUT] Turn B1 (F4): Player bypasses paper inspection argument by pulling a municipal digital waiver
+    // [SIMULATED_INPUT] Turn B1 (F3-F4): Player bypasses paper inspection argument by pulling a municipal digital waiver
     stB = runSyncStep(
       stB,
       {
@@ -435,28 +525,45 @@ test("V5.4-P3-2: minimal continuous 4-branch offline replay from one shared init
       api
     );
 
+    // Pre-replan F4 @D0 check: already reflects updated creative-bypass A02 boundary while waiting for replan
+    const d0BeforeB = compileD0(stB, api);
+    assert.equal(d0BeforeB.stageMode, "replan_keep_blank", "Branch B pre-replan holds clean replan_keep_blank");
+    assert.ok(
+      d0BeforeB.d0Text.includes("周慎行承认市政电子豁免单有效"),
+      "Branch B pre-replan @D0 immediately swaps A02 boundary to updated creative-bypass constraint"
+    );
+    assert.ok(
+      !d0BeforeB.d0Text.includes("港务复核科两点半前还收补充回执"),
+      "Branch B pre-replan @D0 drops obsolete paper-inspection spark"
+    );
+
     // [PRODUCTION_RUNTIME] Real evaluateBrainWakeup wakes naturally on replan_urgent
     const wakeB = evaluateBrainWakeup(stB, api, 4, false);
     assert.equal(wakeB.shouldWake, true, "Branch B MUST wake Brain naturally on approach pivot");
 
-    // [PRODUCTION_RUNTIME] Real Tick prompt mounts C05_PIVOT_REFRAME & surfaces updated A02 verdict + improv seed
+    // [PRODUCTION_RUNTIME] Complete F0..F4 chat + charDescription + sharedWorldbookEntries
     const ctxB = harvestContext({
       chatId: "v54_p3_replay_b",
       charName: "周慎行",
       userName: "顾宁",
+      charDescription: sharedCharDescription,
+      worldbookEntries: sharedWorldbookEntries,
       chat: [
         ...baseChat,
         { is_user: true, mes: "我没再争辩原件，直接打给港务值班窗把电子豁免回执发到了调度室邮箱。" },
         { is_user: false, mes: "周慎行盯着屏幕上的电子章看了几秒，收起旧台账：“电子单我认，但码头责任回执得你当面签。”" },
       ],
     });
+    assert.equal(ctxB.lastFloor, 4, "Branch B chat context reaches full F4");
     const lensesB = selectTailConditionalOperators(stB, 4, { isInit: false, hasImprovSeeds: true });
     assert.ok(lensesB.some((o) => o.id === "C05_PIVOT_REFRAME"), "Branch B Tick mounts C05_PIVOT_REFRAME");
     const tickPromptB = buildBrainTickPrompt(ctxB, stB, wakeB.reason);
-    assert.ok(tickPromptB.userPrompt.includes("市政电子豁免单"), "Tick prompt surfaces player's changed approach");
-    assert.ok(tickPromptB.userPrompt.includes("最新核验："), "Tick prompt surfaces updated A02 creative_bypass verdict");
+    assert.ok(tickPromptB.userPrompt.includes("市政电子豁免单"), "Branch B Tick surfaces player's changed approach");
+    assert.ok(tickPromptB.userPrompt.includes("最新核验："), "Branch B Tick surfaces updated A02 creative_bypass verdict");
+    assert.ok(tickPromptB.userPrompt.includes("青川船坞放行规程"), "Branch B Tick includes worldbook");
+    assert.ok(tickPromptB.userPrompt.includes("青川船坞老调度长"), "Branch B Tick includes character card");
 
-    // [SIMULATED_INPUT] Adapted Brain Tick box drops obsolete paper-inspection carrier and opens liability-receipt route
+    // [SIMULATED_INPUT] Adapted Brain Tick box validated through real commit gate
     const brainBProse = [
       "===【导演便签】===",
       "卷名：潮前放行单",
@@ -469,24 +576,23 @@ test("V5.4-P3-2: minimal continuous 4-branch offline replay from one shared init
       "",
       "===【当期台前风向与引子】===",
       "场域气压：旧僵局已破，桌上只剩最后一道责任划分。",
-      "关系与分寸：周慎行对顾宁的办事效率明显高看一眼，公事上仍把签字免责落到纸面。",
+      "关系与分寸：周慎行对顾宁的办事效率明显高看一眼，公事上仍习惯把责任落到明面。",
       "1. 周慎行打印出两份码头现场责任回执，把其中空白备忘栏朝顾宁转了半圈。｜适用时机：电子豁免单核验完成后｜角色当下态度：爽快认账但守住免责底线",
     ].join("\n");
-    const parsedB = parseBrainProseOutput(brainBProse);
-    assert.ok(parsedB);
-    stB = mergeBrainPayload(stB, parsedB!, 4, false).state;
+    stB = commitBrainStep(stB, brainBProse, 4, false);
 
-    const d0B = compileD0(stB, api);
-    assert.ok(d0B.d0Text.includes("码头现场责任回执"), "Branch B @D0 reflects updated A02 boundary & adapted spark");
-    assert.ok(!d0B.d0Text.includes("港务复核科两点半前还收补充回执"), "Obsolete direct-argument carrier is gone");
+    const d0AfterB = compileD0(stB, api);
+    assert.ok(d0AfterB.d0Text.includes("码头现场责任回执"), "Branch B post-replan @D0 reflects updated A02 & spark");
+    assert.ok(!d0AfterB.d0Text.includes("港务复核科两点半前还收补充回执"), "Branch B post-replan drops obsolete carrier");
+    assert.ok(!d0AfterB.d0Text.includes(SECRET_BACKSTAGE_FACT), "Branch B post-replan leaks zero secret");
   }
 
   // =========================================================================
-  // BRANCH C: Early Resolution -> Immediate A02 Drop -> Closed Ledger Surfaced to Brain -> Clean Aftermath
+  // BRANCH C: Early Resolution -> Immediate A02 Drop -> Zero Stale Signing Limit in Relation Line -> Clean Aftermath
   // =========================================================================
   {
     let stC = clonePlain(sharedState);
-    // [SIMULATED_INPUT] Turn C1 (F4): Player resolves the entire clearance dispute in one decisive settlement
+    // [SIMULATED_INPUT] Turn C1 (F3-F4): Player resolves the entire clearance dispute in one decisive settlement
     stC = runSyncStep(
       stC,
       {
@@ -512,21 +618,21 @@ test("V5.4-P3-2: minimal continuous 4-branch offline replay from one shared init
       api
     );
 
-    // [PRODUCTION_RUNTIME] Hard ledger is now resolved & IMMEDIATELY dropped from @D0 before Brain even wakes
-    assert.equal((stC.macro.hardLedgers || [])[0]?.status, "resolved", "Early resolution marks HL_CLEAR resolved");
+    // [PRODUCTION_RUNTIME] Hard ledger is resolved & IMMEDIATELY dropped from @D0; relation line carries ZERO signing threshold!
+    assert.equal((stC.macro.hardLedgers || [])[0]?.status, "resolved", "Branch C marks HL_CLEAR resolved");
     const d0ImmediateC = compileD0(stC, api);
+    assert.ok(!d0ImmediateC.d0Text.includes("⚔️【局内行为边界】"), "Branch C F4 drops resolved A02 immediately");
     assert.ok(
-      !d0ImmediateC.d0Text.includes("⚔️【局内行为边界】"),
-      "Resolved hard ledger MUST disappear from @D0 immediately"
+      !d0ImmediateC.d0Text.includes("签字") && !d0ImmediateC.d0Text.includes("船检原件"),
+      "Branch C F4 pre-replan @D0 (including ⚖️【关系与分寸】) carries ZERO temporary signing restriction"
     );
-    // Inside cooldown with [退路] reserve still intact and scene_shifted=false, WP-A holds replan_keep_blank without panic-piercing
     assert.equal(
       evaluateBrainWakeup(stC, api, 4, false).shouldWake,
       false,
-      "Branch C Turn 1 respects WP-A safe-exit reserve hold inside cooldown while already muting resolved A02"
+      "Branch C F4 respects WP-A safe-exit reserve hold inside cooldown while already muting resolved A02"
     );
 
-    // [SIMULATED_INPUT] Turn C2 (F6): Player finishes seeing the barge out and steps away from the dock -> full depletion / wrap
+    // [SIMULATED_INPUT] Turn C2 (F5-F6): Player sees the barge out and steps away from the dock -> full wrap
     stC = runSyncStep(
       stC,
       {
@@ -544,15 +650,25 @@ test("V5.4-P3-2: minimal continuous 4-branch offline replay from one shared init
       api
     );
 
-    // [PRODUCTION_RUNTIME] Real evaluateBrainWakeup now wakes naturally (all sparks gone + scene_shifted replan_now)
+    // Pre-replan F6 @D0 check: zero A02 boundary, zero stale dockside atmosphere, zero signing restriction
+    const d0PreReplanC = compileD0(stC, api);
+    assert.ok(!d0PreReplanC.d0Text.includes("⚔️【局内行为边界】"), "Branch C F6 pre-replan has zero A02 boundary");
+    assert.ok(
+      !d0PreReplanC.d0Text.includes("签字") && !d0PreReplanC.d0Text.includes("船检原件"),
+      "Branch C F6 pre-replan carries zero stale signing restriction"
+    );
+
+    // [PRODUCTION_RUNTIME] Real evaluateBrainWakeup wakes naturally
     const wakeC = evaluateBrainWakeup(stC, api, 6, false);
     assert.equal(wakeC.shouldWake, true, "Branch C Turn 2 MUST wake Brain naturally via evaluateBrainWakeup");
 
-    // [PRODUCTION_RUNTIME] Real Tick prompt STILL surfaces HL_CLEAR resolved@F4 across turns so Brain does NOT resurrect old restriction
+    // [PRODUCTION_RUNTIME] Complete F0..F6 chat + charDescription + sharedWorldbookEntries
     const ctxC = harvestContext({
       chatId: "v54_p3_replay_c",
       charName: "周慎行",
       userName: "顾宁",
+      charDescription: sharedCharDescription,
+      worldbookEntries: sharedWorldbookEntries,
       chat: [
         ...baseChat,
         { is_user: true, mes: "我干脆把货拆成两批先走轻载，并把港务押金单拍在桌上。" },
@@ -561,17 +677,14 @@ test("V5.4-P3-2: minimal continuous 4-branch offline replay from one shared init
         { is_user: false, mes: "午后江风暖和起来，周慎行靠在门框边挥了挥手。" },
       ],
     });
+    assert.equal(ctxC.lastFloor, 6, "Branch C chat context reaches full F6");
     const tickPromptC = buildBrainTickPrompt(ctxC, stC, wakeC.reason);
-    assert.ok(
-      tickPromptC.userPrompt.includes("本阶段已结案/失效硬底账"),
-      "Branch C Tick prompt MUST surface recently resolved hard ledger to Brain"
-    );
-    assert.ok(
-      tickPromptC.userPrompt.includes("HL_CLEAR｜已解决@F4") && tickPromptC.userPrompt.includes("拆批过驳"),
-      "Branch C Tick prompt includes resolution verdict so Brain won't invent substitute friction"
-    );
+    assert.ok(tickPromptC.userPrompt.includes("本阶段已结案/失效硬底账"));
+    assert.ok(tickPromptC.userPrompt.includes("HL_CLEAR｜已解决@F4") && tickPromptC.userPrompt.includes("拆批过驳"));
+    assert.ok(tickPromptC.userPrompt.includes("青川船坞放行规程"), "Branch C Tick includes worldbook");
+    assert.ok(tickPromptC.userPrompt.includes("青川船坞老调度长"), "Branch C Tick includes character card");
 
-    // [SIMULATED_INPUT] Replanned Brain Tick box cleanly closes clock & shifts to quiet post-work calm
+    // [SIMULATED_INPUT] Replanned Brain Tick box validated through real commit gate
     const brainCProse = [
       "===【导演便签】===",
       "卷名：潮前放行单",
@@ -588,21 +701,23 @@ test("V5.4-P3-2: minimal continuous 4-branch offline replay from one shared init
       "关系与分寸：周慎行与顾宁公事结清后多了几分利落默契，彼此客气随和。",
       "1. 拖轮缓缓带出三号泊位驳船，周慎行顺手拎起搪瓷壶问顾宁要不要在廊下喝口热茶再走。｜适用时机：送船出坞后的轻松空档｜角色当下态度：轻松爽快、不留旧账",
     ].join("\n");
-    const parsedC = parseBrainProseOutput(brainCProse);
-    assert.ok(parsedC);
-    stC = mergeBrainPayload(stC, parsedC!, 6, false).state;
+    stC = commitBrainStep(stC, brainCProse, 6, false);
 
     const d0AfterC = compileD0(stC, api);
-    assert.ok(!d0AfterC.d0Text.includes("⚔️【局内行为边界】"), "Post-resolution @D0 has zero resurrected A02 boundary");
-    assert.ok(d0AfterC.d0Text.includes("喝口热茶"), "Post-resolution @D0 delivers clean aftermath cue");
+    assert.ok(!d0AfterC.d0Text.includes("⚔️【局内行为边界】"), "Branch C post-replan has zero resurrected A02 boundary");
+    assert.ok(
+      !d0AfterC.d0Text.includes("签字") && !d0AfterC.d0Text.includes("船检原件"),
+      "Branch C post-replan carries zero stale signing restriction"
+    );
+    assert.ok(d0AfterC.d0Text.includes("喝口热茶"), "Branch C post-replan delivers clean aftermath cue");
   }
 
   // =========================================================================
-  // BRANCH D: Rejection / Withdrawal -> Offscreen World Continues, Onstage Muted Immediately, Zero Nagging
+  // BRANCH D: Rejection / Withdrawal -> Offscreen World Continues, Onstage Muted Immediately, Zero Stale Signing Limit
   // =========================================================================
   {
     let stD = clonePlain(sharedState);
-    // [SIMULATED_INPUT] Turn D1 (F4): Player declines to keep negotiating, leaves the dock, and returns home
+    // [SIMULATED_INPUT] Turn D1 (F3-F4): Player declines to keep negotiating, leaves the dock, and returns home
     stD = runSyncStep(
       stD,
       {
@@ -629,44 +744,44 @@ test("V5.4-P3-2: minimal continuous 4-branch offline replay from one shared init
     );
 
     // [PRODUCTION_RUNTIME] Offscreen ledger stays active in world, while onstageMuted=true & staleOnstageDirection=true
-    assert.equal((stD.macro.hardLedgers || [])[0]?.status, "active", "Offscreen world event remains active in backstage");
-    assert.equal((stD.macro.hardLedgers || [])[0]?.onstageMuted, true, "Withdrawn ledger is muted onstage immediately");
-    assert.equal(stD.micro.staleOnstageDirection, true, "Scene shift marks old dockside direction stale");
+    assert.equal((stD.macro.hardLedgers || [])[0]?.status, "active", "Branch D backstage ledger remains active");
+    assert.equal((stD.macro.hardLedgers || [])[0]?.onstageMuted, true, "Branch D mutes withdrawn ledger onstage");
+    assert.equal(stD.micro.staleOnstageDirection, true, "Branch D marks old dockside direction stale");
 
-    // [PRODUCTION_RUNTIME] Immediate @D0 MUST suppress both stale dockside direction and offscreen A02 boundary
+    // Pre-replan F4 @D0 check: zero A02 boundary, zero stale dockside direction, ZERO signing restriction
     const d0ImmediateD = compileD0(stD, api);
+    assert.ok(!d0ImmediateD.d0Text.includes("⚔️【局内行为边界】"), "Branch D pre-replan drops offscreen A02 boundary");
+    assert.ok(!d0ImmediateD.d0Text.includes("调度室算盘声"), "Branch D pre-replan mutes stale dockside atmosphere");
     assert.ok(
-      !d0ImmediateD.d0Text.includes("⚔️【局内行为边界】"),
-      "Withdrawn player at home MUST NOT see offscreen dockside A02 boundary"
-    );
-    assert.ok(
-      !d0ImmediateD.d0Text.includes("调度室算盘声"),
-      "Withdrawn player at home MUST NOT see stale dockside onstageDirection"
+      !d0ImmediateD.d0Text.includes("签字") && !d0ImmediateD.d0Text.includes("船检原件"),
+      "Branch D pre-replan @D0 (including ⚖️【关系与分寸】) carries ZERO temporary signing restriction"
     );
 
     // [PRODUCTION_RUNTIME] Real evaluateBrainWakeup wakes naturally on replan_urgent
     const wakeD = evaluateBrainWakeup(stD, api, 4, false);
     assert.equal(wakeD.shouldWake, true, "Branch D MUST wake Brain naturally on withdrawal/scene shift");
 
-    // [PRODUCTION_RUNTIME] Real Tick prompt explicitly shows `活跃·台前暂隐` so Brain keeps offscreen world offstage
+    // [PRODUCTION_RUNTIME] Complete F0..F4 chat + charDescription + sharedWorldbookEntries
     const ctxD = harvestContext({
       chatId: "v54_p3_replay_d",
       charName: "周慎行",
       userName: "顾宁",
+      charDescription: sharedCharDescription,
+      worldbookEntries: sharedWorldbookEntries,
       chat: [
         ...baseChat,
         { is_user: true, mes: "算了，这班潮位我不抢了。我把工单收好，告辞坐电车回了城北公寓。" },
         { is_user: false, mes: "推开公寓门，屋里安静凉爽，阳台的绿植在晚风里轻轻晃着。" },
       ],
     });
+    assert.equal(ctxD.lastFloor, 4, "Branch D chat context reaches full F4");
     const tickPromptD = buildBrainTickPrompt(ctxD, stD, wakeD.reason);
-    assert.ok(
-      tickPromptD.userPrompt.includes("HL_CLEAR｜活跃·台前暂隐"),
-      "Branch D Tick prompt explicitly marks withdrawn ledger as active-but-muted onstage"
-    );
+    assert.ok(tickPromptD.userPrompt.includes("HL_CLEAR｜活跃·台前暂隐"));
+    assert.ok(tickPromptD.userPrompt.includes("青川船坞放行规程"), "Branch D Tick includes worldbook");
+    assert.ok(tickPromptD.userPrompt.includes("青川船坞老调度长"), "Branch D Tick includes character card");
     assert.ok(sp3ExitId.length > 0);
 
-    // [SIMULATED_INPUT] Replanned Brain Tick shifts onstage cleanly to apartment life while keeping dock offscreen
+    // [SIMULATED_INPUT] Replanned Brain Tick validated through real commit gate
     const brainDProse = [
       "===【导演便签】===",
       "卷名：潮前放行单",
@@ -682,15 +797,172 @@ test("V5.4-P3-2: minimal continuous 4-branch offline replay from one shared init
       "关系与分寸：顾宁独自在家休整，暂无外人打扰。",
       "1. 阳台晚风吹得晾衣杆轻响，茶几上摊着上周没看完的旧杂志。｜适用时机：独自在家放松歇息时｜角色当下态度：安静自在、无外部催促",
     ].join("\n");
-    const parsedD = parseBrainProseOutput(brainDProse);
-    assert.ok(parsedD);
-    stD = mergeBrainPayload(stD, parsedD!, 4, false).state;
+    stD = commitBrainStep(stD, brainDProse, 4, false);
 
-    assert.equal((stD.macro.hardLedgers || [])[0]?.status, "active", "Offscreen ledger still tracked in world state");
-    assert.equal((stD.macro.hardLedgers || [])[0]?.onstageMuted, true, "Offscreen ledger stays muted onstage after replan");
+    assert.equal((stD.macro.hardLedgers || [])[0]?.status, "active", "Branch D keeps offscreen ledger active");
+    assert.equal((stD.macro.hardLedgers || [])[0]?.onstageMuted, true, "Branch D keeps offscreen ledger muted onstage");
     const d0AfterD = compileD0(stD, api);
-    assert.ok(d0AfterD.d0Text.includes("旧杂志"), "Branch D @D0 delivers calm home cue");
-    assert.ok(!d0AfterD.d0Text.includes("⚔️【局内行为边界】"), "Branch D @D0 keeps offscreen dockside boundary silent");
-    assert.ok(!d0AfterD.d0Text.includes("周慎行"), "Branch D @D0 does NOT drag withdrawn dockside dispute back onstage");
+    assert.ok(d0AfterD.d0Text.includes("旧杂志"), "Branch D post-replan delivers calm home cue");
+    assert.ok(!d0AfterD.d0Text.includes("⚔️【局内行为边界】"), "Branch D post-replan keeps offscreen A02 silent");
+    assert.ok(!d0AfterD.d0Text.includes("周慎行"), "Branch D post-replan does NOT drag withdrawn dispute onstage");
+    assert.ok(
+      !d0AfterD.d0Text.includes("签字") && !d0AfterD.d0Text.includes("船检原件"),
+      "Branch D post-replan carries zero stale signing restriction"
+    );
   }
 });
+
+test("V5.4-P3-3: V5.4 playtest standalone package integrity, runtime smoke, rollback, V5.3.3 save compatibility, and chronological diagnostics", () => {
+  const FROZEN_V533_SHA256 = "2391732b39b4f795f5ea9fdc3c4be11f7441f8d1cdd1d26d6cbb3463d06ff0c2";
+  const v533Path = resolve(process.cwd(), "NDE-V5.3.3.json");
+  const playtestPath = resolve(process.cwd(), "NDE-V5.4.0-playtest1.json");
+
+  assert.equal(NDE_DISPLAY_VERSION, "5.4.0-playtest1");
+  assert.ok(existsSync(v533Path), "Frozen NDE-V5.3.3.json must remain untouched");
+  assert.equal(
+    createHash("sha256").update(readFileSync(v533Path, "utf-8"), "utf-8").digest("hex"),
+    FROZEN_V533_SHA256,
+    "NDE-V5.3.3.json SHA-256 must never be overwritten"
+  );
+
+  assert.ok(existsSync(playtestPath), "Independent NDE-V5.4.0-playtest1.json must exist");
+  const playtestJson = JSON.parse(readFileSync(playtestPath, "utf-8")) as {
+    type?: string;
+    enabled?: boolean;
+    id?: string;
+    name?: string;
+    info?: string;
+    content?: string;
+  };
+  assert.equal(playtestJson.type, "script");
+  assert.equal(playtestJson.enabled, false, "Playtest script must ship disabled by default for safe coexistence");
+  assert.equal(playtestJson.id, "nde_v5_story_ecology_engine_beta");
+  assert.ok(String(playtestJson.name).includes("5.4.0-playtest1"));
+  assert.ok(String(playtestJson.info).includes("NDE V5.4.0-playtest1"));
+  assert.ok(String(playtestJson.content).startsWith("/* NDE V5.4.0-playtest1"));
+
+  // Load actual built playtest bundle in isolated Node vm and smoke-check init -> sync -> @D0 -> rollback
+  const bundledJs = String(playtestJson.content || "");
+  const tailIdx = bundledJs.lastIndexOf("})();");
+  assert.ok(tailIdx > 0, "Playtest bundle IIFE tail must exist");
+  const instrumented =
+    bundledJs.slice(0, tailIdx) +
+    "\n;globalThis.__PLAYTEST_EXPORTS__ = { createDefaultApiSettings, createDefaultState, parseBrainProseOutput, mergeBrainPayload, applySyncResult, compileAdvisoryCompass, saveFloorCheckpoint, rollbackToFloor, reconcileLoadedChatState, buildDiagnosticReportMarkdown, NDE_DISPLAY_VERSION };\n" +
+    bundledJs.slice(tailIdx);
+  const sandbox: Record<string, unknown> = {
+    window: { __NDE_V5_DISABLE_AUTOBOOT__: true },
+    document: { readyState: "complete", addEventListener() {} },
+    console,
+    setTimeout: () => 0,
+    clearTimeout: () => {},
+    URL,
+    TextEncoder,
+    TextDecoder,
+  };
+  sandbox.globalThis = sandbox;
+  vm.runInNewContext(instrumented, sandbox, { filename: "NDE-V5.4.0-playtest1.vm.js" });
+  const exp = sandbox.__PLAYTEST_EXPORTS__ as {
+    createDefaultApiSettings: typeof createDefaultApiSettings;
+    createDefaultState: typeof createDefaultState;
+    parseBrainProseOutput: typeof parseBrainProseOutput;
+    mergeBrainPayload: typeof mergeBrainPayload;
+    applySyncResult: typeof applySyncResult;
+    compileAdvisoryCompass: typeof compileAdvisoryCompass;
+    saveFloorCheckpoint: typeof saveFloorCheckpoint;
+    rollbackToFloor: typeof rollbackToFloor;
+    reconcileLoadedChatState: typeof reconcileLoadedChatState;
+    buildDiagnosticReportMarkdown: typeof buildDiagnosticReportMarkdown;
+    NDE_DISPLAY_VERSION: string;
+  };
+  assert.equal(exp.NDE_DISPLAY_VERSION, "5.4.0-playtest1");
+
+  const defaultApi = exp.createDefaultApiSettings();
+  assert.equal(defaultApi.brainTriggerMode, "auto");
+  assert.equal(defaultApi.d0PressureMode, "auto");
+  assert.equal(defaultApi.d0MaxPlotSparks, 1);
+
+  // Legacy V5.3.3 save compatibility (missing optional V5.4 audit excerpts & older schemaRevision)
+  const legacySave = createDefaultState("legacy_v533_chat");
+  legacySave.schemaRevision = 533;
+  legacySave.macro.initialized = true;
+  legacySave.macro.arcWave.volumeTitle = "旧存档卷一";
+  legacySave.macro.arcWave.nonSpoilerGuard = "保持体面分寸，不越界。";
+  legacySave.d0AuditTrail = [
+    {
+      generationId: "gen_legacy",
+      floor: 2,
+      genType: "normal",
+      timestamp: 1700000000000,
+      stageMode: "normal",
+      effectivePressure: "subtle",
+      hasExplicitDirectorNote: false,
+      plannedIds: [],
+      injectedIds: [],
+      suppressionReasons: [],
+      scopedWorldbookScan: false,
+      injectedD0Summary: "mode=advisory_compass, 200字 | 无台前切口",
+    },
+  ];
+  const migrated = exp.reconcileLoadedChatState(legacySave, "legacy_v533_chat", 2).state;
+  assert.equal(migrated.macro.initialized, true);
+  const migratedD0 = exp.compileAdvisoryCompass(migrated, { d0PressureMode: "auto" });
+  assert.ok(
+    migratedD0.d0Text.includes("⚖️【关系与分寸】（参考基线 · 最新明确正文变化优先"),
+    "Legacy V5.3.3 save immediately benefits from V5.4 conditional relation guidance"
+  );
+
+  // Checkpoint + rollback + chronological diagnostic report with userInputExcerpt / d0TextExcerpt / proseExcerpt
+  let playState = exp.saveFloorCheckpoint(migrated, 2, 0);
+  playState.d0AuditTrail = [
+    {
+      generationId: "gen_f4",
+      floor: 4,
+      genType: "normal",
+      timestamp: 1700000100000,
+      stageMode: "climax_blank",
+      effectivePressure: "subtle",
+      hasExplicitDirectorNote: false,
+      plannedIds: [],
+      injectedIds: [],
+      suppressionReasons: ["climax_blank"],
+      scopedWorldbookScan: false,
+      injectedD0Summary: "mode=advisory_compass, 260字, 留白仅保底线 | 无台前切口",
+      userInputExcerpt: "我顺手把热茶递过去，笑着说以后在家直接叫全名就好。",
+      d0TextExcerpt: migratedD0.d0Text,
+      syncOutcome: {
+        ok: true,
+        floor: 4,
+        swipeId: 0,
+        consumedIds: [],
+        expiredIds: [],
+        nextStageMode: "climax_blank",
+        factLine: "双方约定在家改叫全名。",
+        proseExcerpt: "他接过茶杯顿了半秒，点头应了一声，随即自然改口唤了全名。",
+      },
+    },
+    ...(playState.d0AuditTrail || []),
+  ];
+  const diagMd = buildDiagnosticReportMarkdown({
+    state: playState,
+    apiSettings: defaultApi,
+    lastD0Text: migratedD0.d0Text,
+    charName: "测试角色",
+    userName: "作者",
+  });
+  assert.ok(diagMd.includes("NDE V5.4.0-playtest1"));
+  assert.ok(diagMd.includes("玩家输入节选"));
+  assert.ok(diagMd.includes("当轮实注 @D0 原文"));
+  assert.ok(diagMd.includes("正文节选"));
+  assert.ok(diagMd.includes("gen_legacy"), "Legacy audit entry without excerpts still renders cleanly");
+
+  const slim = buildSlimBackupState(playState);
+  assert.equal((slim.d0AuditTrail || []).length, 0, "Slim localStorage backup continues stripping d0AuditTrail");
+
+  const rolled = rollbackToFloor(playState, 2);
+  assert.equal(rolled.rolledBack, true, "Rollback to F2 checkpoint succeeds cleanly");
+  assert.ok(
+    !(rolled.state.d0AuditTrail || []).some((e) => e.floor > 2),
+    "Rollback prunes post-F2 d0AuditTrail entries cleanly"
+  );
+});
+

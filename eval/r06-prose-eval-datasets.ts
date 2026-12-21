@@ -103,7 +103,10 @@ function compileLiveWpAArmC(fixture: R06WpAFixtureInput): {
     clonePlain(fixture.applyOptions)
   ).state;
 
-  const compiled = compileAdvisoryCompass(afterSync, clonePlain(fixture.compileOptions));
+  const compiled = compileAdvisoryCompass(afterSync, {
+    ...clonePlain(fixture.compileOptions),
+    legacyV534RelationFormat: true,
+  });
   return {
     d0Text: compiled.d0Text,
     d0Sha256: sha256Hex(compiled.d0Text),

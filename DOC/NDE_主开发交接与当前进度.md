@@ -12,9 +12,13 @@
   - 文件：`NDE-V5.3.3.json`
   - SHA-256：`2391732b39b4f795f5ea9fdc3c4be11f7441f8d1cdd1d26d6cbb3463d06ff0c2`
   - 状态：**完全未改动**，同时作为 V5.3.4 先导实验 Arm B 的真实离线对照源。
+- **独立作者试玩包（V5.4 第一版完整作者试玩）**：
+  - 文件：`NDE-V5.4.0-playtest1.json`
+  - SHA-256：`b0a37e7048c677230f387f28f749cf3e0e3ca3aa23bdc25a3d3864c43fac77a0`
+  - 脚本身份：`id: "nde_v5_story_ecology_engine_beta"`、`name: "NDE 故事生态 (5.4.0-playtest1 实测版)"`、`enabled: false`（默认关闭，避免与 `NDE-V5.3.3.json` 双开冲突；试玩前请在酒馆助手脚本库先关闭 V5.3.3 再启用本试玩版，API 设置与旧存档自动兼容沿用）。
 - **当前开发分支 / 源码状态**：
-  - 源码已推进至 **V5.4 第二阶段收口修复 + 第三阶段世界因果、多方动态、宏观连拍与玩家兴趣传导可玩草稿**（承接基线 `df045ee` / 顾问更新 `bc7f07b`，开发者本轮离线自测完成：**332/332** 项离线单测通过〔排除 B 历史不兼容旧测试 `nde-v5/v533-freeze-migration.test.ts`，遵嘱未改动该文件亦未修改生产接口适配〕，0 真实模型调用；R08 方案 3 仍隔离于 Eval 侧未合入生产）。
-  - 注：当前工作区容器未包含 `.git` 元数据目录，因此交接以仓库实际文件与冻结包 `NDE-V5.3.3.json` SHA-256 为锚点；提交到 GitHub 时请以 `git diff` 与单测结果作为提交审计依据。
+  - 源码已完成 **V5.4 第三阶段最小必要收口与第一版作者试玩准备**（承接基线 `e9f2ffe` + B 删除旧不兼容测试 `f2b1b43`，开发者本轮离线自测完成：**341/341** 项全量离线单测通过〔**含 `curator/*.test.ts`，零排除**〕，`npm run lint`（`tsc --noEmit`）0 错误，`npm run build` 通过，0 次真实模型调用；已按计划暂停继续扩写 Brain 创作 Prompt 与其他 L3 重构，进入作者实玩验证阶段；R08 方案 3 仍隔离于 Eval 侧未合入生产）。
+  - 注：当前工作区容器未包含 `.git` 元数据目录，因此交接以仓库实际文件、冻结包 `NDE-V5.3.3.json` SHA-256 及试玩包 `NDE-V5.4.0-playtest1.json` SHA-256 为锚点；提交到 GitHub 时请以 `git diff` 与全量单测结果作为提交审计依据。
 
 ---
 
@@ -79,36 +83,36 @@
 
 ---
 
-## 5. 当前状态与待完成队列（V5.4 第二阶段收口 + 第三阶段完整可玩草稿离线完成 · 0 真实调用 · 待独立审查与真实模型验证）
+## 5. 当前状态与待完成队列（V5.4 第一版作者试玩包就绪 · 0 真实调用 · 暂停扩写等待作者试玩反馈）
 
-1. **【本轮完成 · 开发者离线自测通过，0 真实模型调用，待独立审查与真实模型验证】V5.4 第二阶段收口 + 第三阶段（世界因果、多方动态、宏观连拍与玩家兴趣传导）**：
-   - **已落地能力（一、第二阶段收口修复）**：
-     - **移除自选视角 `0~2 问` 机械配额与冗余重复（`nde-v5/prompts.ts`、`nde-v5/engine.test.ts`）**：清除原 4 问中与常驻主干重复的自检条目与 `0~2 问` 配额，替换为零配额、只覆盖增量决策维度的《可选深思切角》（时序与旧事增量 / 人选与关系距离 / 当下完整 vs 前提失效），同步移除绑定字样的脆弱单测断言。
-     - **整体校准条件透镜语义（`nde-v5/funnel.ts`）**：结构性拆清冲突张力（`hasConflictTension`）、亲密/余波高强度情绪（`intimate`/`aftermath`）、世界时钟类型（`objective_deadline` vs `event_pressure`）、硬底账与叙事侧重（`social_depth` 不再视为对抗型多方博弈，仅 `scheme_tactics`/`dark_pressure` 属对抗向）。离线覆盖顾问复现的全部 3 类边界：① 平静日常 + 到点 `objective_deadline` 保留 `C03`、不误挂 `C04`/`A03`；② `friction`/`peak` + `intimate` + 到点 `objective_deadline` 不误挂 `C04`/`A03`（也不强行退回 `C03`）；③ 平静日常无账无钟仅开 `social_depth` 保留 `C03`、不误挂 `C04`；同时真实冲突/压力时钟/硬底账场景照常挂 `C04`。
-     - **多轮 `nonSpoilerGuard` 滞后与最新事实优先保护（`nde-v5/firewall.ts`、`nde-v5/prompts.ts`）**：0 新增 Sync 字段、0 新增调用、0 自然语言关键词裁剪。当 Brain 暂未重编、但自 `lastBrainFloor` 后已沉淀 `>=2` 条已确认事实（或 `climax_blank` 下连续 `turnsSinceBrain >= 2` 且已沉淀 `>=1` 条已确认事实）时，`compileAdvisoryCompass` 完整保留 `⚖️【关系与分寸】` 与长期底线原文并附加前序基线与最新已确认正文优先声明（`relation_guard_aged_precedence`），双向覆盖权限放宽与边界收紧、明示单次亲近或松口不自动视为永久授权，待 Brain 下次重编推进 `lastBrainFloor` 后自动清零；Brain 侧 `关系与分寸：` 亦同步强调聚焦可持续多轮的稳固边界而非单轮易变小习惯。
-     - **可选 `intimacy` 重点加强模块去模板化（`nde-v5/prompts.ts`）**：移除原“动情反羞/小出糗/固定推拉/局促露怯”单一审美偏置，改为强调场景亲近可供性发现、跨风格人物品味多样性、多维非同步或顺畅同频、纯然完整的当下相处、共同微文化与成年人真实意愿/接球空间。
-   - **已落地能力（二、吸收 GAL STAGE4/5 与亲密研究二阶段，完成 V5.4 第三阶段主干草稿）**：
-     - **世界自主运转与非敌对多方因果（`nde-v5/prompts.ts`、`nde-v5/funnel.ts`）**：外轨明确区分玩家不在场时哪些事务自然推进、哪些因缺条件暂缓、哪些机会移位/过期（既不冻结世界，也不做无关播报）；纳入非敌对多方因果与谁都没完全计划过的涌现局面，同时平等允许目标一致、直接善意、顺畅合作与无算计的平实生活。
-     - **宏观连拍编排与选拍判断（`nde-v5/prompts.ts`）**：吸收分别检视「人物可信度」与「互动趣味」、「价值先于重量」、「当下日常可自足不硬加伏笔」、顺应玩家投入不为了“换节奏”硬打断、跨拍时序增量、角色随反馈自愿调整/放弃计划以及旧前提失效即干脆清退不硬造替代触发。
-     - **玩家兴趣传导与已结案硬底账显式透传（`nde-v5/prompts.ts`）**：`buildBrainTickPrompt` 的 `liveLedgerBundle` 新增透传本阶段刚 `resolved`/`invalidated`（`lastUpdatedFloor > state.macro.lastBrainFloor`）的硬底账（`【✅ 本阶段已结案/失效硬底账】`）及结案依据，防止玩家提前解决或绕过旧难题后，Brain 在下次换盒时复活过时限制或强造替代阻力；大/小披萨纵深与转向透镜同步强化“底层仍成立动机/约束 vs 已失效载体”分离。
-     - **Brain 与未来 Curator 的职责边界**：Brain 保持完全独立自足（无 Curator 也可完整运行世界因果、多方动态与硬底账维护），零耦合 `curator/*`，不建立重复真相库或独立 Situation Engine；未来若接入 Curator 仅承担低频异步历史治理。
-   - **其余 L3 叙事基调/焦点模块模板化风险审计（本轮仅记录、按范围不顺手重构）**：
-     - `dark_pressure`：偏向特定桥段示例（“缺席者传讯/旧物骤然冻僵”“无灵魂顺从反噬”），跨题材通用性待后续收拢；
-     - `social_depth`：偏向官场/交易型算盘示例（“高层怕担责 / 基层报喜不报忧 / 顺坡送人情 / 架高格局翻篇”），易使友好协作或真诚人际偏世故；
-     - `scheme_tactics`：内嵌具体博弈招式清单（“装吃亏防反悔 / 接住多余下马威 / 摇摆票 / 强塞烫手筹码”），后续宜抽象为原则与约束判断；
-     - `mystery_loop`：整体较克制，仅略偏“重返旧地同境对照”。
-   - **离线已验证行为（开发者自测，0 真实模型调用）**：
-     - **332/332** 项离线自动化测试通过（排除 B 历史残留不兼容测试 `nde-v5/v533-freeze-migration.test.ts`），含新增 `nde-v5/v54-phase3-replay.test.ts`：
-       - `V5.4-P3-1`：复现顾问 3 轮连续 `climax_blank` 下 `nonSpoilerGuard` 滞后场景，验证 Brain 不误醒、`relation_guard_aged_precedence` 正确激活且不删长期底线、Brain 重编后干净复原；
-       - `V5.4-P3-2`：基于同一初始非恋爱多方船坞局面，分叉跑通**正常参与 / 改换做法 / 提前解决 / 拒绝撤离** 4 条连续多轮路径（全部调用真实生产 `harvestContext` / `parseBrainProseOutput` / `validateAndSanitizeSyncResult` / `mergeBrainPayload` / `applySyncResult` / `evaluateBrainWakeup` / `buildBrainInitPrompt` / `buildBrainTickPrompt` / `compileAdvisoryCompass` / `selectTailConditionalOperators`，严禁跳过真实唤醒检查）。**证据边界明示**：该回放使用 `[SIMULATED_INPUT]` 模拟玩家/Sync/Brain 输出，仅证明生产运行时状态机、唤醒门控、Prompt 组装与 `@D0` 防火墙链路工作正常，**不代表真实 LLM 的创作或遵循质量**。
-     - 实际生成 Prompt 复核（`BRAIN-08`～`BRAIN-12`）：Init 7,094 字 / Tick 8,292 字（较 Phase 2 仅增约 370~388 字，未发生 Prompt 膨胀），Variant A > B > C 梯度保持完整，0 处残留 `0~2 问`，`intimacy` 模块 411 字且无旧偏置字样。
-     - `compile_applet`（`npm run build`）通过；`npx tsc --noEmit` 除 B 未触碰的 `nde-v5/v533-freeze-migration.test.ts` 外 0 错误；隔离打包 `node nde-v5/build.mjs --beta 5.4.0-p3-check` 通过（1,223,986 bytes）并已清理临时产物；冻结包 `NDE-V5.3.3.json` SHA-256 校验未变；Playwright 无头浏览器巡检 `http://localhost:3000` 正常渲染，0 控制台错误。
+1. **【本轮完成 · 开发者离线自测通过，0 真实模型调用，待作者实玩验证与独立复核】V5.4 第三阶段最小必要收口与第一版作者试玩准备（`5.4.0-playtest1`）**：
+   - **一、重新处理关系与分寸指引的时效性（`nde-v5/firewall.ts`、`DOC/NDE_Prompt工程契约与维护手册.md`）**：
+     - 彻底移除按“累计已确认事实条数 / 经过轮数”判断关系指引过期的启发式（删除 `postBrainConfirmedFacts`、`isRelationGuardAged`、`relation_guard_aged_precedence`）。
+     - 生产路径将 `⚖️【关系与分寸】` 直接表述为单一简短条件参考：`⚖️【关系与分寸】（参考基线 · 最新明确正文变化优先，既有长期边界继续有效，单次许可不自动外推）{safeGuard}`，并同步将 `keep_blank` 与 `decelerate_preempted` 的 `🧭【使用原则】` 改为柔和引用（`参考下方关系与分寸`，不再写“仅守住下方关系与分寸底线”，也不再与关系栏重复解释优先级）。
+     - 解决了顾问复现的全部 3 个缺陷：F6 刚改叫全名即生效、F8 仅保留 1 处简短条件说明无双段重复、F10 模拟 Brain `NO-OP` 刷新 `lastBrainFloor` 后条件说明不再消失。0 新增 Sync 字段、0 关键词匹配、0 额外模型调用；历史 V5.3.3/V5.3.4 冻结评测归档（Batch 0 / R03 / R05 / R06 / R07）通过仅限离线归档加载器传入的内部开关 `legacyV534RelationFormat` 保持原哈希逐字节可复现（生产路径永不开启）。
+   - **二、厘清关系指引与临时局势约束的职责（`nde-v5/prompts.ts`、`DOC/NDE_Prompt工程契约与维护手册.md`）**：
+     - 仅在现有 `关系与分寸：` 字段契约内收紧职责边界（停止继续扩写 Brain 创作能力 Prompt）：明确 `关系与分寸：` 优先保留跨场成立的真实关系基线、个人边界与自然性格毛边；单场临时业务/签字/交易门槛放进 `[硬底账]` 或当期切口。
+   - **三、补齐现有四分支离线回放（`nde-v5/v54-phase3-replay.test.ts`，未扩张测试案例库）**：
+     - `V5.4-P3-1`：覆盖 F4（Init 后）、F6（刚改口叫全名）、F8（连续 `climax_blank`）、F10（真实解析并提交 `[NO-OP]` 推进 `lastBrainFloor` 后）与 F14（重编后）全链条 `@D0`，确认单一无重复条件参考、长期底线保留且无过期启发式残留。
+     - `V5.4-P3-2`：补齐四分支全部楼层聊天上下文（含 A 分支完整 F0～F6）、角色卡与共享世界书；Init 与 A/B/C/D 四分支重编全部经过真实生产 `validateBrainCommitPayload` 校验；核查四分支重编前后的完整 `@D0`，确认 C（提前解决）与 D（撤离回家）在重编前与重编后均无临时签字限制残留。
+   - **四、构建独立 V5.4 作者试玩包、修齐版本标识并复用现有诊断链路（`NDE-V5.4.0-playtest1.json`、`nde-v5/build.mjs`、`nde-v5/state.ts`、`nde-v5/types.ts`、`nde-v5/orchestrator.ts`、`nde-v5/snapshot-export.ts`、`eval/single-brain.ts`）**：
+     - 通过 `node nde-v5/build.mjs --beta 5.4.0-playtest1` 独立构建 `NDE-V5.4.0-playtest1.json`（SHA-256 `b0a37e7048c677230f387f28f749cf3e0e3ca3aa23bdc25a3d3864c43fac77a0`，默认 `enabled: false`），**冻结包 `NDE-V5.3.3.json` 零改动**（SHA-256 仍为 `2391732b39b4f795f5ea9fdc3c4be11f7441f8d1cdd1d26d6cbb3463d06ff0c2`）。
+     - 统一源码与 Eval 版本标识：导出 `NDE_DISPLAY_VERSION`（默认 `"5.4.0-playtest1"`，打包时由 `__NDE_BUILD_VERSION__` 注入），贯通诊断报告、快照导出（`snapshot-export.ts`）与日常内置案例单次模拟（`eval/single-brain.ts`；导入快照仍忠实保留其原 `snap.engineVersion`）。
+     - 轻量复用现有诊断链路（0 新增 UI 面板或设置项）：在 `D0AuditEntry` 追加向后兼容的可选节选字段（`userInputExcerpt`、`d0TextExcerpt`、`syncOutcome.proseExcerpt`，精简兜底备份与脱敏快照仍自动剥离 `d0AuditTrail`），在现有「全量诊断挑刺包」4.1 节与第 6 节结合即可按时间顺序对照 **Brain 输出 → 玩家输入 → 实际注入 `@D0` → 正文节选 → Sync 结算 → 下一次 Brain 重编**。
+     - `V5.4-P3-3` 在隔离 Node `vm` 中加载真实构建产物 `NDE-V5.4.0-playtest1.json`，离线验证默认设置、旧 V5.3.3 存档无损迁移、Checkpoint 回滚、向后兼容诊断导出与冻结包 SHA-256 完整性。
+   - **离线全量验收结果（开发者自测，0 真实模型调用）**：
+     - 全量测试（**含 `curator/*.test.ts`，零排除**）：**341/341** 通过；
+     - `npm run lint`（`tsc --noEmit`）：0 错误；
+     - `npm run build`：通过；
+     - Playwright 无头浏览器巡检 `http://localhost:3000`（1440×900）：评测台主页面正常渲染，0 控制台错误、0 警告。
+   - **作者试玩与问题留痕指引**：
+     - ① 在酒馆助手导入 `NDE-V5.4.0-playtest1.json`；② 先关闭正式版 `NDE 故事生态 (V5.3.3)` 开关，再开启 `NDE 故事生态 (5.4.0-playtest1 实测版)`（切勿双开）；③ 沿用默认设置正常开卷与连续多轮游玩（含回滚、切换、重编）；④ 遇到异常或需复盘的连续段落时，直接在 NDE 面板导出「诊断挑刺包 Markdown」即可完整保留玩家输入、每轮实注 `@D0`、正文节选、Sync 回执与 Brain 调试入参/原文，必要时再导出单节点 Eval 快照供单次 Brain 模拟复现。
    - **尚未经真实模型验证的效果**：
-     - 真实强/中模型下 Brain 能否自然呈现非敌对多方涌现与善意平实生活的平衡、能否真正执行自愿修改/放弃旧计划与不强造替代阻力、去模板后的 `intimacy` 模块能否提升多风格自然度、以及正文模型在连续 `climax_blank` 下对 `relation_guard_aged_precedence` 的实际遵循度——均待真实模型试玩与 Eval 验证。
+     - 真实强/中模型试玩下，正文模型对新 `⚖️【关系与分寸】` 简短条件参考的实际遵循度、Brain 是否能稳定把临时业务门槛归入 `[硬底账]` 而非 `关系与分寸：`、以及 V5.4 第三阶段世界自主运转/非敌对多方因果/去模板 `intimacy` 在真实长程游玩中的体感表现，均待作者第一轮实玩反馈后再决定后续修复优先级。
    - **未触碰边界**：
-     - 冻结包 `NDE-V5.3.3.json`、`DOC/NDE_长期协作与设计判断.md`、`REF/*`、`curator/*`、B 的 `nde-v5/v533-freeze-migration.test.ts`、Sync JSON 协议字段、用户设置项、`selectDefaultFirstTurnSparks()` 首轮单卡保护、以及隔离在 Eval 侧的 R08 均未触碰。
-2. **【已完成并经独立审查通过 · 历史基线留档】V5.4 第一/二阶段基线（`df045ee`）与 V5.3.4 WP-A / R05 / R06 / R07 / R08 / Route B 原型**：
-   - WP-A 确定性修复（`b01dd76` / `a2fbf11`）、R05/R06/R07/R08 全套冻结离线数据集与哈希、Route B 原型与 V5.4 Phase 1/2 基线均完整保留且 100% 回归通过。
+     - 冻结包 `NDE-V5.3.3.json`、`DOC/NDE_长期协作与设计判断.md`、`REF/*`、`curator/*`、Sync JSON 协议字段、用户设置项、其余 L3 模块（`dark_pressure` / `social_depth` / `scheme_tactics` / `mystery_loop`）、`selectDefaultFirstTurnSparks()` 首轮单卡保护、以及隔离在 Eval 侧的 R08 均未触碰。
+2. **【已通过独立审查 · 历史基线留档】V5.4 第一/二/三阶段草稿（`df045ee` / `e9f2ffe` / `f2b1b43`）与 V5.3.4 WP-A / R05 / R06 / R07 / R08 / Route B 原型**：
+   - 方向性审查全部通过；WP-A 确定性修复（`b01dd76` / `a2fbf11`）、R05/R06/R07/R08 全套冻结离线数据集与哈希、Route B 原型及 B 侧独立 `curator/*.test.ts` 均 100% 回归通过。
 
 ---
 
@@ -146,19 +150,19 @@
 ## 8. 常用本地验证与构建命令
 
 ```bash
-# 1. 运行全部离线自动化测试（0 真实 API 调用）
-npx --yes tsx --test nde-v5/*.test.ts eval/*.test.ts src/utils/*.test.ts
+# 1. 运行全量离线自动化测试（含 curator/*.test.ts，零排除，0 真实 API 调用）
+npx --yes tsx --test nde-v5/*.test.ts eval/*.test.ts src/utils/*.test.ts curator/*.test.ts
 
-# 2. 单独运行 V5.3.4 WP-A 与 WP-B 核心专项测试
-npx --yes tsx --test nde-v5/v534-deterministic-fixes.test.ts eval/v534-prose-pilot.test.ts
+# 2. 单独运行 V5.4 收口四分支回放、试玩包完整性与 WP-A 专项测试
+npx --yes tsx --test nde-v5/v54-phase3-replay.test.ts nde-v5/v534-deterministic-fixes.test.ts
 
-# 3. 隔离验证引擎产包打包（严禁直接不带 --beta 运行，避免覆盖 NDE-V5.3.3.json）
-node nde-v5/build.mjs --beta 5.3.4-check
-rm -f NDE-V5.3.4-check.json nde-v5/dist/nde-v5.beta.bundle.js
+# 3. 重建独立 V5.4 作者试玩包（严禁不带 --beta 运行，绝不覆盖 NDE-V5.3.3.json）
+node nde-v5/build.mjs --beta 5.4.0-playtest1
 
-# 4. 校验冻结产包 NDE-V5.3.3.json 未被改动
-sha256sum NDE-V5.3.3.json
-# 期望：2391732b39b4f795f5ea9fdc3c4be11f7441f8d1cdd1d26d6cbb3463d06ff0c2
+# 4. 校验冻结正式包与 V5.4 试玩包指纹
+sha256sum NDE-V5.3.3.json NDE-V5.4.0-playtest1.json
+# NDE-V5.3.3.json 期望：2391732b39b4f795f5ea9fdc3c4be11f7441f8d1cdd1d26d6cbb3463d06ff0c2
+# NDE-V5.4.0-playtest1.json 期望：b0a37e7048c677230f387f28f749cf3e0e3ca3aa23bdc25a3d3864c43fac77a0
 
 # 5. 前端类型检查与生产构建
 npm run lint
@@ -170,14 +174,14 @@ npm run build
 ## 9. 核心源码与模块地图
 
 - **生产引擎（`nde-v5/`）**：
-  - `types.ts` — 全部状态与协议类型（含 `D0ReasonCode`、`lastEmptyPickDiagnostics`、`MacroBoard.intentionalEmptyBox`）。
-  - `prompts.ts` — Brain/Sync/圆桌系统与用户 Prompt 构造（V5.4 Phase 1 去机械配额 + Phase 2 人物真实感与自主性 + Phase 3 世界自主运转/非敌对多方因果/宏观连拍取舍/零配额可选深思切角/去模板化 `intimacy` 模块/Tick 透传刚结案或失效硬底账）。
+  - `types.ts` — 全部状态与协议类型（含 `D0ReasonCode`、`lastEmptyPickDiagnostics`、`MacroBoard.intentionalEmptyBox` 与 `D0AuditEntry` 可选时序留痕节选字段）。
+  - `prompts.ts` — Brain/Sync/圆桌系统与用户 Prompt 构造（V5.4 Phase 1~3 主干 + `关系与分寸：` 与 `[硬底账]` 职责边界收口）。
   - `funnel.ts` — 大小漏斗与 V5.4 Phase 3 校准后情境聚焦透镜（`C01`～`C05`、`A03`/`A04`/`A06`/`A09`，严格分离冲突张力、亲密/余波情绪、时钟类型与 `social_depth`）。
-  - `state.ts` — Sync 结算、退路卡/普通切口分流、结构化谓词、`intentionalEmptyBox` 冷却期防抖唤醒判定与状态合并。
-  - `firewall.ts` — `@D0` 零剧透编译、多轮滞后 `nonSpoilerGuard` 最新事实优先协议（`relation_guard_aged_precedence`）、混合退路卡单张降权、三轨减速与 A02 适用性、6 类零卡一致输出。
-  - `orchestrator.ts` — ST 运行时主调度、指令冻结与手动覆写入口。
-  - `snapshot-export.ts` — 脱敏白名单快照导出。
-  - `v534-deterministic-fixes.test.ts`、`engine.test.ts` & `v54-phase3-replay.test.ts` — WP-A 确定性回归、R04 反事实测试、V5.4 Phase 1/2/3 透镜/配额/人物/世界因果单测、以及 Phase 3 多轮滞后守卫复现与 4 分支连续离线回放。
+  - `state.ts` — `NDE_DISPLAY_VERSION`（默认 `"5.4.0-playtest1"`）、Sync 结算、退路卡/普通切口分流、结构化谓词、`intentionalEmptyBox` 冷却期防抖唤醒判定、状态合并与 4.1 节时序诊断导出。
+  - `firewall.ts` — `@D0` 零剧透编译、简短条件参考 `⚖️【关系与分寸】`（最新明确正文变化优先、既有长期边界有效、单次许可不自动外推；历史 V5.3.3/V5.3.4 归档通过内部 `legacyV534RelationFormat` 保真）、混合退路卡单张降权、三轨减速与 A02 适用性、6 类零卡一致输出。
+  - `orchestrator.ts` — ST 运行时主调度、指令冻结、手动覆写入口与逐轮 `@D0` 玩家输入/实注原文/正文节选回填。
+  - `snapshot-export.ts` — 脱敏白名单快照导出（默认透传 `NDE_DISPLAY_VERSION`）。
+  - `v534-deterministic-fixes.test.ts`、`engine.test.ts` & `v54-phase3-replay.test.ts` — WP-A 确定性回归、R04 反事实测试、V5.4 Phase 1/2/3 单测、F4/F6/F8/F10 NO-OP 关系指引测试、完整上下文四分支离线回放（含真实 `validateBrainCommitPayload` 与重编前后完整 `@D0` 检验）以及 `NDE-V5.4.0-playtest1.json` 真实打包产物离线运行冒烟验证。
 - **Eval 数据集与后端（`eval/` & `server.ts`）**：
   - `eval/datasets/l1-brain-snapshots.ts` — 官方 Brain 单次模拟 12 项基准案例（含修正认知越界的 `BRAIN-11` 与真实普通开局 `BRAIN-12`）。
   - `eval/v534-pilot-baselines.ts` — 读取未改动 `NDE-V5.3.3.json` 与当前 WP-A 同输入双引擎复现。
@@ -199,7 +203,7 @@ npm run build
 
 ## 10. 下一轮接手快速启动清单
 
-1. 先核对 `sha256sum NDE-V5.3.3.json` 是否仍为 `2391732b39b4f795f5ea9fdc3c4be11f7441f8d1cdd1d26d6cbb3463d06ff0c2`，并运行 `npx --yes tsx --test $(ls nde-v5/*.test.ts | grep -v v533-freeze-migration) eval/*.test.ts src/utils/*.test.ts`（期望 **332/332** 通过；`nde-v5/v533-freeze-migration.test.ts` 为 B 历史遗留，另行处理）复核基线。
-2. **当前进度锚点**：已完成 **V5.4 第二阶段收口**（移除 `0~2 问` 与冗余视角、整体校准条件透镜语义、解决多轮 `climax_blank` 下 `nonSpoilerGuard` 滞后优先、去模板化 `intimacy` 重点模块并登记其余 L3 模块偏置）以及 **V5.4 第三阶段草稿**（世界自主运转与非敌对多方因果、吸收 GAL STAGE4/5 宏观连拍与取舍判断、Brain Tick 显式透传刚结案/失效硬底账、以及 4 分支最小连续离线回放）；离线测试、类型检查（不含 B 旧测试）、前端构建、隔离打包与无头浏览器巡检均通过（0 真实模型调用）。
-3. **下一阶段主线（形成可真实试玩的 V5.4 完整草稿闭环）**：在独立审查确认第三阶段草稿后，由作者按需开展真实模型连续试玩与单次 Brain 模拟（暴露真实 LLM 下的盲点），再按实测反馈推进下一阶段调优或其余 L3 叙事模块的去模板化收拢；Curator 保持独立推进与低耦合边界，正式发版与产包切换另行决定。
-4. 每次完成重要阶段后直接更新本文档第 1、5、9、10 节，工程进度以本文为准，设计取舍与独立审查意见见配套记录。
+1. 先核对 `sha256sum NDE-V5.3.3.json NDE-V5.4.0-playtest1.json`（分别应为 `2391732b39b4f795f5ea9fdc3c4be11f7441f8d1cdd1d26d6cbb3463d06ff0c2` 与 `b0a37e7048c677230f387f28f749cf3e0e3ca3aa23bdc25a3d3864c43fac77a0`），并运行 `npx --yes tsx --test nde-v5/*.test.ts eval/*.test.ts src/utils/*.test.ts curator/*.test.ts`（期望 **341/341** 全量通过，含 `curator/*.test.ts` 零排除）与 `npm run lint && npm run build` 复核基线。
+2. **当前进度锚点（暂停扩写 · 等待作者第一版实玩反馈）**：已完成 V5.4 第三阶段最小必要收口（移除关系指引过期计数启发式改为单一简短条件参考、厘清 `关系与分寸：` 与 `[硬底账]` 临时门槛边界、补齐四分支完整上下文与 `validateBrainCommitPayload` 离线回放、统一 `5.4.0-playtest1` 版本标识并复用现有诊断链路补齐时序留痕）并构建独立作者试玩包 `NDE-V5.4.0-playtest1.json`。
+3. **下一阶段主线**：由作者在 SillyTavern 中加载 `NDE-V5.4.0-playtest1.json` 开展真实多轮试玩并导出诊断挑刺包，根据真实模型暴露的实际问题确定下一轮精准修复，再推进其余 L3 模块重构或发版决策；Curator 保持独立推进与低耦合边界。
+4. 每次完成重要阶段后直接更新本文档第 1、5、8、9、10 节，工程进度以本文为准，设计取舍与独立审查意见见配套记录。
