@@ -49,7 +49,27 @@ export const DEFAULT_SPARSE_EXCLUDE_PATHS = Object.freeze(["REF/doc", "REF/GAL_R
 export const LAUNCHER_SETTINGS_FILENAME = "launcher-settings.json";
 export const DEPS_STAMP_REL_PATH = path.join("node_modules", ".nde-deps-stamp.json");
 
+/**
+ * Shared npm install arguments used by the launcher.
+ * Repo tracks `bun.lock` (not `package-lock.json`); `--no-package-lock` guarantees
+ * launcher-triggered installs never generate an untracked `package-lock.json`.
+ */
+export const NPM_INSTALL_ARGS = Object.freeze([
+  "install",
+  "--no-package-lock",
+  "--no-audit",
+  "--no-fund",
+]);
+
+/**
+ * Narrow allowlist of purely untracked (`?? `) launcher/npm-generated artifacts that must not
+ * block fast-forward updates on repos created before `.gitignore` excluded `package-lock.json`.
+ * Tracked modifications (e.g. ` M package-lock.json`) and ALL other untracked files STILL block.
+ */
+const IGNORABLE_UNTRACKED_PORCELAIN_LINES = new Set(["?? package-lock.json"]);
+
 const PRIVATE_ENV_FILENAMES = Object.freeze([".env", ".env.local"]);
+const LEGACY_HASH_DIR_RE = /^[0-9a-f]{12}$/;
 
 export function validateRepoUrl(repoUrl) {
   const raw = String(repoUrl || "").trim();
@@ -270,6 +290,7 @@ export function readLauncherSettings(homeDir = os.homedir()) {
       repoDir: typeof parsed.repoDir === "string" && parsed.repoDir.trim() ? path.resolve(parsed.repoDir) : "",
       dataDir: typeof parsed.dataDir === "string" && parsed.dataDir.trim() ? path.resolve(parsed.dataDir) : "",
       updatedAt: typeof parsed.updatedAt === "string" ? parsed.updatedAt : "",
+      legacyHashScanCompleted: Boolean(parsed.legacyHashScanCompleted),
       migratedFromDirs: Array.isArray(parsed.migratedFromDirs)
         ? parsed.migratedFromDirs.filter((x) => typeof x === "string")
         : [],
@@ -288,6 +309,7 @@ export function writeLauncherSettings(homeDir = os.homedir(), settings) {
     repoDir: settings.repoDir ? path.resolve(settings.repoDir) : "",
     dataDir: settings.dataDir ? path.resolve(settings.dataDir) : "",
     updatedAt: new Date().toISOString(),
+    legacyHashScanCompleted: Boolean(settings.legacyHashScanCompleted),
     migratedFromDirs: Array.from(
       new Set((settings.migratedFromDirs || []).filter((x) => typeof x === "string" && x.trim()))
     ),
@@ -362,19 +384,104 @@ export function copyMissingTreeNonDestructive(srcDir, destDir, stats = null) {
 }
 
 /**
+ * Inspects a legacy `config.json` in memory ONLY to rank configured profiles ahead of blank
+ * defaults during one-time legacy migration. Never logs or returns secret values.
+ */
+function hasConfiguredEvalProfile(dir) {
+  const cfgPath = path.join(dir, "config.json");
+  if (!existsSync(cfgPath)) return false;
+  try {
+    const parsed = JSON.parse(readFileSync(cfgPath, "utf-8"));
+    if (!parsed || typeof parsed !== "object") return false;
+    for (const role of ["sync", "brain", "prose", "judge"]) {
+      const r = parsed[role];
+      if (!r || typeof r !== "object") continue;
+      if (typeof r.apiKey === "string" && r.apiKey.trim().length > 0) return true;
+      if (role === "brain" && typeof r.model === "string" && r.model.trim().length > 0) return true;
+    }
+  } catch {
+    // ignore malformed config
+  }
+  return false;
+}
+
+/**
+ * Discovers existing `~/.nde-eval-workbench/<12-hex-hash>` directories created by previous
+ * ZIP/manual workbench runs so users whose old ZIP folder lacked the new launcher scripts still
+ * migrate their model configs, API keys, run history, and imported snapshots automatically.
+ *
+ * Ordered by: configured profile first, then most recently modified `config.json` / directory.
+ */
+export function discoverLegacyEvalHashDirs(homeDir = os.homedir()) {
+  const baseDir = path.join(homeDir, ".nde-eval-workbench");
+  if (!existsSync(baseDir)) return [];
+
+  const candidates = [];
+  let entries;
+  try {
+    entries = readdirSync(baseDir);
+  } catch {
+    return [];
+  }
+
+  for (const name of entries) {
+    if (!LEGACY_HASH_DIR_RE.test(name)) continue;
+    const full = path.join(baseDir, name);
+    let st;
+    try {
+      st = lstatSync(full);
+    } catch {
+      continue;
+    }
+    if (!st.isDirectory() || st.isSymbolicLink()) continue;
+
+    let sortMtime = st.mtimeMs || 0;
+    const cfgPath = path.join(full, "config.json");
+    if (existsSync(cfgPath)) {
+      try {
+        const cst = statSync(cfgPath);
+        sortMtime = Math.max(sortMtime, cst.mtimeMs || 0);
+      } catch {
+        // ignore
+      }
+    }
+    candidates.push({
+      dir: full,
+      configured: hasConfiguredEvalProfile(full),
+      sortMtime,
+    });
+  }
+
+  candidates.sort((a, b) => {
+    if (a.configured !== b.configured) return a.configured ? -1 : 1;
+    return b.sortMtime - a.sortMtime;
+  });
+
+  return candidates.map((c) => c.dir);
+}
+
+/**
  * Resolves a stable `NDE_EVAL_DATA_DIR` outside the repo and non-destructively copies any
  * existing private Eval configs, API keys, run history, caches, single-brain reports,
  * imported RP snapshots, and `.env` / `.env.local` files from previous ZIP/repo directories.
+ *
+ * Also performs a one-time automatic scan of `~/.nde-eval-workbench/<12-hex>` directories so
+ * users migrating from an older ZIP that did NOT include the new launcher scripts still carry
+ * over all their model configs and Eval history with zero manual steps.
  */
 export function migratePrivateDataNonDestructively({
   sourceDir,
   targetRepoDir,
+  extraSourceDir = "",
   homeDir = os.homedir(),
   envDataDir = "",
 }) {
   const existingSettings = readLauncherSettings(homeDir);
   const resolvedSource = path.resolve(sourceDir);
   const resolvedTarget = path.resolve(targetRepoDir);
+  const resolvedExtra = extraSourceDir && extraSourceDir.trim()
+    ? path.resolve(extraSourceDir.trim())
+    : "";
 
   const stableDataDir = envDataDir && envDataDir.trim()
     ? path.resolve(envDataDir.trim())
@@ -384,51 +491,75 @@ export function migratePrivateDataNonDestructively({
 
   mkdirSync(stableDataDir, { recursive: true, mode: 0o700 });
 
-  const candidateDataSources = Array.from(
-    new Set([
-      computeLegacyEvalHashDir(resolvedSource, homeDir),
-      path.join(resolvedSource, ".eval-local"),
-      computeLegacyEvalHashDir(resolvedTarget, homeDir),
-      path.join(resolvedTarget, ".eval-local"),
-    ])
-  ).filter((dir) => path.resolve(dir) !== stableDataDir && existsSync(dir));
+  const candidateOrdered = [];
+  if (resolvedExtra) {
+    candidateOrdered.push(
+      computeLegacyEvalHashDir(resolvedExtra, homeDir),
+      path.join(resolvedExtra, ".eval-local")
+    );
+  }
+  candidateOrdered.push(
+    computeLegacyEvalHashDir(resolvedSource, homeDir),
+    path.join(resolvedSource, ".eval-local"),
+    computeLegacyEvalHashDir(resolvedTarget, homeDir),
+    path.join(resolvedTarget, ".eval-local")
+  );
+
+  // One-time automatic discovery of all legacy `~/.nde-eval-workbench/<12-hex>` directories
+  // (skipped on later runs once `legacyHashScanCompleted` is true so user-deleted runs never resurrect).
+  let discoveredLegacyDirs = [];
+  if (!existingSettings?.legacyHashScanCompleted) {
+    discoveredLegacyDirs = discoverLegacyEvalHashDirs(homeDir);
+    candidateOrdered.push(...discoveredLegacyDirs);
+  }
+
+  const candidateDataSources = Array.from(new Set(candidateOrdered)).filter(
+    (dir) => path.resolve(dir) !== stableDataDir && existsSync(dir)
+  );
 
   const copyStats = { copiedFiles: 0, skippedExisting: 0, skippedSymlinks: 0 };
   for (const src of candidateDataSources) {
     copyMissingTreeNonDestructive(src, stableDataDir, copyStats);
   }
 
-  // Non-destructively copy `.env` / `.env.local` from sourceDir into targetRepoDir (never overwriting).
+  // Non-destructively copy `.env` / `.env.local` from source dirs into targetRepoDir (never overwriting).
   const copiedEnvFiles = [];
-  if (resolvedSource !== resolvedTarget && existsSync(resolvedTarget)) {
-    for (const envName of PRIVATE_ENV_FILENAMES) {
-      const srcEnv = path.join(resolvedSource, envName);
-      const destEnv = path.join(resolvedTarget, envName);
-      if (!existsSync(srcEnv) || existsSync(destEnv)) continue;
-      try {
-        const st = lstatSync(srcEnv);
-        if (!st.isFile() || st.isSymbolicLink()) continue;
-        copyFileSync(srcEnv, destEnv);
+  const envSourceDirs = Array.from(
+    new Set([resolvedExtra, resolvedSource].filter((d) => d && d !== resolvedTarget))
+  );
+  if (existsSync(resolvedTarget)) {
+    for (const envSrcDir of envSourceDirs) {
+      for (const envName of PRIVATE_ENV_FILENAMES) {
+        const srcEnv = path.join(envSrcDir, envName);
+        const destEnv = path.join(resolvedTarget, envName);
+        if (!existsSync(srcEnv) || existsSync(destEnv)) continue;
         try {
-          chmodSync(destEnv, 0o600);
+          const st = lstatSync(srcEnv);
+          if (!st.isFile() || st.isSymbolicLink()) continue;
+          copyFileSync(srcEnv, destEnv);
+          try {
+            chmodSync(destEnv, 0o600);
+          } catch {
+            // ignore on Windows
+          }
+          copiedEnvFiles.push(envName);
         } catch {
-          // ignore on Windows
+          // non-fatal
         }
-        copiedEnvFiles.push(envName);
-      } catch {
-        // non-fatal
       }
     }
   }
 
   const migratedFromDirs = [
     ...(existingSettings?.migratedFromDirs || []),
+    ...(resolvedExtra ? [resolvedExtra] : []),
     ...(resolvedSource !== resolvedTarget ? [resolvedSource] : []),
   ];
 
   writeLauncherSettings(homeDir, {
     repoDir: resolvedTarget,
     dataDir: stableDataDir,
+    legacyHashScanCompleted: true,
     migratedFromDirs,
   });
 
@@ -437,6 +568,7 @@ export function migratePrivateDataNonDestructively({
     copiedFilesCount: copyStats.copiedFiles,
     skippedExistingCount: copyStats.skippedExisting,
     copiedEnvFiles,
+    discoveredLegacyHashDirsCount: discoveredLegacyDirs.length,
     sourceDirsChecked: candidateDataSources,
   };
 }
@@ -823,16 +955,19 @@ export function safeAutoUpdateGitRepo({
   }
 
   const beforeCommit = getGitCommitInfo(resolved);
+  const blockingDirtyFiles = beforeCommit.dirtyFiles.filter(
+    (line) => !IGNORABLE_UNTRACKED_PORCELAIN_LINES.has(line.trim())
+  );
 
-  if (beforeCommit.isDirty) {
+  if (blockingDirtyFiles.length > 0) {
     return {
       status: "skipped_dirty",
       canLaunchLocal: true,
       beforeCommit,
       afterCommit: beforeCommit,
-      dirtyFilesCount: beforeCommit.dirtyFiles.length,
-      dirtySample: beforeCommit.dirtyFiles.slice(0, 5),
-      message: `检测到本地有 ${beforeCommit.dirtyFiles.length} 处未提交修改，为保护您的本地改动已自动跳过更新，将继续启动当前本地版本。`,
+      dirtyFilesCount: blockingDirtyFiles.length,
+      dirtySample: blockingDirtyFiles.slice(0, 5),
+      message: `检测到本地有 ${blockingDirtyFiles.length} 处未提交修改，为保护您的本地改动已自动跳过更新，将继续启动当前本地版本。`,
     };
   }
 

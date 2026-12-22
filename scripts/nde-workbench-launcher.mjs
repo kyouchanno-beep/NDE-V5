@@ -36,6 +36,7 @@ import {
   isValidWorkbenchDir,
   migratePrivateDataNonDestructively,
   needsDependencyInstall,
+  NPM_INSTALL_ARGS,
   probeExistingWorkbench,
   readLauncherSettings,
   resolveDefaultManagedRepoDir,
@@ -57,6 +58,7 @@ function parseArgs(argv) {
     repoUrl: process.env.NDE_WORKBENCH_REPO_URL || DEFAULT_REPO_URL,
     branch: process.env.NDE_WORKBENCH_BRANCH || DEFAULT_BRANCH,
     targetDir: "",
+    migrateFrom: "",
     fullRef: false,
     setupOnly: false,
     noBrowser: process.env.NDE_NO_BROWSER === "1",
@@ -68,6 +70,7 @@ function parseArgs(argv) {
     else if (arg === "--mode=update" || arg === "--update") opts.mode = "update";
     else if (arg.startsWith("--port=")) opts.port = validatePort(arg.slice(7), opts.port);
     else if (arg.startsWith("--target-dir=")) opts.targetDir = arg.slice(13).trim();
+    else if (arg.startsWith("--migrate-from=")) opts.migrateFrom = arg.slice(15).trim();
     else if (arg === "--full-ref") opts.fullRef = true;
     else if (arg === "--setup-only") opts.setupOnly = true;
     else if (arg === "--no-browser") opts.noBrowser = true;
@@ -119,7 +122,7 @@ function openBrowserSafe(url) {
 function runNpmInstall(repoDir) {
   const npmCli = resolveNpmCliScript(process.execPath);
   if (npmCli) {
-    const res = spawnSync(process.execPath, [npmCli, "install", "--no-audit", "--no-fund"], {
+    const res = spawnSync(process.execPath, [npmCli, ...NPM_INSTALL_ARGS], {
       cwd: repoDir,
       stdio: "inherit",
       env: process.env,
@@ -129,12 +132,12 @@ function runNpmInstall(repoDir) {
   if (process.platform === "win32") {
     const res = spawnSync(
       process.env.ComSpec || "cmd.exe",
-      ["/d", "/s", "/c", "npm install --no-audit --no-fund"],
+      ["/d", "/s", "/c", `npm ${NPM_INSTALL_ARGS.join(" ")}`],
       { cwd: repoDir, stdio: "inherit", env: process.env }
     );
     return { ok: res.status === 0, exitCode: res.status ?? -1 };
   }
-  const res = spawnSync("npm", ["install", "--no-audit", "--no-fund"], {
+  const res = spawnSync("npm", [...NPM_INSTALL_ARGS], {
     cwd: repoDir,
     stdio: "inherit",
     env: process.env,
@@ -294,6 +297,7 @@ async function main() {
   const migration = migratePrivateDataNonDestructively({
     sourceDir: SCRIPT_REPO_DIR,
     targetRepoDir: activeRepoDir,
+    extraSourceDir: opts.migrateFrom,
     homeDir,
     envDataDir: process.env.NDE_EVAL_DATA_DIR || "",
   });
