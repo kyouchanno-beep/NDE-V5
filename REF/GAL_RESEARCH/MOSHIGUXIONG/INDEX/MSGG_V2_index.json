@@ -1,0 +1,200 @@
+{
+  "workId": "MSGG_V2",
+  "filePath": "REF/doc/末世孤雄_Vol.2_简体中文.txt",
+  "format": "moshiguxiong_chs_v2",
+  "totalLines": 7609,
+  "firstHeaderLine": 8,
+  "fileHeaderLines": [
+    "末世孤雄 / I Walk Among Zombies  Vol.2  简体中文",
+    "来源: G:\\G\\GAL\\末世孤雄\\I Walk Among Zombies Vol. 2\\Chs\\script.noa",
+    "条目: 7588  (对白 1758 / 旁白 5826 / 选项 4)",
+    "说明: 原脚本 msg 的 name 字段全为空, 源数据无说话人; speaker 仅对带语音ID的行按语音前缀推断(深月/牧浦/時子/白谷/帽子男), 其余留空。",
+    "格式: [类型] 正文",
+    "==============================================================================",
+    ""
+  ],
+  "fileSha256": "6ba61a364120c5f0d955a5b3662c708c74ba5a0d179ecc6e4d2b4c26b5d40760",
+  "sectionCount": 7,
+  "totalStoryChars": 143787,
+  "totalChoices": 4,
+  "sections": [
+    {
+      "name": "ゾンビのあふれた世界で2メイン.srcxml",
+      "bucket": "MAIN_STORY",
+      "startLine": 8,
+      "endLine": 5803,
+      "charCount": 108518,
+      "dialogueLines": 1312,
+      "monologueLines": 56,
+      "narrationLines": 4420,
+      "choiceCount": 4,
+      "choices": [
+        {
+          "lineNo": 10,
+          "text": "阅读前情提要"
+        },
+        {
+          "lineNo": 11,
+          "text": "略过"
+        },
+        {
+          "lineNo": 962,
+          "text": "回市政府去"
+        },
+        {
+          "lineNo": 963,
+          "text": "一直待在这里"
+        }
+      ],
+      "subheaders": [
+        {
+          "lineNo": 12,
+          "text": "前情提要"
+        },
+        {
+          "lineNo": 5802,
+          "text": "预告"
+        }
+      ],
+      "topSpeakers": [
+        {
+          "name": "牧浦",
+          "count": 495
+        },
+        {
+          "name": "深月",
+          "count": 76
+        },
+        {
+          "name": "白谷",
+          "count": 1
+        }
+      ],
+      "sourceSha256": "ea3582b42035"
+    },
+    {
+      "name": "深月回想H.srcxml",
+      "bucket": "BONUS_EXTRA",
+      "startLine": 5804,
+      "endLine": 6198,
+      "charCount": 7434,
+      "dialogueLines": 96,
+      "monologueLines": 36,
+      "narrationLines": 261,
+      "choiceCount": 0,
+      "choices": [],
+      "subheaders": [],
+      "topSpeakers": [
+        {
+          "name": "深月",
+          "count": 98
+        }
+      ],
+      "sourceSha256": "4616b3cb5e58"
+    },
+    {
+      "name": "牧浦パイズリ奉仕.srcxml",
+      "bucket": "BONUS_EXTRA",
+      "startLine": 6199,
+      "endLine": 6572,
+      "charCount": 7234,
+      "dialogueLines": 153,
+      "monologueLines": 0,
+      "narrationLines": 219,
+      "choiceCount": 0,
+      "choices": [],
+      "subheaders": [],
+      "topSpeakers": [
+        {
+          "name": "牧浦",
+          "count": 96
+        }
+      ],
+      "sourceSha256": "d434086bbe03"
+    },
+    {
+      "name": "時子ハーレムEND.srcxml",
+      "bucket": "BONUS_EXTRA",
+      "startLine": 6573,
+      "endLine": 6929,
+      "charCount": 7217,
+      "dialogueLines": 54,
+      "monologueLines": 0,
+      "narrationLines": 301,
+      "choiceCount": 0,
+      "choices": [],
+      "subheaders": [],
+      "topSpeakers": [],
+      "sourceSha256": "87e1efe7d6df"
+    },
+    {
+      "name": "雨の日の情事.srcxml",
+      "bucket": "BONUS_EXTRA",
+      "startLine": 6930,
+      "endLine": 7277,
+      "charCount": 6539,
+      "dialogueLines": 106,
+      "monologueLines": 0,
+      "narrationLines": 240,
+      "choiceCount": 0,
+      "choices": [],
+      "subheaders": [],
+      "topSpeakers": [
+        {
+          "name": "牧浦",
+          "count": 73
+        }
+      ],
+      "sourceSha256": "c444d1e3fd00"
+    },
+    {
+      "name": "深月と女の子.srcxml",
+      "bucket": "BONUS_EXTRA",
+      "startLine": 7278,
+      "endLine": 7467,
+      "charCount": 3945,
+      "dialogueLines": 16,
+      "monologueLines": 8,
+      "narrationLines": 164,
+      "choiceCount": 0,
+      "choices": [],
+      "subheaders": [],
+      "topSpeakers": [
+        {
+          "name": "深月",
+          "count": 20
+        },
+        {
+          "name": "白谷",
+          "count": 1
+        }
+      ],
+      "sourceSha256": "87923cb6d4fe"
+    },
+    {
+      "name": "深月のレシピ.srcxml",
+      "bucket": "BONUS_EXTRA",
+      "startLine": 7468,
+      "endLine": 7609,
+      "charCount": 2900,
+      "dialogueLines": 21,
+      "monologueLines": 4,
+      "narrationLines": 115,
+      "choiceCount": 0,
+      "choices": [],
+      "subheaders": [],
+      "topSpeakers": [
+        {
+          "name": "深月",
+          "count": 13
+        },
+        {
+          "name": "牧浦",
+          "count": 7
+        }
+      ],
+      "sourceSha256": "4c4b1c720a1b"
+    }
+  ],
+  "generatedAt": "2026-12-22T00:58:12.831Z"
+}

@@ -1,0 +1,655 @@
+{
+  "workId": "MSGG_V2",
+  "unitPrefix": "MSGG2",
+  "filePath": "REF/doc/末世孤雄_Vol.2_简体中文.txt",
+  "fileSha256": "6ba61a364120c5f0d955a5b3662c708c74ba5a0d179ecc6e4d2b4c26b5d40760",
+  "firstHeaderLine": 8,
+  "format": "moshiguxiong_chs_v2",
+  "generatedAt": "2026-12-22T00:58:12.831Z",
+  "preservedUnmatchedRecords": [],
+  "units": [
+    {
+      "unitId": "MSGG2-0001",
+      "scripts": [
+        "ゾンビのあふれた世界で2メイン.srcxml"
+      ],
+      "bucket": "MAIN_STORY",
+      "routeConfidence": "main_script",
+      "startLine": 8,
+      "endLine": 328,
+      "chars": 6612,
+      "choiceCount": 2,
+      "choices": [
+        {
+          "lineNo": 10,
+          "text": "阅读前情提要"
+        },
+        {
+          "lineNo": 11,
+          "text": "略过"
+        }
+      ],
+      "subheaders": [
+        {
+          "lineNo": 12,
+          "text": "前情提要"
+        }
+      ],
+      "topSpeakers": [
+        {
+          "name": "牧浦",
+          "count": 12
+        },
+        {
+          "name": "深月",
+          "count": 4
+        }
+      ],
+      "sourceSha256": "d92ea3fe245c",
+      "readStatus": "close_read",
+      "readingRecordPath": "REF/GAL_RESEARCH/MOSHIGUXIONG/READING/MSGG2-0001.md",
+      "openQuestions": [],
+      "followUpDetails": [
+        "卡车未没收粮食与登录卡登记车辆（L147, L212）及Vol.1 L5036-L5051共制熏肉前置已核实",
+        "西楼自带光源与粮食的新人团体（L296-L300）对应后续七人建筑公司出征团"
+      ]
+    },
+    {
+      "unitId": "MSGG2-0002",
+      "scripts": [
+        "ゾンビのあふれた世界で2メイン.srcxml"
+      ],
+      "bucket": "MAIN_STORY",
+      "routeConfidence": "main_script",
+      "startLine": 329,
+      "endLine": 569,
+      "chars": 4332,
+      "choiceCount": 0,
+      "choices": [],
+      "subheaders": [],
+      "topSpeakers": [
+        {
+          "name": "牧浦",
+          "count": 18
+        },
+        {
+          "name": "深月",
+          "count": 10
+        }
+      ],
+      "sourceSha256": "32d03088445f",
+      "readStatus": "close_read",
+      "readingRecordPath": "REF/GAL_RESEARCH/MOSHIGUXIONG/READING/MSGG2-0002.md",
+      "openQuestions": [],
+      "followUpDetails": [
+        "牧浦便服抽烟谈话（L488-L550）建立权力边界感、职业局限自省与反对特权通融的可信度",
+        "敦史单方面宣称恋爱关系（L401）后在L1570由深月内心独白证伪"
+      ]
+    },
+    {
+      "unitId": "MSGG2-0003",
+      "scripts": [
+        "ゾンビのあふれた世界で2メイン.srcxml"
+      ],
+      "bucket": "MAIN_STORY",
+      "routeConfidence": "main_script",
+      "startLine": 570,
+      "endLine": 963,
+      "chars": 7730,
+      "choiceCount": 2,
+      "choices": [
+        {
+          "lineNo": 962,
+          "text": "回市政府去"
+        },
+        {
+          "lineNo": 963,
+          "text": "一直待在这里"
+        }
+      ],
+      "subheaders": [],
+      "topSpeakers": [],
+      "sourceSha256": "11c0ab561d4a",
+      "readStatus": "close_read",
+      "readingRecordPath": "REF/GAL_RESEARCH/MOSHIGUXIONG/READING/MSGG2-0003.md",
+      "openQuestions": [
+        "雄介在L580-L581盘算将备用枪藏于地下卡车驾驶席后，后续是否实际落地待追踪"
+      ],
+      "followUpDetails": [
+        "L857-L876提供体液喂养导致丧尸异化分叉的世界观推论；大段成人向描写与主线组织叙事存在基调断层"
+      ]
+    },
+    {
+      "unitId": "MSGG2-0004",
+      "scripts": [
+        "ゾンビのあふれた世界で2メイン.srcxml"
+      ],
+      "bucket": "MAIN_STORY",
+      "routeConfidence": "main_script",
+      "startLine": 964,
+      "endLine": 1297,
+      "chars": 6162,
+      "choiceCount": 0,
+      "choices": [],
+      "subheaders": [],
+      "topSpeakers": [
+        {
+          "name": "牧浦",
+          "count": 34
+        }
+      ],
+      "sourceSha256": "cee8f6428045",
+      "readStatus": "close_read",
+      "readingRecordPath": "REF/GAL_RESEARCH/MOSHIGUXIONG/READING/MSGG2-0004.md",
+      "openQuestions": [],
+      "followUpDetails": [
+        "牧浦毕业第四年首次剖腹产主刀、拼爸保护网认知与医院崩溃夜分诊失效，为后续一言堂恐惧奠基"
+      ]
+    },
+    {
+      "unitId": "MSGG2-0005",
+      "scripts": [
+        "ゾンビのあふれた世界で2メイン.srcxml"
+      ],
+      "bucket": "MAIN_STORY",
+      "routeConfidence": "main_script",
+      "startLine": 1298,
+      "endLine": 1575,
+      "chars": 5303,
+      "choiceCount": 0,
+      "choices": [],
+      "subheaders": [],
+      "topSpeakers": [
+        {
+          "name": "牧浦",
+          "count": 34
+        },
+        {
+          "name": "深月",
+          "count": 20
+        },
+        {
+          "name": "白谷",
+          "count": 1
+        }
+      ],
+      "sourceSha256": "d82ff0c31085",
+      "readStatus": "close_read",
+      "readingRecordPath": "REF/GAL_RESEARCH/MOSHIGUXIONG/READING/MSGG2-0005.md",
+      "openQuestions": [],
+      "followUpDetails": [
+        "8:00会议呈现一周断粮、6人探索队全灭阴影与父亲面具一言堂僵局（L1358-L1436）",
+        "查房误解解锁墓碑与处决真相（L1493-L1545），深月扫墓看穿敦史硬撑（L1567-L1572）"
+      ]
+    },
+    {
+      "unitId": "MSGG2-0006",
+      "scripts": [
+        "ゾンビのあふれた世界で2メイン.srcxml"
+      ],
+      "bucket": "MAIN_STORY",
+      "routeConfidence": "main_script",
+      "startLine": 1576,
+      "endLine": 1984,
+      "chars": 8194,
+      "choiceCount": 0,
+      "choices": [],
+      "subheaders": [],
+      "topSpeakers": [
+        {
+          "name": "深月",
+          "count": 29
+        },
+        {
+          "name": "牧浦",
+          "count": 23
+        }
+      ],
+      "sourceSha256": "d37b0fde534c",
+      "readStatus": "close_read",
+      "readingRecordPath": "REF/GAL_RESEARCH/MOSHIGUXIONG/READING/MSGG2-0006.md",
+      "openQuestions": [
+        "雄介以粮换得的资料阅览许可与各室进入许可（L1721）后续在市政府内的实际运用待追踪",
+        "小野寺与七人建筑公司团出城后的实战演化待自MSGG2-0007起追踪"
+      ],
+      "followUpDetails": [
+        "直升机单程局部撤离兼顾五重叙事价值；雄介半车粮换结构权限并将另一半划归深月；深月借行为推演套出救援真相并换取工作；打水风波串联七人团讨武器与小野寺车库报到"
+      ]
+    },
+    {
+      "unitId": "MSGG2-0007",
+      "scripts": [
+        "ゾンビのあふれた世界で2メイン.srcxml"
+      ],
+      "bucket": "MAIN_STORY",
+      "routeConfidence": "main_script",
+      "startLine": 1985,
+      "endLine": 2320,
+      "chars": 5967,
+      "choiceCount": 0,
+      "choices": [],
+      "subheaders": [],
+      "topSpeakers": [],
+      "sourceSha256": "e7e943c57323",
+      "readStatus": "unread",
+      "readingRecordPath": null,
+      "openQuestions": [],
+      "followUpDetails": []
+    },
+    {
+      "unitId": "MSGG2-0008",
+      "scripts": [
+        "ゾンビのあふれた世界で2メイン.srcxml"
+      ],
+      "bucket": "MAIN_STORY",
+      "routeConfidence": "main_script",
+      "startLine": 2321,
+      "endLine": 2777,
+      "chars": 8562,
+      "choiceCount": 0,
+      "choices": [],
+      "subheaders": [],
+      "topSpeakers": [],
+      "sourceSha256": "d11fc14d5830",
+      "readStatus": "unread",
+      "readingRecordPath": null,
+      "openQuestions": [],
+      "followUpDetails": []
+    },
+    {
+      "unitId": "MSGG2-0009",
+      "scripts": [
+        "ゾンビのあふれた世界で2メイン.srcxml"
+      ],
+      "bucket": "MAIN_STORY",
+      "routeConfidence": "main_script",
+      "startLine": 2778,
+      "endLine": 3092,
+      "chars": 5910,
+      "choiceCount": 0,
+      "choices": [],
+      "subheaders": [],
+      "topSpeakers": [
+        {
+          "name": "牧浦",
+          "count": 41
+        }
+      ],
+      "sourceSha256": "08a3c40ac0c7",
+      "readStatus": "unread",
+      "readingRecordPath": null,
+      "openQuestions": [],
+      "followUpDetails": []
+    },
+    {
+      "unitId": "MSGG2-0010",
+      "scripts": [
+        "ゾンビのあふれた世界で2メイン.srcxml"
+      ],
+      "bucket": "MAIN_STORY",
+      "routeConfidence": "main_script",
+      "startLine": 3093,
+      "endLine": 3357,
+      "chars": 4635,
+      "choiceCount": 0,
+      "choices": [],
+      "subheaders": [],
+      "topSpeakers": [
+        {
+          "name": "深月",
+          "count": 8
+        },
+        {
+          "name": "牧浦",
+          "count": 7
+        }
+      ],
+      "sourceSha256": "4ab69ab587f0",
+      "readStatus": "unread",
+      "readingRecordPath": null,
+      "openQuestions": [],
+      "followUpDetails": []
+    },
+    {
+      "unitId": "MSGG2-0011",
+      "scripts": [
+        "ゾンビのあふれた世界で2メイン.srcxml"
+      ],
+      "bucket": "MAIN_STORY",
+      "routeConfidence": "main_script",
+      "startLine": 3358,
+      "endLine": 3654,
+      "chars": 5993,
+      "choiceCount": 0,
+      "choices": [],
+      "subheaders": [],
+      "topSpeakers": [
+        {
+          "name": "牧浦",
+          "count": 14
+        }
+      ],
+      "sourceSha256": "dbbb8af06e7b",
+      "readStatus": "unread",
+      "readingRecordPath": null,
+      "openQuestions": [],
+      "followUpDetails": []
+    },
+    {
+      "unitId": "MSGG2-0012",
+      "scripts": [
+        "ゾンビのあふれた世界で2メイン.srcxml"
+      ],
+      "bucket": "MAIN_STORY",
+      "routeConfidence": "main_script",
+      "startLine": 3655,
+      "endLine": 3970,
+      "chars": 6072,
+      "choiceCount": 0,
+      "choices": [],
+      "subheaders": [],
+      "topSpeakers": [
+        {
+          "name": "牧浦",
+          "count": 39
+        }
+      ],
+      "sourceSha256": "66587055f3e2",
+      "readStatus": "unread",
+      "readingRecordPath": null,
+      "openQuestions": [],
+      "followUpDetails": []
+    },
+    {
+      "unitId": "MSGG2-0013",
+      "scripts": [
+        "ゾンビのあふれた世界で2メイン.srcxml"
+      ],
+      "bucket": "MAIN_STORY",
+      "routeConfidence": "main_script",
+      "startLine": 3971,
+      "endLine": 4328,
+      "chars": 6107,
+      "choiceCount": 0,
+      "choices": [],
+      "subheaders": [],
+      "topSpeakers": [
+        {
+          "name": "牧浦",
+          "count": 53
+        }
+      ],
+      "sourceSha256": "0a5451aa6864",
+      "readStatus": "unread",
+      "readingRecordPath": null,
+      "openQuestions": [],
+      "followUpDetails": []
+    },
+    {
+      "unitId": "MSGG2-0014",
+      "scripts": [
+        "ゾンビのあふれた世界で2メイン.srcxml"
+      ],
+      "bucket": "MAIN_STORY",
+      "routeConfidence": "main_script",
+      "startLine": 4329,
+      "endLine": 4640,
+      "chars": 5979,
+      "choiceCount": 0,
+      "choices": [],
+      "subheaders": [],
+      "topSpeakers": [
+        {
+          "name": "牧浦",
+          "count": 45
+        }
+      ],
+      "sourceSha256": "b2d422fb040c",
+      "readStatus": "unread",
+      "readingRecordPath": null,
+      "openQuestions": [],
+      "followUpDetails": []
+    },
+    {
+      "unitId": "MSGG2-0015",
+      "scripts": [
+        "ゾンビのあふれた世界で2メイン.srcxml"
+      ],
+      "bucket": "MAIN_STORY",
+      "routeConfidence": "main_script",
+      "startLine": 4641,
+      "endLine": 5010,
+      "chars": 6944,
+      "choiceCount": 0,
+      "choices": [],
+      "subheaders": [],
+      "topSpeakers": [
+        {
+          "name": "牧浦",
+          "count": 38
+        },
+        {
+          "name": "深月",
+          "count": 1
+        }
+      ],
+      "sourceSha256": "d59752c116ea",
+      "readStatus": "unread",
+      "readingRecordPath": null,
+      "openQuestions": [],
+      "followUpDetails": []
+    },
+    {
+      "unitId": "MSGG2-0016",
+      "scripts": [
+        "ゾンビのあふれた世界で2メイン.srcxml"
+      ],
+      "bucket": "MAIN_STORY",
+      "routeConfidence": "main_script",
+      "startLine": 5011,
+      "endLine": 5343,
+      "chars": 6029,
+      "choiceCount": 0,
+      "choices": [],
+      "subheaders": [],
+      "topSpeakers": [
+        {
+          "name": "牧浦",
+          "count": 79
+        }
+      ],
+      "sourceSha256": "fd264192b7f1",
+      "readStatus": "unread",
+      "readingRecordPath": null,
+      "openQuestions": [],
+      "followUpDetails": []
+    },
+    {
+      "unitId": "MSGG2-0017",
+      "scripts": [
+        "ゾンビのあふれた世界で2メイン.srcxml"
+      ],
+      "bucket": "MAIN_STORY",
+      "routeConfidence": "main_script",
+      "startLine": 5344,
+      "endLine": 5803,
+      "chars": 7987,
+      "choiceCount": 0,
+      "choices": [],
+      "subheaders": [
+        {
+          "lineNo": 5802,
+          "text": "预告"
+        }
+      ],
+      "topSpeakers": [
+        {
+          "name": "牧浦",
+          "count": 58
+        },
+        {
+          "name": "深月",
+          "count": 4
+        }
+      ],
+      "sourceSha256": "ef97cda5d823",
+      "readStatus": "unread",
+      "readingRecordPath": null,
+      "openQuestions": [],
+      "followUpDetails": []
+    },
+    {
+      "unitId": "MSGG2-0018",
+      "scripts": [
+        "深月回想H.srcxml"
+      ],
+      "bucket": "BONUS_EXTRA",
+      "routeConfidence": "bonus_extra_script",
+      "startLine": 5804,
+      "endLine": 6198,
+      "chars": 7434,
+      "choiceCount": 0,
+      "choices": [],
+      "subheaders": [],
+      "topSpeakers": [
+        {
+          "name": "深月",
+          "count": 98
+        }
+      ],
+      "sourceSha256": "4616b3cb5e58",
+      "readStatus": "unread",
+      "readingRecordPath": null,
+      "openQuestions": [],
+      "followUpDetails": []
+    },
+    {
+      "unitId": "MSGG2-0019",
+      "scripts": [
+        "牧浦パイズリ奉仕.srcxml"
+      ],
+      "bucket": "BONUS_EXTRA",
+      "routeConfidence": "bonus_extra_script",
+      "startLine": 6199,
+      "endLine": 6572,
+      "chars": 7234,
+      "choiceCount": 0,
+      "choices": [],
+      "subheaders": [],
+      "topSpeakers": [
+        {
+          "name": "牧浦",
+          "count": 96
+        }
+      ],
+      "sourceSha256": "d434086bbe03",
+      "readStatus": "unread",
+      "readingRecordPath": null,
+      "openQuestions": [],
+      "followUpDetails": []
+    },
+    {
+      "unitId": "MSGG2-0020",
+      "scripts": [
+        "時子ハーレムEND.srcxml"
+      ],
+      "bucket": "BONUS_EXTRA",
+      "routeConfidence": "bonus_extra_script",
+      "startLine": 6573,
+      "endLine": 6929,
+      "chars": 7217,
+      "choiceCount": 0,
+      "choices": [],
+      "subheaders": [],
+      "topSpeakers": [],
+      "sourceSha256": "87e1efe7d6df",
+      "readStatus": "unread",
+      "readingRecordPath": null,
+      "openQuestions": [],
+      "followUpDetails": []
+    },
+    {
+      "unitId": "MSGG2-0021",
+      "scripts": [
+        "雨の日の情事.srcxml"
+      ],
+      "bucket": "BONUS_EXTRA",
+      "routeConfidence": "bonus_extra_script",
+      "startLine": 6930,
+      "endLine": 7277,
+      "chars": 6539,
+      "choiceCount": 0,
+      "choices": [],
+      "subheaders": [],
+      "topSpeakers": [
+        {
+          "name": "牧浦",
+          "count": 73
+        }
+      ],
+      "sourceSha256": "c444d1e3fd00",
+      "readStatus": "unread",
+      "readingRecordPath": null,
+      "openQuestions": [],
+      "followUpDetails": []
+    },
+    {
+      "unitId": "MSGG2-0022",
+      "scripts": [
+        "深月と女の子.srcxml"
+      ],
+      "bucket": "BONUS_EXTRA",
+      "routeConfidence": "bonus_extra_script",
+      "startLine": 7278,
+      "endLine": 7467,
+      "chars": 3945,
+      "choiceCount": 0,
+      "choices": [],
+      "subheaders": [],
+      "topSpeakers": [
+        {
+          "name": "深月",
+          "count": 20
+        },
+        {
+          "name": "白谷",
+          "count": 1
+        }
+      ],
+      "sourceSha256": "87923cb6d4fe",
+      "readStatus": "unread",
+      "readingRecordPath": null,
+      "openQuestions": [],
+      "followUpDetails": []
+    },
+    {
+      "unitId": "MSGG2-0023",
+      "scripts": [
+        "深月のレシピ.srcxml"
+      ],
+      "bucket": "BONUS_EXTRA",
+      "routeConfidence": "bonus_extra_script",
+      "startLine": 7468,
+      "endLine": 7609,
+      "chars": 2900,
+      "choiceCount": 0,
+      "choices": [],
+      "subheaders": [],
+      "topSpeakers": [
+        {
+          "name": "深月",
+          "count": 13
+        },
+        {
+          "name": "牧浦",
+          "count": 7
+        }
+      ],
+      "sourceSha256": "4c4b1c720a1b",
+      "readStatus": "unread",
+      "readingRecordPath": null,
+      "openQuestions": [],
+      "followUpDetails": []
+    }
+  ]
+}
