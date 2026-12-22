@@ -1367,7 +1367,12 @@ export function buildBrainTickPrompt(
             : ""
         }）`
       : funnelState.mode === "candidate" && funnelState.candidate
-        ? `⑦ 当前观察焦点（尚未收束）：正在观察玩家对「${funnelState.candidate.focus}」的兴趣（已见 ${funnelState.candidate.engagedTurns} 轮信号${
+        ? `⑦ 当前观察焦点（尚未收束）：正在观察玩家对「${funnelState.candidate.focus}」的兴趣（${
+            !funnelState.candidate.hasStructuredHook &&
+            (funnelState.candidate.sourceSparkIds?.length || 0) > 0
+              ? "正文已起手，尚未确认玩家本人投入"
+              : `已见 ${funnelState.candidate.engagedTurns} 轮信号`
+          }${
             funnelState.candidate.evidenceExcerpts?.length
               ? `：${funnelState.candidate.evidenceExcerpts.slice(-1)[0]}`
               : ""
@@ -1707,15 +1712,35 @@ export function buildSyncPrompt(
     syncFunnel.mode === "converged" ||
     hasActiveHardLedgers;
 
+  const boundCandidateSparks =
+    syncFunnel.mode === "candidate" && syncFunnel.candidate
+      ? (syncFunnel.candidate.sourceSparkIds || [])
+          .map((id) => (state.macro.sparks || []).find((s) => s.id === id))
+          .filter((s): s is SparkItem => Boolean(s))
+      : [];
+  const boundCandidateBrief =
+    boundCandidateSparks.length > 0
+      ? `；绑定观察切口：${boundCandidateSparks
+          .map((s) => `${s.id}「${s.onstage_spark.trim().slice(0, 68)}」`)
+          .join("、")}`
+      : "";
+  const candidateProseOnlyTag =
+    syncFunnel.mode === "candidate" &&
+    syncFunnel.candidate &&
+    !syncFunnel.candidate.hasStructuredHook &&
+    boundCandidateSparks.length > 0
+      ? "（前序仅正文起手，尚未确认玩家本人投入）"
+      : "";
+
   const syncConvergedHint =
     syncFunnel.mode === "converged" && syncFunnel.converged
-      ? `【当前聚焦焦点】「${syncFunnel.converged.focus}」（若玩家已明显抽身或转向别处，请优先选标有「低重力退路/换气切口」的卡平滑过渡，不必动辄 replan_urgent）`
+      ? `【当前聚焦焦点】「${syncFunnel.converged.focus}」（player_stance 核验对象：务必先核对【本轮玩家输入】，仅评估玩家本人对本焦点的真实态度，勿把同场谈另一件事或 NPC 单方面拉回算作持续投入；若玩家已明显抽身或转向别处，请优先选标有「低重力退路/换气切口」的卡平滑过渡，不必动辄 replan_urgent）`
       : syncFunnel.mode === "candidate" && syncFunnel.candidate
-        ? `【当前观察焦点（未收束）】正在观察玩家是否对「${syncFunnel.candidate.focus}」产生持续兴趣${
+        ? `【当前观察焦点（未收束）】正在观察玩家是否对「${syncFunnel.candidate.focus}」产生持续兴趣${candidateProseOnlyTag}${boundCandidateBrief}${
             syncFunnel.candidate.evidenceExcerpts?.length
-              ? `（前序线索：${syncFunnel.candidate.evidenceExcerpts.slice(-1)[0]}）`
+              ? `；前序线索：${syncFunnel.candidate.evidenceExcerpts.slice(-1)[0]}`
               : ""
-          }；若气氛合适可顺手提供自然二次接触机会，但严禁强行推卡或替玩家锁线（正文已起手不等于玩家已投入，player_stance 仍须严格按玩家本轮真实言行判断）`
+          }。核验 player_stance 时务必对照下方【本轮玩家输入】，只看玩家本人对这一个观察对象做过什么：若玩家在同场认真追问/投入的是另一件事、而本对象只是 NPC 顺手推进或拉回，绝不可填 "investing"（按玩家对本对象的实际态度填 "observing" / "uninvolved" / "withdrawing"）；若玩家主动围绕本对象推进、协商或改换地点/方式参与，即使更换载体也填 "investing"。若气氛合适可顺手提供自然二次接触机会，但严禁强行推卡或替玩家锁线。`
         : "";
   const syncStaleBoxHint = isStaleBoxAwaitingReplan
     ? "【旧盒待重编提示】上一盒主切口已因局势/场景变化标记待重编，旧盒常规主切口已自动屏蔽，请勿复活旧主线切口。"
@@ -1764,7 +1789,7 @@ export function buildSyncPrompt(
   }
   if (needsPlayerStance) {
     trailingSparseFields.push(
-      `  "player_stance": "investing|observing|withdrawing|uninvolved（仅针对当前焦点/底账的玩家真实态度，勿把NPC自顾自推进算作玩家投入）"`
+      `  "player_stance": "investing|observing|withdrawing|uninvolved（严格仅针对上方【当前观察焦点/聚焦焦点/活跃底账】这一特定对象的玩家本人态度；先核对【本轮玩家输入】，勿把 NPC 自顾自推进或玩家在同场投入另一件事算作对该对象 investing）"`
     );
   }
   if (hasActiveDirected) {
@@ -1821,11 +1846,11 @@ export function buildSyncPrompt(
     "",
     `【${isAutoPressure ? "4" : "3"} 项职责准则】`,
     "1. 记账与核销（向后看刚结束的这一轮正文；反失真守则：拿不准或只是角色口头猜测/未执行计划时，绝不硬编成坐实事实；注意卡片 shownCount 仅表示曾获台前注入机会次数，绝不代表正文已写或玩家拒绝）：",
-    "   - fact_line：常规简明一句（约 35~50 字），遇复杂多方转折楼层可适当展开，客观记下本轮不可逆的事实推进（兼顾物理行动与已落定的台面态度/筹码交割/关系防线位移，不脑补未写出的心理）；配合 fact_epistemic（fact/belief/hypothesis/plan）与 fact_certainty（confirmed/uncertain）区分事实与主观猜测，必要时用 fact_involved / fact_holders 区分涉及人物与实际知情者。",
-    "   - consumed_spark_ids：盒子里在本轮正文【已经演完落定阶段结果】的切口卡 ID，或本轮正文【已实际触碰/顺手带过（即便只写了一部分或做了自然改写）】因而无需再反复重推的 trace(微痕闲棋) 卡 ID（核销仅记录该微痕卡已使用并附带当楼正文留档供后续回查，不会把微痕原案当成已发生事实；若正文完全未提及且该微痕仍值得后续寻找机会，暂不填入核销；若场景已翻篇作废则填入 expired_spark_ids）。对于单轮氛围/环境喘息、停步盘点、NPC 借物回忆余波、生活肌理或试探类切口，只要本轮正文已借该意象展开并自然消化，即刻填入核销勿反复重推；仅当持续推进型事件切口刚抛出起手话头、双方仍在半途拉扯尚未落定结果时，暂不填入（在下方 play_picks 继续递上台）。",
+    "   - fact_line：常规简明一句（约 35~50 字），遇复杂多方转折楼层可适当展开，客观记下本轮不可逆的事实推进（兼顾物理行动与已落定的台面态度/筹码交割/关系防线位移，不脑补未写出的心理；若同场玩家与 NPC 各自推进不同事项，请分清各自动作，勿将 NPC 单方面提议或自行拍板写成双方达成一致或玩家主动同意）；配合 fact_epistemic（fact/belief/hypothesis/plan）与 fact_certainty（confirmed/uncertain）区分事实与主观猜测，必要时用 fact_involved / fact_holders 区分涉及人物与实际知情者。",
+    "   - consumed_spark_ids：盒子里在本轮正文【已经演完落定阶段结果】的切口卡 ID，或本轮正文【已实际触碰/顺手带过（即便只写了一部分或做了自然改写）】因而无需再反复重推的 trace(微痕闲棋) 卡 ID（核销仅记录该微痕卡已使用并附带当楼正文留档供后续回查，不会把微痕原案当成已发生事实；若正文完全未提及且该微痕仍值得后续寻找机会，暂不填入核销；若场景已翻篇作废则填入 expired_spark_ids）。对于事件切口，核销仅说明该拍已演完防重推，不代表玩家已同意或主动投入（例如 NPC 单方面宣布方案后离场可核销防重推，但 fact_line 仍须如实写清是 NPC 单方决定而非玩家点头）。对于单轮氛围/环境喘息、停步盘点、NPC 借物回忆余波、生活肌理或试探类切口，只要本轮正文已借该意象展开并自然消化，即刻填入核销勿反复重推；仅当持续推进型事件切口刚抛出起手话头、双方仍在半途拉扯尚未落定结果时，暂不填入（在下方 play_picks 继续递上台）。",
     ...(hasEligibleRegularSparks
       ? [
-          "   - in_progress_spark_ids：盒内已在本轮正文【明确起手开演、双方尚在半途拉扯未落定阶段结果】的普通切口卡 ID（与正文根本未采用区分；拿不准留空 []，绝不硬猜；正文已起手不等于玩家已投入）。",
+          "   - in_progress_spark_ids：盒内已在本轮正文【明确起手开演、尚未落定阶段结果】的普通切口卡 ID（与正文根本未采用区分；拿不准留空 []，绝不硬猜；正文已起手或 NPC 单方面推进均不等于玩家已投入）。",
         ]
       : []),
     "   - expired_spark_ids：因时间段推进或场景/地点已经翻篇，导致其前提彻底过时作废的卡片 ID（直接从盒子里撕掉清场，不进伏笔台账）。",
@@ -1866,7 +1891,7 @@ export function buildSyncPrompt(
       : []),
     ...(needsPlayerStance
       ? [
-          "【条件性立场核验（player_stance）】严格区分“世界/NPC 自己在演”与“玩家本人意愿”：玩家主动投入行动/追问/决策填 \"investing\"；仅在旁打量观望尚未表态填 \"observing\"；明确拒绝/撤离/转向别处填 \"withdrawing\"；仅 NPC 独立活动而玩家未掺和填 \"uninvolved\"。",
+          "【条件性立场核验（player_stance）】必须先核对下方【本轮玩家输入】中玩家本人究竟围绕哪件事说话或行动，严格区分①“NPC 自己在演/单方面拉回”、②“玩家在同场认真投入另一件事”、③“玩家本人真正投入当前观察对象”：仅当玩家本人针对当前观察对象/绑定切口主动行动、追问、协商或改换地点/方式推进时填 \"investing\"；仅打量旁观、轻度应付/借此探问别事、证据不足尚未表态填 \"observing\"；明确拒绝、撤离或把当前焦点搁置转向别处填 \"withdrawing\"；仅 NPC 独立推进当前对象而玩家并未接这茬（即便玩家正积极与同一 NPC 谈另一件事）填 \"uninvolved\"。",
         ]
       : []),
     ...(hasActiveDirected

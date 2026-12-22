@@ -1935,6 +1935,9 @@ export function applySyncResult(
       funnelOutcome.exitedEntities || [],
       "玩家已取道退路离开旧焦点，暂留白承接当前转向"
     );
+  } else if (next.macro.funnel.mode !== "converged" && next.micro.pendingConvergePierce) {
+    next.micro.pendingConvergePierce = false;
+    next.micro.convergePierceReason = "";
   }
 
   // V5.3.3 L0 Sparse A02 Two-Column Adjudication + Onstage Camera Presence Reconciliation
