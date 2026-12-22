@@ -1,0 +1,1625 @@
+diff --git a/nde-v5/engine.test.ts b/nde-v5/engine.test.ts
+index e4880a9..fd522e6 100644
+--- a/nde-v5/engine.test.ts
++++ b/nde-v5/engine.test.ts
+@@ -7788,14 +7788,18 @@ test("61. V5.1.4 Foreshadowing & Worldbook Visibility: adaptive catalog, guarded
+       d0_pick_ids: [plotSpark.id],
+     },
+     12,
+-    2
++    2,
++    5,
++    { floorProse: "窗边老客啐了一口，嘟囔雨夜城南旧茶寮总有人三叩桌面却不点茶。" }
+   ).state;
+   assert.equal(state.macro.sparks.find((s) => s.id === traceSpark.id)?.status, "consumed");
+   assert.equal(state.micro.lastTraceLandedFloor, 12);
+   assert.equal(state.macro.plantedTraces?.length, 1);
+   assert.equal(state.macro.plantedTraces?.[0].floor, 12);
+   assert.equal(state.macro.plantedTraces?.[0].swipeId, 2);
+-  assert.ok(state.macro.plantedTraces?.[0].echo.includes("三叩桌面"));
++  assert.equal(state.macro.plantedTraces?.[0].provenanceVersion, 2);
++  assert.equal(state.macro.plantedTraces?.[0].echo, "");
++  assert.ok(state.macro.plantedTraces?.[0].proseRefs?.[0]?.excerpt.includes("三叩桌面"));
+ 
+   // Next turn's @D0 must NOT repeat landed trace
+   const compassAfterLand = compileAdvisoryCompass(state);
+@@ -7813,8 +7817,8 @@ test("61. V5.1.4 Foreshadowing & Worldbook Visibility: adaptive catalog, guarded
+     ],
+   });
+   const tickPrompt = buildBrainTickPrompt(tickCtx, state, "常规节奏推进");
+-  assert.ok(tickPrompt.userPrompt.includes("④ 已落草蛇灰线实录台账"), "Brain tick must carry plantedTraces ledger");
+-  assert.ok(tickPrompt.userPrompt.includes("三叩桌面"), "Planted trace ledger must preserve landed motif");
++  assert.ok(tickPrompt.userPrompt.includes("④ 微痕切口核销与正文回查索引"), "Brain tick must carry plantedTraces provenance index");
++  assert.ok(tickPrompt.userPrompt.includes("三叩桌面"), "Off-window planted trace provenance must preserve F12 raw prose archive");
+ 
+   // --- D. Rollback on swipe switch AND floor delete cleanly prunes plantedTraces ---
+   const rolledSwipe = rollbackToFloor(state, 12, 3).state; // same floor 12, switched from swipe 2 -> swipe 3
+@@ -8074,7 +8078,9 @@ test("62. V5.1.4 Hardening Audit: Markdown/multiline [微痕] parser, same-floor
+   syncConsumeTrace = true;
+   await orch.runMicroSync(false);
+   assert.equal(orch.state.macro.plantedTraces?.length, 1, "Consumed trace spark must archive into plantedTraces");
+-  assert.ok(orch.state.macro.plantedTraces?.[0].echo.includes("北境旧印的铜钱"));
++  assert.equal(orch.state.macro.plantedTraces?.[0].provenanceVersion, 2);
++  assert.equal(orch.state.macro.plantedTraces?.[0].echo, "");
++  assert.ok(orch.state.macro.plantedTraces?.[0].proseRefs?.[0]?.excerpt.includes("北境旧印的铜钱"));
+ 
+   // --- 3. BackstageVault Worldbook Recall Relevance Ranking (specific character/title beats generic 2-char setting words) ---
+   const rankingEntries = [
+@@ -8124,8 +8130,8 @@ test("62. V5.1.4 Hardening Audit: Markdown/multiline [微痕] parser, same-floor
+   const wrPrompt = buildWritersRoomPrompt(wrCtx, orch.state, "之前埋的铜钱微痕后面怎么和裴照野接上？");
+   assert.ok(wrPrompt.userPrompt.includes("【当前盒内待埋伏笔】"), "Writers' Room must display current pending trace spark");
+   assert.ok(wrPrompt.userPrompt.includes("新暗线人物"), "Writers' Room must include active trace focus");
+-  assert.ok(wrPrompt.userPrompt.includes("【已埋伏笔台账（已真写进正文）】"), "Writers' Room must display plantedTraces ledger");
+-  assert.ok(wrPrompt.userPrompt.includes("北境旧印的铜钱"), "Writers' Room must include planted trace echo");
++  assert.ok(wrPrompt.userPrompt.includes("【微痕切口核销与正文回查索引（切口已用≠原案已兑现，仅正文明确写出者作数）】"), "Writers' Room must display honest plantedTraces provenance index");
++  assert.ok(wrPrompt.userPrompt.includes("北境旧印的铜钱"), "Writers' Room must still retain real F8 prose evidence");
+   assert.ok(wrPrompt.userPrompt.includes("北境玄甲军统领"), "Writers' Room funnel must recall backstageVault character lore");
+ 
+   // Full 60+ char motif in Brain tick handoff bundle without 48-char truncation
+diff --git a/nde-v5/funnel.ts b/nde-v5/funnel.ts
+index 6a4faef..1d3dd97 100644
+--- a/nde-v5/funnel.ts
++++ b/nde-v5/funnel.ts
+@@ -1603,9 +1603,12 @@ export function applyTracePayoffs(
+         const fuzzyMatches = activeTraces.filter((tr) => {
+           const f = tr.focus.trim().toLowerCase();
+           const e = tr.echo.trim().toLowerCase();
++          const archivedProse = Array.isArray(tr.proseRefs)
++            ? tr.proseRefs.map((r) => r.excerpt).join(" ").toLowerCase()
++            : "";
+           return (
+             (f.length >= 2 && (f.includes(query) || query.includes(f))) ||
+-            (query.length >= 2 && e.includes(query))
++            (query.length >= 2 && (e.includes(query) || archivedProse.includes(query)))
+           );
+         });
+         if (fuzzyMatches.length === 1) {
+@@ -1656,6 +1659,7 @@ export function selectTailConditionalOperators(
+     (p) =>
+       p.status !== "paid_off" &&
+       p.status !== "retired" &&
++      !(p.provenanceVersion === 2 && p.provenanceStatus === "prose_unavailable") &&
+       currentFloor - (p.floor || 0) >= 6
+   );
+   const readyClocks = (state.macro.clocks || []).filter((c) => c.status === "ready");
+@@ -1794,9 +1798,12 @@ export function selectTailConditionalOperators(
+       (readyClocks.length > 0 && (hasConflictTension || activeHardLedgers.length > 0))
+   );
+   if (lenses.length < 2 && hasGenuineAftermathSignal) {
++    const hasV2MatureTrace = matureUnpaidTraces.some((p) => p.provenanceVersion === 2);
+     const matureHint =
+       matureUnpaidTraces.length > 0
+-        ? `当前有 ${matureUnpaidTraces.length} 条早年已落笔微痕（如 F${matureUnpaidTraces[0].floor}「${matureUnpaidTraces[0].focus}」）进入自然回响窗：先核对是否已有某条微痕的悬念、情感呼应或因果作用在近轮正文里**实质兑现**（仅当已在正文实质兑现时，才在后台写 \`- [伏笔回收] 焦点｜回收结果\`；单纯物件重现或准备下轮再提都不算回收）；其余未兑现微痕若顺路可准备自然呼应载体（同一旧物在新阶段也可改变含义继续保留），不顺路就继续静置不硬凑。`
++        ? hasV2MatureTrace
++          ? `当前有 ${matureUnpaidTraces.length} 条早年已核销微痕索引（如 F${matureUnpaidTraces[0].floor}「${matureUnpaidTraces[0].focus}」）进入回查窗：请先核对④中对应楼层原始正文留档确认早年正文究竟写出了什么（切口核销不等于原案成立，当年未写或被否定者切勿硬按原案回收）；确有已在正文落下的有效细节且在近轮**实质兑现**时，才在后台写 \`- [伏笔回收] 焦点｜回收结果\`（单纯物件重现或准备下轮再提都不算回收）；其余未兑现有效细节若顺路可准备自然呼应载体，不顺路就继续静置不硬凑。`
++          : `当前有 ${matureUnpaidTraces.length} 条早年历史微痕记录（如 F${matureUnpaidTraces[0].floor}「${matureUnpaidTraces[0].focus}」）进入自然回响窗：先核对前情并确认是否已有某条微痕的悬念、情感呼应或因果作用在近轮正文里**实质兑现**（仅当已在正文实质兑现时，才在后台写 \`- [伏笔回收] 焦点｜回收结果\`；单纯物件重现或准备下轮再提都不算回收）；其余未兑现微痕若顺路可准备自然呼应载体（同一旧物在新阶段也可改变含义继续保留），不顺路就继续静置不硬凑。`
+         : "若眼前刚经历实质风波或关键节点临近，玩家和角色最需要消化哪一笔实在代价与情绪余震，而非仓促跳进毫无关联的新危机？（若并无实质余波待消化，照常推进即可，不硬造沉重感。）";
+     lenses.push({
+       id: "A03_AFTERMATH_PAYOFF",
+diff --git a/nde-v5/orchestrator.ts b/nde-v5/orchestrator.ts
+index 9a9d498..e6ae4cc 100644
+--- a/nde-v5/orchestrator.ts
++++ b/nde-v5/orchestrator.ts
+@@ -3322,7 +3322,13 @@ export class NdeV5Orchestrator {
+       });
+       let coveredMissedFloors: number[] = [];
+       let uncoveredMissedFloors: number[] = [];
+-      const allowedCatchupFloors: Array<{ floor: number; swipeId: number; branchSig: string }> = [];
++      const allowedCatchupFloors: Array<{
++        floor: number;
++        swipeId: number;
++        branchSig: string;
++        prose: string;
++        wasTruncated: boolean;
++      }> = [];
+       if (missedAssistantFloors.length > 0) {
+         const assistantTurns = (hCtx.recentTurns || []).filter((t) => t.role === "assistant");
+         const catchup = selectCatchupMissedFloors(
+@@ -3345,6 +3351,8 @@ export class NdeV5Orchestrator {
+               swipeId: turn.swipeId,
+               proseAnchor: normalizeProseForTimelineGuard(turn.proseExcerpt),
+             }),
++            prose: turn.proseExcerpt,
++            wasTruncated: Boolean(turn.wasTruncated),
+           });
+         }
+       }
+@@ -3360,6 +3368,9 @@ export class NdeV5Orchestrator {
+           d0MaxPlotSparks: this.apiSettings.d0MaxPlotSparks,
+           branchSig,
+           allowedCatchupFloors,
++          floorProse: latest.proseExcerpt,
++          floorProseTruncated: Boolean(latest.wasTruncated),
++          uncoveredMissedFloors,
+           hasExplicitDirectorNote: hCtx.hasExplicitDirectorNote,
+           playerName: hCtx.userName,
+         }
+diff --git a/nde-v5/prompts.ts b/nde-v5/prompts.ts
+index 8f7017f..7b9b78d 100644
+--- a/nde-v5/prompts.ts
++++ b/nde-v5/prompts.ts
+@@ -44,6 +44,7 @@ import type {
+   NarrativeProfile,
+   NarrativeToneId,
+   NdeV5State,
++  PlantedTraceRecord,
+   RhythmProfile,
+   SparkItem,
+ } from "./types";
+@@ -263,7 +264,7 @@ function buildBrainCoreGuidelines(hasPrior: boolean): string[] {
+   ];
+   if (hasPrior) {
+     lines.push(
+-      "5. 区分已落与待命微痕：「已落草蛇灰线实录台账」已写进正文，可呼应回收；「微痕待命回执」尚未出现，不可当已知事实。"
++      "5. 区分微痕原案、已核销回查与待命微痕：「微痕切口核销与正文回查索引」中标「切口已核销防重推·实际兑现未证实」的条目仅说明微痕卡已用过无需重推，绝不代表原案全部命题已成立——必须直接以对应楼层正文为准，仅正文明确写出的细节可作数；「微痕待命回执」尚未出现，不可当已知事实。"
+     );
+   }
+   return lines;
+@@ -577,6 +578,120 @@ export function buildBrainInitPrompt(
+   return { systemPrompt, userPrompt };
+ }
+ 
++const PROMPT_OFF_WINDOW_TRACE_PROSE_LIMIT = 4;
++const PROMPT_OFF_WINDOW_TRACE_MAX_CHARS = 500;
++
++function formatBoundedPromptProse(text: string, maxChars: number, alreadyTruncated?: boolean): {
++  text: string;
++  truncated: boolean;
++} {
++  const clean = text.replace(/\s+/g, " ").trim();
++  if (clean.length <= maxChars) {
++    return { text: clean, truncated: Boolean(alreadyTruncated) };
++  }
++  const head = Math.floor(maxChars * 0.45);
++  const tail = Math.max(40, maxChars - head);
++  return {
++    text: `${clean.slice(0, head)} …[中段省略]… ${clean.slice(-tail)}`,
++    truncated: true,
++  };
++}
++
++/**
++ * Formats plantedTraces for Brain Tick / Writers Room under V2 pure-provenance rules:
++ * - NEVER injects v2 planned motif as confirmed prose fact.
++ * - Reuses ctx.recentTurns via floor pointers when settlement floor(s) are already in-window.
++ * - Attaches deterministic raw prose archive (bounded, clearly labeled unverified by TS) when scrolled out of recentTurns.
++ * - Preserves legacy saves honestly without re-pushing or fabricating new verification.
++ */
++function formatPlantedTracesForPrompt(
++  traces: PlantedTraceRecord[],
++  ctx: HarvestedContext,
++  opts: { maxItems: number; includeAgeTag: boolean }
++): { text: string; hasV2Records: boolean; allLegacyRecords: boolean } {
++  const list = traces.slice(-opts.maxItems);
++  if (list.length === 0) {
++    return { text: "", hasV2Records: false, allLegacyRecords: false };
++  }
++  const recentAssistantFloors = new Set(
++    (ctx.recentTurns || []).filter((t) => t.role === "assistant").map((t) => t.floor)
++  );
++  const hasV2Records = list.some((p) => p.provenanceVersion === 2);
++  const allLegacyRecords = list.every((p) => p.provenanceVersion !== 2);
++
++  const offWindowV2Ids = new Set<string>();
++  const unpaidOffWindow = list.filter((p) => {
++    if (p.provenanceVersion !== 2 || p.status === "paid_off" || p.status === "retired") return false;
++    const refs = Array.isArray(p.proseRefs) ? p.proseRefs : [];
++    return refs.some((r) => !recentAssistantFloors.has(r.floor));
++  });
++  for (const item of unpaidOffWindow.slice(-PROMPT_OFF_WINDOW_TRACE_PROSE_LIMIT)) {
++    offWindowV2Ids.add(`${item.id}@${item.floor}`);
++  }
++
++  const lines = list.map((p) => {
++    if (p.status === "paid_off") {
++      const summary = p.payoffNote || p.echo || "已由总编剧结算回收";
++      return `- [${p.id}｜F${p.floor} · 焦点：${p.focus} · 已回收@F${p.payoffFloor ?? p.floor}] ${summary}`;
++    }
++    const age = Math.max(0, ctx.lastFloor - (p.floor || 0));
++    const matureTag = opts.includeAgeTag && age >= 6 ? ` · 已沉淀${age}楼可回查` : "";
++
++    if (p.provenanceVersion === 2) {
++      const refs = Array.isArray(p.proseRefs) ? p.proseRefs : [];
++      const sourceFloors =
++        Array.isArray(p.sourceFloors) && p.sourceFloors.length > 0 ? p.sourceFloors : [p.floor];
++      const floorSpanLabel =
++        sourceFloors.length > 1
++          ? `F${p.floor}（覆盖 F${sourceFloors.join("/F")} · Swipe #${p.swipeId}）`
++          : `F${p.floor} (Swipe #${p.swipeId})`;
++      const gapNote =
++        Array.isArray(p.uncoveredFloors) && p.uncoveredFloors.length > 0
++          ? `；⚠️ 另有漏跑楼层 F${p.uncoveredFloors.join("/F")} 缺失正文留档，无法确认其间落笔`
++          : "";
++
++      if (p.provenanceStatus === "prose_unavailable" || refs.length === 0) {
++        const factRefNote =
++          Array.isArray(p.relatedFactIds) && p.relatedFactIds.length > 0
++            ? `（关联场记账本 ${p.relatedFactIds.join(",")} 仅为摘要，非正文原句）`
++            : "";
++        return `- [${p.id}｜${floorSpanLabel} · 焦点：${p.focus}${matureTag} · 切口已核销防重推·缺正文留档无法确认] 场记已核销该微痕卡（防重推），但核销时未捕获对应楼层正文，无法确认正文是否落笔或写了哪些细节${factRefNote}；严禁当作已发生事实。`;
++      }
++
++      const inWindowFloors = refs.filter((r) => recentAssistantFloors.has(r.floor)).map((r) => r.floor);
++      const offWindowRefs = refs.filter((r) => !recentAssistantFloors.has(r.floor));
++
++      if (offWindowRefs.length === 0) {
++        const inLabel = inWindowFloors.map((f) => `F${f}`).join("、");
++        return `- [${p.id}｜${floorSpanLabel} · 焦点：${p.focus}${matureTag} · 切口已核销防重推·实际兑现未证实] 关联正文见上方 ${inLabel} 实况（原案不作事实传入，系统未判真伪，请直接核对对应楼层正文，仅正文明确写出的细节可作数${gapNote}）。`;
++      }
++
++      if (!offWindowV2Ids.has(`${p.id}@${p.floor}`)) {
++        return `- [${p.id}｜${floorSpanLabel} · 焦点：${p.focus}${matureTag} · 切口已核销防重推·实际兑现未证实] 较早楼层原始正文留档已折叠（原案不作事实传入，若需呼应请结合既有底牌与冷库审慎核对${gapNote}）。`;
++      }
++
++      const perRefCap = Math.max(
++        180,
++        Math.floor(PROMPT_OFF_WINDOW_TRACE_MAX_CHARS / Math.max(1, offWindowRefs.length))
++      );
++      const offSnippets = offWindowRefs.map((r) => {
++        const bounded = formatBoundedPromptProse(r.excerpt, perRefCap, r.truncated);
++        const truncNote = bounded.truncated ? "（首尾结构化留档，中段已省略）" : "";
++        return `F${r.floor} 原始正文留档${truncNote}：「${bounded.text}」`;
++      });
++      const inNote =
++        inWindowFloors.length > 0
++          ? `另见上方 ${inWindowFloors.map((f) => `F${f}`).join("、")} 实况；`
++          : "";
++      return `- [${p.id}｜${floorSpanLabel} · 焦点：${p.focus}${matureTag} · 切口已核销防重推·实际兑现未证实] 原案不作事实传入，系统未判真伪，请自核正文实际落笔（${inNote}${offSnippets.join("；")}${gapNote}）。`;
++    }
++
++    return `- [${p.id}｜F${p.floor} · 焦点：${p.focus}${matureTag} · 旧档历史记录·未经来源留档核验] 历史微痕记录：${p.echo}（旧版台账曾直接记录原案、无正文留档核验，呼应前请结合前情谨慎核对）`;
++  });
++
++  return { text: lines.join("\n"), hasV2Records, allLegacyRecords };
++}
++
+ export function buildBrainTickPrompt(
+   ctx: HarvestedContext,
+   state: NdeV5State,
+@@ -798,17 +913,11 @@ export function buildBrainTickPrompt(
+       : "";
+ 
+   const plantedTraces = Array.isArray(state.macro.plantedTraces) ? state.macro.plantedTraces : [];
+-  const plantedTracesText = plantedTraces
+-    .slice(-24)
+-    .map((p) => {
+-      if (p.status === "paid_off") {
+-        return `- [F${p.floor} · 焦点：${p.focus} · 已回收@F${p.payoffFloor ?? p.floor}] ${p.echo}${p.payoffNote ? ` → ${p.payoffNote}` : ""}`;
+-      }
+-      const age = Math.max(0, ctx.lastFloor - (p.floor || 0));
+-      const matureTag = age >= 6 ? ` · 已沉淀${age}楼待自然回响` : "";
+-      return `- [${p.id}｜F${p.floor} · 焦点：${p.focus}${matureTag}] 已落笔微痕：${p.echo}`;
+-    })
+-    .join("\n");
++  const plantedTracesFormatted = formatPlantedTracesForPrompt(plantedTraces, ctx, {
++    maxItems: 24,
++    includeAgeTag: true,
++  });
++  const plantedTracesText = plantedTracesFormatted.text;
+   const pendingTraceSpark = state.macro.sparks.find(
+     (s) => s.sourceType === "trace" && (s.status === "available" || s.status === "expired")
+   );
+@@ -1028,7 +1137,7 @@ export function buildBrainTickPrompt(
+     `② 本阶段进展轨迹：\n${factsTimeline}`,
+     improvText ? `③ 本阶段攒下的正文即兴新苗头：\n${improvText}` : "",
+     plantedTracesText
+-      ? `④ 已落草蛇灰线实录台账（以下微痕经场记确认已在对应楼层真写进正文，后续呼应或回收须贴合实录；尚处⑤待命回执中未落地的当期微痕则不可预设正文已写）：\n${plantedTracesText}`
++      ? `④ 微痕切口核销与正文回查索引（仅表示对应微痕卡已由场记核销防重推，不代表原案已完整落笔；新记录不回传原案，仅提供楼层指针或原始正文留档供你自行核对——仅正文明确写出的细节可作数，未写、改写或被否定者严禁当作已发生；尚处⑤待命回执中的微痕亦不可预设正文已写）：\n${plantedTracesText}`
+       : "",
+     pendingTraceNote ? `⑤ 微痕待命回执：${pendingTraceNote}` : "",
+     sparkFeedbackBlocks ? `⑥ 上盒切口状态与未落地候场简目：\n${sparkFeedbackBlocks}` : "",
+@@ -1456,7 +1565,7 @@ export function buildSyncPrompt(
+     `【${isAutoPressure ? "4" : "3"} 项职责准则】`,
+     "1. 记账与核销（向后看刚结束的这一轮正文；反失真守则：拿不准或只是角色口头猜测/未执行计划时，绝不硬编成坐实事实；注意卡片 shownCount 仅表示曾获台前注入机会次数，绝不代表正文已写或玩家拒绝）：",
+     "   - fact_line：常规简明一句（约 35~50 字），遇复杂多方转折楼层可适当展开，客观记下本轮不可逆的事实推进（兼顾物理行动与已落定的台面态度/筹码交割/关系防线位移，不脑补未写出的心理）；配合 fact_epistemic（fact/belief/hypothesis/plan）与 fact_certainty（confirmed/uncertain）区分事实与主观猜测，必要时用 fact_involved / fact_holders 区分涉及人物与实际知情者。",
+-    "   - consumed_spark_ids：盒子里在本轮正文【已经演完落定阶段结果】的切口卡 ID，或本轮正文【已顺手落笔带过（哪怕半句话）】的 trace(微痕闲棋) 卡 ID（系统会将已核销的微痕卡自动归档进长线伏笔台账）。对于单轮氛围/环境喘息、停步盘点、NPC 借物回忆余波、生活肌理或试探类切口，只要本轮正文已借该意象展开并自然消化，即刻填入核销勿反复重推；仅当持续推进型事件切口刚抛出起手话头、双方仍在半途拉扯尚未落定结果时，暂不填入（在下方 play_picks 继续递上台）。",
++    "   - consumed_spark_ids：盒子里在本轮正文【已经演完落定阶段结果】的切口卡 ID，或本轮正文【已实际触碰/顺手带过（即便只写了一部分或做了自然改写）】因而无需再反复重推的 trace(微痕闲棋) 卡 ID（核销仅记录该微痕卡已使用并附带当楼正文留档供后续回查，不会把微痕原案当成已发生事实；若正文完全未提及且该微痕仍值得后续寻找机会，暂不填入核销；若场景已翻篇作废则填入 expired_spark_ids）。对于单轮氛围/环境喘息、停步盘点、NPC 借物回忆余波、生活肌理或试探类切口，只要本轮正文已借该意象展开并自然消化，即刻填入核销勿反复重推；仅当持续推进型事件切口刚抛出起手话头、双方仍在半途拉扯尚未落定结果时，暂不填入（在下方 play_picks 继续递上台）。",
+     ...(hasEligibleRegularSparks
+       ? [
+           "   - in_progress_spark_ids：盒内已在本轮正文【明确起手开演、双方尚在半途拉扯未落定阶段结果】的普通切口卡 ID（与正文根本未采用区分；拿不准留空 []，绝不硬猜；正文已起手不等于玩家已投入）。",
+@@ -1711,10 +1820,12 @@ export function buildWritersRoomPrompt(
+     ? `焦点：${wrTraceSpark.sourceId || "暗线伏笔"}｜意象：${wrTraceSpark.onstage_spark}｜载体：${wrTraceSpark.trigger_hint || "气氛自然契合时"}（已登台 ${wrTraceSpark.shownCount || 0} 次）`
+     : "";
+ 
+-  const wrPlantedTracesText = (state.macro.plantedTraces || [])
+-    .slice(-20)
+-    .map((p) => `- [F${p.floor} · 焦点：${p.focus}] 已埋伏笔：${p.echo}`)
+-    .join("\n");
++  const wrPlantedTracesFormatted = formatPlantedTracesForPrompt(
++    Array.isArray(state.macro.plantedTraces) ? state.macro.plantedTraces : [],
++    ctx,
++    { maxItems: 20, includeAgeTag: false }
++  );
++  const wrPlantedTracesText = wrPlantedTracesFormatted.text;
+ 
+   const wrClocksText = (state.macro.clocks || [])
+     .filter((c) => c.status !== "resolved")
+@@ -1834,7 +1945,13 @@ export function buildWritersRoomPrompt(
+       {
+         key: "wrPlantedTraces",
+         priority: 2,
+-        text: wrPlantedTracesText ? `【已埋伏笔台账（已真写进正文）】\n${wrPlantedTracesText}` : "",
++        text: wrPlantedTracesText
++          ? `${
++              wrPlantedTracesFormatted.allLegacyRecords
++                ? "【旧档伏笔历史台账（未经来源留档核验，呼应前请核对前情）】"
++                : "【微痕切口核销与正文回查索引（切口已用≠原案已兑现，仅正文明确写出者作数）】"
++            }\n${wrPlantedTracesText}`
++          : "",
+       },
+       {
+         key: "backstageVault",
+diff --git a/nde-v5/state.ts b/nde-v5/state.ts
+index f07fcea..1719b50 100644
+--- a/nde-v5/state.ts
++++ b/nde-v5/state.ts
+@@ -13,6 +13,9 @@ import type {
+   NarrativeProfile,
+   NarrativeToneId,
+   NdeV5State,
++  PlantedTraceProvenanceStatus,
++  PlantedTraceRecord,
++  TraceProseSourceRef,
+   RhythmProfile,
+   ScenePace,
+   SparkItem,
+@@ -936,6 +939,170 @@ const SPARK_URGENCY_WEIGHT: Record<SparkItem["urgency"], number> = {
+   casual: 1,
+ };
+ 
++const TRACE_PROSE_SINGLE_FLOOR_MAX_CHARS = 800;
++const TRACE_PROSE_CATCHUP_FLOOR_MAX_CHARS = 500;
++
++function isUsableRawSettlementProse(prose: string | undefined): boolean {
++  const s = String(prose || "").trim();
++  if (s.length < 4) return false;
++  if (/^\[本轮正文未产出/.test(s)) return false;
++  return true;
++}
++
++function buildStructuralProseSnapshot(
++  prose: string,
++  maxChars: number,
++  alreadyTruncated = false
++): { excerpt: string; truncated: boolean } {
++  const clean = prose.trim();
++  if (clean.length <= maxChars) {
++    return { excerpt: clean, truncated: Boolean(alreadyTruncated) };
++  }
++  const headLen = Math.floor(maxChars * 0.45);
++  const tailLen = Math.max(40, maxChars - headLen);
++  return {
++    excerpt: `${clean.slice(0, headLen)}\n…[中段省略]…\n${clean.slice(-tailLen)}`,
++    truncated: true,
++  };
++}
++
++/**
++ * Pure deterministic trace provenance builder (V2 minimal model):
++ * - Captures settlement floor(s), swipe(s), branchSig(s), uncovered catchup gaps, and bounded raw prose snapshots.
++ * - Performs ZERO natural-language truth, negation, hearsay, keyword, or semantic equivalence judgment.
++ */
++export function buildTraceProseProvenance(params: {
++  floor: number;
++  swipeId: number;
++  branchSig?: string;
++  floorProse?: string;
++  floorProseTruncated?: boolean;
++  allowedCatchupFloors?: Array<{
++    floor: number;
++    swipeId?: number;
++    branchSig?: string;
++    prose?: string;
++    wasTruncated?: boolean;
++  }>;
++  uncoveredMissedFloors?: number[];
++}): {
++  provenanceStatus: PlantedTraceProvenanceStatus;
++  sourceFloors: number[];
++  uncoveredFloors: number[];
++  proseRefs: TraceProseSourceRef[];
++} {
++  const candidateEntries: Array<{
++    floor: number;
++    swipeId: number;
++    branchSig?: string;
++    prose?: string;
++    wasTruncated?: boolean;
++  }> = [];
++  const seenFloors = new Set<number>();
++
++  if (Array.isArray(params.allowedCatchupFloors)) {
++    for (const item of params.allowedCatchupFloors) {
++      if (
++        !item ||
++        typeof item.floor !== "number" ||
++        !Number.isFinite(item.floor) ||
++        item.floor < 0 ||
++        item.floor >= params.floor
++      ) {
++        continue;
++      }
++      const fNum = Math.round(item.floor);
++      if (seenFloors.has(fNum)) continue;
++      seenFloors.add(fNum);
++      candidateEntries.push({
++        floor: fNum,
++        swipeId:
++          typeof item.swipeId === "number" && Number.isFinite(item.swipeId) && item.swipeId >= 0
++            ? Math.round(item.swipeId)
++            : 0,
++        ...(typeof item.branchSig === "string" && item.branchSig.trim()
++          ? { branchSig: item.branchSig.trim().slice(0, 48) }
++          : {}),
++        prose: item.prose,
++        wasTruncated: item.wasTruncated,
++      });
++    }
++  }
++
++  const curFloor = Math.round(params.floor);
++  if (!seenFloors.has(curFloor)) {
++    seenFloors.add(curFloor);
++    candidateEntries.push({
++      floor: curFloor,
++      swipeId:
++        typeof params.swipeId === "number" && Number.isFinite(params.swipeId) && params.swipeId >= 0
++          ? Math.round(params.swipeId)
++          : 0,
++      ...(typeof params.branchSig === "string" && params.branchSig.trim()
++        ? { branchSig: params.branchSig.trim().slice(0, 48) }
++        : {}),
++      prose: params.floorProse,
++      wasTruncated: params.floorProseTruncated,
++    });
++  }
++
++  candidateEntries.sort((a, b) => a.floor - b.floor);
++  const sourceFloors = candidateEntries.map((c) => c.floor);
++  const perFloorCap =
++    candidateEntries.length > 1
++      ? TRACE_PROSE_CATCHUP_FLOOR_MAX_CHARS
++      : TRACE_PROSE_SINGLE_FLOOR_MAX_CHARS;
++
++  const proseRefs: TraceProseSourceRef[] = [];
++  for (const entry of candidateEntries) {
++    if (!isUsableRawSettlementProse(entry.prose)) continue;
++    const snap = buildStructuralProseSnapshot(
++      String(entry.prose || ""),
++      perFloorCap,
++      Boolean(entry.wasTruncated)
++    );
++    proseRefs.push({
++      floor: entry.floor,
++      swipeId: entry.swipeId,
++      ...(entry.branchSig ? { branchSig: entry.branchSig } : {}),
++      excerpt: snap.excerpt,
++      ...(snap.truncated ? { truncated: true } : {}),
++    });
++  }
++
++  const uncoveredFloors = Array.from(
++    new Set(
++      (Array.isArray(params.uncoveredMissedFloors) ? params.uncoveredMissedFloors : [])
++        .filter((f): f is number => typeof f === "number" && Number.isFinite(f) && f >= 0 && f < curFloor)
++        .map((f) => Math.round(f))
++    )
++  ).sort((a, b) => a - b);
++
++  const provenanceStatus: PlantedTraceProvenanceStatus =
++    proseRefs.length === 0
++      ? "prose_unavailable"
++      : uncoveredFloors.length > 0
++        ? "prose_partial_gap"
++        : "prose_attached";
++
++  return { provenanceStatus, sourceFloors, uncoveredFloors, proseRefs };
++}
++
++export function formatPlantedTraceProvenanceBadge(
++  record: Pick<PlantedTraceRecord, "provenanceVersion" | "provenanceStatus">
++): string {
++  if (record.provenanceVersion !== 2) {
++    return "旧档历史记录·未经来源留档核验";
++  }
++  if (record.provenanceStatus === "prose_attached") {
++    return "切口已核销防重推·附原始正文留档（未判真伪）";
++  }
++  if (record.provenanceStatus === "prose_partial_gap") {
++    return "切口已核销防重推·漏跑正文有缺口（未判真伪）";
++  }
++  return "切口已核销防重推·缺正文留档（无法确认）";
++}
++
+ export function applySyncResult(
+   state: NdeV5State,
+   sync: SyncCheckResult,
+@@ -948,7 +1115,19 @@ export function applySyncResult(
+     d0MaxPlotSparks?: 1 | 2 | 3;
+     branchSig?: string;
+     /** P1-3: Strict allowlist of missed assistant floors actually inspected in this Sync call, with their own provenance. */
+-    allowedCatchupFloors?: Array<{ floor: number; swipeId?: number; branchSig?: string }>;
++    allowedCatchupFloors?: Array<{
++      floor: number;
++      swipeId?: number;
++      branchSig?: string;
++      prose?: string;
++      wasTruncated?: boolean;
++    }>;
++    /** V2 trace provenance: raw assistant prose of current settlement floor (optional; never semantically judged by TS). */
++    floorProse?: string;
++    /** V2 trace provenance: true if current floor prose was already truncated by harvester before Sync. */
++    floorProseTruncated?: boolean;
++    /** V2 trace provenance: missed assistant floors outside the catchup window whose prose could not be captured. */
++    uncoveredMissedFloors?: number[];
+     /** V5.3.3 true when the user turn had an explicit <<<...>>> director note (Directed yields gracefully). */
+     hasExplicitDirectorNote?: boolean;
+     /** V5.3.3 player's real character name (excluded from A02 auxiliary party name matching). */
+@@ -1025,8 +1204,18 @@ export function applySyncResult(
+   };
+ 
+   const retiredColdIds: string[] = [];
++  const newlyArchivedTraceRecords: PlantedTraceRecord[] = [];
++  const traceProvenance = buildTraceProseProvenance({
++    floor,
++    swipeId,
++    branchSig: effectiveBranchSig,
++    floorProse: options.floorProse,
++    floorProseTruncated: options.floorProseTruncated,
++    allowedCatchupFloors: options.allowedCatchupFloors,
++    uncoveredMissedFloors: options.uncoveredMissedFloors,
++  });
+ 
+-  // 1. Unified card-box reconciliation: consumed (archiving trace cards into plantedTraces), expired, or in-progress
++  // 1. Unified card-box reconciliation: consumed (archiving trace provenance into plantedTraces), expired, or in-progress
+   for (const sp of next.macro.sparks) {
+     sp.engagement = "neutral";
+     sp.engagedTurns = 0;
+@@ -1039,25 +1228,28 @@ export function applySyncResult(
+         if (!Array.isArray(next.macro.plantedTraces)) next.macro.plantedTraces = [];
+         const alreadyLogged = next.macro.plantedTraces.some((p) => p.id === sp.id && p.floor === floor);
+         if (!alreadyLogged) {
+-          const cleanMotif =
+-            sp.onstage_spark
+-              .replace(
+-                /[（(][^（）()]*(?:点到即止|只写|仅写|勿展开|不解释|顺带|点染|铺垫|伏笔|不点破|不揭晓)[^（）()]*[）)]/g,
+-                ""
+-              )
+-              .replace(
+-                /[，,；;。]\s*(?:只写|仅写|仅作|点到即止|顺带提|顺手带过|不解释|勿解释|不可解释|切勿展开|无需展开|只描摹|仅描摹).*$/,
+-                ""
+-              )
+-              .trim() || sp.onstage_spark;
+-          next.macro.plantedTraces.push({
++          const rec: PlantedTraceRecord = {
+             id: sp.id,
+             focus: sp.sourceId || "暗线埋点",
++            // Keep original planned motif strictly for backstage/diagnostic traceability (NEVER copied into echo or fed back as prose fact).
+             motif: sp.onstage_spark,
+-            echo: cleanMotif.slice(0, 300),
++            echo: "",
+             floor,
+             swipeId,
+-          });
++            status: "planted",
++            provenanceVersion: 2,
++            branchSig: effectiveBranchSig,
++            provenanceStatus: traceProvenance.provenanceStatus,
++            sourceFloors: traceProvenance.sourceFloors,
++            ...(traceProvenance.uncoveredFloors.length > 0
++              ? { uncoveredFloors: traceProvenance.uncoveredFloors }
++              : {}),
++            ...(traceProvenance.proseRefs.length > 0
++              ? { proseRefs: clonePlain(traceProvenance.proseRefs) }
++              : {}),
++          };
++          next.macro.plantedTraces.push(rec);
++          newlyArchivedTraceRecords.push(rec);
+         }
+         next.micro.lastTraceLandedFloor = floor;
+       }
+@@ -1216,6 +1408,26 @@ export function applySyncResult(
+       { replaceSameFloorSync: isSameFloorRerun, maxItems: SLOT_CAPS.MAX_RECENT_FACTS }
+     );
+   }
++  if (newlyArchivedTraceRecords.length > 0) {
++    const sourceFloorSet = new Set(traceProvenance.sourceFloors);
++    const linkedIds = Array.from(
++      new Set(
++        (next.micro.recentFacts || [])
++          .filter(
++            (f) =>
++              Boolean(f.id) &&
++              sourceFloorSet.has(f.floor) &&
++              (f.source === "sync" || f.source === "catchup")
++          )
++          .map((f) => String(f.id))
++      )
++    );
++    if (linkedIds.length > 0) {
++      for (const rec of newlyArchivedTraceRecords) {
++        rec.relatedFactIds = [...linkedIds];
++      }
++    }
++  }
+   if (typeof sync.improv_seed === "string" && sync.improv_seed.trim()) {
+     const list = (Array.isArray(next.micro.improvSeeds) ? next.micro.improvSeeds : []).filter(
+       (item) => !isSameFloorRerun || item.floor !== floor
+@@ -2805,15 +3017,24 @@ export function rollbackToFloor(
+   }
+   migrateLegacyAmbientTrace(restoredMacro);
+   if (Array.isArray(restoredMacro.plantedTraces)) {
+-    restoredMacro.plantedTraces = restoredMacro.plantedTraces.filter(
+-      (p) =>
+-        p &&
+-        typeof p.floor === "number" &&
+-        p.floor <= maxValidFloor &&
+-        (typeof preferredSwipeId !== "number" ||
+-          p.floor !== matchFloor ||
+-          p.swipeId === preferredSwipeId)
+-    );
++    restoredMacro.plantedTraces = restoredMacro.plantedTraces.filter((p) => {
++      if (!p || typeof p.floor !== "number" || p.floor > maxValidFloor) return false;
++      if (typeof preferredSwipeId === "number" && p.floor === matchFloor && p.swipeId !== preferredSwipeId) {
++        return false;
++      }
++      if (Array.isArray(p.sourceFloors) && p.sourceFloors.some((sf) => sf > maxValidFloor)) {
++        return false;
++      }
++      if (Array.isArray(p.proseRefs)) {
++        for (const ref of p.proseRefs) {
++          if (!ref || typeof ref.floor !== "number" || ref.floor > maxValidFloor) return false;
++          if (typeof preferredSwipeId === "number" && ref.floor === matchFloor && ref.swipeId !== preferredSwipeId) {
++            return false;
++          }
++        }
++      }
++      return true;
++    });
+   }
+   next.macro = restoredMacro;
+   next.micro = {
+@@ -3970,11 +4191,43 @@ export function buildDiagnosticReportMarkdown(params: {
+         )
+       : [`- （空）`]),
+     ``,
+-    `### 2.2b 已埋伏笔台账 (plantedTraces)`,
++    `### 2.2b 已埋伏笔台账（plantedTraces · 核销来源与正文留档分层）`,
+     ...(Array.isArray(m.plantedTraces) && m.plantedTraces.length > 0
+-      ? m.plantedTraces.map(
+-          (p) => `- **[F${p.floor} · 焦点：${p.focus}]** 已埋伏笔：${p.echo}`
+-        )
++      ? m.plantedTraces.map((p) => {
++          const badge = formatPlantedTraceProvenanceBadge(p);
++          const payoffTag =
++            p.status === "paid_off" ? ` · 已回收@F${p.payoffFloor ?? p.floor}` : "";
++          if (p.provenanceVersion === 2) {
++            const floorsTag =
++              Array.isArray(p.sourceFloors) && p.sourceFloors.length > 1
++                ? `F${p.floor}（覆盖楼层：F${p.sourceFloors.join("/F")}）`
++                : `F${p.floor}`;
++            const refMeta = [
++              `Swipe #${p.swipeId}`,
++              p.branchSig ? `branch:${p.branchSig.slice(0, 12)}` : "",
++              Array.isArray(p.relatedFactIds) && p.relatedFactIds.length > 0
++                ? `场记账本:${p.relatedFactIds.join(",")}`
++                : "",
++            ]
++              .filter(Boolean)
++              .join(" · ");
++            const proseBody =
++              Array.isArray(p.proseRefs) && p.proseRefs.length > 0
++                ? p.proseRefs
++                    .map(
++                      (r) =>
++                        `[F${r.floor} Swipe #${r.swipeId}${r.truncated ? "·首尾截断" : ""}] 「${r.excerpt.replace(/\s+/g, " ").trim()}」`
++                    )
++                    .join(" / ")
++                : "（核销时未捕获正文留档）";
++            const gapNote =
++              Array.isArray(p.uncoveredFloors) && p.uncoveredFloors.length > 0
++                ? `｜漏跑缺口：F${p.uncoveredFloors.join("/F")}`
++                : "";
++            return `- **[${p.id} · ${floorsTag} · ${refMeta} · 焦点：${p.focus} · ${badge}${payoffTag}]** 正文留档：${proseBody}${gapNote}｜后台原案（仅供人工追溯，未当事实传给下游）：${p.motif}${p.payoffNote ? ` → 回收：${p.payoffNote}` : ""}`;
++          }
++          return `- **[${p.id} · F${p.floor} · 焦点：${p.focus} · ${badge}${payoffTag}]** 历史记录：${p.echo}${p.payoffNote ? ` → 回收：${p.payoffNote}` : ""}`;
++        })
+       : [`- **已埋伏笔台账**: （暂无）`]),
+     ``,
+     `### 2.3 导演便签、后台底牌与编剧手记`,
+diff --git a/nde-v5/trace-provenance-v2.test.ts b/nde-v5/trace-provenance-v2.test.ts
+new file mode 100644
+index 0000000..82a937b
+--- /dev/null
++++ b/nde-v5/trace-provenance-v2.test.ts
+@@ -0,0 +1,771 @@
++import test from "node:test";
++import assert from "node:assert/strict";
++import fs from "node:fs";
++import path from "node:path";
++import { L1_BRAIN_EVAL_CASES } from "../eval/datasets/l1-brain-snapshots";
++import { parseBrainProseOutput, validateBrainCommitPayload } from "./llm";
++import {
++  applySyncResult,
++  buildDiagnosticReportMarkdown,
++  buildTraceProseProvenance,
++  clonePlain,
++  createDefaultApiSettings,
++  createDefaultState,
++  evaluateBrainWakeup,
++  mergeBrainPayload,
++  rollbackToFloor,
++  saveFloorCheckpoint,
++} from "./state";
++import { compileAdvisoryCompass } from "./firewall";
++import {
++  applyTracePayoffs,
++  migrateV532StateFields,
++  migrateV533StateFields,
++  selectTailConditionalOperators,
++} from "./funnel";
++import {
++  buildBrainTickPrompt,
++  buildSyncPrompt,
++  buildWritersRoomPrompt,
++} from "./prompts";
++import {
++  buildEvalSnapshotV1,
++  validateAndHydrateEvalSnapshotV1,
++} from "./snapshot-export";
++import { NdeV5Orchestrator } from "./orchestrator";
++import type { HarvestedContext, NdeV5State, SparkItem } from "./types";
++
++function loadTeahouse88tcF102State(): {
++  state: NdeV5State;
++  ctx: HarvestedContext;
++  traceSpark: SparkItem;
++} {
++  const mdPath = path.resolve(
++    process.cwd(),
++    "REF/R02/nde-single-brain-SB_20261218163746_88tc-full.md"
++  );
++  const rawMd = fs.readFileSync(mdPath, "utf8");
++  const lines = rawMd.split(/\r?\n/);
++  const brainProse = lines.slice(162, 201).join("\n");
++  const parsed = parseBrainProseOutput(brainProse);
++  assert.ok(parsed, "Real 88tc Brain prose output must parse cleanly");
++  const val = validateBrainCommitPayload(parsed, { isInit: false });
++  assert.equal(val.ok, true, `88tc payload validation failed: ${val.reason || ""}`);
++
++  const brain07 = L1_BRAIN_EVAL_CASES.find((c) => c.id === "BRAIN-07");
++  assert.ok(brain07 && brain07.snapshot.ctx, "BRAIN-07 snapshot & ctx must exist");
++  const merged = mergeBrainPayload(clonePlain(brain07.snapshot.state), parsed, 102, false);
++  assert.equal(merged.accepted, true, `88tc F102 merge failed: ${merged.reason || ""}`);
++
++  const traceSpark = merged.state.macro.sparks.find((s) => s.sourceType === "trace");
++  assert.ok(traceSpark, "Merged F102 box must contain TR_102_1 trace spark");
++  assert.equal(traceSpark.id, "TR_102_1");
++  return {
++    state: saveFloorCheckpoint(merged.state, 102, 0),
++    ctx: clonePlain(brain07.snapshot.ctx),
++    traceSpark,
++  };
++}
++
++function makeCtxWithFloor(
++  baseCtx: HarvestedContext,
++  turns: Array<{ floor: number; role: "user" | "assistant"; text: string; swipeId?: number }>,
++  lastFloor: number
++): HarvestedContext {
++  const next = clonePlain(baseCtx);
++  next.lastFloor = lastFloor;
++  next.totalFloors = lastFloor + 1;
++  next.recentTurns = turns.map((t) => ({
++    floor: t.floor,
++    role: t.role,
++    summary: "",
++    proseExcerpt: t.text,
++    rawLength: t.text.length,
++    cleanProseLength: t.text.length,
++    swipeId: t.swipeId ?? 0,
++  }));
++  const latestAssistant = [...next.recentTurns].reverse().find((t) => t.role === "assistant");
++  next.latestAssistantTurn = latestAssistant || null;
++  return next;
++}
++
++test("1. Reviewer counterexamples (88tc F102 -> F104): opposite ink color & wind-blown logbook NEVER receive verified-realized labels or leak planned motif", () => {
++  const counterexamples = [
++    {
++      name: "Opposite ink color (截然不同)",
++      prose:
++        "老梁把烟盒搁回木桌，周叙瞥见盒角沾着一点干涸的蓝黑印泥，与茶室窗台上那本码头冷库温控值班表封皮的暗红印色截然不同。",
++      mustPreserveInOffWindow: "截然不同",
++    },
++    {
++      name: "Unrelated logbook event (被风吹到地上)",
++      prose:
++        "老梁把烟盒搁回木桌，盒角出现一点干涸的蓝黑印泥；窗外码头海风一灌，茶室窗台上那本码头冷库温控值班表被风吹到了地上。",
++      mustPreserveInOffWindow: "被风吹到了地上",
++    },
++  ];
++
++  for (const cx of counterexamples) {
++    const { state, ctx, traceSpark } = loadTeahouse88tcF102State();
++    const afterSync = applySyncResult(
++      state,
++      {
++        consumed_spark_ids: [traceSpark.id],
++        expired_spark_ids: [],
++        intensity: "friction",
++        fact_line: "周叙与老梁在茶室门口围绕冷库实测数据交锋",
++        improv_seed: "",
++        scene_shifted: false,
++        next_stage_mode: "play_picks",
++        d0_pick_ids: [],
++        brief_for_brain: "",
++      },
++      104,
++      0,
++      5,
++      { floorProse: cx.prose }
++    ).state;
++
++    // 1) Consumption stops re-pushing without certifying semantic truth
++    assert.equal(afterSync.macro.sparks.find((s) => s.id === "TR_102_1")?.status, "consumed");
++    const rec = afterSync.macro.plantedTraces?.[0];
++    assert.ok(rec, `${cx.name}: trace provenance must be archived`);
++    assert.equal(rec.provenanceVersion, 2);
++    assert.equal(rec.provenanceStatus, "prose_attached");
++    assert.equal(rec.echo, "", `${cx.name}: echo must stay empty (never copy planned motif)`);
++    assert.ok(rec.motif.includes("如出一辙"), `${cx.name}: backstage motif retained strictly for audit`);
++    assert.equal(rec.proseRefs?.length, 1);
++    assert.ok(rec.proseRefs?.[0].excerpt.includes(cx.mustPreserveInOffWindow));
++
++    // 2) Short-term (in-window F106, F104 still inside recentTurns): pointer only, ZERO motif leak, ZERO fake 正文实证
++    const inWinCtx = makeCtxWithFloor(
++      ctx,
++      [
++        { floor: 103, role: "user", text: "门口就能谈。" },
++        { floor: 104, role: "assistant", text: cx.prose },
++        { floor: 105, role: "user", text: "先看实测数据。" },
++        { floor: 106, role: "assistant", text: "老梁把烟盒收进外套口袋，谈起港口冷库功耗。" },
++      ],
++      106
++    );
++    const inWinTick = buildBrainTickPrompt(inWinCtx, afterSync, "常规推演");
++    const inWinWr = buildWritersRoomPrompt(inWinCtx, afterSync, "茶室里的细节是怎么落笔的？");
++    for (const [label, promptText] of [
++      ["in-window Tick", inWinTick.userPrompt],
++      ["in-window WR", inWinWr.userPrompt],
++    ] as const) {
++      assert.equal(promptText.includes("如出一辙"), false, `${cx.name} (${label}): planned motif must NEVER leak`);
++      assert.equal(promptText.includes("正文实证"), false, `${cx.name} (${label}): must NEVER claim TS-verified prose truth`);
++      assert.equal(promptText.includes("evidenced_full"), false);
++      assert.ok(promptText.includes("切口已核销防重推·实际兑现未证实"), `${cx.name} (${label}): must state unverified consumption honestly`);
++      assert.ok(promptText.includes("关联正文见上方 F104 实况"), `${cx.name} (${label}): must reuse in-window F104 via floor pointer`);
++    }
++
++    // 3) Long-term (off-window F124, F104 scrolled out of recentTurns): attaches raw F104 prose archive without motif
++    const offWinCtx = makeCtxWithFloor(
++      ctx,
++      [
++        { floor: 123, role: "user", text: "回到酒店套房核对底价。" },
++        { floor: 124, role: "assistant", text: "许岚把实验损耗批注摊在桌面上。" },
++      ],
++      124
++    );
++    const offWinTick = buildBrainTickPrompt(offWinCtx, afterSync, "远期回查");
++    const offWinWr = buildWritersRoomPrompt(offWinCtx, afterSync, "早年茶室那个微痕当时写的是什么？");
++    for (const [label, promptText] of [
++      ["off-window Tick", offWinTick.userPrompt],
++      ["off-window WR", offWinWr.userPrompt],
++    ] as const) {
++      assert.equal(promptText.includes("如出一辙"), false, `${cx.name} (${label}): planned motif must NEVER leak off-window`);
++      assert.equal(promptText.includes("正文实证"), false, `${cx.name} (${label}): must NEVER claim TS-verified prose truth off-window`);
++      assert.ok(promptText.includes(cx.mustPreserveInOffWindow), `${cx.name} (${label}): must surface verbatim F104 prose archive so LLM can verify truth itself`);
++      assert.ok(promptText.includes("系统未判真伪"));
++    }
++  }
++});
++
++test("2. Teahouse 88tc F102 -> F104 partial write-out (ink stain only, unwritten logbook, hallucinated fact_line): never promotes unwritten logbook or copies fact_line", () => {
++  const { state, ctx, traceSpark } = loadTeahouse88tcF102State();
++  const f104PartialProse =
++    "老梁慢条斯理地把烟盒搁回木桌边缘，周叙垂眼瞥见盒角蹭着一点干涸的蓝黑印泥。两人隔着茶汽站定，老梁没再绕圈子，直接开口问起冷库专利在满负荷工况下的实测数据。";
++
++  const afterSync = applySyncResult(
++    state,
++    {
++      consumed_spark_ids: [traceSpark.id],
++      expired_spark_ids: [],
++      intensity: "friction",
++      // Deliberately sloppy/hallucinated fact_line mentioning unwritten logbook:
++      fact_line:
++        "老梁烟盒边缘蹭着干涸的蓝黑印泥，与茶室窗台上那本码头冷库温控值班表封皮印色如出一辙。",
++      improv_seed: "",
++      scene_shifted: false,
++      next_stage_mode: "play_picks",
++      d0_pick_ids: [],
++      brief_for_brain: "",
++    },
++    104,
++    0,
++    5,
++    { floorProse: f104PartialProse }
++  ).state;
++
++  const rec = afterSync.macro.plantedTraces?.[0];
++  assert.ok(rec);
++  assert.equal(rec.provenanceVersion, 2);
++  assert.equal(rec.provenanceStatus, "prose_attached");
++  assert.equal(rec.echo, "");
++  assert.deepEqual(rec.sourceFloors, [104]);
++  assert.ok(Array.isArray(rec.relatedFactIds) && rec.relatedFactIds.length >= 1, "Reuses existing relatedFactIds to link settlement ledger record");
++  assert.ok(rec.proseRefs?.[0].excerpt.includes("蓝黑印泥"));
++  assert.equal(rec.proseRefs?.[0].excerpt.includes("值班表"), false, "proseRefs must hold actual F104 prose, never hallucinated fact_line or planned motif");
++  assert.equal(rec.proseRefs?.[0].excerpt.includes("窗台"), false);
++
++  // Off-window Brain Tick section ④ & Writers Room section must NOT contain unwritten 值班表 or 如出一辙
++  const offWinCtx = makeCtxWithFloor(
++    ctx,
++    [
++      { floor: 113, role: "user", text: "准备次日谈判。" },
++      { floor: 114, role: "assistant", text: "夜色沉沉，套房灯光微暖。" },
++    ],
++    114
++  );
++  const tick = buildBrainTickPrompt(offWinCtx, afterSync, "阶段推进");
++  const section4 = tick.userPrompt.match(/④ 微痕切口核销与正文回查索引[\s\S]*?(?=\n(?:⑤|⑥|⑦)|$)/)?.[0] || "";
++  assert.ok(section4.includes("蓝黑印泥"), "Section ④ must carry actual F104 prose archive");
++  assert.equal(section4.includes("值班表"), false, "Section ④ must NEVER inject unwritten logbook from motif or fact_line");
++  assert.equal(section4.includes("如出一辙"), false);
++
++  const wr = buildWritersRoomPrompt(offWinCtx, afterSync, "目前茶室微痕写了什么？");
++  const wrTraceSection =
++    wr.userPrompt.match(/【微痕切口核销与正文回查索引[\s\S]*?(?=\n【|$)/)?.[0] || "";
++  assert.ok(wrTraceSection.includes("蓝黑印泥"));
++  assert.equal(wrTraceSection.includes("值班表"), false);
++  assert.equal(wrTraceSection.includes("如出一辙"), false);
++
++  // Diagnostic export separates raw prose archive from backstage-only motif
++  const diag = buildDiagnosticReportMarkdown({
++    state: afterSync,
++    apiSettings: createDefaultApiSettings(),
++    lastD0Text: "",
++    charName: "码头谈判群像",
++    userName: "周叙",
++  });
++  const diag22b = diag.match(/### 2\.2b[\s\S]*?(?=\n### |$)/)?.[0] || "";
++  assert.ok(diag22b.includes("已埋伏笔台账"));
++  assert.ok(diag22b.includes("切口已核销防重推·附原始正文留档（未判真伪）"));
++  assert.ok(diag22b.includes("正文留档：[F104 Swipe #0]"));
++  assert.ok(diag22b.includes("后台原案（仅供人工追溯，未当事实传给下游）"));
++
++  // EvalSnapshotV1 round-trip preserves all v2 provenance fields losslessly
++  const wake = evaluateBrainWakeup(afterSync, createDefaultApiSettings(), 104, false, {
++    isBlankOrMinimalCard: false,
++    assistantTurnCount: 10,
++    controllerChanged: false,
++  });
++  const snap = buildEvalSnapshotV1({
++    state: afterSync,
++    apiSettings: createDefaultApiSettings(),
++    hCtx: offWinCtx,
++    wakeupDecision: wake,
++    wakeupOptions: { isBlankOrMinimalCard: false, assistantTurnCount: 10, controllerChanged: false },
++    hasNewWorldbookEntries: false,
++  });
++  const hydrated = validateAndHydrateEvalSnapshotV1(snap);
++  assert.equal(hydrated.ok, true);
++  if (hydrated.ok) {
++    const rt = hydrated.hydratedState.macro.plantedTraces?.[0];
++    assert.equal(rt?.provenanceVersion, 2);
++    assert.equal(rt?.provenanceStatus, "prose_attached");
++    assert.deepEqual(rt?.sourceFloors, [104]);
++    assert.equal(rt?.proseRefs?.[0]?.floor, 104);
++    assert.ok(rt?.proseRefs?.[0]?.excerpt.includes("蓝黑印泥"));
++  }
++});
++
++test("3. Genuine complete foreshadowing via zero-overlap poetic metaphor stays usable long-term (+20 floors) and pays off cleanly via Brain directive", () => {
++  const { state, ctx, traceSpark } = loadTeahouse88tcF102State();
++  // Pure poetic paraphrase with almost zero lexical overlap with original motif ("蓝黑印泥" / "温控值班表"):
++  const poeticProse =
++    "旧木桌角那只烟盒沾着半点干透的靛青旧渍，斜阳打在窗台那册冷库折旧簿的深蓝封脊上，两抹暗色竟如同一池墨里蘸出来的。";
++
++  const afterSync = applySyncResult(
++    state,
++    {
++      consumed_spark_ids: [traceSpark.id],
++      expired_spark_ids: [],
++      intensity: "calm",
++      fact_line: "两人在茶室初谈冷库合作意向",
++      improv_seed: "",
++      scene_shifted: false,
++      next_stage_mode: "play_picks",
++      d0_pick_ids: [],
++      brief_for_brain: "",
++    },
++    104,
++    0,
++    5,
++    { floorProse: poeticProse }
++  ).state;
++
++  // V2 preserves the verbatim poetic prose without rejecting it via brittle bigram thresholds
++  const rec = afterSync.macro.plantedTraces?.[0];
++  assert.equal(rec?.provenanceStatus, "prose_attached");
++  assert.ok(rec?.proseRefs?.[0]?.excerpt.includes("靛青旧渍"));
++  assert.ok(rec?.proseRefs?.[0]?.excerpt.includes("一池墨里蘸出来的"));
++
++  // 20 floors later (F124): off-window Brain Tick still exposes the poetic F104 prose archive
++  const f124Ctx = makeCtxWithFloor(
++    ctx,
++    [
++      { floor: 123, role: "user", text: "调出港口冷库往期台账。" },
++      { floor: 124, role: "assistant", text: "档案室推开铁柜，一叠旧簿落了灰。" },
++    ],
++    124
++  );
++  const f124Tick = buildBrainTickPrompt(f124Ctx, afterSync, "长线回响");
++  assert.ok(f124Tick.userPrompt.includes("靛青旧渍"));
++  assert.ok(f124Tick.userPrompt.includes("一池墨里蘸出来的"));
++
++  // A03_AFTERMATH_PAYOFF mounts honestly (never calling it "早年已落笔微痕") so long-term payoff stays alive
++  const a03CheckState = clonePlain(afterSync);
++  a03CheckState.macro.funnel = { mode: "spread", candidate: null, converged: null };
++  a03CheckState.macro.hardLedgers = [];
++  a03CheckState.macro.clocks = [];
++  a03CheckState.micro.pendingTopologyChange = false;
++  a03CheckState.micro.staleOnstageDirection = false;
++  const lenses = selectTailConditionalOperators(a03CheckState, 124, { isInit: false });
++  const a03 = lenses.find((l) => l.id === "A03_AFTERMATH_PAYOFF");
++  assert.ok(a03, "Mature v2 trace with prose archive must remain eligible for long-term payoff window");
++  assert.ok(a03.prompt.includes("早年已核销微痕索引"));
++  assert.equal(a03.prompt.includes("早年已落笔微痕"), false);
++
++  // Brain legislative payoff via actual prose imagery ("靛青旧渍") OR focus transitions trace cleanly to paid_off
++  const paid = applyTracePayoffs(
++    afterSync.macro.plantedTraces,
++    [{ focus: "靛青旧渍", note: "周叙借旧簿封脊墨色反推老梁与码头冷库往来" }],
++    124
++  );
++  assert.equal(paid[0].status, "paid_off");
++  assert.equal(paid[0].payoffFloor, 124);
++  assert.ok(paid[0].payoffNote?.includes("反推老梁"));
++});
++
++test("4. Unwritten prose & long-prose (>800 char) structural truncation honesty + prompt off-window folding budget", () => {
++  const { state, ctx, traceSpark } = loadTeahouse88tcF102State();
++
++  // 4a. Unwritten prose consumed by Sync: blocks re-push, never leaks motif
++  const unwritten = applySyncResult(
++    state,
++    {
++      consumed_spark_ids: [traceSpark.id],
++      expired_spark_ids: [],
++      intensity: "calm",
++      fact_line: "两人在茶室门口喝了半盏粗茶便各自散去",
++      improv_seed: "",
++      scene_shifted: false,
++      next_stage_mode: "play_picks",
++      d0_pick_ids: [],
++      brief_for_brain: "",
++    },
++    104,
++    0,
++    5,
++    { floorProse: "两人在茶室门口喝了半盏粗茶，没提烟盒也没看窗台，各自道别散去。" }
++  ).state;
++  assert.equal(unwritten.macro.sparks.find((s) => s.id === "TR_102_1")?.status, "consumed");
++  assert.equal(compileAdvisoryCompass(unwritten).stagedTraceId, null);
++  const offCtx = makeCtxWithFloor(
++    ctx,
++    [{ floor: 112, role: "assistant", text: "次日清晨。" }],
++    112
++  );
++  const unwrittenTick = buildBrainTickPrompt(offCtx, unwritten, "常规推进");
++  assert.equal(unwrittenTick.userPrompt.includes("蓝黑印泥"), false);
++  assert.equal(unwrittenTick.userPrompt.includes("温控值班表"), false);
++
++  // 4b. Long prose (>800 chars): structurally head/tail truncated AND explicitly flagged truncated: true
++  const longProse = `开头段落：老梁推门而入。${"中段日常寒暄与港口雾气描写。".repeat(70)}结尾段落：两人约定明早复议。`;
++  assert.ok(longProse.length > 800);
++  const longState = applySyncResult(
++    state,
++    {
++      consumed_spark_ids: [traceSpark.id],
++      expired_spark_ids: [],
++      intensity: "calm",
++      fact_line: "茶室长谈",
++      improv_seed: "",
++      scene_shifted: false,
++      next_stage_mode: "play_picks",
++      d0_pick_ids: [],
++      brief_for_brain: "",
++    },
++    104,
++    0,
++    5,
++    { floorProse: longProse }
++  ).state;
++  const longRef = longState.macro.plantedTraces?.[0]?.proseRefs?.[0];
++  assert.equal(longRef?.truncated, true, "Prose exceeding cap must explicitly mark truncated: true");
++  assert.ok(longRef?.excerpt.includes("…[中段省略]…"));
++  const longTick = buildBrainTickPrompt(offCtx, longState, "长文核验");
++  assert.ok(
++    longTick.userPrompt.includes("首尾结构化留档，中段已省略"),
++    "Prompt must honestly disclose structural truncation"
++  );
++
++  // 4c. >4 off-window unpaid v2 traces: folds oldest while keeping newest 4 raw prose archives bounded
++  const manyState = clonePlain(longState);
++  manyState.macro.plantedTraces = Array.from({ length: 6 }, (_, i) => ({
++    id: `TR_${10 + i * 2}_1`,
++    focus: `焦点_${i + 1}`,
++    motif: `严禁泄露的原案_${i + 1}`,
++    echo: "",
++    floor: 10 + i * 2,
++    swipeId: 0,
++    status: "planted" as const,
++    provenanceVersion: 2 as const,
++    provenanceStatus: "prose_attached" as const,
++    sourceFloors: [10 + i * 2],
++    proseRefs: [{ floor: 10 + i * 2, swipeId: 0, excerpt: `留档正文内容_${i + 1}。` }],
++  }));
++  const manyTick = buildBrainTickPrompt(offCtx, manyState, "多条折叠");
++  assert.equal(manyTick.userPrompt.includes("严禁泄露的原案"), false);
++  assert.ok(manyTick.userPrompt.includes("较早楼层原始正文留档已折叠"), "Oldest >4 off-window traces must fold cleanly");
++  assert.ok(manyTick.userPrompt.includes("留档正文内容_6"), "Newest 4 off-window traces keep prose archives");
++  assert.equal(manyTick.userPrompt.includes("留档正文内容_1"), false, "Oldest folded trace does not bloat prompt");
++});
++
++test("5. Missed-floor catchup provenance (prose_attached across [104, 106], prose_partial_gap with uncovered F102) & missing prose (prose_unavailable)", () => {
++  const { state, ctx, traceSpark } = loadTeahouse88tcF102State();
++  const offCtx = makeCtxWithFloor(
++    ctx,
++    [{ floor: 120, role: "assistant", text: "多轮之后的套房讨论。" }],
++    120
++  );
++
++  // 5a. Catchup covering missed F104 + current F106, with uncovered F102 gap
++  const catchupState = applySyncResult(
++    state,
++    {
++      consumed_spark_ids: [traceSpark.id],
++      expired_spark_ids: [],
++      intensity: "calm",
++      fact_line: "F106 谈妥次日会议时间",
++      improv_seed: "",
++      scene_shifted: false,
++      next_stage_mode: "play_picks",
++      d0_pick_ids: [],
++      brief_for_brain: "",
++    },
++    106,
++    0,
++    5,
++    {
++      floorProse: "F106 老梁起身告辞，约定明早九点再议。",
++      allowedCatchupFloors: [
++        {
++          floor: 104,
++          swipeId: 0,
++          prose: "F104 老梁把烟盒搁回木桌，盒角蹭着一点干涸的蓝黑印泥。",
++        },
++      ],
++      uncoveredMissedFloors: [102],
++    }
++  ).state;
++  const catchupRec = catchupState.macro.plantedTraces?.[0];
++  assert.equal(catchupRec?.provenanceStatus, "prose_partial_gap");
++  assert.deepEqual(catchupRec?.sourceFloors, [104, 106]);
++  assert.deepEqual(catchupRec?.uncoveredFloors, [102]);
++  assert.equal(catchupRec?.proseRefs?.length, 2);
++  const catchupTick = buildBrainTickPrompt(offCtx, catchupState, "补核销核查");
++  assert.ok(catchupTick.userPrompt.includes("覆盖 F104/F106"));
++  assert.ok(catchupTick.userPrompt.includes("另有漏跑楼层 F102 缺失正文留档"));
++  assert.ok(catchupTick.userPrompt.includes("F104 原始正文留档"));
++  assert.equal(catchupTick.userPrompt.includes("如出一辙"), false);
++
++  // 5b. Missing prose entirely -> prose_unavailable, excluded from forcing A03 alone
++  const noProseState = applySyncResult(
++    state,
++    {
++      consumed_spark_ids: [traceSpark.id],
++      expired_spark_ids: [],
++      intensity: "calm",
++      fact_line: "茶室短谈",
++      improv_seed: "",
++      scene_shifted: false,
++      next_stage_mode: "play_picks",
++      d0_pick_ids: [],
++      brief_for_brain: "",
++    },
++    104,
++    0,
++    5,
++    {}
++  ).state;
++  const noProseRec = noProseState.macro.plantedTraces?.[0];
++  assert.equal(noProseRec?.provenanceStatus, "prose_unavailable");
++  assert.equal(noProseRec?.echo, "");
++  assert.equal(noProseRec?.proseRefs, undefined);
++  const noProseTick = buildBrainTickPrompt(offCtx, noProseState, "缺正文核查");
++  assert.ok(noProseTick.userPrompt.includes("缺正文留档无法确认"));
++  assert.equal(noProseTick.userPrompt.includes("如出一辙"), false);
++
++  const noProseA03State = clonePlain(noProseState);
++  noProseA03State.macro.funnel = { mode: "spread", candidate: null, converged: null };
++  noProseA03State.macro.hardLedgers = [];
++  noProseA03State.macro.clocks = [];
++  noProseA03State.micro.pendingTopologyChange = false;
++  noProseA03State.micro.staleOnstageDirection = false;
++  noProseA03State.macro.arcWave.tidalPhase = "rising";
++  const a03Check = selectTailConditionalOperators(noProseA03State, 120, { isInit: false });
++  assert.equal(
++    a03Check.some((l) => l.id === "A03_AFTERMATH_PAYOFF"),
++    false,
++    "prose_unavailable trace must NOT force A03_AFTERMATH_PAYOFF alone"
++  );
++});
++
++test("6. Legacy saves (no provenanceVersion): never re-push consumed traces, preserve historical continuity honestly", () => {
++  const legacy = createDefaultState("legacy_trace_v2_test");
++  legacy.macro.initialized = true;
++  legacy.macro.sparks = [
++    {
++      id: "TR_80_1",
++      sourceType: "trace",
++      sourceId: "旧约信物",
++      urgency: "brewing",
++      onstage_spark: "柜台后挂着一枚生锈的铜钥匙",
++      trigger_hint: "路过柜台时",
++      shownCount: 1,
++      status: "consumed",
++      createdFloor: 78,
++    },
++  ];
++  legacy.macro.plantedTraces = [
++    {
++      id: "TR_80_1",
++      focus: "旧约信物",
++      motif: "柜台后挂着一枚生锈的铜钥匙",
++      echo: "柜台后挂着一枚生锈的铜钥匙",
++      floor: 80,
++      swipeId: 0,
++    },
++  ];
++
++  const migrated = migrateV533StateFields(migrateV532StateFields(legacy).state).state;
++  assert.equal(migrated.macro.plantedTraces?.[0]?.provenanceVersion, undefined, "Migration must preserve legacy identity");
++  assert.equal(migrated.macro.sparks[0].status, "consumed");
++  assert.equal(compileAdvisoryCompass(migrated).stagedTraceId, null);
++
++  const brain07 = L1_BRAIN_EVAL_CASES.find((c) => c.id === "BRAIN-07")!;
++  const ctx90 = makeCtxWithFloor(
++    brain07.snapshot.ctx!,
++    [{ floor: 90, role: "assistant", text: "茶寮微雨。" }],
++    90
++  );
++  const syncPrompt = buildSyncPrompt(ctx90, migrated);
++  assert.equal(syncPrompt.userPrompt.includes("TR_80_1"), false, "Consumed legacy trace never re-enters Sync candidate box");
++
++  const tick = buildBrainTickPrompt(ctx90, migrated, "旧档续脉");
++  assert.ok(tick.userPrompt.includes("旧档历史记录·未经来源留档核验"));
++  assert.ok(tick.userPrompt.includes("生锈的铜钥匙"));
++
++  const wr = buildWritersRoomPrompt(ctx90, migrated, "旧钥匙还在吗？");
++  assert.ok(wr.userPrompt.includes("【旧档伏笔历史台账（未经来源留档核验，呼应前请核对前情）】"));
++  assert.ok(wr.userPrompt.includes("生锈的铜钥匙"));
++
++  const ops = selectTailConditionalOperators(migrated, 90, { isInit: false });
++  assert.ok(ops.some((o) => o.id === "A03_AFTERMATH_PAYOFF"), "Legacy mature trace preserves A03 continuity");
++});
++
++test("7. Re-roll / Swipe switch & Rollback (single floor AND catchup provenance): cleanly prunes stale provenance and restores trace availability", () => {
++  const { state: f102State, traceSpark } = loadTeahouse88tcF102State();
++
++  // 7a. Normal F104 Swipe 0 consumption -> Swipe 1 re-roll prunes old trace & restores TR_102_1
++  const f104Swipe0 = saveFloorCheckpoint(
++    applySyncResult(
++      f102State,
++      {
++        consumed_spark_ids: [traceSpark.id],
++        expired_spark_ids: [],
++        intensity: "calm",
++        fact_line: "Swipe 0 结算",
++        improv_seed: "",
++        scene_shifted: false,
++        next_stage_mode: "play_picks",
++        d0_pick_ids: [],
++        brief_for_brain: "",
++      },
++      104,
++      0,
++      5,
++      { floorProse: "老梁烟盒边沾着一点蓝黑印泥。" }
++    ).state,
++    104,
++    0
++  );
++  assert.equal(f104Swipe0.macro.plantedTraces?.length, 1);
++
++  const rolledSwipe1 = rollbackToFloor(f104Swipe0, 104, 1, 104).state;
++  assert.equal(rolledSwipe1.macro.plantedTraces?.length || 0, 0, "Swipe switch on F104 must prune Swipe 0 trace provenance");
++  assert.equal(rolledSwipe1.macro.sparks.find((s) => s.id === "TR_102_1")?.status, "available");
++
++  // Re-evaluate new Swipe 1 prose cleanly
++  const f104Swipe1 = applySyncResult(
++    rolledSwipe1,
++    {
++      consumed_spark_ids: [traceSpark.id],
++      expired_spark_ids: [],
++      intensity: "calm",
++      fact_line: "Swipe 1 结算",
++      improv_seed: "",
++      scene_shifted: false,
++      next_stage_mode: "play_picks",
++      d0_pick_ids: [],
++      brief_for_brain: "",
++    },
++    104,
++    1,
++    5,
++    { floorProse: "老梁把烟盒收回口袋，茶室桌上只有一只白瓷杯。" }
++  ).state;
++  assert.equal(f104Swipe1.macro.plantedTraces?.[0]?.swipeId, 1);
++  assert.ok(f104Swipe1.macro.plantedTraces?.[0]?.proseRefs?.[0]?.excerpt.includes("白瓷杯"));
++  assert.equal(f104Swipe1.macro.plantedTraces?.[0]?.proseRefs?.[0]?.excerpt.includes("蓝黑印泥"), false);
++
++  // 7b. Floor delete rollback to F102 prunes F104 trace
++  const rolledF102 = rollbackToFloor(f104Swipe1, 102, 0).state;
++  assert.equal(rolledF102.macro.plantedTraces?.length || 0, 0);
++  assert.equal(rolledF102.macro.sparks.find((s) => s.id === "TR_102_1")?.status, "available");
++
++  // 7c. Catchup at F106 covering [104 (Swipe 0), 106 (Swipe 0)]: switching F104 to Swipe 1 prunes the F106 catchup record
++  const f106Catchup = saveFloorCheckpoint(
++    applySyncResult(
++      f102State,
++      {
++        consumed_spark_ids: [traceSpark.id],
++        expired_spark_ids: [],
++        intensity: "calm",
++        fact_line: "F106 补核销",
++        improv_seed: "",
++        scene_shifted: false,
++        next_stage_mode: "play_picks",
++        d0_pick_ids: [],
++        brief_for_brain: "",
++      },
++      106,
++      0,
++      5,
++      {
++        floorProse: "F106 结束会面。",
++        allowedCatchupFloors: [{ floor: 104, swipeId: 0, prose: "F104 Swipe 0 正文。" }],
++      }
++    ).state,
++    106,
++    0
++  );
++  assert.equal(f106Catchup.macro.plantedTraces?.length, 1);
++  const rolledCatchupSwipe = rollbackToFloor(f106Catchup, 106, 1, 104).state;
++  assert.equal(
++    rolledCatchupSwipe.macro.plantedTraces?.length || 0,
++    0,
++    "Changing swipe on a catchup sourceFloor (F104) must prune dependent F106 catchup provenance"
++  );
++});
++
++test("8. Real Orchestrator runMicroSync passes floorProse & catchup prose deterministically with 0 extra LLM calls and 0 new Sync JSON fields", async () => {
++  const { state: f102State, traceSpark } = loadTeahouse88tcF102State();
++  const liveChat: Array<{ mes: string; is_user: boolean; swipe_id: number }> = [
++    { mes: "进入码头茶室前庭。", is_user: true, swipe_id: 0 }, // F0
++    { mes: "夜雾漫过石阶，老梁拉开了半扇木门。", is_user: false, swipe_id: 0 }, // F1
++    { mes: "门口就能谈，先说说你们码头的实测需求。", is_user: true, swipe_id: 0 }, // F2
++    {
++      mes: "老梁慢条斯理地把烟盒搁回木桌边缘，周叙垂眼瞥见盒角蹭着一点干涸的蓝黑印泥，但茶室窗台上根本没放什么值班表。",
++      is_user: false,
++      swipe_id: 0,
++    }, // F3 (missed catchup floor)
++    { mes: "数据我可以当场给你看。", is_user: true, swipe_id: 0 }, // F4
++    { mes: "周叙把折页推过去，屋内只剩茶壶咕嘟作响。", is_user: false, swipe_id: 0 }, // F5 (current sync floor)
++  ];
++  let syncCalls = 0;
++  const meta: Record<string, unknown> = {};
++  const orch = new NdeV5Orchestrator({
++    topWindow: {} as unknown as Window & Record<string, any>,
++    getSTContext: () => ({
++      chatId: "orch_trace_provenance_v2_chat",
++      name1: "周叙",
++      name2: "码头茶室",
++      characterId: "0",
++      characters: [{ name: "码头茶室", description: "" }],
++      chat: liveChat,
++      chatMetadata: meta,
++    }),
++    eventOn: () => {},
++    fetchImpl: (async (_url: RequestInfo | URL, init?: RequestInit) => {
++      const bodyStr = String(init?.body || "");
++      if (!bodyStr.includes("consumed_spark_ids")) {
++        return new Response("{}", { status: 200 });
++      }
++      syncCalls++;
++      assert.equal(bodyStr.includes("evidence_status"), false, "Must NOT add any Sync JSON schema field");
++      assert.equal(bodyStr.includes("provenance_status"), false, "Must NOT add any Sync JSON schema field");
++      return new Response(
++        JSON.stringify({
++          choices: [
++            {
++              finish_reason: "stop",
++              message: {
++                content: JSON.stringify({
++                  consumed_spark_ids: [traceSpark.id],
++                  expired_spark_ids: [],
++                  intensity: "friction",
++                  fact_line:
++                    "老梁搁回木桌的烟盒边缘蹭着一点干涸的蓝黑印泥，与茶室窗台上那本翻旧的码头冷库温控值班表封皮印色如出一辙。",
++                  improv_seed: "",
++                  scene_shifted: false,
++                  next_stage_mode: "play_picks",
++                  d0_pick_ids: [],
++                  brief_for_brain: "",
++                }),
++              },
++            },
++          ],
++        }),
++        { status: 200, headers: { "Content-Type": "application/json" } }
++      );
++    }) as typeof fetch,
++  });
++
++  orch.loadStateFromChat();
++  orch.updateApiSettings({
++    ...orch.apiSettings,
++    brain: { ...orch.apiSettings.brain, apiKey: "offline-mock", model: "mock-brain" },
++    sync: { ...orch.apiSettings.sync, apiKey: "offline-mock", model: "mock-sync" },
++  });
++  orch.state.macro = clonePlain(f102State.macro);
++  orch.state.macro.initialized = true;
++  orch.state.macro.volumeStartFloor = 1;
++  orch.state.macro.lastBrainFloor = 1;
++  for (const s of orch.state.macro.sparks) {
++    if (s.createdFloor > 1) s.createdFloor = 1;
++  }
++  orch.state.micro.lastSyncedFloor = 1;
++
++  const ok = await orch.runMicroSync(true);
++  assert.equal(ok, true);
++  assert.equal(syncCalls, 1, "Must perform strictly 1 Sync call (0 extra LLM calls)");
++  assert.equal(orch.state.macro.sparks.find((s) => s.id === "TR_102_1")?.status, "consumed");
++  assert.equal(orch.state.macro.plantedTraces?.length, 1);
++
++  const rec = orch.state.macro.plantedTraces![0];
++  assert.equal(rec.provenanceVersion, 2);
++  assert.equal(rec.provenanceStatus, "prose_attached");
++  assert.equal(rec.echo, "");
++  assert.deepEqual(rec.sourceFloors, [3, 5]);
++  assert.equal(rec.proseRefs?.length, 2);
++  assert.ok(rec.proseRefs?.[0]?.excerpt.includes("根本没放什么值班表"));
++  assert.equal(rec.proseRefs?.[0]?.excerpt.includes("如出一辙"), false, "Must attach real F3 prose, never hallucinated fact_line");
++  assert.ok(rec.proseRefs?.[1]?.excerpt.includes("茶壶咕嘟作响"));
++  assert.ok(buildTraceProseProvenance({ floor: 5, swipeId: 0 }).provenanceStatus === "prose_unavailable");
++});
+diff --git a/nde-v5/types.ts b/nde-v5/types.ts
+index bd6b921..aa7471d 100644
+--- a/nde-v5/types.ts
++++ b/nde-v5/types.ts
+@@ -506,23 +506,60 @@ export interface AmbientTraceCandidate {
+   lastStagedFloor: number;
+ }
+ 
++/**
++ * Deterministic provenance state of attached settlement prose for a consumed trace card (V2 minimal model):
++ * - TypeScript ONLY tracks source, floor, swipe, version, consumption status, and rollback integrity.
++ * - TypeScript NEVER makes open-domain natural-language truth or semantic equivalence verdicts.
++ */
++export type PlantedTraceProvenanceStatus =
++  | "prose_attached"
++  | "prose_partial_gap"
++  | "prose_unavailable";
++
++/** Deterministic bounded raw prose reference captured from an assistant floor covered by Sync settlement. */
++export interface TraceProseSourceRef {
++  floor: number;
++  swipeId: number;
++  branchSig?: string;
++  /** Raw floor prose snapshot (structural head/tail truncation only; never rewritten or judged by TS). */
++  excerpt: string;
++  /** True when the source floor prose exceeded the structural snapshot cap and had its middle omitted. */
++  truncated?: boolean;
++}
++
+ export interface PlantedTraceRecord {
+   id: string;
+   focus: string;
+-  /** Original planned motif. */
++  /** Original planned motif (retained strictly for backstage/diagnostic/UI traceability; NEVER fed to Brain/Writers Room as prose fact in v2). */
+   motif: string;
+-  /** Concrete 20~60 char imagery confirmed written in actual prose by Sync (prevents retcon hallucinations). */
++  /**
++   * Legacy pre-v2 field (previously copied planned motif directly).
++   * For provenanceVersion === 2 records, kept empty "" because consumption does NOT certify prose realization.
++   * For legacy saves (provenanceVersion === undefined), preserved as-is for continuity.
++   */
+   echo: string;
+   floor: number;
+   swipeId: number;
+   /** V5.3.2 foreshadowing lifecycle status (defaults to "planted" for legacy records). */
+   status?: "planted" | "echoed" | "paid_off" | "retired";
+-  /** Floor where this planted trace was naturally paid off / recycled. */
++  /** Floor where this planted trace was naturally paid off / recycled (Brain legislative - [伏笔回收]). */
+   payoffFloor?: number;
+   /** Concise note of how this trace paid off in prose. */
+   payoffNote?: string;
+-  /** Optional linked ledger fact IDs for causal traceability. */
++  /** Optional linked ledger fact IDs for causal traceability (reused by v2 to link settlement Sync/catchup facts). */
+   relatedFactIds?: string[];
++  /** V2 provenance schema marker (absent/undefined on legacy pre-v2 saves). */
++  provenanceVersion?: 2;
++  /** Branch signature at Sync consumption time for deterministic swipe/branch audit. */
++  branchSig?: string;
++  /** Deterministic availability status of raw prose source snapshot(s) (NOT a semantic truth verdict). */
++  provenanceStatus?: PlantedTraceProvenanceStatus;
++  /** Exact assistant floor(s) covered by the Sync settlement that consumed this trace (e.g. [104] or catchup [104, 106]). */
++  sourceFloors?: number[];
++  /** Missed assistant floor(s) outside the harvest window during catchup settlement (when provenanceStatus === "prose_partial_gap"). */
++  uncoveredFloors?: number[];
++  /** Deterministic raw prose source snapshot(s) from covered settlement floor(s) for downstream LLM self-verification. */
++  proseRefs?: TraceProseSourceRef[];
+ }
+ 
+ export interface MacroBoard {
+diff --git a/nde-v5/ui.ts b/nde-v5/ui.ts
+index b08008f..8208d9e 100644
+--- a/nde-v5/ui.ts
++++ b/nde-v5/ui.ts
+@@ -6672,20 +6672,37 @@ export class NdeV5PanelUI {
+             ? plantedTraces
+                 .slice(-8)
+                 .reverse()
+-                .map(
+-                  (pt) => `
++                .map((pt) => {
++                  const isV2 = pt.provenanceVersion === 2;
++                  const provBadge = !isV2
++                    ? "旧档记录"
++                    : pt.provenanceStatus === "prose_attached"
++                      ? "切口已用·附正文留档"
++                      : pt.provenanceStatus === "prose_partial_gap"
++                        ? "切口已用·漏跑有缺口"
++                        : "切口已用·缺正文留档";
++                  const primaryText = isV2
++                    ? Array.isArray(pt.proseRefs) && pt.proseRefs.length > 0
++                      ? pt.proseRefs
++                          .map((r) => `[F${r.floor}] ${r.excerpt.replace(/\s+/g, " ").trim().slice(0, 140)}`)
++                          .join(" / ")
++                      : "核销时未捕获对应楼层正文（无法确认实际落笔，未向 AI 传入原案）"
++                    : pt.echo;
++                  return `
+           <div class="nde5-ledger-row">
+             <div class="nde5-ledger-head">
+-              <div class="nde5-row" style="gap:6px;min-width:0;">
+-                <span class="nde5-kicker" style="color:var(--nde5-muted);">F${pt.floor} 已埋伏笔 · ${esc(pt.focus)}</span>
++              <div class="nde5-row" style="gap:6px;min-width:0;flex-wrap:wrap;">
++                <span class="nde5-kicker" style="color:var(--nde5-muted);">F${pt.floor} ${isV2 ? "微痕索引" : "已埋伏笔"} · ${esc(pt.focus)}</span>
++                <span class="nde5-tag-inline">${esc(provBadge)}</span>
+                 ${pt.status === "paid_off" ? `<span class="nde5-tag-inline">已回收${typeof pt.payoffFloor === "number" ? ` @F${pt.payoffFloor}` : ""}</span>` : ""}
+               </div>
+-              <button type="button" class="nde5-icon-btn" data-del-board-col="plantedTraces" data-del-board-id="${escAttr(`${pt.id}@${pt.floor}`)}" aria-label="删除已埋伏笔">${iconTrash()}</button>
++              <button type="button" class="nde5-icon-btn" data-del-board-col="plantedTraces" data-del-board-id="${escAttr(`${pt.id}@${pt.floor}`)}" aria-label="删除微痕记录">${iconTrash()}</button>
+             </div>
+-            <div class="nde5-ledger-body">${esc(pt.echo)}</div>
++            <div class="nde5-ledger-body">${esc(primaryText)}</div>
++            ${isV2 && pt.motif ? `<div class="nde5-muted" style="font-size:11px;margin-top:2px;">后台原案（仅供追溯，未当事实传给AI）：${esc(pt.motif)}</div>` : ""}
+             ${pt.payoffNote ? `<div class="nde5-muted" style="font-size:11px;margin-top:2px;">回收：${esc(pt.payoffNote)}</div>` : ""}
+-          </div>`
+-                )
++          </div>`;
++                })
+                 .join("")
+             : ""
+         }
