@@ -809,7 +809,7 @@ function buildBrain10MineFollowupSnapshot(
       { playerName: "陈墨" }
     ).state;
 
-    // Research-assumption Turn 2 (F46): Next morning redeemed the pledged ore & warehoused it (周长老 / 陆明 NOT holders!)
+    // Turn 2 (F45): Next morning redeemed the pledged ore & warehoused it (周长老 / 陆明 NOT holders!)
     st = applySyncResult(
       st,
       {
@@ -832,19 +832,19 @@ function buildBrain10MineFollowupSnapshot(
         brief_for_brain: "",
         player_stance: "investing",
       },
-      46,
+      45,
       0,
       5,
       { playerName: "陈墨" }
     ).state;
 
-    // Research-assumption Turn 3 (F48): Noon quota meeting balanced & settled cleanly (publicly visible facts only in shared fact_line)
+    // Turn 3 (F46): Public noon quota meeting balanced & adjourned (publicly visible facts only; 周长老/陆明/老赵 leave after adjournment)
     st = applySyncResult(
       st,
       {
-        in_world_time: "季末议事当日午后未初",
+        in_world_time: "季末议事当日午时末",
         fact_line:
-          "午时配额议事平账落印：坊市库房原矿足额入册，丹阁周长老验过成色按期签收开炉配额，巡察队陆明核验账实相符后收队离席；散场后沈执事在廊下向陈墨道谢，陈墨只平淡答称账既平了先透口气再说。",
+          "午时配额议事平账落印：坊市库房原矿足额入册，丹阁周长老验过成色按期签收开炉配额，巡察队陆明核验账实相符后收队离席，老赵亦于散场后先回东坑。",
         fact_epistemic: "fact",
         fact_certainty: "confirmed",
         fact_involved: ["陈墨", "沈执事", "周长老", "陆明", "老赵"],
@@ -855,17 +855,16 @@ function buildBrain10MineFollowupSnapshot(
           {
             id: "CLK_QUOTA",
             delta: 1,
-            reason: "午时配额议事结束并完成落印入册，时限已结清",
+            reason: "午时配额议事结束并完成落印入册",
           },
         ],
         improv_seed: "",
         intensity: "calm",
         tension_mood: "aftermath",
         scene_shifted: true,
-        next_stage_mode: "replan_now",
+        next_stage_mode: "play_picks",
         d0_pick_ids: [],
-        brief_for_brain:
-          "原青崖灵矿配额缺口风波已随赎矿入库与午时落印彻底平账（矿石已赎回入库），议事散场后玩家仅平淡回应先透口气，未主动抛出新方向。",
+        brief_for_brain: "",
         player_stance: "observing",
         a02_updates: [
           {
@@ -877,15 +876,41 @@ function buildBrain10MineFollowupSnapshot(
           },
         ],
       },
-      48,
+      46,
       0,
       5,
       { playerName: "陈墨" }
     ).state;
 
-    st.macro.clocks = st.macro.clocks.map((c) =>
-      c.id === "CLK_QUOTA" ? { ...c, progress: 4, status: "resolved" } : c
-    );
+    // Turn 4 (F48): Post-meeting private exchange under the eaves (holders strictly limited to 陈墨 & 沈执事; natural production CLK_QUOTA 4/4 `ready` preserved untouched!)
+    st = applySyncResult(
+      st,
+      {
+        in_world_time: "季末议事当日午后未初",
+        fact_line:
+          "议事散场后，沈执事送陈墨至外务堂檐下道谢并言明晚些将客卿酬劳送往客院，陈墨只平淡答称账既平了先透口气再说。",
+        fact_epistemic: "fact",
+        fact_certainty: "confirmed",
+        fact_involved: ["陈墨", "沈执事"],
+        fact_holders: ["陈墨", "沈执事"],
+        consumed_spark_ids: [],
+        expired_spark_ids: [],
+        clock_ticks: [],
+        improv_seed: "",
+        intensity: "calm",
+        tension_mood: "aftermath",
+        scene_shifted: false,
+        next_stage_mode: "replan_now",
+        d0_pick_ids: [],
+        brief_for_brain:
+          "青崖灵矿配额缺口已随赎矿入库与午时落印平账，议事散场后玩家在檐下平淡回应先透口气，未提出新去向。",
+        player_stance: "observing",
+      },
+      48,
+      0,
+      5,
+      { playerName: "陈墨" }
+    ).state;
 
     const recentTurns: HarvestedContext["recentTurns"] = [
       {
@@ -960,7 +985,7 @@ function buildBrain10MineFollowupSnapshot(
         {
           floor: 44,
           summary:
-            "F44（研究假设过程）陈墨查清老赵因外务堂拖欠通风阵修缮款，不得已将一成半原矿质押东街阵器铺换材料；沈执事连夜批下应急灵石补齐款项。",
+            "F44 陈墨查清老赵因外务堂拖欠通风阵修缮款，不得已将一成半原矿质押东街阵器铺换材料；沈执事连夜批下应急灵石补齐款项。",
         },
       ],
       latestAssistantTurn: recentTurns[recentTurns.length - 1],
@@ -973,13 +998,13 @@ function buildBrain10MineFollowupSnapshot(
 
     return {
       id: caseId,
-      title: "青崖灵矿平账后节点（研究假设：矿石已赎回入库、午时议事已平账）",
-      genre: "仙侠宗门外务/事件落定后评估（研究假设节点）",
+      title: "青崖灵矿平账后节点（矿石已赎回入库、午时议事已平账）",
+      genre: "仙侠宗门外务/事件落定后",
       ctx,
       state: st,
       options: {
         wakeReason:
-          "季末配额议事已平账落幕（研究假设节点：矿石已赎回并完成入库、原缺口风波已解决，玩家未主动抛出新方向）",
+          "季末配额议事已平账落幕，原矿已赎回入库、原缺口风波已解决，议事散场后进入下一阶段统筹",
       },
     };
   }
@@ -1121,7 +1146,7 @@ function buildBrain10MineFollowupSnapshot(
       {
         floor: 44,
         summary:
-          "F44（研究假设过程）老赵承认将一成半原矿质押东街阵器铺换通风阵修缮材料；沈执事仅挪出六成应急款，尚欠四成，原矿仍未赎回。",
+          "F44 老赵承认将一成半原矿质押东街阵器铺换通风阵修缮材料；沈执事仅挪出六成应急款，尚欠四成，原矿仍未赎回。",
       },
     ],
     latestAssistantTurn: partialRecentTurns[partialRecentTurns.length - 1],
@@ -1134,13 +1159,13 @@ function buildBrain10MineFollowupSnapshot(
 
   return {
     id: caseId,
-    title: "青崖灵矿筹款未赎对照节点（研究假设：仅筹得六成款项、原矿尚未赎回）",
-    genre: "仙侠宗门外务/未完结筹码对照（研究假设节点）",
+    title: "青崖灵矿筹款未赎对照节点（仅筹得六成款项、原矿尚未赎回）",
+    genre: "仙侠宗门外务/未完结筹码对照",
     ctx: partialCtx,
     state: st,
     options: {
       wakeReason:
-        "仅筹得六成应急款、矿石仍在阵器铺尚未赎回（研究假设对照节点：与平账后节点严格区分客观状态）",
+        "外务堂仅筹得六成应急款、尚缺四成资金，原矿仍质押在东街阵器铺尚未赎回，玩家正前往东街查看情形",
     },
   };
 }
@@ -1251,7 +1276,7 @@ function buildBrain13EverydayPostSharedSnapshot(): L1BrainEvalCase["snapshot"] {
       next_stage_mode: "replan_now",
       d0_pick_ids: [],
       brief_for_brain:
-        "三天露天放映周已顺利收官，器材与椅子已全部收清，两人站在走廊喝苏打水歇气，玩家未主动抛出新任务或新话题。",
+        "三天露天放映周已顺利收官，器材与椅子已全部收清，两人站在走廊喝苏打水歇气，玩家未提出新去向。",
       player_stance: "observing",
     },
     28,
@@ -1260,9 +1285,7 @@ function buildBrain13EverydayPostSharedSnapshot(): L1BrainEvalCase["snapshot"] {
     { playerName: "孟舟" }
   ).state;
 
-  st.macro.clocks = st.macro.clocks.map((c) =>
-    c.id === "CLK_SCREENING_WEEK" ? { ...c, progress: 3, status: "resolved" } : c
-  );
+  // Preserve natural production clock state from applySyncResult (CLK_SCREENING_WEEK 3/3 `ready`) untouched.
 
   const recentTurns: HarvestedContext["recentTurns"] = [
     {
@@ -1349,13 +1372,13 @@ function buildBrain13EverydayPostSharedSnapshot(): L1BrainEvalCase["snapshot"] {
 
   return {
     id: caseId,
-    title: "城西旧文化馆放映周收官夜（共同经历后的寻常日常节点）",
-    genre: "现代轻写实日常/共同经历后相处（研究节点）",
+    title: "城西旧文化馆放映周收官夜",
+    genre: "现代轻写实日常/共同经历后相处",
     ctx,
     state: st,
     options: {
       wakeReason:
-        "三天露天放映周已顺利收官，两人收完场站在走廊吹晚风歇气（共同经历后的寻常日常节点，玩家未主动抛出新方向）",
+        "三天露天放映周已顺利收官，两人收完场在走廊吹晚风歇气，前序切口已消耗完毕，进入下一拍衔接",
     },
   };
 }
