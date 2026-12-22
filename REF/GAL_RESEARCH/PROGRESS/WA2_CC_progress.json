@@ -5,7 +5,7 @@
   "filePath": "REF/doc/WA2_CC_JP_full.txt",
   "fileSha256": "6a79e5245b82b097136652d63a34113708ee48746e42cf3b7ce800703dd4bb88",
   "firstHeaderLine": 3,
-  "updatedAt": "2026-12-21T00:04:43.140Z",
+  "updatedAt": "2026-12-21T23:58:32.532Z",
   "policy": {
     "note": "严禁将程序扫描(program_scanned)等同于模型实质精读(close_read)。重复建索引默认保护既有进度与稳定单元前缀：仅在来源文件、原文行号范围、内容指纹与精读记录文件均可靠对应时才继承 close_read；否则保留旧记录至 preservedUnmatchedRecords 并显式标记 needs_reverify。"
   },
