@@ -680,7 +680,10 @@ export interface SingleBrainStateDiff {
   ambientTraceAfter: string | null;
 }
 
-export type SingleBrainPromptVariant = "production" | "creative_draft_v2";
+export type SingleBrainPromptVariant =
+  | "production"
+  | "creative_draft_v2"
+  | "creative_draft_v3_proto";
 
 export interface SingleBrainPromptPreview {
   sourceKind: SingleBrainSourceKind;

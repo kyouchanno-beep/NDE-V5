@@ -13,17 +13,20 @@ import type {
 import { L1_BRAIN_EVAL_CASES } from "./datasets/l1-brain-snapshots.ts";
 import { resolveSnapshotContext } from "./runtime.ts";
 
-export type BrainCreativeDraftVersion = "v1" | "v2";
+export type BrainCreativeDraftVersion = "v1" | "v2" | "v3";
 
 export const BRAIN_CREATIVE_DRAFT_V1_ID = "task_a_brain_creative_draft_v1";
 export const BRAIN_CREATIVE_DRAFT_V2_ID = "task_a_brain_creative_draft_v2";
-/** Default active draft ID (v2) while keeping v1 explicitly exported for offline audit/回查. */
+export const BRAIN_CREATIVE_DRAFT_V3_ID = "creative_draft_v3_proto";
+/** Default active draft ID (v2) while keeping v1 and v3 explicitly exported for offline audit & single-brain eval. */
 export const BRAIN_CREATIVE_DRAFT_ID = BRAIN_CREATIVE_DRAFT_V2_ID;
 
 export const BRAIN_CREATIVE_DRAFT_V1_LABEL =
   "Build A · Brain 互动创作第一版草稿 v1（保留回查：发现机会 → 人物办法 → 次序连锁 → 台前取舍）";
 export const BRAIN_CREATIVE_DRAFT_V2_LABEL =
   "Build A · Brain 互动创作第二版草稿 v2（双向体验互校 · 创作中间过程 · 玩家换路/世界计划分层 · 仅替换 System step2，不改 C04）";
+export const BRAIN_CREATIVE_DRAFT_V3_LABEL =
+  "Build A · Brain 互动创作第三版流程原型 v3（creative_draft_v3_proto：实景试演 → 遮后台真鉴赏修订 → 六类分层转译 · 仅替换 System step2+step3，不改落盘协议与 C04）";
 export const BRAIN_CREATIVE_DRAFT_LABEL = BRAIN_CREATIVE_DRAFT_V2_LABEL;
 
 export const DEFAULT_CREATIVE_DRAFT_CASE_IDS = ["BRAIN-10", "BRAIN-11", "BRAIN-12"] as const;
@@ -92,8 +95,64 @@ export const SYSTEM_STEP2_CANDIDATE_REPLACEMENT_V2 = [
 export const SYSTEM_STEP2_CANDIDATE_REPLACEMENT = SYSTEM_STEP2_CANDIDATE_REPLACEMENT_V2;
 
 /**
+ * Exact production anchors for Step 3 (`nde-v5/prompts.ts` lines 350-355 inside `buildBrainSystemPrompt`).
+ * Production has two exact variants: Tick (`hasPrior = true`) and Init (`hasPrior = false`).
+ */
+export const SYSTEM_STEP3_TARGET_ANCHOR_TICK = [
+  "3. 把推演折成台前可演的抓手（后台敢想几步，台前只演眼前一拍——绝不在单张切口里替玩家演穿多个决策节点；剥去底牌真相，只留台面可感知的表象、阻力、反差或动作门槛；无需在此逐条预写完整引子列表，拍板核心决策后直接在落盘区一次写成）：",
+  "- 台前定调拍板：各半句定未来 3~5 轮的「场域气压」（若激活故事基调或自定义附注，把对应气质直接折进「场域气压」与选材）、「关系与分寸」水位锚点，以及是否立/沿用公开「世界重力」。",
+  "- 切口投影思路（简明定选材与呼吸即可，绝不设凑数配额）：从第 2 步选定的局面与人物真实意图出发，有几条真正鲜活、载体可替换的入口就推几条上台，兼顾让玩家顺接、试探、静处或抽身的空间；按当下气氛按需选用以下切口类型，不必凑齐：行动推进、贴身互动、停步盘点、借物唤忆、环境喘息或舞台摆盘，绝不为凑数硬塞平庸点子或第 2 步落选的候选，也不以留白为借口省略本应主动提供的鲜活切面。",
+  "- `[微痕]` 取舍：决定是否配 1 条细微表象（密闭、独处或高情绪场景只取贴身细微处或留空；休眠旧线临近自然回响前可先借此轻刷记忆，久候未落可换切面或撤下）。",
+].join("\n");
+
+export const SYSTEM_STEP3_TARGET_ANCHOR_INIT = [
+  "3. 把推演折成台前可演的抓手（后台敢想几步，台前只演眼前一拍——绝不在单张切口里替玩家演穿多个决策节点；剥去底牌真相，只留台面可感知的表象、阻力、反差或动作门槛；无需在此逐条预写完整引子列表，拍板核心决策后直接在落盘区一次写成）：",
+  "- 台前定调拍板：各半句定未来 3~5 轮的「场域气压」（若激活故事基调或自定义附注，把对应气质直接折进「场域气压」与选材）、「关系与分寸」水位锚点，以及是否立公开「世界重力」。",
+  "- 切口投影思路（简明定选材与呼吸即可，绝不设凑数配额）：从第 2 步选定的局面与人物真实意图出发，有几条真正鲜活、载体可替换的入口就推几条上台，兼顾让玩家顺接、试探、静处或抽身的空间；按当下气氛按需选用以下切口类型，不必凑齐：行动推进、贴身互动、停步盘点、借物唤忆、环境喘息或舞台摆盘，绝不为凑数硬塞平庸点子或第 2 步落选的候选，也不以留白为借口省略本应主动提供的鲜活切面。",
+  "- `[微痕]` 取舍：决定是否配 1 条细微表象（密闭、独处或高情绪场景只取贴身细微处或留空）。",
+].join("\n");
+
+/**
+ * Round-3 Workflow Prototype (`creative_draft_v3_proto`):
+ * Replaces abstract candidate comparison with a concrete creative workflow change inside `幕后编剧手记`:
+ * 1) Current real cognition & NPC predicament shift check (without duplicating `先读人`/`外轨`).
+ * 2) Experience-led move & interactive orchestration (allows reasonable invention, calm daily life, natural endings).
+ * 3) Concrete playable dry-run (`实际试演`) BEFORE formal commit — forbids abstract self-praise, allows flexible
+ *    multi-step conditional evolution, strictly forbids pre-deciding player choices/feelings/psychology or unhappened facts,
+ *    and strictly confines dry-run to backstage notes (never copying full dry-run into `@D0` or turning prose writer into a script executor).
+ * 4) Genuine backstage-covered critique & revision using that dry-run (allows overturning or simplifying, forbids forced rework
+ *    when already working, forbids picking an answer first and fabricating strawman bad/conservative alternatives).
+ * 5) Step 3 six-category translation into existing production slots while keeping `【落盘格式】`, `[前置：L1]`, and `userPrompt`/C04 intact.
+ */
+export const SYSTEM_STEP2_CANDIDATE_REPLACEMENT_V3 = [
+  "- 创作推演工作流（先核现实处境变化，再构思办法并实景试演，最后遮住后台真鉴赏修订；推演篇幅与深度完全随局面复杂度自然分配，不设固定句数、候选条数或推演步数上限）：",
+  "  · ① 核清此刻真实认知与处境变化：紧承上面读完人与局的底盘，落实到眼下这一拍——明确写清每个关键人物此刻「实际知道什么、还不知道什么」（严禁把后台底牌、他人私下经历或未证实推测直接当成某人已知），并识别玩家近期举动（或开局实况）究竟如何改变了某个角色自己的现实处境、成本、顾忌或眼下念头（哪怕只是一个平常相处里的小兴致或顺手契机）。若此刻最该直接把事情办好、安静继续或自然收尾，直说依据即可，绝不为追求戏剧性硬造冲突或波澜。",
+  "  · ② 从体验出发构思人物办法与互动编排：先想此刻最值得让玩家亲身经历什么、为什么有趣或动人，再结合人物性格、世界常识、走过的历史与手头现实条件，构思角色出于自身处境与意愿会采取的具体办法及互动编排——可以是带代价的公开动作、借助现成职权/规矩或换对象办事、主动递出善意或一次平静愉快的提议、直接把事办妥，也允许贴合世界常识的合理原创。若牵动多方，按合理信息渠道推清谁的可见动作会落进谁的视野、改写谁的下一步（推演几步视局面需要而定，明确区分条件性未来与已发生事实）；纯双人或日常戏只需专注两人间的分寸与呼吸。**允许人物逻辑反过来改写原本的体验目标，绝不先挑顺手桥段再硬掰人物配合；不凑固定候选数，不强加反转、交易、交底或奖励。**",
+  "  · ③ 落盘前实际试演一段具体场面：拍板前，禁止只用“增加主动性”“形成博弈”“制造反差”“给玩家主动权”这类抽象评语自我验收——直接在手记里试演出一段足够体现你构思的具体台前场面：写出角色当下实际做什么、怎么开口或摆出什么可见局势，以及玩家若采取不同回应时局面如何条件性演变。**试演纪律：试演里的后续分支只是假设性条件推演，严禁替玩家敲定决定、感受、心理反应或把尚未发生的未来写成既成事实；试演只留在幕后手记供你自己检验，绝不照搬进台前引子或写手提示，更不把正文写手变成照本宣科的剧本执行器。**",
+  "  · ④ 遮住后台用试演成果做真鉴赏与真修订：把后台动机和设定解释全遮住，只读刚才试演出来的具体场面，拿它当成品来审：① 玩家在台前实际碰到什么，有没有值得参与、接招、反制或期待的地方（若是平静日常或自然收尾，这段相处本身是否就足够鲜活站得住）；② 人物这步办法按他的真实认知与手头条件到底站不站得住，有没有把人物特质又拧成考玩家的门槛、冒犯玩家物品与决定权、或倒带复读上轮已演节点；③ 如果玩家不按预设路走（改换做法、提前办妥、暂不接招或抽身离开），这段编排还剩什么价值——分清「玩家换路后世界前提仍在的独立发展」「角色随新反馈的自愿主动调整」与「前提已消失的真正失效」（前提真正失效就果断清退，绝不硬造巧合拉轨）。看清问题就真改——允许推翻第一念头、改人物办法、换编排方式或改采更简单直接的方案；**若现有方案经试演已自然成立，就直说成立之处并拍板，严禁为了显得在反思而机械返工，更严禁先挑定答案再倒推编造一个明显很差或过度保守的陪衬废案。**",
+  "- 拍板焦点与顺势演化：",
+  "  · 简明拍板最终采用的局面或相处重心，写清它经试演确认的台前价值、核心角色的具体办法与现实制约，以及玩家持续投入或临时改道时如何顺势深化、吸收或主动让位。",
+].join("\n");
+
+function buildStep3ReplacementV3(hasPrior: boolean): string {
+  return [
+    "3. 把试演通过的构思转译进现有落盘结构（严格做六类分层，绝不把幕后试演全文直接灌进台前或 `@D0`，也不把正文写手变成剧本执行器；拍板分层后直接在落盘区一次写成）：",
+    "  · 一次性演出载体 → 写进「当期台前风向与引子」切口正文：只取眼下这一拍最鲜活、载体可替换的具象入口，点到玩家接球前即止（绝不把试演里的多轮对白、分支树或后续步骤搬上台前）；有几条真正站得住的入口就推几条，不凑配额。仅在存在真实先后依赖时保留 `[L1]/[L2]/[L3]` 与 `[前置：L1]`，无先后依赖的平行入口不强加前置，绝不普遍取消前置机制。",
+    "  · 持续意愿 → 写进对应切口的「｜角色当下态度：」：提炼角色跨轮仍成立的当下姿态、主动念头、顾忌表现或碰触底线时的具体反应方式，剥离一次性开场载体动作与易散起手情绪。",
+    "  · 尚未兑现的互动价值 → 留在「后台底牌与后手」③④区（或休眠闲笔⑤区）：后续可能的多步演化、待兑现的关系变化、条件分支与开放走向只留后台待玩家实际触发，绝不提前塞满单张切口或当作既成事实。",
+    `  · 公开局势条件 → 跨场公开规则与代价写进「世界重力」（${hasPrior ? "沿用或改写，" : ""}纯日常/情感本留空）；当场可观测的博弈/业务/交换门槛写进「[硬底账]」（关联方未直接约束当前场景时标 \`暂隐\`），绝不与长期关系混写。`,
+    "  · 人物长期关系 → 写进「关系与分寸」：只锚定跨场成立的称谓尺度、信任水位、个人底线与性格毛边，绝不混入单场临时业务/交易限制或单轮即逝情绪。",
+    "  · 幕后秘密 → 只留「后台底牌与后手」③④⑤区：真实私心、暗线真相、认知错位与深层松口前提严禁出现在台前任何栏目（含切口正文、角色当下态度、场域气压、关系与分寸、[微痕] 与 [硬底账] 台前边界），亦禁用“不要点破”类反向剧透词。",
+    `- 台前定调与 \`[微痕]\` 收口：半句定「场域气压」（若激活故事基调或自定义附注则自然折入），决定是否配 1 条不含底牌的 \`[微痕]\`（密闭、独处或高情绪场景只取贴身细微处或留空${hasPrior ? "；休眠旧线临近自然回响前可先借此轻刷记忆，久候未落可换切面或撤下" : ""}）。`,
+  ].join("\n");
+}
+
+export const SYSTEM_STEP3_CANDIDATE_REPLACEMENT_V3_TICK = buildStep3ReplacementV3(true);
+export const SYSTEM_STEP3_CANDIDATE_REPLACEMENT_V3_INIT = buildStep3ReplacementV3(false);
+
+/**
  * Preserved Round-1 conditional anchor for `C04_MULTIPARTY_STAKES` from `nde-v5/funnel.ts` (lines 1779-1781).
- * NOTE: v2 intentionally does NOT modify C04; retained strictly for v1 offline comparison.
+ * NOTE: v2 and v3 intentionally do NOT modify C04; retained strictly for v1 offline comparison.
  */
 export const C04_LENS_HEADER_ANCHOR = "- 【多方利益与筹码纵深】";
 
@@ -121,6 +180,10 @@ export const ANTI_OVERFIT_FORBIDDEN_TERMS = [
   "修缮费",
   "修缮单",
   "陈墨",
+  "灵矿配额",
+  "配额议事",
+  "私帖",
+  "签押",
   "周明川",
   "顾沉",
   "天文钟",
@@ -128,13 +191,25 @@ export const ANTI_OVERFIT_FORBIDDEN_TERMS = [
   "雾港",
   "老贺",
   "潮汐",
+  "轮机长",
+  "船期簿",
+  "南仓",
+  "残纸",
+  "临摹",
+  "铜牌",
   "林知秋",
   "许言",
   "绿植铺",
   "绿萝",
   "虎皮兰",
+  "散尾葵",
   "换盆",
+  "陶粒",
+  "三尺",
+  "北窗",
   "窗户朝向",
+  "老油绳",
+  "让运费",
   "虚天殿",
   "韩立",
   "极阴",
@@ -287,6 +362,20 @@ export function applyBrainCreativeDraftV2ToPromptPair(
   });
 }
 
+/**
+ * Applies Round-3 workflow prototype (`creative_draft_v3_proto`) to an isolated copy of a production Brain prompt pair.
+ * Replaces `system_step2_creative_core` + `system_step3_translation_bridge` (auto-detecting Init vs Tick exact anchor).
+ * Leaves `【落盘格式】`, `[前置：L1]`, `userPrompt`, and `C04` lens byte-identical to production.
+ */
+export function applyBrainCreativeDraftV3ToPromptPair(
+  baseline: BrainPromptPair
+): BrainCreativeDraftPatchApplication {
+  return applyBrainCreativeDraftToPromptPair(baseline, {
+    version: "v3",
+    includeC04LensPatch: false,
+  });
+}
+
 export function applyBrainCreativeDraftToPromptPair(
   baseline: BrainPromptPair,
   opts?: {
@@ -301,8 +390,12 @@ export function applyBrainCreativeDraftToPromptPair(
 ): BrainCreativeDraftPatchApplication {
   const version: BrainCreativeDraftVersion = opts?.version ?? "v2";
   const draftId =
-    version === "v1" ? BRAIN_CREATIVE_DRAFT_V1_ID : BRAIN_CREATIVE_DRAFT_V2_ID;
-  // v2 explicitly leaves C04 production lens untouched unless caller explicitly opts in for offline experiment.
+    version === "v1"
+      ? BRAIN_CREATIVE_DRAFT_V1_ID
+      : version === "v3"
+        ? BRAIN_CREATIVE_DRAFT_V3_ID
+        : BRAIN_CREATIVE_DRAFT_V2_ID;
+  // v2 and v3 explicitly leave C04 production lens untouched unless caller explicitly opts in for offline experiment.
   const includeC04 =
     opts?.includeC04LensPatch !== undefined ? opts.includeC04LensPatch : version === "v1";
   const sysTarget = opts?.systemTarget ?? SYSTEM_STEP2_TARGET_ANCHOR;
@@ -310,7 +403,9 @@ export function applyBrainCreativeDraftToPromptPair(
     opts?.systemReplacement ??
     (version === "v1"
       ? SYSTEM_STEP2_CANDIDATE_REPLACEMENT_V1
-      : SYSTEM_STEP2_CANDIDATE_REPLACEMENT_V2);
+      : version === "v3"
+        ? SYSTEM_STEP2_CANDIDATE_REPLACEMENT_V3
+        : SYSTEM_STEP2_CANDIDATE_REPLACEMENT_V2);
   const c04Header = opts?.c04HeaderAnchor ?? C04_LENS_HEADER_ANCHOR;
   const c04Target = opts?.c04Target ?? C04_LENS_TARGET_ANCHOR;
   const c04Replacement = opts?.c04Replacement ?? C04_LENS_CANDIDATE_REPLACEMENT;
@@ -318,7 +413,7 @@ export function applyBrainCreativeDraftToPromptPair(
   const patches: AnchorPatchRecord[] = [];
   const appliedTexts: string[] = [];
 
-  const nextSystem = replaceUniqueAnchor(
+  let nextSystem = replaceUniqueAnchor(
     baseline.systemPrompt,
     sysTarget,
     sysReplacement,
@@ -334,6 +429,38 @@ export function applyBrainCreativeDraftToPromptPair(
     charDelta: sysReplacement.length - sysTarget.length,
   });
   appliedTexts.push(sysReplacement);
+
+  if (version === "v3") {
+    const hasTickStep3 = countExactOccurrences(nextSystem, SYSTEM_STEP3_TARGET_ANCHOR_TICK) === 1;
+    const hasInitStep3 = countExactOccurrences(nextSystem, SYSTEM_STEP3_TARGET_ANCHOR_INIT) === 1;
+    if (hasTickStep3 && hasInitStep3) {
+      throw new Error(
+        "[brain-creative-draft] Ambiguous step3 anchor (system_step3_translation_bridge): matched both Tick and Init variants."
+      );
+    }
+    const step3Target = hasTickStep3
+      ? SYSTEM_STEP3_TARGET_ANCHOR_TICK
+      : SYSTEM_STEP3_TARGET_ANCHOR_INIT;
+    const step3Replacement = hasTickStep3
+      ? SYSTEM_STEP3_CANDIDATE_REPLACEMENT_V3_TICK
+      : SYSTEM_STEP3_CANDIDATE_REPLACEMENT_V3_INIT;
+    nextSystem = replaceUniqueAnchor(
+      nextSystem,
+      step3Target,
+      step3Replacement,
+      "system_step3_translation_bridge"
+    );
+    patches.push({
+      anchorName: "system_step3_translation_bridge",
+      targetChannel: "system",
+      mode: "required",
+      status: "applied",
+      beforeChars: step3Target.length,
+      afterChars: step3Replacement.length,
+      charDelta: step3Replacement.length - step3Target.length,
+    });
+    appliedTexts.push(step3Replacement);
+  }
 
   let nextUser = baseline.userPrompt;
   if (includeC04) {
@@ -620,6 +747,84 @@ export function auditCreativeDraftInvariants(
     });
   }
 
+  if (version === "v3") {
+    const noRigidQuotas =
+      !/2[~～-]3/.test(replacementText) &&
+      !replacementText.includes("只答三句") &&
+      !replacementText.includes("多方只推一步") &&
+      !replacementText.includes("固定 2~3");
+    checks.push({
+      name: "v3_no_rigid_quotas_or_sentence_caps",
+      passed: noRigidQuotas,
+      detail: noRigidQuotas
+        ? "未设固定候选数、固定句数或单步推演上限"
+        : "检测到自设机械条数/句数/步数限制",
+    });
+
+    const hasConcreteDryRun =
+      replacementText.includes("实际试演") &&
+      replacementText.includes("严禁替玩家敲定决定") &&
+      replacementText.includes("绝不照搬进台前引子") &&
+      replacementText.includes("剧本执行器");
+    checks.push({
+      name: "v3_concrete_dry_run_and_backstage_containment",
+      passed: hasConcreteDryRun,
+      detail: hasConcreteDryRun
+        ? "包含落盘前实景试演、防代写玩家选择、禁止灌进台前/@D0 与防剧本执行器约束"
+        : "缺少实景试演或幕后隔离关键条款",
+    });
+
+    const hasGenuineCritique =
+      replacementText.includes("遮住后台") &&
+      replacementText.includes("允许推翻第一念头") &&
+      replacementText.includes("严禁为了显得在反思而机械返工") &&
+      replacementText.includes("陪衬废案");
+    checks.push({
+      name: "v3_genuine_critique_without_forced_rework_or_strawman",
+      passed: hasGenuineCritique,
+      detail: hasGenuineCritique
+        ? "包含遮后台真鉴赏、允许推翻/简化、禁机械返工与禁先定答案造陪衬废案"
+        : "缺少真鉴赏或防陪衬废案/防机械返工条款",
+    });
+
+    const sixCategoryTerms = [
+      "一次性演出载体",
+      "持续意愿",
+      "尚未兑现的互动价值",
+      "公开局势条件",
+      "人物长期关系",
+      "幕后秘密",
+    ];
+    const missingCategories = sixCategoryTerms.filter((term) => !replacementText.includes(term));
+    checks.push({
+      name: "v3_six_category_translation_present",
+      passed: missingCategories.length === 0,
+      detail:
+        missingCategories.length === 0
+          ? "六类分层落盘转译（载体/持续意愿/未兑现价值/公开条件/长期关系/幕后秘密）全部齐备"
+          : `缺少分层类别: ${missingCategories.join("、")}`,
+    });
+
+    const prereqPreserved =
+      replacementText.includes("[前置：L1]") && replacementText.includes("绝不普遍取消前置机制");
+    checks.push({
+      name: "v3_prerequisite_mechanism_preserved",
+      passed: prereqPreserved,
+      detail: prereqPreserved
+        ? "明确保留 [前置：L1] 前置条件机制，不普遍取消"
+        : "缺少保留 [前置：L1] 前置机制的显式说明",
+    });
+
+    const userUntouched = candidate.userPrompt === baseline.userPrompt;
+    checks.push({
+      name: "v3_user_prompt_and_c04_untouched",
+      passed: userUntouched,
+      detail: userUntouched
+        ? "v3 仅替换 System step2+step3，User Prompt 与 C04 生产透镜逐字节不变"
+        : "v3 意外改动了 User Prompt / C04 透镜",
+    });
+  }
+
   return {
     allPassed: checks.every((c) => c.passed),
     checks,
@@ -793,7 +998,11 @@ export function formatSuiteSummaryReport(
   const includeAllFull = fullSet.has("all") || fullSet.has("ALL");
   const version = items[0]?.version ?? "v2";
   const label =
-    version === "v1" ? BRAIN_CREATIVE_DRAFT_V1_LABEL : BRAIN_CREATIVE_DRAFT_V2_LABEL;
+    version === "v1"
+      ? BRAIN_CREATIVE_DRAFT_V1_LABEL
+      : version === "v3"
+        ? BRAIN_CREATIVE_DRAFT_V3_LABEL
+        : BRAIN_CREATIVE_DRAFT_V2_LABEL;
   const header = [
     `# ${label}`,
     `> 离线纯本地 Prompt 对照工具（零实时模型请求；基于生产 \`buildBrainInitPrompt\` / \`buildBrainTickPrompt\` 隔离副本局部替换）`,
@@ -830,7 +1039,10 @@ function parseCliArgs(argv: string[]): {
 
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
-    if (arg === "--version" && (argv[i + 1] === "v1" || argv[i + 1] === "v2")) {
+    if (
+      arg === "--version" &&
+      (argv[i + 1] === "v1" || argv[i + 1] === "v2" || argv[i + 1] === "v3")
+    ) {
       version = argv[i + 1] as BrainCreativeDraftVersion;
       i += 1;
     } else if (arg === "--system-only") {

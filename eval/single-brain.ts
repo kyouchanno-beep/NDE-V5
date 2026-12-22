@@ -58,6 +58,7 @@ import {
 import { L1_BRAIN_EVAL_CASES } from "./datasets/l1-brain-snapshots.ts";
 import {
   applyBrainCreativeDraftV2ToPromptPair,
+  applyBrainCreativeDraftV3ToPromptPair,
   computePromptPairSha256,
   computeReadableLineDiff,
   extractMountedLensTitles,
@@ -66,7 +67,10 @@ import { resolveSnapshotContext } from "./runtime.ts";
 import { executeStrictSingleDispatch } from "./strict-transport.ts";
 
 export type SingleBrainSourceKind = "imported_snapshot" | "builtin_daily";
-export type SingleBrainPromptVariant = "production" | "creative_draft_v2";
+export type SingleBrainPromptVariant =
+  | "production"
+  | "creative_draft_v2"
+  | "creative_draft_v3_proto";
 export type SingleBrainCommitStatus =
   | "committed"
   | "channel_failed"
@@ -98,10 +102,20 @@ export const SINGLE_BRAIN_PROMPT_VARIANTS: ReadonlyArray<SingleBrainPromptVarian
       "在生产 Prompt 隔离副本上仅替换 System step2 创作核心（不修改生产源码与 C04 透镜，落盘协议逐字节不变）。",
     isExperimental: true,
   },
+  {
+    id: "creative_draft_v3_proto",
+    label: "实验原型 v3（creative_draft_v3_proto · 试演修订流程）",
+    shortLabel: "实验原型 v3",
+    description:
+      "在生产 Prompt 隔离副本上替换 System step2+step3：核清认知与处境变化 → 构思人物办法 → 落盘前实景试演 → 遮后台真鉴赏修订 → 六类分层转译（保留 [前置：L1]、落盘协议与 C04 透镜逐字节不变）。",
+    isExperimental: true,
+  },
 ];
 
 export function sanitizeSingleBrainPromptVariant(raw?: unknown): SingleBrainPromptVariant {
-  return raw === "creative_draft_v2" ? "creative_draft_v2" : "production";
+  if (raw === "creative_draft_v2") return "creative_draft_v2";
+  if (raw === "creative_draft_v3_proto") return "creative_draft_v3_proto";
+  return "production";
 }
 
 export function getSingleBrainPromptVariantMeta(
@@ -1188,7 +1202,9 @@ function assembleSingleBrainPromptForSource(
   const promptPair =
     promptVariant === "creative_draft_v2"
       ? applyBrainCreativeDraftV2ToPromptPair(baselinePromptPair).candidate
-      : baselinePromptPair;
+      : promptVariant === "creative_draft_v3_proto"
+        ? applyBrainCreativeDraftV3ToPromptPair(baselinePromptPair).candidate
+        : baselinePromptPair;
 
   const estPromptTokens = estimateTokens(promptPair.systemPrompt + promptPair.userPrompt);
   const promptSha256 = computePromptPairSha256(promptPair);

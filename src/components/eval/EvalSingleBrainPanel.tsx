@@ -34,6 +34,42 @@ import {
   type SingleBrainSourceCatalogItem,
 } from "../../utils/evalWorkbenchClient";
 
+const SINGLE_BRAIN_VARIANT_META: Record<
+  SingleBrainPromptVariant,
+  {
+    label: string;
+    shortTag: string;
+    preflightDesc: string;
+    isExperimental: boolean;
+  }
+> = {
+  production: {
+    label: "生产基线（默认）",
+    shortTag: "生产",
+    preflightDesc: "生产基线（原样生产 Prompt）",
+    isExperimental: false,
+  },
+  creative_draft_v2: {
+    label: "实验候选 v2（Build A 互动创作二版）",
+    shortTag: "候选v2",
+    preflightDesc: "实验候选 v2（仅隔离替换 System step2，不改生产与 C04）",
+    isExperimental: true,
+  },
+  creative_draft_v3_proto: {
+    label: "实验原型 v3（creative_draft_v3_proto · 试演修订流程）",
+    shortTag: "原型v3",
+    preflightDesc: "实验原型 v3（隔离替换 System step2+step3：实景试演/真鉴赏/六类分层，不改落盘协议与 C04）",
+    isExperimental: true,
+  },
+};
+
+function getVariantMeta(variant?: SingleBrainPromptVariant) {
+  if (variant && variant in SINGLE_BRAIN_VARIANT_META) {
+    return SINGLE_BRAIN_VARIANT_META[variant];
+  }
+  return SINGLE_BRAIN_VARIANT_META.production;
+}
+
 interface EvalSingleBrainPanelProps {
   theme: PromptStudioTheme;
   config: EvalWorkbenchPublicConfig | null;
@@ -241,10 +277,7 @@ export function EvalSingleBrainPanel({
       setBranchPreviews([]);
       setActiveTab("analysis");
       const usedLabel =
-        res.record.promptVariantLabel ||
-        (res.record.promptVariant === "creative_draft_v2"
-          ? "实验候选 v2（Build A 互动创作二版）"
-          : "生产基线（默认）");
+        res.record.promptVariantLabel || getVariantMeta(res.record.promptVariant).label;
       setNoticeMsg(
         `已完成 1 次真实 Brain 采样（${res.record.runId} · ${usedLabel}，实际网络请求 ${res.record.callStats.actualNetworkDispatches}/1 次）。`
       );
@@ -481,13 +514,18 @@ export function EvalSingleBrainPanel({
             onChange={(e) => setPromptVariant(e.target.value as SingleBrainPromptVariant)}
             className="w-full px-2.5 py-1.5 rounded-md border text-xs"
             style={{
-              borderColor: promptVariant === "creative_draft_v2" ? t.accent : t.hairline,
+              borderColor: getVariantMeta(promptVariant).isExperimental ? t.accent : t.hairline,
               backgroundColor: t.inputBg,
               color: t.inkPrimary,
             }}
           >
-            <option value="production">生产基线（默认）</option>
-            <option value="creative_draft_v2">实验候选 v2（Build A 互动创作二版）</option>
+            <option value="production">{SINGLE_BRAIN_VARIANT_META.production.label}</option>
+            <option value="creative_draft_v2">
+              {SINGLE_BRAIN_VARIANT_META.creative_draft_v2.label}
+            </option>
+            <option value="creative_draft_v3_proto">
+              {SINGLE_BRAIN_VARIANT_META.creative_draft_v3_proto.label}
+            </option>
           </select>
         </div>
 
@@ -551,11 +589,11 @@ export function EvalSingleBrainPanel({
               <span aria-hidden="true">·</span>
               <span
                 className="font-sans font-medium"
-                style={{ color: promptVariant === "creative_draft_v2" ? t.accent : t.inkPrimary }}
+                style={{
+                  color: getVariantMeta(promptVariant).isExperimental ? t.accent : t.inkPrimary,
+                }}
               >
-                {promptVariant === "creative_draft_v2"
-                  ? "实验候选 v2（仅隔离替换 System step2，不改生产与 C04）"
-                  : "生产基线（原样生产 Prompt）"}
+                {getVariantMeta(promptVariant).preflightDesc}
               </span>
               <span aria-hidden="true">·</span>
               <span>严格 1 次 Brain 网络请求（禁自动重试/降级/评审）</span>
@@ -746,7 +784,7 @@ export function EvalSingleBrainPanel({
             {historyList.map((h) => (
               <option key={h.runId} value={h.runId}>
                 [{h.commitStatus === "committed" ? "落盘" : "未落盘"} ·{" "}
-                {h.promptVariant === "creative_draft_v2" ? "候选v2" : "生产"}] {h.title.slice(0, 20)}{" "}
+                {getVariantMeta(h.promptVariant).shortTag}] {h.title.slice(0, 20)}{" "}
                 · {h.requestedModel} · {h.createdAt.slice(5, 16).replace("T", " ")}
               </option>
             ))}
@@ -788,19 +826,17 @@ export function EvalSingleBrainPanel({
                 <span
                   className="text-[11px] font-mono-code px-1.5 py-0.5 rounded border"
                   style={{
-                    borderColor:
-                      activeRecord.promptVariant === "creative_draft_v2" ? t.accent : t.hairline,
-                    color:
-                      activeRecord.promptVariant === "creative_draft_v2"
-                        ? t.accent
-                        : t.inkSecondary,
+                    borderColor: getVariantMeta(activeRecord.promptVariant).isExperimental
+                      ? t.accent
+                      : t.hairline,
+                    color: getVariantMeta(activeRecord.promptVariant).isExperimental
+                      ? t.accent
+                      : t.inkSecondary,
                   }}
                 >
                   版本：
                   {activeRecord.promptVariantLabel ||
-                    (activeRecord.promptVariant === "creative_draft_v2"
-                      ? "实验候选 v2（Build A 互动创作二版）"
-                      : "生产基线（默认）")}
+                    getVariantMeta(activeRecord.promptVariant).label}
                 </span>
                 <span
                   className="text-[11px] font-mono-code px-1.5 py-0.5 rounded border"
@@ -1233,9 +1269,7 @@ export function EvalSingleBrainPanel({
                   实际采用版本=
                   {activeRecord.promptVariant || "production"}（
                   {activeRecord.promptVariantLabel ||
-                    (activeRecord.promptVariant === "creative_draft_v2"
-                      ? "实验候选 v2（Build A 互动创作二版）"
-                      : "生产基线（默认）")}
+                    getVariantMeta(activeRecord.promptVariant).label}
                   ）
                 </span>
                 {activeRecord.prompts.promptSha256 && (
