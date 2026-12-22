@@ -774,17 +774,18 @@ function buildBrain10MineFollowupSnapshot(
   let st = f42Merge.state;
 
   if (isSettled) {
-    // Research-assumption Turn 1 (F44): Evening private meeting with 老赵 -> verified pledge -> coordinated full redemption funds with 沈执事
+    // Assistant Turn F44 (archived in historicalSummaries): Evening pledge check with 老赵 + night Foreign Affairs Hall accounting & emergency fund approval with 沈执事
+    // Holders strictly limited to 陈墨 & 沈执事 so 老赵 and 东街阵器铺掌柜 never inherit 外务堂 internal accounting details.
     st = applySyncResult(
       st,
       {
         in_world_time: "季末议事前一日入夜",
         fact_line:
-          "陈墨赴约见到老赵，核实那一成半原矿确系外务堂拖欠通风阵修缮款后被老赵质押给坊市东街阵器铺换救急材料（未私吞）；陈墨回外务堂与沈执事核算后，沈执事同意连夜签批外务应急灵石补齐拖欠修缮款，用于次日一早赎回原矿。",
+          "陈墨傍晚赴约向老赵核实那一成半原矿确系因外务堂拖欠通风阵修缮款而质押给坊市东街阵器铺（未私吞）；入夜陈墨回外务堂与沈执事核算，沈执事签批外务应急灵石用于次日清晨赎回原矿，并将拖欠修缮款补登入外务正常开支档。",
         fact_epistemic: "fact",
         fact_certainty: "confirmed",
         fact_involved: ["陈墨", "老赵", "沈执事", "东街阵器铺"],
-        fact_holders: ["陈墨", "老赵", "沈执事"],
+        fact_holders: ["陈墨", "沈执事"],
         consumed_spark_ids: ["SP_42_1", "SP_42_2"],
         expired_spark_ids: [],
         clock_ticks: [
@@ -809,36 +810,38 @@ function buildBrain10MineFollowupSnapshot(
       { playerName: "陈墨" }
     ).state;
 
-    // Turn 2 (F45): Next morning redeemed the pledged ore & warehoused it (周长老 / 陆明 NOT holders!)
+    // Assistant Turn F46 (matches recentTurns user F45 -> assistant F46): Next morning redeemed the pledged ore & warehoused it
+    // Holders strictly limited to 陈墨 & 沈执事 (周长老/陆明 unaware; 阵器铺掌柜 & 老赵 do not witness 坊市库房入册 or 外务堂账务).
     st = applySyncResult(
       st,
       {
-        in_world_time: "季末议事当日清晨",
+        in_world_time: "季末议事当日辰末巳初",
         fact_line:
-          "次日清晨陈墨与沈执事持旧凭据赴东街阵器铺结清修缮材料款与质押贴息，将那一成半原矿全数赎回并验明成色补入坊市库房；沈执事将东坑通风阵修缮款补登入外务正常开支档。",
+          "次日清晨陈墨与沈执事持旧凭据赴东街阵器铺结清修缮材料款与质押贴息，将那一成半原矿全数赎回并押回坊市库房验明成色入册。",
         fact_epistemic: "fact",
         fact_certainty: "confirmed",
-        fact_involved: ["陈墨", "沈执事", "东街阵器铺掌柜", "老赵"],
-        fact_holders: ["陈墨", "沈执事", "东街阵器铺掌柜", "老赵"],
+        fact_involved: ["陈墨", "沈执事", "东街阵器铺掌柜"],
+        fact_holders: ["陈墨", "沈执事"],
         consumed_spark_ids: [],
         expired_spark_ids: [],
         clock_ticks: [],
         improv_seed: "",
         intensity: "calm",
-        tension_mood: "aftermath",
+        tension_mood: "neutral",
         scene_shifted: true,
         next_stage_mode: "play_picks",
         d0_pick_ids: [],
         brief_for_brain: "",
         player_stance: "investing",
       },
-      45,
+      46,
       0,
       5,
       { playerName: "陈墨" }
     ).state;
 
-    // Turn 3 (F46): Public noon quota meeting balanced & adjourned (publicly visible facts only; 周长老/陆明/老赵 leave after adjournment)
+    // Assistant Turn F48 (matches recentTurns user F47 -> assistant F48): Public noon quota meeting balanced & adjourned
+    // Public facts only; 周长老/陆明/老赵 leave after adjournment.
     st = applySyncResult(
       st,
       {
@@ -876,13 +879,14 @@ function buildBrain10MineFollowupSnapshot(
           },
         ],
       },
-      46,
+      48,
       0,
       5,
       { playerName: "陈墨" }
     ).state;
 
-    // Turn 4 (F48): Post-meeting private exchange under the eaves (holders strictly limited to 陈墨 & 沈执事; natural production CLK_QUOTA 4/4 `ready` preserved untouched!)
+    // Assistant Turn F50 (matches recentTurns user F49 -> assistant F50): Post-meeting private exchange under the eaves
+    // Holders strictly limited to 陈墨 & 沈执事; natural production CLK_QUOTA 4/4 `ready` preserved untouched.
     st = applySyncResult(
       st,
       {
@@ -906,7 +910,7 @@ function buildBrain10MineFollowupSnapshot(
           "青崖灵矿配额缺口已随赎矿入库与午时落印平账，议事散场后玩家在檐下平淡回应先透口气，未提出新去向。",
         player_stance: "observing",
       },
-      48,
+      50,
       0,
       5,
       { playerName: "陈墨" }
@@ -917,13 +921,31 @@ function buildBrain10MineFollowupSnapshot(
         floor: 45,
         role: "user",
         proseExcerpt:
-          "清晨我随沈执事去东街阵器铺结清账目，把那一成半原矿逐箱过秤验完品阶，押回坊市库房补齐了缺数。",
+          "次日清晨我随沈执事持旧凭据赴东街阵器铺结清材料款与质押贴息，把那一成半原矿逐箱过秤验完品阶，押回坊市库房补齐了缺数。",
         summary: "",
-        rawLength: 48,
+        rawLength: 58,
         swipeId: 0,
       },
       {
         floor: 46,
+        role: "assistant",
+        proseExcerpt:
+          "东街阵器铺掌柜点清灵石后爽快启封放货。待最后一箱粗灵石码进坊市库房、库吏核清斤两入册，沈执事才轻舒了口气，示意库房照常封账，随后与陈墨一同步向外务堂正厅——午时配额议事将至。",
+        summary: "",
+        rawLength: 85,
+        swipeId: 0,
+      },
+      {
+        floor: 47,
+        role: "user",
+        proseExcerpt:
+          "午时我携核账玉简随席出席外务堂配额议事，将补齐后的东坑入库实数呈交查验。",
+        summary: "",
+        rawLength: 36,
+        swipeId: 0,
+      },
+      {
+        floor: 48,
         role: "assistant",
         proseExcerpt:
           "午时配额议事比预想的安静得多。周长老亲手验过两块粗灵石的成色便爽快在配额册上落了印，陆明对照库房新旧出入账核了两遍，没查出半点亏空，只客气拱了拱手便带巡察队散去。老赵站在廊柱外远远松了口气，没敢当众久留，先回了东坑给散修们传话。",
@@ -932,7 +954,7 @@ function buildBrain10MineFollowupSnapshot(
         swipeId: 0,
       },
       {
-        floor: 47,
+        floor: 49,
         role: "user",
         proseExcerpt:
           "议事散场后我收拾好核账玉简走出外务堂，在檐下站了片刻，对送出来的沈执事淡声道：“账既平了，我先透口气再说。”",
@@ -941,7 +963,7 @@ function buildBrain10MineFollowupSnapshot(
         swipeId: 0,
       },
       {
-        floor: 48,
+        floor: 50,
         role: "assistant",
         proseExcerpt:
           "午后的风沿着青石廊道吹过来，坊市外头又恢复了寻常叫卖与车马声。沈执事把袖中那枚刚用完的配额木印收好，长长吐出一口气，拱手笑道：“这两日劳陈客卿费心周旋，既保住了丹阁开炉，也免了一场封坑大乱。客卿的酬劳晚些我让人送到客院，眼下倒是不急着忙别的。”",
@@ -957,9 +979,9 @@ function buildBrain10MineFollowupSnapshot(
       charHash: `brain_hash_${caseId}`,
       userName: "陈墨",
       chatBindingKey: `brain_hash_${caseId}::eval_brain_${caseId}`,
-      totalFloors: 48,
+      totalFloors: 50,
       lastIsUser: false,
-      assistantTurnCount: 24,
+      assistantTurnCount: 25,
       isBlankOrMinimalCard: false,
       charCardBio:
         "沈执事，青崖宗外务堂中年管事，筑基中期。圆滑稳健、极精账目，最怕上面追责与坊市哗变，习惯在各方矛盾摆上台面前先用程序和拖字诀留出回旋余地。",
@@ -985,13 +1007,13 @@ function buildBrain10MineFollowupSnapshot(
         {
           floor: 44,
           summary:
-            "F44 陈墨查清老赵因外务堂拖欠通风阵修缮款，不得已将一成半原矿质押东街阵器铺换材料；沈执事连夜批下应急灵石补齐款项。",
+            "F44 陈墨查清老赵因外务堂拖欠通风阵修缮款，不得已将一成半原矿质押东街阵器铺换材料；沈执事连夜批下应急灵石并补登外务修缮开支账。",
         },
       ],
       latestAssistantTurn: recentTurns[recentTurns.length - 1],
       latestUserText: recentTurns[recentTurns.length - 2].proseExcerpt,
       recentScanText: recentTurns.map((t) => t.proseExcerpt).join("\n"),
-      lastFloor: 48,
+      lastFloor: 50,
       isBypassMode: false,
       hasExplicitDirectorNote: false,
     };

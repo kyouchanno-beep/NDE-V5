@@ -267,28 +267,77 @@ test("research nodes hygiene: frozen L1_BRAIN_EVAL_CASES untouched, Holdout isol
   assert.equal(settledLedger.status, "resolved");
   assert.equal(partialLedger.status, "active");
 
-  // Epistemic hygiene on BRAIN-10-SETTLED across F44 / F45 / F46 / F48:
-  // - F44/F45 pledge & redemption facts must NOT list 周长老 or 陆明 in holders
-  // - F46 public noon meeting fact must NOT leak pledge/array-shop/emergency-fund OR post-meeting private eaves talk
-  // - F48 post-meeting eaves exchange holders MUST be strictly limited to 陈墨 & 沈执事 (excluding departed 周长老/陆明/老赵)
+  // Real user/assistant floor correspondence on BRAIN-10-SETTLED:
+  // - recentTurns strictly alternates user(45)->assistant(46)->user(47)->assistant(48)->user(49)->assistant(50)
+  // - EVERY applySyncResult floor (recentFacts & post-F42 tensionHistory) sits on a real assistant turn (even floor),
+  //   and every floor inside recentTurns (46, 48, 50) maps 1-to-1 to a `role === "assistant"` turn (ZERO Sync on user floors!).
+  assert.deepEqual(
+    settledRes.source.ctx.recentTurns.map((t) => `${t.floor}:${t.role}`),
+    ["45:user", "46:assistant", "47:user", "48:assistant", "49:user", "50:assistant"],
+    "BRAIN-10-SETTLED recentTurns must strictly alternate real user/assistant floors"
+  );
+  assert.equal(settledRes.source.ctx.lastFloor, 50);
+  const recentTurnByFloor = new Map(settledRes.source.ctx.recentTurns.map((t) => [t.floor, t]));
   const settledFacts = settledState.micro.recentFacts;
+  assert.deepEqual(
+    settledFacts.map((f) => f.floor),
+    [44, 46, 48, 50],
+    "Every BRAIN-10-SETTLED Sync fact must sit on an authentic assistant floor (F44/F46/F48/F50)"
+  );
+  for (const f of settledFacts) {
+    assert.equal(f.floor % 2, 0, `Sync fact floor F${f.floor} must be an assistant floor`);
+    const turnInWindow = recentTurnByFloor.get(f.floor);
+    if (turnInWindow) {
+      assert.equal(
+        turnInWindow.role,
+        "assistant",
+        `Sync floor F${f.floor} inside recentTurns must correspond to an assistant reply`
+      );
+    }
+  }
+  const postF42Tensions = (settledState.micro.tensionHistory || []).filter((t) => t.floor > 42);
+  assert.deepEqual(
+    postF42Tensions.map((t) => t.floor),
+    [44, 46, 48, 50],
+    "Every post-F42 tensionHistory record must align 1-to-1 with real assistant Sync floors"
+  );
+
+  // Strict epistemic hygiene across F44 / F46 / F48 / F50:
+  // - F44 (老赵 pledge check + 外务堂 internal accounting/emergency funds): holders strictly 陈墨 & 沈执事
+  //   (老赵 / 东街阵器铺掌柜 / 周长老 / 陆明 do NOT inherit 外务堂 internal accounting details)
+  // - F46 (morning shop redemption + 坊市库房 warehousing): holders strictly 陈墨 & 沈执事
+  //   (东街阵器铺掌柜 / 老赵 do NOT inherit 库房入册 or 外务堂 details; 周长老 / 陆明 unaware)
+  // - F48 (public noon meeting settled & adjourned): public facts only; ZERO pledge/shop/internal-account/eaves leaks
+  // - F50 (post-meeting private eaves exchange): holders strictly 陈墨 & 沈执事 (departed 周长老 / 陆明 / 老赵 excluded)
   const f44 = settledFacts.find((f) => f.floor === 44);
-  const f45 = settledFacts.find((f) => f.floor === 45);
   const f46 = settledFacts.find((f) => f.floor === 46);
   const f48 = settledFacts.find((f) => f.floor === 48);
-  assert.ok(f44 && f45 && f46 && f48);
-  assert.equal((f44.holders || []).includes("周长老"), false);
-  assert.equal((f44.holders || []).includes("陆明"), false);
-  assert.equal((f45.holders || []).includes("周长老"), false);
-  assert.equal((f45.holders || []).includes("陆明"), false);
-  assert.equal(f46.fact.includes("质押"), false, "F46 public meeting fact must not leak private pledge");
-  assert.equal(f46.fact.includes("阵器铺"), false, "F46 public meeting fact must not leak array-shop redemption");
-  assert.equal(f46.fact.includes("应急"), false, "F46 public meeting fact must not leak internal emergency fund");
-  assert.equal(f46.fact.includes("檐下"), false, "F46 public meeting fact must not include post-meeting private eaves talk");
-  assert.deepEqual(f48.holders, ["陈墨", "沈执事"], "F48 private eaves talk must only list 陈墨 and 沈执事 as holders");
-  assert.equal((f48.holders || []).includes("周长老"), false);
-  assert.equal((f48.holders || []).includes("陆明"), false);
-  assert.equal((f48.holders || []).includes("老赵"), false);
+  const f50 = settledFacts.find((f) => f.floor === 50);
+  assert.ok(f44 && f46 && f48 && f50);
+  assert.deepEqual(
+    f44.holders,
+    ["陈墨", "沈执事"],
+    "F44 contains 外务堂 internal accounting/emergency funds; 老赵 and 阵器铺掌柜 must NOT be holders"
+  );
+  assert.deepEqual(
+    f46.holders,
+    ["陈墨", "沈执事"],
+    "F46 includes 坊市库房入册; 阵器铺掌柜, 老赵, 周长老, and 陆明 must NOT be holders"
+  );
+  assert.equal(f48.fact.includes("质押"), false, "F48 public meeting fact must not leak private pledge");
+  assert.equal(f48.fact.includes("阵器铺"), false, "F48 public meeting fact must not leak array-shop redemption");
+  assert.equal(f48.fact.includes("应急"), false, "F48 public meeting fact must not leak internal emergency fund");
+  assert.equal(f48.fact.includes("檐下"), false, "F48 public meeting fact must not include post-meeting private eaves talk");
+  assert.deepEqual(
+    f48.holders,
+    ["陈墨", "沈执事", "周长老", "陆明", "老赵"],
+    "F48 public meeting fact holders match all meeting participants"
+  );
+  assert.deepEqual(
+    f50.holders,
+    ["陈墨", "沈执事"],
+    "F50 private eaves talk must only list 陈墨 and 沈执事 as holders"
+  );
 
   const settledAudit = auditBrainCreativeV5ForSnapshot({
     caseId: settledRes.source.sourceId,
@@ -300,15 +349,11 @@ test("research nodes hygiene: frozen L1_BRAIN_EVAL_CASES untouched, Holdout isol
     narrativeProfile: settledRes.source.effectiveOptions.narrativeProfile,
     rhythmProfile: settledRes.source.effectiveOptions.rhythmProfile,
   });
-  assert.equal(
-    settledAudit.mountedLenses.includes("转向承接与旧案重估"),
-    true,
-    "BRAIN-10-SETTLED mounts 转向承接与旧案重估 naturally from production router"
-  );
-  assert.equal(
-    settledAudit.mountedLenses.includes("因果余波与旧痕回收"),
-    true,
-    "With F45/F46/F48 split into 3 consecutive calm turns pushing F44 friction out of recentTension.slice(-3), production router mounts 因果余波与旧痕回收 while still surfacing ready CLK_QUOTA"
+  // Record actual natural production router result on the aligned 4-assistant-turn snapshot (without gaming lenses)
+  assert.deepEqual(
+    settledAudit.mountedLenses,
+    ["转向承接与旧案重估", "因果余波与旧痕回收"],
+    "BRAIN-10-SETTLED actual production lens routing result"
   );
   assert.equal(
     settledAudit.v5PromptPair.userPrompt.includes("本阶段已结案/失效硬底账"),
