@@ -120,34 +120,197 @@ function extractLookupTokens(text: string): string[] {
   return Array.from(tokens);
 }
 
-/**
- * Splits a public chat_prose turn into complete readable sentences (preserving quotes/punctuation)
- * so candidate lookup can return an authentic verbatim prose excerpt.
- */
-function splitProseIntoSentences(prose: string): string[] {
-  const rawParts = String(prose || "")
-    .split(/(?<=[。！？!?\n])/)
-    .map((s) => s.trim())
-    .filter((s) => s.length >= 4);
-  if (rawParts.length === 0 && prose.trim()) {
-    return [prose.trim()];
-  }
-  return rawParts;
+const OPENING_QUOTE_TO_CLOSING: Record<string, string> = {
+  "“": "”",
+  "‘": "’",
+  "「": "」",
+  "『": "』",
+  "（": "）",
+  "(": ")",
+};
+const CLOSING_DELIMITERS = new Set(Object.values(OPENING_QUOTE_TO_CLOSING));
+const SENTENCE_TERMINATOR_RE = /[。！？!?]/;
+const HAS_QUOTE_CHAR_RE = /[“”‘’「」『』"]/;
+const HAS_QUESTION_CHAR_RE = /[?？]/;
+const ENDS_WITH_QUESTION_RE = /[?？][”’」』"）)]*$/;
+
+function startsWithOpeningQuote(text: string): boolean {
+  const first = text.trimStart()[0] || "";
+  return first === "“" || first === "‘" || first === "「" || first === "『" || first === '"';
 }
 
 /**
- * CANDIDATE PROSE LOCATOR (NEVER authorizes unverified backend commentary or semantics!).
+ * Segments a single paragraph into intact, quote-balanced prose units WITHOUT breaking
+ * inside paired quotes (`“...”`, `‘...’`, `「...」`, `『...』`, `"..."`) or parentheses,
+ * WITHOUT chopping closing quotation marks, WITHOUT discarding short sentences (e.g. `不是。`),
+ * and WITHOUT detaching post-quote speaker attribution from a quote-initial sentence.
  *
- * Strict invariants:
+ * If quotes/brackets in the paragraph are unbalanced, safely falls back to returning
+ * the entire paragraph as one intact unit.
+ */
+export function segmentParagraphIntoIntactUnits(paragraph: string): string[] {
+  const trimmed = String(paragraph || "").trim();
+  if (!trimmed) return [];
+
+  let asciiQuoteCount = 0;
+  for (let i = 0; i < trimmed.length; i++) {
+    if (trimmed[i] === '"') asciiQuoteCount += 1;
+  }
+  if (asciiQuoteCount % 2 !== 0) {
+    return [trimmed];
+  }
+
+  const units: string[] = [];
+  const stack: string[] = [];
+  let inAsciiQuote = false;
+  let startIdx = 0;
+
+  const currentSliceStartsWithQuote = (from: number, to: number): boolean =>
+    startsWithOpeningQuote(trimmed.slice(from, to));
+
+  for (let i = 0; i < trimmed.length; i++) {
+    const ch = trimmed[i];
+
+    if (ch === '"') {
+      const wasInQuote = inAsciiQuote;
+      inAsciiQuote = !inAsciiQuote;
+      if (wasInQuote && !inAsciiQuote && stack.length === 0) {
+        const prev = i > startIdx ? trimmed[i - 1] : "";
+        if (
+          SENTENCE_TERMINATOR_RE.test(prev) &&
+          !currentSliceStartsWithQuote(startIdx, i + 1)
+        ) {
+          const piece = trimmed.slice(startIdx, i + 1).trim();
+          if (piece) units.push(piece);
+          startIdx = i + 1;
+        }
+      }
+      continue;
+    }
+
+    if (OPENING_QUOTE_TO_CLOSING[ch]) {
+      stack.push(OPENING_QUOTE_TO_CLOSING[ch]);
+      continue;
+    }
+
+    if (CLOSING_DELIMITERS.has(ch)) {
+      if (stack.length === 0 || stack[stack.length - 1] !== ch) {
+        return [trimmed];
+      }
+      stack.pop();
+      if (stack.length === 0 && !inAsciiQuote) {
+        const prev = i > startIdx ? trimmed[i - 1] : "";
+        // When a speaker-prefixed utterance closes a quote after sentence-ending punctuation
+        // (e.g. `林砚说：“……。”`), keep the closing quote attached and close the unit cleanly.
+        // When the unit ITSELF opened with a quote (e.g. `“沈砚已经上船。”茶摊阿婆压低声音……`),
+        // keep reading so post-quote speaker attribution stays bound to the quote!
+        if (
+          SENTENCE_TERMINATOR_RE.test(prev) &&
+          !currentSliceStartsWithQuote(startIdx, i + 1)
+        ) {
+          const piece = trimmed.slice(startIdx, i + 1).trim();
+          if (piece) units.push(piece);
+          startIdx = i + 1;
+        }
+      }
+      continue;
+    }
+
+    if (stack.length === 0 && !inAsciiQuote && SENTENCE_TERMINATOR_RE.test(ch)) {
+      // Absorb immediately consecutive terminators (e.g. `！？`) and trailing closing quotes/brackets
+      let endIdx = i;
+      while (endIdx + 1 < trimmed.length && SENTENCE_TERMINATOR_RE.test(trimmed[endIdx + 1])) {
+        endIdx += 1;
+      }
+      const piece = trimmed.slice(startIdx, endIdx + 1).trim();
+      if (piece) units.push(piece);
+      i = endIdx;
+      startIdx = endIdx + 1;
+    }
+  }
+
+  if (stack.length > 0 || inAsciiQuote) {
+    return [trimmed];
+  }
+
+  const tail = trimmed.slice(startIdx).trim();
+  if (tail) units.push(tail);
+  return units.length > 0 ? units : [trimmed];
+}
+
+const INTACT_PARAGRAPH_PASS_THROUGH_CHARS = 260;
+const CONTIGUOUS_WINDOW_MAX_CHARS = 280;
+
+/**
+ * Builds a strictly contiguous, intact-unit excerpt from a single paragraph around `bestUnitIdx`.
+ * - If the whole paragraph is `<= INTACT_PARAGRAPH_PASS_THROUGH_CHARS`, returns the intact paragraph.
+ * - Otherwise expands left/right strictly across adjacent units within `CONTIGUOUS_WINDOW_MAX_CHARS`,
+ *   always pulling in `winStart - 1` when `units[winStart]` begins with an opening quote.
+ * - NEVER skips intermediate units (non-contiguous cross-sentence splicing is structurally impossible!).
+ */
+function buildContiguousProseExcerpt(
+  paragraph: string,
+  units: string[],
+  bestUnitIdx: number,
+  scoreByUnitIdx: Map<number, number>
+): string {
+  if (paragraph.length <= INTACT_PARAGRAPH_PASS_THROUGH_CHARS || units.length <= 1) {
+    return paragraph;
+  }
+
+  let winStart = Math.max(0, Math.min(bestUnitIdx, units.length - 1));
+  let winEnd = winStart;
+
+  // Never detach a quote-initial unit from its immediately preceding speaker/context unit
+  if (winStart > 0 && startsWithOpeningQuote(units[winStart])) {
+    winStart -= 1;
+  }
+
+  const sliceLen = (s: number, e: number): number => {
+    let total = 0;
+    for (let k = s; k <= e; k++) total += units[k].length;
+    return total;
+  };
+
+  while (true) {
+    const canLeft =
+      winStart > 0 && sliceLen(winStart - 1, winEnd) <= CONTIGUOUS_WINDOW_MAX_CHARS;
+    const canRight =
+      winEnd + 1 < units.length && sliceLen(winStart, winEnd + 1) <= CONTIGUOUS_WINDOW_MAX_CHARS;
+    if (!canLeft && !canRight) break;
+
+    if (canLeft && canRight) {
+      const leftScore = scoreByUnitIdx.get(winStart - 1) || 0;
+      const rightScore = scoreByUnitIdx.get(winEnd + 1) || 0;
+      if (rightScore > leftScore) {
+        winEnd += 1;
+      } else {
+        winStart -= 1;
+      }
+    } else if (canLeft) {
+      winStart -= 1;
+    } else {
+      winEnd += 1;
+    }
+  }
+
+  return units.slice(winStart, winEnd + 1).join("");
+}
+
+/**
+ * CANDIDATE PROSE LOCATOR (NEVER authorizes unverified backend commentary or bare substring claims!).
+ *
+ * Strict structural invariants (zero keyword/negation/name/genre dictionaries):
  * 1. Searches ONLY `sourceKind === "chat_prose"` (NEVER `historical_summary_only`!).
  * 2. Searches ONLY `turn.floor === targetFloor` or `(turn.floor === targetFloor - 1 && turn.role === "user")`.
  *    STRICTLY `<= targetFloor` — NEVER looks ahead to `targetFloor + 1`!
- *    This guarantees 100% consistency between `ingest(maxFloor: K)` and `project(ingest().store, K)`.
  * 3. Strips entity/holder/focus names from overlap scoring so pure name mention never matches unrelated prose.
- * 4. Returns:
- *    - `exactFactVerbatimInProse`: true ONLY when the ENTIRE probe text (normalized) appears verbatim
- *      inside the matched floor's `chat_prose`!
- *    - `verifiedProseExcerpt`: the actual verbatim sentence(s) from `chat_prose` (guaranteed 0 backend text!).
+ * 4. `exactFactVerbatimInProse` is `true` ONLY when `normFact` matches a **complete contiguous span
+ *    of intact prose units** inside one paragraph AND preserves quotation frames, question marks, and
+ *    preceding speaker context! A proper substring inside a negated/interrogative/reported sentence or
+ *    a cross-sentence boundary splice NEVER qualifies as `exactFactVerbatimInProse`.
+ * 5. `verifiedProseExcerpt` is ALWAYS an intact verbatim substring from `chat_prose` (full short
+ *    paragraph or strictly contiguous intact-unit window — NEVER non-contiguous cross-sentence gluing!).
  */
 export function locatePublicProseCandidate(params: {
   evidence: string;
@@ -159,6 +322,7 @@ export function locatePublicProseCandidate(params: {
 }): {
   matched: boolean;
   exactFactVerbatimInProse: boolean;
+  matchedVerbatimSpan: string;
   verifiedProseExcerpt: string;
   matchedTurn: CuratorChatTurn | null;
 } {
@@ -177,6 +341,7 @@ export function locatePublicProseCandidate(params: {
     return {
       matched: false,
       exactFactVerbatimInProse: false,
+      matchedVerbatimSpan: "",
       verifiedProseExcerpt: "",
       matchedTurn: null,
     };
@@ -194,19 +359,19 @@ export function locatePublicProseCandidate(params: {
     return false;
   };
 
-  const scoreProbeAgainstSentence = (
+  const scoreProbeAgainstUnit = (
     probe: string,
-    sentence: string
+    unit: string
   ): { score: number; nonEntityHits: number; directSpan: boolean } => {
     const normProbe = normalizeForLookup(probe);
-    const normSent = normalizeForLookup(sentence);
-    if (!normProbe || !normSent) return { score: 0, nonEntityHits: 0, directSpan: false };
+    const normUnit = normalizeForLookup(unit);
+    if (!normProbe || !normUnit) return { score: 0, nonEntityHits: 0, directSpan: false };
 
     let directSpan = false;
     if (normProbe.length >= 6) {
       for (let i = 0; i <= normProbe.length - 6; i += 2) {
         const seg = normProbe.slice(i, i + 6);
-        if (normSent.includes(seg) && !entityNames.has(seg)) {
+        if (normUnit.includes(seg) && !entityNames.has(seg)) {
           directSpan = true;
           break;
         }
@@ -217,7 +382,7 @@ export function locatePublicProseCandidate(params: {
 
     let hits = 0;
     for (const tok of tokens) {
-      if (normSent.includes(tok)) hits += 1;
+      if (normUnit.includes(tok)) hits += 1;
     }
     const ratio = hits / tokens.length;
     return {
@@ -227,67 +392,117 @@ export function locatePublicProseCandidate(params: {
     };
   };
 
-  const normFact = normalizeForLookup(fact);
+  const cleanFact = String(fact || "").trim();
+  const normFact = normalizeForLookup(cleanFact);
 
   for (const turn of candidateTurns) {
-    const normTurnProse = normalizeForLookup(turn.prose);
-    const exactFactVerbatimInProse =
-      normFact.length >= 4 && normTurnProse.includes(normFact);
+    const paragraphs = String(turn.prose || "")
+      .split(/\n+/)
+      .map((p) => p.trim())
+      .filter(Boolean);
+    const segmentedParagraphs = paragraphs.map((para) => ({
+      para,
+      units: segmentParagraphIntoIntactUnits(para),
+    }));
 
-    const sentences = splitProseIntoSentences(turn.prose);
-    const scoredSentences: Array<{ idx: number; sentence: string; score: number }> = [];
+    // Pass 1: Strict intact-unit boundary verbatim match (NEVER bare substring inclusion!)
+    if (normFact.length >= 4) {
+      for (const { units } of segmentedParagraphs) {
+        const normUnits = units.map((u) => normalizeForLookup(u));
+        for (let start = 0; start < units.length; start++) {
+          let acc = "";
+          for (let end = start; end < units.length; end++) {
+            acc += normUnits[end];
+            if (acc.length > normFact.length) break;
+            if (acc !== normFact) continue;
 
-    for (let i = 0; i < sentences.length; i++) {
-      const sent = sentences[i];
-      const evScore =
-        evidence.trim().length >= 4
-          ? scoreProbeAgainstSentence(evidence, sent)
-          : { score: 0, nonEntityHits: 0, directSpan: false };
-      const factScore =
-        fact.trim().length >= 4
-          ? scoreProbeAgainstSentence(fact, sent)
-          : { score: 0, nonEntityHits: 0, directSpan: false };
+            const spanText = units.slice(start, end + 1).join("");
+            // Structural integrity guards:
+            // 1. Never allow an unquoted backend claim to strip quotation marks off quoted prose.
+            if (HAS_QUOTE_CHAR_RE.test(spanText) && !HAS_QUOTE_CHAR_RE.test(cleanFact)) {
+              continue;
+            }
+            // 2. Never allow a declarative backend claim to drop question framing off an interrogative unit.
+            if (ENDS_WITH_QUESTION_RE.test(spanText) && !HAS_QUESTION_CHAR_RE.test(cleanFact)) {
+              continue;
+            }
+            // 3. Never detach a quote-initial unit from its preceding speaker/context unit in the paragraph.
+            if (start > 0 && startsWithOpeningQuote(spanText)) {
+              continue;
+            }
 
-      const evOk = evScore.directSpan || evScore.nonEntityHits >= 3;
-      const factOk = factScore.directSpan || factScore.nonEntityHits >= 3;
-      if (evOk || factOk) {
-        scoredSentences.push({
-          idx: i,
-          sentence: sent,
-          score: Math.max(evScore.score, factScore.score),
-        });
+            return {
+              matched: true,
+              exactFactVerbatimInProse: true,
+              matchedVerbatimSpan: spanText,
+              verifiedProseExcerpt: spanText,
+              matchedTurn: turn,
+            };
+          }
+        }
       }
     }
 
-    if (exactFactVerbatimInProse) {
-      const excerpt =
-        scoredSentences.length > 0
-          ? scoredSentences
-              .sort((a, b) => b.score - a.score)
-              .slice(0, 2)
-              .sort((a, b) => a.idx - b.idx)
-              .map((s) => s.sentence)
-              .join("")
-          : turn.prose.slice(0, 180);
-      return {
-        matched: true,
-        exactFactVerbatimInProse: true,
-        verifiedProseExcerpt: excerpt,
-        matchedTurn: turn,
-      };
+    // Pass 2: Candidate prose-unit scoring -> intact paragraph or strictly contiguous unit window
+    let bestMatch: {
+      para: string;
+      units: string[];
+      bestUnitIdx: number;
+      bestScore: number;
+      scoreByUnitIdx: Map<number, number>;
+    } | null = null;
+
+    for (const { para, units } of segmentedParagraphs) {
+      const scoreByUnitIdx = new Map<number, number>();
+      let paraBestIdx = -1;
+      let paraBestScore = -1;
+
+      for (let i = 0; i < units.length; i++) {
+        const unit = units[i];
+        const evScore =
+          evidence.trim().length >= 4
+            ? scoreProbeAgainstUnit(evidence, unit)
+            : { score: 0, nonEntityHits: 0, directSpan: false };
+        const factScore =
+          cleanFact.length >= 4
+            ? scoreProbeAgainstUnit(cleanFact, unit)
+            : { score: 0, nonEntityHits: 0, directSpan: false };
+
+        const evOk = evScore.directSpan || evScore.nonEntityHits >= 3;
+        const factOk = factScore.directSpan || factScore.nonEntityHits >= 3;
+        if (evOk || factOk) {
+          const combined = Math.max(evScore.score, factScore.score);
+          scoreByUnitIdx.set(i, combined);
+          if (combined > paraBestScore) {
+            paraBestScore = combined;
+            paraBestIdx = i;
+          }
+        }
+      }
+
+      if (paraBestIdx >= 0 && (!bestMatch || paraBestScore > bestMatch.bestScore)) {
+        bestMatch = {
+          para,
+          units,
+          bestUnitIdx: paraBestIdx,
+          bestScore: paraBestScore,
+          scoreByUnitIdx,
+        };
+      }
     }
 
-    if (scoredSentences.length > 0) {
-      const best = scoredSentences
-        .sort((a, b) => b.score - a.score)
-        .slice(0, 2)
-        .sort((a, b) => a.idx - b.idx)
-        .map((s) => s.sentence)
-        .join("");
+    if (bestMatch) {
+      const excerpt = buildContiguousProseExcerpt(
+        bestMatch.para,
+        bestMatch.units,
+        bestMatch.bestUnitIdx,
+        bestMatch.scoreByUnitIdx
+      );
       return {
         matched: true,
         exactFactVerbatimInProse: false,
-        verifiedProseExcerpt: best,
+        matchedVerbatimSpan: "",
+        verifiedProseExcerpt: excerpt,
         matchedTurn: turn,
       };
     }
@@ -296,6 +511,7 @@ export function locatePublicProseCandidate(params: {
   return {
     matched: false,
     exactFactVerbatimInProse: false,
+    matchedVerbatimSpan: "",
     verifiedProseExcerpt: "",
     matchedTurn: null,
   };
@@ -328,13 +544,17 @@ export interface UnifiedPublicVerificationResult {
  * `trace_payoff`) MUST pass through this single provenance gate before entering Track A.
  *
  * Architectural Guarantees:
- * 1) `requireExactVerbatim` (used for `relation_note` backend judgments): ONLY verbatim `chat_prose`
- *    passes; all unverified Brain relationship judgments are strictly withheld (`backend_judgment_no_public_prose_grounding`).
+ * 1) `requireExactVerbatim` (used for `relation_note` backend judgments): ONLY complete intact-unit
+ *    verbatim `chat_prose` passes; any substring ambush or unverified Brain judgment is strictly
+ *    withheld (`backend_judgment_no_public_prose_grounding`).
  * 2) For `fact_ledger`, `milestone`, `planted_trace`, `trace_payoff`:
- *    - If NO `<= targetFloor` `chat_prose` sentence matches -> CONSERVATIVELY WITHHELD.
- *    - If matched but `exactVerbatimInProse === false` -> backend wording (unlanded trace details,
- *      backend motives, secret codewords, Brain commentary) is STRIPPED completely; ONLY the
- *      verified verbatim `chat_prose` excerpt is emitted (`provenanceKind: "prose_excerpt_only"`).
+ *    - If NO `<= targetFloor` `chat_prose` unit matches -> CONSERVATIVELY WITHHELD.
+ *    - If matched at exact intact-unit boundaries (`exactFactVerbatimInProse === true`) -> emit the
+ *      exact verbatim span from `chat_prose` (`provenanceKind: "direct_chat_prose"`).
+ *    - Otherwise (any substring inside negation/question/rumor/reported speech, cross-sentence
+ *      boundary mismatch, paraphrase, or partial-landing trace) -> backend wording is STRIPPED
+ *      completely; ONLY the intact contiguous `chat_prose` excerpt is emitted
+ *      (`provenanceKind: "prose_excerpt_only"`).
  * 3) SEPARATION OF PROSE EXTRACTION FROM SEMANTIC AUTHORIZATION:
  *    - `provenanceTier` is determined STRICTLY by the matched `chat_prose` turn's role
  *      (`user` -> `"pc_known"`, `assistant` -> `"reader_observed"`).
@@ -413,11 +633,11 @@ export function verifyBackendCandidateAgainstPublicProse(params: {
   const provenanceTier: PlayerVisibleEpistemicTier =
     located.matchedTurn.role === "user" ? "pc_known" : "reader_observed";
 
-  if (located.exactFactVerbatimInProse) {
+  if (located.exactFactVerbatimInProse && located.matchedVerbatimSpan) {
     return {
       admitted: true,
       exactVerbatimInProse: true,
-      publicText: cleanText,
+      publicText: located.matchedVerbatimSpan,
       verifiedProseExcerpt: located.verifiedProseExcerpt,
       matchedFloor: located.matchedTurn.floor,
       matchedTurnRole: located.matchedTurn.role,

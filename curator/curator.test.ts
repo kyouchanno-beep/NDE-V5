@@ -11,6 +11,8 @@ import {
   computeChronicleFingerprint,
   computeProductionStateDigest,
   extractCuratorChatTurns,
+  locatePublicProseCandidate,
+  segmentParagraphIntoIntactUnits,
   validateAsyncCommitAgainstLiveTimeline,
 } from "./isolation";
 import {
@@ -1431,4 +1433,423 @@ test("Round-4 Repro #4 (Entity vs. Character Separation): Items, shops, orgs, an
     );
   }
 });
+
+/* =========================================================================
+ * 9. Task B — Intact Utterance Context & Anti-Truncation Regressions
+ * ========================================================================= */
+
+test("Task B-1 (Auditor Mist Harbor F6 Repro): Negated/rumor substring NEVER becomes bare affirmative fact, title, or prompt line", () => {
+  const scenario = createMistHarborScenario();
+  const f6Prose = "林砚说：“我没说过沈砚已经上船，那只是码头上的传言。”";
+  scenario.chat[6].mes = f6Prose;
+  scenario.state.macro.coldMilestones = [];
+  scenario.state.macro.plantedTraces = [];
+  scenario.state.macro.relationNotes = [];
+  scenario.state.macro.dormantFacts = [
+    {
+      id: "EV_F6_HYP_RUMOR",
+      floor: 6,
+      swipeId: 0,
+      branchSig: "task_b1",
+      fact: "沈砚已经上船",
+      epistemicType: "hypothesis",
+      certainty: "uncertain",
+      involvedEntities: ["林砚"],
+      holders: ["林砚"],
+      evidence: "",
+      source: "sync",
+    },
+  ];
+  scenario.state.micro.recentFacts = [];
+
+  const { store, safeInput } = ingestChronicleBaseline(scenario, { maxFloor: 6 });
+  const projected = projectChronicleAtFloor(store, 6);
+  const prompt = buildPlayerChroniclePrompt(safeInput, store);
+
+  const safeFact = safeInput.publicFacts.find((f) => f.id === "EV_F6_HYP_RUMOR");
+  assert.ok(safeFact, "F6 public prose excerpt must still be preserved");
+  assert.equal(safeFact!.provenanceKind, "prose_excerpt_only");
+  assert.equal(safeFact!.fact, f6Prose);
+  assert.equal(safeFact!.evidence, f6Prose, "Closing quotation mark ” must NEVER be chopped off");
+
+  assert.ok(
+    safeInput.withheldFactsAudit.some(
+      (a) =>
+        a.id === "EV_F6_HYP_RUMOR" &&
+        a.reason === "backend_semantics_unverified_prose_only_emitted"
+    ),
+    "Audit log must record backend substring downgrade to prose_excerpt_only"
+  );
+
+  const storeEv = store.events.find((e) => e.id === "EV_F6_HYP_RUMOR");
+  const projEv = projected.events.find((e) => e.id === "EV_F6_HYP_RUMOR");
+  assert.ok(storeEv && projEv);
+  assert.equal(storeEv!.provenanceKind, "prose_excerpt_only");
+  assert.equal(storeEv!.title, f6Prose);
+  assert.equal(storeEv!.summary, f6Prose);
+  assert.equal(storeEv!.evidenceQuote, f6Prose);
+  assert.equal(projEv!.title, f6Prose);
+  assert.equal(projEv!.summary, f6Prose);
+  assert.equal(projEv!.evidenceQuote, f6Prose);
+
+  const promptLine = prompt.userPrompt
+    .split("\n")
+    .find((line) => line.includes("EV_F6_HYP_RUMOR"));
+  assert.equal(
+    promptLine,
+    `- [F6][prose_excerpt_only][id=EV_F6_HYP_RUMOR] ${f6Prose}`,
+    "Track A Prompt must emit full intact utterance with speaker, negation, rumor qualifier, and closing quote"
+  );
+  assert.ok(
+    !prompt.userPrompt.includes("- [F6][direct_chat_prose][id=EV_F6_HYP_RUMOR] 沈砚已经上船"),
+    "Track A Prompt must NEVER emit bare affirmative claim"
+  );
+});
+
+test("Task B-2 (Cross-Sentence Splice & Long-Paragraph Contiguity): Never matches across sentence boundary or glues non-adjacent units", () => {
+  // Variant A: Adjacent cross-sentence boundary ("不是沈砚。已经上船的是港务署的押运员。")
+  const scenarioA = createMistHarborScenario();
+  const adjProse = "林砚摇头说不是沈砚。已经上船的是港务署的押运员。";
+  scenarioA.chat[6].mes = adjProse;
+  scenarioA.state.macro.coldMilestones = [];
+  scenarioA.state.macro.plantedTraces = [];
+  scenarioA.state.macro.relationNotes = [];
+  scenarioA.state.macro.dormantFacts = [
+    {
+      id: "EV_F6_CROSS_ADJ",
+      floor: 6,
+      swipeId: 0,
+      branchSig: "task_b2a",
+      fact: "沈砚已经上船",
+      epistemicType: "hypothesis",
+      certainty: "uncertain",
+      involvedEntities: ["林砚"],
+      holders: [],
+      evidence: "",
+      source: "sync",
+    },
+  ];
+  scenarioA.state.micro.recentFacts = [];
+
+  const resA = ingestChronicleBaseline(scenarioA, { maxFloor: 6 });
+  const evA = resA.store.events.find((e) => e.id === "EV_F6_CROSS_ADJ");
+  assert.ok(evA);
+  assert.equal(evA!.provenanceKind, "prose_excerpt_only");
+  assert.equal(evA!.summary, adjProse);
+  assert.equal(evA!.title, adjProse);
+  assert.ok(evA!.evidenceQuote.includes("林砚摇头说不是沈砚。"));
+  assert.ok(evA!.evidenceQuote.includes("已经上船的是港务署的押运员。"));
+
+  // Variant B: Long (> 350 chars) 3-unit paragraph — unit[0] + unit[2] both score, unit[1] sits between them.
+  // Excerpt MUST be a strictly contiguous verbatim substring of the original paragraph (NEVER unit[0] + unit[2]!).
+  const u0 = "林砚在账台前翻出旧登记簿，提到沈砚的名字昨晚被划掉了。";
+  const u1 =
+    "接着阿婆端来两碗热茶，慢慢讲起码头连日大雾、渡船误点、搬运工在栈桥边排了半宿长队、仓库铁锁生锈难开、连灯塔看守都抱怨油灯快耗尽的琐碎近况，又细数了街角修补渔网的开销、杂货铺涨价的盐巴、渡口石阶上结的薄霜、修船厂迟迟未到的桐油、海关验货单积压成摞、茶馆里几位老船工争论潮汐涨落的闲话，以及巡夜更夫在老巷口多敲了半拍梆子的趣闻；后半段她还扯到东岸码头的旧仓库翻修、南街米铺新换的木招牌、城西诊所门前排起的长队、雨季过后青石板缝里冒出的苔藓、以及渡口茶棚换了新炉膛的零碎小事，足足絮叨了将近半个时辰，一直说到钟楼敲响第二遍。";
+  const u2 = "最后伙计才补了一句，说已经上船的其实是来核查货单的船务稽查。";
+  const longPara = u0 + u1 + u2;
+  assert.ok(longPara.length > 300, `Long paragraph fixture must exceed 280-char contiguous window cap (got ${longPara.length})`);
+
+  const located = locatePublicProseCandidate({
+    fact: "沈砚已经上船的货单核查记录",
+    evidence: "沈砚的名字昨晚被划掉了；已经上船的其实是来核查货单的船务稽查",
+    targetFloor: 6,
+    turnsUpToAsOf: [
+      {
+        floor: 6,
+        role: "assistant",
+        swipeId: 0,
+        sourceKind: "chat_prose",
+        prose: longPara,
+      },
+    ],
+    involvedEntities: ["林砚"],
+  });
+
+  assert.equal(located.matched, true);
+  assert.equal(located.exactFactVerbatimInProse, false);
+  assert.ok(
+    longPara.includes(located.verifiedProseExcerpt),
+    "verifiedProseExcerpt MUST be a strictly contiguous verbatim substring of the source paragraph"
+  );
+  assert.ok(
+    located.verifiedProseExcerpt !== u0 + u2,
+    "Non-contiguous cross-sentence gluing (u0 + u2 skipping u1) MUST NEVER happen"
+  );
+
+  // Variant C: Short denial sentences (< 4 chars, e.g. "不是。") MUST NOT be discarded by segmentation!
+  const shortUnits = segmentParagraphIntoIntactUnits("沈砚已经上船了吗？不是。");
+  assert.deepEqual(shortUnits, ["沈砚已经上船了吗？", "不是。"]);
+});
+
+test("Task B-3 (Questions & Multi-Sentence Quoted Dialogue): Preserves question marks, closing quotes, and full multi-sentence quotes", () => {
+  const scenario = createMistHarborScenario();
+  const qProse = "周叙压低声音问：“沈砚已经上船了吗？”";
+  scenario.chat[6].mes = qProse;
+  scenario.state.macro.coldMilestones = [];
+  scenario.state.macro.plantedTraces = [];
+  scenario.state.macro.relationNotes = [];
+  scenario.state.macro.dormantFacts = [
+    {
+      id: "EV_F6_Q",
+      floor: 6,
+      swipeId: 0,
+      branchSig: "task_b3",
+      fact: "沈砚已经上船",
+      epistemicType: "hypothesis",
+      certainty: "uncertain",
+      involvedEntities: ["周叙"],
+      holders: [],
+      evidence: "",
+      source: "sync",
+    },
+  ];
+  scenario.state.micro.recentFacts = [];
+
+  const { store, safeInput } = ingestChronicleBaseline(scenario, { maxFloor: 6 });
+  const projected = projectChronicleAtFloor(store, 6);
+  const prompt = buildPlayerChroniclePrompt(safeInput, store);
+
+  const ev = store.events.find((e) => e.id === "EV_F6_Q");
+  const pev = projected.events.find((e) => e.id === "EV_F6_Q");
+  assert.ok(ev && pev);
+  assert.equal(ev!.provenanceKind, "prose_excerpt_only");
+  assert.equal(ev!.title, qProse);
+  assert.equal(ev!.summary, qProse);
+  assert.equal(ev!.evidenceQuote, qProse);
+  assert.equal(pev!.title, qProse);
+  assert.ok(prompt.userPrompt.includes(`- [F6][prose_excerpt_only][id=EV_F6_Q] ${qProse}`));
+
+  // Multi-sentence dialogue inside a single paired quote MUST NEVER split at the internal `？`!
+  const multiInsideQuote = "林砚摇头：“沈砚已经上船？别听码头胡扯，我压根没说过这话。”";
+  assert.deepEqual(segmentParagraphIntoIntactUnits(multiInsideQuote), [multiInsideQuote]);
+
+  // Declarative backend claim matching a bare interrogative unit without `?`/`？` MUST NOT become direct_chat_prose!
+  const qCheck = locatePublicProseCandidate({
+    fact: "沈砚已经上船了吗",
+    evidence: "",
+    targetFloor: 6,
+    turnsUpToAsOf: [
+      {
+        floor: 6,
+        role: "assistant",
+        swipeId: 0,
+        sourceKind: "chat_prose",
+        prose: "沈砚已经上船了吗？",
+      },
+    ],
+  });
+  assert.equal(qCheck.exactFactVerbatimInProse, false);
+  assert.equal(qCheck.verifiedProseExcerpt, "沈砚已经上船了吗？");
+});
+
+test("Task B-4 (Reported Speech & Leading-Quote Attribution): Preserves speaker framing, quotes, and post-quote qualifiers", () => {
+  const cases = [
+    {
+      label: "indirect_reported",
+      prose: "茶摊阿婆听码头脚夫转述，说沈砚已经上船，但谁也没亲眼见过。",
+      fact: "沈砚已经上船",
+    },
+    {
+      label: "leading_quote_comma",
+      prose: "“沈砚已经上船，”茶摊阿婆压低声音，“码头上都在这么传，但我没信。”",
+      fact: "沈砚已经上船",
+    },
+    {
+      label: "leading_quote_period_with_post_attribution",
+      prose: "“沈砚已经上船。”茶摊阿婆压低声音道，“其实谁也没亲眼见过。”",
+      fact: "“沈砚已经上船。”",
+    },
+    {
+      label: "preceding_speaker_plus_standalone_quote",
+      prose: "林砚冷笑一声，指着谣言纸条念出上面那句假话。“沈砚已经上船。”",
+      fact: "“沈砚已经上船。”",
+    },
+  ];
+
+  for (const tc of cases) {
+    const scenario = createMistHarborScenario();
+    scenario.chat[6].mes = tc.prose;
+    scenario.state.macro.coldMilestones = [];
+    scenario.state.macro.plantedTraces = [];
+    scenario.state.macro.relationNotes = [];
+    scenario.state.macro.dormantFacts = [
+      {
+        id: `EV_F6_${tc.label}`,
+        floor: 6,
+        swipeId: 0,
+        branchSig: tc.label,
+        fact: tc.fact,
+        epistemicType: "hypothesis",
+        certainty: "uncertain",
+        involvedEntities: ["林砚"],
+        holders: [],
+        evidence: "",
+        source: "sync",
+      },
+    ];
+    scenario.state.micro.recentFacts = [];
+
+    const { store, safeInput } = ingestChronicleBaseline(scenario, { maxFloor: 6 });
+    const projected = projectChronicleAtFloor(store, 6);
+    const prompt = buildPlayerChroniclePrompt(safeInput, store);
+    const ev = store.events.find((e) => e.id === `EV_F6_${tc.label}`);
+    const pev = projected.events.find((e) => e.id === `EV_F6_${tc.label}`);
+
+    assert.ok(ev && pev, `[${tc.label}] event must exist`);
+    assert.equal(ev!.provenanceKind, "prose_excerpt_only", `[${tc.label}] must downgrade to prose_excerpt_only`);
+    assert.equal(ev!.summary, tc.prose, `[${tc.label}] summary must retain intact utterance`);
+    assert.equal(ev!.evidenceQuote, tc.prose, `[${tc.label}] evidenceQuote must retain intact utterance`);
+    assert.equal(pev!.summary, tc.prose, `[${tc.label}] player view must retain intact utterance`);
+    assert.notEqual(ev!.title, "沈砚已经上船", `[${tc.label}] title MUST NEVER be stripped down to bare claim`);
+    assert.ok(
+      prompt.userPrompt.includes(`- [F6][prose_excerpt_only][id=EV_F6_${tc.label}] ${tc.prose}`),
+      `[${tc.label}] Track A Prompt must preserve full attribution & quotes`
+    );
+  }
+});
+
+test("Task B-5 (Complete Affirmative Verbatim Sentence): Genuine intact declarative sentence admitted as direct_chat_prose without false negative", () => {
+  const scenario = createMistHarborScenario();
+  const intactSentence = "林砚把柜台后那口挂钟擦干净，推过来半枚铜钥匙。";
+  scenario.chat[6].mes = `秋末海雾漫过雾港码头的石阶。${intactSentence}`;
+  scenario.state.macro.coldMilestones = [];
+  scenario.state.macro.plantedTraces = [];
+  scenario.state.macro.relationNotes = [];
+  scenario.state.macro.dormantFacts = [
+    {
+      id: "EV_F6_VERBATIM_OK",
+      floor: 6,
+      swipeId: 0,
+      branchSig: "task_b5",
+      fact: intactSentence,
+      epistemicType: "fact",
+      certainty: "confirmed",
+      involvedEntities: ["林砚"],
+      holders: ["林砚"],
+      evidence: "",
+      source: "sync",
+    },
+  ];
+  scenario.state.micro.recentFacts = [];
+
+  const { store, safeInput } = ingestChronicleBaseline(scenario, { maxFloor: 6 });
+  const safeFact = safeInput.publicFacts.find((f) => f.id === "EV_F6_VERBATIM_OK");
+  const ev = store.events.find((e) => e.id === "EV_F6_VERBATIM_OK");
+
+  assert.ok(safeFact && ev);
+  assert.equal(safeFact!.provenanceKind, "direct_chat_prose");
+  assert.equal(safeFact!.fact, intactSentence);
+  assert.equal(ev!.provenanceKind, "direct_chat_prose");
+  assert.equal(ev!.title, intactSentence);
+  assert.equal(ev!.summary, intactSentence);
+  assert.equal(ev!.evidenceQuote, intactSentence);
+  assert.equal(
+    safeInput.withheldFactsAudit.filter((w) => w.id === "EV_F6_VERBATIM_OK").length,
+    0,
+    "Complete verbatim declarative sentence must NOT be falsely downgraded or withheld"
+  );
+});
+
+test("Task B-6 (Backend relationNote Substring Ambush): Sub-clause inside denied prose is WITHHELD while real prose stays visible via direct_prose_turn", () => {
+  const scenario = createMistHarborScenario();
+  const f6Prose = "旁人胡说林砚只肯在见到实据时松口谈旧年航道，可他当场就笑了：“哪有这回事。”";
+  scenario.chat[6].mes = f6Prose;
+  scenario.state.macro.coldMilestones = [];
+  scenario.state.macro.plantedTraces = [];
+  scenario.state.macro.dormantFacts = [];
+  scenario.state.micro.recentFacts = [];
+  scenario.state.macro.relationNotes = [
+    {
+      id: "RN_SUBSTRING_AMBUSH",
+      subject: "林砚",
+      note: "只肯在见到实据时松口谈旧年航道",
+      floor: 6,
+      status: "active",
+    },
+  ];
+
+  const { store, safeInput } = ingestChronicleBaseline(scenario, { maxFloor: 6 });
+  const projected = projectChronicleAtFloor(store, 6);
+
+  // Substring ambush MUST be strictly withheld by requireExactVerbatim intact-unit check!
+  assert.equal(
+    safeInput.relationNotes.find((r) => r.id === "RN_SUBSTRING_AMBUSH"),
+    undefined,
+    "Backend relationNote matching only a sub-clause inside denied prose MUST be withheld"
+  );
+  assert.ok(
+    safeInput.withheldFactsAudit.some(
+      (a) =>
+        a.id === "RN_SUBSTRING_AMBUSH" &&
+        a.sourceChannel === "relation_note" &&
+        a.reason === "backend_judgment_no_public_prose_grounding"
+    )
+  );
+  const linChar = projected.characters.find((c) => c.canonicalName === "林砚");
+  assert.ok(linChar);
+  assert.equal(linChar!.relationshipArc.length, 0);
+
+  // Real F6 player experience MUST NOT be hidden — direct_prose_turn preserves it cleanly!
+  const directProseEv = projected.events.find(
+    (e) => e.floor === 6 && e.sourceKind === "direct_prose_turn"
+  );
+  assert.ok(directProseEv, "Real F6 prose must remain visible via direct_prose_turn fallback");
+  assert.equal(directProseEv!.summary, f6Prose);
+  assert.equal(directProseEv!.evidenceQuote, f6Prose);
+});
+
+test("Task B-7 (Denied plantedTrace & Unbalanced Quotes Fallback): Denied trace keeps full refusal context, shop stays out of characters, unbalanced quotes fall back intact", () => {
+  const scenario = createMistHarborScenario();
+  const deniedTraceProse =
+    "掌柜摆手否认：“什么坊市东街阵器铺近半月忽然多出几批成色极佳的粗灵石，全是同行瞎传的。”";
+  scenario.chat[6].mes = deniedTraceProse;
+  scenario.state.macro.coldMilestones = [];
+  scenario.state.macro.dormantFacts = [];
+  scenario.state.micro.recentFacts = [];
+  scenario.state.macro.relationNotes = [];
+  scenario.state.macro.plantedTraces = [
+    {
+      id: "TR_42_1",
+      focus: "东街阵器铺",
+      motif: "东街阵器铺异常粗灵石传闻",
+      echo: "坊市东街阵器铺近半月忽然多出几批成色极佳的粗灵石",
+      floor: 6,
+      swipeId: 0,
+      status: "planted",
+      relatedFactIds: [],
+    },
+  ];
+
+  const { store, safeInput } = ingestChronicleBaseline(scenario, { maxFloor: 6 });
+  const projected = projectChronicleAtFloor(store, 6);
+  const prompt = buildPlayerChroniclePrompt(safeInput, store);
+
+  const tr = safeInput.landedTraces.find((t) => t.id === "TR_42_1");
+  assert.ok(tr);
+  assert.equal(tr!.provenanceKind, "prose_excerpt_only");
+  assert.equal(tr!.echo, deniedTraceProse);
+  assert.ok(
+    safeInput.withheldFactsAudit.some(
+      (a) => a.id === "TR_42_1" && a.reason === "trace_design_partially_landed_prose_only"
+    )
+  );
+
+  const trEv = projected.events.find((e) => e.id === "TR_TR_42_1");
+  assert.ok(trEv);
+  assert.equal(trEv!.summary, deniedTraceProse);
+  assert.equal(trEv!.evidenceQuote, deniedTraceProse);
+  assert.ok(
+    prompt.userPrompt.includes(`- [F6][TR_42_1][prose_excerpt_only] 东街阵器铺：${deniedTraceProse}`)
+  );
+  assert.equal(
+    projected.characters.find((c) => c.canonicalName === "东街阵器铺"),
+    undefined,
+    "Non-person shop '东街阵器铺' must still NEVER enter characters"
+  );
+
+  // Unbalanced quotes safely fall back to intact paragraph (never mid-quote break!)
+  const unbalanced = "林砚冷笑：“沈砚已经上船？别信这种谣传。";
+  assert.deepEqual(segmentParagraphIntoIntactUnits(unbalanced), [unbalanced]);
+});
+
 

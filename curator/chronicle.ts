@@ -31,10 +31,19 @@ function slugifyId(prefix: string, raw: string): string {
   return `${prefix}_${(h >>> 0).toString(36)}`;
 }
 
-function summarizeTitle(text: string, maxLen = 22): string {
-  const clean = text.replace(/[「」『』“”"（）()]/g, "").trim();
-  const firstClause = clean.split(/[，。；！？\n]/)[0] || clean;
-  return firstClause.length > maxLen ? `${firstClause.slice(0, maxLen)}…` : firstClause;
+/**
+ * Produces a compact event title while strictly preserving quotation marks,
+ * speaker attribution, and sentence-level punctuation (`？`, `！`, `，`, `“”‘’「」『』`).
+ * NEVER strips quotes and NEVER splits at the first comma/question mark in a way that
+ * turns a quoted rumor, denial, or question into a bare affirmative headline.
+ */
+function summarizeTitle(text: string, maxLen = 36): string {
+  const clean = String(text || "")
+    .replace(/\s*\n+\s*/g, " ")
+    .replace(/[ \t]{2,}/g, " ")
+    .trim();
+  if (clean.length <= maxLen) return clean;
+  return `${clean.slice(0, maxLen)}…`;
 }
 
 /**
@@ -135,7 +144,7 @@ export function ingestChronicleBaseline(
       branchSig: safeInput.fingerprint.branchSig,
       revealedAtFloor: m.floor,
       volumeNumber: m.volume,
-      title: `卷${m.volume}里程碑 · ${summarizeTitle(m.inscription, 16)}`,
+      title: `卷${m.volume}里程碑 · ${summarizeTitle(m.inscription, 28)}`,
       summary: m.inscription,
       epistemicTier: "reader_observed",
       certainty: "confirmed",
@@ -470,6 +479,7 @@ export function buildPlayerChroniclePrompt(
     "",
     "【铁律】",
     "1. 只能依据本次提供的 <= 锚点楼层的公开正文整理，严禁猜测幕后动机、后台关系判断、未落地设计细节、未揭示身份或更晚楼层内容。",
+    "   正文里出现过某个短语或字面片段，不等于该命题本身成立；凡涉人物否认、疑问、转述、传言或引号内话语，必须保留完整说话人与语境限定，严禁截断为既定事实。",
     "2. 必须严格区分三类玩家可见认知层级（通过 eventAnnotations 显式标注，不盲目沿用后台标签）：",
     "   - reader_observed：正文已读（含玩家读到的第三人称切镜/旁观内容，即便主角本人未必知情）",
     "   - pc_known：主角亲历、亲口发出或经公开正文核验由主角直接掌握的既定信息",
