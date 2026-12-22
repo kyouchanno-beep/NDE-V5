@@ -1,0 +1,683 @@
+diff --git a/nde-v5/firewall.ts b/nde-v5/firewall.ts
+index e3b5526..a1d86da 100644
+--- a/nde-v5/firewall.ts
++++ b/nde-v5/firewall.ts
+@@ -254,7 +254,7 @@ function getEligibleSortedCards(
+ export function selectDefaultFirstTurnSparks(state: NdeV5State): SparkItem[] {
+   const unreviewedSet = new Set(state.micro?.unreviewedUnlockedSparkIds || []);
+   const normals = getEligibleSortedCards(state.macro.sparks || []).filter(
+-    (s) => s.sourceType !== "trace" && !s.isSafeExit && !unreviewedSet.has(s.id)
++    (s) => s.sourceType !== "trace" && !s.isSafeExit && !s.conditionalOnly && !unreviewedSet.has(s.id)
+   );
+   return normals.slice(0, 1);
+ }
+@@ -750,11 +750,15 @@ export function compileAdvisoryCompass(
+         const stancePart = cleanStance
+           ? `\n     ↳ 原切口行为分寸参考（以最新正文与已确认进展为最高依据，已翻篇的起手情绪或一次性动作请直接顺最新进展更新）：${cleanStance}`
+           : "";
++        const cleanCarryover = stripNegativeSpoilerBans(sp.carryoverPayload || "");
++        const carryoverPart = cleanCarryover
++          ? `\n     ↳ 尚未必然落地的公开核心抓手参考（仅对照前文查漏：前文已说出则勿复述，玩家已拒绝或转向则直接放弃；仅在尚未说出且此刻顺理成章时可换当下自然载体带出）：${cleanCarryover}`
++          : "";
+         const contTag = `[进行中承接 | 顺势续演或自然收尾]`;
+         const contBody = cleanProgress
+           ? `沿前文已展开互动继续推进一步（最新公开进展：${cleanProgress}）；只演眼前一拍，若双方已告一段落可直接顺势收束让戏，勿倒带重演开场起手。`
+           : `沿前文已起手的「${topicLabel}」互动继续顺势推进一步或自然收尾；只演眼前一拍，勿倒带重演开场起手。`;
+-        const row = `  ${i + 1}. ${contTag} ${contBody}${stancePart}`;
++        const row = `  ${i + 1}. ${contTag} ${contBody}${carryoverPart}${stancePart}`;
+         cueLines.push(row);
+         scanCueLines.push(row);
+         return;
+diff --git a/nde-v5/llm.ts b/nde-v5/llm.ts
+index 789b530..f96de5f 100644
+--- a/nde-v5/llm.ts
++++ b/nde-v5/llm.ts
+@@ -3385,10 +3385,14 @@ export function parseBrainProseOutput(
+     /^(?:[-*•]\s*)?(?:\*\*)?(?:角色当下态度|角色姿态|角色态度|当下态度|姿态指向|意图指向|态度[\/／、与]意图指向|局内姿态|角色动机|态度风向)(?:\*\*)?\s*[:：]\s*(.+)$/;
+   const HINT_SUB_RE =
+     /^(?:[-*•]\s*)?(?:\*\*)?(?:适用时机|触发时机|适用语境|触发语境|语境|时机)(?:\*\*)?\s*[:：]\s*(.+)$/;
++  const CARRYOVER_SUB_RE =
++    /^(?:[-*•]\s*)?(?:\*\*)?(?:核心抓手|续演抓手|未落抓手|公开抓手|carryover_payload)(?:\*\*)?\s*[:：]\s*(.+)$/i;
+   const STANCE_PIPE_RE =
+     /^(?:\*\*)?(?:角色当下态度|角色姿态|角色态度|当下态度|姿态指向|意图指向|态度[\/／、与]意图指向|局内姿态|角色动机|态度风向)(?:\*\*)?\s*[:：]\s*(.+)$/;
+   const HINT_PIPE_RE =
+     /^(?:\*\*)?(?:适用时机|触发时机|适用语境|触发语境|语境|时机)(?:\*\*)?\s*[:：]\s*(.+)$/;
++  const CARRYOVER_PIPE_RE =
++    /^(?:\*\*)?(?:核心抓手|续演抓手|未落抓手|公开抓手|carryover_payload)(?:\*\*)?\s*[:：]\s*(.+)$/i;
+   const TRACE_LINE_RE =
+     /^(?:(?:\d+[\.\)、]\s*)|(?:[-*•]\s*))?(?:\*\*)?(?:[\[【(（]\s*(?:\*\*)?(?:微痕|暗线微痕|草蛇灰线|背景微痕|铺垫微痕|伏笔微痕|伏笔|闲笔|暗影)(?:\*\*)?\s*[\]】)）](?:\*\*)?\s*[:：]?|(?:微痕|暗线微痕|草蛇灰线|背景微痕|铺垫微痕|伏笔微痕|伏笔|闲笔)(?:\*\*)?\s*[:：])\s*(.*)$/i;
+   const TRACE_LEADING_NOTE_RE = /^(?:[（(\[【][^）)\]】]{1,80}[）)\]】]\s*)+(?:[:：\-—]+\s*)?/;
+@@ -3500,6 +3504,11 @@ export function parseBrainProseOutput(
+       currentSpark.trigger_hint = hintSub[1].trim().slice(0, 240);
+       continue;
+     }
++    const carryoverSub = trimmed.match(CARRYOVER_SUB_RE);
++    if (carryoverSub && currentSpark) {
++      currentSpark.carryover_payload = carryoverSub[1].trim().slice(0, 240);
++      continue;
++    }
+ 
+     // Explicit field-direction / atmosphere prefix
+     const dirM = trimmed.match(/^(?:[-*•]\s*)?(?:\*\*)?(?:场域气压|场域暗流|当期风向|台前气压|宏观气压)(?:\*\*)?\s*[:：]\s*(.+)$/);
+@@ -3561,6 +3570,7 @@ export function parseBrainProseOutput(
+       let urgency: SparkItem["urgency"] = "brewing";
+       let funnelLayer: FunnelLayer | undefined;
+       let isSafeExit = false;
++      let conditionalOnly = false;
+       const requiresSparkIds: string[] = [];
+       let focusTag = "";
+       let invalidPrereqRaw = "";
+@@ -3595,6 +3605,12 @@ export function parseBrainProseOutput(
+             rest = rest.slice(exitTagM[0].length).trim();
+             continue;
+           }
++          const condTagM = rest.match(/^[\[【(（]\s*(?:条件|条件触发|条件分支|需场记确认|conditional|sync_only)\s*[\]】)）]\s*/i);
++          if (condTagM) {
++            conditionalOnly = true;
++            rest = rest.slice(condTagM[0].length).trim();
++            continue;
++          }
+           const prereqLeadM = rest.match(/^[\[【(（]\s*(?:前置|依赖|前置依赖|需先完成|requires?)\s*[:：]\s*([^\]】)）]{1,60})\s*[\]】)）]\s*/i);
+           if (prereqLeadM) {
+             const parsedPrereq = parseBrainPrereqExpression(prereqLeadM[1], {
+@@ -3629,6 +3645,7 @@ export function parseBrainProseOutput(
+ 
+       let characterStance = "";
+       let triggerHint = "";
++      let carryoverPayload = "";
+ 
+       const PREREQ_PIPE_RE =
+         /^(?:\*\*)?(?:前置|前置依赖|依赖|需先完成|requires?)(?:\*\*)?\s*[:：]\s*(.+)$/i;
+@@ -3652,6 +3669,11 @@ export function parseBrainProseOutput(
+           triggerHint = hm[1].trim().slice(0, 240);
+           continue;
+         }
++        const cm = p.match(CARRYOVER_PIPE_RE);
++        if (cm) {
++          carryoverPayload = cm[1].trim().slice(0, 240);
++          continue;
++        }
+         const pm = p.match(PREREQ_PIPE_RE);
+         if (pm) {
+           const parsedPrereq = parseBrainPrereqExpression(pm[1], {
+@@ -3683,7 +3705,7 @@ export function parseBrainProseOutput(
+       const sparkText = coreParts
+         .join("｜")
+         .replace(/[（(\[【]\s*(?:前置|依赖|requires?)\s*[:：]\s*[^）)\]】]{1,48}\s*[）)\]】]/gi, "")
+-        .replace(/[\[【]\s*(?:L[123]|退路|安全退路|换气退路)\s*[\]】]/gi, "")
++        .replace(/[\[【]\s*(?:L[123]|退路|安全退路|换气退路|条件|条件触发|条件分支|需场记确认)\s*[\]】]/gi, "")
+         .trim();
+       if (sparkText && explicitClearSentinelRe.test(sparkText)) {
+         rawSparkCandidateCount = Math.max(0, rawSparkCandidateCount - 1);
+@@ -3711,12 +3733,14 @@ export function parseBrainProseOutput(
+           onstage_spark: sparkText.slice(0, 1000),
+           trigger_hint: triggerHint || "气氛自然契合时",
+           ...(characterStance ? { character_stance: characterStance } : {}),
++          ...(carryoverPayload ? { carryover_payload: carryoverPayload } : {}),
+           ...(funnelLayer ? { funnel_layer: funnelLayer } : {}),
+           ...(requiresSparkIds.length > 0
+             ? { requires_spark_ids: Array.from(new Set(requiresSparkIds)).slice(0, 4) }
+             : {}),
+           ...(focusTag ? { focus_tag: focusTag } : {}),
+           ...(isSafeExit ? { is_safe_exit: true } : {}),
++          ...(conditionalOnly ? { conditional_only: true } : {}),
+         };
+         parsedSparks.push(sp);
+         currentSpark = sp;
+diff --git a/nde-v5/multiturn-carryover-and-permissions.test.ts b/nde-v5/multiturn-carryover-and-permissions.test.ts
+new file mode 100644
+index 0000000..f717a4b
+--- /dev/null
++++ b/nde-v5/multiturn-carryover-and-permissions.test.ts
+@@ -0,0 +1,431 @@
++import test from "node:test";
++import assert from "node:assert/strict";
++
++import { L1_BRAIN_EVAL_CASES } from "../eval/datasets/l1-brain-snapshots.ts";
++import { parseBrainProseOutput, validateBrainCommitPayload } from "./llm.ts";
++import {
++  mergeBrainPayload,
++  applySyncResult,
++  evaluateBrainWakeup,
++  createDefaultApiSettings,
++  saveFloorCheckpoint,
++  rollbackToFloor,
++} from "./state.ts";
++import { buildSyncPrompt } from "./prompts.ts";
++import { compileAdvisoryCompass, selectDefaultFirstTurnSparks } from "./firewall.ts";
++
++const brain11 = L1_BRAIN_EVAL_CASES.find((c) => c.id === "BRAIN-11");
++if (!brain11 || !brain11.snapshot.ctx) {
++  throw new Error("BRAIN-11 snapshot/ctx missing from eval/datasets/l1-brain-snapshots.ts");
++}
++const brain11Ctx = brain11.snapshot.ctx;
++
++function buildClockworkBrainOutput(opts: {
++  card2Tags?: string;
++  useIndentedCarryover?: boolean;
++  includeCarryover?: boolean;
++} = {}): string {
++  const card2Tags = opts.card2Tags ?? "[条件][备用]";
++  const includeCarryover = opts.includeCarryover !== false;
++  const carryoverInline =
++    includeCarryover && !opts.useIndentedCarryover
++      ? "｜核心抓手：临摹纸三组水深比旧北湾实测底稿多垫了三尺，写带钩签押者绝不可能算错三尺，周明川欲以此换顾沉说明抄自哪本旧簿"
++      : "";
++  const carryoverSubline =
++    includeCarryover && opts.useIndentedCarryover
++      ? "\n  核心抓手：临摹纸三组水深比旧北湾实测底稿多垫了三尺，写带钩签押者绝不可能算错三尺，周明川欲以此换顾沉说明抄自哪本旧簿"
++      : "";
++
++  return `【先钉现场认知】
++顾沉带临摹纸回铺，周明川尚未开盒。
++
++===【导演便签】===
++幕幅定调：钟表铺灯下对数交换出处。
++台前总风向：老街夜雾沉沉，工作台灯亮着，周明川手按暗绿铁盒准备核对临摹纸上的旧水文数字。
++关系与分寸：
++- 周明川：重实据护短，见真凭实据肯拿对等干货交换，但不轻易透露师父私事。
++
++===【后台底牌与后手】===
++①【题材底色与红线】：悬疑探索与港城群像，重真实查证与开放走向。
++②【远景主轴与长期关系】：失踪老水文测绘师留下的暗礁测绘册与航道改线旧闻。
++③【当前中观一幕】：钟表铺对数查证，可深追拆表，也可暂缓另查。
++④【各方力场、热账与演化条件】：周明川私藏师父铁盒，不知顾沉去过当铺与老码头。
++⑤【休眠闲笔仓】：- 钟表铺后墙慢七分钟的潮汐钟。
++
++===【当期台前风向与引子】===
++台前风向：老街夜雾沉沉，钟表铺台灯亮着，周明川手按铁盒准备核对临摹纸上的旧水文数字。
++1. [L1][就绪] 聚焦：航海天文钟｜周明川指节一压弹开暗绿色铁盒铜扣，另一手半掩盒盖挡住里头其余物件，单抽出一张发黄起毛的旧北湾潮差实测纸压在台灯下与临摹纸并排对齐，拿镊子尖点了点数字：“我不管你是什么来路。你抄回来的这三组水深全比实测多垫了三尺——写这个带钩签押的人绝不可能算错三尺。说一句实在话，这半行字你是从哪本旧簿上抄来的？”${carryoverInline}｜适用时机：顾沉仍在灯下等周明川答复时｜角色当下态度：周明川急于弄清这组出错水深数字究竟出自外头哪处旧簿、原簿是否尚全；只要顾沉肯拿出处或实据相换便肯对等深谈，暂不交底也只求借纸誊核、不强行逼问${carryoverSubline}
++2. ${card2Tags} 聚焦：航海天文钟｜周明川指节一顿，缓缓合上铁盒推回阴影，转手从抽屉取出当年测绘表专用的三齿开壳扳手搁在桌沿：“如果连官方船期簿那一周都被裁干净了，光对纸面不够。你那只铜壳天文钟机芯内壁还刻着当年的配船批次与检修暗记——要往下查，今晚就在灯下一起拆壳核清。”｜适用时机：顾沉透露老码头船期簿被裁或当铺典表来源后｜角色当下态度：周明川见实据已接上，愿意立刻拿修表手艺一起核清机芯暗记
++3. [退路][随缘] 若顾沉不愿多谈或打算带表先走，周明川不强留也不翻脸，只默默收好实测纸，低声问能否借临摹纸誊下那几组数字便送客结账。｜适用时机：顾沉守口如瓶、改道或想带表离开时｜角色当下态度：周明川克制守礼，不强人所难
++`;
++}
++
++function mergeClockwork(opts: Parameters<typeof buildClockworkBrainOutput>[0] = {}) {
++  const parsed = parseBrainProseOutput(buildClockworkBrainOutput(opts));
++  assert.ok(parsed, "Brain prose output must parse");
++  const val = validateBrainCommitPayload(parsed, { existingBackstageVault: brain11!.snapshot.state.macro.backstageVault });
++  assert.equal(val.ok, true, `Validation failed: ${JSON.stringify(val)}`);
++  const merged = mergeBrainPayload(brain11!.snapshot.state, parsed, 34, false);
++  assert.equal(merged.accepted, true, `Merge failed: ${merged.reason}`);
++  return merged.state;
++}
++
++test("Parser & merge: parses [条件] tag and inline/indented 核心抓手 cleanly without leaking meta tags", () => {
++  for (const useIndentedCarryover of [false, true]) {
++    const st = mergeClockwork({ useIndentedCarryover });
++    const sp1 = st.macro.sparks.find((s) => s.id === "SP_34_1")!;
++    const sp2 = st.macro.sparks.find((s) => s.id === "SP_34_2")!;
++    const sp3 = st.macro.sparks.find((s) => s.id === "SP_34_3")!;
++
++    assert.ok(sp1.carryoverPayload?.includes("多垫了三尺"), "SP_34_1 must capture carryoverPayload");
++    assert.equal(sp1.onstage_spark.includes("核心抓手"), false, "carryover label must not leak into onstage_spark");
++    assert.equal(sp1.conditionalOnly, undefined);
++
++    assert.equal(sp2.conditionalOnly, true, "SP_34_2 must capture [条件] as conditionalOnly=true");
++    assert.equal(sp2.isSafeExit, undefined, "SP_34_2 conditional spark must not be conflated with isSafeExit");
++    assert.equal(sp2.onstage_spark.includes("[条件]"), false, "[条件] tag must be stripped from onstage_spark");
++
++    assert.equal(sp3.isSafeExit, true);
++  }
++});
++
++test("Problem 1: in_progress withdraws opening carrier (anti-rewind) while preserving unspoken 3-chi payload in @D0 (both Gate-1 pass & Gate-1 block)", () => {
++  const st = mergeClockwork();
++
++  // Turn 1 (!inProgress): @D0 delivers onstage_spark without duplicating carryoverPayload
++  const d0Turn1 = compileAdvisoryCompass(st, { d0PressureMode: "auto" });
++  assert.equal(d0Turn1.d0Text.includes("弹开暗绿色铁盒铜扣"), true);
++  assert.equal(d0Turn1.d0Text.includes("尚未必然落地的公开核心抓手参考"), false, "Turn 1 must not duplicate carryover block");
++
++  // Repro 1A: F35 prose only opens box & draws paper (NO 3-chi spoken yet), Gate-1 passes
++  const r1a = applySyncResult(
++    st,
++    {
++      in_world_time: "秋分后第三日入夜7:45",
++      fact_line: "周明川弹开暗绿色铁盒铜扣，单抽出一张发黄旧实测纸压在台灯下与临摹纸并排对齐，尚未点出具体发现。",
++      fact_epistemic: "fact",
++      fact_certainty: "confirmed",
++      fact_involved: ["周明川", "顾沉"],
++      fact_holders: [],
++      consumed_spark_ids: [],
++      expired_spark_ids: [],
++      in_progress_spark_ids: ["SP_34_1"],
++      improv_seed: "",
++      intensity: "friction",
++      tension_mood: "neutral",
++      scene_shifted: false,
++      next_stage_mode: "play_picks",
++      d0_pick_ids: ["SP_34_1"],
++      brief_for_brain: "",
++      player_stance: "investing",
++    },
++    35, 0, 5, { playerName: "顾沉" }
++  );
++  const d0_1a = compileAdvisoryCompass(r1a.state, { d0PressureMode: "auto" });
++  assert.equal(d0_1a.d0Text.includes("拿镊子尖点了点数字"), false, "One-shot opening action must remain withdrawn (anti-rewind)");
++  assert.equal(d0_1a.d0Text.includes("多垫了三尺"), true, "Unspoken 3-chi discrepancy must survive in @D0 via carryoverPayload");
++  assert.equal(d0_1a.d0Text.includes("前文已说出则勿复述"), true, "Must include anti-repetition & pivot-release framing");
++
++  // Sync also sees carryover on in_progress spark
++  const syncNext = buildSyncPrompt(brain11Ctx, r1a.state, { d0PressureMode: "auto" });
++  assert.equal(syncNext.userPrompt.includes("多垫了三尺"), true);
++
++  // Repro 1B: Gate-1 blocks inProgressSummary because fact_holders is non-empty (matching real BRAIN-11 style)
++  const r1b = applySyncResult(
++    st,
++    {
++      in_world_time: "秋分后第三日入夜7:45",
++      fact_line: "周明川弹开暗绿色铁盒铜扣，单抽出一张发黄旧实测纸压在台灯下。",
++      fact_epistemic: "fact",
++      fact_certainty: "confirmed",
++      fact_involved: ["周明川", "顾沉"],
++      fact_holders: ["周明川", "顾沉"],
++      consumed_spark_ids: [],
++      expired_spark_ids: [],
++      in_progress_spark_ids: ["SP_34_1"],
++      improv_seed: "",
++      intensity: "friction",
++      tension_mood: "neutral",
++      scene_shifted: false,
++      next_stage_mode: "play_picks",
++      d0_pick_ids: ["SP_34_1"],
++      brief_for_brain: "",
++      player_stance: "investing",
++    },
++    35, 0, 5, { playerName: "顾沉" }
++  );
++  const sp1_1b = r1b.state.macro.sparks.find((s) => s.id === "SP_34_1")!;
++  assert.equal(sp1_1b.inProgressSummary, undefined, "V5.3.3 Gate-1 epistemic isolation must remain untouched");
++  const d0_1b = compileAdvisoryCompass(r1b.state, { d0PressureMode: "auto" });
++  assert.equal(d0_1b.d0Text.includes("多垫了三尺"), true, "Public carryoverPayload still preserves unspoken crux when Gate-1 blocks summary");
++  assert.equal(d0_1b.d0Text.includes("拿镊子尖点了点数字"), false, "Opening action remains withdrawn");
++});
++
++test("Problem 2 (Tier 1 & Tier 3 positive path): [条件] Card 2 is immediately visible to Sync and fires with zero 1-turn lag + full guided pressure when player reveals source", () => {
++  const st = mergeClockwork();
++  const syncPrompt = buildSyncPrompt(brain11Ctx, st, { d0PressureMode: "auto" });
++  assert.equal(syncPrompt.userPrompt.includes("SP_34_2"), true, "Tier 1: Sync must inspect conditional Card 2 immediately");
++  assert.equal(
++    syncPrompt.userPrompt.includes("spark(条件切口·仅当适用时机已在正文成立时显式选用)"),
++    true,
++    "Sync prompt must distinguish conditional sparks from unconditional ordinary sparks"
++  );
++
++  // Player reveals missing page / pawnshop source on F35 -> Sync explicitly picks SP_34_2 with guided pressure
++  const res = applySyncResult(
++    st,
++    {
++      in_world_time: "秋分后第三日入夜7:48",
++      fact_line: "顾沉说明临摹纸抄自老码头被裁缺页的旧船期簿，并提及三年前当铺典表来历。",
++      fact_epistemic: "fact",
++      fact_certainty: "confirmed",
++      fact_involved: ["顾沉", "周明川"],
++      fact_holders: [],
++      consumed_spark_ids: ["SP_34_1"],
++      expired_spark_ids: [],
++      in_progress_spark_ids: [],
++      improv_seed: "",
++      intensity: "friction",
++      tension_mood: "neutral",
++      scene_shifted: false,
++      next_stage_mode: "play_picks",
++      d0_pick_ids: ["SP_34_2"],
++      d0_pressure: "guided",
++      d0_pressure_reason: "出处已交出顺势拆壳",
++      brief_for_brain: "",
++      player_stance: "investing",
++    },
++    35, 0, 5, { playerName: "顾沉", d0PressureMode: "auto" }
++  );
++  assert.equal(res.state.micro.nextD0Action, "pick");
++  assert.deepEqual(res.state.micro.nextD0PickIds, ["SP_34_2"]);
++  assert.equal(res.state.micro.lastD0Pressure, "guided", "Explicit Sync pick of conditional spark retains guided pressure (unlike safe-exit demotion)");
++  const d0 = compileAdvisoryCompass(res.state, { d0PressureMode: "auto" });
++  assert.equal(d0.d0Text.includes("三齿开壳扳手"), true);
++});
++
++test("Problem 2 (Tier 2 protection): [条件] Card 2 is NEVER auto-picked across all 4 TS auto-pick paths when player refuses source", () => {
++  const st = mergeClockwork();
++
++  // 1) play_picks + [] after SP_34_1 consumed (inside cooldown -> clean cooldown_reserve_hold)
++  const r2a1 = applySyncResult(
++    st,
++    {
++      in_world_time: "秋分后第三日入夜7:48",
++      fact_line: "顾沉拒绝透露临摹纸出处，只说先核表不谈其它。",
++      fact_epistemic: "fact",
++      fact_certainty: "confirmed",
++      fact_involved: ["顾沉", "周明川"],
++      fact_holders: [],
++      consumed_spark_ids: ["SP_34_1"],
++      expired_spark_ids: [],
++      in_progress_spark_ids: [],
++      improv_seed: "",
++      intensity: "friction",
++      tension_mood: "neutral",
++      scene_shifted: false,
++      next_stage_mode: "play_picks",
++      d0_pick_ids: [],
++      brief_for_brain: "",
++      player_stance: "observing",
++    },
++    35, 0, 5, { playerName: "顾沉" }
++  );
++  assert.equal(r2a1.state.micro.nextD0Action, "keep_blank");
++  assert.deepEqual(r2a1.state.micro.nextD0PickIds, []);
++  assert.equal(r2a1.state.micro.nextD0ReasonCode, "cooldown_reserve_hold");
++  assert.equal(r2a1.state.micro.staleOnstageDirection, false, "Cooldown reserve hold must not poison valid scene context");
++  assert.equal(compileAdvisoryCompass(r2a1.state).d0Text.includes("三齿开壳扳手"), false);
++
++  // 2) play_picks + [] after SP_34_1 expired (stance=investing)
++  const r2a2 = applySyncResult(
++    st,
++    {
++      in_world_time: "秋分后第三日入夜7:48",
++      fact_line: "顾沉合上临摹纸拒绝透露出处，继续打量天文钟。",
++      fact_epistemic: "fact",
++      fact_certainty: "confirmed",
++      fact_involved: ["顾沉", "周明川"],
++      fact_holders: [],
++      consumed_spark_ids: [],
++      expired_spark_ids: ["SP_34_1"],
++      in_progress_spark_ids: [],
++      improv_seed: "",
++      intensity: "friction",
++      tension_mood: "neutral",
++      scene_shifted: false,
++      next_stage_mode: "play_picks",
++      d0_pick_ids: [],
++      brief_for_brain: "",
++      player_stance: "investing",
++    },
++    35, 0, 5, { playerName: "顾沉" }
++  );
++  assert.equal(r2a2.state.micro.nextD0Action, "keep_blank");
++  assert.deepEqual(r2a2.state.micro.nextD0PickIds, []);
++
++  // 3) soft replan_now inside cooldown (Sync explicitly declines Card 2)
++  const r2b = applySyncResult(
++    st,
++    {
++      in_world_time: "秋分后第三日入夜7:48",
++      fact_line: "顾沉拒绝透露临摹纸出处。",
++      fact_epistemic: "fact",
++      fact_certainty: "confirmed",
++      fact_involved: ["顾沉", "周明川"],
++      fact_holders: [],
++      consumed_spark_ids: ["SP_34_1"],
++      expired_spark_ids: [],
++      in_progress_spark_ids: [],
++      improv_seed: "",
++      intensity: "friction",
++      tension_mood: "neutral",
++      scene_shifted: false,
++      next_stage_mode: "replan_now",
++      d0_pick_ids: [],
++      brief_for_brain: "顾沉拒绝透露出处，拆壳前提未成立",
++      player_stance: "observing",
++    },
++    35, 0, 5, { playerName: "顾沉" }
++  );
++  assert.equal(r2b.state.micro.nextD0Action, "keep_blank");
++  assert.deepEqual(r2b.state.micro.nextD0PickIds, []);
++  assert.equal(r2b.state.micro.nextD0ReasonCode, "cooldown_reserve_hold");
++
++  // 4) climax_blank with d0RespectClimaxBlank=false
++  const r2c = applySyncResult(
++    st,
++    {
++      in_world_time: "秋分后第三日入夜7:48",
++      fact_line: "顾沉拒绝透露出处，两人沉默僵持。",
++      fact_epistemic: "fact",
++      fact_certainty: "confirmed",
++      fact_involved: ["顾沉", "周明川"],
++      fact_holders: [],
++      consumed_spark_ids: ["SP_34_1"],
++      expired_spark_ids: [],
++      in_progress_spark_ids: [],
++      improv_seed: "",
++      intensity: "peak",
++      tension_mood: "neutral",
++      scene_shifted: false,
++      next_stage_mode: "climax_blank",
++      d0_pick_ids: [],
++      brief_for_brain: "",
++      player_stance: "observing",
++    },
++    35, 0, 5, { playerName: "顾沉", d0RespectClimaxBlank: false }
++  );
++  assert.equal(r2c.state.micro.nextD0Action, "keep_blank");
++  assert.deepEqual(r2c.state.micro.nextD0PickIds, []);
++
++  // 5) Turn-0 default first-turn selection must never pick conditionalOnly card
++  const onlyCondAndExit = structuredClone(st);
++  onlyCondAndExit.macro.sparks.find((s) => s.id === "SP_34_1")!.status = "expired";
++  assert.deepEqual(selectDefaultFirstTurnSparks(onlyCondAndExit), []);
++
++  // 6) Post-cooldown wakeup: conditionalOnly never masquerades as unconditional advancing ammo
++  const afterCooldown = structuredClone(r2a1.state);
++  afterCooldown.micro.turnsSinceBrain = 5;
++  const wake = evaluateBrainWakeup(
++    afterCooldown,
++    { ...createDefaultApiSettings(), brainCooldownTurns: 5 },
++    39,
++    false
++  );
++  assert.equal(wake.shouldWake, true, "After cooldown, Brain must wake when only conditional/safe-exit cards remain");
++});
++
++test("Composition: [L2][前置：L1][条件] preserves hard prereq before L1 consumed AND blocks F36 auto-fallback if L1 consumed on refusal", () => {
++  const st = mergeClockwork({ card2Tags: "[L2][前置：L1][条件][备用]" });
++  const syncF35 = buildSyncPrompt(brain11Ctx, st, { d0PressureMode: "auto" });
++  assert.equal(syncF35.userPrompt.includes("SP_34_2"), false, "Hard prereq still hides SP_34_2 until L1 consumed");
++
++  // F35: SP_34_1 consumed on refusal
++  const f35 = applySyncResult(
++    st,
++    {
++      in_world_time: "秋分后第三日入夜7:48",
++      fact_line: "周明川亮出三尺差额后顾沉拒绝透露出处。",
++      fact_epistemic: "fact",
++      fact_certainty: "confirmed",
++      fact_involved: ["顾沉", "周明川"],
++      fact_holders: [],
++      consumed_spark_ids: ["SP_34_1"],
++      expired_spark_ids: [],
++      in_progress_spark_ids: [],
++      improv_seed: "",
++      intensity: "friction",
++      tension_mood: "neutral",
++      scene_shifted: false,
++      next_stage_mode: "play_picks",
++      d0_pick_ids: [],
++      brief_for_brain: "",
++      player_stance: "observing",
++    },
++    35, 0, 5, { playerName: "顾沉" }
++  );
++  // F36: SP_34_2 is now prerequisite-met and visible to Sync, yet play_picks + [] STILL does NOT auto-pick it!
++  const f36 = applySyncResult(
++    f35.state,
++    {
++      in_world_time: "秋分后第三日入夜7:52",
++      fact_line: "顾沉仍守口如瓶，只端详柜台上的天文钟。",
++      fact_epistemic: "fact",
++      fact_certainty: "confirmed",
++      fact_involved: ["顾沉", "周明川"],
++      fact_holders: [],
++      consumed_spark_ids: [],
++      expired_spark_ids: [],
++      in_progress_spark_ids: [],
++      improv_seed: "",
++      intensity: "calm",
++      tension_mood: "neutral",
++      scene_shifted: false,
++      next_stage_mode: "play_picks",
++      d0_pick_ids: [],
++      brief_for_brain: "",
++      player_stance: "observing",
++    },
++    36, 0, 5, { playerName: "顾沉" }
++  );
++  assert.equal(f36.state.micro.nextD0Action, "keep_blank");
++  assert.deepEqual(f36.state.micro.nextD0PickIds, []);
++});
++
++test("Legacy compatibility & rollback: sparks without new fields work unchanged and floor snapshots preserve/restore new fields", () => {
++  const legacy = mergeClockwork({ card2Tags: "[备用]", includeCarryover: false });
++  const sp1 = legacy.macro.sparks.find((s) => s.id === "SP_34_1")!;
++  assert.equal(sp1.carryoverPayload, undefined);
++
++  const stWithNew = mergeClockwork();
++  const snapState = saveFloorCheckpoint(stWithNew, 34, 0);
++  const afterF35 = applySyncResult(
++    snapState,
++    {
++      in_world_time: "秋分后第三日入夜7:45",
++      fact_line: "周明川打开铁盒抽出旧纸。",
++      fact_epistemic: "fact",
++      fact_certainty: "confirmed",
++      fact_involved: ["周明川", "顾沉"],
++      fact_holders: [],
++      consumed_spark_ids: ["SP_34_1"],
++      expired_spark_ids: [],
++      in_progress_spark_ids: [],
++      improv_seed: "",
++      intensity: "friction",
++      tension_mood: "neutral",
++      scene_shifted: false,
++      next_stage_mode: "play_picks",
++      d0_pick_ids: ["SP_34_2"],
++      brief_for_brain: "",
++      player_stance: "investing",
++    },
++    35, 0, 5, { playerName: "顾沉" }
++  ).state;
++
++  const rb = rollbackToFloor(afterF35, 34);
++  assert.equal(rb.rolledBack, true, "Rollback snapshot must restore cleanly");
++  assert.equal(rb.state.macro.sparks.find((s) => s.id === "SP_34_1")?.carryoverPayload?.includes("多垫了三尺"), true);
++  assert.equal(rb.state.macro.sparks.find((s) => s.id === "SP_34_2")?.conditionalOnly, true);
++});
+diff --git a/nde-v5/prompts.ts b/nde-v5/prompts.ts
+index 8d87ac6..0aac15f 100644
+--- a/nde-v5/prompts.ts
++++ b/nde-v5/prompts.ts
+@@ -1683,13 +1683,16 @@ export function buildSyncPrompt(
+         ? "trace(微痕闲棋·仅顺手点染一笔)"
+         : s.isSafeExit
+           ? "spark(低重力退路/换气切口)"
+-          : "spark(台前切口)",
++          : s.conditionalOnly
++            ? "spark(条件切口·仅当适用时机已在正文成立时显式选用)"
++            : "spark(台前切口)",
+       trigger_hint: s.trigger_hint || "",
+       text: s.onstage_spark,
+       ...(isTrace && s.sourceId ? { focus: s.sourceId } : {}),
+       shownCount: s.shownCount || 0,
+       ...(s.inProgress ? { inProgress: true } : {}),
+       ...(s.inProgress && s.inProgressSummary ? { lastProgress: s.inProgressSummary } : {}),
++      ...(s.inProgress && s.carryoverPayload ? { carryover: s.carryoverPayload } : {}),
+       ...(cooldownMsg ? { d0_cooldown: cooldownMsg } : {}),
+     };
+   });
+diff --git a/nde-v5/state.ts b/nde-v5/state.ts
+index 1719b50..bff4058 100644
+--- a/nde-v5/state.ts
++++ b/nde-v5/state.ts
+@@ -1557,11 +1557,16 @@ export function applySyncResult(
+         (SPARK_URGENCY_WEIGHT[b.urgency] || 2) - (SPARK_URGENCY_WEIGHT[a.urgency] || 2) ||
+         (a.shownCount || 0) - (b.shownCount || 0)
+     );
+-  // V5.3.4 Safe-Exit Responsibility Separation:
+-  // `isSafeExit` cards are preserved for explicit Sync selection (e.g. player withdrawal/breather)
+-  // and user manual control, but MUST NEVER serve as ordinary advancing auto-fallback sparks.
+-  const remainingOrdinaryPlotSparks = remainingPlotSparks.filter((sp) => !sp.isSafeExit);
+-  const remainingSafeExitSparks = remainingPlotSparks.filter((sp) => Boolean(sp.isSafeExit));
++  // V5.3.4+ Three-Tier Permission Separation:
++  // `isSafeExit` (breather/withdrawal) and `conditionalOnly` (premise-gated conditional branch) cards
++  // remain visible to Sync for explicit selection and manual control, but MUST NEVER serve as
++  // unconditional TS auto-fallback sparks when Sync declines to pick them.
++  const remainingOrdinaryPlotSparks = remainingPlotSparks.filter(
++    (sp) => !sp.isSafeExit && !sp.conditionalOnly
++  );
++  const remainingReserveSparks = remainingPlotSparks.filter((sp) =>
++    Boolean(sp.isSafeExit || sp.conditionalOnly)
++  );
+   // V5.3.3+ P1 Branch-B Guard: TS auto-fallback may ONLY pick ordinary plot sparks that were already prerequisite-met
+   // BEFORE this turn's consumption (preventing blind auto-injection of newly unlocked L2/L3 cards or safe-exit cards).
+   const autoFallbackPlotSparks = remainingOrdinaryPlotSparks.filter((sp) =>
+@@ -1722,7 +1727,7 @@ export function applySyncResult(
+     const softHeldByCooldownWithReserveCards =
+       canHoldSoftReplanInsideCooldown &&
+       autoFallbackPlotSparks.length === 0 &&
+-      (remainingSafeExitSparks.length > 0 || next.micro.unreviewedUnlockedSparkIds.length > 0);
++      (remainingReserveSparks.length > 0 || next.micro.unreviewedUnlockedSparkIds.length > 0);
+ 
+     if (softHeldByCooldownWithOrdinary) {
+       if (level === "peak" && respectClimaxBlank) {
+@@ -2567,12 +2572,16 @@ export function mergeBrainPayload(
+         ...(s.character_stance?.trim()
+           ? { characterStance: s.character_stance.trim().slice(0, 800) }
+           : {}),
++        ...(s.carryover_payload?.trim()
++          ? { carryoverPayload: s.carryover_payload.trim().slice(0, 240) }
++          : {}),
+         ...(funnelLayer ? { funnelLayer } : {}),
+         ...(resolvedRequires.length > 0
+           ? { requiresSparkIds: Array.from(new Set(resolvedRequires)).slice(0, 4) }
+           : {}),
+         ...(focusTag ? { focusTag } : {}),
+         ...(s.is_safe_exit ? { isSafeExit: true } : {}),
++        ...(s.conditional_only ? { conditionalOnly: true } : {}),
+         engagement: "neutral",
+         engagedTurns: 0,
+         shownCount: 0,
+@@ -3922,7 +3931,9 @@ export function evaluateBrainWakeup(
+   // - After cooldown: low-ammo restock counts ONLY ordinary advancing sparks so safe-exit cards NEVER
+   //   masquerade as advancing ammo to block normal post-cooldown Brain replenishment.
+   const usableTotalSparks = availableSparks.length;
+-  const usableOrdinarySparks = availableSparks.filter((s) => !s.isSafeExit).length;
++  const usableOrdinarySparks = availableSparks.filter(
++    (s) => !s.isSafeExit && !s.conditionalOnly
++  ).length;
+   const unreviewedReserveCount = (state.micro.unreviewedUnlockedSparkIds || []).filter((id) =>
+     state.macro.sparks.some((s) => s.id === id && s.status === "available" && !s.blockedLeak)
+   ).length;
+diff --git a/nde-v5/types.ts b/nde-v5/types.ts
+index aa7471d..bf48129 100644
+--- a/nde-v5/types.ts
++++ b/nde-v5/types.ts
+@@ -437,6 +437,8 @@ export interface SparkItem {
+   trigger_hint: string;
+   /** Optional in-scene character attitude/motivation pointer (What, never acting instructions How). */
+   characterStance?: string;
++  /** Optional carrier-independent public interactive payload preserved as conditional anti-rewind reference during in_progress turns. */
++  carryoverPayload?: string;
+   /** V5.3.2 backend-only convergence layer (NEVER rendered into @D0). */
+   funnelLayer?: FunnelLayer;
+   /** V5.3.2 backend-only prerequisite spark IDs that must be consumed before this spark unlocks. */
+@@ -445,6 +447,8 @@ export interface SparkItem {
+   focusTag?: string;
+   /** V5.3.2 low-gravity safe exit / breather spark inside a Converged box enabling painless player pivot. */
+   isSafeExit?: boolean;
++  /** Conditional branch spark: visible to Sync for explicit selection once its semantic premise holds, but excluded from TS auto-fallback and Turn-0 default selection. */
++  conditionalOnly?: boolean;
+   /** @legacy V5.2.1 load-bearing state (kept neutral in V5.2.2+ unified card-box architecture). */
+   engagement?: SparkEngagement;
+   /** @legacy V5.2.1 engaged turns counter (kept 0 in V5.2.2+). */
+@@ -1227,10 +1231,12 @@ export interface BrainUpdatePayload {
+     onstage_spark: string;
+     trigger_hint: string;
+     character_stance?: string;
++    carryover_payload?: string;
+     funnel_layer?: FunnelLayer;
+     requires_spark_ids?: string[];
+     focus_tag?: string;
+     is_safe_exit?: boolean;
++    conditional_only?: boolean;
+   }>;
+   /** V5.3.2 Brain legislative foreshadowing payoff / recycling records (`- [伏笔回收]`). */
+   trace_payoffs?: Array<{
