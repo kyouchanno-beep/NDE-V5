@@ -5,7 +5,7 @@
   "fileSha256": "6ba61a364120c5f0d955a5b3662c708c74ba5a0d179ecc6e4d2b4c26b5d40760",
   "firstHeaderLine": 8,
   "format": "moshiguxiong_chs_v2",
-  "generatedAt": "2026-12-22T00:58:12.831Z",
+  "generatedAt": "2026-12-22T01:20:00.160Z",
   "preservedUnmatchedRecords": [],
   "units": [
     {
@@ -208,12 +208,10 @@
       "sourceSha256": "d37b0fde534c",
       "readStatus": "close_read",
       "readingRecordPath": "REF/GAL_RESEARCH/MOSHIGUXIONG/READING/MSGG2-0006.md",
-      "openQuestions": [
-        "雄介以粮换得的资料阅览许可与各室进入许可（L1721）后续在市政府内的实际运用待追踪",
-        "小野寺与七人建筑公司团出城后的实战演化待自MSGG2-0007起追踪"
-      ],
+      "openQuestions": [],
       "followUpDetails": [
-        "直升机单程局部撤离兼顾五重叙事价值；雄介半车粮换结构权限并将另一半划归深月；深月借行为推演套出救援真相并换取工作；打水风波串联七人团讨武器与小野寺车库报到"
+        "直升机单程局部撤离兼顾五重叙事价值；雄介半车粮换结构权限并将另一半划归深月；深月借行为推演套出救援真相并换取工作；L1892-L1896对视放行已校准为多重因素并存之研究者推断",
+        "权限与探索队后续已在MSGG2-0007至MSGG2-0015中完成连续追踪"
       ]
     },
     {
@@ -231,10 +229,13 @@
       "subheaders": [],
       "topSpeakers": [],
       "sourceSha256": "e7e943c57323",
-      "readStatus": "unread",
-      "readingRecordPath": null,
+      "readStatus": "close_read",
+      "readingRecordPath": "REF/GAL_RESEARCH/MOSHIGUXIONG/READING/MSGG2-0007.md",
       "openQuestions": [],
-      "followUpDetails": []
+      "followUpDetails": [
+        "便利店探索因仓库门盲区与撞碎临街玻璃引爆全街丧尸，社长果断放弃顺路搜刮改走高速直奔物流中心（L2073-L2142）",
+        "工藤旧打工经历提供物流中心精确布局与钥匙位置及电动叉车操作（L2221-L2311）"
+      ]
     },
     {
       "unitId": "MSGG2-0008",
@@ -251,10 +252,13 @@
       "subheaders": [],
       "topSpeakers": [],
       "sourceSha256": "d11fc14d5830",
-      "readStatus": "unread",
-      "readingRecordPath": null,
+      "readStatus": "close_read",
+      "readingRecordPath": "REF/GAL_RESEARCH/MOSHIGUXIONG/READING/MSGG2-0008.md",
       "openQuestions": [],
-      "followUpDetails": []
+      "followUpDetails": [
+        "佐佐木十年自卫官背景确立铁窗车移动堡垒战法（L2465-L2466）；工藤上午教叉车、下午货柜遇袭时小野寺空手撞怪＋雄介叉车撞落协同救命（L2503-L2595）",
+        "社长借市议会厅百人晚宴把战功转化为直属探索队编制；雄介婉拒入队保留独立性，小野寺正式加入探索队（L2632-L2777）"
+      ]
     },
     {
       "unitId": "MSGG2-0009",
@@ -276,10 +280,13 @@
         }
       ],
       "sourceSha256": "08a3c40ac0c7",
-      "readStatus": "unread",
-      "readingRecordPath": null,
+      "readStatus": "close_read",
+      "readingRecordPath": "REF/GAL_RESEARCH/MOSHIGUXIONG/READING/MSGG2-0009.md",
       "openQuestions": [],
-      "followUpDetails": []
+      "followUpDetails": [
+        "雄介以单向通报姿态运用独立行动权单骑侦察自卫队屯驻地（L2858-L2904）",
+        "屯驻地仓促走水路撤离现场触发雄介用市政府旁河道通向野外活动中心的迁徙构想，并拍照留证（L2994-L3050）"
+      ]
     },
     {
       "unitId": "MSGG2-0010",
@@ -305,10 +312,13 @@
         }
       ],
       "sourceSha256": "4ab69ab587f0",
-      "readStatus": "unread",
-      "readingRecordPath": null,
+      "readStatus": "close_read",
+      "readingRecordPath": "REF/GAL_RESEARCH/MOSHIGUXIONG/READING/MSGG2-0010.md",
       "openQuestions": [],
-      "followUpDetails": []
+      "followUpDetails": [
+        "在废弃屯驻地兵营救回病重隆司与照料他的陌生小女孩，击碎等待自卫队救援幻想（L3183-L3285）",
+        "雄介顾及敦史改口称深月为藤野并托付照看小女孩；本单元未描写深月卫生队日常（L3292-L3348）"
+      ]
     },
     {
       "unitId": "MSGG2-0011",
@@ -330,10 +340,15 @@
         }
       ],
       "sourceSha256": "dbbb8af06e7b",
-      "readStatus": "unread",
-      "readingRecordPath": null,
-      "openQuestions": [],
-      "followUpDetails": []
+      "readStatus": "close_read",
+      "readingRecordPath": "REF/GAL_RESEARCH/MOSHIGUXIONG/READING/MSGG2-0011.md",
+      "openQuestions": [
+        "L3421确认野外活动中心小册子取自市政府观光科，与L1721资料阅览/各室进入许可高度呼应但未明文重提动用签字许可，按高可信结构衔接标注"
+      ],
+      "followUpDetails": [
+        "照片曝光令牧浦在会上首次压不住场；雄介私下借观光科小册子＋工地挖掘机＋水路地图说服社长牵头入山案，同时刻意隐瞒猎杀者全貌（L3358-L3538）",
+        "深夜准备室撞见自制呼吸器、几十页隆司手术手稿与注射镇静剂虚脱的牧浦，牧浦坦承在市政府无法手术（L3542-L3654）"
+      ]
     },
     {
       "unitId": "MSGG2-0012",
@@ -355,10 +370,13 @@
         }
       ],
       "sourceSha256": "66587055f3e2",
-      "readStatus": "unread",
-      "readingRecordPath": null,
+      "readStatus": "close_read",
+      "readingRecordPath": "REF/GAL_RESEARCH/MOSHIGUXIONG/READING/MSGG2-0012.md",
       "openQuestions": [],
-      "followUpDetails": []
+      "followUpDetails": [
+        "牧浦亲笔写的许可证被反向用于半夜偷渡过桥赴父亲50床妇产医院（L3720-L3734）",
+        "牧浦凭唯一一次应急发电培训启动备用电源、超声确诊阑尾肿大并筹备单人全麻剖腹手术（L3883-L3970）"
+      ]
     },
     {
       "unitId": "MSGG2-0013",
@@ -380,10 +398,13 @@
         }
       ],
       "sourceSha256": "0a5451aa6864",
-      "readStatus": "unread",
-      "readingRecordPath": null,
+      "readStatus": "close_read",
+      "readingRecordPath": "REF/GAL_RESEARCH/MOSHIGUXIONG/READING/MSGG2-0013.md",
       "openQuestions": [],
-      "followUpDetails": []
+      "followUpDetails": [
+        "父亲白大衣诱发地下太平间幻听幻视险酿惨祸，体现旧经历的双面性（L3995-L4101）",
+        "外行雄介穿拖鞋用脚翻图解并单推氯胺酮硬要开刀，以不可承受的行动倒逼崩溃的牧浦回归手术台完成阑尾切除（L4199-L4328）"
+      ]
     },
     {
       "unitId": "MSGG2-0014",
@@ -405,10 +426,13 @@
         }
       ],
       "sourceSha256": "b2d422fb040c",
-      "readStatus": "unread",
-      "readingRecordPath": null,
+      "readStatus": "close_read",
+      "readingRecordPath": "REF/GAL_RESEARCH/MOSHIGUXIONG/READING/MSGG2-0014.md",
       "openQuestions": [],
-      "followUpDetails": []
+      "followUpDetails": [
+        "术后突发万分之一恶性高热，二人协作以父亲医院常备丹曲洛林抢回隆司；恢复室外互揭肉偿旧账与杀婴旧伤并现雄介满臂自学扎针孔（L4358-L4566）",
+        "私带唯一医生触发返城委员会讯问会反噬，靠牧浦罕见激烈护短与社长抛出野外中心小册子隐名立项解围（L4571-L4622）"
+      ]
     },
     {
       "unitId": "MSGG2-0015",
@@ -434,10 +458,15 @@
         }
       ],
       "sourceSha256": "d59752c116ea",
-      "readStatus": "unread",
-      "readingRecordPath": null,
-      "openQuestions": [],
-      "followUpDetails": []
+      "readStatus": "close_read",
+      "readingRecordPath": "REF/GAL_RESEARCH/MOSHIGUXIONG/READING/MSGG2-0015.md",
+      "openQuestions": [
+        "MSGG2-0007至MSGG2-0015主线未呈现深月在卫生队的同事、工作实绩与新信息渠道（仅见L3292与L4969两处照看小女孩/观影片段），番外深月と女の子与深月のレシピ待后续批次核查"
+      ],
+      "followUpDetails": [
+        "小野寺主动劝动前理发师工藤开设免费理发屋并任助手，显著提振据点士气（L4633-L4725）",
+        "委员会正式决议入山迁徙并重组房间分配；牧浦凭妇产科本能发避孕套、忍缓释吗啡戒断出诊；大堂电影远景收束本阶段，雄介自认对深月义务已毕（L4829-L5010）"
+      ]
     },
     {
       "unitId": "MSGG2-0016",
