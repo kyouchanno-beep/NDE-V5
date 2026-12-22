@@ -226,6 +226,42 @@ export interface AsyncCommitValidation {
   preservedHotFloors: number[];
 }
 
+export type TavernImportGapKind =
+  | "malformed_json"
+  | "system_line"
+  | "empty_message"
+  | "swipe_out_of_bounds"
+  | "internal_block_only"
+  | "unrecognized_wrapper"
+  | "truncated_prose_tag"
+  | "structured_payload_only";
+
+export interface TavernImportGap {
+  floor: number;
+  lineNumber: number;
+  kind: TavernImportGapKind;
+  reason: string;
+}
+
+export interface TavernImportReport {
+  fileName: string;
+  totalLines: number;
+  hasHeaderMetadata: boolean;
+  hasNdeMetadata: boolean;
+  totalMessageSlots: number;
+  proseTurnCount: number;
+  userTurnCount: number;
+  assistantTurnCount: number;
+  summaryOnlyCount: number;
+  systemLineCount: number;
+  malformedLineCount: number;
+  discardedSwipeCount: number;
+  variableFloorsStripped: number;
+  hiddenReasoningFloorsStripped: number;
+  internalBlockFloorsStripped: number;
+  gaps: TavernImportGap[];
+}
+
 export interface CuratorChatTurn {
   floor: number;
   role: "user" | "assistant";
@@ -236,6 +272,16 @@ export interface CuratorChatTurn {
   prose: string;
   /** Optional summary text extracted from <summary> tags or snapshot historicalSummaries. */
   summary?: string;
+  /** True when this turn is the opening greeting message (F0 assistant). */
+  isOpening?: boolean;
+  /** Optional speaker name from JSONL message `name` field (never from backstage metadata). */
+  speakerName?: string;
+  /** Total swipe count on this floor if known (non-selected swipes are physically discarded). */
+  swipeCount?: number;
+  /** True when preset CoT/options/comments/widgets were stripped from this floor. */
+  hadInternalBlocksStripped?: boolean;
+  /** Optional non-sensitive gap/truncation notice for this floor. */
+  gapNotice?: string;
 }
 
 export interface CuratorSourceBundle {
@@ -248,8 +294,10 @@ export interface CuratorSourceBundle {
   chatBindingKey: string;
   state: NdeV5State;
   chat: RawChatMessage[];
-  /** Explicit flag indicating whether this bundle is a built-in demo fixture or an imported real snapshot. */
-  sourceOrigin: "builtin_demo" | "imported_snapshot";
+  /** Explicit flag indicating whether this bundle is a built-in demo fixture, an imported snapshot, or a local SillyTavern JSONL chat. */
+  sourceOrigin: "builtin_demo" | "imported_snapshot" | "imported_tavern_jsonl";
+  /** Optional import diagnostics & gap summary for local SillyTavern JSONL imports. */
+  importReport?: TavernImportReport;
   /** Optional explicit secret strings used ONLY by offline safety audits to prove zero leakage. */
   auditSecretMarkers?: string[];
   /** Optional demo-only scripted offscreen actor dossiers (only for built-in demo fixtures, never fabricated for real snapshots). */
@@ -382,6 +430,14 @@ export interface ChronicleEventRecord {
   epistemicTier: PlayerVisibleEpistemicTier;
   certainty: FactCertainty;
   provenanceKind: PublicProvenanceKind;
+  /** Original chat turn role when known (`user` = player input, `assistant` = model narration/dialogue/PC ghostwriting). */
+  turnRole?: "user" | "assistant";
+  /** True when originating from F0 opening greeting. */
+  isOpening?: boolean;
+  /** Optional display speaker name from the source floor. */
+  speakerName?: string;
+  /** Total swipe count on source floor when > 1 (non-active swipes are discarded). */
+  swipeCount?: number;
   involvedEntities: string[];
   holders: string[];
   /** Strictly verified verbatim prose excerpt; empty string if none (never fabricated). */
@@ -484,6 +540,72 @@ export interface ChronicleAliasMergeOverride {
   updatedAt: number;
 }
 
+/**
+ * Player-verified attribution categories for checking old promises, proposals, thoughts,
+ * spoken statements, mutual agreements, and assistant-narrated PC actions.
+ * Stored strictly as time-bounded non-destructive user overrides (NEVER guessed by regex!).
+ */
+export type ChronicleAttributionKind =
+  | "player_input"
+  | "npc_proposal"
+  | "inner_thought"
+  | "spoken_aloud"
+  | "mutual_agreement"
+  | "assistant_narrated_pc"
+  | "uncertain";
+
+export const CHRONICLE_ATTRIBUTION_META: Record<
+  ChronicleAttributionKind,
+  { label: string; shortLabel: string; description: string }
+> = {
+  player_input: {
+    label: "玩家本人输入",
+    shortLabel: "玩家输入",
+    description: "确认来自玩家消息楼层的本人表态、承诺或决定。",
+  },
+  npc_proposal: {
+    label: "仅 NPC 提议（尚未同意）",
+    shortLabel: "NPC 提议",
+    description: "对方在正文中提出方案、条件或邀约，此时尚未看到双方落锤。",
+  },
+  inner_thought: {
+    label: "人物心里想过（未说出口）",
+    shortLabel: "心里想过",
+    description: "仅出现在内心独白或旁白心理描写中，并未实际向对方说出口。",
+  },
+  spoken_aloud: {
+    label: "实际说出口（单方表态）",
+    shortLabel: "已说出口",
+    description: "人物在场实际说出的话语或表态，但不自动等于双方已达成一致。",
+  },
+  mutual_agreement: {
+    label: "双方已明确同意",
+    shortLabel: "双方已同意",
+    description: "对照前后楼层确认双方均已明确应允或敲定该约定。",
+  },
+  assistant_narrated_pc: {
+    label: "助手楼代写主控行为",
+    shortLabel: "助手代写主控",
+    description: "主控的动作、点头或回应由助手正文代写，溯源归属助手楼而非玩家本人输入。",
+  },
+  uncertain: {
+    label: "归属不明（保留原文不确定性）",
+    shortLabel: "归属待定",
+    description: "原文语境尚不足以断定由谁答应或是否成立，保留原文与不确定性。",
+  },
+};
+
+export interface ChronicleAttributionNote {
+  kind: ChronicleAttributionKind;
+  /** Optional speaker or agreeing parties noted by player (e.g. "陈砚提议 / 林深未答"). */
+  speakerOrParties: string;
+  /** Optional verification memo. */
+  note: string;
+  /** Earliest floor at which this attribution check is valid (guards time-replay!). */
+  effectiveAtFloor: number;
+  updatedAt: number;
+}
+
 export interface ChronicleUserOverrides {
   /** alias -> { targetName, effectiveAtFloor, updatedAt } */
   mergedAliases: Record<string, ChronicleAliasMergeOverride>;
@@ -493,6 +615,8 @@ export interface ChronicleUserOverrides {
     string,
     { correctedSummary: string; note: string; effectiveAtFloor: number; updatedAt: number }
   >;
+  /** eventId -> time-bounded player attribution / agreement verification note. */
+  attributionNotes?: Record<string, ChronicleAttributionNote>;
 }
 
 export interface ChronicleCurationAudit {
@@ -532,6 +656,7 @@ export interface WorldChronicleStore {
   userOverrides: ChronicleUserOverrides;
   withheldFactsAudit: WithheldFactAuditEntry[];
   strippedBackstageStats: PlayerSafeChronicleInput["strippedBackstageStats"];
+  importReport?: TavernImportReport;
   curationLog: ChronicleCurationAudit[];
 }
 

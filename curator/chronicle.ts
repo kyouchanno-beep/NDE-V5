@@ -7,19 +7,22 @@ import {
   extractCuratorChatTurns,
   validateAsyncCommitAgainstLiveTimeline,
 } from "./isolation";
-import type {
-  AsyncCommitValidation,
-  CharacterPresenceState,
-  ChronicleCausalLink,
-  ChronicleCharacterRecord,
-  ChronicleCurationPatch,
-  ChronicleEventRecord,
-  ChroniclePromiseRecord,
-  CuratorChatTurn,
-  CuratorSourceBundle,
-  PlayerSafeChronicleInput,
-  PlayerVisibleEpistemicTier,
-  WorldChronicleStore,
+import {
+  CHRONICLE_ATTRIBUTION_META,
+  type AsyncCommitValidation,
+  type CharacterPresenceState,
+  type ChronicleAttributionKind,
+  type ChronicleAttributionNote,
+  type ChronicleCausalLink,
+  type ChronicleCharacterRecord,
+  type ChronicleCurationPatch,
+  type ChronicleEventRecord,
+  type ChroniclePromiseRecord,
+  type CuratorChatTurn,
+  type CuratorSourceBundle,
+  type PlayerSafeChronicleInput,
+  type PlayerVisibleEpistemicTier,
+  type WorldChronicleStore,
 } from "./types";
 
 function slugifyId(prefix: string, raw: string): string {
@@ -79,10 +82,13 @@ export function ingestChronicleBaseline(
   const extractConfirmedCharsFromText = (text: string): string[] =>
     confirmedChars.filter((name) => text.includes(name));
 
+  const turnByFloor = new Map(safeInput.turns.map((t) => [t.floor, t]));
+
   for (const f of safeInput.publicFacts) {
     if (seenEventIds.has(f.id)) continue;
     seenEventIds.add(f.id);
     proseCoveredFloors.add(f.floor);
+    const floorTurn = turnByFloor.get(f.floor);
     events.push({
       id: f.id,
       floor: f.floor,
@@ -95,6 +101,10 @@ export function ingestChronicleBaseline(
       epistemicTier: f.epistemicTier,
       certainty: f.certainty,
       provenanceKind: f.provenanceKind,
+      turnRole: floorTurn?.role,
+      isOpening: floorTurn?.isOpening,
+      speakerName: floorTurn?.speakerName,
+      swipeCount: floorTurn?.swipeCount,
       involvedEntities: [...f.involvedEntities],
       holders: [...f.holders],
       evidenceQuote: f.evidence,
@@ -233,15 +243,21 @@ export function ingestChronicleBaseline(
     }
   }
 
-  // First-hand public prose preservation: emit unindexed assistant `chat_prose` turns directly as
-  // `direct_prose_turn` so real read-through experience is NEVER lost when backend cards are withheld!
+  // First-hand public prose preservation: emit unindexed `chat_prose` turns (both user input
+  // and assistant narration) directly as `direct_prose_turn` so real read-through experience,
+  // player commitments, and raw SillyTavern JSONL archives without NDE metadata are NEVER lost!
   for (const t of safeInput.turns) {
-    if (t.sourceKind !== "chat_prose" || t.role !== "assistant" || !t.prose.trim()) continue;
+    if (t.sourceKind !== "chat_prose" || !t.prose.trim()) continue;
     if (proseCoveredFloors.has(t.floor)) continue;
     const id = `PROSE_F${t.floor}`;
     if (seenEventIds.has(id)) continue;
     seenEventIds.add(id);
     proseCoveredFloors.add(t.floor);
+    const isUserTurn = t.role === "user";
+    const matchedChars = extractConfirmedCharsFromText(t.prose);
+    const involvedEntities = isUserTurn
+      ? Array.from(new Set([safeInput.userName, ...matchedChars].filter(Boolean)))
+      : matchedChars;
     events.push({
       id,
       floor: t.floor,
@@ -251,11 +267,15 @@ export function ingestChronicleBaseline(
       volumeNumber: safeInput.volumeNumber,
       title: summarizeTitle(t.prose),
       summary: t.prose,
-      epistemicTier: "reader_observed",
+      epistemicTier: isUserTurn ? "pc_known" : "reader_observed",
       certainty: "confirmed",
       provenanceKind: "direct_chat_prose",
-      involvedEntities: extractConfirmedCharsFromText(t.prose),
-      holders: [],
+      turnRole: t.role,
+      isOpening: t.isOpening,
+      speakerName: t.speakerName || (isUserTurn ? safeInput.userName : undefined),
+      swipeCount: t.swipeCount,
+      involvedEntities,
+      holders: isUserTurn && safeInput.userName.trim() ? [safeInput.userName.trim()] : [],
       evidenceQuote: t.prose,
       sourceKind: "direct_prose_turn",
       origin: "deterministic_l0",
@@ -408,9 +428,11 @@ export function ingestChronicleBaseline(
       hiddenEventIds: [],
       bookmarkedEventIds: [],
       factCorrections: {},
+      attributionNotes: {},
     },
     withheldFactsAudit: safeInput.withheldFactsAudit,
     strippedBackstageStats: stats,
+    importReport: source.importReport,
     curationLog: [
       {
         id: slugifyId("AUDIT", `l0_${safeInput.fingerprint.branchSig}_${latestFloor}`),
@@ -940,11 +962,20 @@ export interface ProjectedChronicleView {
         effectiveAtFloor: number;
         updatedAt: number;
       };
+      attributionNote?: ChronicleAttributionNote;
     }
   >;
   characters: ChronicleCharacterRecord[];
   promises: ChroniclePromiseRecord[];
   causalLinks: ChronicleCausalLink[];
+  /** Time-bounded player attribution / old-promise verification notes (`effectiveAtFloor <= viewFloor`). */
+  verifiedAttributions: Array<{
+    eventId: string;
+    floor: number;
+    eventTitle: string;
+    turnRole?: "user" | "assistant";
+    note: ChronicleAttributionNote;
+  }>;
   deferredFutureRevealCount: number;
   hiddenCount: number;
 }
@@ -1042,6 +1073,15 @@ export function projectChronicleAtFloor(
       deferredFutureRevealCount += 1;
     }
 
+    const rawAttribution = store.userOverrides.attributionNotes?.[ev.id];
+    const attributionNote =
+      rawAttribution && rawAttribution.effectiveAtFloor <= clampedFloor
+        ? rawAttribution
+        : undefined;
+    if (rawAttribution && !attributionNote) {
+      deferredFutureRevealCount += 1;
+    }
+
     const mappedEntities = ev.involvedEntities.map((ent) => activeAliasMerges[ent] || ent);
     const displaySummary = userCorrection?.correctedSummary || ev.summary;
 
@@ -1052,6 +1092,10 @@ export function projectChronicleAtFloor(
         ev.evidenceQuote,
         maskedCorrectionNote || "",
         userCorrection?.note || "",
+        attributionNote ? CHRONICLE_ATTRIBUTION_META[attributionNote.kind].label : "",
+        attributionNote?.speakerOrParties || "",
+        attributionNote?.note || "",
+        ev.speakerName || "",
         ...mappedEntities,
         ...ev.holders,
       ]
@@ -1069,6 +1113,7 @@ export function projectChronicleAtFloor(
       isHidden,
       isBookmarked,
       userCorrection,
+      attributionNote,
     });
   }
 
@@ -1256,6 +1301,21 @@ export function projectChronicleAtFloor(
     return baseVisibleEventMap.has(l.fromEventId) && baseVisibleEventMap.has(l.toEventId);
   });
 
+  const verifiedAttributions: ProjectedChronicleView["verifiedAttributions"] = [];
+  for (const [evId, rawAttr] of Object.entries(store.userOverrides.attributionNotes || {})) {
+    if (!rawAttr) continue;
+    const ev = baseVisibleEventMap.get(evId);
+    if (!ev || rawAttr.effectiveAtFloor > clampedFloor) continue;
+    verifiedAttributions.push({
+      eventId: ev.id,
+      floor: ev.floor,
+      eventTitle: ev.title,
+      turnRole: ev.turnRole,
+      note: rawAttr,
+    });
+  }
+  verifiedAttributions.sort((a, b) => a.floor - b.floor);
+
   return {
     viewFloor: clampedFloor,
     maxFloor: store.latestObservedFloor,
@@ -1265,6 +1325,7 @@ export function projectChronicleAtFloor(
     ),
     promises: visiblePromises,
     causalLinks: visibleCausalLinks,
+    verifiedAttributions,
     deferredFutureRevealCount,
     hiddenCount,
   };
@@ -1329,6 +1390,60 @@ export function correctChronicleEventOverride(
           updatedAt: Date.now(),
         },
       },
+    },
+  };
+}
+
+/**
+ * Non-destructive, time-bounded player attribution / agreement verification override.
+ * Enforces `effectiveAtFloor >= targetEvent.floor` so confirming an agreement at F5
+ * NEVER backflows into an F2 time-replay view!
+ */
+export function setChronicleAttributionOverride(
+  store: WorldChronicleStore,
+  eventId: string,
+  params: {
+    kind: ChronicleAttributionKind;
+    speakerOrParties?: string;
+    note?: string;
+    effectiveAtFloor?: number;
+  }
+): WorldChronicleStore {
+  const targetEvent = store.events.find((e) => e.id === eventId);
+  const baseFloor = targetEvent ? targetEvent.floor : 0;
+  const resolvedFloor = Math.max(
+    baseFloor,
+    typeof params.effectiveAtFloor === "number" ? params.effectiveAtFloor : store.latestObservedFloor
+  );
+  return {
+    ...store,
+    userOverrides: {
+      ...store.userOverrides,
+      attributionNotes: {
+        ...(store.userOverrides.attributionNotes || {}),
+        [eventId]: {
+          kind: params.kind,
+          speakerOrParties: String(params.speakerOrParties || "").trim(),
+          note: String(params.note || "").trim(),
+          effectiveAtFloor: resolvedFloor,
+          updatedAt: Date.now(),
+        },
+      },
+    },
+  };
+}
+
+export function removeChronicleAttributionOverride(
+  store: WorldChronicleStore,
+  eventId: string
+): WorldChronicleStore {
+  const current = { ...(store.userOverrides.attributionNotes || {}) };
+  delete current[eventId];
+  return {
+    ...store,
+    userOverrides: {
+      ...store.userOverrides,
+      attributionNotes: current,
     },
   };
 }

@@ -18,7 +18,9 @@ import {
 } from "lucide-react";
 import {
   CHARACTER_PRESENCE_META,
+  CHRONICLE_ATTRIBUTION_META,
   EPISTEMIC_TIER_META,
+  type ChronicleAttributionKind,
   type ChronicleEventRecord,
   type CuratorSourceBundle,
   type PlayerSafeChronicleInput,
@@ -38,10 +40,13 @@ import {
   measureChronicleFootprint,
   mergeCharacterAliasOverride,
   projectChronicleAtFloor,
+  removeChronicleAttributionOverride,
+  setChronicleAttributionOverride,
   toggleBookmarkChronicleEvent,
   toggleHideChronicleEvent,
 } from "../../../curator/chronicle";
 import { runOfflineDemoChronicleCuration } from "../../../curator/demo-simulator";
+import { FloorContextInspector } from "./FloorContextInspector";
 import type { CuratorThemeTokens } from "./types";
 
 type ChronicleTab = "timeline" | "characters" | "promises";
@@ -134,11 +139,46 @@ export function WorldChroniclePane({
 
   const footprint = useMemo(() => measureChronicleFootprint(store), [store]);
 
+  const visibleTurnsUpToView = useMemo(
+    () => store.turns.filter((tr) => tr.floor <= effectiveViewFloor),
+    [store.turns, effectiveViewFloor]
+  );
+
+  const hasFutureTurnsAfterView = useMemo(
+    () => store.turns.some((tr) => tr.floor > effectiveViewFloor),
+    [store.turns, effectiveViewFloor]
+  );
+
   const inspectedTurn = useMemo(() => {
     if (inspectedFloor === null) return null;
     if (inspectedFloor > effectiveViewFloor) return null;
-    return store.turns.find((tr) => tr.floor === inspectedFloor) || null;
-  }, [inspectedFloor, store.turns, effectiveViewFloor]);
+    return visibleTurnsUpToView.find((tr) => tr.floor === inspectedFloor) || null;
+  }, [inspectedFloor, visibleTurnsUpToView, effectiveViewFloor]);
+
+  const inspectedFloorEvent = useMemo(() => {
+    if (inspectedFloor === null || inspectedFloor > effectiveViewFloor) return null;
+    return projected.events.find((ev) => ev.floor === inspectedFloor) || null;
+  }, [inspectedFloor, effectiveViewFloor, projected.events]);
+
+  const handleSaveAttribution = (
+    eventId: string,
+    params: { kind: ChronicleAttributionKind; speakerOrParties: string; note: string }
+  ) => {
+    onUpdateStore(
+      setChronicleAttributionOverride(store, eventId, {
+        ...params,
+        effectiveAtFloor: effectiveViewFloor,
+      })
+    );
+    setLastFeedback(
+      `已保存归属核对「${CHRONICLE_ATTRIBUTION_META[params.kind].label}」（自 F${effectiveViewFloor} 起生效，回退至更早楼层时不提前揭底）。`
+    );
+  };
+
+  const handleRemoveAttribution = (eventId: string) => {
+    onUpdateStore(removeChronicleAttributionOverride(store, eventId));
+    setLastFeedback("已清除该条归属核对标注。");
+  };
 
   const runIncrementalCuration = () => {
     if (scenario.sourceOrigin !== "builtin_demo") {
@@ -405,6 +445,73 @@ export function WorldChroniclePane({
           </div>
         </div>
 
+        {/* Local Tavern JSONL Import Diagnostics & Gap Notice */}
+        {store.importReport && (
+          <div
+            className="rounded-lg border px-4 py-2.5 text-xs flex flex-col gap-2"
+            style={{ backgroundColor: t.panelBg, borderColor: t.hairline }}
+          >
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex flex-wrap items-center gap-x-2 gap-y-1" style={{ color: t.inkSecondary }}>
+                <span className="font-medium" style={{ color: t.inkPrimary }}>
+                  本地酒馆存档已就绪（浏览器本地只读）
+                </span>
+                <span style={{ color: t.inkMuted }}>·</span>
+                <span>
+                  正文 {store.importReport.proseTurnCount} 楼（玩家 {store.importReport.userTurnCount} / 助手{" "}
+                  {store.importReport.assistantTurnCount}）
+                </span>
+                {store.importReport.summaryOnlyCount > 0 && (
+                  <>
+                    <span style={{ color: t.inkMuted }}>·</span>
+                    <span>仅摘要 {store.importReport.summaryOnlyCount} 楼</span>
+                  </>
+                )}
+                {store.importReport.discardedSwipeCount > 0 && (
+                  <>
+                    <span style={{ color: t.inkMuted }}>·</span>
+                    <span>已隔离未选旧 Swipe {store.importReport.discardedSwipeCount} 份</span>
+                  </>
+                )}
+                {store.importReport.internalBlockFloorsStripped > 0 && (
+                  <>
+                    <span style={{ color: t.inkMuted }}>·</span>
+                    <span>剥离内部块/菜单 {store.importReport.internalBlockFloorsStripped} 楼</span>
+                  </>
+                )}
+                {(store.importReport.variableFloorsStripped > 0 ||
+                  store.importReport.hiddenReasoningFloorsStripped > 0) && (
+                  <>
+                    <span style={{ color: t.inkMuted }}>·</span>
+                    <span>
+                      隔离变量/隐藏推理{" "}
+                      {store.importReport.variableFloorsStripped +
+                        store.importReport.hiddenReasoningFloorsStripped}{" "}
+                      处
+                    </span>
+                  </>
+                )}
+              </div>
+              <span className="font-mono-code text-[11px]" style={{ color: t.inkMuted }}>
+                {store.importReport.hasNdeMetadata ? "含 NDE 元数据（幕后已隔离）" : "纯聊天无 NDE 元数据"}
+              </span>
+            </div>
+
+            {store.importReport.gaps.length > 0 && (
+              <details className="text-[11.5px]">
+                <summary className="cursor-pointer font-medium" style={{ color: t.accent }}>
+                  查看 {store.importReport.gaps.length} 处跳行/系统行/缺口提示（未把未确认内部文本回退为正文）
+                </summary>
+                <ul className="mt-1.5 flex flex-col gap-1 list-disc pl-4" style={{ color: t.inkMuted }}>
+                  {store.importReport.gaps.map((gap, idx) => (
+                    <li key={`gap_${gap.lineNumber}_${idx}`}>{gap.reason}</li>
+                  ))}
+                </ul>
+              </details>
+            )}
+          </div>
+        )}
+
         {/* Time-Replay Floor Scrubber */}
         <div
           className="rounded-lg border px-4 py-3 flex flex-col gap-2.5"
@@ -447,7 +554,10 @@ export function WorldChroniclePane({
             min={0}
             max={maxFloor}
             value={effectiveViewFloor}
-            onChange={(e) => setViewFloor(Number(e.target.value))}
+            onChange={(e) => {
+              setViewFloor(Number(e.target.value));
+              setLastFeedback("");
+            }}
             className="w-full cursor-pointer accent-current"
             style={{ color: t.accent }}
             aria-label="时间线防剧透回放楼层"
@@ -656,7 +766,14 @@ export function WorldChroniclePane({
             [
               ["timeline", "岁月长河", projected.events.length, BookOpen],
               ["characters", "人物档案", projected.characters.length, Users],
-              ["promises", "约定与因果", projected.promises.length + projected.causalLinks.length, Link2],
+              [
+                "promises",
+                "约定与因果",
+                projected.promises.length +
+                  projected.causalLinks.length +
+                  projected.verifiedAttributions.length,
+                Link2,
+              ],
             ] as const
           ).map(([id, label, count, Icon]) => {
             const active = subTab === id;
@@ -757,7 +874,7 @@ export function WorldChroniclePane({
 
       {/* Main Content Area: 2-column Asymmetric Layout on Desktop when Source Prose Drawer is Open */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
-        <div className={inspectedTurn ? "lg:col-span-8 flex flex-col gap-4" : "lg:col-span-12 flex flex-col gap-4"}>
+        <div className={inspectedTurn ? "lg:col-span-7 flex flex-col gap-4" : "lg:col-span-12 flex flex-col gap-4"}>
           {/* SUB-VIEW 1: TIMELINE */}
           {subTab === "timeline" && (
             <div className="flex flex-col divide-y" style={{ borderColor: t.hairline }}>
@@ -770,6 +887,16 @@ export function WorldChroniclePane({
                   const tierMeta = EPISTEMIC_TIER_META[ev.epistemicTier];
                   const supersededTarget = ev.supersededById ? eventById.get(ev.supersededById) : null;
                   const isEditing = editingEventId === ev.id;
+                  const roleLabel =
+                    ev.provenanceKind === "historical_summary_only"
+                      ? null
+                      : ev.turnRole === "user"
+                        ? "玩家输入"
+                        : ev.isOpening
+                          ? "开场 · 助手楼"
+                          : ev.turnRole === "assistant"
+                            ? "助手楼"
+                            : null;
 
                   return (
                     <article
@@ -785,10 +912,31 @@ export function WorldChroniclePane({
                             onClick={() => setInspectedFloor(ev.floor)}
                             className="font-medium underline underline-offset-4 cursor-pointer"
                             style={{ color: t.accent }}
-                            title="查看该楼层原始正文"
+                            title="核对该楼层原始正文与前后上下文"
                           >
                             F{String(ev.floor).padStart(2, "0")}
                           </button>
+                          {roleLabel && (
+                            <>
+                              <span style={{ color: t.inkMuted }}>·</span>
+                              <span
+                                className="font-sans font-medium"
+                                style={{
+                                  color: ev.turnRole === "user" ? t.accent : t.inkSecondary,
+                                }}
+                              >
+                                {roleLabel}
+                              </span>
+                            </>
+                          )}
+                          {ev.swipeCount && ev.swipeCount > 1 && (
+                            <>
+                              <span style={{ color: t.inkMuted }}>·</span>
+                              <span style={{ color: t.inkMuted }}>
+                                S{ev.swipeId}/{ev.swipeCount}稿
+                              </span>
+                            </>
+                          )}
                           <span style={{ color: t.inkMuted }}>·</span>
                           <span
                             className="font-sans font-medium"
@@ -844,7 +992,7 @@ export function WorldChroniclePane({
                             className="text-xs cursor-pointer hover:underline"
                             style={{ color: t.inkMuted }}
                           >
-                            溯源正文
+                            核对原楼
                           </button>
                           <button
                             type="button"
@@ -950,6 +1098,27 @@ export function WorldChroniclePane({
                       {ev.userCorrection && !isEditing && (
                         <div className="text-xs" style={{ color: t.accent }}>
                           玩家勘误注：{ev.userCorrection.note}
+                        </div>
+                      )}
+
+                      {ev.attributionNote && (
+                        <div className="text-xs flex flex-wrap items-center gap-x-2 gap-y-0.5" style={{ color: t.accent }}>
+                          <span className="font-medium">
+                            归属核对：{CHRONICLE_ATTRIBUTION_META[ev.attributionNote.kind].label}
+                          </span>
+                          {ev.attributionNote.speakerOrParties && (
+                            <span style={{ color: t.inkSecondary }}>
+                              · {ev.attributionNote.speakerOrParties}
+                            </span>
+                          )}
+                          {ev.attributionNote.note && (
+                            <span style={{ color: t.inkMuted }}>
+                              （{ev.attributionNote.note}）
+                            </span>
+                          )}
+                          <span className="font-mono-code text-[11px]" style={{ color: t.inkMuted }}>
+                            [F{ev.attributionNote.effectiveAtFloor} 确认]
+                          </span>
                         </div>
                       )}
 
@@ -1095,61 +1264,106 @@ export function WorldChroniclePane({
             </div>
           )}
 
-          {/* SUB-VIEW 3: PROMISES & CAUSAL LINKS */}
+          {/* SUB-VIEW 3: PROMISES, VERIFIED ATTRIBUTIONS & CAUSAL LINKS */}
           {subTab === "promises" && (
             <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
-              {/* Promises & Open Threads */}
-              <div className="flex flex-col gap-3">
-                <h3
-                  className="font-editorial text-lg font-medium border-b pb-2"
-                  style={{ color: t.inkPrimary, borderColor: t.hairline }}
-                >
-                  约定与未竟事项（{projected.promises.length}）
-                </h3>
-                {projected.promises.length === 0 ? (
-                  <p className="text-xs py-4" style={{ color: t.inkMuted }}>
-                    当前楼层前尚未记录明确约定或未竟托付。
-                  </p>
-                ) : (
-                  <div className="flex flex-col divide-y" style={{ borderColor: t.hairline }}>
-                    {projected.promises.map((prm) => (
-                      <div key={prm.id} className="py-3.5 first:pt-1 flex flex-col gap-1.5">
-                        <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
-                          <span className="font-mono-code" style={{ color: t.accent }}>
+              {/* Promises & Verified Old-Promise Attributions */}
+              <div className="flex flex-col gap-5">
+                <div className="flex flex-col gap-3">
+                  <h3
+                    className="font-editorial text-lg font-medium border-b pb-2"
+                    style={{ color: t.inkPrimary, borderColor: t.hairline }}
+                  >
+                    已核对归属与旧约线索（{projected.verifiedAttributions.length}）
+                  </h3>
+                  {projected.verifiedAttributions.length === 0 ? (
+                    <p className="text-xs py-2 leading-relaxed" style={{ color: t.inkMuted }}>
+                      当前楼层前暂无手动核对标注。可在「岁月长河」中搜索旧约并点开「核对原楼」，对照前后楼标明是谁提议、是否说出口或是否双方已同意。
+                    </p>
+                  ) : (
+                    <div className="flex flex-col divide-y" style={{ borderColor: t.hairline }}>
+                      {projected.verifiedAttributions.map((item) => (
+                        <div key={item.eventId} className="py-3 first:pt-1 flex flex-col gap-1">
+                          <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
                             <button
                               type="button"
-                              onClick={() => setInspectedFloor(prm.madeAtFloor)}
-                              className="underline underline-offset-2 cursor-pointer"
+                              onClick={() => setInspectedFloor(item.floor)}
+                              className="font-mono-code underline underline-offset-2 cursor-pointer"
+                              style={{ color: t.accent }}
                             >
-                              F{String(prm.madeAtFloor).padStart(2, "0")}
+                              F{String(item.floor).padStart(2, "0")} ·{" "}
+                              {item.turnRole === "user" ? "玩家输入" : "助手楼"}
                             </button>
-                            {" · "}
-                            {prm.parties.join(" / ")}
-                          </span>
-                          <span
-                            className="font-medium"
-                            style={{
-                              color:
-                                prm.status === "fulfilled"
-                                  ? t.success
-                                  : prm.status === "expired" || prm.status === "broken"
-                                    ? t.danger
-                                    : t.inkPrimary,
-                            }}
-                          >
-                            {PROMISE_STATUS_TEXT[prm.status] || prm.status}
-                          </span>
+                            <span className="font-medium" style={{ color: t.inkPrimary }}>
+                              {CHRONICLE_ATTRIBUTION_META[item.note.kind].label}
+                            </span>
+                          </div>
+                          <div className="font-editorial text-sm" style={{ color: t.inkPrimary }}>
+                            {item.eventTitle}
+                          </div>
+                          {(item.note.speakerOrParties || item.note.note) && (
+                            <p className="text-xs leading-relaxed" style={{ color: t.inkSecondary }}>
+                              {[item.note.speakerOrParties, item.note.note].filter(Boolean).join(" · ")}
+                            </p>
+                          )}
                         </div>
-                        <div className="font-editorial text-sm font-medium" style={{ color: t.inkPrimary }}>
-                          {prm.title}
+                      ))}
+                    </div>
+                  )}
+                </div>
+
+                <div className="flex flex-col gap-3">
+                  <h3
+                    className="font-editorial text-lg font-medium border-b pb-2"
+                    style={{ color: t.inkPrimary, borderColor: t.hairline }}
+                  >
+                    约定与未竟事项（{projected.promises.length}）
+                  </h3>
+                  {projected.promises.length === 0 ? (
+                    <p className="text-xs py-2" style={{ color: t.inkMuted }}>
+                      当前楼层前尚未记录自动归纳的约定（确定性 L0 不靠关键词正则猜测约定，避免把单方提议误报为双方已同意）。
+                    </p>
+                  ) : (
+                    <div className="flex flex-col divide-y" style={{ borderColor: t.hairline }}>
+                      {projected.promises.map((prm) => (
+                        <div key={prm.id} className="py-3.5 first:pt-1 flex flex-col gap-1.5">
+                          <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                            <span className="font-mono-code" style={{ color: t.accent }}>
+                              <button
+                                type="button"
+                                onClick={() => setInspectedFloor(prm.madeAtFloor)}
+                                className="underline underline-offset-2 cursor-pointer"
+                              >
+                                F{String(prm.madeAtFloor).padStart(2, "0")}
+                              </button>
+                              {" · "}
+                              {prm.parties.join(" / ")}
+                            </span>
+                            <span
+                              className="font-medium"
+                              style={{
+                                color:
+                                  prm.status === "fulfilled"
+                                    ? t.success
+                                    : prm.status === "expired" || prm.status === "broken"
+                                      ? t.danger
+                                      : t.inkPrimary,
+                              }}
+                            >
+                              {PROMISE_STATUS_TEXT[prm.status] || prm.status}
+                            </span>
+                          </div>
+                          <div className="font-editorial text-sm font-medium" style={{ color: t.inkPrimary }}>
+                            {prm.title}
+                          </div>
+                          <p className="text-xs leading-relaxed" style={{ color: t.inkSecondary }}>
+                            {prm.summary}
+                          </p>
                         </div>
-                        <p className="text-xs leading-relaxed" style={{ color: t.inkSecondary }}>
-                          {prm.summary}
-                        </p>
-                      </div>
-                    ))}
-                  </div>
-                )}
+                      ))}
+                    </div>
+                  )}
+                </div>
               </div>
 
               {/* Causal Links (Solid Confirmed vs Dashed Echo) */}
@@ -1236,52 +1450,22 @@ export function WorldChroniclePane({
           )}
         </div>
 
-        {/* Source Prose Inspection Margin Panel */}
+        {/* Source Prose & Context Verification Margin Panel */}
         {inspectedTurn && (
-          <aside
-            className="lg:col-span-4 rounded-lg border p-4 sm:p-5 flex flex-col gap-3 lg:sticky lg:top-6"
-            style={{ backgroundColor: t.panelBg, borderColor: t.panelBorder }}
-          >
-            <div className="flex items-center justify-between gap-2 border-b pb-2.5" style={{ borderColor: t.hairline }}>
-              <div>
-                <div className="font-mono-code text-xs" style={{ color: t.accent }}>
-                  {inspectedTurn.sourceKind === "historical_summary_only"
-                    ? "历史摘要记录（非正文原句）"
-                    : "原楼层正文溯源"}{" "}
-                  · F{String(inspectedTurn.floor).padStart(2, "0")} · S{inspectedTurn.swipeId}
-                </div>
-                <div className="text-xs mt-0.5" style={{ color: t.inkMuted }}>
-                  {inspectedTurn.sourceKind === "historical_summary_only"
-                    ? "导入快照仅含历史摘要，无对应公开正文"
-                    : inspectedTurn.role === "user"
-                      ? `玩家（${store.userName}）输入`
-                      : "故事正文叙述"}
-                </div>
-              </div>
-              <button
-                type="button"
-                onClick={() => setInspectedFloor(null)}
-                aria-label="关闭正文溯源"
-                className="p-1 rounded cursor-pointer"
-                style={{ color: t.inkMuted }}
-              >
-                <X className="w-4 h-4" />
-              </button>
-            </div>
-            <p
-              className="font-editorial text-sm leading-loose whitespace-pre-wrap"
-              style={{ color: t.inkPrimary }}
-            >
-              {inspectedTurn.sourceKind === "historical_summary_only"
-                ? inspectedTurn.summary || "（该楼层仅存摘要记录，无原始正文）"
-                : inspectedTurn.prose}
-            </p>
-            <div className="text-[11px] pt-2 border-t" style={{ borderColor: t.hairline, color: t.inkMuted }}>
-              {inspectedTurn.sourceKind === "historical_summary_only"
-                ? "此条来自导入快照的压缩历史摘要，不作为正文原句使用，也不会为幕后记录提供公开依据。"
-                : "源楼层文本为只读引用，绘卷中的归纳与勘误均以此处原文为唯一事实依据。"}
-            </div>
-          </aside>
+          <FloorContextInspector
+            theme={t}
+            turn={inspectedTurn}
+            visibleTurns={visibleTurnsUpToView}
+            hasFutureTurnsAfterView={hasFutureTurnsAfterView}
+            effectiveViewFloor={effectiveViewFloor}
+            userName={store.userName}
+            searchQuery={searchQuery}
+            linkedEvent={inspectedFloorEvent}
+            onJumpToFloor={(f) => setInspectedFloor(f)}
+            onClose={() => setInspectedFloor(null)}
+            onSaveAttribution={handleSaveAttribution}
+            onRemoveAttribution={handleRemoveAttribution}
+          />
         )}
       </div>
     </div>

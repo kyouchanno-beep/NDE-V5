@@ -1,5 +1,11 @@
 import { computeBranchSig, sanitizeEpistemicType } from "../nde-v5/ledger";
-import { extractSummaryFromMessage, stripSillyTavernComments } from "../nde-v5/harvester";
+import {
+  DEFAULT_STRIP_TAGS,
+  extractGameProse,
+  extractSummaryFromMessage,
+  stripNoiseTagsFromUserText,
+  stripSillyTavernComments,
+} from "../nde-v5/harvester";
 import type { EpistemicType, LedgerFactRecord, NdeV5State } from "../nde-v5/types";
 import type { RawChatMessage } from "../nde-v5/harvester";
 import type {
@@ -13,6 +19,7 @@ import type {
   OffscreenActorDossier,
   PlayerSafeChronicleInput,
   PlayerVisibleEpistemicTier,
+  TavernImportGapKind,
   WithheldFactAuditEntry,
   WithheldFactReason,
 } from "./types";
@@ -41,36 +48,397 @@ export function computeProductionStateDigest(state: NdeV5State): string {
   return hashFullString(JSON.stringify(state));
 }
 
-const INTERNAL_BLOCK_TAG_NAMES =
-  "think|thinking|thought|reasoning|reflection|scratchpad|cot|analysis|summary|wave_summary|status|statusbar|mvu|nde_state|nde_internal|system_note";
+/**
+ * Extra preset-level noise wrapper tags stripped on top of production `DEFAULT_STRIP_TAGS`
+ * (read-only reuse of `extractGameProse` & `stripNoiseTagsFromUserText` from `nde-v5/harvester`).
+ */
+export const CURATOR_EXTRA_STRIP_TAGS = [
+  "reasoning",
+  "reflection",
+  "scratchpad",
+  "analysis",
+  "plan",
+  "outline",
+  "draft",
+  "self_check",
+  "selfcheck",
+  "check",
+  "checker",
+  "review",
+  "critique",
+  "choices",
+  "choice",
+  "actions",
+  "action",
+  "action_menu",
+  "menu",
+  "suggestions",
+  "suggestion",
+  "next_actions",
+  "next_steps",
+  "director_guidance",
+  "commentary",
+  "comments",
+  "aside_comment",
+  "meta",
+  "metadata",
+  "author_note",
+  "authors_note",
+  "recall",
+  "supplement",
+  "mvu",
+  "nde_state",
+  "nde_internal",
+  "variables",
+  "update_variable",
+  "status_panel",
+  "debug",
+  "log",
+  "wave_summary",
+];
+
+const ALL_CURATOR_NOISE_TAGS = Array.from(
+  new Set([...DEFAULT_STRIP_TAGS, ...CURATOR_EXTRA_STRIP_TAGS].map((t) => t.toLowerCase()))
+);
+const ALL_CURATOR_NOISE_TAG_SET = new Set(ALL_CURATOR_NOISE_TAGS);
+
+const CURATOR_PROTECTED_PROSE_TAGS = new Set([
+  "game",
+  "story",
+  "content",
+  "narrative",
+  "prose",
+  "maintext",
+  "main_text",
+  "body",
+  "response",
+  "reply",
+  "output",
+  "chapter",
+  "scene",
+  "dialogue",
+  "text",
+]);
+
+const CURATOR_STANDARD_HTML_TAGS = new Set([
+  "div",
+  "span",
+  "p",
+  "br",
+  "hr",
+  "b",
+  "i",
+  "u",
+  "s",
+  "strong",
+  "em",
+  "a",
+  "img",
+  "ul",
+  "ol",
+  "li",
+  "dl",
+  "dt",
+  "dd",
+  "h1",
+  "h2",
+  "h3",
+  "h4",
+  "h5",
+  "h6",
+  "blockquote",
+  "pre",
+  "code",
+  "font",
+  "center",
+  "section",
+  "aside",
+  "article",
+  "header",
+  "footer",
+  "nav",
+  "main",
+  "figure",
+  "figcaption",
+  "sup",
+  "sub",
+  "small",
+  "mark",
+  "del",
+  "ins",
+  "ruby",
+  "rt",
+  "rp",
+  "q",
+  "cite",
+]);
+
+const PRESET_NOISE_CONTAINER_RE =
+  /<(div|section|aside|nav|footer)\b[^>]*(?:class|id|data-[a-z0-9_-]+)\s*=\s*["'][^"']*(?:option|choice|action|menu|comment|audit|self[-_]?check|think|thought|cot|hidden|meta|status|hud|variable|mvu|summary|director)[^"']*["'][^>]*>[\s\S]*?<\/\1>/gi;
+
+const HARVESTER_NO_PROSE_PLACEHOLDER_RE = /^\[本轮正文未产出：[\s\S]*\]$/;
+
+function escapeCuratorRegex(s: string): string {
+  return s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function stripUnclosedNoiseTail(text: string): { text: string; strippedTag: string | null } {
+  let out = text;
+  let strippedTag: string | null = null;
+  const openTagRe = /<([a-zA-Z_][\w-]{0,31})\b[^>]*>/g;
+  let m: RegExpExecArray | null;
+  while ((m = openTagRe.exec(out)) !== null) {
+    const rawName = m[1];
+    const lower = rawName.toLowerCase();
+    if (!ALL_CURATOR_NOISE_TAG_SET.has(lower)) continue;
+    const closeRe = new RegExp(`<\\/${escapeCuratorRegex(rawName)}\\s*>`, "i");
+    if (!closeRe.test(out.slice(m.index + m[0].length))) {
+      strippedTag = rawName;
+      out = out.slice(0, m.index).trimEnd();
+      break;
+    }
+  }
+  return { text: out, strippedTag };
+}
+
+function stripKnownPairedNoiseBlocks(text: string): { text: string; strippedAny: boolean } {
+  let strippedAny = false;
+  let out = text;
+  const alt = ALL_CURATOR_NOISE_TAGS.map(escapeCuratorRegex).join("|");
+  const pairedRe = new RegExp(`<(${alt})\\b[^>]*>[\\s\\S]*?<\\/\\1\\s*>`, "gi");
+  out = out.replace(pairedRe, () => {
+    strippedAny = true;
+    return "";
+  });
+  out = out.replace(PRESET_NOISE_CONTAINER_RE, () => {
+    strippedAny = true;
+    return "";
+  });
+  return { text: out, strippedAny };
+}
+
+function detectSoleUnrecognizedWrapper(text: string): string | null {
+  const trimmed = text.trim();
+  if (!trimmed.startsWith("<") || !trimmed.endsWith(">")) return null;
+  const m = trimmed.match(/^<([a-zA-Z_][\w-]{0,31})\b[^>]*>[\s\S]*<\/\1\s*>$/);
+  if (!m) return null;
+  const tagName = m[1];
+  const lower = tagName.toLowerCase();
+  if (
+    CURATOR_PROTECTED_PROSE_TAGS.has(lower) ||
+    CURATOR_STANDARD_HTML_TAGS.has(lower) ||
+    ALL_CURATOR_NOISE_TAG_SET.has(lower)
+  ) {
+    return null;
+  }
+  return tagName;
+}
+
+function looksLikePureStructuredPayload(text: string): boolean {
+  const trimmed = text.trim();
+  if (!trimmed) return false;
+  if (
+    (trimmed.startsWith("{") && trimmed.endsWith("}")) ||
+    (trimmed.startsWith("[") && trimmed.endsWith("]"))
+  ) {
+    try {
+      const parsed = JSON.parse(trimmed);
+      return parsed !== null && typeof parsed === "object";
+    } catch {
+      return false;
+    }
+  }
+  return false;
+}
+
+export interface CleanTurnProseResult {
+  prose: string;
+  summary?: string;
+  hadInternalBlocksStripped: boolean;
+  gapKind?: TavernImportGapKind;
+  gapNotice?: string;
+}
 
 /**
- * Cleans raw chat message prose for player-side Chronicle reading:
- * - Strips SillyTavern HTML comments
- * - Strips ALL reasoning / CoT / internal tags (`<think>`, `<thinking>`, `<thought>`, `<reasoning>`,
- *   `<scratchpad>`, `<cot>`, `<analysis>`, `<summary>`, `<wave_summary>`, `<status>`, `<mvu>`, etc.)
- * - Strips CoT `<details><summary>Thinking...</summary>...</details>` wrappers
- * - Strips unclosed trailing `<think>` / `<thinking>` / `<thought>` blocks
- * - NEVER duplicates `<summary>` content into chat prose!
+ * Extracts player-safe public prose for a single chat turn by reusing production
+ * `extractGameProse` / `stripNoiseTagsFromUserText` plus fail-closed Curator guards:
+ * - Strips preset CoT/thinking/self-check/options/action-menu/comment/script/style/variable blocks;
+ * - Separates `<summary>` / `<wave_summary>` strictly from prose;
+ * - On truncated `<game>`, unclosed internal blocks, sole unrecognized custom wrappers,
+ *   or pure structured JSON payloads, refuses to promote unconfirmed internal text into public prose
+ *   and returns an explicit `gapKind` + `gapNotice`.
  */
-export function cleanChatProseForChronicle(rawMes: string): string {
-  const withoutComments = stripSillyTavernComments(String(rawMes || ""));
-  const pairedTagRe = new RegExp(
-    `<(?:${INTERNAL_BLOCK_TAG_NAMES})(?:\\s[^>]*)?>[\\s\\S]*?<\\/(?:${INTERNAL_BLOCK_TAG_NAMES})>`,
-    "gi"
-  );
-  const cotDetailsRe =
-    /<details[^>]*>\s*<summary[^>]*>[^<]*(?:think|thought|reason|cot|思考|推理|思维|内部|摘要|summary)[^<]*<\/summary>[\s\S]*?<\/details>/gi;
-  const unclosedThinkRe = /<(?:think|thinking|thought|reasoning|scratchpad)(?:\s[^>]*)?>[\s\S]*$/gi;
+export function extractCleanTurnProse(
+  rawMes: string,
+  role: "user" | "assistant" = "assistant"
+): CleanTurnProseResult {
+  const raw = String(rawMes || "");
+  if (!raw.trim()) {
+    return { prose: "", hadInternalBlocksStripped: false };
+  }
 
-  return withoutComments
-    .replace(cotDetailsRe, "")
-    .replace(pairedTagRe, "")
-    .replace(unclosedThinkRe, "")
+  const summary = extractSummaryFromMessage(raw) || undefined;
+  const withoutComments = stripSillyTavernComments(raw);
+  let hadInternalBlocksStripped = withoutComments !== raw;
+
+  if (role === "user") {
+    const preContainerStripped = withoutComments.replace(PRESET_NOISE_CONTAINER_RE, () => {
+      hadInternalBlocksStripped = true;
+      return "";
+    });
+    const strippedUser = stripNoiseTagsFromUserText(preContainerStripped, CURATOR_EXTRA_STRIP_TAGS);
+    if (strippedUser !== preContainerStripped.trim()) {
+      hadInternalBlocksStripped = true;
+    }
+    const unclosed = stripUnclosedNoiseTail(strippedUser);
+    if (unclosed.strippedTag) {
+      hadInternalBlocksStripped = true;
+    }
+    const finalUserProse = unclosed.text
+      .replace(/<[^>]+>/g, "")
+      .replace(/\r\n/g, "\n")
+      .replace(/\n{3,}/g, "\n\n")
+      .trim();
+    if (!finalUserProse && unclosed.strippedTag) {
+      return {
+        prose: "",
+        summary,
+        hadInternalBlocksStripped: true,
+        gapKind: "internal_block_only",
+        gapNotice: `该楼层仅含未闭合内部标签 <${unclosed.strippedTag}>，未纳入公开正文。`,
+      };
+    }
+    return {
+      prose: finalUserProse,
+      summary,
+      hadInternalBlocksStripped,
+    };
+  }
+
+  // Assistant turn: handle truncated `<game>` cleanly without leaking pre-`<game>` CoT blocks
+  let working = withoutComments;
+  let truncatedProseNotice: string | undefined;
+  const hasOpenGame = /<game\b[^>]*>/i.test(working);
+  const hasCloseGame = /<\/game\s*>/i.test(working);
+  if (hasOpenGame && !hasCloseGame) {
+    const openMatch = /<game\b[^>]*>/i.exec(working);
+    if (openMatch) {
+      if (openMatch.index > 0) hadInternalBlocksStripped = true;
+      working = working.slice(openMatch.index + openMatch[0].length);
+      truncatedProseNotice = "该楼层 <game> 正文标签未闭合（疑似输出中断），已保守忽略标签前的内部块。";
+    }
+  }
+
+  // Strip classed preset containers (e.g. `<div class="options">`, `<aside class="comment">`) before harvester
+  const withoutContainers = working.replace(PRESET_NOISE_CONTAINER_RE, () => {
+    hadInternalBlocksStripped = true;
+    return "";
+  });
+
+  // Check fail-closed sole unrecognized wrapper (e.g. `<custom_internal_shell>...</custom_internal_shell>`)
+  // AFTER removing known noise tags so unknown preset metadata shells NEVER fall back into public prose.
+  const preNoiseCheck = stripKnownPairedNoiseBlocks(withoutContainers);
+  if (preNoiseCheck.strippedAny) {
+    hadInternalBlocksStripped = true;
+  }
+  const soleUnknownTag = detectSoleUnrecognizedWrapper(preNoiseCheck.text);
+  if (soleUnknownTag) {
+    return {
+      prose: "",
+      summary,
+      hadInternalBlocksStripped: true,
+      gapKind: "unrecognized_wrapper",
+      gapNotice: `检测到未识别的自定义外壳 <${soleUnknownTag}> 且外壳外无公开正文，保守留白以免泄露内部文本。`,
+    };
+  }
+
+  // Guard unclosed noise tag tails before passing to `extractGameProse`
+  const unclosedCheck = stripUnclosedNoiseTail(withoutContainers);
+  if (unclosedCheck.strippedTag) {
+    hadInternalBlocksStripped = true;
+  }
+
+  const extracted = extractGameProse(unclosedCheck.text, {
+    stripTags: CURATOR_EXTRA_STRIP_TAGS,
+  });
+
+  if (HARVESTER_NO_PROSE_PLACEHOLDER_RE.test(extracted.trim())) {
+    return {
+      prose: "",
+      summary,
+      hadInternalBlocksStripped: true,
+      gapKind: "internal_block_only",
+      gapNotice: summary
+        ? "该楼层仅含摘要与内部外壳，无公开正文。"
+        : "该楼层仅含内部思考/菜单/控制外壳，未产出可确认公开正文。",
+    };
+  }
+
+  const normalizedProse = extracted
     .replace(/<[^>]+>/g, "")
     .replace(/\r\n/g, "\n")
     .replace(/\n{3,}/g, "\n\n")
     .trim();
+
+  if (!normalizedProse) {
+    if (hadInternalBlocksStripped && !summary) {
+      return {
+        prose: "",
+        summary,
+        hadInternalBlocksStripped: true,
+        gapKind: "internal_block_only",
+        gapNotice: "该楼层剥离内部块、脚本或选项菜单后无剩余公开正文。",
+      };
+    }
+    return {
+      prose: "",
+      summary,
+      hadInternalBlocksStripped,
+      gapKind: truncatedProseNotice ? "truncated_prose_tag" : undefined,
+      gapNotice: truncatedProseNotice,
+    };
+  }
+
+  if (looksLikePureStructuredPayload(normalizedProse)) {
+    return {
+      prose: "",
+      summary,
+      hadInternalBlocksStripped: true,
+      gapKind: "structured_payload_only",
+      gapNotice: "该楼层仅含原始 JSON 结构数据，未作为公开剧情正文展示。",
+    };
+  }
+
+  if (normalizedProse.length + 12 < withoutComments.trim().length) {
+    hadInternalBlocksStripped = true;
+  }
+
+  return {
+    prose: normalizedProse,
+    summary,
+    hadInternalBlocksStripped,
+    gapKind: truncatedProseNotice ? "truncated_prose_tag" : undefined,
+    gapNotice: truncatedProseNotice,
+  };
+}
+
+/**
+ * Cleans raw chat message prose for player-side Chronicle reading:
+ * Reuses production `extractGameProse` / `stripNoiseTagsFromUserText` plus fail-closed guards.
+ */
+export function cleanChatProseForChronicle(
+  rawMes: string,
+  role: "user" | "assistant" = "assistant"
+): string {
+  return extractCleanTurnProse(rawMes, role).prose;
+}
+
+interface CuratorRawFloorMeta {
+  isOpening?: boolean;
+  speakerName?: string;
+  swipeCount?: number;
+  hadInternalBlocksStripped?: boolean;
+  gapNotice?: string;
 }
 
 /**
@@ -83,17 +451,30 @@ export function extractCuratorChatTurns(chat: RawChatMessage[]): CuratorChatTurn
   for (let i = 0; i < chat.length; i++) {
     const msg = chat[i];
     if (!msg || msg.is_system) continue;
+    const role: "user" | "assistant" = msg.is_user ? "user" : "assistant";
     const raw = String(msg.mes || "");
-    const prose = cleanChatProseForChronicle(raw);
-    const summary = extractSummaryFromMessage(raw);
+    const cleaned = extractCleanTurnProse(raw, role);
+    const prose = cleaned.prose;
+    const summary = cleaned.summary || "";
     if (!prose && !summary) continue;
+
+    const rawMeta = (msg.extra as Record<string, unknown> | undefined)?.__curatorFloorMeta as
+      | CuratorRawFloorMeta
+      | undefined;
+
     turns.push({
       floor: i,
-      role: msg.is_user ? "user" : "assistant",
+      role,
       swipeId: typeof msg.swipe_id === "number" && msg.swipe_id >= 0 ? msg.swipe_id : 0,
       sourceKind: prose ? "chat_prose" : "historical_summary_only",
       prose,
       summary: summary || undefined,
+      isOpening: rawMeta?.isOpening ?? (i === 0 && role === "assistant"),
+      speakerName: rawMeta?.speakerName || undefined,
+      swipeCount: rawMeta?.swipeCount,
+      hadInternalBlocksStripped:
+        cleaned.hadInternalBlocksStripped || rawMeta?.hadInternalBlocksStripped || undefined,
+      gapNotice: rawMeta?.gapNotice || cleaned.gapNotice || undefined,
     });
   }
   return turns;
@@ -1043,9 +1424,16 @@ export function buildPlayerSafeChronicleInput(
   for (const arc of macro.characterArcs || []) {
     if (arc?.name?.trim()) candidatePersonNames.add(arc.name.trim());
   }
+  for (const t of turns) {
+    if (t.sourceKind === "chat_prose" && t.role === "assistant" && t.speakerName?.trim()) {
+      candidatePersonNames.add(t.speakerName.trim());
+    }
+  }
   const confirmedPublicCharacters = Array.from(candidatePersonNames).filter((name) => {
     const low = name.toLowerCase();
-    if (!name || low === normUser || low === "玩家" || low === "主角") return false;
+    if (!name || low === normUser || low === "玩家" || low === "主角" || low === "narrator" || low === "system") {
+      return false;
+    }
     return allPublicProseUpToAsOf.includes(name);
   });
 

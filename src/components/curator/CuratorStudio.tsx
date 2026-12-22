@@ -1,10 +1,11 @@
 import React, { useMemo, useRef, useState } from "react";
-import { BookMarked, Compass, Upload } from "lucide-react";
+import { BookMarked, Compass, FileText, Upload } from "lucide-react";
 import { listBuiltinCuratorScenarios } from "../../../curator/demo-fixtures";
 import {
   importEvalSnapshotForCurator,
   ingestChronicleBaseline,
 } from "../../../curator/chronicle";
+import { importTavernJsonlForCurator } from "../../../curator/tavern-jsonl";
 import { createInitialOffscreenStore } from "../../../curator/offscreen";
 import type {
   CuratorSourceBundle,
@@ -28,7 +29,8 @@ export function CuratorStudio({ theme: t }: CuratorStudioProps) {
   const [trackMode, setTrackMode] = useState<TrackMode>("chronicle");
   const [importError, setImportError] = useState<string>("");
 
-  const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const snapshotInputRef = useRef<HTMLInputElement | null>(null);
+  const jsonlInputRef = useRef<HTMLInputElement | null>(null);
 
   const activeScenario = useMemo(
     () => scenarios.find((s) => s.scenarioId === activeScenarioId) || scenarios[0],
@@ -79,6 +81,39 @@ export function CuratorStudio({ theme: t }: CuratorStudioProps) {
     }));
   };
 
+  const mountImportedBundle = (bundle: CuratorSourceBundle) => {
+    const baseline = ingestChronicleBaseline(bundle);
+    const offStore = createInitialOffscreenStore(bundle);
+
+    setScenarios((prev) => {
+      const filtered = prev.filter((s) => s.scenarioId !== bundle.scenarioId);
+      return [bundle, ...filtered];
+    });
+    setChronicleById((prev) => ({ ...prev, [bundle.scenarioId]: baseline }));
+    setOffscreenById((prev) => ({ ...prev, [bundle.scenarioId]: offStore }));
+    setActiveScenarioId(bundle.scenarioId);
+    setTrackMode("chronicle");
+  };
+
+  const handleImportTavernJsonlFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    setImportError("");
+    try {
+      const text = await file.text();
+      const res = importTavernJsonlForCurator(text, { fileName: file.name });
+      if (!res.ok) {
+        setImportError(res.error);
+        return;
+      }
+      mountImportedBundle(res.bundle);
+    } catch {
+      setImportError("读取本地文件失败，请确认选择的是可读的酒馆单聊 .jsonl 文件。");
+    } finally {
+      if (jsonlInputRef.current) jsonlInputRef.current.value = "";
+    }
+  };
+
   const handleImportSnapshotFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
@@ -91,28 +126,17 @@ export function CuratorStudio({ theme: t }: CuratorStudioProps) {
         setImportError(res.error);
         return;
       }
-      const bundle = res.bundle;
-      const baseline = ingestChronicleBaseline(bundle);
-      const offStore = createInitialOffscreenStore(bundle);
-
-      setScenarios((prev) => {
-        const filtered = prev.filter((s) => s.scenarioId !== bundle.scenarioId);
-        return [bundle, ...filtered];
-      });
-      setChronicleById((prev) => ({ ...prev, [bundle.scenarioId]: baseline }));
-      setOffscreenById((prev) => ({ ...prev, [bundle.scenarioId]: offStore }));
-      setActiveScenarioId(bundle.scenarioId);
-      setTrackMode("chronicle");
+      mountImportedBundle(res.bundle);
     } catch {
-      setImportError("无法解析 JSON 文件，请确认上传的是标准 NdeEvalSnapshotV1 快照。");
+      setImportError("无法解析 JSON 文件，请确认上传的是标准 NdeEvalSnapshotV1 快照（酒馆单聊请使用「导入酒馆 JSONL」）。");
     } finally {
-      if (fileInputRef.current) fileInputRef.current.value = "";
+      if (snapshotInputRef.current) snapshotInputRef.current.value = "";
     }
   };
 
   return (
     <div className="flex-1 w-full max-w-[1160px] mx-auto px-4 sm:px-8 py-6 sm:py-8 flex flex-col gap-6">
-      {/* Top Operational Utility Ribbon: Track Switcher + Scenario Selector + Snapshot Import */}
+      {/* Top Operational Utility Ribbon: Track Switcher + Scenario Selector + Local Imports */}
       <div
         className="flex flex-col md:flex-row md:items-center justify-between gap-4 border-b pb-4"
         style={{ borderColor: t.hairline }}
@@ -168,15 +192,18 @@ export function CuratorStudio({ theme: t }: CuratorStudioProps) {
           </button>
         </div>
 
-        {/* Scenario Loader + Real NDE Snapshot Import */}
-        <div className="flex flex-wrap items-center gap-2.5 text-xs shrink-0">
+        {/* Scenario Loader + Local Tavern JSONL & Real NDE Snapshot Import */}
+        <div className="flex flex-wrap items-center gap-2 text-xs shrink-0">
           <label htmlFor="curator-scenario-select" className="sr-only">
             选择故事存档
           </label>
           <select
             id="curator-scenario-select"
             value={activeScenario.scenarioId}
-            onChange={(e) => setActiveScenarioId(e.target.value)}
+            onChange={(e) => {
+              setImportError("");
+              setActiveScenarioId(e.target.value);
+            }}
             className="px-3 py-1.5 rounded-md border text-xs cursor-pointer max-w-[260px]"
             style={{
               backgroundColor: t.inputBg,
@@ -192,7 +219,28 @@ export function CuratorStudio({ theme: t }: CuratorStudioProps) {
           </select>
 
           <input
-            ref={fileInputRef}
+            ref={jsonlInputRef}
+            type="file"
+            accept=".jsonl,.txt,application/x-ndjson,text/plain"
+            onChange={handleImportTavernJsonlFile}
+            className="hidden"
+            aria-label="导入本地酒馆单聊 JSONL"
+          />
+          <button
+            type="button"
+            onClick={() => jsonlInputRef.current?.click()}
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md text-xs font-medium cursor-pointer whitespace-nowrap shrink-0"
+            style={{
+              backgroundColor: t.accent,
+              color: t.accentTextOnSolid,
+            }}
+          >
+            <FileText className="w-3.5 h-3.5" />
+            导入酒馆 JSONL
+          </button>
+
+          <input
+            ref={snapshotInputRef}
             type="file"
             accept=".json,application/json"
             onChange={handleImportSnapshotFile}
@@ -201,7 +249,7 @@ export function CuratorStudio({ theme: t }: CuratorStudioProps) {
           />
           <button
             type="button"
-            onClick={() => fileInputRef.current?.click()}
+            onClick={() => snapshotInputRef.current?.click()}
             className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md border text-xs cursor-pointer whitespace-nowrap shrink-0"
             style={{
               borderColor: t.hairline,
@@ -217,6 +265,7 @@ export function CuratorStudio({ theme: t }: CuratorStudioProps) {
 
       {importError && (
         <div
+          role="alert"
           className="rounded-md border px-3.5 py-2 text-xs"
           style={{ borderColor: t.danger, color: t.danger, backgroundColor: t.surfaceSubtle }}
         >
