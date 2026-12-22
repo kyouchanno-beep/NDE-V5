@@ -13,6 +13,9 @@ import type {
   NarrativeProfile,
   NarrativeToneId,
   NdeV5State,
+  PlantedTraceProvenanceStatus,
+  PlantedTraceRecord,
+  TraceProseSourceRef,
   RhythmProfile,
   ScenePace,
   SparkItem,
@@ -936,6 +939,170 @@ const SPARK_URGENCY_WEIGHT: Record<SparkItem["urgency"], number> = {
   casual: 1,
 };
 
+const TRACE_PROSE_SINGLE_FLOOR_MAX_CHARS = 800;
+const TRACE_PROSE_CATCHUP_FLOOR_MAX_CHARS = 500;
+
+function isUsableRawSettlementProse(prose: string | undefined): boolean {
+  const s = String(prose || "").trim();
+  if (s.length < 4) return false;
+  if (/^\[本轮正文未产出/.test(s)) return false;
+  return true;
+}
+
+function buildStructuralProseSnapshot(
+  prose: string,
+  maxChars: number,
+  alreadyTruncated = false
+): { excerpt: string; truncated: boolean } {
+  const clean = prose.trim();
+  if (clean.length <= maxChars) {
+    return { excerpt: clean, truncated: Boolean(alreadyTruncated) };
+  }
+  const headLen = Math.floor(maxChars * 0.45);
+  const tailLen = Math.max(40, maxChars - headLen);
+  return {
+    excerpt: `${clean.slice(0, headLen)}\n…[中段省略]…\n${clean.slice(-tailLen)}`,
+    truncated: true,
+  };
+}
+
+/**
+ * Pure deterministic trace provenance builder (V2 minimal model):
+ * - Captures settlement floor(s), swipe(s), branchSig(s), uncovered catchup gaps, and bounded raw prose snapshots.
+ * - Performs ZERO natural-language truth, negation, hearsay, keyword, or semantic equivalence judgment.
+ */
+export function buildTraceProseProvenance(params: {
+  floor: number;
+  swipeId: number;
+  branchSig?: string;
+  floorProse?: string;
+  floorProseTruncated?: boolean;
+  allowedCatchupFloors?: Array<{
+    floor: number;
+    swipeId?: number;
+    branchSig?: string;
+    prose?: string;
+    wasTruncated?: boolean;
+  }>;
+  uncoveredMissedFloors?: number[];
+}): {
+  provenanceStatus: PlantedTraceProvenanceStatus;
+  sourceFloors: number[];
+  uncoveredFloors: number[];
+  proseRefs: TraceProseSourceRef[];
+} {
+  const candidateEntries: Array<{
+    floor: number;
+    swipeId: number;
+    branchSig?: string;
+    prose?: string;
+    wasTruncated?: boolean;
+  }> = [];
+  const seenFloors = new Set<number>();
+
+  if (Array.isArray(params.allowedCatchupFloors)) {
+    for (const item of params.allowedCatchupFloors) {
+      if (
+        !item ||
+        typeof item.floor !== "number" ||
+        !Number.isFinite(item.floor) ||
+        item.floor < 0 ||
+        item.floor >= params.floor
+      ) {
+        continue;
+      }
+      const fNum = Math.round(item.floor);
+      if (seenFloors.has(fNum)) continue;
+      seenFloors.add(fNum);
+      candidateEntries.push({
+        floor: fNum,
+        swipeId:
+          typeof item.swipeId === "number" && Number.isFinite(item.swipeId) && item.swipeId >= 0
+            ? Math.round(item.swipeId)
+            : 0,
+        ...(typeof item.branchSig === "string" && item.branchSig.trim()
+          ? { branchSig: item.branchSig.trim().slice(0, 48) }
+          : {}),
+        prose: item.prose,
+        wasTruncated: item.wasTruncated,
+      });
+    }
+  }
+
+  const curFloor = Math.round(params.floor);
+  if (!seenFloors.has(curFloor)) {
+    seenFloors.add(curFloor);
+    candidateEntries.push({
+      floor: curFloor,
+      swipeId:
+        typeof params.swipeId === "number" && Number.isFinite(params.swipeId) && params.swipeId >= 0
+          ? Math.round(params.swipeId)
+          : 0,
+      ...(typeof params.branchSig === "string" && params.branchSig.trim()
+        ? { branchSig: params.branchSig.trim().slice(0, 48) }
+        : {}),
+      prose: params.floorProse,
+      wasTruncated: params.floorProseTruncated,
+    });
+  }
+
+  candidateEntries.sort((a, b) => a.floor - b.floor);
+  const sourceFloors = candidateEntries.map((c) => c.floor);
+  const perFloorCap =
+    candidateEntries.length > 1
+      ? TRACE_PROSE_CATCHUP_FLOOR_MAX_CHARS
+      : TRACE_PROSE_SINGLE_FLOOR_MAX_CHARS;
+
+  const proseRefs: TraceProseSourceRef[] = [];
+  for (const entry of candidateEntries) {
+    if (!isUsableRawSettlementProse(entry.prose)) continue;
+    const snap = buildStructuralProseSnapshot(
+      String(entry.prose || ""),
+      perFloorCap,
+      Boolean(entry.wasTruncated)
+    );
+    proseRefs.push({
+      floor: entry.floor,
+      swipeId: entry.swipeId,
+      ...(entry.branchSig ? { branchSig: entry.branchSig } : {}),
+      excerpt: snap.excerpt,
+      ...(snap.truncated ? { truncated: true } : {}),
+    });
+  }
+
+  const uncoveredFloors = Array.from(
+    new Set(
+      (Array.isArray(params.uncoveredMissedFloors) ? params.uncoveredMissedFloors : [])
+        .filter((f): f is number => typeof f === "number" && Number.isFinite(f) && f >= 0 && f < curFloor)
+        .map((f) => Math.round(f))
+    )
+  ).sort((a, b) => a - b);
+
+  const provenanceStatus: PlantedTraceProvenanceStatus =
+    proseRefs.length === 0
+      ? "prose_unavailable"
+      : uncoveredFloors.length > 0
+        ? "prose_partial_gap"
+        : "prose_attached";
+
+  return { provenanceStatus, sourceFloors, uncoveredFloors, proseRefs };
+}
+
+export function formatPlantedTraceProvenanceBadge(
+  record: Pick<PlantedTraceRecord, "provenanceVersion" | "provenanceStatus">
+): string {
+  if (record.provenanceVersion !== 2) {
+    return "旧档历史记录·未经来源留档核验";
+  }
+  if (record.provenanceStatus === "prose_attached") {
+    return "切口已核销防重推·附原始正文留档（未判真伪）";
+  }
+  if (record.provenanceStatus === "prose_partial_gap") {
+    return "切口已核销防重推·漏跑正文有缺口（未判真伪）";
+  }
+  return "切口已核销防重推·缺正文留档（无法确认）";
+}
+
 export function applySyncResult(
   state: NdeV5State,
   sync: SyncCheckResult,
@@ -948,7 +1115,19 @@ export function applySyncResult(
     d0MaxPlotSparks?: 1 | 2 | 3;
     branchSig?: string;
     /** P1-3: Strict allowlist of missed assistant floors actually inspected in this Sync call, with their own provenance. */
-    allowedCatchupFloors?: Array<{ floor: number; swipeId?: number; branchSig?: string }>;
+    allowedCatchupFloors?: Array<{
+      floor: number;
+      swipeId?: number;
+      branchSig?: string;
+      prose?: string;
+      wasTruncated?: boolean;
+    }>;
+    /** V2 trace provenance: raw assistant prose of current settlement floor (optional; never semantically judged by TS). */
+    floorProse?: string;
+    /** V2 trace provenance: true if current floor prose was already truncated by harvester before Sync. */
+    floorProseTruncated?: boolean;
+    /** V2 trace provenance: missed assistant floors outside the catchup window whose prose could not be captured. */
+    uncoveredMissedFloors?: number[];
     /** V5.3.3 true when the user turn had an explicit <<<...>>> director note (Directed yields gracefully). */
     hasExplicitDirectorNote?: boolean;
     /** V5.3.3 player's real character name (excluded from A02 auxiliary party name matching). */
@@ -1025,8 +1204,18 @@ export function applySyncResult(
   };
 
   const retiredColdIds: string[] = [];
+  const newlyArchivedTraceRecords: PlantedTraceRecord[] = [];
+  const traceProvenance = buildTraceProseProvenance({
+    floor,
+    swipeId,
+    branchSig: effectiveBranchSig,
+    floorProse: options.floorProse,
+    floorProseTruncated: options.floorProseTruncated,
+    allowedCatchupFloors: options.allowedCatchupFloors,
+    uncoveredMissedFloors: options.uncoveredMissedFloors,
+  });
 
-  // 1. Unified card-box reconciliation: consumed (archiving trace cards into plantedTraces), expired, or in-progress
+  // 1. Unified card-box reconciliation: consumed (archiving trace provenance into plantedTraces), expired, or in-progress
   for (const sp of next.macro.sparks) {
     sp.engagement = "neutral";
     sp.engagedTurns = 0;
@@ -1039,25 +1228,28 @@ export function applySyncResult(
         if (!Array.isArray(next.macro.plantedTraces)) next.macro.plantedTraces = [];
         const alreadyLogged = next.macro.plantedTraces.some((p) => p.id === sp.id && p.floor === floor);
         if (!alreadyLogged) {
-          const cleanMotif =
-            sp.onstage_spark
-              .replace(
-                /[（(][^（）()]*(?:点到即止|只写|仅写|勿展开|不解释|顺带|点染|铺垫|伏笔|不点破|不揭晓)[^（）()]*[）)]/g,
-                ""
-              )
-              .replace(
-                /[，,；;。]\s*(?:只写|仅写|仅作|点到即止|顺带提|顺手带过|不解释|勿解释|不可解释|切勿展开|无需展开|只描摹|仅描摹).*$/,
-                ""
-              )
-              .trim() || sp.onstage_spark;
-          next.macro.plantedTraces.push({
+          const rec: PlantedTraceRecord = {
             id: sp.id,
             focus: sp.sourceId || "暗线埋点",
+            // Keep original planned motif strictly for backstage/diagnostic traceability (NEVER copied into echo or fed back as prose fact).
             motif: sp.onstage_spark,
-            echo: cleanMotif.slice(0, 300),
+            echo: "",
             floor,
             swipeId,
-          });
+            status: "planted",
+            provenanceVersion: 2,
+            branchSig: effectiveBranchSig,
+            provenanceStatus: traceProvenance.provenanceStatus,
+            sourceFloors: traceProvenance.sourceFloors,
+            ...(traceProvenance.uncoveredFloors.length > 0
+              ? { uncoveredFloors: traceProvenance.uncoveredFloors }
+              : {}),
+            ...(traceProvenance.proseRefs.length > 0
+              ? { proseRefs: clonePlain(traceProvenance.proseRefs) }
+              : {}),
+          };
+          next.macro.plantedTraces.push(rec);
+          newlyArchivedTraceRecords.push(rec);
         }
         next.micro.lastTraceLandedFloor = floor;
       }
@@ -1215,6 +1407,26 @@ export function applySyncResult(
       },
       { replaceSameFloorSync: isSameFloorRerun, maxItems: SLOT_CAPS.MAX_RECENT_FACTS }
     );
+  }
+  if (newlyArchivedTraceRecords.length > 0) {
+    const sourceFloorSet = new Set(traceProvenance.sourceFloors);
+    const linkedIds = Array.from(
+      new Set(
+        (next.micro.recentFacts || [])
+          .filter(
+            (f) =>
+              Boolean(f.id) &&
+              sourceFloorSet.has(f.floor) &&
+              (f.source === "sync" || f.source === "catchup")
+          )
+          .map((f) => String(f.id))
+      )
+    );
+    if (linkedIds.length > 0) {
+      for (const rec of newlyArchivedTraceRecords) {
+        rec.relatedFactIds = [...linkedIds];
+      }
+    }
   }
   if (typeof sync.improv_seed === "string" && sync.improv_seed.trim()) {
     const list = (Array.isArray(next.micro.improvSeeds) ? next.micro.improvSeeds : []).filter(
@@ -2805,15 +3017,24 @@ export function rollbackToFloor(
   }
   migrateLegacyAmbientTrace(restoredMacro);
   if (Array.isArray(restoredMacro.plantedTraces)) {
-    restoredMacro.plantedTraces = restoredMacro.plantedTraces.filter(
-      (p) =>
-        p &&
-        typeof p.floor === "number" &&
-        p.floor <= maxValidFloor &&
-        (typeof preferredSwipeId !== "number" ||
-          p.floor !== matchFloor ||
-          p.swipeId === preferredSwipeId)
-    );
+    restoredMacro.plantedTraces = restoredMacro.plantedTraces.filter((p) => {
+      if (!p || typeof p.floor !== "number" || p.floor > maxValidFloor) return false;
+      if (typeof preferredSwipeId === "number" && p.floor === matchFloor && p.swipeId !== preferredSwipeId) {
+        return false;
+      }
+      if (Array.isArray(p.sourceFloors) && p.sourceFloors.some((sf) => sf > maxValidFloor)) {
+        return false;
+      }
+      if (Array.isArray(p.proseRefs)) {
+        for (const ref of p.proseRefs) {
+          if (!ref || typeof ref.floor !== "number" || ref.floor > maxValidFloor) return false;
+          if (typeof preferredSwipeId === "number" && ref.floor === matchFloor && ref.swipeId !== preferredSwipeId) {
+            return false;
+          }
+        }
+      }
+      return true;
+    });
   }
   next.macro = restoredMacro;
   next.micro = {
@@ -3970,11 +4191,43 @@ export function buildDiagnosticReportMarkdown(params: {
         )
       : [`- （空）`]),
     ``,
-    `### 2.2b 已埋伏笔台账 (plantedTraces)`,
+    `### 2.2b 已埋伏笔台账（plantedTraces · 核销来源与正文留档分层）`,
     ...(Array.isArray(m.plantedTraces) && m.plantedTraces.length > 0
-      ? m.plantedTraces.map(
-          (p) => `- **[F${p.floor} · 焦点：${p.focus}]** 已埋伏笔：${p.echo}`
-        )
+      ? m.plantedTraces.map((p) => {
+          const badge = formatPlantedTraceProvenanceBadge(p);
+          const payoffTag =
+            p.status === "paid_off" ? ` · 已回收@F${p.payoffFloor ?? p.floor}` : "";
+          if (p.provenanceVersion === 2) {
+            const floorsTag =
+              Array.isArray(p.sourceFloors) && p.sourceFloors.length > 1
+                ? `F${p.floor}（覆盖楼层：F${p.sourceFloors.join("/F")}）`
+                : `F${p.floor}`;
+            const refMeta = [
+              `Swipe #${p.swipeId}`,
+              p.branchSig ? `branch:${p.branchSig.slice(0, 12)}` : "",
+              Array.isArray(p.relatedFactIds) && p.relatedFactIds.length > 0
+                ? `场记账本:${p.relatedFactIds.join(",")}`
+                : "",
+            ]
+              .filter(Boolean)
+              .join(" · ");
+            const proseBody =
+              Array.isArray(p.proseRefs) && p.proseRefs.length > 0
+                ? p.proseRefs
+                    .map(
+                      (r) =>
+                        `[F${r.floor} Swipe #${r.swipeId}${r.truncated ? "·首尾截断" : ""}] 「${r.excerpt.replace(/\s+/g, " ").trim()}」`
+                    )
+                    .join(" / ")
+                : "（核销时未捕获正文留档）";
+            const gapNote =
+              Array.isArray(p.uncoveredFloors) && p.uncoveredFloors.length > 0
+                ? `｜漏跑缺口：F${p.uncoveredFloors.join("/F")}`
+                : "";
+            return `- **[${p.id} · ${floorsTag} · ${refMeta} · 焦点：${p.focus} · ${badge}${payoffTag}]** 正文留档：${proseBody}${gapNote}｜后台原案（仅供人工追溯，未当事实传给下游）：${p.motif}${p.payoffNote ? ` → 回收：${p.payoffNote}` : ""}`;
+          }
+          return `- **[${p.id} · F${p.floor} · 焦点：${p.focus} · ${badge}${payoffTag}]** 历史记录：${p.echo}${p.payoffNote ? ` → 回收：${p.payoffNote}` : ""}`;
+        })
       : [`- **已埋伏笔台账**: （暂无）`]),
     ``,
     `### 2.3 导演便签、后台底牌与编剧手记`,

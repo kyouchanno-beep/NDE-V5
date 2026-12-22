@@ -1603,9 +1603,12 @@ export function applyTracePayoffs(
         const fuzzyMatches = activeTraces.filter((tr) => {
           const f = tr.focus.trim().toLowerCase();
           const e = tr.echo.trim().toLowerCase();
+          const archivedProse = Array.isArray(tr.proseRefs)
+            ? tr.proseRefs.map((r) => r.excerpt).join(" ").toLowerCase()
+            : "";
           return (
             (f.length >= 2 && (f.includes(query) || query.includes(f))) ||
-            (query.length >= 2 && e.includes(query))
+            (query.length >= 2 && (e.includes(query) || archivedProse.includes(query)))
           );
         });
         if (fuzzyMatches.length === 1) {
@@ -1656,6 +1659,7 @@ export function selectTailConditionalOperators(
     (p) =>
       p.status !== "paid_off" &&
       p.status !== "retired" &&
+      !(p.provenanceVersion === 2 && p.provenanceStatus === "prose_unavailable") &&
       currentFloor - (p.floor || 0) >= 6
   );
   const readyClocks = (state.macro.clocks || []).filter((c) => c.status === "ready");
@@ -1794,9 +1798,12 @@ export function selectTailConditionalOperators(
       (readyClocks.length > 0 && (hasConflictTension || activeHardLedgers.length > 0))
   );
   if (lenses.length < 2 && hasGenuineAftermathSignal) {
+    const hasV2MatureTrace = matureUnpaidTraces.some((p) => p.provenanceVersion === 2);
     const matureHint =
       matureUnpaidTraces.length > 0
-        ? `当前有 ${matureUnpaidTraces.length} 条早年已落笔微痕（如 F${matureUnpaidTraces[0].floor}「${matureUnpaidTraces[0].focus}」）进入自然回响窗：先核对是否已有某条微痕的悬念、情感呼应或因果作用在近轮正文里**实质兑现**（仅当已在正文实质兑现时，才在后台写 \`- [伏笔回收] 焦点｜回收结果\`；单纯物件重现或准备下轮再提都不算回收）；其余未兑现微痕若顺路可准备自然呼应载体（同一旧物在新阶段也可改变含义继续保留），不顺路就继续静置不硬凑。`
+        ? hasV2MatureTrace
+          ? `当前有 ${matureUnpaidTraces.length} 条早年已核销微痕索引（如 F${matureUnpaidTraces[0].floor}「${matureUnpaidTraces[0].focus}」）进入回查窗：请先核对④中对应楼层原始正文留档确认早年正文究竟写出了什么（切口核销不等于原案成立，当年未写或被否定者切勿硬按原案回收）；确有已在正文落下的有效细节且在近轮**实质兑现**时，才在后台写 \`- [伏笔回收] 焦点｜回收结果\`（单纯物件重现或准备下轮再提都不算回收）；其余未兑现有效细节若顺路可准备自然呼应载体，不顺路就继续静置不硬凑。`
+          : `当前有 ${matureUnpaidTraces.length} 条早年历史微痕记录（如 F${matureUnpaidTraces[0].floor}「${matureUnpaidTraces[0].focus}」）进入自然回响窗：先核对前情并确认是否已有某条微痕的悬念、情感呼应或因果作用在近轮正文里**实质兑现**（仅当已在正文实质兑现时，才在后台写 \`- [伏笔回收] 焦点｜回收结果\`；单纯物件重现或准备下轮再提都不算回收）；其余未兑现微痕若顺路可准备自然呼应载体（同一旧物在新阶段也可改变含义继续保留），不顺路就继续静置不硬凑。`
         : "若眼前刚经历实质风波或关键节点临近，玩家和角色最需要消化哪一笔实在代价与情绪余震，而非仓促跳进毫无关联的新危机？（若并无实质余波待消化，照常推进即可，不硬造沉重感。）";
     lenses.push({
       id: "A03_AFTERMATH_PAYOFF",

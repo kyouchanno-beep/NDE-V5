@@ -6672,20 +6672,37 @@ export class NdeV5PanelUI {
             ? plantedTraces
                 .slice(-8)
                 .reverse()
-                .map(
-                  (pt) => `
+                .map((pt) => {
+                  const isV2 = pt.provenanceVersion === 2;
+                  const provBadge = !isV2
+                    ? "旧档记录"
+                    : pt.provenanceStatus === "prose_attached"
+                      ? "切口已用·附正文留档"
+                      : pt.provenanceStatus === "prose_partial_gap"
+                        ? "切口已用·漏跑有缺口"
+                        : "切口已用·缺正文留档";
+                  const primaryText = isV2
+                    ? Array.isArray(pt.proseRefs) && pt.proseRefs.length > 0
+                      ? pt.proseRefs
+                          .map((r) => `[F${r.floor}] ${r.excerpt.replace(/\s+/g, " ").trim().slice(0, 140)}`)
+                          .join(" / ")
+                      : "核销时未捕获对应楼层正文（无法确认实际落笔，未向 AI 传入原案）"
+                    : pt.echo;
+                  return `
           <div class="nde5-ledger-row">
             <div class="nde5-ledger-head">
-              <div class="nde5-row" style="gap:6px;min-width:0;">
-                <span class="nde5-kicker" style="color:var(--nde5-muted);">F${pt.floor} 已埋伏笔 · ${esc(pt.focus)}</span>
+              <div class="nde5-row" style="gap:6px;min-width:0;flex-wrap:wrap;">
+                <span class="nde5-kicker" style="color:var(--nde5-muted);">F${pt.floor} ${isV2 ? "微痕索引" : "已埋伏笔"} · ${esc(pt.focus)}</span>
+                <span class="nde5-tag-inline">${esc(provBadge)}</span>
                 ${pt.status === "paid_off" ? `<span class="nde5-tag-inline">已回收${typeof pt.payoffFloor === "number" ? ` @F${pt.payoffFloor}` : ""}</span>` : ""}
               </div>
-              <button type="button" class="nde5-icon-btn" data-del-board-col="plantedTraces" data-del-board-id="${escAttr(`${pt.id}@${pt.floor}`)}" aria-label="删除已埋伏笔">${iconTrash()}</button>
+              <button type="button" class="nde5-icon-btn" data-del-board-col="plantedTraces" data-del-board-id="${escAttr(`${pt.id}@${pt.floor}`)}" aria-label="删除微痕记录">${iconTrash()}</button>
             </div>
-            <div class="nde5-ledger-body">${esc(pt.echo)}</div>
+            <div class="nde5-ledger-body">${esc(primaryText)}</div>
+            ${isV2 && pt.motif ? `<div class="nde5-muted" style="font-size:11px;margin-top:2px;">后台原案（仅供追溯，未当事实传给AI）：${esc(pt.motif)}</div>` : ""}
             ${pt.payoffNote ? `<div class="nde5-muted" style="font-size:11px;margin-top:2px;">回收：${esc(pt.payoffNote)}</div>` : ""}
-          </div>`
-                )
+          </div>`;
+                })
                 .join("")
             : ""
         }

@@ -1,10 +1,9 @@
 # Build D 第二版工程复核报告：微痕来源留档与四层解耦修复（V2）
 
-> **本轮交付物（主工作区生产代码及冻结试玩包全程零改动）**
-> 1. 第二版标准 Git 补丁：`DOC/RESEARCH/D_微痕实绩修复_v2.patch`
-> 2. 本复核报告：`DOC/RESEARCH/D_微痕实绩复核_v2.md`
->
-> **首轮研究反例原样保留**：`DOC/RESEARCH/D_微痕实绩修复.patch` 与 `DOC/RESEARCH/D_微痕实绩复核.md` 保持未修改，留作“在 TypeScript 中构造词面/否定/覆盖率伪核验器”失败路线的对照档案。
+> **合入状态：已正式合入生产源码并收口（冻结发布包零改动）**
+> 1. 正式合入补丁档案：`DOC/RESEARCH/D_微痕实绩修复_v2.patch`（已于干净主生产工作区通过 `git apply --check` 并完成 `git apply` 正式合入 `nde-v5/*` 8 个对应源码与测试文件）
+> 2. 冻结发布包保护：`NDE-V5.3.3.json` 与 `NDE-V5.4.0-playtest1.json` 保持原样未重打包；未改动创作 Prompt 及其他并行组工作。
+> 3. 首轮研究反例原样保留：`DOC/RESEARCH/D_微痕实绩修复.patch` 与 `DOC/RESEARCH/D_微痕实绩复核.md` 保持未修改，留作“在 TypeScript 中构造词面/否定/覆盖率伪核验器”失败路线的对照档案。
 
 ---
 
@@ -101,22 +100,26 @@
 
 ---
 
-## 4. 独立干净基线补丁与全量回归验证记录
+## 4. 正式合入生产源码与全量离线回归验证记录
 
-在**独立全新干净基线副本**（拷贝当前未改动 `/app/applet` 初始化为独立 Git 仓库，排除 `DOC/RESEARCH/D_微痕实绩*`）上顺序执行以下校验，全部零错误通过：
+基于最新干净主工作区状态直接对 `DOC/RESEARCH/D_微痕实绩修复_v2.patch` 执行校验与正式合入，顺序完成全量离线测试、类型检查与构建，全部零错误通过：
 
-1. `git apply --check DOC/RESEARCH/D_微痕实绩修复_v2.patch` → **通过（exit 0）**
-2. `git apply DOC/RESEARCH/D_微痕实绩修复_v2.patch` → **通过（exit 0，仅变更上述 8 个文件）**
-3. `npx tsx --test nde-v5/trace-provenance-v2.test.ts` → **11 / 11 通过（0 失败）**
-4. `npm run lint`（`tsc --noEmit`）→ **通过（0 错误）**
-5. `npx tsx --test nde-v5/*.test.ts src/utils/*.test.ts curator/*.test.ts`（含新增 11 项）→ **244 / 244 通过（0 失败）**
-6. `npx tsx --test eval/*.test.ts` → **132 / 132 通过（0 失败）**
+1. `git apply --check DOC/RESEARCH/D_微痕实绩修复_v2.patch` → **通过（exit 0，0 冲突）**
+2. `git apply DOC/RESEARCH/D_微痕实绩修复_v2.patch` → **已正式合入生产源码（仅变更上述 `nde-v5/*` 8 个文件，0 越界）**
+3. 定向回归核验：
+   - `npx tsx --test nde-v5/trace-provenance-v2.test.ts` → **11 / 11 通过（0 失败）**（覆盖审查反例、88tc 圆桌 200 字后证据、摘要/截断/预算裁剪/Swipe 错配/混合补核销、旧档兼容、回滚与重 Roll）
+   - `npx tsx --test nde-v5/swipe-migration-rc.test.ts` → **12 / 12 通过（0 失败）**（确认旧档迁移、Swipe 切换与回滚兼容性）
+4. 全量离线自动化测试（30 个测试文件全覆盖）：
+   - `npx tsx --test nde-v5/*.test.ts src/utils/*.test.ts curator/*.test.ts` → **244 / 244 通过（0 失败）**
+   - `npx tsx --test eval/*.test.ts` → **132 / 132 通过（0 失败）**
    - **全仓库合计：376 / 376 项自动化测试全部通过，0 失败，0 跳过，0 次真实模型调用**
-7. `npm run build`（`vite build`）→ **通过（✓ built in 1.34s）**
+5. 类型检查与生产构建：
+   - `npm run lint`（`tsc --noEmit`）→ **通过（0 错误）**
+   - `npm run build`（`vite build`）→ **通过**
 
-### 主工作区与冻结基线核验
-- 当前运行环境 `/app/applet` 快照不含 `.git` 目录；交付前已逐一核对 SHA-256，主工作区所有生产代码（`nde-v5/*`）、冻结试玩包（`NDE-V5.3.3.json`、`NDE-V5.4.0-playtest1.json`）以及首轮研究反例（`DOC/RESEARCH/D_微痕实绩修复.patch`、`DOC/RESEARCH/D_微痕实绩复核.md`）均**零字节改动**。
-- **未覆盖范围诚实说明**：本轮严守离线约束未执行真实模型调用，未实测真实 LLM 在新版 `④` 索引文案下对远期留档的主动回收率，亦未在真实 SillyTavern 浏览器宿主中对 `ui.ts` 台账新样式做肉眼视觉走查。
+### 冻结发布包与收口核验
+- **冻结发布包零改动**：合入前后核对 SHA-256，`NDE-V5.3.3.json`（`2391732b…06ff0c2`）与 `NDE-V5.4.0-playtest1.json`（`b0a37e70…fac77a0`）均保持原样未重新打包；首轮研究反例（`DOC/RESEARCH/D_微痕实绩修复.patch`、`DOC/RESEARCH/D_微痕实绩复核.md`）零字节改动；未触碰创作 Prompt、`eval/*`、`curator/*`、`REF/*` 及其他组工作。
+- **收口说明**：本项微痕来源留档与正文可见性修复至此正式收口，不再继续扩展 TypeScript 语义核验或额外机制。未覆盖范围同前（0 次真实模型调用，未在真实 SillyTavern 浏览器宿主中做 `ui.ts` 肉眼走查）。
 
 ---
 

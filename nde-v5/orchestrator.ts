@@ -3322,7 +3322,13 @@ export class NdeV5Orchestrator {
       });
       let coveredMissedFloors: number[] = [];
       let uncoveredMissedFloors: number[] = [];
-      const allowedCatchupFloors: Array<{ floor: number; swipeId: number; branchSig: string }> = [];
+      const allowedCatchupFloors: Array<{
+        floor: number;
+        swipeId: number;
+        branchSig: string;
+        prose: string;
+        wasTruncated: boolean;
+      }> = [];
       if (missedAssistantFloors.length > 0) {
         const assistantTurns = (hCtx.recentTurns || []).filter((t) => t.role === "assistant");
         const catchup = selectCatchupMissedFloors(
@@ -3345,6 +3351,8 @@ export class NdeV5Orchestrator {
               swipeId: turn.swipeId,
               proseAnchor: normalizeProseForTimelineGuard(turn.proseExcerpt),
             }),
+            prose: turn.proseExcerpt,
+            wasTruncated: Boolean(turn.wasTruncated),
           });
         }
       }
@@ -3360,6 +3368,9 @@ export class NdeV5Orchestrator {
           d0MaxPlotSparks: this.apiSettings.d0MaxPlotSparks,
           branchSig,
           allowedCatchupFloors,
+          floorProse: latest.proseExcerpt,
+          floorProseTruncated: Boolean(latest.wasTruncated),
+          uncoveredMissedFloors,
           hasExplicitDirectorNote: hCtx.hasExplicitDirectorNote,
           playerName: hCtx.userName,
         }

@@ -7788,14 +7788,18 @@ test("61. V5.1.4 Foreshadowing & Worldbook Visibility: adaptive catalog, guarded
       d0_pick_ids: [plotSpark.id],
     },
     12,
-    2
+    2,
+    5,
+    { floorProse: "窗边老客啐了一口，嘟囔雨夜城南旧茶寮总有人三叩桌面却不点茶。" }
   ).state;
   assert.equal(state.macro.sparks.find((s) => s.id === traceSpark.id)?.status, "consumed");
   assert.equal(state.micro.lastTraceLandedFloor, 12);
   assert.equal(state.macro.plantedTraces?.length, 1);
   assert.equal(state.macro.plantedTraces?.[0].floor, 12);
   assert.equal(state.macro.plantedTraces?.[0].swipeId, 2);
-  assert.ok(state.macro.plantedTraces?.[0].echo.includes("三叩桌面"));
+  assert.equal(state.macro.plantedTraces?.[0].provenanceVersion, 2);
+  assert.equal(state.macro.plantedTraces?.[0].echo, "");
+  assert.ok(state.macro.plantedTraces?.[0].proseRefs?.[0]?.excerpt.includes("三叩桌面"));
 
   // Next turn's @D0 must NOT repeat landed trace
   const compassAfterLand = compileAdvisoryCompass(state);
@@ -7813,8 +7817,8 @@ test("61. V5.1.4 Foreshadowing & Worldbook Visibility: adaptive catalog, guarded
     ],
   });
   const tickPrompt = buildBrainTickPrompt(tickCtx, state, "常规节奏推进");
-  assert.ok(tickPrompt.userPrompt.includes("④ 已落草蛇灰线实录台账"), "Brain tick must carry plantedTraces ledger");
-  assert.ok(tickPrompt.userPrompt.includes("三叩桌面"), "Planted trace ledger must preserve landed motif");
+  assert.ok(tickPrompt.userPrompt.includes("④ 微痕切口核销与正文回查索引"), "Brain tick must carry plantedTraces provenance index");
+  assert.ok(tickPrompt.userPrompt.includes("三叩桌面"), "Off-window planted trace provenance must preserve F12 raw prose archive");
 
   // --- D. Rollback on swipe switch AND floor delete cleanly prunes plantedTraces ---
   const rolledSwipe = rollbackToFloor(state, 12, 3).state; // same floor 12, switched from swipe 2 -> swipe 3
@@ -8074,7 +8078,9 @@ test("62. V5.1.4 Hardening Audit: Markdown/multiline [微痕] parser, same-floor
   syncConsumeTrace = true;
   await orch.runMicroSync(false);
   assert.equal(orch.state.macro.plantedTraces?.length, 1, "Consumed trace spark must archive into plantedTraces");
-  assert.ok(orch.state.macro.plantedTraces?.[0].echo.includes("北境旧印的铜钱"));
+  assert.equal(orch.state.macro.plantedTraces?.[0].provenanceVersion, 2);
+  assert.equal(orch.state.macro.plantedTraces?.[0].echo, "");
+  assert.ok(orch.state.macro.plantedTraces?.[0].proseRefs?.[0]?.excerpt.includes("北境旧印的铜钱"));
 
   // --- 3. BackstageVault Worldbook Recall Relevance Ranking (specific character/title beats generic 2-char setting words) ---
   const rankingEntries = [
@@ -8124,8 +8130,8 @@ test("62. V5.1.4 Hardening Audit: Markdown/multiline [微痕] parser, same-floor
   const wrPrompt = buildWritersRoomPrompt(wrCtx, orch.state, "之前埋的铜钱微痕后面怎么和裴照野接上？");
   assert.ok(wrPrompt.userPrompt.includes("【当前盒内待埋伏笔】"), "Writers' Room must display current pending trace spark");
   assert.ok(wrPrompt.userPrompt.includes("新暗线人物"), "Writers' Room must include active trace focus");
-  assert.ok(wrPrompt.userPrompt.includes("【已埋伏笔台账（已真写进正文）】"), "Writers' Room must display plantedTraces ledger");
-  assert.ok(wrPrompt.userPrompt.includes("北境旧印的铜钱"), "Writers' Room must include planted trace echo");
+  assert.ok(wrPrompt.userPrompt.includes("【微痕切口核销与正文回查索引（切口已用≠原案已兑现，仅正文明确写出者作数）】"), "Writers' Room must display honest plantedTraces provenance index");
+  assert.ok(wrPrompt.userPrompt.includes("北境旧印的铜钱"), "Writers' Room must still retain real F8 prose evidence");
   assert.ok(wrPrompt.userPrompt.includes("北境玄甲军统领"), "Writers' Room funnel must recall backstageVault character lore");
 
   // Full 60+ char motif in Brain tick handoff bundle without 48-char truncation

@@ -506,23 +506,60 @@ export interface AmbientTraceCandidate {
   lastStagedFloor: number;
 }
 
+/**
+ * Deterministic provenance state of attached settlement prose for a consumed trace card (V2 minimal model):
+ * - TypeScript ONLY tracks source, floor, swipe, version, consumption status, and rollback integrity.
+ * - TypeScript NEVER makes open-domain natural-language truth or semantic equivalence verdicts.
+ */
+export type PlantedTraceProvenanceStatus =
+  | "prose_attached"
+  | "prose_partial_gap"
+  | "prose_unavailable";
+
+/** Deterministic bounded raw prose reference captured from an assistant floor covered by Sync settlement. */
+export interface TraceProseSourceRef {
+  floor: number;
+  swipeId: number;
+  branchSig?: string;
+  /** Raw floor prose snapshot (structural head/tail truncation only; never rewritten or judged by TS). */
+  excerpt: string;
+  /** True when the source floor prose exceeded the structural snapshot cap and had its middle omitted. */
+  truncated?: boolean;
+}
+
 export interface PlantedTraceRecord {
   id: string;
   focus: string;
-  /** Original planned motif. */
+  /** Original planned motif (retained strictly for backstage/diagnostic/UI traceability; NEVER fed to Brain/Writers Room as prose fact in v2). */
   motif: string;
-  /** Concrete 20~60 char imagery confirmed written in actual prose by Sync (prevents retcon hallucinations). */
+  /**
+   * Legacy pre-v2 field (previously copied planned motif directly).
+   * For provenanceVersion === 2 records, kept empty "" because consumption does NOT certify prose realization.
+   * For legacy saves (provenanceVersion === undefined), preserved as-is for continuity.
+   */
   echo: string;
   floor: number;
   swipeId: number;
   /** V5.3.2 foreshadowing lifecycle status (defaults to "planted" for legacy records). */
   status?: "planted" | "echoed" | "paid_off" | "retired";
-  /** Floor where this planted trace was naturally paid off / recycled. */
+  /** Floor where this planted trace was naturally paid off / recycled (Brain legislative - [伏笔回收]). */
   payoffFloor?: number;
   /** Concise note of how this trace paid off in prose. */
   payoffNote?: string;
-  /** Optional linked ledger fact IDs for causal traceability. */
+  /** Optional linked ledger fact IDs for causal traceability (reused by v2 to link settlement Sync/catchup facts). */
   relatedFactIds?: string[];
+  /** V2 provenance schema marker (absent/undefined on legacy pre-v2 saves). */
+  provenanceVersion?: 2;
+  /** Branch signature at Sync consumption time for deterministic swipe/branch audit. */
+  branchSig?: string;
+  /** Deterministic availability status of raw prose source snapshot(s) (NOT a semantic truth verdict). */
+  provenanceStatus?: PlantedTraceProvenanceStatus;
+  /** Exact assistant floor(s) covered by the Sync settlement that consumed this trace (e.g. [104] or catchup [104, 106]). */
+  sourceFloors?: number[];
+  /** Missed assistant floor(s) outside the harvest window during catchup settlement (when provenanceStatus === "prose_partial_gap"). */
+  uncoveredFloors?: number[];
+  /** Deterministic raw prose source snapshot(s) from covered settlement floor(s) for downstream LLM self-verification. */
+  proseRefs?: TraceProseSourceRef[];
 }
 
 export interface MacroBoard {
