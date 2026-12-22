@@ -342,7 +342,7 @@ export function buildPureCreativeUserPrompt(
   const turns = Array.isArray(ctx.recentTurns) ? ctx.recentTurns : [];
   if (turns.length > 0) {
     const turnLines = turns.map((t) => {
-      const speaker = t.role === "user" ? `玩家·${ctx.userName || "玩家"}` : `正文·${ctx.charName || "角色"}`;
+      const speaker = t.role === "user" ? `玩家·${ctx.userName || "玩家"}` : "正文";
       return `[F${t.floor} ${speaker}] ${String(t.proseExcerpt || "").trim()}`;
     });
     sections.push(`【五、近轮实际发生的正文（最高事实基准，请紧接最后一轮往下创作）】\n${turnLines.join("\n\n")}`);

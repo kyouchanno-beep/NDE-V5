@@ -220,6 +220,77 @@ test("BRAIN-11 historical snapshot remains byte-for-byte untouched while indepen
   assert.ok(idxB11 >= 0 && idxCog === idxB11 + 1, "BRAIN-11-COG should appear right after BRAIN-11 in catalog");
 });
 
+test("Pure Creative User Prompt labels non-player turns neutrally as 正文 and never binds core charName to off-site prose", () => {
+  for (const caseId of ["BRAIN-10", "BRAIN-11", "BRAIN-11-COG", "BRAIN-12"] as const) {
+    const resolved = resolveDailyBrainSource("builtin_daily", caseId);
+    assert.equal(resolved.ok, true);
+    if (!resolved.ok) continue;
+
+    const previewB = buildSingleBrainPromptPreview({
+      sourceKind: "builtin_daily",
+      sourceId: caseId,
+      promptVariant: "pure_creative_b",
+    });
+    const previewC = buildSingleBrainPromptPreview({
+      sourceKind: "builtin_daily",
+      sourceId: caseId,
+      promptVariant: "pure_creative_c",
+    });
+    assert.equal(previewB.ok, true);
+    assert.equal(previewC.ok, true);
+    if (!previewB.ok || !previewC.ok) continue;
+
+    assert.equal(
+      previewB.preview.userPrompt,
+      previewC.preview.userPrompt,
+      `${caseId}: B/C User Prompt must remain byte-for-byte identical`
+    );
+
+    const userPrompt = previewB.preview.userPrompt;
+    const { charName, userName, recentTurns } = resolved.source.ctx;
+    assert.equal(
+      userPrompt.includes(`正文·${charName}`),
+      false,
+      `${caseId}: must NOT bind core charName (${charName}) to non-player prose header`
+    );
+    assert.equal(
+      /\[F\d+\s+正文·/.test(userPrompt),
+      false,
+      `${caseId}: must NOT emit [Fxx 正文·<name>] attribution headers`
+    );
+
+    for (const turn of recentTurns) {
+      const expectedHeader =
+        turn.role === "user" ? `[F${turn.floor} 玩家·${userName}]` : `[F${turn.floor} 正文]`;
+      const expectedLine = `${expectedHeader} ${turn.proseExcerpt.trim()}`;
+      assert.equal(
+        userPrompt.includes(expectedLine),
+        true,
+        `${caseId}: F${turn.floor} must retain exact header (${expectedHeader}) and verbatim prose`
+      );
+    }
+  }
+
+  // Explicit off-site scene attribution regression on BRAIN-11 and BRAIN-11-COG (F30 pawnshop & F32 old dock)
+  for (const caseId of ["BRAIN-11", "BRAIN-11-COG"] as const) {
+    const preview = buildSingleBrainPromptPreview({
+      sourceKind: "builtin_daily",
+      sourceId: caseId,
+      promptVariant: "pure_creative_b",
+    });
+    assert.equal(preview.ok, true);
+    if (!preview.ok) continue;
+    assert.equal(preview.preview.userPrompt.includes("[F30 正文] 当铺掌柜翻出泛黄的流水簿"), true);
+    assert.equal(preview.preview.userPrompt.includes("[F32 正文] 旧船期簿那一整周的正页早被整齐裁走"), true);
+    assert.equal(preview.preview.userPrompt.includes("[F34 正文] 周明川戴着单眼放大镜盯了足足半分钟"), true);
+    assert.equal(preview.preview.userPrompt.includes("[F30 正文·周明川]"), false);
+    assert.equal(preview.preview.userPrompt.includes("[F32 正文·周明川]"), false);
+    assert.equal(preview.preview.userPrompt.includes("[F29 玩家·顾沉]"), true);
+    assert.equal(preview.preview.userPrompt.includes("[F31 玩家·顾沉]"), true);
+    assert.equal(preview.preview.userPrompt.includes("[F33 玩家·顾沉]"), true);
+  }
+});
+
 test("Single-Brain workbench supports pure_creative_b and pure_creative_c end-to-end without production 3-section protocol or state writes", async () => {
   assert.equal(sanitizeSingleBrainPromptVariant("pure_creative_b"), "pure_creative_b");
   assert.equal(sanitizeSingleBrainPromptVariant("pure_creative_c"), "pure_creative_c");
