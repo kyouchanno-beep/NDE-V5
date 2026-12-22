@@ -1,0 +1,418 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
+import http from "node:http";
+import os from "node:os";
+import path from "node:path";
+
+import {
+  bootstrapManagedGitRepo,
+  checkEnvironment,
+  computeLegacyEvalHashDir,
+  computePackageDepsHash,
+  DEFAULT_SPARSE_EXCLUDE_PATHS,
+  getDefaultSharedDataDir,
+  getGitCommitInfo,
+  migratePrivateDataNonDestructively,
+  needsDependencyInstall,
+  probeExistingWorkbench,
+  readLauncherSettings,
+  safeAutoUpdateGitRepo,
+  validateBranchName,
+  validateRepoUrl,
+  writeDependencyStamp,
+} from "../scripts/workbench-launcher-core.mjs";
+import { createApp } from "../server.ts";
+
+function gitExec(args: string[], cwd: string): string {
+  return execFileSync("git", args, {
+    cwd,
+    encoding: "utf-8",
+    stdio: ["ignore", "pipe", "pipe"],
+    env: {
+      ...process.env,
+      GIT_AUTHOR_NAME: "NDE Test",
+      GIT_AUTHOR_EMAIL: "test@nde.local",
+      GIT_COMMITTER_NAME: "NDE Test",
+      GIT_COMMITTER_EMAIL: "test@nde.local",
+      GIT_TERMINAL_PROMPT: "0",
+      LC_ALL: "C",
+    },
+  }).trim();
+}
+
+function createTempDir(prefix: string): string {
+  return mkdtempSync(path.join(os.tmpdir(), prefix));
+}
+
+/**
+ * Creates a real local bare Git repo on `main` populated with representative NDE files,
+ * including large excluded REF dirs (`REF/doc`, `REF/GAL_RESEARCH`) and runtime-required
+ * `REF/R01`, `REF/R04`, `package.json`, `server.ts`.
+ */
+function createBareOriginWithSampleFiles(sandboxDir: string): {
+  bareDir: string;
+  seedDir: string;
+  initialCommit: string;
+} {
+  const bareDir = path.join(sandboxDir, "origin.git");
+  const seedDir = path.join(sandboxDir, "seed-work");
+  mkdirSync(bareDir, { recursive: true });
+  mkdirSync(seedDir, { recursive: true });
+
+  gitExec(["init", "--bare", "--initial-branch=main"], bareDir);
+  // Enable blob filter support on local bare repo so `--filter=blob:none` is exercised end-to-end
+  gitExec(["config", "uploadpack.allowFilter", "true"], bareDir);
+
+  gitExec(["init", "--initial-branch=main"], seedDir);
+  gitExec(["remote", "add", "origin", bareDir], seedDir);
+
+  const writeSeedFile = (rel: string, content: string) => {
+    const full = path.join(seedDir, rel);
+    mkdirSync(path.dirname(full), { recursive: true });
+    writeFileSync(full, content, "utf-8");
+  };
+
+  writeSeedFile(
+    "package.json",
+    JSON.stringify(
+      {
+        name: "nde-test-fixture",
+        version: "0.0.1",
+        scripts: { workbench: "tsx server.ts" },
+        dependencies: { express: "^4.21.2", react: "^19.0.1" },
+        devDependencies: { tsx: "^4.21.0" },
+      },
+      null,
+      2
+    )
+  );
+  writeSeedFile(".gitignore", "node_modules/\n.env\n.env.local\n");
+  writeSeedFile("server.ts", "// fixture server v1\n");
+  writeSeedFile("DOC/guide.md", "# guide\n");
+  writeSeedFile("REF/R01/sample.txt", "runtime-required-r01\n");
+  writeSeedFile("REF/R04/sample.txt", "runtime-required-r04\n");
+  writeSeedFile("REF/doc/huge-research.md", "excluded-ref-doc\n");
+  writeSeedFile("REF/GAL_RESEARCH/corpus.md", "excluded-gal-research\n");
+
+  gitExec(["add", "."], seedDir);
+  gitExec(["commit", "-m", "feat: initial fixture commit"], seedDir);
+  gitExec(["push", "-u", "origin", "main"], seedDir);
+
+  const initialCommit = gitExec(["rev-parse", "--short=8", "HEAD"], seedDir);
+  return { bareDir, seedDir, initialCommit };
+}
+
+test("security validation rejects argument-injection URLs and invalid branches", () => {
+  assert.equal(validateRepoUrl("--upload-pack=evil").ok, false);
+  assert.equal(validateRepoUrl("").ok, false);
+  assert.equal(validateRepoUrl("https://github.com/kyouchanno-beep/NDE-V5.git").ok, true);
+
+  assert.equal(validateBranchName("-evil").ok, false);
+  assert.equal(validateBranchName("main..evil").ok, false);
+  assert.equal(validateBranchName("main").ok, true);
+
+  const envMissingGit = checkEnvironment({
+    execCheck: (cmd: string) => {
+      if (cmd === "git") return { ok: false, version: "" };
+      return { ok: true, version: "v22.0.0" };
+    },
+  });
+  assert.equal(envMissingGit.canRunDirect, true);
+  assert.equal(envMissingGit.canAutoUpdate, false);
+  assert.ok(envMissingGit.missing.includes("git"));
+  assert.ok(envMissingGit.hints.some((h: string) => h.includes("git-scm.com")));
+});
+
+test("first-time ZIP migration: sparse-checkout skips REF/doc & REF/GAL_RESEARCH while retaining REF/R01..R04 and migrating private data non-destructively", () => {
+  const sandbox = createTempDir("nde-launcher-zip-");
+  try {
+    const fakeHome = path.join(sandbox, "fake-home");
+    const oldZipDir = path.join(sandbox, "NDE-V5-main-ZIP");
+    const targetGitDir = path.join(sandbox, "NDE-V5-Workbench");
+    mkdirSync(fakeHome, { recursive: true });
+    mkdirSync(oldZipDir, { recursive: true });
+
+    const { bareDir } = createBareOriginWithSampleFiles(sandbox);
+
+    // Populate private local data in legacy hashed dir, legacy .eval-local, and .env
+    const secretToken = "sk-test-super-secret-do-not-leak-999";
+    const legacyHashDir = computeLegacyEvalHashDir(oldZipDir, fakeHome);
+    mkdirSync(path.join(legacyHashDir, "single-brain-runs"), { recursive: true });
+    mkdirSync(path.join(legacyHashDir, "snapshots"), { recursive: true });
+    writeFileSync(
+      path.join(legacyHashDir, "config.json"),
+      JSON.stringify({ brain: { apiKey: secretToken, model: "deepseek-chat" } }),
+      "utf-8"
+    );
+    writeFileSync(
+      path.join(legacyHashDir, "single-brain-runs", "SB_demo.json"),
+      JSON.stringify({ runId: "SB_demo" }),
+      "utf-8"
+    );
+    writeFileSync(
+      path.join(legacyHashDir, "snapshots", "snap_01.json"),
+      JSON.stringify({ id: "snap_01" }),
+      "utf-8"
+    );
+    mkdirSync(path.join(oldZipDir, ".eval-local"), { recursive: true });
+    writeFileSync(path.join(oldZipDir, ".eval-local", "legacy-note.json"), '{"keep":true}', "utf-8");
+    writeFileSync(path.join(oldZipDir, ".env"), `DEEPSEEK_API_KEY=${secretToken}\n`, "utf-8");
+
+    // Pre-create one existing file in shared-data to prove non-overwrite guarantee
+    const sharedDir = getDefaultSharedDataDir(fakeHome);
+    mkdirSync(sharedDir, { recursive: true });
+    writeFileSync(path.join(sharedDir, "existing-keep.json"), '{"doNotOverwrite":true}', "utf-8");
+    writeFileSync(path.join(legacyHashDir, "existing-keep.json"), '{"olderVersion":true}', "utf-8");
+
+    // 1. Bootstrap managed lightweight Git repo
+    const boot = bootstrapManagedGitRepo({
+      repoUrl: bareDir,
+      branch: "main",
+      targetDir: targetGitDir,
+      sparseExcludePaths: DEFAULT_SPARSE_EXCLUDE_PATHS,
+    });
+    assert.equal(boot.ok, true, `bootstrap failed: ${boot.error}`);
+    assert.equal(boot.sparseApplied, true);
+
+    // Sparse-checkout verification: excluded heavy research dirs are absent, runtime REF dirs exist!
+    assert.equal(existsSync(path.join(targetGitDir, "REF", "doc")), false);
+    assert.equal(existsSync(path.join(targetGitDir, "REF", "GAL_RESEARCH")), false);
+    assert.equal(existsSync(path.join(targetGitDir, "REF", "R01", "sample.txt")), true);
+    assert.equal(existsSync(path.join(targetGitDir, "REF", "R04", "sample.txt")), true);
+    assert.equal(existsSync(path.join(targetGitDir, "server.ts")), true);
+
+    // 2. Non-destructive private data migration
+    const mig = migratePrivateDataNonDestructively({
+      sourceDir: oldZipDir,
+      targetRepoDir: targetGitDir,
+      homeDir: fakeHome,
+    });
+    assert.equal(mig.dataDir, sharedDir);
+    assert.ok(mig.copiedFilesCount >= 4);
+    assert.ok(mig.skippedExistingCount >= 1);
+    assert.deepEqual(mig.copiedEnvFiles, [".env"]);
+
+    // Verify copied files match AND existing target file was NOT overwritten
+    assert.equal(
+      JSON.parse(readFileSync(path.join(sharedDir, "config.json"), "utf-8")).brain.apiKey,
+      secretToken
+    );
+    assert.equal(existsSync(path.join(sharedDir, "single-brain-runs", "SB_demo.json")), true);
+    assert.equal(existsSync(path.join(sharedDir, "snapshots", "snap_01.json")), true);
+    assert.equal(existsSync(path.join(sharedDir, "legacy-note.json")), true);
+    assert.equal(
+      JSON.parse(readFileSync(path.join(sharedDir, "existing-keep.json"), "utf-8")).doNotOverwrite,
+      true
+    );
+    assert.equal(readFileSync(path.join(targetGitDir, ".env"), "utf-8"), `DEEPSEEK_API_KEY=${secretToken}\n`);
+
+    // Verify original ZIP folder & legacy dir were NOT deleted or mutated
+    assert.equal(existsSync(path.join(legacyHashDir, "config.json")), true);
+    assert.equal(existsSync(path.join(oldZipDir, ".env")), true);
+
+    // Verify secret NEVER leaks into migration result or launcher-settings.json
+    assert.equal(JSON.stringify(mig).includes(secretToken), false);
+    const savedSettings = readLauncherSettings(fakeHome);
+    assert.equal(savedSettings?.repoDir, path.resolve(targetGitDir));
+    assert.equal(savedSettings?.dataDir, path.resolve(sharedDir));
+    assert.equal(JSON.stringify(savedSettings).includes(secretToken), false);
+  } finally {
+    rmSync(sandbox, { recursive: true, force: true });
+  }
+});
+
+test("auto-update lifecycle: up-to-date, fast-forward update, dep hash unchanged vs changed, dirty/diverged/branch refusal, and unreachable remote fallback", () => {
+  const sandbox = createTempDir("nde-launcher-git-");
+  try {
+    const { bareDir, seedDir } = createBareOriginWithSampleFiles(sandbox);
+    const workDir = path.join(sandbox, "local-workbench");
+
+    const boot = bootstrapManagedGitRepo({
+      repoUrl: bareDir,
+      branch: "main",
+      targetDir: workDir,
+    });
+    assert.equal(boot.ok, true);
+
+    // Simulate installed node_modules + tsx + deps stamp
+    mkdirSync(path.join(workDir, "node_modules", "tsx"), { recursive: true });
+    const initialDepsHash = computePackageDepsHash(workDir);
+    assert.ok(initialDepsHash);
+    writeDependencyStamp(workDir, initialDepsHash);
+    assert.equal(needsDependencyInstall(workDir).needed, false);
+
+    // Case 1: Already up-to-date
+    const upToDate = safeAutoUpdateGitRepo({ repoDir: workDir, branch: "main" });
+    assert.equal(upToDate.status, "up_to_date");
+    assert.equal(upToDate.updatedCommitsCount, 0);
+    assert.equal(upToDate.canLaunchLocal, true);
+
+    // Case 2: Remote has a source-only commit (plus package.json script tweak, no dep change)
+    writeFileSync(path.join(seedDir, "server.ts"), "// fixture server v2\n", "utf-8");
+    const pkg1 = JSON.parse(readFileSync(path.join(seedDir, "package.json"), "utf-8"));
+    pkg1.scripts.preview = "vite preview";
+    writeFileSync(path.join(seedDir, "package.json"), JSON.stringify(pkg1, null, 2), "utf-8");
+    gitExec(["add", "."], seedDir);
+    gitExec(["commit", "-m", "chore: update server without new deps"], seedDir);
+    gitExec(["push", "origin", "main"], seedDir);
+
+    const updated1 = safeAutoUpdateGitRepo({ repoDir: workDir, branch: "main" });
+    assert.equal(updated1.status, "updated");
+    assert.equal(updated1.updatedCommitsCount, 1);
+    assert.notEqual(updated1.beforeCommit.shortHash, updated1.afterCommit.shortHash);
+    assert.equal(updated1.afterCommit.subject, "chore: update server without new deps");
+    assert.equal(readFileSync(path.join(workDir, "server.ts"), "utf-8"), "// fixture server v2\n");
+    // Dependencies did NOT change -> must skip npm install!
+    assert.equal(needsDependencyInstall(workDir).needed, false);
+
+    // Case 3: Remote adds a new dependency -> deps check MUST trigger npm install
+    const pkg2 = JSON.parse(readFileSync(path.join(seedDir, "package.json"), "utf-8"));
+    pkg2.dependencies.zod = "^3.24.0";
+    writeFileSync(path.join(seedDir, "package.json"), JSON.stringify(pkg2, null, 2), "utf-8");
+    gitExec(["add", "package.json"], seedDir);
+    gitExec(["commit", "-m", "deps: add zod"], seedDir);
+    gitExec(["push", "origin", "main"], seedDir);
+
+    const updated2 = safeAutoUpdateGitRepo({ repoDir: workDir, branch: "main" });
+    assert.equal(updated2.status, "updated");
+    const depsAfter = needsDependencyInstall(workDir);
+    assert.equal(depsAfter.needed, true);
+    assert.equal(depsAfter.reason, "package_deps_changed");
+    // After stamping new hash, becomes unneeded again
+    writeDependencyStamp(workDir, depsAfter.currentHash);
+    assert.equal(needsDependencyInstall(workDir).needed, false);
+
+    // Case 4: Local dirty working tree -> MUST block update and NEVER discard local edit
+    writeFileSync(path.join(workDir, "server.ts"), "// my uncommitted local tweak\n", "utf-8");
+    const dirtyRes = safeAutoUpdateGitRepo({ repoDir: workDir, branch: "main" });
+    assert.equal(dirtyRes.status, "skipped_dirty");
+    assert.equal(dirtyRes.canLaunchLocal, true);
+    assert.equal(readFileSync(path.join(workDir, "server.ts"), "utf-8"), "// my uncommitted local tweak\n");
+
+    // Case 5: Diverged local commit -> MUST block update and preserve local commit
+    gitExec(["add", "server.ts"], workDir);
+    gitExec(["commit", "-m", "local: my private experiment"], workDir);
+    const localHeadBefore = getGitCommitInfo(workDir).fullHash;
+
+    // Also push another remote commit so local & remote truly diverge
+    writeFileSync(path.join(seedDir, "DOC", "guide.md"), "# guide v2\n", "utf-8");
+    gitExec(["add", "DOC/guide.md"], seedDir);
+    gitExec(["commit", "-m", "docs: remote update"], seedDir);
+    gitExec(["push", "origin", "main"], seedDir);
+
+    const divergedRes = safeAutoUpdateGitRepo({ repoDir: workDir, branch: "main" });
+    assert.equal(divergedRes.status, "skipped_diverged");
+    assert.equal(divergedRes.canLaunchLocal, true);
+    assert.equal(divergedRes.ahead, 1);
+    assert.equal(divergedRes.behind, 1);
+    assert.equal(getGitCommitInfo(workDir).fullHash, localHeadBefore);
+
+    // Case 6: Non-main branch -> MUST block update cleanly
+    gitExec(["checkout", "-b", "feature/my-draft"], workDir);
+    const branchRes = safeAutoUpdateGitRepo({ repoDir: workDir, branch: "main" });
+    assert.equal(branchRes.status, "skipped_branch");
+    assert.equal(branchRes.canLaunchLocal, true);
+    assert.equal(branchRes.currentBranch, "feature/my-draft");
+
+    // Case 7: Unreachable remote -> graceful network_failed fallback
+    gitExec(["checkout", "main"], workDir);
+    gitExec(["remote", "set-url", "origin", path.join(sandbox, "does-not-exist-remote.git")], workDir);
+    // Reset workDir cleanly to remote commit only on a second clean clone to test pure network failure
+    const netWorkDir = path.join(sandbox, "net-fail-clone");
+    const boot2 = bootstrapManagedGitRepo({ repoUrl: bareDir, branch: "main", targetDir: netWorkDir });
+    assert.equal(boot2.ok, true);
+    gitExec(["remote", "set-url", "origin", path.join(sandbox, "unreachable-origin.git")], netWorkDir);
+    const netFailRes = safeAutoUpdateGitRepo({ repoDir: netWorkDir, branch: "main" });
+    assert.equal(netFailRes.status, "network_failed");
+    assert.equal(netFailRes.canLaunchLocal, true);
+    assert.equal(existsSync(path.join(netWorkDir, "server.ts")), true);
+  } finally {
+    rmSync(sandbox, { recursive: true, force: true });
+  }
+});
+
+test("single-instance port probe distinguishes free, non-NDE server, and running NDE workbench with lightweight codeVersion", async () => {
+  // 1. Start a non-NDE dummy HTTP server on an ephemeral port
+  const dummyServer = http.createServer((_req, res) => {
+    res.writeHead(200, { "Content-Type": "text/plain" });
+    res.end("hello from another app");
+  });
+  await new Promise<void>((resolve) => dummyServer.listen(0, "127.0.0.1", () => resolve()));
+  const dummyAddr = dummyServer.address();
+  assert.ok(dummyAddr && typeof dummyAddr === "object");
+  const dummyPort = dummyAddr.port;
+
+  try {
+    const occupiedProbe = await probeExistingWorkbench(dummyPort, "127.0.0.1");
+    assert.equal(occupiedProbe.state, "port_occupied_other");
+  } finally {
+    await new Promise<void>((resolve) => dummyServer.close(() => resolve()));
+  }
+
+  // Now that dummyPort is closed, it should probe as free
+  const freeProbe = await probeExistingWorkbench(dummyPort, "127.0.0.1");
+  assert.equal(freeProbe.state, "free");
+
+  // 2. Start the real NDE workbench Express app on an ephemeral port
+  const tempRoot = createTempDir("nde-workbench-probe-");
+  const app = await createApp({ rootDir: tempRoot, disableVite: true });
+  const ndeServer = http.createServer(app);
+  await new Promise<void>((resolve) => ndeServer.listen(0, "127.0.0.1", () => resolve()));
+  const ndeAddr = ndeServer.address();
+  assert.ok(ndeAddr && typeof ndeAddr === "object");
+  const ndePort = ndeAddr.port;
+
+  try {
+    const runningProbe = await probeExistingWorkbench(ndePort, "127.0.0.1");
+    assert.equal(runningProbe.state, "nde_running");
+    assert.equal(runningProbe.statusData?.app, "nde-workbench");
+    assert.equal(typeof runningProbe.statusData?.codeVersion?.combinedHash, "string");
+    assert.ok(runningProbe.statusData.codeVersion.combinedHash.length >= 8);
+
+    // Also verify /api/eval/config exposes lightweight serverRuntime.codeVersion cleanly
+    const cfgRes = await fetch(`http://127.0.0.1:${ndePort}/api/eval/config`);
+    assert.equal(cfgRes.status, 200);
+    const cfgJson = (await cfgRes.json()) as {
+      ok: boolean;
+      serverRuntime?: {
+        codeVersion?: { combinedHash?: string; gitCommit?: string };
+        evalDataDirDisplay?: string;
+      };
+    };
+    assert.equal(cfgJson.ok, true);
+    assert.equal(typeof cfgJson.serverRuntime?.codeVersion?.combinedHash, "string");
+    assert.equal(typeof cfgJson.serverRuntime?.evalDataDirDisplay, "string");
+  } finally {
+    await new Promise<void>((resolve) => ndeServer.close(() => resolve()));
+    rmSync(tempRoot, { recursive: true, force: true });
+  }
+});
+
+test("Windows double-click .bat entrypoints exist with UTF-8 chcp 65001, CRLF endings, and correct launcher modes", () => {
+  const repoRoot = process.cwd();
+  const updateBat = path.join(repoRoot, "更新并启动 NDE 工坊.bat");
+  const directBat = path.join(repoRoot, "直接启动 NDE 工坊.bat");
+
+  assert.equal(existsSync(updateBat), true);
+  assert.equal(existsSync(directBat), true);
+
+  const updateContent = readFileSync(updateBat, "utf-8");
+  const directContent = readFileSync(directBat, "utf-8");
+
+  assert.ok(updateContent.includes("\r\n"), "更新并启动 NDE 工坊.bat should use CRLF line endings");
+  assert.ok(directContent.includes("\r\n"), "直接启动 NDE 工坊.bat should use CRLF line endings");
+  assert.ok(updateContent.startsWith("@echo off\r\nchcp 65001 >nul\r\n"));
+  assert.ok(directContent.startsWith("@echo off\r\nchcp 65001 >nul\r\n"));
+  assert.ok(updateContent.includes("nde-workbench-launcher.mjs\" --mode=update"));
+  assert.ok(directContent.includes("nde-workbench-launcher.mjs\" --mode=direct"));
+  assert.ok(existsSync(path.join(repoRoot, "DOC", "NDE_本地工坊一键安装与更新指南.md")));
+});

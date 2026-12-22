@@ -327,14 +327,23 @@ export async function createApp(options?: { rootDir?: string; disableVite?: bool
   });
   app.use(express.json({ limit: "2mb" }));
 
-  app.get("/api/eval/status", (_req: Request, res: Response) => {
+  app.get("/api/eval/status", async (_req: Request, res: Response) => {
+    let codeVersion: import("./eval/config-store.ts").WorkbenchCodeVersion | undefined;
+    try {
+      const { configStore } = await loadEvalBackendModules();
+      codeVersion = configStore.getWorkbenchCodeVersion(process.cwd());
+    } catch {
+      // Non-fatal: status endpoint still responds reliably
+    }
     res.json({
+      app: "nde-workbench",
       deepseekConfigured: Boolean((process.env.DEEPSEEK_API_KEY || "").trim()),
       geminiConfigured: Boolean((process.env.GEMINI_API_KEY || "").trim()),
       defaultDeepseekModel: DEFAULT_DEEPSEEK_MODEL,
       defaultGeminiModel: DEFAULT_GEMINI_MODEL,
       accessTokenRequired: Boolean((process.env.NDE_EVAL_ACCESS_TOKEN || "").trim()),
       quota: evalQuotaGuard.getStatus(),
+      ...(codeVersion ? { codeVersion } : {}),
     });
   });
 
@@ -343,6 +352,7 @@ export async function createApp(options?: { rootDir?: string; disableVite?: bool
     try {
       const { configStore } = await loadEvalBackendModules();
       const cfg = configStore.loadEvalConfig(rootDir);
+      const codeVersion = configStore.getWorkbenchCodeVersion(process.cwd());
       const host =
         (typeof req.headers["x-forwarded-host"] === "string" && req.headers["x-forwarded-host"]) ||
         (typeof req.headers.host === "string" && req.headers.host) ||
@@ -356,6 +366,8 @@ export async function createApp(options?: { rootDir?: string; disableVite?: bool
           host,
           bindHost: BIND_HOST,
           accessTokenRequired: Boolean((process.env.NDE_EVAL_ACCESS_TOKEN || "").trim()),
+          codeVersion,
+          evalDataDirDisplay: configStore.formatEvalConfigDisplayPath(rootDir),
         },
       });
     } catch (err) {

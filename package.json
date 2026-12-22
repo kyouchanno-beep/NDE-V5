@@ -7,6 +7,8 @@
   "scripts": {
     "dev": "tsx server.ts",
     "workbench": "tsx server.ts",
+    "workbench:update": "node scripts/nde-workbench-launcher.mjs --mode=update",
+    "workbench:direct": "node scripts/nde-workbench-launcher.mjs --mode=direct",
     "start": "node server.ts",
     "build": "vite build",
     "preview": "vite preview",

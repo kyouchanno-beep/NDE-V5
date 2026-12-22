@@ -842,6 +842,64 @@ export function computeCodeFingerprint(repoDir = process.cwd()): EvalCodeFingerp
   };
 }
 
+export interface WorkbenchCodeVersion {
+  isGitRepo: boolean;
+  gitCommit: string;
+  gitDirty: boolean;
+  gitBranch: string;
+  gitSubject: string;
+  gitDate: string;
+  combinedHash: string;
+}
+
+/**
+ * Returns lightweight running code version metadata (git short hash, branch, commit subject/date,
+ * dirty flag, and code fingerprint hash) for workbench status display and launcher single-instance checks.
+ */
+export function getWorkbenchCodeVersion(repoDir = process.cwd()): WorkbenchCodeVersion {
+  const fp = computeCodeFingerprint(repoDir);
+  const isGitRepo = fp.gitCommit !== "no-git";
+  let gitBranch = "";
+  let gitSubject = "";
+  let gitDate = "";
+
+  if (isGitRepo) {
+    try {
+      gitBranch = execFileSync("git", ["rev-parse", "--abbrev-ref", "HEAD"], {
+        cwd: repoDir,
+        encoding: "utf-8",
+        stdio: ["ignore", "pipe", "ignore"],
+        timeout: 2000,
+      }).trim();
+    } catch {
+      // ignore
+    }
+    try {
+      const meta = execFileSync("git", ["log", "-1", "--format=%s%x1f%cs"], {
+        cwd: repoDir,
+        encoding: "utf-8",
+        stdio: ["ignore", "pipe", "ignore"],
+        timeout: 2000,
+      }).trim();
+      const [subj = "", dt = ""] = meta.split("\x1f");
+      gitSubject = subj.trim();
+      gitDate = dt.trim();
+    } catch {
+      // ignore
+    }
+  }
+
+  return {
+    isGitRepo,
+    gitCommit: fp.gitCommit,
+    gitDirty: fp.gitDirty,
+    gitBranch,
+    gitSubject,
+    gitDate,
+    combinedHash: fp.combinedHash,
+  };
+}
+
 export async function fetchRoleModelList(
   roleCfg: EvalRoleModelConfig,
   fetchImpl: typeof fetch = fetch

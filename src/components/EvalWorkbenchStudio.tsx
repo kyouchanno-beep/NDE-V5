@@ -344,6 +344,43 @@ export function EvalWorkbenchStudio({ theme: t }: EvalWorkbenchStudioProps) {
           className="hidden md:flex items-center gap-x-3 text-[11px] font-mono-code tabular-nums"
           style={{ color: t.inkMuted }}
         >
+          {serverRuntime?.codeVersion && (
+            <span
+              title={
+                serverRuntime.codeVersion.isGitRepo
+                  ? [
+                      `提交：${serverRuntime.codeVersion.gitCommit}${serverRuntime.codeVersion.gitBranch ? ` (${serverRuntime.codeVersion.gitBranch})` : ""}${serverRuntime.codeVersion.gitDirty ? " · 有本地未提交修改" : ""}`,
+                      serverRuntime.codeVersion.gitSubject
+                        ? `说明：${serverRuntime.codeVersion.gitSubject}`
+                        : "",
+                      serverRuntime.codeVersion.gitDate
+                        ? `日期：${serverRuntime.codeVersion.gitDate}`
+                        : "",
+                      `代码指纹：${serverRuntime.codeVersion.combinedHash}`,
+                      serverRuntime.evalDataDirDisplay
+                        ? `本地配置：${serverRuntime.evalDataDirDisplay}`
+                        : "",
+                    ]
+                      .filter(Boolean)
+                      .join("\n")
+                  : [
+                      "当前为非 Git 目录（如 ZIP 解压版）",
+                      `代码指纹：${serverRuntime.codeVersion.combinedHash}`,
+                      serverRuntime.evalDataDirDisplay
+                        ? `本地配置：${serverRuntime.evalDataDirDisplay}`
+                        : "",
+                    ]
+                      .filter(Boolean)
+                      .join("\n")
+              }
+              data-testid="workbench-code-version"
+            >
+              {serverRuntime.codeVersion.isGitRepo
+                ? `版本 ${serverRuntime.codeVersion.gitCommit.slice(0, 7)}${serverRuntime.codeVersion.gitDirty ? "*" : ""}`
+                : `指纹 ${serverRuntime.codeVersion.combinedHash.slice(0, 8)}`}
+            </span>
+          )}
+          {serverRuntime?.codeVersion && <span aria-hidden="true">·</span>}
           {latestBaseline ? (
             <span>
               当前基线：{latestBaseline.baselineLabel || latestBaseline.runId}

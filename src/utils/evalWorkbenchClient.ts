@@ -86,12 +86,24 @@ export interface EvalWorkbenchPublicConfig {
   configFilePath: string;
 }
 
+export interface WorkbenchCodeVersionInfo {
+  isGitRepo: boolean;
+  gitCommit: string;
+  gitDirty: boolean;
+  gitBranch: string;
+  gitSubject: string;
+  gitDate: string;
+  combinedHash: string;
+}
+
 export interface EvalServerRuntimeInfo {
   isLocalRequest: boolean;
   port: number;
   host: string;
   bindHost?: string;
   accessTokenRequired: boolean;
+  codeVersion?: WorkbenchCodeVersionInfo;
+  evalDataDirDisplay?: string;
 }
 
 export interface EvalRolePatch {
