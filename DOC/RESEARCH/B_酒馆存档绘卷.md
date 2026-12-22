@@ -1,7 +1,70 @@
 # Build B 交付报告：本地酒馆 `.jsonl` 存档导入与世界绘卷溯源核对
 
-> **状态**：已完成返工轮（基线 `5241d47` 之后）并在独立工坊（`?mode=curator`）完成离线与浏览器实测；未接入生产引擎、未发起模型请求、未改动 `nde-v5/`、`eval/`、`scripts/`、`DOC/BUILD/` 及冻结产包。  
+> **状态**：已完成收尾轮（基线 `7474698` 之后，前序 B 提交 `0cd02e6`）并在独立工坊（`?mode=curator`）完成离线单元测试与真实浏览器实测；未接入生产引擎、未发起模型请求、未改动 `nde-v5/`、`eval/`、`scripts/`、`DOC/BUILD/`、`AGENTS.md` 及冻结产包。  
 > **证据分级说明**：本文严格区分【源码确认】、【离线单元测试复现】、【浏览器端到端验证】与【待顾问用真实原档复核】，不将合成样例验证结果包装为真实长篇原档结论。
+
+---
+
+## 收尾轮更新（基线 `7474698` 后）：单遍父作用域优先解析、旧档混排与 `<content>` 兼容收口
+
+### 一、玩家能直接感受到的变化
+
+1. **旧档和各类第三方预设里的未识别自定义包裹不再把内稿漏进公开正文，也不再误伤相邻公开原话**：
+   - 当同一楼层混排了未识别自定义包裹与公开原话（例如 `<recall>内稿甲</recall>我来还书。`、`<draft>内稿乙</draft>店主收下书。`、`<ooc>内稿丙</ooc>还有一本呢？`，或任意未见过的自定义外壳如 `<zeta_scratch_99>内部草稿</zeta_scratch_99>公开原话`）时，包裹内部整段内容会被按父作用域不透明隔离，外侧公开原话原样保留。
+   - 当未识别自定义包裹内部嵌套了 `<game>`、`<summary>` 或 `<content>`（例如 `<draft><game>内稿丁</game><summary>内部摘要戊</summary></draft><game>店主把灯留着。</game>`）时，**父作用域优先于子标签**：整个 `<draft>...</draft>` 内的伪 `<game>` 与伪 `<summary>` 彻底不进入正文、摘要、人物、检索、原楼侧栏与 Track A 审计提示，仅外层真正的 `<game>店主把灯留着。</game>` 公开。
+2. **仅用 `<content>...</content>` 等引擎既定正文协议容器包裹的楼层不再被整楼误判丢正文**：
+   - 对齐 `nde-v5/harvester.ts` 已定义的 `PROTECTED_PROSE_TAG_SET`（如 `<content>`、`<story>`、`<narrative>`、`<dialogue>` 等），独立 `<content>店主把借条还给我。</content>` 现在可稳定恢复正文「店主把借条还给我。」；同时，这类正文容器内部若仍夹带内部块或未识别自定义外壳，也会在递归公开作用域中继续隔离，绝不放行。
+3. **未闭合内部块/未知外壳不再无声漏内稿，也不抹杀其前已确认的公开正文**：
+   - 当已确认正文之后出现未闭合内部块或未识别自定义外壳时，保留前面已确认的公开正文，对未闭合尾部 fail-closed 截断并在时间线/原楼诊断中明确提示缺口；若全楼仅含未识别自定义外壳，继续保守记为 `unrecognized_wrapper` 缺口而非冒充正文。
+
+### 二、对上一轮报告的明确修正
+
+- **恢复 `curator/tavern-jsonl.test.ts` 中 `<recall>` 与 `<ooc>` 并列覆盖**：上一轮曾将 F3 夹具中的 `<recall>` 替换为 `<ooc>`，导致旧档混排 `<recall>...</recall>` 回归缺口未被拦截。本轮已在 `buildSyntheticTavernJsonl` 中**同时保留 F3 `<recall>USER_RECALL_NOISE_MARKER</recall>` 与 F8 `<ooc>USER_OOC_NOISE_MARKER</ooc>`**，并在不带 NDE 与带 NDE 两条导入路径上共同验证内稿零泄漏、外侧真话完整保留。
+- **补充 `ENGINE_PROTECTED_PROSE_TAGS` 只读对齐**：上一轮在无 `<game>` 时仅允许标准 HTML 排版标签，导致 `<content>...</content>` 被 `detectSoleUnrecognizedWrapper` 误杀。本轮已只读对齐 `nde-v5/harvester.ts` 的 `PROTECTED_PROSE_TAG_SET`（剔除 `game`/`wave_summary` 后作为公开正文容器），不增自定义词表。
+
+### 三、改动文件清单（【源码确认】）
+
+仅改动 `curator/`、`src/components/curator/` 与本报告：
+- `curator/isolation.ts`：用统一单遍自顶向下、父作用域优先的递归作用域解析器（`parsePublicScope`）取代旧两阶段标签剥离；统一处理公开域注释 `<!-- ... -->`、协议内部块（只读复用 `DEFAULT_STRIP_TAGS` 扣除摘要）、公开域 `<summary>`/`<wave_summary>`、主作用域 `<game>`、引擎既定正文容器（只读对齐 `PROTECTED_PROSE_TAG_SET`）、W3C 标准 HTML 排版标签，以及**所有未识别自定义 ASCII XML 外壳一律按不透明非公开作用域处理**（同标签嵌套深度、未闭合 fail-closed 至文末、保留前段已确认正文并如实标明缺口）。
+- `curator/tavern-jsonl.ts`：同步更新模块头部注释中关于单遍作用域隔离的说明。
+- `src/components/curator/FloorContextInspector.tsx`：将原楼侧栏的剥离来源提示更新为「已按作用域规则隔离本楼内部块、未识别自定义外壳或隐藏注释。」。
+- `curator/tavern-jsonl.test.ts`：在原有夹具中恢复 F3 `<recall>` 并保留 F8 `<ooc>` 并列校验；新增 `B.md` 精确 8 行样稿（带/不带 NDE 元数据、全 10 处出口审计、二次清洗幂等、正反向检索与 F3 时点回退）测试；新增未见过自定义外壳名、`<content>`/`<dialogue>`、HTML 排版与中文 `<旧书铺>`、`<audit>` 内引述 `<!--`、未闭合块截断与缺口诚实提示、单未知外壳、仅摘要+未知外壳等对照测试。
+
+### 四、词表禁用原则自查与取舍说明（【源码确认】）
+
+本轮**未新增任何自定义标签别名词表、根词正则或剧情关键词规则**，也未照搬 `nde-v5/harvester.ts` 的根词/类名启发式。当前仅保留三类既定固定协议集合：
+1. 只读复用 `nde-v5/harvester.ts` 已定义的 `DEFAULT_STRIP_TAGS`（拆分 `summary`/`wave_summary` 为摘要协议）与 `PROTECTED_PROSE_TAG_SET`（拆分 `game` 为主作用域，其余如 `content`/`story`/`dialogue` 为公开正文容器）；
+2. W3C 标准 HTML 排版标签集（`STANDARD_HTML_FORMATTING_TAGS`）；
+3. SillyTavern 单聊文件头固定占位 `"unused"`（仅限第 1 行文件头字段）。
+
+**明确取舍（保护什么 vs 边界歧义时可能丢失什么）**：
+- **保护什么**：任何预设/插件引入的未知 ASCII 自定义标签外壳（无论是否闭合，无论内部是否套了 `<game>`、`<summary>` 或 `<content>`），都会在父作用域层面被整体隔离，绝不漏入时间线、人物、搜索、原楼侧栏或 Track A 审计提示；外壳外的公开原话与未闭合前的已确认正文均可完整保留。
+- **歧义时可能丢失什么**：
+  1. 若普通纯文本正文中出现**未闭合的英文尖括号字面量**（例如 `输入 <username> 后确认` 且后文没有 `</username>`），解析器会按未识别自定义外壳 fail-closed 截断其后文本，同时保留前段已确认正文并在诊断中诚实标出缺口（中文书名/尖括号如 `<旧书铺>` 不受影响，完整保留）。
+  2. 若某个第三方预设使用不在 `nde-v5/harvester.ts` `PROTECTED_PROSE_TAG_SET` 且非 W3C HTML 的生僻自定义标签（例如 `<my_rp_text>...</my_rp_text>`）包裹整楼正文，系统会优先保边界、保守隔离并报告 `unrecognized_wrapper` 缺口，而不会猜词放行。
+
+### 五、验证结果（按证据来源严格分级）
+
+1. **【离线单元测试复现】**：
+   - `curator/tavern-jsonl.test.ts` 专项测试：`node_modules/.bin/tsx --test --test-concurrency=1 curator/tavern-jsonl.test.ts` → **8 / 8 通过**（含 F3 `<recall>` + F8 `<ooc>` 并列对照、`B.md` 精确 8 行样稿带/不带 NDE 元数据 10 处出口零泄漏对照、未见过自定义外壳与诚实缺口对照、二次清洗幂等）。
+   - Curator 全套测试：`node_modules/.bin/tsx --test --test-concurrency=1 curator/*.test.ts` → **32 / 32 通过（fail 0, skipped 0）**。
+   - 共用串行全仓回归：
+     ```sh
+     node_modules/.bin/tsx --test --test-concurrency=1 nde-v5/*.test.ts eval/*.test.ts src/utils/*.test.ts curator/*.test.ts scripts/brain-playtest/*.test.ts
+     ```
+     结果：**424 / 433 通过，9 失败**（较 `7474698` 基线 422 / 431 新增 2 项 B 用例全过，**0 项新增回归**；9 项失败全为既有 D 线基线问题：`nde-v5/v54-phase3-replay.test.ts:284`、`eval/phase2-experiments.test.ts:132,630,750`、`eval/r03-research.test.ts:346`、`eval/r04-exp1-study.test.ts:80,121`、`eval/r04-exp2-regression.test.ts:356`、`eval/single-brain.test.ts:1664`，按分工未改动）。
+   - 类型检查与构建：`npm run lint`（`tsc --noEmit`）通过；`npm run build`（Vite）通过。
+   - 冻结产包 SHA-256 核对未变更：
+     - `NDE-V5.3.3.json`: `2391732b39b4f795f5ea9fdc3c4be11f7441f8d1cdd1d26d6cbb3463d06ff0c2`
+     - `NDE-V5.4.0-playtest1.json`: `b0a37e7048c677230f387f28f749cf3e0e3ca3aa23bdc25a3d3864c43fac77a0`
+
+2. **【浏览器端到端验证】**（`http://localhost:3000/?mode=curator`，Headless Chromium `playwright-cli`，桌面 `1440x900`）：
+   - 导入 `B.md` 精确 8 行样稿：F00–F06 全部公开正文完整恢复（含 F03 `<content>`「店主把借条还给我。」、F05 正文「另一本还在柜台上。」与独立摘要「核对书目」、F06「店主把灯留着。」），`周亭`/`店主` 正确恢复；DOM、人物页、检索、F05 原楼侧栏与展开后的 Track A Prompt 中 `内稿甲`/`内稿乙`/`内稿丙`/`内稿丁`/`内部摘要戊`/`unused` 全部零泄漏；回退至 F03 后未来楼层彻底隐藏。
+   - 切换导入含 NDE 元数据与未见过自定义外壳（`<qx_only>`、`<zeta_scratch>`、`<qx_unclosed>`）及长楼尾句的合成 `.jsonl`：上一档状态完全清零；顶部诊断准确显示正文楼数、仅摘要楼数、未选旧 Swipe 隔离数、剥离内部块数与 2 处缺口提示；检索长楼尾句 `青铜风铃尾句` 准确返回「原楼可见正文命中（1 楼 · 仅作原文定位，非自动证实事实）」并一键跳转高亮原楼，旧 Swipe/内部块/幕后暗库均不可搜；回退时点与下拉切回内置存档均正常清零。
+   - 全程浏览器控制台 Errors: `0`、Warnings: `0`，截图核对布局、对比度与中文排版无遮挡或异常。
+
+3. **【待顾问用真实原档复核】**：
+   - 仓库内无私有真实酒馆历史存档，以下场景仍需顾问用真实原档最终确认：（1）包含多种老预设/插件标签混排的真实酒馆原档，在导入后是否既不漏内稿也未出现大面积正文被未知外壳误隔离；（2）长篇真实存档中若正文含英文尖括号字面量，其 fail-closed 缺口提示是否符合预期；（3）真实带 NDE 元数据长档的全楼检索、跨档切换与长时渲染表现。
 
 ---
 

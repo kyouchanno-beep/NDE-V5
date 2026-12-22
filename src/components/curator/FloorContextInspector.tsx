@@ -173,7 +173,7 @@ export function FloorContextInspector({
           </div>
           {turn.hadInternalBlocksStripped && (
             <div className="text-[11px] mt-1" style={{ color: t.inkMuted }}>
-              已按正文提取规则剥离本楼内部思考、选项菜单或隐藏注释。
+              已按作用域规则隔离本楼内部块、未识别自定义外壳或隐藏注释。
             </div>
           )}
         </div>

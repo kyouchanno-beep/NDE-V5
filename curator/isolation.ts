@@ -47,21 +47,54 @@ export function computeProductionStateDigest(state: NdeV5State): string {
 
 /**
  * Protocol tag sets derived strictly from already-defined NDE / SillyTavern format conventions
- * (read-only reuse of `DEFAULT_STRIP_TAGS` from `nde-v5/harvester.ts`, zero natural-language wordlists).
+ * (read-only alignment with `DEFAULT_STRIP_TAGS` and `PROTECTED_PROSE_TAG_SET` in
+ * `nde-v5/harvester.ts`; ZERO natural-language wordlists, ZERO root-word heuristics,
+ * ZERO CSS class-name lists).
  *
- * - `PROTOCOL_SUMMARY_TAGS`: `<summary>`, `<wave_summary>` — extracted ONLY from top-level public scope
- *   (never from inside closed/unclosed internal blocks such as `<audit>` or `<details>`).
- * - `PROTOCOL_INTERNAL_TAGS`: `DEFAULT_STRIP_TAGS` minus summary tags — stripped opaquely with nesting
- *   depth tracking so tags quoted inside an internal block (e.g. `<audit>提到 <draft> </audit>` or
- *   `<audit>举例<game>内稿乙</game></audit>`) NEVER truncate subsequent prose and NEVER leak as prose.
- * - `PROTOCOL_PROSE_TAG`: `<game>` — when present in public scope, structurally scopes public prose
- *   to `<game>...</game>` interior and excludes outside chrome without CSS class-name wordlists.
+ * Structural parent-first scope rules:
+ * - `PROTOCOL_INTERNAL_TAGS`: `DEFAULT_STRIP_TAGS` minus summary tags — opaque non-public scopes;
+ *   consumed with same-tag nesting depth (unclosed fails closed to EOF).
+ * - `PROTOCOL_SUMMARY_TAGS`: `<summary>`, `<wave_summary>` — extracted ONLY in public scope
+ *   (never from inside internal or unrecognized custom containers).
+ * - `PROTOCOL_SCOPING_PROSE_TAG`: `<game>` — primary full-turn scoping prose container; when
+ *   present in public scope on an assistant turn, structurally scopes public prose to `<game>`
+ *   interiors and excludes outside chrome.
+ * - `ENGINE_PROTECTED_PROSE_TAGS`: remaining engine-protected prose wrappers from
+ *   `nde-v5/harvester.ts` (`PROTECTED_PROSE_TAG_SET` minus `game`/`wave_summary`) — transparent
+ *   public prose containers whose interiors are recursively parsed in public scope.
+ * - `STANDARD_HTML_FORMATTING_TAGS`: W3C standard HTML formatting markup — transparent in public
+ *   scope so normal prose formatting (`<p>`, `<em>`, `<br>`, etc.) is preserved cleanly.
+ * - EVERY OTHER unrecognized custom ASCII XML tag (e.g. `<recall>`, `<draft>`, `<xyz_box>`) is
+ *   treated structurally as an OPAQUE non-public container (parent scope wins over child tags,
+ *   unclosed fails closed to EOF), so unknown preset/plugin wrappers never leak inner text or
+ *   nested `<game>`/`<summary>` examples while confirmed prose outside them stays intact.
  */
 const PROTOCOL_SUMMARY_TAGS = new Set(["summary", "wave_summary"]);
-const PROTOCOL_PROSE_TAG = "game";
+const PROTOCOL_SCOPING_PROSE_TAG = "game";
 const PROTOCOL_INTERNAL_TAGS = new Set(
   DEFAULT_STRIP_TAGS.map((t) => t.toLowerCase()).filter((t) => !PROTOCOL_SUMMARY_TAGS.has(t))
 );
+
+/**
+ * Read-only mirror of `PROTECTED_PROSE_TAG_SET` in `nde-v5/harvester.ts` (excluding `game`
+ * which is the scoping container and `wave_summary` which is a summary container).
+ */
+const ENGINE_PROTECTED_PROSE_TAGS = new Set([
+  "story",
+  "content",
+  "narrative",
+  "prose",
+  "maintext",
+  "main_text",
+  "body",
+  "response",
+  "reply",
+  "output",
+  "chapter",
+  "scene",
+  "dialogue",
+  "text",
+]);
 
 /** W3C standard HTML formatting/structural tags allowed as benign markup wrappers in prose. */
 const STANDARD_HTML_FORMATTING_TAGS = new Set([
@@ -117,29 +150,38 @@ const STANDARD_HTML_FORMATTING_TAGS = new Set([
   "cite",
 ]);
 
-const ASCII_TAG_SOURCE = "<(\\/?)([a-zA-Z_][\\w-]{0,31})(?:\\s[^<>]*?)?(\\/?)>";
+const HTML_VOID_FORMATTING_TAGS = new Set(["br", "hr", "img"]);
+const HTML_BLOCK_FORMATTING_TAGS = new Set([
+  "div",
+  "p",
+  "li",
+  "blockquote",
+  "h1",
+  "h2",
+  "h3",
+  "h4",
+  "h5",
+  "h6",
+  "section",
+  "aside",
+  "article",
+  "header",
+  "footer",
+  "nav",
+  "main",
+  "figure",
+  "figcaption",
+  "ul",
+  "ol",
+  "dl",
+  "dt",
+  "dd",
+  "pre",
+  "center",
+]);
 
-function stripHtmlCommentsFailClosed(text: string): { text: string; stripped: boolean } {
-  let out = "";
-  let cursor = 0;
-  let stripped = false;
-  while (cursor < text.length) {
-    const start = text.indexOf("<!--", cursor);
-    if (start < 0) {
-      out += text.slice(cursor);
-      break;
-    }
-    out += text.slice(cursor, start);
-    stripped = true;
-    const end = text.indexOf("-->", start + 4);
-    if (end < 0) {
-      // Unclosed HTML comment: fail-closed, discard remainder
-      break;
-    }
-    cursor = end + 3;
-  }
-  return { text: out, stripped };
-}
+const ASCII_TAG_SOURCE = "<(\\/?)([a-zA-Z_][\\w-]{0,31})(?:\\s[^<>]*?)?(\\/?)>";
+const PUBLIC_TOKEN_SOURCE = `<!--|${ASCII_TAG_SOURCE}`;
 
 function findMatchingCloseTag(
   text: string,
@@ -167,60 +209,162 @@ function findMatchingCloseTag(
   return null;
 }
 
-function stripAsciiMarkupTags(text: string): string {
+function normalizeCleanPlainText(text: string): string {
   return String(text || "")
-    .replace(/<br\s*\/?>/gi, "\n")
-    .replace(/<\/(?:p|div|li|blockquote|h[1-6]|tr)\s*>/gi, "\n")
-    .replace(new RegExp(ASCII_TAG_SOURCE, "g"), "")
     .replace(/\r\n/g, "\n")
     .replace(/\n{3,}/g, "\n\n")
     .trim();
 }
 
-interface ScopedIsolationResult {
-  publicRemainder: string;
+interface ParsedPublicScope {
+  /** All plain text discovered in this public scope (outside opaque blocks and summaries). */
+  plainText: string;
+  /** Plain text discovered outside `<game>` blocks (used to detect stripped outside chrome). */
+  outsideGamePlainText: string;
+  /** Whether any top-level/public `<game>` scoping block was encountered. */
+  foundGameTag: boolean;
+  /** Cleaned plain text extracted from each public `<game>` block. */
+  gameBlocks: string[];
+  /** Cleaned plain text extracted from public `<summary>` / `<wave_summary>` blocks. */
   summaries: string[];
+  /** True if any internal protocol tag, unrecognized custom container, or HTML comment was stripped. */
   hadInternalBlocksStripped: boolean;
+  /** True if a known internal protocol tag or HTML comment was stripped. */
+  hadKnownInternalStripped: boolean;
+  /** Names of closed unrecognized custom XML containers stripped opaquely. */
+  strippedUnknownClosedTags: string[];
+  /** First unclosed known internal protocol tag (fail-closed truncated). */
   unclosedInternalTag: string | null;
+  /** First unclosed unrecognized custom XML tag (fail-closed truncated). */
+  unclosedUnknownTag: string | null;
+  /** First unclosed summary protocol tag (fail-closed truncated). */
   unclosedSummaryTag: string | null;
+  /** True if an unclosed `<!--` HTML comment triggered fail-closed truncation. */
+  unclosedHtmlComment: boolean;
+  /** First unclosed prose container (`<game>` or engine-protected prose wrapper). */
+  truncatedProseTag: string | null;
 }
 
 /**
- * Single-pass left-to-right scope-aware protocol tag isolator:
- * - Internal protocol blocks (`PROTOCOL_INTERNAL_TAGS`) are consumed opaquely with same-tag nesting
- *   so anything quoted inside them (`<draft>`, `<game>...</game>`, `<summary>...</summary>`)
- *   is NEVER interpreted as public prose, summary, or an unclosed tag!
- * - Unclosed internal or summary blocks fail closed (discarded to EOF).
- * - Closed top-level `<summary>` / `<wave_summary>` blocks are extracted cleanly without setting
- *   `hadInternalBlocksStripped`, ensuring idempotency on double-cleaning.
+ * Top-down, parent-first, scope-aware protocol parser:
+ * - Always resolves parent containers BEFORE inspecting child markup.
+ * - Known internal protocol tags (`PROTOCOL_INTERNAL_TAGS`) and ALL unrecognized custom ASCII XML
+ *   tags are consumed opaquely with same-tag nesting depth; anything inside them (including quoted
+ *   `<draft>`, `<game>...</game>`, `<summary>...</summary>`, `<content>...</content>`, or `<!--`)
+ *   is NEVER interpreted as public prose or summary.
+ * - Unclosed internal, unknown, summary, or HTML comment blocks fail closed to EOF while preserving
+ *   any confirmed public prose that appeared before them and recording the exact truncation gap.
+ * - Engine-protected prose containers (`<game>`, `<content>`, `<story>`, ...) and standard HTML
+ *   formatting tags (`<p>`, `<em>`, `<br>`, ...) are traversed recursively in public scope so
+ *   nested internal/unknown blocks inside them are still isolated.
  */
-function isolateProtocolScopes(text: string, allowSummaryExtraction = true): ScopedIsolationResult {
-  const publicChunks: string[] = [];
+function parsePublicScope(
+  text: string,
+  opts: { allowSummaryExtraction: boolean; collectGameBlocks: boolean }
+): ParsedPublicScope {
+  const plainChunks: string[] = [];
+  const outsideGameChunks: string[] = [];
+  const gameBlocks: string[] = [];
   const summaries: string[] = [];
-  let hadInternalBlocksStripped = false;
-  let unclosedInternalTag: string | null = null;
-  let unclosedSummaryTag: string | null = null;
+  const strippedUnknownClosedTags: string[] = [];
 
-  const tagRe = new RegExp(ASCII_TAG_SOURCE, "g");
+  let foundGameTag = false;
+  let hadInternalBlocksStripped = false;
+  let hadKnownInternalStripped = false;
+  let unclosedInternalTag: string | null = null;
+  let unclosedUnknownTag: string | null = null;
+  let unclosedSummaryTag: string | null = null;
+  let unclosedHtmlComment = false;
+  let truncatedProseTag: string | null = null;
+
+  const mergeChildMeta = (child: ParsedPublicScope) => {
+    if (child.hadInternalBlocksStripped) hadInternalBlocksStripped = true;
+    if (child.hadKnownInternalStripped) hadKnownInternalStripped = true;
+    if (child.strippedUnknownClosedTags.length > 0) {
+      strippedUnknownClosedTags.push(...child.strippedUnknownClosedTags);
+    }
+    if (child.unclosedInternalTag && !unclosedInternalTag) {
+      unclosedInternalTag = child.unclosedInternalTag;
+    }
+    if (child.unclosedUnknownTag && !unclosedUnknownTag) {
+      unclosedUnknownTag = child.unclosedUnknownTag;
+    }
+    if (child.unclosedSummaryTag && !unclosedSummaryTag) {
+      unclosedSummaryTag = child.unclosedSummaryTag;
+    }
+    if (child.unclosedHtmlComment) unclosedHtmlComment = true;
+    if (child.truncatedProseTag && !truncatedProseTag) {
+      truncatedProseTag = child.truncatedProseTag;
+    }
+    if (child.summaries.length > 0) {
+      summaries.push(...child.summaries);
+    }
+  };
+
+  const pushPlain = (chunk: string, isOutsideGame: boolean) => {
+    if (!chunk) return;
+    plainChunks.push(chunk);
+    if (isOutsideGame) outsideGameChunks.push(chunk);
+  };
+
+  const tokenRe = new RegExp(PUBLIC_TOKEN_SOURCE, "g");
   let cursor = 0;
   let m: RegExpExecArray | null;
 
-  while ((m = tagRe.exec(text)) !== null) {
+  while ((m = tokenRe.exec(text)) !== null) {
+    if (m.index > cursor) {
+      pushPlain(text.slice(cursor, m.index), true);
+    }
+
+    // 0) HTML comment (`<!-- ... -->`) in public scope (fail-closed if unclosed)
+    if (m[0] === "<!--") {
+      hadInternalBlocksStripped = true;
+      hadKnownInternalStripped = true;
+      const commentEnd = text.indexOf("-->", m.index + 4);
+      if (commentEnd < 0) {
+        unclosedHtmlComment = true;
+        cursor = text.length;
+        break;
+      }
+      cursor = commentEnd + 3;
+      tokenRe.lastIndex = cursor;
+      continue;
+    }
+
     const isClose = m[1] === "/";
     const rawName = m[2];
     const lower = rawName.toLowerCase();
     const isSelfClosing = m[3] === "/";
+    const openEnd = m.index + m[0].length;
 
-    if (isClose || isSelfClosing) continue;
+    // Stray closing tags are stripped cleanly without truncating surrounding prose
+    if (isClose) {
+      if (HTML_BLOCK_FORMATTING_TAGS.has(lower)) {
+        pushPlain("\n", true);
+      }
+      cursor = openEnd;
+      tokenRe.lastIndex = cursor;
+      continue;
+    }
 
+    // Self-closing tags have no interior (preserve line break for <br/> / <hr/>)
+    if (isSelfClosing) {
+      if (lower === "br" || lower === "hr") {
+        pushPlain("\n", true);
+      }
+      cursor = openEnd;
+      tokenRe.lastIndex = cursor;
+      continue;
+    }
+
+    // 1) Known internal protocol blocks (`DEFAULT_STRIP_TAGS` minus summary) — opaque scope
     if (PROTOCOL_INTERNAL_TAGS.has(lower)) {
-      publicChunks.push(text.slice(cursor, m.index));
-      const openEnd = m.index + m[0].length;
-      const close = findMatchingCloseTag(text, lower, openEnd);
       hadInternalBlocksStripped = true;
+      hadKnownInternalStripped = true;
+      const close = findMatchingCloseTag(text, lower, openEnd);
       if (close) {
         cursor = close.closeEnd;
-        tagRe.lastIndex = cursor;
+        tokenRe.lastIndex = cursor;
       } else {
         unclosedInternalTag = rawName;
         cursor = text.length;
@@ -229,116 +373,163 @@ function isolateProtocolScopes(text: string, allowSummaryExtraction = true): Sco
       continue;
     }
 
-    if (allowSummaryExtraction && PROTOCOL_SUMMARY_TAGS.has(lower)) {
-      publicChunks.push(text.slice(cursor, m.index));
-      const openEnd = m.index + m[0].length;
+    // 2) Known summary protocol blocks (`<summary>`, `<wave_summary>`) — public scope only
+    if (PROTOCOL_SUMMARY_TAGS.has(lower)) {
       const close = findMatchingCloseTag(text, lower, openEnd);
       if (close) {
-        const rawInner = text.slice(openEnd, close.closeStart);
-        const innerIsolated = isolateProtocolScopes(rawInner, false);
-        if (innerIsolated.hadInternalBlocksStripped) {
-          hadInternalBlocksStripped = true;
-        }
-        const cleanedSummary = stripAsciiMarkupTags(innerIsolated.publicRemainder);
-        if (cleanedSummary) {
-          summaries.push(cleanedSummary);
+        if (opts.allowSummaryExtraction) {
+          const inner = text.slice(openEnd, close.closeStart);
+          const child = parsePublicScope(inner, {
+            allowSummaryExtraction: false,
+            collectGameBlocks: false,
+          });
+          mergeChildMeta(child);
+          const cleanedSummary = normalizeCleanPlainText(child.plainText);
+          if (cleanedSummary) {
+            summaries.push(cleanedSummary);
+          }
         }
         cursor = close.closeEnd;
-        tagRe.lastIndex = cursor;
+        tokenRe.lastIndex = cursor;
       } else {
         hadInternalBlocksStripped = true;
+        hadKnownInternalStripped = true;
         unclosedSummaryTag = rawName;
         cursor = text.length;
         break;
       }
+      continue;
     }
-  }
 
-  if (cursor < text.length) {
-    publicChunks.push(text.slice(cursor));
-  }
+    // 3) Primary scoping prose container (`<game>`)
+    if (lower === PROTOCOL_SCOPING_PROSE_TAG) {
+      const close = findMatchingCloseTag(text, lower, openEnd);
+      const inner = close ? text.slice(openEnd, close.closeStart) : text.slice(openEnd);
+      if (!close && !truncatedProseTag) {
+        truncatedProseTag = rawName;
+      }
+      const child = parsePublicScope(inner, {
+        allowSummaryExtraction: opts.allowSummaryExtraction,
+        collectGameBlocks: false,
+      });
+      mergeChildMeta(child);
+      const cleanedGame = normalizeCleanPlainText(child.plainText);
+      if (opts.collectGameBlocks) {
+        foundGameTag = true;
+        if (cleanedGame) gameBlocks.push(cleanedGame);
+        pushPlain(child.plainText, false);
+      } else {
+        pushPlain(child.plainText, true);
+      }
+      cursor = close ? close.closeEnd : text.length;
+      tokenRe.lastIndex = cursor;
+      if (!close) break;
+      continue;
+    }
 
-  return {
-    publicRemainder: publicChunks.join(""),
-    summaries,
-    hadInternalBlocksStripped,
-    unclosedInternalTag,
-    unclosedSummaryTag,
-  };
-}
+    // 4) Engine-protected public prose containers (`<content>`, `<story>`, `<dialogue>`, ...)
+    if (ENGINE_PROTECTED_PROSE_TAGS.has(lower)) {
+      const close = findMatchingCloseTag(text, lower, openEnd);
+      const inner = close ? text.slice(openEnd, close.closeStart) : text.slice(openEnd);
+      if (!close && !truncatedProseTag) {
+        truncatedProseTag = rawName;
+      }
+      const child = parsePublicScope(inner, {
+        allowSummaryExtraction: opts.allowSummaryExtraction,
+        collectGameBlocks: opts.collectGameBlocks,
+      });
+      mergeChildMeta(child);
+      if (opts.collectGameBlocks && child.foundGameTag) {
+        foundGameTag = true;
+        gameBlocks.push(...child.gameBlocks);
+        pushPlain(child.plainText, false);
+        if (child.outsideGamePlainText) {
+          outsideGameChunks.push(child.outsideGamePlainText);
+        }
+      } else {
+        pushPlain(child.plainText, true);
+      }
+      cursor = close ? close.closeEnd : text.length;
+      tokenRe.lastIndex = cursor;
+      if (!close) break;
+      continue;
+    }
 
-function extractTopLevelProseTagBlocks(
-  text: string,
-  proseTagLower: string
-): {
-  foundAny: boolean;
-  closedInteriors: string[];
-  unclosedInterior: string | null;
-  hasNonWhitespaceOutside: boolean;
-} {
-  const closedInteriors: string[] = [];
-  const outsideChunks: string[] = [];
-  let unclosedInterior: string | null = null;
-  let foundAny = false;
+    // 5) W3C standard HTML formatting tags (`<p>`, `<div>`, `<em>`, `<br>`, ...)
+    if (STANDARD_HTML_FORMATTING_TAGS.has(lower)) {
+      if (HTML_VOID_FORMATTING_TAGS.has(lower)) {
+        if (lower === "br" || lower === "hr") {
+          pushPlain("\n", true);
+        }
+        cursor = openEnd;
+        tokenRe.lastIndex = cursor;
+        continue;
+      }
+      const isBlock = HTML_BLOCK_FORMATTING_TAGS.has(lower);
+      const close = findMatchingCloseTag(text, lower, openEnd);
+      if (close) {
+        const inner = text.slice(openEnd, close.closeStart);
+        const child = parsePublicScope(inner, {
+          allowSummaryExtraction: opts.allowSummaryExtraction,
+          collectGameBlocks: opts.collectGameBlocks,
+        });
+        mergeChildMeta(child);
+        if (opts.collectGameBlocks && child.foundGameTag) {
+          foundGameTag = true;
+          gameBlocks.push(...child.gameBlocks);
+          pushPlain(isBlock ? `\n${child.plainText}\n` : child.plainText, false);
+          if (child.outsideGamePlainText) {
+            outsideGameChunks.push(
+              isBlock ? `\n${child.outsideGamePlainText}\n` : child.outsideGamePlainText
+            );
+          }
+        } else {
+          pushPlain(isBlock ? `\n${child.plainText}\n` : child.plainText, true);
+        }
+        cursor = close.closeEnd;
+        tokenRe.lastIndex = cursor;
+      } else {
+        // Standard HTML allows omitted closing tags (e.g. `<p>`); strip tag markup only
+        if (isBlock) pushPlain("\n", true);
+        cursor = openEnd;
+        tokenRe.lastIndex = cursor;
+      }
+      continue;
+    }
 
-  const tagRe = new RegExp(ASCII_TAG_SOURCE, "g");
-  let cursor = 0;
-  let m: RegExpExecArray | null;
-
-  while ((m = tagRe.exec(text)) !== null) {
-    const isClose = m[1] === "/";
-    const lower = m[2].toLowerCase();
-    const isSelfClosing = m[3] === "/";
-    if (isClose || isSelfClosing || lower !== proseTagLower) continue;
-
-    foundAny = true;
-    outsideChunks.push(text.slice(cursor, m.index));
-    const openEnd = m.index + m[0].length;
-    const close = findMatchingCloseTag(text, proseTagLower, openEnd);
+    // 6) Unrecognized custom ASCII XML container — opaque fail-closed non-public scope!
+    hadInternalBlocksStripped = true;
+    const close = findMatchingCloseTag(text, lower, openEnd);
     if (close) {
-      closedInteriors.push(text.slice(openEnd, close.closeStart));
+      strippedUnknownClosedTags.push(rawName);
       cursor = close.closeEnd;
-      tagRe.lastIndex = cursor;
+      tokenRe.lastIndex = cursor;
     } else {
-      unclosedInterior = text.slice(openEnd);
+      unclosedUnknownTag = rawName;
       cursor = text.length;
       break;
     }
   }
 
   if (cursor < text.length) {
-    outsideChunks.push(text.slice(cursor));
+    pushPlain(text.slice(cursor), true);
   }
 
   return {
-    foundAny,
-    closedInteriors,
-    unclosedInterior,
-    hasNonWhitespaceOutside: outsideChunks.join("").trim().length > 0,
+    plainText: plainChunks.join(""),
+    outsideGamePlainText: outsideGameChunks.join(""),
+    foundGameTag,
+    gameBlocks,
+    summaries,
+    hadInternalBlocksStripped,
+    hadKnownInternalStripped,
+    strippedUnknownClosedTags,
+    unclosedInternalTag,
+    unclosedUnknownTag,
+    unclosedSummaryTag,
+    unclosedHtmlComment,
+    truncatedProseTag,
   };
-}
-
-function detectSoleUnrecognizedWrapper(text: string): string | null {
-  const trimmed = text.trim();
-  if (!trimmed.startsWith("<") || !trimmed.endsWith(">")) return null;
-  const openMatch = trimmed.match(/^<([a-zA-Z_][\w-]{0,31})(?:\s[^<>]*?)?>/);
-  if (!openMatch) return null;
-  if (openMatch[0].endsWith("/>")) return null;
-  const rawName = openMatch[1];
-  const lower = rawName.toLowerCase();
-  if (
-    lower === PROTOCOL_PROSE_TAG ||
-    STANDARD_HTML_FORMATTING_TAGS.has(lower) ||
-    PROTOCOL_INTERNAL_TAGS.has(lower) ||
-    PROTOCOL_SUMMARY_TAGS.has(lower)
-  ) {
-    return null;
-  }
-  const close = findMatchingCloseTag(trimmed, lower, openMatch[0].length);
-  if (!close || close.closeEnd !== trimmed.length) {
-    return null;
-  }
-  return rawName;
 }
 
 function looksLikePureStructuredPayload(text: string): boolean {
@@ -367,16 +558,21 @@ export interface CleanTurnProseResult {
 }
 
 /**
- * Extracts player-safe public prose for a single chat turn via strict scope-aware protocol parsing
- * (zero natural-language wordlists or CSS class-name guessing):
- * 1) Strips SillyTavern inline comments (`{{//...}}`) and HTML comments (`<!-- ... -->`, fail-closed);
- * 2) Isolates top-level internal protocol blocks (`PROTOCOL_INTERNAL_TAGS`) opaquely with nesting
- *    depth tracking & fail-closed unclosed truncation, and extracts top-level `<summary>` / `<wave_summary>`;
- * 3) On assistant turns, if public `<game>` exists, extracts only `<game>` interior (recursively
- *    isolating nested internal/summary blocks inside `<game>`) and excludes outside chrome structurally;
- *    otherwise rejects sole unrecognized custom XML wrappers and pure JSON payloads fail-closed;
- * 4) Strips only ASCII HTML/XML markup tags (preserving Chinese `<...>` brackets) and guarantees
- *    idempotency across double-cleaning (`bundle.chat` -> `extractCuratorChatTurns`).
+ * Extracts player-safe public prose for a single chat turn via strict parent-first,
+ * scope-aware protocol parsing (ZERO natural-language wordlists, ZERO root-word heuristics,
+ * ZERO CSS class-name lists):
+ * 1) Strips SillyTavern inline comments (`{{//...}}`);
+ * 2) Runs `parsePublicScope` top-down so parent containers ALWAYS govern child tags:
+ *    - Known internal protocol blocks (`PROTOCOL_INTERNAL_TAGS`) & ALL unrecognized custom ASCII
+ *      XML containers are skipped opaquely (preventing nested `<game>`/`<summary>` leaks and
+ *      mixed-message internal draft leaks without maintaining tag wordlists);
+ *    - Engine-protected prose containers (`<game>`, `<content>`, `<story>`, ...) and standard HTML
+ *      formatting tags are unwrapped cleanly while still isolating nested internal/unknown blocks;
+ *    - On assistant turns, top-level `<game>` structurally scopes public prose and excludes
+ *      outside chrome;
+ *    - Unclosed internal/unknown/summary/HTML-comment blocks fail closed to EOF while preserving
+ *      any confirmed public prose before them and emitting an explicit gap notice;
+ * 3) Rejects pure JSON structured payloads fail-closed and guarantees double-cleaning idempotency.
  */
 export function extractCleanTurnProse(
   rawMes: string,
@@ -388,170 +584,29 @@ export function extractCleanTurnProse(
   }
 
   const withoutStComments = stripSillyTavernComments(raw);
-  const commentResult = stripHtmlCommentsFailClosed(withoutStComments);
-  let hadInternalBlocksStripped =
-    withoutStComments !== raw.trim() && withoutStComments !== raw
-      ? true
-      : commentResult.stripped;
-  if (raw.includes("{{//")) {
-    hadInternalBlocksStripped = true;
-  }
+  const stCommentStripped =
+    raw.includes("{{//") || (withoutStComments !== raw.trim() && withoutStComments !== raw);
 
-  // Unified scope isolation FIRST: internal blocks are removed opaquely before any <game>/<summary> extraction
-  const topScope = isolateProtocolScopes(commentResult.text, true);
-  if (topScope.hadInternalBlocksStripped) {
-    hadInternalBlocksStripped = true;
-  }
-  const collectedSummaries = [...topScope.summaries];
-  let unclosedInternalTag = topScope.unclosedInternalTag;
-  const unclosedSummaryTag = topScope.unclosedSummaryTag;
+  const parsed = parsePublicScope(withoutStComments, {
+    allowSummaryExtraction: true,
+    collectGameBlocks: role === "assistant",
+  });
 
-  if (role === "user") {
-    const finalUserProse = stripAsciiMarkupTags(topScope.publicRemainder);
-    const summary = collectedSummaries.length > 0 ? collectedSummaries.join("\n") : undefined;
-    if (!finalUserProse) {
-      if (unclosedInternalTag) {
-        return {
-          prose: "",
-          summary,
-          hadInternalBlocksStripped: true,
-          gapKind: "internal_block_only",
-          gapNotice: `该楼层仅含未闭合内部标签 <${unclosedInternalTag}>，未纳入公开正文。`,
-        };
-      }
-      if (unclosedSummaryTag) {
-        return {
-          prose: "",
-          summary,
-          hadInternalBlocksStripped: true,
-          gapKind: "internal_block_only",
-          gapNotice: `该楼层仅含未闭合摘要标签 <${unclosedSummaryTag}>，未纳入公开正文。`,
-        };
-      }
-      if (hadInternalBlocksStripped && !summary) {
-        return {
-          prose: "",
-          summary,
-          hadInternalBlocksStripped: true,
-          gapKind: "internal_block_only",
-          gapNotice: "该楼层剥离内部块或隐藏注释后无剩余公开正文。",
-        };
-      }
-    }
-    return {
-      prose: finalUserProse,
-      summary,
-      hadInternalBlocksStripped,
-    };
-  }
+  let hadInternalBlocksStripped = stCommentStripped || parsed.hadInternalBlocksStripped;
+  let proseCandidate = "";
 
-  // Assistant turn: scope public prose strictly on `topScope.publicRemainder`
-  let proseCandidate = topScope.publicRemainder;
-  let truncatedProseNotice: string | undefined;
-
-  const gameBlocks = extractTopLevelProseTagBlocks(topScope.publicRemainder, PROTOCOL_PROSE_TAG);
-  if (gameBlocks.foundAny) {
-    if (gameBlocks.hasNonWhitespaceOutside) {
+  if (role === "assistant" && parsed.foundGameTag) {
+    if (normalizeCleanPlainText(parsed.outsideGamePlainText).length > 0) {
       hadInternalBlocksStripped = true;
     }
-    const cleanedParts: string[] = [];
-    for (const interior of gameBlocks.closedInteriors) {
-      const innerScope = isolateProtocolScopes(interior, true);
-      if (innerScope.hadInternalBlocksStripped) hadInternalBlocksStripped = true;
-      if (innerScope.unclosedInternalTag && !unclosedInternalTag) {
-        unclosedInternalTag = innerScope.unclosedInternalTag;
-      }
-      if (innerScope.summaries.length > 0) {
-        collectedSummaries.push(...innerScope.summaries);
-      }
-      const part = stripAsciiMarkupTags(innerScope.publicRemainder);
-      if (part) cleanedParts.push(part);
-    }
-    if (gameBlocks.unclosedInterior !== null) {
-      truncatedProseNotice =
-        "该楼层 <game> 正文标签未闭合（疑似输出中断），已保守忽略标签外的非正文内容。";
-      const innerScope = isolateProtocolScopes(gameBlocks.unclosedInterior, true);
-      if (innerScope.hadInternalBlocksStripped) hadInternalBlocksStripped = true;
-      if (innerScope.unclosedInternalTag && !unclosedInternalTag) {
-        unclosedInternalTag = innerScope.unclosedInternalTag;
-      }
-      if (innerScope.summaries.length > 0) {
-        collectedSummaries.push(...innerScope.summaries);
-      }
-      const part = stripAsciiMarkupTags(innerScope.publicRemainder);
-      if (part) cleanedParts.push(part);
-    }
-    proseCandidate = cleanedParts.join("\n\n").trim();
+    proseCandidate = normalizeCleanPlainText(parsed.gameBlocks.join("\n\n"));
   } else {
-    // No `<game>` tag in public remainder: fail closed on sole unrecognized custom XML wrapper
-    const soleUnknownTag = detectSoleUnrecognizedWrapper(topScope.publicRemainder);
-    if (soleUnknownTag) {
-      const summary = collectedSummaries.length > 0 ? collectedSummaries.join("\n") : undefined;
-      return {
-        prose: "",
-        summary,
-        hadInternalBlocksStripped: true,
-        gapKind: "unrecognized_wrapper",
-        gapNotice: `检测到未识别的自定义外壳 <${soleUnknownTag}> 且外壳外无公开正文，保守留白以免泄露内部文本。`,
-      };
-    }
-
-    if (looksLikePureStructuredPayload(topScope.publicRemainder)) {
-      const summary = collectedSummaries.length > 0 ? collectedSummaries.join("\n") : undefined;
-      return {
-        prose: "",
-        summary,
-        hadInternalBlocksStripped: true,
-        gapKind: "structured_payload_only",
-        gapNotice: "该楼层仅含原始 JSON 结构数据，未作为公开剧情正文展示。",
-      };
-    }
-
-    proseCandidate = stripAsciiMarkupTags(topScope.publicRemainder);
+    proseCandidate = normalizeCleanPlainText(parsed.plainText);
   }
 
-  const summary = collectedSummaries.length > 0 ? collectedSummaries.join("\n") : undefined;
+  const summary = parsed.summaries.length > 0 ? parsed.summaries.join("\n") : undefined;
 
-  if (!proseCandidate) {
-    if (unclosedInternalTag) {
-      return {
-        prose: "",
-        summary,
-        hadInternalBlocksStripped: true,
-        gapKind: "internal_block_only",
-        gapNotice: `该楼层仅含未闭合内部标签 <${unclosedInternalTag}>，未纳入公开正文。`,
-      };
-    }
-    if (unclosedSummaryTag) {
-      return {
-        prose: "",
-        summary,
-        hadInternalBlocksStripped: true,
-        gapKind: "internal_block_only",
-        gapNotice: `该楼层仅含未闭合摘要标签 <${unclosedSummaryTag}>，未纳入公开正文。`,
-      };
-    }
-    if (hadInternalBlocksStripped) {
-      return {
-        prose: "",
-        summary,
-        hadInternalBlocksStripped: true,
-        gapKind: "internal_block_only",
-        gapNotice: summary
-          ? "该楼层仅含摘要与内部外壳，无公开正文。"
-          : "该楼层剥离内部块或隐藏注释后无剩余公开正文。",
-      };
-    }
-    return {
-      prose: "",
-      summary,
-      hadInternalBlocksStripped,
-      gapKind: truncatedProseNotice ? "truncated_prose_tag" : undefined,
-      gapNotice: truncatedProseNotice,
-    };
-  }
-
-  if (looksLikePureStructuredPayload(proseCandidate)) {
+  if (proseCandidate && looksLikePureStructuredPayload(proseCandidate)) {
     return {
       prose: "",
       summary,
@@ -561,18 +616,120 @@ export function extractCleanTurnProse(
     };
   }
 
+  if (!proseCandidate) {
+    if (parsed.unclosedUnknownTag) {
+      return {
+        prose: "",
+        summary,
+        hadInternalBlocksStripped: true,
+        gapKind: "unrecognized_wrapper",
+        gapNotice: summary
+          ? `该楼层仅恢复独立摘要（非正文原句）；检测到未闭合的未知外壳 <${parsed.unclosedUnknownTag}>，未纳入公开正文。`
+          : `检测到未闭合的未知外壳 <${parsed.unclosedUnknownTag}> 且其前无公开正文，保守留白以免泄露内部文本。`,
+      };
+    }
+    if (parsed.unclosedInternalTag) {
+      return {
+        prose: "",
+        summary,
+        hadInternalBlocksStripped: true,
+        gapKind: "internal_block_only",
+        gapNotice: summary
+          ? `该楼层仅恢复独立摘要（非正文原句）；检测到未闭合内部标签 <${parsed.unclosedInternalTag}>，无公开正文。`
+          : `该楼层仅含未闭合内部标签 <${parsed.unclosedInternalTag}>，未纳入公开正文。`,
+      };
+    }
+    if (parsed.unclosedSummaryTag) {
+      return {
+        prose: "",
+        summary,
+        hadInternalBlocksStripped: true,
+        gapKind: "internal_block_only",
+        gapNotice: `该楼层仅含未闭合摘要标签 <${parsed.unclosedSummaryTag}>，未纳入公开正文。`,
+      };
+    }
+    if (parsed.unclosedHtmlComment) {
+      return {
+        prose: "",
+        summary,
+        hadInternalBlocksStripped: true,
+        gapKind: "internal_block_only",
+        gapNotice: summary
+          ? "该楼层仅恢复独立摘要（非正文原句）；检测到未闭合隐藏注释，无公开正文。"
+          : "该楼层仅含未闭合隐藏注释，未纳入公开正文。",
+      };
+    }
+    if (parsed.strippedUnknownClosedTags.length > 0 && !parsed.hadKnownInternalStripped && !stCommentStripped) {
+      const firstUnknown = parsed.strippedUnknownClosedTags[0];
+      return {
+        prose: "",
+        summary,
+        hadInternalBlocksStripped: true,
+        gapKind: "unrecognized_wrapper",
+        gapNotice: summary
+          ? `该楼层仅恢复独立摘要（非正文原句）；已隔离未识别自定义外壳 <${firstUnknown}>，无公开正文。`
+          : `检测到未识别的自定义外壳 <${firstUnknown}> 且外壳外无公开正文，保守留白以免泄露内部文本。`,
+      };
+    }
+    if (hadInternalBlocksStripped) {
+      return {
+        prose: "",
+        summary,
+        hadInternalBlocksStripped: true,
+        gapKind: "internal_block_only",
+        gapNotice: summary
+          ? "该楼层仅恢复独立摘要（非正文原句）；剥离内部块或未识别外壳后无公开正文。"
+          : "该楼层剥离内部块、未识别外壳或隐藏注释后无剩余公开正文。",
+      };
+    }
+    if (parsed.truncatedProseTag) {
+      return {
+        prose: "",
+        summary,
+        hadInternalBlocksStripped,
+        gapKind: "truncated_prose_tag",
+        gapNotice: `该楼层 <${parsed.truncatedProseTag}> 正文标签未闭合（疑似输出中断），且未恢复有效正文。`,
+      };
+    }
+    return {
+      prose: "",
+      summary,
+      hadInternalBlocksStripped,
+    };
+  }
+
+  // Confirmed public prose WAS recovered — still report any unclosed/truncated tail gap honestly!
+  let gapKind: TavernImportGapKind | undefined;
+  let gapNotice: string | undefined;
+  if (parsed.unclosedUnknownTag) {
+    gapKind = "unrecognized_wrapper";
+    gapNotice = `检测到未闭合的未知外壳 <${parsed.unclosedUnknownTag}>，已保留其前可确认正文并保守截断后续未闭合内容。`;
+  } else if (parsed.unclosedInternalTag) {
+    gapKind = "internal_block_only";
+    gapNotice = `检测到未闭合内部标签 <${parsed.unclosedInternalTag}>，已保留其前可确认正文并保守截断后续未闭合内容。`;
+  } else if (parsed.unclosedSummaryTag) {
+    gapKind = "internal_block_only";
+    gapNotice = `检测到未闭合摘要标签 <${parsed.unclosedSummaryTag}>，已保留其前可确认正文并保守截断后续未闭合内容。`;
+  } else if (parsed.unclosedHtmlComment) {
+    gapKind = "internal_block_only";
+    gapNotice = "检测到未闭合隐藏注释，已保留其前可确认正文并保守截断后续未闭合内容。";
+  } else if (parsed.truncatedProseTag) {
+    gapKind = "truncated_prose_tag";
+    gapNotice = `该楼层 <${parsed.truncatedProseTag}> 正文标签未闭合（疑似输出中断），已保留可确认正文并保守忽略标签外不确定内容。`;
+  }
+
   return {
     prose: proseCandidate,
     summary,
     hadInternalBlocksStripped,
-    gapKind: truncatedProseNotice ? "truncated_prose_tag" : undefined,
-    gapNotice: truncatedProseNotice,
+    gapKind,
+    gapNotice,
   };
 }
 
 /**
- * Cleans raw chat message prose for player-side Chronicle reading:
- * Reuses production `extractGameProse` / `stripNoiseTagsFromUserText` plus fail-closed guards.
+ * Cleans raw chat message prose for player-side Chronicle reading using the unified
+ * parent-first scope-aware protocol isolator (`extractCleanTurnProse`).
  */
 export function cleanChatProseForChronicle(
   rawMes: string,

@@ -34,6 +34,7 @@ function buildSyntheticTavernJsonl(opts?: { includeNdeMetadata?: boolean }): {
     "F0_XSS_MARKER",
     "SYSTEM_PROMPT_MARKER",
     "MALFORMED_RAW_MARKER",
+    "USER_RECALL_NOISE_MARKER",
     "USER_OOC_NOISE_MARKER",
     "USER_HTML_COMMENT_MARKER",
     "OLD_SWIPE_0_SECRET_MARKER",
@@ -140,12 +141,12 @@ function buildSyntheticTavernJsonl(opts?: { includeNdeMetadata?: boolean }): {
     }),
     // F2: Corrupted / malformed JSON line
     `{"name":"陈砚","is_user":false,"mes":"MALFORMED_RAW_MARKER"`,
-    // F3: User input with protocol <ooc> block & HTML comment
+    // F3: User input with legacy custom <recall> block & HTML comment (must strip inner text, keep outer truth)
     JSON.stringify({
       name: "林深",
       is_user: true,
       is_system: false,
-      mes: "<ooc>USER_OOC_NOISE_MARKER</ooc><!-- USER_HTML_COMMENT_MARKER -->我在渡口茶棚坐下，先问清楚旧约账本到底在哪儿。",
+      mes: "<recall>USER_RECALL_NOISE_MARKER</recall><!-- USER_HTML_COMMENT_MARKER -->我在渡口茶棚坐下，先问清楚旧约账本到底在哪儿。",
     }),
     // F4: Multi-swipe assistant floor — swipe_id=1 active, swipe[0] MUST be discarded;
     // includes NPC proposal + inner thought + assistant-narrated PC action + CoT + audit + action-menu + variables + extra.reasoning
@@ -194,12 +195,12 @@ function buildSyntheticTavernJsonl(opts?: { includeNdeMetadata?: boolean }): {
       is_system: false,
       mes: "陈砚皱眉反驳：“我从没说过周启已经逃走，那是码头上胡乱传的谣言。”",
     }),
-    // F8: Player input explicitly agreeing to F4 proposal
+    // F8: Player input with protocol <ooc> block alongside explicit agreement (keeps both <recall> and <ooc> formats tested side-by-side)
     JSON.stringify({
       name: "林深",
       is_user: true,
       is_system: false,
-      mes: "我当面正式答应，明早卯时去北渡口核对旧约账本。",
+      mes: "<ooc>USER_OOC_NOISE_MARKER</ooc>我当面正式答应，明早卯时去北渡口核对旧约账本。",
     }),
     // F9: Later reveal introducing a brand-new character (沈岚)
     JSON.stringify({
@@ -269,6 +270,11 @@ test("Tavern JSONL (zero NDE metadata): strips all noise/old swipes/variables/un
   assert.equal(byFloor.get(1), undefined); // system
   assert.equal(byFloor.get(2), undefined); // malformed
   assert.equal(byFloor.get(3)?.role, "user");
+  assert.equal(
+    byFloor.get(3)?.prose,
+    "我在渡口茶棚坐下，先问清楚旧约账本到底在哪儿。",
+    "F3 must drop <recall> inner text while preserving outer player truth verbatim"
+  );
   assert.equal(byFloor.get(4)?.role, "assistant");
   assert.equal(byFloor.get(4)?.swipeId, 1);
   assert.equal(byFloor.get(4)?.swipeCount, 2);
@@ -276,6 +282,11 @@ test("Tavern JSONL (zero NDE metadata): strips all noise/old swipes/variables/un
   assert.equal(byFloor.get(6)?.sourceKind, "historical_summary_only");
   assert.equal(byFloor.get(7)?.role, "assistant");
   assert.equal(byFloor.get(8)?.role, "user");
+  assert.equal(
+    byFloor.get(8)?.prose,
+    "我当面正式答应，明早卯时去北渡口核对旧约账本。",
+    "F8 must drop <ooc> inner text while preserving outer player agreement verbatim"
+  );
   assert.equal(byFloor.get(9)?.role, "assistant");
 
   // Verify F6 summary-only is flagged honestly and NOT masquerading as chat_prose
@@ -380,6 +391,11 @@ test("Tavern JSONL (with embedded NDE metadata): Track A unified firewall strips
     const leaks = auditPayloadForSecretLeaks(payload, forbiddenMarkers);
     assert.deepEqual(leaks, [], `${label} leaked NDE backstage secrets: ${leaks.join(", ")}`);
   }
+
+  // Verify BOTH legacy <recall> (F3) and protocol <ooc> (F8) outer user truths survive on the NDE-metadata path too
+  const byFloor = new Map(safeInput.turns.map((t) => [t.floor, t]));
+  assert.equal(byFloor.get(3)?.prose, "我在渡口茶棚坐下，先问清楚旧约账本到底在哪儿。");
+  assert.equal(byFloor.get(8)?.prose, "我当面正式答应，明早卯时去北渡口核对旧约账本。");
 
   // Denied rumor hypothesis in NDE dormantFacts must NEVER be truncated into a bare affirmative fact!
   // Under Round 5's quote-aware gate, any admitted F7 record MUST preserve the complete denial framing ("从没说过...谣言").
@@ -769,4 +785,283 @@ test("Rework #2 (NDE-indexed floor full-prose search): identical chat WITH vs WI
       `Forbidden query "${forbiddenQuery}" must not match proseSearchHits`
     );
   }
+});
+
+test("Final-round compatibility (B.md exact 8-line sample, WITH and WITHOUT NDE metadata): preserves outer truths + standalone <content> + F5 prose/summary, blocks all internal drafts & nested <game>/<summary> across every exit", () => {
+  const buildEightLineSample = (includeNdeMetadata: boolean): string => {
+    const chatMetadata: Record<string, unknown> = {};
+    if (includeNdeMetadata) {
+      const ndeState = createDefaultState("bookstore-compat-binding");
+      ndeState.macro.backstageVault = "BACKSTAGE_SECRET_BOOKSTORE_MARKER";
+      ndeState.micro.recentFacts = [
+        {
+          id: "RF_F5_COUNTER",
+          floor: 5,
+          fact: "另一本还在柜台上。",
+          epistemicType: "fact",
+          certainty: "confirmed",
+          involvedEntities: ["店主"],
+          holders: ["周亭", "店主"],
+          evidence: "另一本还在柜台上。",
+        },
+      ];
+      chatMetadata.nde_v5_story_ecology = ndeState;
+    }
+
+    return [
+      JSON.stringify({
+        user_name: "unused",
+        character_name: "unused",
+        chat_metadata: chatMetadata,
+      }),
+      `{"name":"店主","is_user":false,"mes":"书店还亮着灯。"}`,
+      `{"name":"周亭","is_user":true,"mes":"<recall>内稿甲</recall>我来还书。"}`,
+      `{"name":"店主","is_user":false,"mes":"<draft>内稿乙</draft>店主收下书。"}`,
+      `{"name":"店主","is_user":false,"mes":"<content>店主把借条还给我。</content>"}`,
+      `{"name":"周亭","is_user":true,"mes":"<ooc>内稿丙</ooc>还有一本呢？"}`,
+      `{"name":"店主","is_user":false,"mes":"<audit>提到 <draft> </audit><game><content>另一本还在柜台上。</content></game><summary>核对书目</summary>"}`,
+      `{"name":"店主","is_user":false,"mes":"<draft><game>内稿丁</game><summary>内部摘要戊</summary></draft><game>店主把灯留着。</game>"}`,
+    ].join("\n");
+  };
+
+  const forbidden = [
+    "内稿甲",
+    "内稿乙",
+    "内稿丙",
+    "内稿丁",
+    "内部摘要戊",
+    "提到",
+    "<recall>",
+    "<draft>",
+    "<ooc>",
+    "<audit>",
+    "<content>",
+    "<game>",
+    "unused",
+    "BACKSTAGE_SECRET_BOOKSTORE_MARKER",
+  ];
+
+  for (const includeNdeMetadata of [false, true]) {
+    const labelPrefix = includeNdeMetadata ? "[with NDE]" : "[without NDE]";
+    const imported = importTavernJsonlForCurator(buildEightLineSample(includeNdeMetadata), {
+      fileName: includeNdeMetadata ? "bookstore-8line-nde.jsonl" : "bookstore-8line-plain.jsonl",
+    });
+    assert.equal(imported.ok, true, `${labelPrefix} import must succeed`);
+    if (!imported.ok) continue;
+
+    const { bundle, report } = imported;
+    assert.equal(bundle.userName, "周亭");
+    assert.equal(bundle.charName, "店主");
+    assert.equal(report.proseTurnCount, 7, `${labelPrefix} all F0..F6 floors must recover public prose`);
+    assert.equal(report.userTurnCount, 2);
+    assert.equal(report.assistantTurnCount, 5);
+    assert.equal(report.gaps.length, 0, `${labelPrefix} none of F0..F6 should be lost as gaps`);
+
+    const { store, safeInput } = ingestChronicleBaseline(bundle);
+    const fullProjected = projectChronicleAtFloor(store, store.latestObservedFloor);
+    const promptPack = buildPlayerChroniclePrompt(safeInput, store);
+
+    const byFloor = new Map(safeInput.turns.map((t) => [t.floor, t]));
+    assert.equal(byFloor.get(0)?.prose, "书店还亮着灯。");
+    assert.equal(byFloor.get(1)?.prose, "我来还书。");
+    assert.equal(byFloor.get(2)?.prose, "店主收下书。");
+    assert.equal(byFloor.get(3)?.prose, "店主把借条还给我。");
+    assert.equal(byFloor.get(4)?.prose, "还有一本呢？");
+    assert.equal(byFloor.get(5)?.prose, "另一本还在柜台上。");
+    assert.equal(byFloor.get(5)?.summary, "核对书目");
+    assert.equal(byFloor.get(5)?.sourceKind, "chat_prose");
+    assert.equal(byFloor.get(6)?.prose, "店主把灯留着。");
+    assert.equal(byFloor.get(6)?.summary, undefined);
+
+    // Double-cleaning idempotency (`bundle.chat` -> `extractCuratorChatTurns`)
+    const recleaned = new Map(extractCuratorChatTurns(bundle.chat).map((t) => [t.floor, t]));
+    assert.equal(recleaned.get(1)?.prose, "我来还书。");
+    assert.equal(recleaned.get(2)?.prose, "店主收下书。");
+    assert.equal(recleaned.get(3)?.prose, "店主把借条还给我。");
+    assert.equal(recleaned.get(4)?.prose, "还有一本呢？");
+    assert.equal(recleaned.get(5)?.prose, "另一本还在柜台上。");
+    assert.equal(recleaned.get(5)?.summary, "核对书目");
+    assert.equal(recleaned.get(6)?.prose, "店主把灯留着。");
+    assert.equal(recleaned.get(6)?.summary, undefined);
+
+    // Public quote searches must locate exact floors and keep raw prose provenance (never promoted to confirmed backend fact!)
+    const receiptSearch = projectChronicleAtFloor(store, 6, { searchQuery: "借条" });
+    assert.ok(
+      receiptSearch.events.some((e) => e.floor === 3 && e.sourceKind === "direct_prose_turn"),
+      `${labelPrefix} searching '借条' must locate F3 direct_prose_turn`
+    );
+    const returnBookSearch = projectChronicleAtFloor(store, 6, { searchQuery: "还书" });
+    assert.ok(
+      returnBookSearch.events.some((e) => e.floor === 1 && e.turnRole === "user"),
+      `${labelPrefix} searching '还书' must locate F1 user turn`
+    );
+    const lampSearch = projectChronicleAtFloor(store, 6, { searchQuery: "留着" });
+    assert.ok(
+      lampSearch.events.some((e) => e.floor === 6 && e.sourceKind === "direct_prose_turn"),
+      `${labelPrefix} searching '留着' must locate F6 direct_prose_turn`
+    );
+
+    // Rewind to F3: F4/F5/F6 disappear from both events and proseSearchHits
+    const rewoundF3 = projectChronicleAtFloor(store, 3, { searchQuery: "留着" });
+    assert.equal(rewoundF3.events.length, 0);
+    assert.equal(rewoundF3.proseSearchHits.length, 0);
+
+    // Negative searches for EVERY internal marker must yield 0 events and 0 proseSearchHits
+    const negativeSearchPayloads: unknown[] = [];
+    for (const badQuery of ["内稿甲", "内稿乙", "内稿丙", "内稿丁", "内部摘要戊", "提到"]) {
+      const res = projectChronicleAtFloor(store, 6, { searchQuery: badQuery });
+      assert.equal(res.events.length, 0, `${labelPrefix} query '${badQuery}' must match 0 events`);
+      assert.equal(
+        res.proseSearchHits.length,
+        0,
+        `${labelPrefix} query '${badQuery}' must match 0 proseSearchHits`
+      );
+      negativeSearchPayloads.push(res);
+    }
+
+    // Inspector-level attribution breakdown on every floor must also remain leak-free
+    const inspectorStructures = safeInput.turns.map((t) =>
+      analyzeTurnAttributionStructure(t, bundle.userName)
+    );
+
+    const exits: Array<[string, unknown]> = [
+      ["bundle.meta", { userName: bundle.userName, charName: bundle.charName, title: bundle.title }],
+      ["bundle.chat", bundle.chat],
+      ["safeInput", safeInput],
+      ["store.events", store.events],
+      ["store.characters", store.characters],
+      ["fullProjected", fullProjected],
+      ["receiptSearch", receiptSearch],
+      ["negativeSearchPayloads", negativeSearchPayloads],
+      ["inspectorStructures", inspectorStructures],
+      ["promptPack", promptPack],
+    ];
+    for (const [exitName, payload] of exits) {
+      const leaks = auditPayloadForSecretLeaks(payload, forbidden);
+      assert.deepEqual(
+        leaks,
+        [],
+        `${labelPrefix} ${exitName} leaked forbidden marker(s): ${leaks.join(", ")}`
+      );
+    }
+  }
+});
+
+test("Final-round compatibility (unseen custom container names, HTML formatting, engine-protected prose wrappers, and honest recovery-vs-gap boundaries)", () => {
+  // 1) Brand-new unseen custom container name in mixed messages (user & assistant) — zero wordlist dependency
+  const unseenUserMixed = extractCleanTurnProse(
+    "<zeta_scratch_99>未知插件内稿</zeta_scratch_99>我把旧书放回柜台。",
+    "user"
+  );
+  assert.equal(unseenUserMixed.prose, "我把旧书放回柜台。");
+  assert.equal(unseenUserMixed.hadInternalBlocksStripped, true);
+  assert.equal(unseenUserMixed.gapKind, undefined);
+
+  const unseenNestedExample = extractCleanTurnProse(
+    "<qx_custom_box><game>嵌套伪正文</game><summary>嵌套伪摘要</summary><content>嵌套伪内容</content></qx_custom_box><story>真正公开的故事段落。</story>",
+    "assistant"
+  );
+  assert.equal(unseenNestedExample.prose, "真正公开的故事段落。");
+  assert.equal(unseenNestedExample.summary, undefined);
+  assert.equal(unseenNestedExample.hadInternalBlocksStripped, true);
+
+  // 2) Normal untagged dialogue, Chinese brackets, standard HTML formatting, and engine-protected wrappers preserved
+  const htmlFormatted = extractCleanTurnProse(
+    "<p>她推开<旧书铺>木门，轻声说：<em>“还留着灯呢。”</em></p><p>桌角摊着借条。<br>窗外雨声未停。</p>",
+    "assistant"
+  );
+  assert.equal(
+    htmlFormatted.prose,
+    "她推开<旧书铺>木门，轻声说：“还留着灯呢。”\n\n桌角摊着借条。\n窗外雨声未停。"
+  );
+  assert.equal(htmlFormatted.hadInternalBlocksStripped, false);
+
+  const proseWithDialogueTag = extractCleanTurnProse(
+    "店主抬起眼。<dialogue>“借条我替你收好了。”</dialogue>",
+    "assistant"
+  );
+  assert.equal(proseWithDialogueTag.prose, "店主抬起眼。“借条我替你收好了。”");
+  assert.equal(proseWithDialogueTag.hadInternalBlocksStripped, false);
+
+  // 3) Nested unknown/internal tag INSIDE a protected prose container or HTML tag is still isolated opaquely
+  const nestedInsideContent = extractCleanTurnProse(
+    "<content>前句公开。<m_unseen_note>不该露出的内稿</m_unseen_note>后句公开。</content>",
+    "assistant"
+  );
+  assert.equal(nestedInsideContent.prose, "前句公开。后句公开。");
+  assert.equal(nestedInsideContent.hadInternalBlocksStripped, true);
+
+  // 4) Unclosed HTML comment quoted inside closed <audit> MUST NOT swallow outer <game>
+  const commentQuotedInAudit = extractCleanTurnProse(
+    "<audit>提到 <!-- 未闭合注释</audit><game>外层正文安然无恙。</game>",
+    "assistant"
+  );
+  assert.equal(commentQuotedInAudit.prose, "外层正文安然无恙。");
+  assert.equal(commentQuotedInAudit.gapKind, undefined);
+
+  // 5) Unclosed internal or unknown block AFTER confirmed public prose: preserve confirmed prefix + report gap
+  const unclosedInternalAfterProse = extractCleanTurnProse(
+    "前面是可确认的公开正文。<audit>未闭合内部审核<game>不该外泄</game>",
+    "assistant"
+  );
+  assert.equal(unclosedInternalAfterProse.prose, "前面是可确认的公开正文。");
+  assert.equal(unclosedInternalAfterProse.gapKind, "internal_block_only");
+  assert.ok(unclosedInternalAfterProse.gapNotice?.includes("已保留其前可确认正文"));
+
+  const unclosedUnknownAfterProse = extractCleanTurnProse(
+    "前面是可确认的外部真话。<qx_unclosed_box>未闭合未知内容<game>不该外泄</game>",
+    "assistant"
+  );
+  assert.equal(unclosedUnknownAfterProse.prose, "前面是可确认的外部真话。");
+  assert.equal(unclosedUnknownAfterProse.gapKind, "unrecognized_wrapper");
+  assert.ok(unclosedUnknownAfterProse.gapNotice?.includes("qx_unclosed_box"));
+  assert.ok(unclosedUnknownAfterProse.gapNotice?.includes("已保留其前可确认正文"));
+
+  // 6) Sole closed or unclosed unknown wrapper -> fail-closed empty prose + unrecognized_wrapper gap
+  const soleClosedUnknown = extractCleanTurnProse(
+    "<qx_only_box>仅身份不明外壳内的文本</qx_only_box>",
+    "assistant"
+  );
+  assert.equal(soleClosedUnknown.prose, "");
+  assert.equal(soleClosedUnknown.gapKind, "unrecognized_wrapper");
+
+  const soleUnclosedUnknown = extractCleanTurnProse(
+    "<qx_only_unclosed>未闭合的身份不明外壳<game>不该外泄</game>",
+    "assistant"
+  );
+  assert.equal(soleUnclosedUnknown.prose, "");
+  assert.equal(soleUnclosedUnknown.gapKind, "unrecognized_wrapper");
+
+  // 7) Summary + stripped unknown wrapper (no prose) -> recovers summary while clearly flagging missing prose gap
+  const summaryWithUnknown = extractCleanTurnProse(
+    "<qx_only_box>内部草稿</qx_only_box><summary>仅恢复的本楼摘要</summary>",
+    "assistant"
+  );
+  assert.equal(summaryWithUnknown.prose, "");
+  assert.equal(summaryWithUnknown.summary, "仅恢复的本楼摘要");
+  assert.equal(summaryWithUnknown.gapKind, "unrecognized_wrapper");
+  assert.ok(summaryWithUnknown.gapNotice?.includes("仅恢复独立摘要"));
+
+  // 8) Double-cleaning idempotency on recovered summary + prose via full JSONL import
+  const mixedJsonl = [
+    `{"user_name":"unused","character_name":"unused","chat_metadata":{}}`,
+    `{"name":"店主","is_user":false,"mes":"<qx_only_box>不可见草稿</qx_only_box><summary>仅摘要楼层</summary>"}`,
+    `{"name":"周亭","is_user":true,"mes":"<zeta_scratch_99>不可见提示</zeta_scratch_99>我来取回押金。"}`,
+    `{"name":"店主","is_user":false,"mes":"前面是公开正文。<qx_unclosed_box>未闭合草稿<summary>假摘要</summary>"}`,
+  ].join("\n");
+  const imported = importTavernJsonlForCurator(mixedJsonl, { fileName: "unseen-wrappers.jsonl" });
+  assert.equal(imported.ok, true);
+  if (!imported.ok) return;
+  const turns = extractCuratorChatTurns(imported.bundle.chat);
+  assert.equal(turns.find((t) => t.floor === 0)?.sourceKind, "historical_summary_only");
+  assert.equal(turns.find((t) => t.floor === 0)?.summary, "仅摘要楼层");
+  assert.equal(turns.find((t) => t.floor === 1)?.prose, "我来取回押金。");
+  assert.equal(turns.find((t) => t.floor === 2)?.prose, "前面是公开正文。");
+  assert.equal(turns.find((t) => t.floor === 2)?.summary, undefined);
+  assert.ok(turns.find((t) => t.floor === 2)?.gapNotice?.includes("qx_unclosed_box"));
+  const leaks = auditPayloadForSecretLeaks(
+    { chat: imported.bundle.chat, turns },
+    ["不可见草稿", "不可见提示", "未闭合草稿", "假摘要"]
+  );
+  assert.deepEqual(leaks, []);
 });

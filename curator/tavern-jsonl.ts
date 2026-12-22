@@ -138,8 +138,9 @@ function extractOptionalNdeState(
  * 2) Distinguishes header metadata, system lines, opening (F0), player input, active assistant
  *    swipe (`swipe_id`), summary-only records, and variables while preserving exact floor indices;
  * 3) Physically discards all non-selected `swipes`, `swipe_info`, `variables`, and `extra.reasoning`;
- * 4) Reuses `extractCleanTurnProse` (built on production `extractGameProse` & `stripNoiseTagsFromUserText`)
- *    and fails closed on malformed lines, internal-block-only floors, or unrecognized custom wrappers;
+ * 4) Reuses `extractCleanTurnProse` (parent-first scope-aware protocol isolation aligned with
+ *    `nde-v5/harvester.ts` protocol/protected-prose tags) and fails closed on malformed lines,
+ *    internal-block-only floors, or unrecognized custom wrappers;
  * 5) Works with zero NDE metadata; when NDE metadata is present in `chat_metadata`, loads it into
  *    `bundle.state` so Track A's unified firewall physically strips backstage secrets before rendering.
  */
