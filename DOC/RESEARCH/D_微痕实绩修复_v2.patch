@@ -135,18 +135,26 @@ index 9a9d498..e6ae4cc 100644
            playerName: hCtx.userName,
          }
 diff --git a/nde-v5/prompts.ts b/nde-v5/prompts.ts
-index 8f7017f..7b9b78d 100644
+index 8f7017f..8d87ac6 100644
 --- a/nde-v5/prompts.ts
 +++ b/nde-v5/prompts.ts
-@@ -44,6 +44,7 @@ import type {
+@@ -40,12 +40,15 @@ import {
+ import type {
+   D0PressureMode,
+   HarvestedContext,
++  HarvestedTurn,
+   NarrativeFocusId,
    NarrativeProfile,
    NarrativeToneId,
    NdeV5State,
 +  PlantedTraceRecord,
    RhythmProfile,
    SparkItem,
++  TraceProseSourceRef,
  } from "./types";
-@@ -263,7 +264,7 @@ function buildBrainCoreGuidelines(hasPrior: boolean): string[] {
+ 
+ interface PromptBudgetSection {
+@@ -263,7 +266,7 @@ function buildBrainCoreGuidelines(hasPrior: boolean): string[] {
    ];
    if (hasPrior) {
      lines.push(
@@ -155,12 +163,176 @@ index 8f7017f..7b9b78d 100644
      );
    }
    return lines;
-@@ -577,6 +578,120 @@ export function buildBrainInitPrompt(
+@@ -577,6 +580,368 @@ export function buildBrainInitPrompt(
    return { systemPrompt, userPrompt };
  }
  
 +const PROMPT_OFF_WINDOW_TRACE_PROSE_LIMIT = 4;
 +const PROMPT_OFF_WINDOW_TRACE_MAX_CHARS = 500;
++
++export type DeliveredFloorProseState =
++  | "full_exact"
++  | "truncated"
++  | "summary_only"
++  | "swipe_mismatch"
++  | "absent";
++
++export interface DeliveredFloorProseAssessment {
++  state: DeliveredFloorProseState;
++  deliveredSwipeId?: number;
++  /** True when the delivered prompt text cut part of this turn's proseExcerpt (e.g. budget trim). */
++  budgetTrimmed?: boolean;
++}
++
++export interface DeliveredProseVisibilityIndex {
++  proseSectionLabel: string;
++  fullProseByFloor: Map<number, HarvestedTurn[]>;
++  deliveredFullProseText: string;
++  summaryOnlyByFloor: Map<number, HarvestedTurn[]>;
++  historicalSummaryFloors: Set<number>;
++}
++
++function isUsableDeliveredProse(prose: string | undefined): boolean {
++  const s = String(prose || "").trim();
++  if (s.length < 4) return false;
++  if (/^\[本轮正文未产出/.test(s)) return false;
++  return true;
++}
++
++/**
++ * Builds a deterministic visibility index strictly from the FINAL prose & summary slices
++ * actually delivered to a specific model call (Brain Tick vs Writers' Room):
++ * - Accounts for summary-only / <=200-char chronicle slices (e.g. Writers' Room turns older than last 10).
++ * - Accounts for upstream harvester truncation (`wasTruncated` / `…[中段省略]…`) and post-render/budget cuts.
++ * - Accounts for exact floor + assistant role + Swipe ID match.
++ */
++export function buildDeliveredProseVisibility(input: {
++  fullProseTurns: HarvestedTurn[];
++  deliveredFullProseText: string;
++  summaryOnlyTurns?: HarvestedTurn[];
++  historicalSummaries?: Array<{ floor: number; summary: string }>;
++  proseSectionLabel: string;
++}): DeliveredProseVisibilityIndex {
++  const fullProseByFloor = new Map<number, HarvestedTurn[]>();
++  for (const t of input.fullProseTurns || []) {
++    if (!t || t.role !== "assistant" || typeof t.floor !== "number" || !Number.isFinite(t.floor)) {
++      continue;
++    }
++    const list = fullProseByFloor.get(t.floor) || [];
++    list.push(t);
++    fullProseByFloor.set(t.floor, list);
++  }
++
++  const summaryOnlyByFloor = new Map<number, HarvestedTurn[]>();
++  for (const t of input.summaryOnlyTurns || []) {
++    if (!t || t.role !== "assistant" || typeof t.floor !== "number" || !Number.isFinite(t.floor)) {
++      continue;
++    }
++    const list = summaryOnlyByFloor.get(t.floor) || [];
++    list.push(t);
++    summaryOnlyByFloor.set(t.floor, list);
++  }
++
++  const historicalSummaryFloors = new Set<number>();
++  for (const h of input.historicalSummaries || []) {
++    if (h && typeof h.floor === "number" && Number.isFinite(h.floor) && String(h.summary || "").trim()) {
++      historicalSummaryFloors.add(h.floor);
++    }
++  }
++
++  return {
++    proseSectionLabel: input.proseSectionLabel,
++    fullProseByFloor,
++    deliveredFullProseText: String(input.deliveredFullProseText || ""),
++    summaryOnlyByFloor,
++    historicalSummaryFloors,
++  };
++}
++
++/**
++ * Assesses whether a trace provenance ref's exact floor + Swipe complete prose is genuinely
++ * visible in the final prompt delivered to the model. Conservative by default: whenever full
++ * visibility cannot be confirmed, returns a non-full state instead of claiming full prose is provided.
++ */
++export function assessTraceProseRefVisibility(
++  ref: Pick<TraceProseSourceRef, "floor" | "swipeId">,
++  visibility: DeliveredProseVisibilityIndex
++): DeliveredFloorProseAssessment {
++  const refSwipeValid = typeof ref.swipeId === "number" && Number.isFinite(ref.swipeId);
++  const fullTurns = visibility.fullProseByFloor.get(ref.floor);
++
++  if (fullTurns && fullTurns.length > 0) {
++    const floorHeader = `[F${ref.floor} assistant]`;
++    if (visibility.deliveredFullProseText.includes(floorHeader)) {
++      const matchedTurn = refSwipeValid
++        ? fullTurns.find(
++            (t) => typeof t.swipeId === "number" && Number.isFinite(t.swipeId) && t.swipeId === ref.swipeId
++          )
++        : undefined;
++      if (!matchedTurn) {
++        const firstSwipe = fullTurns.find(
++          (t) => typeof t.swipeId === "number" && Number.isFinite(t.swipeId)
++        )?.swipeId;
++        return {
++          state: "swipe_mismatch",
++          ...(typeof firstSwipe === "number" ? { deliveredSwipeId: firstSwipe } : {}),
++        };
++      }
++      if (!isUsableDeliveredProse(matchedTurn.proseExcerpt)) {
++        if (String(matchedTurn.summary || "").trim().length > 0) {
++          return { state: "summary_only", deliveredSwipeId: matchedTurn.swipeId };
++        }
++        return { state: "absent", deliveredSwipeId: matchedTurn.swipeId };
++      }
++      const verbatimDelivered = visibility.deliveredFullProseText.includes(matchedTurn.proseExcerpt);
++      if (!verbatimDelivered) {
++        return {
++          state: "truncated",
++          deliveredSwipeId: matchedTurn.swipeId,
++          budgetTrimmed: true,
++        };
++      }
++      if (Boolean(matchedTurn.wasTruncated) || matchedTurn.proseExcerpt.includes("…[中段省略]…")) {
++        return { state: "truncated", deliveredSwipeId: matchedTurn.swipeId };
++      }
++      return { state: "full_exact", deliveredSwipeId: matchedTurn.swipeId };
++    }
++  }
++
++  const summaryTurns = visibility.summaryOnlyByFloor.get(ref.floor);
++  if (summaryTurns && summaryTurns.length > 0) {
++    const hasMatchingSwipe =
++      refSwipeValid &&
++      summaryTurns.some(
++        (t) => typeof t.swipeId === "number" && Number.isFinite(t.swipeId) && t.swipeId === ref.swipeId
++      );
++    if (!hasMatchingSwipe) {
++      const firstSwipe = summaryTurns.find(
++        (t) => typeof t.swipeId === "number" && Number.isFinite(t.swipeId)
++      )?.swipeId;
++      return {
++        state: "swipe_mismatch",
++        ...(typeof firstSwipe === "number" ? { deliveredSwipeId: firstSwipe } : {}),
++      };
++    }
++    return { state: "summary_only", deliveredSwipeId: ref.swipeId };
++  }
++
++  if (visibility.historicalSummaryFloors.has(ref.floor)) {
++    return { state: "summary_only" };
++  }
++
++  return { state: "absent" };
++}
++
++function refNeedsArchiveExpansion(
++  ref: TraceProseSourceRef,
++  vis: DeliveredFloorProseAssessment
++): boolean {
++  if (vis.state === "full_exact") return false;
++  if (vis.state === "truncated" && Boolean(ref.truncated) && !vis.budgetTrimmed) return false;
++  return true;
++}
 +
 +function formatBoundedPromptProse(text: string, maxChars: number, alreadyTruncated?: boolean): {
 +  text: string;
@@ -181,33 +353,38 @@ index 8f7017f..7b9b78d 100644
 +/**
 + * Formats plantedTraces for Brain Tick / Writers Room under V2 pure-provenance rules:
 + * - NEVER injects v2 planned motif as confirmed prose fact.
-+ * - Reuses ctx.recentTurns via floor pointers when settlement floor(s) are already in-window.
-+ * - Attaches deterministic raw prose archive (bounded, clearly labeled unverified by TS) when scrolled out of recentTurns.
++ * - Judges prose visibility strictly against the FINAL delivered prose range for the target model
++ *   (accounting for summary/snippet-only turns, truncation/budget trim, floor, and Swipe ID).
++ * - Reuses prompt prose via pointer ONLY when full exact matching prose is confirmed delivered.
++ * - Otherwise honestly discloses summary/truncation/Swipe mismatch/absence and attaches bounded
++ *   archived prose (existing 4-item / 500-char engineering guardrails) or marks folded/unconfirmed.
 + * - Preserves legacy saves honestly without re-pushing or fabricating new verification.
 + */
-+function formatPlantedTracesForPrompt(
++export function formatPlantedTracesForPrompt(
 +  traces: PlantedTraceRecord[],
 +  ctx: HarvestedContext,
-+  opts: { maxItems: number; includeAgeTag: boolean }
++  opts: {
++    maxItems: number;
++    includeAgeTag: boolean;
++    visibility: DeliveredProseVisibilityIndex;
++  }
 +): { text: string; hasV2Records: boolean; allLegacyRecords: boolean } {
 +  const list = traces.slice(-opts.maxItems);
 +  if (list.length === 0) {
 +    return { text: "", hasV2Records: false, allLegacyRecords: false };
 +  }
-+  const recentAssistantFloors = new Set(
-+    (ctx.recentTurns || []).filter((t) => t.role === "assistant").map((t) => t.floor)
-+  );
++  const { visibility } = opts;
 +  const hasV2Records = list.some((p) => p.provenanceVersion === 2);
 +  const allLegacyRecords = list.every((p) => p.provenanceVersion !== 2);
 +
-+  const offWindowV2Ids = new Set<string>();
-+  const unpaidOffWindow = list.filter((p) => {
++  const expandedArchiveV2Ids = new Set<string>();
++  const unpaidNeedsArchive = list.filter((p) => {
 +    if (p.provenanceVersion !== 2 || p.status === "paid_off" || p.status === "retired") return false;
 +    const refs = Array.isArray(p.proseRefs) ? p.proseRefs : [];
-+    return refs.some((r) => !recentAssistantFloors.has(r.floor));
++    return refs.some((r) => refNeedsArchiveExpansion(r, assessTraceProseRefVisibility(r, visibility)));
 +  });
-+  for (const item of unpaidOffWindow.slice(-PROMPT_OFF_WINDOW_TRACE_PROSE_LIMIT)) {
-+    offWindowV2Ids.add(`${item.id}@${item.floor}`);
++  for (const item of unpaidNeedsArchive.slice(-PROMPT_OFF_WINDOW_TRACE_PROSE_LIMIT)) {
++    expandedArchiveV2Ids.add(`${item.id}@${item.floor}`);
 +  }
 +
 +  const lines = list.map((p) => {
@@ -239,32 +416,111 @@ index 8f7017f..7b9b78d 100644
 +        return `- [${p.id}｜${floorSpanLabel} · 焦点：${p.focus}${matureTag} · 切口已核销防重推·缺正文留档无法确认] 场记已核销该微痕卡（防重推），但核销时未捕获对应楼层正文，无法确认正文是否落笔或写了哪些细节${factRefNote}；严禁当作已发生事实。`;
 +      }
 +
-+      const inWindowFloors = refs.filter((r) => recentAssistantFloors.has(r.floor)).map((r) => r.floor);
-+      const offWindowRefs = refs.filter((r) => !recentAssistantFloors.has(r.floor));
++      const assessed = refs.map((ref) => ({
++        ref,
++        vis: assessTraceProseRefVisibility(ref, visibility),
++      }));
++      const fullExactItems = assessed.filter((a) => a.vis.state === "full_exact");
++      const truncatedInWindowItems = assessed.filter(
++        (a) => a.vis.state === "truncated" && !refNeedsArchiveExpansion(a.ref, a.vis)
++      );
++      const needsArchiveItems = assessed.filter((a) => refNeedsArchiveExpansion(a.ref, a.vis));
 +
-+      if (offWindowRefs.length === 0) {
-+        const inLabel = inWindowFloors.map((f) => `F${f}`).join("、");
-+        return `- [${p.id}｜${floorSpanLabel} · 焦点：${p.focus}${matureTag} · 切口已核销防重推·实际兑现未证实] 关联正文见上方 ${inLabel} 实况（原案不作事实传入，系统未判真伪，请直接核对对应楼层正文，仅正文明确写出的细节可作数${gapNote}）。`;
++      const formatRefTag = (r: TraceProseSourceRef) => `F${r.floor} (Swipe #${r.swipeId})`;
++
++      if (needsArchiveItems.length === 0 && truncatedInWindowItems.length === 0) {
++        const fullLabel = fullExactItems.map((a) => formatRefTag(a.ref)).join("、");
++        return `- [${p.id}｜${floorSpanLabel} · 焦点：${p.focus}${matureTag} · 切口已核销防重推·实际兑现未证实] 关联正文见本提示词${visibility.proseSectionLabel}中的 ${fullLabel} 完整正文（原案不作事实传入，系统未判真伪，请直接核对对应楼层正文，仅正文明确写出的细节可作数${gapNote}）。`;
 +      }
 +
-+      if (!offWindowV2Ids.has(`${p.id}@${p.floor}`)) {
-+        return `- [${p.id}｜${floorSpanLabel} · 焦点：${p.focus}${matureTag} · 切口已核销防重推·实际兑现未证实] 较早楼层原始正文留档已折叠（原案不作事实传入，若需呼应请结合既有底牌与冷库审慎核对${gapNote}）。`;
++      if (needsArchiveItems.length === 0 && truncatedInWindowItems.length > 0) {
++        const parts: string[] = [];
++        if (fullExactItems.length > 0) {
++          parts.push(
++            `完整正文见本提示词${visibility.proseSectionLabel}中的 ${fullExactItems
++              .map((a) => formatRefTag(a.ref))
++              .join("、")}`
++          );
++        }
++        const truncLabel = truncatedInWindowItems.map((a) => formatRefTag(a.ref)).join("、");
++        parts.push(
++          `本提示词${visibility.proseSectionLabel}中的 ${truncLabel} 原文已截断省略中段，未提供完整全文（无法确认省略部分是否另有落笔）`
++        );
++        return `- [${p.id}｜${floorSpanLabel} · 焦点：${p.focus}${matureTag} · 切口已核销防重推·实际兑现未证实·正文已截断] ${parts.join("；")}（原案不作事实传入，系统未判真伪，仅可见正文明确写出的细节可作数${gapNote}）。`;
++      }
++
++      if (!expandedArchiveV2Ids.has(`${p.id}@${p.floor}`)) {
++        const foldedReasons = needsArchiveItems.map(({ ref, vis }) => {
++          if (vis.state === "summary_only") {
++            return `本提示词仅含 F${ref.floor} 摘要/简摘（未提供完整正文）`;
++          }
++          if (vis.state === "swipe_mismatch") {
++            const liveTag =
++              typeof vis.deliveredSwipeId === "number" ? `Swipe #${vis.deliveredSwipeId}` : "未知 Swipe";
++            return `本提示词中 F${ref.floor} 为 ${liveTag}（与核销时 Swipe #${ref.swipeId} 不一致，不可当作该微痕核销正文）`;
++          }
++          if (vis.state === "truncated") {
++            return `本提示词中 F${ref.floor} (Swipe #${ref.swipeId}) 正文已截断（未提供完整全文）`;
++          }
++          return `本提示词未提供 F${ref.floor} (Swipe #${ref.swipeId}) 完整正文`;
++        });
++        const extraVisibleNotes: string[] = [];
++        if (fullExactItems.length > 0) {
++          extraVisibleNotes.push(
++            `另见本提示词${visibility.proseSectionLabel}中的 ${fullExactItems
++              .map((a) => formatRefTag(a.ref))
++              .join("、")} 完整正文`
++          );
++        }
++        if (truncatedInWindowItems.length > 0) {
++          extraVisibleNotes.push(
++            `另本提示词${visibility.proseSectionLabel}中的 ${truncatedInWindowItems
++              .map((a) => formatRefTag(a.ref))
++              .join("、")} 原文已截断，未提供完整全文`
++          );
++        }
++        const extraSuffix = extraVisibleNotes.length > 0 ? `；${extraVisibleNotes.join("；")}` : "";
++        return `- [${p.id}｜${floorSpanLabel} · 焦点：${p.focus}${matureTag} · 切口已核销防重推·实际兑现未证实·无法确认完整正文] ${foldedReasons.join("；")}，且较早楼层原始正文留档已折叠${extraSuffix}（原案不作事实传入，无法确认完整落笔，请结合既有底牌与冷库审慎核对，勿假定完整原文已提供${gapNote}）。`;
 +      }
 +
 +      const perRefCap = Math.max(
 +        180,
-+        Math.floor(PROMPT_OFF_WINDOW_TRACE_MAX_CHARS / Math.max(1, offWindowRefs.length))
++        Math.floor(PROMPT_OFF_WINDOW_TRACE_MAX_CHARS / Math.max(1, needsArchiveItems.length))
 +      );
-+      const offSnippets = offWindowRefs.map((r) => {
-+        const bounded = formatBoundedPromptProse(r.excerpt, perRefCap, r.truncated);
-+        const truncNote = bounded.truncated ? "（首尾结构化留档，中段已省略）" : "";
-+        return `F${r.floor} 原始正文留档${truncNote}：「${bounded.text}」`;
++      const archiveSnippets = needsArchiveItems.map(({ ref, vis }) => {
++        const bounded = formatBoundedPromptProse(ref.excerpt, perRefCap, ref.truncated);
++        const truncNote = bounded.truncated ? "（首尾结构化留档，中段已省略，非完整全文）" : "";
++        if (vis.state === "summary_only") {
++          return `F${ref.floor} (Swipe #${ref.swipeId}) 在本提示词仅含摘要/简摘未提供完整正文，以下附核销时原始正文留档${truncNote}：「${bounded.text}」`;
++        }
++        if (vis.state === "swipe_mismatch") {
++          const liveTag =
++            typeof vis.deliveredSwipeId === "number" ? `Swipe #${vis.deliveredSwipeId}` : "未知 Swipe";
++          return `本提示词中 F${ref.floor} 为 ${liveTag}（与核销时 Swipe #${ref.swipeId} 不一致，不可当作该微痕核销正文），以下附核销时 F${ref.floor} (Swipe #${ref.swipeId}) 原始正文留档${truncNote}：「${bounded.text}」`;
++        }
++        if (vis.state === "truncated") {
++          return `本提示词中 F${ref.floor} (Swipe #${ref.swipeId}) 正文已截断未提供完整全文，以下附核销时原始正文留档${truncNote}：「${bounded.text}」`;
++        }
++        return `F${ref.floor} (Swipe #${ref.swipeId}) 原始正文留档${truncNote}：「${bounded.text}」`;
 +      });
-+      const inNote =
-+        inWindowFloors.length > 0
-+          ? `另见上方 ${inWindowFloors.map((f) => `F${f}`).join("、")} 实况；`
-+          : "";
-+      return `- [${p.id}｜${floorSpanLabel} · 焦点：${p.focus}${matureTag} · 切口已核销防重推·实际兑现未证实] 原案不作事实传入，系统未判真伪，请自核正文实际落笔（${inNote}${offSnippets.join("；")}${gapNote}）。`;
++
++      const prefixNotes: string[] = [];
++      if (fullExactItems.length > 0) {
++        prefixNotes.push(
++          `另见本提示词${visibility.proseSectionLabel}中的 ${fullExactItems
++            .map((a) => formatRefTag(a.ref))
++            .join("、")} 完整正文`
++        );
++      }
++      if (truncatedInWindowItems.length > 0) {
++        prefixNotes.push(
++          `另本提示词${visibility.proseSectionLabel}中的 ${truncatedInWindowItems
++            .map((a) => formatRefTag(a.ref))
++            .join("、")} 原文已截断未提供完整全文`
++        );
++      }
++      const prefixStr = prefixNotes.length > 0 ? `${prefixNotes.join("；")}；` : "";
++      return `- [${p.id}｜${floorSpanLabel} · 焦点：${p.focus}${matureTag} · 切口已核销防重推·实际兑现未证实] 原案不作事实传入，系统未判真伪，请自核正文实际落笔（${prefixStr}${archiveSnippets.join("；")}${gapNote}）。`;
 +    }
 +
 +    return `- [${p.id}｜F${p.floor} · 焦点：${p.focus}${matureTag} · 旧档历史记录·未经来源留档核验] 历史微痕记录：${p.echo}（旧版台账曾直接记录原案、无正文留档核验，呼应前请结合前情谨慎核对）`;
@@ -276,7 +532,7 @@ index 8f7017f..7b9b78d 100644
  export function buildBrainTickPrompt(
    ctx: HarvestedContext,
    state: NdeV5State,
-@@ -798,17 +913,11 @@ export function buildBrainTickPrompt(
+@@ -798,17 +1163,18 @@ export function buildBrainTickPrompt(
        : "";
  
    const plantedTraces = Array.isArray(state.macro.plantedTraces) ? state.macro.plantedTraces : [];
@@ -291,24 +547,31 @@ index 8f7017f..7b9b78d 100644
 -      return `- [${p.id}｜F${p.floor} · 焦点：${p.focus}${matureTag}] 已落笔微痕：${p.echo}`;
 -    })
 -    .join("\n");
++  const tickDeliveredProseVisibility = buildDeliveredProseVisibility({
++    fullProseTurns: ctx.recentTurns || [],
++    deliveredFullProseText: recentText,
++    historicalSummaries: ctx.historicalSummaries || [],
++    proseSectionLabel: "【近轮真实正文】",
++  });
 +  const plantedTracesFormatted = formatPlantedTracesForPrompt(plantedTraces, ctx, {
 +    maxItems: 24,
 +    includeAgeTag: true,
++    visibility: tickDeliveredProseVisibility,
 +  });
 +  const plantedTracesText = plantedTracesFormatted.text;
    const pendingTraceSpark = state.macro.sparks.find(
      (s) => s.sourceType === "trace" && (s.status === "available" || s.status === "expired")
    );
-@@ -1028,7 +1137,7 @@ export function buildBrainTickPrompt(
+@@ -1028,7 +1394,7 @@ export function buildBrainTickPrompt(
      `② 本阶段进展轨迹：\n${factsTimeline}`,
      improvText ? `③ 本阶段攒下的正文即兴新苗头：\n${improvText}` : "",
      plantedTracesText
 -      ? `④ 已落草蛇灰线实录台账（以下微痕经场记确认已在对应楼层真写进正文，后续呼应或回收须贴合实录；尚处⑤待命回执中未落地的当期微痕则不可预设正文已写）：\n${plantedTracesText}`
-+      ? `④ 微痕切口核销与正文回查索引（仅表示对应微痕卡已由场记核销防重推，不代表原案已完整落笔；新记录不回传原案，仅提供楼层指针或原始正文留档供你自行核对——仅正文明确写出的细节可作数，未写、改写或被否定者严禁当作已发生；尚处⑤待命回执中的微痕亦不可预设正文已写）：\n${plantedTracesText}`
++      ? `④ 微痕切口核销与正文回查索引（仅表示对应微痕卡已由场记核销防重推，不代表原案已完整落笔；新记录不回传原案，仅在确认完整原文已提供时指向对应楼层，否则附原始正文留档或如实标注截断/摘要/Swipe不一致/已折叠供你自行核对——仅正文明确写出的细节可作数，未写、改写或被否定者严禁当作已发生；尚处⑤待命回执中的微痕亦不可预设正文已写）：\n${plantedTracesText}`
        : "",
      pendingTraceNote ? `⑤ 微痕待命回执：${pendingTraceNote}` : "",
      sparkFeedbackBlocks ? `⑥ 上盒切口状态与未落地候场简目：\n${sparkFeedbackBlocks}` : "",
-@@ -1456,7 +1565,7 @@ export function buildSyncPrompt(
+@@ -1456,7 +1822,7 @@ export function buildSyncPrompt(
      `【${isAutoPressure ? "4" : "3"} 项职责准则】`,
      "1. 记账与核销（向后看刚结束的这一轮正文；反失真守则：拿不准或只是角色口头猜测/未执行计划时，绝不硬编成坐实事实；注意卡片 shownCount 仅表示曾获台前注入机会次数，绝不代表正文已写或玩家拒绝）：",
      "   - fact_line：常规简明一句（约 35~50 字），遇复杂多方转折楼层可适当展开，客观记下本轮不可逆的事实推进（兼顾物理行动与已落定的台面态度/筹码交割/关系防线位移，不脑补未写出的心理）；配合 fact_epistemic（fact/belief/hypothesis/plan）与 fact_certainty（confirmed/uncertain）区分事实与主观猜测，必要时用 fact_involved / fact_holders 区分涉及人物与实际知情者。",
@@ -317,7 +580,7 @@ index 8f7017f..7b9b78d 100644
      ...(hasEligibleRegularSparks
        ? [
            "   - in_progress_spark_ids：盒内已在本轮正文【明确起手开演、双方尚在半途拉扯未落定阶段结果】的普通切口卡 ID（与正文根本未采用区分；拿不准留空 []，绝不硬猜；正文已起手不等于玩家已投入）。",
-@@ -1711,10 +1820,12 @@ export function buildWritersRoomPrompt(
+@@ -1711,10 +2077,19 @@ export function buildWritersRoomPrompt(
      ? `焦点：${wrTraceSpark.sourceId || "暗线伏笔"}｜意象：${wrTraceSpark.onstage_spark}｜载体：${wrTraceSpark.trigger_hint || "气氛自然契合时"}（已登台 ${wrTraceSpark.shownCount || 0} 次）`
      : "";
  
@@ -325,16 +588,23 @@ index 8f7017f..7b9b78d 100644
 -    .slice(-20)
 -    .map((p) => `- [F${p.floor} · 焦点：${p.focus}] 已埋伏笔：${p.echo}`)
 -    .join("\n");
++  const wrDeliveredProseVisibility = buildDeliveredProseVisibility({
++    fullProseTurns: recentProseTurns,
++    deliveredFullProseText: recentBrief,
++    summaryOnlyTurns: omittedRecentTurns,
++    historicalSummaries: ctx.historicalSummaries || [],
++    proseSectionLabel: "【近轮完整正文实况】",
++  });
 +  const wrPlantedTracesFormatted = formatPlantedTracesForPrompt(
 +    Array.isArray(state.macro.plantedTraces) ? state.macro.plantedTraces : [],
 +    ctx,
-+    { maxItems: 20, includeAgeTag: false }
++    { maxItems: 20, includeAgeTag: false, visibility: wrDeliveredProseVisibility }
 +  );
 +  const wrPlantedTracesText = wrPlantedTracesFormatted.text;
  
    const wrClocksText = (state.macro.clocks || [])
      .filter((c) => c.status !== "resolved")
-@@ -1834,7 +1945,13 @@ export function buildWritersRoomPrompt(
+@@ -1834,7 +2209,13 @@ export function buildWritersRoomPrompt(
        {
          key: "wrPlantedTraces",
          priority: 2,
@@ -729,10 +999,10 @@ index f07fcea..1719b50 100644
      `### 2.3 导演便签、后台底牌与编剧手记`,
 diff --git a/nde-v5/trace-provenance-v2.test.ts b/nde-v5/trace-provenance-v2.test.ts
 new file mode 100644
-index 0000000..82a937b
+index 0000000..96880fd
 --- /dev/null
 +++ b/nde-v5/trace-provenance-v2.test.ts
-@@ -0,0 +1,771 @@
+@@ -0,0 +1,1165 @@
 +import test from "node:test";
 +import assert from "node:assert/strict";
 +import fs from "node:fs";
@@ -759,9 +1029,13 @@ index 0000000..82a937b
 +  selectTailConditionalOperators,
 +} from "./funnel";
 +import {
++  assessTraceProseRefVisibility,
 +  buildBrainTickPrompt,
++  buildDeliveredProseVisibility,
 +  buildSyncPrompt,
 +  buildWritersRoomPrompt,
++  enforcePromptSectionBudget,
++  formatPlantedTracesForPrompt,
 +} from "./prompts";
 +import {
 +  buildEvalSnapshotV1,
@@ -804,7 +1078,14 @@ index 0000000..82a937b
 +
 +function makeCtxWithFloor(
 +  baseCtx: HarvestedContext,
-+  turns: Array<{ floor: number; role: "user" | "assistant"; text: string; swipeId?: number }>,
++  turns: Array<{
++    floor: number;
++    role: "user" | "assistant";
++    text: string;
++    swipeId?: number;
++    summary?: string;
++    wasTruncated?: boolean;
++  }>,
 +  lastFloor: number
 +): HarvestedContext {
 +  const next = clonePlain(baseCtx);
@@ -813,11 +1094,12 @@ index 0000000..82a937b
 +  next.recentTurns = turns.map((t) => ({
 +    floor: t.floor,
 +    role: t.role,
-+    summary: "",
++    summary: t.summary ?? "",
 +    proseExcerpt: t.text,
 +    rawLength: t.text.length,
 +    cleanProseLength: t.text.length,
 +    swipeId: t.swipeId ?? 0,
++    ...(t.wasTruncated ? { wasTruncated: true } : {}),
 +  }));
 +  const latestAssistant = [...next.recentTurns].reverse().find((t) => t.role === "assistant");
 +  next.latestAssistantTurn = latestAssistant || null;
@@ -885,15 +1167,18 @@ index 0000000..82a937b
 +    );
 +    const inWinTick = buildBrainTickPrompt(inWinCtx, afterSync, "常规推演");
 +    const inWinWr = buildWritersRoomPrompt(inWinCtx, afterSync, "茶室里的细节是怎么落笔的？");
-+    for (const [label, promptText] of [
-+      ["in-window Tick", inWinTick.userPrompt],
-+      ["in-window WR", inWinWr.userPrompt],
++    for (const [label, promptText, expectedSection] of [
++      ["in-window Tick", inWinTick.userPrompt, "【近轮真实正文】"],
++      ["in-window WR", inWinWr.userPrompt, "【近轮完整正文实况】"],
 +    ] as const) {
 +      assert.equal(promptText.includes("如出一辙"), false, `${cx.name} (${label}): planned motif must NEVER leak`);
 +      assert.equal(promptText.includes("正文实证"), false, `${cx.name} (${label}): must NEVER claim TS-verified prose truth`);
 +      assert.equal(promptText.includes("evidenced_full"), false);
 +      assert.ok(promptText.includes("切口已核销防重推·实际兑现未证实"), `${cx.name} (${label}): must state unverified consumption honestly`);
-+      assert.ok(promptText.includes("关联正文见上方 F104 实况"), `${cx.name} (${label}): must reuse in-window F104 via floor pointer`);
++      assert.ok(
++        promptText.includes(`关联正文见本提示词${expectedSection}中的 F104 (Swipe #0) 完整正文`),
++        `${cx.name} (${label}): must reuse confirmed full in-window F104 via exact section + Swipe pointer`
++      );
 +    }
 +
 +    // 3) Long-term (off-window F124, F104 scrolled out of recentTurns): attaches raw F104 prose archive without motif
@@ -1216,7 +1501,7 @@ index 0000000..82a937b
 +  const catchupTick = buildBrainTickPrompt(offCtx, catchupState, "补核销核查");
 +  assert.ok(catchupTick.userPrompt.includes("覆盖 F104/F106"));
 +  assert.ok(catchupTick.userPrompt.includes("另有漏跑楼层 F102 缺失正文留档"));
-+  assert.ok(catchupTick.userPrompt.includes("F104 原始正文留档"));
++  assert.ok(catchupTick.userPrompt.includes("F104 (Swipe #0) 原始正文留档"));
 +  assert.equal(catchupTick.userPrompt.includes("如出一辙"), false);
 +
 +  // 5b. Missing prose entirely -> prose_unavailable, excluded from forcing A03 alone
@@ -1503,6 +1788,385 @@ index 0000000..82a937b
 +  assert.equal(rec.proseRefs?.[0]?.excerpt.includes("如出一辙"), false, "Must attach real F3 prose, never hallucinated fact_line");
 +  assert.ok(rec.proseRefs?.[1]?.excerpt.includes("茶壶咕嘟作响"));
 +  assert.ok(buildTraceProseProvenance({ floor: 5, swipeId: 0 }).provenanceStatus === "prose_unavailable");
++});
++
++
++test("9. Advisor repro (88tc F102 + F104 key evidence after char 200 + 10+ appended turns): Writers' Room MUST NOT claim full F104 prose is provided and MUST surface archived evidence", () => {
++  const { state, ctx, traceSpark } = loadTeahouse88tcF102State();
++  const fillerOver200Chars =
++    "午后海风从码头一侧斜吹进旧茶室的半开木窗，茶桌上的白瓷壶已经续过两道开水，壶嘴飘出的薄雾被穿堂风撕成几缕。老梁慢条斯理地把几张冷库温控曲线折纸摊平，又从大衣内袋掏出半截铅笔在纸角划了两道记号，顺手把茶杯往桌沿推开半寸，免得水渍洇湿刚抄好的港口卸货时段清单。两人围绕三号泊位夜班耗电曲线来回核对了半晌，窗外吊机起落的低闷轰鸣隔着玻璃阵阵传来，走廊里茶博士端着托盘走过时带起一阵潮湿咸风，靠墙那只旧挂钟恰好咔哒响过半点，门帘在风口里轻轻晃了两下。";
++  assert.ok(fillerOver200Chars.length > 210, "Precondition: prefix before key evidence must exceed 200 chars");
++  const keyEvidenceAfter200 =
++    "直到话音稍歇，周叙才瞥见老梁烟盒边角沾着一点干涸的蓝黑印泥，与窗台那本码头冷库温控值班表封皮的暗红印色截然不同。";
++  const f104Prose = `${fillerOver200Chars}${keyEvidenceAfter200}`;
++  assert.ok(f104Prose.indexOf("蓝黑印泥") > 200, "Precondition: key evidence must appear strictly after char 200");
++  assert.ok(f104Prose.length <= 500, "Precondition: full F104 prose fits cleanly inside 500-char archive cap");
++
++  const afterSync = applySyncResult(
++    state,
++    {
++      consumed_spark_ids: [traceSpark.id],
++      expired_spark_ids: [],
++      intensity: "friction",
++      fact_line: "周叙与老梁围绕三号泊位夜班耗电曲线交锋",
++      improv_seed: "",
++      scene_shifted: false,
++      next_stage_mode: "play_picks",
++      d0_pick_ids: [],
++      brief_for_brain: "",
++    },
++    104,
++    0,
++    5,
++    { floorProse: f104Prose }
++  ).state;
++
++  // Append 12 turns (F105..F116) while F104 stays inside ctx.recentTurns (13 turns total > WR 10-turn full-prose tail)
++  const turns13: Array<{ floor: number; role: "user" | "assistant"; text: string; swipeId: number }> = [
++    { floor: 104, role: "assistant", text: f104Prose, swipeId: 0 },
++  ];
++  for (let i = 1; i <= 12; i++) {
++    const fl = 104 + i;
++    turns13.push({
++      floor: fl,
++      role: i % 2 === 1 ? "user" : "assistant",
++      text: i % 2 === 1 ? `第${fl}楼玩家追问冷库排班细节。` : `第${fl}楼老梁继续围绕冷库排班与电费清单周旋。`,
++      swipeId: 0,
++    });
++  }
++  const longRecentCtx = makeCtxWithFloor(ctx, turns13, 116);
++
++  // A) Writers' Room ONLY renders last 10 turns (F107..F116) in full; F104 is demoted to <=200-char chronicle snippet!
++  const wrPrompt = buildWritersRoomPrompt(longRecentCtx, afterSync, "早先茶室里烟盒和值班表的印泥到底怎么写的？");
++  const wrBriefStart = wrPrompt.userPrompt.indexOf("【近轮完整正文实况】");
++  const wrBriefBlock = wrBriefStart >= 0 ? wrPrompt.userPrompt.slice(wrBriefStart) : "";
++  assert.equal(wrBriefBlock.includes("[F104 assistant]"), false, "Precondition: F104 is outside WR last-10 full prose window");
++  assert.ok(wrPrompt.userPrompt.includes("[F104 正文简摘]"), "Precondition: F104 is rendered only as <=200-char snippet in wrChronicle");
++  const wrChronicleLine = wrPrompt.userPrompt
++    .split("\n")
++    .find((line) => line.startsWith("[F104 正文简摘]")) || "";
++  assert.equal(
++    wrChronicleLine.includes("蓝黑印泥"),
++    false,
++    "Precondition: <=200-char snippet in wrChronicle loses key evidence after char 200"
++  );
++
++  // Fixed behavior: WR MUST NOT claim full F104 prose is provided; MUST disclose summary/snippet-only & attach archived F104 prose
++  const wrTraceStart = wrPrompt.userPrompt.indexOf("【微痕切口核销与正文回查索引");
++  const wrTraceEnd = wrPrompt.userPrompt.indexOf("【后台底牌与后手】");
++  const wrTraceBlock = wrPrompt.userPrompt.slice(wrTraceStart, wrTraceEnd > wrTraceStart ? wrTraceEnd : undefined);
++  assert.equal(
++    wrTraceBlock.includes("关联正文见本提示词"),
++    false,
++    "WR must NEVER falsely claim full F104 prose is already provided when F104 is summary/snippet-only"
++  );
++  assert.ok(
++    wrTraceBlock.includes("F104 (Swipe #0) 在本提示词仅含摘要/简摘未提供完整正文"),
++    "WR must honestly disclose that only a summary/snippet of F104 exists in this prompt"
++  );
++  assert.ok(
++    wrTraceBlock.includes("蓝黑印泥") && wrTraceBlock.includes("截然不同"),
++    "WR trace index must surface archived F104 prose so evidence after char 200 is visible to the model"
++  );
++  assert.equal(wrPrompt.userPrompt.includes("如出一辙"), false, "Planned motif must NEVER leak");
++
++  // B) On the EXACT SAME 13-turn ctx, Brain Tick DOES deliver all 13 turns in 【近轮真实正文】 -> reuses pointer cleanly
++  const tickPrompt = buildBrainTickPrompt(longRecentCtx, afterSync, "同窗口对照检查");
++  const tickSec4Start = tickPrompt.userPrompt.indexOf("④ 微痕切口核销与正文回查索引");
++  const tickSec4End = tickPrompt.userPrompt.indexOf("【近轮真实正文（最高事实基准）】");
++  const tickSec4 = tickPrompt.userPrompt.slice(tickSec4Start, tickSec4End);
++  assert.ok(
++    tickSec4.includes("关联正文见本提示词【近轮真实正文】中的 F104 (Swipe #0) 完整正文"),
++    "Brain Tick genuinely delivers full F104 prose in 【近轮真实正文】 so pointer reuse remains clean"
++  );
++  assert.equal(tickSec4.includes("截然不同"), false, "Brain Tick does not duplicate F104 prose when full prose is truly delivered");
++  assert.ok(
++    tickPrompt.userPrompt.slice(tickSec4End).includes("截然不同"),
++    "Brain Tick full prose section indeed contains the key evidence after char 200"
++  );
++
++  // C) When >4 newer non-full traces push F104 out of the 4-item expansion cap in WR, WR folds honestly (NEVER claims full prose above)
++  const manyTracesState = clonePlain(afterSync);
++  for (let k = 1; k <= 4; k++) {
++    manyTracesState.macro.plantedTraces!.push({
++      id: `TR_EXTRA_${k}`,
++      focus: `后续微痕_${k}`,
++      motif: `不可泄露原案_${k}`,
++      echo: "",
++      floor: 90 + k,
++      swipeId: 0,
++      status: "planted",
++      provenanceVersion: 2,
++      provenanceStatus: "prose_attached",
++      sourceFloors: [90 + k],
++      proseRefs: [{ floor: 90 + k, swipeId: 0, excerpt: `更晚记录的正文留档_${k}。` }],
++    });
++  }
++  const wrFolded = buildWritersRoomPrompt(longRecentCtx, manyTracesState, "核对早年微痕");
++  const wrFoldedTraceLine =
++    wrFolded.userPrompt.split("\n").find((line) => line.includes("[TR_102_1｜")) || "";
++  assert.ok(
++    wrFoldedTraceLine.includes("本提示词仅含 F104 摘要/简摘（未提供完整正文）") &&
++      wrFoldedTraceLine.includes("较早楼层原始正文留档已折叠") &&
++      wrFoldedTraceLine.includes("勿假定完整原文已提供"),
++    "Folded WR summary-only trace must honestly disclose non-full visibility and folding"
++  );
++  assert.equal(wrFoldedTraceLine.includes("关联正文见"), false);
++});
++
++test("10. Visibility edge cases: summary-only turns, truncated turns (harvester & budget trim), Swipe mismatch, and mixed catchup visibility", () => {
++  const { state, ctx, traceSpark } = loadTeahouse88tcF102State();
++  const shortProse =
++    "老梁合上烟盒，盒角沾着一点干涸的蓝黑印泥，与窗台值班表暗红印色截然不同。";
++  const settled = applySyncResult(
++    state,
++    {
++      consumed_spark_ids: [traceSpark.id],
++      expired_spark_ids: [],
++      intensity: "friction",
++      fact_line: "茶室短谈",
++      improv_seed: "",
++      scene_shifted: false,
++      next_stage_mode: "play_picks",
++      d0_pick_ids: [],
++      brief_for_brain: "",
++    },
++    104,
++    0,
++    5,
++    { floorProse: shortProse }
++  ).state;
++
++  // 10a. Summary-only turn INSIDE recentTurns (proseExcerpt empty, only summary present) -> NEVER full_exact
++  const summaryOnlyInWindowCtx = makeCtxWithFloor(
++    ctx,
++    [
++      { floor: 104, role: "assistant", text: "", summary: "老梁与周叙谈冷库账目", swipeId: 0 },
++      { floor: 105, role: "user", text: "继续看账。" },
++      { floor: 106, role: "assistant", text: "老梁把账页翻到背面。", swipeId: 0 },
++    ],
++    106
++  );
++  const summaryTick = buildBrainTickPrompt(summaryOnlyInWindowCtx, settled, "摘要楼层校验");
++  const summaryWr = buildWritersRoomPrompt(summaryOnlyInWindowCtx, settled, "F104 原文写了什么？");
++  for (const [label, promptText] of [
++    ["summary-only Tick", summaryTick.userPrompt],
++    ["summary-only WR", summaryWr.userPrompt],
++  ] as const) {
++    assert.equal(promptText.includes("关联正文见本提示词"), false, `${label}: summary-only turn must NEVER claim full prose`);
++    assert.ok(promptText.includes("在本提示词仅含摘要/简摘未提供完整正文"), `${label}: must disclose summary-only state`);
++    assert.ok(promptText.includes("蓝黑印泥"), `${label}: must expand archived prose to recover evidence`);
++  }
++
++  // 10b. Writers' Room omittedRecentTurns with summary set (even if prose < 200 chars, WR renders ONLY summary!)
++  const wrSummaryOmittedTurns: Array<{
++    floor: number;
++    role: "user" | "assistant";
++    text: string;
++    summary?: string;
++    swipeId: number;
++  }> = [
++    { floor: 104, role: "assistant", text: shortProse, summary: "两人核对冷库数据", swipeId: 0 },
++  ];
++  for (let i = 1; i <= 10; i++) {
++    wrSummaryOmittedTurns.push({
++      floor: 104 + i,
++      role: i % 2 === 1 ? "user" : "assistant",
++      text: `后续对话第${104 + i}楼。`,
++      swipeId: 0,
++    });
++  }
++  const wrSummaryOmittedCtx = makeCtxWithFloor(ctx, wrSummaryOmittedTurns, 114);
++  const wrSummaryOmittedPrompt = buildWritersRoomPrompt(wrSummaryOmittedCtx, settled, "查 F104");
++  assert.ok(wrSummaryOmittedPrompt.userPrompt.includes("F104 (Swipe #0) 在本提示词仅含摘要/简摘未提供完整正文"));
++  assert.ok(wrSummaryOmittedPrompt.userPrompt.includes("截然不同"));
++
++  // 10c. Swipe mismatch (ctx has F104 Swipe #1, trace provenance recorded Swipe #0) -> NEVER point to mismatched Swipe
++  const swipeMismatchCtx = makeCtxWithFloor(
++    ctx,
++    [
++      { floor: 104, role: "assistant", text: "改写后的平行分支：老梁只是把白瓷茶杯推到桌边，并未拿出烟盒。", swipeId: 1 },
++      { floor: 105, role: "user", text: "接着聊。" },
++      { floor: 106, role: "assistant", text: "两人转谈码头租金。", swipeId: 0 },
++    ],
++    106
++  );
++  const swipeTick = buildBrainTickPrompt(swipeMismatchCtx, settled, "Swipe 错配检验");
++  const swipeWr = buildWritersRoomPrompt(swipeMismatchCtx, settled, "F104 怎么写的？");
++  for (const [label, promptText] of [
++    ["swipe-mismatch Tick", swipeTick.userPrompt],
++    ["swipe-mismatch WR", swipeWr.userPrompt],
++  ] as const) {
++    assert.equal(promptText.includes("关联正文见本提示词"), false, `${label}: mismatched Swipe must NEVER claim full matching prose`);
++    assert.ok(
++      promptText.includes("本提示词中 F104 为 Swipe #1（与核销时 Swipe #0 不一致，不可当作该微痕核销正文）"),
++      `${label}: must explicitly flag Swipe mismatch`
++    );
++    assert.ok(promptText.includes("以下附核销时 F104 (Swipe #0) 原始正文留档"), `${label}: must attach Swipe #0 archive clearly`);
++    assert.ok(promptText.includes("蓝黑印泥"));
++  }
++
++  // 10d. Harvester truncated turn (wasTruncated: true):
++  //   (i) When archive ref is ALSO truncated -> must warn truncated/incomplete, NEVER claim complete prose is provided
++  const veryLongProse = `${"开头茶室环境描摹。".repeat(45)}中段关键证物蓝黑印泥。${"末尾码头风声与收束。".repeat(45)}`;
++  const truncatedSettled = applySyncResult(
++    state,
++    {
++      consumed_spark_ids: [traceSpark.id],
++      expired_spark_ids: [],
++      intensity: "calm",
++      fact_line: "茶室长文谈话",
++      improv_seed: "",
++      scene_shifted: false,
++      next_stage_mode: "play_picks",
++      d0_pick_ids: [],
++      brief_for_brain: "",
++    },
++    104,
++    0,
++    5,
++    { floorProse: veryLongProse, floorProseTruncated: true }
++  ).state;
++  const truncatedInWindowCtx = makeCtxWithFloor(
++    ctx,
++    [
++      {
++        floor: 104,
++        role: "assistant",
++        text: `${"开头茶室环境描摹。".repeat(20)}\n…[中段省略]…\n${"末尾码头风声与收束。".repeat(20)}`,
++        swipeId: 0,
++        wasTruncated: true,
++      },
++      { floor: 105, role: "user", text: "继续。" },
++      { floor: 106, role: "assistant", text: "老梁收起文件。", swipeId: 0 },
++    ],
++    106
++  );
++  const truncTick = buildBrainTickPrompt(truncatedInWindowCtx, truncatedSettled, "截断楼层校验");
++  const truncWr = buildWritersRoomPrompt(truncatedInWindowCtx, truncatedSettled, "截断楼层校验");
++  for (const [label, promptText] of [
++    ["both-truncated Tick", truncTick.userPrompt],
++    ["both-truncated WR", truncWr.userPrompt],
++  ] as const) {
++    assert.equal(promptText.includes("完整正文（原案不作事实传入"), false, `${label}: truncated turn must NEVER claim complete prose`);
++    assert.ok(promptText.includes("切口已核销防重推·实际兑现未证实·正文已截断"), `${label}: must tag truncated visibility`);
++    assert.ok(promptText.includes("原文已截断省略中段，未提供完整全文"), `${label}: must explicitly warn middle is omitted`);
++  }
++
++  //   (ii) When live turn is truncated (wasTruncated: true) while archive ref is NOT truncated -> expands untruncated archive!
++  const liveTruncArchiveFullTick = buildBrainTickPrompt(truncatedInWindowCtx, settled, "实时截断回退留档");
++  assert.ok(
++    liveTruncArchiveFullTick.userPrompt.includes("本提示词中 F104 (Swipe #0) 正文已截断未提供完整全文，以下附核销时原始正文留档"),
++    "When live window turn is truncated while archive is complete, prompt must disclose truncation and attach archive"
++  );
++  assert.ok(liveTruncArchiveFullTick.userPrompt.includes("截然不同"));
++
++  // 10e. Post-budget trimming verification via enforcePromptSectionBudget:
++  //      if a prose section gets budget-trimmed so F104 is dropped and F106 is cut mid-prose, visibility downgrades cleanly!
++  const f104Body = "老梁烟盒边角沾着蓝黑印泥，与值班表暗红印色截然不同。".repeat(6);
++  const f106Body = "周叙把港口冷库电表读数抄在便签背面，逐项核对夜班交接。".repeat(12);
++  const f108Body = "许岚推门进来，把一份封口完好的测试报告放到桌角。";
++  const budgetTurns = makeCtxWithFloor(
++    ctx,
++    [
++      { floor: 104, role: "assistant", text: f104Body, swipeId: 0 },
++      { floor: 106, role: "assistant", text: f106Body, swipeId: 0 },
++      { floor: 108, role: "assistant", text: f108Body, swipeId: 0 },
++    ],
++    108
++  );
++  const rawProseBlock = budgetTurns.recentTurns
++    .map((t) => `[F${t.floor} ${t.role}] ${t.proseExcerpt}`)
++    .join("\n\n");
++  const trimmedProseBlock = enforcePromptSectionBudget(
++    [{ key: "prose", priority: 1, keepTail: true, minChars: 120, text: `【近轮正文】\n${rawProseBlock}` }],
++    320
++  );
++  const postBudgetVis = buildDeliveredProseVisibility({
++    fullProseTurns: budgetTurns.recentTurns,
++    deliveredFullProseText: trimmedProseBlock,
++    proseSectionLabel: "【近轮正文】",
++  });
++  assert.equal(
++    assessTraceProseRefVisibility({ floor: 104, swipeId: 0 }, postBudgetVis).state,
++    "absent",
++    "Floor dropped by budget trimming must downgrade to absent"
++  );
++  const f106Assessment = assessTraceProseRefVisibility({ floor: 106, swipeId: 0 }, postBudgetVis);
++  assert.ok(
++    f106Assessment.state === "absent" || (f106Assessment.state === "truncated" && f106Assessment.budgetTrimmed === true),
++    `Mid-cut floor under budget trim must downgrade to absent or budgetTrimmed truncated (got ${f106Assessment.state})`
++  );
++  assert.equal(
++    assessTraceProseRefVisibility({ floor: 108, swipeId: 0 }, postBudgetVis).state,
++    "full_exact",
++    "Intact tail floor surviving budget trim remains full_exact"
++  );
++  const formattedPostBudget = formatPlantedTracesForPrompt(settled.macro.plantedTraces || [], budgetTurns, {
++    maxItems: 20,
++    includeAgeTag: false,
++    visibility: postBudgetVis,
++  });
++  assert.equal(formattedPostBudget.text.includes("关联正文见"), false);
++  assert.ok(formattedPostBudget.text.includes("F104 (Swipe #0) 原始正文留档"));
++});
++
++test("11. Multi-floor catchup mixed visibility in Writers' Room (F102 summary_only + F104 full_exact)", () => {
++  const { state, ctx, traceSpark } = loadTeahouse88tcF102State();
++  const f102Prose =
++    `${"茶室门口雨声渐密，两人先谈了几句码头装卸排班与夜班电耗，窗外海雾漫过三号泊位防波堤。".repeat(6)}老梁顺手敲了敲烟盒，盒角那点蓝黑印泥在台灯下泛着干涸的旧色。`;
++  const f104Prose = "窗台上的值班表被海风吹翻一页，露出暗红印章。";
++  const catchupSettled = applySyncResult(
++    state,
++    {
++      consumed_spark_ids: [traceSpark.id],
++      expired_spark_ids: [],
++      intensity: "calm",
++      fact_line: "跨楼层补核销茶室细节",
++      improv_seed: "",
++      scene_shifted: false,
++      next_stage_mode: "play_picks",
++      d0_pick_ids: [],
++      brief_for_brain: "",
++    },
++    104,
++    0,
++    5,
++    {
++      floorProse: f104Prose,
++      allowedCatchupFloors: [{ floor: 102, swipeId: 0, prose: f102Prose }],
++    }
++  ).state;
++
++  // Build 11 turns: F102 (index 0 -> omittedRecentTurns in WR), F103..F112 (last 10 -> recentProseTurns in WR, including F104!)
++  const turns11: Array<{ floor: number; role: "user" | "assistant"; text: string; swipeId: number }> = [
++    { floor: 102, role: "assistant", text: f102Prose, swipeId: 0 },
++    { floor: 103, role: "user", text: "看看窗台。" , swipeId: 0 },
++    { floor: 104, role: "assistant", text: f104Prose, swipeId: 0 },
++  ];
++  for (let fl = 105; fl <= 112; fl++) {
++    turns11.push({
++      floor: fl,
++      role: fl % 2 === 1 ? "user" : "assistant",
++      text: `第${fl}楼常规交流。`,
++      swipeId: 0,
++    });
++  }
++  const mixedCtx = makeCtxWithFloor(ctx, turns11, 112);
++  const wrMixed = buildWritersRoomPrompt(mixedCtx, catchupSettled, "回顾 F102 和 F104 写了什么");
++  const traceLine = wrMixed.userPrompt.split("\n").find((l) => l.includes("[TR_102_1｜")) || "";
++  assert.ok(
++    traceLine.includes("另见本提示词【近轮完整正文实况】中的 F104 (Swipe #0) 完整正文"),
++    "In-window full F104 must still be referenced cleanly"
++  );
++  assert.ok(
++    traceLine.includes("F102 (Swipe #0) 在本提示词仅含摘要/简摘未提供完整正文"),
++    "Omitted F102 (>10 turns old) must be honestly flagged as summary/snippet-only"
++  );
++  assert.ok(
++    traceLine.includes("蓝黑印泥"),
++    "Archived F102 prose must surface evidence that fell past WR's 200-char snippet"
++  );
 +});
 diff --git a/nde-v5/types.ts b/nde-v5/types.ts
 index bd6b921..aa7471d 100644
