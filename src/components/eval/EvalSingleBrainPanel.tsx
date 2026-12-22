@@ -68,6 +68,12 @@ const SINGLE_BRAIN_VARIANT_META: Record<
     preflightDesc: "实验原型 v4（单次调用先交可独立审阅创作草稿，再忠实分层完成三段工程落盘，故事材料与 C04 0 改动）",
     isExperimental: true,
   },
+  creative_draft_v5_proto: {
+    label: "实验原型 v5（creative_draft_v5_proto · 体验判断与收束取舍 + 高保真工程转译）",
+    shortTag: "原型v5",
+    preflightDesc: "实验原型 v5（单次调用强化体验意图、演/缓/跳/收节奏、四层事实边界与草稿精华高保真转译，保留 v4 完整可对照）",
+    isExperimental: true,
+  },
   pure_creative_b: {
     label: "纯创作 B 组（基础纯创作 · 仅 Eval 隔离对照）",
     shortTag: "纯创作B",
@@ -600,6 +606,9 @@ export function EvalSingleBrainPanel({
             <option value="creative_draft_v4_proto">
               {SINGLE_BRAIN_VARIANT_META.creative_draft_v4_proto.label}
             </option>
+            <option value="creative_draft_v5_proto">
+              {SINGLE_BRAIN_VARIANT_META.creative_draft_v5_proto.label}
+            </option>
             <option value="pure_creative_b">
               {SINGLE_BRAIN_VARIANT_META.pure_creative_b.label}
             </option>
@@ -847,12 +856,54 @@ export function EvalSingleBrainPanel({
                     </div>
                   )}
 
+                  {promptPreview.systemDiffFromV4 && (
+                    <div className="space-y-1">
+                      <div className="text-[11px] font-medium" style={{ color: t.accent }}>
+                        V5 相对 V4 的 System Diff（
+                        {typeof promptPreview.systemCharDeltaFromV4 === "number"
+                          ? `${promptPreview.systemCharDeltaFromV4 > 0 ? "+" : ""}${promptPreview.systemCharDeltaFromV4} 字`
+                          : "结构对照"}
+                        ；故事材料与 C04 透镜 0 改动）
+                      </div>
+                      <pre
+                        className="p-2.5 rounded border text-[11px] font-mono-code whitespace-pre-wrap overflow-x-auto max-h-56"
+                        style={{
+                          borderColor: t.hairline,
+                          backgroundColor: t.surfaceSubtle,
+                          color: t.inkPrimary,
+                        }}
+                      >
+                        {promptPreview.systemDiffFromV4}
+                      </pre>
+                    </div>
+                  )}
+
+                  {promptPreview.userDiffFromV4 && (
+                    <div className="space-y-1">
+                      <div className="text-[11px] font-medium" style={{ color: t.accent }}>
+                        V5 相对 V4 的 User Prompt 末尾交接行 Diff（正文/事实/底牌/透镜逐字节一致）
+                      </div>
+                      <pre
+                        className="p-2.5 rounded border text-[11px] font-mono-code whitespace-pre-wrap overflow-x-auto max-h-36"
+                        style={{
+                          borderColor: t.hairline,
+                          backgroundColor: t.surfaceSubtle,
+                          color: t.inkPrimary,
+                        }}
+                      >
+                        {promptPreview.userDiffFromV4}
+                      </pre>
+                    </div>
+                  )}
+
                   {promptPreview.systemDiffFromProduction && (
                     <div className="space-y-1">
                       <div className="text-[11px] font-medium" style={{ color: t.accent }}>
-                        {promptPreview.promptVariant === "creative_draft_v4_proto"
-                          ? "V4 相对生产基线的 System Diff（三段分隔符与落盘语法 100% 兼容）"
-                          : "相对生产基线的 System Diff（User Prompt 与 C04 透镜 0 改动）"}
+                        {promptPreview.promptVariant === "creative_draft_v5_proto"
+                          ? "V5 相对生产基线的 System Diff（三段分隔符与落盘语法 100% 兼容）"
+                          : promptPreview.promptVariant === "creative_draft_v4_proto"
+                            ? "V4 相对生产基线的 System Diff（三段分隔符与落盘语法 100% 兼容）"
+                            : "相对生产基线的 System Diff（User Prompt 与 C04 透镜 0 改动）"}
                       </div>
                       <pre
                         className="p-2.5 rounded border text-[11px] font-mono-code whitespace-pre-wrap overflow-x-auto max-h-56"

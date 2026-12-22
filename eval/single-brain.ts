@@ -71,6 +71,7 @@ import {
   buildDeliveryLayerBreakdown,
   splitBrainOutputForTraceability,
 } from "./brain-creative-v4.ts";
+import { applyBrainCreativeDraftV5ToPromptPair } from "./brain-creative-v5.ts";
 import {
   buildPureCreativePromptPair,
   PURE_CREATIVE_NON_PRODUCTION_DISCLAIMER,
@@ -85,6 +86,7 @@ export type SingleBrainPromptVariant =
   | "creative_draft_v2"
   | "creative_draft_v3_proto"
   | "creative_draft_v4_proto"
+  | "creative_draft_v5_proto"
   | "pure_creative_b"
   | "pure_creative_c";
 export type SingleBrainCommitStatus =
@@ -141,6 +143,14 @@ export const SINGLE_BRAIN_PROMPT_VARIANTS: ReadonlyArray<SingleBrainPromptVarian
     isExperimental: true,
   },
   {
+    id: "creative_draft_v5_proto",
+    label: "实验原型 v5（creative_draft_v5_proto · 体验判断与收束取舍 + 高保真工程转译）",
+    shortLabel: "实验原型 v5",
+    description:
+      "下一阶段核心编剧隔离原型（保留 v4 完整可对照）：在单次 Brain 调用内强化体验意图与演/缓/跳/收节奏判断、四层事实边界（敢原创当下不倒填过去）、玩家不必兼任编剧与日常相处区分，以及草稿精华高保真转译进三段生产交付（零生产改动，保留故事材料与 C04 透镜逐字节不变）。",
+    isExperimental: true,
+  },
+  {
     id: "pure_creative_b",
     label: "纯创作 B 组（基础纯创作 · 仅 Eval 隔离对照）",
     shortLabel: "纯创作 B 组",
@@ -164,6 +174,7 @@ export function sanitizeSingleBrainPromptVariant(raw?: unknown): SingleBrainProm
   if (raw === "creative_draft_v2") return "creative_draft_v2";
   if (raw === "creative_draft_v3_proto") return "creative_draft_v3_proto";
   if (raw === "creative_draft_v4_proto") return "creative_draft_v4_proto";
+  if (raw === "creative_draft_v5_proto") return "creative_draft_v5_proto";
   if (raw === "pure_creative_b") return "pure_creative_b";
   if (raw === "pure_creative_c") return "pure_creative_c";
   return "production";
@@ -203,6 +214,10 @@ export interface SingleBrainPromptPreview {
   userCharDeltaFromV3?: number;
   systemDiffFromV3?: string | null;
   userDiffFromV3?: string | null;
+  systemCharDeltaFromV4?: number;
+  userCharDeltaFromV4?: number;
+  systemDiffFromV4?: string | null;
+  userDiffFromV4?: string | null;
   systemDiffFromPureB?: string | null;
   userDiffFromPureBChars?: number;
   nonProductionDisclaimer?: string;
@@ -674,14 +689,25 @@ export function listDailyBrainSources(rootDir?: string): SingleBrainSourceCatalo
     });
   }
 
-  // Place BRAIN-11-COG right after BRAIN-11 for effortless side-by-side selection, keeping L1_BRAIN_EVAL_CASES untouched.
+  // Place optional study counterparts adjacent to their anchor cases for effortless comparison,
+  // keeping frozen `L1_BRAIN_EVAL_CASES` 100% untouched.
+  const adjacentIds = new Set(["BRAIN-10-SETTLED", "BRAIN-10-PARTIAL", "BRAIN-11-COG"]);
   const orderedBuiltinCases = [
-    ...L1_BRAIN_EVAL_CASES.flatMap((c) =>
-      c.id === "BRAIN-11"
-        ? [c, ...OPTIONAL_EXPERIMENTAL_BRAIN_CASES.filter((opt) => opt.id === "BRAIN-11-COG")]
-        : [c]
-    ),
-    ...OPTIONAL_EXPERIMENTAL_BRAIN_CASES.filter((opt) => opt.id !== "BRAIN-11-COG"),
+    ...L1_BRAIN_EVAL_CASES.flatMap((c) => {
+      if (c.id === "BRAIN-10") {
+        return [
+          c,
+          ...OPTIONAL_EXPERIMENTAL_BRAIN_CASES.filter(
+            (opt) => opt.id === "BRAIN-10-SETTLED" || opt.id === "BRAIN-10-PARTIAL"
+          ),
+        ];
+      }
+      if (c.id === "BRAIN-11") {
+        return [c, ...OPTIONAL_EXPERIMENTAL_BRAIN_CASES.filter((opt) => opt.id === "BRAIN-11-COG")];
+      }
+      return [c];
+    }),
+    ...OPTIONAL_EXPERIMENTAL_BRAIN_CASES.filter((opt) => !adjacentIds.has(opt.id)),
   ];
 
   for (const c of orderedBuiltinCases) {
@@ -1219,14 +1245,18 @@ function runDeterministicBrainChecks(params: {
     actual: vaultText.length >= 20 ? `有效（${vaultText.length} 字）` : `过短（${vaultText.length} 字）`,
   });
 
-  if (params.promptVariant === "creative_draft_v4_proto") {
+  if (
+    params.promptVariant === "creative_draft_v4_proto" ||
+    params.promptVariant === "creative_draft_v5_proto"
+  ) {
+    const versionTag = params.promptVariant === "creative_draft_v5_proto" ? "V5" : "V4";
     const split = splitBrainOutputForTraceability({
       rawText: params.rawText,
       cleanText: params.cleanText,
       thinking: params.thinking,
     });
     checks.push({
-      name: "V4 两阶段结构分离（草稿/落盘可追踪）",
+      name: `${versionTag} 两阶段结构分离（草稿/落盘可追踪）`,
       passed: split.hasCleanTwoStageSplit,
       expected: "分隔符前存在可独立审阅的创作草稿，且分隔符后存在标准三段工程交付（仅结构检查，创作质量待主创审阅）",
       actual: split.hasCleanTwoStageSplit
@@ -1346,7 +1376,9 @@ function assembleSingleBrainPromptForSource(
         ? applyBrainCreativeDraftV3ToPromptPair(baselinePromptPair).candidate
         : promptVariant === "creative_draft_v4_proto"
           ? applyBrainCreativeDraftV4ToPromptPair(baselinePromptPair).candidate
-          : baselinePromptPair;
+          : promptVariant === "creative_draft_v5_proto"
+            ? applyBrainCreativeDraftV5ToPromptPair(baselinePromptPair).candidate
+            : baselinePromptPair;
 
   const estPromptTokens = estimateTokens(promptPair.systemPrompt + promptPair.userPrompt);
   const promptSha256 = computePromptPairSha256(promptPair);
@@ -1411,6 +1443,24 @@ export function buildSingleBrainPromptPreview(
     ).unifiedText;
   }
 
+  let systemDiffFromV4: string | null = null;
+  let userDiffFromV4: string | null = null;
+  let systemCharDeltaFromV4: number | undefined;
+  let userCharDeltaFromV4: number | undefined;
+  if (assembled.promptVariant === "creative_draft_v5_proto") {
+    const v4Pair = applyBrainCreativeDraftV4ToPromptPair(assembled.baselinePromptPair).candidate;
+    systemCharDeltaFromV4 = assembled.promptPair.systemPrompt.length - v4Pair.systemPrompt.length;
+    userCharDeltaFromV4 = assembled.promptPair.userPrompt.length - v4Pair.userPrompt.length;
+    systemDiffFromV4 = computeReadableLineDiff(
+      v4Pair.systemPrompt,
+      assembled.promptPair.systemPrompt
+    ).unifiedText;
+    userDiffFromV4 = computeReadableLineDiff(
+      v4Pair.userPrompt,
+      assembled.promptPair.userPrompt
+    ).unifiedText;
+  }
+
   let systemDiffFromPureB: string | null = null;
   let userDiffFromPureBChars: number | undefined;
   if (isPureCreative) {
@@ -1457,6 +1507,14 @@ export function buildSingleBrainPromptPreview(
             userCharDeltaFromV3,
             systemDiffFromV3,
             userDiffFromV3,
+          }
+        : {}),
+      ...(assembled.promptVariant === "creative_draft_v5_proto"
+        ? {
+            systemCharDeltaFromV4,
+            userCharDeltaFromV4,
+            systemDiffFromV4,
+            userDiffFromV4,
           }
         : {}),
       ...(isPureCreative

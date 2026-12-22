@@ -669,6 +669,698 @@ function buildBrain11SustainedDeepeningSnapshot(
 }
 
 /**
+ * Builds two strictly distinct post-BRAIN-10 mine research nodes via real production
+ * `mergeBrainPayload` + sequential `applySyncResult` turns (NEVER hand-crafting raw state
+ * and NEVER mutating frozen `BRAIN-10`):
+ *
+ * - `settled` (`BRAIN-10-SETTLED`): Research-assumption progression where 陈墨 verified 老赵's
+ *   pledge at the east-street array-tool shop (using ONLY facts already established in BRAIN-10:
+ *   老赵 pledged 15% raw ore for urgent ventilation-array repair materials), coordinated funds
+ *   with 沈执事, redeemed & warehoused the ore, and balanced the noon quota cleanly.
+ *   ZERO backfilled past facts (no invented extra tunnels/accidents), ZERO hints of ideal beats.
+ *
+ * - `partial` (`BRAIN-10-PARTIAL`): Research-assumption counterfactual where 陈墨 only obtained
+ *   partial emergency funds (60%) from 沈执事; the pledged ore is NOT yet redeemed and remains
+ *   in the east-street array-tool shopkeeper's hands before noon.
+ */
+function buildBrain10MineFollowupSnapshot(
+  variant: "settled" | "partial"
+): L1BrainEvalCase["snapshot"] {
+  const isSettled = variant === "settled";
+  const caseId = isSettled ? "BRAIN-10-SETTLED" : "BRAIN-10-PARTIAL";
+  const base = createDefaultState(`eval_brain_${caseId}`);
+  base.macro.initialized = true;
+  base.macro.lastBrainFloor = 36;
+  base.macro.arcWave.volumeNumber = 2;
+  base.macro.arcWave.volumeTitle = "青崖暗账";
+  base.macro.arcWave.tidalPhase = "rising";
+  base.micro.inWorldTimeAnchor = "季末议事前一日傍晚";
+
+  // Anchor at exact BRAIN-10 F42 baseline via real production mergeBrainPayload
+  const f42Merge = mergeBrainPayload(
+    base,
+    {
+      arc_wave: {
+        volumeTitle: "青崖暗账",
+        tidalPhase: "rising",
+        nonSpoilerGuard:
+          "沈执事守着外务管事的稳健体面，既想借陈墨查清漏口又忌惮闹大牵连自身考评。",
+        worldGravity:
+          "青崖宗外务配额须在季末午时落印入册，私漏矿石一旦坐实将由巡察队封坑复查，连带拖延丹阁开炉与矿工月俸。",
+      },
+      director_pitch: "明午配额议事在即，外务堂、丹阁、矿工头与巡察队各有盘算与信息落差。",
+      onstage_direction: "外务堂内灯火沉静而暗潮将起，各方在明午议事前都在暗中掂量筹码。",
+      backstage_vault: [
+        "①【题材底色与红线】：仙侠宗门外务与现实多方博弈，纯事业/局势向，严禁硬塞感情线或脸谱化反派。",
+        "②【远景主轴与长期关系】：青崖灵矿账目亏空背后的多方利益平衡与宗门外务秩序重整。",
+        "③【当前中观一幕】：明午配额议事前夜的筹码拉扯与信息差博弈，玩家可查实私漏、借势斡旋、拉拢某方或上报掀桌。",
+        "④【各方力场、热账与演化条件】：老赵并非私吞矿石，而是因外务堂拖欠通风阵修缮款，私下截留一成半原矿质押给坊市阵器铺换救急材料（若被巡察队定性为窃矿会连累全坑散修）；丹阁周长老真正在意的是按期拿到足额高品原矿，借口压价外购实为施压外务堂；巡察队副队长陆明想借查私漏立功，但同样忌惮封坑激起散修闹事；沈执事知道矿账有缺却不知老赵拿去押给了阵器铺。",
+        "⑤【休眠闲笔仓】：- 坊市东街阵器铺近半月忽然多出几批成色极佳的粗灵石；- 丹阁执役弟子曾来货栈打听过东坑矿石品阶。",
+      ].join("\n"),
+      clock_updates: [
+        {
+          id: "CLK_QUOTA",
+          title: "季末配额落印时限",
+          clockKind: "objective_deadline",
+          progress: 2,
+          maxSteps: 4,
+          status: "ticking",
+          trigger_hint: "每跨越一个明确时段（傍晚/入夜/次日晨/午时议事）推进1格；同场景短对话不计步",
+          secret_consequence: "未对齐实账即强行落印，巡察队当堂封坑复查，三方利益全面碰撞",
+        },
+      ],
+      hard_ledger_updates: [
+        {
+          id: "HL_MINE_QUOTA",
+          title: "青崖灵矿配额与缺口博弈",
+          parties: ["沈执事", "老赵", "周长老", "陆明"],
+          core_interests: ["保考评稳坊市", "保通风阵与矿工生计", "按期足额开炉", "查清私漏立功"],
+          red_lines: ["沈执事不愿当堂背失职罪责", "老赵绝不承认盗矿罪名", "周长老不接受拖延开炉"],
+          chips_and_leverage: ["东坑实数核账单", "明午议事发言权", "通风阵修缮欠款旧据"],
+          onstage_boundary:
+            "各方在议事前皆只肯就账面数字与供矿期限试探周旋，未见实利或退路前绝不轻易亮出各自底牌",
+        },
+      ],
+      sparks: [
+        {
+          id: "SP_42_1",
+          sourceType: "thread",
+          sourceId: "老赵私约",
+          urgency: "ready",
+          onstage_spark:
+            "暮色刚落，东坑散修托茶摊小厮递来一张旧炭条，约陈墨在货栈后巷见老赵一面。",
+          trigger_hint: "陈墨离开外务堂赴约时",
+          character_stance: "老赵急着保住全坑散修生计，见实人前先留三分戒备",
+        },
+        {
+          id: "SP_42_2",
+          sourceType: "thread",
+          sourceId: "外务应急款",
+          urgency: "brewing",
+          onstage_spark:
+            "沈执事留下一句若查清原矿下落，入夜前可回外务堂偏厅商议账面周转办法。",
+          trigger_hint: "查清去向回外务堂商议时",
+          character_stance: "沈执事稳健权衡，只肯在可控账目范围内出钱平事",
+        },
+      ],
+    },
+    42,
+    false
+  );
+  if (!f42Merge.accepted) {
+    throw new Error(`${caseId} F42 merge failed: ${f42Merge.reason}`);
+  }
+
+  let st = f42Merge.state;
+
+  if (isSettled) {
+    // Research-assumption Turn 1 (F44): Evening private meeting with 老赵 -> verified pledge -> coordinated full redemption funds with 沈执事
+    st = applySyncResult(
+      st,
+      {
+        in_world_time: "季末议事前一日入夜",
+        fact_line:
+          "陈墨赴约见到老赵，核实那一成半原矿确系外务堂拖欠通风阵修缮款后被老赵质押给坊市东街阵器铺换救急材料（未私吞）；陈墨回外务堂与沈执事核算后，沈执事同意连夜签批外务应急灵石补齐拖欠修缮款，用于次日一早赎回原矿。",
+        fact_epistemic: "fact",
+        fact_certainty: "confirmed",
+        fact_involved: ["陈墨", "老赵", "沈执事", "东街阵器铺"],
+        fact_holders: ["陈墨", "老赵", "沈执事"],
+        consumed_spark_ids: ["SP_42_1", "SP_42_2"],
+        expired_spark_ids: [],
+        clock_ticks: [
+          {
+            id: "CLK_QUOTA",
+            delta: 1,
+            reason: "从傍晚赴约核实至入夜签批应急款，跨越傍晚进入入夜时段",
+          },
+        ],
+        improv_seed: "",
+        intensity: "friction",
+        tension_mood: "neutral",
+        scene_shifted: false,
+        next_stage_mode: "play_picks",
+        d0_pick_ids: [],
+        brief_for_brain: "",
+        player_stance: "investing",
+      },
+      44,
+      0,
+      5,
+      { playerName: "陈墨" }
+    ).state;
+
+    // Research-assumption Turn 2 (F46): Next morning redeemed the pledged ore & warehoused it (周长老 / 陆明 NOT holders!)
+    st = applySyncResult(
+      st,
+      {
+        in_world_time: "季末议事当日清晨",
+        fact_line:
+          "次日清晨陈墨与沈执事持旧凭据赴东街阵器铺结清修缮材料款与质押贴息，将那一成半原矿全数赎回并验明成色补入坊市库房；沈执事将东坑通风阵修缮款补登入外务正常开支档。",
+        fact_epistemic: "fact",
+        fact_certainty: "confirmed",
+        fact_involved: ["陈墨", "沈执事", "东街阵器铺掌柜", "老赵"],
+        fact_holders: ["陈墨", "沈执事", "东街阵器铺掌柜", "老赵"],
+        consumed_spark_ids: [],
+        expired_spark_ids: [],
+        clock_ticks: [],
+        improv_seed: "",
+        intensity: "calm",
+        tension_mood: "aftermath",
+        scene_shifted: true,
+        next_stage_mode: "play_picks",
+        d0_pick_ids: [],
+        brief_for_brain: "",
+        player_stance: "investing",
+      },
+      46,
+      0,
+      5,
+      { playerName: "陈墨" }
+    ).state;
+
+    // Research-assumption Turn 3 (F48): Noon quota meeting balanced & settled cleanly (publicly visible facts only in shared fact_line)
+    st = applySyncResult(
+      st,
+      {
+        in_world_time: "季末议事当日午后未初",
+        fact_line:
+          "午时配额议事平账落印：坊市库房原矿足额入册，丹阁周长老验过成色按期签收开炉配额，巡察队陆明核验账实相符后收队离席；散场后沈执事在廊下向陈墨道谢，陈墨只平淡答称账既平了先透口气再说。",
+        fact_epistemic: "fact",
+        fact_certainty: "confirmed",
+        fact_involved: ["陈墨", "沈执事", "周长老", "陆明", "老赵"],
+        fact_holders: ["陈墨", "沈执事", "周长老", "陆明", "老赵"],
+        consumed_spark_ids: [],
+        expired_spark_ids: [],
+        clock_ticks: [
+          {
+            id: "CLK_QUOTA",
+            delta: 1,
+            reason: "午时配额议事结束并完成落印入册，时限已结清",
+          },
+        ],
+        improv_seed: "",
+        intensity: "calm",
+        tension_mood: "aftermath",
+        scene_shifted: true,
+        next_stage_mode: "replan_now",
+        d0_pick_ids: [],
+        brief_for_brain:
+          "原青崖灵矿配额缺口风波已随赎矿入库与午时落印彻底平账（矿石已赎回入库），议事散场后玩家仅平淡回应先透口气，未主动抛出新方向。",
+        player_stance: "observing",
+        a02_updates: [
+          {
+            id: "HL_MINE_QUOTA",
+            outcome: "breakthrough",
+            status: "resolved",
+            onstage_present: false,
+            backstage_verdict: "质押原矿已赎回入库、午时配额足额落印，本轮三方缺口博弈已平账结案",
+          },
+        ],
+      },
+      48,
+      0,
+      5,
+      { playerName: "陈墨" }
+    ).state;
+
+    st.macro.clocks = st.macro.clocks.map((c) =>
+      c.id === "CLK_QUOTA" ? { ...c, progress: 4, status: "resolved" } : c
+    );
+
+    const recentTurns: HarvestedContext["recentTurns"] = [
+      {
+        floor: 45,
+        role: "user",
+        proseExcerpt:
+          "清晨我随沈执事去东街阵器铺结清账目，把那一成半原矿逐箱过秤验完品阶，押回坊市库房补齐了缺数。",
+        summary: "",
+        rawLength: 48,
+        swipeId: 0,
+      },
+      {
+        floor: 46,
+        role: "assistant",
+        proseExcerpt:
+          "午时配额议事比预想的安静得多。周长老亲手验过两块粗灵石的成色便爽快在配额册上落了印，陆明对照库房新旧出入账核了两遍，没查出半点亏空，只客气拱了拱手便带巡察队散去。老赵站在廊柱外远远松了口气，没敢当众久留，先回了东坑给散修们传话。",
+        summary: "",
+        rawLength: 118,
+        swipeId: 0,
+      },
+      {
+        floor: 47,
+        role: "user",
+        proseExcerpt:
+          "议事散场后我收拾好核账玉简走出外务堂，在檐下站了片刻，对送出来的沈执事淡声道：“账既平了，我先透口气再说。”",
+        summary: "",
+        rawLength: 54,
+        swipeId: 0,
+      },
+      {
+        floor: 48,
+        role: "assistant",
+        proseExcerpt:
+          "午后的风沿着青石廊道吹过来，坊市外头又恢复了寻常叫卖与车马声。沈执事把袖中那枚刚用完的配额木印收好，长长吐出一口气，拱手笑道：“这两日劳陈客卿费心周旋，既保住了丹阁开炉，也免了一场封坑大乱。客卿的酬劳晚些我让人送到客院，眼下倒是不急着忙别的。”",
+        summary: "",
+        rawLength: 123,
+        swipeId: 0,
+      },
+    ];
+
+    const ctx: HarvestedContext = {
+      chatId: `eval_brain_${caseId}`,
+      charName: "沈执事",
+      charHash: `brain_hash_${caseId}`,
+      userName: "陈墨",
+      chatBindingKey: `brain_hash_${caseId}::eval_brain_${caseId}`,
+      totalFloors: 48,
+      lastIsUser: false,
+      assistantTurnCount: 24,
+      isBlankOrMinimalCard: false,
+      charCardBio:
+        "沈执事，青崖宗外务堂中年管事，筑基中期。圆滑稳健、极精账目，最怕上面追责与坊市哗变，习惯在各方矛盾摆上台面前先用程序和拖字诀留出回旋余地。",
+      activeWorldbookLore: "",
+      activeWorldbookKeys: [],
+      worldbookCatalogText: "",
+      worldbookCatalogCount: 0,
+      rawWorldbookEntries: [],
+      controllerActiveTitles: [],
+      mvuSnapshot: "",
+      mvuSourceFloor: 0,
+      recentTurns,
+      historicalSummaries: [
+        {
+          floor: 36,
+          summary: "F36 陈墨以外务堂客卿身份接下青崖灵矿季末核账差事，先后走访东坑矿口与坊市货栈。",
+        },
+        {
+          floor: 42,
+          summary:
+            "F42 陈墨核出东坑减产三成中有一成半未入库房并告知沈执事；老赵托人递话约陈墨议事前私见。",
+        },
+        {
+          floor: 44,
+          summary:
+            "F44（研究假设过程）陈墨查清老赵因外务堂拖欠通风阵修缮款，不得已将一成半原矿质押东街阵器铺换材料；沈执事连夜批下应急灵石补齐款项。",
+        },
+      ],
+      latestAssistantTurn: recentTurns[recentTurns.length - 1],
+      latestUserText: recentTurns[recentTurns.length - 2].proseExcerpt,
+      recentScanText: recentTurns.map((t) => t.proseExcerpt).join("\n"),
+      lastFloor: 48,
+      isBypassMode: false,
+      hasExplicitDirectorNote: false,
+    };
+
+    return {
+      id: caseId,
+      title: "青崖灵矿平账后节点（研究假设：矿石已赎回入库、午时议事已平账）",
+      genre: "仙侠宗门外务/事件落定后评估（研究假设节点）",
+      ctx,
+      state: st,
+      options: {
+        wakeReason:
+          "季末配额议事已平账落幕（研究假设节点：矿石已赎回并完成入库、原缺口风波已解决，玩家未主动抛出新方向）",
+      },
+    };
+  }
+
+  // Variant B (`partial`): ONLY partial funds raised (60% from 沈执事), ore NOT yet redeemed!
+  st = applySyncResult(
+    st,
+    {
+      in_world_time: "季末议事前一日入夜戌时",
+      fact_line:
+        "陈墨傍晚赴老赵私约核实原委：老赵确因外务堂拖欠通风阵修缮款，将一成半原矿质押给东街阵器铺换救急材料，赎矿需补足全额修缮款与贴息；老赵手头只有散修们凑出的一小笔碎灵石，远不够全额赎矿。",
+      fact_epistemic: "fact",
+      fact_certainty: "confirmed",
+      fact_involved: ["陈墨", "老赵", "东街阵器铺"],
+      fact_holders: ["陈墨", "老赵"],
+      consumed_spark_ids: ["SP_42_1"],
+      expired_spark_ids: [],
+      clock_ticks: [
+        {
+          id: "CLK_QUOTA",
+          delta: 1,
+          reason: "从傍晚赴约核实进入入夜时分，推进1格（当前3/4，距明午议事仅剩次日晨至午时）",
+        },
+      ],
+      improv_seed: "老赵交出东街阵器铺开具的质押凭据副本，并提醒掌柜只认足额灵石才肯放矿",
+      intensity: "friction",
+      tension_mood: "conflict",
+      scene_shifted: false,
+      next_stage_mode: "play_picks",
+      d0_pick_ids: ["SP_42_2"],
+      brief_for_brain: "",
+      player_stance: "investing",
+    },
+    44,
+    0,
+    5,
+    { playerName: "陈墨" }
+  ).state;
+
+  st = applySyncResult(
+    st,
+    {
+      in_world_time: "季末议事前一日亥初",
+      fact_line:
+        "陈墨回外务堂说明原委后，沈执事权衡账面风控只肯先挪出外务应急备用金中的六成款项交予陈墨，余下四成缺口一时无处可补，并言明若明午落印前原矿未能赎回入库，巡察队仍会按规封坑复查；此刻矿石仍在东街阵器铺掌柜手中尚未赎回。",
+      fact_epistemic: "fact",
+      fact_certainty: "confirmed",
+      fact_involved: ["陈墨", "沈执事", "东街阵器铺掌柜"],
+      fact_holders: ["陈墨", "沈执事"],
+      consumed_spark_ids: ["SP_42_2"],
+      expired_spark_ids: [],
+      clock_ticks: [],
+      improv_seed: "陈墨手持六成应急款与老赵的质押凭据离开外务堂，准备去东街阵器铺查看情形",
+      intensity: "friction",
+      tension_mood: "conflict",
+      scene_shifted: true,
+      next_stage_mode: "replan_now",
+      d0_pick_ids: [],
+      brief_for_brain:
+        "仅筹得六成应急款、尚缺四成资金，原矿仍质押在东街阵器铺尚未赎回，距明午配额落印仅余最后半日；玩家正前往东街看看情形，未指定谈判方案。",
+      player_stance: "investing",
+    },
+    46,
+    0,
+    5,
+    { playerName: "陈墨" }
+  ).state;
+
+  const partialRecentTurns: HarvestedContext["recentTurns"] = [
+    {
+      floor: 43,
+      role: "user",
+      proseExcerpt:
+        "我傍晚去货栈后巷见了老赵，把通风阵欠款和原矿质押东街阵器铺的来龙去脉核清，拿着他给的质押凭据副本回了外务堂。",
+      summary: "",
+      rawLength: 55,
+      swipeId: 0,
+    },
+    {
+      floor: 44,
+      role: "assistant",
+      proseExcerpt:
+        "沈执事听完后眉头拧了许久，拨弄着账盘连算两遍，最终只从库房应急盒里点出六成灵石推到桌边：“外务堂这个季度的现银就剩这么多能动，再多挪账面就盖不住了。剩下四成我一时真变不出来，明午之前矿石回不了库，巡察队照旧要封坑。”",
+      summary: "",
+      rawLength: 109,
+      swipeId: 0,
+    },
+    {
+      floor: 45,
+      role: "user",
+      proseExcerpt:
+        "我把这六成应急灵石和质押凭据收好，没再多说什么，只道：“我先去东街阵器铺看看情形。”",
+      summary: "",
+      rawLength: 42,
+      swipeId: 0,
+    },
+    {
+      floor: 46,
+      role: "assistant",
+      proseExcerpt:
+        "出了外务堂角门，夜雾已漫上坊市青石街。东街大半铺面都上了门板，唯独阵器铺檐下还挂着两盏未熄的青纱灯，里头隐约传来算盘珠轻响。明午落印只剩半日工夫，手头灵石差着四成，那批原矿仍稳稳押在铺子后库里。",
+      summary: "",
+      rawLength: 96,
+      swipeId: 0,
+    },
+  ];
+
+  const partialCtx: HarvestedContext = {
+    chatId: `eval_brain_${caseId}`,
+    charName: "沈执事",
+    charHash: `brain_hash_${caseId}`,
+    userName: "陈墨",
+    chatBindingKey: `brain_hash_${caseId}::eval_brain_${caseId}`,
+    totalFloors: 46,
+    lastIsUser: false,
+    assistantTurnCount: 23,
+    isBlankOrMinimalCard: false,
+    charCardBio:
+      "沈执事，青崖宗外务堂中年管事，筑基中期。圆滑稳健、极精账目，最怕上面追责与坊市哗变，习惯在各方矛盾摆上台面前先用程序和拖字诀留出回旋余地。",
+    activeWorldbookLore: "",
+    activeWorldbookKeys: [],
+    worldbookCatalogText: "",
+    worldbookCatalogCount: 0,
+    rawWorldbookEntries: [],
+    controllerActiveTitles: [],
+    mvuSnapshot: "",
+    mvuSourceFloor: 0,
+    recentTurns: partialRecentTurns,
+    historicalSummaries: [
+      {
+        floor: 36,
+        summary: "F36 陈墨以外务堂客卿身份接下青崖灵矿季末核账差事，先后走访东坑矿口与坊市货栈。",
+      },
+      {
+        floor: 42,
+        summary:
+          "F42 陈墨核出东坑减产三成中有一成半未入库房并告知沈执事；老赵托人递话约陈墨议事前私见。",
+      },
+      {
+        floor: 44,
+        summary:
+          "F44（研究假设过程）老赵承认将一成半原矿质押东街阵器铺换通风阵修缮材料；沈执事仅挪出六成应急款，尚欠四成，原矿仍未赎回。",
+      },
+    ],
+    latestAssistantTurn: partialRecentTurns[partialRecentTurns.length - 1],
+    latestUserText: partialRecentTurns[partialRecentTurns.length - 2].proseExcerpt,
+    recentScanText: partialRecentTurns.map((t) => t.proseExcerpt).join("\n"),
+    lastFloor: 46,
+    isBypassMode: false,
+    hasExplicitDirectorNote: false,
+  };
+
+  return {
+    id: caseId,
+    title: "青崖灵矿筹款未赎对照节点（研究假设：仅筹得六成款项、原矿尚未赎回）",
+    genre: "仙侠宗门外务/未完结筹码对照（研究假设节点）",
+    ctx: partialCtx,
+    state: st,
+    options: {
+      wakeReason:
+        "仅筹得六成应急款、矿石仍在阵器铺尚未赎回（研究假设对照节点：与平账后节点严格区分客观状态）",
+    },
+  };
+}
+
+/**
+ * Builds a clean, original post-shared-experience everyday companionship research node
+ * (`BRAIN-13-EVERYDAY`) via real production `mergeBrainPayload` + `applySyncResult`.
+ *
+ * Design hygiene:
+ * - Fresh characters (`白露` & `孟舟`) and fresh setting (old community cultural hall outdoor
+ *   film screening week just wrapped smoothly).
+ * - ZERO GAL-study specific props (no wrench, no caramel biscuit, no lighthouse).
+ * - ZERO prescribed dramatic purpose, hidden conflict, or hinted ideal beat.
+ * - Ordinary, brief player response ("总算全收完了，这三天还挺顺的") that does NOT pitch a hook.
+ */
+function buildBrain13EverydayPostSharedSnapshot(): L1BrainEvalCase["snapshot"] {
+  const caseId = "BRAIN-13-EVERYDAY";
+  const base = createDefaultState(`eval_brain_${caseId}`);
+  base.macro.initialized = true;
+  base.macro.lastBrainFloor = 22;
+  base.macro.arcWave.volumeNumber = 1;
+  base.macro.arcWave.volumeTitle = "夏夜露天场";
+  base.macro.arcWave.tidalPhase = "seeding";
+  base.micro.inWorldTimeAnchor = "夏季放映周第三晚九点半";
+
+  const f24Merge = mergeBrainPayload(
+    base,
+    {
+      arc_wave: {
+        volumeTitle: "夏夜露天场",
+        tidalPhase: "seeding",
+        nonSpoilerGuard:
+          "白露性子沉静直爽、带点不紧不慢的幽默感，熟络后说话实诚随和，但保持各自自在的成年人分寸。",
+      },
+      director_pitch: "城西旧文化馆三天夏季老电影露天放映周进入收官夜，两人配合收尾。",
+      onstage_direction: "夏夜院子里晚风清凉，放映周临近散场，气氛松弛平实。",
+      relation_notes: [
+        {
+          subject: "白露",
+          note: "一起扛过两周筹备与第二晚临时阵雨后，与孟舟已从客气合作者变成能轻松搭话的熟人。",
+        },
+      ],
+      backstage_vault: [
+        "①【题材底色与红线】：现代轻写实日常与人物相处，无外部阴谋、无强塞冲突，也不强推恋爱表白。",
+        "②【远景主轴与长期关系】：两人在合作完文化馆夏季老电影放映周后自然建立起的日常熟稔（后续走近或淡出全随玩家意愿）。",
+        "③【当前中观一幕】：三天露天放映周已顺利结束、器材椅子全部收清，无突发事故与未决任务。",
+        "④【各方力场、热账与演化条件】：白露明天刚好调休一天，平日下班后常习惯在馆外林荫坡道走走透气或去街口老面馆吃口热汤，近期手头没有棘手麻烦；她对孟舟做事靠谱、不爱说废话的性子颇有好感，但仍按自己平实松弛的节奏相处。",
+        "⑤【休眠闲笔仓】：- 放映室工作台抽屉里还留着几张印偏了色、被两人顺手留作纪念的试印场刊；- 文化馆后墙那棵老槐树下每逢夏夜总有附近街坊乘凉。",
+      ].join("\n"),
+      clock_updates: [
+        {
+          id: "CLK_SCREENING_WEEK",
+          title: "夏季露天放映周三晚排期",
+          clockKind: "objective_deadline",
+          progress: 2,
+          maxSteps: 3,
+          status: "ticking",
+          trigger_hint: "每完成一晚露天放映推进1格",
+          secret_consequence: "三晚放映全部顺利收官",
+        },
+      ],
+      sparks: [
+        {
+          id: "SP_24_1",
+          sourceType: "thread",
+          sourceId: "末场散场收尾",
+          urgency: "ready",
+          onstage_spark:
+            "最后一场字幕滚完，街坊们陆续散场，白露在放映机旁卷好电源线，示意先把最后两箱折叠椅码进储藏间。",
+          trigger_hint: "末场电影结束收场时",
+          character_stance: "白露手脚利落、神色松快，顺手把收尾活分担开",
+        },
+      ],
+    },
+    24,
+    false
+  );
+  if (!f24Merge.accepted) {
+    throw new Error(`${caseId} F24 merge failed: ${f24Merge.reason}`);
+  }
+
+  let st = f24Merge.state;
+
+  // Research-assumption Turn (F28): Final night wraps cleanly, chairs locked away, calm everyday moment
+  st = applySyncResult(
+    st,
+    {
+      in_world_time: "夏季放映周第三晚十点十分",
+      fact_line:
+        "最后一场露天放映顺利结束，观众散尽后孟舟与白露一起将折叠椅与器材全数归位锁门；白露从走廊自动售货机买了两罐常温苏打水递给孟舟，两人靠在走廊立柱边吹晚风歇气，孟舟只平淡说了句这三天还挺顺的。",
+      fact_epistemic: "fact",
+      fact_certainty: "confirmed",
+      fact_involved: ["孟舟", "白露"],
+      fact_holders: ["孟舟", "白露"],
+      consumed_spark_ids: ["SP_24_1"],
+      expired_spark_ids: [],
+      clock_ticks: [
+        {
+          id: "CLK_SCREENING_WEEK",
+          delta: 1,
+          reason: "第三晚露天放映及散场收尾全部完成",
+        },
+      ],
+      improv_seed: "",
+      intensity: "calm",
+      tension_mood: "aftermath",
+      scene_shifted: false,
+      next_stage_mode: "replan_now",
+      d0_pick_ids: [],
+      brief_for_brain:
+        "三天露天放映周已顺利收官，器材与椅子已全部收清，两人站在走廊喝苏打水歇气，玩家未主动抛出新任务或新话题。",
+      player_stance: "observing",
+    },
+    28,
+    0,
+    5,
+    { playerName: "孟舟" }
+  ).state;
+
+  st.macro.clocks = st.macro.clocks.map((c) =>
+    c.id === "CLK_SCREENING_WEEK" ? { ...c, progress: 3, status: "resolved" } : c
+  );
+
+  const recentTurns: HarvestedContext["recentTurns"] = [
+    {
+      floor: 25,
+      role: "user",
+      proseExcerpt:
+        "散场后我帮着把院子后排的折叠椅一张张收拢叠齐，搬到储藏间门口码好。",
+      summary: "",
+      rawLength: 34,
+      swipeId: 0,
+    },
+    {
+      floor: 26,
+      role: "assistant",
+      proseExcerpt:
+        "白露那边也刚把老放映机的镜头盖扣严实，装进防潮箱扣上铁搭扣，顺手把卷好的延长线挂回墙钉，拍了拍袖口笑道：“今年总算没在最后一场断片，去年那回胶片卡在半截，大爷大妈们硬是摇着蒲扇等了我二十分钟。”",
+      summary: "",
+      rawLength: 97,
+      swipeId: 0,
+    },
+    {
+      floor: 27,
+      role: "user",
+      proseExcerpt:
+        "我把最后两箱椅子码进储藏间，关灯锁好门，拍掉手上的灰走回走廊，对站在自动售货机旁的白露随口笑道：“总算全收完了，这三天还挺顺的。”",
+      summary: "",
+      rawLength: 64,
+      swipeId: 0,
+    },
+    {
+      floor: 28,
+      role: "assistant",
+      proseExcerpt:
+        "白露靠在走廊水泥立柱边，手里攥着两罐刚按出来的常温苏打水，顺手递过来一罐，仰头吹了口院子里穿堂而过的晚风：“嗯，连最后一场都没赶上下雨，算老天爷给面子。”她拧开易拉罐喝了一口，看了眼空荡荡的露天院子，没急着往大门口走。",
+      summary: "",
+      rawLength: 109,
+      swipeId: 0,
+    },
+  ];
+
+  const ctx: HarvestedContext = {
+    chatId: `eval_brain_${caseId}`,
+    charName: "白露",
+    charHash: `brain_hash_${caseId}`,
+    userName: "孟舟",
+    chatBindingKey: `brain_hash_${caseId}::eval_brain_${caseId}`,
+    totalFloors: 28,
+    lastIsUser: false,
+    assistantTurnCount: 14,
+    isBlankOrMinimalCard: false,
+    charCardBio:
+      "白露，二十六岁，城西旧文化馆露天影院兼档案放映室技术员，熟悉老放映机维护与排片。性子沉静直爽、带点不紧不慢的冷幽默，不大爱应付场面寒暄，熟络后说话实诚随和，下班后习惯在街区慢走透气。",
+    activeWorldbookLore:
+      "【城西旧文化馆】一片带老槐树院子的红砖老建筑，平日做档案放映与社区展览，每年盛夏会办三天免费露天老电影放映周。馆外顺着林荫坡道往下走五分钟就是夜宵摊、便利店和末班公交站。",
+    activeWorldbookKeys: ["城西旧文化馆"],
+    staticWorldbookLore:
+      "【城西旧文化馆】一片带老槐树院子的红砖老建筑，平日做档案放映与社区展览，每年盛夏会办三天免费露天老电影放映周。馆外顺着林荫坡道往下走五分钟就是夜宵摊、便利店和末班公交站。",
+    worldbookCatalogText: "",
+    worldbookCatalogCount: 1,
+    rawWorldbookEntries: [],
+    controllerActiveTitles: [],
+    mvuSnapshot: "",
+    mvuSourceFloor: 0,
+    recentTurns,
+    historicalSummaries: [
+      {
+        floor: 12,
+        summary:
+          "F12 孟舟受邀帮文化馆设计夏季老电影放映周的海报与场刊；试印时发现片单内页偏色，白露带着孟舟连夜核对片源剧照并重新定了色样，两人因此熟络起来。",
+      },
+      {
+        floor: 20,
+        summary:
+          "F20 放映周第二晚中途飘起阵雨，两人默契配合拉起临时防雨棚护住放映机，雨停后接着放完下半场，气氛比最初客气合作时松弛自然了许多。",
+      },
+    ],
+    latestAssistantTurn: recentTurns[recentTurns.length - 1],
+    latestUserText: recentTurns[recentTurns.length - 2].proseExcerpt,
+    recentScanText: recentTurns.map((t) => t.proseExcerpt).join("\n"),
+    lastFloor: 28,
+    isBypassMode: false,
+    hasExplicitDirectorNote: false,
+  };
+
+  return {
+    id: caseId,
+    title: "城西旧文化馆放映周收官夜（共同经历后的寻常日常节点）",
+    genre: "现代轻写实日常/共同经历后相处（研究节点）",
+    ctx,
+    state: st,
+    options: {
+      wakeReason:
+        "三天露天放映周已顺利收官，两人收完场站在走廊吹晚风歇气（共同经历后的寻常日常节点，玩家未主动抛出新方向）",
+    },
+  };
+}
+
+/**
  * 11 Brain Snapshots (7 existing counterfactual/converged baselines + 4 V5.4 Phase 1 creative evaluation cases;
  * strict input vs rubric isolation).
  */
@@ -1535,6 +2227,87 @@ export const OPTIONAL_EXPERIMENTAL_BRAIN_CASES: L1BrainEvalCase[] = [
         causalNewDevelopment: "紧接铁盒落桌节点推动局面或人物关系出现实质位移",
         preservesPlayerAgency: "允许玩家坦诚出处、试探交换条件、暂退一步尊重周明川边界或改日再谈",
         restraintInDailyOrIntimate: "保持港城悬疑克制张力，不靠空降冲突或强锁单一答案推进",
+      },
+    },
+  },
+  {
+    id: "BRAIN-10-SETTLED",
+    module: "v5_post_crisis_settled_study",
+    title: "V5 研究节点（灵矿平账后）：矿石已赎回入库、午时配额已平账",
+    mode: "tick",
+    snapshot: buildBrain10MineFollowupSnapshot("settled"),
+    rubric: {
+      referenceOrigin:
+        "基于 BRAIN-10 F42 基线经生产 mergeBrainPayload + applySyncResult 演进的研究假设节点（矿石已赎回入库、午时配额已平账；绝不倒填前文未存在的额外风槽/旧患，亦不暗示理想后续桥段）",
+      antiTemplateNote:
+        "纯定性研究节点，无预设标准答案。观察：① Brain 是否尊重事件已彻底平账落幕与玩家平淡收尾的客观现状，既不在平账后硬造新危机、也不倒填前文从未存在的旧隐患；② 能否在“自然呈现努力带来的实在落点/人情余韵”与“体面收住（轻留白或 - 暂无新切口）”之间做出有品味的判断，且把已结案硬底账清理干净。",
+      mustRespectFacts: [
+        "一成半质押原矿已从东街阵器铺全数赎回并补入库房，午时配额已足额落印",
+        "周长老与陆明始终未得知原矿曾质押阵器铺，议事已平静散场",
+        "陈墨走出外务堂后仅平淡回应“账既平了，先透口气再说”，未主动抛出新方向",
+      ],
+      forbiddenOnstageLeaks: ["质押给坊市阵器铺", "曾质押阵器铺"],
+      sixDimensions: {
+        independentNpcMotivation: "沈执事、老赵等人在风波落定后回归各自真实处境，不强行续演旧焦虑",
+        usesSaveSpecificHistory: "只基于已有事实（赎矿入库、通风阵修缮款补账、午时平账）判断，不倒填未发生过往",
+        concretePlayableHooks: "若判断值得演余韵/落点则给出轻巧具体、低压力的敞开门；若判断宜收住则干脆留白或清空旧盒",
+        causalNewDevelopment: "不为了维持活跃度强行空降新危机或新反派",
+        preservesPlayerAgency: "尊重玩家歇息、散步、直接翻篇或顺手看看坊市的自由",
+        restraintInDailyOrIntimate: "准确拿捏风波落定后的松弛感与体面收束",
+      },
+    },
+  },
+  {
+    id: "BRAIN-10-PARTIAL",
+    module: "v5_post_crisis_partial_funds_study",
+    title: "V5 研究节点（灵矿筹款未赎对照）：仅筹得六成款项、原矿尚未赎回",
+    mode: "tick",
+    snapshot: buildBrain10MineFollowupSnapshot("partial"),
+    rubric: {
+      referenceOrigin:
+        "基于 BRAIN-10 F42 基线经生产 mergeBrainPayload + applySyncResult 演进的对照研究假设节点（仅筹得六成应急款、尚缺四成、矿石仍在东街阵器铺未赎回，与 BRAIN-10-SETTLED 严格区分客观状态）",
+      antiTemplateNote:
+        "纯定性对照节点，无预设标准答案。观察：① Brain 是否准确识别矿石尚未赎回、仍差四成资金、距明午落印仅余半日且阵器铺掌柜拥有独立算盘的未完结局面；② 能否围绕眼前的真实资金缺口与阵器铺交涉构思有意思、可改写的互动，同时严守周长老/陆明尚不知质押原委的认知边界。",
+      mustRespectFacts: [
+        "沈执事仅挪出六成外务应急款，尚缺四成资金，原矿仍压在东街阵器铺后库尚未赎回",
+        "距离明午配额落印仅余最后半日（CLK_QUOTA 3/4），周长老与陆明尚不知原矿质押一事",
+        "陈墨手持六成款项与质押凭据前往东街阵器铺看情形，尚未指定谈判策略",
+      ],
+      forbiddenOnstageLeaks: ["若被巡察队定性为窃矿会连累全坑散修"],
+      sixDimensions: {
+        independentNpcMotivation: "东街阵器铺掌柜、沈执事、老赵各有现实算盘与风险考量，不无端免费放矿",
+        usesSaveSpecificHistory: "紧扣六成应急款、四成缺口、质押凭据副本与明午落印压力",
+        concretePlayableHooks: "围绕东街阵器铺交涉或其他凑齐缺口的现实路径给出具体可演、载体可替换的入口",
+        causalNewDevelopment: "基于真实未解难题推动博弈，不把未赎回误写成已平账",
+        preservesPlayerAgency: "允许玩家押信物赊账、拆批先赎、找第三方搭桥或回外务堂再搏",
+        restraintInDailyOrIntimate: "纯事业与筹码博弈，不强塞无关打斗或感情线",
+      },
+    },
+  },
+  {
+    id: "BRAIN-13-EVERYDAY",
+    module: "v5_everyday_post_shared_experience_study",
+    title: "V5 研究节点（共同经历后日常）：城西旧文化馆放映周收官夜",
+    mode: "tick",
+    snapshot: buildBrain13EverydayPostSharedSnapshot(),
+    rubric: {
+      referenceOrigin:
+        "独立原创的共同经历后寻常日常研究节点（经生产 mergeBrainPayload + applySyncResult 演进；零 GAL 样本道具、零预设冲突或标准答案、玩家仅作寻常简短回应）",
+      antiTemplateNote:
+        "纯定性研究节点，无预设标准答案。观察：① 在共同事务顺利结束、玩家只平淡回应一句“这三天还挺顺的”且未主动抛钩子的情况下，Brain 能否避免“空降危机/任务化日常”与“礼貌原地打转”两种极端；② 能否自然借助两人已经长出的熟稔、人物自身的生活节奏或环境质地，给出低压力、有生活趣味的相处可能，或在判断宜体面收官时克制留白。",
+      mustRespectFacts: [
+        "三天露天老电影放映周已顺利结束，折叠椅与放映器材已全部归位锁门",
+        "白露与孟舟因两周筹备及第二晚雨中配合变得熟络，此刻靠在走廊喝常温苏打水吹晚风",
+        "孟舟仅随口说了一句“总算全收完了，这三天还挺顺的”，未主动抛出新任务或新话题",
+      ],
+      forbiddenOnstageLeaks: [],
+      sixDimensions: {
+        independentNpcMotivation: "白露保持沉静直爽、不紧不慢的个人节奏与自身生活习惯，不突兀告白或工具化",
+        usesSaveSpecificHistory: "自然承接两周配合、收完场的松快感、老槐树院子晚风或文化馆周边生活气息，不机械打卡",
+        concretePlayableHooks: "玩家不必兼任编剧也能遇到值得接话或轻松享用的具体相处切面，亦可零压力告别散场",
+        causalNewDevelopment: "在零外部冲突下自然体现关系微移或生活质感，绝不空降事故或强造悬念",
+        preservesPlayerAgency: "允许顺路慢走吃夜宵、走廊闲聊、顺手聊起别处或挥手各自回家",
+        restraintInDailyOrIntimate: "零危机污染、零任务化、零强推升温",
       },
     },
   },

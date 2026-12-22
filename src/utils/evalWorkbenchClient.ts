@@ -698,6 +698,7 @@ export type SingleBrainPromptVariant =
   | "creative_draft_v2"
   | "creative_draft_v3_proto"
   | "creative_draft_v4_proto"
+  | "creative_draft_v5_proto"
   | "pure_creative_b"
   | "pure_creative_c";
 
@@ -726,6 +727,10 @@ export interface SingleBrainPromptPreview {
   userCharDeltaFromV3?: number;
   systemDiffFromV3?: string | null;
   userDiffFromV3?: string | null;
+  systemCharDeltaFromV4?: number;
+  userCharDeltaFromV4?: number;
+  systemDiffFromV4?: string | null;
+  userDiffFromV4?: string | null;
   systemDiffFromPureB?: string | null;
   userDiffFromPureBChars?: number;
   nonProductionDisclaimer?: string;
