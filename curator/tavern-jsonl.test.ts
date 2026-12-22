@@ -6,6 +6,7 @@ import { L1_BRAIN_EVAL_CASES } from "../eval/datasets/l1-brain-snapshots";
 import {
   auditPayloadForSecretLeaks,
   extractCleanTurnProse,
+  extractCuratorChatTurns,
 } from "./isolation";
 import {
   buildPlayerChroniclePrompt,
@@ -14,6 +15,7 @@ import {
   projectChronicleAtFloor,
   removeChronicleAttributionOverride,
   setChronicleAttributionOverride,
+  toggleHideChronicleEvent,
 } from "./chronicle";
 import {
   analyzeTurnAttributionStructure,
@@ -32,7 +34,7 @@ function buildSyntheticTavernJsonl(opts?: { includeNdeMetadata?: boolean }): {
     "F0_XSS_MARKER",
     "SYSTEM_PROMPT_MARKER",
     "MALFORMED_RAW_MARKER",
-    "USER_RECALL_NOISE_MARKER",
+    "USER_OOC_NOISE_MARKER",
     "USER_HTML_COMMENT_MARKER",
     "OLD_SWIPE_0_SECRET_MARKER",
     "COT_MARKER",
@@ -138,12 +140,12 @@ function buildSyntheticTavernJsonl(opts?: { includeNdeMetadata?: boolean }): {
     }),
     // F2: Corrupted / malformed JSON line
     `{"name":"陈砚","is_user":false,"mes":"MALFORMED_RAW_MARKER"`,
-    // F3: User input with noise tags & HTML comment
+    // F3: User input with protocol <ooc> block & HTML comment
     JSON.stringify({
       name: "林深",
       is_user: true,
       is_system: false,
-      mes: "<recall>USER_RECALL_NOISE_MARKER</recall><!-- USER_HTML_COMMENT_MARKER -->我在渡口茶棚坐下，先问清楚旧约账本到底在哪儿。",
+      mes: "<ooc>USER_OOC_NOISE_MARKER</ooc><!-- USER_HTML_COMMENT_MARKER -->我在渡口茶棚坐下，先问清楚旧约账本到底在哪儿。",
     }),
     // F4: Multi-swipe assistant floor — swipe_id=1 active, swipe[0] MUST be discarded;
     // includes NPC proposal + inner thought + assistant-narrated PC action + CoT + audit + action-menu + variables + extra.reasoning
@@ -461,4 +463,310 @@ test("Tavern JSONL edge cases: headerless JSONL, swipe_id out of bounds, truncat
   // 4) Empty & all-broken files fail cleanly
   assert.equal(importTavernJsonlForCurator("   \n\n  ").ok, false);
   assert.equal(importTavernJsonlForCurator("{broken\n{still_broken").ok, false);
+});
+
+test("Rework #1 & #3 (B.md exact repro): preserves F2 prose + summary, blocks F3 internal <game> example across ALL exits, and resolves SillyTavern unused header from valid messages", () => {
+  const reproJsonl = [
+    `{"user_name":"unused","character_name":"unused","chat_metadata":{}}`,
+    `{"name":"店主","is_user":false,"mes":"书店还亮着灯。"}`,
+    `{"name":"周亭","is_user":true,"mes":"我回来还书。"}`,
+    `{"name":"店主","is_user":false,"mes":"<audit>提到 <draft> </audit><game><content>公开甲，店主已经关了门。</content></game><summary>收工</summary>"}`,
+    `{"name":"店主","is_user":false,"mes":"<audit>举例<game>内稿乙</game></audit><game>公开乙，我只在门口等你。</game>"}`,
+  ].join("\n");
+
+  const imported = importTavernJsonlForCurator(reproJsonl, { fileName: "bookstore-repro.jsonl" });
+  assert.equal(imported.ok, true);
+  if (!imported.ok) return;
+
+  const { bundle, report } = imported;
+
+  // SillyTavern 1.20.1 `unused` header placeholders MUST be ignored and recovered per role from valid messages
+  assert.equal(bundle.userName, "周亭");
+  assert.equal(bundle.charName, "店主");
+  assert.equal(report.proseTurnCount, 4);
+  assert.equal(report.userTurnCount, 1);
+  assert.equal(report.assistantTurnCount, 3);
+  assert.equal(report.gaps.length, 0, "F2 must NOT be reported as internal_block_only gap");
+
+  const { store, safeInput } = ingestChronicleBaseline(bundle);
+  const fullProjected = projectChronicleAtFloor(store, store.latestObservedFloor);
+  const searchLeakCheck = projectChronicleAtFloor(store, store.latestObservedFloor, {
+    searchQuery: "内稿乙",
+  });
+  const promptPack = buildPlayerChroniclePrompt(safeInput, store);
+
+  // Verify F2 preserves BOTH public prose and independent summary, and F3 preserves ONLY 公开乙
+  const byFloor = new Map(safeInput.turns.map((t) => [t.floor, t]));
+  assert.equal(byFloor.get(0)?.prose, "书店还亮着灯。");
+  assert.equal(byFloor.get(0)?.speakerName, "店主");
+  assert.equal(byFloor.get(1)?.prose, "我回来还书。");
+  assert.equal(byFloor.get(1)?.speakerName, "周亭");
+  assert.equal(byFloor.get(2)?.prose, "公开甲，店主已经关了门。");
+  assert.equal(byFloor.get(2)?.summary, "收工");
+  assert.equal(byFloor.get(2)?.sourceKind, "chat_prose");
+  assert.equal(byFloor.get(3)?.prose, "公开乙，我只在门口等你。");
+  assert.equal(byFloor.get(3)?.summary, undefined);
+
+  // Double-cleaning idempotency check (`bundle.chat` -> `extractCuratorChatTurns`)
+  const recleanedTurns = extractCuratorChatTurns(bundle.chat);
+  assert.equal(recleanedTurns.find((t) => t.floor === 2)?.prose, "公开甲，店主已经关了门。");
+  assert.equal(recleanedTurns.find((t) => t.floor === 2)?.summary, "收工");
+  assert.equal(recleanedTurns.find((t) => t.floor === 3)?.prose, "公开乙，我只在门口等你。");
+
+  // Search for leaked internal example returns ZERO hits
+  assert.equal(searchLeakCheck.events.length, 0);
+  assert.equal(searchLeakCheck.proseSearchHits.length, 0);
+
+  // ZERO leak of internal block contents, internal tags, or `unused` across ALL exits
+  const forbidden = ["内稿乙", "<draft>", "<audit>", "<content>", "<game>", "提到", "unused"];
+  const exits: Array<[string, unknown]> = [
+    ["bundle.userName/charName", { userName: bundle.userName, charName: bundle.charName, title: bundle.title }],
+    ["bundle.chat", bundle.chat],
+    ["safeInput", safeInput],
+    ["store.events", store.events],
+    ["store.characters", store.characters],
+    ["fullProjected", fullProjected],
+    ["searchLeakCheck", searchLeakCheck],
+    ["promptPack", promptPack],
+  ];
+  for (const [label, payload] of exits) {
+    const leaks = auditPayloadForSecretLeaks(payload, forbidden);
+    assert.deepEqual(leaks, [], `${label} leaked forbidden marker(s): ${leaks.join(", ")}`);
+  }
+});
+
+test("Rework #1 & #3 controls: internal block quoting <summary>, genuinely unclosed internal block, summary-only floor, untagged prose, and unused header neutral fallback", () => {
+  // 1) Internal block quoting <summary> MUST NOT leak fake summary
+  const quotedSummary = extractCleanTurnProse(
+    "<audit>示例摘要：<summary>假摘要禁止外泄</summary></audit><game>真实公开正文。</game>",
+    "assistant"
+  );
+  assert.equal(quotedSummary.prose, "真实公开正文。");
+  assert.equal(quotedSummary.summary, undefined);
+
+  // 2) <details><summary>Thinking Process</summary>...</details> MUST NOT become story summary
+  const detailsThinking = extractCleanTurnProse(
+    "<details><summary>Thinking Process</summary>内部推理步骤</details><game>柜台灯光昏黄。</game>",
+    "assistant"
+  );
+  assert.equal(detailsThinking.prose, "柜台灯光昏黄。");
+  assert.equal(detailsThinking.summary, undefined);
+
+  // 3) Genuinely unclosed internal block MUST fail closed (never leak inner <game>)
+  const unclosedAudit = extractCleanTurnProse(
+    "<audit>未闭合的内部检查<game>不该公开的草稿</game>",
+    "assistant"
+  );
+  assert.equal(unclosedAudit.prose, "");
+  assert.equal(unclosedAudit.gapKind, "internal_block_only");
+
+  // 4) Summary-only floor stays clean summary-only with zero false internal-block flag
+  const summaryOnly = extractCleanTurnProse("<summary>前情提要：双方暂未落锤。</summary>", "assistant");
+  assert.equal(summaryOnly.prose, "");
+  assert.equal(summaryOnly.summary, "前情提要：双方暂未落锤。");
+  assert.equal(summaryOnly.hadInternalBlocksStripped, false);
+  assert.equal(summaryOnly.gapKind, undefined);
+
+  // 5) Ordinary untagged prose (including Chinese <店名> brackets) preserved intact
+  const plainProse = extractCleanTurnProse("她抬头看了眼门口挂着的<旧书铺>木牌。", "assistant");
+  assert.equal(plainProse.prose, "她抬头看了眼门口挂着的<旧书铺>木牌。");
+  assert.equal(plainProse.hadInternalBlocksStripped, false);
+
+  // 6) SillyTavern `unused` header with nameless messages -> neutral labels (玩家 / 角色), never `unused`,
+  //    and assistant attribution explicitly notes speakerName does NOT prove an NPC spoke a line
+  const namelessUnused = [
+    `{"user_name":"unused","character_name":"unused","chat_metadata":{}}`,
+    `{"is_user":false,"mes":"大厅里只有一名角色在柜台后擦杯子。"}`,
+    `{"is_user":true,"mes":"我推门进来问路。"}`,
+  ].join("\n");
+  const res = importTavernJsonlForCurator(namelessUnused, { fileName: "nameless.jsonl" });
+  assert.equal(res.ok, true);
+  if (!res.ok) return;
+  assert.equal(res.bundle.userName, "玩家");
+  assert.equal(res.bundle.charName, "角色");
+  const { store, safeInput } = ingestChronicleBaseline(res.bundle);
+  assert.equal(
+    store.characters.some((c) => c.canonicalName === "角色" || c.canonicalName === "unused"),
+    false,
+    "Neutral fallback '角色' or placeholder 'unused' must NEVER become a character profile card"
+  );
+  const f0Attr = analyzeTurnAttributionStructure(safeInput.turns[0], res.bundle.userName);
+  assert.ok(
+    f0Attr.attributionGuidance.includes("不证明"),
+    "Assistant attribution guidance must explicitly clarify speakerName does not prove an NPC spoke a quoted line"
+  );
+});
+
+test("Rework #2 (NDE-indexed floor full-prose search): identical chat WITH vs WITHOUT NDE metadata finds tail prose, respects rewind/hidden/swipe/backstage boundaries, and avoids event duplication", () => {
+  const tailMarker = "青铜风铃末句标记";
+  const futureTailMarker = "未来楼层末句标记";
+  const earlyFactSentence = "陈砚把一叠旧借条拍在桌面，道：“先核对三年前的旧账。”";
+  const longAssistantProse = [
+    earlyFactSentence,
+    "窗外雨势渐密，油灯灯芯劈啪爆出一小点火星，柜台后的旧账册还摊在原处。",
+    `临走前，檐下铜铃忽然响了两声，柜台角落留着一枚刻着「${tailMarker}」的铜牌。`,
+  ].join("\n");
+
+  const buildChat = (includeNde: boolean): string => {
+    const chatMetadata: Record<string, unknown> = {};
+    if (includeNde) {
+      const ndeState = createDefaultState("nde-tail-search-binding");
+      ndeState.macro.backstageVault = "NDE_BACKSTAGE_TAIL_SECRET";
+      ndeState.micro.recentFacts = [
+        {
+          id: "RF_F2_EARLY",
+          floor: 2,
+          fact: earlyFactSentence,
+          epistemicType: "fact",
+          certainty: "confirmed",
+          involvedEntities: ["陈砚"],
+          holders: ["林深", "陈砚"],
+          evidence: earlyFactSentence,
+        },
+        {
+          id: "RF_F2_SECOND",
+          floor: 2,
+          fact: "窗外雨势渐密，油灯灯芯劈啪爆出一小点火星，柜台后的旧账册还摊在原处。",
+          epistemicType: "fact",
+          certainty: "confirmed",
+          involvedEntities: [],
+          holders: ["林深"],
+          evidence: "窗外雨势渐密，油灯灯芯劈啪爆出一小点火星，柜台后的旧账册还摊在原处。",
+        },
+      ];
+      chatMetadata.nde_v5_story_ecology = ndeState;
+    }
+
+    return [
+      JSON.stringify({
+        user_name: "unused",
+        character_name: "unused",
+        chat_metadata: chatMetadata,
+      }),
+      // F0
+      JSON.stringify({ name: "陈砚", is_user: false, mes: "茶棚门口挂着旧灯笼。" }),
+      // F1
+      JSON.stringify({ name: "林深", is_user: true, mes: "我推门进去找陈砚核对账目。" }),
+      // F2: Long assistant floor with NDE facts matching early sentences ONLY, plus tail marker at end,
+      // plus discarded swipe[0] and stripped <audit>
+      JSON.stringify({
+        name: "陈砚",
+        is_user: false,
+        swipe_id: 1,
+        swipes: [
+          "未选旧稿独有标记：旧分支剧情。",
+          `<audit>内部草稿独有标记</audit><game>${longAssistantProse}</game>`,
+        ],
+        mes: `<audit>内部草稿独有标记</audit><game>${longAssistantProse}</game>`,
+      }),
+      // F3
+      JSON.stringify({ name: "林深", is_user: true, mes: "我先收起借条，明日再议。" }),
+      // F4: Later floor with future marker
+      JSON.stringify({
+        name: "陈砚",
+        is_user: false,
+        mes: `次日清早，码头石阶旁摆着一只印有「${futureTailMarker}」的木箱。`,
+      }),
+    ].join("\n");
+  };
+
+  const withoutNdeRes = importTavernJsonlForCurator(buildChat(false), { fileName: "without-nde.jsonl" });
+  const withNdeRes = importTavernJsonlForCurator(buildChat(true), { fileName: "with-nde.jsonl" });
+  assert.equal(withoutNdeRes.ok, true);
+  assert.equal(withNdeRes.ok, true);
+  if (!withoutNdeRes.ok || !withNdeRes.ok) return;
+
+  const withoutBaseline = ingestChronicleBaseline(withoutNdeRes.bundle);
+  const withBaseline = ingestChronicleBaseline(withNdeRes.bundle);
+
+  // Confirm WITH-NDE version REALLY hit public NDE facts on F2 whose summaries/quotes exclude `tailMarker`
+  const f2NdeEvents = withBaseline.store.events.filter((e) => e.floor === 2);
+  assert.equal(f2NdeEvents.length, 2, "F2 should carry the 2 matched NDE facts without duplicating a whole-floor event");
+  assert.ok(f2NdeEvents.every((e) => e.sourceKind === "fact_ledger"));
+  assert.ok(
+    f2NdeEvents.every((e) => !e.summary.includes(tailMarker) && !e.evidenceQuote.includes(tailMarker)),
+    "NDE fact summaries & quotes on F2 must NOT contain the tail marker"
+  );
+
+  // Default non-search view: zero proseSearchHits, zero duplicate whole-floor events
+  const defaultWith = projectChronicleAtFloor(withBaseline.store, 4);
+  assert.equal(defaultWith.proseSearchHits.length, 0);
+  assert.equal(
+    defaultWith.events.filter((e) => e.floor === 2).length,
+    2,
+    "Default timeline must NOT duplicate F2 as an extra direct_prose_turn event"
+  );
+
+  // Search tailMarker in BOTH versions: BOTH must locate F2!
+  const searchWithout = projectChronicleAtFloor(withoutBaseline.store, 4, { searchQuery: tailMarker });
+  assert.ok(
+    searchWithout.events.some((e) => e.floor === 2) ||
+      searchWithout.proseSearchHits.some((h) => h.floor === 2),
+    "Without-NDE version must locate F2 for tailMarker"
+  );
+
+  const searchWith = projectChronicleAtFloor(withBaseline.store, 4, { searchQuery: tailMarker });
+  assert.equal(
+    searchWith.events.length,
+    0,
+    "Must NOT attach the tail prose hit onto every NDE fact event on F2"
+  );
+  assert.equal(searchWith.proseSearchHits.length, 1, "Must return exactly 1 full-floor prose hit for F2");
+  const hit = searchWith.proseSearchHits[0];
+  assert.equal(hit.floor, 2);
+  assert.equal(hit.role, "assistant");
+  assert.equal(hit.speakerName, "陈砚");
+  assert.equal(hit.swipeId, 1);
+  assert.equal(hit.swipeCount, 2);
+  assert.equal(hit.hasIndexedFactsOnFloor, true);
+  assert.equal(hit.coveredByVisibleEventMatch, false);
+  assert.ok(hit.matchedExcerpt.includes(tailMarker));
+  assert.ok(hit.matchStartOffset > 0);
+  assert.equal(hit.matchCount, 1);
+
+  // Temporal boundary: rewind to F1 -> F2 tailMarker MUST vanish completely!
+  const rewoundF1 = projectChronicleAtFloor(withBaseline.store, 1, { searchQuery: tailMarker });
+  assert.equal(rewoundF1.events.length, 0);
+  assert.equal(rewoundF1.proseSearchHits.length, 0);
+
+  // Temporal boundary: at F2 -> F4 futureTailMarker MUST NOT appear!
+  const rewoundF2 = projectChronicleAtFloor(withBaseline.store, 2, { searchQuery: futureTailMarker });
+  assert.equal(rewoundF2.events.length, 0);
+  assert.equal(rewoundF2.proseSearchHits.length, 0);
+
+  // Hidden content boundary: hiding all events on F2 prevents tailMarker from resurfacing via search!
+  let hiddenStore = withBaseline.store;
+  for (const ev of f2NdeEvents) {
+    hiddenStore = toggleHideChronicleEvent(hiddenStore, ev.id);
+  }
+  const searchWhileHidden = projectChronicleAtFloor(hiddenStore, 4, {
+    searchQuery: tailMarker,
+    includeHidden: false,
+  });
+  assert.equal(searchWhileHidden.events.length, 0);
+  assert.equal(
+    searchWhileHidden.proseSearchHits.length,
+    0,
+    "Hidden floor content must NEVER reappear via prose search when includeHidden is false"
+  );
+  const searchIncludeHidden = projectChronicleAtFloor(hiddenStore, 4, {
+    searchQuery: tailMarker,
+    includeHidden: true,
+  });
+  assert.equal(searchIncludeHidden.proseSearchHits.length, 1);
+
+  // Unselected swipes, internal blocks, and backstage metadata must NEVER be searchable
+  for (const forbiddenQuery of [
+    "未选旧稿独有标记",
+    "内部草稿独有标记",
+    "NDE_BACKSTAGE_TAIL_SECRET",
+  ]) {
+    const res = projectChronicleAtFloor(withBaseline.store, 4, { searchQuery: forbiddenQuery });
+    assert.equal(res.events.length, 0, `Forbidden query "${forbiddenQuery}" must not match events`);
+    assert.equal(
+      res.proseSearchHits.length,
+      0,
+      `Forbidden query "${forbiddenQuery}" must not match proseSearchHits`
+    );
+  }
 });

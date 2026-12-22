@@ -28,6 +28,7 @@ export function CuratorStudio({ theme: t }: CuratorStudioProps) {
   const [activeScenarioId, setActiveScenarioId] = useState<string>(builtinScenarios[0].scenarioId);
   const [trackMode, setTrackMode] = useState<TrackMode>("chronicle");
   const [importError, setImportError] = useState<string>("");
+  const [importRevision, setImportRevision] = useState<number>(0);
 
   const snapshotInputRef = useRef<HTMLInputElement | null>(null);
   const jsonlInputRef = useRef<HTMLInputElement | null>(null);
@@ -92,6 +93,7 @@ export function CuratorStudio({ theme: t }: CuratorStudioProps) {
     setChronicleById((prev) => ({ ...prev, [bundle.scenarioId]: baseline }));
     setOffscreenById((prev) => ({ ...prev, [bundle.scenarioId]: offStore }));
     setActiveScenarioId(bundle.scenarioId);
+    setImportRevision((v) => v + 1);
     setTrackMode("chronicle");
   };
 
@@ -276,7 +278,7 @@ export function CuratorStudio({ theme: t }: CuratorStudioProps) {
       {/* Active Track Surface */}
       {trackMode === "chronicle" ? (
         <WorldChroniclePane
-          key={activeScenario.scenarioId}
+          key={`${activeScenario.scenarioId}_${importRevision}`}
           theme={t}
           scenario={activeScenario}
           store={activeChronicleBundle.store}
@@ -285,7 +287,7 @@ export function CuratorStudio({ theme: t }: CuratorStudioProps) {
         />
       ) : (
         <OffscreenEcologyPane
-          key={activeScenario.scenarioId}
+          key={`${activeScenario.scenarioId}_${importRevision}`}
           theme={t}
           scenario={activeScenario}
           store={activeOffscreenStore}

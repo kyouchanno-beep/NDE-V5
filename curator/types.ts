@@ -633,6 +633,26 @@ export interface ChronicleCurationAudit {
   preservedHotFloors: number[];
 }
 
+export interface ChronicleProseSearchHit {
+  floor: number;
+  swipeId: number;
+  role: "user" | "assistant";
+  isOpening?: boolean;
+  speakerName?: string;
+  swipeCount?: number;
+  epistemicTier: "pc_known" | "reader_observed";
+  /** Intact contextual excerpt centered around the first match in cleaned `chat_prose`. */
+  matchedExcerpt: string;
+  /** 0-based character offset of the first match in `turn.prose`. */
+  matchStartOffset: number;
+  /** Total case-insensitive occurrences of the search query in this floor's cleaned prose. */
+  matchCount: number;
+  /** True when this floor already carries indexed NDE records (`fact_ledger`/`milestone`/`planted_trace`). */
+  hasIndexedFactsOnFloor: boolean;
+  /** True when at least one visible event card on this floor already matched the query. */
+  coveredByVisibleEventMatch: boolean;
+}
+
 export interface WorldChronicleStore {
   schemaVersion: "curator_chronicle_v4";
   chatBindingKey: string;

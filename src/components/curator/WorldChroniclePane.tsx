@@ -68,6 +68,43 @@ const PROMISE_STATUS_TEXT: Record<string, string> = {
   ambiguous: "去向未明",
 };
 
+function renderSearchHighlightedText(
+  text: string,
+  query: string,
+  accentSoft: string,
+  inkPrimary: string
+) {
+  const cleanQuery = query.trim();
+  if (!cleanQuery) return text;
+  const lowerText = text.toLowerCase();
+  const lowerQuery = cleanQuery.toLowerCase();
+  const nodes: React.ReactNode[] = [];
+  let cursor = 0;
+  let keyIdx = 0;
+
+  while (cursor < text.length) {
+    const idx = lowerText.indexOf(lowerQuery, cursor);
+    if (idx < 0) {
+      nodes.push(text.slice(cursor));
+      break;
+    }
+    if (idx > cursor) {
+      nodes.push(text.slice(cursor, idx));
+    }
+    nodes.push(
+      <mark
+        key={`sh_${keyIdx++}`}
+        className="rounded px-0.5"
+        style={{ backgroundColor: accentSoft, color: inkPrimary }}
+      >
+        {text.slice(idx, idx + cleanQuery.length)}
+      </mark>
+    );
+    cursor = idx + cleanQuery.length;
+  }
+  return nodes;
+}
+
 export function WorldChroniclePane({
   theme: t,
   scenario,
@@ -139,9 +176,43 @@ export function WorldChroniclePane({
 
   const footprint = useMemo(() => measureChronicleFootprint(store), [store]);
 
+  const extraProseHits = useMemo(
+    () => projected.proseSearchHits.filter((h) => !h.coveredByVisibleEventMatch),
+    [projected.proseSearchHits]
+  );
+
+  const hiddenFloorSet = useMemo(() => {
+    const hiddenIds = new Set(store.userOverrides.hiddenEventIds);
+    const byFloor = new Map<number, ChronicleEventRecord[]>();
+    for (const ev of store.events) {
+      if (ev.floor > effectiveViewFloor || ev.revealedAtFloor > effectiveViewFloor) continue;
+      const arr = byFloor.get(ev.floor);
+      if (arr) arr.push(ev);
+      else byFloor.set(ev.floor, [ev]);
+    }
+    const floors = new Set<number>();
+    for (const [floor, evs] of byFloor.entries()) {
+      if (evs.length > 0 && evs.every((ev) => hiddenIds.has(ev.id))) {
+        floors.add(floor);
+      }
+    }
+    return floors;
+  }, [store.events, store.userOverrides.hiddenEventIds, effectiveViewFloor]);
+
+  const turnByFloor = useMemo(() => {
+    const map = new Map<number, WorldChronicleStore["turns"][number]>();
+    for (const tr of store.turns) {
+      if (tr.floor <= effectiveViewFloor) map.set(tr.floor, tr);
+    }
+    return map;
+  }, [store.turns, effectiveViewFloor]);
+
   const visibleTurnsUpToView = useMemo(
-    () => store.turns.filter((tr) => tr.floor <= effectiveViewFloor),
-    [store.turns, effectiveViewFloor]
+    () =>
+      store.turns.filter(
+        (tr) => tr.floor <= effectiveViewFloor && (showHidden || !hiddenFloorSet.has(tr.floor))
+      ),
+    [store.turns, effectiveViewFloor, showHidden, hiddenFloorSet]
   );
 
   const hasFutureTurnsAfterView = useMemo(
@@ -764,7 +835,7 @@ export function WorldChroniclePane({
         <nav aria-label="绘卷分栏" className="flex items-center gap-6 overflow-x-auto">
           {(
             [
-              ["timeline", "岁月长河", projected.events.length, BookOpen],
+              ["timeline", "岁月长河", projected.events.length + extraProseHits.length, BookOpen],
               ["characters", "人物档案", projected.characters.length, Users],
               [
                 "promises",
@@ -813,9 +884,9 @@ export function WorldChroniclePane({
                 type="text"
                 value={searchQuery}
                 onChange={(e) => setSearchQuery(e.target.value)}
-                placeholder="检索人物、事件或引文"
+                placeholder="检索人物、事件或原楼正文"
                 aria-label="检索绘卷事件"
-                className="pl-8 pr-3 py-1.5 rounded-md border text-xs w-full sm:w-44 focus:outline-none"
+                className="pl-8 pr-3 py-1.5 rounded-md border text-xs w-full sm:w-48 focus:outline-none"
                 style={{
                   backgroundColor: t.inputBg,
                   borderColor: t.hairline,
@@ -877,58 +948,172 @@ export function WorldChroniclePane({
         <div className={inspectedTurn ? "lg:col-span-7 flex flex-col gap-4" : "lg:col-span-12 flex flex-col gap-4"}>
           {/* SUB-VIEW 1: TIMELINE */}
           {subTab === "timeline" && (
-            <div className="flex flex-col divide-y" style={{ borderColor: t.hairline }}>
-              {projected.events.length === 0 ? (
-                <div className="py-12 text-center text-sm" style={{ color: t.inkMuted }}>
-                  当前楼层范围与筛选条件下暂无绘卷记录。可向右拖动回放滑块或放宽认知视角筛选。
-                </div>
-              ) : (
-                projected.events.map((ev) => {
-                  const tierMeta = EPISTEMIC_TIER_META[ev.epistemicTier];
-                  const supersededTarget = ev.supersededById ? eventById.get(ev.supersededById) : null;
-                  const isEditing = editingEventId === ev.id;
-                  const roleLabel =
-                    ev.provenanceKind === "historical_summary_only"
-                      ? null
-                      : ev.turnRole === "user"
-                        ? "玩家输入"
-                        : ev.isOpening
-                          ? "开场 · 助手楼"
-                          : ev.turnRole === "assistant"
-                            ? "助手楼"
-                            : null;
-
-                  return (
-                    <article
-                      key={ev.id}
-                      className="py-4 first:pt-1 flex flex-col gap-2"
-                      style={{ opacity: ev.isHidden ? 0.52 : 1 }}
-                    >
-                      {/* Unboxed Archival Metadata Row (Zero Pills) */}
-                      <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
-                        <div className="flex flex-wrap items-center gap-x-2 gap-y-1 font-mono-code">
-                          <button
-                            type="button"
-                            onClick={() => setInspectedFloor(ev.floor)}
-                            className="font-medium underline underline-offset-4 cursor-pointer"
-                            style={{ color: t.accent }}
-                            title="核对该楼层原始正文与前后上下文"
-                          >
-                            F{String(ev.floor).padStart(2, "0")}
-                          </button>
-                          {roleLabel && (
-                            <>
+            <div className="flex flex-col gap-4">
+              {extraProseHits.length > 0 && (
+                <section
+                  aria-label="原楼可见正文检索命中"
+                  className="rounded-lg border p-3.5 sm:p-4 flex flex-col gap-3"
+                  style={{ backgroundColor: t.surfaceSubtle, borderColor: t.hairline }}
+                >
+                  <div className="flex flex-wrap items-baseline justify-between gap-2 border-b pb-2" style={{ borderColor: t.hairline }}>
+                    <div className="text-xs font-medium" style={{ color: t.inkPrimary }}>
+                      原楼可见正文命中（{extraProseHits.length} 楼 · 仅作原文定位，非自动证实事实）
+                    </div>
+                    <span className="text-[11px]" style={{ color: t.inkMuted }}>
+                      仅检索 ≤ F{effectiveViewFloor} 清理后公开正文，不含内部块、未选稿或幕后字段
+                    </span>
+                  </div>
+                  <div className="flex flex-col divide-y" style={{ borderColor: t.hairline }}>
+                    {extraProseHits.map((hit) => {
+                      const hitRoleLabel =
+                        hit.role === "user"
+                          ? hit.speakerName
+                            ? `玩家输入 · ${hit.speakerName}`
+                            : "玩家输入"
+                          : hit.isOpening
+                            ? hit.speakerName
+                              ? `开场 · 助手楼（署名：${hit.speakerName}）`
+                              : "开场 · 助手楼"
+                            : hit.speakerName
+                              ? `助手楼（署名：${hit.speakerName}）`
+                              : "助手楼";
+                      return (
+                        <article
+                          key={`prose_hit_F${hit.floor}`}
+                          className="py-3 first:pt-0.5 last:pb-0.5 flex flex-col gap-1.5"
+                        >
+                          <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                            <div className="flex flex-wrap items-center gap-x-2 gap-y-1 font-mono-code">
+                              <button
+                                type="button"
+                                onClick={() => setInspectedFloor(hit.floor)}
+                                className="font-medium underline underline-offset-4 cursor-pointer"
+                                style={{ color: t.accent }}
+                                title="打开原楼核对上下文与高亮匹配位置"
+                              >
+                                F{String(hit.floor).padStart(2, "0")}
+                              </button>
                               <span style={{ color: t.inkMuted }}>·</span>
                               <span
                                 className="font-sans font-medium"
                                 style={{
-                                  color: ev.turnRole === "user" ? t.accent : t.inkSecondary,
+                                  color: hit.role === "user" ? t.accent : t.inkSecondary,
                                 }}
                               >
-                                {roleLabel}
+                                {hitRoleLabel}
                               </span>
-                            </>
-                          )}
+                              {hit.swipeCount && hit.swipeCount > 1 && (
+                                <>
+                                  <span style={{ color: t.inkMuted }}>·</span>
+                                  <span style={{ color: t.inkMuted }}>
+                                    S{hit.swipeId}/{hit.swipeCount}稿
+                                  </span>
+                                </>
+                              )}
+                              <span style={{ color: t.inkMuted }}>·</span>
+                              <span className="font-sans" style={{ color: t.inkMuted }}>
+                                原楼正文命中（非已证实事实）
+                              </span>
+                              {hit.hasIndexedFactsOnFloor && (
+                                <>
+                                  <span style={{ color: t.inkMuted }}>·</span>
+                                  <span className="font-sans" style={{ color: t.inkMuted }}>
+                                    同楼另有 NDE 摘录
+                                  </span>
+                                </>
+                              )}
+                              <span style={{ color: t.inkMuted }}>·</span>
+                              <span className="font-sans" style={{ color: t.inkMuted }}>
+                                匹配 {hit.matchCount} 处（第 {hit.matchStartOffset + 1} 字起）
+                              </span>
+                            </div>
+                            <button
+                              type="button"
+                              onClick={() => setInspectedFloor(hit.floor)}
+                              className="text-xs font-medium cursor-pointer hover:underline shrink-0"
+                              style={{ color: t.accent }}
+                            >
+                              核对原楼上下文
+                            </button>
+                          </div>
+                          <p
+                            className="font-editorial text-sm leading-relaxed max-w-prose"
+                            style={{ color: t.inkPrimary }}
+                          >
+                            {renderSearchHighlightedText(
+                              hit.matchedExcerpt,
+                              searchQuery,
+                              t.accentSoft,
+                              t.inkPrimary
+                            )}
+                          </p>
+                        </article>
+                      );
+                    })}
+                  </div>
+                </section>
+              )}
+
+              <div className="flex flex-col divide-y" style={{ borderColor: t.hairline }}>
+                {projected.events.length === 0 && extraProseHits.length === 0 ? (
+                  <div className="py-12 text-center text-sm" style={{ color: t.inkMuted }}>
+                    当前楼层范围与筛选条件下暂无绘卷记录。可向右拖动回放滑块或放宽认知视角筛选。
+                  </div>
+                ) : (
+                  projected.events.map((ev) => {
+                    const tierMeta = EPISTEMIC_TIER_META[ev.epistemicTier];
+                    const supersededTarget = ev.supersededById ? eventById.get(ev.supersededById) : null;
+                    const isEditing = editingEventId === ev.id;
+                    const floorTurn = turnByFloor.get(ev.floor);
+                    const effectiveSpeaker = ev.speakerName || floorTurn?.speakerName;
+                    const roleLabel =
+                      ev.provenanceKind === "historical_summary_only"
+                        ? null
+                        : ev.turnRole === "user"
+                          ? effectiveSpeaker
+                            ? `玩家输入 · ${effectiveSpeaker}`
+                            : "玩家输入"
+                          : ev.isOpening
+                            ? effectiveSpeaker
+                              ? `开场 · 助手楼（署名：${effectiveSpeaker}）`
+                              : "开场 · 助手楼"
+                            : ev.turnRole === "assistant"
+                              ? effectiveSpeaker
+                                ? `助手楼（署名：${effectiveSpeaker}）`
+                                : "助手楼"
+                              : null;
+
+                    return (
+                      <article
+                        key={ev.id}
+                        className="py-4 first:pt-1 flex flex-col gap-2"
+                        style={{ opacity: ev.isHidden ? 0.52 : 1 }}
+                      >
+                        {/* Unboxed Archival Metadata Row (Zero Pills) */}
+                        <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                          <div className="flex flex-wrap items-center gap-x-2 gap-y-1 font-mono-code">
+                            <button
+                              type="button"
+                              onClick={() => setInspectedFloor(ev.floor)}
+                              className="font-medium underline underline-offset-4 cursor-pointer"
+                              style={{ color: t.accent }}
+                              title="核对该楼层原始正文与前后上下文"
+                            >
+                              F{String(ev.floor).padStart(2, "0")}
+                            </button>
+                            {roleLabel && (
+                              <>
+                                <span style={{ color: t.inkMuted }}>·</span>
+                                <span
+                                  className="font-sans font-medium"
+                                  style={{
+                                    color: ev.turnRole === "user" ? t.accent : t.inkSecondary,
+                                  }}
+                                >
+                                  {roleLabel}
+                                </span>
+                              </>
+                            )}
                           {ev.swipeCount && ev.swipeCount > 1 && (
                             <>
                               <span style={{ color: t.inkMuted }}>·</span>
@@ -1138,10 +1323,22 @@ export function WorldChroniclePane({
                             「{ev.evidenceQuote}」
                           </blockquote>
                         )}
+
+                      {ev.provenanceKind !== "historical_summary_only" &&
+                        floorTurn?.sourceKind === "chat_prose" &&
+                        floorTurn.summary && (
+                          <div
+                            className="text-xs pt-1.5 border-t max-w-prose"
+                            style={{ borderColor: t.hairline, color: t.inkMuted }}
+                          >
+                            本楼独立摘要（非正文原句）：{floorTurn.summary}
+                          </div>
+                        )}
                     </article>
                   );
                 })
               )}
+              </div>
             </div>
           )}
 

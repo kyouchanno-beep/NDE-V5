@@ -1,20 +1,87 @@
 # Build B 交付报告：本地酒馆 `.jsonl` 存档导入与世界绘卷溯源核对
 
-> **状态**：已交付独立工坊版本（`?mode=curator`），未接入生产引擎、未发起模型请求、未改动 `nde-v5/`、`eval/` 及冻结产包。  
-> **证据分级说明**：本文严格区分【源码确认】、【离线单元测试复现】、【浏览器端到端验证】与【待真机原档复核】，不将合成样例验证结果包装为真实玩家长篇原档的实测结论。
+> **状态**：已完成返工轮（基线 `5241d47` 之后）并在独立工坊（`?mode=curator`）完成离线与浏览器实测；未接入生产引擎、未发起模型请求、未改动 `nde-v5/`、`eval/`、`scripts/`、`DOC/BUILD/` 及冻结产包。  
+> **证据分级说明**：本文严格区分【源码确认】、【离线单元测试复现】、【浏览器端到端验证】与【待顾问用真实原档复核】，不将合成样例验证结果包装为真实长篇原档结论。
 
 ---
 
-## 一、本轮交付范围（源码确认）
+## 返工轮更新（基线 `5241d47` 后）：守住公开边界、补齐全楼检索、修正 `unused` 占位
 
-所有代码变更严格限定在 `curator/` 与 `src/components/curator/`，对生产层仅做只读复用（`nde-v5/harvester.ts` 的 `DEFAULT_STRIP_TAGS`、`extractGameProse`、`stripNoiseTagsFromUserText` 与 `nde-v5/state.ts` 的 `clonePlain`、`createDefaultState`）：
+### 一、玩家能直接感受到的变化
+
+1. **真实谈心正文不再被内部块里的标签示例误吞，内部示例也不会再冒充正文**：
+   - 当某楼层在已闭合的 `<audit>...</audit>` 里提到未闭合标签（例如 `<audit>提到 <draft> </audit><game><content>公开甲，店主已经关了门。</content></game><summary>收工</summary>`）时，正文「公开甲，店主已经关了门。」会完整保留，同时摘要「收工」在时间线与原楼侧栏均独立标明，不再被误判为 `internal_block_only`。
+   - 当已闭合的 `<audit>` 里出现示例性的 `<game>内稿乙</game>` 或 `<summary>假摘要</summary>` 时，它们会被按作用域彻底隔离，玩家在时间线、人物页、原楼侧栏、搜索与 Track A 审计提示中都完全看不到 `内稿乙`。
+2. **带有 NDE 元数据的长助手楼，正文末尾原话现在也能直接搜到**：
+   - 当某一长助手楼已被 NDE `fact_ledger` / `milestone` / `planted_trace` 命中前半句（事实摘要和引文均不含末尾短语）时，在搜索框输入末尾短语，时间线顶部会以独立的 **「原楼可见正文命中（非自动证实事实）」** 区块返回该楼定位、逐楼发言来源、匹配位置与高亮上下文摘录，并支持一键点击「核对原楼上下文」直达原楼高亮位置。
+   - 不在默认时间线整楼重复建事件，不把原话冒充已证实事实，也不给同楼每条 NDE 事实重复附命中；回退时点后未来词从结果、计数、摘录与弹窗全部消失；隐藏楼层、未选 swipe、内部块和后台元数据均不能借搜索重现；换档或重导后不会沿用上一档检索/弹窗状态。
+3. **SillyTavern 1.20.1 单聊文件头的 `unused` 不再出现在界面中**：
+   - 仅按已知酒馆单聊文件头约定忽略 `header.user_name` / `header.character_name` 中的 `unused`，优先从有效非系统消息分别恢复玩家与助手署名（例如 `周亭` / `店主`），无法确认时回退中性称谓（`玩家` / `角色`，且中性称谓不误建为人物档案）。
+   - 时间线与原楼侧栏保留逐楼消息署名，并明确提示：**助手消息署名仅标示角色卡/楼层来源，不证明楼内某句台词一定由对应 NPC 说出口**。
+
+### 二、对首轮报告的明确修正
+
+- **修正首轮「一、1」与「五、1」关于标签词表与生产复用路径的表述**：首轮曾在 `curator/isolation.ts` 中新增 `CURATOR_EXTRA_STRIP_TAGS`（42 个标签别名）、`PRESET_NOISE_CONTAINER_RE`（16 个 CSS 类名关键词）与 `CURATOR_PROTECTED_PROSE_TAGS`（15 个正文标签别名），并在未隔离内部块前提前调用 `extractSummaryFromMessage`、丢弃 `preNoiseCheck.text`、把未剥离文本传入 `extractGameProse`。这直接造成了顾问复核出的「同源边界缺陷（吞正文 + 漏内稿）」并违背词表禁用原则。本轮已**全数删除上述三份自定义词表**，改为统一的单次自左向右作用域解析器。
+- **修正首轮「三、1」关于检索覆盖范围的表述**：首轮报告称「输入旧约关键词可召回助手楼」，但源码确认在含 NDE 元数据时，`proseCoveredFloors` 会跳过已有 NDE 记录楼层的 `direct_prose_turn`，而 `projectChronicleAtFloor` 原仅检索 `store.events`，导致同楼 NDE 摘要未覆盖的正文后半句搜不到。本轮已通过独立的 `proseSearchHits` 补齐该缺口。
+
+### 三、改动文件清单（源码确认）
+
+仅改动 `curator/`、`src/components/curator/` 与本报告：
+- `curator/isolation.ts`：删除 `CURATOR_EXTRA_STRIP_TAGS`、`CURATOR_PROTECTED_PROSE_TAGS`、`PRESET_NOISE_CONTAINER_RE` 与长度差启发式；重写 `extractCleanTurnProse` 为严格作用域感知协议解析器（先剥 `{{//...}}` 与 fail-closed `<!-- -->`，再按嵌套深度不透明剥离内部协议块并提取顶层 `<summary>`/`<wave_summary>`，再在剩余公开区提取 `<game>` 作用域并对其内部递归隔离，无 `<game>` 时对未知自定义单外壳与纯 JSON 负载 fail-closed，最后仅清理 ASCII XML/HTML 标记以保留中文 `<店名>` 括号并保证二次清洗幂等）；在 `confirmedPublicCharacters` 排除 `unused` 与中性回退 `角色`。
+- `curator/types.ts`：新增 `ChronicleProseSearchHit` 类型。
+- `curator/chronicle.ts`：`ingestChronicleBaseline` 为所有基线楼层事件统一保留 `turnRole`/`isOpening`/`speakerName`/`swipeCount`；`projectChronicleAtFloor` 新增 `proseSearchHits`（严格 `<= clampedFloor`、仅 `chat_prose`、受认知视角/收藏/隐藏楼层约束、返回完整上下文摘录与偏移）。
+- `curator/tavern-jsonl.ts`：新增 `cleanTavernHeaderName` 严格按协议忽略文件头 `unused`，优先从有效消息分角色恢复玩家/助手署名，无有效署名时用中性称谓；加强 `analyzeTurnAttributionStructure` 明确提示助手署名不证明台词归属特定 NPC。
+- `src/components/curator/WorldChroniclePane.tsx`：检索激活时独立渲染「原楼可见正文命中（非自动证实事实）」区块（支持高亮与一键跳原楼）、同步「岁月长河」计数与空态、隐藏楼层同步拦截 `visibleTurnsUpToView`、展示逐楼署名与正文楼独立摘要。
+- `src/components/curator/FloorContextInspector.tsx`：当 `chat_prose` 楼层同时附带独立提取的 `<summary>` 时，在清理后正文下方独立展示「本楼独立提取的摘要（非正文原句）」。
+- `src/components/curator/CuratorStudio.tsx`：新增 `importRevision` 随每次导入递增，结合 `activeScenario.scenarioId` 作为面板 `key`，确保换档及重导同档均彻底重置检索与侧栏状态。
+- `curator/tavern-jsonl.test.ts`：将首轮 F3 夹具中的非协议 `<recall>` 改为协议内 `<ooc>`；新增返工 3 组完整测试（`B.md` 精确 5 行复现、`unused` 文件头与 5 项边界对照、同聊带/不带 NDE 元数据的全楼尾部检索对照）。
+
+### 四、词表禁用原则自查与保留协议标记清单（源码确认）
+
+本轮**未新增任何自然语言词表、预设别名表或 CSS 类名关键词表**，并已删除首轮引入的全部 3 份自定义词表。当前解析路径仅保留以下外部协议/标准格式固定标记：
+
+| 位置 | 保留内容 | 不可替代原因与已考虑的无词表方案 | 最小范围 | 误判后果与失配处理 |
+| --- | --- | --- | --- | --- |
+| `curator/isolation.ts` (`PROTOCOL_INTERNAL_TAGS` / `PROTOCOL_SUMMARY_TAGS` / `PROTOCOL_PROSE_TAG`) | 只读复用 `nde-v5/harvester.ts` 已定义的 `DEFAULT_STRIP_TAGS`（拆分 `summary`/`wave_summary` 为摘要协议标签）与 `game` 正文协议标签 | XML/HTML 标签流中若不识别协议已定义的 `<audit>`/`<think>`/`<game>`/`<summary>` 边界，就无法区分「已闭合内部块内引号示例 `<game>内稿乙</game>`」与「真实 `<game>` 正文」；已取消一切根词/语义/类名启发式 | 仅匹配 ASCII 协议标签名并严格按嵌套作用域生效 | 正例：`<audit>举例<game>内稿乙</game></audit><game>公开乙</game>` 仅留 `公开乙`；反例：自定义未知单外壳 `<mystery_box>...</mystery_box>` 失配时 fail-closed 记为 `unrecognized_wrapper` 缺口而非回退展示原文 |
+| `curator/isolation.ts` (`STANDARD_HTML_FORMATTING_TAGS`) | W3C 标准 HTML 排版标签集（`p`/`div`/`span`/`em` 等） | 用于区分普通 HTML 排版包裹（如 `<p>一段正文</p>`）与未知第三方自定义外壳（如 `<custom_internal>...</custom_internal>`） | 仅用于无 `<game>` 时的单外壳 fail-closed 判定 | 若正文含 `<game>` 则直接按 `<game>` 作用域提取；若无 `<game>` 且整段被非标准标签单层包裹则保守留缺口 |
+| `curator/tavern-jsonl.ts` (`cleanTavernHeaderName`) | 精确匹配单聊文件头 `user_name` / `character_name` 的 `"unused"`（忽略大小写） | SillyTavern 1.20.1 单聊导出文件头固定协议占位值；无法靠统计或猜词区分真实姓名与该占位 | **仅**作用于第 1 行文件头字段，不推广到消息正文或自然语言 | 正例：文件头 `unused` + 消息 `周亭`/`店主` 恢复为 `周亭`/`店主`；反例：若消息也无 `name`，回退中性称谓 `玩家`/`角色` 且不误建人物档案 |
+
+### 五、修前 vs 修后验证结果
+
+1. **离线单元测试与全仓回归（离线单元测试复现，全部通过）**：
+   - 专项测试：`node_modules/.bin/tsx --test curator/tavern-jsonl.test.ts` → **6 / 6 通过**（含 `B.md` 原文 5 行复现：修前 F2 报 `internal_block_only` 丢正文、F3 漏出 `内稿乙`、界面显示 `unused`；修后 F2 保留「公开甲，店主已经关了门。」+ 独立摘要「收工」、F3 仅输出「公开乙，我只在门口等你。」、全部 8 处出口 `内稿乙`/`unused` 零泄漏、二次清洗幂等、5 项对照全通过；同聊带/不带 NDE 元数据对照：修前带 NDE 版搜 `青铜风铃末句标记` 返回 0；修后两版均准确定位 F2，不重复建事件、不把命中附到同楼 2 条 NDE 事实、回退 F1 归 0、隐藏 F2 归 0、未选 swipe/内部块/幕后暗库均不可搜）。
+   - 共用全仓回归：
+     ```sh
+     node_modules/.bin/tsx --test nde-v5/*.test.ts eval/*.test.ts src/utils/*.test.ts curator/*.test.ts scripts/brain-playtest/*.test.ts
+     ```
+     结果：**431 / 431 通过（fail 0, skipped 0）**。
+   - 类型检查与生产构建：`npm run lint`（`tsc --noEmit`）通过；`npm run build`（Vite）通过。
+   - 冻结产包 SHA-256 未变更：
+     - `NDE-V5.3.3.json`: `2391732b39b4f795f5ea9fdc3c4be11f7441f8d1cdd1d26d6cbb3463d06ff0c2`
+     - `NDE-V5.4.0-playtest1.json`: `b0a37e7048c677230f387f28f749cf3e0e3ca3aa23bdc25a3d3864c43fac77a0`
+
+2. **真实浏览器端到端验证（`http://localhost:3000/?mode=curator`，Headless Chromium `playwright-cli`，桌面 `1440x900`）**：
+   - **已验证项**：
+     1. 导入 `B.md` 精确 5 行 `.jsonl` → 页面正确显示 `周亭` 与 `店主`，DOM 与展开后的「权限与分支审计 → Track A Prompt」均零 `unused`、零 `内稿乙`；F02 同时展示正文「公开甲，店主已经关了门。」与独立摘要「收工」；点击 F02 打开原楼侧栏，正文、独立摘要框及「助手消息署名不证明 NPC 说出某句台词」提示清晰完整；搜索 `内稿乙` 显示空态零命中。
+     2. 导入含 NDE 元数据的长楼合成 `.jsonl` → 上一档状态完全清空；隐藏 F02 两条 NDE 事实后搜索 `青铜风铃末句标记` 返回 0 命中（验证隐藏内容不借搜索重现）；展开隐藏项后立即出现 1 条「原楼可见正文命中（非自动证实事实）」卡片（`F02 · 助手楼（署名：陈砚）· S1/2稿 · 同楼另有 NDE 摘录`），点击「核对原楼上下文」直达 F02 侧栏且 `<mark>` 高亮末尾短语、无内部块/旧 swipe 残留；将回放滑块拖回 F1 后命中区块消失、侧栏关闭、「岁月长河」计数归 `0`、DOM 无未来词残留；下拉切换到内置存档后搜索框与侧栏彻底清零。
+     3. 全程浏览器控制台 Errors: `0`、Warnings: `0`，截图核对排版、对比度与可读性均正常。
+   - **仍待顾问用真实原档复核**：
+     - 仓库内无私有真实酒馆长篇存档。以下三点仍需顾问在真实原档上复查：（1）此前 F6 谈心正文被误判为 `internal_block_only` 的真实存档在导入后是否完整恢复正文并无其他未预见的预设标签嵌套；（2）真实长助手楼（含真实 `chat_metadata.nde_v5_story_ecology`）搜索末尾短语、回退时点与跨档切换的实际体验；（3）真实 SillyTavern 1.20.1 `unused` 单聊原档的署名恢复与长篇性能表现。
+
+---
+
+## 首轮基线记录（供历史查证；冲突处以顶部「返工轮更新」为准）
+
+### 一、首轮交付范围（源码确认）
+
+所有代码变更严格限定在 `curator/` 与 `src/components/curator/`，对生产层仅做只读复用（注：返工轮已改为仅只读复用 `nde-v5/harvester.ts` 的 `DEFAULT_STRIP_TAGS` 与 `stripSillyTavernComments`，以及 `nde-v5/state.ts` 的 `clonePlain`、`createDefaultState`）：
 
 1. **本地酒馆单聊 `.jsonl` 只读解析与安全清洗**（`curator/tavern-jsonl.ts`、`curator/isolation.ts`、`curator/types.ts`）
    - 纯浏览器本地内存解析，不上传、不修改原文件、不执行任何 HTML/脚本或卡片正则替换，不向 Brain / Sync / `@D0` 写回任何数据。
    - 兼容 BOM / CRLF、可选首行头信息（`user_name`、`character_name`、`create_date`、`chat_metadata`）以及无头信息 `.jsonl`；误传标准 `NdeEvalSnapshotV1` `.json` 时给出明确分流提示，不影响原有「导入 NDE 快照」入口。
    - 精确保留楼层编号（`F0, F1, F2, ...`）：系统行（`is_system`）与损坏 JSON 行均以空系统占位保留楼层序号，并在导入报告（`TavernImportReport.gaps`）中诚实披露行号、楼层与原因。
    - 仅读取当前选中的 `swipe_id`（或 `mes`），物理丢弃其余未选 `swipes`、`swipe_info`、`variables`（含 MVU 变量）与 `extra.reasoning` / `extra.thinking`；若 `swipe_id` 越界，fail-closed 记为 `swipe_out_of_bounds` 缺口，绝不回退到旧稿。
-   - 复用生产正文提取函数并补齐常见预设容器剥离（思考块、选项菜单、自检审计、注释、`<script>` / `<style>`、变量块、带预设噪声类名的 HTML 容器）；对仅含内部块、纯 JSON 负载、未识别自定义单外壳标签（如 `<mystery_preset_box>...</mystery_preset_box>`）的楼层一律 fail-closed，记为缺口而绝不回退为公开正文。
+   - （*已于返工轮修正*）首轮曾引入扩展标签别名表与 CSS 类名容器正则，现已全部移除，改为严格作用域感知的协议标签隔离器；对仅含内部块、纯 JSON 负载、未识别自定义单外壳标签（如 `<mystery_preset_box>...</mystery_preset_box>`）的楼层一律 fail-closed，记为缺口而绝不回退为公开正文。
    - 支持无 NDE 元数据的纯聊天存档（同时纳入 `user` 玩家输入楼与 `assistant` 助手楼进入基线时间线，并在 `<= asOfFloor` 公开正文中实名出现过的非玩家 `speakerName` 纳入公开人物）；若头信息中存在 `chat_metadata.nde_v5_story_ecology` 等 NDE 元数据，则接入既有 Track A 统一防火墙，物理剥离 `backstageVault`、`seeds[].secret_truth`、`hardLedgers[].backstageVerdict` 及未经正文核验的后台判断。
 
 2. **原楼溯源、结构对照与时间锚定归属核对**（`curator/chronicle.ts`、`curator/tavern-jsonl.ts`、`src/components/curator/FloorContextInspector.tsx`、`src/components/curator/WorldChroniclePane.tsx`、`src/components/curator/CuratorStudio.tsx`）

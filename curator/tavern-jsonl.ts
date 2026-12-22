@@ -40,6 +40,17 @@ function cleanShortString(v: unknown): string {
   return typeof v === "string" ? v.trim() : "";
 }
 
+/**
+ * SillyTavern 1.20.1 single-chat header protocol placeholder (`"unused"`).
+ * Applied strictly to header `user_name` / `character_name` fields per known file-header convention,
+ * never generalized into a natural-language wordlist.
+ */
+function cleanTavernHeaderName(v: unknown): string {
+  const s = cleanShortString(v);
+  if (!s || s.toLowerCase() === "unused") return "";
+  return s;
+}
+
 function isLikelyHeaderLine(obj: Record<string, unknown>): boolean {
   if ("mes" in obj || "swipes" in obj || "is_user" in obj) return false;
   return (
@@ -208,8 +219,8 @@ export function importTavernJsonlForCurator(
     if (isPlainObject(firstParsed) && isLikelyHeaderLine(firstParsed)) {
       const header = firstParsed as RawTavernHeaderLine;
       hasHeaderMetadata = true;
-      userName = cleanShortString(header.user_name);
-      charName = cleanShortString(header.character_name);
+      userName = cleanTavernHeaderName(header.user_name);
+      charName = cleanTavernHeaderName(header.character_name);
       createDate = cleanShortString(header.create_date);
       if (isPlainObject(header.chat_metadata)) {
         chatMetadata = header.chat_metadata;
@@ -224,8 +235,10 @@ export function importTavernJsonlForCurator(
   }
 
   const chat: RawChatMessage[] = [];
-  const discoveredUserNames: string[] = [];
-  const discoveredCharNames: string[] = [];
+  const discoveredValidUserNames: string[] = [];
+  const discoveredValidCharNames: string[] = [];
+  const discoveredFallbackUserNames: string[] = [];
+  const discoveredFallbackCharNames: string[] = [];
 
   for (let idx = startIdx; idx < nonEmptyEntries.length; idx++) {
     const { lineNumber, raw } = nonEmptyEntries[idx];
@@ -288,8 +301,8 @@ export function importTavernJsonlForCurator(
     const role: "user" | "assistant" = isUser ? "user" : "assistant";
     const speakerName = cleanShortString(msg.name);
     if (speakerName) {
-      if (isUser) discoveredUserNames.push(speakerName);
-      else discoveredCharNames.push(speakerName);
+      if (isUser) discoveredFallbackUserNames.push(speakerName);
+      else discoveredFallbackCharNames.push(speakerName);
     }
 
     const swipesArr = Array.isArray(msg.swipes) ? msg.swipes : null;
@@ -354,6 +367,11 @@ export function importTavernJsonlForCurator(
       continue;
     }
 
+    if (speakerName) {
+      if (isUser) discoveredValidUserNames.push(speakerName);
+      else discoveredValidCharNames.push(speakerName);
+    }
+
     if (cleaned.prose) {
       proseTurnCount += 1;
       if (isUser) userTurnCount += 1;
@@ -395,8 +413,10 @@ export function importTavernJsonlForCurator(
     };
   }
 
-  const resolvedUserName = userName || discoveredUserNames[0] || "玩家";
-  const resolvedCharName = charName || discoveredCharNames[0] || "角色";
+  const resolvedUserName =
+    userName || discoveredValidUserNames[0] || discoveredFallbackUserNames[0] || "玩家";
+  const resolvedCharName =
+    charName || discoveredValidCharNames[0] || discoveredFallbackCharNames[0] || "角色";
   const fileTitle = deriveTitleFromFileName(opts?.fileName);
   const contentHash = hashFullString(`${opts?.fileName || ""}:${text}`).slice(0, 14);
   const scenarioId = `tavern_jsonl_${contentHash}`;
@@ -513,11 +533,14 @@ export function analyzeTurnAttributionStructure(
   }
 
   const isOpening = Boolean(turn.isOpening || turn.floor === 0);
+  const assistantOriginLabel = turn.speakerName
+    ? `消息署名：${turn.speakerName}`
+    : "未署名";
   return {
     originBadge: isOpening
-      ? `开场白 · 助手楼（${turn.speakerName || "叙述"}）`
-      : `助手楼正文（${turn.speakerName || "叙述"}）`,
-    attributionGuidance: `本楼来自助手楼正文：凡正文中描写的主控（${userName}）动作、点头或应承，均属助手楼代写而非玩家本人输入；引号内台词与无引号叙述/心理描写仅作结构参照，是否由本人说出口或双方已同意请结合前后楼核实。`,
+      ? `开场白 · 助手楼（${assistantOriginLabel}）`
+      : `助手楼正文（${assistantOriginLabel}）`,
+    attributionGuidance: `本楼来自助手楼正文：助手消息署名仅标示角色卡/楼层来源，不证明楼内某句台词一定由对应 NPC 说出口；正文中描写的主控（${userName}）动作、点头或应承均属助手楼代写而非玩家本人输入。引号内台词与无引号叙述/心理描写仅作结构参照，是否说出口、由谁开口或双方已同意请结合前后楼核实。`,
     quotedUnits,
     unquotedUnits,
   };

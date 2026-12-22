@@ -5,6 +5,7 @@ import {
   buildPlayerSafeChronicleInput,
   computeChronicleFingerprint,
   extractCuratorChatTurns,
+  segmentParagraphIntoIntactUnits,
   validateAsyncCommitAgainstLiveTimeline,
 } from "./isolation";
 import {
@@ -18,6 +19,7 @@ import {
   type ChronicleCurationPatch,
   type ChronicleEventRecord,
   type ChroniclePromiseRecord,
+  type ChronicleProseSearchHit,
   type CuratorChatTurn,
   type CuratorSourceBundle,
   type PlayerSafeChronicleInput,
@@ -133,6 +135,10 @@ export function ingestChronicleBaseline(
       epistemicTier: "reader_observed",
       certainty: "uncertain",
       provenanceKind: "historical_summary_only",
+      turnRole: t.role,
+      isOpening: t.isOpening,
+      speakerName: t.speakerName,
+      swipeCount: t.swipeCount,
       involvedEntities: [],
       holders: [],
       // Never masquerade a historical summary as a verbatim prose quote!
@@ -147,10 +153,11 @@ export function ingestChronicleBaseline(
     if (seenEventIds.has(id)) continue;
     seenEventIds.add(id);
     proseCoveredFloors.add(m.floor);
+    const floorTurn = turnByFloor.get(m.floor);
     events.push({
       id,
       floor: m.floor,
-      swipeId: 0,
+      swipeId: floorTurn?.swipeId ?? 0,
       branchSig: safeInput.fingerprint.branchSig,
       revealedAtFloor: m.floor,
       volumeNumber: m.volume,
@@ -159,6 +166,10 @@ export function ingestChronicleBaseline(
       epistemicTier: "reader_observed",
       certainty: "confirmed",
       provenanceKind: m.provenanceKind,
+      turnRole: floorTurn?.role,
+      isOpening: floorTurn?.isOpening,
+      speakerName: floorTurn?.speakerName,
+      swipeCount: floorTurn?.swipeCount,
       involvedEntities: extractConfirmedCharsFromText(m.evidenceQuote),
       holders: [],
       evidenceQuote: m.evidenceQuote,
@@ -181,6 +192,7 @@ export function ingestChronicleBaseline(
     if (!seenEventIds.has(traceId)) {
       seenEventIds.add(traceId);
       proseCoveredFloors.add(tr.floor);
+      const floorTurn = turnByFloor.get(tr.floor);
       events.push({
         id: traceId,
         floor: tr.floor,
@@ -193,6 +205,10 @@ export function ingestChronicleBaseline(
         epistemicTier: "reader_observed",
         certainty: "confirmed",
         provenanceKind: tr.provenanceKind,
+        turnRole: floorTurn?.role,
+        isOpening: floorTurn?.isOpening,
+        speakerName: floorTurn?.speakerName,
+        swipeCount: floorTurn?.swipeCount,
         // Strictly confirmed public characters present in verified prose — NEVER promote tr.focus (shops/items) to a character!
         involvedEntities: extractConfirmedCharsFromText(tr.echo),
         holders: [],
@@ -211,10 +227,11 @@ export function ingestChronicleBaseline(
       if (!seenEventIds.has(payoffId)) {
         seenEventIds.add(payoffId);
         proseCoveredFloors.add(tr.payoffFloor);
+        const payoffTurn = turnByFloor.get(tr.payoffFloor);
         events.push({
           id: payoffId,
           floor: tr.payoffFloor,
-          swipeId: 0,
+          swipeId: payoffTurn?.swipeId ?? 0,
           branchSig: safeInput.fingerprint.branchSig,
           revealedAtFloor: tr.payoffFloor,
           volumeNumber: safeInput.volumeNumber,
@@ -223,6 +240,10 @@ export function ingestChronicleBaseline(
           epistemicTier: "reader_observed",
           certainty: "confirmed",
           provenanceKind: tr.payoffProvenanceKind || "prose_excerpt_only",
+          turnRole: payoffTurn?.role,
+          isOpening: payoffTurn?.isOpening,
+          speakerName: payoffTurn?.speakerName,
+          swipeCount: payoffTurn?.swipeCount,
           involvedEntities: extractConfirmedCharsFromText(tr.payoffNote),
           holders: [],
           evidenceQuote: tr.payoffNote,
@@ -949,6 +970,64 @@ export function applyChronicleCurationPatch(
   };
 }
 
+function buildProseSearchExcerpt(prose: string, queryLen: number, firstIdx: number): string {
+  const prevNl = prose.lastIndexOf("\n", firstIdx);
+  const paraRawStart = prevNl >= 0 ? prevNl + 1 : 0;
+  const nextNl = prose.indexOf("\n", firstIdx + queryLen);
+  const paraRawEnd = nextNl >= 0 ? nextNl : prose.length;
+  const para = prose.slice(paraRawStart, paraRawEnd).trim();
+  if (!para) {
+    const start = Math.max(0, firstIdx - 70);
+    const end = Math.min(prose.length, firstIdx + queryLen + 90);
+    return `${start > 0 ? "…" : ""}${prose.slice(start, end).trim()}${end < prose.length ? "…" : ""}`;
+  }
+  if (para.length <= 220) {
+    return para;
+  }
+
+  const leadingTrim = prose.slice(paraRawStart, paraRawEnd).indexOf(para);
+  const paraStartOffset = paraRawStart + Math.max(0, leadingTrim);
+  const relIdx = Math.max(0, firstIdx - paraStartOffset);
+
+  const units = segmentParagraphIntoIntactUnits(para);
+  if (units.length > 1) {
+    let cursor = 0;
+    let matchUnitIdx = -1;
+    for (let i = 0; i < units.length; i++) {
+      const pos = para.indexOf(units[i], cursor);
+      const uStart = pos >= 0 ? pos : cursor;
+      const uEnd = uStart + units[i].length;
+      if (relIdx >= uStart && relIdx < uEnd) {
+        matchUnitIdx = i;
+        break;
+      }
+      cursor = uEnd;
+    }
+
+    if (matchUnitIdx >= 0 && units[matchUnitIdx].length <= 220) {
+      let winStart = matchUnitIdx;
+      let winEnd = matchUnitIdx;
+      const startsWithQuote = /^[“‘「『"]/.test(units[winStart].trimStart());
+      if (startsWithQuote && winStart > 0 && units[winStart - 1].length + units[winStart].length <= 260) {
+        winStart -= 1;
+      }
+      const spanLen = (s: number, e: number) => {
+        let len = 0;
+        for (let k = s; k <= e; k++) len += units[k].length;
+        return len;
+      };
+      if (winStart > 0 && spanLen(winStart - 1, winEnd) <= 220) winStart -= 1;
+      if (winEnd + 1 < units.length && spanLen(winStart, winEnd + 1) <= 220) winEnd += 1;
+      const joined = units.slice(winStart, winEnd + 1).join("");
+      return `${winStart > 0 ? "…" : ""}${joined}${winEnd + 1 < units.length ? "…" : ""}`;
+    }
+  }
+
+  const start = Math.max(0, relIdx - 70);
+  const end = Math.min(para.length, relIdx + queryLen + 90);
+  return `${start > 0 ? "…" : ""}${para.slice(start, end).trim()}${end < para.length ? "…" : ""}`;
+}
+
 export interface ProjectedChronicleView {
   viewFloor: number;
   maxFloor: number;
@@ -965,6 +1044,13 @@ export interface ProjectedChronicleView {
       attributionNote?: ChronicleAttributionNote;
     }
   >;
+  /**
+   * Direct cleaned-prose hits strictly `<= viewFloor` (populated ONLY when `searchQuery` is non-empty).
+   * Enables locating tail prose on floors already indexed by NDE records without duplicating whole floors
+   * as events in default view, without masquerading raw prose as confirmed facts, and without stamping
+   * identical hits onto every NDE fact on the same floor.
+   */
+  proseSearchHits: ChronicleProseSearchHit[];
   characters: ChronicleCharacterRecord[];
   promises: ChroniclePromiseRecord[];
   causalLinks: ChronicleCausalLink[];
@@ -1316,10 +1402,90 @@ export function projectChronicleAtFloor(
   }
   verifiedAttributions.sort((a, b) => a.floor - b.floor);
 
+  // Step 6: Full-floor cleaned prose search strictly <= clampedFloor (when searchQuery is active)
+  const proseSearchHits: ChronicleProseSearchHit[] = [];
+  if (query) {
+    const baseEventsByFloor = new Map<number, ChronicleEventRecord[]>();
+    for (const ev of baseVisibleEventMap.values()) {
+      const arr = baseEventsByFloor.get(ev.floor);
+      if (arr) arr.push(ev);
+      else baseEventsByFloor.set(ev.floor, [ev]);
+    }
+    const visibleEventMatchedFloors = new Set(visibleEvents.map((ev) => ev.floor));
+
+    const sortedVisibleProseTurns = store.turns
+      .filter((t) => t.floor <= clampedFloor && t.sourceKind === "chat_prose" && t.prose.length > 0)
+      .sort((a, b) => a.floor - b.floor);
+
+    for (const turn of sortedVisibleProseTurns) {
+      const turnTier: "pc_known" | "reader_observed" =
+        turn.role === "user" ? "pc_known" : "reader_observed";
+      if (
+        opts?.epistemicFilter &&
+        opts.epistemicFilter !== "all_visible" &&
+        opts.epistemicFilter !== turnTier
+      ) {
+        continue;
+      }
+
+      const floorEvents = baseEventsByFloor.get(turn.floor) || [];
+      if (
+        floorEvents.length > 0 &&
+        !opts?.includeHidden &&
+        floorEvents.every((ev) => hiddenSet.has(ev.id))
+      ) {
+        // Strictly honor hidden-floor exclusion: hidden content must NEVER resurface via search!
+        continue;
+      }
+
+      if (opts?.onlyBookmarked) {
+        const hasVisibleBookmarked = floorEvents.some(
+          (ev) => bookmarkSet.has(ev.id) && (opts.includeHidden || !hiddenSet.has(ev.id))
+        );
+        if (!hasVisibleBookmarked) continue;
+      }
+
+      const lowerProse = turn.prose.toLowerCase();
+      const firstIdx = lowerProse.indexOf(query);
+      if (firstIdx < 0) continue;
+
+      let matchCount = 0;
+      let searchPos = firstIdx;
+      while (searchPos >= 0) {
+        matchCount += 1;
+        searchPos = lowerProse.indexOf(query, searchPos + query.length);
+      }
+
+      const hasIndexedFactsOnFloor = floorEvents.some(
+        (ev) =>
+          ev.sourceKind === "fact_ledger" ||
+          ev.sourceKind === "milestone" ||
+          ev.sourceKind === "planted_trace" ||
+          ev.sourceKind === "trace_payoff"
+      );
+
+      proseSearchHits.push({
+        floor: turn.floor,
+        swipeId: turn.swipeId,
+        role: turn.role,
+        isOpening: turn.isOpening,
+        speakerName: turn.speakerName,
+        swipeCount: turn.swipeCount,
+        epistemicTier: turnTier,
+        matchedExcerpt: buildProseSearchExcerpt(turn.prose, query.length, firstIdx),
+        matchStartOffset: firstIdx,
+        matchCount,
+        hasIndexedFactsOnFloor,
+        coveredByVisibleEventMatch: visibleEventMatchedFloors.has(turn.floor),
+      });
+    }
+  }
+
   return {
     viewFloor: clampedFloor,
     maxFloor: store.latestObservedFloor,
     events: visibleEvents,
+    proseSearchHits,
     characters: Array.from(visibleCharMap.values()).sort(
       (a, b) => b.lastMentionedFloor - a.lastMentionedFloor || a.firstSeenFloor - b.firstSeenFloor
     ),

@@ -231,6 +231,21 @@ export function FloorContextInspector({
         </div>
       </div>
 
+      {/* Independently Extracted Floor Summary (shown separately when prose also exists) */}
+      {turn.sourceKind === "chat_prose" && turn.summary && (
+        <div
+          className="rounded-md border px-3 py-2 flex flex-col gap-1 text-xs"
+          style={{ borderColor: t.hairline, backgroundColor: t.surfaceSubtle }}
+        >
+          <div className="text-[11px] font-medium" style={{ color: t.inkMuted }}>
+            本楼独立提取的摘要（非正文原句）
+          </div>
+          <div className="leading-relaxed whitespace-pre-wrap" style={{ color: t.inkSecondary }}>
+            {renderHighlightedText(turn.summary, searchQuery, t.accentSoft, t.inkPrimary)}
+          </div>
+        </div>
+      )}
+
       {/* Purely Structural Breakdown (Quotes vs Unquoted Narration) for Assistant Floors */}
       {turn.sourceKind === "chat_prose" &&
         turn.role === "assistant" &&
