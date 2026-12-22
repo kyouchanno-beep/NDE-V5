@@ -174,7 +174,7 @@ test("V5.4-P3-1: relation guidance stays a single concise conditional reference 
       d0_pressure: "subtle",
       d0_pressure_reason: "静坐交心让戏",
       scene_shifted: false,
-      player_stance: "engaging",
+      player_stance: "investing",
     },
     6,
     api
@@ -207,7 +207,7 @@ test("V5.4-P3-1: relation guidance stays a single concise conditional reference 
       d0_pressure: "subtle",
       d0_pressure_reason: "温存延续让戏",
       scene_shifted: false,
-      player_stance: "engaging",
+      player_stance: "investing",
     },
     8,
     api
@@ -233,7 +233,7 @@ test("V5.4-P3-1: relation guidance stays a single concise conditional reference 
       d0_pressure: "subtle",
       d0_pressure_reason: "安稳相处让戏",
       scene_shifted: false,
-      player_stance: "engaging",
+      player_stance: "investing",
     },
     10,
     api
@@ -385,7 +385,7 @@ test("V5.4-P3-2: complete 4-branch offline replay with full context, Brain commi
         d0_pressure: "subtle",
         d0_pressure_reason: "玩家顺势深谈",
         scene_shifted: false,
-        player_stance: "engaging",
+        player_stance: "investing",
         focus_signal: {
           focus: "三号泊位放行核验",
           entities: ["周慎行", "三号泊位"],
@@ -416,7 +416,7 @@ test("V5.4-P3-2: complete 4-branch offline replay with full context, Brain commi
         d0_pressure: "subtle",
         d0_pressure_reason: "纵深推进",
         scene_shifted: false,
-        player_stance: "engaging",
+        player_stance: "investing",
         focus_signal: {
           focus: "三号泊位放行核验",
           entities: ["周慎行", "三号泊位"],
@@ -427,6 +427,59 @@ test("V5.4-P3-2: complete 4-branch offline replay with full context, Brain commi
       api
     );
     assert.equal(stA.macro.funnel?.mode, "converged", "Branch A Turn 2 converges naturally");
+
+    // Negative contrast (P2 stance hygiene): if Sync outputs invalid enum "engaging" or omits player_stance
+    // during unconfirmed unilateral consumption, validation sanitizes it to undefined and MUST NOT converge.
+    {
+      let stInvalid = clonePlain(sharedState);
+      stInvalid = runSyncStep(
+        stInvalid,
+        {
+          fact_line: "周慎行自顾自把三号泊位旧台账摊开，顾宁暂未表态。",
+          intensity: "friction",
+          tension_mood: "conflict",
+          next_stage_mode: "play_picks",
+          consumed_spark_ids: [],
+          in_progress_spark_ids: [sp1Id],
+          d0_pick_ids: [sp1Id],
+          d0_pressure: "subtle",
+          scene_shifted: false,
+          player_stance: "engaging",
+        },
+        4,
+        api
+      );
+      assert.equal(stInvalid.macro.funnel?.mode, "candidate");
+      assert.equal(stInvalid.macro.funnel?.candidate?.hasStructuredHook, false);
+
+      stInvalid = runSyncStep(
+        stInvalid,
+        {
+          fact_line: "周慎行顺手合上旧台账把单方核销收尾，顾宁仍未明确接话。",
+          intensity: "friction",
+          tension_mood: "conflict",
+          next_stage_mode: "play_picks",
+          consumed_spark_ids: [sp1Id],
+          in_progress_spark_ids: [],
+          d0_pick_ids: [sp2Id],
+          d0_pressure: "subtle",
+          scene_shifted: false,
+          player_stance: "engaging",
+        },
+        6,
+        api
+      );
+      assert.notEqual(
+        stInvalid.macro.funnel?.mode,
+        "converged",
+        "Invalid enum 'engaging' sanitized to undefined MUST NOT promote unconfirmed unilateral consumption"
+      );
+      assert.equal(
+        evaluateBrainWakeup(stInvalid, api, 6, false).shouldWake,
+        false,
+        "Invalid/missing stance unilateral consumption MUST NOT trigger converge wakeup"
+      );
+    }
 
     // Pre-replan F6 @D0 check (before Brain deepens the box)
     const d0BeforeA = compileD0(stA, api);
@@ -510,7 +563,7 @@ test("V5.4-P3-2: complete 4-branch offline replay with full context, Brain commi
         d0_pick_ids: [],
         improv_seed: "玩家绕开原件争执，改用港务市政电子豁免单直接重构放行前提",
         scene_shifted: false,
-        player_stance: "engaging",
+        player_stance: "investing",
         a02_updates: [
           {
             id: "HL_CLEAR",
@@ -604,7 +657,7 @@ test("V5.4-P3-2: complete 4-branch offline replay with full context, Brain commi
         expired_spark_ids: [sp2Id],
         d0_pick_ids: [],
         scene_shifted: false,
-        player_stance: "engaging",
+        player_stance: "investing",
         a02_updates: [
           {
             id: "HL_CLEAR",
@@ -644,7 +697,7 @@ test("V5.4-P3-2: complete 4-branch offline replay with full context, Brain commi
         expired_spark_ids: [sp3ExitId],
         d0_pick_ids: [],
         scene_shifted: true,
-        player_stance: "engaging",
+        player_stance: "withdrawing",
       },
       6,
       api

@@ -734,6 +734,7 @@ export function buildCrossSceneSyncR2PairFixtures() {
     }
   );
 
+  const HISTORICAL_PRE_FIX_DEGRADED_FOCUS_R2 = "扣在桌面的私人手机亮起屏幕";
   const threeFocusStates: ThreeFocusStatesComparison = {
     productionSettledFocus: {
       label: productionConvergedFocus,
@@ -741,9 +742,12 @@ export function buildCrossSceneSyncR2PairFixtures() {
       sparkFocusTag: smsSpark.focusTag ?? null,
       sparkSourceId: smsSpark.sourceId || "",
       derivationPath:
-        "applySyncResult -> advanceFunnel -> deriveFocusLabel(SP_96_4): focusTag=undefined -> sourceId=\"\" -> onstage_spark 首标点截断",
-      isSemanticallyDegraded: productionConvergedFocus === "扣在桌面的私人手机亮起屏幕",
-      note: "现行生产代码未经任何人工覆盖直接结算出的真实焦点原文，表现为起手道具/动作片段而非玩家真实投入目标。",
+        "applySyncResult -> advanceFunnel -> deriveFocusLabel(SP_96_4): focusTag=undefined -> sourceId=\"\" -> 无词表 compactFocusContext(onstage_spark, 72) 保留可辨认事项上下文（历史修复前曾首标点截断为「扣在桌面的私人手机亮起屏幕」）",
+      isSemanticallyDegraded: productionConvergedFocus === HISTORICAL_PRE_FIX_DEGRADED_FOCUS_R2,
+      note:
+        productionConvergedFocus === HISTORICAL_PRE_FIX_DEGRADED_FOCUS_R2
+          ? "现行生产代码未经任何人工覆盖直接结算出的真实焦点原文，表现为起手道具/动作片段而非玩家真实投入目标。"
+          : "现行生产代码未经任何人工覆盖直接结算出的真实焦点原文：已不再首标点退化为纯道具碎片「扣在桌面的私人手机亮起屏幕」，完整保留「小研发室负责人 / 提前招标 / 压价」上下文；仍与研究侧人工焦点及跨场后 F100 实际目标严格区分。",
     },
     researchManualFocusUpperBound: {
       label: RESEARCH_MANUAL_SEMANTIC_FOCUS_R2,
@@ -765,7 +769,7 @@ export function buildCrossSceneSyncR2PairFixtures() {
     fullPipelinePathDiff.hasOrderingChange
       ? "交接包 ⑥：未落地候场切口因 activeFocusText 变动触发排序重排（有序 LCS Diff 实测 hasOrderingChange=true）"
       : "交接包 ⑥（顺序敏感监测项）：本次 SP_96_4 样本有序 LCS Diff 实测未触发行序重排（hasOrderingChange=false），但生产 rankCrossBoxSparks 依赖 activeFocusText，在其他焦点文本下仍可能引入排序混杂",
-    "交接包 ⑦ 与尾部透镜 A09_CONVERGE_DEPTH：反事实路径组携带的是退化后的生产焦点「扣在桌面的私人手机亮起屏幕」而非准确语义焦点",
+    `交接包 ⑦ 与尾部透镜 A09_CONVERGE_DEPTH：反事实路径组携带现行生产结算焦点「${productionConvergedFocus}」（仍不同于人工干预焦点）`,
   ];
 
   const section7ProdLine =
@@ -1858,40 +1862,49 @@ function runProbe08ProductionFocusSemanticDegradation(): Exp0ProbeSummaryItem {
   const tr = pair.focusDegradationTrace;
   const states = pair.threeFocusStates;
 
-  const expectedDegradedFocus = "扣在桌面的私人手机亮起屏幕";
+  const historicalDegradedFocus = "扣在桌面的私人手机亮起屏幕";
+  const actualSettledFocus = tr.convergedFocusAfterT2Counterfactual;
   const sparkMissingStructuredLabels =
     tr.sparkId === "SP_96_4" && tr.sparkFocusTag === null && tr.sparkSourceId === "";
-  const productionSettledToPropClause =
-    tr.candidateFocusAfterT1 === expectedDegradedFocus &&
-    tr.convergedFocusAfterT2Counterfactual === expectedDegradedFocus;
+  const preservedMatterContextWithoutPropTruncation =
+    tr.candidateFocusAfterT1 === actualSettledFocus &&
+    actualSettledFocus !== historicalDegradedFocus &&
+    actualSettledFocus.includes("小研发室负责人") &&
+    actualSettledFocus.includes("提前招标") &&
+    actualSettledFocus.includes("压价");
   const propagatedIntoTickPrompt =
-    tr.tickPromptSection7Line.includes(`当前聚焦「${expectedDegradedFocus}」`) &&
-    tr.tailLensA09Line.includes(`当前聚焦：${expectedDegradedFocus}`);
+    tr.tickPromptSection7Line.includes(`当前聚焦「${actualSettledFocus}」`) &&
+    tr.tailLensA09Line.includes(`当前聚焦：${actualSettledFocus}`);
   const threeStatesStrictlySeparated =
-    states.productionSettledFocus.label === expectedDegradedFocus &&
+    states.productionSettledFocus.label === actualSettledFocus &&
+    states.productionSettledFocus.isSemanticallyDegraded === false &&
     states.researchManualFocusUpperBound.isResearchIntervention === true &&
     states.researchManualFocusUpperBound.label !== states.productionSettledFocus.label &&
     states.playerActualInvestedTarget.label !== states.productionSettledFocus.label;
 
   const passed =
     sparkMissingStructuredLabels &&
-    productionSettledToPropClause &&
+    preservedMatterContextWithoutPropTruncation &&
     propagatedIntoTickPrompt &&
     threeStatesStrictlySeparated;
 
   return {
     probeId: "EXP0-08",
-    title: "独立审计补充：生产焦点语义退化追踪（SP_96_4 → deriveFocusLabel → Tick Prompt 与三类焦点态分离）",
+    title: "独立审计补充：生产焦点上下文保真追踪（SP_96_4 → deriveFocusLabel → Tick Prompt 与三类焦点态分离）",
     category: "audit_finding",
     passed,
     keyFinding:
-      "真实生产链路未作覆盖：SP_96_4 因 Spread 期 focusTag=undefined 且 sourceId=\"\"，经 deriveFocusLabel 按首标点截断 onstage_spark，将 Candidate 与 Converged 焦点退化结算为「扣在桌面的私人手机亮起屏幕」，并原样传入 Tick Prompt ⑦ 与尾部透镜 A09；报告严格区分生产退化焦点、人工研究上限对照与玩家实际投入目标三类状态。",
+      "真实生产链路未作覆盖：历史版本曾因 SP_96_4 缺 focusTag/sourceId 而按首标点截断为纯道具片段「扣在桌面的私人手机亮起屏幕」；现行无词表 compactFocusContext(72) 在 Candidate、Converged、Tick Prompt ⑦ 与尾部透镜 A09 中均完整保留「小研发室负责人 / 提前招标 / 压价」可辨认事项上下文，同时报告仍严格区分生产结算焦点、人工研究上限对照与玩家实际投入目标三类状态。",
     details: {
       assetProof: pair.assetProof,
+      historicalPreFixBaseline: {
+        preFixDegradedPropClause: historicalDegradedFocus,
+        note: "保留历史修前首标点截断对照，不再把旧载体截断当作现行通过条件。",
+      },
       propagationChain: {
         step1_sparkFields: pair.smsSparkSnapshot,
         step2_deriveFocusLabelRule:
-          "nde-v5/funnel.ts deriveFocusLabel(): 优先 sp.focusTag（空）→ 次选 sp.sourceId（空串）→ 回退 onstage_spark 首个中文标点前子句",
+          "nde-v5/funnel.ts deriveFocusLabel(): 优先 sp.focusTag（空）→ 次选 sp.sourceId（空串）→ 回退无词表 compactFocusContext(onstage_spark, 72) 保留完整可辨认事项上下文（历史旧版曾按首个中文标点截断）",
         step3_candidateFocusAfterT1: tr.candidateFocusAfterT1,
         step4_convergedFocusAfterT2Counterfactual: tr.convergedFocusAfterT2Counterfactual,
         step5_tickPromptSection7Line: tr.tickPromptSection7Line,

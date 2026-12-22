@@ -151,25 +151,24 @@ export function sanitizeFunnelState(raw: unknown): NarrativeFunnelState {
 }
 
 /**
+ * Pure structural punctuation/whitespace normalizer (ZERO wordlists, pronoun tables,
+ * particle lists, or single-character stopword filters).
+ */
+function normalizeStructuralText(text: string): string {
+  return String(text || "")
+    .toLowerCase()
+    .replace(/[，。！？、：；“”"'（）()【】\[\]—…·\-《》|｜\s]+/g, " ")
+    .trim();
+}
+
+/**
  * Checks whether two entity-stripped text spans share a substantive contiguous topic phrase
  * (either an alphanumeric identifier >= 4 chars or a contiguous CJK run >= `minCjkLen` chars)
- * after stripping pronoun+preposition scaffolds and splitting on core Chinese grammatical particles
- * (`的/了/着/过/得`). Avoids brittle stopword lists and prevents repeated sentence frames like
- * "玩家向XX询问..." or "XX点了点头，..." from causing false convergence.
+ * using pure punctuation/whitespace segmentation (zero pronoun/particle wordlists).
  */
 function hasSharedContiguousTopic(aText: string, bText: string, minCjkLen = 4): boolean {
-  const normalize = (s: string): string =>
-    String(s || "")
-      .toLowerCase()
-      .replace(
-        /(?:玩家|主角|角色|对方|自己|彼此|双方|众人|大家|他|她|它|你|我)[向对朝给把将请与和跟同]?/g,
-        " "
-      )
-      .replace(/[，。！？、：；“”"'（）()【】\[\]—…·\-《》|｜\s的了着过得]+/g, " ")
-      .trim();
-
-  const segsA = normalize(aText).split(/\s+/).filter(Boolean);
-  const segsB = normalize(bText).split(/\s+/).filter(Boolean);
+  const segsA = normalizeStructuralText(aText).split(/\s+/).filter(Boolean);
+  const segsB = normalizeStructuralText(bText).split(/\s+/).filter(Boolean);
   if (segsA.length === 0 || segsB.length === 0) return false;
 
   // 1. Shared alphanumeric identifier (>= 4 chars)
@@ -266,14 +265,13 @@ function hasSemanticOverlap(
   if (!topicB) return false;
 
   // 1. Clean short non-sentence focus tag verbatim match (e.g. "玉佩", "盐税账本", "青铜徽记")
-  // Explicitly excludes clauses containing punctuation or aspect/structural particles ("点了点头", etc.)
+  // Structural punctuation check only (zero pronoun or particle wordlists).
   const focusIsPureEntity = normEntitiesA.includes(lowerA) && aExtraContexts.length === 0;
   const isCleanShortTag =
     topicFocusA.length >= 2 &&
     topicFocusA.length <= 10 &&
     !focusIsPureEntity &&
-    !/[，。！？、：；\s的了着过得]/.test(topicFocusA) &&
-    !/^(?:玩家|主角|对方|自己)/.test(topicFocusA);
+    !/[，。！？、：；\s]/.test(topicFocusA);
   if (isCleanShortTag && topicB.includes(topicFocusA)) {
     return true;
   }
@@ -336,76 +334,70 @@ export function isSparkBoundToFocus(
   return hasSemanticOverlap(cleanFocus, entities, spark.onstage_spark || "", []);
 }
 
-function normalizeTopicFragments(text: string): string {
-  return String(text || "")
-    .toLowerCase()
-    .replace(
-      /(?:玩家|主角|角色|对方|自己|彼此|双方|众人|大家|他|她|它|你|我)[向对朝给把将请与和跟同]?/g,
-      " "
-    )
-    .replace(/[，。！？、：；“”"'（）()【】\[\]—…·\-《》|｜\s的了着过得在是有不也就都正才刚再已向对朝给把将请与和跟同]+/g, " ")
-    .trim();
-}
+/**
+ * Collects independent, disjoint shared spans between two punctuation-normalized texts
+ * (ZERO wordlists, stopwords, pronoun/particle filters, or leading-char heuristics):
+ * - Any maximal contiguous CJK match of length >= 2 (whether 2 chars or 8 chars) counts as
+ *   EXACTLY ONE span, so a single incidental shared phrase or clause-head ("此时", "这时候",
+ *   "就在这时候") can NEVER be double-counted as multiple independent anchors.
+ * - Shared alphanumeric identifiers (>= 4 chars) each count as 1 span.
+ */
+function collectDisjointSharedSpans(aText: string, bText: string): string[] {
+  const normA = normalizeStructuralText(aText);
+  const normB = normalizeStructuralText(bText);
+  if (!normA || !normB) return [];
 
-function collectSubstantiveBigrams(text: string): Set<string> {
-  const out = new Set<string>();
-  const norm = normalizeTopicFragments(text);
-  for (const seg of norm.split(/\s+/).filter(Boolean)) {
+  const segsA = normA.split(/\s+/).filter(Boolean);
+  const segsB = normB.split(/\s+/).filter(Boolean);
+  if (segsA.length === 0 || segsB.length === 0) return [];
+
+  const cjkRunsA: string[] = [];
+  const alphaA = new Set<string>();
+  for (const seg of segsA) {
     for (const m of seg.matchAll(/[\u4e00-\u9fff]{2,}/g)) {
-      const run = m[0];
-      for (let i = 0; i <= run.length - 2; i++) {
-        out.add(run.slice(i, i + 2));
-      }
+      cjkRunsA.push(m[0]);
     }
     for (const m of seg.matchAll(/[a-z0-9_]{4,}/g)) {
-      out.add(m[0]);
+      alphaA.add(m[0]);
     }
   }
-  return out;
-}
+  const hasCjkSubstrInA = (sub: string): boolean => cjkRunsA.some((r) => r.includes(sub));
 
-function countNonOverlappingSharedBigrams(aText: string, bText: string): number {
-  const gramsA = collectSubstantiveBigrams(aText);
-  if (gramsA.size === 0) return 0;
-  const normB = normalizeTopicFragments(bText);
-  let count = 0;
+  const found: string[] = [];
   const seen = new Set<string>();
-  for (const seg of normB.split(/\s+/).filter(Boolean)) {
+
+  for (const seg of segsB) {
+    for (const m of seg.matchAll(/[a-z0-9_]{4,}/g)) {
+      const tok = m[0];
+      if (alphaA.has(tok) && !seen.has(tok)) {
+        seen.add(tok);
+        found.push(tok);
+      }
+    }
+    if (cjkRunsA.length === 0) continue;
     for (const m of seg.matchAll(/[\u4e00-\u9fff]{2,}/g)) {
       const run = m[0];
       let i = 0;
       while (i <= run.length - 2) {
-        const bg = run.slice(i, i + 2);
-        if (gramsA.has(bg) && !seen.has(bg)) {
-          seen.add(bg);
-          count += 1;
-          i += 2; // advance non-overlapping so a single 3-char run does not double count
-        } else {
+        if (!hasCjkSubstrInA(run.slice(i, i + 2))) {
           i += 1;
+          continue;
         }
+        let end = i + 2;
+        while (end < run.length && hasCjkSubstrInA(run.slice(i, end + 1))) {
+          end += 1;
+        }
+        const span = run.slice(i, end);
+        if (!seen.has(span)) {
+          seen.add(span);
+          found.push(span);
+        }
+        i = end;
       }
     }
   }
-  return count;
-}
 
-/**
- * Wordlist-free structural cross-field subject anchor:
- * Extracts a leading 2-char CJK subject ONLY when `characterStance` opens with it AND
- * `onstage_spark` also contains it (structural agreement across two separate fields,
- * avoiding any scene/time/action wordlists).
- */
-function extractCrossFieldSubjectAnchor(spark: SparkItem): string {
-  const stance = String(spark.characterStance || "")
-    .trim()
-    .replace(/^[「『《【"'“”（(]+/, "")
-    .trim();
-  if (!stance) return "";
-  const m = stance.match(/^([\u4e00-\u9fff]{2})/);
-  if (!m) return "";
-  const candidate = m[1].toLowerCase();
-  const onstageLow = String(spark.onstage_spark || "").toLowerCase();
-  return onstageLow.includes(candidate) ? candidate : "";
+  return found;
 }
 
 export interface SparkEventRelevanceParams {
@@ -413,22 +405,28 @@ export interface SparkEventRelevanceParams {
   factInvolved: string[];
   allBoxSparks?: SparkItem[];
   competingSparks?: SparkItem[];
+  /** Retained for signature compatibility only; d0_pick_ids NEVER adds attribution score or proves matter relevance. */
   d0PickIds?: string[];
   playerName?: string;
 }
 
 export interface SparkEventRelevanceResult {
-  /** Strictly order-independent discriminative score for multi-spark focus attribution. */
+  /** Strictly order-independent matter-evidence score (0 whenever `relevant === false`). */
   score: number;
-  /** True ONLY when `factLine` has genuine, non-protagonist-only event relevance to this spark. */
+  /** True ONLY when `factLine` has matter-level structural evidence pointing to this spark (never person-only or single-fragment). */
   relevant: boolean;
 }
 
 /**
- * Evaluates event-level relevance between a Sync `fact_line` / `fact_involved` and a specific plot spark.
- * - Automatically identifies ubiquitous/protagonist entities (from `playerName` or entities shared across
- *   multiple distinct plot sparks) so high-frequency protagonist co-occurrence never causes cross-talk.
- * - Strictly independent of spark array ordering.
+ * Evaluates matter-level event relevance between a turn-level Sync `fact_line` / `fact_involved`
+ * and a specific plot spark without any wordlists, stopwords, or leading-char heuristics:
+ * - Same-person co-occurrence alone (even for a non-ubiquitous counterparty) NEVER proves relevance.
+ * - A single incidental shared prose substring (e.g. "此时" / "这时候" / "就在这时候") NEVER proves relevance.
+ * - `d0PickIds` NEVER adds score or allows a non-relevant candidate to win attribution.
+ * - Requires at least one of three pure structural matter evidences:
+ *   1) Verbatim match of an explicit non-entity structured label (`focusTag` or `sourceId`), OR
+ *   2) >= 2 disjoint (independent) non-entity shared spans between `fact_line` and the spark, OR
+ *   3) A non-entity span from `focusTag`/`sourceId` corroborated by an exclusive counterparty entity.
  */
 export function evaluateSparkEventRelevance(
   spark: SparkItem,
@@ -469,11 +467,10 @@ export function evaluateSparkEventRelevance(
   const allBoxPlot = (params.allBoxSparks || []).filter(
     (s) => s && s.sourceType !== "trace" && !s.isSafeExit
   );
-  const entityPool = normInvolved.length > 0 ? normInvolved : [];
   const sparkTextOf = (s: SparkItem): string =>
     `${s.focusTag || ""} ${s.sourceId || ""} ${s.onstage_spark || ""} ${s.characterStance || ""}`.toLowerCase();
 
-  for (const ent of entityPool) {
+  for (const ent of normInvolved) {
     if (competingPlot.length >= 2) {
       const hits = competingPlot.filter((s) => sparkTextOf(s).includes(ent)).length;
       if (hits >= 2) ubiquitous.add(ent);
@@ -483,24 +480,16 @@ export function evaluateSparkEventRelevance(
       if (hits >= 2) ubiquitous.add(ent);
     }
   }
-  // Also detect ubiquitous 2-char subjects across competing sparks or all box plot sparks
-  // (e.g., the main NPC on a 1-on-1 character card who appears across multiple sparks in the box)
+  // Detect spans shared across EVERY competing spark (e.g. protagonist name omitted from playerName)
   if (competingPlot.length >= 2) {
-    const firstGrams = collectSubstantiveBigrams(sparkTextOf(competingPlot[0]));
-    for (const bg of firstGrams) {
-      if (competingPlot.every((s) => sparkTextOf(s).includes(bg))) {
-        ubiquitous.add(bg);
+    const sharedAcrossFirstTwo = collectDisjointSharedSpans(
+      sparkTextOf(competingPlot[0]),
+      sparkTextOf(competingPlot[1])
+    );
+    for (const span of sharedAcrossFirstTwo) {
+      if (competingPlot.every((s) => sparkTextOf(s).includes(span))) {
+        ubiquitous.add(span);
       }
-    }
-  }
-  if (allBoxPlot.length >= 2) {
-    const anchorCounts = new Map<string, number>();
-    for (const sp of allBoxPlot) {
-      const a = extractCrossFieldSubjectAnchor(sp);
-      if (a) anchorCounts.set(a, (anchorCounts.get(a) || 0) + 1);
-    }
-    for (const [anchor, count] of anchorCounts.entries()) {
-      if (count >= 2) ubiquitous.add(anchor);
     }
   }
 
@@ -512,72 +501,55 @@ export function evaluateSparkEventRelevance(
   );
 
   const ubiquitousArr = Array.from(ubiquitous);
-  const factNoUbiq = stripMentions(cleanFactLow, ubiquitousArr);
-  const factNoEntities = stripMentions(cleanFactLow, [...normInvolved, ...ubiquitousArr]);
-  const sparkNoEntities = stripMentions(sparkCoreText, [...normInvolved, ...ubiquitousArr]);
+  const entitiesToStrip = [...normInvolved, ...ubiquitousArr];
+  const factNoEntities = stripMentions(cleanFactLow, entitiesToStrip);
+  const sparkNoEntities = stripMentions(sparkCoreText, entitiesToStrip);
 
-  // 1) Tag / sourceId match (after stripping ubiquitous protagonist entities)
-  const tagSourceRaw = `${spark.focusTag || ""} ${spark.sourceId || ""}`.toLowerCase().trim();
-  const tagSourceNoUbiq = stripMentions(tagSourceRaw, ubiquitousArr);
-  const tagGrams = collectSubstantiveBigrams(tagSourceNoUbiq);
-  let tagMatch = false;
-  for (const tg of tagGrams) {
-    if (factNoUbiq.includes(tg)) {
-      tagMatch = true;
+  // 1) Explicit structured topic label (`focusTag` / `sourceId`) match (non-entity core required)
+  const rawStructuredLabels = [spark.focusTag || "", spark.sourceId || ""]
+    .map((s) => s.trim().toLowerCase())
+    .filter((s) => s.length >= 2);
+  let exactStructuredLabelMatch = false;
+  let structuredLabelPartMatch = false;
+  for (const lbl of rawStructuredLabels) {
+    const lblNoEntities = stripMentions(lbl, entitiesToStrip).trim();
+    if (lblNoEntities.length < 2) continue;
+    if (cleanFactLow.includes(lbl)) {
+      exactStructuredLabelMatch = true;
+      structuredLabelPartMatch = true;
       break;
     }
-  }
-
-  // 2) Non-entity contiguous 3+ char topic phrase match (e.g. "失踪弟子", "拍卖行底细", "暗中搭伙")
-  const topicPhrase3 = hasSharedContiguousTopic(factNoEntities, sparkNoEntities, 3);
-
-  // 3) >= 2 distinct non-overlapping 2-char non-entity stems (e.g. "周转" + "女修")
-  const distinctBigrams = countNonOverlappingSharedBigrams(factNoEntities, sparkNoEntities);
-  const multiBigramMatch = distinctBigrams >= 2;
-
-  // 4) Non-ubiquitous structural cross-field subject anchor match
-  const leadAnchor = extractCrossFieldSubjectAnchor(spark);
-  const leadAnchorMatch =
-    Boolean(leadAnchor) &&
-    !ubiquitous.has(leadAnchor) &&
-    factNoUbiq.includes(leadAnchor) &&
-    unmatchedNonUbiqEntities.length === 0;
-
-  // Event relevance (strictly independent of d0PickIds so an unrelated beat cannot hijack a picked spark).
-  // Shared ubiquitous protagonist+main-NPC co-occurrence MUST NOT imply topic relevance (same NPC can
-  // talk about two different matters at the same table); non-ubiquitous leadAnchor / discriminative entity still works.
-  const hasTopicEvidence = tagMatch || topicPhrase3 || multiBigramMatch;
-  const hasExclusiveCounterparty =
-    matchedDiscriminativeEntities.length >= 1 &&
-    unmatchedNonUbiqEntities.length === 0 &&
-    (competingPlot.length >= 2 || allBoxPlot.length >= 2 || leadAnchorMatch);
-
-  const relevant = hasTopicEvidence || hasExclusiveCounterparty || leadAnchorMatch;
-
-  // Discriminative score (strictly order-independent)
-  let score = 0;
-  if (tagMatch) score += 4;
-  if (topicPhrase3) score += 4;
-  if (multiBigramMatch) score += 3;
-  score += matchedDiscriminativeEntities.length * 3;
-  if (leadAnchorMatch) score += 3;
-
-  // Continuity preference signal: if d0_pick_ids uniquely selects a strict subset of competing sparks
-  const pickSet = new Set(
-    (params.d0PickIds || []).map((id) => String(id || "").trim().toLowerCase()).filter(Boolean)
-  );
-  if (pickSet.size > 0 && competingPlot.length >= 2) {
-    const pickedCompetingCount = competingPlot.filter((s) =>
-      pickSet.has(s.id.toLowerCase())
-    ).length;
-    if (pickedCompetingCount > 0 && pickedCompetingCount < competingPlot.length) {
-      if (pickSet.has(spark.id.toLowerCase())) {
-        score += 2;
-      }
+    if (collectDisjointSharedSpans(lblNoEntities, factNoEntities).length >= 1) {
+      structuredLabelPartMatch = true;
     }
   }
 
-  return { score, relevant };
+  // 2) Independent disjoint non-entity shared spans between `fact_line` and the spark
+  const disjointSpans = collectDisjointSharedSpans(sparkNoEntities, factNoEntities);
+  const disjointNonEntityCount = disjointSpans.length;
+
+  // 3) Exclusive counterparty entity (can ONLY corroborate an explicit structured label overlap;
+  //    never sufficient on its own because the same person can have two unrelated matters in one scene)
+  const hasExclusiveCounterparty =
+    matchedDiscriminativeEntities.length >= 1 && unmatchedNonUbiqEntities.length === 0;
+
+  const relevant =
+    exactStructuredLabelMatch ||
+    disjointNonEntityCount >= 2 ||
+    (structuredLabelPartMatch && hasExclusiveCounterparty);
+
+  if (!relevant) {
+    return { score: 0, relevant: false };
+  }
+
+  // Strictly order-independent matter-evidence score (zero d0_pick_ids bonus)
+  let score = 0;
+  if (exactStructuredLabelMatch) score += 4;
+  if (disjointNonEntityCount >= 2) score += 3 + Math.min(3, disjointNonEntityCount - 2);
+  if (structuredLabelPartMatch && hasExclusiveCounterparty) score += 3;
+  score += matchedDiscriminativeEntities.length * 2;
+
+  return { score, relevant: true };
 }
 
 function selectAttributedSparks(
@@ -600,18 +572,22 @@ function selectAttributedSparks(
       factInvolved: params.factInvolved,
       allBoxSparks: params.allBoxSparks,
       competingSparks: candidates,
-      d0PickIds: params.d0PickIds,
       playerName: params.playerName,
     }),
   }));
-  let maxScore = 0;
-  for (const item of scored) {
-    if (item.evalRes.score > maxScore) maxScore = item.evalRes.score;
-  }
-  if (maxScore <= 0) {
+  // ONLY candidates with verified matter-level relevance may compete; non-relevant candidates
+  // can NEVER win via array order or d0_pick_ids selection.
+  const relevantScored = scored.filter((item) => item.evalRes.relevant && item.evalRes.score > 0);
+  if (relevantScored.length === 0) {
     return { attributed: [], ambiguous: true };
   }
-  const winners = scored.filter((item) => item.evalRes.score === maxScore).map((item) => item.sp);
+  let maxScore = 0;
+  for (const item of relevantScored) {
+    if (item.evalRes.score > maxScore) maxScore = item.evalRes.score;
+  }
+  const winners = relevantScored
+    .filter((item) => item.evalRes.score === maxScore)
+    .map((item) => item.sp);
   if (winners.length === 1) {
     return { attributed: winners, ambiguous: false };
   }

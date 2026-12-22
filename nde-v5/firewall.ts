@@ -742,7 +742,16 @@ export function compileAdvisoryCompass(
     scanCueLines.push(scanSparkHeading);
     selectedSparks.forEach((sp, i) => {
       if (sp.inProgress && sp.sourceType !== "trace") {
-        const cleanProgress = stripNegativeSpoilerBans(sp.inProgressSummary || "");
+        const lastSyncedFloor = state.micro.lastSyncedFloor || 0;
+        const isStaleProgressSummary =
+          Boolean(sp.inProgressSummary) &&
+          lastSyncedFloor > 0 &&
+          typeof sp.inProgressFloor === "number" &&
+          sp.inProgressFloor > 0 &&
+          sp.inProgressFloor < lastSyncedFloor;
+        const cleanProgress = isStaleProgressSummary
+          ? ""
+          : stripNegativeSpoilerBans(sp.inProgressSummary || "");
         const topicLabel = stripNegativeSpoilerBans(sp.focusTag || sp.sourceId || "当前交互");
         // Conservative verbatim pass-through (after spoiler-ban scrub only): deterministic code
         // must NEVER slice, rewrite, or drop natural-language conditions, negations, or subjects.

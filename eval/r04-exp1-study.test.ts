@@ -90,22 +90,30 @@ test("R04 Exp 1 离线研究：焦点语义质量与连续性（R1 改名重置 
   assert.equal(fc.r1.t3BrainPromptHasBigPizzaDepth, false);
   assert.equal(fc.r1.t3BrainPromptHasLandedL0, false);
 
-  // R2：SP_96_4 动作载体首句压过 improv_seed；翻转 T2 scene_shifted=false 仍收束在手机动作焦点上并传进 Brain Prompt
+  // R2：历史版本曾因首标点截断退化为「扣在桌面的私人手机亮起屏幕」；现行无词表 compactFocusContext(72) 完整保留「小研发室负责人 / 提前招标 / 压价」上下文
+  const expectedR2PreservedFocus =
+    "扣在桌面的私人手机亮起屏幕，小研发室负责人发来两条语气紧绷的短讯——提前招标的风声已经传进实验室，对方试探着问是不是大厂打算趁机压价";
   assert.deepEqual(fc.r2.t1ConsumedSparkIds, ["SP_96_4"]);
   assert.deepEqual(fc.r2.t1InProgressSparkIds, ["SP_96_1"]);
-  assert.equal(fc.r2.t1FocusFromConsumedCarrierFirstClause, true);
-  assert.equal(fc.r2.t1DerivedFocus, "扣在桌面的私人手机亮起屏幕");
-  // 即使不取已核销 SP_96_4，无 focusTag 的 in_progress SP_96_1 仍会退化为首句场景载体“桌面摊开的底价核对表旁”
-  assert.equal(fc.r2.t1FocusIfIgnoringConsumedCarrier, "桌面摊开的底价核对表旁");
+  assert.equal(fc.r2.t1FocusFromConsumedCarrierFirstClause, false);
+  assert.equal(fc.r2.t1FocusPreservesMatterContext, true);
+  assert.equal(fc.r2.t1DerivedFocus, expectedR2PreservedFocus);
+  // 若忽略已核销 SP_96_4，无 focusTag 的 in_progress SP_96_1 同样完整保留“底价核对表”与“实验补充记录”上下文，不再截为“桌面摊开的底价核对表旁”
+  assert.notEqual(fc.r2.t1FocusIfIgnoringConsumedCarrier, "桌面摊开的底价核对表旁");
+  assert.ok(
+    fc.r2.t1FocusIfIgnoringConsumedCarrier.includes("底价核对表") &&
+      fc.r2.t1FocusIfIgnoringConsumedCarrier.includes("实验补充记录")
+  );
   assert.ok(fc.r2.t1FocusIfFallbackToImprovSeed.includes("工业园"));
   assert.equal(fc.r2.t2ProductionShouldWake, true);
   assert.equal(fc.r2.t2ProductionBrainPromptHasBigPizzaDepth, false);
 
-  assert.equal(fc.r2.cfT2SceneShiftedFalse.convergedFocus, "扣在桌面的私人手机亮起屏幕");
+  assert.equal(fc.r2.cfT2SceneShiftedFalse.convergedFocus, expectedR2PreservedFocus);
   assert.equal(fc.r2.cfT2SceneShiftedFalse.shouldWake, true);
   assert.equal(fc.r2.cfT2SceneShiftedFalse.brainPromptHasBigPizzaDepth, true);
   assert.equal(fc.r2.cfT2SceneShiftedFalse.brainPromptHasLandedL0, true);
-  assert.equal(fc.r2.cfT2SceneShiftedFalse.brainPromptContainsDegradedPhoneFocus, true);
+  assert.equal(fc.r2.cfT2SceneShiftedFalse.brainPromptContainsDegradedPhoneFocus, false);
+  assert.equal(fc.r2.cfT2SceneShiftedFalse.brainPromptContainsPreservedMatterFocus, true);
 
   // R4：同人换目标（排污经办人），【当前聚焦焦点】行仅见「老梁动向」未附 L0 目标摘要，T1/T2 持续锁死并重复选旧门廊试探卡 SP_102_1
   assert.equal(fc.r4.initialFocus, "老梁动向");
@@ -136,7 +144,10 @@ test("R04 Exp 1 离线研究：正向基线（P2A/P2B）保护与 P1 未覆盖�
   assert.equal(pos.p2bActiveBreather.t2Stance, "investing");
   assert.equal(pos.p2bActiveBreather.t1StageMode, "climax_blank");
   assert.equal(pos.p2bActiveBreather.t2StageMode, "climax_blank");
-  assert.equal(pos.p2bActiveBreather.convergedFocus, "周叙与许岚当晚的小约定：不谈盛科也不看表");
+  assert.equal(
+    pos.p2bActiveBreather.convergedFocus,
+    "周叙与许岚当晚的小约定：不谈盛科也不看表，先吃顿热乎的"
+  );
   assert.equal(pos.p2bActiveBreather.t2A02MutedPatent, true);
   assert.equal(pos.p2bActiveBreather.neverWokeBrain, true);
 

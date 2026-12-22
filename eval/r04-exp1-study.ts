@@ -129,6 +129,7 @@ export interface R04Exp1StudyReport {
       t1ImprovSeed: string;
       t1DerivedFocus: string;
       t1FocusFromConsumedCarrierFirstClause: boolean;
+      t1FocusPreservesMatterContext: boolean;
       t1FocusIfIgnoringConsumedCarrier: string;
       t1FocusIfFallbackToImprovSeed: string;
       t2ProductionFunnelAfter: string;
@@ -142,6 +143,7 @@ export interface R04Exp1StudyReport {
         brainPromptHasBigPizzaDepth: boolean;
         brainPromptHasLandedL0: boolean;
         brainPromptContainsDegradedPhoneFocus: boolean;
+        brainPromptContainsPreservedMatterFocus: boolean;
       };
     };
     r4: {
@@ -561,6 +563,10 @@ export function runR04Exp1OfflineStudy(rootDir = process.cwd()): R04Exp1StudyRep
         t1DerivedFocus: r2Base[0].stateAfter.macro.funnel?.candidate?.focus || "",
         t1FocusFromConsumedCarrierFirstClause:
           r2Base[0].stateAfter.macro.funnel?.candidate?.focus === "扣在桌面的私人手机亮起屏幕",
+        t1FocusPreservesMatterContext:
+          (r2Base[0].stateAfter.macro.funnel?.candidate?.focus || "").includes("小研发室负责人") &&
+          (r2Base[0].stateAfter.macro.funnel?.candidate?.focus || "").includes("提前招标") &&
+          r2Base[0].stateAfter.macro.funnel?.candidate?.focus !== "扣在桌面的私人手机亮起屏幕",
         t1FocusIfIgnoringConsumedCarrier: r2T1FocusIfIgnoringConsumedCarrier,
         t1FocusIfFallbackToImprovSeed: r2T1FocusIfFallbackToImprovSeed,
         t2ProductionFunnelAfter: r2Base[1].funnelAfter,
@@ -574,7 +580,10 @@ export function runR04Exp1OfflineStudy(rootDir = process.cwd()): R04Exp1StudyRep
           brainPromptHasBigPizzaDepth: r2NoShiftFullPrompt.includes("大披萨纵深模式"),
           brainPromptHasLandedL0: r2NoShiftFullPrompt.includes("已落地 L0"),
           brainPromptContainsDegradedPhoneFocus:
-            r2NoShiftFullPrompt.includes("扣在桌面的私人手机亮起屏幕"),
+            r2NoShiftFullPrompt.includes("当前聚焦「扣在桌面的私人手机亮起屏幕」"),
+          brainPromptContainsPreservedMatterFocus:
+            r2NoShiftFullPrompt.includes("小研发室负责人") &&
+            r2NoShiftFullPrompt.includes("提前招标"),
         },
       },
       r4: {

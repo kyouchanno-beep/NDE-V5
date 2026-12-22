@@ -212,13 +212,16 @@ test("Exp 0 offline suite: all 8 probes pass deterministically with 0 HTTP, veri
       playerActualInvestedTarget: { label: string };
     };
   };
-  assert.equal(p8Details.propagationChain.step3_candidateFocusAfterT1, "扣在桌面的私人手机亮起屏幕");
-  assert.equal(p8Details.propagationChain.step4_convergedFocusAfterT2Counterfactual, "扣在桌面的私人手机亮起屏幕");
-  assert.ok(p8Details.propagationChain.step5_tickPromptSection7Line.includes("扣在桌面的私人手机亮起屏幕"));
-  assert.ok(p8Details.propagationChain.step6_tailLensA09Line.includes("扣在桌面的私人手机亮起屏幕"));
-  assert.equal(p8Details.threeFocusStates.productionSettledFocus.label, "扣在桌面的私人手机亮起屏幕");
+  const expectedPreservedFocus =
+    "扣在桌面的私人手机亮起屏幕，小研发室负责人发来两条语气紧绷的短讯——提前招标的风声已经传进实验室，对方试探着问是不是大厂打算趁机压价";
+  assert.notEqual(p8Details.propagationChain.step3_candidateFocusAfterT1, "扣在桌面的私人手机亮起屏幕");
+  assert.equal(p8Details.propagationChain.step3_candidateFocusAfterT1, expectedPreservedFocus);
+  assert.equal(p8Details.propagationChain.step4_convergedFocusAfterT2Counterfactual, expectedPreservedFocus);
+  assert.ok(p8Details.propagationChain.step5_tickPromptSection7Line.includes(expectedPreservedFocus));
+  assert.ok(p8Details.propagationChain.step6_tailLensA09Line.includes(expectedPreservedFocus));
+  assert.equal(p8Details.threeFocusStates.productionSettledFocus.label, expectedPreservedFocus);
   assert.equal(p8Details.threeFocusStates.productionSettledFocus.sourceSparkId, "SP_96_4");
-  assert.equal(p8Details.threeFocusStates.productionSettledFocus.isSemanticallyDegraded, true);
+  assert.equal(p8Details.threeFocusStates.productionSettledFocus.isSemanticallyDegraded, false);
   assert.equal(p8Details.threeFocusStates.researchManualFocusUpperBound.isResearchIntervention, true);
   assert.notEqual(
     p8Details.threeFocusStates.researchManualFocusUpperBound.label,
@@ -642,7 +645,11 @@ test("Exp 2 Brain compare: enforces <=4 hard cap (0 HTTP on overflow), compares 
     assert.equal(cat.pairedPromptDiff.aHasBigPizzaDepth, false);
     assert.equal(cat.pairedPromptDiff.bHasBigPizzaDepth, true);
     assert.equal(cat.singleVariableCheck.valid, true);
-    assert.equal(cat.threeFocusStates.productionSettledFocus.label, "扣在桌面的私人手机亮起屏幕");
+    assert.equal(
+      cat.threeFocusStates.productionSettledFocus.label,
+      "扣在桌面的私人手机亮起屏幕，小研发室负责人发来两条语气紧绷的短讯——提前招标的风声已经传进实验室，对方试探着问是不是大厂打算趁机压价"
+    );
+    assert.equal(cat.threeFocusStates.productionSettledFocus.isSemanticallyDegraded, false);
     assert.ok(
       cat.cases.some((c) => c.caseId === "EXP2-P1-PATH-CF" && c.group === "optional_pool"),
       "Confounded full dispatch path case must remain preserved in optional_pool"
@@ -728,7 +735,7 @@ test("Exp 2 Brain compare: enforces <=4 hard cap (0 HTTP on overflow), compares 
     assert.ok(md.markdown.includes("自然承接已落地事实"));
     assert.ok(md.markdown.includes("EXP2-P1A"));
     assert.ok(md.markdown.includes("EXP2-P1B"));
-    assert.ok(md.markdown.includes("扣在桌面的私人手机亮起屏幕"));
+    assert.ok(md.markdown.includes("小研发室负责人发来两条语气紧绷的短讯"));
 
     // Catalog exposes saved Exp 1 snapshots with 3-way classification for Exp 2 import
     const fullCat = getPhase2Catalog(rootDir);

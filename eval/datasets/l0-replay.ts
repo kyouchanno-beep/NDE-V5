@@ -683,8 +683,8 @@ export const L0_REPLAY_CHECKS: L0ReplayCheck[] = [
   {
     id: "L0-10",
     module: "in_progress_and_d0",
-    title: "进行中语义隔离（正文起手 ≠ 玩家投入）、防 Case B 震荡与 Q5 @D0 压制旧起手",
-    description: "验证 3 轮连续结算：in_progress 在 observing 时不触发收束且不跌回 Spread，@D0 压制过时起手句改传最新公开进展，玩家 investing 时自然收束。",
+    title: "进行中语义隔离（正文起手 ≠ 玩家投入）、事项级归属与 Q5 @D0 压制旧起手",
+    description: "验证连续结算：in_progress 在 observing 时不触发收束且不跌回 Spread；仅共享人名时诚实退回中性续演且拦截同人无关事实污染；具事项锚点的公开进展正常入 @D0；玩家 investing 时自然收束。",
     severity: "invariant",
     run: () => {
       let st = createDefaultState("l0_inprog");
@@ -724,13 +724,39 @@ export const L0_REPLAY_CHECKS: L0ReplayCheck[] = [
       st.micro.nextD0Action = "pick";
       st.micro.nextD0PickIds = ["SP_TALK"];
 
-      // Turn 1: initial injection + Sync marks in_progress while player only observes
+      // Turn 1: initial injection + Sync marks in_progress with person-only fact (honest degradation)
       const d0First = compileAdvisoryCompass(st, { d0PressureMode: "auto" });
       st = incrementShownSparks(st, d0First.selectedSparkIds, 11);
+      const stBeforeTurn1 = JSON.parse(JSON.stringify(st));
+
+      // Negative contrast: same person ("玄骨"), unrelated matter ("腿上旧伤又渗血") MUST NOT contaminate SP_TALK
+      const stUnrelated = applySyncResult(
+        JSON.parse(JSON.stringify(stBeforeTurn1)),
+        {
+          fact_line: "玄骨腿上旧伤又渗血了。",
+          fact_involved: ["玄骨"],
+          consumed_spark_ids: [],
+          in_progress_spark_ids: ["SP_TALK"],
+          expired_spark_ids: [],
+          intensity: "friction",
+          next_stage_mode: "play_picks",
+          d0_pick_ids: ["SP_TALK"],
+          player_stance: "observing",
+        },
+        11
+      ).state;
+      const d0Unrelated = compileAdvisoryCompass(stUnrelated, { d0PressureMode: "auto" });
+      const blockedUnrelatedSamePerson =
+        stUnrelated.micro.recentFacts.some((f) => (f.fact || "").includes("玄骨腿上旧伤又渗血了")) &&
+        !stUnrelated.macro.sparks.find((s) => s.id === "SP_TALK")?.inProgressSummary &&
+        !d0Unrelated.d0Text.includes("旧伤又渗血");
+
+      // Turn 1a: original phrasing shares only person name "玄骨" -> honest neutral continuation without false attribution
       st = applySyncResult(
         st,
         {
           fact_line: "玄骨刚抛出合作话头，玩家暂未表态仅静观其变。",
+          fact_involved: ["玄骨"],
           consumed_spark_ids: [],
           in_progress_spark_ids: ["SP_TALK"],
           expired_spark_ids: [],
@@ -743,13 +769,36 @@ export const L0_REPLAY_CHECKS: L0ReplayCheck[] = [
       ).state;
       const heldCandidateNotPromoted =
         st.macro.funnel?.mode === "candidate" && st.macro.funnel?.candidate?.engagedTurns === 1;
+      const d0Neutral = compileAdvisoryCompass(st, { d0PressureMode: "auto" });
+      const honestNeutralContinuation =
+        !d0Neutral.d0Text.includes("试探是否联手夺取虚天鼎") &&
+        d0Neutral.d0Text.includes("进行中承接") &&
+        d0Neutral.d0Text.includes("沿前文已起手的「密谈开价」互动继续顺势推进一步或自然收尾") &&
+        !d0Neutral.d0Text.includes("最新公开进展");
 
-      // Turn 2: @D0 continuation suppresses stale opening sentence
+      // Turn 2: matter-anchored public progress on SP_TALK while observing -> enters @D0 最新公开进展 without promoting
+      st = applySyncResult(
+        st,
+        {
+          fact_line: "玄骨传音开价提出联手夺取虚天鼎的初步条件，玩家暂未表态仅静观其变。",
+          fact_involved: ["玄骨"],
+          consumed_spark_ids: [],
+          in_progress_spark_ids: ["SP_TALK"],
+          expired_spark_ids: [],
+          intensity: "friction",
+          next_stage_mode: "play_picks",
+          d0_pick_ids: ["SP_TALK"],
+          player_stance: "observing",
+        },
+        12
+      ).state;
+      const heldCandidateAfterMatterFact =
+        st.macro.funnel?.mode === "candidate" && st.macro.funnel?.candidate?.engagedTurns === 1;
       const d0Second = compileAdvisoryCompass(st, { d0PressureMode: "auto" });
-      const suppressedOldOpening =
+      const suppressedOldOpeningWithMatterProgress =
         !d0Second.d0Text.includes("试探是否联手夺取虚天鼎") &&
         d0Second.d0Text.includes("进行中承接") &&
-        d0Second.d0Text.includes("玄骨刚抛出合作话头");
+        d0Second.d0Text.includes("最新公开进展：玄骨传音开价提出联手夺取虚天鼎的初步条件");
 
       // Turn 3: Player actively invests -> promotes cleanly to Converged
       st = applySyncResult(
@@ -764,16 +813,22 @@ export const L0_REPLAY_CHECKS: L0ReplayCheck[] = [
           d0_pick_ids: ["SP_TALK"],
           player_stance: "investing",
         },
-        12
+        13
       ).state;
       const promotedOnInvesting = st.macro.funnel?.mode === "converged";
 
-      const passed = heldCandidateNotPromoted && suppressedOldOpening && promotedOnInvesting;
+      const passed =
+        blockedUnrelatedSamePerson &&
+        heldCandidateNotPromoted &&
+        honestNeutralContinuation &&
+        heldCandidateAfterMatterFact &&
+        suppressedOldOpeningWithMatterProgress &&
+        promotedOnInvesting;
       return {
         passed,
         summary: passed
-          ? "observing 保住 Candidate 不误收束不震荡，@D0 压制过时起手改传最新进展，investing 自然收束"
-          : `校验异常：heldCand=${heldCandidateNotPromoted}, suppressedOld=${suppressedOldOpening}, promoted=${promotedOnInvesting}`,
+          ? "observing 保住 Candidate 不震荡；同人无关事实零污染，仅人名重合诚实中性续演，具事项锚点进展入 @D0，investing 自然收束"
+          : `校验异常：blockedUnrelated=${blockedUnrelatedSamePerson}, heldCand=${heldCandidateNotPromoted}, neutral=${honestNeutralContinuation}, heldMatter=${heldCandidateAfterMatterFact}, suppressedOld=${suppressedOldOpeningWithMatterProgress}, promoted=${promotedOnInvesting}`,
       };
     },
   },

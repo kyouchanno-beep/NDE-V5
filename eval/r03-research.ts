@@ -2417,7 +2417,7 @@ export function runOldHouseRelevancePhrasingContrast(
     scoreLeaderFlipped:
       rows[0].leader !== "tie" && rows[1].leader !== "tie" && rows[0].leader !== rows[1].leader,
     antiGamingConclusion:
-      "两条语义等价的事实摘要仅因表层措辞不同，相关性分数即在 B 与 E 之间反转；因此该分数只能证明“Arm E 未破坏相关性底线（relevant 均为 true）”，绝不能解释为“Arm E 的相关性显著高于 B”，亦明确禁止为了刷高该分数去改写 Brain 提示词或维护场景关键词/正则表。",
+      "两条语义等价的事实摘要仅因表层措辞不同，B 与 E 的相对分差即发生偏移（去词表后由原措辞平分 tie 变为等价措辞 B 领先）；但二者在两条措辞下均稳定保持 relevant=true 且不丢承接，因此该分数只能证明“Arm E 未破坏相关性底线（relevant 均为 true）”，绝不能解释为某一方相关性显著更高，亦明确禁止为了刷高该分数去改写 Brain 提示词或维护场景关键词/正则表。",
   };
 }
 

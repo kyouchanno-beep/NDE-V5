@@ -1895,16 +1895,22 @@ test("Pre-live Patch 3: BRAIN-07 4-way counterfactual scheduling & scene_shifted
     "Real parseBrainProseOutput produces empty sourceId/focusTag on plot sparks"
   );
 
-  // D1: Same F98/F100/F102 receipts on real REF box -> converges via shared '港务冷库' substring,
-  // but deriveFocusLabel falls back to pure transitional clause '顺着电梯口那一面' (missing '老梁')
+  // D1: Same F98/F100/F102 receipts on real REF box -> converges via shared '港务冷库' substring;
+  // historically deriveFocusLabel fell back to pure transitional clause '顺着电梯口那一面' (missing '老梁'),
+  // and now preserves the identifiable matter context including '老梁' & '一楼大堂吧' without any wordlist.
   const trackD1 = run3TurnTrack({ baseMode: "ref_parsed", f98Shift: false, f102Shift: true });
   assert.equal(trackD1.mode98, "candidate");
   assert.equal(trackD1.mode100, "converged");
   assert.equal(trackD1.mode102, "converged");
-  assert.equal(
-    trackD1.st.macro.funnel?.converged?.focus,
+  const trackD1Focus = trackD1.st.macro.funnel?.converged?.focus || "";
+  assert.notEqual(
+    trackD1Focus,
     "顺着电梯口那一面",
-    "Untagged REF box falls back to weak transitional clause as converged focus label"
+    "Untagged REF box must no longer fall back to bare transitional clause missing '老梁'"
+  );
+  assert.ok(
+    trackD1Focus.includes("老梁") && trackD1Focus.includes("一楼大堂吧"),
+    `Untagged REF box converged focus should preserve identifiable matter context, got: ${trackD1Focus}`
   );
 
   // D2: When F98 clue ('港务冷库通行副卡') lives in improv_seed without verbatim repeat in F98 fact_line,

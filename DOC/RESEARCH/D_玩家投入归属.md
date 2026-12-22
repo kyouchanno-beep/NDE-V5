@@ -1,155 +1,176 @@
-# D · 谁在推进哪件事（玩家投入归属修复、返工修正与复核报告）
+# D · 玩家投入归属与进行中进展归属（收尾施工与完整复核报告）
 
-> **任务单**：`DOC/BUILD/D.md`（返工版：*NPC 把事办完了，玩家答应了吗？*）/ `DOC/BUILD/README.md`  
-> **角色**：Build D（生产代码改动严格限定于 `nde-v5/funnel.ts`、`nde-v5/state.ts`、`nde-v5/prompts.ts` + `nde-v5/focus-attribution.test.ts` 与本报告）  
+> **任务单**：`DOC/BUILD/D.md`（收尾版：*戏已经开了，哪件事真的改变了它？*）/ `DOC/BUILD/README.md`  
+> **角色**：Build D（严格分为 **P1 生产修复与回归** 和 **P2 受影响离线回放、动态报告与历史结论校准** 两阶段交付）  
 > **证据分层约定**：下文严格区分 `[实玩观察]`、`[源码确认]`、`[离线复现]`、`[确定性修复]`、`[待真模型验证]`。  
-> **版本演进说明**：本文保留首轮复现脉络，并在各节明确标出**返工版修正**（移除焦点词表 + 修复未确认核销误算投入），不覆盖历史发现、不模糊首轮与返工差异。
+> **版本演进说明**：本文保留前两轮（首轮投入归属 + 返工无词表焦点与未确认核销脱钩）的脉络与证据，并完整记录本次收尾 **P1** 与 **P2** 的全部改动、反例修前/修后对照与验证结果，不覆盖历史发现、不混淆各阶段边界。
 
 ---
 
 ## 一、玩家最先感受到的变化
 
-1. **NPC 单方面把事办完、把卡核销，后台不再擅自当成“玩家已经答应入坑”**：
-   - 当同桌吃饭时 NPC 一边应承一边顺手把接单拍摄方案定下（或临走拍板），Sync 为了不重复推送旧切口而将卡片标记 `consumed_spark_ids=[spA]` 并记账 `fact_line`——即便 Sync 在该轮漏传 `player_stance` 或输出了非法字符串（如 `"engaging"` 等，经清洗后立场缺失），**卡片照常退场、事实照常留档，但后台绝不再凭这次核销给玩家补记投入、升级为 `converged`、击穿 Brain 冷静期、向 Brain 宣称“玩家持续投入”，也不再误挂 `A09_CONVERGE_DEPTH`**。
-   - 无论当前处于减速换气（`decelerate`）还是常规节奏（`play_picks`），也无论此前是 Candidate 起手还是从 Spread 起步单方核销，都不会凭一次无立场核销提前锁线或为下一轮预存错误投入依据。
-2. **焦点名称不再靠猜词表截句，也不再把地点前提当成事项本身**：
-   - 彻底移除首轮引入的前导状语词表以及焦点路径上的既有场景/时间词表；既不再把顾问反例「借款人终于答应提前还款，林晚却迟迟不肯收钱」因句首“借”字误跳过还款承诺，也不再退回首逗号截断把「在便利店吧台或返家后」当成观察焦点。
-   - 有可信 `focusTag` / `sourceId` 时优先沿用；没有可靠短标签时，直接保留足以辨认事项的完整原卡上下文（配合 `sourceSparkIds` 与绑定原文），同时明确**标签文本、共享地点、动作词或同桌人物共现绝不构成玩家投入证明**。
-3. **不误伤真正想玩的正例，也不强行替玩家锁死 B**：
-   - 玩家换地点、换载体主动去谈 A（如去河边拍外景并谈分成），只要 Sync 确认 `player_stance="investing"`，依然顺滑收束进 Converged 并把真实事项交给 Brain；
-   - 玩家前序已确认过真实投入（`hasStructuredHook=true`）的候选，不会因后续某轮 Sync 漏传一个 `player_stance` 就把既有投入证据一笔抹掉；
-   - 缺失 `player_stance` 不会被一刀切当成拒绝（`withdrawing`），不会吞掉整轮，也不会屏蔽冷却到期等其他正当 Brain 唤醒；
-   - 玩家随口追问一次父母去向（B），只留在近期实绩里自然承接，不会被系统强行扩成必须追完的“寻亲长线”。
+1. **同一位角色身上发生别的事，不再串戏写进正在进行的切口**：
+   - 当一场戏已经起手（例如「密谈开价」正处于 `in_progress`），而这一轮角色只是腿上旧伤渗血、或发生了一件与谈价无关的事，后台照常把新事实记进近期实绩，但**绝不会把旧伤渗血贴成「密谈开价」的“最新公开进展”塞进下一轮 `@D0`**。
+   - 若当轮事实只共享了人名、从文字结构上无法确认它改写了这张进行中切口，后台会**诚实退回中性续演提示**（压住过时的起手句、保住观察态，但绝不张冠李戴地宣称“最新公开进展”）；只有当事实真的带有该事项本身的实质锚点时，才会把最新公开进展写入 `@D0`。
+2. **同一句头或同时发生的外界变化，不再串门污染在场切口**：
+   - 当门房正催收房租（`in_progress`），这一轮台前发生的却是「此时海面升起了大雾」「这会儿海面升起了大雾」「就在这时候海面升起了大雾」等天气/环境变化，无论原卡与事实是否共用“此时 / 这时候 / 就在这时候”之类句头，大雾都只作为独立实绩留档，**绝不再被吸进催房租切口的 `inProgressSummary` 或 `@D0`**。
+3. **上一轮的旧进展不会在后面回合冒充“本轮最新公开进展”，`d0_pick_ids` 也不再替无关卡抢归属**：
+   - 当进行中切口在后续回合没有新的事项级归属进展时，旧回合遗留的 `inProgressSummary` 会被清掉（含旧档在 `@D0` 编译层的楼层兜底保护），避免过期一句反复冒充本轮最新进展；多张进行中卡并存时，绝不再凭 `d0_pick_ids` 偏置让无关卡抢赢归属。
+4. **此前两轮已生效的体验改善继续完整保留**：
+   - NPC 单方把事办完、核销卡片，若缺少合法的 `player_stance="investing"`（含省略或 `"engaging"` 等非法值），后台不再擅自当成玩家答应入坑、不再击穿冷静期误挂 `A09_CONVERGE_DEPTH`；
+   - 无 `focusTag`/`sourceId` 的切口不再靠词表猜句或首逗号截成纯道具/地点片段（如“扣在桌面的私人手机亮起屏幕”、“顺着电梯口那一面”），而是保留足以辨认事项的完整上下文。
 
 ---
 
-## 二、工作区基线与改动清单
+## 二、工作区基线与分阶段文件清单
 
-> **环境诚实说明**：当前沙箱工作区 `/app/applet` 不存在 `.git` 目录，因此未执行也未虚报 `git fetch` / `git pull` / `git commit`。以下以实际文件清单与 SHA-256 校验记录可辨认基线。
+> **环境诚实说明**：当前沙箱工作区 `/app/applet` 不存在 `.git` 目录，因此未执行也未虚报 `git fetch` / `git pull` / `git commit`。以下以实际修改清单与 SHA-256 校验记录可辨认基线。
 
-### 本轮改动与新增文件（严格遵守 `DOC/BUILD/D.md` 文件归属）
+### P1 · 生产修复与引擎回归（仅限生产源码与 `D-1`~`D-7` 回归）
 
-| 类型 | 路径 | 返工版职责摘要 | SHA-256 |
+| 类型 | 路径 | P1 职责摘要 | SHA-256 |
 | --- | --- | --- | --- |
-| 修改（生产） | `nde-v5/funnel.ts` | ① 彻底删除首轮焦点词表（`FRAMING_CLAUSE_START_RE`、`FRAMING_TEMPORAL_COND_END_RE`、`isFramingLeadClause`、`finalizeFocusClause`、`extractCoreEventClause`）及既有场景/时间词表（`GENERIC_SCAFFOLD_LEAD_RE`、`extractLeadingAnchor`）；② 用无词表结构化逻辑 `compactFocusContext(72)` + `extractCrossFieldSubjectAnchor` 替代；③ 修复 `advanceFunnelOnSync` 中 Candidate 态、Candidate 交接与 Spread 态对 `matchedConsumedSparks` / `attributedConsumedPlotSparks` 的投入归属判定，令核销成立与投入确认彻底脱钩，并保护已有 `hasStructuredHook=true` 不被单次缺字段抹掉 | `98e36d62c63c251dba09ab305a105860e507c217f99bb15567c8e2865391ab57` |
-| 修改（生产） | `nde-v5/state.ts` | 保留首轮防御性兜底：当漏斗最终态不是 `converged` 时清除残留 `pendingConvergePierce` / `convergePierceReason`（返工无额外变更） | `9155baae0e0cde139042a57498438f7cfe5930c1bfd47e563a58f678830c0e7e` |
-| 修改（生产） | `nde-v5/prompts.ts` | 保留首轮观察卡绑定、玩家原话核验、同桌多话题区分与 Spread L0 零泄漏门控；新增区分“绑定切口已核销但尚未确认玩家投入”（`（已核销）` + `前序切口已核销，尚未确认玩家本人投入`）与“正文已起手尚未确认玩家投入”，确保下一次 `buildBrainTickPrompt` 与 `buildSyncPrompt` 均诚实反映不确定状态 | `17eae1380676fb830f8ad2a43057298b8d80860ce0b8d5cdc16a58ed66f643e7` |
-| 修改（测试） | `nde-v5/focus-attribution.test.ts` | 重写并扩展 6 组离线回归（`D-1` ~ `D-6`）：覆盖无词表焦点上下文（含顾问反例「借款人终于答应提前还款，林晚却迟迟不肯收钱」与条件开头样本）、共享地点/人物非证明检查、完整 `validateAndSanitizeSyncResult -> applySyncResult -> evaluateBrainWakeup -> buildBrainTickPrompt` 矩阵（`observing`/`uninvolved`/省略/非法值 × `decelerate`/`play_picks` + Spread 单方核销 + 已有投入保留 + 不屏蔽正当唤醒）、跨题材武侠驿站、旧档/Swipe/回滚，以及保留的 `D-6` 同形反例 | `bdd1a3ff5d1dda77e42aa4c33a7add88117b662457c934f9beb54975d6d9e9f3` |
+| 修改（生产） | `nde-v5/funnel.ts` | ① 清除全部残留代词/助词/单字过滤词表（`hasSharedContiguousTopic`、`hasSemanticOverlap`），整块删除 `normalizeTopicFragments`、`collectSubstantiveBigrams`、`countNonOverlappingSharedBigrams` 与 `extractCrossFieldSubjectAnchor`；② 新增纯标点/空白归一化 `normalizeStructuralText` 与不重叠极长共享片段统计 `collectDisjointSharedSpans`（任意单个共享句头/片段恒计 1）；③ 重写 `evaluateSparkEventRelevance` 为事项级相关性门控，彻底移除人名单独达标与 `d0_pick_ids` 加分；④ 收紧 `selectAttributedSparks` 仅在 `relevant && score > 0` 候选中择优，平局仍保守退回 `ambiguous` | `cc9a48b7bc582d2cd74321f153bc37bedd9a939da7912ea414e455a31c003170` |
+| 修改（生产） | `nde-v5/state.ts` | 在 `applySyncResult` 的 `in_progress` 结算段：当某卡本轮未通过公开安全或事项相关性门控时主动清除旧 `inProgressSummary`；当已处于 `inProgress` 的卡在更新楼层未被刷新时亦清除过时 `inProgressSummary`（保留 `sp.inProgress=true` 与中性续演能力） | `a5538887f81bdff9233adb3e2684e38fb370964aa0820194c979325ecf29cecc` |
+| 修改（生产） | `nde-v5/firewall.ts` | 在 `compileAdvisoryCompass` 编译 `[进行中承接]` 时增加楼层兜底校验：若 `sp.inProgressFloor < state.micro.lastSyncedFloor`（含旧档残留），忽略过期 `inProgressSummary` 并退回中性续演分支 | `945212e29259f8ae945d6d8648e1e5731660966e1672ff3dc6d4603f26043ecd` |
+| 修改（测试） | `nde-v5/focus-attribution.test.ts` | 保留全部 `D-1` ~ `D-6`，新增 `D-7` 端到端回归：覆盖顾问 P1 两项反例（同一人两件事 × 诚实退化/正例/反污染、同一句头两件事 5 组变体）、跨回合及旧档过期摘要清理、多卡 `d0_pick_ids` 反劫持 | `6ff57f820ab94a9012351794255fd7b79a6baba64ff87f117bd85cf412803b24` |
+
+### P2 · 受影响离线回放、动态报告与断言对齐
+
+| 类型 | 路径 | P2 对齐类别与摘要 | SHA-256 |
+| --- | --- | --- | --- |
+| 修改（测试） | `nde-v5/v54-phase3-replay.test.ts` | **立场拼写与未确认核销（1/2）**：逐一审视 8 处非法枚举 `"engaging"`（7 处真实投入改为合法 `"investing"`，1 处 Branch C2 离场退步改为 `"withdrawing"`），并在 Branch A 旁增补 `"engaging"` 清洗后不可凭单方核销误晋级的负例对照 | `790154c6a63c334b4335db18e9e5fb98dc16b74fc4e356587d4664a27b4a3108` |
+| 修改（回放） | `eval/datasets/l0-replay.ts` | **去词表后复检（`L0-10`）**：保留原 `SP_TALK`（密谈开价）样本，同时校验：① 同人无关事实「玄骨腿上旧伤又渗血了。」零污染；② 仅共享人名原句诚实退回中性 `[进行中承接]` 且保住 `observing` Candidate；③ 具事项锚点正例进入 `@D0`「最新公开进展」；④ `investing` 正常收束 | `39df742d81fc858441808edc1a123028ea6c52205421b28b8f08d885e28f632a` |
+| 修改（报告） | `eval/phase2-exp0.ts` | **7 项旧焦点截断（1/7 ~ 3/7）**：保留修前「扣在桌面的私人手机亮起屏幕」历史基线对照，更新 `EXP0-08` 通过条件、`keyFinding`、`step2_deriveFocusLabelRule` 与 `threeFocusStates` 以如实汇报现行完整事项上下文与三类焦点态严格分离 | `aa26213df1d5ff06e6dddfcdab1b70fdb724017b748b6c319f6e243c2c2cba46` |
+| 修改（测试） | `eval/phase2-experiments.test.ts` | 同步 `EXP0-08`、Exp2 Catalog 与 Markdown 3 处断言至现行完整事项上下文（保持三类焦点态分离断言完整不变） | `3060ffd5c43142821c264b7d1b8f9320790d822fb55bf38093e20aba4ad8aaaa` |
+| 修改（报告） | `eval/r04-exp1-study.ts` | **7 项旧焦点截断（4/7 ~ 5/7）**：`r2` 保留 `t1FocusFromConsumedCarrierFirstClause` 历史指标（现为 `false`），新增 `t1FocusPreservesMatterContext` 与 `brainPromptContainsPreservedMatterFocus`，并精确界定 `brainPromptContainsDegradedPhoneFocus` | `8e3f24241aa01ef22144add1623bf9c334d219f920d11e75687b9a712d9d7e02` |
+| 修改（测试） | `eval/r04-exp1-study.test.ts` | 同步 `R2`（`SP_96_4`、`SP_96_1`）与 `P2B`（保留至“先吃顿热乎的”）断言，原样保留 `R1`、`R4`、`P2A`、`P1` 与 `R5` 全部断言 | `2b16352ba040c7a7de1dca1167c00604b7c5c6ffbe9561c370bfe9205e1f17a1` |
+| 修改（测试） | `eval/r04-exp2-regression.test.ts` | **7 项旧焦点截断（6/7）**：同步 `SP_100_1`（A1 与 L1）候选焦点断言，验证不再首逗号截断并保留“原始测试日志 / 极寒工况折损记录”可辨事项（保留 `focusTags=[]` 审计不变） | `47045cb38eca2c9c8a4d658a593ea19c4b8bb0b3dd11b171481daa434304cd96` |
+| 修改（测试） | `eval/single-brain.test.ts` | **7 项旧焦点截断（7/7）**：同步 `REF BRAIN-02` `trackD1` 收束焦点断言，验证不再退化为纯过渡句“顺着电梯口那一面”，现完整保留“老梁”与“一楼大堂吧” | `a5e87f2287240e36ff378af6cf6884259f717f2a158bb946417488d097865600` |
+| 修改（报告） | `eval/r03-research.ts` | **去词表后复检（`R03`）**：更新 `runOldHouseRelevancePhrasingContrast` 防刷分结论表述，如实反映去词表后原措辞平分（`tie`，6 vs 6）与等价措辞 B 领先（6 vs 5） | `996b2d2482310814a5eced452277d7ac74c9416a1161504bd127988d4ced698b` |
+| 修改（测试） | `eval/r03-research.test.ts` | **去词表后复检 + 立场与未确认核销（2/2）**：① `CT-01` 与 `Task 1 Item 5` 同步为去词表后真实分值（6 vs 6 平分 / 6 vs 5 偏移，双方 `relevant=true` 不丢摘要与承接）；② `R03 Audit Counterexample` 保留「前置：L1 误放行 SP_20_3」核心审计发现，同步 Turn 3 无 `player_stance` 时不再误触发“自然收束纵深”冷静期击穿（`cd5` 保持冷却、`cd2` 正常低余量唤醒） | `b098603a3923f3f6d3517255d3928e81b369e74d3d708230b520276b5b20912c` |
 | 更新（报告） | `DOC/RESEARCH/D_玩家投入归属.md` | 本报告 | — |
 
 ### 冻结发布包与越界文件核验（严格未动）
 
 - `NDE-V5.3.3.json`：`2391732b39b4f795f5ea9fdc3c4be11f7441f8d1cdd1d26d6cbb3463d06ff0c2`（原样未动）
 - `NDE-V5.4.0-playtest1.json`：`b0a37e7048c677230f387f28f749cf3e0e3ca3aa23bdc25a3d3864c43fac77a0`（原样未动）
-- 未改动 `eval/*`、`nde-v5/v54-phase3-replay.test.ts`、`DOC/BUILD/*`、`AGENTS.md`、`DOC/NDE_顾问换会话交接.md`、Brain 创作策略或宿主预设；未新增任何 Sync JSON 字段、LLM 调用、用户开关、固定轮数或卡数。
+- 未改动 `DOC/BUILD/*`、`AGENTS.md`、`DOC/NDE_顾问换会话交接.md`、`curator/*`、`src/components/curator/*`、`scripts/brain-playtest/*`、`eval/workbench-launcher.test.ts`、Brain 创作 Prompt、宿主预设或模型协议（零新增 Sync JSON 字段、零新增 LLM 调用、零用户开关、零固定轮数或卡数）。
 
 ---
 
-## 三、返工核心交付一：移除了什么，依据还剩什么？
+## 三、P1 生产修复：三个问题分开，彻底清零词表
 
-### 3.1 移除了什么（零词表审计结论）
+### 3.1 现有 Sync 字段能证明什么、不能证明什么（`[源码确认]`）
 
-1. **移除首轮引入的全部焦点分句词表与启发式截句函数（`nde-v5/funnel.ts`）**：
-   - 删除 `FRAMING_CLAUSE_START_RE`（曾因句首 `"借"` 字误跳过顾问反例「借款人终于答应提前还款，林晚却迟迟不肯收钱」）；
-   - 删除 `FRAMING_TEMPORAL_COND_END_RE`、`isFramingLeadClause`、`finalizeFocusClause`、`extractCoreEventClause`；
-   - 不做任何前后缀、单字表、分散条件、同义替换或 Prompt 动作清单的变相替代。
-2. **一并清除焦点归属路径上的既有场景/时间词表（`nde-v5/funnel.ts`）**：
-   - 复查原代码发现 `extractLeadingAnchor` 中存在既有场景/时间词表 `GENERIC_SCAFFOLD_LEAD_RE`（`这里|那里|此时|此刻|随后|忽然|突然|片刻|一旁|殿内|屋内`）；
-   - 已整块删除 `GENERIC_SCAFFOLD_LEAD_RE` 与 `extractLeadingAnchor`，替换为完全无词表的跨字段结构一致提取 `extractCrossFieldSubjectAnchor(spark)`：仅当 `spark.characterStance` 句首 2 字中文主体同时出现在 `spark.onstage_spark` 中时，才将其作为结构锚点（无任何领域/场景/时间/动作词表，且保持 `eval/eval.test.ts` 中 `L0-10` 等既有归因不变）。
-3. **复核 `nde-v5/funnel.ts` 其余仅存正则**：
-   - `hasSharedContiguousTopic`（行 165–168）与 `normalizeTopicFragments`（行 342–349）仅含通用标点、空白、人称代词与结构助词分词，只作为次级主题重叠辅助，**永远不能单独构成玩家投入证明**；
-   - 全文件 `nde-v5/funnel.ts` 焦点路径与 `nde-v5/prompts.ts` 变更段均已确认 **0 个领域/场景/时间/动作词表**。
-
-### 3.2 依据还剩什么（三层严格分离）
-
-| 层级 | 唯一合法依据 | 明确禁止充当的角色 |
+| 现有 Sync 字段 | 它能证明什么 | 它**不能**证明什么 |
 | --- | --- | --- |
-| **① 卡片身份（来源定位）** | `candidate.sourceSparkIds`（及 `sp.id`） | 仅定位“哪张切口卡被观察或被核销”，绝不等于玩家本人同意或投入 |
-| **② 给模型看的观察对象** | 优先级：`sp.focusTag`（结构化显式标签）→ `sp.sourceId` → `compactFocusContext(first.onstage_spark, 72)`（去除括号注记并在超 72 字时仅按结构标点收尾，完整保留可辨认事项上下文，适配 `sanitizeFunnelState` 80 字上限）→ `compactFocusContext(improvSeed, 72)` → `compactFocusContext(factLine, 72)`；并在 `buildSyncPrompt` 同时附上绑定切口原文与 `【本轮玩家输入】`；在 `buildBrainTickPrompt` 与看板明确标出“前序切口已核销，尚未确认玩家本人投入 / 正文已起手，尚未确认玩家本人投入” | 标签截片、共享地点、动作词或同桌共现人物**绝不作为玩家投入证据**；无可靠短标签时宁可保留完整可辨认上下文与“待确认”标记，也不靠猜词截句 |
-| **③ 玩家本人投入的证据** | 仅允许三类结构化依据确认投入：① Sync 显式给出 `player_stance === "investing"` 且与本候选重合；② 本轮出现与本候选主题重合的新 `improv_seed`（`improvMatchesCandidate`）；③ 前序已确认过的有效投入（`cand.hasStructuredHook === true`）。 | 单方 `consumed_spark_ids`、`in_progress_spark_ids`、跨话题 `improv_seed`、缺省/非法 `player_stance`、共享地点或同人物共现，**一律不能确认投入、不能累加有效投入轮次、不能晋级 Converged、不能击穿冷却** |
+| `in_progress_spark_ids` | 某张切口卡已被正文起手、尚未完结，需继续维持 `sp.inProgress=true`（并在 `@D0` 压制过时起手句） | **不能**单独证明本轮唯一的 `fact_line` 改写了这张卡的事项，更**不能**证明玩家已承诺投入 |
+| `fact_line` | 本轮客观/主观记账的一句公开或私密实绩（每轮最多 1 句） | 协议层没有与 `in_progress_spark_ids` 的一对一绑定；单靠与卡片共享 1 个角色名或 1 个句头片段**不能**证明它属于该卡 |
+| `fact_involved` / 角色名共现 | 某角色在本轮事件中出场 | **同一人可同时发生多件事**（如玄骨既可密谈开价、也可腿伤渗血），仅人名匹配绝不能证明事项归属 |
+| `fact_epistemic` / `fact_certainty` / `fact_holders` | Gate 1 公开安全边界（仅 `fact + confirmed + holders=[]` 允许进入公共 `@D0` 摘要） | 只能证明“可公开”，不能证明“属于哪张切口” |
+| `d0_pick_ids` | Sync 建议下轮 `@D0` 呈现哪些切口 | **不能**充当“本轮 `fact_line` 属于该卡”的相关性证据或归属加分 |
+| `player_stance` | 唯一来自 Sync 的玩家主观立场声明（仅 `investing` 表示玩家主动投入；非法值清洗为 `undefined`） | 缺失/非法值绝不能被核销或进行中替代；弱模型显式误标 `investing` 仍属上游模型理解边界（见 `D-6`） |
 
-### 3.3 焦点上下文对照（条件开头 vs 实质行动开头）
+结论：**“戏是否还在演（`sp.inProgress`）”、“本轮 `fact_line` 是否真的改写了这张卡（`sp.inProgressSummary`）”、“玩家是否真的投入其中（`funnel` / `hasStructuredHook`）”三件事彻底分开**。无法确认 `fact_line` 改写了这张卡时，宁可只保留 `sp.inProgress=true` 并退回中性 `[进行中承接]`，绝不冒充“最新公开进展”。
 
-| 样本卡片 `onstage_spark` | 退回首逗号旧逻辑 | 首轮词表版 | 返工无词表版（`deriveFocusLabel`） |
-| --- | --- | --- | --- |
-| `在便利店吧台或返家后，林晚顺手递出接单建档问卷与样片清单，试探着把接单流程定下来。` | `在便利店吧台或返家后`（错退为纯地点） | `林晚顺手递出接单建档问卷与样片清单`（依赖状语词表） | `在便利店吧台或返家后，林晚顺手递出接单建档问卷与样片清单，试探着把接单流程定下来`（保留完整可辨事项，无词表） |
-| `借款人终于答应提前还款，林晚却迟迟不肯收钱。`（顾问反例） | `借款人终于答应提前还款` | `林晚却迟迟不肯收钱`（**Bug**：句首“借”命中 `FRAMING_CLAUSE_START_RE` 被误跳过！） | `借款人终于答应提前还款，林晚却迟迟不肯收钱`（完整保住“借款人答应提前还款”与“林晚不肯收钱”） |
-| `带 focusTag: "筹备接单建档与样片"` | 忽略/首逗号 | 优先 `focusTag` | `筹备接单建档与样片`（优先可信结构化 `focusTag`） |
-| `待更夫打完二更后，老掌柜从柜底摸出半枚带血铜牌推到桌边，商议押镖暗账与交接路线。`（武侠跨题材） | `待更夫打完二更后`（纯时间） | 依赖 `待...后` 词表 | `待更夫打完二更后，老掌柜从柜底摸出半枚带血铜牌推到桌边，商议押镖暗账与交接路线`（完整保住“半枚带血铜牌”与“押镖暗账”，无词表） |
+### 3.2 移除了什么，剩下的唯一结构依据是什么（零词表审计）
 
----
+1. **已全部清除的词表与脆弱启发式（`nde-v5/funnel.ts`）**：
+   - 本轮 P1 清除：
+     - `hasSharedContiguousTopic` 与 `hasSemanticOverlap` 中残留的人称代词/结构助词正则（`[的了着过在把被向给从对与和及而仍正已又也都并就才却还很更最这那其此我你他她它咱谁么吗呢吧啊呀哦嗯]`）；
+     - `normalizeTopicFragments`、`collectSubstantiveBigrams`、`countNonOverlappingSharedBigrams` 与其中的中文代词/助词剥离及长度截断；
+     - `extractCrossFieldSubjectAnchor`（正是它把“玄骨”单人名和“此时”单句头放进了跨字段锚点）；
+     - `evaluateSparkEventRelevance` 中的 `topicPhrase3` 单句头放行与 `d0PickIds` +2 加分。
+   - 前轮返工已清除（继续保持清零）：`FRAMING_CLAUSE_START_RE`、`FRAMING_TEMPORAL_COND_END_RE`、`isFramingLeadClause`、`finalizeFocusClause`、`extractCoreEventClause`、`GENERIC_SCAFFOLD_LEAD_RE`、`extractLeadingAnchor`。
+   - **静态核验命令实测**：全文件 `nde-v5/funnel.ts` 仅剩纯标点/空白归一化正则（`normalizeStructuralText`，第 160 行），**0 个词表、0 个停用词、0 个人称/助词/单字过滤表、0 个前后字补丁、0 个分数微调**。
+2. **剩下的纯结构无词表依据**：
+   - **`collectDisjointSharedSpans(aText, bText)`**：将两段已移除实体名的纯文本做极长不重叠公共中文片段（长度 ≥ 2）计数。任何单一偶发句头或泛用短语（无论 2 字“此时”、3 字“这时候”还是 4 字“就在这时候”）都作为**恰好 1 段**计入，绝不会靠内部切分凑成 ≥ 2；
+   - **`evaluateSparkEventRelevance` 达标条件**（三者满足其一才算 `relevant = true`，否则 `score = 0`）：
+     1. 精确命中卡片的非实体结构化标签（`focusTag` / `sourceId` 完整匹配，长度 ≥ 2）；
+     2. 剔除实体后，在卡片（`focusTag / sourceId / onstage_spark`）与事实之间存在 **≥ 2 段不重叠共享中文片段**（单一段共享一律不够）；
+     3. 卡片的非实体结构化标签中有 ≥ 1 段非实体片段命中，**且**同时存在排他性非泛出场对手方实体佐证（`matchedDiscriminativeEntities.length >= 1 && unmatchedNonUbiqEntities === 0`）。
+   - **人名单独匹配**永远无法使 `relevant = true`；`selectAttributedSparks` 仅在 `relevant && score > 0` 的候选中择优，同分继续保守返回 `{ attributed: [], ambiguous: true }`。
+3. **过期摘要保护（`nde-v5/state.ts` + `nde-v5/firewall.ts`）**：
+   - `state.ts`：每轮结算 `in_progress_spark_ids` 时，凡未通过公开安全或事项相关性门控的卡，一律 `delete sp.inProgressSummary`；若已处于 `inProgress` 的卡在本更新楼层未被刷新（`floor > sp.inProgressFloor`），亦清除过时 `inProgressSummary`；
+   - `firewall.ts`：`compileAdvisoryCompass` 编译 `[进行中承接]` 时增加 `sp.inProgressFloor >= state.micro.lastSyncedFloor` 守卫，即使读取旧档残留 `inProgressSummary`，也不会把旧楼层句子标成当前回合的「最新公开进展」。
 
-## 四、返工核心交付二：核销可以成立，投入仍待确认
+### 3.3 `[离线复现]` → `[确定性修复]` 两项顾问反例修前 / 修后对照
 
-### 4.1 `[离线复现]` 顾问反例的真实根因
+全部通过 `validateAndSanitizeSyncResult` → `applySyncResult` → `compileAdvisoryCompass` 全链实测（见 `nde-v5/focus-attribution.test.ts` `D-7`）：
 
-顾问在 `buildDesensitizedF2ToF4Baseline()`（F4 未确认 Candidate：`hasStructuredHook=false`，`sourceSparkIds=[spA]`）上复用 F6 单方收尾回包（`consumed_spark_ids=[spA]`、`in_progress_spark_ids=[]`、`improv_seed=""`、`scene_shifted=false`、`next_stage_mode="decelerate"`），依次走 `validateAndSanitizeSyncResult` → `applySyncResult` → `evaluateBrainWakeup` → `buildBrainTickPrompt`：
+#### 反例 1：同一人两件事（`L0-10`「密谈开价」，`SP_TALK`：`玄骨突然传音开价，试探是否联手夺取虚天鼎。`）
 
-- **修复前为何漏过**：
-  1. `validateAndSanitizeSyncResult` 正确地把缺省值与非法值（如 `"engaging"`、`"unsure_stance"`）清洗为 `player_stance: undefined`；
-  2. 但进入 `advanceFunnelOnSync` 的 Candidate 分支时：
-     - `hasStructuredSignal` 直接写了 `matchedConsumedSparks.length > 0`；
-     - `isBreatherWithoutHook` 直接用 `matchedConsumedSparks.length === 0` 豁免了减速保护；
-     - `unconfirmedSparkRepetition` 也把 `matchedConsumedSparks.length === 0` 当成拦截前提；
-  3. 于是只要 `player_stance` 缺失（`undefined`），NPC 单方核销 `spA` 就绕过了全部守卫：`hasStructuredSignal = true` → `engagedTurns = 2` → `canPromote = true` → 晋级 `converged` → `convergePierceTriggered = true` → 击穿 5 轮冷静期立刻唤醒 Brain 并挂载 `A09_CONVERGE_DEPTH`！
-  4. **同步查出的同类隐患（Spread 起步）**：从 Spread 出发时，若某轮 NPC 单方核销了一张未确认切口且 `player_stance` 省略，旧代码直接把新 Candidate 的 `hasStructuredHook` 设为 `attributedConsumedPlotSparks.length > 0`（即 `true`），等于**给下一轮提前预存了伪造的投入证据**，导致下一轮即使依然省略 `player_stance` 也会直接晋级 `converged`！
+| 场景输入（`in_progress_spark_ids=["SP_TALK"]`, `player_stance="observing"`） | 修前（含 `extractCrossFieldSubjectAnchor`） | 修后（P1 确定性修复） |
+| --- | --- | --- |
+| **反污染反例**：`玄骨腿上旧伤又渗血了。`（同人玄骨，但非密谈开价） | 命中 `"玄骨"` 跨字段锚点 → **误写入 `SP_TALK.inProgressSummary`** → `@D0` 输出 `最新公开进展：玄骨腿上旧伤又渗血了。` | `recentFacts` 正常记录旧伤渗血；`SP_TALK.inProgress=true`、`inProgressSummary=undefined`；`@D0` 退回中性续演 `沿前文已起手的「密谈开价」互动继续顺势推进一步或自然收尾`，**零渗血污染** |
+| **诚实退化边界**：`玄骨刚抛出合作话头，玩家暂未表态仅静观其变。`（与原卡仅共享人名 `"玄骨"`） | 仅凭 `"玄骨"` 强行归属并宣称 `最新公开进展` | **诚实退化**：不编造归属、不宣称 `最新公开进展`；`@D0` 仍压住过时起手 `试探是否联手夺取虚天鼎` 并走中性 `[进行中承接]`；`observing` 稳住 Candidate 不误收束 |
+| **事项锚点正例**：`玄骨传音开价提出联手夺取虚天鼎的初步条件，玩家暂未表态仅静观其变。` | 写入摘要 | 命中 ≥ 2 段非实体共享片段（`传音开价`、`联手夺取虚天鼎`）→ 正常写入 `inProgressSummary`，`@D0` 输出 `最新公开进展：玄骨传音开价提出联手夺取虚天鼎的初步条件…`，`observing` 仍不误收束 |
 
-### 4.2 `[确定性修复]` 生产改动要点（`nde-v5/funnel.ts` + `nde-v5/prompts.ts`）
+#### 反例 2：同一句头两件事（门房收房租 `SP_RENT` vs 海面升起大雾）
 
-1. **Candidate 分支（`nde-v5/funnel.ts:1041–1250`）**：
-   - 将核销拆分为两类语义：`consumedWithPlayerInvesting = matchedConsumedSparks.length > 0 && input.playerStance === "investing"` 与 `consumedWithPriorConfirmedHook = matchedConsumedSparks.length > 0 && Boolean(cand.hasStructuredHook) && input.playerStance === undefined`；
-   - `hasStructuredSignal` 不再把无立场 `matchedConsumedSparks` 算作投入信号；
-   - `isBreatherWithoutHook` 不再因无立场核销豁免减速保护：在 `decelerate`/`climax_blank` 下，未确认候选被单方核销且立场缺失时，卡片照常 `status = "consumed"` 并记入 `fact_line`，候选释放回 `spread`，零击穿；而若前序已确认过投入（`consumedWithPriorConfirmedHook`），则经 `holdFocusDuringBreather` 保留在 `candidate`（`hasStructuredHook=true` 不被单次缺字段抹掉，也不在换气拍强行击穿）；
-   - `unconfirmedSparkRepetition` 在常规节奏（`play_picks`）下检查 `!consumedWithPlayerInvesting`：未确认候选被单方核销且立场缺失/非法时，卡片照常 `status = "consumed"`、`fact_line` 正常记账，候选停留在未确认 `candidate`（`engagedTurns = 1`、`hasStructuredHook = false`、`convergePierceTriggered = false`），既**不晋级、不击穿、不宣称持续投入**，也**不把缺字段强行当成拒绝（`withdrawing`）或吞掉整轮**；
-   - 若后续一轮玩家真的围绕该焦点回应且 Sync 给出 `player_stance === "investing"`，仍可通过 `confirmedByInvesting = input.playerStance === "investing" && overlapsCandidate` 正常晋级 `converged`。
-2. **Candidate 交接与 Spread 起步分支（`nde-v5/funnel.ts:1309–1316, 1403–1411`）**：
-   - `hasStructuredHook` 不再凭 `attributedConsumedPlotSparks.length > 0` 在 `playerStance !== "investing"` 时预置为 `true`；
-   - Spread 起步遇到无立场单方核销时，卡片正常核销退场、来源保留在 `sourceSparkIds`，但 `hasStructuredHook = false`，绝不给下一轮预存错误投入依据。
-3. **Brain / Sync Prompt 诚实呈现（`nde-v5/prompts.ts:1370–1380, 1720–1745`）**：
-   - 当未确认 Candidate 绑定的切口已经全部核销时，向下一轮 Brain 和 Sync 明确展示 `（已核销）` 与 `前序切口已核销，尚未确认玩家本人投入`，绝不宣称玩家已持续投入，也绝不挂载 `A09_CONVERGE_DEPTH`。
+| 变体组合（原卡 `SP_RENT` vs 当轮大雾 `fact_line`） | 修前 | 修后（P1 确定性修复） |
+| --- | --- | --- |
+| **变体 A（`此时` + `此时`）**：原卡含「此时门房搓着手提醒房租」，事实「此时海面升起了大雾。」 | `extractCrossFieldSubjectAnchor` 抽中 `"此时"` → **大雾误入 `SP_RENT.inProgressSummary` 与 `@D0`** | 仅 1 段共享（`disjoint=1 < 2`）→ 大雾仅记入 `recentFacts`，`SP_RENT.inProgressSummary=undefined`，`@D0` 零大雾污染 |
+| **变体 B（`此时` + `这会儿`）**：原卡含「此时」，事实「这会儿海面升起了大雾。」 | 拦截 | 继续拦截（`disjoint=0`），零大雾污染 |
+| **变体 C（`此时` + 无句头）**：原卡含「此时」，事实「海面升起了大雾。」 | 拦截 | 继续拦截（`disjoint=0`），零大雾污染 |
+| **变体 D（`这时候` + 门房姿态）**：原卡含「这时候门房敲门收房租」，事实「这时候海面升起了大雾。」 | 命中旧 `topicPhrase3`（`"这时候"` ≥ 3 字）→ **大雾误入 `SP_RENT.inProgressSummary` 与 `@D0`** | 无论 3 字还是更长单一句头，极长不重叠片段恒计 **1**（`< 2`）→ 拦截，`@D0` 零大雾污染 |
+| **变体 E（`就在这时候` 4 字句头）**：原卡与事实均以「就在这时候」开头 | 旧 bigram/phrase 拆分仍可能凑出 2 个片段 | `collectDisjointSharedSpans` 合并为 **1** 段极长共享（`< 2`）→ 彻底拦截，零大雾污染 |
 
-### 4.3 `[离线复现]` 修复前后对照（全链追踪到下一次 `buildBrainTickPrompt`）
+#### 附：过期摘要与多卡反劫持（同在 `D-7` 回归）
 
-基线：F4 未确认 Candidate（`hasStructuredHook=false`, `sourceSparkIds=[spA]`），F6 单方核销 `consumed_spark_ids=[spA]`、`in_progress_spark_ids=[]`、`improv_seed=""`、`scene_shifted=false`，先经 `validateAndSanitizeSyncResult`，再走 `applySyncResult` → `evaluateBrainWakeup` → `buildBrainTickPrompt`（已全部在 `D-3` 断言验证）：
-
-| 测试矩阵（F6 `player_stance` × 节奏） | 返工前 | 返工后（卡片 & 记账） | 返工后（漏斗 & 唤醒） | 返工后（下一次 `buildBrainTickPrompt` 实际变化） |
-| --- | --- | --- | --- | --- |
-| `observing` / `uninvolved` × `decelerate` | 退回 `spread`，无唤醒 | `spA.status="consumed"`，`fact_line` 留档 | `spread`，`shouldWake=false` | 无 `⑦ 自然收束焦点`、无 `A09_CONVERGE_DEPTH`（保持） |
-| **省略（`undefined`）** × `decelerate` | **误晋级 `converged` + 击穿冷静期 + 挂 `A09` + 报持续投入** | `spA.status="consumed"`，`fact_line` 留档 | `spread`，`pendingConvergePierce=false`，`shouldWake=false` | **彻底移除 `⑦ 自然收束焦点` 与 `A09_CONVERGE_DEPTH`**，保留 `fact_line` 记账，普通冷静期到期仍可正当唤醒 |
-| **非法值（`"engaging"` / `"unsure_stance"`）** × `decelerate` | 同上（清洗为 `undefined` 后**误晋级 + 击穿**） | `spA.status="consumed"`，`fact_line` 留档 | `spread`，`pendingConvergePierce=false`，`shouldWake=false` | 同上，完全阻断误晋级与误挂载 |
-| **省略 / 非法值** × **正常节奏 `play_picks`** | **误晋级 `converged` + 击穿冷静期 + 挂 `A09`** | `spA.status="consumed"`，`fact_line` 留档 | 留在未确认 `candidate`（`engagedTurns=1`, `hasStructuredHook=false`），`shouldWake=false`（既不误晋级，也不误判拒绝） | 显示 `⑦ 当前观察焦点（尚未收束）：…（前序切口已核销，尚未确认玩家本人投入）`，**无 `⑦ 自然收束焦点`、无 `A09_CONVERGE_DEPTH`** |
-| **Spread 起步无立场单方核销**（T1 `play_picks` → T2 省略立场） | T1 预存 `hasStructuredHook=true` → **T2 无立场直接误晋级 `converged`** | T1 核销退场、记账；T2 记账 | T1 `hasStructuredHook=false`；T2 仍停留在未确认 `candidate`（`engagedTurns=1`），无击穿；若 T2 改为真实 `investing` 则正常晋级 `converged` | T2 无立场时绝不向 Brain 宣称持续投入、不挂 `A09`；T2 真正 `investing` 时正常给出 `⑦ 自然收束焦点` + `A09` |
-| **已有投入证据（`hasStructuredHook=true`）+ 单次缺 `player_stance`** | 正常节奏直接晋级 / 减速易丢失 | 正常核销与记账 | `play_picks` 正常延续并保留 `hasStructuredHook`；`decelerate` 保留已确认 `candidate`（`hasStructuredHook=true` 未被抹掉）且不在换气拍强行击穿 | 已有玩家投入证据完好保留，不因单次缺字段归零 |
-| **真实正例（换地点+换载体谈 A，`player_stance="investing"`）** | 正常收束（但旧焦点曾为错位地点） | 正常记账 | 晋级 `converged`，`convergePierceTriggered=true`，`shouldWake=true` | `⑦ 自然收束焦点（大披萨纵深模式）` 准确指向可辨事项 A + 挂载 `A09_CONVERGE_DEPTH` |
-
-**哪条证据真正改变了下一次 Brain 输入**：
-- 在生产链中，直接决定下一次 `buildBrainTickPrompt` 是否注入 `⑦ 自然收束焦点（大披萨纵深模式）` 并挂载 `A09_CONVERGE_DEPTH`、以及 `evaluateBrainWakeup` 是否触发 `convergePierceTriggered` 的，是 `funnel.mode === "converged"`（由 `advanceFunnelOnSync` 综合 `hasStructuredHook` 与 `player_stance` 裁定）。
-- 返工前，**单方 `consumed_spark_ids`（无 `player_stance`）** 本身就充当了 `hasStructuredSignal = true` 的证据，直接把未确认 Candidate 推入 `converged` 并改写下一次 Brain 输入；返工后，**只有 `player_stance === "investing"`、与本候选重合的 `improv_seed`、或前序已确认的 `hasStructuredHook === true`** 才能将候选推向 `converged` 并改写 Brain 纵深聚焦输入——单纯核销不再具有任何“证明玩家投入”的效力。
+- **跨回合过期摘要**：F12 门房收房租写入事项进展，F13 台前改为「海面升起了大雾。」（`in_progress_spark_ids=["SP_RENT"]`）→ F13 立即清除 F12 的旧 `inProgressSummary`，`@D0` 不再把 F12 旧话标作 F13 的「最新公开进展」；旧档残留 `inProgressFloor < lastSyncedFloor` 在 `compileAdvisoryCompass` 同样自动退回中性续演。
+- **多卡 `d0_pick_ids` 反劫持**：`SP_RENT`（门房催租）与 `SP_FOG`（大雾）同在进行中，即便 `d0_pick_ids=["SP_RENT"]`，当事实为「此时海面升起了大雾。」时，只有无关的 `SP_RENT` 绝不会靠 `d0_pick_ids` 抢赢归属。
 
 ---
 
-## 五、严格分开报告：缺字段/非法值反例 vs 上局实玩弱模型显式误标（`D-6`）
+## 四、P2 对齐：受影响离线回放、动态报告与去词表复检
 
-两类现象性质完全不同，本报告严格拆开核算、互不混淆：
+严格保留所有历史对照样本与隔离边界，**零删除案例、零跳过失败、零回退 P1 生产修复**。按三类逐项报告：
 
-1. **缺字段 / 非法值单方核销反例（`[离线复现]` → `[确定性修复]`，已 100% 离线关闭）**：
-   - 场景：Sync 省略 `player_stance` 或输出枚举外非法值（如 `"engaging"`、`"unsure_stance"`），经 `validateAndSanitizeSyncResult` 清洗为 `undefined` 后携带 `consumed_spark_ids=[spA]` 进入 `applySyncResult`。
-   - 结论：**属于纯 TypeScript 状态机缺陷，已在 `nde-v5/funnel.ts` + `nde-v5/prompts.ts` 完成确定性修复**，覆盖 `decelerate` / `play_picks` / Spread 起步全路径，由 `D-3` 全链验证通过。
-2. **上局实玩中的弱模型显式误标反例（`D-6`，`[实玩观察]` / `[离线复现]` → `[待真模型验证]`，刻意保留为能力边界）**：
-   - 场景：玩家在 F6 仅追问父母去向（意图 X），但上游弱 Sync 模型在看到绑定切口原文与 `【本轮玩家输入】` 后，依然**显式**输出了合法枚举值 `player_stance: "investing"` + `in_progress_spark_ids: [spA]`。
-   - 结论：此时到达 `advanceFunnelOnSync` 的全部结构化字段与意图 Y（玩家改去河边拍外景并谈分成）**100% 同形（isomorphic）**。本修复严格遵守词表禁用原则与职责分工，**有意拒绝**在 TypeScript 里用自然语言关键词或词表强行推翻显式 `player_stance: "investing"`。`buildSyncPrompt` 的绑定切口原文 + 未确认提示 + 玩家原话核验能显著减少上游误标，但真实 Flash 模型（Gemini 3.8 Flash / DeepSeek Flash）的遵从率必须由真实对局或单轮真模型采样核实。
+### 4.1 7 项旧焦点截断同步（保留修前基线对照，改验现行完整事项上下文）
+
+1. **`eval/phase2-exp0.ts` & `eval/phase2-experiments.test.ts`（3 项）**：
+   - `EXP0-08` 保留 `historicalPreFixBaseline` 记录修前首逗号截断「扣在桌面的私人手机亮起屏幕」，现行通过条件与 `keyFinding`、`step2_deriveFocusLabelRule`、`threeFocusStates` 如实汇报 `SP_96_4` 完整事项上下文（含「小研发室负责人 / 提前招标 / 压价」、`isSemanticallyDegraded=false`）如何一路贯通 Candidate → Converged → Tick Prompt ⑦ 与 `A09_CONVERGE_DEPTH`，同时继续强制校验三类焦点态严格分离。
+2. **`eval/r04-exp1-study.ts` & `eval/r04-exp1-study.test.ts`（2 项）**：
+   - `R2` 保留 `t1FocusFromConsumedCarrierFirstClause`（现为 `false`）记录历史截断已消除，同时验证 `SP_96_4` 保留「小研发室负责人 / 提前招标」、`SP_96_1` 保留「底价核对表 / 实验补充记录」，且 `brainPromptContainsDegradedPhoneFocus=false`、`brainPromptContainsPreservedMatterFocus=true`；
+   - `P2B` 主动日常喘息同步为完整保留的「周叙与许岚当晚的小约定：不谈盛科也不看表，先吃顿热乎的」。
+3. **`eval/r04-exp2-regression.test.ts`（1 项）**：
+   - 保留 `focusTags=[]` 审计不变，同步 `SP_100_1`（A1 与 L1）候选焦点断言为不再首逗号截断并保留「原始测试日志 / 极寒工况折损记录」可辨事项上下文。
+4. **`eval/single-brain.test.ts`（1 项）**：
+   - `REF BRAIN-02` `trackD1` 保留历史注释对比，同步断言现行收束焦点不再退化为纯过渡句「顺着电梯口那一面」，已完整保留「老梁」与「一楼大堂吧」。
+
+### 4.2 2 项立场拼写与未确认核销同步
+
+1. **`nde-v5/v54-phase3-replay.test.ts`（8 处 `"engaging"` 逐一审视）**：
+   - 逐行核对 8 处非法枚举 `"engaging"`（并非批量盲替）：
+     - `V5.4-P3-1` 温存让戏 3 处（第 177、210、236 行）：玩家主动改口继续交心 → 合法 `"investing"`；
+     - `V5.4-P3-2` Branch A（第 388、419 行）、Branch B（第 513 行）、Branch C1（第 607 行）：玩家明确拉椅核对台账、追问缺页、调电子豁免单或当场拆批过驳结清 → 真实玩家投入正例，改为合法 `"investing"`；
+     - `V5.4-P3-2` Branch C2（第 647 行）：驳船解缆出坞、玩家走出调度室沿江堤离开（`scene_shifted: true`、`expired_spark_ids: [sp3ExitId]`）→ 改为符合动作语义的 `"withdrawing"`；
+   - 同时在 Branch A 旁增补独立负例：若 Sync 在未确认单方核销链路中输出非法枚举 `"engaging"`，经 `validateAndSanitizeSyncResult` 清洗为 `undefined` 后，绝不晋级 `converged`、绝不击穿唤醒 Brain。
+2. **`eval/r03-research.test.ts`（`R03 Audit Counterexample`，第 452 行）**：
+   - 核心前置门控反例结论 100% 保留（`前置：L1` 在 Turn 2 `SP_20_2` 过期后仍错误解锁并在 Turn 3 放行 `SP_20_3`「防盗门缓缓弹开」）；
+   - 同步 Turn 3 唤醒断言：因 Turn 1 在 Spread 态消费 `SP_20_1` 时省略了 `player_stance`，按新合约不再预存 `hasStructuredHook=true`，故 Turn 3 再次省略 `player_stance` 时 `wakeupDefaultCd5` 不再误触发「自然收束纵深」穿盾唤醒（诚实处于 `3/5` 冷静期），而在 `cd2` 下仍按「可用候选切口余量不足」正常唤醒。
+
+### 4.3 去词表后复检（严格区分：分数变化 vs 摘要退化 vs 承接丢失）
+
+| 检查项 | 现象归类 | 实测结果与结论 |
+| --- | --- | --- |
+| **`eval/r03-research.ts` & `.test.ts`（`CT-01-OLD-HOUSE-IN-PROGRESS` & `Task 1 Item 5`）** | **仅分数排序变化（零摘要退化、零承接丢失）** | 去词表后，`CT-01` 原措辞下 Arm B 与 Arm E 均满格命中不重叠片段（`relevant=true`，`score=6 vs 6`，平分 `tie`），两者均完整保留 `inProgressSummary`、压制旧起手并干净核销；在 `Task 1 Item 5` 等价措辞下变为 B 领先（`6 vs 5`），表层措辞敏感性与“严禁为刷分改 Prompt 或维护词表”的结论依然完全成立，未做任何分数调参。 |
+| **`eval/datasets/l0-replay.ts`（`L0-10`「密谈开价」）** | **有意的诚实摘要退化（零承接丢失）** | 原句「玄骨刚抛出合作话头，玩家暂未表态仅静观其变。」与原卡仅共享人名 `"玄骨"`；去词表与删人名锚点后，该句诚实退回中性 `[进行中承接]`（不再宣称“最新公开进展”），同时保持 `observing` Candidate 不震荡、压制旧起手、拦截同人旧伤渗血污染；带有事项锚点的正例正常进入 `@D0` 进展，Turn 3 `investing` 正常收束。 |
+| **`FN-01` ~ `FN-15` 连续状态结算回放（`eval/eval.test.ts`）** | **零分数退化、零摘要退化、零承接丢失** | **15 / 15 全部原样一次通过**，`computePreP1VsCurrentDiff()` 全项 `improved=true`。 |
 
 ---
 
-## 六、可复现验证命令与完整回归结果（含外部越界测试诚实说明）
+## 五、可复现验证命令与完整回归结果
 
-所有命令均在 `/app/applet` 根目录离线执行（0 HTTP、0 真实模型请求）：
+所有验证命令均在 `/app/applet` 根目录离线执行（0 HTTP、0 真实模型请求）：
 
 ```sh
-# 1. Build D 专项回归（6/6 全过）
+# 1. Build D 专项回归（P1：D-1 ~ D-7，7/7 通过）
 node_modules/.bin/tsx --test --test-concurrency=1 nde-v5/focus-attribution.test.ts
 
-# 2. 共用说明要求的完整离线回归套件
+# 2. 共用说明要求的完整串行回归套件（431/432 通过，唯一失败为容器本地 .eval 遗留）
 node_modules/.bin/tsx --test --test-concurrency=1 \
   nde-v5/*.test.ts eval/*.test.ts src/utils/*.test.ts curator/*.test.ts scripts/brain-playtest/*.test.ts
 
@@ -158,43 +179,25 @@ npm run lint
 npm run build
 ```
 
-### 6.1 分目录实测汇总（共 428 项：418 通过 / 10 失败）
+### 分目录实测汇总
 
-| 套件 | 结果 | 说明 |
+| 套件 | 实测结果 | 说明 |
 | --- | --- | --- |
-| `nde-v5/focus-attribution.test.ts` | **6 / 6 通过** | `D-1` ~ `D-6` 全部通过（含顾问两项复现用例） |
-| 其余 `nde-v5/*.test.ts` | **214 / 215 通过** | `engine.test.ts`、`v532-hardening.test.ts`、`v533-directed-a02.test.ts`、`v533-p1-pizza.test.ts`、`v534-wp-a.test.ts`、`trace-provenance.test.ts`、`user-input-timing.test.ts` 全部 100% 通过；仅 1 处既有外部用例失败（见下表） |
-| `curator/*.test.ts` | **27 / 27 通过** | 100% 通过 |
-| `src/utils/*.test.ts` | **16 / 16 通过** | 100% 通过 |
-| `scripts/brain-playtest/*.test.ts` | **7 / 7 通过** | 100% 通过 |
-| `eval/*.test.ts` | **148 / 157 通过** | `eval/eval.test.ts`（含 `L0-10`）等 148 项通过；9 项失败均为既有历史截句/核销假设或容器环境遗留，因严格遵守 `DOC/BUILD/D.md` 文件归属边界未擅自修改 `eval/*`（逐项明细见下表） |
-| `npm run lint`（`tsc --noEmit`） | **通过（0 错误）** | 严格类型检查通过 |
-| `npm run build`（Vite 构建） | **通过** | 生产构建成功 |
-
-### 6.2 全部 10 项未修改的越界失败用例明细（供顾问定夺是否随合入同步更新）
-
-因 `DOC/BUILD/D.md` 明确限定 Build D 仅允许改动 `nde-v5/funnel.ts`、`state.ts`、`prompts.ts`、`focus-attribution.test.ts` 与本报告，以下 10 项均属于归属范围之外的文件，故**保持原样未修改**，逐一如实报告成因：
-
-1. **已有测试拼写非法值暴露（1 项，直接印证返工任务 2 生效）**：
-   - `nde-v5/v54-phase3-replay.test.ts:429`（`V5.4-P3-2`，源码第 388 行与第 419 行）：测试固定传入了非法枚举值 `player_stance: "engaging"`（合法枚举为 `"investing" | "observing" | "withdrawing" | "uninvolved"`），经 `validateAndSanitizeSyncResult` 清洗为 `undefined`。返工前该测试仅因“无立场核销误晋级”的 Bug 而侥幸通过；返工修复该 Bug 后，此历史拼写错误被正确暴露出来。
-2. **历史 `eval/` 断言写死旧首逗号截句/退化现象（7 项，直接印证返工任务 1 生效）**：
-   - `eval/phase2-experiments.test.ts`（3 项：行 132、630、750）：硬编码断言 `SP_96_4` 的 `focus` 必须被首逗号截成载体碎片 `"扣在桌面的私人手机亮起屏幕"`；
-   - `eval/r04-exp1-study.test.ts`（2 项：行 80、121）：行 80 硬编码断言 `SP_96_4` 退化为 `"扣在桌面的私人手机亮起屏幕"`、`SP_96_1` 退化为 `"桌面摊开的底价核对表旁"`；行 121 硬编码断言 `P2B` 的 `improv_seed` 按首逗号截断为 `"周叙与许岚当晚的小约定：不谈盛科也不看表"`（返工后完整保留至 `"先吃顿热乎的"`）；
-   - `eval/r04-exp2-regression.test.ts`（1 项：行 356）：硬编码断言 `SP_100_1` 首逗号截断为 `"摊在实验台上的原始测试日志密密麻麻"`；
-   - `eval/single-brain.test.ts`（1 项：行 1904，`REF BRAIN-02`）：其测试自身注释就写着验证旧逻辑 `falls back to pure transitional clause "顺着电梯口那一面" (missing "老梁")`，返工保留完整上下文后不再丢失 `"老梁"`。
-3. **历史研究用例依赖旧版 Spread 无立场核销预存 `hasStructuredHook=true`（1 项，直接印证返工任务 2 生效）**：
-   - `eval/r03-research.test.ts:452`（`R03 Audit Counterexample`）：Turn 1 在 Spread 态消费卡片且省略 `player_stance`，随后 Turn 3 再次省略 `player_stance` 并断言触发 `"自然收束纵深"` 冷静期击穿；返工禁止 Spread 无立场核销预存投入钩子后，该隐式晋级被正确拦截。
-4. **与本改动无关的容器环境遗留（1 项）**：
-   - `eval/workbench-launcher.test.ts:749`：容器本地 `.eval` 目录残留 `CUP_20261220141242_6k6i`，混入 ZIP 迁移测试预期数组 `['CU_B', 'CU_A']`，与 `nde-v5/*` 改动无关。
+| `nde-v5/focus-attribution.test.ts` | **7 / 7 通过** | `D-1` ~ `D-7` 全部通过（含 P1 两项顾问反例全变体、过期摘要清理与多卡反劫持） |
+| `nde-v5/*.test.ts`（全量） | **222 / 222 通过（100%）** | 含 `v54-phase3-replay.test.ts`、`v533-p1-pizza.test.ts`、`v534-wp-a.test.ts`、`trace-provenance.test.ts`、`user-input-timing.test.ts`、`engine.test.ts` 等全部通过 |
+| `eval/*.test.ts` | **156 / 157 通过** | `eval/eval.test.ts`（含 `L0-01A`~`L0-12` 与 `FN-01`~`FN-15`）、`phase2-experiments.test.ts`、`r03-research.test.ts`、`r04-exp1-study.test.ts`、`r04-exp2-regression.test.ts`、`single-brain.test.ts` 等全部 NDE 评测 100% 通过；唯一 1 项失败为与本改动无关的容器环境遗留（见下） |
+| `src/utils/*.test.ts` | **16 / 16 通过（100%）** | 含 `evalBrowserEngine.test.ts`（13/13 L0 硬不变量全部通过） |
+| `curator/*.test.ts` | **30 / 30 通过（100%）** | 100% 通过 |
+| `scripts/brain-playtest/*.test.ts` | **7 / 7 通过（100%）** | 100% 通过 |
+| **总计（全量串行）** | **431 / 432 通过** | 唯一未通过：`eval/workbench-launcher.test.ts:749`（容器本地 `.eval` 残留 `CUP_20261220141242_6k6i` 混入 ZIP 迁移测试，严格未擅改越界文件，如实留存报告） |
 
 ---
 
-## 七、尚未解决与 `[待真模型验证]` 清单
+## 六、尚未解决与 `[待真模型验证]` 清单
 
-1. **越界旧测试断言同步更新（待顾问确认或由统一合入处理）**：
-   - `nde-v5/v54-phase3-replay.test.ts` 第 388/419 行的 `"engaging"` → `"investing"` 拼写修正；
-   - 上述 8 项 `eval/` 历史截句/旧 Spread 预存钩子断言（按 `DOC/BUILD/D.md` 原则改验“事项是否可辨、归属是否正确”而非写死旧首逗号退化）。
-2. **真实 Flash 模型对绑定观察对象的 `player_stance` 遵从率（`[待真模型验证]`）**：
-   - 离线验证证明了无词表上下文与核销脱钩的确定性闭环，但真实酒馆连续对话下 **Gemini 3.8 Flash** 与 **DeepSeek Flash** 是否不再触发 `D-6` 显式误标 `investing`，仍需真模型采样核实。
-3. **宿主预设切口重复注入干扰（不在 Build D 范围）**：
-   - 真机复核时需继续把宿主预设注入层与漏斗状态机层分开观察归因。
+1. **真实模型在弱模型显式误标（`D-6`）上的遵从率（`[待真模型验证]`）**：
+   - 当上游弱 Sync 模型在玩家仅追问无关话题时，依然显式输出合法的 `player_stance: "investing"` + `in_progress_spark_ids: [spA]`，到达状态机的结构化字段与玩家真实投入 100% 同形；本方案有意拒绝用 TypeScript 词表硬判覆盖显式 `investing`，需通过真实酒馆对局或单轮真模型采样核实 **Gemini 3.8 Flash** 与 **DeepSeek Flash** 表现。
+2. **自然语言完全同义改写下的诚实退化边界（已知工程权衡，不引入语义 NLP / 新协议字段）**：
+   - 如 `L0-10` 所见，当 `fact_line` 仅复现人名且将事项完全同义改写（例如把“密谈开价 / 传音开价 / 联手夺取虚天鼎”改写为毫无共享非实体片段的“抛出合作话头”），无词表结构判定会保守退回中性 `[进行中承接]` 而不冒充“最新公开进展”；这是在“不新增 Sync 绑定字段、不引入词表”前提下的有意保守策略。若未来实玩反馈中性续演不够具体，应通过显式结构绑定（由模型直接给出卡与进展对应关系）演进，而非在 TS 中补回词表。
+3. **容器本地 `.eval` 残留导致 `eval/workbench-launcher.test.ts:749` 单项失败（环境问题，非代码缺陷）**：
+   - 工作区本地 `.eval` 目录残留了此前会话生成的 `CUP_20261220141242_6k6i`，影响 ZIP 迁移单测预期列表；该文件不在 Build D 归属范围内，未作改动。

@@ -1,5 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { compileAdvisoryCompass } from "./firewall";
 import {
   formatFunnelBoardSummary,
   migrateV533StateFields,
@@ -1121,3 +1122,372 @@ test("D-6 (Honest Isomorphism Boundary / Preserved Unguaranteed Counterexample):
   assert.equal(outX.micro.pendingConvergePierce, true);
   assert.equal(outY.micro.pendingConvergePierce, true);
 });
+
+// ============================================================================
+// D-7: P1 收尾 — 续演、事实归属与玩家投入三层分离（全链校验→结算→@D0）
+// ============================================================================
+test("D-7 (P1 End-to-End @D0 Attribution): separates continuation, matter-level progress attribution, stale-summary cleanup, and multi-spark anti-hijack", () => {
+  // --- 7a) Same person, two matters (L0-10 "密谈开价"): wound bleeding vs ambiguous opening vs matter-anchored progress ---
+  const runL010Variant = (factLine: string, factInvolved?: string[]) => {
+    let st = createDefaultState("d7_l010");
+    st.macro.initialized = true;
+    st.macro.lastBrainFloor = 8;
+    st.macro.sparks = [
+      {
+        id: "SP_TALK",
+        sourceType: "thread",
+        sourceId: "密谈开价",
+        focusTag: "密谈开价",
+        urgency: "ready",
+        onstage_spark: "玄骨突然传音开价，试探是否联手夺取虚天鼎。",
+        trigger_hint: "经过冰阶时",
+        characterStance: "玄骨语带老谋深算试探",
+        status: "available",
+        shownCount: 0,
+        createdFloor: 8,
+      },
+    ];
+    st.macro.funnel = {
+      mode: "candidate",
+      candidate: {
+        focus: "密谈开价",
+        entities: ["玄骨"],
+        originFloor: 10,
+        lastActiveFloor: 10,
+        engagedTurns: 1,
+        evidenceExcerpts: ["F10: 留意玄骨异动"],
+        sourceSparkIds: ["SP_TALK"],
+        hasStructuredHook: true,
+      },
+      converged: null,
+      directed: null,
+      recentClosedFocuses: [],
+    };
+    st.micro.nextD0Action = "pick";
+    st.micro.nextD0PickIds = ["SP_TALK"];
+
+    const d0First = compileAdvisoryCompass(st, { d0PressureMode: "auto" });
+    st = incrementShownSparks(st, d0First.selectedSparkIds, 11);
+
+    const validated = validateAndSanitizeSyncResult(
+      {
+        fact_line: factLine,
+        ...(factInvolved ? { fact_involved: factInvolved } : {}),
+        fact_epistemic: "fact",
+        fact_certainty: "confirmed",
+        consumed_spark_ids: [],
+        in_progress_spark_ids: ["SP_TALK"],
+        expired_spark_ids: [],
+        intensity: "friction",
+        next_stage_mode: "play_picks",
+        d0_pick_ids: ["SP_TALK"],
+        player_stance: "observing",
+      },
+      { knownSparkIds: ["SP_TALK"] }
+    );
+    assert.equal(validated.ok, true);
+    st = applySyncResult(st, validated.value!, 11).state;
+    const d0Next = compileAdvisoryCompass(st, { d0PressureMode: "auto" });
+    return { st, d0Next };
+  };
+
+  // Negative: same person ("玄骨"), completely different matter (old wound bleeding)
+  for (const involved of [undefined, ["玄骨"]]) {
+    const wound = runL010Variant("玄骨腿上旧伤又渗血了。", involved);
+    assert.ok(
+      wound.st.micro.recentFacts.some((f) => f.fact.includes("旧伤又渗血")),
+      "Fact ledger MUST still faithfully record the bleeding wound"
+    );
+    assert.equal(wound.st.macro.sparks[0].inProgress, true, "Negotiation card remains inProgress for continuation");
+    assert.equal(
+      wound.st.macro.sparks[0].inProgressSummary,
+      undefined,
+      "Old wound bleeding MUST NOT be attributed into negotiation inProgressSummary merely by shared character name"
+    );
+    assert.equal(wound.st.macro.funnel?.mode, "candidate");
+    assert.equal(wound.st.macro.funnel?.candidate?.engagedTurns, 1);
+    assert.ok(!wound.d0Next.d0Text.includes("旧伤又渗血"), "@D0 MUST NOT label wound bleeding as negotiation progress");
+    assert.ok(!wound.d0Next.d0Text.includes("试探是否联手夺取虚天鼎"), "@D0 MUST still suppress stale opening");
+    assert.ok(wound.d0Next.d0Text.includes("进行中承接"), "@D0 MUST preserve neutral continuation capability");
+  }
+
+  // Honest degradation: original L0-10 fact shares ONLY character name "玄骨" with SP_TALK (protocol lacks matter link)
+  const ambigTalk = runL010Variant("玄骨刚抛出合作话头，玩家暂未表态仅静观其变。");
+  assert.ok(ambigTalk.st.micro.recentFacts.some((f) => f.fact.includes("抛出合作话头")));
+  assert.equal(ambigTalk.st.macro.sparks[0].inProgress, true);
+  assert.equal(
+    ambigTalk.st.macro.sparks[0].inProgressSummary,
+    undefined,
+    "Without matter-level evidence linking fact_line to SP_TALK, summary degrades conservatively instead of relying on person name"
+  );
+  assert.ok(!ambigTalk.d0Next.d0Text.includes("试探是否联手夺取虚天鼎"), "Degraded continuation MUST NOT replay opening");
+  assert.ok(
+    ambigTalk.d0Next.d0Text.includes("沿前文已起手的「密谈开价」互动继续顺势推进一步或自然收尾"),
+    "Degraded continuation reuses existing neutral continuation branch"
+  );
+  assert.equal(ambigTalk.st.macro.funnel?.mode, "candidate");
+  assert.equal(ambigTalk.st.macro.funnel?.candidate?.engagedTurns, 1);
+
+  // Positive: clear matter-level evidence (explicit structured label OR >=2 disjoint matter spans) DOES pass progress into @D0
+  const posByMatter = runL010Variant("玄骨传音开价提出联手夺取虚天鼎的初步条件，玩家暂未表态仅静观其变。", ["玄骨"]);
+  assert.equal(
+    posByMatter.st.macro.sparks[0].inProgressSummary,
+    "玄骨传音开价提出联手夺取虚天鼎的初步条件，玩家暂未表态仅静观其变。"
+  );
+  assert.ok(posByMatter.d0Next.d0Text.includes("最新公开进展：玄骨传音开价提出联手夺取虚天鼎的初步条件"));
+  assert.ok(!posByMatter.d0Next.d0Text.includes("试探是否联手夺取虚天鼎"));
+  assert.equal(posByMatter.st.macro.funnel?.mode, "candidate", "Observing with valid progress still MUST NOT claim player agreed");
+
+  const posByLabel = runL010Variant("玄骨围绕密谈开价亮出第一份条件，玩家暂未表态。", ["玄骨"]);
+  assert.equal(posByLabel.st.macro.sparks[0].inProgressSummary, "玄骨围绕密谈开价亮出第一份条件，玩家暂未表态。");
+  assert.ok(posByLabel.d0Next.d0Text.includes("最新公开进展：玄骨围绕密谈开价亮出第一份条件"));
+
+  // --- 7b) Stale inProgressSummary across turns & legacy saves MUST NOT present old progress as this turn's new change ---
+  const staleCheckTurn2 = validateAndSanitizeSyncResult(
+    {
+      fact_line: "玄骨腿上旧伤又渗血了。",
+      fact_involved: ["玄骨"],
+      fact_epistemic: "fact",
+      fact_certainty: "confirmed",
+      consumed_spark_ids: [],
+      in_progress_spark_ids: ["SP_TALK"],
+      expired_spark_ids: [],
+      intensity: "calm",
+      next_stage_mode: "play_picks",
+      d0_pick_ids: ["SP_TALK"],
+      player_stance: "observing",
+    },
+    { knownSparkIds: ["SP_TALK"] }
+  );
+  assert.equal(staleCheckTurn2.ok, true);
+  const stAfterStaleTurn = applySyncResult(posByMatter.st, staleCheckTurn2.value!, 12).state;
+  assert.equal(
+    stAfterStaleTurn.macro.sparks[0].inProgressSummary,
+    undefined,
+    "Prior floor's inProgressSummary MUST be cleared when newer floor has no verified attributable fact for this spark"
+  );
+  const d0AfterStaleTurn = compileAdvisoryCompass(stAfterStaleTurn, { d0PressureMode: "auto" });
+  assert.ok(
+    !d0AfterStaleTurn.d0Text.includes("最新公开进展"),
+    "@D0 MUST NOT present previous floor's progress as current turn's latest public progress"
+  );
+  assert.ok(d0AfterStaleTurn.d0Text.includes("进行中承接"));
+
+  // Legacy-save staleness guard directly inside compileAdvisoryCompass
+  const legacyStale = JSON.parse(JSON.stringify(posByMatter.st)) as NdeV5State;
+  legacyStale.micro.lastSyncedFloor = 14;
+  legacyStale.macro.sparks[0].inProgressFloor = 11;
+  const d0LegacyStale = compileAdvisoryCompass(legacyStale, { d0PressureMode: "auto" });
+  assert.ok(
+    !d0LegacyStale.d0Text.includes("最新公开进展"),
+    "firewall.ts MUST ignore stale inProgressSummary from an older floor even on legacy saves"
+  );
+  assert.ok(d0LegacyStale.d0Text.includes("沿前文已起手的「密谈开价」互动"));
+
+  // --- 7c) Same sentence-head, two matters (门房收房租 vs 海面升起大雾) across ALL variants ---
+  const fogVariants = [
+    {
+      label: "A1 此时+此时",
+      sparkText: "此时门房来收下个月的房租。",
+      stanceText: "此时只想把账结清。",
+      factLine: "此时海面升起了大雾。",
+    },
+    {
+      label: "A2 此时+这会儿",
+      sparkText: "此时门房来收下个月的房租。",
+      stanceText: "此时只想把账结清。",
+      factLine: "这会儿海面升起了大雾。",
+    },
+    {
+      label: "A3 此时+无句头",
+      sparkText: "此时门房来收下个月的房租。",
+      stanceText: "此时只想把账结清。",
+      factLine: "海面升起了大雾。",
+    },
+    {
+      label: "B 这时候+门房姿态",
+      sparkText: "这时候门房来收下个月的房租。",
+      stanceText: "门房只想把账结清。",
+      factLine: "这时候海面升起了大雾。",
+    },
+    {
+      label: "B2 就在这时候(长句头)",
+      sparkText: "就在这时候门房来收下个月的房租。",
+      stanceText: "门房只想把账结清。",
+      factLine: "就在这时候海面升起了大雾。",
+    },
+  ];
+  for (const fv of fogVariants) {
+    let st = createDefaultState(`d7_fog_${fv.label}`);
+    st.macro.initialized = true;
+    st.macro.lastBrainFloor = 8;
+    st.macro.sparks = [
+      {
+        id: "SP_RENT",
+        sourceType: "thread",
+        sourceId: "",
+        urgency: "ready",
+        onstage_spark: fv.sparkText,
+        trigger_hint: "门前",
+        characterStance: fv.stanceText,
+        status: "available",
+        shownCount: 1,
+        createdFloor: 8,
+      },
+      {
+        id: "SP_CAPTAIN",
+        sourceType: "thread",
+        sourceId: "",
+        urgency: "casual",
+        onstage_spark: "邻桌的船长在谈出海时刻。",
+        trigger_hint: "桌边",
+        characterStance: "船长神色匆忙",
+        status: "available",
+        shownCount: 0,
+        createdFloor: 8,
+      },
+    ];
+    const v = validateAndSanitizeSyncResult(
+      {
+        fact_line: fv.factLine,
+        fact_involved: [],
+        fact_epistemic: "fact",
+        fact_certainty: "confirmed",
+        consumed_spark_ids: [],
+        in_progress_spark_ids: ["SP_RENT"],
+        expired_spark_ids: [],
+        intensity: "calm",
+        next_stage_mode: "play_picks",
+        d0_pick_ids: ["SP_RENT"],
+      },
+      { knownSparkIds: ["SP_RENT", "SP_CAPTAIN"] }
+    );
+    assert.equal(v.ok, true);
+    st = applySyncResult(st, v.value!, 11).state;
+    assert.ok(
+      st.micro.recentFacts.some((f) => f.fact === fv.factLine),
+      `${fv.label}: fog fact MUST be logged into recentFacts`
+    );
+    const spRent = st.macro.sparks.find((s) => s.id === "SP_RENT")!;
+    assert.equal(spRent.inProgress, true, `${fv.label}: SP_RENT remains inProgress`);
+    assert.equal(
+      spRent.inProgressSummary,
+      undefined,
+      `${fv.label}: sea fog MUST NOT be written as rent-collection progress`
+    );
+    const d0 = compileAdvisoryCompass(st, { d0PressureMode: "auto" });
+    assert.ok(!d0.d0Text.includes("大雾"), `${fv.label}: @D0 MUST NOT attach fog to rent spark`);
+    assert.ok(!d0.d0Text.includes("下个月的房租"), `${fv.label}: @D0 MUST still suppress stale opening`);
+    assert.ok(d0.d0Text.includes("进行中承接"), `${fv.label}: @D0 keeps neutral continuation`);
+  }
+
+  // Positive case on SP_RENT: genuine matter-anchored rent progress DOES flow into @D0
+  {
+    let st = createDefaultState("d7_rent_positive");
+    st.macro.initialized = true;
+    st.macro.lastBrainFloor = 8;
+    st.macro.sparks = [
+      {
+        id: "SP_RENT",
+        sourceType: "thread",
+        sourceId: "",
+        urgency: "ready",
+        onstage_spark: "这时候门房来收下个月的房租。",
+        trigger_hint: "门前",
+        characterStance: "门房只想把账结清。",
+        status: "available",
+        shownCount: 1,
+        createdFloor: 8,
+      },
+      {
+        id: "SP_CAPTAIN",
+        sourceType: "thread",
+        sourceId: "",
+        urgency: "casual",
+        onstage_spark: "邻桌的船长在谈出海时刻。",
+        trigger_hint: "桌边",
+        characterStance: "船长神色匆忙",
+        status: "available",
+        shownCount: 0,
+        createdFloor: 8,
+      },
+    ];
+    const v = validateAndSanitizeSyncResult(
+      {
+        fact_line: "门房报出下个月房租数额催着结清，玩家暂未答复。",
+        fact_involved: ["门房"],
+        fact_epistemic: "fact",
+        fact_certainty: "confirmed",
+        consumed_spark_ids: [],
+        in_progress_spark_ids: ["SP_RENT"],
+        expired_spark_ids: [],
+        intensity: "calm",
+        next_stage_mode: "play_picks",
+        d0_pick_ids: ["SP_RENT"],
+      },
+      { knownSparkIds: ["SP_RENT", "SP_CAPTAIN"] }
+    );
+    assert.equal(v.ok, true);
+    st = applySyncResult(st, v.value!, 11).state;
+    const spRent = st.macro.sparks.find((s) => s.id === "SP_RENT")!;
+    assert.equal(spRent.inProgressSummary, "门房报出下个月房租数额催着结清，玩家暂未答复。");
+    const d0 = compileAdvisoryCompass(st, { d0PressureMode: "auto" });
+    assert.ok(d0.d0Text.includes("最新公开进展：门房报出下个月房租数额催着结清"));
+  }
+
+  // --- 7d) Multi-spark anti-hijack: non-relevant candidate MUST NEVER win via d0_pick_ids bonus or array order ---
+  for (const order of ["AB", "BA"] as const) {
+    let st = createDefaultState(`d7_no_pick_hijack_${order}`);
+    st.macro.initialized = true;
+    st.macro.lastBrainFloor = 8;
+    const spRent = {
+      id: "SP_RENT",
+      sourceType: "thread" as const,
+      sourceId: "收房租",
+      urgency: "ready" as const,
+      onstage_spark: "这时候门房来收下个月的房租。",
+      trigger_hint: "门前",
+      characterStance: "门房只想把账结清。",
+      status: "available" as const,
+      shownCount: 1,
+      createdFloor: 8,
+    };
+    const spCaptain = {
+      id: "SP_CAPTAIN",
+      sourceType: "thread" as const,
+      sourceId: "出海时刻",
+      urgency: "ready" as const,
+      onstage_spark: "邻桌的船长在谈出海时刻。",
+      trigger_hint: "桌边",
+      characterStance: "船长神色匆忙",
+      status: "available" as const,
+      shownCount: 1,
+      createdFloor: 8,
+    };
+    st.macro.sparks = order === "AB" ? [spRent, spCaptain] : [spCaptain, spRent];
+    st = applySyncResult(
+      st,
+      {
+        fact_line: "这时候海面升起了大雾。",
+        fact_involved: [],
+        fact_epistemic: "fact",
+        fact_certainty: "confirmed",
+        consumed_spark_ids: [],
+        in_progress_spark_ids: ["SP_RENT", "SP_CAPTAIN"],
+        expired_spark_ids: [],
+        intensity: "calm",
+        next_stage_mode: "play_picks",
+        d0_pick_ids: ["SP_RENT"],
+      },
+      11
+    ).state;
+    assert.equal(
+      st.macro.funnel?.mode,
+      "spread",
+      `order=${order}: d0_pick_ids MUST NOT let non-relevant SP_RENT win multi-spark attribution`
+    );
+    assert.equal(st.macro.sparks.find((s) => s.id === "SP_RENT")!.inProgressSummary, undefined);
+    assert.equal(st.macro.sparks.find((s) => s.id === "SP_CAPTAIN")!.inProgressSummary, undefined);
+  }
+});
+

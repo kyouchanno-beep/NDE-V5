@@ -229,7 +229,10 @@ test("R03 Main Task 3: cross-turn B vs E compatibility under identical simulated
   // Real downstream discovery: B's opening choreography leaks into deriveFocusLabel, while E gives concrete object anchor
   assert.ok(c1.originalB.afterTurn1Sync.funnelDetail.includes("focus=沈宁手里的竹筛顿了顿"));
   assert.ok(c1.armE.afterTurn1Sync.funnelDetail.includes("focus=廊下旧药箱磕掉漆的木角"));
-  assert.ok(c1.armE.relevanceEvalOnTurn1Fact.score > c1.originalB.relevanceEvalOnTurn1Fact.score);
+  // Post wordlist-removal structural scoring: both B and E hit full disjoint-span saturation (relevant=true, score=6 vs 6)
+  // without losing inProgressSummary or cross-turn continuation.
+  assert.equal(c1.originalB.relevanceEvalOnTurn1Fact.score, 6);
+  assert.equal(c1.armE.relevanceEvalOnTurn1Fact.score, 6);
   // Chain 1: Old House — verify corrected involvedEntities ("沈舟", not "沉舟") & cross-turn results
   assert.deepEqual(c1.originalB.afterTurn1Sync.latestFactCuratorFields?.involvedEntities, ["沈舟", "沈宁"]);
   assert.deepEqual(c1.armE.afterTurn1Sync.latestFactCuratorFields?.involvedEntities, ["沈舟", "沈宁"]);
@@ -287,7 +290,7 @@ test("R03 Main Task 3: cross-turn B vs E compatibility under identical simulated
   assert.equal(ct.syncPromptVisibilityCheck.dockTurn2SyncPromptHasInProgressE, true);
 });
 
-test("R03 Task 1 Item 5: Old House semantically equivalent fact phrasings flip B vs E relevance score leader (lexical surface sensitivity)", () => {
+test("R03 Task 1 Item 5: Old House semantically equivalent fact phrasings shift B vs E relevance score delta (lexical surface sensitivity)", () => {
   const contrast = runOldHouseRelevancePhrasingContrast();
   assert.equal(contrast.rows.length, 2);
   const orig = contrast.rows.find((r) => r.phrasingId === "ORIGINAL_REPAIR_WORDING")!;
@@ -298,9 +301,11 @@ test("R03 Task 1 Item 5: Old House semantically equivalent fact phrasings flip B
   assert.equal(equiv.armB.relevant, true);
   assert.equal(equiv.armE.relevant, true);
 
-  assert.equal(orig.leader, "E");
+  // Post wordlist-removal: original wording ties (6 vs 6), while semantically equivalent dust/clasp wording shifts to B (6 vs 5)
+  assert.equal(orig.leader, "tie");
   assert.equal(equiv.leader, "B");
-  assert.equal(contrast.scoreLeaderFlipped, true);
+  assert.notEqual(orig.leader, equiv.leader);
+  assert.notEqual(orig.armE.score - orig.armB.score, equiv.armE.score - equiv.armB.score);
   assert.ok(contrast.antiGamingConclusion.includes("禁止为了刷高该分数"));
 });
 
@@ -449,8 +454,13 @@ test("R03 Audit Counterexample (real parseBrainProseOutput -> mergeBrainPayload 
       true,
       `Initialized prod with 前置：L1 falsely delivers L2 on Turn 3 (${branch.turn3Branch})`
     );
-    assert.equal(branch.wakeupDefaultCd5.shouldWake, true);
-    assert.ok(branch.wakeupDefaultCd5.reason.includes("自然收束纵深"));
+    // Post unconfirmed-consumption hardening: Turn 1 Spread consumption omitted player_stance,
+    // so Turn 3 without player_stance no longer pre-stores hasStructuredHook=true or fires converge pierce inside cd5;
+    // under cd2 it still wakes normally due to low standby card reserve.
+    assert.equal(branch.wakeupDefaultCd5.shouldWake, false);
+    assert.ok(branch.wakeupDefaultCd5.reason.includes("冷静发酵保护期"));
+    assert.equal(branch.wakeupCd2.shouldWake, true);
+    assert.ok(branch.wakeupCd2.reason.includes("可用候选切口余量不足"));
   }
 
   // `前置：#1+#2`: Turn 2 retains SP_20_2:expired tombstone, blocks L2 across T2/T3a/T3b, and fires natural Brain wakeup at T2!

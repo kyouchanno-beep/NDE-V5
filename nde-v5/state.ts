@@ -1269,7 +1269,20 @@ export function applySyncResult(
       sp.inProgressFloor = floor;
       if (safeSyncFactForProgress && factRelevantToSpark(sp)) {
         sp.inProgressSummary = safeSyncFactForProgress;
+      } else {
+        // Never recycle an earlier turn's summary as THIS turn's "最新公开进展" when
+        // the current turn's fact is private, uncertain, or not reliably attributable to this spark.
+        delete sp.inProgressSummary;
       }
+    } else if (
+      sp.inProgress &&
+      sp.status === "available" &&
+      sp.inProgressSummary &&
+      floor > (sp.inProgressFloor || 0)
+    ) {
+      // Spark stayed inProgress from an earlier floor without a verified update on this newer floor:
+      // clear stale summary so @D0 uses the neutral continuation cue instead of replaying old progress.
+      delete sp.inProgressSummary;
     }
     if (leakedSet.has(sp.id)) {
       sp.blockedLeak = true;

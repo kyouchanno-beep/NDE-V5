@@ -543,7 +543,7 @@ test("Frozen Real EXP2-P1A / EXP2-P1B offline end-to-end regression: recovers P1
     }
   }
 
-  // --- (6) Cross-box focusTag absence & carrier-degraded Candidate reproduction ---
+  // --- (6) Cross-box focusTag absence & full matter-context Candidate preservation (historical first-comma truncation fixed) ---
   assert.deepEqual(resA.objectiveChecks.focusTags, []);
   assert.deepEqual(resB.objectiveChecks.focusTags, []);
 
@@ -566,14 +566,26 @@ test("Frozen Real EXP2-P1A / EXP2-P1B offline end-to-end regression: recovers P1
     floor + 2
   );
   assert.equal(afterConsumeA1.state.macro.funnel?.mode, "candidate");
-  assert.equal(
-    afterConsumeA1.state.macro.funnel?.candidate?.focus,
-    "摊在实验台上的原始测试日志密密麻麻"
+  const focusA1 = afterConsumeA1.state.macro.funnel?.candidate?.focus || "";
+  assert.notEqual(
+    focusA1,
+    "摊在实验台上的原始测试日志密密麻麻",
+    "Untagged SP_100_1 must no longer truncate at first comma to bare prop clause"
+  );
+  assert.ok(
+    focusA1.includes("原始测试日志") && focusA1.includes("极寒工况折损记录"),
+    `Expected SP_100_1 A1 focus to preserve identifiable matter context, got: ${focusA1}`
   );
   assert.equal(afterConsumeL1.state.macro.funnel?.mode, "candidate");
-  assert.equal(
-    afterConsumeL1.state.macro.funnel?.candidate?.focus,
-    "摊在测试台上的原始日志翻到中后段"
+  const focusL1 = afterConsumeL1.state.macro.funnel?.candidate?.focus || "";
+  assert.notEqual(
+    focusL1,
+    "摊在测试台上的原始日志翻到中后段",
+    "Untagged SP_100_1 L1 must no longer truncate at first comma to bare prop clause"
+  );
+  assert.ok(
+    focusL1.includes("原始日志") && focusL1.length > "摊在测试台上的原始日志翻到中后段".length,
+    `Expected SP_100_1 L1 focus to preserve full matter context, got: ${focusL1}`
   );
 });
 
