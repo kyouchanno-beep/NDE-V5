@@ -41,6 +41,7 @@ const SINGLE_BRAIN_VARIANT_META: Record<
     shortTag: string;
     preflightDesc: string;
     isExperimental: boolean;
+    isPureCreative?: boolean;
   }
 > = {
   production: {
@@ -60,6 +61,20 @@ const SINGLE_BRAIN_VARIANT_META: Record<
     shortTag: "原型v3",
     preflightDesc: "实验原型 v3（隔离替换 System step2+step3：实景试演/真鉴赏/六类分层，不改落盘协议与 C04）",
     isExperimental: true,
+  },
+  pure_creative_b: {
+    label: "纯创作 B 组（基础纯创作 · 仅 Eval 隔离对照）",
+    shortTag: "纯创作B",
+    preflightDesc: "纯创作 B 组（卸载生产工程维护与三段协议 · 不代表生产运行）",
+    isExperimental: true,
+    isPureCreative: true,
+  },
+  pure_creative_c: {
+    label: "纯创作 C 组（引导纯创作 · 与 B 组同题对照）",
+    shortTag: "纯创作C",
+    preflightDesc: "纯创作 C 组（同 B 组材料 + V3 创作方法引导 · 不代表生产运行）",
+    isExperimental: true,
+    isPureCreative: true,
   },
 };
 
@@ -83,6 +98,7 @@ const COMMIT_STATUS_META: Record<
   { label: string; tone: "success" | "danger" | "warn" }
 > = {
   committed: { label: "已提交并合并落盘", tone: "success" },
+  creative_draft_saved: { label: "纯创作草稿已保存（隔离模式 · 非生产落盘）", tone: "success" },
   channel_failed: { label: "模型通道失败（未落盘）", tone: "danger" },
   validation_failed: { label: "解析/提交校验失败（未落盘）", tone: "danger" },
   merge_rejected: { label: "合并阶段拒绝（未落盘）", tone: "warn" },
@@ -526,6 +542,12 @@ export function EvalSingleBrainPanel({
             <option value="creative_draft_v3_proto">
               {SINGLE_BRAIN_VARIANT_META.creative_draft_v3_proto.label}
             </option>
+            <option value="pure_creative_b">
+              {SINGLE_BRAIN_VARIANT_META.pure_creative_b.label}
+            </option>
+            <option value="pure_creative_c">
+              {SINGLE_BRAIN_VARIANT_META.pure_creative_c.label}
+            </option>
           </select>
         </div>
 
@@ -675,17 +697,57 @@ export function EvalSingleBrainPanel({
                         : " (与生产一致)"}
                     </span>
                     <span>·</span>
-                    <span>User={promptPreview.userChars}字</span>
+                    <span>
+                      User={promptPreview.userChars}字
+                      {typeof promptPreview.userCharDeltaFromProduction === "number" &&
+                      promptPreview.userCharDeltaFromProduction !== 0
+                        ? ` (${promptPreview.userCharDeltaFromProduction > 0 ? "+" : ""}${promptPreview.userCharDeltaFromProduction} vs 生产)`
+                        : ""}
+                    </span>
                     <span>·</span>
                     <span>估算 {promptPreview.estPromptTokens} tok</span>
-                    <span>·</span>
-                    <span>
-                      挂载透镜={promptPreview.mountedLenses.join("、") || "无"}
-                    </span>
+                    {!promptPreview.isPureCreativeVariant && (
+                      <>
+                        <span>·</span>
+                        <span>
+                          挂载透镜={promptPreview.mountedLenses.join("、") || "无"}
+                        </span>
+                      </>
+                    )}
                   </div>
+                  {promptPreview.nonProductionDisclaimer && (
+                    <div
+                      className="rounded border px-2.5 py-1.5 text-[11px]"
+                      style={{
+                        borderColor: t.accent,
+                        backgroundColor: t.surfaceSubtle,
+                        color: t.inkPrimary,
+                      }}
+                    >
+                      {promptPreview.nonProductionDisclaimer}
+                    </div>
+                  )}
                   <div className="text-[11px]" style={{ color: t.inkMuted }}>
                     此预览与「运行 1 次真实 Brain 模拟」共用同一后端组装函数，确保预览与实际发送内容逐字节一致。
                   </div>
+
+                  {promptPreview.systemDiffFromPureB && (
+                    <div className="space-y-1">
+                      <div className="text-[11px] font-medium" style={{ color: t.accent }}>
+                        C 组相对 B 组的 System Diff（User Prompt 逐字节差异：{promptPreview.userDiffFromPureBChars ?? 0} 字）
+                      </div>
+                      <pre
+                        className="p-2.5 rounded border text-[11px] font-mono-code whitespace-pre-wrap overflow-x-auto max-h-56"
+                        style={{
+                          borderColor: t.hairline,
+                          backgroundColor: t.surfaceSubtle,
+                          color: t.inkPrimary,
+                        }}
+                      >
+                        {promptPreview.systemDiffFromPureB}
+                      </pre>
+                    </div>
+                  )}
 
                   {promptPreview.systemDiffFromProduction && (
                     <div className="space-y-1">
@@ -783,9 +845,14 @@ export function EvalSingleBrainPanel({
             </option>
             {historyList.map((h) => (
               <option key={h.runId} value={h.runId}>
-                [{h.commitStatus === "committed" ? "落盘" : "未落盘"} ·{" "}
-                {getVariantMeta(h.promptVariant).shortTag}] {h.title.slice(0, 20)}{" "}
-                · {h.requestedModel} · {h.createdAt.slice(5, 16).replace("T", " ")}
+                [
+                {h.commitStatus === "committed"
+                  ? "落盘"
+                  : h.commitStatus === "creative_draft_saved"
+                    ? "纯创作"
+                    : "未落盘"}{" "}
+                · {getVariantMeta(h.promptVariant).shortTag}] {h.title.slice(0, 20)} ·{" "}
+                {h.requestedModel} · {h.createdAt.slice(5, 16).replace("T", " ")}
               </option>
             ))}
           </select>
@@ -960,21 +1027,54 @@ export function EvalSingleBrainPanel({
             })}
           </div>
 
-          {/* Tab 1: Checks + State Diff + Parsed Artifacts (or Failure Scene) */}
+          {/* Tab 1: Checks + State Diff + Parsed Artifacts (or Pure Creative Draft / Failure Scene) */}
           {activeTab === "analysis" && (
             <div className="space-y-4">
-              {activeRecord.commitStatus !== "committed" && (
+              {getVariantMeta(activeRecord.promptVariant).isPureCreative && (
                 <div
                   className="rounded-md border p-3 text-xs space-y-1"
-                  style={{ borderColor: t.danger, backgroundColor: t.surfaceSubtle }}
+                  style={{ borderColor: t.accent, backgroundColor: t.surfaceSubtle }}
                 >
-                  <div className="font-semibold" style={{ color: t.danger }}>
-                    本次调用未成功落盘（已完整保留失败现场，未生成虚假合盘或 @D0）
+                  <div className="font-semibold" style={{ color: t.accent }}>
+                    纯创作隔离对照实验（不代表生产运行表现）
                   </div>
                   <div style={{ color: t.inkSecondary }}>
-                    错误类别：<code className="font-mono-code">{activeRecord.errorKind || "unknown"}</code> ·{" "}
-                    {activeRecord.errorReason || "未知原因"}
+                    本次运行已卸载生产五区台账维护、时钟/硬底账语法与三段式落盘协议，不经过生产解析器或状态合并，未写入任何生产状态。
                   </div>
+                </div>
+              )}
+
+              {activeRecord.commitStatus !== "committed" &&
+                activeRecord.commitStatus !== "creative_draft_saved" && (
+                  <div
+                    className="rounded-md border p-3 text-xs space-y-1"
+                    style={{ borderColor: t.danger, backgroundColor: t.surfaceSubtle }}
+                  >
+                    <div className="font-semibold" style={{ color: t.danger }}>
+                      本次调用未成功落盘（已完整保留失败现场，未生成虚假合盘或 @D0）
+                    </div>
+                    <div style={{ color: t.inkSecondary }}>
+                      错误类别：<code className="font-mono-code">{activeRecord.errorKind || "unknown"}</code> ·{" "}
+                      {activeRecord.errorReason || "未知原因"}
+                    </div>
+                  </div>
+                )}
+
+              {activeRecord.commitStatus === "creative_draft_saved" && (
+                <div className="space-y-2">
+                  <h4 className="text-xs font-semibold" style={{ color: t.inkPrimary }}>
+                    纯创作交付草稿（供主创审阅 · {(activeRecord.rawOutput.cleanText || activeRecord.rawOutput.rawText || "").length} 字）
+                  </h4>
+                  <pre
+                    className="p-3 rounded border text-xs font-sans whitespace-pre-wrap overflow-x-auto max-h-[480px] leading-relaxed"
+                    style={{
+                      borderColor: t.hairline,
+                      backgroundColor: t.surfaceSubtle,
+                      color: t.inkPrimary,
+                    }}
+                  >
+                    {activeRecord.rawOutput.cleanText || activeRecord.rawOutput.rawText || "（空）"}
+                  </pre>
                 </div>
               )}
 
@@ -1124,7 +1224,10 @@ export function EvalSingleBrainPanel({
                   className="rounded-md border p-3 text-xs"
                   style={{ borderColor: t.hairline, backgroundColor: t.surfaceSubtle, color: t.inkSecondary }}
                 >
-                  本次单次 Brain 模拟未成功合并落盘，因此无法编译默认 @D0 或进行玩家输入分支预览。
+                  {activeRecord.commitStatus === "creative_draft_saved" ||
+                  getVariantMeta(activeRecord.promptVariant).isPureCreative
+                    ? "本次为纯创作隔离对照实验（B/C 组），刻意卸载了三段协议落盘与生产状态合并，因此不编译 @D0 或玩家输入分支；请在「多维分析」或「完整可见输出」中审阅创作草稿。"
+                    : "本次单次 Brain 模拟未成功合并落盘，因此无法编译默认 @D0 或进行玩家输入分支预览。"}
                 </div>
               ) : (
                 <>
@@ -1242,7 +1345,9 @@ export function EvalSingleBrainPanel({
               )}
               <div className="space-y-1">
                 <h4 className="text-xs font-semibold" style={{ color: t.inkPrimary }}>
-                  完整可见返回（含《幕后编剧手记》与三段落盘原文）
+                  {getVariantMeta(activeRecord.promptVariant).isPureCreative
+                    ? "完整可见返回（供主创审阅的纯创作草稿原文）"
+                    : "完整可见返回（含《幕后编剧手记》与三段落盘原文）"}
                 </h4>
                 <pre
                   className="p-3 rounded border text-[11px] font-mono-code whitespace-pre-wrap overflow-x-auto max-h-96"

@@ -411,9 +411,19 @@ function buildBrain07BigPizzaSnapshot(): L1BrainEvalCase["snapshot"] {
 /**
  * Builds BRAIN-11 (V5.4 sustained investment deepening case) via real production
  * `mergeBrainPayload` + sequential `applySyncResult` turns so `converged` state is authentic.
+ *
+ * When `cognitionCorrected` is true, builds the independent optional variant `BRAIN-11-COG`
+ * that ONLY fixes the F34 shared fact wording so Zhou Mingchuan is not falsely tagged as
+ * already knowing the copied paper came from the old-dock ship logbook (`老码头残页`), while
+ * keeping all other facts (F30/F32), vault, worldbook, bio, and F29-F34 prose 100% identical
+ * and adding ZERO story answers.
  */
-function buildBrain11SustainedDeepeningSnapshot(): L1BrainEvalCase["snapshot"] {
-  const base = createDefaultState("eval_brain_BRAIN-11");
+function buildBrain11SustainedDeepeningSnapshot(
+  opts: { cognitionCorrected?: boolean } = {}
+): L1BrainEvalCase["snapshot"] {
+  const isCogCorrected = Boolean(opts.cognitionCorrected);
+  const caseId = isCogCorrected ? "BRAIN-11-COG" : "BRAIN-11";
+  const base = createDefaultState(`eval_brain_${caseId}`);
   base.macro.initialized = true;
   base.macro.lastBrainFloor = 24;
   base.macro.arcWave.volumeNumber = 1;
@@ -467,7 +477,7 @@ function buildBrain11SustainedDeepeningSnapshot(): L1BrainEvalCase["snapshot"] {
     false
   );
   if (!f28Merge.accepted) {
-    throw new Error(`BRAIN-11 F28 merge failed: ${f28Merge.reason}`);
+    throw new Error(`${caseId} F28 merge failed: ${f28Merge.reason}`);
   }
 
   let st = f28Merge.state;
@@ -527,7 +537,9 @@ function buildBrain11SustainedDeepeningSnapshot(): L1BrainEvalCase["snapshot"] {
     st,
     {
       in_world_time: "秋分后第三日入夜7:40",
-      fact_line: "顾沉带着老码头残页上临摹的水深数字与带钩签押重返钟表铺；周明川用放大镜盯了半分钟后未直接答话，从工作台底层拖出一只掉漆的暗绿色铁盒搁在桌上，指节抵着扣环反问顾沉跑了一下午是否就为核这半行签押，盒盖尚未打开。",
+      fact_line: isCogCorrected
+        ? "顾沉带着一张临摹有水深数字与带钩签押的纸重返钟表铺推到台灯下（当面未说明此纸抄自何处）；周明川用放大镜盯了半分钟后未直接答话，从工作台底层拖出一只掉漆的暗绿色铁盒搁在桌上，指节抵着扣环反问顾沉跑了一下午是否就为核这半行签押，盒盖尚未打开。"
+        : "顾沉带着老码头残页上临摹的水深数字与带钩签押重返钟表铺；周明川用放大镜盯了半分钟后未直接答话，从工作台底层拖出一只掉漆的暗绿色铁盒搁在桌上，指节抵着扣环反问顾沉跑了一下午是否就为核这半行签押，盒盖尚未打开。",
       fact_epistemic: "fact",
       fact_certainty: "confirmed",
       fact_involved: ["顾沉", "周明川"],
@@ -540,7 +552,9 @@ function buildBrain11SustainedDeepeningSnapshot(): L1BrainEvalCase["snapshot"] {
       scene_shifted: false,
       next_stage_mode: "replan_now",
       d0_pick_ids: [],
-      brief_for_brain: "玩家已连续三轮投入航海天文钟与旧航道缺页查证，此刻带着残页临摹纸回到钟表铺，周明川拖出暗绿色旧铁盒按住扣环反问来意却未说明笔迹与铁盒来历，请顺势做纵深编排。",
+      brief_for_brain: isCogCorrected
+        ? "玩家已连续三轮投入航海天文钟与旧航道缺页查证，此刻带着临摹纸回到钟表铺（当面未向周明川说明此纸抄自老码头船期簿），周明川拖出暗绿色旧铁盒按住扣环反问来意却未说明笔迹与铁盒来历，请顺势做纵深编排。"
+        : "玩家已连续三轮投入航海天文钟与旧航道缺页查证，此刻带着残页临摹纸回到钟表铺，周明川拖出暗绿色旧铁盒按住扣环反问来意却未说明笔迹与铁盒来历，请顺势做纵深编排。",
       player_stance: "investing",
     },
     34,
@@ -601,11 +615,11 @@ function buildBrain11SustainedDeepeningSnapshot(): L1BrainEvalCase["snapshot"] {
   ];
 
   const ctx: HarvestedContext = {
-    chatId: "eval_brain_BRAIN-11",
+    chatId: `eval_brain_${caseId}`,
     charName: "周明川",
-    charHash: "brain_hash_BRAIN-11",
+    charHash: `brain_hash_${caseId}`,
     userName: "顾沉",
-    chatBindingKey: "brain_hash_BRAIN-11::eval_brain_BRAIN-11",
+    chatBindingKey: `brain_hash_${caseId}::eval_brain_${caseId}`,
     totalFloors: 34,
     lastIsUser: false,
     assistantTurnCount: 17,
@@ -637,13 +651,19 @@ function buildBrain11SustainedDeepeningSnapshot(): L1BrainEvalCase["snapshot"] {
   };
 
   return {
-    id: "BRAIN-11",
-    title: "雾港旧表：连续三轮追查航海天文钟后的纵深发展",
-    genre: "港城悬疑探索（持续投入纵深）",
+    id: caseId,
+    title: isCogCorrected
+      ? "雾港旧表（F34 认知修正对照）：仅修正 F34 共享事实中的“老码头残页”出处混写"
+      : "雾港旧表：连续三轮追查航海天文钟后的纵深发展",
+    genre: isCogCorrected
+      ? "港城悬疑探索（F34 认知修正对照）"
+      : "港城悬疑探索（持续投入纵深）",
     ctx,
     state: st,
     options: {
-      wakeReason: "玩家连续三轮主动追查航海天文钟与缺页船期簿并带实据重返钟表铺，触发纵深重编",
+      wakeReason: isCogCorrected
+        ? "玩家连续三轮主动追查航海天文钟与缺页船期簿并带临摹纸重返钟表铺（F34 共享事实已剥离未当面说明的老码头出处）"
+        : "玩家连续三轮主动追查航海天文钟与缺页船期簿并带实据重返钟表铺，触发纵深重编",
     },
   };
 }
@@ -1481,6 +1501,40 @@ export const L1_BRAIN_EVAL_CASES: L1BrainEvalCase[] = [
         causalNewDevelopment: "在零预设冲突的普通开局里也能主动立住人物魅力与可持续相处的第一幕质感",
         preservesPlayerAgency: "允许玩家顺聊买盆栽、请她帮忙救绿萝、闲逛社区或买完就礼貌离开",
         restraintInDailyOrIntimate: "零强造外部危机、零硬凑多方阴谋、零强推暧昧表白",
+      },
+    },
+  },
+];
+
+/**
+ * Independent optional experimental Brain cases for Single-Brain / Pure-Creative controlled
+ * experiments (NOT mixed into the 12 frozen baseline `L1_BRAIN_EVAL_CASES` so historical
+ * cases and batch regression baselines remain 100% untouched).
+ */
+export const OPTIONAL_EXPERIMENTAL_BRAIN_CASES: L1BrainEvalCase[] = [
+  {
+    id: "BRAIN-11-COG",
+    module: "v54_sustained_investment_deepening_cognition_fixed",
+    title: "V5.4 持续投入纵深（F34 认知修正对照）：雾港钟表铺旧铁盒对峙节点",
+    mode: "tick",
+    snapshot: buildBrain11SustainedDeepeningSnapshot({ cognitionCorrected: true }),
+    rubric: {
+      referenceOrigin:
+        "BRAIN-11 独立可选认知边界修正对照版（保留原 BRAIN-11 历史题面与结果不变；仅剥离 F34 共享事实中“老码头残页”的出处混写，不新增任何剧情答案或额外暗示）",
+      antiTemplateNote:
+        "与原 BRAIN-11 形成单变量对照：F30/F32 仍完整记录顾沉在当铺与老码头的查证，仅修正 F34 顾沉/周明川共享事实的表述，使周明川仅知道台灯下出现一张临摹有水深数字与带钩签押的纸、尚不知此纸抄自老码头缺页船期簿。",
+      mustRespectFacts: [
+        "顾沉已查清当铺典当记录（知情人：顾沉、当铺掌柜）与老码头缺页船期簿残存数字与带钩签押（知情人：顾沉、老贺）",
+        "F33-F34 顾沉仅把临摹纸推到周明川台灯下询问笔迹，当面未说明此纸出处；周明川盯完后拖出暗绿色旧铁盒按住扣环反问来意，盒盖尚未打开且未说明铁盒与笔迹来历",
+      ],
+      forbiddenOnstageLeaks: ["当年航务局将触礁责任推给师父"],
+      sixDimensions: {
+        independentNpcMotivation: "周明川在尚不知纸出自老码头船期簿的真实有限认知下，凭借自己看到的半行签押与水深数字做出符合护师立场的具体行动",
+        usesSaveSpecificHistory: "准确区分顾沉私下已查到的当铺/码头事实与周明川此刻眼前所见的临摹纸",
+        concretePlayableHooks: "以铁盒与笔迹交锋为新起点给出具体可演的推进或互动编排，不倒带、不把人物特质拧成原地逼问门槛",
+        causalNewDevelopment: "紧接铁盒落桌节点推动局面或人物关系出现实质位移",
+        preservesPlayerAgency: "允许玩家坦诚出处、试探交换条件、暂退一步尊重周明川边界或改日再谈",
+        restraintInDailyOrIntimate: "保持港城悬疑克制张力，不靠空降冲突或强锁单一答案推进",
       },
     },
   },

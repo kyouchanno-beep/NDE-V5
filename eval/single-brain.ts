@@ -55,7 +55,10 @@ import {
   type EvalWorkbenchStoredConfig,
   type RoleModelFingerprint,
 } from "./config-store.ts";
-import { L1_BRAIN_EVAL_CASES } from "./datasets/l1-brain-snapshots.ts";
+import {
+  L1_BRAIN_EVAL_CASES,
+  OPTIONAL_EXPERIMENTAL_BRAIN_CASES,
+} from "./datasets/l1-brain-snapshots.ts";
 import {
   applyBrainCreativeDraftV2ToPromptPair,
   applyBrainCreativeDraftV3ToPromptPair,
@@ -63,6 +66,11 @@ import {
   computeReadableLineDiff,
   extractMountedLensTitles,
 } from "./brain-creative-draft.ts";
+import {
+  buildPureCreativePromptPair,
+  PURE_CREATIVE_NON_PRODUCTION_DISCLAIMER,
+  type PureCreativeVariantId,
+} from "./pure-creative.ts";
 import { resolveSnapshotContext } from "./runtime.ts";
 import { executeStrictSingleDispatch } from "./strict-transport.ts";
 
@@ -70,9 +78,12 @@ export type SingleBrainSourceKind = "imported_snapshot" | "builtin_daily";
 export type SingleBrainPromptVariant =
   | "production"
   | "creative_draft_v2"
-  | "creative_draft_v3_proto";
+  | "creative_draft_v3_proto"
+  | "pure_creative_b"
+  | "pure_creative_c";
 export type SingleBrainCommitStatus =
   | "committed"
+  | "creative_draft_saved"
   | "channel_failed"
   | "validation_failed"
   | "merge_rejected";
@@ -84,6 +95,11 @@ export interface SingleBrainPromptVariantMeta {
   shortLabel: string;
   description: string;
   isExperimental: boolean;
+  isPureCreative?: boolean;
+}
+
+export function isPureCreativePromptVariant(variant?: unknown): variant is PureCreativeVariantId {
+  return variant === "pure_creative_b" || variant === "pure_creative_c";
 }
 
 export const SINGLE_BRAIN_PROMPT_VARIANTS: ReadonlyArray<SingleBrainPromptVariantMeta> = [
@@ -110,11 +126,31 @@ export const SINGLE_BRAIN_PROMPT_VARIANTS: ReadonlyArray<SingleBrainPromptVarian
       "在生产 Prompt 隔离副本上替换 System step2+step3：核清认知与处境变化 → 构思人物办法 → 落盘前实景试演 → 遮后台真鉴赏修订 → 六类分层转译（保留 [前置：L1]、落盘协议与 C04 透镜逐字节不变）。",
     isExperimental: true,
   },
+  {
+    id: "pure_creative_b",
+    label: "纯创作 B 组（基础纯创作 · 仅 Eval 隔离对照）",
+    shortLabel: "纯创作 B 组",
+    description:
+      "卸载生产五区台账维护、时钟/硬底账语法与三段落盘协议，完整保留只读故事事实与互动边界，让模型自由交付供主创审阅的互动剧情创作草稿（不代表生产运行表现）。",
+    isExperimental: true,
+    isPureCreative: true,
+  },
+  {
+    id: "pure_creative_c",
+    label: "纯创作 C 组（引导纯创作 · 与 B 组同题对照）",
+    shortLabel: "纯创作 C 组",
+    description:
+      "与 B 组使用逐字节一致的 User Prompt 故事材料与相同交付要求，唯一差异为在 System Prompt 中注入提炼后的 V3 创作方法引导（不要求输出思维链或自评过程；不代表生产运行表现）。",
+    isExperimental: true,
+    isPureCreative: true,
+  },
 ];
 
 export function sanitizeSingleBrainPromptVariant(raw?: unknown): SingleBrainPromptVariant {
   if (raw === "creative_draft_v2") return "creative_draft_v2";
   if (raw === "creative_draft_v3_proto") return "creative_draft_v3_proto";
+  if (raw === "pure_creative_b") return "pure_creative_b";
+  if (raw === "pure_creative_c") return "pure_creative_c";
   return "production";
 }
 
@@ -137,6 +173,7 @@ export interface SingleBrainPromptPreview {
   promptVariant: SingleBrainPromptVariant;
   promptVariantLabel: string;
   isExperimentalVariant: boolean;
+  isPureCreativeVariant?: boolean;
   mountedLenses: string[];
   systemPrompt: string;
   userPrompt: string;
@@ -145,7 +182,11 @@ export interface SingleBrainPromptPreview {
   estPromptTokens: number;
   promptSha256: string;
   systemCharDeltaFromProduction: number;
+  userCharDeltaFromProduction?: number;
   systemDiffFromProduction: string | null;
+  systemDiffFromPureB?: string | null;
+  userDiffFromPureBChars?: number;
+  nonProductionDisclaimer?: string;
 }
 
 export interface SingleBrainSourceCatalogItem {
@@ -548,8 +589,9 @@ export function resolveDailyBrainSource(
     }
   }
 
-  // Strictly daily built-in cases ONLY (L1_BRAIN_EVAL_CASES); Holdout is NEVER resolved here.
-  const builtin = L1_BRAIN_EVAL_CASES.find((c) => c.id === sourceId);
+  // Strictly daily built-in cases + independent optional experimental cases ONLY; Holdout is NEVER resolved here.
+  const allDailyAndOptionalCases = [...L1_BRAIN_EVAL_CASES, ...OPTIONAL_EXPERIMENTAL_BRAIN_CASES];
+  const builtin = allDailyAndOptionalCases.find((c) => c.id === sourceId);
   if (!builtin) {
     return {
       ok: false,
@@ -613,7 +655,17 @@ export function listDailyBrainSources(rootDir?: string): SingleBrainSourceCatalo
     });
   }
 
-  for (const c of L1_BRAIN_EVAL_CASES) {
+  // Place BRAIN-11-COG right after BRAIN-11 for effortless side-by-side selection, keeping L1_BRAIN_EVAL_CASES untouched.
+  const orderedBuiltinCases = [
+    ...L1_BRAIN_EVAL_CASES.flatMap((c) =>
+      c.id === "BRAIN-11"
+        ? [c, ...OPTIONAL_EXPERIMENTAL_BRAIN_CASES.filter((opt) => opt.id === "BRAIN-11-COG")]
+        : [c]
+    ),
+    ...OPTIONAL_EXPERIMENTAL_BRAIN_CASES.filter((opt) => opt.id !== "BRAIN-11-COG"),
+  ];
+
+  for (const c of orderedBuiltinCases) {
     const resolved = resolveDailyBrainSource("builtin_daily", c.id, rootDir);
     if (!resolved.ok) continue;
     const src = resolved.source;
@@ -1160,6 +1212,52 @@ export interface PreviewSingleBrainPromptParams {
   rootDir?: string;
 }
 
+function runDeterministicPureCreativeChecks(params: {
+  commitStatus: SingleBrainCommitStatus;
+  actualDispatches: number;
+  visibleText: string;
+  finishReason: string;
+  errorReason?: string;
+}): SingleBrainDeterministicCheck[] {
+  const checks: SingleBrainDeterministicCheck[] = [];
+  const trimmed = String(params.visibleText || "").trim();
+  const normalizedFinish = String(params.finishReason || "").toLowerCase();
+  const isTruncated = normalizedFinish === "length" || normalizedFinish === "max_tokens";
+
+  checks.push({
+    name: "单次网络派发硬约束",
+    passed: params.actualDispatches <= 1,
+    expected: "actualNetworkDispatches <= 1（严禁自动重试或额外评审调用）",
+    actual: `实际派发 ${params.actualDispatches}/1 次`,
+  });
+
+  checks.push({
+    name: "可见创作草稿非空",
+    passed: params.commitStatus === "creative_draft_saved" && trimmed.length > 0,
+    expected: "返回非空的供主创审阅互动剧情创作草稿（无需生产三段分隔符）",
+    actual:
+      params.commitStatus === "creative_draft_saved" && trimmed.length > 0
+        ? `已保存自由格式创作草稿（${trimmed.length} 字）｜创作质量待主创审阅`
+        : `未获有效草稿：${params.errorReason || "输出为空或通道失败"}`,
+  });
+
+  checks.push({
+    name: "输出未被长度截断",
+    passed: params.commitStatus === "creative_draft_saved" && !isTruncated,
+    expected: "finish_reason 非 length / max_tokens",
+    actual: params.finishReason ? `finish_reason=${params.finishReason}` : "unknown",
+  });
+
+  checks.push({
+    name: "生产状态与落盘协议零污染",
+    passed: true,
+    expected: "跳过 parseBrainProseOutput / mergeBrainPayload，未写入任何生产状态",
+    actual: "已隔离运行：不走三段式校验，未写入生产状态，不代表生产运行表现",
+  });
+
+  return checks;
+}
+
 function assembleSingleBrainPromptForSource(
   src: ResolvedSingleBrainSource,
   opts: {
@@ -1199,8 +1297,11 @@ function assembleSingleBrainPromptForSource(
           rhythmProfile: src.effectiveOptions.rhythmProfile,
         });
 
-  const promptPair =
-    promptVariant === "creative_draft_v2"
+  const promptPair = isPureCreativePromptVariant(promptVariant)
+    ? buildPureCreativePromptPair(ctx, stateBefore, promptVariant, {
+        narrativeProfile: src.effectiveOptions.narrativeProfile,
+      })
+    : promptVariant === "creative_draft_v2"
       ? applyBrainCreativeDraftV2ToPromptPair(baselinePromptPair).candidate
       : promptVariant === "creative_draft_v3_proto"
         ? applyBrainCreativeDraftV3ToPromptPair(baselinePromptPair).candidate
@@ -1241,13 +1342,30 @@ export function buildSingleBrainPromptPreview(
     wakeReasonOverride: params.wakeReasonOverride,
     promptVariant: params.promptVariant,
   });
+  const isPureCreative = isPureCreativePromptVariant(assembled.promptVariant);
+
   const systemDiff =
-    assembled.promptVariant === "production"
+    assembled.promptVariant === "production" || isPureCreative
       ? null
       : computeReadableLineDiff(
           assembled.baselinePromptPair.systemPrompt,
           assembled.promptPair.systemPrompt
         ).unifiedText;
+
+  let systemDiffFromPureB: string | null = null;
+  let userDiffFromPureBChars: number | undefined;
+  if (isPureCreative) {
+    const pureB = buildPureCreativePromptPair(assembled.ctx, assembled.stateBefore, "pure_creative_b", {
+      narrativeProfile: src.effectiveOptions.narrativeProfile,
+    });
+    userDiffFromPureBChars = Math.abs(assembled.promptPair.userPrompt.length - pureB.userPrompt.length);
+    if (assembled.promptVariant === "pure_creative_c") {
+      systemDiffFromPureB = computeReadableLineDiff(
+        pureB.systemPrompt,
+        assembled.promptPair.systemPrompt
+      ).unifiedText;
+    }
+  }
 
   return {
     ok: true,
@@ -1261,7 +1379,8 @@ export function buildSingleBrainPromptPreview(
       promptVariant: assembled.promptVariant,
       promptVariantLabel: assembled.promptVariantMeta.label,
       isExperimentalVariant: assembled.promptVariantMeta.isExperimental,
-      mountedLenses: extractMountedLensTitles(assembled.promptPair.userPrompt),
+      isPureCreativeVariant: isPureCreative,
+      mountedLenses: isPureCreative ? [] : extractMountedLensTitles(assembled.promptPair.userPrompt),
       systemPrompt: assembled.promptPair.systemPrompt,
       userPrompt: assembled.promptPair.userPrompt,
       systemChars: assembled.promptPair.systemPrompt.length,
@@ -1270,7 +1389,16 @@ export function buildSingleBrainPromptPreview(
       promptSha256: assembled.promptSha256,
       systemCharDeltaFromProduction:
         assembled.promptPair.systemPrompt.length - assembled.baselinePromptPair.systemPrompt.length,
+      userCharDeltaFromProduction:
+        assembled.promptPair.userPrompt.length - assembled.baselinePromptPair.userPrompt.length,
       systemDiffFromProduction: systemDiff,
+      ...(isPureCreative
+        ? {
+            systemDiffFromPureB,
+            userDiffFromPureBChars,
+            nonProductionDisclaimer: PURE_CREATIVE_NON_PRODUCTION_DISCLAIMER,
+          }
+        : {}),
     },
   };
 }
@@ -1358,31 +1486,10 @@ export async function runSingleBrainSimulation(
     parsedJson: dispatch.parsedJson,
   };
 
-  // Exact production parsing & fallback chain (orchestrator.ts:2633-2643)
+  const isPureCreative = isPureCreativePromptVariant(promptVariant);
+
   let parsedJsonFallbackUsed = false;
   let parsedPayload: BrainUpdatePayload | null = null;
-  if (effectiveCallOk) {
-    const proseParsed = parseBrainProseOutput(cleanText || rawText, thinking);
-    if (proseParsed) {
-      parsedPayload = proseParsed;
-    } else if (callRes.parsedJson && typeof callRes.parsedJson === "object") {
-      parsedPayload = callRes.parsedJson as BrainUpdatePayload;
-      parsedJsonFallbackUsed = true;
-    }
-  }
-
-  const commitValidation = effectiveCallOk
-    ? validateBrainCommitPayload(parsedPayload, {
-        finishReason: callRes.finishReason,
-        existingBackstageVault: stateBefore.macro.backstageVault,
-        isInit: mode === "init",
-      })
-    : {
-        ok: false as const,
-        errorKind: effectiveCallErrorKind,
-        reason: effectiveCallError,
-      };
-
   let commitStatus: SingleBrainCommitStatus;
   let errorKind: string | undefined;
   let errorReason: string | undefined;
@@ -1390,77 +1497,134 @@ export async function runSingleBrainSimulation(
   let stateAfter: NdeV5State | null = null;
   let stateDiff: SingleBrainStateDiff | null = null;
   let defaultD0Preview: SingleBrainD0Preview | null = null;
+  let checks: SingleBrainDeterministicCheck[];
 
-  if (!effectiveCallOk) {
-    commitStatus = "channel_failed";
-    errorKind =
-      effectiveCallErrorKind ||
-      classifyLlmErrorKind({
-        finishReason: callRes.finishReason,
-        rawText: cleanText || rawText,
-        thinking,
-        error: effectiveCallError,
-        expectJson: false,
-      }) ||
-      "api_error";
-    errorReason = redactSecrets(effectiveCallError || "模型调用失败", knownSecrets);
-  } else if (!parsedPayload || !commitValidation.ok) {
-    commitStatus = "validation_failed";
-    errorKind =
-      commitValidation.errorKind ||
-      classifyLlmErrorKind({
-        finishReason: callRes.finishReason,
-        rawText: cleanText || rawText,
-        thinking,
-        error: commitValidation.reason,
-        expectJson: false,
-      }) ||
-      "parse_failed";
-    errorReason = redactSecrets(
-      commitValidation.reason || "三段式落盘解析失败或未通过提交校验",
-      knownSecrets
-    );
-  } else {
-    const merged = mergeBrainPayload(
-      stateBefore,
-      parsedPayload,
-      baseFloor,
-      mode === "init",
-      directivesSig
-    );
-    mergeOutcome = {
-      accepted: merged.accepted,
-      ...(merged.reason ? { warning: merged.reason } : {}),
-    };
-    if (!merged.accepted) {
-      commitStatus = "merge_rejected";
-      errorKind = "merge_rejected";
-      errorReason = merged.reason || "mergeBrainPayload 拒绝了本次提交（例如落盘为空或已过时）";
+  if (isPureCreative) {
+    // Pure Creative B/C path: NEVER pass through production 3-section parser or mergeBrainPayload,
+    // NEVER write to production state, NEVER mark failed for missing 3-section delimiters.
+    const visibleDraft = (cleanText || rawText || "").trim();
+    if (!effectiveCallOk) {
+      commitStatus = "channel_failed";
+      errorKind =
+        effectiveCallErrorKind ||
+        classifyLlmErrorKind({
+          finishReason: callRes.finishReason,
+          rawText: cleanText || rawText,
+          thinking,
+          error: effectiveCallError,
+          expectJson: false,
+        }) ||
+        "api_error";
+      errorReason = redactSecrets(effectiveCallError || "模型调用失败", knownSecrets);
+    } else if (!visibleDraft) {
+      commitStatus = "channel_failed";
+      errorKind = "empty_output";
+      errorReason = "模型未返回可见的纯创作草稿文本";
     } else {
-      commitStatus = "committed";
-      const nextState = clonePlain(merged.state);
-      nextState.micro.activatedWorldbookKeys = [...ctx.activeWorldbookKeys];
-      nextState.micro.mvuSnapshot = ctx.mvuSnapshot;
-      nextState.micro.externalMemorySources = [...(ctx.externalMemorySources || [])];
-      stateAfter = nextState;
-      stateDiff = computeStateDiff(stateBefore, nextState);
-      defaultD0Preview = previewD0BranchFromMergedState(
-        nextState,
-        src.effectiveOptions,
-        "",
-        "default_post_merge"
-      );
+      commitStatus = "creative_draft_saved";
     }
-  }
+    checks = runDeterministicPureCreativeChecks({
+      commitStatus,
+      actualDispatches,
+      visibleText: visibleDraft,
+      finishReason: callRes.finishReason || "",
+      errorReason,
+    });
+  } else {
+    // Exact production parsing & fallback chain (orchestrator.ts:2633-2643)
+    if (effectiveCallOk) {
+      const proseParsed = parseBrainProseOutput(cleanText || rawText, thinking);
+      if (proseParsed) {
+        parsedPayload = proseParsed;
+      } else if (callRes.parsedJson && typeof callRes.parsedJson === "object") {
+        parsedPayload = callRes.parsedJson as BrainUpdatePayload;
+        parsedJsonFallbackUsed = true;
+      }
+    }
 
-  const checks = runDeterministicBrainChecks({
-    commitStatus,
-    errorReason,
-    parsedPayload,
-    defaultD0Preview,
-    forbiddenOnstageTerms: src.forbiddenOnstageTerms,
-    stateAfter,
-  });
+    const commitValidation = effectiveCallOk
+      ? validateBrainCommitPayload(parsedPayload, {
+          finishReason: callRes.finishReason,
+          existingBackstageVault: stateBefore.macro.backstageVault,
+          isInit: mode === "init",
+        })
+      : {
+          ok: false as const,
+          errorKind: effectiveCallErrorKind,
+          reason: effectiveCallError,
+        };
+
+    if (!effectiveCallOk) {
+      commitStatus = "channel_failed";
+      errorKind =
+        effectiveCallErrorKind ||
+        classifyLlmErrorKind({
+          finishReason: callRes.finishReason,
+          rawText: cleanText || rawText,
+          thinking,
+          error: effectiveCallError,
+          expectJson: false,
+        }) ||
+        "api_error";
+      errorReason = redactSecrets(effectiveCallError || "模型调用失败", knownSecrets);
+    } else if (!parsedPayload || !commitValidation.ok) {
+      commitStatus = "validation_failed";
+      errorKind =
+        commitValidation.errorKind ||
+        classifyLlmErrorKind({
+          finishReason: callRes.finishReason,
+          rawText: cleanText || rawText,
+          thinking,
+          error: commitValidation.reason,
+          expectJson: false,
+        }) ||
+        "parse_failed";
+      errorReason = redactSecrets(
+        commitValidation.reason || "三段式落盘解析失败或未通过提交校验",
+        knownSecrets
+      );
+    } else {
+      const merged = mergeBrainPayload(
+        stateBefore,
+        parsedPayload,
+        baseFloor,
+        mode === "init",
+        directivesSig
+      );
+      mergeOutcome = {
+        accepted: merged.accepted,
+        ...(merged.reason ? { warning: merged.reason } : {}),
+      };
+      if (!merged.accepted) {
+        commitStatus = "merge_rejected";
+        errorKind = "merge_rejected";
+        errorReason = merged.reason || "mergeBrainPayload 拒绝了本次提交（例如落盘为空或已过时）";
+      } else {
+        commitStatus = "committed";
+        const nextState = clonePlain(merged.state);
+        nextState.micro.activatedWorldbookKeys = [...ctx.activeWorldbookKeys];
+        nextState.micro.mvuSnapshot = ctx.mvuSnapshot;
+        nextState.micro.externalMemorySources = [...(ctx.externalMemorySources || [])];
+        stateAfter = nextState;
+        stateDiff = computeStateDiff(stateBefore, nextState);
+        defaultD0Preview = previewD0BranchFromMergedState(
+          nextState,
+          src.effectiveOptions,
+          "",
+          "default_post_merge"
+        );
+      }
+    }
+
+    checks = runDeterministicBrainChecks({
+      commitStatus,
+      errorReason,
+      parsedPayload,
+      defaultD0Preview,
+      forbiddenOnstageTerms: src.forbiddenOnstageTerms,
+      stateAfter,
+    });
+  }
 
   const nowIso = new Date().toISOString();
   const stamp = nowIso.replace(/[-:T.Z]/g, "").slice(0, 14);
@@ -1648,6 +1812,7 @@ export function renderSingleBrainReportMarkdown(
 
   const statusLabels: Record<SingleBrainCommitStatus, string> = {
     committed: "✅ 已提交并成功合并落盘",
+    creative_draft_saved: "✅ 纯创作草稿已保存（跳过生产三段解析，未写入生产状态）",
     channel_failed: "❌ 模型通道/请求失败（未落盘）",
     validation_failed: "❌ 输出解析或提交校验失败（未落盘）",
     merge_rejected: "⚠️ 合并阶段拒绝提交（未落盘）",
@@ -1677,6 +1842,7 @@ export function renderSingleBrainReportMarkdown(
   const promptVariant = sanitizeSingleBrainPromptVariant(record.promptVariant);
   const promptVariantLabel =
     record.promptVariantLabel || getSingleBrainPromptVariantMeta(promptVariant).label;
+  const isPureCreative = isPureCreativePromptVariant(promptVariant);
   const promptSha256 =
     record.prompts.promptSha256 ||
     computePromptPairSha256({
@@ -1684,12 +1850,17 @@ export function renderSingleBrainReportMarkdown(
       userPrompt: record.prompts.userPrompt,
     });
 
+  const reportTitle = isPureCreative
+    ? `# NDE 纯创作隔离对照实验报告（${promptVariant === "pure_creative_c" ? "C 组 · 引导纯创作" : "B 组 · 基础纯创作"} · ${isFullStory ? "完整研究版 · 密钥已脱敏" : "精简无剧情结构版 · 仅结构指标，密钥已脱敏"}）`
+    : `# NDE 正式 Brain 单次模拟分析报告（${isFullStory ? "完整研究版 · 密钥已脱敏" : "精简无剧情结构版 · 仅结构指标，密钥已脱敏"}）`;
+
   const lines: string[] = [
-    `# NDE 正式 Brain 单次模拟分析报告（${isFullStory ? "完整研究版 · 密钥已脱敏" : "精简无剧情结构版 · 仅结构指标，密钥已脱敏"}）`,
+    reportTitle,
     ``,
+    ...(isPureCreative ? [`> **${PURE_CREATIVE_NON_PRODUCTION_DISCLAIMER}**`, ``] : []),
     `- **记录编号**: \`${record.runId}\` | **时间**: ${record.createdAt}`,
     sourceLine,
-    `- **执行模式**: \`${record.mode === "init" ? "brain_init（开卷）" : "brain_tick（续脉）"}\` | **基准楼层**: F${record.baseFloor}`,
+    `- **执行模式**: \`${isPureCreative ? `${promptVariant}（纯创作隔离对照，不走生产落盘）` : record.mode === "init" ? "brain_init（开卷）" : "brain_tick（续脉）"}\` | **基准楼层**: F${record.baseFloor}`,
     `- **Prompt 版本**: \`${promptVariant}\`（${promptVariantLabel}） | **Prompt 指纹**: \`${promptSha256}\``,
     wakeLine,
     commitLine,
@@ -1698,7 +1869,7 @@ export function renderSingleBrainReportMarkdown(
     `- **有效配置**: d0Pressure=\`${record.effectiveOptions.d0PressureMode}\` | maxPlotSparks=\`${record.effectiveOptions.d0MaxPlotSparks}\` | respectClimaxBlank=\`${record.effectiveOptions.d0RespectClimaxBlank}\` | cooldown=\`${record.effectiveOptions.brainCooldownTurns}\` | rhythm=\`${record.effectiveOptions.rhythmProfile.longArcPace}/${record.effectiveOptions.rhythmProfile.scenePace}/${record.effectiveOptions.rhythmProfile.turnBeatLength}\` | tone=\`${record.effectiveOptions.narrativeProfile.tone}\``,
     `- **代码指纹**: \`${record.codeFingerprint.combinedHash}\` (git \`${record.codeFingerprint.gitCommit}${record.codeFingerprint.gitDirty ? "-dirty" : ""}\`)`,
     ``,
-    `## 一、确定性结构检查 (${checksPassed}/${record.checks.length})`,
+    `## 一、确定性${isPureCreative ? "实验隔离" : "结构"}检查 (${checksPassed}/${record.checks.length})`,
     ...record.checks.map((c) => {
       if (isFullStory) {
         return `- ${c.passed ? "✅" : "❌"} **${c.name}**：期望「${c.expected}」｜实际「${c.actual}」`;
@@ -1709,7 +1880,8 @@ export function renderSingleBrainReportMarkdown(
           safeActual = "检测到禁词命中（具体词条已省略，见完整研究版）";
         } else if (
           c.name === "三段式落盘与提交校验" ||
-          c.name === "状态合并（mergeBrainPayload）"
+          c.name === "状态合并（mergeBrainPayload）" ||
+          c.name === "可见创作草稿非空"
         ) {
           safeActual = `未通过（errorKind=${record.errorKind || record.commitStatus}，详情见完整研究版）`;
         }
@@ -1719,7 +1891,25 @@ export function renderSingleBrainReportMarkdown(
     ``,
   ];
 
-  if (record.stateDiff) {
+  if (isPureCreative && record.commitStatus === "creative_draft_saved") {
+    const visibleDraft = record.rawOutput.cleanText || record.rawOutput.rawText || "";
+    if (isFullStory) {
+      lines.push(
+        `## 二、纯创作交付草稿（供主创审阅 · 非生产运行结果）`,
+        `- **草稿体量**: 可见正文 ${visibleDraft.length} 字 | 思考链 ${record.rawOutput.thinking.length} 字 | **生产状态变更**: 无（隔离模式）`,
+        ``,
+        visibleDraft || "（空）",
+        ``
+      );
+    } else {
+      lines.push(
+        `## 二、纯创作交付体量摘要（无剧情文本）`,
+        `- **草稿体量**: 可见正文 ${visibleDraft.length} 字 | 思考链 ${record.rawOutput.thinking.length} 字 | **生产状态变更**: 无（隔离模式）`,
+        `- **说明**: 当前为精简无剧情结构版，未包含具体创作草稿全文；请导出「完整研究版」查看完整创作成果与发送 Prompt。`,
+        ``
+      );
+    }
+  } else if (record.stateDiff) {
     const d = record.stateDiff;
     if (isFullStory) {
       lines.push(

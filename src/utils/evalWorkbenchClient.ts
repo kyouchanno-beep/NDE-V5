@@ -579,6 +579,7 @@ export async function fetchEvalRunReportMarkdown(
 export type SingleBrainSourceKind = "imported_snapshot" | "builtin_daily";
 export type SingleBrainCommitStatus =
   | "committed"
+  | "creative_draft_saved"
   | "channel_failed"
   | "validation_failed"
   | "merge_rejected";
@@ -683,7 +684,9 @@ export interface SingleBrainStateDiff {
 export type SingleBrainPromptVariant =
   | "production"
   | "creative_draft_v2"
-  | "creative_draft_v3_proto";
+  | "creative_draft_v3_proto"
+  | "pure_creative_b"
+  | "pure_creative_c";
 
 export interface SingleBrainPromptPreview {
   sourceKind: SingleBrainSourceKind;
@@ -695,6 +698,7 @@ export interface SingleBrainPromptPreview {
   promptVariant: SingleBrainPromptVariant;
   promptVariantLabel: string;
   isExperimentalVariant: boolean;
+  isPureCreativeVariant?: boolean;
   mountedLenses: string[];
   systemPrompt: string;
   userPrompt: string;
@@ -703,7 +707,11 @@ export interface SingleBrainPromptPreview {
   estPromptTokens: number;
   promptSha256: string;
   systemCharDeltaFromProduction: number;
+  userCharDeltaFromProduction?: number;
   systemDiffFromProduction: string | null;
+  systemDiffFromPureB?: string | null;
+  userDiffFromPureBChars?: number;
+  nonProductionDisclaimer?: string;
 }
 
 export interface SingleBrainRunRecord {
