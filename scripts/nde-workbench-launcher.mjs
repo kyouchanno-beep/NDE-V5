@@ -59,6 +59,7 @@ function parseArgs(argv) {
     branch: process.env.NDE_WORKBENCH_BRANCH || DEFAULT_BRANCH,
     targetDir: "",
     migrateFrom: "",
+    repairIndexes: false,
     fullRef: false,
     setupOnly: false,
     noBrowser: process.env.NDE_NO_BROWSER === "1",
@@ -71,6 +72,7 @@ function parseArgs(argv) {
     else if (arg.startsWith("--port=")) opts.port = validatePort(arg.slice(7), opts.port);
     else if (arg.startsWith("--target-dir=")) opts.targetDir = arg.slice(13).trim();
     else if (arg.startsWith("--migrate-from=")) opts.migrateFrom = arg.slice(15).trim();
+    else if (arg === "--repair-indexes") opts.repairIndexes = true;
     else if (arg === "--full-ref") opts.fullRef = true;
     else if (arg === "--setup-only") opts.setupOnly = true;
     else if (arg === "--no-browser") opts.noBrowser = true;
@@ -298,6 +300,7 @@ async function main() {
     sourceDir: SCRIPT_REPO_DIR,
     targetRepoDir: activeRepoDir,
     extraSourceDir: opts.migrateFrom,
+    repairIndexes: opts.repairIndexes,
     homeDir,
     envDataDir: process.env.NDE_EVAL_DATA_DIR || "",
   });
@@ -308,6 +311,26 @@ async function main() {
         (migration.copiedEnvFiles.length > 0 ? `及 ${migration.copiedEnvFiles.join("、")}` : "") +
         "（原目录文件均原样保留）。"
     );
+  }
+  if (migration.mergedIndexEntriesCount > 0 || migration.repairedIndexEntriesCount > 0) {
+    console.log(
+      `[历史索引合并] 已安全合并 ${migration.mergedIndexEntriesCount} 条多来源索引记录` +
+        (migration.repairedIndexEntriesCount > 0
+          ? `，并补齐 ${migration.repairedIndexEntriesCount} 条缺失索引条目`
+          : "") +
+        "。"
+    );
+  }
+  if (Array.isArray(migration.conflicts) && migration.conflicts.length > 0) {
+    console.log(
+      `[迁移冲突提示] 检测到 ${migration.conflicts.length} 处同 ID 或不同配置冲突（均已保留目标已有文件，未覆盖）：`
+    );
+    for (const c of migration.conflicts.slice(0, 6)) {
+      console.log(`  - [${c.store}] ${c.id}：${c.reason}`);
+    }
+    if (migration.conflicts.length > 6) {
+      console.log(`  - 其余 ${migration.conflicts.length - 6} 处冲突已省略。`);
+    }
   }
   console.log(`[本地数据目录] ${migration.dataDir}`);
 

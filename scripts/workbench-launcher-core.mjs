@@ -70,6 +70,66 @@ const IGNORABLE_UNTRACKED_PORCELAIN_LINES = new Set(["?? package-lock.json"]);
 
 const PRIVATE_ENV_FILENAMES = Object.freeze([".env", ".env.local"]);
 const LEGACY_HASH_DIR_RE = /^[0-9a-f]{12}$/;
+const SAFE_RECORD_ID_RE = /^[A-Za-z0-9_-]{2,120}$/;
+
+export const INDEX_MIGRATION_VERSION = 2;
+
+/**
+ * Exhaustive registry of all index-dependent local stores under `getEvalLocalDir()`.
+ * `config.json` is intentionally excluded: model configs / API keys are NEVER spliced across sources.
+ */
+export const INDEXED_STORE_SPECS = Object.freeze([
+  Object.freeze({
+    key: "runs",
+    indexRelPath: "runs-index.json",
+    entityDirRelPath: "runs",
+    mode: "object",
+    idField: "runId",
+    sortField: "createdAt",
+  }),
+  Object.freeze({
+    key: "single-brain-runs",
+    indexRelPath: "single-brain-runs/index.json",
+    entityDirRelPath: "single-brain-runs",
+    mode: "object",
+    idField: "runId",
+    sortField: "createdAt",
+  }),
+  Object.freeze({
+    key: "snapshots",
+    indexRelPath: "snapshots/index.json",
+    entityDirRelPath: "snapshots",
+    mode: "string_id",
+    idField: "snapshotId",
+    sortField: "createdAt",
+  }),
+  Object.freeze({
+    key: "batch0",
+    indexRelPath: "batch0/index.json",
+    entityDirRelPath: "batch0/runs",
+    mode: "object",
+    idField: "runId",
+    sortField: "createdAt",
+  }),
+  Object.freeze({
+    key: "phase2",
+    indexRelPath: "phase2/index.json",
+    entityDirRelPath: "phase2/runs",
+    mode: "object",
+    idField: "runId",
+    sortField: "createdAt",
+  }),
+  Object.freeze({
+    key: "cu-proto-runs",
+    indexRelPath: "cu-proto-runs/index.json",
+    entityDirRelPath: "cu-proto-runs",
+    mode: "object",
+    idField: "runId",
+    sortField: "createdAt",
+  }),
+]);
+
+const MANAGED_INDEX_REL_PATHS = new Set(INDEXED_STORE_SPECS.map((s) => s.indexRelPath));
 
 export function validateRepoUrl(repoUrl) {
   const raw = String(repoUrl || "").trim();
@@ -291,6 +351,10 @@ export function readLauncherSettings(homeDir = os.homedir()) {
       dataDir: typeof parsed.dataDir === "string" && parsed.dataDir.trim() ? path.resolve(parsed.dataDir) : "",
       updatedAt: typeof parsed.updatedAt === "string" ? parsed.updatedAt : "",
       legacyHashScanCompleted: Boolean(parsed.legacyHashScanCompleted),
+      indexMigrationVersion:
+        typeof parsed.indexMigrationVersion === "number" && Number.isFinite(parsed.indexMigrationVersion)
+          ? parsed.indexMigrationVersion
+          : 0,
       migratedFromDirs: Array.isArray(parsed.migratedFromDirs)
         ? parsed.migratedFromDirs.filter((x) => typeof x === "string")
         : [],
@@ -310,6 +374,10 @@ export function writeLauncherSettings(homeDir = os.homedir(), settings) {
     dataDir: settings.dataDir ? path.resolve(settings.dataDir) : "",
     updatedAt: new Date().toISOString(),
     legacyHashScanCompleted: Boolean(settings.legacyHashScanCompleted),
+    indexMigrationVersion:
+      typeof settings.indexMigrationVersion === "number" && Number.isFinite(settings.indexMigrationVersion)
+        ? settings.indexMigrationVersion
+        : 0,
     migratedFromDirs: Array.from(
       new Set((settings.migratedFromDirs || []).filter((x) => typeof x === "string" && x.trim()))
     ),
@@ -330,18 +398,58 @@ export function isPathInside(candidatePath, parentPath) {
   return rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel));
 }
 
+function hashFileSha256Short(filePath) {
+  try {
+    return createHash("sha256").update(readFileSync(filePath)).digest("hex").slice(0, 12);
+  } catch {
+    return "";
+  }
+}
+
+function hashCanonicalJsonShort(value) {
+  return createHash("sha256")
+    .update(JSON.stringify(sortObjectKeysDeep(value)))
+    .digest("hex")
+    .slice(0, 12);
+}
+
+function toPosixRelPath(rootDir, fullPath) {
+  return path.relative(rootDir, fullPath).split(path.sep).join("/");
+}
+
+function detectStoreAndIdFromRelPath(relPosix) {
+  if (relPosix === "config.json") {
+    return { store: "config", id: "config.json" };
+  }
+  for (const spec of INDEXED_STORE_SPECS) {
+    const prefix = `${spec.entityDirRelPath}/`;
+    if (relPosix.startsWith(prefix) && relPosix.endsWith(".json")) {
+      const rest = relPosix.slice(prefix.length);
+      if (!rest.includes("/") && rest !== "index.json") {
+        return { store: spec.key, id: rest.slice(0, -5) };
+      }
+    }
+  }
+  return { store: "other", id: relPosix };
+}
+
 /**
  * Recursively copies missing files from `srcDir` into `destDir`.
  * Strictly non-destructive:
  * - Never overwrites an existing file in `destDir`.
  * - Never deletes or modifies anything in `srcDir`.
  * - Skips symbolic links to avoid symlink traversal hazards.
- * - Never reads or logs file contents (protects API keys and private RP data).
+ * - Never logs file contents or API keys; compares SHA-256 hashes only to diagnose same-ID conflicts.
  */
-export function copyMissingTreeNonDestructive(srcDir, destDir, stats = null) {
+export function copyMissingTreeNonDestructive(srcDir, destDir, stats = null, options = null) {
   const counter = stats || { copiedFiles: 0, skippedExisting: 0, skippedSymlinks: 0 };
+  const opts = options || {};
   const resolvedSrc = path.resolve(srcDir);
   const resolvedDest = path.resolve(destDir);
+  const rootSrc = path.resolve(opts.rootSrcDir || resolvedSrc);
+  const skipRelativePaths = opts.skipRelativePaths || null;
+  const conflicts = Array.isArray(opts.conflicts) ? opts.conflicts : null;
+
   if (!existsSync(resolvedSrc)) return counter;
   if (resolvedSrc === resolvedDest || isPathInside(resolvedDest, resolvedSrc)) {
     return counter;
@@ -363,10 +471,37 @@ export function copyMissingTreeNonDestructive(srcDir, destDir, stats = null) {
       continue;
     }
     if (st.isDirectory()) {
-      copyMissingTreeNonDestructive(srcEntry, destEntry, counter);
+      copyMissingTreeNonDestructive(srcEntry, destEntry, counter, {
+        ...opts,
+        rootSrcDir: rootSrc,
+      });
     } else if (st.isFile()) {
+      const relPosix = toPosixRelPath(rootSrc, srcEntry);
+      if (skipRelativePaths && skipRelativePaths.has(relPosix)) {
+        continue;
+      }
       if (existsSync(destEntry)) {
         counter.skippedExisting += 1;
+        if (conflicts) {
+          const srcHash = hashFileSha256Short(srcEntry);
+          const destHash = hashFileSha256Short(destEntry);
+          if (srcHash && destHash && srcHash !== destHash) {
+            const { store, id } = detectStoreAndIdFromRelPath(relPosix);
+            conflicts.push({
+              kind: store === "config" ? "config_conflict" : "entity_conflict",
+              store,
+              id,
+              relativePath: relPosix,
+              sourceDir: rootSrc,
+              targetHash: destHash,
+              sourceHash: srcHash,
+              reason:
+                store === "config"
+                  ? "多来源存在不同的模型配置，已保留目标 config.json（不自动拼接不同来源的模型配置与 API Key）"
+                  : "同 ID 记录文件内容不同，已保留目标已有文件，未覆盖",
+            });
+          }
+        }
       } else {
         copyFileSync(srcEntry, destEntry);
         if (name === "config.json" || name.startsWith(".env")) {
@@ -381,6 +516,348 @@ export function copyMissingTreeNonDestructive(srcDir, destDir, stats = null) {
     }
   }
   return counter;
+}
+
+function readJsonFileSafe(filePath) {
+  if (!existsSync(filePath)) return null;
+  try {
+    return JSON.parse(readFileSync(filePath, "utf-8"));
+  } catch {
+    return null;
+  }
+}
+
+function writeJsonAtomic(filePath, data) {
+  const dir = path.dirname(filePath);
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const tmpPath = `${filePath}.tmp-${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2, 8)}`;
+  writeFileSync(tmpPath, JSON.stringify(data, null, 2), "utf-8");
+  renameSync(tmpPath, filePath);
+}
+
+/**
+ * Reconstructs a valid index entry directly from an entity `.json` file inside `shared-data/`
+ * when recovering orphaned files (e.g., users who migrated under v1 before index merging existed
+ * and whose original legacy index file is no longer present).
+ */
+export function reconstructIndexEntryFromEntityFile(spec, entityFilePath, expectedId) {
+  const rec = readJsonFileSafe(entityFilePath);
+  if (!rec || typeof rec !== "object" || Array.isArray(rec)) return null;
+
+  if (spec.key === "snapshots") {
+    const snapId = typeof rec.snapshotId === "string" ? rec.snapshotId.trim() : "";
+    if (!snapId || snapId !== expectedId || !SAFE_RECORD_ID_RE.test(snapId)) return null;
+    return snapId;
+  }
+
+  const runId = typeof rec.runId === "string" ? rec.runId.trim() : "";
+  if (!runId || runId !== expectedId || !SAFE_RECORD_ID_RE.test(runId)) return null;
+
+  if (spec.key === "single-brain-runs") {
+    const checks = Array.isArray(rec.checks) ? rec.checks : [];
+    const callStats = rec.callStats && typeof rec.callStats === "object" ? rec.callStats : {};
+    return {
+      runId,
+      createdAt: typeof rec.createdAt === "string" ? rec.createdAt : "",
+      sourceKind: rec.sourceKind || "snapshot",
+      sourceId: rec.sourceId || "",
+      title: rec.title || runId,
+      mode: rec.mode || "tick",
+      baseFloor: typeof rec.baseFloor === "number" ? rec.baseFloor : 0,
+      promptVariant: rec.promptVariant || "production",
+      promptVariantLabel: rec.promptVariantLabel || "生产基线",
+      commitStatus: rec.commitStatus || "ok",
+      requestedModel: callStats.requestedModel || "",
+      actualModel: callStats.actualModel || "",
+      durationMs: typeof callStats.durationMs === "number" ? callStats.durationMs : 0,
+      promptTokens: typeof callStats.promptTokens === "number" ? callStats.promptTokens : 0,
+      completionTokens: typeof callStats.completionTokens === "number" ? callStats.completionTokens : 0,
+      estCostUsd: typeof callStats.estCostUsd === "number" ? callStats.estCostUsd : null,
+      actualNetworkDispatches:
+        typeof callStats.actualNetworkDispatches === "number" ? callStats.actualNetworkDispatches : 0,
+      checksPassed: checks.filter((c) => c && c.passed).length,
+      checksTotal: checks.length,
+    };
+  }
+
+  if (spec.key === "runs") {
+    const mf = rec.modelFingerprint && typeof rec.modelFingerprint === "object" ? rec.modelFingerprint : {};
+    return {
+      runId,
+      createdAt: typeof rec.createdAt === "string" ? rec.createdAt : "",
+      updatedAt: typeof rec.updatedAt === "string" ? rec.updatedAt : rec.createdAt || "",
+      status: rec.status || "completed",
+      preset: rec.preset || "quick",
+      presetLabel: rec.presetLabel || rec.preset || "quick",
+      includeHoldout: Boolean(rec.includeHoldout),
+      useCache: Boolean(rec.useCache),
+      cachePolicy: rec.cachePolicy || "reuse_all",
+      engineVersion: rec.engineVersion || "",
+      datasetVersion: rec.datasetVersion || "",
+      codeFingerprint: rec.codeFingerprint,
+      modelFingerprintHash: rec.modelFingerprintHash || "",
+      parentRunId: rec.parentRunId,
+      driftNotice: rec.driftNotice,
+      syncModel: mf.sync?.model || "(未配置)",
+      brainModel: mf.brain?.model || "(未配置)",
+      proseModel: mf.prose?.reusedBrain
+        ? `${mf.brain?.model || "(未配置)"} (复用 Brain)`
+        : mf.prose?.model || "(未配置)",
+      isBaseline: Boolean(rec.isBaseline),
+      baselineLabel: rec.baselineLabel,
+      metrics: rec.metrics || {},
+      stages: Array.isArray(rec.stages) ? rec.stages : [],
+    };
+  }
+
+  if (spec.key === "batch0") {
+    const preflight = rec.rolePreflight && typeof rec.rolePreflight === "object" ? rec.rolePreflight : {};
+    const metrics = rec.metrics && typeof rec.metrics === "object" ? rec.metrics : {};
+    return {
+      runId,
+      kind: rec.kind || "prose",
+      pack: rec.pack || "",
+      packLabel: rec.packLabel || "",
+      createdAt: typeof rec.createdAt === "string" ? rec.createdAt : "",
+      updatedAt: typeof rec.updatedAt === "string" ? rec.updatedAt : rec.createdAt || "",
+      status: rec.status || "completed",
+      effectiveModel: preflight.effectiveModel || "(未配置)",
+      reusedBrain: Boolean(preflight.reusedBrain),
+      okUnits: Number(metrics.okUnits) || 0,
+      incompleteUnits: Number(metrics.incompleteUnits) || 0,
+      modelMismatchUnits: Number(metrics.modelMismatchUnits) || 0,
+      totalUnits: Number(metrics.totalUnits) || 0,
+      actualHttpDispatches: Number(metrics.actualHttpDispatches) || 0,
+      cacheHits: Number(metrics.cacheHits) || 0,
+      failedUnits: Number(metrics.failedUnits) || 0,
+      ...(rec.assembledPureLocal ? { assembledPureLocal: true } : {}),
+    };
+  }
+
+  if (spec.key === "phase2") {
+    const preflight = rec.rolePreflight && typeof rec.rolePreflight === "object" ? rec.rolePreflight : {};
+    const metrics = rec.metrics && typeof rec.metrics === "object" ? rec.metrics : {};
+    return {
+      runId,
+      kind: rec.kind || "phase2_exp1_sync",
+      createdAt: typeof rec.createdAt === "string" ? rec.createdAt : "",
+      status: rec.status || "completed",
+      effectiveModel: preflight.effectiveModel || "(未配置)",
+      actualHttpDispatches: Number(metrics.actualHttpDispatches) || 0,
+      knownEstCostUsd: typeof metrics.knownEstCostUsd === "number" ? metrics.knownEstCostUsd : null,
+      summaryText: typeof rec.summaryText === "string" ? rec.summaryText : `${rec.kind || "phase2"} (${runId})`,
+    };
+  }
+
+  if (spec.key === "cu-proto-runs") {
+    const checks = Array.isArray(rec.lifecycleChecks) ? rec.lifecycleChecks : [];
+    const decisions = Array.isArray(rec.defaultComparison?.decisions) ? rec.defaultComparison.decisions : [];
+    const callStats = rec.callStats && typeof rec.callStats === "object" ? rec.callStats : {};
+    return {
+      runId,
+      createdAt: typeof rec.createdAt === "string" ? rec.createdAt : "",
+      executionMode: rec.executionMode || "offline",
+      originAuthenticity: rec.originAuthenticity || "real_snapshot",
+      outputFormatClassification: rec.outputFormatSummary?.classification || "unknown",
+      sourceKind: rec.sourceKind || "snapshot",
+      sourceId: rec.sourceId || "",
+      title: rec.title || runId,
+      baseFloor: typeof rec.baseFloor === "number" ? rec.baseFloor : 0,
+      commitStatus: rec.commitStatus || "ok",
+      extractedCount: Array.isArray(rec.extractedEntries) ? rec.extractedEntries.length : 0,
+      projectedDefaultCount: decisions.filter((d) => d && d.projected).length,
+      lifecyclePassed: checks.filter((c) => c && c.passed).length,
+      lifecycleTotal: checks.length,
+      actualNetworkDispatches:
+        typeof callStats.actualNetworkDispatches === "number" ? callStats.actualNetworkDispatches : 0,
+    };
+  }
+
+  return null;
+}
+
+function extractEntityTimestamp(entityFilePath) {
+  const rec = readJsonFileSafe(entityFilePath);
+  if (!rec || typeof rec !== "object") return "";
+  if (typeof rec.createdAt === "string" && rec.createdAt) return rec.createdAt;
+  if (typeof rec.exportedAt === "string" && rec.exportedAt) return rec.exportedAt;
+  if (typeof rec.updatedAt === "string" && rec.updatedAt) return rec.updatedAt;
+  return "";
+}
+
+function extractEntryId(spec, entry) {
+  if (spec.mode === "string_id") {
+    if (typeof entry !== "string") return "";
+    const id = entry.trim();
+    return SAFE_RECORD_ID_RE.test(id) ? id : "";
+  }
+  if (!entry || typeof entry !== "object" || Array.isArray(entry)) return "";
+  const raw = entry[spec.idField];
+  if (typeof raw !== "string") return "";
+  const id = raw.trim();
+  return SAFE_RECORD_ID_RE.test(id) ? id : "";
+}
+
+/**
+ * Safely merges index files across all 6 NDE indexed stores:
+ * - Always preserves existing target index entries untouched (deduplicated by real record ID).
+ * - Only adds index entries whose entity file actually exists in `targetDataDir`
+ *   (prevents dangling pointers and never resurrects deleted entity files).
+ * - Diagnoses same-ID index mismatches without overwriting target entries.
+ * - When `repairFromTargetEntities` is true, also repairs missing index entries for entity files
+ *   already present on disk inside `targetDataDir` (recovering v1 migrated users seamlessly).
+ * - 100% idempotent: writes nothing when no missing entries were added or repaired.
+ */
+export function mergeIndexedStoresSafe({
+  targetDataDir,
+  sourceDataDirs = [],
+  repairFromTargetEntities = false,
+  conflicts = [],
+}) {
+  const resolvedTarget = path.resolve(targetDataDir);
+  const existingConflictKeys = new Set(
+    conflicts.map((c) => `${c.store}::${c.id}::${c.sourceDir || ""}`)
+  );
+
+  const perStoreSummary = {};
+  let totalAddedEntries = 0;
+  let totalRepairedEntries = 0;
+
+  for (const spec of INDEXED_STORE_SPECS) {
+    const targetIndexPath = path.join(resolvedTarget, spec.indexRelPath);
+    const targetEntityDir = path.join(resolvedTarget, spec.entityDirRelPath);
+    const targetIndexExisted = existsSync(targetIndexPath);
+    const rawTarget = targetIndexExisted ? readJsonFileSafe(targetIndexPath) : null;
+    const targetEntries = Array.isArray(rawTarget) ? rawTarget : [];
+
+    const byId = new Map();
+    const existingTargetIds = [];
+    for (const entry of targetEntries) {
+      const id = extractEntryId(spec, entry);
+      if (!id || byId.has(id)) continue;
+      byId.set(id, entry);
+      existingTargetIds.push(id);
+    }
+
+    let addedFromSources = 0;
+    const addedIds = [];
+
+    for (const srcDir of sourceDataDirs) {
+      const resolvedSrc = path.resolve(srcDir);
+      if (resolvedSrc === resolvedTarget) continue;
+      const srcIndexPath = path.join(resolvedSrc, spec.indexRelPath);
+      const rawSrc = readJsonFileSafe(srcIndexPath);
+      if (!Array.isArray(rawSrc)) continue;
+
+      for (const entry of rawSrc) {
+        const id = extractEntryId(spec, entry);
+        if (!id) continue;
+
+        const targetEntityFile = path.join(targetEntityDir, `${id}.json`);
+        if (!existsSync(targetEntityFile)) {
+          // Entity file is not present in target (e.g. deleted by user or absent): never resurrect/dangle
+          continue;
+        }
+
+        if (byId.has(id)) {
+          if (spec.mode === "object") {
+            const targetEntryHash = hashCanonicalJsonShort(byId.get(id));
+            const srcEntryHash = hashCanonicalJsonShort(entry);
+            const conflictKey = `${spec.key}::${id}::${resolvedSrc}`;
+            if (targetEntryHash !== srcEntryHash && !existingConflictKeys.has(conflictKey)) {
+              existingConflictKeys.add(conflictKey);
+              conflicts.push({
+                kind: "index_conflict",
+                store: spec.key,
+                id,
+                relativePath: spec.indexRelPath,
+                sourceDir: resolvedSrc,
+                targetHash: targetEntryHash,
+                sourceHash: srcEntryHash,
+                reason: "同 ID 索引摘要内容不同，已保留目标已有索引条目，未覆盖",
+              });
+            }
+          }
+          continue;
+        }
+
+        byId.set(id, entry);
+        addedIds.push(id);
+        addedFromSources += 1;
+      }
+    }
+
+    let repairedFromEntities = 0;
+    if (repairFromTargetEntities && existsSync(targetEntityDir)) {
+      let fileNames = [];
+      try {
+        fileNames = readdirSync(targetEntityDir);
+      } catch {
+        fileNames = [];
+      }
+      for (const fileName of fileNames) {
+        if (!fileName.endsWith(".json") || fileName === "index.json") continue;
+        const candidateId = fileName.slice(0, -5);
+        if (!SAFE_RECORD_ID_RE.test(candidateId) || byId.has(candidateId)) continue;
+        const entityPath = path.join(targetEntityDir, fileName);
+        let st;
+        try {
+          st = lstatSync(entityPath);
+        } catch {
+          continue;
+        }
+        if (!st.isFile() || st.isSymbolicLink()) continue;
+
+        const reconstructed = reconstructIndexEntryFromEntityFile(spec, entityPath, candidateId);
+        if (reconstructed !== null) {
+          byId.set(candidateId, reconstructed);
+          addedIds.push(candidateId);
+          repairedFromEntities += 1;
+        }
+      }
+    }
+
+    const changed = addedFromSources > 0 || repairedFromEntities > 0;
+    if (changed) {
+      let nextArray;
+      if (spec.mode === "string_id") {
+        // Keep existing target order intact; sort newly added snapshot IDs newest-first deterministically
+        const addedWithTs = addedIds.map((id) => ({
+          id,
+          ts: extractEntityTimestamp(path.join(targetEntityDir, `${id}.json`)),
+        }));
+        addedWithTs.sort((a, b) => {
+          const cmp = b.ts.localeCompare(a.ts);
+          return cmp !== 0 ? cmp : a.id.localeCompare(b.id);
+        });
+        nextArray = [...existingTargetIds, ...addedWithTs.map((x) => x.id)];
+      } else {
+        nextArray = Array.from(byId.values());
+        nextArray.sort((a, b) => {
+          const tsA = typeof a?.[spec.sortField] === "string" ? a[spec.sortField] : "";
+          const tsB = typeof b?.[spec.sortField] === "string" ? b[spec.sortField] : "";
+          const cmp = tsB.localeCompare(tsA);
+          if (cmp !== 0) return cmp;
+          return String(a?.[spec.idField] || "").localeCompare(String(b?.[spec.idField] || ""));
+        });
+      }
+      writeJsonAtomic(targetIndexPath, nextArray);
+    }
+
+    totalAddedEntries += addedFromSources;
+    totalRepairedEntries += repairedFromEntities;
+    perStoreSummary[spec.key] = {
+      totalEntries: byId.size,
+      addedFromSources,
+      repairedFromEntities,
+    };
+  }
+
+  return {
+    totalAddedEntries,
+    totalRepairedEntries,
+    perStoreSummary,
+  };
 }
 
 /**
@@ -461,18 +938,24 @@ export function discoverLegacyEvalHashDirs(homeDir = os.homedir()) {
 }
 
 /**
- * Resolves a stable `NDE_EVAL_DATA_DIR` outside the repo and non-destructively copies any
- * existing private Eval configs, API keys, run history, caches, single-brain reports,
- * imported RP snapshots, and `.env` / `.env.local` files from previous ZIP/repo directories.
+ * Resolves a stable `NDE_EVAL_DATA_DIR` outside the repo, non-destructively copies missing
+ * entity files from previous ZIP/repo directories, and safely merges all 6 indexed history stores
+ * by real record ID without overwriting existing data or splicing `config.json` across sources.
  *
- * Also performs a one-time automatic scan of `~/.nde-eval-workbench/<12-hex>` directories so
- * users migrating from an older ZIP that did NOT include the new launcher scripts still carry
- * over all their model configs and Eval history with zero manual steps.
+ * Upgrade & idempotency behavior:
+ * - First run (`!legacyHashScanCompleted`): scans legacy `~/.nde-eval-workbench/<12-hex>` dirs,
+ *   copies missing entity files, and safely merges all 6 indexes.
+ * - Upgrade from v1 (`legacyHashScanCompleted && indexMigrationVersion < 2`) or `repairIndexes: true`:
+ *   does NOT copy deleted entity files back; only repairs missing index entries for entity files
+ *   already present on disk inside `shared-data/`, using legacy indexes first and entity fallback.
+ * - Subsequent daily runs (`indexMigrationVersion >= 2` and no explicit migration source):
+ *   100% idempotent no-op — never resurrects user-deleted records.
  */
 export function migratePrivateDataNonDestructively({
   sourceDir,
   targetRepoDir,
   extraSourceDir = "",
+  repairIndexes = false,
   homeDir = os.homedir(),
   envDataDir = "",
 }) {
@@ -491,35 +974,76 @@ export function migratePrivateDataNonDestructively({
 
   mkdirSync(stableDataDir, { recursive: true, mode: 0o700 });
 
-  const candidateOrdered = [];
+  const isFirstLegacyScan = !existingSettings?.legacyHashScanCompleted;
+  const needsOneTimeIndexUpgradeRepair =
+    Boolean(existingSettings?.legacyHashScanCompleted) &&
+    (existingSettings?.indexMigrationVersion || 0) < INDEX_MIGRATION_VERSION;
+  const shouldRepairIndexes = Boolean(repairIndexes) || isFirstLegacyScan || needsOneTimeIndexUpgradeRepair;
+
+  const copySourceOrdered = [];
   if (resolvedExtra) {
-    candidateOrdered.push(
+    copySourceOrdered.push(
       computeLegacyEvalHashDir(resolvedExtra, homeDir),
       path.join(resolvedExtra, ".eval-local")
     );
   }
-  candidateOrdered.push(
-    computeLegacyEvalHashDir(resolvedSource, homeDir),
-    path.join(resolvedSource, ".eval-local"),
-    computeLegacyEvalHashDir(resolvedTarget, homeDir),
-    path.join(resolvedTarget, ".eval-local")
-  );
-
-  // One-time automatic discovery of all legacy `~/.nde-eval-workbench/<12-hex>` directories
-  // (skipped on later runs once `legacyHashScanCompleted` is true so user-deleted runs never resurrect).
-  let discoveredLegacyDirs = [];
-  if (!existingSettings?.legacyHashScanCompleted) {
-    discoveredLegacyDirs = discoverLegacyEvalHashDirs(homeDir);
-    candidateOrdered.push(...discoveredLegacyDirs);
+  if (isFirstLegacyScan || resolvedSource !== resolvedTarget) {
+    copySourceOrdered.push(
+      computeLegacyEvalHashDir(resolvedSource, homeDir),
+      path.join(resolvedSource, ".eval-local")
+    );
+  }
+  if (isFirstLegacyScan) {
+    copySourceOrdered.push(
+      computeLegacyEvalHashDir(resolvedTarget, homeDir),
+      path.join(resolvedTarget, ".eval-local")
+    );
   }
 
-  const candidateDataSources = Array.from(new Set(candidateOrdered)).filter(
+  let discoveredLegacyDirs = [];
+  if (isFirstLegacyScan) {
+    discoveredLegacyDirs = discoverLegacyEvalHashDirs(homeDir);
+    copySourceOrdered.push(...discoveredLegacyDirs);
+  }
+
+  const candidateCopySources = Array.from(new Set(copySourceOrdered)).filter(
     (dir) => path.resolve(dir) !== stableDataDir && existsSync(dir)
   );
 
+  const conflicts = [];
   const copyStats = { copiedFiles: 0, skippedExisting: 0, skippedSymlinks: 0 };
-  for (const src of candidateDataSources) {
-    copyMissingTreeNonDestructive(src, stableDataDir, copyStats);
+  for (const src of candidateCopySources) {
+    copyMissingTreeNonDestructive(src, stableDataDir, copyStats, {
+      rootSrcDir: src,
+      skipRelativePaths: MANAGED_INDEX_REL_PATHS,
+      conflicts,
+    });
+  }
+
+  // Build read-only index lookup sources (on v1->v2 repair or `--repair-indexes`, read legacy
+  // indexes WITHOUT re-copying deleted entity files!).
+  let indexLookupSources = [...candidateCopySources];
+  let indexRepairRan = false;
+  let indexMergeSummary = {
+    totalAddedEntries: 0,
+    totalRepairedEntries: 0,
+    perStoreSummary: {},
+  };
+
+  if (candidateCopySources.length > 0 || shouldRepairIndexes) {
+    if (shouldRepairIndexes && !isFirstLegacyScan) {
+      const legacyForLookup = discoverLegacyEvalHashDirs(homeDir).filter(
+        (dir) => path.resolve(dir) !== stableDataDir && existsSync(dir)
+      );
+      indexLookupSources = Array.from(new Set([...indexLookupSources, ...legacyForLookup]));
+      indexRepairRan = true;
+    }
+    indexMergeSummary = mergeIndexedStoresSafe({
+      targetDataDir: stableDataDir,
+      sourceDataDirs: indexLookupSources,
+      repairFromTargetEntities: shouldRepairIndexes,
+      conflicts,
+    });
   }
 
   // Non-destructively copy `.env` / `.env.local` from source dirs into targetRepoDir (never overwriting).
@@ -560,6 +1084,7 @@ export function migratePrivateDataNonDestructively({
     repoDir: resolvedTarget,
     dataDir: stableDataDir,
     legacyHashScanCompleted: true,
+    indexMigrationVersion: INDEX_MIGRATION_VERSION,
     migratedFromDirs,
   });
 
@@ -569,7 +1094,12 @@ export function migratePrivateDataNonDestructively({
     skippedExistingCount: copyStats.skippedExisting,
     copiedEnvFiles,
     discoveredLegacyHashDirsCount: discoveredLegacyDirs.length,
-    sourceDirsChecked: candidateDataSources,
+    sourceDirsChecked: candidateCopySources,
+    indexRepairRan,
+    mergedIndexEntriesCount: indexMergeSummary.totalAddedEntries,
+    repairedIndexEntriesCount: indexMergeSummary.totalRepairedEntries,
+    indexSummaryByStore: indexMergeSummary.perStoreSummary,
+    conflicts,
   };
 }
 

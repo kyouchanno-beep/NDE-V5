@@ -22,6 +22,7 @@ import {
   discoverLegacyEvalHashDirs,
   getDefaultSharedDataDir,
   getGitCommitInfo,
+  INDEX_MIGRATION_VERSION,
   migratePrivateDataNonDestructively,
   needsDependencyInstall,
   NPM_INSTALL_ARGS,
@@ -32,7 +33,24 @@ import {
   validateBranchName,
   validateRepoUrl,
   writeDependencyStamp,
+  writeLauncherSettings,
 } from "../scripts/workbench-launcher-core.mjs";
+import { listEvalRuns } from "./history-store.ts";
+import {
+  deleteImportedSnapshot,
+  importSnapshotJson,
+  listImportedSnapshots,
+  listSingleBrainRuns,
+} from "./single-brain.ts";
+import { listBatch0Runs } from "./batch0-runner.ts";
+import { listPhase2Runs } from "./phase2-exp1-exp2.ts";
+import { listCuProtoRuns } from "./character-understanding-proto.ts";
+import { buildEvalSnapshotV1 } from "../nde-v5/snapshot-export.ts";
+import {
+  createDefaultApiSettings,
+  createDefaultState,
+  evaluateBrainWakeup,
+} from "../nde-v5/state.ts";
 import { createApp } from "../server.ts";
 
 function gitExec(args: string[], cwd: string): string {
@@ -654,6 +672,552 @@ test("old ZIP without new launcher scripts: first run in fresh Git clone auto-di
     // Original old ZIP files remain untouched
     assert.equal(existsSync(path.join(oldHashDir, "config.json")), true);
     assert.equal(existsSync(path.join(oldZipDir, ".env")), true);
+  } finally {
+    rmSync(sandbox, { recursive: true, force: true });
+  }
+});
+
+function makeValidSnapshotPayload(snapshotId: string, label: string, exportedAt: string) {
+  const st = createDefaultState(`chat_${snapshotId}`);
+  st.macro.initialized = true;
+  st.macro.lastBrainFloor = 4;
+  st.macro.backstageVault = `①底色：测试快照。\n④热账：${label}。`;
+  const hCtx = {
+    chatId: `chat_${snapshotId}`,
+    charName: "沈宁",
+    charHash: `hash_${snapshotId}`,
+    userName: "沈舟",
+    chatBindingKey: st.chatBindingKey,
+    totalFloors: 6,
+    lastIsUser: false,
+    assistantTurnCount: 3,
+    isBlankOrMinimalCard: false,
+    charCardBio: "旧渡口客栈掌柜。",
+    activeWorldbookLore: "",
+    activeWorldbookKeys: [],
+    worldbookCatalogText: "",
+    worldbookCatalogCount: 0,
+    rawWorldbookEntries: [],
+    controllerActiveTitles: [],
+    mvuSnapshot: "",
+    mvuSourceFloor: null,
+    recentTurns: [
+      { floor: 5, role: "user" as const, proseExcerpt: "你好", summary: "", rawLength: 2, swipeId: 0 },
+      { floor: 6, role: "assistant" as const, proseExcerpt: `来自 ${label}`, summary: "", rawLength: 10, swipeId: 0 },
+    ],
+    historicalSummaries: [],
+    latestAssistantTurn: {
+      floor: 6,
+      role: "assistant" as const,
+      proseExcerpt: `来自 ${label}`,
+      summary: "",
+      rawLength: 10,
+      swipeId: 0,
+    },
+    latestUserText: "你好",
+    recentScanText: label,
+    lastFloor: 6,
+    isBypassMode: false,
+    hasExplicitDirectorNote: false,
+  };
+  const api = createDefaultApiSettings();
+  const wakeOpts = { isBlankOrMinimalCard: false, assistantTurnCount: 3, controllerChanged: false };
+  const wakeDecision = evaluateBrainWakeup(st, api, 6, true, wakeOpts);
+  const snap = buildEvalSnapshotV1({
+    state: st,
+    apiSettings: api,
+    hCtx,
+    wakeupDecision: wakeDecision,
+    wakeupOptions: wakeOpts,
+    hasNewWorldbookEntries: false,
+    title: label,
+  });
+  return { ...snap, snapshotId, exportedAt };
+}
+
+function withEvalDataDir<T>(dataDir: string, fn: () => T): T {
+  const prev = process.env.NDE_EVAL_DATA_DIR;
+  process.env.NDE_EVAL_DATA_DIR = dataDir;
+  try {
+    return fn();
+  } finally {
+    if (prev === undefined) delete process.env.NDE_EVAL_DATA_DIR;
+    else process.env.NDE_EVAL_DATA_DIR = prev;
+  }
+}
+
+test("multi-source ZIP migration safely merges all 6 indexed history stores verified by real list readers, preserves target & diagnoses same-ID conflicts, never splices config.json, and stays idempotent", () => {
+  const sandbox = createTempDir("nde-multi-index-merge-");
+  try {
+    const fakeHome = path.join(sandbox, "fake-home");
+    const zipADir = path.join(sandbox, "old-zip-A");
+    const zipBDir = path.join(sandbox, "old-zip-B");
+    const repoDir = path.join(sandbox, "NDE-V5-Workbench");
+    mkdirSync(fakeHome, { recursive: true });
+    mkdirSync(zipADir, { recursive: true });
+    mkdirSync(zipBDir, { recursive: true });
+    mkdirSync(repoDir, { recursive: true });
+
+    const hashA = computeLegacyEvalHashDir(zipADir, fakeHome);
+    const hashB = computeLegacyEvalHashDir(zipBDir, fakeHome);
+    const sharedDir = getDefaultSharedDataDir(fakeHome);
+
+    // Pre-populate target `shared-data` with one existing single-brain run & one existing config
+    // to verify existing target data is NEVER overwritten even on same-ID conflict!
+    const secretTarget = "sk-target-keep-only-111";
+    const secretA = "sk-source-a-never-splice-222";
+    const secretB = "sk-source-b-never-splice-333";
+    mkdirSync(path.join(sharedDir, "single-brain-runs"), { recursive: true });
+    writeFileSync(
+      path.join(sharedDir, "config.json"),
+      JSON.stringify({
+        sync: { apiKey: secretTarget, model: "target-sync-model" },
+        brain: { apiKey: "", model: "" },
+      }),
+      "utf-8"
+    );
+    const targetConflictRun = {
+      runId: "SB_CONFLICT_01",
+      createdAt: "2026-12-20T10:00:00.000Z",
+      sourceKind: "builtin",
+      sourceId: "BRAIN-10",
+      title: "TARGET-VERSION-MUST-STAY",
+      mode: "tick",
+      baseFloor: 10,
+      promptVariant: "production",
+      promptVariantLabel: "生产基线",
+      commitStatus: "ok",
+      callStats: { requestedModel: "m-target", actualModel: "m-target", durationMs: 100, actualNetworkDispatches: 1 },
+      checks: [],
+    };
+    writeFileSync(
+      path.join(sharedDir, "single-brain-runs", "SB_CONFLICT_01.json"),
+      JSON.stringify(targetConflictRun, null, 2),
+      "utf-8"
+    );
+    writeFileSync(
+      path.join(sharedDir, "single-brain-runs", "index.json"),
+      JSON.stringify([
+        {
+          runId: "SB_CONFLICT_01",
+          createdAt: "2026-12-20T10:00:00.000Z",
+          sourceKind: "builtin",
+          sourceId: "BRAIN-10",
+          title: "TARGET-VERSION-MUST-STAY",
+          mode: "tick",
+          baseFloor: 10,
+          promptVariant: "production",
+          promptVariantLabel: "生产基线",
+          commitStatus: "ok",
+          requestedModel: "m-target",
+          actualModel: "m-target",
+          durationMs: 100,
+          actualNetworkDispatches: 1,
+          checksPassed: 0,
+          checksTotal: 0,
+        },
+      ]),
+      "utf-8"
+    );
+
+    // Populate Source A (ZIP A) across all 6 indexed stores + distinct config.json
+    mkdirSync(path.join(hashA, "runs"), { recursive: true });
+    mkdirSync(path.join(hashA, "single-brain-runs"), { recursive: true });
+    mkdirSync(path.join(hashA, "batch0", "runs"), { recursive: true });
+    mkdirSync(path.join(hashA, "phase2", "runs"), { recursive: true });
+    mkdirSync(path.join(hashA, "cu-proto-runs"), { recursive: true });
+
+    writeFileSync(
+      path.join(hashA, "config.json"),
+      JSON.stringify({
+        sync: { apiKey: "", model: "" },
+        brain: { apiKey: secretA, model: "source-a-brain" },
+      }),
+      "utf-8"
+    );
+    // Use real `importSnapshotJson` to write Source A snapshot
+    const impA = withEvalDataDir(hashA, () =>
+      importSnapshotJson(makeValidSnapshotPayload("SNAP_SRC_A", "来源A快照", "2026-12-20T08:00:00.000Z"))
+    );
+    assert.equal(impA.ok, true);
+
+    // Source A has SB_RUN_A + conflicting SB_CONFLICT_01 with different content
+    writeFileSync(
+      path.join(hashA, "single-brain-runs", "SB_RUN_A.json"),
+      JSON.stringify({ runId: "SB_RUN_A", createdAt: "2026-12-20T09:00:00.000Z", title: "Run A" }),
+      "utf-8"
+    );
+    writeFileSync(
+      path.join(hashA, "single-brain-runs", "SB_CONFLICT_01.json"),
+      JSON.stringify({ runId: "SB_CONFLICT_01", createdAt: "2026-12-20T10:00:00.000Z", title: "SOURCE-A-DIFFERENT" }),
+      "utf-8"
+    );
+    writeFileSync(
+      path.join(hashA, "single-brain-runs", "index.json"),
+      JSON.stringify([
+        { runId: "SB_CONFLICT_01", createdAt: "2026-12-20T10:00:00.000Z", title: "SOURCE-A-DIFFERENT" },
+        { runId: "SB_RUN_A", createdAt: "2026-12-20T09:00:00.000Z", title: "Run A" },
+      ]),
+      "utf-8"
+    );
+
+    // Source A batch eval run, batch0 run, phase2 run, cu-proto run
+    writeFileSync(path.join(hashA, "runs", "EVAL_A.json"), JSON.stringify({ runId: "EVAL_A" }), "utf-8");
+    writeFileSync(
+      path.join(hashA, "runs-index.json"),
+      JSON.stringify([
+        {
+          runId: "EVAL_A",
+          createdAt: "2026-12-20T08:30:00.000Z",
+          updatedAt: "2026-12-20T08:31:00.000Z",
+          status: "completed",
+          preset: "quick",
+          presetLabel: "快速评测",
+          includeHoldout: false,
+          useCache: true,
+          cachePolicy: "reuse_all",
+          engineVersion: "5.3.3",
+          datasetVersion: "v1",
+          modelFingerprintHash: "abc",
+          syncModel: "m",
+          brainModel: "m",
+          proseModel: "m",
+          isBaseline: false,
+          baselineEligible: true,
+          metrics: { totalItems: 1, passedItems: 1, failedItems: 0, incompleteCount: 0, liveApiCalls: 1, cacheHits: 0 },
+          stages: [],
+        },
+      ]),
+      "utf-8"
+    );
+    writeFileSync(path.join(hashA, "batch0", "runs", "B0_A.json"), JSON.stringify({ runId: "B0_A" }), "utf-8");
+    writeFileSync(
+      path.join(hashA, "batch0", "index.json"),
+      JSON.stringify([{ runId: "B0_A", createdAt: "2026-12-20T07:00:00.000Z", kind: "prose", status: "completed" }]),
+      "utf-8"
+    );
+    writeFileSync(path.join(hashA, "phase2", "runs", "P2_A.json"), JSON.stringify({ runId: "P2_A" }), "utf-8");
+    writeFileSync(
+      path.join(hashA, "phase2", "index.json"),
+      JSON.stringify([{ runId: "P2_A", createdAt: "2026-12-20T07:30:00.000Z", kind: "phase2_exp2_brain", status: "completed" }]),
+      "utf-8"
+    );
+    writeFileSync(path.join(hashA, "cu-proto-runs", "CU_A.json"), JSON.stringify({ runId: "CU_A" }), "utf-8");
+    writeFileSync(
+      path.join(hashA, "cu-proto-runs", "index.json"),
+      JSON.stringify([{ runId: "CU_A", createdAt: "2026-12-20T07:45:00.000Z", title: "CU A" }]),
+      "utf-8"
+    );
+
+    // Populate Source B (ZIP B) across all 6 indexed stores + another distinct config.json
+    mkdirSync(path.join(hashB, "runs"), { recursive: true });
+    mkdirSync(path.join(hashB, "single-brain-runs"), { recursive: true });
+    mkdirSync(path.join(hashB, "batch0", "runs"), { recursive: true });
+    mkdirSync(path.join(hashB, "phase2", "runs"), { recursive: true });
+    mkdirSync(path.join(hashB, "cu-proto-runs"), { recursive: true });
+
+    writeFileSync(
+      path.join(hashB, "config.json"),
+      JSON.stringify({
+        sync: { apiKey: "", model: "" },
+        brain: { apiKey: secretB, model: "source-b-brain" },
+      }),
+      "utf-8"
+    );
+    const impB = withEvalDataDir(hashB, () =>
+      importSnapshotJson(makeValidSnapshotPayload("SNAP_SRC_B", "来源B快照", "2026-12-21T08:00:00.000Z"))
+    );
+    assert.equal(impB.ok, true);
+
+    writeFileSync(
+      path.join(hashB, "single-brain-runs", "SB_RUN_B.json"),
+      JSON.stringify({ runId: "SB_RUN_B", createdAt: "2026-12-21T09:00:00.000Z", title: "Run B" }),
+      "utf-8"
+    );
+    writeFileSync(
+      path.join(hashB, "single-brain-runs", "index.json"),
+      JSON.stringify([{ runId: "SB_RUN_B", createdAt: "2026-12-21T09:00:00.000Z", title: "Run B" }]),
+      "utf-8"
+    );
+    writeFileSync(path.join(hashB, "runs", "EVAL_B.json"), JSON.stringify({ runId: "EVAL_B" }), "utf-8");
+    writeFileSync(
+      path.join(hashB, "runs-index.json"),
+      JSON.stringify([
+        {
+          runId: "EVAL_B",
+          createdAt: "2026-12-21T08:30:00.000Z",
+          updatedAt: "2026-12-21T08:31:00.000Z",
+          status: "completed",
+          preset: "full",
+          presetLabel: "完整评测",
+          includeHoldout: false,
+          useCache: true,
+          cachePolicy: "reuse_all",
+          engineVersion: "5.3.3",
+          datasetVersion: "v1",
+          modelFingerprintHash: "def",
+          syncModel: "m2",
+          brainModel: "m2",
+          proseModel: "m2",
+          isBaseline: false,
+          baselineEligible: true,
+          metrics: { totalItems: 2, passedItems: 2, failedItems: 0, incompleteCount: 0, liveApiCalls: 2, cacheHits: 0 },
+          stages: [],
+        },
+      ]),
+      "utf-8"
+    );
+    writeFileSync(path.join(hashB, "batch0", "runs", "B0_B.json"), JSON.stringify({ runId: "B0_B" }), "utf-8");
+    writeFileSync(
+      path.join(hashB, "batch0", "index.json"),
+      JSON.stringify([{ runId: "B0_B", createdAt: "2026-12-21T07:00:00.000Z", kind: "prose", status: "completed" }]),
+      "utf-8"
+    );
+    writeFileSync(path.join(hashB, "phase2", "runs", "P2_B.json"), JSON.stringify({ runId: "P2_B" }), "utf-8");
+    writeFileSync(
+      path.join(hashB, "phase2", "index.json"),
+      JSON.stringify([{ runId: "P2_B", createdAt: "2026-12-21T07:30:00.000Z", kind: "phase2_exp2_brain", status: "completed" }]),
+      "utf-8"
+    );
+    writeFileSync(path.join(hashB, "cu-proto-runs", "CU_B.json"), JSON.stringify({ runId: "CU_B" }), "utf-8");
+    writeFileSync(
+      path.join(hashB, "cu-proto-runs", "index.json"),
+      JSON.stringify([{ runId: "CU_B", createdAt: "2026-12-21T07:45:00.000Z", title: "CU B" }]),
+      "utf-8"
+    );
+
+    // Run multi-source migration
+    const mig = migratePrivateDataNonDestructively({
+      sourceDir: repoDir,
+      targetRepoDir: repoDir,
+      homeDir: fakeHome,
+    });
+
+    assert.equal(mig.dataDir, sharedDir);
+    assert.equal(mig.mergedIndexEntriesCount, 12); // 2 entries x 6 stores!
+    assert.equal(readLauncherSettings(fakeHome)?.indexMigrationVersion, INDEX_MIGRATION_VERSION);
+
+    // Verify ALL 6 REAL list-reading functions return records from BOTH Source A and Source B!
+    withEvalDataDir(sharedDir, () => {
+      const sbRuns = listSingleBrainRuns();
+      assert.deepEqual(
+        sbRuns.map((r) => r.runId),
+        ["SB_RUN_B", "SB_CONFLICT_01", "SB_RUN_A"]
+      );
+      // Same-ID conflict preserved target's title & entity file!
+      assert.equal(sbRuns.find((r) => r.runId === "SB_CONFLICT_01")?.title, "TARGET-VERSION-MUST-STAY");
+      assert.equal(
+        JSON.parse(readFileSync(path.join(sharedDir, "single-brain-runs", "SB_CONFLICT_01.json"), "utf-8")).title,
+        "TARGET-VERSION-MUST-STAY"
+      );
+
+      const snaps = listImportedSnapshots();
+      assert.deepEqual(
+        snaps.map((s) => s.snapshotId),
+        ["SNAP_SRC_B", "SNAP_SRC_A"]
+      );
+
+      const evalRuns = listEvalRuns();
+      assert.deepEqual(
+        evalRuns.map((r) => r.runId),
+        ["EVAL_B", "EVAL_A"]
+      );
+
+      const b0Runs = listBatch0Runs();
+      assert.deepEqual(
+        b0Runs.map((r) => r.runId),
+        ["B0_B", "B0_A"]
+      );
+
+      const p2Runs = listPhase2Runs();
+      assert.deepEqual(
+        p2Runs.map((r) => r.runId),
+        ["P2_B", "P2_A"]
+      );
+
+      const cuRuns = listCuProtoRuns();
+      assert.deepEqual(
+        cuRuns.map((r) => r.runId),
+        ["CU_B", "CU_A"]
+      );
+    });
+
+    // Verify config.json was NEVER spliced across sources (brain stays blank as in target!)
+    const finalCfg = JSON.parse(readFileSync(path.join(sharedDir, "config.json"), "utf-8"));
+    assert.equal(finalCfg.sync.apiKey, secretTarget);
+    assert.equal(finalCfg.brain.apiKey, "");
+    assert.equal(finalCfg.brain.model, "");
+
+    // Verify conflicts are diagnosable AND contain ZERO secret strings!
+    const sbConflict = mig.conflicts.find(
+      (c: { store: string; id: string }) => c.store === "single-brain-runs" && c.id === "SB_CONFLICT_01"
+    );
+    assert.ok(sbConflict, "expected diagnosable conflict for SB_CONFLICT_01");
+    const cfgConflicts = mig.conflicts.filter((c: { kind: string }) => c.kind === "config_conflict");
+    assert.equal(cfgConflicts.length, 2);
+    const migSerialized = JSON.stringify(mig);
+    assert.equal(migSerialized.includes(secretTarget), false);
+    assert.equal(migSerialized.includes(secretA), false);
+    assert.equal(migSerialized.includes(secretB), false);
+
+    // Verify idempotency + user deletion protection via REAL `deleteImportedSnapshot`
+    withEvalDataDir(sharedDir, () => {
+      assert.equal(deleteImportedSnapshot("SNAP_SRC_A"), true);
+    });
+    const migAgain = migratePrivateDataNonDestructively({
+      sourceDir: repoDir,
+      targetRepoDir: repoDir,
+      homeDir: fakeHome,
+    });
+    assert.equal(migAgain.copiedFilesCount, 0);
+    assert.equal(migAgain.mergedIndexEntriesCount, 0);
+    assert.equal(migAgain.repairedIndexEntriesCount, 0);
+    withEvalDataDir(sharedDir, () => {
+      // Deleted snapshot MUST stay deleted!
+      assert.deepEqual(
+        listImportedSnapshots().map((s) => s.snapshotId),
+        ["SNAP_SRC_B"]
+      );
+    });
+  } finally {
+    rmSync(sandbox, { recursive: true, force: true });
+  }
+});
+
+test("v1-migrated user recovery: upgrades missing index entries for already-copied files without resurrecting user-deleted records", () => {
+  const sandbox = createTempDir("nde-v1-index-repair-");
+  try {
+    const fakeHome = path.join(sandbox, "fake-home");
+    const oldZip2Dir = path.join(sandbox, "old-zip-2");
+    const repoDir = path.join(sandbox, "NDE-V5-Workbench");
+    mkdirSync(fakeHome, { recursive: true });
+    mkdirSync(oldZip2Dir, { recursive: true });
+    mkdirSync(repoDir, { recursive: true });
+
+    const hash2 = computeLegacyEvalHashDir(oldZip2Dir, fakeHome);
+    const sharedDir = getDefaultSharedDataDir(fakeHome);
+
+    // Simulate a user who ALREADY ran v1 migration:
+    // 1. launcher-settings.json has legacyHashScanCompleted: true and NO indexMigrationVersion (0)
+    writeLauncherSettings(fakeHome, {
+      repoDir,
+      dataDir: sharedDir,
+      legacyHashScanCompleted: true,
+      indexMigrationVersion: 0,
+      migratedFromDirs: [],
+    });
+
+    // 2. Old ZIP 2 still has SB_FROM_ZIP2, SNAP_FROM_ZIP2, AND SNAP_DELETED_BY_USER
+    mkdirSync(path.join(hash2, "single-brain-runs"), { recursive: true });
+    writeFileSync(
+      path.join(hash2, "single-brain-runs", "SB_FROM_ZIP2.json"),
+      JSON.stringify({ runId: "SB_FROM_ZIP2", createdAt: "2026-12-21T11:00:00.000Z", title: "From ZIP 2" }),
+      "utf-8"
+    );
+    writeFileSync(
+      path.join(hash2, "single-brain-runs", "index.json"),
+      JSON.stringify([{ runId: "SB_FROM_ZIP2", createdAt: "2026-12-21T11:00:00.000Z", title: "From ZIP 2" }]),
+      "utf-8"
+    );
+    withEvalDataDir(hash2, () => {
+      importSnapshotJson(makeValidSnapshotPayload("SNAP_FROM_ZIP2", "ZIP2快照", "2026-12-21T11:00:00.000Z"));
+      importSnapshotJson(makeValidSnapshotPayload("SNAP_DELETED_BY_USER", "用户已删快照", "2026-12-21T12:00:00.000Z"));
+    });
+
+    // 3. In `shared-data/`, v1 copied entity files from ZIP 1 & ZIP 2, PLUS an orphaned entity whose legacy dir was removed,
+    //    EXCEPT `index.json` only retained ZIP 1's entries (and the user already deleted SNAP_DELETED_BY_USER from shared-data)!
+    mkdirSync(path.join(sharedDir, "single-brain-runs"), { recursive: true });
+    writeFileSync(
+      path.join(sharedDir, "single-brain-runs", "SB_FROM_ZIP1.json"),
+      JSON.stringify({ runId: "SB_FROM_ZIP1", createdAt: "2026-12-20T11:00:00.000Z", title: "From ZIP 1" }),
+      "utf-8"
+    );
+    writeFileSync(
+      path.join(sharedDir, "single-brain-runs", "SB_FROM_ZIP2.json"),
+      JSON.stringify({ runId: "SB_FROM_ZIP2", createdAt: "2026-12-21T11:00:00.000Z", title: "From ZIP 2" }),
+      "utf-8"
+    );
+    // Orphan entity file with NO legacy source index at all -> must be reconstructed from entity JSON!
+    writeFileSync(
+      path.join(sharedDir, "single-brain-runs", "SB_ORPHAN_ONLY.json"),
+      JSON.stringify({
+        runId: "SB_ORPHAN_ONLY",
+        createdAt: "2026-12-22T01:00:00.000Z",
+        sourceKind: "builtin",
+        sourceId: "BRAIN-11",
+        title: "Orphan Reconstructed",
+        mode: "tick",
+        baseFloor: 34,
+        promptVariant: "production",
+        promptVariantLabel: "生产基线",
+        commitStatus: "ok",
+        callStats: { requestedModel: "m", actualModel: "m", durationMs: 50, actualNetworkDispatches: 1 },
+        checks: [{ passed: true }],
+      }),
+      "utf-8"
+    );
+    writeFileSync(
+      path.join(sharedDir, "single-brain-runs", "index.json"),
+      JSON.stringify([{ runId: "SB_FROM_ZIP1", createdAt: "2026-12-20T11:00:00.000Z", title: "From ZIP 1" }]),
+      "utf-8"
+    );
+
+    // Snapshots: ZIP 1 is indexed, ZIP 2 entity file is on disk in shared-data but MISSING from index.json!
+    withEvalDataDir(sharedDir, () => {
+      importSnapshotJson(makeValidSnapshotPayload("SNAP_FROM_ZIP1", "ZIP1快照", "2026-12-20T11:00:00.000Z"));
+    });
+    writeFileSync(
+      path.join(sharedDir, "snapshots", "SNAP_FROM_ZIP2.json"),
+      readFileSync(path.join(hash2, "snapshots", "SNAP_FROM_ZIP2.json"), "utf-8"),
+      "utf-8"
+    );
+
+    // Before repair: real list readers only see ZIP 1!
+    withEvalDataDir(sharedDir, () => {
+      assert.deepEqual(listSingleBrainRuns().map((r) => r.runId), ["SB_FROM_ZIP1"]);
+      assert.deepEqual(listImportedSnapshots().map((s) => s.snapshotId), ["SNAP_FROM_ZIP1"]);
+    });
+
+    // Run upgraded launcher migration -> automatic one-time index repair triggers!
+    const repairRes = migratePrivateDataNonDestructively({
+      sourceDir: repoDir,
+      targetRepoDir: repoDir,
+      homeDir: fakeHome,
+    });
+    assert.equal(repairRes.indexRepairRan, true);
+    assert.equal(repairRes.copiedFilesCount, 0); // NEVER re-copies deleted files from legacy dirs!
+    assert.equal(repairRes.mergedIndexEntriesCount, 2); // SB_FROM_ZIP2 + SNAP_FROM_ZIP2 from legacy index
+    assert.equal(repairRes.repairedIndexEntriesCount, 1); // SB_ORPHAN_ONLY reconstructed from entity JSON
+    assert.equal(readLauncherSettings(fakeHome)?.indexMigrationVersion, INDEX_MIGRATION_VERSION);
+
+    // Real list readers now see all present entities, and NEVER resurrect SNAP_DELETED_BY_USER!
+    withEvalDataDir(sharedDir, () => {
+      const sbRuns = listSingleBrainRuns();
+      assert.deepEqual(
+        sbRuns.map((r) => r.runId),
+        ["SB_ORPHAN_ONLY", "SB_FROM_ZIP2", "SB_FROM_ZIP1"]
+      );
+      assert.equal(sbRuns[0].title, "Orphan Reconstructed");
+      assert.equal(sbRuns[0].checksPassed, 1);
+      assert.equal(sbRuns[0].checksTotal, 1);
+
+      const snaps = listImportedSnapshots();
+      assert.deepEqual(
+        snaps.map((s) => s.snapshotId),
+        ["SNAP_FROM_ZIP1", "SNAP_FROM_ZIP2"]
+      );
+      assert.equal(existsSync(path.join(sharedDir, "snapshots", "SNAP_DELETED_BY_USER.json")), false);
+    });
+
+    // Second run is a complete idempotent no-op
+    const secondRes = migratePrivateDataNonDestructively({
+      sourceDir: repoDir,
+      targetRepoDir: repoDir,
+      homeDir: fakeHome,
+    });
+    assert.equal(secondRes.indexRepairRan, false);
+    assert.equal(secondRes.mergedIndexEntriesCount, 0);
+    assert.equal(secondRes.repairedIndexEntriesCount, 0);
   } finally {
     rmSync(sandbox, { recursive: true, force: true });
   }
