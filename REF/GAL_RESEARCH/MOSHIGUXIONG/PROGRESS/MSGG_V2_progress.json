@@ -488,10 +488,13 @@
         }
       ],
       "sourceSha256": "fd264192b7f1",
-      "readStatus": "unread",
-      "readingRecordPath": null,
+      "readStatus": "close_read",
+      "readingRecordPath": "REF/GAL_RESEARCH/MOSHIGUXIONG/READING/MSGG2-0016.md",
       "openQuestions": [],
-      "followUpDetails": []
+      "followUpDetails": [
+        "牧浦借桃子罐头与气氛看破雄介计划入山后离去，背后拥抱并以正坐谈心理辅导与skinship破冰（L5029-L5132）",
+        "针孔左臂与前单元避孕套获实景回收，但大段成人描写显著拉长节奏（L5147-L5343）"
+      ]
     },
     {
       "unitId": "MSGG2-0017",
@@ -522,10 +525,17 @@
         }
       ],
       "sourceSha256": "ef97cda5d823",
-      "readStatus": "unread",
-      "readingRecordPath": null,
-      "openQuestions": [],
-      "followUpDetails": []
+      "readStatus": "close_read",
+      "readingRecordPath": "REF/GAL_RESEARCH/MOSHIGUXIONG/READING/MSGG2-0017.md",
+      "openQuestions": [
+        "上游涨水冲下的反绑年轻女尸（L5729）是否与市政府内潜伏的警卫队哨兵／商务外套男直接相关，以及大功率无线电呼叫是否接通，留待Vol.3核实",
+        "MSGG2-0003 L580-L581 地下卡车驾驶席后藏备用枪截至Vol.2主线终结（L5803）尚未兑现"
+      ],
+      "followUpDetails": [
+        "次晨牧浦配车并吻别，楼梯间目击者摔落电筒实为深月遭遇失恋重击，与雄介仅担心政敌绯闻形成剧烈认知反差（L5598-L5624, L5747-L5764）",
+        "雄介河口寻获8米游艇并自学操船，因运力与油耗瓶颈转向查探驳船，发现反绑女尸后急呼市政府（L5627-L5746）",
+        "呼应L4864新来者协助警卫队伏笔，收官揭露假借哨兵身份的渗透者与商务外套男监视雄介出城动向（L5768-L5802）"
+      ]
     },
     {
       "unitId": "MSGG2-0018",
@@ -646,10 +656,15 @@
         }
       ],
       "sourceSha256": "87923cb6d4fe",
-      "readStatus": "unread",
-      "readingRecordPath": null,
-      "openQuestions": [],
-      "followUpDetails": []
+      "readStatus": "close_read",
+      "readingRecordPath": "REF/GAL_RESEARCH/MOSHIGUXIONG/READING/MSGG2-0022.md",
+      "openQuestions": [
+        "本篇仅在L7374一笔带过深月向组里请假，仍未展开卫生队具体同事互动与基层情报渠道；严格标定为番外补遗，不与主线直接合并"
+      ],
+      "followUpDetails": [
+        "[番外补遗]补全主线MSGG2-0010至0015之间深月破冰屯驻地野生女孩的过程：克制强控尾随观察→以平等契约带逛市政府→肉身扑救擦伤手腕赢得信任（L7279-L7466）",
+        "[番外补遗]呈现敦史得知自卫队失守抱头崩溃与深月独自承压的鲜明对比（L7303-L7323）"
+      ]
     },
     {
       "unitId": "MSGG2-0023",
@@ -675,10 +690,15 @@
         }
       ],
       "sourceSha256": "4c4b1c720a1b",
-      "readStatus": "unread",
-      "readingRecordPath": null,
-      "openQuestions": [],
-      "followUpDetails": []
+      "readStatus": "close_read",
+      "readingRecordPath": "REF/GAL_RESEARCH/MOSHIGUXIONG/READING/MSGG2-0023.md",
+      "openQuestions": [
+        "深月卫生队日常仅在L7593-L7597简述定位，心理落点仍强烈锚定雄介评价；严格标定为番外补遗，不与主线直接合并"
+      ],
+      "followUpDetails": [
+        "[番外补遗]补全深月将Vol.1超市罐头蔬菜汤技能迁移至市政府统一烹饪赈灾并获同伴称赞，明确交代其卫生队常规工作定位（L7469-L7515, L7593-L7608）",
+        "[番外补遗]补出庆功晚宴牧浦罕见自省并向深月打听雄介，深月出于保护与距离感主动隐瞒，为主线L5756早有预感提供情感前史（L7528-L7580）"
+      ]
     }
   ]
 }
