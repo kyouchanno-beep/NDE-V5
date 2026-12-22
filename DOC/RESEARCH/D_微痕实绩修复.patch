@@ -1,0 +1,1631 @@
+diff --git a/nde-v5/engine.test.ts b/nde-v5/engine.test.ts
+index e4880a9..3500889 100644
+--- a/nde-v5/engine.test.ts
++++ b/nde-v5/engine.test.ts
+@@ -7788,7 +7788,11 @@ test("61. V5.1.4 Foreshadowing & Worldbook Visibility: adaptive catalog, guarded
+       d0_pick_ids: [plotSpark.id],
+     },
+     12,
+-    2
++    2,
++    5,
++    {
++      floorProse: "窗边老客啐了一口，嘟囔近来雨夜城南旧茶寮总有人三叩桌面却不点茶。",
++    }
+   ).state;
+   assert.equal(state.macro.sparks.find((s) => s.id === traceSpark.id)?.status, "consumed");
+   assert.equal(state.micro.lastTraceLandedFloor, 12);
+diff --git a/nde-v5/funnel.ts b/nde-v5/funnel.ts
+index 6a4faef..bebc13d 100644
+--- a/nde-v5/funnel.ts
++++ b/nde-v5/funnel.ts
+@@ -1602,7 +1602,7 @@ export function applyTracePayoffs(
+       } else if (exactMatches.length === 0) {
+         const fuzzyMatches = activeTraces.filter((tr) => {
+           const f = tr.focus.trim().toLowerCase();
+-          const e = tr.echo.trim().toLowerCase();
++          const e = (tr.evidenceExcerpt || tr.echo || tr.motif || "").trim().toLowerCase();
+           return (
+             (f.length >= 2 && (f.includes(query) || query.includes(f))) ||
+             (query.length >= 2 && e.includes(query))
+@@ -1656,7 +1656,10 @@ export function selectTailConditionalOperators(
+     (p) =>
+       p.status !== "paid_off" &&
+       p.status !== "retired" &&
+-      currentFloor - (p.floor || 0) >= 6
++      p.evidenceStatus !== "unverified_in_prose" &&
++      p.evidenceStatus !== "unverified_negated_or_hearsay" &&
++      p.evidenceStatus !== "unknown_no_prose" &&
++      currentFloor - (typeof p.evidenceFloor === "number" ? p.evidenceFloor : p.floor || 0) >= 6
+   );
+   const readyClocks = (state.macro.clocks || []).filter((c) => c.status === "ready");
+   const readyEventPressureClocks = readyClocks.filter(
+diff --git a/nde-v5/orchestrator.ts b/nde-v5/orchestrator.ts
+index 9a9d498..ee6e069 100644
+--- a/nde-v5/orchestrator.ts
++++ b/nde-v5/orchestrator.ts
+@@ -3322,7 +3322,12 @@ export class NdeV5Orchestrator {
+       });
+       let coveredMissedFloors: number[] = [];
+       let uncoveredMissedFloors: number[] = [];
+-      const allowedCatchupFloors: Array<{ floor: number; swipeId: number; branchSig: string }> = [];
++      const allowedCatchupFloors: Array<{
++        floor: number;
++        swipeId: number;
++        branchSig: string;
++        prose?: string;
++      }> = [];
+       if (missedAssistantFloors.length > 0) {
+         const assistantTurns = (hCtx.recentTurns || []).filter((t) => t.role === "assistant");
+         const catchup = selectCatchupMissedFloors(
+@@ -3345,6 +3350,7 @@ export class NdeV5Orchestrator {
+               swipeId: turn.swipeId,
+               proseAnchor: normalizeProseForTimelineGuard(turn.proseExcerpt),
+             }),
++            prose: turn.proseExcerpt,
+           });
+         }
+       }
+@@ -3360,6 +3366,8 @@ export class NdeV5Orchestrator {
+           d0MaxPlotSparks: this.apiSettings.d0MaxPlotSparks,
+           branchSig,
+           allowedCatchupFloors,
++          floorProse: latest.proseExcerpt,
++          hasUnrecoveredMissedFloors: uncoveredMissedFloors.length > 0,
+           hasExplicitDirectorNote: hCtx.hasExplicitDirectorNote,
+           playerName: hCtx.userName,
+         }
+diff --git a/nde-v5/prompts.ts b/nde-v5/prompts.ts
+index 8f7017f..4bcf960 100644
+--- a/nde-v5/prompts.ts
++++ b/nde-v5/prompts.ts
+@@ -263,7 +263,7 @@ function buildBrainCoreGuidelines(hasPrior: boolean): string[] {
+   ];
+   if (hasPrior) {
+     lines.push(
+-      "5. 区分已落与待命微痕：「已落草蛇灰线实录台账」已写进正文，可呼应回收；「微痕待命回执」尚未出现，不可当已知事实。"
++      "5. 区分微痕实证与待命：「已落草蛇灰线实录台账」中仅标「正文实证」的摘录可视作正文已写细节；标「仅部分落笔」者只认实证摘录、严禁把未写出的原案部分当既定事实；标「已核销防重推·未核实/待查/否定转述」者及「微痕待命回执」均不可当作正文已写事实，须以近轮正文为准。"
+     );
+   }
+   return lines;
+@@ -801,12 +801,29 @@ export function buildBrainTickPrompt(
+   const plantedTracesText = plantedTraces
+     .slice(-24)
+     .map((p) => {
++      const displayFloor = typeof p.evidenceFloor === "number" ? p.evidenceFloor : p.floor;
+       if (p.status === "paid_off") {
+-        return `- [F${p.floor} · 焦点：${p.focus} · 已回收@F${p.payoffFloor ?? p.floor}] ${p.echo}${p.payoffNote ? ` → ${p.payoffNote}` : ""}`;
++        const landedText = p.evidenceExcerpt || p.echo || p.motif;
++        return `- [F${displayFloor} · 焦点：${p.focus} · 已回收@F${p.payoffFloor ?? p.floor}] ${landedText}${p.payoffNote ? ` → ${p.payoffNote}` : ""}`;
+       }
+-      const age = Math.max(0, ctx.lastFloor - (p.floor || 0));
++      const age = Math.max(0, ctx.lastFloor - (displayFloor || 0));
+       const matureTag = age >= 6 ? ` · 已沉淀${age}楼待自然回响` : "";
+-      return `- [${p.id}｜F${p.floor} · 焦点：${p.focus}${matureTag}] 已落笔微痕：${p.echo}`;
++      if (p.evidenceStatus === "evidenced_full") {
++        return `- [${p.id}｜F${displayFloor} · 焦点：${p.focus}${matureTag} · 正文实证] 已落笔微痕：${p.evidenceExcerpt || p.echo}`;
++      }
++      if (p.evidenceStatus === "evidenced_partial") {
++        return `- [${p.id}｜F${displayFloor} · 焦点：${p.focus}${matureTag} · 仅部分落笔] 正文实证摘录：「${p.evidenceExcerpt || p.echo}」（原案其余设想未见正文证实，严禁当作已写）`;
++      }
++      if (p.evidenceStatus === "unverified_negated_or_hearsay") {
++        return `- [${p.id}｜F${displayFloor} · 焦点：${p.focus} · 已核销防重推·正文呈否定/转述未坐实] 正文原句仅见：「${p.evidenceExcerpt || ""}」（不可当作已落笔既定事实，须以近轮正文为准）`;
++      }
++      if (p.evidenceStatus === "unverified_in_prose") {
++        return `- [${p.id}｜F${p.floor} · 焦点：${p.focus} · 已核销防重推·正文未见直证] 场记已核销该微痕卡（防重推），但当楼正文未见可核实字面直证（可能仅改写意象或未实际落笔），严禁当作已写既定事实，须以近轮正文为准。`;
++      }
++      if (p.evidenceStatus === "unknown_no_prose") {
++        return `- [${p.id}｜F${p.floor} · 焦点：${p.focus} · 已核销防重推·缺正文依据待核实] 场记已核销该微痕卡（防重推），但缺少对应楼层正文依据，实际落笔情况未知，严禁当作已写既定事实，须以近轮正文为准。`;
++      }
++      return `- [${p.id}｜F${p.floor} · 焦点：${p.focus}${matureTag} · 旧档历史记录·未作正文核验] 历史微痕记录：${p.echo}（旧版台账未拆分正文直证，呼应前请以近轮正文为准）`;
+     })
+     .join("\n");
+   const pendingTraceSpark = state.macro.sparks.find(
+@@ -1028,7 +1045,7 @@ export function buildBrainTickPrompt(
+     `② 本阶段进展轨迹：\n${factsTimeline}`,
+     improvText ? `③ 本阶段攒下的正文即兴新苗头：\n${improvText}` : "",
+     plantedTracesText
+-      ? `④ 已落草蛇灰线实录台账（以下微痕经场记确认已在对应楼层真写进正文，后续呼应或回收须贴合实录；尚处⑤待命回执中未落地的当期微痕则不可预设正文已写）：\n${plantedTracesText}`
++      ? `④ 已落草蛇灰线实录台账（按正文核验分级呈现：仅标「正文实证」的摘录可视作已写进正文；标「仅部分落笔」者只认实证摘录、未写出原案不可当既定事实；标「已核销防重推·未见直证/否定转述/缺正文依据」者仅表示卡片已用过无需重推，严禁冒充正文实录，须以近轮正文为准；尚处⑤待命回执中未落地的当期微痕亦不可预设正文已写）：\n${plantedTracesText}`
+       : "",
+     pendingTraceNote ? `⑤ 微痕待命回执：${pendingTraceNote}` : "",
+     sparkFeedbackBlocks ? `⑥ 上盒切口状态与未落地候场简目：\n${sparkFeedbackBlocks}` : "",
+@@ -1456,7 +1473,7 @@ export function buildSyncPrompt(
+     `【${isAutoPressure ? "4" : "3"} 项职责准则】`,
+     "1. 记账与核销（向后看刚结束的这一轮正文；反失真守则：拿不准或只是角色口头猜测/未执行计划时，绝不硬编成坐实事实；注意卡片 shownCount 仅表示曾获台前注入机会次数，绝不代表正文已写或玩家拒绝）：",
+     "   - fact_line：常规简明一句（约 35~50 字），遇复杂多方转折楼层可适当展开，客观记下本轮不可逆的事实推进（兼顾物理行动与已落定的台面态度/筹码交割/关系防线位移，不脑补未写出的心理）；配合 fact_epistemic（fact/belief/hypothesis/plan）与 fact_certainty（confirmed/uncertain）区分事实与主观猜测，必要时用 fact_involved / fact_holders 区分涉及人物与实际知情者。",
+-    "   - consumed_spark_ids：盒子里在本轮正文【已经演完落定阶段结果】的切口卡 ID，或本轮正文【已顺手落笔带过（哪怕半句话）】的 trace(微痕闲棋) 卡 ID（系统会将已核销的微痕卡自动归档进长线伏笔台账）。对于单轮氛围/环境喘息、停步盘点、NPC 借物回忆余波、生活肌理或试探类切口，只要本轮正文已借该意象展开并自然消化，即刻填入核销勿反复重推；仅当持续推进型事件切口刚抛出起手话头、双方仍在半途拉扯尚未落定结果时，暂不填入（在下方 play_picks 继续递上台）。",
++    "   - consumed_spark_ids：盒子里在本轮正文【已经演完落定阶段结果】的切口卡 ID，或本轮正文【确实写出了核心意象（哪怕只落笔了一部分）】的 trace(微痕闲棋) 卡 ID（核销仅表示该微痕已用过、无需重推，系统会按当楼正文自动核验实际落笔证据；若正文完全未写、仅场景擦边或明确否认该意象，请勿误填核销）。对于单轮氛围/环境喘息、停步盘点、NPC 借物回忆余波、生活肌理或试探类切口，只要本轮正文已借该意象展开并自然消化，即刻填入核销勿反复重推；仅当持续推进型事件切口刚抛出起手话头、双方仍在半途拉扯尚未落定结果时，暂不填入（在下方 play_picks 继续递上台）。",
+     ...(hasEligibleRegularSparks
+       ? [
+           "   - in_progress_spark_ids：盒内已在本轮正文【明确起手开演、双方尚在半途拉扯未落定阶段结果】的普通切口卡 ID（与正文根本未采用区分；拿不准留空 []，绝不硬猜；正文已起手不等于玩家已投入）。",
+@@ -1711,9 +1728,33 @@ export function buildWritersRoomPrompt(
+     ? `焦点：${wrTraceSpark.sourceId || "暗线伏笔"}｜意象：${wrTraceSpark.onstage_spark}｜载体：${wrTraceSpark.trigger_hint || "气氛自然契合时"}（已登台 ${wrTraceSpark.shownCount || 0} 次）`
+     : "";
+ 
+-  const wrPlantedTracesText = (state.macro.plantedTraces || [])
+-    .slice(-20)
+-    .map((p) => `- [F${p.floor} · 焦点：${p.focus}] 已埋伏笔：${p.echo}`)
++  const wrPlantedTraces = (state.macro.plantedTraces || []).slice(-20);
++  const wrAllTracesFullEvidenced =
++    wrPlantedTraces.length > 0 &&
++    wrPlantedTraces.every((p) => p.evidenceStatus === "evidenced_full");
++  const wrPlantedTracesText = wrPlantedTraces
++    .map((p) => {
++      const displayFloor = typeof p.evidenceFloor === "number" ? p.evidenceFloor : p.floor;
++      if (p.status === "paid_off") {
++        return `- [F${displayFloor} · 焦点：${p.focus} · 已回收@F${p.payoffFloor ?? p.floor}] ${p.evidenceExcerpt || p.echo || p.motif}${p.payoffNote ? ` → ${p.payoffNote}` : ""}`;
++      }
++      if (p.evidenceStatus === "evidenced_full") {
++        return `- [F${displayFloor} · 焦点：${p.focus} · 正文实证] 已埋伏笔：${p.evidenceExcerpt || p.echo}`;
++      }
++      if (p.evidenceStatus === "evidenced_partial") {
++        return `- [F${displayFloor} · 焦点：${p.focus} · 仅部分落笔] 正文实证摘录：「${p.evidenceExcerpt || p.echo}」（原案其余设想未见正文证实，不可当作已写）`;
++      }
++      if (p.evidenceStatus === "unverified_negated_or_hearsay") {
++        return `- [F${displayFloor} · 焦点：${p.focus} · 已核销防重推·正文呈否定/转述未坐实] 正文原句仅见：「${p.evidenceExcerpt || ""}」（不可当作已落笔既定事实）`;
++      }
++      if (p.evidenceStatus === "unverified_in_prose") {
++        return `- [F${p.floor} · 焦点：${p.focus} · 已核销防重推·正文未见直证] 该微痕卡已核销防重推，但当楼正文未见可核实字面直证，不可当作已写既定事实（请以近轮正文为准）`;
++      }
++      if (p.evidenceStatus === "unknown_no_prose") {
++        return `- [F${p.floor} · 焦点：${p.focus} · 已核销防重推·缺正文依据未知] 该微痕卡已核销防重推，但缺少对应楼层正文依据，实际落笔情况未知（请以近轮正文为准）`;
++      }
++      return `- [F${p.floor} · 焦点：${p.focus} · 旧档历史记录·未作正文核验] 历史伏笔记录：${p.echo}（旧版台账未拆分正文直证，请以近轮正文为准）`;
++    })
+     .join("\n");
+ 
+   const wrClocksText = (state.macro.clocks || [])
+@@ -1834,7 +1875,9 @@ export function buildWritersRoomPrompt(
+       {
+         key: "wrPlantedTraces",
+         priority: 2,
+-        text: wrPlantedTracesText ? `【已埋伏笔台账（已真写进正文）】\n${wrPlantedTracesText}` : "",
++        text: wrPlantedTracesText
++          ? `${wrAllTracesFullEvidenced ? "【已埋伏笔台账（已真写进正文）】" : "【伏笔微痕核销与实证台账（仅正文实证可视作已写）】"}\n${wrPlantedTracesText}`
++          : "",
+       },
+       {
+         key: "backstageVault",
+diff --git a/nde-v5/state.ts b/nde-v5/state.ts
+index f07fcea..4d8c9f2 100644
+--- a/nde-v5/state.ts
++++ b/nde-v5/state.ts
+@@ -13,6 +13,8 @@ import type {
+   NarrativeProfile,
+   NarrativeToneId,
+   NdeV5State,
++  PlantedTraceEvidenceStatus,
++  PlantedTraceRecord,
+   RhythmProfile,
+   ScenePace,
+   SparkItem,
+@@ -930,6 +932,533 @@ export function enforceSlotCaps(macro: MacroBoard): MacroBoard {
+   return next;
+ }
+ 
++
++const TRACE_CJK_STOP_CHARS = new Set(
++  "的了着过在是有和与同把被将从向往给对到上下里中边旁那这一本只点些都也还就又才却而并或之其某很挺颇略微正刚已仍总常似如般样等".split(
++    ""
++  )
++);
++
++const TRACE_LATIN_STOP_WORDS = new Set([
++  "the",
++  "and",
++  "for",
++  "with",
++  "that",
++  "this",
++  "from",
++  "into",
++  "onto",
++  "was",
++  "were",
++  "are",
++  "has",
++  "had",
++  "have",
++  "but",
++  "not",
++  "his",
++  "her",
++  "its",
++  "she",
++  "him",
++  "they",
++  "them",
++  "their",
++  "there",
++  "here",
++  "then",
++  "than",
++]);
++
++const TRACE_NEGATION_RE =
++  /(?:并没有|没有|并没(?:蹭|沾|见|看到|看见|发现|留下|印着|压着|放着|挂着|留|有)|没(?:蹭|沾|见|看到|看见|发现|留下|印着|压着|放着|挂着|见过)|并未(?:蹭|沾|见|发现|出现|留下|有)|并非|不是|压根没|根本没|绝无|毫无|并无|干干净净|不见(?:任何|半点|一丝)|否认|看错了|子虚乌有|无影无踪)/g;
++
++const TRACE_ENGLISH_NEGATION_RE =
++  /\b(?:never|no sign of|didn't|did not|wasn't|was not|weren't|were not|without any|denied|no trace of)\b/gi;
++
++const TRACE_HEARSAY_RE =
++  /(?:听说|据传|传闻|传言|谣传|谣言|道听途说|风传|有人传|听人说|外头传|坊间传|真假难辨|真假(?:谁也|未可知|难料)|未必是真的|只是猜测|无从证实|\brumor\b|\brumour\b|\bhearsay\b|\ballegedly\b|\bsupposedly\b)/gi;
++
++const TRACE_QUESTION_CUES_RE = /(?:是否|有没有|究竟|到底|难道|真的吗|是不是|\bwhether\b)/i;
++
++export interface TraceEvidenceVerificationResult {
++  evidenceStatus: PlantedTraceEvidenceStatus;
++  echo: string;
++  evidenceExcerpt?: string;
++  evidenceFloor?: number;
++  evidenceSwipeId?: number;
++  evidenceNote?: string;
++  matchedClauseCount: number;
++  totalClauseCount: number;
++}
++
++function cleanPlannedTraceMotif(rawMotif: string): string {
++  return (
++    String(rawMotif || "")
++      .replace(
++        /[（(][^（）()]*(?:点到即止|只写|仅写|勿展开|不解释|顺带|点染|铺垫|伏笔|不点破|不揭晓)[^（）()]*[）)]/g,
++        ""
++      )
++      .replace(
++        /[，,；;。]\s*(?:只写|仅写|仅作|点到即止|顺带提|顺手带过|不解释|勿解释|不可解释|切勿展开|无需展开|只描摹|仅描摹).*$/,
++        ""
++      )
++      .trim() || String(rawMotif || "").trim()
++  );
++}
++
++function splitTraceMotifClauses(cleanMotif: string): string[] {
++  const rawParts = cleanMotif
++    .split(/[。！？!?;；，,]+/)
++    .map((s) => s.trim())
++    .filter(Boolean);
++  if (rawParts.length <= 1) return rawParts.length === 1 ? rawParts : [cleanMotif].filter(Boolean);
++
++  const countContentLen = (s: string): number =>
++    (s.match(/[\u4e00-\u9fa5a-zA-Z0-9]/g) || []).length;
++
++  const merged: string[] = [];
++  for (const part of rawParts) {
++    if (merged.length > 0 && countContentLen(part) < 6) {
++      merged[merged.length - 1] = `${merged[merged.length - 1]}，${part}`;
++    } else if (merged.length === 1 && countContentLen(merged[0]) < 6) {
++      merged[0] = `${merged[0]}，${part}`;
++    } else {
++      merged.push(part);
++    }
++  }
++  return merged.length > 0 ? merged : [cleanMotif];
++}
++
++function extractTraceAnchors(text: string): { bigrams: string[]; chunks: string[] } {
++  const bigramSet = new Set<string>();
++  const chunkSet = new Set<string>();
++  const cjkSegments = text.match(/[\u4e00-\u9fa5]+/g) || [];
++  for (const seg of cjkSegments) {
++    let run = "";
++    const flushRun = () => {
++      if (run.length >= 2) {
++        chunkSet.add(run);
++        for (let i = 0; i <= run.length - 2; i++) {
++          bigramSet.add(run.slice(i, i + 2));
++        }
++      }
++      run = "";
++    };
++    for (const ch of seg) {
++      if (TRACE_CJK_STOP_CHARS.has(ch)) {
++        flushRun();
++      } else {
++        run += ch;
++      }
++    }
++    flushRun();
++  }
++  const latinWords = text.toLowerCase().match(/[a-z0-9]{3,}/g) || [];
++  for (const w of latinWords) {
++    if (!TRACE_LATIN_STOP_WORDS.has(w)) {
++      bigramSet.add(w);
++      chunkSet.add(w);
++    }
++  }
++  return { bigrams: Array.from(bigramSet), chunks: Array.from(chunkSet) };
++}
++
++function splitProseIntoSentences(prose: string): string[] {
++  const normalized = String(prose || "").replace(/\r\n/g, "\n").trim();
++  if (!normalized) return [];
++  const out: string[] = [];
++  for (const para of normalized.split(/\n+/)) {
++    const line = para.trim();
++    if (!line) continue;
++    const matches = line.match(/[^。！？!?]+[。！？!?]*[”’"'）】》」』]*/g) || [line];
++    for (const m of matches) {
++      const s = m.trim();
++      if (s.length >= 2) out.push(s);
++    }
++  }
++  return out;
++}
++
++function hasNovelPatternMatch(text: string, regex: RegExp, cleanMotifLower: string): boolean {
++  const re = new RegExp(regex.source, regex.flags);
++  let m: RegExpExecArray | null;
++  while ((m = re.exec(text)) !== null) {
++    const token = m[0].toLowerCase();
++    if (!cleanMotifLower.includes(token)) return true;
++  }
++  return false;
++}
++
++function hasSentenceOuterHearsayOrQuestion(sentence: string, cleanMotif: string): boolean {
++  const cleanLower = cleanMotif.toLowerCase();
++  if (hasNovelPatternMatch(sentence, TRACE_HEARSAY_RE, cleanLower)) return true;
++  const trimmed = sentence.trim();
++  if (
++    /[？?][”’"'）】》」』]*$/.test(trimmed) &&
++    !/[？?]$/.test(cleanMotif.trim()) &&
++    TRACE_QUESTION_CUES_RE.test(trimmed)
++  ) {
++    return true;
++  }
++  return false;
++}
++
++function hasLocalNegation(text: string, cleanMotif: string): boolean {
++  const cleanLower = cleanMotif.toLowerCase();
++  return (
++    hasNovelPatternMatch(text, TRACE_NEGATION_RE, cleanLower) ||
++    hasNovelPatternMatch(text, TRACE_ENGLISH_NEGATION_RE, cleanLower)
++  );
++}
++
++function isUsableFloorProse(prose: string | undefined): boolean {
++  const s = String(prose || "").trim();
++  if (s.length < 4) return false;
++  if (/^\[本轮正文未产出/.test(s)) return false;
++  return true;
++}
++
++function evaluateTraceAgainstSingleFloorProse(
++  cleanMotif: string,
++  clauses: string[],
++  carrierBigrams: Set<string>,
++  prose: string,
++  floor: number,
++  swipeId: number
++): TraceEvidenceVerificationResult {
++  const sentences = splitProseIntoSentences(prose);
++  if (sentences.length === 0) {
++    return {
++      evidenceStatus: "unverified_in_prose",
++      echo: "",
++      matchedClauseCount: 0,
++      totalClauseCount: clauses.length,
++      evidenceNote: "当楼正文未见可核实的微痕直证",
++    };
++  }
++
++  const windows: Array<{ text: string; sentenceIndices: number[] }> = [];
++  for (let i = 0; i < sentences.length; i++) {
++    windows.push({ text: sentences[i], sentenceIndices: [i] });
++    if (i + 1 < sentences.length) {
++      windows.push({
++        text: `${sentences[i]}${sentences[i + 1]}`,
++        sentenceIndices: [i, i + 1],
++      });
++    }
++  }
++
++  const affirmativeSentenceIndices = new Set<number>();
++  const nonAffirmativeSentenceIndices = new Set<number>();
++  let affirmativeClauses = 0;
++  let nonAffirmativeClauses = 0;
++
++  for (const clause of clauses) {
++    const rawAnchors = extractTraceAnchors(clause);
++    const nonCarrierBigrams = rawAnchors.bigrams.filter((b) => !carrierBigrams.has(b));
++    const effectiveBigrams = nonCarrierBigrams.length >= 2 ? nonCarrierBigrams : rawAnchors.bigrams;
++    const effectiveChunks = rawAnchors.chunks.filter((c) => {
++      if (nonCarrierBigrams.length < 2) return true;
++      if (c.length <= 2) return !carrierBigrams.has(c);
++      for (let i = 0; i <= c.length - 2; i++) {
++        if (!carrierBigrams.has(c.slice(i, i + 2))) return true;
++      }
++      return false;
++    });
++    if (effectiveBigrams.length === 0) continue;
++
++    let bestWin: {
++      text: string;
++      sentenceIndices: number[];
++      hitCount: number;
++      coverage: number;
++      chunkHits: number;
++    } | null = null;
++
++    for (const win of windows) {
++      const winLower = win.text.toLowerCase();
++      let hitCount = 0;
++      for (const b of effectiveBigrams) {
++        if (winLower.includes(b)) hitCount++;
++      }
++      if (hitCount === 0) continue;
++      let chunkHits = 0;
++      for (const chunk of effectiveChunks) {
++        if (chunk.length <= 2) {
++          if (winLower.includes(chunk)) chunkHits++;
++        } else {
++          let chunkMatched = false;
++          for (let i = 0; i <= chunk.length - 2; i++) {
++            const bg = chunk.slice(i, i + 2);
++            if (!carrierBigrams.has(bg) && winLower.includes(bg)) {
++              chunkMatched = true;
++              break;
++            }
++          }
++          if (chunkMatched) chunkHits++;
++        }
++      }
++      const coverage = hitCount / effectiveBigrams.length;
++      const isBetter =
++        !bestWin ||
++        hitCount > bestWin.hitCount ||
++        (hitCount === bestWin.hitCount && win.sentenceIndices.length < bestWin.sentenceIndices.length);
++      if (isBetter) {
++        bestWin = {
++          text: win.text,
++          sentenceIndices: win.sentenceIndices,
++          hitCount,
++          coverage,
++          chunkHits,
++        };
++      }
++    }
++
++    if (!bestWin) continue;
++    const isShortClause = effectiveBigrams.length <= 5;
++    const meetsThreshold = isShortClause
++      ? bestWin.hitCount >= 2 && bestWin.coverage >= 0.45
++      : (bestWin.hitCount >= 3 && bestWin.coverage >= 0.35) ||
++        (bestWin.hitCount >= 3 && bestWin.chunkHits >= 2 && bestWin.coverage >= 0.25);
++
++    if (!meetsThreshold) continue;
++
++    const matchedSentences = bestWin.sentenceIndices.map((idx) => sentences[idx]);
++    const outerUncertain = matchedSentences.some((s) =>
++      hasSentenceOuterHearsayOrQuestion(s, cleanMotif)
++    );
++    let localNegated = false;
++    if (!outerUncertain) {
++      const contrastSegments = bestWin.text
++        .split(/(?=[，,；;]\s*(?:但|但是|却|不过|然而|可是|只是|反倒|whereas|however|but\b))/i)
++        .map((s) => s.trim())
++        .filter(Boolean);
++      const scoredSegs = contrastSegments.map((seg) => {
++        const segLower = seg.toLowerCase();
++        let hits = 0;
++        for (const b of effectiveBigrams) {
++          if (segLower.includes(b)) hits++;
++        }
++        return { seg, hits };
++      });
++      const maxSegHits = scoredSegs.reduce((m, x) => Math.max(m, x.hits), 0);
++      const segThreshold = Math.max(1, Math.ceil(maxSegHits * 0.45));
++      const owningSegs =
++        maxSegHits > 0
++          ? scoredSegs.filter((x) => x.hits >= segThreshold).map((x) => x.seg)
++          : matchedSentences;
++      const checkScope: string[] = [];
++      const continuationNegRe =
++        /^(?:却|也|还|更|实则|其实|完全|根本|压根|丝毫)?(?:并?非|并?未|并?无|并?没|不是|没有|绝非|毫无|毫不|哪有|哪里有|没见|不见|看不出|看不见|无从|not\b|never\b|no\b)/i;
++      for (const seg of owningSegs) {
++        const subClauses = seg
++          .split(/[，,；;]+/)
++          .map((s) => s.trim())
++          .filter(Boolean);
++        let anyHitInSeg = false;
++        for (let i = 0; i < subClauses.length; i++) {
++          const subLower = subClauses[i].toLowerCase();
++          if (effectiveBigrams.some((b) => subLower.includes(b))) {
++            anyHitInSeg = true;
++            checkScope.push(subClauses[i]);
++            if (i + 1 < subClauses.length && continuationNegRe.test(subClauses[i + 1])) {
++              checkScope.push(subClauses[i + 1]);
++            }
++          }
++        }
++        if (!anyHitInSeg) checkScope.push(seg);
++      }
++      localNegated = checkScope.some((seg) => hasLocalNegation(seg, cleanMotif));
++    }
++
++    if (outerUncertain || localNegated) {
++      nonAffirmativeClauses++;
++      for (const idx of bestWin.sentenceIndices) nonAffirmativeSentenceIndices.add(idx);
++    } else {
++      affirmativeClauses++;
++      for (const idx of bestWin.sentenceIndices) affirmativeSentenceIndices.add(idx);
++    }
++  }
++
++  const collectExcerpt = (idxSet: Set<number>): string =>
++    Array.from(idxSet)
++      .sort((a, b) => a - b)
++      .map((i) => sentences[i])
++      .join("")
++      .trim()
++      .slice(0, 300);
++
++  if (affirmativeClauses > 0) {
++    const excerpt = collectExcerpt(affirmativeSentenceIndices);
++    if (affirmativeClauses >= clauses.length) {
++      return {
++        evidenceStatus: "evidenced_full",
++        echo: excerpt,
++        evidenceExcerpt: excerpt,
++        evidenceFloor: floor,
++        evidenceSwipeId: swipeId,
++        matchedClauseCount: affirmativeClauses,
++        totalClauseCount: clauses.length,
++      };
++    }
++    return {
++      evidenceStatus: "evidenced_partial",
++      echo: excerpt,
++      evidenceExcerpt: excerpt,
++      evidenceFloor: floor,
++      evidenceSwipeId: swipeId,
++      evidenceNote: `正文仅证实 ${affirmativeClauses}/${clauses.length} 段核心意象，原案其余部分未见正文落笔`,
++      matchedClauseCount: affirmativeClauses,
++      totalClauseCount: clauses.length,
++    };
++  }
++
++  if (nonAffirmativeClauses > 0) {
++    const excerpt = collectExcerpt(nonAffirmativeSentenceIndices);
++    return {
++      evidenceStatus: "unverified_negated_or_hearsay",
++      echo: "",
++      evidenceExcerpt: excerpt,
++      evidenceFloor: floor,
++      evidenceSwipeId: swipeId,
++      evidenceNote: "正文命中句含否定、疑问或传闻/转述限定，未坐实为已落笔既定事实",
++      matchedClauseCount: 0,
++      totalClauseCount: clauses.length,
++    };
++  }
++
++  return {
++    evidenceStatus: "unverified_in_prose",
++    echo: "",
++    matchedClauseCount: 0,
++    totalClauseCount: clauses.length,
++    evidenceNote: "当楼正文未见可核实的字面直证（可能仅改写意象或未实际落笔）",
++  };
++}
++
++const TRACE_EVIDENCE_RANK: Record<PlantedTraceEvidenceStatus, number> = {
++  evidenced_full: 4,
++  evidenced_partial: 3,
++  unverified_negated_or_hearsay: 2,
++  unverified_in_prose: 1,
++  unknown_no_prose: 0,
++};
++
++/**
++ * Pure, domain-agnostic prose-grounding verifier for consumed trace sparks.
++ * Strictly inspects actual floor prose (never `fact_line`, never inventing facts from `motif`).
++ */
++export function verifyTraceEvidenceAgainstProse(params: {
++  motif: string;
++  carrierHint?: string;
++  floor: number;
++  swipeId?: number;
++  floorProse?: string;
++  catchupFloors?: Array<{ floor: number; swipeId?: number; prose?: string }>;
++  hasUnrecoveredMissedFloors?: boolean;
++}): TraceEvidenceVerificationResult {
++  const cleanMotif = cleanPlannedTraceMotif(params.motif);
++  const clauses = splitTraceMotifClauses(cleanMotif);
++  const carrierBigrams = new Set(extractTraceAnchors(params.carrierHint || "").bigrams);
++
++  const candidates: Array<{ floor: number; swipeId: number; prose: string }> = [];
++  if (isUsableFloorProse(params.floorProse)) {
++    candidates.push({
++      floor: params.floor,
++      swipeId: typeof params.swipeId === "number" ? params.swipeId : 0,
++      prose: String(params.floorProse).trim(),
++    });
++  }
++  if (Array.isArray(params.catchupFloors)) {
++    const sortedCatchup = [...params.catchupFloors].sort((a, b) => b.floor - a.floor);
++    for (const cf of sortedCatchup) {
++      if (!cf || typeof cf.floor !== "number" || cf.floor === params.floor) continue;
++      if (!isUsableFloorProse(cf.prose)) continue;
++      candidates.push({
++        floor: cf.floor,
++        swipeId: typeof cf.swipeId === "number" ? cf.swipeId : 0,
++        prose: String(cf.prose).trim(),
++      });
++    }
++  }
++
++  if (candidates.length === 0) {
++    return {
++      evidenceStatus: "unknown_no_prose",
++      echo: "",
++      matchedClauseCount: 0,
++      totalClauseCount: clauses.length,
++      evidenceNote: "核销时缺少对应楼层正文依据，正文实际落笔情况未知",
++    };
++  }
++
++  let best: TraceEvidenceVerificationResult | null = null;
++  for (const cand of candidates) {
++    const res = evaluateTraceAgainstSingleFloorProse(
++      cleanMotif,
++      clauses,
++      carrierBigrams,
++      cand.prose,
++      cand.floor,
++      cand.swipeId
++    );
++    if (
++      !best ||
++      TRACE_EVIDENCE_RANK[res.evidenceStatus] > TRACE_EVIDENCE_RANK[best.evidenceStatus] ||
++      (TRACE_EVIDENCE_RANK[res.evidenceStatus] === TRACE_EVIDENCE_RANK[best.evidenceStatus] &&
++        res.matchedClauseCount > best.matchedClauseCount)
++    ) {
++      best = res;
++    }
++    if (best.evidenceStatus === "evidenced_full") break;
++  }
++
++  if (
++    best &&
++    best.evidenceStatus === "unverified_in_prose" &&
++    params.hasUnrecoveredMissedFloors
++  ) {
++    return {
++      evidenceStatus: "unknown_no_prose",
++      echo: "",
++      matchedClauseCount: 0,
++      totalClauseCount: clauses.length,
++      evidenceNote: "存在未覆盖的更早漏跑楼层且已检楼层未见直证，正文实际落笔情况未知",
++    };
++  }
++
++  return (
++    best || {
++      evidenceStatus: "unknown_no_prose",
++      echo: "",
++      matchedClauseCount: 0,
++      totalClauseCount: clauses.length,
++      evidenceNote: "核销时缺少对应楼层正文依据，正文实际落笔情况未知",
++    }
++  );
++}
++
++export function formatPlantedTraceStatusBadge(
++  status: PlantedTraceRecord["evidenceStatus"]
++): string {
++  switch (status) {
++    case "evidenced_full":
++      return "正文实证";
++    case "evidenced_partial":
++      return "仅部分落笔";
++    case "unverified_negated_or_hearsay":
++      return "已核销防重推·正文呈否定/转述未坐实";
++    case "unverified_in_prose":
++      return "已核销防重推·正文未见直证";
++    case "unknown_no_prose":
++      return "已核销防重推·缺正文依据未知";
++    default:
++      return "旧档历史记录·未作正文核验";
++  }
++}
++
+ const SPARK_URGENCY_WEIGHT: Record<SparkItem["urgency"], number> = {
+   ready: 3,
+   brewing: 2,
+@@ -947,8 +1476,12 @@ export function applySyncResult(
+     d0RespectClimaxBlank?: boolean;
+     d0MaxPlotSparks?: 1 | 2 | 3;
+     branchSig?: string;
+-    /** P1-3: Strict allowlist of missed assistant floors actually inspected in this Sync call, with their own provenance. */
+-    allowedCatchupFloors?: Array<{ floor: number; swipeId?: number; branchSig?: string }>;
++    /** P1-3: Strict allowlist of missed assistant floors actually inspected in this Sync call, with their own provenance & optional prose for trace verification. */
++    allowedCatchupFloors?: Array<{ floor: number; swipeId?: number; branchSig?: string; prose?: string }>;
++    /** V5.3.4+ actual cleaned assistant prose of `floor` used to verify consumed trace evidence (never `fact_line`). */
++    floorProse?: string;
++    /** V5.3.4+ true when older missed floors exist beyond Sync's catchup prose window. */
++    hasUnrecoveredMissedFloors?: boolean;
+     /** V5.3.3 true when the user turn had an explicit <<<...>>> director note (Directed yields gracefully). */
+     hasExplicitDirectorNote?: boolean;
+     /** V5.3.3 player's real character name (excluded from A02 auxiliary party name matching). */
+@@ -1037,29 +1570,42 @@ export function applySyncResult(
+       delete sp.inProgressSummary;
+       if (sp.sourceType === "trace") {
+         if (!Array.isArray(next.macro.plantedTraces)) next.macro.plantedTraces = [];
+-        const alreadyLogged = next.macro.plantedTraces.some((p) => p.id === sp.id && p.floor === floor);
++        const verification = verifyTraceEvidenceAgainstProse({
++          motif: sp.onstage_spark,
++          carrierHint: sp.trigger_hint,
++          floor,
++          swipeId,
++          floorProse: options.floorProse,
++          catchupFloors: options.allowedCatchupFloors,
++          hasUnrecoveredMissedFloors: options.hasUnrecoveredMissedFloors,
++        });
++        const recordFloor =
++          typeof verification.evidenceFloor === "number" ? verification.evidenceFloor : floor;
++        const recordSwipeId =
++          typeof verification.evidenceSwipeId === "number" ? verification.evidenceSwipeId : swipeId;
++        const alreadyLogged = next.macro.plantedTraces.some(
++          (p) => p.id === sp.id && (p.floor === floor || p.floor === recordFloor)
++        );
+         if (!alreadyLogged) {
+-          const cleanMotif =
+-            sp.onstage_spark
+-              .replace(
+-                /[（(][^（）()]*(?:点到即止|只写|仅写|勿展开|不解释|顺带|点染|铺垫|伏笔|不点破|不揭晓)[^（）()]*[）)]/g,
+-                ""
+-              )
+-              .replace(
+-                /[，,；;。]\s*(?:只写|仅写|仅作|点到即止|顺带提|顺手带过|不解释|勿解释|不可解释|切勿展开|无需展开|只描摹|仅描摹).*$/,
+-                ""
+-              )
+-              .trim() || sp.onstage_spark;
+           next.macro.plantedTraces.push({
+             id: sp.id,
+             focus: sp.sourceId || "暗线埋点",
+             motif: sp.onstage_spark,
+-            echo: cleanMotif.slice(0, 300),
+-            floor,
+-            swipeId,
++            echo: verification.echo,
++            floor: recordFloor,
++            swipeId: recordSwipeId,
++            status: "planted",
++            evidenceStatus: verification.evidenceStatus,
++            ...(verification.evidenceExcerpt
++              ? { evidenceExcerpt: verification.evidenceExcerpt }
++              : {}),
++            ...(typeof verification.evidenceFloor === "number"
++              ? { evidenceFloor: verification.evidenceFloor }
++              : {}),
++            ...(verification.evidenceNote ? { evidenceNote: verification.evidenceNote } : {}),
+           });
+         }
+-        next.micro.lastTraceLandedFloor = floor;
++        next.micro.lastTraceLandedFloor = recordFloor;
+       }
+       continue;
+     }
+@@ -2810,6 +3356,7 @@ export function rollbackToFloor(
+         p &&
+         typeof p.floor === "number" &&
+         p.floor <= maxValidFloor &&
++        (typeof p.evidenceFloor !== "number" || p.evidenceFloor <= maxValidFloor) &&
+         (typeof preferredSwipeId !== "number" ||
+           p.floor !== matchFloor ||
+           p.swipeId === preferredSwipeId)
+@@ -3970,12 +4517,35 @@ export function buildDiagnosticReportMarkdown(params: {
+         )
+       : [`- （空）`]),
+     ``,
+-    `### 2.2b 已埋伏笔台账 (plantedTraces)`,
++    `### 2.2b 已埋伏笔台账（plantedTraces · 核销与正文实证分层）`,
+     ...(Array.isArray(m.plantedTraces) && m.plantedTraces.length > 0
+-      ? m.plantedTraces.map(
+-          (p) => `- **[F${p.floor} · 焦点：${p.focus}]** 已埋伏笔：${p.echo}`
+-        )
+-      : [`- **已埋伏笔台账**: （暂无）`]),
++      ? m.plantedTraces.map((p) => {
++          const badge = formatPlantedTraceStatusBadge(p.evidenceStatus);
++          const floorTag =
++            typeof p.evidenceFloor === "number" && p.evidenceFloor !== p.floor
++              ? `F${p.floor}/实证@F${p.evidenceFloor}`
++              : `F${p.floor}`;
++          const payoffTag =
++            p.status === "paid_off" ? ` · 已回收@F${p.payoffFloor ?? p.floor}` : "";
++          const excerptText = p.evidenceExcerpt || p.echo;
++          if (p.evidenceStatus === "evidenced_full") {
++            return `- **[${p.id} · ${floorTag} · 焦点：${p.focus} · ${badge}${payoffTag}]** 正文实证：${excerptText}${p.payoffNote ? ` → ${p.payoffNote}` : ""}`;
++          }
++          if (p.evidenceStatus === "evidenced_partial") {
++            return `- **[${p.id} · ${floorTag} · 焦点：${p.focus} · ${badge}${payoffTag}]** 正文实证摘录：「${excerptText}」｜原案（供追溯，未见全文证实）：${p.motif}${p.evidenceNote ? `（${p.evidenceNote}）` : ""}`;
++          }
++          if (p.evidenceStatus === "unverified_negated_or_hearsay") {
++            return `- **[${p.id} · ${floorTag} · 焦点：${p.focus} · ${badge}]** 正文原句参考：「${p.evidenceExcerpt || ""}」｜原案（供追溯，未坐实）：${p.motif}${p.evidenceNote ? `（${p.evidenceNote}）` : ""}`;
++          }
++          if (
++            p.evidenceStatus === "unverified_in_prose" ||
++            p.evidenceStatus === "unknown_no_prose"
++          ) {
++            return `- **[${p.id} · ${floorTag} · 焦点：${p.focus} · ${badge}]** 正文实证：（无）｜原案（供追溯，不可当已写）：${p.motif}${p.evidenceNote ? `（${p.evidenceNote}）` : ""}`;
++          }
++          return `- **[${p.id} · ${floorTag} · 焦点：${p.focus} · ${badge}${payoffTag}]** 历史记录：${p.echo || p.motif}${p.payoffNote ? ` → ${p.payoffNote}` : ""}`;
++        })
++      : [`- **伏笔微痕台账**: （暂无）`]),
+     ``,
+     `### 2.3 导演便签、后台底牌与编剧手记`,
+     `- **导演便签（防剧透）**: ${m.directorPitch || "（暂无）"}`,
+diff --git a/nde-v5/trace-evidence-fix.test.ts b/nde-v5/trace-evidence-fix.test.ts
+new file mode 100644
+index 0000000..1b54b5d
+--- /dev/null
++++ b/nde-v5/trace-evidence-fix.test.ts
+@@ -0,0 +1,683 @@
++import test from "node:test";
++import assert from "node:assert/strict";
++import fs from "node:fs";
++import path from "node:path";
++import { L1_BRAIN_EVAL_CASES } from "../eval/datasets/l1-brain-snapshots";
++import { parseBrainProseOutput, validateBrainCommitPayload } from "./llm";
++import {
++  applySyncResult,
++  buildDiagnosticReportMarkdown,
++  clonePlain,
++  createDefaultState,
++  createDefaultApiSettings,
++  evaluateBrainWakeup,
++  mergeBrainPayload,
++  rollbackToFloor,
++  saveFloorCheckpoint,
++  verifyTraceEvidenceAgainstProse,
++} from "./state";
++import { compileAdvisoryCompass } from "./firewall";
++import { migrateV533StateFields, selectTailConditionalOperators } from "./funnel";
++import { buildBrainTickPrompt, buildSyncPrompt, buildWritersRoomPrompt } from "./prompts";
++import { buildEvalSnapshotV1, validateAndHydrateEvalSnapshotV1 } from "./snapshot-export";
++import { NdeV5Orchestrator } from "./orchestrator";
++import type { HarvestedContext, NdeV5State, SparkItem } from "./types";
++
++function loadTeahouse88tcF102State(): {
++  state: NdeV5State;
++  ctx: HarvestedContext;
++  traceSpark: SparkItem;
++} {
++  const reportPath = path.resolve(
++    process.cwd(),
++    "REF/R02/nde-single-brain-SB_20261218163746_88tc-full.md"
++  );
++  const rawMd = fs.readFileSync(reportPath, "utf8");
++  const brainReply = rawMd.split(/\r?\n/).slice(162, 201).join("\n"); // L163-L201 (1-based)
++  const parsed = parseBrainProseOutput(brainReply);
++  assert.ok(parsed, "Teahouse 88tc historical Brain reply must parse cleanly");
++  const validated = validateBrainCommitPayload(parsed, { isInit: false });
++  assert.equal(validated.ok, true, "Teahouse 88tc payload must pass production validation");
++
++  const brain07 = L1_BRAIN_EVAL_CASES.find((c) => c.id === "BRAIN-07");
++  assert.ok(brain07 && brain07.snapshot.ctx, "BRAIN-07 built-in snapshot and ctx must exist");
++  const merged = mergeBrainPayload(clonePlain(brain07.snapshot.state), parsed, 102, false);
++  assert.equal(merged.accepted, true, `Teahouse 88tc F102 merge failed: ${merged.reason || ""}`);
++
++  const traceSpark = merged.state.macro.sparks.find((s) => s.sourceType === "trace");
++  assert.ok(traceSpark, "Merged F102 box must contain TR_102_1 trace spark");
++  assert.equal(traceSpark.id, "TR_102_1");
++  return {
++    state: saveFloorCheckpoint(merged.state, 102, 0),
++    ctx: clonePlain(brain07.snapshot.ctx),
++    traceSpark,
++  };
++}
++
++function withF104Turn(
++  baseCtx: HarvestedContext,
++  f104Prose: string,
++  swipeId = 0
++): HarvestedContext {
++  const f104Turn = {
++    floor: 104,
++    role: "assistant" as const,
++    summary: "",
++    proseExcerpt: f104Prose,
++    rawLength: f104Prose.length,
++    cleanProseLength: f104Prose.length,
++    swipeId,
++  };
++  return {
++    ...clonePlain(baseCtx),
++    lastFloor: 104,
++    totalFloors: 105,
++    recentTurns: [
++      ...clonePlain(baseCtx.recentTurns),
++      {
++        floor: 103,
++        role: "user" as const,
++        summary: "",
++        proseExcerpt: "门口就能谈，先说说你们码头的实测工况。",
++        rawLength: 20,
++        swipeId: 0,
++      },
++      f104Turn,
++    ],
++    latestAssistantTurn: f104Turn,
++  };
++}
++
++test("Teahouse 88tc F102 -> F104 partial write-out (cigarette-pack ink stain only) never promotes unwritten logbook link into Tick, Roundtable, Ledger, or Export", () => {
++  const { state: f102State, ctx: baseCtx, traceSpark } = loadTeahouse88tcF102State();
++  const f104ProsePartial =
++    "老梁慢条斯理地把烟盒搁回木桌边缘，周叙垂眼瞥见盒角蹭着一点干涸的蓝黑印泥。两人隔着茶汽站定，老梁直接开口问起专利在满负荷工况下的实测数据。";
++  const f104FactPartial =
++    "周叙与老梁在码头茶室私谈，扫见老梁烟盒边缘蹭着干涸的蓝黑印泥，双方转入专利满负荷能耗数据核验。";
++
++  const afterSync = applySyncResult(
++    f102State,
++    {
++      consumed_spark_ids: [traceSpark.id],
++      fact_line: f104FactPartial,
++      intensity: "friction",
++      next_stage_mode: "replan_now",
++      brief_for_brain: "已切入满负荷实测数据交锋，需续编后续。",
++      d0_pick_ids: [],
++    },
++    104,
++    0,
++    5,
++    { floorProse: f104ProsePartial }
++  ).state;
++
++  // 1) Consumption dedup preserved: TR_102_1 is consumed and will NOT be re-pushed
++  assert.equal(
++    afterSync.macro.sparks.find((s) => s.id === "TR_102_1")?.status,
++    "consumed",
++    "Consumed trace spark must stay consumed so @D0/Sync never re-push it"
++  );
++  const compass = compileAdvisoryCompass(afterSync);
++  assert.equal(compass.stagedTraceId, null, "Consumed trace must not re-stage into @D0");
++
++  // 2) Ledger (plantedTraces): original motif preserved for traceability, echo strictly limited to prose excerpt
++  assert.equal(afterSync.macro.plantedTraces?.length, 1);
++  const rec = afterSync.macro.plantedTraces![0];
++  assert.equal(rec.id, "TR_102_1");
++  assert.equal(rec.evidenceStatus, "evidenced_partial");
++  assert.equal(rec.floor, 104);
++  assert.equal(rec.evidenceFloor, 104);
++  assert.ok(rec.motif.includes("码头冷库温控值班表"), "Original planned motif must be preserved for traceability");
++  assert.ok(rec.echo.includes("蓝黑印泥"), "Partial echo must retain the prose-evidenced cigarette-pack ink stain");
++  assert.equal(rec.echo.includes("值班表"), false, "Unwritten logbook link MUST NOT enter echo");
++  assert.equal(rec.echo.includes("如出一辙"), false, "Unwritten same-color match MUST NOT enter echo");
++  assert.notEqual(rec.echo, f104FactPartial, "fact_line must NOT be copied verbatim as prose evidence");
++
++  const nextCtx = withF104Turn(baseCtx, f104ProsePartial);
++
++  // 3) Next Brain Tick prompt: marks as partial, shows ONLY evidenced excerpt, never presents unwritten logbook link as landed
++  const tick = buildBrainTickPrompt(nextCtx, afterSync, "复核部分落笔");
++  const tickLedger = tick.userPrompt.match(/④ 已落草蛇灰线实录台账[\s\S]*?(?=\n⑤|\n⑥|\n⑦|\n===|$)/)?.[0] || "";
++  assert.ok(tickLedger.includes("仅部分落笔"), "Tick ledger must explicitly label partial landing");
++  assert.ok(tickLedger.includes("蓝黑印泥"), "Tick ledger must include the evidenced prose excerpt");
++  assert.equal(tickLedger.includes("已落笔微痕："), false, "Partial trace must NOT be labeled as confirmed 已落笔微痕");
++  assert.equal(tickLedger.includes("值班表"), false, "Tick ledger must NOT leak unwritten logbook clause");
++  assert.equal(tickLedger.includes("如出一辙"), false, "Tick ledger must NOT leak unwritten same-color match");
++
++  // 4) Roundtable (Writers' Room) prompt: same epistemic honesty
++  const wr = buildWritersRoomPrompt(nextCtx, afterSync, "茶室里的印泥线索后面怎么接？");
++  const wrLedger =
++    wr.userPrompt.match(/【伏笔微痕核销与实证台账[\s\S]*?(?=\n【|$)/)?.[0] || "";
++  assert.ok(wrLedger.includes("仅部分落笔"), "Roundtable must explicitly label partial trace");
++  assert.ok(wrLedger.includes("蓝黑印泥"), "Roundtable must show the evidenced prose excerpt");
++  assert.equal(wrLedger.includes("值班表"), false, "Roundtable must NOT present unwritten logbook link as landed");
++  assert.equal(
++    wr.userPrompt.includes("【已埋伏笔台账（已真写进正文）】"),
++    false,
++    "Roundtable header must not claim all entries are fully landed when partial entry exists"
++  );
++
++  // 5) Export (Diagnostic Markdown + Eval Snapshot V1 round-trip)
++  const diag = buildDiagnosticReportMarkdown({
++    state: afterSync,
++    apiSettings: createDefaultApiSettings(),
++    lastD0Text: "",
++    charName: "码头谈判群像",
++    userName: "周叙",
++  });
++  const diagSection = diag.match(/### 2\.2b[\s\S]*?(?=\n### |$)/)?.[0] || "";
++  assert.ok(diagSection.includes("仅部分落笔"), "Diagnostic export must surface partial evidence status");
++  assert.ok(diagSection.includes("正文实证摘录：「"), "Diagnostic export must isolate prose excerpt");
++  assert.ok(diagSection.includes("原案（供追溯，未见全文证实）"), "Diagnostic export must clearly label original motif as unconfirmed plan");
++
++  const wake = evaluateBrainWakeup(afterSync, createDefaultApiSettings(), 104, false, { isBlankOrMinimalCard: false, assistantTurnCount: 10, controllerChanged: false });
++  const evalSnap = buildEvalSnapshotV1({
++    state: afterSync,
++    apiSettings: createDefaultApiSettings(),
++    hCtx: nextCtx,
++    wakeupDecision: wake,
++    wakeupOptions: { isBlankOrMinimalCard: false, assistantTurnCount: 10, controllerChanged: false },
++    hasNewWorldbookEntries: false,
++  });
++  const rehydrated = validateAndHydrateEvalSnapshotV1(evalSnap);
++  assert.equal(rehydrated.ok, true);
++  if (rehydrated.ok) {
++    const rtRec = rehydrated.hydratedState.macro.plantedTraces?.[0];
++    assert.equal(rtRec?.evidenceStatus, "evidenced_partial");
++    assert.equal(rtRec?.evidenceFloor, 104);
++    assert.ok(rtRec?.evidenceExcerpt?.includes("蓝黑印泥"));
++    assert.ok(rtRec?.motif.includes("码头冷库温控值班表"));
++  }
++});
++
++test("Case 1 (Full write-out with same-color link, without requiring verbatim copy): classifies as evidenced_full", () => {
++  const { state: f102State, ctx: baseCtx, traceSpark } = loadTeahouse88tcF102State();
++  // Natural prose wording: paraphrases "如出一辙" as "颜色一模一样", does not copy verbatim
++  const f104ProseFull =
++    "老梁把烟盒搁回木桌时，周叙扫见盒角蹭着一点干涸的蓝黑印泥。他顺势瞥向茶室窗台，那本翻旧的码头冷库温控值班表封皮印色与此一模一样。";
++
++  const afterSync = applySyncResult(
++    f102State,
++    {
++      consumed_spark_ids: [traceSpark.id],
++      fact_line: "周叙在茶室见到烟盒蓝黑印泥与窗台冷库值班表封皮同色。",
++      intensity: "friction",
++      next_stage_mode: "play_picks",
++      d0_pick_ids: [],
++    },
++    104,
++    0,
++    5,
++    { floorProse: f104ProseFull }
++  ).state;
++
++  const rec = afterSync.macro.plantedTraces?.[0];
++  assert.ok(rec);
++  assert.equal(rec.evidenceStatus, "evidenced_full");
++  assert.ok(rec.echo.includes("蓝黑印泥") && rec.echo.includes("码头冷库温控值班表封皮印色"));
++
++  const nextCtx = withF104Turn(baseCtx, f104ProseFull);
++  const tick = buildBrainTickPrompt(nextCtx, afterSync, "完整落笔");
++  assert.ok(tick.userPrompt.includes("正文实证] 已落笔微痕："));
++  const wr = buildWritersRoomPrompt(nextCtx, afterSync, "完整落笔怎么接？");
++  assert.ok(wr.userPrompt.includes("【已埋伏笔台账（已真写进正文）】"));
++  assert.ok(wr.userPrompt.includes("码头冷库温控值班表封皮印色"));
++});
++
++test("Case 2 (Paraphrased imagery only) & Case 3 (Not written at all): consume prevents re-push without faking confirmed prose facts or copying fact_line", () => {
++  const { state: f102State, ctx: baseCtx, traceSpark } = loadTeahouse88tcF102State();
++
++  // Case 2: Heavy paraphrase with different imagery terms (no literal ink-stain/logbook lexical anchor)
++  const paraphraseProse =
++    "老梁随手将烟盒放回桌边，盒角沾着些干掉的深蓝墨渍，色泽和窗边旧本子的封面颇为相近。";
++  const factLineWithFullPlan =
++    "老梁搁回木桌的烟盒边缘蹭着一点干涸的蓝黑印泥，与茶室窗台上那本翻旧的码头冷库温控值班表封皮印色如出一辙。";
++  const afterParaphrase = applySyncResult(
++    f102State,
++    {
++      consumed_spark_ids: [traceSpark.id],
++      fact_line: factLineWithFullPlan, // Must NEVER be copied into echo!
++      intensity: "calm",
++      next_stage_mode: "play_picks",
++      d0_pick_ids: [],
++    },
++    104,
++    0,
++    5,
++    { floorProse: paraphraseProse }
++  ).state;
++
++  assert.equal(afterParaphrase.macro.sparks.find((s) => s.id === "TR_102_1")?.status, "consumed");
++  const paraRec = afterParaphrase.macro.plantedTraces?.[0]!;
++  assert.equal(paraRec.evidenceStatus, "unverified_in_prose");
++  assert.equal(paraRec.echo, "", "Unverified paraphrase must not populate confirmed echo or copy fact_line");
++  assert.ok(paraRec.motif.includes("蓝黑印泥"), "Original motif retained for traceability");
++  const paraTick = buildBrainTickPrompt(withF104Turn(baseCtx, paraphraseProse), afterParaphrase, "改写意象");
++  assert.ok(paraTick.userPrompt.includes("已核销防重推·正文未见直证"));
++  assert.equal(paraTick.userPrompt.includes("已落笔微痕："), false);
++
++  // Case 3: Not written at all — even when prose mentions overlapping scene words ("老梁", "木桌", "码头冷库")
++  const omittedProse =
++    "老梁慢悠悠地把茶杯搁回木桌，抬眼打量周叙，说起码头冷库眼下的周转难处与能耗压力。";
++  const afterOmitted = applySyncResult(
++    f102State,
++    {
++      consumed_spark_ids: [traceSpark.id],
++      fact_line: factLineWithFullPlan, // Even if Sync hallucinates full motif in fact_line, prose verifier catches it!
++      intensity: "calm",
++      next_stage_mode: "play_picks",
++      d0_pick_ids: [],
++    },
++    104,
++    0,
++    5,
++    { floorProse: omittedProse }
++  ).state;
++
++  const omitRec = afterOmitted.macro.plantedTraces?.[0]!;
++  assert.equal(omitRec.evidenceStatus, "unverified_in_prose");
++  assert.equal(omitRec.echo, "", "Unwritten trace must NEVER false-positive on scene words or copy fact_line");
++  // Unverified trace must NOT trigger mature A03_AFTERMATH_PAYOFF after 6+ floors
++  const ops = selectTailConditionalOperators(afterOmitted, 114, { isInit: false });
++  assert.equal(
++    ops.some((o) => o.id === "A03_AFTERMATH_PAYOFF"),
++    false,
++    "Unverified trace must not falsely trigger A03_AFTERMATH_PAYOFF"
++  );
++});
++
++test("Case 4 (Negation, rumor/hearsay, question, and mixed affirmative+negated prose): never certifies denied or hearsay claims as landed", () => {
++  const { state: f102State, ctx: baseCtx, traceSpark } = loadTeahouse88tcF102State();
++
++  // 4a. Explicit negation
++  const negatedProse =
++    "周叙扫了眼木桌，老梁的烟盒边缘干干净净，并未蹭什么蓝黑印泥，茶室窗台上也并无值班表。";
++  const afterNeg = applySyncResult(
++    f102State,
++    { consumed_spark_ids: [traceSpark.id], fact_line: "茶室桌面上烟盒干净。", intensity: "calm", next_stage_mode: "play_picks", d0_pick_ids: [] },
++    104,
++    0,
++    5,
++    { floorProse: negatedProse }
++  ).state;
++  const negRec = afterNeg.macro.plantedTraces?.[0]!;
++  assert.equal(negRec.evidenceStatus, "unverified_negated_or_hearsay");
++  assert.equal(negRec.echo, "", "Negated trace must NOT populate confirmed echo");
++  assert.ok(negRec.evidenceExcerpt?.includes("并未蹭什么蓝黑印泥"), "Full negated prose sentence preserved for inspection");
++  const negTick = buildBrainTickPrompt(withF104Turn(baseCtx, negatedProse), afterNeg, "否定复核");
++  assert.ok(negTick.userPrompt.includes("正文呈否定/转述未坐实"));
++  assert.equal(negTick.userPrompt.includes("已落笔微痕："), false);
++
++  // 4b. Rumor / hearsay framing
++  const hearsayProse =
++    "茶室伙计压低声音道：“听说外头传言老梁搁回木桌的烟盒边缘蹭着干涸的蓝黑印泥，与码头冷库温控值班表封皮印色如出一辙，真假谁也不敢打包票。”";
++  const hearsayRes = verifyTraceEvidenceAgainstProse({
++    motif: traceSpark.onstage_spark,
++    carrierHint: traceSpark.trigger_hint,
++    floor: 104,
++    floorProse: hearsayProse,
++  });
++  assert.equal(hearsayRes.evidenceStatus, "unverified_negated_or_hearsay");
++  assert.equal(hearsayRes.echo, "");
++  assert.ok(hearsayRes.evidenceExcerpt?.includes("听说外头传言"));
++
++  // 4c. Direct interrogative uncertainty
++  const questionProse =
++    "周叙暗自琢磨，老梁烟盒边缘到底有没有蹭着干涸的蓝黑印泥，和窗台那本码头冷库温控值班表封皮印色是否一样？";
++  const questionRes = verifyTraceEvidenceAgainstProse({
++    motif: traceSpark.onstage_spark,
++    carrierHint: traceSpark.trigger_hint,
++    floor: 104,
++    floorProse: questionProse,
++  });
++  assert.equal(questionRes.evidenceStatus, "unverified_negated_or_hearsay");
++  assert.equal(questionRes.echo, "");
++
++  // 4d. Mixed sentence: Clause 1 affirmative, Clause 2 explicitly negated -> evidenced_partial (NEVER evidenced_full!)
++  const mixedProse =
++    "老梁把烟盒搁回木桌，盒角确实蹭着一点干涸的蓝黑印泥，但窗台上那本码头冷库温控值班表干干净净，并非同色印泥。";
++  const mixedRes = verifyTraceEvidenceAgainstProse({
++    motif: traceSpark.onstage_spark,
++    carrierHint: traceSpark.trigger_hint,
++    floor: 104,
++    floorProse: mixedProse,
++  });
++  assert.equal(mixedRes.evidenceStatus, "evidenced_partial");
++  assert.equal(mixedRes.matchedClauseCount, 1);
++  assert.equal(mixedRes.totalClauseCount, 2);
++  assert.ok(mixedRes.evidenceExcerpt?.includes("并非同色印泥"), "Preserves full sentence without stripping negation context");
++
++  // 4e. Contrast negation of the same clause must STILL be rejected
++  const contrastNegRes = verifyTraceEvidenceAgainstProse({
++    motif: traceSpark.onstage_spark,
++    carrierHint: traceSpark.trigger_hint,
++    floor: 104,
++    floorProse: "老梁把烟盒搁回木桌，但盒边根本没沾什么蓝黑印泥。",
++  });
++  assert.equal(contrastNegRes.evidenceStatus, "unverified_negated_or_hearsay");
++  assert.equal(contrastNegRes.echo, "");
++
++  // 4f. Unrelated prior negation in earlier sub-clause must NOT falsely cancel affirmative trace evidence
++  const priorUnrelatedRes = verifyTraceEvidenceAgainstProse({
++    motif: traceSpark.onstage_spark,
++    carrierHint: traceSpark.trigger_hint,
++    floor: 104,
++    floorProse: "老梁并没多说话，把烟盒搁回木桌，盒角确实蹭着一点干涸的蓝黑印泥。",
++  });
++  assert.equal(priorUnrelatedRes.evidenceStatus, "evidenced_partial");
++  assert.ok(priorUnrelatedRes.echo.includes("蓝黑印泥"));
++});
++
++test("Case 5 (Missed-floor catchup consumption & missing prose): anchors catchup evidence accurately and marks missing prose explicitly unknown", () => {
++  const { state: f102State, ctx: baseCtx, traceSpark } = loadTeahouse88tcF102State();
++
++  // 5a. Catchup floor F104 wrote partial trace; current floor F106 moved on -> anchors evidence to F104!
++  const f104MissedProse =
++    "老梁把烟盒搁回木桌，盒角蹭着一点干涸的蓝黑印泥。";
++  const f106CurrentProse =
++    "两人起身步出茶室，码头夜雾更浓，货车远光灯划过石板路。";
++  const afterCatchup = applySyncResult(
++    f102State,
++    {
++      consumed_spark_ids: [traceSpark.id],
++      fact_line: "F106 两人结束茶室会面步入夜雾。",
++      recovered_facts: [{ floor: 104, fact: "F104 老梁搁回烟盒时露出蓝黑印泥。" }],
++      intensity: "calm",
++      next_stage_mode: "play_picks",
++      d0_pick_ids: [],
++    },
++    106,
++    0,
++    5,
++    {
++      floorProse: f106CurrentProse,
++      allowedCatchupFloors: [{ floor: 104, swipeId: 0, prose: f104MissedProse }],
++    }
++  ).state;
++
++  const catchRec = afterCatchup.macro.plantedTraces?.[0]!;
++  assert.equal(catchRec.evidenceStatus, "evidenced_partial");
++  assert.equal(catchRec.floor, 104, "Catchup-grounded trace anchors floor to the actual landing floor F104");
++  assert.equal(catchRec.evidenceFloor, 104);
++  assert.ok(catchRec.echo.includes("蓝黑印泥"));
++  assert.equal(catchRec.echo.includes("值班表"), false);
++
++  // 5b. Unrecovered older missed floors exist and inspected floors have no match -> unknown_no_prose
++  const afterUncovered = applySyncResult(
++    f102State,
++    {
++      consumed_spark_ids: [traceSpark.id],
++      fact_line: "F110 两人回到酒店大堂。",
++      intensity: "calm",
++      next_stage_mode: "play_picks",
++      d0_pick_ids: [],
++    },
++    110,
++    0,
++    5,
++    {
++      floorProse: "两人回到酒店大堂，电梯门缓缓合上。",
++      hasUnrecoveredMissedFloors: true,
++    }
++  ).state;
++  const uncovRec = afterUncovered.macro.plantedTraces?.[0]!;
++  assert.equal(uncovRec.evidenceStatus, "unknown_no_prose");
++  assert.equal(uncovRec.echo, "");
++
++  // 5c. Direct applySyncResult with NO floorProse at all -> unknown_no_prose (never copies fact_line or motif into echo!)
++  const afterNoProse = applySyncResult(
++    f102State,
++    {
++      consumed_spark_ids: [traceSpark.id],
++      fact_line: "老梁搁回木桌的烟盒边缘蹭着一点干涸的蓝黑印泥，与值班表封皮印色如出一辙。",
++      intensity: "calm",
++      next_stage_mode: "play_picks",
++      d0_pick_ids: [],
++    },
++    104,
++    0
++  ).state;
++  const noProseRec = afterNoProse.macro.plantedTraces?.[0]!;
++  assert.equal(noProseRec.evidenceStatus, "unknown_no_prose");
++  assert.equal(noProseRec.echo, "", "Missing floor prose must leave echo empty rather than faking prose quote");
++  assert.ok(noProseRec.motif.includes("码头冷库温控值班表"));
++  const noProseTick = buildBrainTickPrompt(withF104Turn(baseCtx, "测试上下文"), afterNoProse, "缺正文");
++  assert.ok(noProseTick.userPrompt.includes("缺正文依据待核实"));
++  assert.equal(noProseTick.userPrompt.includes("已落笔微痕："), false);
++});
++
++test("Case 6 (Legacy saves): never re-pushes consumed traces, preserves foreshadowing continuity, and avoids false new-verification claims", () => {
++  const legacy = createDefaultState("legacy_trace_save");
++  legacy.macro.initialized = true;
++  legacy.macro.lastBrainFloor = 80;
++  legacy.macro.sparks = [
++    {
++      id: "TR_80_1",
++      sourceType: "trace",
++      sourceId: "旧铜钥匙",
++      urgency: "brewing",
++      onstage_spark: "柜台暗格露出一截生锈的铜钥匙，齿痕缺了半角。",
++      trigger_hint: "柜台结账时",
++      status: "consumed",
++      shownCount: 1,
++      createdFloor: 80,
++      engagement: "neutral",
++      engagedTurns: 0,
++    },
++    {
++      id: "SP_80_1",
++      sourceType: "thread",
++      sourceId: "TH_1",
++      urgency: "ready",
++      onstage_spark: "掌柜递来一张泛黄的旧收据。",
++      trigger_hint: "闲谈空档",
++      status: "available",
++      shownCount: 0,
++      createdFloor: 80,
++      engagement: "neutral",
++      engagedTurns: 0,
++    },
++  ];
++  // Legacy plantedTrace record with NO evidenceStatus and NO status field
++  legacy.macro.plantedTraces = [
++    {
++      id: "TR_80_1",
++      focus: "旧铜钥匙",
++      motif: "柜台暗格露出一截生锈的铜钥匙，齿痕缺了半角。",
++      echo: "柜台暗格露出一截生锈的铜钥匙，齿痕缺了半角。",
++      floor: 82,
++      swipeId: 0,
++    },
++  ];
++  legacy.micro.lastTraceLandedFloor = 82;
++
++  const migrated = migrateV533StateFields(legacy).state;
++  assert.equal(migrated.macro.sparks.find((s) => s.id === "TR_80_1")?.status, "consumed");
++  assert.equal(migrated.macro.plantedTraces?.length, 1);
++  assert.equal(migrated.macro.plantedTraces?.[0].status, "planted");
++  assert.equal(migrated.macro.plantedTraces?.[0].evidenceStatus, undefined);
++
++  // @D0 and Sync must NEVER re-push or re-card TR_80_1
++  const compass = compileAdvisoryCompass(migrated);
++  assert.equal(compass.stagedTraceId, null);
++  assert.equal(compass.selectedSparkIds.includes("TR_80_1"), false);
++
++  const brain07 = L1_BRAIN_EVAL_CASES.find((c) => c.id === "BRAIN-07")!;
++  assert.ok(brain07.snapshot.ctx, "BRAIN-07 ctx must exist");
++  const ctx90: HarvestedContext = { ...clonePlain(brain07.snapshot.ctx), lastFloor: 90 };
++  const syncPrompt = buildSyncPrompt(ctx90, migrated);
++  assert.equal(syncPrompt.userPrompt.includes("TR_80_1"), false, "Consumed legacy trace must not re-enter Sync candidate pool");
++
++  // Brain Tick & Writers' Room preserve foreshadowing text honestly as legacy historical record
++  const tick = buildBrainTickPrompt(ctx90, migrated, "旧档续脉");
++  assert.ok(tick.userPrompt.includes("旧档历史记录·未作正文核验"));
++  assert.ok(tick.userPrompt.includes("生锈的铜钥匙"));
++  assert.equal(tick.userPrompt.includes("已落笔微痕："), false);
++
++  const wr = buildWritersRoomPrompt(ctx90, migrated, "铜钥匙线索还在吗？");
++  assert.ok(wr.userPrompt.includes("旧档历史记录·未作正文核验"));
++  assert.ok(wr.userPrompt.includes("生锈的铜钥匙"));
++
++  // Mature legacy trace still triggers A03_AFTERMATH_PAYOFF (does not wipe out foreshadowing!)
++  const ops = selectTailConditionalOperators(migrated, 90, { isInit: false });
++  assert.ok(ops.some((o) => o.id === "A03_AFTERMATH_PAYOFF"));
++});
++
++test("Case 7 (Re-roll / Swipe switch) & Case 8 (Rollback): cleanly prunes partial trace and re-evaluates new swipe or restores trace availability", () => {
++  const { state: f102State, traceSpark } = loadTeahouse88tcF102State();
++
++  // F104 Swipe 0: partial prose -> archived as evidenced_partial (swipeId=0)
++  const partialProse =
++    "老梁把烟盒搁回木桌，盒角蹭着一点干涸的蓝黑印泥。";
++  const afterSwipe0 = saveFloorCheckpoint(
++    applySyncResult(
++      f102State,
++      {
++        consumed_spark_ids: [traceSpark.id],
++        fact_line: "F104 Swipe0 扫见烟盒印泥。",
++        intensity: "calm",
++        next_stage_mode: "play_picks",
++        d0_pick_ids: [],
++      },
++      104,
++      0,
++      5,
++      { floorProse: partialProse }
++    ).state,
++    104,
++    0
++  );
++  assert.equal(afterSwipe0.macro.plantedTraces?.length, 1);
++  assert.equal(afterSwipe0.macro.plantedTraces?.[0].evidenceStatus, "evidenced_partial");
++  assert.equal(afterSwipe0.macro.plantedTraces?.[0].swipeId, 0);
++
++  // Case 7: Re-roll F104 to Swipe 1 -> rollbackToFloor(104, 1) prunes Swipe 0's planted trace & restores TR_102_1
++  const rolledToSwipe1 = rollbackToFloor(afterSwipe0, 104, 1).state;
++  assert.equal(rolledToSwipe1.macro.plantedTraces?.length || 0, 0, "Swipe switch must prune old swipe's planted trace");
++  assert.equal(
++    rolledToSwipe1.macro.sparks.find((s) => s.id === "TR_102_1")?.status,
++    "available",
++    "Swipe switch before F104 must restore TR_102_1 availability"
++  );
++
++  // F104 Swipe 1 writes FULL trace -> archived cleanly as evidenced_full (swipeId=1)
++  const fullProseSwipe1 =
++    "老梁把烟盒搁回木桌，盒角蹭着一点干涸的蓝黑印泥，与茶室窗台上那本翻旧的码头冷库温控值班表封皮印色如出一辙。";
++  const afterSwipe1 = applySyncResult(
++    rolledToSwipe1,
++    {
++      consumed_spark_ids: [traceSpark.id],
++      fact_line: "F104 Swipe1 扫见烟盒印泥与值班表同色。",
++      intensity: "friction",
++      next_stage_mode: "play_picks",
++      d0_pick_ids: [],
++    },
++    104,
++    1,
++    5,
++    { floorProse: fullProseSwipe1 }
++  ).state;
++  assert.equal(afterSwipe1.macro.plantedTraces?.length, 1);
++  assert.equal(afterSwipe1.macro.plantedTraces?.[0].swipeId, 1);
++  assert.equal(afterSwipe1.macro.plantedTraces?.[0].evidenceStatus, "evidenced_full");
++  assert.ok(afterSwipe1.macro.plantedTraces?.[0].echo.includes("码头冷库温控值班表"));
++
++  // Case 8: Rollback (delete F104 back to F102) -> removes F104 plantedTrace and restores TR_102_1 + lastTraceLandedFloor
++  const rolledBackF102 = rollbackToFloor(afterSwipe1, 102, 0).state;
++  assert.equal(rolledBackF102.macro.plantedTraces?.length || 0, 0, "Floor rollback must clear F104 plantedTrace");
++  assert.equal(rolledBackF102.macro.sparks.find((s) => s.id === "TR_102_1")?.status, "available");
++  assert.equal(rolledBackF102.micro.lastTraceLandedFloor, f102State.micro.lastTraceLandedFloor);
++});
++
++test("Orchestrator real runMicroSync passes actual floorProse & catchup prose into applySyncResult without new LLM calls or Sync JSON fields", async () => {
++  const { state: f102State, traceSpark } = loadTeahouse88tcF102State();
++  const liveChat: Array<{ mes: string; is_user: boolean; swipe_id: number }> = [
++    { mes: "进入码头茶室前庭。", is_user: true, swipe_id: 0 }, // F0
++    { mes: "夜雾漫过石阶，老梁拉开了半扇木门。", is_user: false, swipe_id: 0 }, // F1
++    { mes: "门口就能谈，先说说你们码头的实测需求。", is_user: true, swipe_id: 0 }, // F2
++    {
++      mes: "老梁慢条斯理地把烟盒搁回木桌边缘，周叙垂眼瞥见盒角蹭着一点干涸的蓝黑印泥。两人隔着茶汽站定，老梁直接开口问起专利在满负荷工况下的实测数据。",
++      is_user: false,
++      swipe_id: 0,
++    }, // F3 (partial trace only!)
++    { mes: "数据我可以当场给你看。", is_user: true, swipe_id: 0 }, // F4
++    { mes: "周叙把折页推过去，屋内只剩茶壶咕嘟作响。", is_user: false, swipe_id: 0 }, // F5 (later floor, no trace)
++  ];
++  let syncCalls = 0;
++  const meta: Record<string, unknown> = {};
++  const orch = new NdeV5Orchestrator({
++    topWindow: {} as unknown as Window & Record<string, any>,
++    getSTContext: () => ({
++      chatId: "orch_trace_evidence_chat",
++      name1: "周叙",
++      name2: "码头茶室",
++      characterId: "0",
++      characters: [{ name: "码头茶室", description: "" }],
++      chat: liveChat,
++      chatMetadata: meta,
++    }),
++    eventOn: () => {},
++    fetchImpl: (async (_url: RequestInfo | URL, init?: RequestInit) => {
++      const bodyStr = String(init?.body || "");
++      if (!bodyStr.includes("consumed_spark_ids")) {
++        return new Response("{}", { status: 200 });
++      }
++      syncCalls++;
++      assert.equal(bodyStr.includes("evidence_status"), false, "Must NOT add any new Sync JSON schema field");
++      return new Response(
++        JSON.stringify({
++          choices: [
++            {
++              finish_reason: "stop",
++              message: {
++                content: JSON.stringify({
++                  consumed_spark_ids: [traceSpark.id],
++                  expired_spark_ids: [],
++                  intensity: "friction",
++                  fact_line:
++                    "老梁搁回木桌的烟盒边缘蹭着一点干涸的蓝黑印泥，与茶室窗台上那本翻旧的码头冷库温控值班表封皮印色如出一辙。",
++                  improv_seed: "",
++                  scene_shifted: false,
++                  next_stage_mode: "play_picks",
++                  d0_pick_ids: [],
++                  brief_for_brain: "",
++                }),
++              },
++            },
++          ],
++        }),
++        { status: 200, headers: { "Content-Type": "application/json" } }
++      );
++    }) as typeof fetch,
++  });
++  orch.loadStateFromChat();
++  orch.updateApiSettings({
++    ...orch.apiSettings,
++    brainTriggerMode: "manual",
++    brain: { ...orch.apiSettings.brain, apiKey: "offline-mock", model: "mock-brain" },
++    sync: { ...orch.apiSettings.sync, apiKey: "offline-mock", model: "mock-sync" },
++  });
++  orch.state.macro = clonePlain(f102State.macro);
++  orch.state.macro.initialized = true;
++  orch.state.macro.volumeStartFloor = 1;
++  orch.state.macro.lastBrainFloor = 1;
++  for (const s of orch.state.macro.sparks) {
++    if (s.createdFloor > 1) s.createdFloor = 1;
++  }
++  // Missed F3 (which had the partial trace) and now syncing at F5 -> tests BOTH floorProse and catchup prose!
++  orch.state.micro.lastSyncedFloor = 1;
++  const ok = await orch.runMicroSync(true);
++  assert.equal(ok, true);
++  assert.equal(syncCalls, 1, "Must perform strictly 1 Sync call (zero extra LLM calls)");
++  assert.equal(orch.state.macro.sparks.find((s) => s.id === "TR_102_1")?.status, "consumed");
++  assert.equal(orch.state.macro.plantedTraces?.length, 1);
++  const rec = orch.state.macro.plantedTraces![0];
++  assert.equal(rec.evidenceStatus, "evidenced_partial");
++  assert.equal(rec.evidenceFloor, 3, "Orchestrator catchup prose must locate real evidence on missed F3");
++  assert.ok(rec.echo.includes("蓝黑印泥"));
++  assert.equal(
++    rec.echo.includes("值班表"),
++    false,
++    "Orchestrator path must verify against real F3/F5 prose, never copying hallucinated fact_line"
++  );
++});
+diff --git a/nde-v5/types.ts b/nde-v5/types.ts
+index bd6b921..174ee80 100644
+--- a/nde-v5/types.ts
++++ b/nde-v5/types.ts
+@@ -506,12 +506,23 @@ export interface AmbientTraceCandidate {
+   lastStagedFloor: number;
+ }
+ 
++export type PlantedTraceEvidenceStatus =
++  | "evidenced_full"
++  | "evidenced_partial"
++  | "unverified_in_prose"
++  | "unverified_negated_or_hearsay"
++  | "unknown_no_prose";
++
+ export interface PlantedTraceRecord {
+   id: string;
+   focus: string;
+-  /** Original planned motif. */
++  /** Original planned motif (preserved for traceability, never treated as confirmed prose evidence on its own). */
+   motif: string;
+-  /** Concrete 20~60 char imagery confirmed written in actual prose by Sync (prevents retcon hallucinations). */
++  /**
++   * Prose-evidenced excerpt when verified from actual floor prose (`evidenced_full` / `evidenced_partial`),
++   * empty string when prose verification did not establish affirmative evidence (`unverified_*` / `unknown_no_prose`).
++   * Legacy records without `evidenceStatus` retain their historical `echo` string for backward compatibility.
++   */
+   echo: string;
+   floor: number;
+   swipeId: number;
+@@ -523,6 +534,22 @@ export interface PlantedTraceRecord {
+   payoffNote?: string;
+   /** Optional linked ledger fact IDs for causal traceability. */
+   relatedFactIds?: string[];
++  /**
++   * V5.3.4+ prose-grounding evidence status separating "consumed / no-repush" from "evidenced prose fact":
++   * - `evidenced_full`: actual floor prose affirmatively grounds all core clauses of `motif`.
++   * - `evidenced_partial`: actual floor prose affirmatively grounds only part of `motif`.
++   * - `unverified_in_prose`: floor prose was inspected without finding reliable affirmative literal evidence.
++   * - `unverified_negated_or_hearsay`: matched prose sentence carries negation, question, or rumor/hearsay framing.
++   * - `unknown_no_prose`: consumed without inspectable floor prose (e.g. direct apply or unrecovered catchup floor).
++   * - `undefined`: legacy save archived before prose-evidence verification.
++   */
++  evidenceStatus?: PlantedTraceEvidenceStatus;
++  /** Exact verbatim sentence(s) extracted from the actual floor prose (never `fact_line`, never unwritten `motif`). */
++  evidenceExcerpt?: string;
++  /** Exact assistant floor where prose evidence was anchored (may differ from consumption floor during catchup). */
++  evidenceFloor?: number;
++  /** Concise diagnostic note for partial/unverified/unknown evidence status. */
++  evidenceNote?: string;
+ }
+ 
+ export interface MacroBoard {
+diff --git a/nde-v5/ui.ts b/nde-v5/ui.ts
+index b08008f..fdfaad3 100644
+--- a/nde-v5/ui.ts
++++ b/nde-v5/ui.ts
+@@ -11,6 +11,7 @@ import {
+   computeDirectivesSig,
+   DECELERATE_LENS_PLAY_LABELS,
+   formatNarrativeProfileSummary,
++  formatPlantedTraceStatusBadge,
+   hasActiveNarrativeModules,
+   LONG_ARC_PACE_LABELS,
+   NARRATIVE_FOCUS_LABELS,
+@@ -6677,12 +6678,14 @@ export class NdeV5PanelUI {
+           <div class="nde5-ledger-row">
+             <div class="nde5-ledger-head">
+               <div class="nde5-row" style="gap:6px;min-width:0;">
+-                <span class="nde5-kicker" style="color:var(--nde5-muted);">F${pt.floor} 已埋伏笔 · ${esc(pt.focus)}</span>
++                <span class="nde5-kicker" style="color:var(--nde5-muted);">F${pt.floor} 微痕 · ${esc(pt.focus)}</span>
++                <span class="nde5-tag-inline">${esc(formatPlantedTraceStatusBadge(pt.evidenceStatus))}</span>
+                 ${pt.status === "paid_off" ? `<span class="nde5-tag-inline">已回收${typeof pt.payoffFloor === "number" ? ` @F${pt.payoffFloor}` : ""}</span>` : ""}
+               </div>
+-              <button type="button" class="nde5-icon-btn" data-del-board-col="plantedTraces" data-del-board-id="${escAttr(`${pt.id}@${pt.floor}`)}" aria-label="删除已埋伏笔">${iconTrash()}</button>
++              <button type="button" class="nde5-icon-btn" data-del-board-col="plantedTraces" data-del-board-id="${escAttr(`${pt.id}@${pt.floor}`)}" aria-label="删除微痕台账条目">${iconTrash()}</button>
+             </div>
+-            <div class="nde5-ledger-body">${esc(pt.echo)}</div>
++            <div class="nde5-ledger-body">${esc(pt.evidenceExcerpt || pt.echo || "（正文未见可核实直证，仅已核销防重推）")}</div>
++            ${pt.evidenceStatus && pt.evidenceStatus !== "evidenced_full" && pt.motif ? `<div class="nde5-muted" style="font-size:11px;margin-top:2px;">原案追溯（未证实部分勿当已写）：${esc(pt.motif)}</div>` : ""}
+             ${pt.payoffNote ? `<div class="nde5-muted" style="font-size:11px;margin-top:2px;">回收：${esc(pt.payoffNote)}</div>` : ""}
+           </div>`
+                 )
