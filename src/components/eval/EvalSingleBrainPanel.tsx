@@ -62,6 +62,12 @@ const SINGLE_BRAIN_VARIANT_META: Record<
     preflightDesc: "实验原型 v3（隔离替换 System step2+step3：实景试演/真鉴赏/六类分层，不改落盘协议与 C04）",
     isExperimental: true,
   },
+  creative_draft_v4_proto: {
+    label: "实验原型 v4（creative_draft_v4_proto · 创作优先草稿 + 忠实分层工程交付）",
+    shortTag: "原型v4",
+    preflightDesc: "实验原型 v4（单次调用先交可独立审阅创作草稿，再忠实分层完成三段工程落盘，故事材料与 C04 0 改动）",
+    isExperimental: true,
+  },
   pure_creative_b: {
     label: "纯创作 B 组（基础纯创作 · 仅 Eval 隔离对照）",
     shortTag: "纯创作B",
@@ -110,6 +116,14 @@ const QUICK_BRANCH_PRESETS: Array<{ label: string; text: string }> = [
     text: "我顺着对方的话停下脚步，低头打量手里的物件，暂时没有急着表态。",
   },
   {
+    label: "绕开原载体/转谈他处",
+    text: "我没有顺着那件东西往下追问，反而收起话题，打量屋里别处，顺口问起对方手头正在忙的活计。",
+  },
+  {
+    label: "起身暂离/换场",
+    text: "我点点头把东西收好，表示今天先聊到这里，起身准备推门离开去别处再看看。",
+  },
+  {
     label: "附带导演小纸条",
     text: "我先收起疑虑坐回桌边喝茶。\n（OOC：本轮先慢下来写日常相处，不要急着触发外部冲突）",
   },
@@ -118,6 +132,47 @@ const QUICK_BRANCH_PRESETS: Array<{ label: string; text: string }> = [
     text: "[直接推进] 我不再寒暄，直接追问那件事背后的真正牵头人是谁。",
   },
 ];
+
+const CLIENT_COMMIT_HEADER_RE =
+  /(?:^|\n)\s*(?:={2,}|#{1,4})?\s*[【\[]?\s*(导演便签|一句话风向|后台底牌与后手|后台底牌与远期走向|后台底牌|幕后底牌|当期台前风向与引子|当期台前风向|台前风向与引子|台前活切口|台前引子)\s*[】\]]?\s*(?:={2,})?\s*(?=\n|$)/;
+
+function splitVisibleOutputForDisplay(rawText: string, cleanText: string, thinking: string): {
+  creativeDraft: string;
+  draftSourceLabel: string;
+  engineeringDelivery: string;
+} {
+  const primary = String(cleanText || rawText || "").trim();
+  const cleanThinking = String(thinking || "").trim();
+  const m = CLIENT_COMMIT_HEADER_RE.exec(primary);
+  if (m && typeof m.index === "number") {
+    const pre = primary.slice(0, m.index).trim();
+    const post = primary.slice(m.index).trim();
+    if (pre) {
+      return {
+        creativeDraft: pre,
+        draftSourceLabel: "分隔符前原文（不进 @D0）",
+        engineeringDelivery: post,
+      };
+    }
+    if (cleanThinking) {
+      return {
+        creativeDraft: cleanThinking,
+        draftSourceLabel: "思考链回落（不进 @D0）",
+        engineeringDelivery: post,
+      };
+    }
+    return {
+      creativeDraft: "",
+      draftSourceLabel: "无",
+      engineeringDelivery: post,
+    };
+  }
+  return {
+    creativeDraft: primary || cleanThinking,
+    draftSourceLabel: primary ? "未检出三段分隔符" : cleanThinking ? "思考链回落" : "无",
+    engineeringDelivery: "",
+  };
+}
 
 function triggerMarkdownDownload(filename: string, content: string) {
   const blob = new Blob([content], { type: "text/markdown;charset=utf-8" });
@@ -542,6 +597,9 @@ export function EvalSingleBrainPanel({
             <option value="creative_draft_v3_proto">
               {SINGLE_BRAIN_VARIANT_META.creative_draft_v3_proto.label}
             </option>
+            <option value="creative_draft_v4_proto">
+              {SINGLE_BRAIN_VARIANT_META.creative_draft_v4_proto.label}
+            </option>
             <option value="pure_creative_b">
               {SINGLE_BRAIN_VARIANT_META.pure_creative_b.label}
             </option>
@@ -749,10 +807,52 @@ export function EvalSingleBrainPanel({
                     </div>
                   )}
 
+                  {promptPreview.systemDiffFromV3 && (
+                    <div className="space-y-1">
+                      <div className="text-[11px] font-medium" style={{ color: t.accent }}>
+                        V4 相对 V3 的 System Diff（
+                        {typeof promptPreview.systemCharDeltaFromV3 === "number"
+                          ? `${promptPreview.systemCharDeltaFromV3 > 0 ? "+" : ""}${promptPreview.systemCharDeltaFromV3} 字`
+                          : "结构对照"}
+                        ；故事材料与 C04 透镜 0 改动）
+                      </div>
+                      <pre
+                        className="p-2.5 rounded border text-[11px] font-mono-code whitespace-pre-wrap overflow-x-auto max-h-56"
+                        style={{
+                          borderColor: t.hairline,
+                          backgroundColor: t.surfaceSubtle,
+                          color: t.inkPrimary,
+                        }}
+                      >
+                        {promptPreview.systemDiffFromV3}
+                      </pre>
+                    </div>
+                  )}
+
+                  {promptPreview.userDiffFromV3 && (
+                    <div className="space-y-1">
+                      <div className="text-[11px] font-medium" style={{ color: t.accent }}>
+                        V4 相对 V3 的 User Prompt 末尾交接行 Diff（正文/事实/底牌/透镜逐字节一致）
+                      </div>
+                      <pre
+                        className="p-2.5 rounded border text-[11px] font-mono-code whitespace-pre-wrap overflow-x-auto max-h-36"
+                        style={{
+                          borderColor: t.hairline,
+                          backgroundColor: t.surfaceSubtle,
+                          color: t.inkPrimary,
+                        }}
+                      >
+                        {promptPreview.userDiffFromV3}
+                      </pre>
+                    </div>
+                  )}
+
                   {promptPreview.systemDiffFromProduction && (
                     <div className="space-y-1">
                       <div className="text-[11px] font-medium" style={{ color: t.accent }}>
-                        相对生产基线的 System Diff（User Prompt 与 C04 透镜 0 改动）
+                        {promptPreview.promptVariant === "creative_draft_v4_proto"
+                          ? "V4 相对生产基线的 System Diff（三段分隔符与落盘语法 100% 兼容）"
+                          : "相对生产基线的 System Diff（User Prompt 与 C04 透镜 0 改动）"}
                       </div>
                       <pre
                         className="p-2.5 rounded border text-[11px] font-mono-code whitespace-pre-wrap overflow-x-auto max-h-56"
@@ -1148,11 +1248,41 @@ export function EvalSingleBrainPanel({
                 </div>
               )}
 
-              {/* Parsed Structured Output */}
+              {/* Stage 1 Creative Draft (Link 1) for non-pure-creative runs */}
+              {!getVariantMeta(activeRecord.promptVariant).isPureCreative &&
+                (() => {
+                  const split = splitVisibleOutputForDisplay(
+                    activeRecord.rawOutput.rawText,
+                    activeRecord.rawOutput.cleanText,
+                    activeRecord.rawOutput.thinking
+                  );
+                  if (!split.creativeDraft) return null;
+                  return (
+                    <div className="space-y-2">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <h4 className="text-xs font-semibold" style={{ color: t.inkPrimary }}>
+                          环节 1：可独立审阅的创作草稿 / 落盘前手记（{split.creativeDraft.length} 字 · {split.draftSourceLabel}）
+                        </h4>
+                      </div>
+                      <pre
+                        className="p-3 rounded border text-xs font-sans whitespace-pre-wrap overflow-x-auto max-h-80 leading-relaxed"
+                        style={{
+                          borderColor: t.hairline,
+                          backgroundColor: t.surfaceSubtle,
+                          color: t.inkPrimary,
+                        }}
+                      >
+                        {split.creativeDraft}
+                      </pre>
+                    </div>
+                  );
+                })()}
+
+              {/* Parsed Structured Output + Layer Duty Breakdown (Link 3) */}
               {activeRecord.parsedPayload && (
                 <div className="space-y-2">
                   <h4 className="text-xs font-semibold" style={{ color: t.inkPrimary }}>
-                    解析后的导演产出
+                    环节 3：解析后的导演产出与各层职责落位（排查跨栏重复强化）
                   </h4>
                   <div
                     className="rounded border p-3 text-xs space-y-2"
@@ -1165,35 +1295,112 @@ export function EvalSingleBrainPanel({
                       </span>
                     </div>
                     <div>
-                      <span className="font-medium" style={{ color: t.inkPrimary }}>当期台前风向：</span>
+                      <span className="font-medium" style={{ color: t.inkPrimary }}>当期台前风向（场域气压）：</span>
                       <span style={{ color: t.inkSecondary }}>
                         {activeRecord.parsedPayload.onstage_direction || "（无）"}
                       </span>
                     </div>
+                    {(() => {
+                      const macro = (activeRecord.stateAfter as {
+                        macro?: {
+                          arcWave?: {
+                            worldGravity?: string;
+                            nonSpoilerGuard?: string;
+                          };
+                          relationNotes?: Array<{ target?: string; note?: string }>;
+                          hardLedgers?: Array<{
+                            id: string;
+                            title: string;
+                            status: string;
+                            onstageMuted?: boolean;
+                            onstageBoundary?: string;
+                          }>;
+                        };
+                      } | null)?.macro;
+                      const payloadArcWave = (activeRecord.parsedPayload as {
+                        arc_wave?: {
+                          worldGravity?: string;
+                          nonSpoilerGuard?: string;
+                        };
+                      }).arc_wave;
+                      const worldGravity =
+                        macro?.arcWave?.worldGravity ?? payloadArcWave?.worldGravity ?? "";
+                      const relationGuard =
+                        macro?.arcWave?.nonSpoilerGuard ?? payloadArcWave?.nonSpoilerGuard ?? "";
+                      const activeLedgers = (macro?.hardLedgers || []).filter(
+                        (l) => l.status === "active"
+                      );
+                      return (
+                        <div
+                          className="rounded border p-2.5 space-y-1.5"
+                          style={{ borderColor: t.hairline, backgroundColor: t.panelBg }}
+                        >
+                          <div className="text-[11px] font-medium" style={{ color: t.accent }}>
+                            四层职责对照（长期规则 / 跨场关系基线 / 临时策略硬底账 / 眼前切口姿态）
+                          </div>
+                          <div>
+                            <span className="font-medium" style={{ color: t.inkPrimary }}>① 世界重力：</span>
+                            <span style={{ color: t.inkSecondary }}>{worldGravity || "（空）"}</span>
+                          </div>
+                          <div>
+                            <span className="font-medium" style={{ color: t.inkPrimary }}>② 关系与分寸：</span>
+                            <span style={{ color: t.inkSecondary }}>{relationGuard || "（空）"}</span>
+                          </div>
+                          <div>
+                            <span className="font-medium" style={{ color: t.inkPrimary }}>
+                              ③ 活跃硬底账（{activeLedgers.length}）：
+                            </span>
+                            {activeLedgers.length === 0 ? (
+                              <span style={{ color: t.inkMuted }}>（无）</span>
+                            ) : (
+                              <ul className="mt-1 space-y-1 pl-2">
+                                {activeLedgers.map((l) => (
+                                  <li key={l.id} style={{ color: t.inkSecondary }}>
+                                    [{l.id}｜{l.title}｜{l.onstageMuted ? "暂隐" : "在场"}] 台前边界：
+                                    {l.onstageBoundary || "（无）"}
+                                  </li>
+                                ))}
+                              </ul>
+                            )}
+                          </div>
+                        </div>
+                      );
+                    })()}
                     <div className="space-y-1">
                       <div className="font-medium" style={{ color: t.inkPrimary }}>
-                        切口卡片（{(activeRecord.parsedPayload.sparks || []).length} 张）：
+                        ④ 切口卡片与角色当下态度（{(activeRecord.parsedPayload.sparks || []).length} 张）：
                       </div>
                       {(activeRecord.parsedPayload.sparks || []).length === 0 ? (
                         <div style={{ color: t.inkMuted }}>（无切口）</div>
                       ) : (
                         <ul className="space-y-1.5 pl-1">
-                          {(activeRecord.parsedPayload.sparks || []).map((sp, i) => (
-                            <li
-                              key={i}
-                              className="rounded border px-2.5 py-1.5"
-                              style={{ borderColor: t.hairline, backgroundColor: t.panelBg }}
-                            >
-                              <div className="font-mono-code text-[11px]" style={{ color: t.inkMuted }}>
-                                [{sp.id || `SP_${i + 1}`} · {sp.sourceType || "plot"} ·{" "}
-                                {sp.urgency || "casual"}]
-                                {sp.trigger_hint ? ` 适用时机：${sp.trigger_hint}` : ""}
-                              </div>
-                              <div className="mt-0.5" style={{ color: t.inkPrimary }}>
-                                {sp.onstage_spark}
-                              </div>
-                            </li>
-                          ))}
+                          {(activeRecord.parsedPayload.sparks || []).map((sp, i) => {
+                            const stance =
+                              (sp as { character_stance?: string; characterStance?: string })
+                                .character_stance || sp.characterStance;
+                            return (
+                              <li
+                                key={i}
+                                className="rounded border px-2.5 py-1.5"
+                                style={{ borderColor: t.hairline, backgroundColor: t.panelBg }}
+                              >
+                                <div className="font-mono-code text-[11px]" style={{ color: t.inkMuted }}>
+                                  [{sp.id || `SP_${i + 1}`} · {sp.sourceType || "plot"} ·{" "}
+                                  {sp.urgency || "casual"}]
+                                  {sp.trigger_hint ? ` 适用时机：${sp.trigger_hint}` : ""}
+                                </div>
+                                <div className="mt-0.5" style={{ color: t.inkPrimary }}>
+                                  {sp.onstage_spark}
+                                </div>
+                                {stance && (
+                                  <div className="mt-1 text-[11px]" style={{ color: t.inkSecondary }}>
+                                    <span className="font-medium">角色当下态度：</span>
+                                    {stance}
+                                  </div>
+                                )}
+                              </li>
+                            );
+                          })}
                         </ul>
                       )}
                     </div>
@@ -1327,13 +1534,13 @@ export function EvalSingleBrainPanel({
             </div>
           )}
 
-          {/* Tab 3: Full Visible Model Output */}
+          {/* Tab 3: Full Visible Model Output (Cleanly split Link 1 + Link 2 for traceability) */}
           {activeTab === "raw_output" && (
             <div className="space-y-3">
               {activeRecord.rawOutput.thinking && (
                 <div className="space-y-1">
                   <h4 className="text-xs font-semibold" style={{ color: t.inkPrimary }}>
-                    模型思考链（Thinking）
+                    模型思考链（Thinking · {activeRecord.rawOutput.thinking.length} 字）
                   </h4>
                   <pre
                     className="p-3 rounded border text-[11px] font-mono-code whitespace-pre-wrap overflow-x-auto max-h-72"
@@ -1343,19 +1550,53 @@ export function EvalSingleBrainPanel({
                   </pre>
                 </div>
               )}
-              <div className="space-y-1">
-                <h4 className="text-xs font-semibold" style={{ color: t.inkPrimary }}>
-                  {getVariantMeta(activeRecord.promptVariant).isPureCreative
-                    ? "完整可见返回（供主创审阅的纯创作草稿原文）"
-                    : "完整可见返回（含《幕后编剧手记》与三段落盘原文）"}
-                </h4>
-                <pre
-                  className="p-3 rounded border text-[11px] font-mono-code whitespace-pre-wrap overflow-x-auto max-h-96"
-                  style={{ borderColor: t.hairline, backgroundColor: t.surfaceSubtle, color: t.inkPrimary }}
-                >
-                  {activeRecord.rawOutput.rawText || activeRecord.rawOutput.cleanText || "（空返回）"}
-                </pre>
-              </div>
+              {!getVariantMeta(activeRecord.promptVariant).isPureCreative ? (
+                (() => {
+                  const split = splitVisibleOutputForDisplay(
+                    activeRecord.rawOutput.rawText,
+                    activeRecord.rawOutput.cleanText,
+                    activeRecord.rawOutput.thinking
+                  );
+                  return (
+                    <>
+                      <div className="space-y-1">
+                        <h4 className="text-xs font-semibold" style={{ color: t.inkPrimary }}>
+                          环节 1：可独立审阅的创作草稿 / 落盘前手记（{split.creativeDraft.length} 字 · {split.draftSourceLabel}）
+                        </h4>
+                        <pre
+                          className="p-3 rounded border text-xs font-sans whitespace-pre-wrap overflow-x-auto max-h-96 leading-relaxed"
+                          style={{ borderColor: t.hairline, backgroundColor: t.surfaceSubtle, color: t.inkPrimary }}
+                        >
+                          {split.creativeDraft || "（空）"}
+                        </pre>
+                      </div>
+                      <div className="space-y-1">
+                        <h4 className="text-xs font-semibold" style={{ color: t.inkPrimary }}>
+                          环节 2：实际生产工程交付原文（三段自然分隔符 · {split.engineeringDelivery.length} 字）
+                        </h4>
+                        <pre
+                          className="p-3 rounded border text-[11px] font-mono-code whitespace-pre-wrap overflow-x-auto max-h-96"
+                          style={{ borderColor: t.hairline, backgroundColor: t.surfaceSubtle, color: t.inkPrimary }}
+                        >
+                          {split.engineeringDelivery || "（未检出三段分隔符内容）"}
+                        </pre>
+                      </div>
+                    </>
+                  );
+                })()
+              ) : (
+                <div className="space-y-1">
+                  <h4 className="text-xs font-semibold" style={{ color: t.inkPrimary }}>
+                    完整可见返回（供主创审阅的纯创作草稿原文）
+                  </h4>
+                  <pre
+                    className="p-3 rounded border text-[11px] font-mono-code whitespace-pre-wrap overflow-x-auto max-h-96"
+                    style={{ borderColor: t.hairline, backgroundColor: t.surfaceSubtle, color: t.inkPrimary }}
+                  >
+                    {activeRecord.rawOutput.rawText || activeRecord.rawOutput.cleanText || "（空返回）"}
+                  </pre>
+                </div>
+              )}
             </div>
           )}
 

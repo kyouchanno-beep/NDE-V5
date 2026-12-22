@@ -67,6 +67,11 @@ import {
   extractMountedLensTitles,
 } from "./brain-creative-draft.ts";
 import {
+  applyBrainCreativeDraftV4ToPromptPair,
+  buildDeliveryLayerBreakdown,
+  splitBrainOutputForTraceability,
+} from "./brain-creative-v4.ts";
+import {
   buildPureCreativePromptPair,
   PURE_CREATIVE_NON_PRODUCTION_DISCLAIMER,
   type PureCreativeVariantId,
@@ -79,6 +84,7 @@ export type SingleBrainPromptVariant =
   | "production"
   | "creative_draft_v2"
   | "creative_draft_v3_proto"
+  | "creative_draft_v4_proto"
   | "pure_creative_b"
   | "pure_creative_c";
 export type SingleBrainCommitStatus =
@@ -127,6 +133,14 @@ export const SINGLE_BRAIN_PROMPT_VARIANTS: ReadonlyArray<SingleBrainPromptVarian
     isExperimental: true,
   },
   {
+    id: "creative_draft_v4_proto",
+    label: "实验原型 v4（creative_draft_v4_proto · 创作优先草稿 + 忠实分层工程交付）",
+    shortLabel: "实验原型 v4",
+    description:
+      "单次 Brain 调用内拆成两阶段：分隔符前先直接交付可独立审阅的互动剧情创作草稿（不进 @D0），再从 ===【导演便签】=== 起忠实、各司其职完成三段生产落盘（兼容生产解析/合盘/@D0，不跨栏重复强化同一判断，保留故事材料与 C04 透镜逐字节不变）。",
+    isExperimental: true,
+  },
+  {
     id: "pure_creative_b",
     label: "纯创作 B 组（基础纯创作 · 仅 Eval 隔离对照）",
     shortLabel: "纯创作 B 组",
@@ -149,6 +163,7 @@ export const SINGLE_BRAIN_PROMPT_VARIANTS: ReadonlyArray<SingleBrainPromptVarian
 export function sanitizeSingleBrainPromptVariant(raw?: unknown): SingleBrainPromptVariant {
   if (raw === "creative_draft_v2") return "creative_draft_v2";
   if (raw === "creative_draft_v3_proto") return "creative_draft_v3_proto";
+  if (raw === "creative_draft_v4_proto") return "creative_draft_v4_proto";
   if (raw === "pure_creative_b") return "pure_creative_b";
   if (raw === "pure_creative_c") return "pure_creative_c";
   return "production";
@@ -184,6 +199,10 @@ export interface SingleBrainPromptPreview {
   systemCharDeltaFromProduction: number;
   userCharDeltaFromProduction?: number;
   systemDiffFromProduction: string | null;
+  systemCharDeltaFromV3?: number;
+  userCharDeltaFromV3?: number;
+  systemDiffFromV3?: string | null;
+  userDiffFromV3?: string | null;
   systemDiffFromPureB?: string | null;
   userDiffFromPureBChars?: number;
   nonProductionDisclaimer?: string;
@@ -1088,6 +1107,10 @@ function runDeterministicBrainChecks(params: {
   defaultD0Preview: SingleBrainD0Preview | null;
   forbiddenOnstageTerms: string[];
   stateAfter: NdeV5State | null;
+  promptVariant?: SingleBrainPromptVariant;
+  rawText?: string;
+  cleanText?: string;
+  thinking?: string;
 }): SingleBrainDeterministicCheck[] {
   const checks: SingleBrainDeterministicCheck[] = [];
 
@@ -1195,6 +1218,22 @@ function runDeterministicBrainChecks(params: {
     expected: "backstageVault 有效非空（>=20字）",
     actual: vaultText.length >= 20 ? `有效（${vaultText.length} 字）` : `过短（${vaultText.length} 字）`,
   });
+
+  if (params.promptVariant === "creative_draft_v4_proto") {
+    const split = splitBrainOutputForTraceability({
+      rawText: params.rawText,
+      cleanText: params.cleanText,
+      thinking: params.thinking,
+    });
+    checks.push({
+      name: "V4 两阶段结构分离（草稿/落盘可追踪）",
+      passed: split.hasCleanTwoStageSplit,
+      expected: "分隔符前存在可独立审阅的创作草稿，且分隔符后存在标准三段工程交付（仅结构检查，创作质量待主创审阅）",
+      actual: split.hasCleanTwoStageSplit
+        ? `已清晰分离：草稿来源=${split.creativeDraftSource}（${split.creativeDraftText.length} 字）｜工程落盘 ${split.engineeringDeliveryText.length} 字｜创作质量待主创审阅`
+        : `未形成完整两阶段分离：草稿来源=${split.creativeDraftSource}（${split.creativeDraftText.length} 字）｜工程落盘 ${split.engineeringDeliveryText.length} 字`,
+    });
+  }
 
   return checks;
 }
@@ -1305,7 +1344,9 @@ function assembleSingleBrainPromptForSource(
       ? applyBrainCreativeDraftV2ToPromptPair(baselinePromptPair).candidate
       : promptVariant === "creative_draft_v3_proto"
         ? applyBrainCreativeDraftV3ToPromptPair(baselinePromptPair).candidate
-        : baselinePromptPair;
+        : promptVariant === "creative_draft_v4_proto"
+          ? applyBrainCreativeDraftV4ToPromptPair(baselinePromptPair).candidate
+          : baselinePromptPair;
 
   const estPromptTokens = estimateTokens(promptPair.systemPrompt + promptPair.userPrompt);
   const promptSha256 = computePromptPairSha256(promptPair);
@@ -1352,6 +1393,24 @@ export function buildSingleBrainPromptPreview(
           assembled.promptPair.systemPrompt
         ).unifiedText;
 
+  let systemDiffFromV3: string | null = null;
+  let userDiffFromV3: string | null = null;
+  let systemCharDeltaFromV3: number | undefined;
+  let userCharDeltaFromV3: number | undefined;
+  if (assembled.promptVariant === "creative_draft_v4_proto") {
+    const v3Pair = applyBrainCreativeDraftV3ToPromptPair(assembled.baselinePromptPair).candidate;
+    systemCharDeltaFromV3 = assembled.promptPair.systemPrompt.length - v3Pair.systemPrompt.length;
+    userCharDeltaFromV3 = assembled.promptPair.userPrompt.length - v3Pair.userPrompt.length;
+    systemDiffFromV3 = computeReadableLineDiff(
+      v3Pair.systemPrompt,
+      assembled.promptPair.systemPrompt
+    ).unifiedText;
+    userDiffFromV3 = computeReadableLineDiff(
+      v3Pair.userPrompt,
+      assembled.promptPair.userPrompt
+    ).unifiedText;
+  }
+
   let systemDiffFromPureB: string | null = null;
   let userDiffFromPureBChars: number | undefined;
   if (isPureCreative) {
@@ -1392,6 +1451,14 @@ export function buildSingleBrainPromptPreview(
       userCharDeltaFromProduction:
         assembled.promptPair.userPrompt.length - assembled.baselinePromptPair.userPrompt.length,
       systemDiffFromProduction: systemDiff,
+      ...(assembled.promptVariant === "creative_draft_v4_proto"
+        ? {
+            systemCharDeltaFromV3,
+            userCharDeltaFromV3,
+            systemDiffFromV3,
+            userDiffFromV3,
+          }
+        : {}),
       ...(isPureCreative
         ? {
             systemDiffFromPureB,
@@ -1623,6 +1690,10 @@ export async function runSingleBrainSimulation(
       defaultD0Preview,
       forbiddenOnstageTerms: src.forbiddenOnstageTerms,
       stateAfter,
+      promptVariant,
+      rawText,
+      cleanText,
+      thinking,
     });
   }
 
@@ -1891,6 +1962,14 @@ export function renderSingleBrainReportMarkdown(
     ``,
   ];
 
+  const traceSplit = !isPureCreative
+    ? splitBrainOutputForTraceability({
+        rawText: record.rawOutput.rawText,
+        cleanText: record.rawOutput.cleanText,
+        thinking: record.rawOutput.thinking,
+      })
+    : null;
+
   if (isPureCreative && record.commitStatus === "creative_draft_saved") {
     const visibleDraft = record.rawOutput.cleanText || record.rawOutput.rawText || "";
     if (isFullStory) {
@@ -1909,59 +1988,109 @@ export function renderSingleBrainReportMarkdown(
         ``
       );
     }
-  } else if (record.stateDiff) {
-    const d = record.stateDiff;
-    if (isFullStory) {
+  } else {
+    // 5-link full_story traceability (Link 1: Creative Draft -> Link 2: Engineering Delivery -> Link 3: Parsed & Merged Layers -> Link 4: @D0 -> Link 5: Player Branches)
+    if (isFullStory && traceSplit) {
+      const sourceLabel =
+        traceSplit.creativeDraftSource === "pre_delimiter"
+          ? "分隔符前原文（===【导演便签】=== 之前）"
+          : traceSplit.creativeDraftSource === "thinking_fallback"
+            ? "思考链回落（Tool Armor / Thinking 通道）"
+            : traceSplit.creativeDraftSource === "unsplit_full_output"
+              ? "未检出三段分隔符（完整可见输出）"
+              : "无（模型直接从分隔符起输出）";
       lines.push(
-        `## 二、状态落盘变化（Before → After）`,
-        `- **有效切口数**: ${d.sparksBeforeCount} → ${d.sparksAfterCount}（新增 ${d.sparksAdded.length} / 保留 ${d.sparksKeptIds.length} / 退场或淘汰 ${d.sparksRemovedOrExpiredIds.length}）`,
-        `- **后台底牌**: ${d.backstageVaultChanged ? "已更新" : "沿用旧底牌"}（${d.backstageVaultLengthBefore} → ${d.backstageVaultLengthAfter} 字，连续沿用 ${d.consecutiveVaultKeepsBefore} → ${d.consecutiveVaultKeepsAfter} 盒）`,
-        `- **漏斗状态**: ${d.funnelBefore} → ${d.funnelAfter}`,
-        `- **时钟台账**: ${d.clocksBeforeCount} → ${d.clocksAfterCount}${d.clocksChanged.length > 0 ? `（${d.clocksChanged.join("；")}）` : ""}`,
-        `- **硬底账 / 关系边界 / 微痕**: 硬底账 ${d.hardLedgersCountBefore}→${d.hardLedgersCountAfter} | 新增关系边界 ${d.relationNotesAdded} | 挂起微痕：${d.ambientTraceAfter || "无"}`,
-        ``
-      );
-    } else {
-      lines.push(
-        `## 二、状态落盘结构变化（Before → After）`,
-        `- **有效切口数**: ${d.sparksBeforeCount} → ${d.sparksAfterCount}（新增 ${d.sparksAdded.length} [${d.sparksAdded.map((s) => s.id).join(",") || "无"}] / 保留 ${d.sparksKeptIds.length} [${d.sparksKeptIds.join(",") || "无"}] / 退场或淘汰 ${d.sparksRemovedOrExpiredIds.length} [${d.sparksRemovedOrExpiredIds.join(",") || "无"}]）`,
-        `- **后台底牌**: ${d.backstageVaultChanged ? "已更新" : "沿用旧底牌"}（${d.backstageVaultLengthBefore} → ${d.backstageVaultLengthAfter} 字，连续沿用 ${d.consecutiveVaultKeepsBefore} → ${d.consecutiveVaultKeepsAfter} 盒）`,
-        `- **导演便签 / 台前风向变动**: directorPitch=${d.directorPitchChanged ? "changed" : "unchanged"} | onstageDirection=${d.onstageDirectionChanged ? "changed" : "unchanged"}`,
-        `- **漏斗状态模式**: \`${extractFunnelModeOnly(d.funnelBefore)}\` → \`${extractFunnelModeOnly(d.funnelAfter)}\``,
-        `- **时钟台账**: ${d.clocksBeforeCount} → ${d.clocksAfterCount}（发生变动 ${d.clocksChanged.length} 项）`,
-        `- **硬底账 / 关系边界 / 微痕**: 硬底账 ${d.hardLedgersCountBefore}→${d.hardLedgersCountAfter} | 新增关系边界 ${d.relationNotesAdded} | 挂起微痕：${d.ambientTraceAfter ? "有（1 条，正文已省略）" : "无"}`,
+        `## 二、环节 1：可独立审阅的创作草稿 / 落盘前手记（供主创审阅，绝不进入 @D0）`,
+        `- **提取来源**: ${sourceLabel} | **体量**: ${traceSplit.creativeDraftText.length} 字`,
+        ``,
+        traceSplit.creativeDraftText || "（空：本次返回未包含分隔符前的创作草稿或编剧手记）",
+        ``,
+        `## 三、环节 2：实际生产工程交付原文（三段自然分隔符）`,
+        `- **首段命中**: ${traceSplit.firstDelimiterLabel ? `\`${traceSplit.firstDelimiterLabel}\`` : "未命中"} | **体量**: ${traceSplit.engineeringDeliveryText.length} 字`,
+        "```text",
+        traceSplit.engineeringDeliveryText || "（空：未检出三段式工程交付内容）",
+        "```",
         ``
       );
     }
-  } else {
-    lines.push(
-      `## 二、失败现场保留（未执行或未接受状态落盘）`,
-      `- **错误类别**: \`${record.errorKind || "unknown"}\``,
-      isFullStory
-        ? `- **错误说明**: ${record.errorReason || "无"}`
-        : `- **错误说明**: 长度 ${(record.errorReason || "").length} 字（无剧情结构版不回显原始响应摘录，详情见完整研究版）`,
-      `- **落盘声明**: 本次调用未成功落盘，因此不存在合并后状态或 @D0 编译结果。`,
-      ``
-    );
+
+    if (record.stateDiff) {
+      const d = record.stateDiff;
+      if (isFullStory) {
+        lines.push(
+          `## 四、环节 3：解析与合并后的结构及各层职责落位（Before → After）`,
+          `- **有效切口数**: ${d.sparksBeforeCount} → ${d.sparksAfterCount}（新增 ${d.sparksAdded.length} / 保留 ${d.sparksKeptIds.length} / 退场或淘汰 ${d.sparksRemovedOrExpiredIds.length}）`,
+          `- **后台底牌**: ${d.backstageVaultChanged ? "已更新" : "沿用旧底牌"}（${d.backstageVaultLengthBefore} → ${d.backstageVaultLengthAfter} 字，连续沿用 ${d.consecutiveVaultKeepsBefore} → ${d.consecutiveVaultKeepsAfter} 盒）`,
+          `- **漏斗状态**: ${d.funnelBefore} → ${d.funnelAfter}`,
+          `- **时钟台账**: ${d.clocksBeforeCount} → ${d.clocksAfterCount}${d.clocksChanged.length > 0 ? `（${d.clocksChanged.join("；")}）` : ""}`,
+          `- **硬底账 / 关系边界 / 微痕**: 硬底账 ${d.hardLedgersCountBefore}→${d.hardLedgersCountAfter} | 新增关系边界 ${d.relationNotesAdded} | 挂起微痕：${d.ambientTraceAfter || "无"}`,
+          ``
+        );
+      } else {
+        lines.push(
+          `## 二、状态落盘结构变化（Before → After）`,
+          `- **有效切口数**: ${d.sparksBeforeCount} → ${d.sparksAfterCount}（新增 ${d.sparksAdded.length} [${d.sparksAdded.map((s) => s.id).join(",") || "无"}] / 保留 ${d.sparksKeptIds.length} [${d.sparksKeptIds.join(",") || "无"}] / 退场或淘汰 ${d.sparksRemovedOrExpiredIds.length} [${d.sparksRemovedOrExpiredIds.join(",") || "无"}]）`,
+          `- **后台底牌**: ${d.backstageVaultChanged ? "已更新" : "沿用旧底牌"}（${d.backstageVaultLengthBefore} → ${d.backstageVaultLengthAfter} 字，连续沿用 ${d.consecutiveVaultKeepsBefore} → ${d.consecutiveVaultKeepsAfter} 盒）`,
+          `- **导演便签 / 台前风向变动**: directorPitch=${d.directorPitchChanged ? "changed" : "unchanged"} | onstageDirection=${d.onstageDirectionChanged ? "changed" : "unchanged"}`,
+          `- **漏斗状态模式**: \`${extractFunnelModeOnly(d.funnelBefore)}\` → \`${extractFunnelModeOnly(d.funnelAfter)}\``,
+          `- **时钟台账**: ${d.clocksBeforeCount} → ${d.clocksAfterCount}（发生变动 ${d.clocksChanged.length} 项）`,
+          `- **硬底账 / 关系边界 / 微痕**: 硬底账 ${d.hardLedgersCountBefore}→${d.hardLedgersCountAfter} | 新增关系边界 ${d.relationNotesAdded} | 挂起微痕：${d.ambientTraceAfter ? "有（1 条，正文已省略）" : "无"}`,
+          ``
+        );
+      }
+    } else {
+      lines.push(
+        isFullStory
+          ? `## 四、环节 3：失败现场保留（未执行或未接受状态落盘）`
+          : `## 二、失败现场保留（未执行或未接受状态落盘）`,
+        `- **错误类别**: \`${record.errorKind || "unknown"}\``,
+        isFullStory
+          ? `- **错误说明**: ${record.errorReason || "无"}`
+          : `- **错误说明**: 长度 ${(record.errorReason || "").length} 字（无剧情结构版不回显原始响应摘录，详情见完整研究版）`,
+        `- **落盘声明**: 本次调用未成功落盘，因此不存在合并后状态或 @D0 编译结果。`,
+        ``
+      );
+    }
   }
 
   if (record.parsedPayload) {
     const p = record.parsedPayload;
     const sparks = Array.isArray(p.sparks) ? p.sparks : [];
     if (isFullStory) {
+      const layers = buildDeliveryLayerBreakdown(p, record.stateAfter);
       lines.push(
-        `## 三、解析后的结构化产出`,
+        `### 各层职责落位对照（排查跨栏重复强化）`,
         `- **导演便签**: ${p.director_pitch || "（无）"}`,
-        `- **当期台前风向**: ${p.onstage_direction || "（无）"}`,
-        `- **解析切口 (${sparks.length})**:`,
-        ...(sparks.length > 0
-          ? sparks.map(
-              (s) =>
-                `  - [${s.id || "?"} · ${s.sourceType || "plot"} · ${s.urgency || "casual"}] ${s.onstage_spark}${s.trigger_hint ? `（时机：${s.trigger_hint}）` : ""}`
+        `- **当期台前风向（场域气压）**: ${p.onstage_direction || "（无）"}`,
+        `- **① 长期客观规则（世界重力）**: ${layers?.worldGravity || "（空）"}`,
+        `- **② 跨场关系基线（关系与分寸）**: ${layers?.relationBaseline || "（空）"}`,
+        `- **②b 角色权限与分寸（[权限与分寸]）**: ${
+          layers && layers.permissionNotes.length > 0
+            ? layers.permissionNotes.map((r) => `${r.target}：${r.note}`).join("；")
+            : "（无）"
+        }`,
+        `- **③ 当下临时策略与局势边界（[硬底账] 活跃条目 ${layers?.activeHardLedgers.length || 0}）**:`,
+        ...(layers && layers.activeHardLedgers.length > 0
+          ? layers.activeHardLedgers.map(
+              (l) =>
+                `  - [${l.id}｜${l.title}｜${l.onstageMuted ? "暂隐（仅后台保活）" : "在场（注入台前）"}] 台前边界：${l.onstageBoundary || "（无）"}${l.exchangeDoor ? `｜交换口：${l.exchangeDoor}` : ""}${l.invalidationCondition ? `｜失效条件：${l.invalidationCondition}` : ""}`
             )
-          : [`  - （空）`]),
+          : [`  - （无活跃硬底账）`]),
+        `- **④ 眼前可演切口与当下姿态（共 ${layers?.sparksWithStance.length ?? sparks.length} 张）**:`,
+        ...(layers && layers.sparksWithStance.length > 0
+          ? layers.sparksWithStance.map(
+              (s) =>
+                `  - [${s.id} · ${s.sourceType} · ${s.urgency}] ${s.onstageSpark}${s.triggerHint ? `（时机：${s.triggerHint}）` : ""}${s.characterStance ? `｜角色当下态度：${s.characterStance}` : ""}`
+            )
+          : sparks.length > 0
+            ? sparks.map(
+                (s) =>
+                  `  - [${s.id || "?"} · ${s.sourceType || "plot"} · ${s.urgency || "casual"}] ${s.onstage_spark}${s.trigger_hint ? `（时机：${s.trigger_hint}）` : ""}${s.character_stance ? `｜角色当下态度：${s.character_stance}` : ""}`
+              )
+            : [`  - （空）`]),
+        `- **挂起微痕**: ${layers?.ambientTrace || "（无）"}`,
         ...(p.backstage_vault
-          ? [`- **后台底牌原文**:`, "```text", p.backstage_vault, "```"]
+          ? [`- **后台底牌原文（物理隔离，不进 @D0）**:`, "```text", p.backstage_vault, "```"]
           : []),
         ``
       );
@@ -1985,7 +2114,7 @@ export function renderSingleBrainReportMarkdown(
     const d0 = record.defaultD0Preview;
     if (isFullStory) {
       lines.push(
-        `## 四、默认合盘后 @D0 台前编译预览（未代入下一轮玩家输入）`,
+        `## 五、环节 4：最终默认合盘后 @D0 台前编译预览（未代入下一轮玩家输入）`,
         `> ${d0.adoptionDisclaimer}`,
         `- **stageMode**: \`${d0.stageMode}\` | **有效推力**: \`${d0.effectivePressure}\` | **入选切口**: ${d0.selectedSparkIds.join("、") || "（无）"} | **抑制原因**: ${d0.suppressionReasons.join("、") || "无"}`,
         ...(d0.suppressedSparks.length > 0
@@ -2022,7 +2151,7 @@ export function renderSingleBrainReportMarkdown(
   if (branches.length > 0) {
     lines.push(
       isFullStory
-        ? `## 五、玩家输入分支 @D0 编译预览（0 次额外模型调用）`
+        ? `## 六、环节 5：自然玩家输入分支 @D0 离线编译结果（0 次额外模型调用）`
         : `## 五、玩家输入分支 @D0 编译结构摘要（0 次额外模型调用 · 无剧情文本）`
     );
     for (let i = 0; i < branches.length; i++) {
@@ -2062,6 +2191,12 @@ export function renderSingleBrainReportMarkdown(
         );
       }
     }
+  } else if (isFullStory && !isPureCreative && record.commitStatus === "committed") {
+    lines.push(
+      `## 六、环节 5：自然玩家输入分支 @D0 离线编译结果（0 次额外模型调用）`,
+      `- 本次导出尚未代入玩家输入分支；可在工作台「@D0 传导与玩家输入分支」页签中任选自然玩家回应（0 费用离线编译）后再导出即可完整附带。`,
+      ``
+    );
   }
 
   if (isFullStory) {
