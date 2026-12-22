@@ -680,6 +680,29 @@ export interface SingleBrainStateDiff {
   ambientTraceAfter: string | null;
 }
 
+export type SingleBrainPromptVariant = "production" | "creative_draft_v2";
+
+export interface SingleBrainPromptPreview {
+  sourceKind: SingleBrainSourceKind;
+  sourceId: string;
+  title: string;
+  mode: "init" | "tick";
+  baseFloor: number;
+  wakeReason: string;
+  promptVariant: SingleBrainPromptVariant;
+  promptVariantLabel: string;
+  isExperimentalVariant: boolean;
+  mountedLenses: string[];
+  systemPrompt: string;
+  userPrompt: string;
+  systemChars: number;
+  userChars: number;
+  estPromptTokens: number;
+  promptSha256: string;
+  systemCharDeltaFromProduction: number;
+  systemDiffFromProduction: string | null;
+}
+
 export interface SingleBrainRunRecord {
   runId: string;
   createdAt: string;
@@ -691,6 +714,8 @@ export interface SingleBrainRunRecord {
   mode: "init" | "tick";
   baseFloor: number;
   wakeReason: string;
+  promptVariant?: SingleBrainPromptVariant;
+  promptVariantLabel?: string;
   directivesSig: string;
   effectiveOptions: SingleBrainEffectiveOptions;
   engineVersion: string;
@@ -721,6 +746,7 @@ export interface SingleBrainRunRecord {
     systemChars: number;
     userChars: number;
     estPromptTokens: number;
+    promptSha256?: string;
   };
   contextDigest: {
     charName: string;
@@ -765,6 +791,8 @@ export interface SingleBrainRunIndexEntry {
   title: string;
   mode: "init" | "tick";
   baseFloor: number;
+  promptVariant?: SingleBrainPromptVariant;
+  promptVariantLabel?: string;
   commitStatus: SingleBrainCommitStatus;
   requestedModel: string;
   actualModel: string;
@@ -804,12 +832,30 @@ export async function deleteImportedEvalSnapshot(
   });
 }
 
+export async function previewSingleBrainPrompt(
+  params: {
+    sourceKind: SingleBrainSourceKind;
+    sourceId: string;
+    modeOverride?: "init" | "tick";
+    wakeReasonOverride?: string;
+    promptVariant?: SingleBrainPromptVariant;
+  },
+  accessToken?: string
+): Promise<{ ok: boolean; preview: SingleBrainPromptPreview }> {
+  return fetchJson("/api/eval/single-brain/preview-prompt", {
+    method: "POST",
+    body: JSON.stringify(params),
+    accessToken,
+  });
+}
+
 export async function runSingleBrainLiveSimulation(
   params: {
     sourceKind: SingleBrainSourceKind;
     sourceId: string;
     modeOverride?: "init" | "tick";
     wakeReasonOverride?: string;
+    promptVariant?: SingleBrainPromptVariant;
   },
   accessToken?: string
 ): Promise<{ ok: boolean; record: SingleBrainRunRecord }> {

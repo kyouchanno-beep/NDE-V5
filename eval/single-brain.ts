@@ -56,16 +56,83 @@ import {
   type RoleModelFingerprint,
 } from "./config-store.ts";
 import { L1_BRAIN_EVAL_CASES } from "./datasets/l1-brain-snapshots.ts";
+import {
+  applyBrainCreativeDraftV2ToPromptPair,
+  computePromptPairSha256,
+  computeReadableLineDiff,
+  extractMountedLensTitles,
+} from "./brain-creative-draft.ts";
 import { resolveSnapshotContext } from "./runtime.ts";
 import { executeStrictSingleDispatch } from "./strict-transport.ts";
 
 export type SingleBrainSourceKind = "imported_snapshot" | "builtin_daily";
+export type SingleBrainPromptVariant = "production" | "creative_draft_v2";
 export type SingleBrainCommitStatus =
   | "committed"
   | "channel_failed"
   | "validation_failed"
   | "merge_rejected";
 export type SingleBrainReportPrivacyMode = "compact_redacted" | "full_story";
+
+export interface SingleBrainPromptVariantMeta {
+  id: SingleBrainPromptVariant;
+  label: string;
+  shortLabel: string;
+  description: string;
+  isExperimental: boolean;
+}
+
+export const SINGLE_BRAIN_PROMPT_VARIANTS: ReadonlyArray<SingleBrainPromptVariantMeta> = [
+  {
+    id: "production",
+    label: "生产基线（默认）",
+    shortLabel: "生产基线",
+    description: "原样调用生产 buildBrainInitPrompt / buildBrainTickPrompt，零改动。",
+    isExperimental: false,
+  },
+  {
+    id: "creative_draft_v2",
+    label: "实验候选 v2（Build A 互动创作二版）",
+    shortLabel: "实验候选 v2",
+    description:
+      "在生产 Prompt 隔离副本上仅替换 System step2 创作核心（不修改生产源码与 C04 透镜，落盘协议逐字节不变）。",
+    isExperimental: true,
+  },
+];
+
+export function sanitizeSingleBrainPromptVariant(raw?: unknown): SingleBrainPromptVariant {
+  return raw === "creative_draft_v2" ? "creative_draft_v2" : "production";
+}
+
+export function getSingleBrainPromptVariantMeta(
+  variant?: unknown
+): SingleBrainPromptVariantMeta {
+  const safe = sanitizeSingleBrainPromptVariant(variant);
+  return (
+    SINGLE_BRAIN_PROMPT_VARIANTS.find((v) => v.id === safe) || SINGLE_BRAIN_PROMPT_VARIANTS[0]
+  );
+}
+
+export interface SingleBrainPromptPreview {
+  sourceKind: SingleBrainSourceKind;
+  sourceId: string;
+  title: string;
+  mode: "init" | "tick";
+  baseFloor: number;
+  wakeReason: string;
+  promptVariant: SingleBrainPromptVariant;
+  promptVariantLabel: string;
+  isExperimentalVariant: boolean;
+  mountedLenses: string[];
+  systemPrompt: string;
+  userPrompt: string;
+  systemChars: number;
+  userChars: number;
+  estPromptTokens: number;
+  promptSha256: string;
+  systemCharDeltaFromProduction: number;
+  systemDiffFromProduction: string | null;
+}
 
 export interface SingleBrainSourceCatalogItem {
   sourceKind: SingleBrainSourceKind;
@@ -160,6 +227,8 @@ export interface SingleBrainRunRecord {
   mode: "init" | "tick";
   baseFloor: number;
   wakeReason: string;
+  promptVariant?: SingleBrainPromptVariant;
+  promptVariantLabel?: string;
   directivesSig: string;
   effectiveOptions: EvalSnapshotEffectiveOptions;
   wakeupPreview?: EvalSnapshotWakeupPreview;
@@ -195,6 +264,7 @@ export interface SingleBrainRunRecord {
     systemChars: number;
     userChars: number;
     estPromptTokens: number;
+    promptSha256?: string;
   };
   contextDigest: {
     charName: string;
@@ -226,6 +296,8 @@ export interface SingleBrainRunIndexEntry {
   title: string;
   mode: "init" | "tick";
   baseFloor: number;
+  promptVariant?: SingleBrainPromptVariant;
+  promptVariantLabel?: string;
   commitStatus: SingleBrainCommitStatus;
   requestedModel: string;
   actualModel: string;
@@ -1065,11 +1137,134 @@ function runDeterministicBrainChecks(params: {
 // 5. Strict Single-Call Brain Simulator (Max 1 Actual Network Dispatch!)
 // ---------------------------------------------------------------------------
 
+export interface PreviewSingleBrainPromptParams {
+  sourceKind: SingleBrainSourceKind;
+  sourceId: string;
+  modeOverride?: "init" | "tick";
+  wakeReasonOverride?: string;
+  promptVariant?: SingleBrainPromptVariant;
+  rootDir?: string;
+}
+
+function assembleSingleBrainPromptForSource(
+  src: ResolvedSingleBrainSource,
+  opts: {
+    modeOverride?: "init" | "tick";
+    wakeReasonOverride?: string;
+    promptVariant?: SingleBrainPromptVariant;
+  }
+): {
+  mode: "init" | "tick";
+  baseFloor: number;
+  wakeReason: string;
+  ctx: HarvestedContext;
+  stateBefore: NdeV5State;
+  promptVariant: SingleBrainPromptVariant;
+  promptVariantMeta: SingleBrainPromptVariantMeta;
+  baselinePromptPair: { systemPrompt: string; userPrompt: string };
+  promptPair: { systemPrompt: string; userPrompt: string };
+  estPromptTokens: number;
+  promptSha256: string;
+} {
+  const mode: "init" | "tick" = opts.modeOverride || src.recommendedMode;
+  const wakeReason = (opts.wakeReasonOverride || src.wakeReason || "单次正式 Brain 模拟").trim();
+  const stateBefore = clonePlain(src.state);
+  const ctx = clonePlain(src.ctx);
+  const baseFloor = Math.max(0, Math.round(ctx.lastFloor || 0));
+  const promptVariant = sanitizeSingleBrainPromptVariant(opts.promptVariant);
+  const promptVariantMeta = getSingleBrainPromptVariantMeta(promptVariant);
+
+  const baselinePromptPair =
+    mode === "init"
+      ? buildBrainInitPrompt(ctx, stateBefore, wakeReason, {
+          narrativeProfile: src.effectiveOptions.narrativeProfile,
+          rhythmProfile: src.effectiveOptions.rhythmProfile,
+        })
+      : buildBrainTickPrompt(ctx, stateBefore, wakeReason, {
+          narrativeProfile: src.effectiveOptions.narrativeProfile,
+          rhythmProfile: src.effectiveOptions.rhythmProfile,
+        });
+
+  const promptPair =
+    promptVariant === "creative_draft_v2"
+      ? applyBrainCreativeDraftV2ToPromptPair(baselinePromptPair).candidate
+      : baselinePromptPair;
+
+  const estPromptTokens = estimateTokens(promptPair.systemPrompt + promptPair.userPrompt);
+  const promptSha256 = computePromptPairSha256(promptPair);
+
+  return {
+    mode,
+    baseFloor,
+    wakeReason,
+    ctx,
+    stateBefore,
+    promptVariant,
+    promptVariantMeta,
+    baselinePromptPair,
+    promptPair,
+    estPromptTokens,
+    promptSha256,
+  };
+}
+
+/**
+ * Pure, 0-HTTP-call prompt preview sharing the exact same assembler as `runSingleBrainSimulation`,
+ * guaranteeing preview and actual dispatched System/User prompts are byte-for-byte identical.
+ */
+export function buildSingleBrainPromptPreview(
+  params: PreviewSingleBrainPromptParams
+): { ok: true; preview: SingleBrainPromptPreview } | { ok: false; error: string } {
+  const resolved = resolveDailyBrainSource(params.sourceKind, params.sourceId, params.rootDir);
+  if (!resolved.ok) {
+    return { ok: false, error: resolved.error };
+  }
+  const src = resolved.source;
+  const assembled = assembleSingleBrainPromptForSource(src, {
+    modeOverride: params.modeOverride,
+    wakeReasonOverride: params.wakeReasonOverride,
+    promptVariant: params.promptVariant,
+  });
+  const systemDiff =
+    assembled.promptVariant === "production"
+      ? null
+      : computeReadableLineDiff(
+          assembled.baselinePromptPair.systemPrompt,
+          assembled.promptPair.systemPrompt
+        ).unifiedText;
+
+  return {
+    ok: true,
+    preview: {
+      sourceKind: src.sourceKind,
+      sourceId: src.sourceId,
+      title: src.title,
+      mode: assembled.mode,
+      baseFloor: assembled.baseFloor,
+      wakeReason: assembled.wakeReason,
+      promptVariant: assembled.promptVariant,
+      promptVariantLabel: assembled.promptVariantMeta.label,
+      isExperimentalVariant: assembled.promptVariantMeta.isExperimental,
+      mountedLenses: extractMountedLensTitles(assembled.promptPair.userPrompt),
+      systemPrompt: assembled.promptPair.systemPrompt,
+      userPrompt: assembled.promptPair.userPrompt,
+      systemChars: assembled.promptPair.systemPrompt.length,
+      userChars: assembled.promptPair.userPrompt.length,
+      estPromptTokens: assembled.estPromptTokens,
+      promptSha256: assembled.promptSha256,
+      systemCharDeltaFromProduction:
+        assembled.promptPair.systemPrompt.length - assembled.baselinePromptPair.systemPrompt.length,
+      systemDiffFromProduction: systemDiff,
+    },
+  };
+}
+
 export interface RunSingleBrainParams {
   sourceKind: SingleBrainSourceKind;
   sourceId: string;
   modeOverride?: "init" | "tick";
   wakeReasonOverride?: string;
+  promptVariant?: SingleBrainPromptVariant;
   rootDir?: string;
   fetchImpl?: typeof fetch;
   signal?: AbortSignal;
@@ -1092,24 +1287,24 @@ export async function runSingleBrainSimulation(
     return { ok: false, error: prepared.error };
   }
 
-  const mode: "init" | "tick" = params.modeOverride || src.recommendedMode;
-  const wakeReason = (params.wakeReasonOverride || src.wakeReason || "单次正式 Brain 模拟").trim();
-  const stateBefore = clonePlain(src.state);
-  const ctx = clonePlain(src.ctx);
-  const baseFloor = Math.max(0, Math.round(ctx.lastFloor || 0));
+  const assembled = assembleSingleBrainPromptForSource(src, {
+    modeOverride: params.modeOverride,
+    wakeReasonOverride: params.wakeReasonOverride,
+    promptVariant: params.promptVariant,
+  });
+  const {
+    mode,
+    baseFloor,
+    wakeReason,
+    ctx,
+    stateBefore,
+    promptVariant,
+    promptVariantMeta,
+    promptPair,
+    estPromptTokens: estPrompt,
+    promptSha256,
+  } = assembled;
   const directivesSig = computeDirectivesSig(stateBefore.directives);
-
-  const promptPair =
-    mode === "init"
-      ? buildBrainInitPrompt(ctx, stateBefore, wakeReason, {
-          narrativeProfile: src.effectiveOptions.narrativeProfile,
-          rhythmProfile: src.effectiveOptions.rhythmProfile,
-        })
-      : buildBrainTickPrompt(ctx, stateBefore, wakeReason, {
-          narrativeProfile: src.effectiveOptions.narrativeProfile,
-          rhythmProfile: src.effectiveOptions.rhythmProfile,
-        });
-  const estPrompt = estimateTokens(promptPair.systemPrompt + promptPair.userPrompt);
 
   const dispatch = await executeStrictSingleDispatch({
     role: "brain",
@@ -1268,6 +1463,8 @@ export async function runSingleBrainSimulation(
     mode,
     baseFloor,
     wakeReason,
+    promptVariant,
+    promptVariantLabel: promptVariantMeta.label,
     directivesSig,
     effectiveOptions: src.effectiveOptions,
     ...(src.wakeupPreview ? { wakeupPreview: src.wakeupPreview } : {}),
@@ -1300,6 +1497,7 @@ export async function runSingleBrainSimulation(
       systemChars: promptPair.systemPrompt.length,
       userChars: promptPair.userPrompt.length,
       estPromptTokens: estPrompt,
+      promptSha256,
     },
     contextDigest: {
       charName: ctx.charName,
@@ -1344,6 +1542,10 @@ export function saveSingleBrainRunRecord(
   const fp = join(dir, `${record.runId}.json`);
   writeFileSync(fp, redactSecrets(JSON.stringify(record, null, 2), knownSecrets), "utf-8");
 
+  const safeVariant = sanitizeSingleBrainPromptVariant(record.promptVariant);
+  const safeVariantLabel =
+    record.promptVariantLabel || getSingleBrainPromptVariantMeta(safeVariant).label;
+
   const entry: SingleBrainRunIndexEntry = {
     runId: record.runId,
     createdAt: record.createdAt,
@@ -1352,6 +1554,8 @@ export function saveSingleBrainRunRecord(
     title: record.title,
     mode: record.mode,
     baseFloor: record.baseFloor,
+    promptVariant: safeVariant,
+    promptVariantLabel: safeVariantLabel,
     commitStatus: record.commitStatus,
     requestedModel: record.callStats.requestedModel,
     actualModel: record.callStats.actualModel,
@@ -1454,12 +1658,23 @@ export function renderSingleBrainReportMarkdown(
     ? `- **提交状态**: ${statusLabels[record.commitStatus]}${record.errorReason ? `（${record.errorReason}）` : ""}`
     : `- **提交状态**: ${statusLabels[record.commitStatus]}${record.errorKind ? `（errorKind=\`${record.errorKind}\`）` : ""}`;
 
+  const promptVariant = sanitizeSingleBrainPromptVariant(record.promptVariant);
+  const promptVariantLabel =
+    record.promptVariantLabel || getSingleBrainPromptVariantMeta(promptVariant).label;
+  const promptSha256 =
+    record.prompts.promptSha256 ||
+    computePromptPairSha256({
+      systemPrompt: record.prompts.systemPrompt,
+      userPrompt: record.prompts.userPrompt,
+    });
+
   const lines: string[] = [
     `# NDE 正式 Brain 单次模拟分析报告（${isFullStory ? "完整研究版 · 密钥已脱敏" : "精简无剧情结构版 · 仅结构指标，密钥已脱敏"}）`,
     ``,
     `- **记录编号**: \`${record.runId}\` | **时间**: ${record.createdAt}`,
     sourceLine,
     `- **执行模式**: \`${record.mode === "init" ? "brain_init（开卷）" : "brain_tick（续脉）"}\` | **基准楼层**: F${record.baseFloor}`,
+    `- **Prompt 版本**: \`${promptVariant}\`（${promptVariantLabel}） | **Prompt 指纹**: \`${promptSha256}\``,
     wakeLine,
     commitLine,
     `- **网络请求硬约束**: 实际派发 \`${record.callStats.actualNetworkDispatches}/${record.callStats.maxAllowedDispatches}\` 次${guardSuffix} · 禁止自动重试/重定向跟随/自动评审`,
@@ -1655,6 +1870,7 @@ export function renderSingleBrainReportMarkdown(
       "```",
       ``,
       `## 附录 B：发送给 Brain 的完整 Prompt`,
+      `- **实际采用版本**: \`${promptVariant}\`（${promptVariantLabel}）｜**Prompt 指纹**: \`${promptSha256}\``,
       `### System Prompt (${record.prompts.systemChars} 字)`,
       "```text",
       record.prompts.systemPrompt,
@@ -1668,7 +1884,7 @@ export function renderSingleBrainReportMarkdown(
   } else {
     lines.push(
       `## 附录：无剧情结构报告说明与体量统计`,
-      `- **Prompt 体量**: system=${record.prompts.systemChars} 字 / user=${record.prompts.userChars} 字 / 估算 ${record.prompts.estPromptTokens} tokens`,
+      `- **Prompt 版本与体量**: variant=\`${promptVariant}\`（${promptVariantLabel}） / sha256=\`${promptSha256}\` / system=${record.prompts.systemChars} 字 / user=${record.prompts.userChars} 字 / 估算 ${record.prompts.estPromptTokens} tokens`,
       `- **模型输出体量**: rawText=${record.rawOutput.rawText.length} 字 / cleanText=${record.rawOutput.cleanText.length} 字 / thinking=${record.rawOutput.thinking.length} 字 / jsonFallback=${record.rawOutput.parsedJsonFallbackUsed}`,
       `- **隐私边界声明**: 当前为默认**精简无剧情结构版**，不包含后台底牌、原始模型回复、玩家输入、切口正文、导演便签、台前风向或完整 @D0 原文；如需结合具体文学细节做深度复盘，请在工作台主动选择导出**完整研究版**（两版均已自动脱敏所有 API Key）。`,
       ``

@@ -938,6 +938,47 @@ export async function createApp(options?: { rootDir?: string; disableVite?: bool
     }
   });
 
+  app.post("/api/eval/single-brain/preview-prompt", async (req: Request, res: Response) => {
+    if (!requireEvalAccess(req, res)) return;
+    try {
+      const sourceKind =
+        req.body?.sourceKind === "imported_snapshot" ? "imported_snapshot" : "builtin_daily";
+      const sourceId = typeof req.body?.sourceId === "string" ? req.body.sourceId.trim() : "";
+      if (!sourceId) {
+        res.status(400).json({ ok: false, error: "请选择要预览的快照或日常案例。" });
+        return;
+      }
+      const modeOverride =
+        req.body?.modeOverride === "init" || req.body?.modeOverride === "tick"
+          ? req.body.modeOverride
+          : undefined;
+      const wakeReasonOverride =
+        typeof req.body?.wakeReasonOverride === "string" && req.body.wakeReasonOverride.trim()
+          ? req.body.wakeReasonOverride.trim().slice(0, 240)
+          : undefined;
+      const { singleBrain } = await loadEvalBackendModules();
+      const promptVariant = singleBrain.sanitizeSingleBrainPromptVariant(req.body?.promptVariant);
+      const result = singleBrain.buildSingleBrainPromptPreview({
+        sourceKind,
+        sourceId,
+        modeOverride,
+        wakeReasonOverride,
+        promptVariant,
+        rootDir,
+      });
+      if (!result.ok) {
+        res.status(400).json({ ok: false, error: result.error });
+        return;
+      }
+      res.json({ ok: true, preview: result.preview });
+    } catch (err) {
+      res.status(500).json({
+        ok: false,
+        error: err instanceof Error ? err.message : "预览 Brain Prompt 失败。",
+      });
+    }
+  });
+
   app.post("/api/eval/single-brain/run", async (req: Request, res: Response) => {
     if (!requireEvalAccess(req, res)) return;
     try {
@@ -957,11 +998,13 @@ export async function createApp(options?: { rootDir?: string; disableVite?: bool
           ? req.body.wakeReasonOverride.trim().slice(0, 240)
           : undefined;
       const { singleBrain } = await loadEvalBackendModules();
+      const promptVariant = singleBrain.sanitizeSingleBrainPromptVariant(req.body?.promptVariant);
       const result = await singleBrain.runSingleBrainSimulation({
         sourceKind,
         sourceId,
         modeOverride,
         wakeReasonOverride,
+        promptVariant,
         rootDir,
       });
       if (!result.ok) {

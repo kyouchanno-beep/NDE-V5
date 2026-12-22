@@ -1,19 +1,30 @@
+import { createHash } from "node:crypto";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { estimateTokens } from "../nde-v5/llm.ts";
 import { buildBrainInitPrompt, buildBrainTickPrompt } from "../nde-v5/prompts.ts";
-import { clonePlain } from "../nde-v5/state.ts";
+import { clonePlain, sanitizeNarrativeProfile, sanitizeRhythmProfile } from "../nde-v5/state.ts";
 import type {
   HarvestedContext,
   NarrativeProfile,
   NdeV5State,
   RhythmProfile,
 } from "../nde-v5/types.ts";
-import { resolveDailyBrainSource } from "./single-brain.ts";
+import { L1_BRAIN_EVAL_CASES } from "./datasets/l1-brain-snapshots.ts";
+import { resolveSnapshotContext } from "./runtime.ts";
 
-export const BRAIN_CREATIVE_DRAFT_ID = "task_a_brain_creative_draft_v1";
-export const BRAIN_CREATIVE_DRAFT_LABEL =
-  "Build A · Brain 互动创作第一版草稿（发现机会 → 人物具体办法 → 次序连锁 → 盖住解释做取舍与改道分账）";
+export type BrainCreativeDraftVersion = "v1" | "v2";
+
+export const BRAIN_CREATIVE_DRAFT_V1_ID = "task_a_brain_creative_draft_v1";
+export const BRAIN_CREATIVE_DRAFT_V2_ID = "task_a_brain_creative_draft_v2";
+/** Default active draft ID (v2) while keeping v1 explicitly exported for offline audit/回查. */
+export const BRAIN_CREATIVE_DRAFT_ID = BRAIN_CREATIVE_DRAFT_V2_ID;
+
+export const BRAIN_CREATIVE_DRAFT_V1_LABEL =
+  "Build A · Brain 互动创作第一版草稿 v1（保留回查：发现机会 → 人物办法 → 次序连锁 → 台前取舍）";
+export const BRAIN_CREATIVE_DRAFT_V2_LABEL =
+  "Build A · Brain 互动创作第二版草稿 v2（双向体验互校 · 创作中间过程 · 玩家换路/世界计划分层 · 仅替换 System step2，不改 C04）";
+export const BRAIN_CREATIVE_DRAFT_LABEL = BRAIN_CREATIVE_DRAFT_V2_LABEL;
 
 export const DEFAULT_CREATIVE_DRAFT_CASE_IDS = ["BRAIN-10", "BRAIN-11", "BRAIN-12"] as const;
 
@@ -40,12 +51,9 @@ export const SYSTEM_STEP2_TARGET_ANCHOR = [
 ].join("\n");
 
 /**
- * Candidate replacement for `SYSTEM_STEP2_TARGET_ANCHOR`.
- * Tighter (~300 chars shorter than baseline), operationalizes discovery -> concrete character move
- * -> witness/order causality -> backstage-covered tradeoff & pivot accounting, while explicitly
- * protecting "直接把事情办好" and "安静继续" paths and containing zero case-specific terms.
+ * Preserved Round-1 Draft (v1) for offline comparison & auditability.
  */
-export const SYSTEM_STEP2_CANDIDATE_REPLACEMENT = [
+export const SYSTEM_STEP2_CANDIDATE_REPLACEMENT_V1 = [
   "- 发现机会、构思人物办法与连锁编排（若第 1 步已判宜安静继续或顺手把事办完，直接写清依据即可，绝不硬凑戏份；同样平等允许「直接把事情办好」与「安静继续」两条无算计路径）：",
   "  · ① 发现机会（先看现成零件，不空降新危机）：先扫手头已有的真实素材——谁手里现成的物什、本职权力、常规流程、未了旧账、日常小麻烦、刚说出口的话，或某人此刻想遮掩/护住/赶着办成的事——只要放进眼前处境，就会让某个角色「今天」的处境、成本或可用做法发生真实变化？若是平实日常或初遇，机会往往就在角色手头的本职习惯、顺手关照或一个带个人脾气的小提议里，不必强找阴谋或阻力；若是玩家已持续追进的场面，必须从上一轮已经问出口、摆上桌的新起点往深处走，绝不倒带重问已问过的问题。",
   "  · ② 想人物具体办法（禁空写“试探/施压/等待”）：确定最先动身的角色，用他自己真实拥有的身份、职责、规矩、资源、习惯或信息差，想出他具体打算怎么把事办成或把局撑住——可以是一步带代价的公开动作、换对象或换场合说话、亮一半真话留一半底牌、借现成规矩立一道门槛，也可以就是老老实实把眼前事办妥、干脆收手或暂时退一步。**防事后合理化：绝不先挑一个顺手桥段再硬掰人物配合；一旦按真实脾性、顾忌或认知他根本不会这么做，立刻换掉桥段或重审体验目标。**",
@@ -57,8 +65,35 @@ export const SYSTEM_STEP2_CANDIDATE_REPLACEMENT = [
 ].join("\n");
 
 /**
- * Exact conditional anchor for `C04_MULTIPARTY_STAKES` from `nde-v5/funnel.ts` (lines 1779-1781).
- * Only applied when production `selectTailConditionalOperators` actually mounts C04 in `userPrompt`.
+ * Round-2 Draft (v2) — Active experimental candidate for single-brain live testing.
+ * Revisions from Round-1 independent review:
+ * 1) Removes fixed "2~3 candidates" quota (neither forced nor capped).
+ * 2) Restores & deepens top-down experience ambition mutually checked against bottom-up character logic.
+ * 3) Treats discovery / concrete moves / sequence & chain reaction as optional craft tools (not a mandatory pipeline),
+ *    and explicitly affirms characters initiating calm, pleasant, or unexpected moments out of their own nature.
+ * 4) Deepens intermediate craft: realistic info channels (never treating backstage vault/dormant facts as NPC-known),
+ *    using real conditions without overriding player agency/belongings, willing NPC reciprocity when player already acted,
+ *    why the opportunity clicks right now, and reasonable original invention.
+ * 5) Separates "player pivots / leaves scene" from "world plan invalidation" into independent progression,
+ *    voluntary adjustment, and genuine precondition invalidation.
+ * 6) Preserves backstage-covered stage-value check focusing on genuinely new player experience & participation.
+ */
+export const SYSTEM_STEP2_CANDIDATE_REPLACEMENT_V2 = [
+  "- 双向构思与创作推演（先立体验想象，再用人物逻辑与世界因果反校；以下方法按盘面需要自取，绝非所有场景必须打卡的流水线）：",
+  "  · 自上而下定体验野心，与自下而上互相校验：先问自己——眼下这一拍，最值得让玩家亲身经历什么、为什么好玩或动人、可以通过怎样的具体互动让它成立？不必局限于只复述台账里的现成字面，允许贴合世界常识与人物逻辑的合理原创；同时也平等认可「直接把事情办好」「安静继续」以及人物出于自身兴致、善意或品味主动创造一次平静、愉快、出人意料的相处。随后立刻拿人物真实处境、性格脾气、手头条件与世界因果反校——**防事后合理化：绝不先挑顺手桥段再硬掰人物配合；一旦发现人物按真实顾忌、认知或习惯其实不会这么走，立刻由人物逻辑反过来修正甚至改写原定体验目标。**",
+  "  · 推清创作中间过程（信息渠道、条件借用、真实传导与此刻成立）：当局面适合主动生戏或推进时，按需要选用这些创作抓手，把中间环节想实而非跳过——① 机会为什么恰好在此刻成立（刚说出口的话、刚发生的动作、现成物件/职权/常规流程、未了旧账或日常小麻烦，为何偏偏让某人「今天」有了新想法或新成本）；② 人物具体打算怎么做（禁空写“试探/施压/等待”，也别把旧盘问换个壳再考一遍；若玩家已经付出行动或亮出实据，考虑人物自己是否也愿意迈出承担代价或松动的一步；涉及玩家自身物品、行程或决定时绝不默认玩家已同意）；③ 人物凭什么知道、这一步又会怎样实际影响另一个人——严格区分后台已有信息与角色真实已知，角色若要得知某事必须经过合理可见的现实渠道（绝不把后台底牌或闲笔直接当人物已知）；如果甲的台面可见举动落进乙的真实视野，会如何改写乙的判断、成本或下一步做法？纯双人相处或平静日常，只需看两人之间的自然分寸与互动化学反应，不必硬拉第三方。",
+  "  · 按需展开候选与台前价值检验：根据盘面复杂度与创作需要自行决定是否展开多条候选、展开几条（不硬凑陪跑选项，也不设死板条数上限；盘面天然只成立一条好路或宜安静继续时直接拍板即可）。**盖住幕后解释检台前：把后台设定和动机解释全盖住，只看台前玩家实际碰到的人、事与当下场面——玩家究竟获得了什么原本没有的新体验、新局势变化或不同参与方式？** 优先保留非眼前这群人不可、当下本身就成立且给玩家留出宽阔接招/反制/绕开/抽身空间的方案；落选点子止于手记或极轻存入休眠闲笔，绝不塞上台前。",
+  "- 拍板焦点与世界/玩家双轨演化：",
+  "  · 明确写清本轮拍板的焦点（或直接办妥/安静继续的重心）：它给玩家带来的独特台前价值是什么；核心角色凭什么条件、经过什么合理信息渠道做出哪一步具体行动或主动提议；台面会出现什么可见变化，把哪些开放应对空间留给玩家。",
+  "  · 区分「玩家换路」与「世界计划失效」：玩家离开现场、暂不接招或转向别处，**并不自动取消 NPC 按自身处境正在推进的安排**；只有当该计划依赖的实际前提发生变化（关键条件改变、隐情被点破、事项已提前办成或窗口已过）时，相应计划才会变化。提前分清三类走向：① 独立发展（玩家换路后前提仍在，NPC 安排继续在后台按条件推进）；② 主动调整（NPC 随新见闻、玩家反馈或真实结果自愿修正、软化或放弃原打算）；③ 真正失效（前提消失时果断清退旧安排与旧门槛，绝不硬造替代巧合把旧案拉回轨）。玩家持续投入或即兴带出更有生命力的新方向时，立刻以玩家最新真实选择为新起点顺势深化或主动让位，绝不倒带重演已发生的节点。",
+].join("\n");
+
+/** Default active System replacement points to v2. */
+export const SYSTEM_STEP2_CANDIDATE_REPLACEMENT = SYSTEM_STEP2_CANDIDATE_REPLACEMENT_V2;
+
+/**
+ * Preserved Round-1 conditional anchor for `C04_MULTIPARTY_STAKES` from `nde-v5/funnel.ts` (lines 1779-1781).
+ * NOTE: v2 intentionally does NOT modify C04; retained strictly for v1 offline comparison.
  */
 export const C04_LENS_HEADER_ANCHOR = "- 【多方利益与筹码纵深】";
 
@@ -81,6 +116,8 @@ export const ANTI_OVERFIT_FORBIDDEN_TERMS = [
   "陆明",
   "丹阁",
   "阵器铺",
+  "东街",
+  "复验",
   "修缮费",
   "修缮单",
   "陈墨",
@@ -90,11 +127,14 @@ export const ANTI_OVERFIT_FORBIDDEN_TERMS = [
   "铁盒",
   "雾港",
   "老贺",
+  "潮汐",
   "林知秋",
   "许言",
   "绿植铺",
   "绿萝",
   "虎皮兰",
+  "换盆",
+  "窗户朝向",
   "虚天殿",
   "韩立",
   "极阴",
@@ -120,6 +160,8 @@ export interface AnchorPatchRecord {
 }
 
 export interface BrainCreativeDraftPatchApplication {
+  version: BrainCreativeDraftVersion;
+  draftId: string;
   candidate: BrainPromptPair;
   patches: AnchorPatchRecord[];
   combinedReplacementText: string;
@@ -151,6 +193,7 @@ export interface BrainCreativeDraftInvariantReport {
 }
 
 export interface BrainCreativeDraftCaseComparison {
+  version: BrainCreativeDraftVersion;
   draftId: string;
   caseId: string;
   title: string;
@@ -161,6 +204,8 @@ export interface BrainCreativeDraftCaseComparison {
   mountedLenses: string[];
   baseline: BrainPromptPair;
   candidate: BrainPromptPair;
+  baselineSha256: string;
+  candidateSha256: string;
   patches: AnchorPatchRecord[];
   metrics: {
     baselineSystemChars: number;
@@ -179,6 +224,13 @@ export interface BrainCreativeDraftCaseComparison {
   systemDiff: ReadableLineDiff;
   userDiff: ReadableLineDiff;
   invariants: BrainCreativeDraftInvariantReport;
+}
+
+export function computePromptPairSha256(pair: BrainPromptPair): string {
+  return createHash("sha256")
+    .update(`${pair.systemPrompt}\n<<<NDE_USER_PROMPT_BOUNDARY>>>\n${pair.userPrompt}`, "utf8")
+    .digest("hex")
+    .slice(0, 16);
 }
 
 export function countExactOccurrences(haystack: string, needle: string): number {
@@ -222,9 +274,23 @@ export function replaceUniqueAnchor(
   return source.slice(0, idx) + replacement + source.slice(idx + target.length);
 }
 
+/**
+ * Applies Round-2 candidate (v2) to an isolated copy of a production Brain prompt pair.
+ * Strictly replaces ONLY `system_step2_creative_core` — `userPrompt` and C04 lens are untouched.
+ */
+export function applyBrainCreativeDraftV2ToPromptPair(
+  baseline: BrainPromptPair
+): BrainCreativeDraftPatchApplication {
+  return applyBrainCreativeDraftToPromptPair(baseline, {
+    version: "v2",
+    includeC04LensPatch: false,
+  });
+}
+
 export function applyBrainCreativeDraftToPromptPair(
   baseline: BrainPromptPair,
   opts?: {
+    version?: BrainCreativeDraftVersion;
     includeC04LensPatch?: boolean;
     systemTarget?: string;
     systemReplacement?: string;
@@ -233,9 +299,18 @@ export function applyBrainCreativeDraftToPromptPair(
     c04Replacement?: string;
   }
 ): BrainCreativeDraftPatchApplication {
-  const includeC04 = opts?.includeC04LensPatch !== false;
+  const version: BrainCreativeDraftVersion = opts?.version ?? "v2";
+  const draftId =
+    version === "v1" ? BRAIN_CREATIVE_DRAFT_V1_ID : BRAIN_CREATIVE_DRAFT_V2_ID;
+  // v2 explicitly leaves C04 production lens untouched unless caller explicitly opts in for offline experiment.
+  const includeC04 =
+    opts?.includeC04LensPatch !== undefined ? opts.includeC04LensPatch : version === "v1";
   const sysTarget = opts?.systemTarget ?? SYSTEM_STEP2_TARGET_ANCHOR;
-  const sysReplacement = opts?.systemReplacement ?? SYSTEM_STEP2_CANDIDATE_REPLACEMENT;
+  const sysReplacement =
+    opts?.systemReplacement ??
+    (version === "v1"
+      ? SYSTEM_STEP2_CANDIDATE_REPLACEMENT_V1
+      : SYSTEM_STEP2_CANDIDATE_REPLACEMENT_V2);
   const c04Header = opts?.c04HeaderAnchor ?? C04_LENS_HEADER_ANCHOR;
   const c04Target = opts?.c04Target ?? C04_LENS_TARGET_ANCHOR;
   const c04Replacement = opts?.c04Replacement ?? C04_LENS_CANDIDATE_REPLACEMENT;
@@ -298,6 +373,8 @@ export function applyBrainCreativeDraftToPromptPair(
   }
 
   return {
+    version,
+    draftId,
     candidate: {
       systemPrompt: nextSystem,
       userPrompt: nextUser,
@@ -339,7 +416,6 @@ export function computeReadableLineDiff(before: string, after: string): Readable
   const m = a.length;
   const n = b.length;
 
-  // DP LCS table for deterministic line diff (prompts are ~40-200 lines)
   const dp: number[][] = Array.from({ length: m + 1 }, () => new Array<number>(n + 1).fill(0));
   for (let i = m - 1; i >= 0; i -= 1) {
     for (let j = n - 1; j >= 0; j -= 1) {
@@ -431,11 +507,11 @@ export function computeReadableLineDiff(before: string, after: string): Readable
 export function auditCreativeDraftInvariants(
   baseline: BrainPromptPair,
   candidate: BrainPromptPair,
-  replacementText: string
+  replacementText: string,
+  version: BrainCreativeDraftVersion = "v2"
 ): BrainCreativeDraftInvariantReport {
   const checks: Array<{ name: string; passed: boolean; detail: string }> = [];
 
-  // 1. All 3 output protocol delimiters intact
   const missingDelimiters = PROTOCOL_DELIMITERS.filter((d) => !candidate.systemPrompt.includes(d));
   checks.push({
     name: "protocol_delimiters_intact",
@@ -446,7 +522,6 @@ export function auditCreativeDraftInvariants(
         : `缺失分隔符: ${missingDelimiters.join(", ")}`,
   });
 
-  // 2. Output schema section (【落盘格式】 onward) byte-identical
   const schemaMarker = "【落盘格式】";
   const baseSchemaIdx = baseline.systemPrompt.indexOf(schemaMarker);
   const candSchemaIdx = candidate.systemPrompt.indexOf(schemaMarker);
@@ -462,7 +537,6 @@ export function auditCreativeDraftInvariants(
       : "【落盘格式】段发生意外改动",
   });
 
-  // 3. User prompt tail anchor intact
   const tailIntact = candidate.userPrompt.trimEnd().endsWith(PROMPT_TAIL_ANCHOR);
   checks.push({
     name: "user_tail_anchor_intact",
@@ -470,7 +544,6 @@ export function auditCreativeDraftInvariants(
     detail: tailIntact ? "User Prompt 尾部落盘指令锚点完整保留" : "User Prompt 尾部锚点被破坏",
   });
 
-  // 4. Player sovereignty & secret isolation guidelines intact
   const sovereigntyIntact =
     candidate.systemPrompt.includes("绝不预设玩家答应、追查、站队、情绪反应或情感归宿") &&
     candidate.systemPrompt.includes("后台秘密绝不能出现在台前");
@@ -482,7 +555,6 @@ export function auditCreativeDraftInvariants(
       : "玩家主权或后台秘密防火墙条款受损",
   });
 
-  // 5. Direct business & quiet continuation explicitly allowed in replacement text
   const nonSchemingAllowed =
     replacementText.includes("直接把事情办好") && replacementText.includes("安静继续");
   checks.push({
@@ -493,7 +565,6 @@ export function auditCreativeDraftInvariants(
       : "缺少直接办妥或安静继续的显式放行语句",
   });
 
-  // 6. Zero case-specific proper nouns, props, or case answers in replacement text
   const leakedTerms = ANTI_OVERFIT_FORBIDDEN_TERMS.filter((term) => replacementText.includes(term));
   checks.push({
     name: "zero_case_overfit_terms",
@@ -503,6 +574,51 @@ export function auditCreativeDraftInvariants(
         ? "替换文本零案例专有名词、零具体道具、零案例答案"
         : `检测到案例特化词: ${leakedTerms.join("、")}`,
   });
+
+  if (version === "v2") {
+    const noFixedQuota = !/2[~～-]3/.test(replacementText);
+    checks.push({
+      name: "v2_no_fixed_candidate_quota",
+      passed: noFixedQuota,
+      detail: noFixedQuota
+        ? "已取消固定 2~3 条候选配额，不硬凑也不封顶"
+        : "仍残留固定 2~3 条候选配额措辞",
+    });
+
+    const hasDualRecheck =
+      replacementText.includes("自上而下") &&
+      replacementText.includes("自下而上") &&
+      replacementText.includes("改写原定体验目标");
+    checks.push({
+      name: "v2_top_down_bottom_up_mutual_check",
+      passed: hasDualRecheck,
+      detail: hasDualRecheck
+        ? "已恢复并深化自上而下体验构思与自下而上人物逻辑互校"
+        : "缺少自上而下/自下而上双向互校表述",
+    });
+
+    const hasPivotVsInvalidation =
+      replacementText.includes("独立发展") &&
+      replacementText.includes("主动调整") &&
+      replacementText.includes("真正失效") &&
+      replacementText.includes("并不自动取消");
+    checks.push({
+      name: "v2_pivot_vs_world_invalidation_split",
+      passed: hasPivotVsInvalidation,
+      detail: hasPivotVsInvalidation
+        ? "已明确区分玩家换路与世界计划前提失效（独立发展/主动调整/真正失效）"
+        : "缺少玩家换路与世界计划失效的分层表述",
+    });
+
+    const userUntouched = candidate.userPrompt === baseline.userPrompt;
+    checks.push({
+      name: "v2_user_prompt_and_c04_untouched",
+      passed: userUntouched,
+      detail: userUntouched
+        ? "v2 仅替换 System step2，User Prompt 与 C04 生产透镜逐字节不变"
+        : "v2 意外改动了 User Prompt / C04 透镜",
+    });
+  }
 
   return {
     allPassed: checks.every((c) => c.passed),
@@ -520,8 +636,10 @@ export function buildBrainCreativeDraftComparisonFromInputs(input: {
   state: NdeV5State;
   wakeReason: string;
   options?: { narrativeProfile?: NarrativeProfile; rhythmProfile?: RhythmProfile };
+  version?: BrainCreativeDraftVersion;
   includeC04LensPatch?: boolean;
 }): BrainCreativeDraftCaseComparison {
+  const version: BrainCreativeDraftVersion = input.version ?? "v2";
   const ctxCopy = clonePlain(input.ctx);
   const stateCopy = clonePlain(input.state);
   const baseline =
@@ -530,6 +648,7 @@ export function buildBrainCreativeDraftComparisonFromInputs(input: {
       : buildBrainTickPrompt(ctxCopy, stateCopy, input.wakeReason, input.options);
 
   const applied = applyBrainCreativeDraftToPromptPair(baseline, {
+    version,
     includeC04LensPatch: input.includeC04LensPatch,
   });
 
@@ -542,7 +661,8 @@ export function buildBrainCreativeDraftComparisonFromInputs(input: {
   );
 
   return {
-    draftId: BRAIN_CREATIVE_DRAFT_ID,
+    version,
+    draftId: applied.draftId,
     caseId: input.id,
     title: input.title,
     genre: input.genre,
@@ -552,6 +672,8 @@ export function buildBrainCreativeDraftComparisonFromInputs(input: {
     mountedLenses: extractMountedLensTitles(baseline.userPrompt),
     baseline,
     candidate: applied.candidate,
+    baselineSha256: computePromptPairSha256(baseline),
+    candidateSha256: computePromptPairSha256(applied.candidate),
     patches: applied.patches,
     metrics: {
       baselineSystemChars: baseline.systemPrompt.length,
@@ -572,40 +694,46 @@ export function buildBrainCreativeDraftComparisonFromInputs(input: {
     invariants: auditCreativeDraftInvariants(
       baseline,
       applied.candidate,
-      applied.combinedReplacementText
+      applied.combinedReplacementText,
+      version
     ),
   };
 }
 
 export function buildBrainCreativeDraftComparisonForCase(
   caseId: string,
-  opts?: { includeC04LensPatch?: boolean }
+  opts?: { version?: BrainCreativeDraftVersion; includeC04LensPatch?: boolean }
 ): BrainCreativeDraftCaseComparison {
-  const resolved = resolveDailyBrainSource("builtin_daily", caseId);
-  if (!resolved.ok) {
-    throw new Error(`[brain-creative-draft] Failed to load case ${caseId}: ${resolved.error}`);
+  const builtin = L1_BRAIN_EVAL_CASES.find((c) => c.id === caseId);
+  if (!builtin) {
+    throw new Error(`[brain-creative-draft] Failed to load daily builtin case ${caseId}.`);
   }
-  const src = resolved.source;
+  const ctx = resolveSnapshotContext(builtin.snapshot);
+  const state = clonePlain(builtin.snapshot.state);
+  const wakeReason = builtin.snapshot.options?.wakeReason || "离线评测快照回放";
+  const narrativeProfile = sanitizeNarrativeProfile(builtin.snapshot.options?.narrativeProfile);
+  const rhythmProfile = sanitizeRhythmProfile(builtin.snapshot.options?.rhythmProfile);
   return buildBrainCreativeDraftComparisonFromInputs({
-    id: src.sourceId,
-    title: src.title,
-    genre: src.genre,
-    mode: src.recommendedMode,
-    baseFloor: src.baseFloor,
-    ctx: src.ctx,
-    state: src.state,
-    wakeReason: src.wakeReason,
+    id: builtin.id,
+    title: `${builtin.id} · ${builtin.title}`,
+    genre: builtin.snapshot.genre,
+    mode: builtin.mode,
+    baseFloor: Math.max(0, Math.round(ctx.lastFloor || 0)),
+    ctx,
+    state,
+    wakeReason,
     options: {
-      narrativeProfile: src.effectiveOptions.narrativeProfile,
-      rhythmProfile: src.effectiveOptions.rhythmProfile,
+      narrativeProfile,
+      rhythmProfile,
     },
+    version: opts?.version,
     includeC04LensPatch: opts?.includeC04LensPatch,
   });
 }
 
 export function runBuiltinCreativeDraftSuite(
   caseIds: readonly string[] = DEFAULT_CREATIVE_DRAFT_CASE_IDS,
-  opts?: { includeC04LensPatch?: boolean }
+  opts?: { version?: BrainCreativeDraftVersion; includeC04LensPatch?: boolean }
 ): BrainCreativeDraftCaseComparison[] {
   return caseIds.map((id) => buildBrainCreativeDraftComparisonForCase(id, opts));
 }
@@ -627,10 +755,11 @@ export function formatCaseComparisonReport(
   );
 
   const sections = [
-    `## ${item.title} (${item.mode.toUpperCase()}, F${item.baseFloor})`,
+    `## ${item.title} (${item.mode.toUpperCase()}, F${item.baseFloor} · ${item.version})`,
     `- 题材：${item.genre}`,
     `- 唤醒原因：${item.wakeReason}`,
     `- 生产自动挂载透镜：${item.mountedLenses.length > 0 ? item.mountedLenses.join("、") : "（无）"}`,
+    `- Prompt 指纹：baseline=\`${item.baselineSha256}\` -> candidate=\`${item.candidateSha256}\``,
     `- 长度变化：System ${item.metrics.baselineSystemChars} -> ${item.metrics.candidateSystemChars} (${formatSigned(item.metrics.systemCharDelta)} chars)｜User ${item.metrics.baselineUserChars} -> ${item.metrics.candidateUserChars} (${formatSigned(item.metrics.userCharDelta)} chars)｜总计 ${item.metrics.baselineTotalChars} -> ${item.metrics.candidateTotalChars} (${formatSigned(item.metrics.totalCharDelta)} chars，约 ${formatSigned(item.metrics.estTokenDelta)} tok)`,
     `- 锚点替换明细：\n${patchLines.join("\n")}`,
     `- 协议与边界不变量（${item.invariants.allPassed ? "ALL PASS" : "HAS FAIL"}）：\n${invariantLines.join("\n")}`,
@@ -662,15 +791,18 @@ export function formatSuiteSummaryReport(
 ): string {
   const fullSet = new Set(opts?.fullCaseIds || []);
   const includeAllFull = fullSet.has("all") || fullSet.has("ALL");
+  const version = items[0]?.version ?? "v2";
+  const label =
+    version === "v1" ? BRAIN_CREATIVE_DRAFT_V1_LABEL : BRAIN_CREATIVE_DRAFT_V2_LABEL;
   const header = [
-    `# ${BRAIN_CREATIVE_DRAFT_LABEL}`,
+    `# ${label}`,
     `> 离线纯本地 Prompt 对照工具（零实时模型请求；基于生产 \`buildBrainInitPrompt\` / \`buildBrainTickPrompt\` 隔离副本局部替换）`,
     "",
-    "| Case | Mode | Floor | Mounted Lenses | System Delta | User Delta | Total Delta | Invariants |",
-    "| --- | --- | --- | --- | --- | --- | --- | --- |",
+    "| Case | Version | Mode | Floor | Mounted Lenses | System Delta | User Delta | Total Delta | Invariants |",
+    "| --- | --- | --- | --- | --- | --- | --- | --- | --- |",
     ...items.map(
       (it) =>
-        `| ${it.caseId} | ${it.mode} | F${it.baseFloor} | ${it.mountedLenses.join(" + ") || "无"} | ${formatSigned(it.metrics.systemCharDelta)} | ${formatSigned(it.metrics.userCharDelta)} | ${formatSigned(it.metrics.totalCharDelta)} (${formatSigned(it.metrics.estTokenDelta)} tok) | ${it.invariants.allPassed ? "PASS" : "FAIL"} |`
+        `| ${it.caseId} | ${it.version} | ${it.mode} | F${it.baseFloor} | ${it.mountedLenses.join(" + ") || "无"} | ${formatSigned(it.metrics.systemCharDelta)} | ${formatSigned(it.metrics.userCharDelta)} | ${formatSigned(it.metrics.totalCharDelta)} (${formatSigned(it.metrics.estTokenDelta)} tok) | ${it.invariants.allPassed ? "PASS" : "FAIL"} |`
     ),
   ].join("\n");
 
@@ -686,17 +818,22 @@ export function formatSuiteSummaryReport(
 }
 
 function parseCliArgs(argv: string[]): {
+  version: BrainCreativeDraftVersion;
   caseIds: string[];
   fullCaseIds: string[];
-  includeC04LensPatch: boolean;
+  includeC04LensPatch?: boolean;
 } {
+  let version: BrainCreativeDraftVersion = "v2";
   let caseIds: string[] = [...DEFAULT_CREATIVE_DRAFT_CASE_IDS];
   const fullCaseIds: string[] = [];
-  let includeC04LensPatch = true;
+  let includeC04LensPatch: boolean | undefined;
 
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
-    if (arg === "--system-only") {
+    if (arg === "--version" && (argv[i + 1] === "v1" || argv[i + 1] === "v2")) {
+      version = argv[i + 1] as BrainCreativeDraftVersion;
+      i += 1;
+    } else if (arg === "--system-only") {
       includeC04LensPatch = false;
     } else if (arg === "--cases" && argv[i + 1]) {
       caseIds = argv[i + 1]
@@ -715,7 +852,7 @@ function parseCliArgs(argv: string[]): {
     }
   }
 
-  return { caseIds, fullCaseIds, includeC04LensPatch };
+  return { version, caseIds, fullCaseIds, includeC04LensPatch };
 }
 
 const isDirectExecution =
@@ -727,6 +864,7 @@ const isDirectExecution =
 if (isDirectExecution) {
   const parsed = parseCliArgs(process.argv.slice(2));
   const results = runBuiltinCreativeDraftSuite(parsed.caseIds, {
+    version: parsed.version,
     includeC04LensPatch: parsed.includeC04LensPatch,
   });
   process.stdout.write(formatSuiteSummaryReport(results, { fullCaseIds: parsed.fullCaseIds }));

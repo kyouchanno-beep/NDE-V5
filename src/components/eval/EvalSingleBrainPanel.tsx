@@ -4,6 +4,7 @@ import {
   Check,
   Copy,
   Download,
+  Eye,
   FileJson,
   History,
   Play,
@@ -20,10 +21,13 @@ import {
   fetchSingleBrainSources,
   importEvalSnapshotJson,
   previewSingleBrainD0Branch,
+  previewSingleBrainPrompt,
   runSingleBrainLiveSimulation,
   type EvalWorkbenchPublicConfig,
   type SingleBrainCommitStatus,
   type SingleBrainD0Preview,
+  type SingleBrainPromptPreview,
+  type SingleBrainPromptVariant,
   type SingleBrainReportPrivacyMode,
   type SingleBrainRunIndexEntry,
   type SingleBrainRunRecord,
@@ -82,8 +86,13 @@ export function EvalSingleBrainPanel({
 }: EvalSingleBrainPanelProps) {
   const [sources, setSources] = useState<SingleBrainSourceCatalogItem[]>([]);
   const [selectedKey, setSelectedKey] = useState<string>("");
+  const [promptVariant, setPromptVariant] = useState<SingleBrainPromptVariant>("production");
   const [modeOverride, setModeOverride] = useState<"auto" | "init" | "tick">("auto");
   const [wakeReasonOverride, setWakeReasonOverride] = useState<string>("");
+
+  const [promptPreviewOpen, setPromptPreviewOpen] = useState(false);
+  const [promptPreview, setPromptPreview] = useState<SingleBrainPromptPreview | null>(null);
+  const [promptPreviewLoading, setPromptPreviewLoading] = useState(false);
 
   const [historyList, setHistoryList] = useState<SingleBrainRunIndexEntry[]>([]);
   const [activeRecord, setActiveRecord] = useState<SingleBrainRunRecord | null>(null);
@@ -135,6 +144,36 @@ export function EvalSingleBrainPanel({
   const importedSources = sources.filter((s) => s.sourceKind === "imported_snapshot");
   const dailyBuiltinSources = sources.filter((s) => s.sourceKind === "builtin_daily");
   const brainReady = Boolean(config?.brain.baseUrl && config?.brain.model);
+
+  useEffect(() => {
+    if (!promptPreviewOpen || !selectedSource) return;
+    let cancelled = false;
+    setPromptPreviewLoading(true);
+    void previewSingleBrainPrompt(
+      {
+        sourceKind: selectedSource.sourceKind,
+        sourceId: selectedSource.sourceId,
+        modeOverride: modeOverride === "auto" ? undefined : modeOverride,
+        wakeReasonOverride: wakeReasonOverride.trim() || undefined,
+        promptVariant,
+      },
+      accessToken
+    )
+      .then((res) => {
+        if (!cancelled) setPromptPreview(res.preview);
+      })
+      .catch((err) => {
+        if (!cancelled) {
+          setErrorMsg(err instanceof Error ? err.message : "加载 Prompt 预览失败。");
+        }
+      })
+      .finally(() => {
+        if (!cancelled) setPromptPreviewLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [promptPreviewOpen, selectedSource, modeOverride, wakeReasonOverride, promptVariant, accessToken]);
 
   const handleImportText = async (rawText: string) => {
     setErrorMsg(null);
@@ -193,6 +232,7 @@ export function EvalSingleBrainPanel({
           sourceId: selectedSource.sourceId,
           modeOverride: modeOverride === "auto" ? undefined : modeOverride,
           wakeReasonOverride: wakeReasonOverride.trim() || undefined,
+          promptVariant,
         },
         accessToken
       );
@@ -200,8 +240,13 @@ export function EvalSingleBrainPanel({
       setViewOrigin("live_resample");
       setBranchPreviews([]);
       setActiveTab("analysis");
+      const usedLabel =
+        res.record.promptVariantLabel ||
+        (res.record.promptVariant === "creative_draft_v2"
+          ? "实验候选 v2（Build A 互动创作二版）"
+          : "生产基线（默认）");
       setNoticeMsg(
-        `已完成 1 次真实 Brain 采样（${res.record.runId}，实际网络请求 ${res.record.callStats.actualNetworkDispatches}/1 次）。`
+        `已完成 1 次真实 Brain 采样（${res.record.runId} · ${usedLabel}，实际网络请求 ${res.record.callStats.actualNetworkDispatches}/1 次）。`
       );
       const histRes = await fetchSingleBrainRunsList(accessToken);
       setHistoryList(histRes.runs);
@@ -368,9 +413,9 @@ export function EvalSingleBrainPanel({
         </div>
       )}
 
-      {/* Source & Mode Selection Grid */}
+      {/* Source, Variant & Mode Selection Grid */}
       <div className="grid grid-cols-1 md:grid-cols-12 gap-3 items-end">
-        <div className="md:col-span-6 space-y-1">
+        <div className="md:col-span-5 space-y-1">
           <label
             htmlFor="single-brain-source-select"
             className="block text-xs font-medium"
@@ -422,7 +467,31 @@ export function EvalSingleBrainPanel({
           </div>
         </div>
 
-        <div className="md:col-span-2 space-y-1">
+        <div className="md:col-span-4 space-y-1">
+          <label
+            htmlFor="single-brain-variant-select"
+            className="block text-xs font-medium"
+            style={{ color: t.inkPrimary }}
+          >
+            Prompt 版本（默认生产基线）
+          </label>
+          <select
+            id="single-brain-variant-select"
+            value={promptVariant}
+            onChange={(e) => setPromptVariant(e.target.value as SingleBrainPromptVariant)}
+            className="w-full px-2.5 py-1.5 rounded-md border text-xs"
+            style={{
+              borderColor: promptVariant === "creative_draft_v2" ? t.accent : t.hairline,
+              backgroundColor: t.inputBg,
+              color: t.inkPrimary,
+            }}
+          >
+            <option value="production">生产基线（默认）</option>
+            <option value="creative_draft_v2">实验候选 v2（Build A 互动创作二版）</option>
+          </select>
+        </div>
+
+        <div className="md:col-span-3 space-y-1">
           <label
             htmlFor="single-brain-mode-select"
             className="block text-xs font-medium"
@@ -445,7 +514,7 @@ export function EvalSingleBrainPanel({
           </select>
         </div>
 
-        <div className="md:col-span-4 space-y-1">
+        <div className="md:col-span-12 space-y-1">
           <label
             htmlFor="single-brain-wake-reason"
             className="block text-xs font-medium"
@@ -465,31 +534,71 @@ export function EvalSingleBrainPanel({
         </div>
       </div>
 
-      {/* Pre-flight Summary */}
+      {/* Pre-flight Summary + 0-Call Exact Prompt Preview */}
       {selectedSource && (
         <div
-          className="px-3.5 py-2.5 rounded-md border text-xs space-y-1"
+          className="px-3.5 py-2.5 rounded-md border text-xs space-y-2"
           style={{ borderColor: t.hairline, backgroundColor: t.panelBg }}
         >
-          <div
-            className="flex flex-wrap items-center gap-x-3 gap-y-1 font-mono-code tabular-nums"
-            style={{ color: t.inkSecondary }}
-          >
-            <span className="font-sans font-medium" style={{ color: t.inkPrimary }}>
-              单次运行预检
-            </span>
-            <span aria-hidden="true">·</span>
-            <span>严格 1 次 Brain 网络请求（禁自动重试/降级/评审）</span>
-            <span aria-hidden="true">·</span>
-            <span>基准楼层 F{selectedSource.baseFloor}</span>
-            <span aria-hidden="true">·</span>
-            <span>预计输入约 {Math.max(1, Math.round(selectedSource.estPromptTokens / 100) / 10)}k tok</span>
-            <span aria-hidden="true">·</span>
-            <span>
-              D0 推力={selectedSource.effectiveOptions.d0PressureMode} / 主切口上限=
-              {selectedSource.effectiveOptions.d0MaxPlotSparks}
-            </span>
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div
+              className="flex flex-wrap items-center gap-x-3 gap-y-1 font-mono-code tabular-nums"
+              style={{ color: t.inkSecondary }}
+            >
+              <span className="font-sans font-medium" style={{ color: t.inkPrimary }}>
+                单次运行预检
+              </span>
+              <span aria-hidden="true">·</span>
+              <span
+                className="font-sans font-medium"
+                style={{ color: promptVariant === "creative_draft_v2" ? t.accent : t.inkPrimary }}
+              >
+                {promptVariant === "creative_draft_v2"
+                  ? "实验候选 v2（仅隔离替换 System step2，不改生产与 C04）"
+                  : "生产基线（原样生产 Prompt）"}
+              </span>
+              <span aria-hidden="true">·</span>
+              <span>严格 1 次 Brain 网络请求（禁自动重试/降级/评审）</span>
+              <span aria-hidden="true">·</span>
+              <span>基准楼层 F{selectedSource.baseFloor}</span>
+              <span aria-hidden="true">·</span>
+              <span>
+                预计输入约{" "}
+                {Math.max(
+                  1,
+                  Math.round(
+                    ((promptPreview &&
+                      promptPreview.sourceId === selectedSource.sourceId &&
+                      promptPreview.promptVariant === promptVariant
+                      ? promptPreview.estPromptTokens
+                      : selectedSource.estPromptTokens) /
+                      100)
+                  ) / 10
+                )}
+                k tok
+              </span>
+              <span aria-hidden="true">·</span>
+              <span>
+                D0 推力={selectedSource.effectiveOptions.d0PressureMode} / 主切口上限=
+                {selectedSource.effectiveOptions.d0MaxPlotSparks}
+              </span>
+            </div>
+
+            <button
+              type="button"
+              onClick={() => setPromptPreviewOpen((v) => !v)}
+              className="inline-flex items-center gap-1.5 px-2.5 py-1 text-[11px] rounded border cursor-pointer shrink-0"
+              style={{
+                borderColor: promptPreviewOpen ? t.accent : t.hairline,
+                backgroundColor: t.surfaceSubtle,
+                color: t.inkPrimary,
+              }}
+            >
+              <Eye className="w-3.5 h-3.5" />
+              {promptPreviewOpen ? "收起即将发送的 Prompt" : "预览即将发送的完整 Prompt（0 请求）"}
+            </button>
           </div>
+
           {selectedSource.wakeupPreview && (
             <div className="text-[11px]" style={{ color: t.inkMuted }}>
               导出时唤醒判断：{selectedSource.wakeupPreview.shouldWake ? "应唤醒" : "暂不自动唤醒"}（
@@ -499,6 +608,98 @@ export function EvalSingleBrainPanel({
           {!brainReady && (
             <div className="text-[11px]" style={{ color: t.accent }}>
               尚未配置 Brain 模型（请点击上方「去配置模型」填写 Base URL 与模型 ID）。
+            </div>
+          )}
+
+          {promptPreviewOpen && (
+            <div
+              className="mt-2 pt-2.5 border-t space-y-2.5"
+              style={{ borderColor: t.hairline }}
+            >
+              {promptPreviewLoading || !promptPreview ? (
+                <div className="text-[11px]" style={{ color: t.inkMuted }}>
+                  正在本地组装与实际发送逐字节一致的 Prompt 预览…
+                </div>
+              ) : (
+                <>
+                  <div
+                    className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] font-mono-code"
+                    style={{ color: t.inkSecondary }}
+                  >
+                    <span>版本={promptPreview.promptVariant}</span>
+                    <span>·</span>
+                    <span>SHA256={promptPreview.promptSha256}</span>
+                    <span>·</span>
+                    <span>
+                      System={promptPreview.systemChars}字
+                      {promptPreview.systemCharDeltaFromProduction !== 0
+                        ? ` (${promptPreview.systemCharDeltaFromProduction > 0 ? "+" : ""}${promptPreview.systemCharDeltaFromProduction} vs 生产)`
+                        : " (与生产一致)"}
+                    </span>
+                    <span>·</span>
+                    <span>User={promptPreview.userChars}字</span>
+                    <span>·</span>
+                    <span>估算 {promptPreview.estPromptTokens} tok</span>
+                    <span>·</span>
+                    <span>
+                      挂载透镜={promptPreview.mountedLenses.join("、") || "无"}
+                    </span>
+                  </div>
+                  <div className="text-[11px]" style={{ color: t.inkMuted }}>
+                    此预览与「运行 1 次真实 Brain 模拟」共用同一后端组装函数，确保预览与实际发送内容逐字节一致。
+                  </div>
+
+                  {promptPreview.systemDiffFromProduction && (
+                    <div className="space-y-1">
+                      <div className="text-[11px] font-medium" style={{ color: t.accent }}>
+                        相对生产基线的 System Diff（User Prompt 与 C04 透镜 0 改动）
+                      </div>
+                      <pre
+                        className="p-2.5 rounded border text-[11px] font-mono-code whitespace-pre-wrap overflow-x-auto max-h-56"
+                        style={{
+                          borderColor: t.hairline,
+                          backgroundColor: t.surfaceSubtle,
+                          color: t.inkPrimary,
+                        }}
+                      >
+                        {promptPreview.systemDiffFromProduction}
+                      </pre>
+                    </div>
+                  )}
+
+                  <div className="space-y-1">
+                    <div className="text-[11px] font-medium" style={{ color: t.inkPrimary }}>
+                      即将发送的完整 System Prompt（{promptPreview.systemChars} 字）
+                    </div>
+                    <pre
+                      className="p-2.5 rounded border text-[11px] font-mono-code whitespace-pre-wrap overflow-x-auto max-h-56"
+                      style={{
+                        borderColor: t.hairline,
+                        backgroundColor: t.surfaceSubtle,
+                        color: t.inkSecondary,
+                      }}
+                    >
+                      {promptPreview.systemPrompt}
+                    </pre>
+                  </div>
+
+                  <div className="space-y-1">
+                    <div className="text-[11px] font-medium" style={{ color: t.inkPrimary }}>
+                      即将发送的完整 User Prompt（{promptPreview.userChars} 字）
+                    </div>
+                    <pre
+                      className="p-2.5 rounded border text-[11px] font-mono-code whitespace-pre-wrap overflow-x-auto max-h-64"
+                      style={{
+                        borderColor: t.hairline,
+                        backgroundColor: t.surfaceSubtle,
+                        color: t.inkPrimary,
+                      }}
+                    >
+                      {promptPreview.userPrompt}
+                    </pre>
+                  </div>
+                </>
+              )}
             </div>
           )}
         </div>
@@ -544,8 +745,9 @@ export function EvalSingleBrainPanel({
             </option>
             {historyList.map((h) => (
               <option key={h.runId} value={h.runId}>
-                [{h.commitStatus === "committed" ? "落盘" : "未落盘"}] {h.title.slice(0, 22)} ·{" "}
-                {h.requestedModel} · {h.createdAt.slice(5, 16).replace("T", " ")}
+                [{h.commitStatus === "committed" ? "落盘" : "未落盘"} ·{" "}
+                {h.promptVariant === "creative_draft_v2" ? "候选v2" : "生产"}] {h.title.slice(0, 20)}{" "}
+                · {h.requestedModel} · {h.createdAt.slice(5, 16).replace("T", " ")}
               </option>
             ))}
           </select>
@@ -582,6 +784,23 @@ export function EvalSingleBrainPanel({
                 </span>
                 <span className="font-medium" style={{ color: statusColor }}>
                   {statusMeta.label}
+                </span>
+                <span
+                  className="text-[11px] font-mono-code px-1.5 py-0.5 rounded border"
+                  style={{
+                    borderColor:
+                      activeRecord.promptVariant === "creative_draft_v2" ? t.accent : t.hairline,
+                    color:
+                      activeRecord.promptVariant === "creative_draft_v2"
+                        ? t.accent
+                        : t.inkSecondary,
+                  }}
+                >
+                  版本：
+                  {activeRecord.promptVariantLabel ||
+                    (activeRecord.promptVariant === "creative_draft_v2"
+                      ? "实验候选 v2（Build A 互动创作二版）"
+                      : "生产基线（默认）")}
                 </span>
                 <span
                   className="text-[11px] font-mono-code px-1.5 py-0.5 rounded border"
@@ -1002,6 +1221,30 @@ export function EvalSingleBrainPanel({
           {/* Tab 4: Actual Sent Prompts */}
           {activeTab === "prompts" && (
             <div className="space-y-3">
+              <div
+                className="flex flex-wrap items-center gap-x-3 gap-y-1 px-3 py-2 rounded border text-[11px] font-mono-code"
+                style={{
+                  borderColor: t.hairline,
+                  backgroundColor: t.surfaceSubtle,
+                  color: t.inkSecondary,
+                }}
+              >
+                <span>
+                  实际采用版本=
+                  {activeRecord.promptVariant || "production"}（
+                  {activeRecord.promptVariantLabel ||
+                    (activeRecord.promptVariant === "creative_draft_v2"
+                      ? "实验候选 v2（Build A 互动创作二版）"
+                      : "生产基线（默认）")}
+                  ）
+                </span>
+                {activeRecord.prompts.promptSha256 && (
+                  <>
+                    <span>·</span>
+                    <span>Prompt 指纹 SHA256={activeRecord.prompts.promptSha256}</span>
+                  </>
+                )}
+              </div>
               <div className="space-y-1">
                 <h4 className="text-xs font-semibold" style={{ color: t.inkPrimary }}>
                   System Prompt（{activeRecord.prompts.systemChars} 字）
