@@ -205,6 +205,24 @@ export class NdeV5Orchestrator {
     msgIdx?: number;
   } | null = null;
   private activeGenerationAuditId = "";
+  private generationAttemptSeq = 0;
+  private activeGenerationAttempt: {
+    seq: number;
+    generationId: string;
+    chatBindingKey: string;
+    genType: string;
+    isSameFloorGen: boolean;
+    startedChatLength: number;
+    startedLastFloor: number;
+    startedLastIsUser: boolean;
+    startedLatestUserFloor: number;
+    startedLatestUserHash: string;
+    preAttemptSessionMeta: NdeV5State["sessionMeta"];
+    prevLastShownSparkIds: string[];
+    compiledUserTurnKey: string;
+    reconciledWithNewUserMessage: boolean;
+  } | null = null;
+  private lastRecordedUserTurnSig = "";
   private activeBrainFloor: number | null = null;
   public lastContextSnapshot: ContextTokenSnapshot | null = null;
   public measuringContext = false;
@@ -1074,10 +1092,13 @@ export class NdeV5Orchestrator {
       checkApiErrorPlaceholder?: boolean;
     } = {}
   ): {
+    chatLength: number;
     lastFloor: number;
+    lastIsUser: boolean;
     isBypassMode: boolean;
     hasCharCardBio: boolean;
     hasExplicitDirectorNote: boolean;
+    latestUserFloor: number;
     latestUserText: string;
     assistantTurnCount: number;
     latestAssistant: {
@@ -1090,7 +1111,9 @@ export class NdeV5Orchestrator {
   } {
     const ctx = this.host.getSTContext() || {};
     const chat: RawChatMessage[] = Array.isArray(ctx.chat) ? ctx.chat : [];
-    const lastFloor = chat.length - 1;
+    const chatLength = chat.length;
+    const lastFloor = chatLength - 1;
+    const lastIsUser = lastFloor >= 0 ? Boolean(chat[lastFloor]?.is_user) : false;
     const oracleMeta = ctx.chatMetadata?.catgod_oracle;
     const isBypassMode = Boolean(oracleMeta?.chatMode || oracleMeta?.offStageMode);
 
@@ -1142,11 +1165,13 @@ export class NdeV5Orchestrator {
     }
 
     let hasExplicitDirectorNote = false;
+    let latestUserFloor = -1;
     let latestUserText = "";
     if (options.checkExplicitDirectorNote) {
       const stripTags = parseTagList(this.apiSettings.customStripTags);
       for (let i = lastFloor; i >= 0; i--) {
         if (chat[i]?.is_user) {
+          latestUserFloor = i;
           latestUserText = stripNoiseTagsFromUserText(String(chat[i].mes || ""), stripTags);
           hasExplicitDirectorNote = detectExplicitDirectorNote(latestUserText);
           break;
@@ -1165,10 +1190,13 @@ export class NdeV5Orchestrator {
     }
 
     return {
+      chatLength,
       lastFloor,
+      lastIsUser,
       isBypassMode,
       hasCharCardBio,
       hasExplicitDirectorNote,
+      latestUserFloor,
       latestUserText,
       assistantTurnCount,
       latestAssistant,
@@ -1694,6 +1722,7 @@ export class NdeV5Orchestrator {
     this.lastFailedSyncSignature = "";
     this.lastFailedSyncSnap = null;
     this.pendingContinueRefresh = null;
+    this.invalidateActiveGeneration("chat_switch");
     this.activeGenerationAuditId = "";
     this.lastSyncedProseByFloor.clear();
     const tideZh: Record<string, string> = {
@@ -1766,6 +1795,8 @@ export class NdeV5Orchestrator {
     hasExplicitDirectorNote: boolean,
     opts?: {
       fromGenerationStarted?: boolean;
+      generationId?: string;
+      replaceAuditId?: string;
       currentLastFloor?: number;
       targetFloor?: number;
       genType?: string;
@@ -1793,7 +1824,9 @@ export class NdeV5Orchestrator {
       Boolean(d0CuesText);
 
     if (opts?.fromGenerationStarted) {
-      const generationId = `gen_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
+      const generationId =
+        (opts.replaceAuditId || opts.generationId || "").trim() ||
+        `gen_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
       const genType = (opts.genType || "normal").trim() || "normal";
       const targetFloor =
         typeof opts.targetFloor === "number" && opts.targetFloor >= 0
@@ -1814,7 +1847,7 @@ export class NdeV5Orchestrator {
         rawD0Text.length > 2200
           ? `${rawD0Text.slice(0, 2200)}\n…[审计截断，共 ${rawD0Text.length} 字]`
           : rawD0Text;
-      this.state.d0AuditTrail.unshift({
+      const nextAuditEntry = {
         generationId,
         floor: targetFloor,
         genType,
@@ -1829,7 +1862,15 @@ export class NdeV5Orchestrator {
         injectedD0Summary: compiled.injectedD0Summary,
         ...(userInputExcerpt ? { userInputExcerpt } : {}),
         ...(d0TextExcerpt ? { d0TextExcerpt } : {}),
-      });
+      };
+      const existingIdx = opts.replaceAuditId
+        ? this.state.d0AuditTrail.findIndex((e) => e.generationId === opts.replaceAuditId)
+        : -1;
+      if (existingIdx >= 0) {
+        this.state.d0AuditTrail[existingIdx] = nextAuditEntry;
+      } else {
+        this.state.d0AuditTrail.unshift(nextAuditEntry);
+      }
       if (this.state.d0AuditTrail.length > SLOT_CAPS.MAX_D0_AUDIT_ENTRIES) {
         this.state.d0AuditTrail = this.state.d0AuditTrail.slice(0, SLOT_CAPS.MAX_D0_AUDIT_ENTRIES);
       }
@@ -2306,6 +2347,7 @@ export class NdeV5Orchestrator {
     this.lastFailedSyncSignature = "";
     this.lastFailedSyncSnap = null;
     this.pendingContinueRefresh = null;
+    this.invalidateActiveGeneration("reset");
     this.activeGenerationAuditId = "";
     this.lastSyncedProseByFloor.clear();
     this.lastShownSparkIds = [];
@@ -4122,6 +4164,7 @@ export class NdeV5Orchestrator {
   public destroy(): void {
     if (this.disposed) return;
     this.disposed = true;
+    this.invalidateActiveGeneration("reset");
     this.abortTasks(["brain", "sync", "writers", "test"]);
     if (this.swipeDebounceTimer) {
       clearTimeout(this.swipeDebounceTimer);
@@ -4235,11 +4278,123 @@ export class NdeV5Orchestrator {
     }, initialDelayMs);
   }
 
+  private invalidateActiveGeneration(
+    reason: "completed" | "cancelled" | "chat_switch" | "history_mutated" | "reset"
+  ): void {
+    const prev = this.activeGenerationAttempt;
+    this.generationAttemptSeq += 1;
+    this.activeGenerationAttempt = null;
+    if (reason === "chat_switch" || reason === "history_mutated" || reason === "reset") {
+      this.lastRecordedUserTurnSig = "";
+    }
+    if (!prev) return;
+    if (reason === "cancelled") {
+      if (this.activeGenerationAuditId === prev.generationId) {
+        this.activeGenerationAuditId = "";
+      }
+      const wasProvisionalOnly =
+        !prev.reconciledWithNewUserMessage && !prev.startedLastIsUser && !prev.isSameFloorGen;
+      if (wasProvisionalOnly) {
+        if (Array.isArray(this.state.d0AuditTrail)) {
+          this.state.d0AuditTrail = this.state.d0AuditTrail.filter(
+            (e) => e.generationId !== prev.generationId
+          );
+        }
+        if (prev.preAttemptSessionMeta) {
+          this.state.sessionMeta = clonePlain(prev.preAttemptSessionMeta);
+        }
+        this.syncBridgeToTavern(false);
+      }
+      this.lastShownSparkIds = [...prev.prevLastShownSparkIds];
+    }
+  }
+
+  private recordUserTurnOnce(floor: number, userText: string): boolean {
+    const trimmed = String(userText || "").trim();
+    if (!trimmed || floor < 0) return false;
+    const turnSig = `${this.state.chatBindingKey}:${floor}:${this.hashMini(trimmed)}`;
+    if (turnSig === this.lastRecordedUserTurnSig) {
+      return false;
+    }
+    const userTurnMeta = recordSessionUserTurn(
+      this.state.sessionMeta,
+      Math.max(0, floor),
+      trimmed
+    );
+    this.state.sessionMeta = userTurnMeta.sessionMeta;
+    this.lastRecordedUserTurnSig = turnSig;
+    return Boolean(userTurnMeta.triggeredAnchor);
+  }
+
+  /**
+   * Synchronous reconciliation for normal SillyTavern sends where `GENERATION_STARTED` (and
+   * `GENERATION_AFTER_COMMANDS`) fire BEFORE `sendMessageAsUser` appends the new user message
+   * into `chat`. When `MESSAGE_SENT` / `USER_MESSAGE_RENDERED` (or pre-combine hook) arrives
+   * for the active generation attempt, re-compile `@D0` and update `injectPrompts`,
+   * `sessionMeta`, and the same `d0AuditTrail` entry in-place before host prompt assembly.
+   */
+  private reconcileActiveGenerationWithLatestUserMessage(msgIdx?: unknown): void {
+    if (this.disposed) return;
+    const attempt = this.activeGenerationAttempt;
+    if (!attempt || attempt.isSameFloorGen) return;
+
+    this.ensureActiveChatSynced();
+    if (this.disposed) return;
+    if (
+      this.activeGenerationAttempt !== attempt ||
+      this.state.chatBindingKey !== attempt.chatBindingKey
+    ) {
+      return;
+    }
+
+    const probe = this.probeLiveChatTimeline({ checkExplicitDirectorNote: true });
+    if (this.disposed || probe.latestUserFloor < 0) return;
+
+    const latestUserHash = this.hashMini(probe.latestUserText);
+    const hasNewUserMessage =
+      probe.latestUserFloor > attempt.startedLatestUserFloor ||
+      (probe.chatLength > attempt.startedChatLength && probe.lastIsUser) ||
+      (probe.latestUserFloor === attempt.startedLatestUserFloor &&
+        probe.lastIsUser &&
+        latestUserHash !== attempt.startedLatestUserHash);
+    if (!hasNewUserMessage) return;
+
+    if (typeof msgIdx === "number" && msgIdx >= 0 && msgIdx < probe.latestUserFloor) {
+      return;
+    }
+
+    const compiledKey = `${probe.latestUserFloor}:${latestUserHash}`;
+    if (attempt.compiledUserTurnKey === compiledKey) {
+      return;
+    }
+
+    const triggeredAnchor = this.recordUserTurnOnce(probe.latestUserFloor, probe.latestUserText);
+    if (triggeredAnchor) {
+      this.persistState();
+    }
+
+    const targetFloor = probe.lastFloor >= 0 ? probe.lastFloor + 1 : 0;
+    attempt.compiledUserTurnKey = compiledKey;
+    attempt.reconciledWithNewUserMessage = true;
+
+    this.syncBridgeToTavern(probe.hasExplicitDirectorNote, {
+      fromGenerationStarted: true,
+      replaceAuditId: attempt.generationId,
+      currentLastFloor: probe.lastFloor,
+      targetFloor,
+      genType: attempt.genType,
+      latestUserInput: probe.latestUserText,
+    });
+    this.emit();
+  }
+
   public bindTavernEvents(): void {
-    const tEv = this.host.tavernEvents || {};
+    const ctxEv = (this.host.getSTContext?.()?.eventTypes || {}) as Record<string, string>;
+    const tEv: Record<string, string> = { ...ctxEv, ...(this.host.tavernEvents || {}) };
     if (!this.host.eventOn) return;
 
     const onChatSwitch = () => {
+      this.invalidateActiveGeneration("chat_switch");
       this.abortTasks(["brain", "sync", "writers", "test"]);
       this.worldbookCacheKey = "";
       this.worldbookCacheEntries = [];
@@ -4319,17 +4474,45 @@ export class NdeV5Orchestrator {
         }
         const isSameFloorGen =
           genStr === "swipe" || genStr === "regenerate" || genStr === "continue";
-        if (!isSameFloorGen && probe.latestUserText.trim()) {
-          const userTurnMeta = recordSessionUserTurn(
-            this.state.sessionMeta,
-            Math.max(0, probe.lastFloor),
-            probe.latestUserText
-          );
-          this.state.sessionMeta = userTurnMeta.sessionMeta;
-          if (userTurnMeta.triggeredAnchor) {
+        const normalizedGenType = genStr || "normal";
+        const preAttemptSessionMeta = clonePlain(this.state.sessionMeta);
+        const prevLastShownSparkIds = [...this.lastShownSparkIds];
+        const generationId = `gen_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
+        const startedLatestUserHash =
+          probe.latestUserFloor >= 0 ? this.hashMini(probe.latestUserText) : "";
+
+        // Only record a user turn at GENERATION_STARTED when the chat tail is already a user message
+        // (e.g. pre-pushed via /send or legacy harness). In real SillyTavern normal sends,
+        // GENERATION_STARTED fires BEFORE sendMessageAsUser pushes the new user message, so
+        // probe.lastIsUser is false and recording will happen once when MESSAGE_SENT arrives.
+        if (!isSameFloorGen && probe.lastIsUser && probe.latestUserFloor >= 0 && probe.latestUserText.trim()) {
+          const triggeredAnchor = this.recordUserTurnOnce(probe.latestUserFloor, probe.latestUserText);
+          if (triggeredAnchor) {
             this.persistState();
           }
         }
+
+        const seq = ++this.generationAttemptSeq;
+        this.activeGenerationAttempt = {
+          seq,
+          generationId,
+          chatBindingKey: this.state.chatBindingKey,
+          genType: normalizedGenType,
+          isSameFloorGen,
+          startedChatLength: probe.chatLength,
+          startedLastFloor: probe.lastFloor,
+          startedLastIsUser: probe.lastIsUser,
+          startedLatestUserFloor: probe.latestUserFloor,
+          startedLatestUserHash,
+          preAttemptSessionMeta,
+          prevLastShownSparkIds,
+          compiledUserTurnKey:
+            probe.lastIsUser && probe.latestUserFloor >= 0
+              ? `${probe.latestUserFloor}:${startedLatestUserHash}`
+              : "",
+          reconciledWithNewUserMessage: false,
+        };
+
         const targetFloor = isSameFloorGen
           ? probe.latestAssistant
             ? probe.latestAssistant.floor
@@ -4339,16 +4522,59 @@ export class NdeV5Orchestrator {
             : 0;
         this.syncBridgeToTavern(probe.hasExplicitDirectorNote, {
           fromGenerationStarted: true,
+          generationId,
           currentLastFloor: probe.lastFloor,
           targetFloor,
-          genType: genStr || "normal",
+          genType: normalizedGenType,
           latestUserInput: probe.latestUserText,
         });
         this.emit();
       }
     );
 
+    const userMsgArrivalEvents = Array.from(
+      new Set(
+        [
+          tEv.MESSAGE_SENT || "message_sent",
+          tEv.USER_MESSAGE_RENDERED || "user_message_rendered",
+        ].filter(Boolean)
+      )
+    );
+    for (const evName of userMsgArrivalEvents) {
+      this.registerEvent(evName, (msgIdx: unknown) => {
+        this.reconcileActiveGenerationWithLatestUserMessage(msgIdx);
+      });
+    }
+
+    this.registerEvent(
+      tEv.GENERATION_AFTER_COMMANDS || "GENERATION_AFTER_COMMANDS",
+      (genType: unknown, _opts: unknown, dryRun: unknown) => {
+        const genStr = typeof genType === "string" ? genType.toLowerCase() : "";
+        if (dryRun || genStr === "quiet" || genStr === "impersonate") return;
+        this.reconcileActiveGenerationWithLatestUserMessage();
+      }
+    );
+
+    this.registerEvent(
+      tEv.GENERATE_BEFORE_COMBINE_PROMPTS || "generate_before_combine_prompts",
+      () => {
+        this.reconcileActiveGenerationWithLatestUserMessage();
+      }
+    );
+
+    this.registerEvent(tEv.GENERATION_STOPPED || "generation_stopped", () => {
+      if (!this.activeGenerationAttempt) return;
+      this.invalidateActiveGeneration("cancelled");
+      this.emit();
+    });
+
+    this.registerEvent(tEv.GENERATION_ENDED || "generation_ended", () => {
+      if (!this.activeGenerationAttempt) return;
+      this.invalidateActiveGeneration("completed");
+    });
+
     this.registerEvent(tEv.MESSAGE_RECEIVED || "message_received", async () => {
+      this.invalidateActiveGeneration("completed");
       this.ensureActiveChatSynced();
       if (!this.state.enabled) return;
       const probe = this.probeLiveChatTimeline({
@@ -4410,6 +4636,7 @@ export class NdeV5Orchestrator {
     });
 
     this.registerEvent(tEv.MESSAGE_SWIPED || "message_swiped", (msgIdx: unknown) => {
+      this.invalidateActiveGeneration("history_mutated");
       const aborted = this.abortTasks(["brain", "sync"]);
       this.ensureActiveChatSynced();
       const probe = this.probeLiveChatTimeline();
@@ -4455,6 +4682,7 @@ export class NdeV5Orchestrator {
     });
 
     this.registerEvent(tEv.MESSAGE_DELETED || "message_deleted", () => {
+      this.invalidateActiveGeneration("history_mutated");
       const aborted = this.abortTasks(["brain", "sync"]);
       this.ensureActiveChatSynced();
       const probe = this.probeLiveChatTimeline();
