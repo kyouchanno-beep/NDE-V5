@@ -1,6 +1,12 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { formatFunnelBoardSummary, selectTailConditionalOperators } from "./funnel";
+import {
+  formatFunnelBoardSummary,
+  migrateV533StateFields,
+  sanitizeFunnelState,
+  selectTailConditionalOperators,
+} from "./funnel";
+import { validateAndSanitizeSyncResult } from "./llm";
 import { buildBrainTickPrompt, buildSyncPrompt } from "./prompts";
 import {
   applySyncResult,
@@ -94,12 +100,15 @@ function makeCtx(
 
 /**
  * Builds the desensitized F2 -> F4 baseline via production `mergeBrainPayload` + `applySyncResult`:
- * - F2 Brain Init creates SP_2_1 (topic A: booking/shooting, opening with a location condition)
- *   and SP_2_2 (ambient household cue).
+ * - F2 Brain Init creates spA (topic A: booking/shooting, opening with a location condition)
+ *   and spB (ambient household cue).
  * - F4 Sync reports `in_progress_spark_ids=[spA]`, `consumed_spark_ids=[]`, `improv_seed=""`,
- *   `next_stage_mode="play_picks"`, omitted `player_stance` (as Spread does not mount `player_stance`).
+ *   `next_stage_mode="play_picks"`, omitted `player_stance` (Spread L0 does not mount `player_stance`).
  */
-function buildDesensitizedF2ToF4Baseline(sparkTextOverride?: string): {
+function buildDesensitizedF2ToF4Baseline(
+  sparkTextOverride?: string,
+  extraSparkOpts?: { focusTag?: string }
+): {
   state: NdeV5State;
   spA: string;
 } {
@@ -116,6 +125,7 @@ function buildDesensitizedF2ToF4Baseline(sparkTextOverride?: string): {
             "在便利店吧台或返家后，林晚顺手递出接单建档问卷与样片清单，想先把拍照流程定下来。",
           trigger_hint: "两人坐下或刚进家门时",
           character_stance: "林晚急着筹备接单补贴房租",
+          ...(extraSparkOpts?.focusTag ? { focus_tag: extraSparkOpts.focusTag } : {}),
         },
         {
           onstage_spark: "门口信箱露出半截未拆的物业催缴单，提醒家里已空了两周。",
@@ -154,18 +164,19 @@ function buildDesensitizedF2ToF4Baseline(sparkTextOverride?: string): {
   return { state: st, spA };
 }
 
-test("D-1 (Label Misplacement & Target Binding): deriveFocusLabel skips leading location/timing clauses, preserves enumerations & non-framing actions, and buildSyncPrompt binds concrete observed card without breaking Spread L0 gating", () => {
-  // 1a) Desensitized F2 -> F4 with location-condition lead clause
+test("D-1 (Wordlist-Free Focus Context & Target Binding): preserves identifiable matter for condition-leading and action-leading cards without wordlists, prefers structured focusTag, and binds concrete observed card in Sync without breaking Spread L0 gating", () => {
+  // 1a) Condition-leading card (desensitized F2 -> F4): must preserve the concrete matter rather than collapsing to location only
   const { state: stF4, spA } = buildDesensitizedF2ToF4Baseline();
   assert.equal(stF4.macro.funnel?.mode, "candidate");
   const focus = stF4.macro.funnel?.candidate?.focus || "";
-  assert.ok(
-    !focus.includes("便利店吧台或返家后"),
-    `Candidate focus must NOT collapse to location condition preamble, got: ${focus}`
+  assert.notEqual(
+    focus,
+    "在便利店吧台或返家后",
+    "Candidate focus MUST NOT collapse to location condition only"
   );
   assert.ok(
-    focus.includes("接单建档问卷") || focus.includes("建档"),
-    `Candidate focus must capture core event, got: ${focus}`
+    focus.includes("接单建档问卷") && focus.includes("拍照流程"),
+    `Candidate focus must retain identifiable matter context, got: ${focus}`
   );
   assert.equal(stF4.macro.funnel?.candidate?.engagedTurns, 1);
   assert.equal(stF4.macro.funnel?.candidate?.hasStructuredHook, false);
@@ -176,23 +187,69 @@ test("D-1 (Label Misplacement & Target Binding): deriveFocusLabel skips leading 
   assert.ok(board.detail.includes("正文已起手"), "Board summary must reflect prose-only unconfirmed opening");
   assert.ok(!board.detail.includes("已投入 1/2 轮"), "Unconfirmed prose-only opening must not claim 1/2 invested turns");
 
-  // 1b) Enumeration punctuation `、` stays intact after stripping framing clause
+  // 1b) Advisor's exact action-leading counterexample starting with "借" ("借款人终于答应提前还款，林晚却迟迟不肯收钱"):
+  //     Wordlist-free context preservation MUST keep BOTH the repayment promise and the hesitation!
+  const loanCase = buildDesensitizedF2ToF4Baseline("借款人终于答应提前还款，林晚却迟迟不肯收钱。");
+  const loanFocus = loanCase.state.macro.funnel?.candidate?.focus || "";
+  assert.ok(
+    loanFocus.includes("借款人终于答应提前还款") && loanFocus.includes("林晚却迟迟不肯收钱"),
+    `Action-leading clause starting with '借' must NEVER be skipped, got: ${loanFocus}`
+  );
+
+  // 1c) Compact enumeration & non-framing action clauses stay completely identifiable
   const enumCase = buildDesensitizedF2ToF4Baseline("便利店吧台或返家后，商量建档、拍照和接单。");
-  assert.equal(
-    enumCase.state.macro.funnel?.candidate?.focus,
-    "商量建档、拍照和接单",
-    "Enumeration `、` inside core event clause must remain intact"
+  assert.ok(
+    (enumCase.state.macro.funnel?.candidate?.focus || "").includes("商量建档、拍照和接单"),
+    `Enumeration inside matter must remain intact, got: ${enumCase.state.macro.funnel?.candidate?.focus}`
   );
-
-  // 1c) Non-framing action clause ending in locative character ("里") is NOT wrongly skipped
   const actionLocative = buildDesensitizedF2ToF4Baseline("玄骨把血玉蜘蛛放进石匣里，神色莫测。");
-  assert.equal(
-    actionLocative.state.macro.funnel?.candidate?.focus,
-    "玄骨把血玉蜘蛛放进石匣里",
-    "Action clause ending in locative `里` without framing lead must NOT be misclassified as a setting preamble"
+  assert.ok(
+    (actionLocative.state.macro.funnel?.candidate?.focus || "").includes("玄骨把血玉蜘蛛放进石匣里"),
+    `Action clause ending in locative must remain intact, got: ${actionLocative.state.macro.funnel?.candidate?.focus}`
   );
 
-  // 1d) F6 Sync prompt explicitly binds spA + real matter + unconfirmed tag + player input audit + same-table multi-topic rule
+  // 1d) Structured `focusTag` takes priority over raw prose context when present
+  const taggedCase = buildDesensitizedF2ToF4Baseline(
+    "在便利店吧台或返家后，林晚顺手递出接单建档问卷与样片清单。",
+    { focusTag: "筹备接单与拍照方案" }
+  );
+  assert.equal(
+    taggedCase.state.macro.funnel?.candidate?.focus,
+    "筹备接单与拍照方案",
+    "Reliable structured focusTag must take priority over raw prose fallback"
+  );
+
+  // 1e) Shared location + same NPC in next turn's fact_line MUST NOT count as player investment proof
+  const stSameVenuePureB = applySyncResult(
+    stF4,
+    {
+      fact_line: "在便利店吧台，陈默把面推回给林晚，只追问父母为什么不告而别。",
+      fact_involved: ["陈默", "林晚"],
+      consumed_spark_ids: [],
+      in_progress_spark_ids: [],
+      expired_spark_ids: [],
+      improv_seed: "",
+      intensity: "friction",
+      tension_mood: "neutral",
+      scene_shifted: false,
+      next_stage_mode: "play_picks",
+      d0_pick_ids: [spA],
+    },
+    6,
+    0,
+    5,
+    { d0PressureMode: "auto", playerName: "陈默" }
+  ).state;
+  assert.equal(
+    stSameVenuePureB.macro.funnel?.mode,
+    "candidate",
+    "Shared venue text ('便利店吧台') + co-occurring NPC MUST NOT promote unconfirmed Candidate A to Converged"
+  );
+  assert.equal(stSameVenuePureB.macro.funnel?.candidate?.engagedTurns, 1);
+  assert.equal(stSameVenuePureB.macro.funnel?.candidate?.hasStructuredHook, false);
+  assert.equal(stSameVenuePureB.micro.pendingConvergePierce, false);
+
+  // 1f) F6 Sync prompt explicitly binds spA + concrete matter + unconfirmed tag + player input audit + same-table multi-topic rule
   const ctx6 = makeCtx(
     6,
     "我把一半面推回给她，只盯着她的眼睛问：爸妈这次连条消息都没留，他们还会回来吗？",
@@ -218,7 +275,7 @@ test("D-1 (Label Misplacement & Target Binding): deriveFocusLabel skips leading 
     "Sync system player_stance rule must anchor to latest user input and contrast same-table other-topic investment"
   );
 
-  // 1e) Spread L0 sparse gating remains 100% pure (ZERO player_stance tokens in ordinary Spread RP)
+  // 1g) Spread L0 sparse gating remains 100% pure (ZERO player_stance tokens in ordinary Spread RP)
   const spreadOnly = createDefaultState("spread_l0_check");
   spreadOnly.macro.initialized = true;
   spreadOnly.macro.sparks = [
@@ -425,9 +482,9 @@ test("D-2 (Same Scene, Only Change Player Action): NPC pushing A while player pr
 
   assert.equal(stGenuineA.macro.funnel?.mode, "converged", "Genuine player investment in A (even after changing venue & carrier) MUST converge");
   assert.ok(
-    !stGenuineA.macro.funnel?.converged?.focus.includes("便利店吧台或返家后") &&
-      stGenuineA.macro.funnel?.converged?.focus.includes("接单建档问卷"),
-    "Converged focus must reflect the actual matter A rather than the old venue"
+    stGenuineA.macro.funnel?.converged?.focus.includes("接单建档问卷") &&
+      stGenuineA.macro.funnel?.converged?.focus.includes("拍照流程"),
+    "Converged focus must retain the actual matter A"
   );
   assert.equal(stGenuineA.micro.pendingConvergePierce, true);
   const wakeA = evaluateBrainWakeup(stGenuineA, apiCfg, 6, false);
@@ -436,20 +493,24 @@ test("D-2 (Same Scene, Only Change Player Action): NPC pushing A while player pr
   assert.ok(wakeA.reason.includes("自然收束"), `Wake reason must report convergence pierce, got: ${wakeA.reason}`);
   const brainTickA = buildBrainTickPrompt(ctx6A, stGenuineA, wakeA.reason);
   assert.ok(brainTickA.userPrompt.includes("自然收束焦点（大披萨纵深模式）"));
-  assert.ok(brainTickA.userPrompt.includes("林晚顺手递出接单建档问卷与样片清单"));
+  assert.ok(brainTickA.userPrompt.includes("接单建档问卷"));
   assert.ok(selectTailConditionalOperators(stGenuineA, 6).some((o) => o.id === "A09_CONVERGE_DEPTH"));
 });
 
-test("D-3 (F7-F8 Unilateral NPC Closure, Boundary Stances & Single-Inquiry Non-Escalation): unilateral consumption releases unconfirmed Candidate, observing never resets Converged cold counter, and single B inquiry never auto-authorizes a questline", () => {
+test("D-3 (Rework Core — Consumption != Confirmed Investment): full validateAndSanitizeSyncResult -> applySyncResult -> evaluateBrainWakeup -> buildBrainTickPrompt matrix across decelerate & normal play_picks, Spread unilateral consumption, and prior-evidence retention", () => {
   const apiCfg = makeAutoWakeSettings(5);
   const { state: baseF4, spA } = buildDesensitizedF2ToF4Baseline();
+  const knownSparkIds = baseF4.macro.sparks.map((s) => s.id);
+  const ctx6Unilateral = makeCtx(
+    6,
+    "我只是在意爸妈走前连面都没见。",
+    "林晚认真听完，叹了口气，临走前还是顺手定下了明晚自拍样片的办法。",
+    { prevAsst: { floor: 4, text: "林晚分出食物后顺手递出建档问卷。" } }
+  );
 
-  // 3a) F7-F8: Player clarifies caring about parents leaving without goodbye; NPC responds earnestly then
-  // unilaterally decides a shooting method before leaving. Sync consumes spA to prevent card re-push while
-  // accurately reporting player_stance="observing" (not investing).
-  const stF8Obs = applySyncResult(
-    baseF4,
-    {
+  // --- 3a) Advisor's exact F6 unilateral consumption matrix across BOTH `decelerate` and normal `play_picks` ---
+  for (const stageMode of ["decelerate", "play_picks"] as const) {
+    const basePayload = {
       fact_line: "陈默澄清自己在意父母走前未见面；林晚认真回应后，临走单方面定下明晚自拍样片的办法。",
       fact_involved: ["陈默", "林晚"],
       consumed_spark_ids: [spA],
@@ -459,27 +520,215 @@ test("D-3 (F7-F8 Unilateral NPC Closure, Boundary Stances & Single-Inquiry Non-E
       intensity: "calm",
       tension_mood: "aftermath",
       scene_shifted: false,
-      next_stage_mode: "decelerate",
-      decelerate_lens: "air_aftermath",
+      next_stage_mode: stageMode,
+      ...(stageMode === "decelerate" ? { decelerate_lens: "air_aftermath" } : {}),
       d0_pick_ids: [],
-      player_stance: "observing",
+    };
+
+    // (i) observing & uninvolved -> release cleanly to Spread, zero converge pierce
+    for (const stance of ["observing", "uninvolved"] as const) {
+      const val = validateAndSanitizeSyncResult({ ...basePayload, player_stance: stance }, { knownSparkIds });
+      assert.equal(val.ok, true);
+      assert.equal(val.value?.player_stance, stance);
+      const stAfter = applySyncResult(baseF4, val.value!, 6, 0, 5, {
+        d0PressureMode: "auto",
+        playerName: "陈默",
+      }).state;
+      assert.equal(stAfter.macro.sparks.find((s) => s.id === spA)?.status, "consumed", `stage=${stageMode} stance=${stance}: card must still consume`);
+      assert.ok(stAfter.micro.recentFacts.some((f) => f.fact.includes("单方面定下明晚自拍样片")), "Fact must be recorded");
+      assert.equal(stAfter.macro.funnel?.mode, "spread", `stage=${stageMode} stance=${stance}: must return to Spread`);
+      assert.equal(stAfter.micro.pendingConvergePierce, false);
+      assert.equal(evaluateBrainWakeup(stAfter, apiCfg, 6, false).shouldWake, false);
+      assert.ok(!selectTailConditionalOperators(stAfter, 6).some((o) => o.id === "A09_CONVERGE_DEPTH"));
+    }
+
+    // (ii) Omitted player_stance AND invalid player_stance ("engaging" / "unsure") ->
+    //      validateAndSanitizeSyncResult strips invalid to undefined -> MUST consume card & record fact,
+    //      MUST NOT confirm investment, increment engagedTurns, promote to Converged, pierce cooldown,
+    //      claim continuous investment to Brain, or mount A09_CONVERGE_DEPTH!
+    for (const rawStance of [undefined, "engaging", "unsure_stance"] as const) {
+      const rawObj: Record<string, unknown> = { ...basePayload };
+      if (rawStance !== undefined) rawObj.player_stance = rawStance;
+      const val = validateAndSanitizeSyncResult(rawObj, { knownSparkIds });
+      assert.equal(val.ok, true, `Sanitizer must accept omitted/invalid stance (${String(rawStance)}) without crashing`);
+      assert.equal(val.value?.player_stance, undefined, `Sanitizer must strip invalid stance (${String(rawStance)}) to undefined`);
+
+      const stAfter = applySyncResult(baseF4, val.value!, 6, 0, 5, {
+        d0PressureMode: "auto",
+        playerName: "陈默",
+      }).state;
+
+      // Card retired & fact preserved
+      assert.equal(stAfter.macro.sparks.find((s) => s.id === spA)?.status, "consumed");
+      assert.ok(stAfter.micro.recentFacts.some((f) => f.fact.includes("单方面定下明晚自拍样片")));
+
+      // Never confirms investment, never increments engagedTurns, never promotes, never pierces cooldown
+      assert.notEqual(
+        stAfter.macro.funnel?.mode,
+        "converged",
+        `stage=${stageMode} rawStance=${String(rawStance)}: unilateral consumption with missing stance MUST NOT promote to Converged`
+      );
+      if (stageMode === "decelerate") {
+        assert.equal(stAfter.macro.funnel?.mode, "spread", "decelerate without confirmed investment cleanly returns to Spread");
+      } else {
+        // Normal play_picks: missing stance is NOT treated as explicit refusal or turn-swallow; stays unconfirmed Candidate at 1 turn
+        assert.equal(stAfter.macro.funnel?.mode, "candidate", "play_picks with missing stance holds unconfirmed observation without treating omission as refusal");
+        assert.equal(stAfter.macro.funnel?.candidate?.engagedTurns, 1, "Must NOT accumulate effective investment turns");
+        assert.equal(stAfter.macro.funnel?.candidate?.hasStructuredHook, false, "Must NOT flip hasStructuredHook to true");
+      }
+      assert.equal(stAfter.micro.pendingConvergePierce, false);
+      assert.equal(evaluateBrainWakeup(stAfter, apiCfg, 6, false).shouldWake, false, "Must NOT pierce Brain cooldown");
+
+      // Next ordinary Brain Tick does NOT claim continuous investment or mount A09_CONVERGE_DEPTH
+      const tickPrompt = buildBrainTickPrompt(ctx6Unilateral, stAfter, "常规刷新");
+      assert.ok(!tickPrompt.userPrompt.includes("自然收束焦点"), "Brain Tick must NOT claim converged investment");
+      assert.ok(!tickPrompt.userPrompt.includes("连续实质推进"), "Brain Tick must NOT claim continuous progress");
+      assert.ok(!selectTailConditionalOperators(stAfter, 6).some((o) => o.id === "A09_CONVERGE_DEPTH"));
+      if (stageMode === "play_picks") {
+        assert.ok(
+          tickPrompt.userPrompt.includes("尚未确认玩家本人投入"),
+          "Brain Tick on unconfirmed consumed Candidate must state player investment is still unconfirmed"
+        );
+      }
+
+      // Must NOT block legitimate wakeups (e.g., cooldown expiry)
+      const stCooled = JSON.parse(JSON.stringify(stAfter)) as NdeV5State;
+      stCooled.micro.turnsSinceBrain = 6;
+      assert.equal(
+        evaluateBrainWakeup(stCooled, apiCfg, 6, false).shouldWake,
+        true,
+        "Guarding false converge pierce MUST NOT block normal cooldown-based Brain wakeup"
+      );
+    }
+  }
+
+  // --- 3b) Spread-start unilateral consumption MUST NOT pre-store `hasStructuredHook = true` for the next turn ---
+  let stSpread = createDefaultState("spread_unilateral_consume");
+  stSpread = mergeBrainPayload(
+    stSpread,
+    {
+      arc_wave: { volumeTitle: "余温与账单", tidalPhase: "seeding" },
+      onstage_direction: "晚风微凉，便利店灯光柔和。",
+      sparks: [
+        {
+          onstage_spark: "在便利店吧台或返家后，林晚顺手递出接单建档问卷与样片清单，想先把拍照流程定下来。",
+          trigger_hint: "两人坐下时",
+          character_stance: "林晚急着筹备接单补贴房租",
+        },
+        {
+          onstage_spark: "玄关信箱里露出物业催缴单，提醒家里已空了两周。",
+          trigger_hint: "经过玄关时",
+          character_stance: "林晚避谈家人",
+        },
+      ],
     },
-    8,
+    2,
+    true
+  ).state;
+  const spreadSpA = stSpread.macro.sparks[0].id;
+  // Turn 1 from Spread (player_stance omitted as in Spread L0): NPC unilaterally finishes & consumes spA
+  stSpread = applySyncResult(
+    stSpread,
+    {
+      fact_line: "林晚单方面把接单拍照的建档流程念完并自己拍板明晚试拍，陈默在一旁没表态。",
+      fact_involved: ["陈默", "林晚"],
+      consumed_spark_ids: [spreadSpA],
+      in_progress_spark_ids: [],
+      expired_spark_ids: [],
+      improv_seed: "",
+      intensity: "calm",
+      next_stage_mode: "play_picks",
+      d0_pick_ids: [],
+    },
+    4,
     0,
     5,
     { d0PressureMode: "auto", playerName: "陈默" }
   ).state;
-
-  assert.equal(stF8Obs.macro.sparks.find((s) => s.id === spA)?.status, "consumed", "Card is still consumed so it will not repeat");
+  assert.equal(stSpread.macro.sparks.find((s) => s.id === spreadSpA)?.status, "consumed");
+  assert.equal(stSpread.macro.funnel?.mode, "candidate");
   assert.equal(
-    stF8Obs.macro.funnel?.mode,
-    "spread",
-    "Unilateral NPC closure of an unconfirmed Candidate card with player_stance=observing must release cleanly to Spread (no promotion, no zombie Candidate)"
+    stSpread.macro.funnel?.candidate?.hasStructuredHook,
+    false,
+    "Spread-start unilateral consumption with omitted player_stance MUST NOT pre-store hasStructuredHook=true"
   );
-  assert.equal(stF8Obs.micro.pendingConvergePierce, false);
-  assert.equal(evaluateBrainWakeup(stF8Obs, apiCfg, 8, false).shouldWake, false);
 
-  // 3b) Explicit refusal / deferring A (`withdrawing`) immediately releases Candidate cleanly
+  // Turn 2a: next turn omits player_stance while mentioning the same venue/topic -> MUST NOT promote or pierce!
+  const stSpreadT2NoStance = applySyncResult(
+    stSpread,
+    {
+      fact_line: "陈默在便利店吧台收拾餐具，林晚又嘀咕了一句明天拍照流程，双方各顾各的。",
+      fact_involved: ["陈默", "林晚"],
+      consumed_spark_ids: [],
+      in_progress_spark_ids: [],
+      expired_spark_ids: [],
+      improv_seed: "",
+      intensity: "calm",
+      next_stage_mode: "play_picks",
+      d0_pick_ids: [],
+    },
+    6,
+    0,
+    5,
+    { d0PressureMode: "auto", playerName: "陈默" }
+  ).state;
+  assert.notEqual(stSpreadT2NoStance.macro.funnel?.mode, "converged", "Unconfirmed Spread consumption MUST NOT promote on next turn without investing");
+  assert.equal(stSpreadT2NoStance.macro.funnel?.candidate?.engagedTurns, 1);
+  assert.equal(stSpreadT2NoStance.micro.pendingConvergePierce, false);
+
+  // Turn 2b: if player DOES genuinely invest on Turn 2 (even changing venue & carrier), it DOES converge cleanly!
+  const stSpreadT2Invest = applySyncResult(
+    stSpread,
+    {
+      fact_line: "陈默主动提议改去河边拍外景并把拍照流程和分成先敲定，林晚立刻记在便签上。",
+      fact_involved: ["陈默", "林晚"],
+      consumed_spark_ids: [],
+      in_progress_spark_ids: [],
+      expired_spark_ids: [],
+      improv_seed: "",
+      intensity: "friction",
+      next_stage_mode: "play_picks",
+      d0_pick_ids: [],
+      player_stance: "investing",
+    },
+    6,
+    0,
+    5,
+    { d0PressureMode: "auto", playerName: "陈默" }
+  ).state;
+  assert.equal(stSpreadT2Invest.macro.funnel?.mode, "converged", "Genuine investing on Turn 2 after Spread consumption MUST converge cleanly");
+  assert.equal(stSpreadT2Invest.micro.pendingConvergePierce, true);
+
+  // --- 3c) Existing confirmed investment evidence MUST NOT be wiped by one missing player_stance ---
+  const stConfirmedPrior = JSON.parse(JSON.stringify(baseF4)) as NdeV5State;
+  stConfirmedPrior.macro.funnel!.candidate!.hasStructuredHook = true;
+  const stKeepPriorDecel = applySyncResult(
+    stConfirmedPrior,
+    {
+      fact_line: "陈默和林晚核完建档问卷最后一栏，各自喘口气收好材料。",
+      fact_involved: ["陈默", "林晚"],
+      consumed_spark_ids: [spA],
+      in_progress_spark_ids: [],
+      expired_spark_ids: [],
+      improv_seed: "",
+      intensity: "calm",
+      next_stage_mode: "decelerate",
+      decelerate_lens: "air_aftermath",
+      d0_pick_ids: [],
+    },
+    6,
+    0,
+    5,
+    { d0PressureMode: "auto", playerName: "陈默" }
+  ).state;
+  assert.equal(
+    stKeepPriorDecel.macro.funnel?.mode,
+    "candidate",
+    "Prior confirmed investment MUST NOT be wiped back to Spread by a single missing player_stance during decelerate"
+  );
+  assert.equal(stKeepPriorDecel.macro.funnel?.candidate?.hasStructuredHook, true);
+
+  // --- 3d) Explicit refusal (`withdrawing`), single B inquiry non-escalation, and Converged observing valve ---
   const stWithdraw = applySyncResult(
     baseF4,
     {
@@ -501,8 +750,7 @@ test("D-3 (F7-F8 Unilateral NPC Closure, Boundary Stances & Single-Inquiry Non-E
   assert.equal(stWithdraw.macro.funnel?.mode, "spread");
   assert.equal(stWithdraw.micro.pendingConvergePierce, false);
 
-  // 3c) Single inquiry into Topic B from Spread enters only 1-turn Candidate observation, NEVER wakes Brain,
-  // and silently dissolves back to Spread if player moves on next turn (single inquiry != long questline authorization)
+  // Single inquiry into Topic B from Spread enters only 1-turn local Candidate and dissolves on move-on
   let stSingleB = createDefaultState("single_b_non_escalation");
   stSingleB.macro.initialized = true;
   stSingleB.macro.lastBrainFloor = 2;
@@ -566,7 +814,7 @@ test("D-3 (F7-F8 Unilateral NPC Closure, Boundary Stances & Single-Inquiry Non-E
     "Moving on next turn silently dissolves single-inquiry Candidate back to Spread with zero questline lock-in"
   );
 
-  // 3d) In Converged mode, passive observing while NPC talks about the converged focus MUST NOT reset engagedInCurrentBox/unengagedBoxes
+  // In Converged mode, passive observing while NPC talks about the converged focus MUST NOT reset engagedInCurrentBox/unengagedBoxes
   let stConvObs = createDefaultState("converged_observing_valve");
   stConvObs.macro.initialized = true;
   stConvObs.macro.funnel = {
@@ -604,19 +852,11 @@ test("D-3 (F7-F8 Unilateral NPC Closure, Boundary Stances & Single-Inquiry Non-E
     5,
     { d0PressureMode: "auto", playerName: "陈默" }
   ).state;
-  assert.equal(
-    stConvObs.macro.funnel?.converged?.engagedInCurrentBox,
-    false,
-    "Passive observing in Converged must NOT falsely count NPC continuation as active box engagement"
-  );
-  assert.equal(
-    stConvObs.macro.funnel?.converged?.unengagedBoxes,
-    1,
-    "Passive observing must preserve unengagedBoxes so 2-box painless abortion valve still works"
-  );
+  assert.equal(stConvObs.macro.funnel?.converged?.engagedInCurrentBox, false);
+  assert.equal(stConvObs.macro.funnel?.converged?.unengagedBoxes, 1);
 });
 
-test("D-4 (Cross-Genre Transfer — Wuxia/Mystery Inn): zero domain-keyword coupling; same-NPC multi-topic attribution and venue/carrier-changed investment work identically", () => {
+test("D-4 (Cross-Genre Transfer — Wuxia/Mystery Inn): zero wordlists; preserves full matter context, same-NPC multi-topic attribution, unilateral consumption guard, and venue/carrier-changed investment work identically", () => {
   let st = createDefaultState("wuxia_cross_genre");
   st = mergeBrainPayload(
     st,
@@ -658,12 +898,8 @@ test("D-4 (Cross-Genre Transfer — Wuxia/Mystery Inn): zero domain-keyword coup
 
   const focusWuxia = st.macro.funnel?.candidate?.focus || "";
   assert.ok(
-    !focusWuxia.includes("待更夫打完二更后"),
-    `Wuxia focus must strip temporal preamble, got: ${focusWuxia}`
-  );
-  assert.ok(
-    focusWuxia.includes("带血铜牌"),
-    `Wuxia focus must capture concrete event, got: ${focusWuxia}`
+    focusWuxia.includes("带血铜牌") && focusWuxia.includes("押镖暗账与交接路线"),
+    `Wuxia focus must preserve identifiable matter context without wordlists, got: ${focusWuxia}`
   );
 
   // Branch A: Player asks ONLY about missing senior sister (Topic B) while NPC steers back to escort ledger (Topic A)
@@ -690,7 +926,30 @@ test("D-4 (Cross-Genre Transfer — Wuxia/Mystery Inn): zero domain-keyword coup
   assert.equal(stProbesSister.macro.funnel?.candidate?.engagedTurns, 1);
   assert.equal(stProbesSister.micro.pendingConvergePierce, false);
 
-  // Branch B: Player genuinely negotiates A with changed venue (城外破庙) and carrier (口头改定镖银抽成)
+  // Branch B: NPC unilaterally closes & consumes spWuxia with omitted stance -> MUST NOT promote
+  const stWuxiaUnilateral = applySyncResult(
+    st,
+    {
+      fact_line: "老掌柜见沈浪只问师姐，便自行把交接时辰定在三更后收起铜牌转身离去。",
+      fact_involved: ["沈浪", "老掌柜"],
+      consumed_spark_ids: [spWuxia],
+      in_progress_spark_ids: [],
+      expired_spark_ids: [],
+      intensity: "calm",
+      next_stage_mode: "play_picks",
+      d0_pick_ids: [],
+    },
+    6,
+    0,
+    5,
+    { d0PressureMode: "auto", playerName: "沈浪" }
+  ).state;
+  assert.equal(stWuxiaUnilateral.macro.sparks[0].status, "consumed");
+  assert.notEqual(stWuxiaUnilateral.macro.funnel?.mode, "converged");
+  assert.equal(stWuxiaUnilateral.macro.funnel?.candidate?.hasStructuredHook, false);
+  assert.equal(stWuxiaUnilateral.micro.pendingConvergePierce, false);
+
+  // Branch C: Player genuinely negotiates A with changed venue (城外破庙) and carrier (口头改定镖银抽成)
   const stNegotiatesA = applySyncResult(
     st,
     {
@@ -714,7 +973,32 @@ test("D-4 (Cross-Genre Transfer — Wuxia/Mystery Inn): zero domain-keyword coup
   assert.equal(stNegotiatesA.micro.pendingConvergePierce, true);
 });
 
-test("D-5 (Preserved Swipe & Rollback Regressions): floor checkpoints, swipe reroll, and rollback atomically restore Candidate attribution state", () => {
+test("D-5 (Legacy Save Compatibility, Swipe & Rollback Regressions): V5.3.2/V5.3.3 saves migrate losslessly, and floor checkpoints, swipe reroll, and rollback atomically restore Candidate attribution state", () => {
+  // 5a) Legacy V5.3.2 save without `hasStructuredHook` field migrates & sanitizes losslessly
+  const legacyState = createDefaultState("legacy_compat");
+  legacyState.schemaRevision = 532;
+  (legacyState.macro as unknown as Record<string, unknown>).funnel = {
+    mode: "candidate",
+    candidate: {
+      focus: "盐税账本",
+      entities: ["掌柜"],
+      originFloor: 4,
+      lastActiveFloor: 4,
+      engagedTurns: 1,
+      evidenceExcerpts: ["F4: 留意到盐税账本"],
+      sourceSparkIds: ["SP_2_1"],
+    },
+    converged: null,
+    recentClosedFocuses: [],
+  };
+  const sanitizedLegacy = sanitizeFunnelState(legacyState.macro.funnel);
+  assert.equal(sanitizedLegacy.mode, "candidate");
+  assert.equal(sanitizedLegacy.candidate?.focus, "盐税账本");
+  assert.equal(sanitizedLegacy.candidate?.hasStructuredHook, true);
+  const migrated = migrateV533StateFields(legacyState);
+  assert.equal(migrated.state.macro.funnel?.candidate?.focus, "盐税账本");
+
+  // 5b) Swipe reroll & rollback
   const { state: baseF4, spA } = buildDesensitizedF2ToF4Baseline();
   let st = saveFloorCheckpoint(baseF4, 4, 0);
 

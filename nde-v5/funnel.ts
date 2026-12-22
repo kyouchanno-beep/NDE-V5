@@ -336,9 +336,6 @@ export function isSparkBoundToFocus(
   return hasSemanticOverlap(cleanFocus, entities, spark.onstage_spark || "", []);
 }
 
-const GENERIC_SCAFFOLD_LEAD_RE =
-  /^(?:玩家|主角|角色|对方|自己|彼此|双方|众人|大家|他|她|它|你|我|这里|那里|此时|此刻|随后|忽然|突然|片刻|一旁|殿内|屋内)/;
-
 function normalizeTopicFragments(text: string): string {
   return String(text || "")
     .toLowerCase()
@@ -392,17 +389,23 @@ function countNonOverlappingSharedBigrams(aText: string, bText: string): number 
   return count;
 }
 
-function extractLeadingAnchor(text: string): string {
-  const clean = String(text || "")
+/**
+ * Wordlist-free structural cross-field subject anchor:
+ * Extracts a leading 2-char CJK subject ONLY when `characterStance` opens with it AND
+ * `onstage_spark` also contains it (structural agreement across two separate fields,
+ * avoiding any scene/time/action wordlists).
+ */
+function extractCrossFieldSubjectAnchor(spark: SparkItem): string {
+  const stance = String(spark.characterStance || "")
     .trim()
     .replace(/^[「『《【"'“”（(]+/, "")
     .trim();
-  if (!clean || GENERIC_SCAFFOLD_LEAD_RE.test(clean)) return "";
-  const m = clean.match(/^([\u4e00-\u9fff]{2,3})/);
+  if (!stance) return "";
+  const m = stance.match(/^([\u4e00-\u9fff]{2})/);
   if (!m) return "";
-  const candidate = m[1].slice(0, 2).toLowerCase();
-  if (GENERIC_SCAFFOLD_LEAD_RE.test(candidate)) return "";
-  return candidate;
+  const candidate = m[1].toLowerCase();
+  const onstageLow = String(spark.onstage_spark || "").toLowerCase();
+  return onstageLow.includes(candidate) ? candidate : "";
 }
 
 export interface SparkEventRelevanceParams {
@@ -493,19 +496,14 @@ export function evaluateSparkEventRelevance(
   if (allBoxPlot.length >= 2) {
     const anchorCounts = new Map<string, number>();
     for (const sp of allBoxPlot) {
-      const a1 = extractLeadingAnchor(sp.onstage_spark);
-      const a2 = extractLeadingAnchor(sp.characterStance || "");
-      const seenInSpark = new Set([a1, a2].filter(Boolean));
-      for (const a of seenInSpark) {
-        anchorCounts.set(a, (anchorCounts.get(a) || 0) + 1);
-      }
+      const a = extractCrossFieldSubjectAnchor(sp);
+      if (a) anchorCounts.set(a, (anchorCounts.get(a) || 0) + 1);
     }
     for (const [anchor, count] of anchorCounts.entries()) {
       if (count >= 2) ubiquitous.add(anchor);
     }
   }
 
-  const matchedAllEntities = normInvolved.filter((e) => sparkCoreText.includes(e));
   const matchedDiscriminativeEntities = normInvolved.filter(
     (e) => !ubiquitous.has(e) && sparkCoreText.includes(e)
   );
@@ -537,9 +535,8 @@ export function evaluateSparkEventRelevance(
   const distinctBigrams = countNonOverlappingSharedBigrams(factNoEntities, sparkNoEntities);
   const multiBigramMatch = distinctBigrams >= 2;
 
-  // 4) Non-ubiquitous counterparty lead-anchor match (e.g. spark starts with "玄骨..." and factLine mentions "玄骨")
-  const leadAnchor =
-    extractLeadingAnchor(spark.onstage_spark) || extractLeadingAnchor(spark.characterStance || "");
+  // 4) Non-ubiquitous structural cross-field subject anchor match
+  const leadAnchor = extractCrossFieldSubjectAnchor(spark);
   const leadAnchorMatch =
     Boolean(leadAnchor) &&
     !ubiquitous.has(leadAnchor) &&
@@ -621,47 +618,29 @@ function selectAttributedSparks(
   return { attributed: [], ambiguous: true };
 }
 
-// Pure grammatical/structural framing markers for leading setting, timing, or conditional clauses
-// (genre-agnostic: avoids domain keyword lists while preventing location/time preambles from becoming focus labels).
-const FRAMING_CLAUSE_START_RE =
-  /^(?:在|于|当|若|如果|倘若|若是|一旦|待|等|趁|借着?|沿着|离开|回到|返回|来到|走进|踏入|坐下|吃完|散场|次日|夜里|清晨|傍晚|午后|饭后|事后|随后|此时|片刻后|临走前?|临别时?)/;
-const FRAMING_TEMPORAL_COND_END_RE =
-  /(?:之后|之前|之际|期间|间隙|空档|的时候|的话|[时后])$/;
-
-function isFramingLeadClause(clause: string): boolean {
-  const clean = clause.trim();
-  if (!clean) return true;
-  return FRAMING_CLAUSE_START_RE.test(clean) || FRAMING_TEMPORAL_COND_END_RE.test(clean);
-}
-
-function finalizeFocusClause(clause: string): string {
-  const trimmed = clause.trim();
-  // Keep compact enumerations intact (e.g. "商量建档、拍照和接单"), while trimming long list clauses at `、`
-  if (trimmed.length > 20 && trimmed.includes("、")) {
-    const head = trimmed.split("、")[0].trim();
-    if (head.length >= 4) return head.slice(0, 36);
-  }
-  return trimmed.slice(0, 36);
-}
-
-function extractCoreEventClause(text: string): string {
+/**
+ * Wordlist-free context normalizer for focus labels when no structured `focusTag`/`sourceId` exists.
+ * Preserves enough original card/fact context (up to `maxLen`, fitting within the 80-char funnel field)
+ * so the actual matter remains identifiable without guessing clause roles via wordlists or truncating
+ * at the first comma.
+ */
+function compactFocusContext(text: string, maxLen = 72): string {
   const cleaned = String(text || "")
     .replace(/[（(][^）)]{0,30}[）)]/g, "")
+    .replace(/\s+/g, " ")
+    .trim()
+    .replace(/[。；]+$/, "")
     .trim();
   if (!cleaned) return "";
-  const clauses = cleaned
-    .split(/[，。；！？]/)
-    .map((c) => c.trim())
-    .filter((c) => c.length >= 2);
-  if (clauses.length === 0) return finalizeFocusClause(cleaned);
-  if (clauses.length === 1) return finalizeFocusClause(clauses[0]);
-  for (let i = 0; i < clauses.length; i++) {
-    const isLast = i === clauses.length - 1;
-    if (isLast || !isFramingLeadClause(clauses[i])) {
-      return finalizeFocusClause(clauses[i]);
+  if (cleaned.length <= maxLen) return cleaned;
+  const head = cleaned.slice(0, maxLen);
+  const minBreak = Math.floor(maxLen * 0.5);
+  for (let i = head.length - 1; i >= minBreak; i--) {
+    if ("，。！？；".includes(head[i])) {
+      return head.slice(0, i).replace(/[，、；：—\-]+$/, "").trim();
     }
   }
-  return finalizeFocusClause(clauses[0]);
+  return head.replace(/[，、；：—\-]+$/, "").trim();
 }
 
 function deriveFocusLabel(
@@ -683,21 +662,21 @@ function deriveFocusLabel(
     if (first.sourceId && first.sourceId.trim().length >= 2) {
       return first.sourceId.trim().slice(0, 36);
     }
-    const core = extractCoreEventClause(first.onstage_spark);
-    if (core.length >= 2) return core.slice(0, 36);
+    const ctx = compactFocusContext(first.onstage_spark, 72);
+    if (ctx.length >= 2) return ctx;
   }
   if (improvSeed.trim()) {
-    const seg = extractCoreEventClause(improvSeed);
-    if (seg.length >= 2) return seg.slice(0, 36);
+    const seg = compactFocusContext(improvSeed, 72);
+    if (seg.length >= 2) return seg;
   }
-  const factSeg = extractCoreEventClause(factLine);
+  const factSeg = compactFocusContext(factLine, 72);
   if (factSeg.length >= 4) {
-    return factSeg.slice(0, 36);
+    return factSeg;
   }
   if (factInvolved.length > 0) {
     return factInvolved.slice(0, 2).join("·").slice(0, 36);
   }
-  return factSeg.slice(0, 36);
+  return factSeg;
 }
 
 /**
@@ -1046,9 +1025,19 @@ export function advanceFunnelOnSync(input: AdvanceFunnelSyncInput): AdvanceFunne
     const inProgressMatchesCandidate = matchedInProgressSparks.length > 0;
     const rawInProgressMentionsCandidate = turnInProgressPlotSparks.some(matchesCandidateSpark);
 
-    // CRITICAL INVARIANT: prose performing an in-progress spark is NEVER equivalent to player investment.
-    // Only when Sync ALSO confirms `playerStance === "investing"` can an in-progress match advance/promote Candidate;
-    // when `playerStance` is omitted or `"observing"`, an in-progress match merely prevents premature drop back to Spread.
+    // CRITICAL INVARIANT: prose performing OR unilaterally closing/consuming a spark is NEVER
+    // equivalent to confirmed player investment!
+    // - When Candidate has no prior confirmed investment (`!cand.hasStructuredHook`), neither
+    //   `in_progress` nor `consumed` can confirm investment, increment `engagedTurns`, promote to
+    //   Converged, or pierce cooldown unless Sync explicitly confirms `playerStance === "investing"`.
+    // - Conversely, an already-confirmed Candidate (`cand.hasStructuredHook === true`) retains its
+    //   prior investment evidence even if a single turn omits `player_stance`.
+    const consumedWithPlayerInvesting =
+      matchedConsumedSparks.length > 0 && input.playerStance === "investing";
+    const consumedWithPriorConfirmedHook =
+      matchedConsumedSparks.length > 0 &&
+      Boolean(cand.hasStructuredHook) &&
+      input.playerStance === undefined;
     const inProgressWithPlayerInvesting =
       inProgressMatchesCandidate && input.playerStance === "investing";
     const inProgressHoldWithoutInvesting =
@@ -1069,13 +1058,12 @@ export function advanceFunnelOnSync(input: AdvanceFunnelSyncInput): AdvanceFunne
       );
 
     // P1-3 Strict Guard: `cand.sourceSparkIds` tracks identity ONLY, NOT confirmed player investment!
-    // A Candidate originally seeded by prose-only `in_progress` (hasStructuredHook=false) MUST NOT
-    // auto-promote to Converged on Turn 2 when `in_progress_spark_ids` is empty and `player_stance` is omitted.
-    const hasStructuredSignal =
+    const hasPreOverlapStructuredBasis =
       Boolean(cand.hasStructuredHook) ||
-      matchedConsumedSparks.length > 0 ||
+      consumedWithPlayerInvesting ||
       inProgressWithPlayerInvesting ||
-      improvMatchesCandidate;
+      improvMatchesCandidate ||
+      (input.playerStance === "investing" && cand.sourceSparkIds.length > 0);
     const overlapsCandidate =
       matchedConsumedSparks.length > 0 ||
       inProgressWithPlayerInvesting ||
@@ -1085,16 +1073,26 @@ export function advanceFunnelOnSync(input: AdvanceFunnelSyncInput): AdvanceFunne
         turnSignalText,
         factInvolved,
         cand.evidenceExcerpts,
-        hasStructuredSignal ? 3 : 4
+        hasPreOverlapStructuredBasis ? 3 : 4
       );
 
-    const activeInvestingOnSameFocus =
+    const confirmedByInvesting = input.playerStance === "investing" && overlapsCandidate;
+    const hasStructuredSignal =
+      Boolean(cand.hasStructuredHook) ||
+      consumedWithPlayerInvesting ||
       inProgressWithPlayerInvesting ||
-      (input.playerStance === "investing" && overlapsCandidate);
+      improvMatchesCandidate ||
+      confirmedByInvesting;
+
+    const activeInvestingOnSameFocus =
+      consumedWithPlayerInvesting ||
+      inProgressWithPlayerInvesting ||
+      confirmedByInvesting;
 
     const isBreatherWithoutHook =
       isBreatherStage &&
-      matchedConsumedSparks.length === 0 &&
+      !consumedWithPlayerInvesting &&
+      !consumedWithPriorConfirmedHook &&
       !improvMatchesCandidate &&
       !activeInvestingOnSameFocus;
 
@@ -1174,12 +1172,13 @@ export function advanceFunnelOnSync(input: AdvanceFunnelSyncInput): AdvanceFunne
       }
 
       // If Candidate was seeded from a spark card without confirmed investment yet, AND this turn ALSO lacks
-      // consumed/matching improv_seed/explicit investing (e.g., NPC repeating opening while player stance is omitted),
-      // stay in Candidate observation without incrementing engagedTurns or piercing cooldown.
+      // confirmed investing or matching improv_seed (even if the spark was consumed or repeated with omitted/invalid
+      // player_stance), stay in unconfirmed Candidate observation without incrementing engagedTurns, flipping
+      // hasStructuredHook, promoting, or piercing cooldown.
       const unconfirmedSparkRepetition =
         cand.sourceSparkIds.length > 0 &&
         !cand.hasStructuredHook &&
-        matchedConsumedSparks.length === 0 &&
+        !consumedWithPlayerInvesting &&
         !improvMatchesCandidate &&
         input.playerStance !== "investing";
       if (unconfirmedSparkRepetition) {
@@ -1212,21 +1211,21 @@ export function advanceFunnelOnSync(input: AdvanceFunnelSyncInput): AdvanceFunne
         ])
       ).slice(-4);
 
-      // During climax_blank / decelerate with active same-focus investing (no consumed/matching improv_seed):
+      // During climax_blank / decelerate without explicit investing consumption or matching improv_seed:
       // let onstage yield cleanly while preserving backstage Candidate focus & progress without firing
       // an eager cooldown-piercing Brain wake mid-breather.
       const improvUnlocksBreather =
         Boolean(improvSeed) && (cand.sourceSparkIds.length === 0 || improvMatchesCandidate);
       const holdFocusDuringBreather =
         isBreatherStage &&
-        matchedConsumedSparks.length === 0 &&
+        !consumedWithPlayerInvesting &&
         !improvUnlocksBreather &&
-        activeInvestingOnSameFocus;
+        (activeInvestingOnSameFocus || consumedWithPriorConfirmedHook);
 
-      // Semantic guard: passive `observing` already returned early above and never promotes;
+      // Semantic guard: passive `observing` and unconfirmed spark turns already returned early above;
       // similarly, if the ONLY structured signal this turn is `in_progress`, require explicit `playerStance === "investing"`.
       const promotedByInProgressOnly =
-        matchedConsumedSparks.length === 0 && !improvMatchesCandidate && inProgressMatchesCandidate;
+        !consumedWithPlayerInvesting && !improvMatchesCandidate && inProgressMatchesCandidate;
       const canPromote =
         !holdFocusDuringBreather &&
         nextTurns >= 2 &&
@@ -1320,11 +1319,14 @@ export function advanceFunnelOnSync(input: AdvanceFunnelSyncInput): AdvanceFunne
               : attributedInProgressPlotSparks.map((s) => s.id)
           )
         ).slice(-4);
+        // Unilateral consumption or prose opening without explicit `investing` records spark identity
+        // in `sourceSparkIds` while keeping `hasStructuredHook = false` (never pre-confirming investment).
         const nextHasStructuredHook =
           input.playerStance !== "observing" &&
-          (attributedConsumedPlotSparks.length > 0 ||
-            Boolean(improvSeed) ||
-            (attributedInProgressPlotSparks.length > 0 && input.playerStance === "investing"));
+          (Boolean(improvSeed) ||
+            ((attributedConsumedPlotSparks.length > 0 ||
+              attributedInProgressPlotSparks.length > 0) &&
+              input.playerStance === "investing"));
         return {
           funnel: {
             ...cur,
@@ -1415,13 +1417,15 @@ export function advanceFunnelOnSync(input: AdvanceFunnelSyncInput): AdvanceFunne
               : attributedInProgressPlotSparks.map((s) => s.id)
           )
         ).slice(-4);
-        // Prose opening (`in_progress`) without explicit `investing`, or any turn explicitly marked `observing`,
-        // records spark identity in `sourceSparkIds` while keeping `hasStructuredHook = false`.
+        // Unilateral consumption or prose opening from Spread (where player_stance is omitted or observing)
+        // records spark identity in `sourceSparkIds` while keeping `hasStructuredHook = false` so the
+        // next turn does NOT inherit unconfirmed investment proof.
         const hasStructuredHook =
           input.playerStance !== "observing" &&
-          (attributedConsumedPlotSparks.length > 0 ||
-            Boolean(improvSeed) ||
-            (attributedInProgressPlotSparks.length > 0 && input.playerStance === "investing"));
+          (Boolean(improvSeed) ||
+            ((attributedConsumedPlotSparks.length > 0 ||
+              attributedInProgressPlotSparks.length > 0) &&
+              input.playerStance === "investing"));
         return {
           funnel: {
             ...cur,

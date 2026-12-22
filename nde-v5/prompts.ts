@@ -1370,7 +1370,12 @@ export function buildBrainTickPrompt(
         ? `⑦ 当前观察焦点（尚未收束）：正在观察玩家对「${funnelState.candidate.focus}」的兴趣（${
             !funnelState.candidate.hasStructuredHook &&
             (funnelState.candidate.sourceSparkIds?.length || 0) > 0
-              ? "正文已起手，尚未确认玩家本人投入"
+              ? (funnelState.candidate.sourceSparkIds || []).every((id) => {
+                  const sp = (state.macro.sparks || []).find((s) => s.id === id);
+                  return Boolean(sp && sp.status === "consumed");
+                })
+                ? "前序切口已核销，尚未确认玩家本人投入"
+                : "正文已起手，尚未确认玩家本人投入"
               : `已见 ${funnelState.candidate.engagedTurns} 轮信号`
           }${
             funnelState.candidate.evidenceExcerpts?.length
@@ -1721,7 +1726,12 @@ export function buildSyncPrompt(
   const boundCandidateBrief =
     boundCandidateSparks.length > 0
       ? `；绑定观察切口：${boundCandidateSparks
-          .map((s) => `${s.id}「${s.onstage_spark.trim().slice(0, 68)}」`)
+          .map(
+            (s) =>
+              `${s.id}${s.status === "consumed" ? "（已核销）" : ""}「${s.onstage_spark
+                .trim()
+                .slice(0, 68)}」`
+          )
           .join("、")}`
       : "";
   const candidateProseOnlyTag =
@@ -1729,7 +1739,9 @@ export function buildSyncPrompt(
     syncFunnel.candidate &&
     !syncFunnel.candidate.hasStructuredHook &&
     boundCandidateSparks.length > 0
-      ? "（前序仅正文起手，尚未确认玩家本人投入）"
+      ? boundCandidateSparks.every((s) => s.status === "consumed")
+        ? "（前序切口已核销，尚未确认玩家本人投入）"
+        : "（前序仅正文起手，尚未确认玩家本人投入）"
       : "";
 
   const syncConvergedHint =
