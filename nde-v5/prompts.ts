@@ -19,6 +19,7 @@ import {
 import {
   CLOCK_KIND_LABELS,
   CLOCK_STATUS_LABELS,
+  brainTimelineRecords,
   formatLedgerFactLine,
   resolveClockKind,
   selectLocalAvoidanceAnchors,
@@ -27,6 +28,7 @@ import {
 import {
   filterEligibleSparksByPrerequisites,
   formatTailConditionalOperatorsSection,
+  focusEvidence,
   sanitizeFunnelState,
 } from "./funnel";
 import {
@@ -1053,8 +1055,7 @@ export function buildBrainTickPrompt(
     .join(" ｜ ") || "周期刷新与顺势续脉";
 
   const factsTimeline =
-    state.micro.recentFacts
-      .slice(-8)
+    brainTimelineRecords(state)
       .map((f) => formatLedgerFactLine(f))
       .join("\n") || "（本阶段暂无场记流水，请直接以近轮正文为准）";
 
@@ -1361,13 +1362,13 @@ export function buildBrainTickPrompt(
     .join("\n");
   const funnelHandoffLine =
     funnelState.mode === "converged" && funnelState.converged
-      ? `⑦ 自然收束焦点（大披萨纵深模式）：当前聚焦「${funnelState.converged.focus}」（F${funnelState.converged.enteredFloor} 起；已落地 L0：${funnelState.converged.landedL0Summary || "前两轮已实质推进"}；请以玩家真实选择为起点向下深挖并兼顾横向衍生，按需保留少量有价值的平行方向与标 [退路] 的低重力换气/转场切口，切忌倒带重演 L0 或强行锁死恋爱/阴谋线${
+      ? `⑦ 自然收束焦点（大披萨纵深模式）：当前聚焦「${funnelState.converged.focus}」（F${funnelState.converged.enteredFloor} 起；${focusEvidence(state, funnelState.converged)}；请以玩家真实选择为起点向下深挖并兼顾横向衍生，按需保留少量有价值的平行方向与标 [退路] 的低重力换气/转场切口，切忌倒带重演 L0 或强行锁死恋爱/阴谋线${
           funnelState.converged.unengagedBoxes > 0
             ? `；⚠️ 已连续 ${funnelState.converged.unengagedBoxes} 盒未见玩家继续碰此焦点，若本盒仍冷请无痛放手`
             : ""
         }）`
       : funnelState.mode === "candidate" && funnelState.candidate
-        ? `⑦ 当前观察焦点（尚未收束）：正在观察玩家对「${funnelState.candidate.focus}」的兴趣（${
+        ? `⑦ 当前观察焦点（尚未收束）：观察题名「${funnelState.candidate.focus}」可能沿用原案，勿据此认定实绩或兴趣（${
             !funnelState.candidate.hasStructuredHook &&
             (funnelState.candidate.sourceSparkIds?.length || 0) > 0
               ? (funnelState.candidate.sourceSparkIds || []).every((id) => {
@@ -1377,11 +1378,7 @@ export function buildBrainTickPrompt(
                 ? "前序切口已核销，尚未确认玩家本人投入"
                 : "正文已起手，尚未确认玩家本人投入"
               : `已见 ${funnelState.candidate.engagedTurns} 轮信号`
-          }${
-            funnelState.candidate.evidenceExcerpts?.length
-              ? `：${funnelState.candidate.evidenceExcerpts.slice(-1)[0]}`
-              : ""
-          }）；保持多向铺开，同时保留自然二次接触机会，切忌提前锁线`
+          }；${focusEvidence(state, funnelState.candidate)}）；保持多向铺开，同时保留自然二次接触机会，切忌提前锁线`
         : (funnelState.recentClosedFocuses || []).length > 0
           ? (() => {
               const latestClosed = funnelState.recentClosedFocuses![funnelState.recentClosedFocuses!.length - 1];
@@ -1723,15 +1720,12 @@ export function buildSyncPrompt(
           .map((id) => (state.macro.sparks || []).find((s) => s.id === id))
           .filter((s): s is SparkItem => Boolean(s))
       : [];
+  // Link the observation to its source without quoting the proposal again. Active
+  // cards are already in the box; a retired card's prose is not a record of play.
   const boundCandidateBrief =
     boundCandidateSparks.length > 0
       ? `；绑定观察切口：${boundCandidateSparks
-          .map(
-            (s) =>
-              `${s.id}${s.status === "consumed" ? "（已核销）" : ""}「${s.onstage_spark
-                .trim()
-                .slice(0, 68)}」`
-          )
+          .map((s) => `${s.id}${s.status === "consumed" ? "（已核销）" : ""}`)
           .join("、")}`
       : "";
   const candidateProseOnlyTag =
@@ -1748,11 +1742,7 @@ export function buildSyncPrompt(
     syncFunnel.mode === "converged" && syncFunnel.converged
       ? `【当前聚焦焦点】「${syncFunnel.converged.focus}」（player_stance 核验对象：务必先核对【本轮玩家输入】，仅评估玩家本人对本焦点的真实态度，勿把同场谈另一件事或 NPC 单方面拉回算作持续投入；若玩家已明显抽身或转向别处，请优先选标有「低重力退路/换气切口」的卡平滑过渡，不必动辄 replan_urgent）`
       : syncFunnel.mode === "candidate" && syncFunnel.candidate
-        ? `【当前观察焦点（未收束）】正在观察玩家是否对「${syncFunnel.candidate.focus}」产生持续兴趣${candidateProseOnlyTag}${boundCandidateBrief}${
-            syncFunnel.candidate.evidenceExcerpts?.length
-              ? `；前序线索：${syncFunnel.candidate.evidenceExcerpts.slice(-1)[0]}`
-              : ""
-          }。核验 player_stance 时务必对照下方【本轮玩家输入】，只看玩家本人对这一个观察对象做过什么：若玩家在同场认真追问/投入的是另一件事、而本对象只是 NPC 顺手推进或拉回，绝不可填 "investing"（按玩家对本对象的实际态度填 "observing" / "uninvolved" / "withdrawing"）；若玩家主动围绕本对象推进、协商或改换地点/方式参与，即使更换载体也填 "investing"。若气氛合适可顺手提供自然二次接触机会，但严禁强行推卡或替玩家锁线。`
+        ? `【当前观察焦点（未收束）】正在观察玩家是否对「${syncFunnel.candidate.focus}」产生持续兴趣${candidateProseOnlyTag}${boundCandidateBrief}；${focusEvidence(state, syncFunnel.candidate)}。核验 player_stance 时务必对照下方【本轮玩家输入】，只看玩家本人对这一个观察对象做过什么：若玩家在同场认真追问/投入的是另一件事、而本对象只是 NPC 顺手推进或拉回，绝不可填 "investing"（按玩家对本对象的实际态度填 "observing" / "uninvolved" / "withdrawing"）；若玩家主动围绕本对象推进、协商或改换地点/方式参与，即使更换载体也填 "investing"。若气氛合适可顺手提供自然二次接触机会，但严禁强行推卡或替玩家锁线。`
         : "";
   const syncStaleBoxHint = isStaleBoxAwaitingReplan
     ? "【旧盒待重编提示】上一盒主切口已因局势/场景变化标记待重编，旧盒常规主切口已自动屏蔽，请勿复活旧主线切口。"
@@ -1818,7 +1808,7 @@ export function buildSyncPrompt(
 
   const jsonSchemaLines: string[] = [
     "{",
-    `  "fact_line": "客观本轮实绩（常规简明一句，复杂转折可适当展开）",`,
+    `  "fact_line": "本轮实演中谁做了什么、结果或条件到哪一步",`,
     `  "fact_epistemic": "fact|belief|hypothesis|plan（默认 fact；仅当本轮核心只是角色主观判断/未证实传闻/未执行计划时改标）",`,
     `  "fact_certainty": "confirmed|uncertain（默认 confirmed；仅当正文表述模糊、存疑待核验时填 uncertain，绝不硬编坐实）",`,
     `  "fact_involved": ["可选：事件涉及的人物名，无明显信息差可留空数组"],`,
@@ -1857,9 +1847,9 @@ export function buildSyncPrompt(
     `你是故事总编剧的【副导演兼场记】。每轮正文结束后站在台侧巡场，手头拿着总编剧留下的一盒卡片（切口与微痕闲棋），只做 ${isAutoPressure ? "4" : "3"} 件事：① 记账与核销/标定卡片进展；② 决定下一轮 @D0 路由（递牌推进 / 降速留韵 / 静默让戏 / 立即叫醒总编剧换盒）；③ 标注当轮张力、情绪性质与旧风向是否翻篇${isAutoPressure ? "；④ 判断下一轮台前推力档位（d0_pressure）" : ""}。`,
     "",
     `【${isAutoPressure ? "4" : "3"} 项职责准则】`,
-    "1. 记账与核销（向后看刚结束的这一轮正文；反失真守则：拿不准或只是角色口头猜测/未执行计划时，绝不硬编成坐实事实；注意卡片 shownCount 仅表示曾获台前注入机会次数，绝不代表正文已写或玩家拒绝）：",
-    "   - fact_line：常规简明一句（约 35~50 字），遇复杂多方转折楼层可适当展开，客观记下本轮不可逆的事实推进（兼顾物理行动与已落定的台面态度/筹码交割/关系防线位移，不脑补未写出的心理；若同场玩家与 NPC 各自推进不同事项，请分清各自动作，勿将 NPC 单方面提议或自行拍板写成双方达成一致或玩家主动同意）；配合 fact_epistemic（fact/belief/hypothesis/plan）与 fact_certainty（confirmed/uncertain）区分事实与主观猜测，必要时用 fact_involved / fact_holders 区分涉及人物与实际知情者。",
-    "   - consumed_spark_ids：盒子里在本轮正文【已经演完落定阶段结果】的切口卡 ID，或本轮正文【已实际触碰/顺手带过（即便只写了一部分或做了自然改写）】因而无需再反复重推的 trace(微痕闲棋) 卡 ID（核销仅记录该微痕卡已使用并附带当楼正文留档供后续回查，不会把微痕原案当成已发生事实；若正文完全未提及且该微痕仍值得后续寻找机会，暂不填入核销；若场景已翻篇作废则填入 expired_spark_ids）。对于事件切口，核销仅说明该拍已演完防重推，不代表玩家已同意或主动投入（例如 NPC 单方面宣布方案后离场可核销防重推，但 fact_line 仍须如实写清是 NPC 单方决定而非玩家点头）。对于单轮氛围/环境喘息、停步盘点、NPC 借物回忆余波、生活肌理或试探类切口，只要本轮正文已借该意象展开并自然消化，即刻填入核销勿反复重推；仅当持续推进型事件切口刚抛出起手话头、双方仍在半途拉扯尚未落定结果时，暂不填入（在下方 play_picks 继续递上台）。",
+    "1. 先按实演记账，再对照卡盒核销。撤掉全部候选原案后，所记的每件事仍须有原文依据。shownCount 只表示曾获台前注入机会，不代表正文已写或玩家拒绝。",
+    "   - fact_line：根据本轮玩家在戏内的言行与本轮正文，简明记下行动、实际结果与关系变化，复杂转折可展开。区分玩家本人选择与正文合演。逐方核对各自说了什么、做到了哪一步，保留影响兑现的条件。只有一方表态就只记这一方；双方确已用言行达成约定就记清约定，别提前算作履行。改演或只演一部分，按实际变化记，勿用原案补齐另一方的回应或未演的后果。用 fact_epistemic 与 fact_certainty 区分事实、认知、推测、计划与存疑处，必要时用 fact_involved / fact_holders 分清涉及者与知情者。",
+    "   - consumed_spark_ids：核销只决定哪些卡不用再推，不能据此追加事实或认定玩家投入。普通切口按实际演出的阶段结果核销，单方办完或改换做法也可收束。单轮氛围/环境喘息、生活肌理或试探已自然消化即可核销；持续事件刚起手、拉扯未完则保留。trace(微痕闲棋) 只要正文实际触碰、顺手带过或自然改写即可核销，附当楼正文留档；完全未提及且仍有机会则保留。",
     ...(hasEligibleRegularSparks
       ? [
           "   - in_progress_spark_ids：盒内已在本轮正文【明确起手开演、尚未落定阶段结果】的普通切口卡 ID（与正文根本未采用区分；拿不准留空 []，绝不硬猜；正文已起手或 NPC 单方面推进均不等于玩家已投入）。",
@@ -1929,13 +1919,24 @@ export function buildSyncPrompt(
       : "",
     syncToneHint,
     syncRhythmHint,
-    syncConvergedHint,
+    // Focus labels can quote a proposal. Keep the attributed record distinct.
+    syncConvergedHint
+      ? `【焦点定位】标题可能沿用原案，已核销也不等于标题所写全部发生。按前序实绩理解本轮回应。\n${syncConvergedHint}`
+      : "",
     syncStaleBoxHint,
     syncDirectedBrief,
     syncA02Brief,
     activeDirectivesBrief
       ? `【📌 玩家场外愿望与禁令（硬约束参考：若盒内旧切口与以下禁令/方向明显冲突，请勿选入 d0_pick_ids 并列入 expired_spark_ids）】${activeDirectivesBrief}`
       : "",
+    ...(hasTickingClocks
+      ? [
+          `\n【⏱️ 当前活跃态势时钟（仅限对下列 ID 按实情记步，无推进填 []）】`,
+          JSON.stringify(activeTickingClocks),
+        ]
+      : []),
+    `\n【当前卡片盒（候选原案，仅供核销、辨认即兴与下轮调度）】`,
+    JSON.stringify(activeSparks),
     recentFactsBrief
       ? `【近几轮事件与认知流水（仅作连续性参考，严禁重复核销旧事；标有[主观]/[推测]/[计划]/[待复核]者勿当客观定论）】\n${recentFactsBrief}`
       : "",
@@ -1945,20 +1946,15 @@ export function buildSyncPrompt(
         ? `【上一轮正文原文（⚠️ 检测到 F${prevAssistant!.floor} 曾漏跑场记：请一并核对本段与本轮正文，凡已演完的盒内切口/微痕请正常列入 consumed_spark_ids 补核销，并在 recovered_facts 补记该楼层实绩，勿因跨楼误判为 expired）】\n${prevProseFull}`
         : `【上一轮正文原文（仅用于对照是否原地复读死循环，严禁把上一轮旧事重复核销到本轮）】\n${prevProseFull}`
       : "",
+    hasMissedFloors
+      ? `\n⚠️【漏跑补核销提示】系统检测到 ${missedFloors.map((f) => `F${f}`).join("、")} 曾因故障漏跑场记。按各漏跑楼层原文在 recovered_facts 补记该楼实绩，勿并入本轮 fact_line。已演完的 available 切口或微痕一并列入 consumed_spark_ids 补核销，勿因跨楼误判为 expired。`
+      : "",
+    latest?.summary ? `【本轮 <summary> 补充参考（以原文为准）】\n${latest.summary}` : "",
+    // Put the source for the first output field last. No planning or recap
+    // material belongs between this turn's raw input, prose and fact_line.
+    `\n【本轮结算依据】${latest?.wasTruncated ? "正文有截断，缺失部分勿猜。" : ""}`,
     `【本轮玩家输入】${buildUserTextExcerpt(ctx.latestUserText, 3000) || "无"}`,
     `【本轮正文原文】\n${latest?.proseExcerpt || "无"}`,
-    latest?.summary ? `【本轮 <summary> 补充参考】\n${latest.summary}` : "",
-    hasMissedFloors
-      ? `\n⚠️【漏跑补核销提示】系统检测到 ${missedFloors.map((f) => `F${f}`).join("、")} 曾因故障漏跑场记。若上方漏跑正文、【上一轮正文原文】或【本轮正文原文】已实际演完盒内某张 available 切口或微痕，请一并列入 consumed_spark_ids 补核销，并在 recovered_facts 补记漏跑楼层实绩，切勿仅因“发生在前序漏跑楼层”而误判为 expired！`
-      : "",
-    ...(hasTickingClocks
-      ? [
-          `\n【⏱️ 当前活跃态势时钟（仅限对下列 ID 按实情记步，无推进填 []）】`,
-          JSON.stringify(activeTickingClocks),
-        ]
-      : []),
-    `\n【当前卡片盒（含台前切口与微痕闲棋，无剧透）】`,
-    JSON.stringify(activeSparks),
     `\n请仅返回严格合法 JSON：`,
   ]
     .filter(Boolean)

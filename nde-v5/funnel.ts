@@ -3,6 +3,8 @@ import type {
   ConditionalOperatorId,
   EpistemicType,
   FactCertainty,
+  FunnelCandidateState,
+  FunnelFocusState,
   FunnelClosedRecord,
   FunnelLayer,
   FunnelMode,
@@ -18,7 +20,7 @@ import type {
 } from "./types";
 import { applyDirectedSyncStep, sanitizeDirectedState } from "./directed";
 import { sanitizeHardLedgers } from "./a02";
-import { resolveClockKind } from "./ledger";
+import { brainTimelineRecords, formatLedgerFactLine, resolveClockKind } from "./ledger";
 
 export const V532_SCHEMA_REVISION = 532;
 export const V533_SCHEMA_REVISION = 533;
@@ -592,6 +594,10 @@ function selectAttributedSparks(
     return { attributed: winners, ambiguous: false };
   }
   return { attributed: [], ambiguous: true };
+}
+
+function focusExcerpt(floor: number, fact: string): string {
+  return `F${floor}: ${fact.slice(0, 110)}`;
 }
 
 /**
@@ -1438,7 +1444,7 @@ export function advanceFunnelOnSync(input: AdvanceFunnelSyncInput): AdvanceFunne
       const mergedEntities = Array.from(new Set([...cand.entities, ...factInvolved])).slice(0, 6);
       const mergedExcerpts = [
         ...cand.evidenceExcerpts,
-        ...(factLine ? [`F${input.floor}: ${factLine.slice(0, 110)}`] : []),
+        ...(factLine ? [focusExcerpt(input.floor, factLine)] : []),
       ].slice(-4);
       const mergedSourceSparkIds = Array.from(
         new Set([
@@ -1582,7 +1588,7 @@ export function advanceFunnelOnSync(input: AdvanceFunnelSyncInput): AdvanceFunne
               originFloor: input.floor,
               lastActiveFloor: input.floor,
               engagedTurns: 1,
-              evidenceExcerpts: factLine ? [`F${input.floor}: ${factLine.slice(0, 110)}`] : [],
+              evidenceExcerpts: factLine ? [focusExcerpt(input.floor, factLine)] : [],
               sourceSparkIds: nextSourceIds,
               hasStructuredHook: nextHasStructuredHook,
             },
@@ -1691,7 +1697,7 @@ export function advanceFunnelOnSync(input: AdvanceFunnelSyncInput): AdvanceFunne
               originFloor: input.floor,
               lastActiveFloor: input.floor,
               engagedTurns: 1,
-              evidenceExcerpts: factLine ? [`F${input.floor}: ${factLine.slice(0, 110)}`] : [],
+              evidenceExcerpts: factLine ? [focusExcerpt(input.floor, factLine)] : [],
               sourceSparkIds,
               hasStructuredHook,
             },
@@ -2001,6 +2007,43 @@ export interface TailConditionalOperatorLens {
   prompt: string;
 }
 
+/** Focus labels and cached excerpts aid matching. Only a uniquely grounded
+ * recap can be quoted as settled. Keep beliefs in the attributed timeline. */
+export function focusEvidence(state: NdeV5State, focus: FunnelCandidateState | FunnelFocusState): string {
+  const converged = "landedL0Floors" in focus;
+  const floors = new Set(converged ? focus.landedL0Floors : [focus.lastActiveFloor]);
+  const entries: LedgerFactRecord[] = [];
+  const unverified = "题名仅定位，进展按正文与带有知情范围的流水核实";
+  for (const floor of floors) {
+    const matches = (state.micro.recentFacts || []).filter(
+      (rec) => rec.floor === floor && !rec.supersededById
+    );
+    if (matches.length !== 1 || matches[0].epistemicType !== "fact" || matches[0].certainty !== "confirmed") {
+      return unverified;
+    }
+    entries.push(matches[0]);
+  }
+  if (!entries.length) return unverified;
+  if (!converged) {
+    // A held candidate can advance its lastActiveFloor without gaining evidence.
+    const row = entries[0];
+    return focus.evidenceExcerpts.includes(focusExcerpt(row.floor, row.fact))
+      ? formatLedgerFactLine(row)
+      : unverified;
+  }
+
+  // A directive reason or a clipped/mismatched recap isn't an event.
+  const recap = entries.map(rec => `F${rec.floor}: ${rec.fact}`).join("；");
+  if (recap !== focus.landedL0Summary) return unverified;
+  // The normal progress timeline already carries attribution. If a fact fell
+  // outside it, or involves someone unaware of it, keep that scope here too.
+  const timeline = brainTimelineRecords(state);
+  const scoped = entries.some(rec =>
+    !timeline.includes(rec) || (rec.holders?.length && rec.involvedEntities?.some(name => !rec.holders!.includes(name)))
+  );
+  return `已落地 L0：${scoped ? entries.map(formatLedgerFactLine).join("；") : recap}`;
+}
+
 export interface TailConditionalOperatorOptions {
   isInit?: boolean;
   isRejected?: boolean;
@@ -2123,7 +2166,7 @@ export function selectTailConditionalOperators(
     lenses.push({
       id: "A09_CONVERGE_DEPTH",
       title: `主轴展开与防倒带（当前聚焦：${cv.focus}）`,
-      prompt: `玩家已围绕「${cv.focus}」连续实质推进（已落地 L0：${cv.landedL0Summary || "前两轮已演完"}），切忌重演已发生的铺垫或只做同场景表层换皮，也不要为了刻意“换节奏”打断玩家依然投入的戏。请追问：顺着玩家真实选择往下走，哪一层更深的关系变化、新筹码结构、人物未露侧面或意外后果正要浮出水面？盒内主轴切口可按剧情价值自然选用纵向深化（存在明确先后前置时才用 [L1]/[L2]/[L3] 与 [前置：L1] 标出层级）、围绕当前选择的多向横向分支，或按需保留少量有价值的平行方向与它们组合，绝不把普通互动强行扭成恋爱锁线或大阴谋；同时按需留出标 [退路] 的低重力换气/转场空间（不设死板条数配额），若玩家换方式推进、提前解决或抽身，请分清哪些底层动机与现实约束仍在、哪些旧载体或安排已随前提消失，顺势承接或体面松手。`,
+      prompt: `玩家已围绕「${cv.focus}」连续实质推进（${focusEvidence(state, cv)}），切忌重演已发生的铺垫或只做同场景表层换皮，也不要为了刻意“换节奏”打断玩家依然投入的戏。请追问：顺着玩家真实选择往下走，哪一层更深的关系变化、新筹码结构、人物未露侧面或意外后果正要浮出水面？盒内主轴切口可按剧情价值自然选用纵向深化（存在明确先后前置时才用 [L1]/[L2]/[L3] 与 [前置：L1] 标出层级）、围绕当前选择的多向横向分支，或按需保留少量有价值的平行方向与它们组合，绝不把普通互动强行扭成恋爱锁线或大阴谋；同时按需留出标 [退路] 的低重力换气/转场空间（不设死板条数配额），若玩家换方式推进、提前解决或抽身，请分清哪些底层动机与现实约束仍在、哪些旧载体或安排已随前提消失，顺势承接或体面松手。`,
     });
   }
 

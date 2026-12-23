@@ -1207,7 +1207,7 @@ export class NdeV5Orchestrator {
     forceWb = false,
     includeExternalMemory = false,
     extraPromptScanText = "",
-    harvestOptions?: { skipTagDetection?: boolean }
+    harvestOptions?: { skipTagDetection?: boolean; scopeUserToReply?: boolean }
   ): Promise<HarvestedContext> {
     const ctx = this.host.getSTContext() || {};
     const identity = this.resolveLiveChatIdentity();
@@ -1330,6 +1330,7 @@ export class NdeV5Orchestrator {
       });
     }
 
+    const customStripTags = parseTagList(this.apiSettings.customStripTags);
     const harvested = harvestContext({
       chatId: identity.chatId,
       charName: String(ctx.name2 || charObj?.name || "UnknownChar"),
@@ -1354,7 +1355,7 @@ export class NdeV5Orchestrator {
       isOffStageMode,
       contextTokenBudget: contextBudget,
       customProseTags: parseTagList(this.apiSettings.customProseTags),
-      customStripTags: parseTagList(this.apiSettings.customStripTags),
+      customStripTags,
       extraWorldbookScanText,
       backstageVaultChars: includeExternalMemory
         ? String(this.state.macro.backstageVault || "").length
@@ -1370,6 +1371,20 @@ export class NdeV5Orchestrator {
         : "",
       skipTagDetection: Boolean(harvestOptions?.skipTagDetection),
     });
+    // Sync settles one assistant floor. A pending user message belongs to a
+    // later reply, and consecutive assistant floors need not have a new input.
+    // Use the same live chat as the harvest, not a budgeted recent-turn window.
+    if (harvestOptions?.scopeUserToReply && harvested.latestAssistantTurn) {
+      const inputs: string[] = [];
+      for (let i = harvested.latestAssistantTurn.floor - 1; i >= 0; i--) {
+        const message = chat[i];
+        if (!message || message.is_system) continue;
+        if (!message.is_user) break;
+        inputs.push(stripNoiseTagsFromUserText(String(message.mes || ""), customStripTags));
+      }
+      harvested.latestUserText = inputs.reverse().join("\n").trim();
+      harvested.hasExplicitDirectorNote = detectExplicitDirectorNote(harvested.latestUserText);
+    }
     if (
       includeExternalMemory &&
       harvested.tokenSnapshot &&
@@ -3119,7 +3134,10 @@ export class NdeV5Orchestrator {
         }
       }
       // Sync only inspects recent prose + onstage sparks; skip external memory bridge and XML tag discovery for low per-turn overhead
-      hCtx = await this.harvestCurrentContext(false, false, "", { skipTagDetection: true });
+      hCtx = await this.harvestCurrentContext(false, false, "", {
+        skipTagDetection: true,
+        scopeUserToReply: true,
+      });
       if (ctrl.signal.aborted) {
         earlyReturnEmit = true;
         return false;

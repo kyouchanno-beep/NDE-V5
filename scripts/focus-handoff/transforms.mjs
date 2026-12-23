@@ -836,14 +836,14 @@ export function getFocusIdentityNames(
     lenses.push({
       id: "A09_CONVERGE_DEPTH",
       title: \`主轴展开与防倒带（当前聚焦：\${cv.focus}）\`,
-      prompt: \`玩家已围绕「\${cv.focus}」连续实质推进（已落地 L0：\${cv.landedL0Summary || "前两轮已演完"}）`,
+      prompt: \`玩家已围绕「\${cv.focus}」连续实质推进（\${focusEvidence(state, cv)}）`,
     `  if (lenses.length < 2 && funnel.mode === "converged" && funnel.converged) {
     const cv = funnel.converged;
     const cvLabel = getFocusDisplayLabel(cv);
     lenses.push({
       id: "A09_CONVERGE_DEPTH",
       title: \`主轴展开与防倒带（当前聚焦：\${cvLabel}）\`,
-      prompt: \`玩家已围绕「\${cvLabel}」连续实质推进（已落地 L0：\${cv.landedL0Summary || "前两轮已演完"}）`,
+      prompt: \`玩家已围绕「\${cvLabel}」连续实质推进（\${focusEvidence(state, cv)}）`,
     "funnel:a09_use_display_label"
   );
 
@@ -998,13 +998,13 @@ export function transformPromptsSourceForFocusHandoff(source) {
     next,
     `  const funnelHandoffLine =
     funnelState.mode === "converged" && funnelState.converged
-      ? \`⑦ 自然收束焦点（大披萨纵深模式）：当前聚焦「\${funnelState.converged.focus}」（F\${funnelState.converged.enteredFloor} 起；已落地 L0：\${funnelState.converged.landedL0Summary || "前两轮已实质推进"}；请以玩家真实选择为起点向下深挖并兼顾横向衍生，按需保留少量有价值的平行方向与标 [退路] 的低重力换气/转场切口，切忌倒带重演 L0 或强行锁死恋爱/阴谋线\${
+      ? \`⑦ 自然收束焦点（大披萨纵深模式）：当前聚焦「\${funnelState.converged.focus}」（F\${funnelState.converged.enteredFloor} 起；\${focusEvidence(state, funnelState.converged)}；请以玩家真实选择为起点向下深挖并兼顾横向衍生，按需保留少量有价值的平行方向与标 [退路] 的低重力换气/转场切口，切忌倒带重演 L0 或强行锁死恋爱/阴谋线\${
           funnelState.converged.unengagedBoxes > 0
             ? \`；⚠️ 已连续 \${funnelState.converged.unengagedBoxes} 盒未见玩家继续碰此焦点，若本盒仍冷请无痛放手\`
             : ""
         }）\`
       : funnelState.mode === "candidate" && funnelState.candidate
-        ? \`⑦ 当前观察焦点（尚未收束）：正在观察玩家对「\${funnelState.candidate.focus}」的兴趣（\${
+        ? \`⑦ 当前观察焦点（尚未收束）：观察题名「\${funnelState.candidate.focus}」可能沿用原案，勿据此认定实绩或兴趣（\${
             !funnelState.candidate.hasStructuredHook &&
             (funnelState.candidate.sourceSparkIds?.length || 0) > 0
               ? (funnelState.candidate.sourceSparkIds || []).every((id) => {
@@ -1014,11 +1014,7 @@ export function transformPromptsSourceForFocusHandoff(source) {
                 ? "前序切口已核销，尚未确认玩家本人投入"
                 : "正文已起手，尚未确认玩家本人投入"
               : \`已见 \${funnelState.candidate.engagedTurns} 轮信号\`
-          }\${
-            funnelState.candidate.evidenceExcerpts?.length
-              ? \`：\${funnelState.candidate.evidenceExcerpts.slice(-1)[0]}\`
-              : ""
-          }）；保持多向铺开，同时保留自然二次接触机会，切忌提前锁线\`
+          }；\${focusEvidence(state, funnelState.candidate)}）；保持多向铺开，同时保留自然二次接触机会，切忌提前锁线\`
         : (funnelState.recentClosedFocuses || []).length > 0
           ? (() => {
               const latestClosed = funnelState.recentClosedFocuses![funnelState.recentClosedFocuses!.length - 1];
@@ -1064,11 +1060,7 @@ export function transformPromptsSourceForFocusHandoff(source) {
     syncFunnel.mode === "converged" && syncFunnel.converged
       ? \`【当前聚焦焦点】「\${syncFunnel.converged.focus}」（player_stance 核验对象：务必先核对【本轮玩家输入】，仅评估玩家本人对本焦点的真实态度，勿把同场谈另一件事或 NPC 单方面拉回算作持续投入；若玩家已明显抽身或转向别处，请优先选标有「低重力退路/换气切口」的卡平滑过渡，不必动辄 replan_urgent）\`
       : syncFunnel.mode === "candidate" && syncFunnel.candidate
-        ? \`【当前观察焦点（未收束）】正在观察玩家是否对「\${syncFunnel.candidate.focus}」产生持续兴趣\${candidateProseOnlyTag}\${boundCandidateBrief}\${
-            syncFunnel.candidate.evidenceExcerpts?.length
-              ? \`；前序线索：\${syncFunnel.candidate.evidenceExcerpts.slice(-1)[0]}\`
-              : ""
-          }。核验 player_stance 时务必对照下方【本轮玩家输入】，只看玩家本人对这一个观察对象做过什么：若玩家在同场认真追问/投入的是另一件事、而本对象只是 NPC 顺手推进或拉回，绝不可填 "investing"（按玩家对本对象的实际态度填 "observing" / "uninvolved" / "withdrawing"）；若玩家主动围绕本对象推进、协商或改换地点/方式参与，即使更换载体也填 "investing"。若气氛合适可顺手提供自然二次接触机会，但严禁强行推卡或替玩家锁线。\`
+        ? \`【当前观察焦点（未收束）】正在观察玩家是否对「\${syncFunnel.candidate.focus}」产生持续兴趣\${candidateProseOnlyTag}\${boundCandidateBrief}；\${focusEvidence(state, syncFunnel.candidate)}。核验 player_stance 时务必对照下方【本轮玩家输入】，只看玩家本人对这一个观察对象做过什么：若玩家在同场认真追问/投入的是另一件事、而本对象只是 NPC 顺手推进或拉回，绝不可填 "investing"（按玩家对本对象的实际态度填 "observing" / "uninvolved" / "withdrawing"）；若玩家主动围绕本对象推进、协商或改换地点/方式参与，即使更换载体也填 "investing"。若气氛合适可顺手提供自然二次接触机会，但严禁强行推卡或替玩家锁线。\`
         : "";`,
     `  const syncConvergedHint =
     syncFunnel.mode === "converged" && syncFunnel.converged

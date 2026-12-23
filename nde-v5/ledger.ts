@@ -1342,6 +1342,11 @@ export function migrateV531StateFields(state: NdeV5State): {
   }
 }
 
+/** The exact records sent with attribution in Brain Tick's progress timeline. */
+export function brainTimelineRecords(state: NdeV5State): LedgerFactRecord[] {
+  return (state.micro.recentFacts || []).slice(-8);
+}
+
 export function formatLedgerFactLine(rec: LedgerFactRecord): string {
   const typeTag =
     rec.epistemicType && rec.epistemicType !== "fact"
