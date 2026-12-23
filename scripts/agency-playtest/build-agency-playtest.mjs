@@ -8,15 +8,21 @@ import { REPO_ROOT, replaceExactOnce } from "../composition-playtest/transforms.
 import { arrangementLines, arrangementSpec, reviseInstructions, reviseStageRows } from "./arrangement.mjs";
 import { agencyLines, agencySpec } from "./candidate.mjs";
 import { thirdLines, thirdSpec, reviseThirdInstructions } from "./third.mjs";
+import { fourthLines, fourthSpec, reviseFourthInstructions } from "./fourth.mjs";
 
 function secondSource(js) {
   return reviseStageRows(reviseInstructions(js));
 }
 
+function thirdSource(js) {
+  return reviseThirdInstructions(secondSource(js));
+}
+
 const drafts = new Map([
   [1, { spec: agencySpec, lines: agencyLines, prepare: js => js }],
   [2, { spec: arrangementSpec, lines: arrangementLines, prepare: secondSource }],
-  [3, { spec: thirdSpec, lines: thirdLines, prepare: js => reviseThirdInstructions(secondSource(js)) }],
+  [3, { spec: thirdSpec, lines: thirdLines, prepare: thirdSource }],
+  [4, { spec: fourthSpec, lines: fourthLines, prepare: js => reviseFourthInstructions(thirdSource(js)) }],
 ]);
 
 function getDraft(number) {
@@ -113,6 +119,6 @@ export async function buildAgencyPair(outputDir, draft = 1) {
 if (process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url) {
   const draft = process.argv.length === 3 ? 1 :
     [...drafts.keys()].find(n => process.argv.length === 4 && process.argv[3] === `--draft=${n}`);
-  if (!draft) throw new Error("用法 node scripts/agency-playtest/build-agency-playtest.mjs <仓库外目录> [--draft=2|--draft=3]");
+  if (!draft) throw new Error("用法 node scripts/agency-playtest/build-agency-playtest.mjs <仓库外目录> [--draft=2|--draft=3|--draft=4]");
   console.log(await buildAgencyPair(process.argv[2], draft));
 }
