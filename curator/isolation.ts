@@ -1297,7 +1297,9 @@ export function verifyBackendCandidateAgainstPublicProse(params: {
     evidence: cleanEvidence,
     fact: cleanText,
     targetFloor,
-    turnsUpToAsOf,
+    // Published events take their speaker and covered floor from targetFloor.
+    // Keep earlier player input on its own floor via direct_prose_turn.
+    turnsUpToAsOf: turnsUpToAsOf.filter(t => t.floor === targetFloor),
     involvedEntities: entityHints,
   });
 

@@ -1853,3 +1853,34 @@ test("Task B-7 (Denied plantedTrace & Unbalanced Quotes Fallback): Denied trace 
 });
 
 
+
+test("旧事取材 · 玩家提议不能占用下一楼当事人的答复，也不变成对方说过的话", () => {
+  const key = "harbor-cloth";
+  const state = createDefaultState(key);
+  const proposal = "这卷白帆布，先借你盖货。你把帆角那块破洞留给我，别先补了。";
+  const response = "燕玲摊开双手，摇了摇头，转身划船走了。";
+  state.micro.recentFacts = [{
+    id: "offer", floor: 2, swipeId: 0, source: "sync", epistemicType: "fact",
+    fact: proposal, involvedEntities: ["江九", "燕玲"],
+  }];
+  const source = {
+    scenarioId: "cloth", title: "栈桥", subtitle: "", genreLabel: "日常",
+    userName: "江九", charName: "燕玲", chatBindingKey: key, state,
+    sourceOrigin: "imported_snapshot" as const,
+    chat: [
+      { mes: "刚下过一阵雨。" },
+      { mes: proposal, is_user: true },
+      { mes: response, is_user: false },
+    ],
+  };
+  const { store, safeInput } = ingestChronicleBaseline(source);
+  assert.ok(!safeInput.publicFacts.some(f => f.id === "offer"));
+  assert.deepEqual(store.events.filter(e => e.floor > 0).map(e => [e.floor, e.turnRole, e.evidenceQuote]),
+    [[1, "user", proposal], [2, "assistant", response]]);
+  assert.ok(!JSON.stringify(projectChronicleAtFloor(store, 1)).includes(response));
+  // A genuine same-floor ledger record must retain its identifier.
+  state.micro.recentFacts[0].fact = response;
+  const verified = ingestChronicleBaseline(source).store.events.find(e => e.id === "offer");
+  assert.equal(verified?.evidenceQuote, response);
+  assert.equal(verified?.turnRole, "assistant");
+});
