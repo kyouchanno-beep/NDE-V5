@@ -255,3 +255,45 @@ test("酒馆包交叉核验。重逢提案只进入显式组装的 A 私有请�
     assert.equal(changed[0].content.includes(review.chronicleStore.promises[0].evidenceQuote), true);
   }
 });
+
+test("自动取材核对两份酒馆脚本。旧楼只进单独生成的私有请求，拒绝原话仍属玩家", async () => {
+  const { radioCase, hidden, planned } = await import("../curator-retrieval/sample");
+  const { harvestHistory, buildHistoryTick } = await import("../curator-retrieval/retrieval");
+  for (const variant of ["radio", "refusal", "ambiguous"] as const) {
+    const source = radioCase(variant);
+    const before = structuredClone(source);
+    const ctx = harvestHistory(source);
+    const { base, prompt, passage } = buildHistoryTick(source);
+    const request = (runtime: typeof control, pair: typeof base) =>
+      runtime.buildProviderRequestBody({
+        profile: { provider: "openai", model: "fixture" }, ...pair, expectJson: false, useArmor: true,
+      });
+    const label = "【旧楼原文 · 仅供编剧核对】";
+    for (const runtime of [control, agency]) {
+      const tick = runtime.buildBrainTickPrompt(ctx, source.state);
+      if (runtime === control) {
+        assert.equal(tick.systemPrompt, base.systemPrompt);
+        assert.equal(tick.userPrompt, base.userPrompt);
+      }
+      assert.ok(!JSON.stringify(request(runtime, tick)).includes(label));
+      assert.ok(!runtime.compileAdvisoryCompass(source.state, {}).d0Text.includes(label));
+    }
+    assert.deepEqual(source, before);
+    const ordinary = request(control, base);
+    const isolated = request(control, prompt);
+    if (variant === "ambiguous") {
+      assert.deepEqual(isolated, ordinary);
+      continue;
+    }
+    const changed = isolated.messages.filter((m: {content?: string}, i: number) =>
+      m.content !== ordinary.messages[i].content);
+    assert.equal(changed.length, 1);
+    assert.equal(changed[0].role, "tool");
+    assert.equal(isolated.tool_choice.function.name, "nde_deliver_result");
+    const note = changed[0].content.split(label);
+    assert.equal(note.length, 2);
+    assert.equal(passage?.turns[2].role, "user");
+    assert.ok(note[1].includes("F3/S0 玩家输入 " + JSON.stringify(source.chat[3].mes)));
+    assert.ok(!note[1].includes(hidden) && !note[1].includes(planned));
+  }
+});
