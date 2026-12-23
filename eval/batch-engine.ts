@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { compileAdvisoryCompass } from "../nde-v5/firewall.ts";
 import { detectExplicitDirectorNote, harvestContext } from "../nde-v5/harvester.ts";
-import { callLlmApi, estimateTokens } from "../nde-v5/llm.ts";
+import { callLlmApi, classifyLlmErrorKind, estimateTokens, type LlmCallResult } from "../nde-v5/llm.ts";
 import {
   buildBrainInitPrompt,
   buildBrainTickPrompt,
@@ -712,8 +712,18 @@ export function computeBatchCacheKey(parts: {
     .slice(0, 28);
 }
 
-function classifyLlmCallFailure(errorKind?: string, errorMsg?: string): EvalFailureCategory {
-  const err = String(errorMsg || "");
+function classifyLlmCallFailure(result: LlmCallResult): EvalFailureCategory {
+  // The transport prefixes diagnostics with the URL. A port or model path can
+  // look like an HTTP status to both classifiers. Keep the original for reports.
+  const { error = "", requestUrl } = result;
+  const err = requestUrl ? error.replace(requestUrl, "") : error;
+  const errorKind = err === error ? result.errorKind : classifyLlmErrorKind({
+    error: err,
+    timedOut: result.errorKind === "timeout",
+    rawText: result.cleanText,
+    thinking: result.thinking,
+    finishReason: result.finishReason,
+  });
   if (
     errorKind === "rate_limit" ||
     /429|quota|insufficient|balance|billing|预算|上限|限流|rate.?limit/i.test(err)
@@ -1060,7 +1070,7 @@ async function executeRoleModelCall(
     ...(callRes.ok
       ? {}
       : {
-          failureCategory: classifyLlmCallFailure(callRes.errorKind, callRes.error),
+          failureCategory: classifyLlmCallFailure(callRes),
           error: redactSecrets(callRes.error || "模型调用失败", ctx.knownSecrets),
         }),
   };

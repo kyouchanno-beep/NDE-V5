@@ -1276,6 +1276,36 @@ describe("External Audit Closure Regressions (P0-1, P0-2, P1-1..P1-4, MC-04 & St
     }
   });
 
+  it("错误归类只看返回结果，端口和请求路径中的数字不算 HTTP 状态", async () => {
+    const root = mkdtempSync(path.join(os.tmpdir(), "nde-eval-address-"));
+    try {
+      const cfg = loadEvalConfig(tmpRoot);
+      cfg.sync.baseUrl = "http://127.0.0.1:42937/401/403/404/v1";
+      cfg.sync.useArmor = false;
+      for (const [status, category] of [
+        [500, "network_or_channel"], [200, "format_error"], [429, "quota_or_budget"],
+      ] as const) {
+        let calls = 0;
+        const run = await runBatchPlanToCompletion({
+          cfg, rootDir: root,
+          request: { preset: "quick", maxCalls: 1, cachePolicy: "force_resample", delayMsBetweenCalls: 0 },
+          fetchImpl: async () => {
+            calls++;
+            return Response.json(status === 200
+              ? { choices: [{ message: { content: "invalid JSON" }, finish_reason: "stop" }] }
+              : { error: { message: "test" } }, { status });
+          },
+        });
+        assert.equal(calls, 1);
+        const item = run.items.find(i => i.itemId === "SYNC:SYNC-P01A");
+        assert.equal(item?.failureCategory, category, item?.summary);
+        assert.ok(item?.summary.includes("42937"), "report should still identify the endpoint");
+      }
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
   it("Fix #2: per-dispatch spyFetch enforces maxCalls and counts Armor HTTP 500 fallback retries accurately", async () => {
     let serverHitCount = 0;
     const flakyServer = http.createServer((req, res) => {
