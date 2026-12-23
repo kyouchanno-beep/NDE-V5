@@ -13,6 +13,7 @@ import { buildAgencyPair, deriveAgencyScript, probeBrowserScript } from "./build
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), "nde-agency-"));
 after(() => fs.rmSync(dir, { recursive: true, force: true }));
 const pair = await buildAgencyPair(dir);
+const secondPair = await buildAgencyPair(dir, 2);
 const read = (file: string) => JSON.parse(fs.readFileSync(file, "utf8"));
 const a = read(pair.control.path);
 const b = read(pair.candidate.path);
@@ -296,4 +297,148 @@ test("自动取材核对两份酒馆脚本。旧楼只进单独生成的私有�
     assert.ok(note[1].includes("F3/S0 玩家输入 " + JSON.stringify(source.chat[3].mes)));
     assert.ok(!note[1].includes(hidden) && !note[1].includes(planned));
   }
+});
+
+// An unrelated, handwritten scene. No scene data is part of either script.
+const screening = context("我坐最后一排。", "旧影院试映一卷缺了字幕的默片。", "林岚负责放映。");
+const opening = "林岚把前排递来的字幕投上银幕，片里那人提箱走了，字卡上写的是“总算到家了”。";
+const when = "观众还在给这卷默片配字幕";
+const ground = "林岚答应只试映，不外传。座位旁有空白字卡，写不写随意。";
+const privateGuess = "林岚猜前排去年也在这里看过";
+const silent = `想让观众试试，换行字能把同一趟路变成什么。
+===【导演便签】===
+卷名：箱子往哪儿去
+潮汐：蓄水铺垫
+当前主调：字幕各有各的道理。
+===【后台底牌与后手】===
+①【题材底色与红线】：街坊影院。
+②【远景主轴与长期关系】：街坊们试办露天电影。
+③【当前中观一幕与选定局面】：默片试映。
+④【各方力场、热账与演化条件】：${privateGuess}。后半卷能否放完还不确定。
+⑤【休眠闲笔仓】：无。
+===【当期台前风向与引子】===
+场域气压：满场等着下行字。
+关系与分寸：街坊一向轮流放映。
+世界重力：
+1. ${opening}｜适用时机：${when}｜角色当下态度：${ground}`;
+
+const v2 = read(secondPair.candidate.path);
+const arranged = probeBrowserScript(v2.content);
+test("二稿另存、默认关闭。旧包原封不动，模板漂移拒绝出包", async () => {
+  assert.equal(v2.id, "nde_v5_agency_playtest_draft2");
+  assert.equal(v2.enabled, false);
+  assert.deepEqual(read(pair.candidate.path), b);
+  assert.deepEqual(read(pair.control.path), a);
+  assert.ok(!v2.content.includes(opening));
+  assert.throws(() => deriveAgencyScript({ ...a, content: a.content.replace("1. 首选引子（写成", "1. ") }, 2), /锚点/);
+  assert.throws(() => deriveAgencyScript({ ...a, content: a.content.replace("if (hasStageCues) {", "if (true) {") }, 2), /必须恰好命中/);
+  await assert.rejects(buildAgencyPair(dir, 9), /未知/);
+  await assert.rejects(buildAgencyPair(REPO_ROOT, 2), /仓库外/);
+});
+
+test("二稿 Init、Tick 和打回重编，工具壳中的创作、交付和最终模板同向，不改用户材料或 Sync", () => {
+  for (const entry of ["buildBrainInitPrompt", "buildBrainTickPrompt"]) {
+    for (const rejected of [false, true]) {
+      const ctx = context("1. 首选引子（写成字卡给她。）", screening.latestAssistantTurn!.proseExcerpt, screening.charCardBio);
+      const state = entry === "buildBrainTickPrompt"
+        ? merge(arranged, arranged.createDefaultState(ctx.chatId), silent, 4)
+        : arranged.createDefaultState(ctx.chatId);
+      const reason = "不想给影片写结局";
+      if (rejected) {
+        state.macro.pendingRejectedReplan = true;
+        state.macro.rejectedDrafts = [{ summary: "结局", reason, floor: 4, timestamp: 1 }];
+      }
+      const next = arranged[entry](ctx, state);
+      const prev = agency[entry](ctx, state);
+      assert.equal(next.userPrompt, prev.userPrompt.replace(agency.spec.userTailReplacement, arranged.spec.userTailReplacement));
+      const request = arranged.buildProviderRequestBody({
+        profile: { provider: "openai", model: "fixture" }, ...next, expectJson: false, useArmor: true,
+      });
+      const task = request.messages.find((m: { role: string }) => m.role === "tool").content;
+      for (const required of [ctx.latestUserText, "保住能让区别成立的条件", "换个做法仍可参考", "世界重力：（可选，无需时", "未公开来历", "人物可以把自己的事做完"]) {
+        assert.ok(task.includes(required), entry + required);
+      }
+      assert.equal(task.includes(reason), rejected);
+      assert.ok(!task.includes("触碰底线时的具体反应方式"));
+      assert.ok(!task.includes("情感落点或玩家婉拒"));
+      assert.deepEqual(structuredClone(arranged.buildSyncPrompt(ctx, state)), structuredClone(agency.buildSyncPrompt(ctx, state)));
+    }
+  }
+});
+
+const seeded = merge(arranged, arranged.createDefaultState(screening.chatId), silent, 6);
+const id = seeded.macro.sparks[0].id;
+test("同一张普通切口，三档都先给条件与可沿用的分寸，不搬私下猜测，扫描与正文一致", () => {
+  for (const d0PressureMode of ["subtle", "guided", "assertive"]) {
+    const prev = agency.compileAdvisoryCompass(seeded, { d0PressureMode });
+    const next = arranged.compileAdvisoryCompass(seeded, { d0PressureMode });
+    assert.equal(next.effectivePressure, prev.effectivePressure);
+    assert.equal(next.stageMode, prev.stageMode);
+    assert.deepEqual([...next.selectedSparkIds], [id]);
+    assert.deepEqual([...prev.selectedSparkIds], [id]);
+    for (const text of [next.d0Text, next.d0CuesText]) {
+      assert.ok(text.includes(when) && text.includes(ground) && text.includes(opening));
+      assert.ok(text.indexOf(when) < text.indexOf(ground) && text.indexOf(ground) < text.indexOf(opening));
+      assert.ok(!text.includes(privateGuess));
+    }
+    assert.ok(next.d0HeaderText.includes("条件变了，放下原安排"));
+    assert.ok(next.d0HeaderText.includes(({ subtle: "尽可不用", guided: "优先让合适", assertive: "主动办到" })[d0PressureMode]));
+  }
+});
+
+test("已展开的戏只接公开进展，旧进展或私有认知不递，现场续演与前稿完全一致", () => {
+  const progress = "林岚收到后排写的字幕，提箱人这回被写成了搬家工。";
+  const shown = arranged.incrementShownSparks(seeded, [id], 7);
+  for (const mode of ["public", "private", "live_scene"]) {
+    const result = arranged.validateAndSanitizeSyncResult({
+      fact_line: progress, fact_involved: ["林岚"], fact_holders: mode === "private" ? ["林岚"] : [],
+      in_progress_spark_ids: [id], next_stage_mode: mode === "live_scene" ? "live_scene" : "play_picks",
+      d0_pick_ids: mode === "live_scene" ? [] : [id], d0_pressure: "guided",
+    }, { knownSparkIds: [id] });
+    assert.ok(result.ok);
+    const state = arranged.applySyncResult(shown, result.value, 8, 0, 4).state;
+    const now = arranged.compileAdvisoryCompass(state);
+    assert.ok(!now.d0Text.includes(opening) && !now.d0Text.includes(when) && !now.d0Text.includes(privateGuess));
+    if (mode === "live_scene") {
+      assert.equal(now.stageMode, mode);
+      assert.deepEqual(structuredClone(now), structuredClone(agency.compileAdvisoryCompass(state)));
+      continue;
+    }
+    assert.ok(now.d0Text.includes(ground));
+    assert.equal(now.d0Text.includes(progress), mode === "public");
+    state.micro.lastSyncedFloor += 2;
+    assert.ok(!arranged.compileAdvisoryCompass(state).d0Text.includes(progress));
+  }
+});
+
+test("长档离线对接。二稿酒馆包不自动补史，单独取材保留改口，未改变当前投递", async () => {
+  const { atlasCase } = await import("../curator-retrieval/long-sample");
+  const { buildLongHistoryTick } = await import("../curator-retrieval/long-history");
+  const { harvestHistory } = await import("../curator-retrieval/retrieval");
+  const source = atlasCase();
+  const ctx = harvestHistory(source);
+  const before = arranged.compileAdvisoryCompass(source.state);
+  const { base, prompt, passage } = buildLongHistoryTick(source);
+  const next = arranged.buildBrainTickPrompt(ctx, source.state);
+  const tail = control.spec.userTailReplacement;
+  assert.equal(base.userPrompt, control.buildBrainTickPrompt(ctx, source.state).userPrompt);
+  assert.equal(base.userPrompt.slice(0, -tail.length), next.userPrompt.slice(0, -arranged.spec.userTailReplacement.length));
+  assert.ok(prompt.userPrompt.endsWith(tail) && passage?.turns.length);
+  const withdrawal = source.chat[13].mes!;
+  // Same fixture only. Exchange the *fixed* tail, never pass a transcript
+  // or a prompt to the lookup API. No Curator code in the browser.
+  const privateTick = { ...next, userPrompt: prompt.userPrompt.slice(0, -tail.length) + arranged.spec.userTailReplacement };
+  const request = (tick: typeof next) => arranged.buildProviderRequestBody({
+    profile: { provider: "openai", model: "fixture" }, ...tick, expectJson: false, useArmor: true,
+  });
+  const standard = request(next);
+  const isolated = request(privateTick);
+  const changed = isolated.messages.filter((m: { content: string }, i: number) => m.content !== standard.messages[i].content);
+  assert.equal(changed.length, 1);
+  assert.equal(changed[0].role, "tool");
+  assert.ok(changed[0].content.includes("换个做法仍可参考"));
+  assert.ok(changed[0].content.includes(withdrawal));
+  assert.ok(!JSON.stringify(standard).includes(withdrawal));
+  assert.ok(!v2.content.includes("【旧楼原文 · 仅供编剧核对】"));
+  assert.deepEqual(arranged.compileAdvisoryCompass(source.state), before);
 });

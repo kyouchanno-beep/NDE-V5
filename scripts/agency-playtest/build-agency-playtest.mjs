@@ -5,6 +5,7 @@ import { pathToFileURL } from "node:url";
 import vm from "node:vm";
 import { buildCompositionPlaytestBundle } from "../composition-playtest/build-composition-playtest.mjs";
 import { REPO_ROOT, replaceExactOnce } from "../composition-playtest/transforms.mjs";
+import { arrangementLines, arrangementSpec, reviseInstructions, reviseStageRows } from "./arrangement.mjs";
 import { agencyLines, agencySpec } from "./candidate.mjs";
 
 // Probe a copy of the exact browser IIFE, without window/document or autoboot.
@@ -27,22 +28,26 @@ export function probeBrowserScript(content) {
 
 // A emits an unminified UTF-8 bundle. Read the values of its named constants
 // from that build and replace complete quoted literals only. Fail on drift.
-export function deriveAgencyScript(control) {
-  const { spec, lines } = probeBrowserScript(control.content);
+export function deriveAgencyScript(control, draft = 1) {
+  if (draft !== 1 && draft !== 2) throw new Error("未知试玩稿");
+  const variant = draft === 2 ? arrangementSpec : agencySpec;
+  const newLines = draft === 2 ? arrangementLines : agencyLines;
+  const source = draft === 2 ? reviseStageRows(reviseInstructions(control.content)) : control.content;
+  const { spec, lines } = probeBrowserScript(source);
   const info = [
-    agencySpec.summary,
+    variant.summary,
     "导入前先关闭其他 NDE 脚本。仅启用一份，用新档或副本试玩。回退时关掉本稿，重新启用 A 并恢复原档。",
   ].join("\n");
   if (!control.content.startsWith(`/* NDE ${spec.versionTag} `) || spec.id !== "v5-composition") {
     throw new Error("对照必须来自 v5-composition 的酒馆包");
   }
-  let content = control.content.slice(control.content.indexOf("\n"));
+  let content = source.slice(source.indexOf("\n"));
   let block = spec.systemBlock;
-  for (const [key, value] of Object.entries(agencyLines)) {
+  for (const [key, value] of Object.entries(newLines)) {
     block = replaceExactOnce(block, lines[key], value, key);
     content = replaceExactOnce(content, JSON.stringify(lines[key]), JSON.stringify(value), key);
   }
-  for (const [key, value] of Object.entries(agencySpec)) {
+  for (const [key, value] of Object.entries(variant)) {
     // Variant id occurs in the spec and both wrappers. Version occurs in
     // the spec and twice in NDE_DISPLAY_VERSION. All other fields are unique.
     const count = key === "id" || key === "versionTag" ? 3 : 1;
@@ -50,16 +55,17 @@ export function deriveAgencyScript(control) {
     if (parts.length !== count + 1) throw new Error(`A 脚本标识或字段已变更 ${key}`);
     content = parts.join(JSON.stringify(value));
   }
-  content = `/* NDE ${agencySpec.versionTag} · ${agencySpec.id} + live_scene */${content}`;
+  content = `/* NDE ${variant.versionTag} · ${variant.id} + live_scene */${content}`;
   const candidate = probeBrowserScript(content);
   if (candidate.spec.systemBlock !== block ||
-      Object.entries(agencySpec).some(([key, value]) => candidate.spec[key] !== value)) {
+      Object.entries(variant).some(([key, value]) => candidate.spec[key] !== value)) {
     throw new Error("酒馆脚本中未找到预期的完整候选");
   }
-  return { ...control, id: agencySpec.scriptId, name: agencySpec.scriptName, content, info };
+  return { ...control, id: variant.scriptId, name: variant.scriptName, content, info };
 }
 
-export async function buildAgencyPair(outputDir) {
+export async function buildAgencyPair(outputDir, draft = 1) {
+  if (draft !== 1 && draft !== 2) throw new Error("未知试玩稿");
   const dir = path.resolve(outputDir);
   // Check existing parents before creating directories, including symlinks.
   let parent = dir;
@@ -71,7 +77,7 @@ export async function buildAgencyPair(outputDir) {
   }
 
   const controlPath = path.join(dir, "NDE-control-v5-composition-live-scene.json");
-  const candidatePath = path.join(dir, "NDE-v5-agency-live-scene.json");
+  const candidatePath = path.join(dir, draft === 2 ? "NDE-v5-agency-2-live-scene.json" : "NDE-v5-agency-live-scene.json");
   for (const file of [controlPath, candidatePath]) {
     const stat = fs.lstatSync(file, { throwIfNoEntry: false });
     if (stat && (!stat.isFile() || stat.nlink !== 1)) throw new Error(`输出路径不是独立文件 ${file}`);
@@ -80,7 +86,7 @@ export async function buildAgencyPair(outputDir) {
   // A's default candidate is this round's control. Its --mode=control
   // would instead build the older v5-choice.
   const control = await buildCompositionPlaytestBundle({ mode: "candidate", outPath: controlPath });
-  const candidate = deriveAgencyScript(JSON.parse(fs.readFileSync(controlPath, "utf8")));
+  const candidate = deriveAgencyScript(JSON.parse(fs.readFileSync(controlPath, "utf8")), draft);
   const json = JSON.stringify(candidate, null, 2);
   fs.writeFileSync(candidatePath, json);
   return {
@@ -90,6 +96,7 @@ export async function buildAgencyPair(outputDir) {
 }
 
 if (process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url) {
-  if (process.argv.length !== 3) throw new Error("用法 node scripts/agency-playtest/build-agency-playtest.mjs <仓库外目录>");
-  console.log(await buildAgencyPair(process.argv[2]));
+  const second = process.argv.length === 4 && process.argv[3] === "--draft=2";
+  if (!second && process.argv.length !== 3) throw new Error("用法 node scripts/agency-playtest/build-agency-playtest.mjs <仓库外目录> [--draft=2]");
+  console.log(await buildAgencyPair(process.argv[2], second ? 2 : 1));
 }
