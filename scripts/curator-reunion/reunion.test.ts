@@ -304,4 +304,102 @@ describe("V5.4 Build D · Curator 离场到重逢离线原型（scripts/curator-
     assert.equal(songHeF6?.presenceStatus, "explicitly_offscreen");
     assert.equal(songHeF8?.presenceStatus, "explicitly_onstage");
   });
+
+  it("CR-6 玩家绘卷随当前聊天切换，剔除旧档注释、原句、楼层与时标", () => {
+    const { branchIsolationChecks, departureChronicleStore } = runCompleteBlueSluicePrototype();
+    const { branchSwitch, floorRollback, swipeReroll } = branchIsolationChecks;
+    for (const result of [branchSwitch, floorRollback, swipeReroll]) {
+      const view = result.playerVisibleView;
+      const projection = view.chronicleProjection;
+      assert.equal(result.productionStateMutated, false);
+      assert.equal(view.inWorldTimeAnchor, "");
+      assert.equal(projection.promises.length, 0);
+      assert.equal(projection.deferredFutureRevealCount, 0);
+      assert.ok(projection.events.every(e => e.sourceKind === "direct_prose_turn"));
+      assert.deepEqual(auditPayloadForSecretLeaks(view, ALL_SECRET_MARKERS), []);
+    }
+    const cross = branchSwitch.playerVisibleView.chronicleProjection;
+    assert.ok(cross.events.length > 0);
+    assert.ok(cross.events.every(e => e.branchSig !== departureChronicleStore.anchorFingerprint.branchSig));
+    const rollback = floorRollback.playerVisibleView;
+    assert.equal(rollback.maxFloor, 3);
+    assert.equal(rollback.chronicleProjection.maxFloor, 3);
+    assert.ok(rollback.chronicleProjection.events.every(e => e.floor <= 3));
+    const swipe = swipeReroll.playerVisibleView.chronicleProjection;
+    const newTurn = swipe.events.find(e => e.floor === 6);
+    assert.equal(newTurn?.swipeId, 1);
+    assert.equal(newTurn.evidenceQuote, createBlueSluiceSourceBundle({ rerollFloor6Swipe: true }).chat[6].mes);
+    assert.ok(!JSON.stringify(swipe).includes("连日打桩锯木"));
+  });
+
+  it("CR-7 无候选也独立验库，旧楼改写、公开账变化、空聊天均不沿用旧绘卷", () => {
+    const bundle = runCompleteBlueSluicePrototype();
+    const read = (liveSource: typeof bundle.departureSource, viewFloor?: number) => buildReunionBridgePacket({
+      liveSource,
+      viewFloor,
+      chronicleStore: bundle.departureChronicleStore,
+      offscreenStore: bundle.offscreenStoreAfterManualProposal,
+      bindings: [],
+      liveContext: { elapsedDays: 6, appointmentState: "window_open" },
+    }).playerVisibleView;
+    const edited = createBlueSluiceSourceBundle();
+    edited.chat[1].mes = "我在渡口等船。";
+    const afterEdit = read(edited).chronicleProjection;
+    assert.equal(afterEdit.events.find(e => e.floor === 1)?.evidenceQuote, edited.chat[1].mes);
+    assert.equal(afterEdit.promises.length, 0);
+    const revised = createBlueSluiceSourceBundle();
+    revised.state.micro.recentFacts = [];
+    assert.equal(read(revised).chronicleProjection.promises.length, 0);
+    const renamed = createBlueSluiceSourceBundle();
+    renamed.chat[6].extra = { __curatorFloorMeta: { speakerName: "工头", swipeCount: 3 } };
+    const attribution = read(renamed).chronicleProjection.events.at(-1);
+    assert.equal(attribution?.speakerName, "工头");
+    assert.equal(attribution?.swipeCount, 3);
+    const empty = read({ ...bundle.departureSource, chat: [] });
+    assert.equal(empty.maxFloor, 0);
+    assert.equal(empty.inWorldTimeAnchor, "");
+    assert.deepEqual(empty.chronicleProjection.events, []);
+    assert.deepEqual(empty.chronicleProjection.characters, []);
+    assert.equal(read(bundle.departureSource).chronicleProjection.promises[0].status, "open");
+    const appended = read(bundle.postReunionSource, 6);
+    assert.equal(appended.chronicleProjection.promises[0].status, "open");
+    assert.equal(appended.inWorldTimeAnchor, "");
+    assert.equal(read(bundle.postReunionSource).chronicleProjection.events.at(-1)?.floor, 8);
+  });
+
+  it("CR-8 同源回看保留当时的约定、传闻和出处，整份视图不预告 F8", () => {
+    const bundle = runCompleteBlueSluicePrototype();
+    const liveSource = bundle.postReunionSource;
+    const chronicleStore = bundle.postReunionChronicleStore;
+    const original = structuredClone(chronicleStore);
+    for (const viewFloor of [2, 6, 8]) {
+      const view = buildReunionBridgePacket({
+        liveSource, chronicleStore, viewFloor, bindings: [],
+        offscreenStore: bundle.offscreenStoreAfterManualProposal,
+        liveContext: { elapsedDays: 6, appointmentState: "window_open" },
+      }).playerVisibleView;
+      const { promises, events } = view.chronicleProjection;
+      assert.equal(view.viewFloor, viewFloor);
+      assert.equal(view.maxFloor, viewFloor);
+      assert.equal(view.chronicleProjection.maxFloor, viewFloor);
+      assert.equal(view.chronicleProjection.deferredFutureRevealCount, 0);
+      assert.equal(view.inWorldTimeAnchor, viewFloor < 8 ? "" : liveSource.state.micro.inWorldTimeAnchor);
+      assert.equal(promises[0].status, viewFloor < 8 ? "open" : "fulfilled");
+      assert.equal(promises[0].observedUpToFloor, viewFloor);
+      assert.ok(promises[0].evidenceQuote && liveSource.chat[1].mes?.includes(promises[0].evidenceQuote));
+      if (viewFloor >= 4) {
+        const rumor = events.find(e => e.floor === 4);
+        assert.equal(rumor?.epistemicTier, "npc_belief");
+        assert.deepEqual(rumor.holders, ["陈婶"]);
+      }
+      if (viewFloor < 8) {
+        assert.deepEqual(auditPayloadForSecretLeaks(view, [
+          "再等你两天", "把黄铜镇纸顺手递回", "新扎的青竹晾架",
+          chronicleStore.anchorFingerprint.branchSig, liveSource.state.micro.inWorldTimeAnchor,
+        ]), []);
+      }
+    }
+    assert.deepEqual(chronicleStore, original);
+    assert.equal(bundle.earlyReturnBridge.playerVisibleView.inWorldTimeAnchor, "立秋前六日·午后（离镇仅2日提前返镇）");
+  });
 });

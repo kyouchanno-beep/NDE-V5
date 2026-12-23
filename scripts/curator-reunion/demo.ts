@@ -1,5 +1,4 @@
 import type { HardLedgerStatus, WorldClock } from "../../nde-v5/types";
-import { projectChronicleAtFloor } from "../../curator/chronicle";
 import { updateReunionCandidateStatus } from "../../curator/offscreen";
 import {
   buildReunionBridgePacket,
@@ -83,8 +82,8 @@ function divider(title: string): string {
 }
 
 function printPlayerSideView(bundle: ReturnType<typeof runCompleteBlueSluicePrototype>): void {
-  const preView = projectChronicleAtFloor(bundle.postReunionChronicleStore, 6);
-  const postView = projectChronicleAtFloor(bundle.postReunionChronicleStore, 8);
+  const preView = bundle.normalBridge.playerVisibleView.chronicleProjection;
+  const postView = bundle.postReunionAudit.postReunionBridgeEvaluation.playerVisibleView.chronicleProjection;
   const reunionProseTurn = bundle.postReunionSource.chat[8]?.mes || "";
 
   console.log(divider("【玩家视图（Player View）】重逢亲历 vs 重逢前/后打开世界绘卷"));
@@ -95,16 +94,14 @@ function printPlayerSideView(bundle: ReturnType<typeof runCompleteBlueSluiceProt
   console.log("离场期间系统不向玩家推送任何「宋禾离场期间发生了什么」幕后播报。");
 
   console.log("\n--- 2) 重逢前（F6 时点）打开世界绘卷能看到什么 [确定性投影 · projectChronicleAtFloor(F6)] ---");
-  console.log(`可见事件数：${preView.events.length}（延后隐藏未来揭示：${preView.deferredFutureRevealCount}）`);
+  console.log(`可见事件数：${preView.events.length}`);
   for (const ev of preView.events) {
     const holderNote = ev.holders.length > 0 ? `｜观点/知情来源：${ev.holders.join("、")}` : "";
     console.log(`  - [F${ev.floor}][${ev.epistemicTier}][${ev.provenanceKind}] ${ev.title || ev.summary.slice(0, 48)}${holderNote}`);
   }
   const prePromise = preView.promises.find((p) => p.id === "PROM_SIGN_CLOTH");
   console.log(`未竟约定（F6 时点）：${prePromise ? `${prePromise.status} — ${prePromise.summary}` : "无"}`);
-  console.log(
-    `重逢前秘密泄漏数：${bundle.normalBridge.playerVisibleView.secretLeakAudit.leakedMarkers.length}（0 = 严守零剧透，未出现银簪/押契/新竹架/小豆出师）`
-  );
+  if (prePromise?.evidenceQuote) console.log(`F${prePromise.madeAtFloor} 原话：${prePromise.evidenceQuote}`);
 
   console.log("\n--- 3) 实际露面后（F8 时点）打开世界绘卷能看到什么 [确定性投影 · projectChronicleAtFloor(F8)] ---");
   console.log(`新增公开确认条目（F7–F8）：${bundle.postReunionAudit.newlyConfirmedPublicEvents.length} 条`);
@@ -117,9 +114,6 @@ function printPlayerSideView(bundle: ReturnType<typeof runCompleteBlueSluiceProt
   console.log(
     `旁人传闻（陈婶）隔离核验：共 ${bundle.postReunionAudit.attributedRumorEvents.length} 条，全部保持 epistemicTier="npc_belief" + holders=["陈婶"]`
   );
-  console.log(
-    `重逢后秘密泄漏数：${bundle.postReunionAudit.secretAudits.totalLeaks}（未揭示的典当银簪、布庄押契与未发生伏击全部留在后台）`
-  );
 }
 
 function printBridgeSummary(
@@ -130,6 +124,14 @@ function printBridgeSummary(
   console.log(
     `  chatBindingKey=${result.chatBindingKey} | evaluatedAtFloor=F${result.evaluatedAtFloor} | productionStateMutated=${result.productionStateMutated}`
   );
+  const { chronicleProjection, inWorldTimeAnchor } = result.playerVisibleView;
+  const latest = chronicleProjection.events.at(-1);
+  console.log(
+    `  玩家绘卷截至 F${chronicleProjection.maxFloor}，时标=${inWorldTimeAnchor || "留空"}，约定=${chronicleProjection.promises.length} 条`
+  );
+  if (latest) {
+    console.log(`  末条出处 F${latest.floor}/S${latest.swipeId} [${latest.branchSig}] ${latest.evidenceQuote}`);
+  }
   for (const pkt of result.brainPrivatePackets) {
     console.log(
       `  - 候选 [${pkt.candidateId}] (${pkt.participationPolicy}) -> bridgeStatus=${pkt.bridgeStatus} | needsReReview=${pkt.needsReReview} | trackBReviewStatus=${pkt.trackBReviewStatus}`

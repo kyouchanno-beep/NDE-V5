@@ -22,6 +22,7 @@ import type {
   HardLedgerStatus,
   WorldClock,
 } from "../../nde-v5/types";
+import { createDefaultState } from "../../nde-v5/state";
 import type {
   AsyncCommitValidation,
   BrainReunionCandidate,
@@ -291,7 +292,7 @@ export function resolveChroniclePresenceAtFloor(
   if (visibleUpdates.length > 0) {
     return visibleUpdates[visibleUpdates.length - 1].status;
   }
-  return char.presenceStatus;
+  return "unknown";
 }
 
 /**
@@ -532,6 +533,64 @@ export function computeSourceAnchorFingerprint(
   return { fingerprint, stateInputPayload };
 }
 
+/** 校验绘卷自身，不依赖候选是否存在或获准。纯追加时仍可回看已验过的旧楼。 */
+function openLiveChronicle(source: CuratorSourceBundle, saved: WorldChronicleStore) {
+  const turns = extractCuratorChatTurns(source.chat);
+  const lastFloor = turns.at(-1)?.floor ?? 0;
+  const validateAnchor = (anchor: ChronicleBranchFingerprint) =>
+    validateAsyncCommitAgainstLiveTimeline(anchor, {
+      chatBindingKey: source.chatBindingKey,
+      turns,
+      stateInputPayloadAtAnchor: lastFloor >= anchor.anchorFloor
+        ? buildChronicleStateInputPayload(
+            buildPlayerSafeChronicleInput(source, { asOfFloor: anchor.anchorFloor })
+          )
+        : undefined,
+    });
+  const anchor = saved.anchorFingerprint;
+  const matched = Boolean(source.chatBindingKey) &&
+    source.chatBindingKey === source.state.chatBindingKey &&
+    source.chatBindingKey === saved.chatBindingKey &&
+    source.userName === saved.userName && source.charName === saved.charName &&
+    saved.latestObservedFloor === anchor.anchorFloor &&
+    anchor.stateInputDigest !== "none" && validateAnchor(anchor).ok &&
+    // 正文指纹不含这些显示属性，换署名或选项数后也不能沿用旧出处。
+    saved.turns.every((t, i) => t.floor === turns[i]?.floor &&
+      t.speakerName === turns[i].speakerName && t.swipeCount === turns[i].swipeCount &&
+      t.isOpening === turns[i].isOpening);
+
+  function projectAtFloor(requested = lastFloor) {
+    const floor = Number.isFinite(requested) ? Math.max(0, Math.min(Math.floor(requested), lastFloor)) : 0;
+    const useSaved = matched && floor <= saved.latestObservedFloor;
+    // 失配时连公开账也可能带着旧分支的来源。只重读当前聊天，不迁移旧批注、约定或时标。
+    const store = useSaved ? saved : ingestChronicleBaseline(
+      { ...source, state: createDefaultState(source.chatBindingKey) }, { maxFloor: floor }
+    ).store;
+    const projection = projectChronicleAtFloor(store, floor);
+    if (floor < store.latestObservedFloor) {
+      // 通用投影保留了供全局滑块使用的统计、整库分支签名和约定水位。玩家回看只给截至该楼的依据。
+      const { branchSig } = computeChronicleFingerprint({
+        chatBindingKey: source.chatBindingKey, turns, anchorFloor: floor,
+      });
+      projection.maxFloor = floor;
+      projection.deferredFutureRevealCount = 0;
+      projection.events = projection.events.map(e =>
+        e.branchSig === anchor.branchSig ? { ...e, branchSig } : e
+      );
+      projection.promises = projection.promises.map(p => ({
+        ...p,
+        observedUpToFloor: Math.min(floor, p.observedUpToFloor),
+        evidenceQuote: turns.some(t => t.floor === p.madeAtFloor && t.prose.includes(p.evidenceQuote))
+          ? p.evidenceQuote : "",
+      }));
+    }
+    const inWorldTimeAnchor = useSaved && floor === lastFloor && floor === source.state.micro.lastSyncedFloor
+      ? source.state.micro.inWorldTimeAnchor || "" : "";
+    return { projection, inWorldTimeAnchor, store };
+  }
+  return { validateAnchor, projectAtFloor };
+}
+
 /**
  * Builds the strictly separated Read-Only Reunion Bridge outputs:
  * - `brainPrivatePackets`: for Brain's private review ONLY (with deterministic branch + premise validation);
@@ -558,13 +617,9 @@ export function buildReunionBridgePacket(params: {
   } = params;
 
   const digestBefore = computeProductionStateDigest(liveSource.state);
-  const liveTurns = extractCuratorChatTurns(liveSource.chat);
-  const maxLiveFloor =
-    liveTurns.length > 0 ? liveTurns[liveTurns.length - 1].floor : chronicleStore.latestObservedFloor;
-  const evaluatedAtFloor =
-    typeof params.viewFloor === "number"
-      ? Math.max(0, Math.min(params.viewFloor, maxLiveFloor))
-      : maxLiveFloor;
+  const live = openLiveChronicle(liveSource, chronicleStore);
+  const { projection: chronicleProjection, inWorldTimeAnchor, store } = live.projectAtFloor(params.viewFloor);
+  const evaluatedAtFloor = chronicleProjection.viewFloor;
 
   const landedSet = new Set(liveContext.publiclyLandedEvolutionIds || []);
 
@@ -574,27 +629,14 @@ export function buildReunionBridgePacket(params: {
       if (!candidate) return null;
 
       // Step 1: Validate full-input branch fingerprint against live timeline (Fail-Closed!)
-      const anchorFloor = binding.sourceFingerprint.anchorFloor;
-      const safeAtAnchor =
-        maxLiveFloor >= anchorFloor
-          ? buildPlayerSafeChronicleInput(liveSource, { asOfFloor: anchorFloor })
-          : null;
-      const stateInputPayloadAtAnchor = safeAtAnchor
-        ? buildChronicleStateInputPayload(safeAtAnchor)
-        : undefined;
-
-      const branchValidation = validateAsyncCommitAgainstLiveTimeline(binding.sourceFingerprint, {
-        chatBindingKey: liveSource.chatBindingKey,
-        turns: liveTurns,
-        stateInputPayloadAtAnchor,
-      });
+      const branchValidation = live.validateAnchor(binding.sourceFingerprint);
 
       // Step 2: Evaluate all structured premises (zero wordlists!)
       const premiseChecks = binding.premises.map((premise) =>
         evaluateSinglePremise({
           premise,
           liveSource,
-          chronicleStore,
+          chronicleStore: store,
           liveContext,
           evaluatedAtFloor,
         })
@@ -652,10 +694,9 @@ export function buildReunionBridgePacket(params: {
     .filter((p): p is BrainPrivateCandidatePacket => p !== null);
 
   // Player-visible surface: STRICTLY projected from Track A Chronicle only!
-  const chronicleProjection = projectChronicleAtFloor(chronicleStore, evaluatedAtFloor);
   const leakedMarkers =
     secretMarkers.length > 0
-      ? auditPayloadForSecretLeaks(chronicleProjection, secretMarkers)
+      ? auditPayloadForSecretLeaks({ chronicleProjection, inWorldTimeAnchor }, secretMarkers)
       : [];
 
   const digestAfter = computeProductionStateDigest(liveSource.state);
@@ -672,7 +713,7 @@ export function buildReunionBridgePacket(params: {
       sourceTag: "deterministic_curator_code",
       viewFloor: chronicleProjection.viewFloor,
       maxFloor: chronicleProjection.maxFloor,
-      inWorldTimeAnchor: chronicleStore.inWorldTimeAnchor,
+      inWorldTimeAnchor,
       chronicleProjection,
       offscreenBulletinDeliveredToPlayer: false,
       secretLeakAudit: {
@@ -750,9 +791,10 @@ export function runPostReunionPublicAudit(params: {
     maxFloor: reunionFloor,
   });
 
-  const earlyView = projectChronicleAtFloor(postReunionChronicleStore, earlyViewFloor);
-  const preReunionView = projectChronicleAtFloor(postReunionChronicleStore, preReunionViewFloor);
-  const postReunionView = projectChronicleAtFloor(postReunionChronicleStore, reunionFloor);
+  const live = openLiveChronicle(postReunionSource, postReunionChronicleStore);
+  const earlyView = live.projectAtFloor(earlyViewFloor).projection;
+  const preReunionView = live.projectAtFloor(preReunionViewFloor).projection;
+  const postReunionView = live.projectAtFloor(reunionFloor).projection;
 
   const newlyConfirmedPublicEvents = postReunionView.events
     .filter((e) => e.floor > preReunionViewFloor)

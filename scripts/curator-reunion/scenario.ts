@@ -486,6 +486,29 @@ export function createBlueSluiceSourceBundle(opts?: {
   };
 }
 
+// 约定的出处始终是 F1，F8 的归还只进入核销字段与当楼事件。
+const SIGN_CLOTH_QUOTE = "要是赶得早，回来时顺路来你这儿喝碗凉茶，再帮你看新试出的布样。这枚画图用的旧黄铜镇纸先借你压色样单，免得让河风吹跑了。";
+
+function applyDemoPatch(
+  source: CuratorSourceBundle,
+  baseline: WorldChronicleStore,
+  patch: ChronicleCurationPatch,
+  stateInputPayload: unknown
+) {
+  const { store, validation } = applyChronicleCurationPatch(baseline, patch, {
+    chatBindingKey: source.chatBindingKey,
+    turns: extractCuratorChatTurns(source.chat),
+    stateInputPayloadAtAnchor: stateInputPayload,
+  });
+  // 公共合并函数按最新正文重算指纹，会丢掉公开状态摘要。仅在原锚点精确通过时保留完整凭据。
+  return {
+    store: validation.outcome === "accepted_exact"
+      ? { ...store, anchorFingerprint: patch.anchorFingerprint }
+      : store,
+    applied: validation.ok,
+  };
+}
+
 /**
  * Applies explicit Track A semantic annotations (tagged `offline_demo_mock`) strictly grounded in public prose:
  * - Marks Song He as `explicitly_offscreen` once Lin Zhou boards the boat at F4;
@@ -498,17 +521,15 @@ export function buildDepartureChronicleStore(source: CuratorSourceBundle): {
   departurePatchApplied: boolean;
 } {
   const maxFloor = source.chat.length - 1;
-  const { store: baseline } = ingestChronicleBaseline(source, { maxFloor });
-  const { fingerprint, stateInputPayload } = computeSourceAnchorFingerprint(source, maxFloor);
-  const turns = extractCuratorChatTurns(source.chat);
+  const { store: baseline, safeInput } = ingestChronicleBaseline(source, { maxFloor });
 
-  const f2Event = baseline.events.find((e) => e.floor === 2 && e.summary.includes("老铜剪"));
-  const f4RumorEvent = baseline.events.find((e) => e.floor === 4 && e.summary.includes("张记"));
+  const f2Event = baseline.events.find((e) => e.id === "F_F2_CUTAWAY_SHEARS");
+  const f4RumorEvent = baseline.events.find((e) => e.id === "F_F4_CHENSHEN_RUMOR");
 
   const patch: ChronicleCurationPatch = {
     patchId: `PATCH_DEPART_F${maxFloor}`,
     origin: "offline_demo_mock",
-    anchorFingerprint: fingerprint,
+    anchorFingerprint: safeInput.fingerprint,
     coveredUpToFloor: maxFloor,
     eventAnnotations: [
       ...(f2Event
@@ -573,7 +594,7 @@ export function buildDepartureChronicleStore(source: CuratorSourceBundle): {
               revealedAtFloor: 1,
               observedUpToFloor: maxFloor,
               summary: "林舟借出旧黄铜镇纸压色样单，并说若回青闸得早，顺路到水纹号喝碗凉茶、帮挑新招牌蓝布",
-              evidenceQuote: "要是赶得早，回来时顺路来你这儿喝碗凉茶，再帮你看新试出的布样。这枚画图用的旧黄铜镇纸先借你压色样单，免得让河风吹跑了。",
+              evidenceQuote: SIGN_CLOTH_QUOTE,
               parties: [BLUE_SLUICE_USER_NAME, BLUE_SLUICE_CHAR_NAME],
               status: "open",
               epistemicTier: "pc_known",
@@ -583,13 +604,8 @@ export function buildDepartureChronicleStore(source: CuratorSourceBundle): {
         : [],
   };
 
-  const { store, validation } = applyChronicleCurationPatch(baseline, patch, {
-    chatBindingKey: source.chatBindingKey,
-    turns,
-    stateInputPayloadAtAnchor: stateInputPayload,
-  });
-
-  return { store, departurePatchApplied: validation.ok };
+  const { store, applied } = applyDemoPatch(source, baseline, patch, buildChronicleStateInputPayload(safeInput));
+  return { store, departurePatchApplied: applied };
 }
 
 /**
@@ -601,9 +617,7 @@ export function buildPostReunionChronicleStore(source: CuratorSourceBundle): {
   store: WorldChronicleStore;
   reunionPatchApplied: boolean;
 } {
-  const { store: baseline } = ingestChronicleBaseline(source, { maxFloor: 8 });
-  const { fingerprint, stateInputPayload } = computeSourceAnchorFingerprint(source, 8);
-  const turns = extractCuratorChatTurns(source.chat);
+  const { store: baseline, safeInput } = ingestChronicleBaseline(source, { maxFloor: 8 });
 
   const f2Event = baseline.events.find((e) => e.id === "F_F2_CUTAWAY_SHEARS");
   const f4RumorEvent = baseline.events.find((e) => e.id === "F_F4_CHENSHEN_RUMOR");
@@ -612,7 +626,7 @@ export function buildPostReunionChronicleStore(source: CuratorSourceBundle): {
   const patch: ChronicleCurationPatch = {
     patchId: "PATCH_REUNION_F8",
     origin: "offline_demo_mock",
-    anchorFingerprint: fingerprint,
+    anchorFingerprint: safeInput.fingerprint,
     coveredUpToFloor: 8,
     eventAnnotations: [
       ...(f2Event
@@ -699,7 +713,7 @@ export function buildPostReunionChronicleStore(source: CuratorSourceBundle): {
         resolvedAtFloor: 8,
         observedUpToFloor: 8,
         summary: "林舟借出旧黄铜镇纸压色样单，并说若回青闸得早，顺路到水纹号喝碗凉茶、帮挑新招牌蓝布",
-        evidenceQuote: "宋禾擦着指尖靛渍从里屋出来，把黄铜镇纸顺手递回林舟掌心：“再等你两天，秋汛就把头缸误过去了。不过二缸里还留着半缸复染水，招牌布挑哪块、还是单纯进来歇脚喝茶，你自己定。”",
+        evidenceQuote: SIGN_CLOTH_QUOTE,
         parties: [BLUE_SLUICE_USER_NAME, BLUE_SLUICE_CHAR_NAME],
         status: "fulfilled",
         resolvedSummary: "F8 返镇路过水纹号：宋禾已交还黄铜镇纸，头缸已自行开染，留出二缸复染水供林舟决定是否选招牌布或仅喝茶。",
@@ -709,13 +723,8 @@ export function buildPostReunionChronicleStore(source: CuratorSourceBundle): {
     ],
   };
 
-  const { store, validation } = applyChronicleCurationPatch(baseline, patch, {
-    chatBindingKey: source.chatBindingKey,
-    turns,
-    stateInputPayloadAtAnchor: stateInputPayload,
-  });
-
-  return { store, reunionPatchApplied: validation.ok };
+  const { store, applied } = applyDemoPatch(source, baseline, patch, buildChronicleStateInputPayload(safeInput));
+  return { store, reunionPatchApplied: applied };
 }
 
 /**

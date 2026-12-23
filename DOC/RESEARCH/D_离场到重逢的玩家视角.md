@@ -13,7 +13,7 @@
 
 | 玩家视角对照 | **玩家重逢时亲眼经历什么**（`F7–F8` `[人工创作/模拟成稿]`） | **重逢前（`F6` 时点）打开世界绘卷能看到什么**（`[确定性程序输出]` `projectChronicleAtFloor(store, 6)`） |
 | --- | --- | --- |
-| **第一眼的直观感受** | 还没到巷口，先看见水纹号后院换上了**新扎的青竹晾架**，几匹深蓝布迎风垂落；檐下挂着一条耐晒「雨前蓝」试布，布角正压着自己临走借出去的**旧黄铜镇纸**。 | 只看见离镇前留下的 `7` 条公开记录（`F0–F6`），**没有新竹架、没有出师饭、没有头缸已开**；`deferredFutureRevealCount` 将 `F7–F8` 全部延后屏蔽。 |
+| **第一眼的直观感受** | 还没到巷口，先看见水纹号后院换上了**新扎的青竹晾架**，几匹深蓝布迎风垂落；檐下挂着一条耐晒「雨前蓝」试布，布角正压着自己临走借出去的**旧黄铜镇纸**。 | 只看见截至 `F6` 的 `7` 条公开记录。最后一条是林舟在上游核对闸板尺寸。重抽为 `F6/S1` 后，末条换成他到西岸木料场避雨，原先打桩的记录随之撤下。 |
 | **对方过着自己的日子** | 学徒小豆系着新锁边的青布围裙端出凉茶，笑着说前两天刚摆完**出师饭**，如今也能独当一面掌二缸水色（宋禾原本就要给小豆办出师、重扎竹架，**这件事与玩家无关**）。 | `F2` 仅保留玩家当时在正文切镜里读到的一笔 `reader_observed`（宋禾送走林舟后独自盘点靛泥、收好给小豆的老铜剪），**不写成林舟亲历，也不提前宣布小豆已经出师**。 |
 | **旧约与当下的自由度** | 宋禾擦着手上的靛渍出来，把黄铜镇纸递回林舟掌心：“再等你两天，秋汛就把头缸误过去了。不过二缸里还留着半缸复染水，招牌布挑哪块、还是单纯进来歇脚喝茶，你自己定。”**玩家仍可帮忙挑布、追问近况，也可以只喝碗茶收起镇纸放下离开。** | `PROM_SIGN_CLOTH`（借出黄铜镇纸与顺路看布样之约）在 `F6` 时点清晰标为 **`open`**（未结），仅展示 `F1` 玩家原话出处；**不剧透头缸已自行开染**。 |
 | **街坊传闻与幕后秘密** | 巷口陈婶探头嘀咕：“前两天见宋师傅急匆匆往城里当铺跑，八成是要把后院那口大铜锅卖了抵租子！”宋禾淡笑没接茬。玩家知道这是陈婶的猜测，而**宋禾暗中典当母亲银簪凑靛泥钱、恒昌布庄扣押租契尾款**这两条幕后真相均未抖出。 | `F4` 仅保留陈婶当时的一句猜测（以为水纹号要转租给对岸张记），严格标为 **`npc_belief`（来源：`陈婶`）**，不升格为事实。幕后暗库、硬底账裁决与未发生切口在输入防火墙已剥离，**重逢前秘密泄漏数 = `0`**。 |
@@ -44,7 +44,7 @@
 | `scripts/curator-reunion/reunion-bridge.ts` | 最小只读桥接层：`evaluateThreeWayOffscreenReadiness`（复用 `deriveOffscreenContextFromSnapshot` + `runDeterministicOffscreenReadinessCheck`）、`buildReunionBridgePacket`（复用 `validateAsyncCommitAgainstLiveTimeline` + 结构化前提判定，分别输出 `brainPrivatePackets` 与 `playerVisibleView`）、`runPostReunionPublicAudit`（复用 `ingestChronicleBaseline` + `projectChronicleAtFloor` + `auditPayloadForSecretLeaks`）。**零词表、零生产写回。** | `[确定性程序输出]` |
 | `scripts/curator-reunion/scenario.ts` | 原创脱敏场景《青闸水纹号》四阶段夹具、手工离场推演提案（显式标 `origin: "offline_demo_mock"`）、独立模拟公开重逢成稿（`F7–F8`），以及正常 / 提前回去 / 逾期未赴约 / 分支切换 / 删楼回滚 / Swipe 重抽对照构造器。 | `[人工创作/模拟成稿]` + `[确定性程序输出]` |
 | `scripts/curator-reunion/demo.ts` | 仓库根目录可执行的 CLI 演示入口，支持 `--mode=all\|normal\|early_return\|missed_appointment\|branch_rollback\|custom` 与 `--days` / `--clock` / `--clock-status` / `--ledger-status` / `--appointment` 实时换输入，严格分栏打印 **玩家视图** 与 **开发审计输出**。 | `[确定性程序输出]` |
-| `scripts/curator-reunion/reunion.test.ts` | 5 组 `node:test` 自动化验收测试（`CR-1`～`CR-5`），覆盖全部四阶段、反事实前提撤下、三类分支分叉拦截、多时点防倒灌与秘密零泄漏。 | `[离线单元测试复现]` |
+| `scripts/curator-reunion/reunion.test.ts` | 8 组 `node:test`。前 5 组验四阶段、前提和候选隔离，`CR-6` 至 `CR-8` 直接验玩家绘卷、出处和观察时点。 | `[离线单元测试复现]` |
 
 ---
 
@@ -76,7 +76,7 @@
 | **反事实 2：逾期未赴约** | `days=11`, `CLK=4/4 ready`, `missed_window` | **`withdrawn_premise_invalidated`**（`needsReReview=true`） | **`eligible_for_brain_review`**（`needsReReview=false`） | 秋汛交货窗逾期导致 `preserve_entry` 失效撤下，由 `irreversible_cost` 候选接棒（真实代价落地，不替玩家代演重逢） |
 | **反事实 3：前提被打断** | `days=6`, `CLK=3/4`, `HL_VAT_LEASE=invalidated` | **`withdrawn_premise_invalidated`**（`needsReReview=true`） | `withdrawn_premise_invalidated` | `PREM_OPEN_LEDGER` 失效，原候选撤下重审 |
 | **审核状态改写对照** | `updateReunionCandidateStatus -> approved_for_future_brain` | `trackBReviewStatus=approved_for_future_brain`, `bridgeStatus=eligible_for_brain_review` | 同正常 | `reviewStatusChangeMeansOccurred=false`、`directToD0=false`、`forcesNpcOnstage=false`、玩家 `F6` 事件数 `7` 毫无变化、生产状态摘要零变化 |
-| **分支切换** | `chatBindingKey` 改为 `alt_branch_b` | **`withdrawn_branch_diverged`**（`rejected_binding_mismatch`） | **`withdrawn_branch_diverged`** | 旧分支候选与旧 Track A Patch 双双被拦截，绝不串线 |
+| **分支切换** | `chatBindingKey` 改为 `alt_branch_b` | **`withdrawn_branch_diverged`**（`rejected_binding_mismatch`） | **`withdrawn_branch_diverged`** | 旧候选和旧补丁被拦截。玩家端另验绘卷来源，见下文 |
 | **删楼回滚** | 回滚删楼至 `F3` | **`withdrawn_branch_diverged`**（`rejected_floor_rollback`） | **`withdrawn_branch_diverged`** | 最高楼低于锚点 `F6`，旧候选与旧 Patch 双拦截 |
 | **Swipe 重抽** | `F6` `swipe_id: 0 -> 1` 且正文改写 | **`withdrawn_branch_diverged`**（`rejected_swipe_mismatch`） | **`withdrawn_branch_diverged`** | 锚点楼 Swipe 分叉，旧候选与旧 Patch 双拦截 |
 
@@ -86,12 +86,27 @@
 | --- | --- | --- | --- | --- |
 | 可见新增重逢事件数（`floor > 6`） | `0` | `0` | `4`（`F7` + 3 条 `F8`） | 防倒灌通过，重逢不回流早期视图 |
 | 旧约定 `PROM_SIGN_CLOTH` 状态 | `open` | `open` | `fulfilled`（`resolvedAtFloor=F8`） | 仅在公开成稿落地后核销 |
-| 宋禾公开在场状态（`presenceStatus`） | `unknown` | `explicitly_offscreen` | `explicitly_onstage` | 严格按时点投影 |
+| 宋禾公开在场状态（`presenceStatus`） | `recently_mentioned`，未确认在场 | `explicitly_offscreen` | `explicitly_onstage` | 严格按时点投影 |
 | 陈婶传闻隔离（`F4` + `F8`） | — | `1` 条 `npc_belief` (`["陈婶"]`) | `2` 条 `npc_belief` (`["陈婶"]`)；且 `F8` 新竹架公开观察保持 `reader_observed` | 旁人猜测不升格为事实，不与客观观察混写 |
 | 4 项幕后秘密泄漏数（银簪/押契/未发伏击/编剧备忘） | `0` | `0` | `0`（`safeInput=0`, `store=0`） | 全链路零泄漏 |
 | 原候选收口与生产状态写回 | — | `eligible_for_brain_review` | **`resolved_in_public_prose`**；`digestBefore === digestAfter` (`mutated=false`) | 落地后不再重复推送，零写回生产 |
 
 ---
+
+### 4. 返工复核 · 玩家实际拿到哪份绘卷
+
+`[离线单元测试复现]` 在 `67e1743` 上，`CR-4` 已能拦截旧候选和旧补丁。玩家读取却仍直接投影离镇时的库。重抽后仍见打桩，删回 F3 仍报最高 F6 和上游工地时标。重逢后拉回 F6，约定状态虽已恢复为 `open`，引文却还是 F8 还镇纸的对话。空候选时也可复现。
+
+`[源码确认]` [openLiveChronicle](../../scripts/curator-reunion/reunion-bridge.ts) 独立核对绘卷绑定、用户与角色、楼层、原文与重抽指纹、公开状态摘要及署名等来源信息。通用补丁合并后会按正文重算指纹，[演示样本](../../scripts/curator-reunion/scenario.ts) 只在原锚点精确通过时保留含公开状态摘要的完整指纹。未改公共 Curator。演示的玩家栏和开发审计使用同一套读取规则，秘密检查放在开发审计栏。
+
+| `[确定性程序输出]` 输入 | 玩家能核对什么 |
+| --- | --- |
+| 换档，正文相同 | 按新档重读原文，分支签名随档变化。原档的语义批注和约定不随行 |
+| 删楼至 F3 / 重抽至 F6/S1 | 最高楼和末条出处分别为 F3/S0、F6/S1。时标留空，不带出旧库的未来记录数 |
+| 无候选，改写 F1 / 改公开账 / 改署名 / 清空聊天 | 分别检查新原句、撤下旧批注、更新署名和选项数、空视图。不会因缺候选而跳过核对 |
+| 同源 F8 回看 F2 或 F6 | 保留 F1 约定原话。F6 仍有陈婶的传闻与出处。观察上限、分支签名和约定观察进度止于所看楼层，时标留空。F8 才展示核销和当天时标 |
+
+**降级边界**　来源失配、缺少完整指纹或查看超出已整理范围的新楼时，只用当前聊天经 `ingestChronicleBaseline` 清理后的公开记录。约定、传闻归属、人工批注等需等当前分支重新整理。纯追加后回看已验证的旧楼仍可用原整理结果。原存档和旧库均不写回。本次只验证该离线桥接与手工样本，未验证真实酒馆的跨档同步。
 
 ## 三、词表禁用原则自查、复现命令与实际验证结果
 
@@ -118,7 +133,10 @@ node_modules/.bin/tsx scripts/curator-reunion/demo.ts --mode=custom --days=6 --c
 node_modules/.bin/tsx --test --test-concurrency=1 scripts/curator-reunion/*.test.ts curator/*.test.ts
 ```
 
-- **任务单指定验收测试**：`scripts/curator-reunion/*.test.ts curator/*.test.ts` → **37 / 37 通过，0 失败**（其中既有 `curator/*.test.ts` 32/32，本轮新增 `scripts/curator-reunion/reunion.test.ts` 5/5）。
+- **返工验收**　先在原实现补上三组回归，原 5 组通过，新 3 组失败。修复后任务单指定测试 **40/40 通过**，其中 Curator 32 项、D 8 项。类型检查初次发现新增断言未处理可空原文，修正后 `npm --offline run lint` 通过。已核对 `--mode=normal` 和 `--mode=branch_rollback` 演示。
+
+以下保留初版全仓回归、构建与冻结包核验记录，返工时未重跑这些全仓项目。
+
 - **全仓基础回归（`DOC/BUILD/README.md` 命令）**：`455 / 456` 通过；唯一 1 项失败为本轮未触碰的既有测试 `eval/workbench-launcher.test.ts:749`（多源 ZIP 迁移测试，与 `scripts/curator-reunion/` 及 `curator/` 无关，严格按规则保留首次结果、不越界修改 `eval/`）；`nde-v5/*.test.ts` 全通过。
 - **类型检查与构建**：`npm run lint`（`tsc --noEmit`）通过、`npm run build`（Vite 构建）通过。
 - **冻结包核验（`sha256sum`）**：
