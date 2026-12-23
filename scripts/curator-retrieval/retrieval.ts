@@ -20,12 +20,12 @@ export function harvestHistory(source: HistorySource) {
   return harvestContext({ chatId: chatBindingKey, chatBindingKey, userName, charName, chat });
 }
 
-function signature(key: string, floor: number, swipeId: number, text: string) {
+export function signature(key: string, floor: number, swipeId: number, text: string) {
   return computeBranchSig({ chatBindingKey: key, floor, swipeId, proseAnchor: normalizeProseForTimelineGuard(text) });
 }
 
 /** Old ledger summaries are locators only. Read every quoted line directly from the current chat. */
-function locate(source: HistorySource, ctx: HarvestedContext): { reason: string; passage?: Passage } {
+export function checkCurrentHistory(source: HistorySource, ctx: HarvestedContext) {
   const { state, userName, chat, chatBindingKey: key } = source;
   const floor = ctx.lastFloor;
   const latest = ctx.latestAssistantTurn;
@@ -58,6 +58,15 @@ function locate(source: HistorySource, ctx: HarvestedContext): { reason: string;
     state.macro.characterArcs.filter(a => a.name === name).length <= 1
   );
   if (!people.length) return { reason: "no_public_anchor" };
+
+  return { reason: "ok", ready: { turns, publicAt, inExchange, people, facts, usable, now } };
+}
+
+function locate(source: HistorySource, ctx: HarvestedContext): { reason: string; passage?: Passage } {
+  const { ready, reason } = checkCurrentHistory(source, ctx);
+  if (!ready) return { reason };
+  const { publicAt, inExchange, people, facts, usable, now } = ready;
+  const { state, userName, chat, chatBindingKey: key } = source;
 
   const hits: Omit<Passage, "turns" | "omittedFloors">[] = [];
   const recentStart = ctx.recentTurns[0].floor;

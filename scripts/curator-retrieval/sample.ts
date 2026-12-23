@@ -12,7 +12,7 @@ export const planned = "伞柄上夹着一张没有寄出的调令";
 
 /** Handwritten Sync replies. The same validator and settlement code as the engine mint
  * the ledger facts and (where applicable) the trace references. No manual evidence links. */
-function settle(source: HistorySource, user: string, story: string, fact: string, involved: string[], consumed: string[] = []) {
+export function settle(source: HistorySource, user: string, story: string, fact: string, involved: string[], consumed: string[] = []) {
   source.chat.push({ is_user: true, mes: user }, { is_user: false, mes: story });
   const turn = harvestHistory(source).latestAssistantTurn!;
   const reply = validateAndSanitizeSyncResult({
