@@ -1491,3 +1491,732 @@ test("D-7 (P1 End-to-End @D0 Attribution): separates continuation, matter-level 
   }
 });
 
+// ============================================================================
+// B-1 ~ B-3: 玩家追的是新消息，别把功劳记给旧人（码头原组、无卡组、已有混合摘录、换载体追原事与最小缺口）
+// ============================================================================
+test("B-1 (Harbour Repro — Original & No-Card Groups, Pre-Existing Mixed Excerpt, Scene-Swapped Rewrite, Independent Wakeup): unrelated new event B in same floor MUST NOT grant old Candidate A a structured hook, borrow mixed excerpts, converge on A, or wake Brain", () => {
+  const cfg = makeAutoWakeSettings(5);
+
+  function buildHarbourBox(chatId: string) {
+    const s = mergeBrainPayload(
+      createDefaultState(chatId),
+      {
+        arc_wave: { volumeTitle: "归港", tidalPhase: "seeding" },
+        sparks: [
+          {
+            onstage_spark: "船坞里老许把修好的罗盘交还，等人验货。",
+            trigger_hint: "取件时",
+            character_stance: "老许还赶着收工。",
+          },
+          {
+            onstage_spark: "大副带人上楼核对夜航预算。",
+            trigger_hint: "准备开会时",
+            character_stance: "大副想谈清工钱。",
+          },
+          {
+            onstage_spark: "厨师等人来吃夜宵。",
+            trigger_hint: "饿了时",
+            character_stance: "厨师盼大家早点休息。",
+          },
+        ],
+      },
+      8,
+      true
+    ).state;
+    const [a, c, z] = s.macro.sparks.map((p) => p.id);
+    return { s, a, c, z, knownSparkIds: [a, c, z] };
+  }
+
+  function settleHarbour(
+    st: NdeV5State,
+    floor: number,
+    shownIds: string[],
+    consumedIds: string[],
+    pickIds: string[],
+    knownSparkIds: string[],
+    pkt: Record<string, unknown>
+  ): NdeV5State {
+    const raw: Record<string, unknown> = {
+      fact_epistemic: "fact",
+      fact_certainty: "confirmed",
+      fact_involved: ["陆河", "阿岚"],
+      consumed_spark_ids: consumedIds,
+      in_progress_spark_ids: [],
+      expired_spark_ids: [],
+      scene_shifted: false,
+      intensity: "calm",
+      next_stage_mode: "play_picks",
+      d0_pressure: "guided",
+      d0_pick_ids: pickIds,
+      ...pkt,
+    };
+    const v = validateAndSanitizeSyncResult(raw, { knownSparkIds });
+    assert.equal(v.ok, true, `Sync validation failed at F${floor}: ${v.ok ? "" : v.reason}`);
+    const afterShown = shownIds.length > 0 ? incrementShownSparks(st, shownIds, floor) : st;
+    return applySyncResult(afterShown, v.value!, floor, 0, 5, {
+      playerName: "陆河",
+      d0PressureMode: "auto",
+    }).state;
+  }
+
+  const radioEvent = "船队电台收到陌生呼号。";
+
+  // --- 1a) Harbour Original Group (12-cell matrix: keepB x seed x stance) + comma-joined F10 fact check ---
+  for (const sep of ["。", "，"] as const) {
+    for (const keepB of [true, false]) {
+      for (const seed of [true, false]) {
+        for (const stance of ["investing", undefined, "uninvolved"] as const) {
+          const tag = `orig(sep=${sep},keepB=${keepB},seed=${seed},stance=${String(stance)})`;
+          const { s, a, c, z, knownSparkIds } = buildHarbourBox(`harbour_${tag}`);
+          const f10Fact = `老许交还罗盘后告辞${sep}${keepB ? radioEvent : ""}`;
+          const n = settleHarbour(s, 10, [a], [a], [c], knownSparkIds, {
+            fact_line: f10Fact,
+            improv_seed: seed ? radioEvent : "",
+          });
+
+          // Shown & consumed bookkeeping + facts & seeds preserved intact
+          assert.equal(n.macro.sparks.find((p) => p.id === a)?.shownCount, 1, `${tag}: A shownCount`);
+          assert.equal(n.macro.sparks.find((p) => p.id === a)?.status, "consumed", `${tag}: A consumed`);
+          assert.ok(n.micro.recentFacts.some((f) => f.fact === f10Fact), `${tag}: F10 full world fact preserved`);
+          assert.equal(n.micro.improvSeeds.length, seed ? 1 : 0, `${tag}: improvSeed preserved`);
+
+          // Candidate A must NOT borrow unrelated radio seed as structured investment proof
+          assert.equal(n.macro.funnel?.mode, "candidate", `${tag}: F10 enters local Candidate A`);
+          assert.equal(
+            n.macro.funnel?.candidate?.hasStructuredHook,
+            false,
+            `${tag}: unrelated improv_seed MUST NOT set hasStructuredHook=true on spark-seeded Candidate A`
+          );
+
+          // Actual @D0 selection check via compileAdvisoryCompass
+          const cue = compileAdvisoryCompass(n, { latestUserInput: "我听听是谁。" });
+          assert.deepEqual(cue.selectedSparkIds, [c], `${tag}: original group compiles Card C`);
+
+          // F12: show & consume C while player listens to radio B
+          const end = settleHarbour(n, 12, cue.selectedSparkIds, [c], [z], knownSparkIds, {
+            fact_line: "陆河收听陌生呼号，随后大副领人去开会。",
+            ...(stance !== undefined ? { player_stance: stance } : {}),
+          });
+          const wake = evaluateBrainWakeup(end, cfg, 12, false);
+
+          assert.equal(end.macro.sparks.find((p) => p.id === c)?.status, "consumed", `${tag}: C consumed`);
+          assert.notEqual(
+            end.macro.funnel?.mode,
+            "converged",
+            `${tag}: listening to radio B MUST NOT converge onto departed Lao Xu (A); got converged=${end.macro.funnel?.converged?.focus}`
+          );
+          assert.equal(end.macro.funnel?.converged, null, `${tag}: converged must stay null`);
+          assert.equal(
+            wake.shouldWake,
+            false,
+            `${tag}: MUST NOT wake Brain via false convergence pierce; reason=${wake.reason}`
+          );
+          if (stance === "uninvolved") {
+            assert.equal(end.macro.funnel?.mode, "spread", `${tag}: uninvolved returns to spread`);
+          } else {
+            // Pivoted from A to newly consumed C with unconfirmed hook (F12 player_stance targeted old A, NOT C!)
+            assert.equal(end.macro.funnel?.mode, "candidate", `${tag}: old A replaced by fresh 1-turn Candidate C`);
+            assert.ok(
+              end.macro.funnel?.candidate?.focus.includes("核对夜航预算"),
+              `${tag}: fresh Candidate must belong to C, not A; got ${end.macro.funnel?.candidate?.focus}`
+            );
+            assert.equal(
+              end.macro.funnel?.candidate?.hasStructuredHook,
+              false,
+              `${tag}: old A's player_stance MUST NOT pre-confirm investment on pivoted spark C`
+            );
+          }
+        }
+      }
+    }
+  }
+
+  // --- 1b) Harbour No-Card Group (production decelerate path: cue.selectedSparkIds === [], F12 consumed === []) ---
+  for (const keepB of [true, false]) {
+    for (const seed of [true, false]) {
+      for (const stance of ["investing", undefined, "uninvolved"] as const) {
+        const tag = `nocard(keepB=${keepB},seed=${seed},stance=${String(stance)})`;
+        const { s, a, z, knownSparkIds } = buildHarbourBox(`harbour_${tag}`);
+        const f10Fact = `老许交还罗盘后告辞。${keepB ? radioEvent : ""}`;
+        const n = settleHarbour(s, 10, [a], [a], [], knownSparkIds, {
+          next_stage_mode: "decelerate",
+          decelerate_lens: "air_aftermath",
+          d0_pressure: "subtle",
+          d0_pick_ids: [],
+          fact_line: f10Fact,
+          improv_seed: seed ? radioEvent : "",
+        });
+
+        assert.equal(
+          n.macro.funnel?.candidate?.hasStructuredHook,
+          false,
+          `${tag}: F10 Candidate A hasStructuredHook must stay false`
+        );
+
+        const cue = compileAdvisoryCompass(n, { latestUserInput: "我听听是谁。" });
+        assert.deepEqual(cue.selectedSparkIds, [], `${tag}: no-card group must compile ZERO cards`);
+
+        const end = settleHarbour(n, 12, [], [], [z], knownSparkIds, {
+          fact_line: "陆河收听陌生呼号。",
+          ...(stance !== undefined ? { player_stance: stance } : {}),
+        });
+        const wake = evaluateBrainWakeup(end, cfg, 12, false);
+
+        assert.equal(end.macro.funnel?.mode, "spread", `${tag}: old Candidate A dissolves cleanly to spread`);
+        assert.equal(end.macro.funnel?.converged, null, `${tag}: converged must stay null`);
+        assert.equal(
+          wake.shouldWake,
+          false,
+          `${tag}: no-card group MUST NOT wake Brain; reason=${wake.reason}`
+        );
+      }
+    }
+  }
+
+  // --- 1c) Pre-existing save loaded WITH already-mixed evidenceExcerpts (must NOT rewrite old history) ---
+  for (const legacyHook of [false, true]) {
+    for (const hasLegacySeed of [true, false]) {
+      for (const sep of ["。", "，"] as const) {
+        for (const stance of ["investing", undefined] as const) {
+          const tag = `legacy(hook=${legacyHook},seed=${hasLegacySeed},sep=${sep},stance=${String(stance)})`;
+          const { s, a, z, knownSparkIds } = buildHarbourBox(`harbour_${tag}`);
+          const loaded = JSON.parse(JSON.stringify(s)) as NdeV5State;
+          const spA = loaded.macro.sparks.find((p) => p.id === a)!;
+          spA.status = "consumed";
+          spA.shownCount = 1;
+          loaded.micro.lastSyncedFloor = 10;
+          loaded.micro.lastTurnCountedFloor = 10;
+          loaded.micro.turnsSinceBrain = 1;
+          const mixedExcerpt = `F10: 老许交还罗盘后告辞${sep}${radioEvent}`;
+          loaded.micro.recentFacts = [{ floor: 10, fact: mixedExcerpt.replace(/^F10:\s*/, "") }];
+          loaded.micro.improvSeeds = hasLegacySeed ? [{ floor: 10, detail: radioEvent }] : [];
+          loaded.macro.funnel = {
+            mode: "candidate",
+            candidate: {
+              focus: "船坞里老许把修好的罗盘交还，等人验货",
+              entities: ["陆河", "阿岚"],
+              originFloor: 10,
+              lastActiveFloor: 10,
+              engagedTurns: 1,
+              evidenceExcerpts: [mixedExcerpt],
+              sourceSparkIds: [a],
+              hasStructuredHook: legacyHook,
+            },
+            converged: null,
+            directed: null,
+            recentClosedFocuses: [],
+          };
+
+          const end = settleHarbour(loaded, 12, [], [], [z], knownSparkIds, {
+            fact_line: "陆河收听陌生呼号。",
+            ...(stance !== undefined ? { player_stance: stance } : {}),
+          });
+          const wake = evaluateBrainWakeup(end, cfg, 12, false);
+
+          // Old loaded state history untouched
+          assert.equal(loaded.macro.funnel.candidate?.evidenceExcerpts[0], mixedExcerpt, `${tag}: input history untouched`);
+          assert.notEqual(
+            end.macro.funnel?.mode,
+            "converged",
+            `${tag}: pre-existing mixed excerpt MUST NOT promote A on unrelated radio turn`
+          );
+          assert.equal(end.macro.funnel?.converged, null);
+          assert.equal(wake.shouldWake, false, `${tag}: MUST NOT wake Brain; reason=${wake.reason}`);
+        }
+      }
+    }
+  }
+
+  // --- 1d) Scene-swapped rewrite (完全不同题材：药铺掌柜交药告辞 + 门外驿卒送来加急密信) ---
+  {
+    const st = mergeBrainPayload(
+      createDefaultState("scene_swapped_apothecary"),
+      {
+        arc_wave: { volumeTitle: "雨夜回春堂", tidalPhase: "seeding" },
+        sparks: [
+          {
+            onstage_spark: "药铺掌柜把抓好的安神散递上柜台，催人清点药包。",
+            trigger_hint: "抓药时",
+            character_stance: "掌柜赶着关铺回后院。",
+          },
+          {
+            onstage_spark: "账房先生抱来季度药材单催着核账。",
+            trigger_hint: "算账时",
+            character_stance: "账房急着对清欠款。",
+          },
+          {
+            onstage_spark: "学徒端来热姜茶招呼歇脚。",
+            trigger_hint: "歇息时",
+            character_stance: "学徒盼大家早些散去。",
+          },
+        ],
+      },
+      8,
+      true
+    ).state;
+    const [spMed, spAcct, spTea] = st.macro.sparks.map((p) => p.id);
+    const known = [spMed, spAcct, spTea];
+    const letterEvent = "门外驿卒塞进一封加急密信。";
+
+    for (const noCard of [false, true]) {
+      for (const stance of ["investing", undefined] as const) {
+        const afterF10 = settleHarbour(st, 10, [spMed], [spMed], noCard ? [] : [spAcct], known, {
+          ...(noCard
+            ? { next_stage_mode: "decelerate", decelerate_lens: "air_aftermath", d0_pressure: "subtle" }
+            : {}),
+          fact_involved: ["顾青", "阿宁"],
+          fact_line: `药铺掌柜交出安神散后回后院歇息。${letterEvent}`,
+          improv_seed: letterEvent,
+        });
+        assert.equal(afterF10.macro.funnel?.candidate?.hasStructuredHook, false);
+        const cue = compileAdvisoryCompass(afterF10, { latestUserInput: "我拆开密信看看。" });
+        assert.deepEqual(cue.selectedSparkIds, noCard ? [] : [spAcct]);
+
+        const afterF12 = settleHarbour(
+          afterF10,
+          12,
+          cue.selectedSparkIds,
+          noCard ? [] : [spAcct],
+          [spTea],
+          known,
+          {
+            fact_involved: ["顾青", "阿宁"],
+            fact_line: noCard
+              ? "顾青拆开加急密信细看落款。"
+              : "顾青拆开加急密信，随后账房先生拉人去核账。",
+            ...(stance !== undefined ? { player_stance: stance } : {}),
+          }
+        );
+        const wake = evaluateBrainWakeup(afterF12, cfg, 12, false);
+        assert.notEqual(afterF12.macro.funnel?.mode, "converged", `scene-swap(noCard=${noCard},stance=${String(stance)}) must NOT converge on apothecary`);
+        assert.equal(wake.shouldWake, false);
+      }
+    }
+  }
+
+  // --- 1e) Independent wakeup reasons (clock ready + replan_urgent / cooldown elapsed) STILL fire cleanly ---
+  {
+    const { s, a, c, z, knownSparkIds } = buildHarbourBox("harbour_independent_clock_wake");
+    s.macro.clocks = [
+      {
+        id: "CLK_TIDE",
+        title: "退潮封港倒计时",
+        progress: 2,
+        maxSteps: 3,
+        onstage_sign: "港务灯塔拉响封港长笛。",
+        trigger_hint: "潮位逼近警戒线时",
+        secret_consequence: "港湾航道关闭，船只无法离泊",
+        status: "ticking",
+        clockKind: "event_pressure",
+      },
+    ];
+    const n = settleHarbour(s, 10, [a], [a], [c], knownSparkIds, {
+      fact_line: `老许交还罗盘后告辞。${radioEvent}`,
+      improv_seed: radioEvent,
+    });
+    const endClock = settleHarbour(n, 12, [c], [c], [z], knownSparkIds, {
+      fact_line: "陆河收听陌生呼号，同时港务灯塔拉响封港长笛。",
+      clock_ticks: [{ id: "CLK_TIDE", delta: 1, reason: "潮位到达警戒线，封港钟满格" }],
+      next_stage_mode: "replan_urgent",
+      brief_for_brain: "退潮封港倒计时已满格，需重编出港应对",
+      player_stance: "investing",
+    });
+    const wakeClock = evaluateBrainWakeup(endClock, cfg, 12, false);
+    assert.equal(endClock.macro.clocks[0].status, "ready", "Clock still advances to ready");
+    assert.notEqual(endClock.macro.funnel?.mode, "converged", "Must NOT falsely converge onto departed Lao Xu");
+    assert.equal(wakeClock.shouldWake, true, "Independent urgent clock replan MUST still wake Brain");
+    assert.ok(!wakeClock.reason.includes("自然收束"), `Wake reason must be independent, not false convergence: ${wakeClock.reason}`);
+  }
+});
+
+test("B-2 (Positive Carrier-Switch Continuation & Behavioral Contrasts): switching person/carrier to pursue the original compass matter DOES converge cleanly and feeds Brain Tick, while refusal, case-closure, NPC unilateral action, and normal pivot all behave accurately", () => {
+  const cfg = makeAutoWakeSettings(5);
+
+  function buildHarbourState(chatId: string, focusTagA?: string) {
+    const s = mergeBrainPayload(
+      createDefaultState(chatId),
+      {
+        arc_wave: { volumeTitle: "归港", tidalPhase: "seeding" },
+        sparks: [
+          {
+            onstage_spark: "船坞里老许把修好的罗盘交还，等人验货。",
+            trigger_hint: "取件时",
+            character_stance: "老许还赶着收工。",
+            ...(focusTagA ? { focus_tag: focusTagA } : {}),
+          },
+          {
+            onstage_spark: "大副带人上楼核对夜航预算。",
+            trigger_hint: "准备开会时",
+            character_stance: "大副想谈清工钱。",
+          },
+          {
+            onstage_spark: "厨师等人来吃夜宵。",
+            trigger_hint: "饿了时",
+            character_stance: "厨师盼大家早点休息。",
+          },
+        ],
+      },
+      8,
+      true
+    ).state;
+    const [a, c, z] = s.macro.sparks.map((p) => p.id);
+    return { s, a, c, z, known: [a, c, z] };
+  }
+
+  // --- 2a) Positive carrier-switch: Lao Xu already departed; radio asks who tampered with the compass; player asks shipowner to investigate ---
+  const positiveVariants = [
+    {
+      label: "flipped-order-disjoint-spans-no-laoxu",
+      f12Fact: "陆河听出无线电在追查交还的罗盘究竟被谁拆开过，主动托船主查清底细。",
+      f12Improv: "无线电追查交还罗盘曾被拆开的旧事，船主答应暗中核对工坊台账",
+    },
+    {
+      label: "contiguous-matter-phrase-with-shipowner",
+      f12Fact: "陆河听出呼号打听的是那块修好的罗盘，主动找船主核对罗盘被谁动过。",
+      f12Improv: "船主指出修好的罗盘底盖螺丝曾被换过",
+    },
+  ];
+
+  for (const pv of positiveVariants) {
+    const { s, a, z, known } = buildHarbourState(`harbour_pos_${pv.label}`);
+    // F10: Lao Xu hands back compass & departs; mixed fact with radio callsign; no-card decelerate
+    const v10 = validateAndSanitizeSyncResult(
+      {
+        fact_epistemic: "fact",
+        fact_certainty: "confirmed",
+        fact_involved: ["陆河", "阿岚"],
+        consumed_spark_ids: [a],
+        in_progress_spark_ids: [],
+        expired_spark_ids: [],
+        scene_shifted: false,
+        intensity: "calm",
+        next_stage_mode: "decelerate",
+        decelerate_lens: "air_aftermath",
+        d0_pressure: "subtle",
+        d0_pick_ids: [],
+        fact_line: "老许交还罗盘后告辞。船队电台收到陌生呼号。",
+        improv_seed: "船队电台收到陌生呼号。",
+      },
+      { knownSparkIds: known }
+    );
+    assert.equal(v10.ok, true);
+    const after10 = applySyncResult(incrementShownSparks(s, [a], 10), v10.value!, 10, 0, 5, {
+      playerName: "陆河",
+      d0PressureMode: "auto",
+    }).state;
+    assert.equal(after10.macro.funnel?.mode, "candidate");
+    assert.equal(after10.macro.funnel?.candidate?.hasStructuredHook, false);
+
+    // F12: player switches person (船主) & carrier (无线电) to investigate the SAME compass matter (NO hand-filled Converged!)
+    const v12 = validateAndSanitizeSyncResult(
+      {
+        fact_epistemic: "fact",
+        fact_certainty: "confirmed",
+        fact_involved: ["陆河", "船主"],
+        consumed_spark_ids: [],
+        in_progress_spark_ids: [],
+        expired_spark_ids: [],
+        scene_shifted: false,
+        intensity: "friction",
+        next_stage_mode: "play_picks",
+        d0_pressure: "subtle",
+        d0_pick_ids: [z],
+        fact_line: pv.f12Fact,
+        improv_seed: pv.f12Improv,
+        player_stance: "investing",
+      },
+      { knownSparkIds: known }
+    );
+    assert.equal(v12.ok, true);
+    const after12 = applySyncResult(after10, v12.value!, 12, 0, 5, {
+      playerName: "陆河",
+      d0PressureMode: "auto",
+    }).state;
+
+    assert.equal(
+      after12.macro.funnel?.mode,
+      "converged",
+      `${pv.label}: pursuing the same compass matter via shipowner & radio MUST converge cleanly`
+    );
+    assert.ok(
+      after12.macro.funnel?.converged?.focus.includes("罗盘"),
+      `${pv.label}: converged focus must preserve original compass matter`
+    );
+    assert.equal(after12.micro.pendingConvergePierce, true);
+
+    const wake = evaluateBrainWakeup(after12, cfg, 12, false);
+    assert.equal(wake.shouldWake, true, `${pv.label}: genuine convergence MUST wake Brain`);
+    assert.ok(wake.reason.includes("自然收束"), `${pv.label}: wake reason must report natural convergence`);
+
+    // Check downstream Brain replan prompt receives converged focus, A09 lens, and concrete L0 evidence
+    const ctx12 = makeCtx(
+      12,
+      "先别散，我拿着电台刚说的线索去找船主，查清楚老许交还的那块罗盘到底被谁动过。",
+      "船主接过罗盘翻看底盖，神色一沉，说这批黄铜螺钉只有外港修船厂用过。",
+      { charName: "船主", userName: "陆河", chatId: `harbour_pos_${pv.label}` }
+    );
+    const tickPrompt = buildBrainTickPrompt(ctx12, after12, wake.reason);
+    assert.ok(tickPrompt.userPrompt.includes("自然收束焦点（大披萨纵深模式）"), `${pv.label}: Brain Tick receives converged handoff`);
+    assert.ok(tickPrompt.userPrompt.includes("罗盘"), `${pv.label}: Brain Tick sees compass focus`);
+    assert.ok(tickPrompt.userPrompt.includes("船主"), `${pv.label}: Brain Tick sees new carrier/person in L0/facts`);
+    assert.ok(
+      selectTailConditionalOperators(after12, 12).some((o) => o.id === "A09_CONVERGE_DEPTH"),
+      `${pv.label}: A09_CONVERGE_DEPTH mounts for Brain replan`
+    );
+  }
+
+  // --- 2b) Behavioral contrasts: explicit refusal, just-close-case, NPC unilateral action, and normal pivot ---
+  {
+    const { s, a, c, z, known } = buildHarbourState("harbour_contrasts");
+    const v10 = validateAndSanitizeSyncResult(
+      {
+        fact_epistemic: "fact",
+        fact_certainty: "confirmed",
+        fact_involved: ["陆河", "老许"],
+        consumed_spark_ids: [a],
+        in_progress_spark_ids: [],
+        expired_spark_ids: [],
+        scene_shifted: false,
+        intensity: "calm",
+        next_stage_mode: "play_picks",
+        d0_pick_ids: [c],
+        fact_line: "老许交还修好的罗盘后告辞。",
+      },
+      { knownSparkIds: known }
+    );
+    const after10 = applySyncResult(incrementShownSparks(s, [a], 10), v10.value!, 10, 0, 5, {
+      playerName: "陆河",
+      d0PressureMode: "auto",
+    }).state;
+
+    // (i) Explicit refusal (withdrawing) -> spread, zero wake
+    const vRefuse = validateAndSanitizeSyncResult(
+      {
+        fact_line: "陆河把修好的罗盘锁进抽屉，明确表示这桩旧事到此为止不再查了。",
+        fact_involved: ["陆河"],
+        consumed_spark_ids: [],
+        in_progress_spark_ids: [],
+        expired_spark_ids: [],
+        scene_shifted: false,
+        intensity: "calm",
+        next_stage_mode: "play_picks",
+        d0_pick_ids: [z],
+        player_stance: "withdrawing",
+      },
+      { knownSparkIds: known }
+    );
+    const stRefuse = applySyncResult(after10, vRefuse.value!, 12, 0, 5, { playerName: "陆河" }).state;
+    assert.equal(stRefuse.macro.funnel?.mode, "spread");
+    assert.equal(evaluateBrainWakeup(stRefuse, cfg, 12, false).shouldWake, false);
+
+    // (ii) Just closing the case (observing + decelerate) -> spread/unconverged, zero wake
+    const vClose = validateAndSanitizeSyncResult(
+      {
+        fact_line: "陆河随手收起修好的罗盘签收单，没再多问，转身去歇息。",
+        fact_involved: ["陆河"],
+        consumed_spark_ids: [],
+        in_progress_spark_ids: [],
+        expired_spark_ids: [],
+        scene_shifted: false,
+        intensity: "calm",
+        next_stage_mode: "decelerate",
+        decelerate_lens: "air_aftermath",
+        d0_pick_ids: [],
+        player_stance: "observing",
+      },
+      { knownSparkIds: known }
+    );
+    const stClose = applySyncResult(after10, vClose.value!, 12, 0, 5, { playerName: "陆河" }).state;
+    assert.notEqual(stClose.macro.funnel?.mode, "converged");
+    assert.equal(evaluateBrainWakeup(stClose, cfg, 12, false).shouldWake, false);
+
+    // (iii) NPC unilateral action (uninvolved) -> spread, zero wake
+    const vNpcOnly = validateAndSanitizeSyncResult(
+      {
+        fact_line: "大副自己把修好的罗盘拎去甲板校准，陆河在一旁看书未理会。",
+        fact_involved: ["陆河", "大副"],
+        consumed_spark_ids: [],
+        in_progress_spark_ids: [],
+        expired_spark_ids: [],
+        scene_shifted: false,
+        intensity: "calm",
+        next_stage_mode: "play_picks",
+        d0_pick_ids: [z],
+        player_stance: "uninvolved",
+      },
+      { knownSparkIds: known }
+    );
+    const stNpcOnly = applySyncResult(after10, vNpcOnly.value!, 12, 0, 5, { playerName: "陆河" }).state;
+    assert.equal(stNpcOnly.macro.funnel?.mode, "spread");
+    assert.equal(evaluateBrainWakeup(stNpcOnly, cfg, 12, false).shouldWake, false);
+
+    // (iv) Normal pivot to a genuinely new direction via improv_seed -> starts fresh Candidate on new direction, zero premature wake
+    const vPivot = validateAndSanitizeSyncResult(
+      {
+        fact_line: "陆河放下罗盘改去厨房帮厨师清点明天补给清单。",
+        fact_involved: ["陆河", "厨师"],
+        consumed_spark_ids: [z],
+        in_progress_spark_ids: [],
+        expired_spark_ids: [],
+        scene_shifted: false,
+        intensity: "calm",
+        next_stage_mode: "play_picks",
+        d0_pick_ids: [c],
+      },
+      { knownSparkIds: known }
+    );
+    const stPivot = applySyncResult(incrementShownSparks(after10, [z], 12), vPivot.value!, 12, 0, 5, {
+      playerName: "陆河",
+    }).state;
+    assert.equal(stPivot.macro.funnel?.mode, "candidate");
+    assert.ok(stPivot.macro.funnel?.candidate?.focus.includes("夜宵"), "Pivot cleanly moves Candidate to new spark Z");
+    assert.equal(stPivot.macro.funnel?.candidate?.hasStructuredHook, false);
+    assert.equal(evaluateBrainWakeup(stPivot, cfg, 12, false).shouldWake, false);
+  }
+});
+
+test("B-3 (Minimal Structural Gap & Foreign Seed Excerpt Guard): documents single 2-char untagged span boundary honestly without wordlists, and blocks foreign improv_seed borrowing even on confirmed F10 turns", () => {
+  const cfg = makeAutoWakeSettings(5);
+
+  // 3a) Foreign improv_seed exclusion even when F10 had confirmed player_stance='investing' AND F12 mentions Lao Xu
+  {
+    const s = mergeBrainPayload(
+      createDefaultState("b3_foreign_seed_confirmed_f10"),
+      {
+        arc_wave: { volumeTitle: "归港", tidalPhase: "seeding" },
+        sparks: [
+          {
+            onstage_spark: "船坞里老许把修好的罗盘交还，等人验货。",
+            trigger_hint: "取件时",
+            character_stance: "老许还赶着收工。",
+          },
+          {
+            onstage_spark: "厨师等人来吃夜宵。",
+            trigger_hint: "饿了时",
+            character_stance: "厨师盼大家早点休息。",
+          },
+        ],
+      },
+      8,
+      true
+    ).state;
+    const [a, z] = s.macro.sparks.map((p) => p.id);
+    const known = [a, z];
+    const foreignSeed = "船队电台收到陌生呼号。";
+
+    // F10: player genuinely invested in A (hasStructuredHook=true), yet an unrelated radio event B also occurred in the same turn
+    const v10 = validateAndSanitizeSyncResult(
+      {
+        fact_line: `陆河当场核对老许交还的罗盘后老许告辞。${foreignSeed}`,
+        fact_involved: ["陆河", "老许"],
+        consumed_spark_ids: [a],
+        in_progress_spark_ids: [],
+        expired_spark_ids: [],
+        improv_seed: foreignSeed,
+        intensity: "calm",
+        next_stage_mode: "play_picks",
+        d0_pick_ids: [z],
+        player_stance: "investing",
+      },
+      { knownSparkIds: known }
+    );
+    const after10 = applySyncResult(incrementShownSparks(s, [a], 10), v10.value!, 10, 0, 5, {
+      playerName: "陆河",
+    }).state;
+    assert.equal(after10.macro.funnel?.candidate?.hasStructuredHook, true, "Explicit investing at F10 sets hasStructuredHook=true");
+
+    // F12: player listens to the foreign radio event while casually noting Lao Xu already left (shares counterparty name '老许' + foreign '陌生呼号'!)
+    const v12 = validateAndSanitizeSyncResult(
+      {
+        fact_line: "陆河听说老许早已回宿舍，自己转身去收听陌生呼号。",
+        fact_involved: ["陆河", "老许"],
+        consumed_spark_ids: [],
+        in_progress_spark_ids: [],
+        expired_spark_ids: [],
+        intensity: "calm",
+        next_stage_mode: "play_picks",
+        d0_pick_ids: [z],
+        player_stance: "investing",
+      },
+      { knownSparkIds: known }
+    );
+    const after12 = applySyncResult(after10, v12.value!, 12, 0, 5, { playerName: "陆河" }).state;
+    assert.notEqual(
+      after12.macro.funnel?.mode,
+      "converged",
+      "Foreign improv_seed ('陌生呼号') MUST NOT act as excerpt bridge for Candidate A even when F10 was confirmed investing and F12 mentions '老许'"
+    );
+    assert.equal(evaluateBrainWakeup(after12, cfg, 12, false).shouldWake, false);
+  }
+
+  // 3b) Minimal structural gap (honest pending vs structured focusTag):
+  //     When Spark A is untagged and F12 shares ONLY ONE 2-char span ('罗盘', structurally isomorphic to '此时' without a noun dictionary),
+  //     the engine refuses to guess via wordlist; supplying focus_tag='罗盘' resolves the gap deterministically.
+  for (const withTag of [false, true]) {
+    const s = mergeBrainPayload(
+      createDefaultState(`b3_gap_tag_${withTag}`),
+      {
+        arc_wave: { volumeTitle: "归港", tidalPhase: "seeding" },
+        sparks: [
+          {
+            onstage_spark: "船坞里老许把修好的罗盘交还，等人验货。",
+            trigger_hint: "取件时",
+            character_stance: "老许还赶着收工。",
+            ...(withTag ? { focus_tag: "罗盘" } : {}),
+          },
+          {
+            onstage_spark: "厨师等人来吃夜宵。",
+            trigger_hint: "饿了时",
+            character_stance: "厨师盼大家早点休息。",
+          },
+        ],
+      },
+      8,
+      true
+    ).state;
+    const [a, z] = s.macro.sparks.map((p) => p.id);
+    const known = [a, z];
+    const v10 = validateAndSanitizeSyncResult(
+      {
+        fact_line: "老许交还罗盘后告辞。",
+        fact_involved: ["陆河", "阿岚"],
+        consumed_spark_ids: [a],
+        in_progress_spark_ids: [],
+        expired_spark_ids: [],
+        intensity: "calm",
+        next_stage_mode: "play_picks",
+        d0_pick_ids: [z],
+      },
+      { knownSparkIds: known }
+    );
+    const after10 = applySyncResult(incrementShownSparks(s, [a], 10), v10.value!, 10, 0, 5, {
+      playerName: "陆河",
+    }).state;
+    const v12 = validateAndSanitizeSyncResult(
+      {
+        fact_line: "陆河托船主暗中打听罗盘被谁动过。",
+        fact_involved: ["陆河", "船主"],
+        consumed_spark_ids: [],
+        in_progress_spark_ids: [],
+        expired_spark_ids: [],
+        intensity: "friction",
+        next_stage_mode: "play_picks",
+        d0_pick_ids: [z],
+        player_stance: "investing",
+      },
+      { knownSparkIds: known }
+    );
+    const after12 = applySyncResult(after10, v12.value!, 12, 0, 5, { playerName: "陆河" }).state;
+    if (withTag) {
+      assert.equal(after12.macro.funnel?.mode, "converged", "With structured focus_tag='罗盘', single 2-char object continuation converges cleanly");
+    } else {
+      assert.notEqual(
+        after12.macro.funnel?.mode,
+        "converged",
+        "Without focus_tag or >=2 disjoint spans / >=3-char span, single 2-char overlap stays honestly pending rather than using a noun wordlist"
+      );
+    }
+  }
+});
+
+

@@ -655,6 +655,164 @@ function deriveFocusLabel(
   return factSeg;
 }
 
+function sparkCoreContextStrings(sp: SparkItem): string[] {
+  return [sp.focusTag || "", sp.sourceId || "", sp.onstage_spark || ""]
+    .map((x) => x.trim())
+    .filter(Boolean);
+}
+
+/**
+ * Checks whether a turn text (such as `improv_seed`) substantively belongs to a specific spark's
+ * clean Core Identity (`focusTag` / `sourceId` / `onstage_spark`) without borrowing whole-turn
+ * `evidenceExcerpts` or using any wordlists.
+ */
+function doesTextMatchSparkCore(
+  sp: SparkItem,
+  text: string,
+  factInvolved: string[],
+  allBoxSparks: SparkItem[],
+  playerName?: string
+): boolean {
+  const cleanText = String(text || "").trim();
+  if (!cleanText) return false;
+  if (
+    evaluateSparkEventRelevance(sp, {
+      factLine: cleanText,
+      factInvolved,
+      allBoxSparks,
+      playerName,
+    }).relevant
+  ) {
+    return true;
+  }
+  const coreFocus =
+    (sp.focusTag && sp.focusTag.trim()) ||
+    (sp.sourceId && sp.sourceId.trim()) ||
+    compactFocusContext(sp.onstage_spark, 72);
+  if (!coreFocus) return false;
+  return hasSemanticOverlap(
+    coreFocus,
+    [],
+    cleanText,
+    factInvolved,
+    sparkCoreContextStrings(sp),
+    3
+  );
+}
+
+/**
+ * Checks whether the current turn shares at least one non-player, non-ubiquitous counterparty
+ * entity with a spark-seeded Candidate's clean Core Identity (`cand.focus` + bound spark texts).
+ */
+function hasSharedDiscriminativeCoreEntity(
+  candFocus: string,
+  boundSparkCoreContexts: string[],
+  factInvolved: string[],
+  allBoxSparks: SparkItem[],
+  playerName?: string
+): boolean {
+  const coreLow = [candFocus, ...boundSparkCoreContexts]
+    .filter(Boolean)
+    .join(" ")
+    .toLowerCase();
+  if (!coreLow) return false;
+
+  const cleanPlayer = String(playerName || "").trim().toLowerCase();
+  const plotSparks = (allBoxSparks || []).filter(
+    (s) => s && s.sourceType !== "trace" && !s.isSafeExit
+  );
+  const sparkTextOf = (s: SparkItem): string =>
+    `${s.focusTag || ""} ${s.sourceId || ""} ${s.onstage_spark || ""} ${s.characterStance || ""}`.toLowerCase();
+
+  const normInvolved = Array.from(
+    new Set(
+      (factInvolved || [])
+        .map((e) => String(e || "").trim().toLowerCase())
+        .filter((e) => e.length >= 2)
+    )
+  );
+
+  for (const ent of normInvolved) {
+    if (
+      cleanPlayer.length >= 2 &&
+      (ent === cleanPlayer || ent.includes(cleanPlayer) || cleanPlayer.includes(ent))
+    ) {
+      continue;
+    }
+    if (plotSparks.length >= 2) {
+      const hits = plotSparks.filter((s) => sparkTextOf(s).includes(ent)).length;
+      if (hits === plotSparks.length) continue;
+    }
+    if (coreLow.includes(ent)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Builds a read-only matching view over `cand.evidenceExcerpts` that excludes same-floor foreign
+ * `improvSeeds` (seeds that do not match this Candidate's Core Identity) without mutating stored
+ * history or slicing sentences by punctuation.
+ */
+function buildSanitizedExcerptContexts(
+  excerpts: string[],
+  candFocus: string,
+  boundSparks: SparkItem[],
+  boundSparkCoreContexts: string[],
+  recentImprovSeeds: Array<{ floor: number; detail: string }>,
+  factInvolved: string[],
+  allBoxSparks: SparkItem[],
+  playerName?: string
+): string[] {
+  if (!Array.isArray(excerpts) || excerpts.length === 0) return [];
+  if (!Array.isArray(recentImprovSeeds) || recentImprovSeeds.length === 0) {
+    return excerpts;
+  }
+  const coreCombinedLow = [candFocus, ...boundSparkCoreContexts]
+    .filter(Boolean)
+    .join(" ")
+    .toLowerCase();
+
+  return excerpts
+    .map((raw) => {
+      const m = /^F(\d+):\s*(.*)$/i.exec(raw.trim());
+      if (!m) return raw;
+      const floorNum = Number(m[1]);
+      let body = m[2] || "";
+      const floorSeeds = recentImprovSeeds.filter(
+        (s) => s && s.floor === floorNum && typeof s.detail === "string" && s.detail.trim()
+      );
+      if (floorSeeds.length === 0) return raw;
+
+      for (const seed of floorSeeds) {
+        const seedDetail = seed.detail.trim();
+        const seedMatchesCore =
+          boundSparks.some((sp) =>
+            doesTextMatchSparkCore(sp, seedDetail, factInvolved, allBoxSparks, playerName)
+          ) ||
+          hasSemanticOverlap(candFocus, [], seedDetail, factInvolved, boundSparkCoreContexts, 3);
+        if (seedMatchesCore) continue;
+
+        const trimmedDetail = seedDetail.replace(/[。！？；，、]+$/, "").trim();
+        const foreignSpans = collectDisjointSharedSpans(seedDetail, body).filter(
+          (span) => span.length >= 2 && !coreCombinedLow.includes(span)
+        );
+        const tokensToMask = [
+          seedDetail.toLowerCase(),
+          trimmedDetail.toLowerCase(),
+          ...foreignSpans,
+        ].filter((t) => t.length >= 2);
+        if (tokensToMask.length > 0) {
+          body = stripMentions(body, tokensToMask);
+        }
+      }
+      const cleanBody = body.replace(/\s+/g, " ").trim();
+      return cleanBody ? `F${floorNum}: ${cleanBody}` : "";
+    })
+    .filter(Boolean);
+}
+
 /**
  * Enforces explicit prerequisite dependencies (`requiresSparkIds`) and backend `L1 -> L2 -> L3`
  * layer ordering so deeper convergence beats never spoil or skip prerequisite beats.
@@ -736,6 +894,8 @@ export interface AdvanceFunnelSyncInput {
   d0PickIds?: string[];
   /** Optional player character name excluded from discriminative entity attribution. */
   playerName?: string;
+  /** Optional read-only improv seeds from state used only to filter foreign same-floor seed clauses during excerpt-bridge checks. */
+  recentImprovSeeds?: Array<{ floor: number; detail: string }>;
   hasExplicitDirectorNote?: boolean;
   isManualOverride?: boolean;
 }
@@ -988,13 +1148,24 @@ export function advanceFunnelOnSync(input: AdvanceFunnelSyncInput): AdvanceFunne
     // Evaluate CURRENT-TURN structured & semantic match BEFORE checking breather decay,
     // so climax_blank / decelerate does NOT wipe backstage focus when the player is actively
     // investing in the same ongoing interaction (onstage yields while backstage retains focus).
+    const boundCandidateSparks = (input.sparks || []).filter((s) =>
+      cand.sourceSparkIds.includes(s.id)
+    );
+    const boundSparkCoreContexts = boundCandidateSparks.flatMap((s) =>
+      sparkCoreContextStrings(s)
+    );
+    const isSparkSeededCandidate = cand.sourceSparkIds.length > 0;
+    const sparkMatchContexts = isSparkSeededCandidate
+      ? boundSparkCoreContexts
+      : cand.evidenceExcerpts;
+
     const matchesCandidateSpark = (s: SparkItem): boolean =>
       cand.sourceSparkIds.includes(s.id) ||
       Boolean(
         s.focusTag &&
-          hasSemanticOverlap(cand.focus, cand.entities, s.focusTag, [], cand.evidenceExcerpts, 3)
+          hasSemanticOverlap(cand.focus, cand.entities, s.focusTag, [], sparkMatchContexts, 3)
       ) ||
-      hasSemanticOverlap(cand.focus, cand.entities, s.onstage_spark, [], cand.evidenceExcerpts, 3);
+      hasSemanticOverlap(cand.focus, cand.entities, s.onstage_spark, [], sparkMatchContexts, 3);
 
     const matchedInProgressSparks = attributedInProgressPlotSparks.filter(matchesCandidateSpark);
     const matchedConsumedSparks = attributedConsumedPlotSparks.filter(matchesCandidateSpark);
@@ -1020,18 +1191,37 @@ export function advanceFunnelOnSync(input: AdvanceFunnelSyncInput): AdvanceFunne
       (inProgressMatchesCandidate && input.playerStance !== "investing") ||
       (inProgressAttr.ambiguous && rawInProgressMentionsCandidate);
 
-    // Only count an improv_seed as structured evidence for THIS Candidate when it actually overlaps this Candidate
-    // (prevents an improv_seed about a separate topic B from falsely confirming/promoting Candidate A).
+    // Only count an improv_seed as structured evidence for THIS Candidate when it actually overlaps
+    // this Candidate's Core Identity (prevents an improv_seed about a separate topic B from falsely
+    // confirming/promoting spark-seeded Candidate A via mixed whole-turn excerpts).
     const improvMatchesCandidate =
       Boolean(improvSeed) &&
-      hasSemanticOverlap(
-        cand.focus,
-        cand.entities,
-        improvSeed,
-        factInvolved,
-        cand.evidenceExcerpts,
-        3
-      );
+      (isSparkSeededCandidate
+        ? boundCandidateSparks.some((sp) =>
+            doesTextMatchSparkCore(
+              sp,
+              improvSeed,
+              factInvolved,
+              input.sparks || [],
+              input.playerName
+            )
+          ) ||
+          hasSemanticOverlap(
+            cand.focus,
+            cand.entities,
+            improvSeed,
+            factInvolved,
+            boundSparkCoreContexts,
+            3
+          )
+        : hasSemanticOverlap(
+            cand.focus,
+            cand.entities,
+            improvSeed,
+            factInvolved,
+            cand.evidenceExcerpts,
+            3
+          ));
 
     // P1-3 Strict Guard: `cand.sourceSparkIds` tracks identity ONLY, NOT confirmed player investment!
     const hasPreOverlapStructuredBasis =
@@ -1040,17 +1230,88 @@ export function advanceFunnelOnSync(input: AdvanceFunnelSyncInput): AdvanceFunne
       inProgressWithPlayerInvesting ||
       improvMatchesCandidate ||
       (input.playerStance === "investing" && cand.sourceSparkIds.length > 0);
-    const overlapsCandidate =
-      matchedConsumedSparks.length > 0 ||
-      inProgressWithPlayerInvesting ||
+    const minCjkLen = hasPreOverlapStructuredBasis ? 3 : 4;
+    const turnMatterText = [factLine, improvSeed].filter(Boolean).join(" ");
+
+    const directSparkMatch =
+      matchedConsumedSparks.length > 0 || inProgressWithPlayerInvesting;
+
+    const directCoreMatterMatch =
       hasSemanticOverlap(
         cand.focus,
         cand.entities,
-        turnSignalText,
+        turnMatterText,
         factInvolved,
+        isSparkSeededCandidate ? boundSparkCoreContexts : [],
+        minCjkLen
+      ) ||
+      (boundCandidateSparks.length > 0 &&
+        boundCandidateSparks.some(
+          (sp) =>
+            evaluateSparkEventRelevance(sp, {
+              factLine: turnMatterText,
+              factInvolved,
+              allBoxSparks: input.sparks || [],
+              playerName: input.playerName,
+            }).relevant
+        ));
+
+    const verifiedExcerptBridgeMatch = (() => {
+      if (directSparkMatch || directCoreMatterMatch) return false;
+      if (cand.evidenceExcerpts.length === 0) return false;
+      if (!isSparkSeededCandidate) {
+        return hasSemanticOverlap(
+          cand.focus,
+          cand.entities,
+          turnMatterText,
+          factInvolved,
+          cand.evidenceExcerpts,
+          minCjkLen
+        );
+      }
+      // Spark-seeded Candidate excerpt bridge guard:
+      // Whole-turn `evidenceExcerpts` can contain unrelated concurrent events from the same floor.
+      // Only allow an excerpt-only bridge when prior investment was confirmed, Sync confirms
+      // `player_stance === "investing"` on this turn, this turn shares a discriminative non-player
+      // entity with the Candidate's Core Identity, and overlap survives virtual exclusion of
+      // same-floor foreign `improvSeeds` (never mutating stored history).
+      if (!cand.hasStructuredHook || input.playerStance !== "investing") {
+        return false;
+      }
+      if (
+        !hasSharedDiscriminativeCoreEntity(
+          cand.focus,
+          boundSparkCoreContexts,
+          factInvolved,
+          input.sparks || [],
+          input.playerName
+        )
+      ) {
+        return false;
+      }
+      const sanitizedExcerpts = buildSanitizedExcerptContexts(
         cand.evidenceExcerpts,
-        hasPreOverlapStructuredBasis ? 3 : 4
+        cand.focus,
+        boundCandidateSparks,
+        boundSparkCoreContexts,
+        input.recentImprovSeeds || [],
+        factInvolved,
+        input.sparks || [],
+        input.playerName
       );
+      if (sanitizedExcerpts.length === 0) return false;
+      return hasSemanticOverlap(
+        cand.focus,
+        cand.entities,
+        turnMatterText,
+        factInvolved,
+        sanitizedExcerpts,
+        minCjkLen
+      );
+    })();
+
+    const overlapsCandidate =
+      directSparkMatch || directCoreMatterMatch || verifiedExcerptBridgeMatch;
 
     const confirmedByInvesting = input.playerStance === "investing" && overlapsCandidate;
     const hasStructuredSignal =
@@ -1288,21 +1549,29 @@ export function advanceFunnelOnSync(input: AdvanceFunnelSyncInput): AdvanceFunne
         attributedInProgressPlotSparks
       );
       if (nextFocus) {
-        const nextSourceIds = Array.from(
-          new Set(
-            attributedConsumedPlotSparks.length > 0
-              ? attributedConsumedPlotSparks.map((s) => s.id)
-              : attributedInProgressPlotSparks.map((s) => s.id)
-          )
-        ).slice(-4);
-        // Unilateral consumption or prose opening without explicit `investing` records spark identity
-        // in `sourceSparkIds` while keeping `hasStructuredHook = false` (never pre-confirming investment).
+        const nextSeedSparks =
+          attributedConsumedPlotSparks.length > 0
+            ? attributedConsumedPlotSparks
+            : attributedInProgressPlotSparks;
+        const nextSourceIds = Array.from(new Set(nextSeedSparks.map((s) => s.id))).slice(-4);
+        const nextImprovProvidesHook =
+          Boolean(improvSeed) &&
+          (nextSeedSparks.length === 0 ||
+            nextSeedSparks.some((sp) =>
+              doesTextMatchSparkCore(
+                sp,
+                improvSeed,
+                factInvolved,
+                input.sparks || [],
+                input.playerName
+              )
+            ));
+        // Unilateral consumption or prose opening without explicit confirmation records spark identity
+        // in `sourceSparkIds` while keeping `hasStructuredHook = false`. Furthermore, in Case 2 Sync's
+        // `player_stance` targets the PREVIOUS Candidate, so pivoting to a new spark card never
+        // inherits the previous Candidate's `player_stance === "investing"`.
         const nextHasStructuredHook =
-          input.playerStance !== "observing" &&
-          (Boolean(improvSeed) ||
-            ((attributedConsumedPlotSparks.length > 0 ||
-              attributedInProgressPlotSparks.length > 0) &&
-              input.playerStance === "investing"));
+          input.playerStance !== "observing" && nextImprovProvidesHook;
         return {
           funnel: {
             ...cur,
@@ -1386,22 +1655,32 @@ export function advanceFunnelOnSync(input: AdvanceFunnelSyncInput): AdvanceFunne
         attributedInProgressPlotSparks
       );
       if (nextFocus) {
-        const sourceSparkIds = Array.from(
-          new Set(
-            attributedConsumedPlotSparks.length > 0
-              ? attributedConsumedPlotSparks.map((s) => s.id)
-              : attributedInProgressPlotSparks.map((s) => s.id)
-          )
-        ).slice(-4);
+        const seedSparks =
+          attributedConsumedPlotSparks.length > 0
+            ? attributedConsumedPlotSparks
+            : attributedInProgressPlotSparks;
+        const sourceSparkIds = Array.from(new Set(seedSparks.map((s) => s.id))).slice(-4);
+        // An unrelated `improv_seed` on the same floor MUST NOT confirm investment for a spark-seeded
+        // Candidate; it only grants `hasStructuredHook` when either no spark seeded the Candidate
+        // (the improv_seed IS the Candidate focus) or the improv_seed matches the seed spark's core.
+        const improvProvidesHook =
+          Boolean(improvSeed) &&
+          (seedSparks.length === 0 ||
+            seedSparks.some((sp) =>
+              doesTextMatchSparkCore(
+                sp,
+                improvSeed,
+                factInvolved,
+                input.sparks || [],
+                input.playerName
+              )
+            ));
         // Unilateral consumption or prose opening from Spread (where player_stance is omitted or observing)
         // records spark identity in `sourceSparkIds` while keeping `hasStructuredHook = false` so the
         // next turn does NOT inherit unconfirmed investment proof.
         const hasStructuredHook =
           input.playerStance !== "observing" &&
-          (Boolean(improvSeed) ||
-            ((attributedConsumedPlotSparks.length > 0 ||
-              attributedInProgressPlotSparks.length > 0) &&
-              input.playerStance === "investing"));
+          (improvProvidesHook || (seedSparks.length > 0 && input.playerStance === "investing"));
         return {
           funnel: {
             ...cur,
@@ -1587,14 +1866,15 @@ export function reconcileFunnelOnBrainMerge(
                 [],
                 3
               ) ||
-              hasSemanticOverlap(
-                focusName,
-                [],
-                cur.candidate.evidenceExcerpts.join(" "),
-                cur.candidate.entities,
-                [],
-                3
-              ))
+              (cur.candidate.sourceSparkIds.length === 0 &&
+                hasSemanticOverlap(
+                  focusName,
+                  [],
+                  cur.candidate.evidenceExcerpts.join(" "),
+                  cur.candidate.entities,
+                  [],
+                  3
+                )))
         );
         if (!hasPostExitSpark && !hasPostExitMatchingCandidate) {
           return cur;

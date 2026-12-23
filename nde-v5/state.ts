@@ -1932,6 +1932,7 @@ export function applySyncResult(
     directedStep: sync.directed_step,
     d0PickIds: explicitSyncPickIds,
     playerName: options.playerName,
+    recentImprovSeeds: next.micro.improvSeeds,
     hasExplicitDirectorNote: options.hasExplicitDirectorNote,
     isManualOverride: wasManualPickOrBlank,
   });
