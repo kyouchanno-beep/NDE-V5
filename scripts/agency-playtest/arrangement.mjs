@@ -49,12 +49,12 @@ const instructions = [
 
 // Only touch standalone static string literals in the *built library*. Never
 // run this on a request. Preserve the exact parser separators and field names.
-export function reviseInstructions(js) {
-  for (const [start, value] of instructions) {
+export function reviseInstructions(js, edits = instructions) {
+  for (const [start, value] of edits) {
     const prefix = '"' + start;
     const index = js.indexOf(prefix);
     if (index < 0 || js.lastIndexOf(prefix) !== index) throw new Error("编剧模板锚点漂移 " + start);
-    // The seven fixed lines have no embedded ASCII quotes. Reject drift
+    // These fixed lines have no embedded ASCII quotes. Reject drift
     // (including escapes) instead of editing only part of a literal.
     const original = js.slice(index, js.indexOf('"', index + 1) + 1);
     if (JSON.stringify(JSON.parse(original)) !== original) throw new Error("模板格式变更 " + start);

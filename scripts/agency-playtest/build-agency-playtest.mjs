@@ -7,6 +7,23 @@ import { buildCompositionPlaytestBundle } from "../composition-playtest/build-co
 import { REPO_ROOT, replaceExactOnce } from "../composition-playtest/transforms.mjs";
 import { arrangementLines, arrangementSpec, reviseInstructions, reviseStageRows } from "./arrangement.mjs";
 import { agencyLines, agencySpec } from "./candidate.mjs";
+import { thirdLines, thirdSpec, reviseThirdInstructions } from "./third.mjs";
+
+function secondSource(js) {
+  return reviseStageRows(reviseInstructions(js));
+}
+
+const drafts = new Map([
+  [1, { spec: agencySpec, lines: agencyLines, prepare: js => js }],
+  [2, { spec: arrangementSpec, lines: arrangementLines, prepare: secondSource }],
+  [3, { spec: thirdSpec, lines: thirdLines, prepare: js => reviseThirdInstructions(secondSource(js)) }],
+]);
+
+function getDraft(number) {
+  const selected = drafts.get(number);
+  if (!selected) throw new Error("未知试玩稿");
+  return selected;
+}
 
 // Probe a copy of the exact browser IIFE, without window/document or autoboot.
 // No test exports or VM helpers are written back to either SillyTavern file.
@@ -29,10 +46,8 @@ export function probeBrowserScript(content) {
 // A emits an unminified UTF-8 bundle. Read the values of its named constants
 // from that build and replace complete quoted literals only. Fail on drift.
 export function deriveAgencyScript(control, draft = 1) {
-  if (draft !== 1 && draft !== 2) throw new Error("未知试玩稿");
-  const variant = draft === 2 ? arrangementSpec : agencySpec;
-  const newLines = draft === 2 ? arrangementLines : agencyLines;
-  const source = draft === 2 ? reviseStageRows(reviseInstructions(control.content)) : control.content;
+  const { spec: variant, lines: newLines, prepare } = getDraft(draft);
+  const source = prepare(control.content);
   const { spec, lines } = probeBrowserScript(source);
   const info = [
     variant.summary,
@@ -65,7 +80,7 @@ export function deriveAgencyScript(control, draft = 1) {
 }
 
 export async function buildAgencyPair(outputDir, draft = 1) {
-  if (draft !== 1 && draft !== 2) throw new Error("未知试玩稿");
+  const { spec } = getDraft(draft);
   const dir = path.resolve(outputDir);
   // Check existing parents before creating directories, including symlinks.
   let parent = dir;
@@ -77,7 +92,7 @@ export async function buildAgencyPair(outputDir, draft = 1) {
   }
 
   const controlPath = path.join(dir, "NDE-control-v5-composition-live-scene.json");
-  const candidatePath = path.join(dir, draft === 2 ? "NDE-v5-agency-2-live-scene.json" : "NDE-v5-agency-live-scene.json");
+  const candidatePath = path.join(dir, `NDE-${spec.id}-live-scene.json`);
   for (const file of [controlPath, candidatePath]) {
     const stat = fs.lstatSync(file, { throwIfNoEntry: false });
     if (stat && (!stat.isFile() || stat.nlink !== 1)) throw new Error(`输出路径不是独立文件 ${file}`);
@@ -96,7 +111,8 @@ export async function buildAgencyPair(outputDir, draft = 1) {
 }
 
 if (process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url) {
-  const second = process.argv.length === 4 && process.argv[3] === "--draft=2";
-  if (!second && process.argv.length !== 3) throw new Error("用法 node scripts/agency-playtest/build-agency-playtest.mjs <仓库外目录> [--draft=2]");
-  console.log(await buildAgencyPair(process.argv[2], second ? 2 : 1));
+  const draft = process.argv.length === 3 ? 1 :
+    [...drafts.keys()].find(n => process.argv.length === 4 && process.argv[3] === `--draft=${n}`);
+  if (!draft) throw new Error("用法 node scripts/agency-playtest/build-agency-playtest.mjs <仓库外目录> [--draft=2|--draft=3]");
+  console.log(await buildAgencyPair(process.argv[2], draft));
 }

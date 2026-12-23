@@ -3,7 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { after, test } from "node:test";
-import type { HarvestedContext } from "../../nde-v5/types";
+import { context, merge } from "./test-support";
 import { boatCase, compositionTick } from "../curator-handoff/scenario";
 import { withReunion } from "../curator-handoff/handoff";
 import { REPO_ROOT } from "../composition-playtest/transforms.mjs";
@@ -44,21 +44,6 @@ test("复用 A 的完整酒馆脚本，只改具名常量、尾句和包标识�
   const dupe = a.content.replace("\n})();\n", "\n// " + extra + "\n})();\n");
   assert.throws(() => deriveAgencyScript({ ...a, content: dupe }), /必须恰好命中/);
 });
-
-function context(user: string, prose: string, bio = "周叔答应给跑团拍冲线。", floor = 6): HarvestedContext {
-  const latest = { floor, role: "assistant" as const, proseExcerpt: prose, summary: "", rawLength: prose.length, swipeId: 0 };
-  return {
-    chatId: "test", chatBindingKey: "fixture::test", charHash: "fixture", charName: "旁白", userName: "苏乐",
-    totalFloors: floor + 1, lastFloor: floor, lastIsUser: false, latestUserText: user,
-    hasExplicitDirectorNote: false, isBypassMode: false, historicalSummaries: [], mvuSnapshot: "",
-    charCardBio: bio, activeWorldbookLore: "", activeWorldbookKeys: [], isBlankOrMinimalCard: !bio,
-    assistantTurnCount: floor / 2, latestAssistantTurn: latest,
-    recentTurns: [
-      { ...latest, floor: floor - 1, role: "user", proseExcerpt: user, rawLength: user.length },
-      latest,
-    ],
-  };
-}
 
 const relay = context("多那张票你看着给吧。", "周叔应了一声，手机还在兜里。");
 for (const [entry, rejected, ctx] of [
@@ -132,22 +117,6 @@ const second = `===【导演便签】===
 关系与分寸：${baseline}
 世界重力：
 1. ${ownChoice}｜适用时机：阿禾已坐到弯道边，母亲刚交棒时｜角色当下态度：录下的片子先给母亲自己看。`;
-
-function merge(rt: typeof agency, state: ReturnType<typeof agency.createDefaultState>, result: string, floor: number) {
-  const fn = { name: "nde_deliver_result", arguments: JSON.stringify({ result }) };
-  const tool = { choices: [{ message: { tool_calls: [{ function: fn }] }, finish_reason: "tool_calls" }] };
-  const response = rt.parseProviderResponseText("openai", JSON.stringify(tool));
-  assert.equal(response.rawText, result);
-  const payload = rt.parseBrainProseOutput(response.rawText, response.explicitReasoning);
-  const isInit = !state.macro.initialized;
-  const check = rt.validateBrainCommitPayload(payload, {
-    isInit, finishReason: response.finishReason, existingBackstageVault: state.macro.backstageVault,
-  });
-  assert.ok(check.ok, check.reason);
-  const merged = rt.mergeBrainPayload(state, payload, floor, isInit);
-  assert.ok(merged.accepted, merged.reason);
-  return merged.state;
-}
 
 for (const revoked of [false, true]) {
   test(`人工回包走工具壳、落盘和 @D0，${revoked ? "收回委托后过窗" : "受托办完后核销"}，与 A 同路`, () => {
