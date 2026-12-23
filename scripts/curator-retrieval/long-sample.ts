@@ -8,10 +8,14 @@ export const privateNote = "舞台下藏着几张进货单";
 
 /** Synthetic ordinary Sync replies. No historical passage, fact link or entity ID
  * is supplied to the retrieval code. The middle months actually go through Sync. */
-export function atlasCase(mode: AtlasMode = "title") {
-  const binding = "offline:star-atlas";
+export function atlasCase(
+  mode: AtlasMode = "title",
+  identity?: Pick<HistorySource, "chatBindingKey" | "userName" | "charName">,
+) {
+  const binding = identity?.chatBindingKey ?? "offline:star-atlas";
   const src: HistorySource = {
-    chatBindingKey: binding, state: createDefaultState(binding), userName: "薛陶", charName: "海岛天文台",
+    chatBindingKey: binding, state: createDefaultState(binding),
+    userName: identity?.userName ?? "薛陶", charName: identity?.charName ?? "海岛天文台",
     chat: [{ is_user: false, mes: "旧灯塔要改成天文馆了。" }],
   };
   src.state.macro.initialized = true;

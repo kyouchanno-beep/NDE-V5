@@ -8,6 +8,8 @@ import { REPO_ROOT, replaceExactOnce } from "../composition-playtest/transforms.
 import { arrangementLines, arrangementSpec, reviseInstructions, reviseStageRows } from "./arrangement.mjs";
 import { agencyLines, agencySpec } from "./candidate.mjs";
 import { thirdLines, thirdSpec, reviseThirdInstructions } from "./third.mjs";
+import { fifthLines, fifthSpec, reviseFifthInstructions } from "./fifth.mjs";
+import { installCurator } from "../curator-live/install.mjs";
 import { fourthLines, fourthSpec, reviseFourthInstructions } from "./fourth.mjs";
 
 function secondSource(js) {
@@ -18,11 +20,16 @@ function thirdSource(js) {
   return reviseThirdInstructions(secondSource(js));
 }
 
+function fourthSource(js) {
+  return reviseFourthInstructions(thirdSource(js));
+}
+
 const drafts = new Map([
   [1, { spec: agencySpec, lines: agencyLines, prepare: js => js }],
   [2, { spec: arrangementSpec, lines: arrangementLines, prepare: secondSource }],
   [3, { spec: thirdSpec, lines: thirdLines, prepare: thirdSource }],
-  [4, { spec: fourthSpec, lines: fourthLines, prepare: js => reviseFourthInstructions(thirdSource(js)) }],
+  [4, { spec: fourthSpec, lines: fourthLines, prepare: fourthSource }],
+  [5, { spec: fifthSpec, lines: fifthLines, prepare: js => reviseFifthInstructions(fourthSource(js)), install: installCurator }],
 ]);
 
 function getDraft(number) {
@@ -52,7 +59,7 @@ export function probeBrowserScript(content) {
 // A emits an unminified UTF-8 bundle. Read the values of its named constants
 // from that build and replace complete quoted literals only. Fail on drift.
 export function deriveAgencyScript(control, draft = 1) {
-  const { spec: variant, lines: newLines, prepare } = getDraft(draft);
+  const { spec: variant, lines: newLines, prepare, install } = getDraft(draft);
   const source = prepare(control.content);
   const { spec, lines } = probeBrowserScript(source);
   const info = [
@@ -77,6 +84,7 @@ export function deriveAgencyScript(control, draft = 1) {
     content = parts.join(JSON.stringify(value));
   }
   content = `/* NDE ${variant.versionTag} · ${variant.id} + live_scene */${content}`;
+  if (install) content = install(content);
   const candidate = probeBrowserScript(content);
   if (candidate.spec.systemBlock !== block ||
       Object.entries(variant).some(([key, value]) => candidate.spec[key] !== value)) {
@@ -119,6 +127,6 @@ export async function buildAgencyPair(outputDir, draft = 1) {
 if (process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url) {
   const draft = process.argv.length === 3 ? 1 :
     [...drafts.keys()].find(n => process.argv.length === 4 && process.argv[3] === `--draft=${n}`);
-  if (!draft) throw new Error("用法 node scripts/agency-playtest/build-agency-playtest.mjs <仓库外目录> [--draft=2|--draft=3|--draft=4]");
+  if (!draft) throw new Error("用法 node scripts/agency-playtest/build-agency-playtest.mjs <仓库外目录> [--draft=2|--draft=3|--draft=4|--draft=5]");
   console.log(await buildAgencyPair(process.argv[2], draft));
 }
