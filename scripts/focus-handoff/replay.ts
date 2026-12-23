@@ -1,11 +1,12 @@
 /**
- * Build B · V5.4 P1-A Focus-Handoff Offline Replay (`d2c2784`)
+ * Build B · V5.4 P1-A Focus-Handoff Offline Replay
  *
  * Executes ALL 5 main scenarios + 3 counterexamples + structural safety checks across:
  *   1) `baseline` (untouched production `nde-v5`)
- *   2) `handoff_fix` (Track 1: description & exit handoff fix ONLY, zero scheduling changes)
- *   3) `handoff_fix_plus_shift_observe` (Track 2: Track 1 + strictly-guarded scene-shift observation hold)
- *   4) Optional `live_scene` coexistence check (`withLiveScene: true`)
+ *   2) `handoff_fix` (description & exit handoff only, zero scheduling changes)
+ *   3) `handoff_rules` (aliases, card retirement, exit guards and belief seeding)
+ *   4) `handoff_fix_plus_shift_observe` (handoff_rules plus the scene-shift hold)
+ *   5) Optional `live_scene` coexistence check (`withLiveScene: true`)
  *
  * Hard discipline:
  * - Zero production edits, zero LLM/HTTP calls, zero wordlists, zero hand-filled Converged states.
@@ -13,15 +14,22 @@
  *   `mergeBrainPayload`, `incrementShownSparks`, `buildSyncPrompt`, `validateAndSanitizeSyncResult`,
  *   `applySyncResult`, `evaluateBrainWakeup`, `buildBrainTickPrompt`, and `compileAdvisoryCompass`.
  * - Every prompt inspection explicitly states whether `evaluateBrainWakeup` actually woke Brain
- *   (`scheduled_live_wakeup`) or whether the prompt was inspected offline (`offline_inspection_only`).
+ *   for a tick (`scheduled_live_wakeup`) or the tick was inspected offline (`offline_inspection_only`).
  */
 
+import assert from "node:assert/strict";
 import { pathToFileURL } from "node:url";
 import { harvestContext, type RawChatMessage } from "../../nde-v5/harvester.ts";
 import type { BrainUpdatePayload, NdeV5State, SyncCheckResult } from "../../nde-v5/types.ts";
-import { loadFocusHandoffRuntime } from "./transforms.mjs";
+import { FOCUS_MODES, loadFocusHandoffRuntime } from "./transforms.mjs";
 
-export type FocusRuntimeMode = "baseline" | "handoff_fix" | "handoff_fix_plus_shift_observe";
+export type FocusRuntimeMode =
+  | "baseline"
+  | "handoff_fix"
+  | "handoff_rules"
+  | "handoff_fix_plus_shift_observe";
+
+const modes = FOCUS_MODES as FocusRuntimeMode[];
 
 export interface FocusRuntime {
   mode: FocusRuntimeMode;
@@ -43,7 +51,7 @@ export interface FocusRuntime {
   getFocusDisplayLabel?: (...args: any[]) => string;
   getFocusIdentityNames?: (...args: any[]) => string[];
   adoptDirectedDraftState: (...args: any[]) => NdeV5State;
-  applySyncResult: (...args: any[]) => NdeV5State;
+  applySyncResult: (...args: any[]) => { state: NdeV5State };
   createDefaultApiSettings: () => any;
   createDefaultState: () => NdeV5State;
   evaluateBrainWakeup: (...args: any[]) => { shouldWake: boolean; kind: string; reason: string };
@@ -79,6 +87,9 @@ export interface ScenarioVariantSnapshot {
   } | null;
   syncVerificationLine: string;
   brainHandoffLine: string;
+  plannedSparkIds: string[];
+  selectedSparkIds: string[];
+  beliefLedgerLine?: string;
   reopenBlockedOriginal?: boolean;
   reopenBlockedRefined?: boolean;
   extraNotes: string[];
@@ -129,6 +140,7 @@ export interface StructuralSafetyAudit {
 export interface FullReplayOutput {
   scenarios: ScenarioComparisonReport[];
   safety: StructuralSafetyAudit;
+  identicalHandoffSteps: number;
 }
 
 function makeChat(turns: Array<{ role: "user" | "assistant"; text: string }>): RawChatMessage[] {
@@ -239,7 +251,7 @@ function applyManualSync(
       `[replay] 手工 Sync 回包校验失败 (F${floor}): ${validation?.reason || "unknown"}`
     );
   }
-  const applied = rt.applySyncResult(state, validation.value, floor) as any;
+  const applied = rt.applySyncResult(state, validation.value, floor);
   return applied.state;
 }
 
@@ -283,6 +295,7 @@ function snapshotState(
   const closedList = funnel.recentClosedFocuses || [];
   const latestClosed = closedList.length > 0 ? closedList[closedList.length - 1] : null;
   const seeds = state.micro.improvSeeds || [];
+  const compass = rt.compileAdvisoryCompass(state);
 
   return {
     mode: rt.mode,
@@ -296,10 +309,12 @@ function snapshotState(
       kind: String(wakeup.kind || "none"),
       reason: String(wakeup.reason || ""),
     },
-    brainDeliveryStatus: wakeup.shouldWake
+    brainDeliveryStatus: wakeup.shouldWake && wakeup.kind === "brain_tick"
       ? "scheduled_live_wakeup"
       : "offline_inspection_only",
     trackedSparkStatuses,
+    plannedSparkIds: [...compass.plannedSparkIds],
+    selectedSparkIds: [...compass.selectedSparkIds],
     improvSeedsCount: seeds.length,
     latestImprovDetail: seeds.length > 0 ? seeds[seeds.length - 1].detail : "",
     latestClosedRecord: latestClosed
@@ -313,6 +328,7 @@ function snapshotState(
       : null,
     syncVerificationLine: extractSyncVerificationLine(syncPrompt.userPrompt),
     brainHandoffLine: extractBrainHandoffLine(brainPrompt.userPrompt),
+    beliefLedgerLine: extractLineContaining(brainPrompt.userPrompt, "[F4][主观]") || undefined,
     extraNotes,
   };
 }
@@ -423,7 +439,7 @@ function runScenario1ShiftContinueSpar(rt: FocusRuntime): ScenarioVariantSnapsho
     ],
     [
       "F4 自然进入 Candidate，F6 换地点至河滩空地继续未完切磋（无手填聚焦）",
-      "Track 2 仅保留 candidate 继续观察且旧舞台仍静音，不升格 converged、不穿盾唤醒",
+      "换场实验仅保留 candidate 继续观察且旧舞台仍静音，不升格 converged、不穿盾唤醒",
     ]
   );
 }
@@ -431,9 +447,9 @@ function runScenario1ShiftContinueSpar(rt: FocusRuntime): ScenarioVariantSnapsho
 /**
  * S2 — 换办法履约后收尾
  * 路景卡头自然进入 Converged -> Brain 合并更准焦点名「槐荫巷口退银托付」
- * -> 对比 F42 Sync 核验行（修复前仍是路景卡头，修复后是清晰焦点名 + 证据状态 + 同线事实）
+ * -> 对比 F42 Sync 核验行（修复前仍是路景卡头，纯交接可看卡题及相关楼层，规则轨保留展示名）
  * -> 玩家换办法直接从正门退银拿到回执后离场（scene_shifted=true，未核销原后门卡）
- * -> 对比退场后 Brain ⑦ 交接行（修复前误称“经玩家主动转向”，修复后如实标 scene_shifted=true）
+ * -> 对比退场后 Brain ⑦ 交接行（修复前误称“经玩家主动转向”，纯交接中性，规则轨有 scene_shifted 记录）
  */
 function runScenario2RefinedFocusAndFulfilledExit(rt: FocusRuntime): {
   atConvergedSync: ScenarioVariantSnapshot;
@@ -607,8 +623,8 @@ function runScenario2RefinedFocusAndFulfilledExit(rt: FocusRuntime): {
       { label: "河边退路", id: spExitWharf2Id },
     ],
     [
-      "F44 玩家换办法正门履约并换场离开，未核销原后门卡；三版均退出聚焦并作废旧深度卡",
-      "对比 Brain ⑦ 交接行：baseline 误称“经玩家主动转向”，handoff_fix 如实标 scene_shifted=true",
+      "F44 玩家换办法正门履约并换场离开，未核销原后门卡；四轨均退出聚焦并作废旧深度卡",
+      "对比 Brain ⑦ 交接行：baseline 误称“经玩家主动转向”，纯交接轨不猜退出原因，规则轨记录 scene_shifted=true",
     ]
   );
 
@@ -762,7 +778,7 @@ function runScenario3FutureAppointmentLeave(rt: FocusRuntime): ScenarioVariantSn
     state,
     msgsF16,
     [{ label: "戏台后台L1", id: spBackstageId }],
-    ["虽 Sync 仍标 investing，但无同线 in_progress 切口，三版（含 Track 2）均退出聚焦并作废旧后台卡"]
+    ["虽 Sync 仍标 investing，但无同线 in_progress 切口，四轨均退出聚焦并作废旧后台卡"]
   );
 
   const reopenRefined = rt.reconcileFunnelOnBrainMerge(
@@ -923,7 +939,7 @@ function runScenario4DropBetInviteElsewhere(rt: FocusRuntime): ScenarioVariantSn
     state,
     msgsF26,
     [{ label: "赌约提问L1", id: spBetAskId }],
-    ["明确 withdrawing 后旧赌约立刻退场、旧 L1 作废，运河夜游船票作为 improv_seed 留给 Brain"]
+    ["明确 withdrawing 后退出聚焦，核对旧 L1 是否作废和运河夜游船票是否保留"]
   );
 
   const reopenRefined = rt.reconcileFunnelOnBrainMerge(
@@ -1045,7 +1061,7 @@ function runScenario5FinishedMealNaturalEnd(rt: FocusRuntime): ScenarioVariantSn
     state,
     msgsF34,
     [{ label: "面馆夜宵", id: spNoodleId }],
-    ["饭已吃完（consumed）+ 换场 + 降速：三版（含 Track 2）均安全退回 spread，绝不升格也不穿盾"]
+    ["饭已吃完（consumed）+ 换场 + 降速：四轨均安全退回 spread，绝不升格也不穿盾"]
   );
 }
 
@@ -1179,16 +1195,20 @@ function runCounterexample1TwoMattersSameFloor(rt: FocusRuntime): ScenarioVarian
   return snap;
 }
 
-/**
- * C2 (Counterexample 2) — 没有可靠来源（plan / belief / hypothesis / uncertain）
- */
-function runCounterexample2NoReliableSource(rt: FocusRuntime): ScenarioVariantSnapshot {
-  // Part A: Spread free-text turn with subjective `belief` (no spark, no improv_seed)
-  let beliefSpreadState = rt.createDefaultState();
-  beliefSpreadState.macro.lastBrainFloor = 2;
-  beliefSpreadState = applyManualSync(
+// Paired manual Sync replies. Keep the same character belief and change
+// only whether there is an independent hook for playing along with it.
+function runBeliefProbe(rt: FocusRuntime, playAlong: boolean): ScenarioVariantSnapshot {
+  const messages = makeChat([
+    { role: "user", text: playAlong
+      ? "看他认错了人，我装出买主的派头。先开门，领我瞧瞧你家水车。"
+      : "我问伙计，城北那间旧染坊的水车修好了没？" },
+    { role: "assistant", text: "伙计忙把衣襟一抻，心想这准是掌柜说的那位买主了。" },
+  ]);
+  let state = rt.createDefaultState();
+  state.macro.lastBrainFloor = 2;
+  state = applyManualSync(
     rt,
-    beliefSpreadState,
+    state,
     {
       intensity: "calm",
       scene_shifted: false,
@@ -1198,14 +1218,17 @@ function runCounterexample2NoReliableSource(rt: FocusRuntime): ScenarioVariantSn
       player_stance: "investing",
       fact_line: "伙计暗自揣测林砚大概想买下城北那间废弃染坊",
       fact_epistemic: "belief",
+      ...(playAlong ? { improv_seed: "林砚顺着伙计的误会扮作买主，托他开门看水车" } : {}),
       fact_certainty: "confirmed",
       fact_involved: ["林砚", "伙计"],
       fact_holders: ["伙计"],
     },
     4
   );
-  const beliefSeededMode = rt.sanitizeFunnelState(beliefSpreadState.macro.funnel).mode;
+  return snapshotState(rt, state, messages, []);
+}
 
+function runCounterexample2NoReliableSource(rt: FocusRuntime): ScenarioVariantSnapshot {
   // Part B: Candidate + unexecuted NPC `plan` in recentFacts + scene_shifted with `plan`
   let state = rt.createDefaultState();
   state.macro.lastBrainFloor = 2;
@@ -1311,9 +1334,8 @@ function runCounterexample2NoReliableSource(rt: FocusRuntime): ScenarioVariantSn
     msgsF6,
     [{ label: "染坊传闻", id: spDyeId }],
     [
-      `Spread 纯 belief 自由文本落态：mode=${beliefSeededMode}`,
       `Sync 核验行过滤非事实计划句：${!preShiftSyncLine.includes("学徒计划明早替林砚去打听染坊清仓底价")}`,
-      "含 plan+uncertain 换场后三版（含 Track 2）均安全退回 spread",
+      "含 plan+uncertain 换场后四轨均安全退回 spread",
     ]
   );
   snap.syncVerificationLine = preShiftSyncLine;
@@ -1482,7 +1504,6 @@ function runCounterexample3ExplicitExitNpcPullback(rt: FocusRuntime): ScenarioVa
 async function runStructuralSafetyAudits(
   runtimes: Record<FocusRuntimeMode, FocusRuntime>
 ): Promise<StructuralSafetyAudit> {
-  const modes: FocusRuntimeMode[] = ["baseline", "handoff_fix", "handoff_fix_plus_shift_observe"];
 
   const renameDoesNotResetUnengaged = {} as StructuralSafetyAudit["renameDoesNotResetUnengaged"];
   const legacySaveCompat = {} as StructuralSafetyAudit["legacySaveCompat"];
@@ -1701,8 +1722,45 @@ async function runStructuralSafetyAudits(
   };
 }
 
+// Compare *every* state transition in the scenarios, including intermediate
+// counters, same-floor probes, selected cards, wakeups and prompt inputs.
+// Clone across VM realms without losing undefined fields.
+function traceTransitions(rt: FocusRuntime, steps: unknown[]): FocusRuntime {
+  const record = (kind: string, floor: number, state: NdeV5State) => {
+    steps.push(structuredClone({
+      kind, floor,
+      macro: state.macro,
+      micro: state.micro,
+      compass: rt.compileAdvisoryCompass(state),
+      wakeup: rt.evaluateBrainWakeup(state, makeAutoApiSettings(rt), floor, false),
+    }));
+  };
+  return {
+    ...rt,
+    applySyncResult(...args) {
+      const result = rt.applySyncResult(...args);
+      record("sync", args[2], result.state);
+      return result;
+    },
+    mergeBrainPayload(...args) {
+      const result = rt.mergeBrainPayload(...args);
+      record("brain", args[2], result.state);
+      return result;
+    },
+    incrementShownSparks(...args) {
+      const state = rt.incrementShownSparks(...args);
+      record("show", args[2], state);
+      return state;
+    },
+    reconcileFunnelOnBrainMerge(...args) {
+      const funnel = rt.reconcileFunnelOnBrainMerge(...args);
+      steps.push(structuredClone({ kind: "reopen", floor: args[2], funnel }));
+      return funnel;
+    },
+  };
+}
+
 export async function runAllFocusHandoffReplays(): Promise<FullReplayOutput> {
-  const modes: FocusRuntimeMode[] = ["baseline", "handoff_fix", "handoff_fix_plus_shift_observe"];
   const runtimes = {} as Record<FocusRuntimeMode, FocusRuntime>;
   for (const mode of modes) {
     runtimes[mode] = (await loadFocusHandoffRuntime({ mode })) as unknown as FocusRuntime;
@@ -1715,11 +1773,17 @@ export async function runAllFocusHandoffReplays(): Promise<FullReplayOutput> {
   const s4Variants = {} as Record<FocusRuntimeMode, ScenarioVariantSnapshot>;
   const s5Variants = {} as Record<FocusRuntimeMode, ScenarioVariantSnapshot>;
   const c1Variants = {} as Record<FocusRuntimeMode, ScenarioVariantSnapshot>;
+  const beliefVariants = {} as Record<FocusRuntimeMode, ScenarioVariantSnapshot>;
+  const playAlongVariants = {} as Record<FocusRuntimeMode, ScenarioVariantSnapshot>;
   const c2Variants = {} as Record<FocusRuntimeMode, ScenarioVariantSnapshot>;
   const c3Variants = {} as Record<FocusRuntimeMode, ScenarioVariantSnapshot>;
 
+  const baselineSteps: unknown[] = [];
+  const handoffSteps: unknown[] = [];
   for (const mode of modes) {
-    const rt = runtimes[mode];
+    const rt = mode === "baseline" ? traceTransitions(runtimes[mode], baselineSteps)
+      : mode === "handoff_fix" ? traceTransitions(runtimes[mode], handoffSteps)
+      : runtimes[mode];
     s1Variants[mode] = runScenario1ShiftContinueSpar(rt);
     const s2 = runScenario2RefinedFocusAndFulfilledExit(rt);
     s2SyncVariants[mode] = s2.atConvergedSync;
@@ -1728,6 +1792,8 @@ export async function runAllFocusHandoffReplays(): Promise<FullReplayOutput> {
     s4Variants[mode] = runScenario4DropBetInviteElsewhere(rt);
     s5Variants[mode] = runScenario5FinishedMealNaturalEnd(rt);
     c1Variants[mode] = runCounterexample1TwoMattersSameFloor(rt);
+    beliefVariants[mode] = runBeliefProbe(rt, false);
+    playAlongVariants[mode] = runBeliefProbe(rt, true);
     c2Variants[mode] = runCounterexample2NoReliableSource(rt);
     c3Variants[mode] = runCounterexample3ExplicitExitNpcPullback(rt);
   }
@@ -1737,7 +1803,7 @@ export async function runAllFocusHandoffReplays(): Promise<FullReplayOutput> {
       id: "S1",
       title: "换地点继续切磋（窄木工坊 → 河滩空地）",
       summary:
-        "进行中未完切口 + investing + scene_shifted=true：旧舞台必须静音，Track 2 保持 candidate 继续观察而不急促升格穿盾",
+        "进行中未完切口 + investing + scene_shifted=true：旧舞台必须静音，换场实验保持 candidate 继续观察而不急促升格穿盾",
       variants: s1Variants,
     },
     {
@@ -1751,61 +1817,80 @@ export async function runAllFocusHandoffReplays(): Promise<FullReplayOutput> {
       id: "S2B",
       title: "换办法履约后收尾·退场交接行（正门退银拿回执离场）",
       summary:
-        "未核销原后门卡、以新办法办完并换场离开：旧卡作废、交接行如实标 scene_shifted 而不误称“玩家主动转向”",
+        "未核销原后门卡、以新办法办完并换场离开：旧卡作废、区分未记录原因和已记录换场的交接",
       variants: s2ExitVariants,
     },
     {
       id: "S3",
       title: "记下未来约定后散场（城南戏台约周五 → 茶楼喝茶）",
       summary:
-        "无进行中同线切口，哪怕 Sync 标 investing，三版均退回 spread 并作废后台卡；交接行不编造主动转向；防重开仍生效",
+        "无进行中同线切口，哪怕 Sync 标 investing，四轨均退回 spread 并作废后台卡；检查是否误称主动转向，防重开仍生效",
       variants: s3Variants,
     },
     {
       id: "S4",
       title: "撤掉赌注却另邀对方（放弃射箭提问 → 运河夜游船票）",
       summary:
-        "明确 withdrawing 退出旧赌约并作废旧 L1 卡，新船票作为 improv_seed 留给 Brain，旧线防重开生效",
+        "四轨均退出旧赌约并留船票，只有规则轨和换场实验撤旧 L1 并挡住新名重开",
       variants: s4Variants,
     },
     {
       id: "S5",
       title: "吃完饭自然结束（面馆吃完结账出门）",
       summary:
-        "切口已 consumed + scene_shifted + decelerate：三版（含 Track 2）均安全退回 spread，绝不升格穿盾",
+        "切口已 consumed + scene_shifted + decelerate：四轨均安全退回 spread，绝不升格穿盾",
       variants: s5Variants,
     },
     {
       id: "C1",
       title: "反例 1 · 同场两件事（旧画轴 vs 扬州家书）",
-      summary: "混合楼层显式警示不整段绑定；uninvolved / observing 绝不升格不穿盾",
+      summary: "对比混合楼层警示和是否整段绑定；uninvolved / observing 绝不升格不穿盾",
       variants: c1Variants,
     },
     {
+      id: "C2A",
+      title: "伙计误把打听水车的客人当成买主",
+      summary: "伙计的看法留在带持有者的主观记录里，是否单凭误会立观察另作对照",
+      variants: beliefVariants,
+    },
+    {
+      id: "C2B",
+      title: "玩家顺着误会扮买主，请伙计开门看水车",
+      summary: "同一误会外另有玩家亲手推进的切口，四轨仍可观察",
+      variants: playAlongVariants,
+    },
+    {
       id: "C2",
-      title: "反例 2 · 没有可靠来源（plan / belief / hypothesis / uncertain）",
+      title: "反例 2 · 没有可靠来源（plan / uncertain）",
       summary:
-        "排除主观 belief 立自由文本 Candidate，排除非事实记录出 Sync 核验行，Track 2 遇 plan/uncertain 拒绝换场续观",
+        "核对计划是否误作已发生的事，换场实验遇 plan/uncertain 放手",
       variants: c2Variants,
     },
     {
       id: "C3",
       title: "反例 3 · 明确退出后 NPC 单方面拉回 + 换名防绕过",
-      summary: "withdrawing 退出后，无论用原路景名还是 Brain 新名强行重开均被挡回",
+      summary: "记录退出后原名和 Brain 新名的强行重开结果",
       variants: c3Variants,
     },
   ];
 
+  assert.deepEqual(handoffSteps, baselineSteps);
   const safety = await runStructuralSafetyAudits(runtimes);
-  return { scenarios, safety };
+  return { scenarios, safety, identicalHandoffSteps: baselineSteps.length };
 }
 
 function printHumanReport(out: FullReplayOutput): void {
-  console.log("=== Build B · V5.4 P1-A 焦点交接三轨离线回放 (d2c2784) ===");
+  console.log("=== Build B · 四轨离线回放（手工回包，无模型请求）===");
+  console.log(`基线与纯交接逐步相同，共 ${out.identicalHandoffSteps} 次状态、调度或重开检查`);
+  console.log("handoff_rules 单独启用别名、退出和立候选规则，最后一轨只在其上加换场续观。");
+  for (const mode of ["baseline", "handoff_fix"] as const) {
+    console.log(mode, out.scenarios.find((s) => s.id === "S2A")!.variants[mode].syncVerificationLine);
+    console.log(mode, out.scenarios.find((s) => s.id === "S2B")!.variants[mode].brainHandoffLine);
+  }
   for (const sc of out.scenarios) {
     console.log(`\n[${sc.id}] ${sc.title}`);
     console.log(`  说明: ${sc.summary}`);
-    for (const mode of ["baseline", "handoff_fix", "handoff_fix_plus_shift_observe"] as const) {
+    for (const mode of modes) {
       const v = sc.variants[mode];
       console.log(`  - ${mode}:`);
       console.log(
@@ -1814,6 +1899,8 @@ function printHumanReport(out: FullReplayOutput): void {
       console.log(
         `      wakeup=${v.wakeup.shouldWake} (${v.wakeup.kind}:${v.wakeup.reason || "none"}) [${v.brainDeliveryStatus}] | sparks=${JSON.stringify(v.trackedSparkStatuses)}`
       );
+      console.log(`      选卡=[${v.plannedSparkIds}] | 离线编译 @D0=[${v.selectedSparkIds}]`);
+      if (v.beliefLedgerLine) console.log(`      Brain 台账 ${v.beliefLedgerLine}`);
       if (v.latestClosedRecord) {
         console.log(`      latestClosed=${JSON.stringify(v.latestClosedRecord)}`);
       }

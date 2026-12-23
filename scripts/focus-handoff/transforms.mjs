@@ -1,47 +1,10 @@
 /**
- * Isolated in-memory source transforms for Build B's V5.4 P1-A focus-handoff fix
- * (`d2c2784`, zero production file edits, zero wordlists, zero new Sync JSON fields).
- *
- * Strictly separates TWO experimental tracks so they are verified independently against
- * untouched production `nde-v5` (`baseline`):
- *
- * 1) `handoff_fix` (Description & Exit Handoff Fix ONLY — zero scheduling rule changes):
- *    - Separates focus identity (`focus` + `aliases`) from model-facing display label
- *      (`displayFocus`) in `reconcileFunnelOnBrainMerge`: when Brain supplies a clearer
- *      focus name on a same-focus merge (`converge` or `keep`), adopts `displayFocus`
- *      while keeping `focus`, `enteredFloor`, `unengagedBoxes`, `pierceConsumed`, and
- *      reopen-protection aliases intact (renaming NEVER resets counters or bypasses refusal).
- *    - Improves Sync's `player_stance` verification prompt in `buildSyncPrompt` for BOTH
- *      `candidate` and `converged`: displays `getFocusDisplayLabel`, bound spark status
- *      (consumed/inProgress != player wants to continue), strictly filtered same-line
- *      confirmed `fact` records (excluding `belief`/`hypothesis`/`plan`/`uncertain`),
- *      explicit mixed-floor guard, and permission to remain uncertain (`observing`).
- *    - Records factual, backward-compatible `exitReason` + `aliases` on `FunnelClosedRecord`
- *      so Brain's `⑦ 近期焦点松手记录` only asserts evidenced facts (never falsely claiming
- *      "经玩家主动转向" when only `scene_shifted` occurred or on legacy saves lacking reason),
- *      and reopen protection checks all aliases.
- *    - Tightens free-text Spread Candidate seeding to confirmed objective `fact` (excluding
- *      subjective `belief` without spark/improv hook).
- *    - Never injects backstage motive, `directive.reason`, or guessed preferences into
- *      onstage-reachable `spark.focusTag`.
- *
- * 2) `handoff_fix_plus_shift_observe` (Track 1 + Controlled Scene-Shift Observation Rule):
- *    - Applies all of `handoff_fix`, PLUS a single tightly-guarded scheduling adjustment:
- *      when `scene_shifted: true` occurs while the player is actively continuing the SAME
- *      still-unfinished matter (`player_stance === "investing"` + bound `in_progress` spark
- *      + NOT consumed + confirmed `fact` + NOT breather + NOT safe-exit):
- *        * Old venue stage STILL mutes (`staleOnstageDirection = true`, old venue sparks
- *          still filtered by `state.ts`), so retiring the old stage and continuing the
- *          unfinished matter coexist cleanly.
- *        * In `candidate`: holds `mode: "candidate"` (continues observing WITHOUT promoting
- *          to `converged` or piercing Brain cooldown).
- *        * In `converged`: stays `mode: "converged"` without falsely exiting to `spread`.
- *      Whenever evidence is insufficient (consumed/finished errand, future appointment without
- *      ongoing `in_progress`, finished meal, breather, `plan`/`belief`/`uncertain`, or non-investing),
- *      falls back strictly to baseline scheduling.
- *
- * Every patch hunk enforces exact-1-match (`count === 1`) and throws loudly if any upstream
- * production anchor moves or changes.
+ * Isolated in-memory transforms. Only the two rule experiments patch state.
+ * baseline: original runtime. handoff_fix: prompt text only (default).
+ * handoff_rules: former handoff_fix rules (aliases, exits, belief seed guard).
+ * handoff_fix_plus_shift_observe: same rules plus the scene-shift experiment.
+ * All variants accept identical manual replies. A prompt change alone cannot
+ * repair a card retirement or prevent a deterministic reopen.
  */
 
 import fs from "node:fs";
@@ -139,8 +102,8 @@ export interface FunnelClosedRecord {
 
 /**
  * Transforms `nde-v5/funnel.ts` in memory.
- * - `enableShiftObserve = false`: Track 1 (`handoff_fix`, description & exit handoff only)
- * - `enableShiftObserve = true`:  Track 2 (`handoff_fix_plus_shift_observe`, adds strictly-guarded
+ * - `enableShiftObserve = false`: `handoff_rules`
+ * - `enableShiftObserve = true`:  `handoff_fix_plus_shift_observe` (adds strictly-guarded
  *   scene-shift observation hold for ongoing unfinished bound sparks)
  */
 export function transformFunnelSourceForFocusHandoff(source, { enableShiftObserve = false } = {}) {
@@ -449,8 +412,7 @@ export function getFocusIdentityNames(
       )
     );
     const isConfirmedFactTurnConverged =
-      (!input.factEpistemic || input.factEpistemic === "fact") &&
-      input.factCertainty !== "uncertain";
+      Boolean(factLine) && input.factEpistemic === "fact" && input.factCertainty === "confirmed";
     const matchedConvergedOngoingShift = ${
       enableShiftObserve
         ? `Boolean(
@@ -458,7 +420,10 @@ export function getFocusIdentityNames(
         !isBreatherStageConverged &&
         input.playerStance === "investing" &&
         isConfirmedFactTurnConverged &&
-        turnInProgressPlotSparks.some(sparkMatchesConvergedFocus) &&
+        turnInProgressPlotSparks.length === 1 &&
+        turnInProgressPlotSparks.some((s) =>
+          s.status === "available" && !s.blockedLeak && s.focusTag && cvAliases.includes(s.focusTag)
+        ) &&
         !matchedConvergedSpark
     );`
         : `false;`
@@ -524,7 +489,7 @@ export function getFocusIdentityNames(
     "funnel:converged_exit_reasons_and_aliases"
   );
 
-  // 6) Optional Track 2 scheduling experiment in Candidate Case 2 (strictly off in Track 1)
+  // 6) Optional scene-shift experiment, off in handoff_rules
   if (enableShiftObserve) {
     next = replaceExactOnceStrict(
       next,
@@ -547,8 +512,7 @@ export function getFocusIdentityNames(
       };
     }`,
       `    const isConfirmedFactTurnCandidate =
-      (!input.factEpistemic || input.factEpistemic === "fact") &&
-      input.factCertainty !== "uncertain";
+      Boolean(factLine) && input.factEpistemic === "fact" && input.factCertainty === "confirmed";
     const canHoldCandidateAcrossSceneShift =
       input.sceneShifted &&
       !consumedSafeExit &&
@@ -556,6 +520,10 @@ export function getFocusIdentityNames(
       input.playerStance === "investing" &&
       isConfirmedFactTurnCandidate &&
       inProgressWithPlayerInvesting &&
+      turnInProgressPlotSparks.length === 1 &&
+      matchedInProgressSparks.some((s) =>
+        s.status === "available" && !s.blockedLeak && cand.sourceSparkIds.includes(s.id)
+      ) &&
       matchedConsumedSparks.length === 0;
 
     if (canHoldCandidateAcrossSceneShift) {
@@ -1021,36 +989,9 @@ export function transformStateSourceForFocusHandoff(source) {
   return next;
 }
 
-/**
- * Minimal, reversible `nde-v5/prompts.ts` transform:
- * 1) Brain Tick `⑦` handoff line: uses `getFocusDisplayLabel(converged)` and strictly factual
- *    `exitReason`-based wording for `recentClosedFocuses` (neutral on legacy saves without `exitReason`).
- * 2) Sync `syncConvergedHint`: builds an evidence-grounded verification block for BOTH `converged`
- *    and `candidate` using existing sources (displayFocus, bound sparks, strictly filtered confirmed
- *    same-line facts excluding `belief`/`hypothesis`/`plan`/`uncertain`, explicit mixed-floor warning,
- *    and explicit permission to remain uncertain).
- */
+/** Shared read-only descriptions. The prompt-only mode never imports patched funnel helpers. */
 export function transformPromptsSourceForFocusHandoff(source) {
-  let next = source;
-
-  next = replaceExactOnceStrict(
-    next,
-    `import {
-  filterEligibleSparksByPrerequisites,
-  formatTailConditionalOperatorsSection,
-  sanitizeFunnelState,
-} from "./funnel";`,
-    `import {
-  doesFocusMatch,
-  filterEligibleSparksByPrerequisites,
-  formatTailConditionalOperatorsSection,
-  getFocusDisplayLabel,
-  getFocusIdentityNames,
-  isSparkBoundToFocus,
-  sanitizeFunnelState,
-} from "./funnel";`,
-    "prompts:import_focus_helpers"
-  );
+  let next = `import { describeFocus, describeExit } from "../scripts/focus-handoff/description.ts";\n` + source;
 
   // 1) Brain Tick `⑦` handoff line (factual exit reasons + displayFocus)
   next = replaceExactOnceStrict(
@@ -1093,64 +1034,26 @@ export function transformPromptsSourceForFocusHandoff(source) {
               return "";
             })()
           : "";`,
-    `  const funnelHandoffLine =
-    funnelState.mode === "converged" && funnelState.converged
-      ? \`⑦ 自然收束焦点（大披萨纵深模式）：当前聚焦「\${getFocusDisplayLabel(funnelState.converged)}」（F\${funnelState.converged.enteredFloor} 起；已落地 L0：\${funnelState.converged.landedL0Summary || "前两轮已实质推进"}；请以玩家真实选择为起点向下深挖并兼顾横向衍生，按需保留少量有价值的平行方向与标 [退路] 的低重力换气/转场切口，切忌倒带重演 L0 或强行锁死恋爱/阴谋线\${
-          funnelState.converged.unengagedBoxes > 0
-            ? \`；⚠️ 已连续 \${funnelState.converged.unengagedBoxes} 盒未见玩家继续碰此焦点，若本盒仍冷请无痛放手\`
-            : ""
-        }）\`
-      : funnelState.mode === "candidate" && funnelState.candidate
-        ? \`⑦ 当前观察焦点（尚未收束）：正在观察玩家对「\${funnelState.candidate.focus}」的兴趣（\${
-            !funnelState.candidate.hasStructuredHook &&
-            (funnelState.candidate.sourceSparkIds?.length || 0) > 0
-              ? (funnelState.candidate.sourceSparkIds || []).every((id) => {
-                  const sp = (state.macro.sparks || []).find((s) => s.id === id);
-                  return Boolean(sp && sp.status === "consumed");
-                })
-                ? "前序切口已核销，尚未确认玩家本人投入"
-                : "正文已起手，尚未确认玩家本人投入"
-              : state.micro.staleOnstageDirection
-                ? \`已见 \${funnelState.candidate.engagedTurns} 轮信号，旧舞台已因换场静音，继续观察同一未完事项\`
-                : \`已见 \${funnelState.candidate.engagedTurns} 轮信号\`
-          }\${
-            funnelState.candidate.evidenceExcerpts?.length
-              ? \`：\${funnelState.candidate.evidenceExcerpts.slice(-1)[0]}\`
-              : ""
-          }）；保持多向铺开，同时保留自然二次接触机会，切忌提前锁线\`
-        : (funnelState.recentClosedFocuses || []).length > 0
-          ? (() => {
-              const latestClosed = funnelState.recentClosedFocuses![funnelState.recentClosedFocuses!.length - 1];
-              if (ctx.lastFloor - latestClosed.floor <= 8) {
-                const reasonDesc = (() => {
-                  switch (latestClosed.exitReason) {
-                    case "player_withdrawing":
-                      return "退出聚焦并退回多向铺开（依据：场记标记 player_stance=withdrawing；除非玩家后续主动重提，勿再反复推销旧线）";
-                    case "safe_exit":
-                      return "通过低重力退路退出聚焦并退回多向铺开（依据：已核销退路切口；勿立刻拉回旧焦点）";
-                    case "scene_shifted":
-                      return "因场景或阶段切换退出当前聚焦并退回多向铺开（依据：scene_shifted=true，本轮未见明确拒绝信号；旧舞台载体可能已失效，但是否已办完、改换做法、暂存未来约定或另有去向，请以近期正文与台账为准，勿臆断玩家已主动放弃）";
-                    case "unengaged_timeout":
-                      return "因连续 2 盒未见玩家继续碰此焦点而无痛退出并退回多向铺开（防沉没成本，勿反复推销）";
-                    case "brain_spread":
-                      return "由编剧标记收束并退回多向铺开（事项可能已告一段落或转入常规承接）";
-                    case "brain_abort":
-                      return "由编剧标记止损并退回多向铺开（勿再反复推销）";
-                    case "directed_ended":
-                      return "结束圆桌授权序列并退回多向铺开";
-                    default:
-                      return latestClosed.outcome === "aborted"
-                        ? "结束聚焦并退回多向铺开（旧档记录：未再深挖或止损；勿强行反复推销）"
-                        : latestClosed.outcome === "pivoted"
-                          ? "退出聚焦并退回多向铺开（旧档记录未细分具体原因，请结合近期正文判断是换场、已办完还是主动转向）"
-                          : "结束当前聚焦并退回多向铺开（旧档记录：阶段收束）";
-                  }
-                })();
-                return \`⑦ 近期焦点松手记录：「\${latestClosed.focus}」已于 F\${latestClosed.floor} \${reasonDesc}\`;
-              }
-              return "";
-            })()
-          : "";`,
+    `  const funnelHandoffLine = (() => {
+    if (funnelState.mode === "converged" && funnelState.converged) {
+      const cv = funnelState.converged;
+      const idle = cv.unengagedBoxes > 0
+        ? \`；已连续 \${cv.unengagedBoxes} 盒未见继续投入，若本盒仍冷请放手\`
+        : "";
+      return \`⑦ 自然收束焦点（大披萨纵深模式）：当前聚焦，\${describeFocus(state, cv)}（F\${cv.enteredFloor} 起，按台账核对已发生的事，切忌倒带重演 L0；从玩家实际选择出发，保留有价值的平行方向和标 [退路] 的换气切口\${idle}）\`;
+    }
+    if (funnelState.mode === "candidate" && funnelState.candidate) {
+      const cand = funnelState.candidate;
+      const progress = cand.hasStructuredHook
+        ? \`已见 \${cand.engagedTurns} 轮信号\`
+        : "尚未确认玩家本人投入";
+      const venue = state.micro.staleOnstageDirection ? "，旧舞台已静音" : "";
+      return \`⑦ 当前观察焦点（尚未收束）：\${describeFocus(state, cand)}（\${progress}\${venue}）；保持多向铺开，切忌提前锁线\`;
+    }
+    const closed = funnelState.recentClosedFocuses?.at(-1);
+    if (!closed || ctx.lastFloor - closed.floor > 8) return "";
+    return \`⑦ 近期焦点松手记录：「\${closed.focus}」已于 F\${closed.floor} 退出聚焦（\${describeExit(closed)}）\`;
+  })();`,
     "prompts:brain_tick_factual_exit_handoff"
   );
 
@@ -1167,133 +1070,11 @@ export function transformPromptsSourceForFocusHandoff(source) {
               : ""
           }。核验 player_stance 时务必对照下方【本轮玩家输入】，只看玩家本人对这一个观察对象做过什么：若玩家在同场认真追问/投入的是另一件事、而本对象只是 NPC 顺手推进或拉回，绝不可填 "investing"（按玩家对本对象的实际态度填 "observing" / "uninvolved" / "withdrawing"）；若玩家主动围绕本对象推进、协商或改换地点/方式参与，即使更换载体也填 "investing"。若气氛合适可顺手提供自然二次接触机会，但严禁强行推卡或替玩家锁线。\`
         : "";`,
-    `  const collectSameLineGroundedFacts = (
-    focusLabels: string[],
-    focusEntities: string[],
-    relevantFloors: number[],
-    boundSparks: SparkItem[]
-  ): { groundedLines: string[]; excludedNonFactCount: number; hasMixedFloorRisk: boolean } => {
-    const floorSet = new Set(relevantFloors.filter((f) => typeof f === "number" && f >= 0));
-    const recentFacts = Array.isArray(state.micro.recentFacts) ? state.micro.recentFacts : [];
-    const recentSeeds = Array.isArray(state.micro.improvSeeds) ? state.micro.improvSeeds : [];
-    const groundedLines: string[] = [];
-    let excludedNonFactCount = 0;
-    let hasMixedFloorRisk = false;
-
-    for (const rec of recentFacts.slice(-10)) {
-      if (!rec || !rec.fact?.trim()) continue;
-      const matchesLine =
-        floorSet.has(rec.floor) ||
-        focusLabels.some((lbl) => doesFocusMatch(lbl, focusEntities, rec.fact, [])) ||
-        boundSparks.some((sp) =>
-          Boolean(
-            (sp.focusTag && rec.fact.includes(sp.focusTag)) ||
-              (sp.sourceId && sp.sourceId.length >= 2 && rec.fact.includes(sp.sourceId))
-          )
-        );
-      if (!matchesLine) continue;
-      const isObjectiveFact =
-        (!rec.epistemicType || rec.epistemicType === "fact") && rec.certainty !== "uncertain";
-      if (!isObjectiveFact) {
-        excludedNonFactCount += 1;
-        continue;
-      }
-      const sameFloorForeignSeed = recentSeeds.some(
-        (seed) =>
-          seed &&
-          seed.floor === rec.floor &&
-          seed.detail?.trim() &&
-          !focusLabels.some((lbl) => doesFocusMatch(lbl, focusEntities, seed.detail, []))
-      );
-      if (sameFloorForeignSeed) {
-        hasMixedFloorRisk = true;
-      }
-      groundedLines.push(\`F\${rec.floor}: \${rec.fact.trim().slice(0, 96)}\`);
-    }
-    return {
-      groundedLines: groundedLines.slice(-2),
-      excludedNonFactCount,
-      hasMixedFloorRisk,
-    };
-  };
-
-  const syncConvergedHint =
+    `  const syncConvergedHint =
     syncFunnel.mode === "converged" && syncFunnel.converged
-      ? (() => {
-          const cv = syncFunnel.converged;
-          const cvDisplay = getFocusDisplayLabel(cv);
-          const cvAliases = getFocusIdentityNames(cv);
-          const cvBoundSparks = (state.macro.sparks || []).filter(
-            (s) =>
-              s &&
-              s.sourceType !== "trace" &&
-              !s.isSafeExit &&
-              (s.status === "consumed" || s.inProgress) &&
-              cvAliases.some((alias) => isSparkBoundToFocus(s, alias, cv.entities || []))
-          );
-          const cvSparkBrief =
-            cvBoundSparks.length > 0
-              ? \`；同线切口回执（仅表演出状态，不等于玩家仍想继续）：\${cvBoundSparks
-                  .slice(-2)
-                  .map(
-                    (s) =>
-                      \`\${s.id}\${s.status === "consumed" ? "（已核销）" : "（进行中）"}「\${(
-                        s.focusTag ||
-                        s.sourceId ||
-                        s.onstage_spark
-                      )
-                        .trim()
-                        .slice(0, 48)}」\`
-                  )
-                  .join("、")}\`
-              : "";
-          const { groundedLines, excludedNonFactCount, hasMixedFloorRisk } =
-            collectSameLineGroundedFacts(
-              cvAliases,
-              cv.entities || [],
-              [...(cv.landedL0Floors || []), cv.enteredFloor, cv.lastActiveFloor],
-              cvBoundSparks
-            );
-          const landedEvidencePart =
-            groundedLines.length > 0
-              ? \`；同线已落地事实（仅表已发生，不等于玩家本人想继续）：\${groundedLines.join(" / ")}\`
-              : cv.landedL0Summary
-                ? \`；前序已落地背景（仅作事实参照）：\${cv.landedL0Summary.slice(0, 120)}\`
-                : "";
-          const nonFactGuardPart =
-            excludedNonFactCount > 0
-              ? "；同阶段主观判断/推测/NPC未执行计划已排除出兴趣依据"
-              : "";
-          const mixedGuardPart = hasMixedFloorRisk
-            ? "；⚠️ 相关楼层混有别事，严禁把整段混合事实绑给本焦点"
-            : "";
-          return \`【当前聚焦焦点】「\${cvDisplay}」\${cvSparkBrief}\${landedEvidencePart}\${nonFactGuardPart}\${mixedGuardPart}（player_stance 核验对象：务必先核对【本轮玩家输入】，分清“已发生/正文替说/NPC单方计划”与“玩家本人想继续”——仅玩家本人围绕本未完事项继续推进或换地点/换办法办理时填 "investing"；明确拒绝、撤回旧玩法或改道放弃填 "withdrawing"；同场忙另一件事或仅 NPC 单方拉回填 "uninvolved"；若事情已自然办完、仅暂定未来约定或材料不足拿不准，容许不确定按实填 "observing"，勿硬判 "investing" 或 "withdrawing"；若玩家已明显抽身或转向别处，请优先选标有「低重力退路/换气切口」的卡平滑过渡，不必动辄 replan_urgent）\`;
-        })()
+      ? \`【当前聚焦焦点】\${describeFocus(state, syncFunnel.converged)}（player_stance 核验对象：务必先核对【本轮玩家输入】，分清已发生、正文替说与玩家本人想继续。仅玩家本人围绕未完事项继续推进或换地点、换办法办理时填 "investing"；明确拒绝或撤回旧玩法填 "withdrawing"；同场忙另一件事或仅 NPC 单方拉回填 "uninvolved"；已办完、仅留未来约定或拿不准，容许不确定按实填 "observing"。若玩家已明显抽身，优先选标有「低重力退路/换气切口」的卡平滑过渡，不必动辄 replan_urgent）\`
       : syncFunnel.mode === "candidate" && syncFunnel.candidate
-        ? (() => {
-            const cand = syncFunnel.candidate;
-            const { groundedLines, excludedNonFactCount, hasMixedFloorRisk } =
-              collectSameLineGroundedFacts(
-                [cand.focus],
-                cand.entities || [],
-                [cand.originFloor, cand.lastActiveFloor],
-                boundCandidateSparks
-              );
-            const landedPart =
-              groundedLines.length > 0
-                ? \`；同线已落地事实（仅表已发生，不等于玩家想继续）：\${groundedLines.join(" / ")}\`
-                : cand.evidenceExcerpts?.length
-                  ? \`；前序线索：\${cand.evidenceExcerpts.slice(-1)[0]}\`
-                  : "";
-            const nonFactGuardPart =
-              excludedNonFactCount > 0
-                ? "；同阶段主观判断/推测/NPC未执行计划已排除出兴趣依据"
-                : "";
-            const mixedGuardPart = hasMixedFloorRisk
-              ? "；⚠️ 同楼层混有另一件事，严禁把整段混合事实绑给本观察对象"
-              : "";
-            return \`【当前观察焦点（未收束）】正在观察玩家是否对「\${cand.focus}」产生持续兴趣\${candidateProseOnlyTag}\${boundCandidateBrief}\${landedPart}\${nonFactGuardPart}\${mixedGuardPart}。核验 player_stance 时务必对照下方【本轮玩家输入】，只看玩家本人对这一个观察对象做过什么，分清“发生过/正文替说/NPC计划”与“玩家本人想继续”：若玩家在同场认真追问/投入的是另一件事、而本对象只是 NPC 顺手推进或拉回，绝不可填 "investing"（按玩家对本对象的实际态度填 "observing" / "uninvolved" / "withdrawing"）；若玩家主动围绕本未完对象推进、协商或改换地点/方式参与，即使更换载体也填 "investing"；若事情已自然办完、仅留未来约定或材料不足，容许不确定填 "observing"。若气氛合适可顺手提供自然二次接触机会，但严禁强行推卡或替玩家锁线。\`;
-          })()
+        ? \`【当前观察焦点（未收束）】\${describeFocus(state, syncFunnel.candidate)}\${candidateProseOnlyTag}\${boundCandidateBrief}。核验 player_stance 时务必对照下方【本轮玩家输入】，只看玩家本人对这一个观察对象做过什么：若玩家在同场认真追问/投入的是另一件事、而本对象只是 NPC 顺手推进或拉回，绝不可填 "investing"（按玩家对本对象的实际态度填 "observing" / "uninvolved" / "withdrawing"）；若玩家主动围绕本未完对象推进、协商或改换地点/方式参与，即使更换载体也填 "investing"。若已自然办完、仅留未来约定或材料不足，容许不确定填 "observing"。严禁强行推卡或替玩家锁线。\`
         : "";`,
     "prompts:sync_grounded_verification_target"
   );
@@ -1301,20 +1082,22 @@ export function transformPromptsSourceForFocusHandoff(source) {
   return next;
 }
 
-/**
- * Creates an esbuild plugin loading production `nde-v5` with:
- * - mode === "baseline": untouched production `nde-v5` (`d2c2784`)
- * - mode === "handoff_fix": Track 1 description & exit handoff fix ONLY
- * - mode === "handoff_fix_plus_shift_observe": Track 1 + Track 2 scene-shift observation hold
- * - optional `withLiveScene`: also layers Build A's `live_scene` transforms underneath to verify
- *   anchor compatibility with `v5-choice + live_scene`.
- */
+export const FOCUS_MODES = [
+  "baseline",
+  "handoff_fix",
+  "handoff_rules",
+  "handoff_fix_plus_shift_observe",
+];
+
+const usesRules = (mode) => mode === "handoff_rules" || mode === "handoff_fix_plus_shift_observe";
+
 export function createFocusHandoffPlugin({ mode = "handoff_fix", withLiveScene = false } = {}) {
-  if (!["baseline", "handoff_fix", "handoff_fix_plus_shift_observe"].includes(mode)) {
+  if (!FOCUS_MODES.includes(mode)) {
     throw new Error(`[focus-handoff] 未知运行时模式: ${String(mode)}`);
   }
 
-  const enableHandoffFix = mode !== "baseline";
+  const enablePrompts = mode !== "baseline";
+  const enableRules = usesRules(mode);
   const enableShiftObserve = mode === "handoff_fix_plus_shift_observe";
 
   const targets = {
@@ -1337,7 +1120,7 @@ export function createFocusHandoffPlugin({ mode = "handoff_fix", withLiveScene =
 
   // `nde-v5/types.ts` exports pure TypeScript types (elided by esbuild), so validate its anchors
   // eagerly right when the plugin is created so any upstream drift in `types.ts` fails loudly.
-  if (enableHandoffFix) {
+  if (enableRules) {
     transformTypesSourceForFocusHandoff(fs.readFileSync(targets.types, "utf8"));
     hits.types = 1;
   }
@@ -1347,7 +1130,7 @@ export function createFocusHandoffPlugin({ mode = "handoff_fix", withLiveScene =
     setup(build) {
       build.onLoad({ filter: /(types|funnel|prompts|state|llm|firewall)\.ts$/ }, async (args) => {
         const resolved = path.resolve(args.path);
-        if (resolved === targets.types && enableHandoffFix) {
+        if (resolved === targets.types && enableRules) {
           const src = fs.readFileSync(args.path, "utf8");
           return {
             contents: transformTypesSourceForFocusHandoff(src),
@@ -1355,7 +1138,7 @@ export function createFocusHandoffPlugin({ mode = "handoff_fix", withLiveScene =
             resolveDir: path.dirname(args.path),
           };
         }
-        if (resolved === targets.funnel && enableHandoffFix) {
+        if (resolved === targets.funnel && enableRules) {
           hits.funnel += 1;
           const src = fs.readFileSync(args.path, "utf8");
           return {
@@ -1364,13 +1147,13 @@ export function createFocusHandoffPlugin({ mode = "handoff_fix", withLiveScene =
             resolveDir: path.dirname(args.path),
           };
         }
-        if (resolved === targets.prompts && (enableHandoffFix || withLiveScene)) {
+        if (resolved === targets.prompts && (enablePrompts || withLiveScene)) {
           hits.prompts += 1;
           let src = fs.readFileSync(args.path, "utf8");
           if (withLiveScene) {
             src = transformPromptsSourceForChoice(src, choiceImportPath);
           }
-          if (enableHandoffFix) {
+          if (enablePrompts) {
             src = transformPromptsSourceForFocusHandoff(src);
           }
           return {
@@ -1379,13 +1162,13 @@ export function createFocusHandoffPlugin({ mode = "handoff_fix", withLiveScene =
             resolveDir: path.dirname(args.path),
           };
         }
-        if (resolved === targets.state && (enableHandoffFix || withLiveScene)) {
+        if (resolved === targets.state && (enableRules || withLiveScene)) {
           hits.state += 1;
           let src = fs.readFileSync(args.path, "utf8");
           if (withLiveScene) {
             src = transformStateSourceForLiveScene(src);
           }
-          if (enableHandoffFix) {
+          if (enableRules) {
             src = transformStateSourceForFocusHandoff(src);
           }
           return {
@@ -1421,10 +1204,10 @@ export function createFocusHandoffPlugin({ mode = "handoff_fix", withLiveScene =
     plugin,
     assertExpectedIntercepts() {
       const expected = {
-        types: enableHandoffFix ? 1 : 0,
-        funnel: enableHandoffFix ? 1 : 0,
-        prompts: enableHandoffFix || withLiveScene ? 1 : 0,
-        state: enableHandoffFix || withLiveScene ? 1 : 0,
+        types: enableRules ? 1 : 0,
+        funnel: enableRules ? 1 : 0,
+        prompts: enablePrompts || withLiveScene ? 1 : 0,
+        state: enableRules || withLiveScene ? 1 : 0,
         llm: withLiveScene ? 1 : 0,
         firewall: withLiveScene ? 1 : 0,
       };
@@ -1443,7 +1226,7 @@ export function createFocusHandoffPlugin({ mode = "handoff_fix", withLiveScene =
 }
 
 /**
- * Loads the target runtime (`baseline`, `handoff_fix`, or `handoff_fix_plus_shift_observe`,
+ * Loads the target runtime (any FOCUS_MODES variant,
  * optionally layered over `live_scene`) into a clean in-memory Node VM sandbox.
  * Zero files written to disk; zero Node built-ins accessible inside the sandbox.
  */
@@ -1457,7 +1240,7 @@ export async function loadFocusHandoffRuntime({
   });
 
   const extraFunnelExports =
-    mode === "baseline" ? "" : ", getFocusDisplayLabel, getFocusIdentityNames";
+    usesRules(mode) ? ", getFocusDisplayLabel, getFocusIdentityNames" : "";
   const extraStateExports = withLiveScene ? ", isLiveSceneContinue" : "";
 
   const entrySource = `

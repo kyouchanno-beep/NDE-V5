@@ -5,7 +5,7 @@ import test from "node:test";
 import {
   runAllFocusHandoffReplays,
   type FocusRuntime,
-  type FocusRuntimeMode,
+  type ScenarioVariantSnapshot,
 } from "./replay.ts";
 import {
   PROD_FUNNEL,
@@ -17,7 +17,12 @@ import {
   replaceExactOnceStrict,
 } from "./transforms.mjs";
 
+import { describeFocus } from "./description.ts";
+
 const replayPromise = runAllFocusHandoffReplays();
+const ruleModes = ["handoff_rules", "handoff_fix_plus_shift_observe"] as const;
+const candidates = ["handoff_fix", ...ruleModes] as const;
+const allModes = ["baseline", ...candidates] as const;
 
 test("transforms: exact-1-match anchor guard throws loudly on 0 or >1 hits", () => {
   assert.throws(
@@ -31,9 +36,10 @@ test("transforms: exact-1-match anchor guard throws loudly on 0 or >1 hits", () 
   assert.equal(replaceExactOnceStrict("alpha beta", "beta", "gamma", "test:once"), "alpha gamma");
 });
 
-test("transforms: all 3 modes and live_scene coexistence load cleanly with exact intercepts", async () => {
+test("transforms: all 4 modes and live_scene coexistence load cleanly with exact intercepts", async () => {
   const base = await loadFocusHandoffRuntime({ mode: "baseline" });
   const fix = await loadFocusHandoffRuntime({ mode: "handoff_fix" });
+  const rules = await loadFocusHandoffRuntime({ mode: "handoff_rules" });
   const shift = await loadFocusHandoffRuntime({ mode: "handoff_fix_plus_shift_observe" });
   const live = (await loadFocusHandoffRuntime({
     mode: "handoff_fix_plus_shift_observe",
@@ -41,54 +47,104 @@ test("transforms: all 3 modes and live_scene coexistence load cleanly with exact
   })) as unknown as FocusRuntime;
 
   assert.deepEqual(base.hits, { types: 0, funnel: 0, prompts: 0, state: 0, llm: 0, firewall: 0 });
-  assert.deepEqual(fix.hits, { types: 1, funnel: 1, prompts: 1, state: 1, llm: 0, firewall: 0 });
+  assert.deepEqual(fix.hits, { types: 0, funnel: 0, prompts: 1, state: 0, llm: 0, firewall: 0 });
+  assert.deepEqual(rules.hits, { types: 1, funnel: 1, prompts: 1, state: 1, llm: 0, firewall: 0 });
   assert.deepEqual(shift.hits, { types: 1, funnel: 1, prompts: 1, state: 1, llm: 0, firewall: 0 });
   assert.deepEqual(live.hits, { types: 1, funnel: 1, prompts: 1, state: 1, llm: 1, firewall: 1 });
   assert.equal(typeof live.isLiveSceneContinue, "function");
 });
 
-test("S1 换地点继续切磋: Track 1 keeps baseline scheduling; Track 2 holds candidate while muting old stage", async () => {
+test("纯交接逐步复现基线的状态和调度，换场实验只在 S1 产生差异", async () => {
   const out = await replayPromise;
-  const s1 = out.scenarios.find((s) => s.id === "S1")!;
-
-  // Track 1 (handoff_fix) MUST NOT alter scheduling relative to baseline
-  assert.equal(s1.variants.baseline.funnelMode, "spread");
-  assert.equal(s1.variants.handoff_fix.funnelMode, "spread");
-  assert.equal(s1.variants.baseline.staleOnstageDirection, true);
-  assert.equal(s1.variants.handoff_fix.staleOnstageDirection, true);
-
-  // Track 2 (handoff_fix_plus_shift_observe) holds candidate WITHOUT promoting to converged,
-  // while STILL muting the old workshop stage (`staleOnstageDirection === true`)
-  const t2 = s1.variants.handoff_fix_plus_shift_observe;
-  assert.equal(t2.funnelMode, "candidate");
-  assert.equal(t2.staleOnstageDirection, true);
-  assert.match(t2.brainHandoffLine, /旧舞台已因换场静音，继续观察同一未完事项/);
-  assert.match(t2.syncVerificationLine, /同线已落地事实（仅表已发生，不等于玩家想继续）/);
+  assert.ok(out.identicalHandoffSteps > 0); // The replay asserts macro, micro, compass & wakeup at each step.
+  const decision = ({ mode, syncVerificationLine, brainHandoffLine, ...rest }: ScenarioVariantSnapshot) =>
+    structuredClone(rest);
+  for (const { id, variants } of out.scenarios) {
+    assert.deepEqual(decision(variants.handoff_fix), decision(variants.baseline), id);
+    if (id !== "S1") {
+      const { mode: _rules, ...rules } = variants.handoff_rules;
+      const { mode: _shift, ...shift } = variants.handoff_fix_plus_shift_observe;
+      assert.deepEqual(structuredClone(shift), structuredClone(rules), id);
+    }
+  }
 });
 
-test("S2A & S2B 换办法履约前后: candidate fixes road-scene verification target and factual scene_shifted exit handoff", async () => {
+test("S1 换地点继续切磋：仅换场实验续观，旧舞台仍静音", async () => {
+  const { variants } = (await replayPromise).scenarios.find((s) => s.id === "S1")!;
+  for (const mode of ["baseline", "handoff_fix", "handoff_rules"] as const) {
+    assert.equal(variants[mode].funnelMode, "spread");
+    assert.equal(variants[mode].staleOnstageDirection, true);
+  }
+  const shift = variants.handoff_fix_plus_shift_observe;
+  assert.equal(shift.funnelMode, "candidate");
+  assert.equal(shift.staleOnstageDirection, true);
+  assert.match(shift.brainHandoffLine, /旧舞台已静音/);
+  assert.match(shift.syncVerificationLine, /F4、F6/);
+  assert.deepEqual(shift.wakeup, variants.handoff_rules.wakeup);
+  assert.deepEqual(shift.trackedSparkStatuses, variants.handoff_rules.trackedSparkStatuses);
+  assert.deepEqual(shift.selectedSparkIds, variants.handoff_rules.selectedSparkIds);
+});
+
+test("换场实验要求绑定的进行中切口和可核事实，同名异卡或裸层级不能续观", async () => {
+  const rt = (await loadFocusHandoffRuntime({
+    mode: "handoff_fix_plus_shift_observe",
+  })) as unknown as FocusRuntime;
+  const card = {
+    id: "SP_2_1", sourceType: "thread", status: "available", shownCount: 1,
+    createdFloor: 2, onstage_spark: "工坊水车试转", focusTag: "工坊水车试转",
+  };
+  const turn = {
+    floor: 4, isNewFloorAdvance: true, sparks: [card], consumedIds: [],
+    inProgressIds: [card.id], sceneShifted: false, playerStance: "investing",
+    nextStageMode: "play_picks", factLine: "林砚调试工坊水车试转，车轮仍有异响",
+    factEpistemic: "fact", factCertainty: "confirmed", factInvolved: ["林砚"], improvSeed: "",
+  };
+  const candidate = rt.advanceFunnelOnSync(turn).funnel;
+  assert.equal(candidate.mode, "candidate");
+  const move = { ...turn, floor: 6, funnel: candidate, sceneShifted: true };
+  assert.equal(rt.advanceFunnelOnSync(move).funnel.mode, "candidate");
+  assert.equal(rt.advanceFunnelOnSync({ ...move, factLine: "" }).funnel.mode, "spread");
+  assert.equal(rt.advanceFunnelOnSync({ ...move, factEpistemic: "belief" }).funnel.mode, "spread");
+  const other = { ...card, id: "SP_2_2" };
+  assert.equal(rt.advanceFunnelOnSync({
+    ...move, sparks: [card, other], inProgressIds: [other.id],
+  }).funnel.mode, "spread");
+
+  const converged = rt.advanceFunnelOnSync({ ...move, sceneShifted: false }).funnel;
+  assert.equal(converged.mode, "converged");
+  const next = { ...move, floor: 8, funnel: converged };
+  assert.equal(rt.advanceFunnelOnSync(next).funnel.mode, "converged");
+  assert.equal(rt.advanceFunnelOnSync({
+    ...next, sparks: [{ ...other, funnelLayer: "L1", focusTag: "新船交付" }],
+    inProgressIds: [other.id],
+  }).funnel.mode, "spread");
+});
+
+test("S2A & S2B 纯交接只提示本盒卡题，规则轨另存展示名和换场原因", async () => {
   const out = await replayPromise;
   const s2a = out.scenarios.find((s) => s.id === "S2A")!;
   const s2b = out.scenarios.find((s) => s.id === "S2B")!;
 
-  // S2A: baseline remains stuck on the old road-scene card head; both candidate tracks adopt refined displayFocus
+  // S2A: baseline remains stuck on the old road-scene card head; only rules can persist a refined displayFocus
   assert.match(s2a.variants.baseline.syncVerificationLine, /傍晚槐荫巷口旧灯笼微晃/);
   assert.doesNotMatch(s2a.variants.baseline.syncVerificationLine, /槐荫巷口退银托付/);
-  for (const mode of ["handoff_fix", "handoff_fix_plus_shift_observe"] as FocusRuntimeMode[]) {
+  const text = s2a.variants.handoff_fix;
+  assert.equal(text.funnelDisplayFocus, s2a.variants.baseline.funnelFocus);
+  assert.match(text.syncVerificationLine, /先核对玩家本人输入.*F40、F42.*待核标题.*本盒纵深卡题「槐荫巷口退银托付」.*备选/);
+  assert.match(s2b.variants.handoff_fix.brainHandoffLine, /未细分具体原因/);
+  assert.doesNotMatch(s2b.variants.handoff_fix.brainHandoffLine, /经玩家主动转向|scene_shifted=true/);
+  for (const mode of ruleModes) {
     const v = s2a.variants[mode];
     assert.equal(v.funnelMode, "converged");
     assert.equal(v.funnelDisplayFocus, "槐荫巷口退银托付");
-    assert.match(v.syncVerificationLine, /【当前聚焦焦点】「槐荫巷口退银托付」/);
-    assert.match(v.syncVerificationLine, /同线切口回执（仅表演出状态，不等于玩家仍想继续）/);
-    assert.match(v.syncVerificationLine, /同线已落地事实（仅表已发生，不等于玩家本人想继续）/);
+    assert.match(v.syncVerificationLine, /待核标题「槐荫巷口退银托付」/);
     assert.match(v.syncVerificationLine, /容许不确定按实填 "observing"/);
-    assert.match(v.brainHandoffLine, /当前聚焦「槐荫巷口退银托付」/);
+    assert.match(v.brainHandoffLine, /待核标题「槐荫巷口退银托付」/);
   }
 
-  // S2B: fulfilled via alternate method + scene_shifted=true -> all 3 exit & expire obsolete L1 card;
-  // baseline falsely claims "经玩家主动转向", candidates factually report scene_shifted=true
+  // Only the rule experiments store an explicit exit reason.
   assert.match(s2b.variants.baseline.brainHandoffLine, /经玩家主动转向安全退回多向铺开/);
-  for (const mode of ["handoff_fix", "handoff_fix_plus_shift_observe"] as FocusRuntimeMode[]) {
+  for (const mode of ruleModes) {
     const v = s2b.variants[mode];
     assert.equal(v.funnelMode, "spread");
     assert.equal(v.staleOnstageDirection, true);
@@ -100,15 +156,11 @@ test("S2A & S2B 换办法履约前后: candidate fixes road-scene verification t
   }
 });
 
-test("S3 记下未来约定后散场: all 3 tracks (including Track 2) exit cleanly, retire venue card, and block reopen", async () => {
+test("S3 记下未来约定后散场: all 4 tracks exit cleanly, retire venue card, and block reopen", async () => {
   const out = await replayPromise;
   const s3 = out.scenarios.find((s) => s.id === "S3")!;
 
-  for (const mode of [
-    "baseline",
-    "handoff_fix",
-    "handoff_fix_plus_shift_observe",
-  ] as FocusRuntimeMode[]) {
+  for (const mode of allModes) {
     const v = s3.variants[mode];
     assert.equal(v.funnelMode, "spread");
     assert.equal(v.staleOnstageDirection, true);
@@ -117,14 +169,15 @@ test("S3 记下未来约定后散场: all 3 tracks (including Track 2) exit clea
     assert.equal(v.reopenBlockedRefined, true);
   }
   assert.match(s3.variants.baseline.brainHandoffLine, /经玩家主动转向/);
-  for (const mode of ["handoff_fix", "handoff_fix_plus_shift_observe"] as FocusRuntimeMode[]) {
+  assert.match(s3.variants.handoff_fix.brainHandoffLine, /未细分具体原因/);
+  for (const mode of ruleModes) {
     assert.equal(s3.variants[mode].latestClosedRecord?.exitReason, "scene_shifted");
     assert.match(s3.variants[mode].brainHandoffLine, /scene_shifted=true/);
     assert.doesNotMatch(s3.variants[mode].brainHandoffLine, /经玩家主动转向/);
   }
 });
 
-test("S4 撤掉赌注却另邀对方: candidates retire refined-tag L1 bet card & block refined-alias reopen (catching baseline gap)", async () => {
+test("S4 撤掉赌注却另邀对方: only rule experiments retire refined-tag L1 bet card & block refined-alias reopen (catching baseline gap)", async () => {
   const out = await replayPromise;
   const s4 = out.scenarios.find((s) => s.id === "S4")!;
 
@@ -136,8 +189,12 @@ test("S4 撤掉赌注却另邀对方: candidates retire refined-tag L1 bet card 
   );
   assert.equal(s4.variants.baseline.reopenBlockedRefined, false);
 
-  // Both candidate tracks fix BOTH issues while preserving the new boat-ticket improv_seed
-  for (const mode of ["handoff_fix", "handoff_fix_plus_shift_observe"] as FocusRuntimeMode[]) {
+  assert.equal(s4.variants.handoff_fix.reopenBlockedRefined, false);
+  assert.equal(Object.values(s4.variants.handoff_fix.trackedSparkStatuses)[0], "available");
+  assert.match(s4.variants.handoff_fix.latestImprovDetail, /运河夜游船票/);
+
+  // Both rule tracks fix BOTH issues while preserving the new boat-ticket improv_seed
+  for (const mode of ruleModes) {
     const v = s4.variants[mode];
     assert.equal(v.funnelMode, "spread");
     assert.equal(
@@ -152,15 +209,11 @@ test("S4 撤掉赌注却另邀对方: candidates retire refined-tag L1 bet card 
   }
 });
 
-test("S5 吃完饭自然结束: all 3 tracks (including Track 2) drop to spread without promotion or pierce", async () => {
+test("S5 吃完饭自然结束: all 4 tracks drop to spread without promotion or pierce", async () => {
   const out = await replayPromise;
   const s5 = out.scenarios.find((s) => s.id === "S5")!;
 
-  for (const mode of [
-    "baseline",
-    "handoff_fix",
-    "handoff_fix_plus_shift_observe",
-  ] as FocusRuntimeMode[]) {
+  for (const mode of allModes) {
     const v = s5.variants[mode];
     assert.equal(v.funnelMode, "spread");
     assert.equal(v.staleOnstageDirection, true);
@@ -172,7 +225,7 @@ test("C1 同场两件事 + fde1ef4 归属回归: candidate warns about mixed flo
   const out = await replayPromise;
   const c1 = out.scenarios.find((s) => s.id === "C1")!;
 
-  for (const mode of ["handoff_fix", "handoff_fix_plus_shift_observe"] as FocusRuntimeMode[]) {
+  for (const mode of candidates) {
     const v = c1.variants[mode];
     assert.equal(v.funnelMode, "spread");
     // Preserves fde1ef4 prompt invariants
@@ -180,11 +233,12 @@ test("C1 同场两件事 + fde1ef4 归属回归: candidate warns about mixed flo
     assert.match(v.syncVerificationLine, /尚未确认玩家本人投入/);
     assert.match(v.syncVerificationLine, /同场认真追问\/投入的是另一件事/);
     // Adds mixed-floor guard
-    assert.match(v.syncVerificationLine, /⚠️ 同楼层混有另一件事，严禁把整段混合事实绑给本观察对象/);
+    assert.match(v.syncVerificationLine, /同楼层可能混有另一件事，勿整段绑定/);
+    assert.doesNotMatch(v.syncVerificationLine, /家书/);
   }
 
-  // Explicitly run fde1ef4 omitted-stance attribution check directly inside BOTH candidate runtimes
-  for (const mode of ["handoff_fix", "handoff_fix_plus_shift_observe"] as FocusRuntimeMode[]) {
+  // Explicitly run fde1ef4 omitted-stance attribution check directly inside all candidate runtimes
+  for (const mode of candidates) {
     const rt = (await loadFocusHandoffRuntime({ mode })) as unknown as FocusRuntime;
     const spark = {
       id: "SP_OLD_A",
@@ -232,18 +286,50 @@ test("C1 同场两件事 + fde1ef4 归属回归: candidate warns about mixed flo
   }
 });
 
-test("C2 没有可靠来源: blocks belief free-text seeding, filters plan/uncertain from Sync, and blocks Track 2 shift hold", async () => {
-  const out = await replayPromise;
-  const c2 = out.scenarios.find((s) => s.id === "C2")!;
+test("C2A/B 伙计可误认买主，玩家可以顺势扮演，误会和购买意愿分开", async () => {
+  const { scenarios } = await replayPromise;
+  const belief = scenarios.find((s) => s.id === "C2A")!.variants;
+  const engage = scenarios.find((s) => s.id === "C2B")!.variants;
+  for (const mode of allModes) {
+    assert.equal(belief[mode].brainDeliveryStatus, "offline_inspection_only");
+    assert.match(belief[mode].beliefLedgerLine!, /主观.*买下.*知情.持有者：伙计/);
+    assert.equal(belief[mode].beliefLedgerLine, engage[mode].beliefLedgerLine);
+    assert.equal(engage[mode].funnelMode, "candidate");
+    assert.match(engage[mode].funnelFocus, /扮作买主/);
+  }
+  assert.equal(belief.baseline.funnelMode, "candidate");
+  assert.equal(belief.handoff_fix.funnelMode, "candidate");
+  assert.match(belief.baseline.syncVerificationLine, /想买下/);
+  for (const mode of candidates) {
+    assert.doesNotMatch(belief[mode].syncVerificationLine, /想买下/);
+    assert.doesNotMatch(belief[mode].brainHandoffLine, /想买下/);
+    assert.match(engage[mode].syncVerificationLine, /同楼即兴切口.*扮作买主/);
+  }
+  for (const mode of ruleModes) assert.equal(belief[mode].funnelMode, "spread");
+});
 
-  // Baseline seeded a free-text Candidate on subjective `belief`; both candidates reject it
-  assert.ok(c2.variants.baseline.extraNotes.some((n) => n.includes("mode=candidate")));
-  for (const mode of ["handoff_fix", "handoff_fix_plus_shift_observe"] as FocusRuntimeMode[]) {
+test("同楼另有事实不能把无卡的主观看法变成核验标题", async () => {
+  const rt = (await loadFocusHandoffRuntime({ mode: "handoff_fix" })) as unknown as FocusRuntime;
+  const state = rt.createDefaultState();
+  state.micro.recentFacts = [
+    { floor: 4, fact: "有人猜他会买地", epistemicType: "belief", certainty: "confirmed" },
+    { floor: 4, fact: "当晚下过雨", epistemicType: "fact", certainty: "confirmed" },
+  ];
+  const text = describeFocus(state, {
+    focus: "他会买地", originFloor: 4, lastActiveFloor: 4, sourceSparkIds: [],
+    entities: [], evidenceExcerpts: [], engagedTurns: 1,
+  });
+  assert.match(text, /F4.*持有者/);
+  assert.doesNotMatch(text, /买地|下过雨/);
+});
+
+test("C2 未执行计划不作兴趣证据，换场不续观", async () => {
+  const c2 = (await replayPromise).scenarios.find((s) => s.id === "C2")!;
+  for (const mode of candidates) {
     const v = c2.variants[mode];
-    assert.ok(v.extraNotes.some((n) => n.includes("mode=spread")));
     assert.equal(v.funnelMode, "spread");
     assert.doesNotMatch(v.syncVerificationLine, /学徒计划明早替林砚去打听染坊清仓底价/);
-    assert.match(v.syncVerificationLine, /同阶段主观判断\/推测\/NPC未执行计划已排除出兴趣依据/);
+    assert.match(v.syncVerificationLine, /不作既成事实或玩家兴趣依据/);
   }
 });
 
@@ -251,7 +337,7 @@ test("C3 明确退出后 NPC 单方面拉回 + 换名防绕过: both original an
   const out = await replayPromise;
   const c3 = out.scenarios.find((s) => s.id === "C3")!;
 
-  for (const mode of ["handoff_fix", "handoff_fix_plus_shift_observe"] as FocusRuntimeMode[]) {
+  for (const mode of ruleModes) {
     const v = c3.variants[mode];
     assert.equal(v.funnelMode, "spread");
     assert.equal(v.latestClosedRecord?.exitReason, "player_withdrawing");
@@ -265,16 +351,16 @@ test("structural safety: rename never resets unengagedBoxes, legacy saves stay n
   const out = await replayPromise;
   const { safety } = out;
 
-  for (const mode of ["handoff_fix", "handoff_fix_plus_shift_observe"] as FocusRuntimeMode[]) {
+  for (const mode of candidates) {
     // 1) Rename does NOT reset unengagedBoxes (2nd unengaged box aborts cleanly)
     assert.equal(safety.renameDoesNotResetUnengaged[mode].modeAfterMerge, "spread");
     assert.equal(safety.renameDoesNotResetUnengaged[mode].closedOutcome, "aborted");
-    assert.equal(safety.renameDoesNotResetUnengaged[mode].exitReason, "unengaged_timeout");
+    assert.equal(safety.renameDoesNotResetUnengaged[mode].exitReason, mode === "handoff_fix" ? undefined : "unengaged_timeout");
 
     // 2) Legacy save compatibility (no exitReason -> neutral wording, never "经玩家主动转向")
     assert.equal(safety.legacySaveCompat[mode].sanitizedOk, true);
     assert.equal(safety.legacySaveCompat[mode].avoidsFalseActivePivot, true);
-    assert.match(safety.legacySaveCompat[mode].brainHandoffLine, /旧档记录未细分具体原因/);
+    assert.match(safety.legacySaveCompat[mode].brainHandoffLine, /记录未细分具体原因/);
 
     // 3) focusTag onstage safety: @D0 exercised with empty inProgressSummary, zero backstage secret leak
     assert.ok(safety.focusTagOnstageSafety[mode].d0PromptText.includes("槐荫巷口退银托付"));
@@ -294,7 +380,7 @@ test("structural safety: rename never resets unengagedBoxes, legacy saves stay n
   assert.equal(safety.liveSceneCoexistence.s2BrainHasFactualSceneShifted, true);
 });
 
-test("policy audit: transforms.mjs introduces zero keyword wordlists and production files stay untouched", () => {
+test("静态检查：补丁没有动态正则，生产锚点文件均存在", () => {
   const transformsSrc = fs.readFileSync(
     path.join(REPO_ROOT, "scripts", "focus-handoff", "transforms.mjs"),
     "utf8"
