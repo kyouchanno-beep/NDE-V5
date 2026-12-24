@@ -9,6 +9,8 @@ import { arrangementLines, arrangementSpec, reviseInstructions, reviseStageRows 
 import { agencyLines, agencySpec } from "./candidate.mjs";
 import { thirdLines, thirdSpec, reviseThirdInstructions } from "./third.mjs";
 import { fifthLines, fifthSpec, reviseFifthInstructions } from "./fifth.mjs";
+import { sixthLines, sixthSpec, reviseSixthInstructions } from "./sixth.mjs";
+import { installSix } from "../curator-scroll/install.mjs";
 import { installCurator } from "../curator-live/install.mjs";
 import { fourthLines, fourthSpec, reviseFourthInstructions } from "./fourth.mjs";
 
@@ -24,12 +26,17 @@ function fourthSource(js) {
   return reviseFourthInstructions(thirdSource(js));
 }
 
+function fifthSource(js) {
+  return reviseFifthInstructions(fourthSource(js));
+}
+
 const drafts = new Map([
   [1, { spec: agencySpec, lines: agencyLines, prepare: js => js }],
   [2, { spec: arrangementSpec, lines: arrangementLines, prepare: secondSource }],
   [3, { spec: thirdSpec, lines: thirdLines, prepare: thirdSource }],
   [4, { spec: fourthSpec, lines: fourthLines, prepare: fourthSource }],
-  [5, { spec: fifthSpec, lines: fifthLines, prepare: js => reviseFifthInstructions(fourthSource(js)), install: installCurator }],
+  [5, { spec: fifthSpec, lines: fifthLines, prepare: fifthSource, install: installCurator }],
+  [6, { spec: sixthSpec, lines: sixthLines, prepare: js => reviseSixthInstructions(fifthSource(js)), install: installSix }],
 ]);
 
 function getDraft(number) {
@@ -127,6 +134,6 @@ export async function buildAgencyPair(outputDir, draft = 1) {
 if (process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url) {
   const draft = process.argv.length === 3 ? 1 :
     [...drafts.keys()].find(n => process.argv.length === 4 && process.argv[3] === `--draft=${n}`);
-  if (!draft) throw new Error("用法 node scripts/agency-playtest/build-agency-playtest.mjs <仓库外目录> [--draft=2|--draft=3|--draft=4|--draft=5]");
+  if (!draft) throw new Error("用法 node scripts/agency-playtest/build-agency-playtest.mjs <仓库外目录> [--draft=2|--draft=3|--draft=4|--draft=5|--draft=6]");
   console.log(await buildAgencyPair(process.argv[2], draft));
 }
