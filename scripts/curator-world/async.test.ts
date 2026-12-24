@@ -66,7 +66,7 @@ function fixture() {
       getSTContext: () => ({ chat }),
       fetchImpl: async (_url, init) => {
         calls.push(String(init?.body));
-        return hold;
+        return (await hold).clone();
       },
     },
     resolveLiveChatIdentity: () => identity,
@@ -431,4 +431,88 @@ test("新一期请求在途时，前期待核仍可收到交付回执。后续�
   assert.ok(!tick(last).text.includes(proposed.development));
   assert.equal(o.state.macro.curatorReview?.floor, 2);
   assert.equal(o.state.macro.curatorWorld, undefined);
+});
+
+test("慢接口仍能交付，按正常节奏游玩无需守着推演。没有独立倒计时或重复请求", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const { o, calls, api, begin, advance, tick, reply } = fixture();
+  let signal: AbortSignal | undefined;
+  const request = api.callLlmApi;
+  api.callLlmApi = p => {
+    assert.equal(p.timeoutMs, undefined);
+    return request(p);
+  };
+  const send = o.host.fetchImpl!;
+  o.host.fetchImpl = async (url, init) => {
+    signal = init!.signal!;
+    return send(url, init);
+  };
+  const background = begin();
+  const later = advance();
+  t.mock.timers.tick(600_000);
+  assert.equal(signal?.aborted, false);
+  assert.equal(calls.length, 1);
+  reply();
+  await background;
+  assert.equal(o.state.macro.curatorWorld, undefined);
+  assert.equal(o.state.macro.curatorReview?.floor, 2);
+  const next = tick(later);
+  assert.ok(next.text.includes(proposed.development));
+  await next.commit();
+  assert.equal(o.state.macro.curatorReview?.deliveredAt, 4);
+  assert.ok(!tick(later).text.includes(proposed.development));
+  assert.equal(calls.length, 1);
+});
+
+test("单独停止后台请求能解开占用，保留同意。旧按钮和无视取消的旧返回都不影响下一期", async () => {
+  const { o, begin, advance, tick, reply, calls } = fixture();
+  const old = begin();
+  const stop = status(o).stop!;
+  stop();
+  assert.equal(status(o).enabled, true);
+  assert.equal(status(o).stop, undefined);
+  const ctx = advance();
+  o.state.micro.recentFacts.push({
+    source: "sync", floor: 4, fact: ctx.latestAssistantTurn!.proseExcerpt,
+    epistemicType: "fact", certainty: "confirmed",
+  });
+  o.state.macro.arcWave.tidalPhase = "peak";
+  const later = tick(ctx);
+  o.state = structuredClone(o.state);
+  o.state.macro.lastBrainFloor = 4;
+  o.state.macro.arcWave.tidalPhase = "aftermath";
+  const current = later.commit();
+  assert.equal(calls.length, 2);
+  stop();
+  assert.ok(status(o).stop);
+  reply({ retire: [], changes: [] });
+  await Promise.all([current, old]);
+  assert.equal(o.state.macro.curatorWorld?.floor, 4);
+  assert.equal(o.state.macro.curatorReview, undefined);
+  assert.equal(status(o).stop, undefined);
+});
+
+test("接口失败、截断、格式错误、条目核验分别显示，不显示原始返回或重试", async () => {
+  const cases = [
+    [{ ok: false, errorKind: "timeout" }, "超时"],
+    [{ ok: false, errorKind: "network_error" }, "网络连接"],
+    [{ ok: false, errorKind: "parse_failed" }, "格式"],
+    [{ ok: true, finishReason: "length", parsedJson: response }, "截断"],
+    [{ ok: true, parsedJson: { ...response, changes: [{ ...proposed, quote: "捏造的依据" }] } }, "核验"],
+  ] as const;
+  for (const [res, reason] of cases) {
+    const { o, api, begin } = fixture();
+    let calls = 0;
+    api.callLlmApi = async () => {
+      calls++;
+      return { durationMs: 0, rawText: "", thinking: "", cleanText: "", parsedJson: null,
+        estPromptTokens: 0, estCompletionTokens: 0, error: "private provider detail", ...res };
+    };
+    await begin();
+    assert.equal(calls, 1);
+    assert.ok(status(o).label.includes(reason));
+    assert.ok(!status(o).label.includes("private"));
+    assert.equal(o.state.macro.curatorWorld, undefined);
+    assert.equal(o.state.macro.curatorReview, undefined);
+  }
 });

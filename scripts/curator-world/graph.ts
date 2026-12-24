@@ -133,6 +133,10 @@ export function mount(dialog: HTMLDialogElement, book: ScrollBook, check: () => 
       ),
     );
     pane.querySelector("button")!.className = "cw-enable";
+    if (s.stop) pane.append(button("仅停止本次推演，保留待核材料", () => {
+      s.stop?.();
+      show(2);
+    }));
   }
   function graph() {
     const range = el("input");

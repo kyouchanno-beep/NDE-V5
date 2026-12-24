@@ -85,9 +85,11 @@ export function forReview(r: Review) {
   const visible = r.entries.filter(e => e.kind !== "pursuit");
   const linked = new Set(visible.flatMap(e => e.dependsOn ?? []));
   const local = new Set(visible.map(e => e.id));
+  const priorIds = [...linked].filter(id => !local.has(id));
   const items = visible.map(e => ({
     假设号: linked.has(e.id) ? e.id : undefined,
     承接假设不代表知情: e.dependsOn?.filter(id => local.has(id)),
+    可能承接的旧行动: e.dependsOn?.some(id => !local.has(id)) ? e.dependsOn.filter(id => !local.has(id)) : undefined,
     人物: e.actor,
     [e.kind === "move" ? "行动假设" : e.kind === "belief" ? "认知假设" : "局面假设"]: e.development,
     可能影响: e.effect,
@@ -100,5 +102,5 @@ export function forReview(r: Review) {
     "先核对此后实演、知情渠道和当前约束。冲突、过时或证据不足就舍弃。即使仍有可能，也只作备选，绝不能据此认定发生、授予权限、写进事实或透露幕后。",
     JSON.stringify(items),
   ].join("\n");
-  return { floor: r.floor, text, retire: r.retire };
+  return { floor: r.floor, text, retire: r.retire, priorIds };
 }

@@ -1,7 +1,31 @@
 import type { HarvestedContext } from "../../nde-v5/types";
 import { division, forBrain, type Entry, type State, type World } from "./world";
+import { confirmed } from "./period";
 
-type Review = { text: string; floor: number; retire: string[] };
+type Review = { text: string; floor: number; retire: string[]; priorIds?: string[] };
+
+// The full record stays available to Curator. Across volumes, bring back
+// old business for returning parties and for actions that depend on it.
+// No matching names in prose, no assumption that participation means knowledge.
+function inPlay(live: Entry[], source: State, floor: number, referred: string[]) {
+  const { volumeStartFloor: start, lastBrainFloor } = source.macro;
+  if (!start || start > lastBrainFloor || !live.some(e => e.floor < start)) return live;
+  const involved = new Set(source.micro.recentFacts
+    .filter(f => f.source === "sync" && confirmed(f) && f.floor > lastBrainFloor && f.floor <= floor)
+    .flatMap(f => f.involvedEntities ?? []));
+  const keep = new Set(referred);
+  // Links always point backward. Follow the consequences of a return, then
+  // recover the premises needed to understand those consequences.
+  for (const e of live) {
+    if (e.floor >= start || involved.has(e.actor) || e.dependsOn?.some(id => keep.has(id)))
+      keep.add(e.id);
+  }
+  for (let i = live.length - 1; i >= 0; --i) {
+    const e = live[i];
+    if (keep.has(e.id)) for (const id of e.dependsOn ?? []) keep.add(id);
+  }
+  return live.filter(e => keep.has(e.id));
+}
 
 // Tick can already exceed the shared harvest budget before optional additions.
 // Rebuild the two dispensable sections from the actual inputs to the compiler.
@@ -82,7 +106,8 @@ export function deliver(
   if (ctx.budgets && (!Number.isSafeInteger(budget) || budget! <= 0)) return unchanged;
   let limit = (budget ?? Infinity) - system.length;
   const live = prior?.entries.filter(e => e.endedAt === undefined && e.kind !== "pursuit") ?? [];
-  const render = (entries: Entry[]) => prior && entries.length ? forBrain({ ...prior, entries }) + "\n\n" : "";
+  const render = (entries: Entry[], refs?: string[]) =>
+    prior && entries.length ? forBrain({ ...prior, entries }, refs) + "\n\n" : "";
   const insert = (base: string, block: string) => base.slice(0, -tail.length) + block + tail;
   if (!enabledSource) {
     // Disabled runs still respect established moves, using only unclaimed space.
@@ -114,20 +139,21 @@ export function deliver(
   // Re-reading the old world on a later Tick must not silently remove the
   // caveat that accompanied the review. Only a new survey can retire it.
   const disputed = new Set(attached ? late?.retire : previouslyFlagged);
-  const predecessors = new Set(fresh.flatMap(e => e.dependsOn ?? []));
+  const referred = attached ? late?.priorIds ?? [] : [];
+  const predecessors = new Set([...referred, ...fresh.flatMap(e => e.dependsOn ?? [])]);
   const rank = (e: Entry) => disputed.has(e.id) ? 3 :
     e.floor === prior?.floor ? 0 : predecessors.has(e.id) ? 1 : 2;
-  const ordered = live
+  const ordered = inPlay(live, enabledSource, ctx.lastFloor, referred)
     .map(e => disputed.has(e.id)
       ? { ...e, condition: "该项可能已经失效，须对照此后实演复核。" + e.condition }
       : e)
     .sort((a, b) => rank(a) - rank(b) || b.floor - a.floor);
-  let history = render(ordered);
+  let history = render(ordered, referred);
   if (history.length > available) {
     const selected: Entry[] = [];
     history = "";
     for (const item of ordered) {
-      const proposal = render([...selected, item]);
+      const proposal = render([...selected, item], referred);
       if (proposal.length <= available) {
         history = proposal;
         selected.push(item);

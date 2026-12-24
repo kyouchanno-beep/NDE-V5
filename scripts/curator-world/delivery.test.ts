@@ -147,3 +147,50 @@ test("余额优先交付新变化所依赖的完整行动，退场建议不执�
   assert.equal(other.endedAt, undefined);
   assert.ok(!wide.user.includes(privateIdea.development));
 });
+
+test("换卷后找回当事人引出的变化与来由，远处旧事不常驻，不靠正文提名或只看谁知情", () => {
+  const { state, user, system, tail, room, world } = fixture();
+  state.macro.volumeStartFloor = 26;
+  const offer = { ...entry(8, "剧团让出了周末的排练场"), actor: "剧团" };
+  const plan = { ...entry(10, "夜班领班给合唱团定下了周末的场地"), actor: "领班", dependsOn: [offer.id] };
+  const effect: Entry = {
+    ...entry(12, "合唱团终于能凑齐两班人"), actor: "合唱团", kind: "opening", authority: "open",
+    access: "团员没听说剧团让场。", dependsOn: [plan.id],
+  };
+  const other = { ...entry(20, "旧船的保险另有安排"), actor: "商会" };
+  const fresh = { ...entry(28, "车队加开了夜班车"), actor: "车队" };
+  const prior = world(offer, plan, effect, other, fresh);
+  const saved = structuredClone(prior);
+  state.micro.recentFacts = [{
+    source: "sync", floor: 30, fact: "领班送来新班表。", involvedEntities: ["领班"],
+    holders: ["商会"], certainty: "confirmed", epistemicType: "fact",
+  }];
+  const current = () => deliver(room(9000), system, "商会\n" + user, tail, prior, undefined, state).user;
+  const handoff = current();
+  for (const e of [offer, plan, effect, fresh]) assert.ok(handoff.includes(e.development));
+  assert.ok(handoff.includes(effect.access));
+  assert.ok(!handoff.includes(other.development));
+  state.micro.recentFacts[0].supersededById = "correction";
+  assert.ok(!current().includes(plan.development));
+  state.micro.recentFacts.push({
+    source: "sync", floor: 30, fact: "商会闭门。", involvedEntities: ["商会"],
+    certainty: "confirmed", epistemicType: "fact",
+  });
+  assert.ok(current().includes(other.development));
+  assert.deepEqual(prior, saved);
+});
+
+test("迟到假设承接的早年行动按原编号对照，未采纳的下游影响不混进旧账", () => {
+  const { state, user, system, tail, room, world, late } = fixture();
+  state.macro.volumeStartFloor = 26;
+  const source = entry(8, "船主把旧船转给了邮局。");
+  const unrelated = entry(10, "铸币厂停工。");
+  const prior = world(source, unrelated);
+  const link = { ...late, priorIds: [source.id] };
+  const res = deliver(room(5000), system, user, tail, prior, link, state);
+  assert.ok(res.attached);
+  assert.ok(res.user.includes(source.development));
+  assert.ok(res.user.includes('"行动号":"' + source.id + '"'));
+  assert.ok(!res.user.includes(unrelated.development));
+  assert.equal(prior.entries.length, 2);
+});

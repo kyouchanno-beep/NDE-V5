@@ -12,7 +12,7 @@ import { toggle, prepare, after, status, stamp, attach, cancel } from "./runtime
 import { network, publicIndex } from "./graph";
 import { reconcileLoadedChatState, rollbackToFloor, saveFloorCheckpoint } from "../../nde-v5/state";
 
-const dir = mkdtempSync(join(tmpdir(), "nde-w4-"));
+const dir = mkdtempSync(join(tmpdir(), "nde-w5-"));
 cleanup(() => rmSync(dir, { recursive: true, force: true }));
 const pair = await buildWorld(dir);
 const read = (file: string) => JSON.parse(readFileSync(file, "utf8"));
@@ -145,7 +145,7 @@ function wrapAct(o: any, ctx: ReturnType<typeof context>) {
 
 test("独立六稿保持原样，新包可回退，锚点漂移拒绝打包", () => {
   assert.ok(!six.content.includes("你负责世界推演"));
-  assert.equal(pack.id, "nde_v5_world_trial_4");
+  assert.equal(pack.id, "nde_v5_world_trial_5");
   assert.notEqual(six.id, pack.id);
   assert.equal(pack.enabled, false);
   assert.throws(() =>

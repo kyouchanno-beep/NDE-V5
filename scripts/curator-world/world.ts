@@ -43,15 +43,16 @@ export type Material = ReturnType<typeof collect>;
 // Only the opt-in run gets this division of work. The base writer must stay
 // able to produce a complete scene without waiting for an independent result.
 export const division =
-  "【世界推演已开启】跨阶段另有人追踪各方自己的事。你仍独立编排眼前的戏和长程期待，不等推演。若别人的行动已改变局势，站在受到影响的一方想，他现在有什么原先办不到的办法，或有什么再也换不来？选值得玩家亲历的差别，没牵动这里就让事情留在远处。别为预想的收场倒填场外历史。";
+  "【世界推演已开启】跨阶段另有人追踪各方自己的事。你仍独立编排眼前的戏和长程期待，不等推演。分清事情发生、消息送达和玩家能赶到的时点。若消息落后，当事人会按自己知道的情况怎么办？让玩家接触得到的变化影响玩法，也允许他比别人先发现机会。没牵动这里的事留在远处。别为预想的收场倒填场外历史。";
 
 export const charter = [
   "你负责世界推演。把镜头拿掉，忘掉编剧想让谁碰面。沿着各人自己要办的事，从上期推演走到本期末。哪些事在这期间已经办了、改了办法或放下了？人在别处，也有可能独自办成。还在现场争取的结果留给现场。不要续写当前桥段、设计切口或替玩家挑故事。",
-  "从还没办完的事回看这段时间。谁在忙自己的事，却恰好改变了别人手里的条件？把这件事抽走，对方还会照原样办吗？若有差别，顺着对方自己的需要往前走。来得及且有理由，他也可以已经换了办法，影响再往外传。条件变了却仍无人行动也成立。无关的人不必凑到一起。",
+  "从各方还想办的事出发。沿本期实演往前走，事情发生、消息传到、本人有空动手可能相隔很久。一个人的办法在哪儿用上了另一个人做过的事，或因此落空？若抽掉前因，对方照样会做，就别硬连。来得及且有理由，推到对方已经采取的应对，继续看它又改变了谁的余地。互不相干也成立。",
+  "最后站在本期末回看。条件还在吗？把只解释过去的过程留在推演里，交出此刻仍有分量的差别，连同理解它必需的前因。若事情已过，仍可能有人据旧消息行动，或有人从此愿意为另一个人做以前不肯做的事。若只是照计划准备、没人因此多了或少了什么，原计划留在原处即可。",
   "人可以受影响却不知道缘故。若靠消息才会行动，交代消息怎样传到此人手里，他会当成什么；若只受实际条件影响，别顺带让他知情。关系也会这样变化，先前的理由消失以后，他还愿意为谁费哪份心？根据经历判断，不预设亲近、疏远或冲突。",
   "世界书、原文、底牌和上期推演都是资料。尊重已发生的事实、设定和卡控，旧底牌里的设想不能证明后来已经办成。只推进在本期有时间和条件发生的新变化，不补造过往。先前的行动已经有人办过，不换人重办。没有新变化可以留空。",
   '只返回一个 JSON 对象。retire 填已不再制约现在的旧条目 id，未列出的自动延续。changes 只写新增变化，一件事不重复入账。没有变化可返回 {"retire":[],"changes":[]}。',
-  "changes 每项写 kind、actor、basis、quote、development、effect、access、condition、authority。actor 用具体行动者或势力原名。basis 取证据表键，quote 逐字摘该条中有用的原句。development 写此人自己的进展，不复述剧情。effect 说清谁原来的什么做法或代价因此变了。access 分开谁经何途径知道什么、谁还不知道，condition 说明有效前提和什么会使它改变。",
+  "changes 每项写 kind、actor、basis、quote、development、effect、access、condition、authority。actor 用具体行动者或势力原名。basis 取证据表键，quote 逐字摘该条中有用的原句。development 落到此人办到哪一步。effect 写到本期末谁的什么办法、代价或意愿因此不同，尚未用上的余地仍然敞开。access 分开谁经何途径知道什么、谁还不知道，condition 说明有效前提和什么会使它改变。",
   "若直接承接另一项幕后行动，另用 via 数组指向那项 move。上期仍有效的行动填其 W 开头的 id，本次前文行动填它在 changes 中的序号（从 1 起的整数）。每个行动者仍需自己的依据和行动窗口。只因实演而变或无此承接就省去 via。别引用看法、未决、待核材料或预想的后果。",
   "kind=move 仅限当前时点以前、NPC 权限内、确有行动时间与条件的自主新行动。authority=npc。不得代玩家行动或利用其未授权的资源，不处理卡控结算、重大生死、尚待玩家回应和不可逆的玩家抉择。用 enacted=true 且 actors 含该人名的 basis，旧依据也可，另附 window 对象，source 取 current=true 的证据表键，quote 逐字取本期已发生的时间流逝或行动条件改变的依据。人物不必在本期再次出场。其他一律 authority=open。kind=belief 仅是当事人判断，kind=opening 只交已经出现、别人现在可以利用的条件与尚未确定的可能。无法确认就留白。",
   "kind=pursuit 只给下期世界推演，authority=open，沿用同一组字段。basis 须是 enacted=true 且 actors 含当事人的原始依据。development 写他自己仍想办的事，effect 写谁的条件与此相干，condition 写下一次值得重新判断的条件。旧事仍成立就沿用，变化后撤旧留新。未决事项和迟到的线索都不能证明已行动。",
@@ -165,6 +166,12 @@ export function collect(ctx: HarvestedContext, s: State, previous?: World, revie
     本期行动窗口起点不含: since,
     上版编排截至: m.lastBrainFloor,
     时间参考: s.micro.inWorldTimeAnchor,
+    // An index into the existing evidence. Floors order the reported events,
+    // never establish how much in-world time an actor had or what they knew.
+    本期实演按楼序: Object.entries(evidence)
+      .filter(([, src]) => src.current)
+      .sort(([, a], [, b]) => a.floor - b.floor)
+      .map(([id]) => id),
     跨期涉及者不代表知情: [...actors].map(([name, refs]) => ({
       名称: name,
       依据按时序: refs.sort((a, b) => evidence[a].floor - evidence[b].floor),
@@ -342,10 +349,10 @@ export function accept(input: Material, raw: unknown, prefix: string): World | u
 // Only the actor's own move has happened. Never promote its projected
 // effects, witnesses' beliefs or opportunities along with it. The full
 // evidence remains on the world record, not in each new five-zone draft.
-export function forBrain(w: World): string {
+export function forBrain(w: World, referred: string[] = []): string {
   const active = w.entries.filter((e) => e.endedAt === undefined && e.kind !== "pursuit");
   if (!active.length) return "";
-  const linked = new Set(active.flatMap(e => e.dependsOn ?? []));
+  const linked = new Set([...referred, ...active.flatMap(e => e.dependsOn ?? [])]);
   const visible = new Set(active.map(e => e.id));
   const group = (kind: Ripple["kind"]) =>
     active.filter((e) => e.kind === kind).map((e) => ({
@@ -366,6 +373,6 @@ export function forBrain(w: World): string {
       当事人的看法: group("belief"),
       尚未确定的可能: group("opening"),
     }),
-    "沿着改变查到现在谁手里多了或少了什么。可以只演最末端的差别，来龙去脉留给有机会接触的人。眼下无关就不演。",
+    "先看末端。哪件事让眼前这个人终于能换个做法，或仍会按旧打算碰壁？只演有来路的差别，来龙去脉留给有机会接触的人。眼下无关就不演。",
   ].join("\n");
 }

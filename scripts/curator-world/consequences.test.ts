@@ -3,7 +3,7 @@ import { test } from "node:test";
 import { createDefaultState } from "../../nde-v5/state";
 import { context } from "../agency-playtest/test-support";
 import { periodAt } from "./period";
-import { pending, readReview } from "./retention";
+import { forReview, pending, readReview } from "./retention";
 import { accept, collect, forBrain, readWorld, type State, type Ripple } from "./world";
 
 // Invented replies. These tests check which links survive a change of
@@ -123,4 +123,28 @@ test("换卷紧接余波时，旧场失效且未决当事人有新实演才重�
   assert.equal(submit({ ...claim, via: ["W6-0"] }), undefined);
   assert.equal(submit({ ...claim, quote: wish.development }), undefined);
   assert.ok(submit(claim));
+});
+
+test("跨期按已演顺序给出行动窗口，旧依据不冒充本期时间，新的可能可溯源到已成立的行动", () => {
+  const { ctx, state, repair, choice } = example();
+  const prior = accept(collect(ctx, state), { retire: [], changes: [repair] }, "past")!;
+  const next = context("继续。", "天黑时，姚芸才看完报价。", "", 12);
+  state.micro.recentFacts.push({
+    floor: 12, source: "sync", fact: next.latestAssistantTurn!.proseExcerpt, swipeId: 0,
+    involvedEntities: ["姚芸"], epistemicType: "fact", certainty: "confirmed",
+  });
+  state.macro.dormantFacts!.push({
+    floor: 8, source: "sync", fact: "清晨，复业通知还在路上。", epistemicType: "fact", certainty: "confirmed",
+  });
+  const input = collect(next, state, prior);
+  const payload = JSON.parse(input.userPrompt);
+  const timeline = payload.本期实演按楼序.map((id: string) => payload.证据表[id]);
+  assert.deepEqual(timeline.map((e: any) => e.floor), [8, 12, 12]);
+  assert.ok(timeline.every((e: any) => e.current));
+  assert.ok(input.systemPrompt.includes("本期末"));
+  const w = accept(input, { retire: [], changes: [{ ...choice, via: [prior.entries[0].id] }] }, "later")!;
+  const review = forReview(pending(w, "session", next.userName, { volume: 2, end: "aftermath" }, prior))!;
+  assert.deepEqual(review.priorIds, [prior.entries[0].id]);
+  assert.ok(review.text.includes('"可能承接的旧行动":["W6-0"]'));
+  assert.ok(!review.text.includes(repair.development));
 });

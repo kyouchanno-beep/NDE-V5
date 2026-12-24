@@ -106,7 +106,34 @@ export function toggle(o: Session) {
 export function status(o: Session) {
   const c = control(o);
   const usage = o.state.usage as State["usage"] & { worldCalls?: number };
-  return { enabled: c.enabled, label: c.status + " · 已尝试 " + (usage.worldCalls || 0) + " 次" };
+  const active = c.request;
+  // A dialog left open must not stop a different survey or revoke consent.
+  const stop = active && (() => {
+    if (controls.get(o) !== c || c.request !== active) return;
+    active.abort();
+    delete c.request;
+    c.status = "本次已停止，等下一次阶段变化";
+  });
+  return { enabled: c.enabled, label: c.status + " · 已尝试 " + (usage.worldCalls || 0) + " 次", stop };
+}
+
+// Never print raw provider errors or private material in the player UI.
+function failure(reply: LlmCallResult): string | undefined {
+  if (reply.aborted) return "请求已中止";
+  if (reply.finishReason === "length" || reply.errorKind === "truncated_output") return "推演输出被截断";
+  if (!reply.ok) {
+    switch (reply.errorKind) {
+      case "timeout": return "请求超时，未取得推演结果";
+      case "network_error": return "网络连接失败";
+      case "rate_limit": return "接口限流或额度不足";
+      case "auth_error": return "接口鉴权失败";
+      case "safety_refusal": return "模型未接受请求";
+      case "armor_stripped": return "接口未保留工具调用";
+      case "parse_failed": return "推演返回格式无法解析";
+      default: return "推演接口调用失败";
+    }
+  }
+  if (reply.parsedJson == null) return "推演返回格式无法解析";
 }
 function liveChat(o: Session, key: string) {
   if (!o.state.enabled || o.disposed || !key || key !== o.state.chatBindingKey) return;
@@ -301,7 +328,8 @@ export async function after(o: Session, ctx: HarvestedContext, ticket: Ticket, a
       profile: { ...profile },
       expectJson: true,
       signal: ctrl.signal,
-      timeoutMs: 180000,
+      // Use the Brain transport's normal lifetime. The single-flight request
+      // belongs to this chat and can be stopped even while play continues.
       systemPrompt: input.systemPrompt,
       userPrompt: input.userPrompt,
       chatSessionId: o.state.chatSessionId,
@@ -331,13 +359,14 @@ export async function after(o: Session, ctx: HarvestedContext, ticket: Ticket, a
       o.state.usage.estimatedCompletionTokens += reply.estCompletionTokens || 0;
       if (at === "same") o.persistState();
     }
-    const w =
-      reply.ok &&
-      !reply.aborted &&
-      reply.finishReason !== "length" &&
-      accept(input, reply.parsedJson, ticket.prefix);
+    const error = failure(reply);
+    if (error) {
+      c.status = error + "，沿用原有编排";
+      return;
+    }
+    const w = accept(input, reply.parsedJson, ticket.prefix);
     if (!w) {
-      c.status = "未通过核验，沿用原有编排";
+      c.status = "推演条目或依据未通过核验，沿用原有编排";
       return;
     }
     if (at === "advanced") {
