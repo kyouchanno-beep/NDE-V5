@@ -12,7 +12,7 @@ import { toggle, prepare, after, status, stamp, attach, cancel } from "./runtime
 import { network, publicIndex } from "./graph";
 import { reconcileLoadedChatState, rollbackToFloor, saveFloorCheckpoint } from "../../nde-v5/state";
 
-const dir = mkdtempSync(join(tmpdir(), "nde-w3-"));
+const dir = mkdtempSync(join(tmpdir(), "nde-w4-"));
 cleanup(() => rmSync(dir, { recursive: true, force: true }));
 const pair = await buildWorld(dir);
 const read = (file: string) => JSON.parse(readFileSync(file, "utf8"));
@@ -145,7 +145,7 @@ function wrapAct(o: any, ctx: ReturnType<typeof context>) {
 
 test("独立六稿保持原样，新包可回退，锚点漂移拒绝打包", () => {
   assert.ok(!six.content.includes("你负责世界推演"));
-  assert.equal(pack.id, "nde_v5_world_trial_3");
+  assert.equal(pack.id, "nde_v5_world_trial_4");
   assert.notEqual(six.id, pack.id);
   assert.equal(pack.enabled, false);
   assert.throws(() =>
@@ -459,7 +459,8 @@ test("酒馆真实重编在等待期间可继续发言。迟到推演只供后�
   release();
   await turn();
   assert.equal(o.state.macro.curatorWorld, undefined);
-  assert.ok(!JSON.stringify(o.state).includes(move.development));
+  assert.equal(o.state.macro.curatorReview.entries[0].development, move.development);
+  assert.equal(o.state.macro.curatorReview.entries[0].authority, undefined);
   chat.push({ mes: next.latestAssistantTurn!.proseExcerpt });
   Object.assign(ctx, next);
   assert.ok(await tick(), o.statusBanner);
@@ -468,7 +469,8 @@ test("酒馆真实重编在等待期间可继续发言。迟到推演只供后�
   assert.ok(calls[2].includes("学校临时宣布闭馆") && calls[2].includes(move.development));
   assert.ok(calls[2].includes("仅供编剧复核") && !calls[2].includes("幕后已采取的行动"));
   assert.equal(o.state.macro.curatorWorld, undefined);
-  assert.ok(!JSON.stringify(o.state).includes(move.development));
+  assert.equal(o.state.macro.curatorReview.deliveredAt, 4);
+  assert.ok(!JSON.stringify(o.state.micro).includes(move.development));
   assert.ok(!rt.compileAdvisoryCompass(o.state, {}).d0Text.includes(move.development));
   assert.ok(await tick(), o.statusBanner);
   assert.equal(calls.length, 4);

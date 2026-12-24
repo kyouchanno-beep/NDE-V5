@@ -117,7 +117,7 @@ export function mount(dialog: HTMLDialogElement, book: ScrollBook, check: () => 
     const s = status(o);
     pane.append(
       el("h3", "世界自主推演"),
-      el("p", "跨阶段追踪不同人物各自想办的事。未决的事留给下期推演，有人因此能换个办法时再交给编剧。可以照常玩。迟到的结果只作待核参考。图谱和查原文只在本地运行。"),
+      el("p", "你离开之后，有人继续忙自己的事，可能改变别人能做的选择。世界推演会跟进这些变化，交给编剧决定何时值得演。你可以照常玩。图谱和查原文只在本地运行。"),
       el(
         "p",
         "开启后，有前后实演依据的阶段收束或换卷，可能额外调用一次 Brain 接口并产生费用。会发送本聊设定、近轮正文、历史记录和幕后材料。酒馆代发模式暂不支持。",
@@ -129,7 +129,7 @@ export function mount(dialog: HTMLDialogElement, book: ScrollBook, check: () => 
       el("p", s.label),
       el(
         "p",
-        "仅当前聊天生效。刷新页面或换档后需重新开启。关闭会中止未完成的推演并清除待核材料。已发出的请求可能计费。已成立的行动仍会保留。",
+        "迟到的推演随本档保存，仅供复核。刷新或换档后需重新开启才会使用待核材料。手动关闭推演会中止请求并清除本档待核材料，已成立的行动保留。发出的请求可能计费。",
       ),
     );
     pane.querySelector("button")!.className = "cw-enable";

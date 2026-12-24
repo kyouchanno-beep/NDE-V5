@@ -1,7 +1,9 @@
 import type { ApiSettings, HarvestedContext } from "../../nde-v5/types";
 import type { LlmCallParams, LlmCallResult } from "../../nde-v5/llm";
-import { accept, collect, forBrain, readWorld, type Question, type State, type World } from "./world";
+import { accept, collect, readWorld, type State } from "./world";
 import { periodAt, type Survey } from "./period";
+import { forReview, pending, readReview, type Review } from "./retention";
+import { deliver } from "./delivery";
 import { isHiddenRow, hasUnmergedPatch } from "../curator-live/visibility";
 import type { ScrollSession } from "../curator-scroll/source";
 
@@ -51,42 +53,13 @@ export function stamp(chat: Chat, end: number) {
   return a.toString(36) + "." + b.toString(36);
 }
 
-// A late result is a private, one-shot question for a later Tick. It never
-// carries the World object, move authority, old entries, or retirement edits.
-type Review = {
-  floor: number;
-  prefix: string;
-  player: string;
-  text: string;
-};
-function reviewOf(w: World, player: string): Review | undefined {
-  const items = w.entries
-    .filter((e) => e.floor === w.floor && e.kind !== "pursuit")
-    .map((e) => ({
-      人物: e.actor,
-      [e.kind === "move" ? "行动假设" : e.kind === "belief" ? "认知假设" : "局面假设"]: e.development,
-      可能影响: e.effect,
-      知情前提: e.access,
-      适用与失效条件: e.condition,
-    }));
-  if (!items.length) return;
-  const text = [
-    "【迟到的世界推演 · 仅供编剧复核】只看到了 F" + w.floor + "，下列全是未成立的假设。",
-    "先核对此后实演、知情渠道和当前约束。冲突、过时或证据不足就舍弃。即使仍有可能，也只作备选，绝不能据此认定发生、授予权限、写进事实或透露幕后。",
-    JSON.stringify(items),
-  ].join("\n");
-  return { floor: w.floor, prefix: w.prefix, player, text };
-}
-
 type Control = {
   key: string;
   session: string;
-  pending?: Review;
   enabled: boolean;
   status: string;
   request?: AbortController;
   attempted?: Survey & { prefix: string };
-  questions?: { floor: number; prefix: string; player: string; items: Question[] };
 };
 const controls = new WeakMap<Session, Control>();
 function control(o: Session) {
@@ -103,18 +76,32 @@ export function cancel(o: Session, reset = false) {
   const c = controls.get(o);
   if (!c) return;
   c.request?.abort();
-  if (c.request || c.pending || c.questions) c.status = "上次已中止";
+  if (c.request) c.status = "上次已中止";
   delete c.request;
-  delete c.pending;
-  delete c.questions;
   if (reset) controls.delete(o);
   else controls.set(o, { ...c }); // Invalidate earlier Brain tickets as well.
 }
 export function toggle(o: Session) {
-  if (control(o).enabled) cancel(o);
+  if (control(o).enabled) {
+    cancel(o);
+    const c = control(o);
+    c.enabled = false;
+    c.status = "关闭，仅保留已成立的变化";
+    // Only an explicit opt-out discards the review. A reload or chat
+    // switch revokes consent but leaves the untrusted record dormant.
+    // Older checkpoints must not resurrect it after opt-out.
+    if (liveChat(o, o.state.chatBindingKey)) {
+      const boards = [o.state.macro, ...o.state.checkpoints.map(cp => cp.macro as State["macro"])];
+      if (boards.some(board => board.curatorReview)) {
+        for (const board of boards) delete board.curatorReview;
+        o.persistState();
+      }
+    }
+    return;
+  }
   const c = control(o);
-  c.enabled = !c.enabled;
-  c.status = c.enabled ? "等待跨阶段的变化" : "关闭，仅保留已成立的变化";
+  c.enabled = true;
+  c.status = o.state.macro.curatorReview ? "下次编排时核对存档中的待核材料" : "等待跨阶段的变化";
 }
 export function status(o: Session) {
   const c = control(o);
@@ -152,21 +139,9 @@ export function prepare(o: Session, ctx: HarvestedContext) {
     if (!prefix) return;
     const w = readWorld(o.state, ctx.lastFloor, (f) => stamp(chat, f));
     if (c.attempted && c.attempted.prefix !== stamp(chat, c.attempted.floor)) delete c.attempted;
-    const q = c.questions;
-    if (q && (q.player !== ctx.userName.trim() || q.prefix !== stamp(chat, q.floor) || (w && w.floor >= q.floor))) {
-      delete c.questions;
-    }
-    const p = c.pending;
-    if (
-      p &&
-      (p.floor >= ctx.lastFloor ||
-        p.player !== ctx.userName.trim() ||
-        stamp(chat, p.floor) !== p.prefix ||
-        (w && w.floor >= p.floor))
-    ) {
-      delete c.pending;
-      c.status = "推演依据已变，已放弃待核材料";
-    }
+    const review = c.enabled
+      ? readReview(o.state, ctx.lastFloor, ctx.userName.trim(), w, f => stamp(chat, f))
+      : undefined;
     // Do not turn on an in-flight request retroactively.
     return {
       floor: ctx.lastFloor,
@@ -175,7 +150,8 @@ export function prepare(o: Session, ctx: HarvestedContext) {
       // that commit, without feeding it the answer Brain has just written.
       source: o.state,
       prior: w,
-      attached: undefined as Review | undefined,
+      review,
+      attached: false,
       enabled: c.enabled,
       consent: c,
     };
@@ -217,32 +193,25 @@ export function attach(
 ) {
   try {
     if (!ticket) return user;
-    ticket.attached = undefined;
+    ticket.attached = false;
     if (!tail || !user.endsWith("\n" + tail) || ctx.lastFloor !== ticket.floor) return user;
     const c = control(o);
     if (ticket.consent.key !== c.key || ticket.consent.session !== c.session) return user;
     const chat = current(o, ctx);
     if (!chat || stamp(chat, ctx.lastFloor) !== ticket.prefix) return user;
     const enabled = ticket.enabled && ticket.consent === c && c.enabled;
-    // Expire a lost review window before checking prompt size. It must not
-    // prevent a fresh eligible request just because the prompt is still full.
-    if (enabled && c.pending && !canReview(c.pending, ctx, chat, user)) {
-      delete c.pending;
-      c.status = "新楼依据不完整，已放弃待核材料";
-    }
-    let block = "";
-    const fits = (text: string) => room(ctx, system.length + user.length + block.length + text.length + 2);
-    if (ticket.prior) {
-      const entries = ticket.prior.entries.filter((e) => enabled || e.kind === "move");
-      const text = forBrain({ ...ticket.prior, entries });
-      if (text && !fits(text)) return user;
-      if (text) block = text + "\n\n";
-    }
-    if (enabled && c.pending && fits(c.pending.text)) {
-      block += c.pending.text + "\n\n";
-      ticket.attached = c.pending;
-    }
-    return block ? user.slice(0, -tail.length) + block + tail : user;
+    const prior = ticket.prior && !enabled
+      ? { ...ticket.prior, entries: ticket.prior.entries.filter(e => e.kind === "move") }
+      : ticket.prior;
+    const review = enabled && ticket.review?.player === ctx.userName.trim() ? ticket.review : undefined;
+    const late = review && forReview(review);
+    const complete = !!(late && canReview(review, ctx, chat, user));
+    const delivery = deliver(ctx, system, user, tail, prior, complete ? late : undefined,
+      enabled ? ticket.source : undefined, review?.deliveredAt !== undefined ? review.retire : undefined);
+    ticket.attached = delivery.attached;
+    if (late && !delivery.attached)
+      c.status = complete ? "本次编排容量不足，保留待核材料" : "新楼依据不完整，留待下期推演";
+    return delivery.user;
   } catch {
     return user;
   }
@@ -252,26 +221,42 @@ export function attach(
 // Reuse its authorized API profile and transport, with a single POST budget.
 export async function after(o: Session, ctx: HarvestedContext, ticket: Ticket, api: Engine) {
   const c = control(o);
-  if (!ticket?.enabled || ticket.consent !== c || !c.enabled || c.request) return;
+  if (!ticket?.enabled || ticket.consent !== c || !c.enabled) return;
   const floor = ticket.floor;
   const ctrl = new AbortController();
   try {
     const chat = liveChat(o, c.key);
     if (!chat || floor !== ctx.lastFloor || stamp(chat, floor) !== ticket.prefix) return;
-    // This callback runs only on an accepted Brain commit. A late arrival
-    // during that Brain call cannot have been read by it. Keep it for next time.
-    if (c.pending) {
-      if (ticket.attached !== c.pending) return;
-      delete c.pending;
+    // The host clones macro during a commit. A response that arrived during
+    // this Brain call belongs to a later review, never to this receipt.
+    const review = readReview(o.state, floor, ctx.userName.trim(), ticket.prior, f => stamp(chat, f));
+    if (ticket.attached && review && ticket.review?.floor === review.floor &&
+      ticket.review.prefix === review.prefix && review.deliveredAt === undefined) {
+      const current = o.state.macro.curatorReview!;
+      current.deliveredAt = floor;
+      // The normal commit has just checkpointed this same floor. Record
+      // only its delivery receipt. Earlier snapshots must remain replayable.
+      for (const cp of o.state.checkpoints) {
+        if (cp.floor !== floor || cp.swipeId !== ctx.latestAssistantTurn!.swipeId) continue;
+        const saved = (cp.macro as State["macro"]).curatorReview;
+        if (saved?.floor === current.floor && saved.prefix === current.prefix) saved.deliveredAt = floor;
+      }
+      o.persistState();
       c.status = "待核材料已交接至 F" + floor + " 编排，采纳情况未知";
     }
+    // An older review can still be delivered while a new survey is
+    // running. Only the new survey is exclusive, not the receipt.
+    if (c.request) return;
     const profile = o.apiSettings.brain;
     if (
       chat.length !== floor + 1 ||
       (ticket.prior && floor <= ticket.prior.floor) ||
       c.attempted?.prefix === ticket.prefix
     ) return;
-    const period = periodAt(ticket.source, o.state.macro, floor, ticket.prior, c.attempted);
+    const last = review && (!c.attempted || review.floor > c.attempted.floor)
+      ? { ...review.period, floor: review.floor }
+      : c.attempted;
+    const period = periodAt(ticket.source, o.state.macro, floor, ticket.prior, last, review);
     if (!period) return;
     if (profile.provider === "st_fallback") {
       c.status = "请使用独立 Brain 接口，未发出请求";
@@ -283,7 +268,7 @@ export async function after(o: Session, ctx: HarvestedContext, ticket: Ticket, a
     }
     const fetchFn = api.resolveHostFetch(o.host.fetchImpl);
     if (!fetchFn) return;
-    const input = collect(ctx, ticket.source, ticket.prior, c.questions?.items);
+    const input = collect(ctx, ticket.source, ticket.prior, review);
     if (!room(ctx, input.userPrompt.length + input.systemPrompt.length)) {
       c.status = "超出上下文预算，已跳过";
       return;
@@ -304,6 +289,7 @@ export async function after(o: Session, ctx: HarvestedContext, ticket: Ticket, a
       const live = liveChat(o, c.key);
       if (!live || stamp(live, floor) !== ticket.prefix) return;
       if (live.length > floor + 1) {
+        if (!o.state.macro.initialized || o.state.macro.lastBrainFloor < floor) return;
         return world === JSON.stringify(o.state.macro.curatorWorld) ? "advanced" : undefined;
       }
       if (JSON.stringify([o.state.macro, o.state.micro]) === start) return "same";
@@ -355,19 +341,19 @@ export async function after(o: Session, ctx: HarvestedContext, ticket: Ticket, a
       return;
     }
     if (at === "advanced") {
-      c.pending = reviewOf(w, input.player);
-      // No quote, authority or retirement from a late answer. These questions
-      // can only return to Curator, never to the author or a saved checkpoint.
-      const items = w.entries.filter(e => e.floor === floor && e.kind === "pursuit")
-        .map(({ actor, development, condition, effect }) => ({ actor, development, condition, effect }));
-      c.questions = items.length ? { items, floor, prefix: ticket.prefix, player: input.player } : undefined;
-      c.status = c.pending ? "F" + floor + " 推演待下次编排复核，未入账"
-        : c.questions ? "仅供下期推演复核，未入账" : "没有新增待核材料";
+      // Do not rewind to the old floor or checkpoint a partially written
+      // user turn. Save only the pending record on the live branch. The
+      // next normal checkpoint inherits it along with the rest of macro.
+      const r = pending(w, c.session, input.player, period, ticket.prior);
+      o.state.macro.curatorReview = r;
+      o.persistState();
+      c.status = forReview(r) ? "F" + floor + " 推演待下次编排复核，未入账"
+        : r.entries.length || r.retire.length ? "仅供下期推演复核，未入账" : "没有新增待核材料";
       return;
     }
-    delete c.questions;
     w.period = period;
     const next = { ...o.state, macro: { ...o.state.macro, curatorWorld: w } };
+    delete next.macro.curatorReview;
     o.state = api.saveFloorCheckpoint(next, floor, ctx.latestAssistantTurn!.swipeId);
     o.persistState();
     c.status = "已核对至 F" + floor;

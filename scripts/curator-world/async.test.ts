@@ -1,7 +1,10 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { callLlmApi } from "../../nde-v5/llm";
-import { checkCircuitBreaker, createDefaultApiSettings, createDefaultState, saveFloorCheckpoint } from "../../nde-v5/state";
+import {
+  buildSlimBackupState, checkCircuitBreaker, createDefaultApiSettings, createDefaultState,
+  reconcileLoadedChatState, rollbackToFloor, saveFloorCheckpoint,
+} from "../../nde-v5/state";
 import type { HarvestedContext } from "../../nde-v5/types";
 import { context } from "../agency-playtest/test-support";
 import { after, attach, cancel, prepare, stamp, status, toggle, type Engine, type Session } from "./runtime";
@@ -41,7 +44,7 @@ function fixture() {
   state.macro.arcWave.tidalPhase = "peak";
   state.macro.dormantFacts = [{ floor: 0, fact: "清晨。", source: "sync", epistemicType: "fact", certainty: "confirmed" }];
   state.micro.recentFacts = [{
-    source: "sync", floor: 2, swipeId: 0, fact, involvedEntities: [engineer],
+    id: "permit", source: "sync", floor: 2, swipeId: 0, fact, involvedEntities: [engineer],
     epistemicType: "fact", certainty: "confirmed",
   }];
   const apiSettings = createDefaultApiSettings();
@@ -100,12 +103,17 @@ test("迟到的行动只供复核，不能覆盖之后停播的事实。失败�
   const request = begin();
   assert.equal(calls.length, 1);
   const ctx = advance();
-  const { macro, micro } = structuredClone(o.state);
+  const { macro, micro, checkpoints } = structuredClone(o.state);
   reply();
   await request;
-  assert.deepEqual(o.state.macro, macro);
+  const { curatorReview, ...live } = o.state.macro;
+  assert.deepEqual(live, macro);
   assert.deepEqual(o.state.micro, micro);
-  assert.ok(!JSON.stringify(o.state).includes(proposed.development));
+  assert.deepEqual(o.state.checkpoints, checkpoints);
+  assert.equal(curatorReview?.entries[0].development, proposed.development);
+  assert.equal(curatorReview?.entries[0].origin?.factId, "permit");
+  assert.equal(curatorReview?.entries[0].windowOrigin?.floor, 2);
+  assert.ok(!("authority" in curatorReview!.entries[0]));
   assert.match(status(o).label, /待下次编排复核.*已尝试 1 次/);
   const small = tick({ ...ctx, budgets: { ...ctx.budgets!, totalChars: 3 } });
   assert.ok(!small.text.includes(proposed.development));
@@ -172,9 +180,12 @@ test("迟到的退场意见不能撤销已登记的认知，二者不重复交�
   assert.equal(review.text.split(prior.development).length, 2);
   assert.equal(review.text.split(proposed.development).length, 2);
   assert.equal(o.state.macro.curatorWorld?.entries[0].endedAt, undefined);
+  assert.deepEqual(o.state.macro.curatorReview?.retire, [old.entries[0].id]);
   await review.commit();
   const later = tick(ctx);
   assert.ok(later.text.includes(prior.development) && !later.text.includes(proposed.development));
+  assert.ok(later.text.includes("该项可能已经失效"));
+  assert.equal(o.state.macro.curatorWorld?.entries[0].endedAt, undefined);
 });
 
 test("失效证据、越权结果、缺楼、关开、换档及换版本均不得带来新事实或待核材料", async () => {
@@ -221,7 +232,7 @@ test("迟到的未决事项只回到下一期推演，既不传编剧也不能�
     const ctx = advance();
     reply({ retire: [], changes: [personal] });
     await running;
-    assert.ok(!JSON.stringify(o.state).includes(personal.development));
+    assert.equal(o.state.macro.curatorReview?.entries[0].development, personal.development);
     assert.ok(!tick(ctx).text.includes(personal.development));
     assert.equal(o.state.macro.curatorWorld, undefined);
     if (reset === "off") { toggle(o); toggle(o); }
@@ -242,4 +253,182 @@ test("迟到的未决事项只回到下一期推演，既不传编剧也不能�
     assert.ok(!JSON.stringify(input.证据表).includes(personal.development));
     assert.ok(!close.text.includes(personal.development));
   }
+});
+
+test("自然续玩后重开存档，未同意时不发送，重启后只送一次。回到此前楼层不能看到未来材料", async () => {
+  const { o, chat, calls, reply, begin, advance, tick } = fixture();
+  o.state = saveFloorCheckpoint(o.state, 0, 0);
+  let saved = structuredClone(o.state);
+  o.persistState = () => { saved = JSON.parse(JSON.stringify(o.state)); };
+  const request = begin();
+  const ctx = advance();
+  const cp = structuredClone(o.state.checkpoints);
+  reply();
+  await request;
+  assert.deepEqual(saved.checkpoints, cp);
+  assert.equal(saved.macro.curatorReview?.entries[0].development, proposed.development);
+
+  // Exercise the production load/reconcile path, including the slim mirror.
+  for (const snapshot of [saved, buildSlimBackupState(saved)]) {
+    cancel(o, true);
+    o.state = reconcileLoadedChatState(snapshot, ctx.chatBindingKey, ctx.lastFloor).state;
+    const disabled = tick(ctx);
+    assert.ok(!disabled.text.includes(proposed.development));
+    await disabled.commit();
+    assert.equal(status(o).enabled, false);
+    toggle(o);
+    assert.ok(tick(ctx).text.includes(proposed.development));
+  }
+  o.state = reconcileLoadedChatState(saved, ctx.chatBindingKey, ctx.lastFloor).state;
+  const second = tick(ctx);
+  o.state = saveFloorCheckpoint(o.state, ctx.lastFloor, 0);
+  await second.commit();
+  assert.equal(saved.macro.curatorReview?.deliveredAt, ctx.lastFloor);
+  cancel(o, true);
+  o.state = reconcileLoadedChatState(saved, ctx.chatBindingKey, ctx.lastFloor).state;
+  toggle(o);
+  assert.ok(!tick(ctx).text.includes(proposed.development));
+  o.state = rollbackToFloor(saved, ctx.lastFloor).state;
+  assert.ok(!tick(ctx).text.includes(proposed.development));
+  o.state = rollbackToFloor(saved, 0).state;
+  assert.equal(o.state.macro.curatorReview, undefined);
+  assert.equal(chat.length, 5);
+  assert.equal(calls.length, 1);
+});
+
+test("换分支、改旧楼、事实更正、旧快照或损坏的待核记录不会跨档交接。主动关闭也清理快照副本", async () => {
+  const { o, chat, identity, begin, reply, advance, tick } = fixture();
+  const request = begin();
+  const ctx = advance();
+  reply();
+  await request;
+  const provisional = structuredClone(o.state);
+  for (const why of ["branch", "edit", "swipe", "correction", "binding", "forged", "future", "player"]) {
+    cancel(o, true);
+    o.state = structuredClone(provisional);
+    const r = o.state.macro.curatorReview!;
+    const key = why === "branch" ? "other::branch" : ctx.chatBindingKey;
+    if (why === "branch") o.state = reconcileLoadedChatState(provisional, key, ctx.lastFloor).state;
+    if (why === "edit") chat[0].mes = "另一条时间线。";
+    if (why === "swipe") Object.assign(chat[2], { swipe_id: 1, swipes: [fact, fact] });
+    if (why === "correction") o.state.micro.recentFacts[0].supersededById = "new-fact";
+    if (why === "binding") r.session = "other-session";
+    if (why === "forged") Object.assign(r.entries[0], { authority: "npc" });
+    if (why === "future") r.floor = 8;
+    if (why === "player") r.player = "另一名玩家";
+    identity.bindingKey = key;
+    toggle(o);
+    assert.ok(!tick({ ...ctx, chatBindingKey: key }).text.includes(proposed.development), why);
+    chat[0].mes = "清晨。";
+    chat[2] = { mes: fact, swipe_id: 0 };
+  }
+  o.state = saveFloorCheckpoint(provisional, ctx.lastFloor, 0);
+  toggle(o);
+  assert.equal(status(o).enabled, false);
+  assert.ok(!JSON.stringify(o.state).includes(proposed.development));
+  toggle(o);
+  assert.ok(!tick(ctx).text.includes(proposed.development));
+});
+
+test("有待核材料也不封锁下期推演。迟到的行动、想法和退场意见给下期独立复查", async () => {
+  for (const complete of [false, true]) {
+    const { o, chat, begin, reply, advance, tick } = fixture();
+    const oldCtx = context("先回去。", "仍在检修。", first.charCardBio, 0);
+    const old = accept(collect(oldCtx, o.state), {
+      changes: [{ ...proposed, kind: "belief", authority: "open", basis: "card", quote: "灯塔", development: "值守者相信设备可靠" }],
+      retire: [],
+    }, stamp(chat, 0))!;
+    o.state.macro.curatorWorld = old;
+    const request = begin();
+    const ctx = advance();
+    const aim = "仍想和机车队建立联络";
+    reply({ changes: [proposed, { ...proposed, kind: "pursuit", authority: "open", development: aim }], retire: ["W0-0"] });
+    await request;
+
+    cancel(o, true);
+    o.state = reconcileLoadedChatState(o.state, ctx.chatBindingKey, ctx.lastFloor).state;
+    toggle(o);
+    o.state.macro.arcWave.tidalPhase = "peak";
+    o.state.micro.recentFacts.push({
+      source: "sync", floor: 4, fact: ctx.latestAssistantTurn!.proseExcerpt, epistemicType: "fact", certainty: "confirmed",
+    });
+    if (!complete) ctx.recentTurns[0].wasTruncated = true;
+    const t = tick(ctx);
+    assert.equal(t.text.includes(proposed.development), complete);
+    assert.ok(!t.text.includes(aim));
+    o.state = structuredClone(o.state);
+    o.state.macro.lastBrainFloor = 4;
+    o.state.macro.arcWave.tidalPhase = "aftermath";
+    let prompt: any;
+    o.host.fetchImpl = async (_url, init) => {
+      prompt = JSON.parse(JSON.parse(String(init?.body)).messages.find((m: any) => m.role === "user").content);
+      return new Response(JSON.stringify({
+        choices: [{ message: { content: '{"changes":[],"retire":[]}' }, finish_reason: "stop" }],
+      }));
+    };
+    await t.commit();
+    const check = prompt.迟到线索未经核实;
+    assert.ok(JSON.stringify(check).includes(aim));
+    assert.ok(JSON.stringify(check).includes(proposed.development));
+    assert.ok(JSON.stringify(check).includes("W0-0"));
+    assert.ok(!JSON.stringify(prompt.证据表).includes(proposed.development));
+    assert.equal(prompt.证据表["W2-0-origin"].current, false);
+    assert.equal(o.state.macro.curatorReview, undefined);
+    assert.deepEqual(o.state.macro.curatorWorld?.entries, JSON.parse(JSON.stringify(old.entries)));
+  }
+});
+
+test("待核因果链不升格为事实，上游被更正后其下游机会也不会单独交付", async () => {
+  const { o, begin, reply, advance, tick } = fixture();
+  const request = begin();
+  const ctx = advance();
+  const opportunity = {
+    ...proposed, actor: "机车队", kind: "opening", authority: "open", basis: "card", quote: "灯塔",
+    development: "队长可能凭预报调整夜里行驶路线", via: [1],
+  };
+  reply({ changes: [proposed, opportunity], retire: [] });
+  await request;
+  const preview = tick(ctx);
+  assert.match(preview.text, /"假设号":"W2-0"/);
+  assert.match(preview.text, /"承接假设不代表知情":\["W2-0"\]/);
+  assert.ok(preview.text.includes(opportunity.development));
+  assert.ok(!preview.text.includes("幕后已采取的行动"));
+  o.state.micro.recentFacts[0].supersededById = "new-fact";
+  assert.ok(!tick(ctx).text.includes(opportunity.development));
+});
+
+test("新一期请求在途时，前期待核仍可收到交付回执。后续请求失败也不重复发送前期", async () => {
+  const { o, chat, api, begin, advance, reply, tick } = fixture();
+  const request = begin();
+  const ctx = advance();
+  reply();
+  await request;
+
+  o.state.micro.recentFacts.push({
+    source: "sync", floor: 4, fact: ctx.latestAssistantTurn!.proseExcerpt, epistemicType: "fact", certainty: "confirmed",
+  });
+  o.state.macro.arcWave.tidalPhase = "peak";
+  const ticket = prepare(o, ctx);
+  o.state = structuredClone(o.state);
+  o.state.macro.lastBrainFloor = 4;
+  o.state.macro.arcWave.tidalPhase = "aftermath";
+  let release!: () => void;
+  const hold = new Promise<void>(resolve => { release = resolve; });
+  o.host.fetchImpl = async () => {
+    await hold;
+    return new Response("unavailable", { status: 503 });
+  };
+  const outstanding = after(o, ctx, ticket, api);
+  const last = context("先离开。", "天完全黑了。", first.charCardBio, 6);
+  chat.push({ mes: last.latestUserText, is_user: true }, { mes: last.latestAssistantTurn!.proseExcerpt });
+  last.recentTurns = [...ctx.recentTurns, ...last.recentTurns];
+  const sent = tick(last);
+  assert.ok(sent.text.includes(proposed.development));
+  await sent.commit();
+  assert.equal(o.state.macro.curatorReview?.deliveredAt, 6);
+  release();
+  await outstanding;
+  assert.ok(!tick(last).text.includes(proposed.development));
+  assert.equal(o.state.macro.curatorReview?.floor, 2);
+  assert.equal(o.state.macro.curatorWorld, undefined);
 });
