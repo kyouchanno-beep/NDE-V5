@@ -8,11 +8,11 @@ import { sixthSpec } from "../agency-playtest/sixth.mjs";
 import { REPO_ROOT, replaceExactOnce } from "../composition-playtest/transforms.mjs";
 
 const spec = {
-  id: "v5-world-2",
-  versionTag: "5.4.0-world-draft2",
-  scriptId: "nde_v5_world_trial_2",
-  scriptName: "NDE 故事生态 (编排六稿 + 世界推演二稿)",
-  shortLabel: "世界二稿 · 人物的行动怎样改变别人的机会",
+  id: "v5-world-3",
+  versionTag: "5.4.0-world-draft3",
+  scriptId: "nde_v5_world_trial_3",
+  scriptName: "NDE 故事生态 (编排六稿 + 世界推演三稿)",
+  shortLabel: "世界三稿 · 上一段没办成的事，今天谁改变了条件",
   summary:
     "独立试玩副本。魔杖 → 世界绘卷 → 人物图谱。世界推演默认关，开启后使用 Brain 接口，可能产生额外费用。",
 };
@@ -39,6 +39,7 @@ function bundle() {
     "<stdin>",
     "scripts/curator-world/graph.ts",
     "scripts/curator-world/runtime.ts",
+    "scripts/curator-world/period.ts",
     "scripts/curator-world/world.ts",
     "scripts/curator-live/visibility.ts",
   ];
@@ -126,7 +127,7 @@ export function deriveWorld(six) {
 export async function buildWorld(dir) {
   const pair = await buildAgencyPair(dir, 6);
   const world = deriveWorld(JSON.parse(fs.readFileSync(pair.candidate.path, "utf8")));
-  const target = path.join(path.dirname(pair.candidate.path), "NDE-v5-world-2.json");
+  const target = path.join(path.dirname(pair.candidate.path), "NDE-v5-world-3.json");
   const stat = fs.lstatSync(target, { throwIfNoEntry: false });
   if (stat && (!stat.isFile() || stat.nlink !== 1)) throw Error("目标应为独立文件");
   fs.writeFileSync(target, JSON.stringify(world, null, 2));

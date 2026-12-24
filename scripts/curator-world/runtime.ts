@@ -1,6 +1,7 @@
 import type { ApiSettings, HarvestedContext } from "../../nde-v5/types";
 import type { LlmCallParams, LlmCallResult } from "../../nde-v5/llm";
-import { accept, collect, forBrain, readWorld, type State, type World } from "./world";
+import { accept, collect, forBrain, readWorld, type Question, type State, type World } from "./world";
+import { periodAt, type Survey } from "./period";
 import { isHiddenRow, hasUnmergedPatch } from "../curator-live/visibility";
 import type { ScrollSession } from "../curator-scroll/source";
 
@@ -60,7 +61,7 @@ type Review = {
 };
 function reviewOf(w: World, player: string): Review | undefined {
   const items = w.entries
-    .filter((e) => e.floor === w.floor)
+    .filter((e) => e.floor === w.floor && e.kind !== "pursuit")
     .map((e) => ({
       人物: e.actor,
       [e.kind === "move" ? "行动假设" : e.kind === "belief" ? "认知假设" : "局面假设"]: e.development,
@@ -84,8 +85,8 @@ type Control = {
   enabled: boolean;
   status: string;
   request?: AbortController;
-  attempted?: string;
-  attemptedTopology?: string;
+  attempted?: Survey & { prefix: string };
+  questions?: { floor: number; prefix: string; player: string; items: Question[] };
 };
 const controls = new WeakMap<Session, Control>();
 function control(o: Session) {
@@ -102,9 +103,10 @@ export function cancel(o: Session, reset = false) {
   const c = controls.get(o);
   if (!c) return;
   c.request?.abort();
-  if (c.request || c.pending) c.status = "上次已中止";
+  if (c.request || c.pending || c.questions) c.status = "上次已中止";
   delete c.request;
   delete c.pending;
+  delete c.questions;
   if (reset) controls.delete(o);
   else controls.set(o, { ...c }); // Invalidate earlier Brain tickets as well.
 }
@@ -112,7 +114,7 @@ export function toggle(o: Session) {
   if (control(o).enabled) cancel(o);
   const c = control(o);
   c.enabled = !c.enabled;
-  c.status = c.enabled ? "等待下一次正常编排" : "关闭，仅保留已成立的变化";
+  c.status = c.enabled ? "等待跨阶段的变化" : "关闭，仅保留已成立的变化";
 }
 export function status(o: Session) {
   const c = control(o);
@@ -136,10 +138,6 @@ function current(o: Session, ctx: HarvestedContext) {
   )
     return chat;
 }
-function topology(o: Session) {
-  const m = o.state.macro;
-  return JSON.stringify([m.hardLedgers?.map((h) => [h.id, h.status]), m.clocks.map((c) => [c.id, c.status])]);
-}
 function room(ctx: HarvestedContext, total: number) {
   return !ctx.budgets || total <= ctx.budgets.totalChars;
 }
@@ -153,6 +151,11 @@ export function prepare(o: Session, ctx: HarvestedContext) {
     const prefix = stamp(chat, ctx.lastFloor);
     if (!prefix) return;
     const w = readWorld(o.state, ctx.lastFloor, (f) => stamp(chat, f));
+    if (c.attempted && c.attempted.prefix !== stamp(chat, c.attempted.floor)) delete c.attempted;
+    const q = c.questions;
+    if (q && (q.player !== ctx.userName.trim() || q.prefix !== stamp(chat, q.floor) || (w && w.floor >= q.floor))) {
+      delete c.questions;
+    }
     const p = c.pending;
     if (
       p &&
@@ -173,13 +176,6 @@ export function prepare(o: Session, ctx: HarvestedContext) {
       source: o.state,
       prior: w,
       attached: undefined as Review | undefined,
-      signal:
-        !!o.state.micro.pendingTopologyChange ||
-        Boolean(
-          ctx.controllerRenderSig &&
-            o.state.micro.lastControllerRenderSig &&
-            ctx.controllerRenderSig !== o.state.micro.lastControllerRenderSig,
-        ),
       enabled: c.enabled,
       consent: c,
     };
@@ -273,10 +269,10 @@ export async function after(o: Session, ctx: HarvestedContext, ticket: Ticket, a
     if (
       chat.length !== floor + 1 ||
       (ticket.prior && floor <= ticket.prior.floor) ||
-      c.attempted === ticket.prefix ||
-      (!ticket.signal && (c.attemptedTopology ?? ticket.prior?.topology) === topology(o))
-    )
-      return;
+      c.attempted?.prefix === ticket.prefix
+    ) return;
+    const period = periodAt(ticket.source, o.state.macro, floor, ticket.prior, c.attempted);
+    if (!period) return;
     if (profile.provider === "st_fallback") {
       c.status = "请使用独立 Brain 接口，未发出请求";
       return;
@@ -287,7 +283,7 @@ export async function after(o: Session, ctx: HarvestedContext, ticket: Ticket, a
     }
     const fetchFn = api.resolveHostFetch(o.host.fetchImpl);
     if (!fetchFn) return;
-    const input = collect(ctx, ticket.source, ticket.prior);
+    const input = collect(ctx, ticket.source, ticket.prior, c.questions?.items);
     if (!room(ctx, input.userPrompt.length + input.systemPrompt.length)) {
       c.status = "超出上下文预算，已跳过";
       return;
@@ -313,7 +309,6 @@ export async function after(o: Session, ctx: HarvestedContext, ticket: Ticket, a
       if (JSON.stringify([o.state.macro, o.state.micro]) === start) return "same";
     };
     c.request = ctrl;
-    c.attempted = ticket.prefix;
     c.status = "后台推演中";
     let sent = false;
     const reply = await api.callLlmApi({
@@ -329,7 +324,7 @@ export async function after(o: Session, ctx: HarvestedContext, ticket: Ticket, a
         if (init?.method?.toUpperCase() === "POST") {
           if (sent) throw Error("本次独立推演已发送");
           sent = true;
-          c.attemptedTopology = topology(o);
+          c.attempted = { ...period, floor, prefix: ticket.prefix };
           const u = o.state.usage as State["usage"] & { worldCalls?: number };
           const now = Date.now();
           u.worldCalls = (u.worldCalls || 0) + 1;
@@ -361,10 +356,17 @@ export async function after(o: Session, ctx: HarvestedContext, ticket: Ticket, a
     }
     if (at === "advanced") {
       c.pending = reviewOf(w, input.player);
-      c.status = c.pending ? "F" + floor + " 推演待下次编排复核，未入账" : "没有新增待核材料";
+      // No quote, authority or retirement from a late answer. These questions
+      // can only return to Curator, never to the author or a saved checkpoint.
+      const items = w.entries.filter(e => e.floor === floor && e.kind === "pursuit")
+        .map(({ actor, development, condition, effect }) => ({ actor, development, condition, effect }));
+      c.questions = items.length ? { items, floor, prefix: ticket.prefix, player: input.player } : undefined;
+      c.status = c.pending ? "F" + floor + " 推演待下次编排复核，未入账"
+        : c.questions ? "仅供下期推演复核，未入账" : "没有新增待核材料";
       return;
     }
-    w.topology = topology(o);
+    delete c.questions;
+    w.period = period;
     const next = { ...o.state, macro: { ...o.state.macro, curatorWorld: w } };
     o.state = api.saveFloorCheckpoint(next, floor, ctx.latestAssistantTurn!.swipeId);
     o.persistState();

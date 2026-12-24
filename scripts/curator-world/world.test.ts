@@ -12,7 +12,7 @@ import { toggle, prepare, after, status, stamp, attach, cancel } from "./runtime
 import { network, publicIndex } from "./graph";
 import { reconcileLoadedChatState, rollbackToFloor, saveFloorCheckpoint } from "../../nde-v5/state";
 
-const dir = mkdtempSync(join(tmpdir(), "nde-w2-"));
+const dir = mkdtempSync(join(tmpdir(), "nde-w3-"));
 cleanup(() => rmSync(dir, { recursive: true, force: true }));
 const pair = await buildWorld(dir);
 const read = (file: string) => JSON.parse(readFileSync(file, "utf8"));
@@ -44,7 +44,7 @@ const possible: Ripple = { ...belief, kind: "opening", development: "社员有�
 const raw = { retire: [], changes: [move, belief, possible] };
 const story = `===【导演便签】===
 卷名：剧场
-潮汐：蓄水铺垫
+潮汐：退潮余波
 当前主调：学期结束。
 ===【后台底牌与后手】===
 ①【题材底色与红线】：校内。
@@ -67,6 +67,9 @@ function fixture() {
   const s = rt.createDefaultState(ctx.chatBindingKey);
   s.enabled = true;
   s.macro.initialized = true;
+  s.macro.lastBrainFloor = 0;
+  s.macro.arcWave.tidalPhase = "rising";
+  s.macro.dormantFacts = [{ floor: 0, fact: chat[0].mes, source: "sync", epistemicType: "fact", certainty: "confirmed" }];
   const check = rt.validateAndSanitizeSyncResult(
     {
       fact_line: fact,
@@ -130,9 +133,19 @@ function fixture() {
   });
   return { o, ctx, chat, calls };
 }
+// The direct transport tests exercise the same before/after split as the
+// full runBrain tests below, where the parser actually commits this phase.
+function wrapAct(o: any, ctx: ReturnType<typeof context>) {
+  const ticket = prepare(o, ctx);
+  o.state = structuredClone(o.state);
+  o.state.macro.lastBrainFloor = ctx.lastFloor;
+  o.state.macro.arcWave.tidalPhase = "aftermath";
+  return ticket;
+}
+
 test("独立六稿保持原样，新包可回退，锚点漂移拒绝打包", () => {
   assert.ok(!six.content.includes("你负责世界推演"));
-  assert.equal(pack.id, "nde_v5_world_trial_2");
+  assert.equal(pack.id, "nde_v5_world_trial_3");
   assert.notEqual(six.id, pack.id);
   assert.equal(pack.enabled, false);
   assert.throws(() =>
@@ -176,7 +189,7 @@ test("候选不升格、错引和越权不提交，旧条件只在显式退场�
 test("开关、低频、真实传输解析、重编私有交接、存读与回滚", async () => {
   const { o, ctx, chat, calls } = fixture();
   toggle(o);
-  const ticket = prepare(o, ctx)!;
+  const ticket = wrapAct(o, ctx)!;
   const before = rt.compileAdvisoryCompass(o.state, {}).d0Text;
   await after(o, ctx, ticket, rt);
   assert.equal(calls.length, 1, status(o).label);
@@ -222,13 +235,16 @@ test("过时的请求、主动关闭或异步换档不能写回", async () => {
     const hold = new Promise<void>((resolve) => {
       release = resolve;
     });
-    const running = after(o, ctx, prepare(o, ctx), {
+    let started = false;
+    const running = after(o, ctx, wrapAct(o, ctx), {
       ...rt,
       callLlmApi: async () => {
+        started = true;
         await hold;
         return { ok: true, parsedJson: raw };
       },
     });
+    assert.ok(started);
     if (change === "edit") chat[2].mes = "新版本";
     if (change === "switch") o.state.chatBindingKey = "其他档";
     if (change === "cancel") cancel(o);
@@ -351,9 +367,8 @@ test("完整酒馆包使用已打开的开关，第二次正常重编能见到�
   o.state.micro.pendingTopologyChange = true;
   assert.ok(await run(), o.statusBanner);
   await new Promise((resolve) => setImmediate(resolve));
-  assert.equal(calls.length, 5);
-  assert.ok(calls[4].includes("你负责世界推演"));
-  assert.equal(o.state.macro.curatorWorld.floor, 2, "重复响应不能重复采纳");
+  assert.equal(calls.length, 4, "转折及连续余波不让推演跟着重编跑");
+  assert.equal(o.state.macro.curatorWorld.floor, 2);
 });
 
 test("关闭、限流、失败退避和重试均遵守独立一次请求边界", async () => {
@@ -362,7 +377,7 @@ test("关闭、限流、失败退避和重试均遵守独立一次请求边界",
   toggle(o);
   await after(o, ctx, old, rt);
   assert.equal(calls.length, 0);
-  const ticket = prepare(o, ctx);
+  const ticket = wrapAct(o, ctx);
   await after(o, ctx, ticket, { ...rt, checkCircuitBreaker: () => ({ allowed: false }) });
   assert.equal(calls.length, 0);
   let attempts = 0;
@@ -387,7 +402,7 @@ test("网络失败后普通重编不追发，禁止自动重定向", async () =>
     return new Response("rejected", { status: 403 });
   };
   toggle(o);
-  await after(o, ctx, prepare(o, ctx), rt);
+  await after(o, ctx, wrapAct(o, ctx), rt);
   const next = context("往前走。", "日光还好。", "借用场地须先登记。", 4);
   chat.push({ mes: next.latestUserText, is_user: true }, { mes: next.latestAssistantTurn!.proseExcerpt });
   await after(o, next, prepare(o, next), rt);
@@ -516,4 +531,98 @@ test("公开机会能落到台前，草稿里的解法不过去。续演不重�
       }
     }
   }
+});
+
+const pursuit: Ripple = {
+  ...possible, kind: "pursuit", development: "孟青想带夜班工人排一出无声戏",
+  condition: "能否借到不用乐队的场地", effect: "人手充足，馆里还缺一处方便换班的场地",
+};
+test("未决事项跨编排保留。早期事实离开近期账后，他人带来的新条件仍可改变玩法", async () => {
+  const { o, ctx, chat } = fixture();
+  enableWorld(o);
+  const transcript: string[] = [];
+  const newFact = "杨老师把带独立侧门的小礼堂交给工会，已经过去一周。";
+  const solved = {
+    ...move, basis: "W2-0-origin",
+    window: { source: "F6-1", quote: "杨老师把带独立侧门的小礼堂交给工会" },
+    development: "孟青向工会借了侧门旁的更衣间做排练场",
+    effect: "晚班与早班的人有了一起排戏的时段",
+  };
+  let worldReply: unknown = { retire: [], changes: [pursuit] };
+  let script = story;
+  o.host.fetchImpl = async (_: unknown, init: RequestInit) => {
+    const body = String(init.body);
+    transcript.push(body);
+    const content = body.includes("你负责世界推演") ? JSON.stringify(worldReply) : script;
+    return new Response(JSON.stringify({ choices: [{ message: { content }, finish_reason: "stop" }] }));
+  };
+  const run = async () => {
+    assert.ok(await o.runBrain("brain_tick", false), o.statusBanner);
+    await new Promise(resolve => setImmediate(resolve));
+  };
+  await run();
+  const saved = JSON.parse(JSON.stringify(o.state));
+  assert.equal(saved.macro.curatorWorld.entries[0].kind, "pursuit");
+  assert.equal(forBrain(saved.macro.curatorWorld), "");
+  o.state = reconcileLoadedChatState(saved, ctx.chatBindingKey, 2, 0, 2).state;
+  // Model a rotation, without copying the selected premise into the dormant archive.
+  o.state.micro.recentFacts = [];
+  const step = (floor: number, text: string, who: string) => {
+    Object.assign(ctx, context("我继续。", text, ctx.charCardBio, floor));
+    chat.push({ is_user: true, mes: ctx.latestUserText }, { mes: text, swipe_id: 0 });
+    const check = rt.validateAndSanitizeSyncResult({
+      fact_line: text, fact_involved: [who], fact_holders: [who],
+      fact_epistemic: "fact", next_stage_mode: "live_scene", d0_pick_ids: [],
+    }, { knownSparkIds: [] });
+    assert.ok(check.ok);
+    o.state = rt.applySyncResult(o.state, check.value, floor, 0, 4).state;
+  };
+  step(4, "杨老师负责校舍腾退。", "杨老师");
+  script = story.replace("退潮余波", "涨潮发酵");
+  await run();
+  assert.equal(transcript.length, 3);
+  step(6, newFact, "杨老师");
+  script = story;
+  worldReply = { retire: ["W2-0"], changes: [solved] };
+  await run();
+  assert.equal(transcript.length, 5);
+  assert.ok(transcript[4].includes(pursuit.development) && transcript[4].includes(newFact));
+  assert.ok(transcript[4].includes("W2-0-origin"));
+  assert.equal(o.state.macro.curatorWorld.entries[0].endedAt, 6);
+  step(8, "工会来了新干事。", "齐丰");
+  await run();
+  assert.equal(transcript.length, 6);
+  assert.ok(transcript[5].includes(solved.effect));
+  for (const wire of transcript.filter(x => !x.includes("你负责世界推演"))) {
+    assert.ok(!wire.includes(pursuit.development));
+  }
+  assert.ok(!rt.compileAdvisoryCompass(o.state, {}).d0Text.includes(pursuit.development));
+  assert.ok(!JSON.stringify(o.state.micro).includes(pursuit.development));
+  const index = publicIndex([{ floor: 6, role: "assistant", text: newFact }], o.state.micro.recentFacts, () => 0);
+  assert.deepEqual([...index.keys()], ["杨老师"]);
+});
+
+test("追踪的愿望、被更正的旧事和已失效的窗口均不能给新行动作证", () => {
+  const { o, ctx } = fixture();
+  const source = o.state.micro.recentFacts[0];
+  const first = collect(ctx, o.state);
+  const previous = accept(first, { retire: [], changes: [pursuit] }, "prefix")!;
+  const later = { ...ctx, lastFloor: 4 };
+  const withNew = () => collect(later, o.state, previous);
+  assert.ok(!withNew().evidence["W2-0"]);
+  assert.equal(withNew().evidence["W2-0-origin"].current, false);
+  assert.equal(accept(first, { retire: [], changes: [{ ...pursuit, actor: "无关者" }] }, "s"), undefined);
+  assert.equal(accept(first, { retire: [], changes: [{ ...pursuit, authority: "npc" }] }, "s"), undefined);
+  source.supersededById = "new";
+  assert.equal(withNew().evidence["W2-0-origin"], undefined);
+});
+
+test("首次推演不能用旧楼当新行动窗口，旧案仍能给当前行动提供来由", () => {
+  const { o, ctx } = fixture();
+  const prior = { ...o.state.micro.recentFacts[0], floor: 0, fact: "孟青负责重新排班。" };
+  o.state.macro.dormantFacts = [prior];
+  const a = collect(ctx, o.state);
+  const submit = (row: Ripple) => accept(a, { retire: [], changes: [row] }, "prefix");
+  assert.ok(submit({ ...move, basis: "D0" }));
+  assert.equal(submit({ ...move, basis: "D0", window: { source: "D0", quote: prior.fact } }), undefined);
 });

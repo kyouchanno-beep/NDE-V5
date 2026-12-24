@@ -37,6 +37,9 @@ function fixture() {
   const state = createDefaultState(first.chatBindingKey);
   state.enabled = true;
   state.macro.initialized = true;
+  state.macro.lastBrainFloor = 0;
+  state.macro.arcWave.tidalPhase = "peak";
+  state.macro.dormantFacts = [{ floor: 0, fact: "清晨。", source: "sync", epistemicType: "fact", certainty: "confirmed" }];
   state.micro.recentFacts = [{
     source: "sync", floor: 2, swipeId: 0, fact, involvedEntities: [engineer],
     epistemicType: "fact", certainty: "confirmed",
@@ -68,7 +71,13 @@ function fixture() {
   };
   const api: Engine = { callLlmApi, checkCircuitBreaker, resolveHostFetch: (f) => f ?? null, saveFloorCheckpoint };
   toggle(o);
-  const begin = () => after(o, first, prepare(o, first), api);
+  const begin = () => {
+    const ticket = prepare(o, first);
+    o.state = structuredClone(o.state);
+    o.state.macro.lastBrainFloor = 2;
+    o.state.macro.arcWave.tidalPhase = "aftermath";
+    return after(o, first, ticket, api);
+  };
   function advance() {
     const ctx = next();
     chat.push({ mes: ctx.latestUserText, is_user: true }, { mes: ctx.latestAssistantTurn!.proseExcerpt });
@@ -199,5 +208,38 @@ test("失效证据、越权结果、缺楼、关开、换档及换版本均不�
     const reviewed = tick(ctx);
     assert.ok(!reviewed.text.includes(proposed.development), why);
     assert.equal(o.state.macro.curatorWorld, undefined, why);
+  }
+});
+
+test("迟到的未决事项只回到下一期推演，既不传编剧也不能自行作为行动证据", async () => {
+  for (const reset of ["none", "prefix", "off"]) {
+    const { o, chat, calls, begin, advance, tick, reply } = fixture();
+    const personal = {
+      ...proposed, kind: "pursuit", authority: "open", development: "黎荻还想为夜班工人开个人广播",
+    };
+    const running = begin();
+    const ctx = advance();
+    reply({ retire: [], changes: [personal] });
+    await running;
+    assert.ok(!JSON.stringify(o.state).includes(personal.development));
+    assert.ok(!tick(ctx).text.includes(personal.development));
+    assert.equal(o.state.macro.curatorWorld, undefined);
+    if (reset === "off") { toggle(o); toggle(o); }
+    if (reset === "prefix") chat[0].mes = "更早的事已改";
+    o.state.micro.recentFacts.push({
+      floor: 4, source: "sync", certainty: "confirmed", epistemicType: "fact",
+      fact: ctx.latestAssistantTurn!.proseExcerpt, involvedEntities: ["工人"],
+    });
+    o.state.macro.arcWave.tidalPhase = "peak";
+    const close = tick(ctx);
+    o.state = structuredClone(o.state);
+    o.state.macro.lastBrainFloor = 4;
+    o.state.macro.arcWave.tidalPhase = "aftermath";
+    await close.commit();
+    assert.equal(calls.length, 2);
+    const input = JSON.parse(JSON.parse(calls[1]).messages.find((m: any) => m.role === "user").content);
+    assert.equal(JSON.stringify(input).includes(personal.development), reset === "none");
+    assert.ok(!JSON.stringify(input.证据表).includes(personal.development));
+    assert.ok(!close.text.includes(personal.development));
   }
 });
