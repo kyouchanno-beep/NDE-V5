@@ -4,14 +4,15 @@ import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import vm from "node:vm";
-import { context } from "../agency-playtest/test-support";
+import { probeBrowserScript } from "../agency-playtest/build-agency-playtest.mjs";
+import { context, merge } from "../agency-playtest/test-support";
 import { buildWorld, deriveWorld } from "./build.mjs";
 import { accept, collect, forBrain, readWorld, type Ripple } from "./world";
 import { toggle, prepare, after, status, stamp, attach, cancel } from "./runtime";
 import { network, publicIndex } from "./graph";
 import { reconcileLoadedChatState, rollbackToFloor, saveFloorCheckpoint } from "../../nde-v5/state";
 
-const dir = mkdtempSync(join(tmpdir(), "nde-w1-"));
+const dir = mkdtempSync(join(tmpdir(), "nde-w2-"));
 cleanup(() => rmSync(dir, { recursive: true, force: true }));
 const pair = await buildWorld(dir);
 const read = (file: string) => JSON.parse(readFileSync(file, "utf8"));
@@ -20,7 +21,7 @@ const six = read(pair.six),
 const rt = vm.runInNewContext(
   pack.content.replace(
     "\n})();\n",
-    "\nreturn {Orch:_NdeV5Orchestrator,createDefaultState,createDefaultApiSettings,applySyncResult,callLlmApi,validateAndSanitizeSyncResult,compileAdvisoryCompass,checkCircuitBreaker,saveFloorCheckpoint,resolveHostFetch};\n})();\n",
+    "\nreturn {world:ndeWorld,Orch:_NdeV5Orchestrator,createDefaultState,createDefaultApiSettings,applySyncResult,callLlmApi,validateAndSanitizeSyncResult,compileAdvisoryCompass,checkCircuitBreaker,saveFloorCheckpoint,resolveHostFetch};\n})();\n",
   ),
   { console, URL, Headers, Response, setTimeout, clearTimeout, AbortController },
   { timeout: 3000 },
@@ -131,6 +132,7 @@ function fixture() {
 }
 test("独立六稿保持原样，新包可回退，锚点漂移拒绝打包", () => {
   assert.ok(!six.content.includes("你负责世界推演"));
+  assert.equal(pack.id, "nde_v5_world_trial_2");
   assert.notEqual(six.id, pack.id);
   assert.equal(pack.enabled, false);
   assert.throws(() =>
@@ -142,6 +144,7 @@ test("实际编排路径默认零附加请求，关掉推演不改变原有调�
   assert.equal(await o.runBrain("brain_tick", false), true, o.statusBanner);
   assert.equal(calls.length, 1);
   assert.ok(!calls[0].includes("你负责世界推演"));
+  assert.ok(!calls[0].includes(rt.world.division));
   assert.ok(!o.state.macro.curatorWorld);
 });
 test("候选不升格、错引和越权不提交，旧条件只在显式退场后退出", () => {
@@ -288,13 +291,7 @@ test("故人只在旧账，异地的新条件仍能改变第三人的选择。�
   assert.equal(accept(collect(ctx, o.state), { changes: [away], retire: [] }, "sig"), undefined);
 });
 
-test("完整酒馆包使用已打开的开关，第二次正常重编能见到幕后结果，普通刷新不再推演", async () => {
-  const { o, ctx, chat, calls } = fixture();
-  const view = vm.runInNewContext(
-    pack.content.replace("\n})();\n", "\nreturn {world:ndeWorld,Orch:_NdeV5Orchestrator};\n})();\n"),
-    { console, URL, Response, Headers, setTimeout, clearTimeout, AbortController },
-    { timeout: 3000 },
-  );
+function enableWorld(o: ReturnType<typeof fixture>["o"]) {
   // A tiny DOM substitute captures only the isolated graph tab and consent button.
   class Dom {
     textContent = "";
@@ -325,10 +322,15 @@ test("完整酒馆包使用已打开的开关，第二次正常重编能见到�
     }
   }
   const dom = new Dom();
-  view.world.mount(dom, { pages: [], throughFloor: 2 }, () => true, o);
+  rt.world.mount(dom, { pages: [], throughFloor: 2 }, () => true, o);
   dom.children[1].children[2].onclick();
   dom.children[2].children.find((node) => node.textContent.includes("同意额外调用"))!.onclick();
-  const run = () => view.Orch.prototype.runBrain.call(o, "brain_tick", false);
+}
+
+test("完整酒馆包使用已打开的开关，第二次正常重编能见到幕后结果，普通刷新不再推演", async () => {
+  const { o, ctx, chat, calls } = fixture();
+  enableWorld(o);
+  const run = () => o.runBrain("brain_tick", false);
   assert.ok(await run(), o.statusBanner);
   await new Promise((resolve) => setImmediate(resolve));
   assert.equal(calls.length, 2);
@@ -391,4 +393,127 @@ test("网络失败后普通重编不追发，禁止自动重定向", async () =>
   await after(o, next, prepare(o, next), rt);
   assert.equal(posts, 1);
   assert.equal(redirect, "error");
+});
+
+test("同轮读同一份旧局面，编排新写的场外收场不能反过来当推演前提", async () => {
+  const { o, calls } = fixture();
+  const previous = "上版只说管理员有意缩短值班。";
+  o.state.macro.backstageVault = previous;
+  enableWorld(o);
+  assert.ok(await o.runBrain("brain_tick", false), o.statusBanner);
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(calls.length, 2);
+  assert.ok(calls[0].includes(previous) && calls[0].includes(rt.world.division));
+  assert.ok(o.state.macro.backstageVault.includes("保安想早点下班"));
+  assert.ok(calls[1].includes(previous) && calls[1].includes(fact));
+  assert.ok(!calls[1].includes("保安想早点下班"));
+  assert.ok(o.state.macro.curatorWorld);
+  const handoff = forBrain(o.state.macro.curatorWorld);
+  const parts = JSON.parse(handoff.split("\n")[2]);
+  assert.deepEqual(parts.幕后已采取的行动.map((e: any) => e.内容), [move.development]);
+  assert.deepEqual(parts.当事人的看法.map((e: any) => e.内容), [belief.development]);
+  assert.deepEqual(parts.尚未确定的可能.map((e: any) => e.内容), [possible.development]);
+  assert.equal(parts.幕后已采取的行动[0].知情途径, move.access);
+  assert.equal(parts.幕后已采取的行动[0].影响与可能, move.effect);
+  assert.ok(!handoff.includes(move.quote));
+  const saved = structuredClone(o.state);
+  saved.macro.curatorWorld.entries[1].kind = "move";
+  assert.equal(readWorld(saved, 2, () => saved.macro.curatorWorld.prefix), undefined);
+  saved.macro.curatorWorld = structuredClone(o.state.macro.curatorWorld);
+  delete saved.macro.curatorWorld.entries[0].window;
+  assert.equal(readWorld(saved, 2, () => saved.macro.curatorWorld.prefix), undefined);
+});
+
+test("酒馆真实重编在等待期间可继续发言。迟到推演只供后来的编剧核对一次", async () => {
+  const { o, calls, chat, ctx } = fixture();
+  const tick = () => o.runBrain("brain_tick", false);
+  const turn = () => new Promise((resolve) => setImmediate(resolve));
+  const original = o.host.fetchImpl;
+  let release!: () => void;
+  const wait = new Promise<void>((resolve) => { release = resolve; });
+  o.host.fetchImpl = async (url: unknown, init: RequestInit) => {
+    const reply = original(url, init);
+    if (String(init.body).includes("你负责世界推演")) await wait;
+    return reply;
+  };
+  enableWorld(o);
+  assert.ok(await tick(), o.statusBanner);
+  assert.equal(calls.length, 2);
+  const next = context("先去别处。", "学校临时宣布闭馆。", ctx.charCardBio, 4);
+  chat.push({ mes: next.latestUserText, is_user: true });
+  release();
+  await turn();
+  assert.equal(o.state.macro.curatorWorld, undefined);
+  assert.ok(!JSON.stringify(o.state).includes(move.development));
+  chat.push({ mes: next.latestAssistantTurn!.proseExcerpt });
+  Object.assign(ctx, next);
+  assert.ok(await tick(), o.statusBanner);
+  await turn();
+  assert.equal(calls.length, 3);
+  assert.ok(calls[2].includes("学校临时宣布闭馆") && calls[2].includes(move.development));
+  assert.ok(calls[2].includes("仅供编剧复核") && !calls[2].includes("幕后已采取的行动"));
+  assert.equal(o.state.macro.curatorWorld, undefined);
+  assert.ok(!JSON.stringify(o.state).includes(move.development));
+  assert.ok(!rt.compileAdvisoryCompass(o.state, {}).d0Text.includes(move.development));
+  assert.ok(await tick(), o.statusBanner);
+  assert.equal(calls.length, 4);
+  assert.ok(!calls[3].includes(move.development));
+});
+
+const browser = probeBrowserScript(pack.content);
+const base = probeBrowserScript(six.content);
+test("二稿的出题、交付和切口模板都到达 Init 与 Tick 工具请求，不改 Sync 或玩家原话", () => {
+  const user = "我说的是「世界重力：（可选，无需时留空）」这几个字。";
+  const ctx = context(user, "她等着我读下去。");
+  for (const entry of ["buildBrainInitPrompt", "buildBrainTickPrompt"] as const) {
+    const s = browser.createDefaultState(ctx.chatId);
+    s.macro.initialized = entry === "buildBrainTickPrompt";
+    const prompt = browser[entry](ctx, s);
+    const req = browser.buildProviderRequestBody({
+      profile: { provider: "openai", model: "fixture" }, ...prompt, expectJson: false, useArmor: true,
+    });
+    assert.equal(req.tool_choice.function.name, "nde_deliver_result");
+    const wire = req.messages.find((x: { role: string }) => x.role === "tool").content;
+    for (const piece of [user, "从那里倒推缺的条件", "站到受影响的人那边", "想过的解法留在草稿",
+      "只给玩家动手前可知的部分", "换过场、用过一次仍成立", "未决的场外进展", "暂无新切口"]) {
+      assert.ok(wire.includes(piece), piece);
+    }
+    assert.ok(!wire.includes(rt.world.division));
+    assert.deepEqual(structuredClone(browser.buildSyncPrompt(ctx, s)), structuredClone(base.buildSyncPrompt(ctx, s)));
+  }
+});
+
+// Fixtures exercise filtering and stage selection, not an assertion about model compliance.
+test("公开机会能落到台前，草稿里的解法不过去。续演不重发开头，静场不插手", () => {
+  const solution = "把总钥匙压在收据背面拓印。";
+  const idea = "管理员让出自己的排练时段，手里还拿着没签字的申请。";
+  const note = "管理员愿意换班，场地归属仍由社团决定。";
+  const output = solution + "\n" + story
+    .replace("世界重力：", "世界重力：闭馆后借用场地需双签。")
+    .replace("- 暂无新切口", "1. " + idea + "｜适用时机：管理员在场｜角色当下态度：" + note);
+  const start = merge(browser, browser.createDefaultState("test"), output, 6);
+  const [spark] = start.macro.sparks;
+  assert.ok(start.macro.latestBrainNotes.includes(solution));
+  const shown = browser.incrementShownSparks(start, [spark.id], 7);
+  for (const mode of ["play_picks", "live_scene", "climax_blank"]) {
+    const decision = browser.validateAndSanitizeSyncResult({
+      fact_line: "管理员把书面申请交给社团。",
+      next_stage_mode: mode, d0_pick_ids: mode === "play_picks" ? [spark.id] : [],
+      in_progress_spark_ids: [spark.id],
+    }, { knownSparkIds: [spark.id] });
+    assert.ok(decision.ok);
+    const next = browser.applySyncResult(shown, decision.value, 8, 0, 4).state;
+    for (const d0PressureMode of ["auto", "guided", "subtle", "assertive"]) {
+      for (const state of [start, next]) {
+        const d0 = browser.compileAdvisoryCompass(state, { d0PressureMode });
+        const original = base.compileAdvisoryCompass(state, { d0PressureMode });
+        assert.equal(d0.d0CuesText, original.d0CuesText);
+        assert.ok(!d0.d0Text.includes(solution));
+        assert.equal(d0.d0Text.includes(idea), state === start);
+        assert.equal(d0.d0Text.includes(note), state === start || mode === "play_picks");
+        assert.equal(d0.d0Text.includes("肯付什么代价"), state === start || mode === "play_picks");
+        assert.equal(d0.d0Text.includes("沿用背景"), state === next && mode !== "climax_blank");
+      }
+    }
+  }
 });

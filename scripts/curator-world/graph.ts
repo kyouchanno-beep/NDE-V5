@@ -117,10 +117,10 @@ export function mount(dialog: HTMLDialogElement, book: ScrollBook, check: () => 
     const s = status(o);
     pane.append(
       el("h3", "世界自主推演"),
-      el("p", "在人物各自的处境里寻找相互影响的机会。幕后结果留给下一次编排。图谱与查原文仅在本地运行。"),
+      el("p", "让人物按各自的处境行动，给后续编排提供新机会。可以照常玩。迟到的结果只作待核参考，依据不全时会放弃。图谱和查原文只在本地运行。"),
       el(
         "p",
-        "开启后，本聊天首次成功编排及后续重大转折可在后台额外调用一次 Brain 接口，可能产生费用。会发送本聊设定、近轮正文、状态与幕后材料。酒馆代发模式暂不支持。",
+        "开启后，首次成功编排及后续转折、阶段或局势变化都可能各多调用一次 Brain 接口，可能产生费用。会发送本聊设定、近轮正文、状态与幕后材料。酒馆代发模式暂不支持。",
       ),
       button(s.enabled ? "关闭推演" : "同意额外调用，开启本聊天推演", () => {
         toggle(o);
@@ -129,7 +129,7 @@ export function mount(dialog: HTMLDialogElement, book: ScrollBook, check: () => 
       el("p", s.label),
       el(
         "p",
-        "仅当前聊天生效。刷新页面或换档后需重新开启。关闭后将中止未完成的推演，已发出的请求可能计费。已成立的行动仍会保留。",
+        "仅当前聊天生效。刷新页面或换档后需重新开启。关闭会中止未完成的推演并清除待核材料。已发出的请求可能计费。已成立的行动仍会保留。",
       ),
     );
     pane.querySelector("button")!.className = "cw-enable";

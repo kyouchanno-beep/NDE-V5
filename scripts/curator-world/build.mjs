@@ -3,15 +3,16 @@ import fs from "node:fs";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { buildAgencyPair, probeBrowserScript } from "../agency-playtest/build-agency-playtest.mjs";
+import { arrangeWorld } from "./arrangement.mjs";
 import { sixthSpec } from "../agency-playtest/sixth.mjs";
 import { REPO_ROOT, replaceExactOnce } from "../composition-playtest/transforms.mjs";
 
 const spec = {
-  id: "v5-world-1",
-  versionTag: "5.4.0-world-draft1",
-  scriptId: "nde_v5_world_trial_1",
-  scriptName: "NDE 故事生态 (编排六稿 + 世界推演一稿)",
-  shortLabel: "世界一稿 · 人物图谱与可选的幕后推演",
+  id: "v5-world-2",
+  versionTag: "5.4.0-world-draft2",
+  scriptId: "nde_v5_world_trial_2",
+  scriptName: "NDE 故事生态 (编排六稿 + 世界推演二稿)",
+  shortLabel: "世界二稿 · 人物的行动怎样改变别人的机会",
   summary:
     "独立试玩副本。魔杖 → 世界绘卷 → 人物图谱。世界推演默认关，开启后使用 Brain 接口，可能产生额外费用。",
 };
@@ -29,6 +30,7 @@ function bundle() {
     stdin: {
       resolveDir: REPO_ROOT,
       contents: `
+      export {division} from "./scripts/curator-world/world";
       export {prepare,after,cancel,attach} from "./scripts/curator-world/runtime";
       export {mount} from "./scripts/curator-world/graph";`,
     },
@@ -60,6 +62,7 @@ export function deriveWorld(six) {
     `/* NDE ${sixthSpec.versionTag} · ${sixthSpec.id} + live_scene */`,
     `/* NDE ${spec.versionTag} · ${spec.id} + live_scene */`,
   );
+  src = arrangeWorld(src);
   const marker = "  var curatorLiveSix = ((host) => {";
   patch("entry", marker, bundle() + "\n" + marker);
   const reader = "if (book) bindReader(doc, dialog, book, check);";
@@ -72,7 +75,7 @@ export function deriveWorld(six) {
     }`,
   );
   const start = "let earlyReturnEmit = false;\n      const profile = this.apiSettings.brain;";
-  patch("start", start, "let worldTicket;\n      " + start);
+  patch("start", start, "let worldTicket, worldAttached = false;\n      " + start);
   const needle =
     "userPrompt = curatorLiveSix.curatorTick(this, hCtx, systemPrompt, userPrompt, COMPOSITION_CANDIDATE_SPEC.userTailReplacement);";
   patch(
@@ -80,10 +83,18 @@ export function deriveWorld(six) {
     `if (kind === "brain_tick") {
           ${needle}`,
     `worldTicket = ndeWorld.prepare(this,hCtx);
+        if (worldTicket?.enabled && profile.provider !== "st_fallback") systemPrompt += "\\n\\n" + ndeWorld.division;
         if (kind === "brain_tick") {
+          const beforeWorld = userPrompt;
           userPrompt = ndeWorld.attach(this,hCtx,worldTicket,systemPrompt,userPrompt,COMPOSITION_CANDIDATE_SPEC.userTailReplacement);
+          worldAttached = userPrompt !== beforeWorld;
           ${needle}`,
   );
+  // An uncommitted suggestion must not be copied from the Tick tail into a
+  // durable debug log, including the failed-request branch.
+  patch("private-preview",
+    "const userPreview = userPrompt.length > 2800 ?",
+    'const userPreview = worldAttached ? "本次含幕后推演，已省略输入预览" : userPrompt.length > 2800 ?');
   const result = "return outcome.accepted;";
   patch(
     "dispatch",
@@ -115,7 +126,7 @@ export function deriveWorld(six) {
 export async function buildWorld(dir) {
   const pair = await buildAgencyPair(dir, 6);
   const world = deriveWorld(JSON.parse(fs.readFileSync(pair.candidate.path, "utf8")));
-  const target = path.join(path.dirname(pair.candidate.path), "NDE-v5-world-1.json");
+  const target = path.join(path.dirname(pair.candidate.path), "NDE-v5-world-2.json");
   const stat = fs.lstatSync(target, { throwIfNoEntry: false });
   if (stat && (!stat.isFile() || stat.nlink !== 1)) throw Error("目标应为独立文件");
   fs.writeFileSync(target, JSON.stringify(world, null, 2));
