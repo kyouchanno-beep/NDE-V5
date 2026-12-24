@@ -3,20 +3,25 @@ import { REPO_ROOT, replaceExactOnce } from "../composition-playtest/transforms.
 
 // Reuse the exact parser and ledger already in the browser. The offline
 // wrappers are dead code. Reject all new bundle inputs and runtime imports.
-function curatorRuntime(js, { six = false, scroll = false } = {}) {
+export function curatorRuntime(js, { six = false, scroll = false, atlas = false } = {}) {
   const entry = "scripts/curator-live/attach.ts";
   const inputs = new Set([entry, "curator/isolation.ts", "scripts/curator-retrieval/retrieval.ts",
     "scripts/curator-retrieval/long-history.ts", "scripts/curator-live/trace.ts", "scripts/curator-live/visibility.ts"]);
   const name = six ? "curatorLiveSix" : "curatorTick";
   const ui = "ensureScroll, removeScroll, openScroll";
   if (scroll) for (const leaf of ["view", "source", "style"]) inputs.add(`scripts/curator-scroll/${leaf}.ts`);
+  if (atlas) {
+    if (!six || !scroll) throw Error("绘卷需共用已读正文阅读器");
+    for (const leaf of ["entry", "data", "view", "view-style"]) inputs.add(`scripts/world-atlas/${leaf}.ts`);
+  }
   if (six) inputs.add("<stdin>");
   const source = six ? {
     stdin: { resolveDir: REPO_ROOT, contents: `
       import { curatorTick } from "./scripts/curator-live/attach";
       import { describe, forget, onRequest } from "./scripts/curator-live/trace";
       ${scroll ? `import { ${ui} } from "./scripts/curator-scroll/view";` : ""}
-      export const curatorLiveSix = { curatorTick, describe, forget, onRequest${scroll ? ", " + ui : ""} };
+      ${atlas ? 'import { recordAtlas, showAtlas } from "./scripts/world-atlas/entry";' : ""}
+      export const curatorLiveSix = { curatorTick, describe, forget, onRequest${scroll ? ", " + ui : ""}${atlas ? ", recordAtlas, showAtlas" : ""} };
     ` },
   } : { entryPoints: [entry], dropLabels: ["diagnostic", "sixth"] };
   const { outputFiles, metafile } = buildSync({
