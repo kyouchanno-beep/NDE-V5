@@ -3117,6 +3117,18 @@ export class NdeV5Orchestrator {
     return ok;
   }
 
+  private auditForReply(floor: number) {
+    const trace = this.state.d0AuditTrail || [];
+    // Newest generation first, including same-floor retries. Some hosts
+    // append the user row after GENERATION_STARTED without a message_sent.
+    const active = trace.find(e => e.generationId === this.activeGenerationAuditId);
+    if (active && !active.syncOutcome && active.genType === "normal" &&
+        active.floor === floor - 1 && this.host.getSTContext()?.chat?.[floor - 1]?.is_user) {
+      return active;
+    }
+    return trace.find(e => e.floor === floor);
+  }
+
   public async runMicroSync(manual = false): Promise<boolean> {
     this.ensureActiveChatSynced();
     const clearedWaitBanner = this.clearPendingPostReceiveTimer(true);
@@ -3143,6 +3155,7 @@ export class NdeV5Orchestrator {
     let missedAssistantFloors: number[] = [];
     let hasNewWb = false;
     let stagedShownIds: string[] = [];
+    let auditId: string | undefined;
     let review: LateIdeas | undefined;
     let pendingInitCtrl: { sig: string; titles: string[]; skeleton: string } | null = null;
     let wakeupOpts: {
@@ -3231,9 +3244,13 @@ export class NdeV5Orchestrator {
         missedAssistantFloors = Array.from(seenMissed).sort((a, b) => a - b);
       }
 
-      // Stage shown sparks without mutating live state until the sync call survives abort/timeline checks
-      stagedShownIds =
-        isNewAssistantFloor && this.lastShownSparkIds.length > 0 ? [...this.lastShownSparkIds] : [];
+      // The live preview can change after dispatch. An empty delivery is
+      // meaningful, and without a generation record we cannot claim a show.
+      const delivery = this.auditForReply(latest.floor);
+      auditId = delivery?.generationId;
+      if (isNewAssistantFloor && delivery?.injectedIds?.length) {
+        stagedShownIds = [...delivery.injectedIds];
+      }
       let promptState =
         stagedShownIds.length > 0
           ? incrementShownSparks(this.state, stagedShownIds, latest.floor)
@@ -3512,12 +3529,7 @@ export class NdeV5Orchestrator {
       }
       this.state = saveFloorCheckpoint(applied.state, latest.floor, latest.swipeId);
       if (Array.isArray(this.state.d0AuditTrail) && this.state.d0AuditTrail.length > 0) {
-        const linkedAudit =
-          (this.activeGenerationAuditId
-            ? this.state.d0AuditTrail.find((e) => e.generationId === this.activeGenerationAuditId)
-            : undefined) ||
-          this.state.d0AuditTrail.find((e) => e.floor === latest.floor && !e.syncOutcome) ||
-          this.state.d0AuditTrail.find((e) => e.floor === latest.floor);
+        const linkedAudit = this.state.d0AuditTrail.find(e => e.generationId === auditId);
         if (linkedAudit) {
           linkedAudit.floor = latest.floor;
           const rawProseExcerpt = String(latest.proseExcerpt || "").trim();
@@ -3534,7 +3546,7 @@ export class NdeV5Orchestrator {
             ...(proseExcerpt ? { proseExcerpt } : {}),
           };
         }
-        this.activeGenerationAuditId = "";
+        if (this.activeGenerationAuditId === auditId) this.activeGenerationAuditId = "";
       }
       const retiredNote =
         applied.retiredColdIds.length > 0
@@ -3604,12 +3616,7 @@ export class NdeV5Orchestrator {
         }) ||
         "parse_failed";
       if (Array.isArray(this.state.d0AuditTrail) && this.state.d0AuditTrail.length > 0) {
-        const linkedAudit =
-          (this.activeGenerationAuditId
-            ? this.state.d0AuditTrail.find((e) => e.generationId === this.activeGenerationAuditId)
-            : undefined) ||
-          this.state.d0AuditTrail.find((e) => e.floor === latest.floor && !e.syncOutcome) ||
-          this.state.d0AuditTrail.find((e) => e.floor === latest.floor);
+        const linkedAudit = this.state.d0AuditTrail.find(e => e.generationId === auditId);
         if (linkedAudit) {
           linkedAudit.floor = latest.floor;
           const rawProseExcerpt = String(latest.proseExcerpt || "").trim();
@@ -3626,7 +3633,7 @@ export class NdeV5Orchestrator {
             error: syncLogErrorDetail,
           };
         }
-        this.activeGenerationAuditId = "";
+        if (this.activeGenerationAuditId === auditId) this.activeGenerationAuditId = "";
       }
       this.statusBanner =
         syncLogErrorKind === "safety_refusal"

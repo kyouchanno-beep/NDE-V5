@@ -295,7 +295,7 @@ test("按宿主实际注入复现分区下圆桌授权边界丢失。整合后�
 
 // Run the bundled host, including post-receive scheduling and the actual
 // parser. HTTP completion order is controlled by the test, not wall time.
-async function delayedHost({ Engine }: Bundle, branch: "delete" | "review" | "init") {
+async function delayedHost({ Engine }: Bundle, branch: "delete" | "review" | "init" | "generating") {
   const chat = [{ is_user: false, mes: bio }];
   const host = { chatId: "local", name1: "苏乐", name2: "旁白", chatMetadata: {},
     extensionSettings: {}, chat, characters: [{ name: "旁白", description: bio }], characterId: 0 };
@@ -362,6 +362,32 @@ async function delayedHost({ Engine }: Bundle, branch: "delete" | "review" | "in
     return;
   }
   await until(() => waiting);
+  if (branch === "generating") {
+    const delivered = e.state.d0AuditTrail?.find(entry => entry.floor === 4);
+    assert.ok(delivered?.injectedIds.length);
+    for (const id of delivered.injectedIds) {
+      assert.equal(e.state.macro.sparks.find(s => s.id === id)?.lastShownFloor, 4);
+    }
+    // The player sent F5 before the F4 plan was ready. The F6 model is
+    // still writing when the plan arrives and changes the live preview.
+    await handlers.generation_started("normal", {}, false);
+    chat.push({ is_user: true, mes: "我来推车。" });
+    await handlers.message_sent(5);
+    assert.ok(!injection.includes(follow));
+    release();
+    await until(() => !e.busyKind);
+    const id = e.state.macro.sparks.find(s => s.onstage_spark.includes(follow))?.id;
+    assert.ok(id);
+    assert.ok(e.lastShownSparkIds.includes(id));
+    chat.push({ is_user: false, mes: closed });
+    await handlers.message_received(6);
+    await until(() => e.state.micro.lastSyncedFloor === 6);
+    const audit = e.state.d0AuditTrail?.find(entry => entry.floor === 6);
+    assert.ok(audit?.syncOutcome?.ok);
+    assert.ok(!audit.injectedIds.includes(id));
+    assert.equal(e.state.macro.sparks.find(s => s.id === id)?.shownCount, 0);
+    return;
+  }
   await step(closed);
   await until(() => e.state.micro.lastSyncedFloor === 6);
   const before = JSON.stringify([e.state.macro, e.state.micro, e.state.checkpoints, injection]);
@@ -392,4 +418,8 @@ async function delayedHost({ Engine }: Bundle, branch: "delete" | "review" | "in
 test("实际宿主事件交错。旧任务不抢台、不倒签，下一位场记可以明选，迟到的开卷补结最新楼", async () => {
   await Promise.all(pairs.flatMap(({ now }) => (["delete", "review", "init"] as const)
     .map(branch => delayedHost(now, branch))));
+});
+
+test("正文已发送还没回来时换盒。新卡可以候场，不能冒领这一轮展示", async () => {
+  await Promise.all(pairs.map(({ now }) => delayedHost(now, "generating")));
 });
