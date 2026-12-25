@@ -292,3 +292,104 @@ test("按宿主实际注入复现分区下圆桌授权边界丢失。整合后�
     }
   }
 });
+
+// Run the bundled host, including post-receive scheduling and the actual
+// parser. HTTP completion order is controlled by the test, not wall time.
+async function delayedHost({ Engine }: Bundle, branch: "delete" | "review" | "init") {
+  const chat = [{ is_user: false, mes: bio }];
+  const host = { chatId: "local", name1: "苏乐", name2: "旁白", chatMetadata: {},
+    extensionSettings: {}, chat, characters: [{ name: "旁白", description: bio }], characterId: 0 };
+  const handlers: Record<string, (...args: unknown[]) => void> = {};
+  const prompts: string[] = [];
+  let release!: () => void;
+  let waiting = false, brainCount = 0, injection = "";
+  const delayed = new Promise<void>(r => { release = r; });
+  const e = new Engine({
+    topWindow: {} as Window, getSTContext: () => host,
+    injectPrompts: rows => { injection = text(rows as Row[]); },
+    eventOn: (key, fn) => { handlers[key] = fn; },
+    fetchImpl: async (_, init) => {
+      const body = JSON.parse(String(init!.body));
+      if (body.model === "brain") {
+        if (++brainCount === (branch === "init" ? 1 : 2)) {
+          waiting = true;
+          await delayed;
+        }
+        const result = ["===【导演便签】===", "卷名：合照", "潮汐：涨潮发酵", "当前主调：老友重逢",
+          "===【后台底牌与后手】===", "①【题材底色与红线】：小镇生活。", "②【远景主轴与长期关系】：两班人都舍不得老厂。",
+          "③【当前中观一幕与选定局面】：拍照。", "④【各方力场、热账与演化条件】：" + plan, "⑤【休眠闲笔仓】：无。",
+          "===【当期台前风向与引子】===", "场域气压：热闹。", "关系与分寸：彼此相熟。",
+          "1. " + (brainCount === 1 ? card() : followCard)].join("\n");
+        const fn = { name: "nde_deliver_result", arguments: JSON.stringify({ result }) };
+        return Response.json({ choices: [{ finish_reason: "tool_calls", message: { tool_calls: [{ function: fn }] } }] });
+      }
+      prompts.push(JSON.stringify(body.messages));
+      const first = prompts.length === 1 && branch !== "init";
+      const choice = branch === "review" && prompts.length === 3;
+      const content = JSON.stringify({ fact_line: prompts.length === 2 ? closed : "苏乐来到厂门口。",
+        fact_epistemic: "fact", fact_certainty: "confirmed", intensity: "calm", consumed_spark_ids: [],
+        next_stage_mode: first ? "replan_urgent" : choice ? "play_picks" : "live_scene",
+        d0_pick_ids: choice ? ["SP_6_1"] : [], scene_shifted: first });
+      return Response.json({ choices: [{ finish_reason: "stop", message: { content } }] });
+    },
+  });
+  e.loadStateFromChat();
+  for (const model of ["brain", "sync"] as const) Object.assign(e.apiSettings[model], { model,
+    provider: "openai", baseUrl: "https://example.invalid", apiKey: "offline",
+    antiRefusalMode: model === "brain" ? "tool_armor" : "off", proxyMode: "direct" });
+  e.bindTavernEvents();
+  const until = async (done: () => boolean) => {
+    for (let i = 0; i < 500; i++) {
+      if (done()) return;
+      await new Promise(resolve => setTimeout(resolve, 10));
+    }
+    assert.fail(e.statusBanner);
+  };
+  const step = async (mes: string) => {
+    chat.push({ is_user: true, mes: "我过去看看。" });
+    await handlers.generation_started("normal", {}, false);
+    chat.push({ is_user: false, mes });
+    await handlers.message_received(chat.length - 1);
+  };
+  await step("广播叫两班人在厂门口集合。");
+  await until(() => branch === "init" ? waiting : e.state.macro.initialized);
+  await step(opening);
+  if (branch === "init") {
+    release();
+    await until(() => e.state.micro.lastSyncedFloor === 4);
+    assert.equal(brainCount, 1);
+    assert.equal(prompts.length, 1);
+    return;
+  }
+  await until(() => waiting);
+  await step(closed);
+  await until(() => e.state.micro.lastSyncedFloor === 6);
+  const before = JSON.stringify([e.state.macro, e.state.micro, e.state.checkpoints, injection]);
+  release();
+  await until(() => !e.busyKind);
+  assert.equal(JSON.stringify([e.state.macro, e.state.micro, e.state.checkpoints, injection]), before);
+  assert.ok(!injection.includes(follow));
+  if (branch === "delete") {
+    for (const i of [6, 5]) { chat.pop(); await handlers.message_deleted(i); }
+    const reload = new Engine({ topWindow: {} as Window, getSTContext: () => host });
+    reload.loadStateFromChat();
+    for (const state of [e.state, reload.state]) {
+      assert.equal(state.micro.lastSyncedFloor, 4);
+      assert.ok(!state.micro.recentFacts.some(f => f.floor === 6));
+    }
+  }
+  await step("苏乐和大伙打了个招呼。");
+  await until(() => prompts.length === 3 && !e.busyKind);
+  assert.equal(prompts[2].includes(follow), branch === "review");
+  if (branch === "delete") assert.ok(!prompts[2].includes(closed));
+  else {
+    assert.ok(injection.includes(follow), e.statusBanner);
+    assert.equal(e.state.micro.lastSyncedFloor, 8);
+    assert.equal(e.state.macro.lastBrainFloor, 2);
+  }
+}
+
+test("实际宿主事件交错。旧任务不抢台、不倒签，下一位场记可以明选，迟到的开卷补结最新楼", async () => {
+  await Promise.all(pairs.flatMap(({ now }) => (["delete", "review", "init"] as const)
+    .map(branch => delayedHost(now, branch))));
+});

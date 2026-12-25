@@ -2854,11 +2854,23 @@ function sanitizeArcWavePatch(patch: Partial<MacroBoard["arcWave"]>): Partial<Ma
 /**
  * Lightweight Floor Checkpoint Time-Machine (stores ONLY pure macro+micro, zero raw logs).
  */
+// A checkpoint belongs to the floor it can actually restore. In older saves
+// a slow Tick could capture a later settlement under its original floor.
+function fitsCheckpoint(
+  state: Pick<NdeV5State, "micro" | "macro">,
+  floor: number
+): boolean {
+  return (state.micro?.lastSyncedFloor ?? -1) <= floor &&
+    (state.macro?.lastBrainFloor ?? -1) <= floor &&
+    (state.macro?.initializedAtFloor ?? -1) <= floor;
+}
+
 export function saveFloorCheckpoint(
   state: NdeV5State,
   floor: number,
   swipeId = 0
 ): NdeV5State {
+  if (!fitsCheckpoint(state, floor)) return state;
   const next = clonePlain(state);
   if (!next.cpVaults || typeof next.cpVaults !== "object") {
     next.cpVaults = {};
@@ -2923,7 +2935,7 @@ export function rollbackToFloor(
   const prevLastBrainFloor = state.macro?.lastBrainFloor;
   const prevBackstageVault = typeof state.macro?.backstageVault === "string" ? state.macro.backstageVault : "";
   const rawCheckpoints = Array.isArray(next.checkpoints) ? next.checkpoints : [];
-  const valid = rawCheckpoints.filter((c) => c.floor <= maxValidFloor);
+  const valid = rawCheckpoints.filter((c) => c.floor <= maxValidFloor && fitsCheckpoint(c, c.floor));
   const prunedFutureCps = valid.length !== rawCheckpoints.length;
   if (maxValidFloor >= 0) {
     next.debugLogs = (next.debugLogs || []).filter(
@@ -3498,7 +3510,8 @@ export function reconcileLoadedChatState(
       checkpoints: Array.isArray(raw.checkpoints)
         ? clonePlain(raw.checkpoints)
             .filter(
-              (c) => c && typeof c.floor === "number" && (currentLastFloor < 0 || c.floor <= currentLastFloor)
+              (c) => c && typeof c.floor === "number" && fitsCheckpoint(c, c.floor) &&
+                (currentLastFloor < 0 || c.floor <= currentLastFloor)
             )
             .map((cp) => ({
               ...cp,
@@ -3629,6 +3642,14 @@ export function reconcileLoadedChatState(
     debugLogs: filteredLogs,
     d0AuditTrail: filteredAudit,
   };
+  if (Array.isArray(merged.checkpoints)) {
+    const valid = merged.checkpoints.filter((c) => c && fitsCheckpoint(c, c.floor));
+    if (valid.length !== merged.checkpoints.length) {
+      merged.checkpoints = valid;
+      needsPersist = true;
+      gcCheckpointVaults(merged);
+    }
+  }
   const migratedOutcome = migrateV531StateFields(merged);
   merged = migratedOutcome.state;
   const migrated532 = migrateV532StateFields(merged);

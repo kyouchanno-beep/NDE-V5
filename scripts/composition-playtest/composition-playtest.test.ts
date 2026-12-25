@@ -302,7 +302,9 @@ test("real dual builds (v5-choice control vs v5-composition candidate): out-of-r
     assert.equal(controlWrapperReport.sha256, controlReport.sha256);
 
     assert.equal(candidateReport.brainVariant, COMPOSITION_VARIANT_ID);
-    assert.equal(candidateReport.bundledInputs.length, 16);
+    const production = (inputs: string[]) => inputs.filter(mod => mod.startsWith("nde-v5/")).sort();
+    assert.deepEqual(production(candidateReport.bundledInputs), production(controlReport.bundledInputs));
+    assert.ok(candidateReport.bundledInputs.includes("nde-v5/late-brain.ts"));
     assert.ok(candidateReport.bundledInputs.includes("scripts/composition-playtest/candidate.ts"));
     assert.equal(
       candidateReport.bundledInputs.some((p: string) => p.includes("choice-playtest") || p.includes("brain-playtest")),

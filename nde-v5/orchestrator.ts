@@ -56,6 +56,7 @@ import {
   selectCatchupMissedFloors,
 } from "./prompts";
 import { parseDirectedDraftFromWritersRoom } from "./directed";
+import { collectLateIdeas, reviewLateIdeas, type LateIdeas } from "./late-brain";
 import {
   buildEvalSnapshotV1,
   type NdeEvalSnapshotV1,
@@ -172,6 +173,7 @@ export class NdeV5Orchestrator {
   public uiConfig: UiConfig;
   public lastD0Text = "";
   public lastShownSparkIds: string[] = [];
+  private lateIdeas?: LateIdeas;
   public statusBanner = "就绪";
   private _busyKind: "" | "sync" | "brain" | "writers" | "test" = "";
   public get busyKind(): "" | "sync" | "brain" | "writers" | "test" {
@@ -1595,6 +1597,7 @@ export class NdeV5Orchestrator {
   }
 
   public loadStateFromChat(): void {
+    this.lateIdeas = undefined;
     const ctx = this.host.getSTContext();
     const identity = this.resolveLiveChatIdentity();
     const legacyKeys =
@@ -1962,6 +1965,7 @@ export class NdeV5Orchestrator {
   public setEnabled(enabled: boolean): void {
     this.state.enabled = enabled;
     if (!enabled) {
+      this.lateIdeas = undefined;
       this.clearPendingPostReceiveTimer(true);
     }
     this.persistState();
@@ -2726,6 +2730,7 @@ export class NdeV5Orchestrator {
       }
     }
 
+    this.lateIdeas = undefined;
     const ctrl = this.createTaskController("brain");
     this.activeBrainFloor = Math.max(0, this.state.macro.lastBrainFloor || 0);
     let hCtx: Awaited<ReturnType<typeof this.harvestCurrentContext>>;
@@ -2931,18 +2936,37 @@ export class NdeV5Orchestrator {
       return false;
     }
 
-    const outcome = mergeBrainPayload(
+    const advanced = this.state.micro.lastSyncedFloor > baseFloor ||
+      (postProbe.latestAssistant?.floor ?? -1) > baseFloor;
+    // The first opening has no settled board to protect. If another reply
+    // landed meanwhile, its normal post-turn Sync is still owed.
+    const catchUpInit = advanced && kind === "brain_init" && !this.state.macro.initialized &&
+      this.state.micro.lastSyncedFloor <= baseFloor;
+    const late = advanced && !catchUpInit;
+    let outcome = mergeBrainPayload(
       this.state,
       parsedPayload,
       baseFloor,
       kind === "brain_init",
       directivesSigSnapshot
     );
+    if (late) {
+      if (outcome.accepted && !parsedPayload.noop && kind === "brain_tick") {
+        this.lateIdeas = collectLateIdeas(this.state, outcome.state, baseFloor, directivesSigSnapshot);
+      }
+      outcome = {
+        accepted: false,
+        state: this.state,
+        reason: !outcome.accepted ? outcome.reason : this.lateIdeas
+          ? "重编期间正文已推进，保留最新现场。迟到的候选仅供下一次场记核对"
+          : "重编期间正文已推进，保留最新现场，未写回旧规划",
+      };
+    }
     this.state = outcome.state;
-    this.state.micro.activatedWorldbookKeys = hCtx.activeWorldbookKeys;
-    this.state.micro.mvuSnapshot = hCtx.mvuSnapshot;
-    this.state.micro.externalMemorySources = hCtx.externalMemorySources || [];
     if (outcome.accepted) {
+      this.state.micro.activatedWorldbookKeys = hCtx.activeWorldbookKeys;
+      this.state.micro.mvuSnapshot = hCtx.mvuSnapshot;
+      this.state.micro.externalMemorySources = hCtx.externalMemorySources || [];
       this.directiveAutoReplanFailures.delete(directiveRetryKey);
       if (hCtx.controllerRenderSig) {
         this.state.micro.lastControllerRenderSig = hCtx.controllerRenderSig;
@@ -2954,7 +2978,7 @@ export class NdeV5Orchestrator {
         Math.max(0, hCtx.lastFloor),
         hCtx.latestAssistantTurn?.swipeId || 0
       );
-    } else if (isAutoDirectiveReplan) {
+    } else if (isAutoDirectiveReplan && !late) {
       const prev = this.directiveAutoReplanFailures.get(directiveRetryKey);
       this.directiveAutoReplanFailures.set(directiveRetryKey, {
         count: (prev?.count || 0) + 1,
@@ -2979,8 +3003,8 @@ export class NdeV5Orchestrator {
       provider: profile.provider,
       model: profile.model || profile.provider,
       durationMs: res.durationMs,
-      ok: outcome.accepted,
-      error: outcome.accepted ? undefined : outcome.reason,
+      ok: outcome.accepted || Boolean(this.lateIdeas),
+      error: outcome.accepted || this.lateIdeas ? undefined : outcome.reason,
       estPromptTokens: res.estPromptTokens,
       estCompletionTokens: res.estCompletionTokens,
       systemPromptPreview: systemPrompt.slice(0, 1200),
@@ -2996,8 +3020,16 @@ export class NdeV5Orchestrator {
       parsedSummary: `${outcome.reason}${parseDiagSuffix}`,
     });
 
+    if (catchUpInit && outcome.accepted && this.state.enabled) {
+      this.state.micro.nextD0Action = "keep_blank";
+      this.state.micro.nextD0ReasonCode = "unreviewed_unlock_hold";
+      this.state.micro.nextD0Reason = "开卷期间正文已推进，等待场记核对";
+      this.schedulePostReceiveTask(0, async () => {
+        if (this.state.enabled && !this.activeControllers.has("sync")) await this.runMicroSync(false);
+      });
+    }
     this.persistState();
-    this.syncBridgeToTavern(hCtx.hasExplicitDirectorNote);
+    if (!late) this.syncBridgeToTavern(hCtx.hasExplicitDirectorNote);
     this.emit();
     return outcome.accepted;
   }
@@ -3062,6 +3094,7 @@ export class NdeV5Orchestrator {
       const postFloor = Math.max(0, postProbe.lastFloor);
       const postAssistantSnap = buildAssistantTimelineSnapshot(postProbe.latestAssistant);
       const timelineChanged =
+        this.state.micro.lastSyncedFloor > floor ||
         this.state.macro.lastBrainFloor > floor ||
         hasAssistantTimelineRewritten(baseAssistantSnap, postAssistantSnap, floor, postFloor);
       if (timelineChanged) {
@@ -3110,6 +3143,7 @@ export class NdeV5Orchestrator {
     let missedAssistantFloors: number[] = [];
     let hasNewWb = false;
     let stagedShownIds: string[] = [];
+    let review: LateIdeas | undefined;
     let pendingInitCtrl: { sig: string; titles: string[]; skeleton: string } | null = null;
     let wakeupOpts: {
       isBlankOrMinimalCard: boolean;
@@ -3200,7 +3234,7 @@ export class NdeV5Orchestrator {
       // Stage shown sparks without mutating live state until the sync call survives abort/timeline checks
       stagedShownIds =
         isNewAssistantFloor && this.lastShownSparkIds.length > 0 ? [...this.lastShownSparkIds] : [];
-      const promptState =
+      let promptState =
         stagedShownIds.length > 0
           ? incrementShownSparks(this.state, stagedShownIds, latest.floor)
           : this.state;
@@ -3260,6 +3294,11 @@ export class NdeV5Orchestrator {
       this.statusBanner = "⚡ 正在快速核销本轮事实与火种…";
       this.emit();
 
+      if (controllerChanged || hasNewWb) this.lateIdeas = undefined;
+      const projected = reviewLateIdeas(promptState, this.lateIdeas);
+      if (projected !== promptState) review = this.lateIdeas;
+      else this.lateIdeas = undefined;
+      promptState = projected;
       ({ systemPrompt, userPrompt } = buildSyncPrompt(hCtx, promptState, {
         d0PressureMode: this.getEffectiveD0PressureMode().mode,
         d0RespectClimaxBlank: this.apiSettings.d0RespectClimaxBlank,
@@ -3360,7 +3399,8 @@ export class NdeV5Orchestrator {
 
     let syncLogErrorKind: DebugRunRecord["errorKind"];
     let syncLogErrorDetail: string | undefined = res.error;
-    const knownSparkIds = (this.state.macro.sparks || [])
+    if (review !== this.lateIdeas) review = undefined;
+    const knownSparkIds = reviewLateIdeas(this.state, review).macro.sparks
       .filter((s) => s.status === "available")
       .map((s) => s.id);
     const syncValidation =
@@ -3416,8 +3456,10 @@ export class NdeV5Orchestrator {
           });
         }
       }
+      const settlement = reviewLateIdeas(this.state, review, syncObj);
+      if (review) this.lateIdeas = undefined;
       const applied = applySyncResult(
-        this.state,
+        settlement,
         syncObj,
         latest.floor,
         latest.swipeId,
@@ -3627,7 +3669,11 @@ export class NdeV5Orchestrator {
       ...wakeupOpts,
       directiveAutoRetryInBackoff: directiveBackoff.inBackoff,
     });
-    if (wake.shouldWake && wake.kind !== "none") {
+    // A proposal delivered while Sync was already in flight was never in
+    // its prompt. Give the next ordinary Sync a chance to consider it.
+    if (this.lateIdeas && (hasNewWb || wakeupOpts.controllerChanged ||
+        reviewLateIdeas(this.state, this.lateIdeas) === this.state)) this.lateIdeas = undefined;
+    if (!this.lateIdeas && wake.shouldWake && wake.kind !== "none") {
       void this.runBrain(wake.kind, false, wake.reason);
     }
     return syncCommitted;
@@ -4303,6 +4349,7 @@ export class NdeV5Orchestrator {
     this.generationAttemptSeq += 1;
     this.activeGenerationAttempt = null;
     if (reason === "chat_switch" || reason === "history_mutated" || reason === "reset") {
+      this.lateIdeas = undefined;
       this.lastRecordedUserTurnSig = "";
     }
     if (!prev) return;

@@ -244,7 +244,9 @@ test("real dual builds (control vs v5-choice): out-of-repo guard, purity, 4 Brai
     const candidateReport = await buildChoicePlaytestBundle({ outPath: candidateOut });
 
     assert.equal(candidateReport.brainVariant, CHOICE_VARIANT_ID);
-    assert.equal(candidateReport.bundledInputs.length, 16);
+    const production = (inputs: string[]) => inputs.filter(mod => mod.startsWith("nde-v5/")).sort();
+    assert.deepEqual(production(candidateReport.bundledInputs), production(controlReport.bundledInputs));
+    assert.ok(candidateReport.bundledInputs.includes("nde-v5/late-brain.ts"));
 
     const controlJson = JSON.parse(fs.readFileSync(controlOut, "utf8"));
     const candidateJson = JSON.parse(fs.readFileSync(candidateOut, "utf8"));
