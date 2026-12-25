@@ -31,3 +31,21 @@ node --import tsx --test scripts/agency-twelve/*.test.ts
 - 沿用 `nde_deliver_result` 的两个字段和原来的三段格式。没改 @D0、世界书扫描、Sync、选卡、聚焦、圆桌、存档或调用时机。旧卡即使预写过头，编译器也不会凭措辞替编剧动刀。
 
 [专项用例](twelve.test.ts)在生成的两个脚本上检查交付、续演、改道、留白与隔离。例文和回包为手写，验证的是传递能力。尚未证明真模型能稳定取舍。
+
+## 整合核对
+
+[老秦在照片里站了两头](../../DOC/RESEARCH/顾问_十二稿交接_老秦在照片里站了两头.md)核对了普通交付、现场续演和授权推进。保留上面的十二稿原包。另在仓库外构建用于整合核对的停用副本。
+
+```sh
+node scripts/agency-twelve/integration.mjs ../NDE-handoff/bundles
+node --import tsx --test scripts/agency-twelve/handoff.test.ts
+```
+
+| 独立副本 | 本次构建 SHA-256 |
+| --- | --- |
+| `NDE-v5-agency-12-integration.json` | `fb5c58b16b75117143e66b1f73abd2ff1a53d2f0e872455b44a4b96ca1e69faf` |
+| `NDE-v5-agency-12-atlas-integration.json` | `7986ce477208d829e31173b0e274d65c942571739b1799156b850fa51d066c44` |
+
+**唯一的行为差异在圆桌已授权、当前拍生效且分区注入时。** 原完整稿中的本拍改道提醒会进入不扫书的头部。节拍、可扫描文本和关闭扫描时的整段投递保持原样。旧包的完整诊断稿本来就有这句，复核请看宿主实际收到的各段。[构建](integration.mjs) · [回归](handoff.test.ts)
+
+上面的导入、隐私与回退说明同样适用。一次只启用一份脚本。没替换根目录两包，没改默认导出、新增调用或设置，也没改十二稿的编排与场记。新开局和转章还要看真实游玩。
