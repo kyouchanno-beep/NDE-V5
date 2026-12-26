@@ -31,9 +31,11 @@ export function initialFocus(atlas: Atlas) {
   return atlas.names[0];
 }
 
-export function excerpts(atlas: Atlas, focus: string, peer?: string) {
+// Each projected scene is one floor. Keep each paragraph's own names, even
+// for a filtered list, so opening a group never implies additional links.
+export function storyGroups(atlas: Atlas, focus: string, peer?: string) {
   const scenes = focus ? passages(atlas, focus, peer).rows : atlas.scenes;
-  return scenes.flatMap(scene => scene.quotes.map(quote => ({
+  return scenes.map(scene => scene.quotes.map(quote => ({
     names: scene.names.filter(name => quote.includes(name)), quote,
   })));
 }
@@ -204,40 +206,46 @@ export function mount(dialog: HTMLDialogElement, atlas: Atlas, check: () => bool
       stack.append(el("h3", "", peer ? name + " · " + peer : name),
         el("p", "hint", peer ? "原文曾在同一段提到这两个称呼，未必相识。" : "按原文称呼串读，同名可能指向不同的人或事。"));
     }
-    const rows = excerpts(atlas, name, peer || undefined);
+    const groups = storyGroups(atlas, name, peer || undefined);
+    const rows = browse ? groups : groups.flat().map(part => [part]);
     const ordered = browse && newest ? rows.slice().reverse() : rows;
     const trail = el("div", "trail");
 
     function entry(row: (typeof rows)[number], expanded: boolean) {
-      const item = el("details");
+      const item = el("details", browse ? "story-row" : "");
       const title = el("summary");
-      const label = browse ? row.names : row.names.filter(other => other !== name && other !== peer);
+      const first = row[0];
+      const label = browse ? first.names : first.names.filter(other => other !== name && other !== peer);
       const date = rows.length === 1 ? "片段" : row === rows[0] ? "较早" : row === rows.at(-1) ? "最近" : "";
       const who = el("span", "clip", label.join(" · ") || date || "其间");
-      const when = label.length ? date : "";
+      const when = row.length > 1 ? row.length + " 段" : label.length ? date : "";
+      if (browse) title.append(el("span", "fold", "收起片段"));
       title.append(who, el("span", "when", when), el("i", "chevron down"));
-      const sample = el("span", "clip excerpt", row.quote);
+      const sample = el("span", "clip excerpt", first.quote);
       title.append(sample);
       item.append(title);
-      function reveal() {
+      function reveal(part: (typeof row)[number]) {
         const prose = el("div", "prose");
-        prose.append(el("p", "", row.quote));
+        prose.append(el("p", "", part.quote));
         const nav = el("div", "jumps");
-        for (const other of label) {
+        for (const other of browse ? part.names : label) {
           const link = button(other, "link", () => { focus = other; sheet = 0; map("select"); });
           link.setAttribute("aria-label", "看「" + other + "」的图谱");
           link.append(el("i", "chevron"));
           nav.append(link);
         }
-        if (label.length) prose.append(nav);
+        if (nav.childElementCount) prose.append(nav);
         item.append(prose);
       }
       if (expanded) {
-        reveal();
+        row.forEach(reveal);
         item.open = true;
       }
       item.ontoggle = () => {
-        if (valid() && item.open && item.childElementCount === 1) reveal();
+        if (!valid() || !item.isConnected) return;
+        if (item.open && item.childElementCount === 1) row.forEach(reveal);
+        if (browse && !item.open && item.getBoundingClientRect().top < bar.getBoundingClientRect().bottom)
+          item.scrollIntoView({ block: "start" });
       };
       trail.append(item);
     }

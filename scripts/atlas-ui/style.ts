@@ -33,9 +33,9 @@ button:focus-visible,summary:focus-visible,.picker:focus-within {outline:2px sol
 .tabs button:hover {color:var(--ink);background:none}
 .tabs button[aria-pressed=true] {color:var(--ink);font-weight:500}
 .tabs button[aria-pressed=true]::after {content:"";position:absolute;bottom:-1px;inset-inline:0;border-bottom:2px solid var(--accent)}
-.body {min-height:0;overflow:auto;overscroll-behavior:contain;overflow-wrap:anywhere;scroll-padding-top:64px}
+.body {--bar-height:60px;min-height:0;overflow:auto;overscroll-behavior:contain;overflow-wrap:anywhere;scroll-padding-top:var(--bar-height)}
 .bar {
-  padding:0 var(--pad);height:60px;justify-content:space-between;
+  padding:0 var(--pad);height:var(--bar-height);justify-content:space-between;
   position:sticky;top:0;background:var(--nde5-menu-bg,var(--paper));
   border-bottom:1px solid var(--fine);gap:8px;z-index:2;
 }
@@ -115,6 +115,14 @@ details[open]>summary .chevron {transform:rotate(225deg);margin-top:4px}
 .excerpt {grid-column:1/-1;color:var(--quiet);margin-top:3px;font:15px/1.8 var(--serif)}
 summary:hover{color:var(--accent)}
 details[open] .excerpt {display:none}
+.fold,.story-row[open] summary .clip{display:none}
+.story-row[open] summary{
+  position:sticky;top:var(--bar-height);z-index:1;background:var(--paper);
+  box-shadow:0 1px var(--fine);margin-bottom:12px;
+}
+.story-row[open] summary::before{left:-23.5px}
+.story-row[open] .fold{display:block;color:var(--accent)}
+.story-row .prose + .prose{border-top:1px solid var(--fine);padding-top:14px}
 .prose{padding-bottom:12px}
 .prose p{font:16px/1.95 var(--serif);white-space:pre-wrap;user-select:text;margin:0 0 10px}
 .jumps{display:flex;gap:6px;flex-wrap:wrap}
@@ -126,11 +134,10 @@ details[open] .excerpt {display:none}
   #close{margin-right:10px}
   .tabs{order:1;gap:0;width:100%;border-top:1px solid var(--fine)}
   .tabs button{flex:1;min-height:44px}
-  .bar{height:54px}
   .chart{padding-top:50px;padding-bottom:32px}
   .center{font-size:15px}
   .peer{padding-left:9px;font-size:14px;gap:6px;min-height:64px}
   .peers{min-height:210px}
-  .body{padding-bottom:env(safe-area-inset-bottom)}
+  .body{--bar-height:54px;padding-bottom:env(safe-area-inset-bottom)}
 }
 `;

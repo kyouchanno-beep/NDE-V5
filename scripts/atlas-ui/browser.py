@@ -158,7 +158,39 @@ def run(browser):
     p.locator(".bar button").click()
     assert "小店停业" in p.locator(".prose").inner_text()
     p.locator(".tabs button").last.click()
-    assert p.locator("summary .clip:first-child").all_text_contents()[:2] == ["小店", "路人"]
+    assert p.locator("details").count() == len(rows) + 1
+    first = p.locator("details").first
+    assert first.locator("summary .clip").all_text_contents() == ["路人", "路人关门。"]
+    first.locator("summary").click()
+    first.locator(".prose").last.wait_for()
+    assert first.locator(".jumps").all_text_contents() == ["路人", "小店"]
+    no_overflow(p)
+    p.close()
+    # Eight synthetic replies, many short paragraphs. Reversing the order
+    # of replies must never reverse text within a reply.
+    parts = [["林夏将第" + str(i) + "卷磁带送给圆圆。", "青禾收好信。"] +
+             ["林夏记下第" + str(k) + "段声音。" for k in range(30 + (i < 6))] for i in range(8)]
+    p = inspect(browser, new, [(["林夏", "圆圆", "青禾"], "\n".join(group)) for group in parts],
+                size=(390, 844), theme="parchment")
+    p.locator(".tabs button").last.click()
+    assert p.locator("details").count() == 8 and p.locator(".prose").count() == 0
+    first = p.locator("details").first
+    assert first.locator(".when").inner_text() == "32 段"
+    first.locator("summary").click()
+    first.locator(".prose").last.wait_for()
+    assert first.locator(".prose p").all_text_contents() == parts[-1]
+    assert first.locator(".jumps").all_text_contents()[:3] == ["林夏圆圆", "青禾", "林夏"]
+    capture(p, "phone-group")
+    p.locator(".body").evaluate("el=>el.scrollTop=1700")
+    assert first.locator(".fold").bounding_box()["y"] >= p.locator(".bar").bounding_box()["y"] + 53
+    first.locator(".fold").click()
+    p.wait_for_function("() => document.querySelector('#nde5-scroll').shadowRoot.querySelector('.body').scrollTop < 20")
+    p.locator("select").select_option("林夏")
+    assert p.locator("details").count() == 8
+    p.locator(".order").click()
+    first.locator("summary").click()
+    first.locator(".prose").last.wait_for()
+    assert first.locator(".prose p").all_text_contents() == [s for s in parts[0] if "林夏" in s]
     no_overflow(p)
     p.close()
     others = ["长名" + "一" * 22 + str(i) + "人" for i in range(34)]
