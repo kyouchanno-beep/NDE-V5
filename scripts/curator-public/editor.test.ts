@@ -3,6 +3,7 @@ import { test } from "node:test";
 import { normalizeProseForTimelineGuard } from "../../nde-v5/harvester";
 import { computeBranchSig } from "../../nde-v5/ledger";
 import { applySyncResult, createDefaultState } from "../../nde-v5/state";
+import { openScroll } from "../curator-scroll/source";
 import { collectAtlas, type AtlasIndex, type AtlasSession } from "../world-atlas/data";
 import {
   acceptPublic, cancelPublic, preparePublic, readPublic, type Edition, type PublicHistory,
@@ -28,8 +29,8 @@ function fixture() {
     resolveLiveChatIdentity: () => live, state: createDefaultState(live.bindingKey),
   };
   let index: AtlasIndex;
-  function next(text: string, names = ["小阮"], raw = text) {
-    chat.push({ mes: "玩家没有同意，场外另有安排。", is_user: true }, { mes: raw, swipe_id: 0 });
+  function next(text: string, names = ["小阮"], raw = text, player = "玩家没有同意，场外另有安排。") {
+    chat.push({ mes: player, is_user: true }, { mes: raw, swipe_id: 0 });
     const floor = chat.length - 1;
     o.state = applySyncResult(o.state, {
       fact_line: "场记推断", fact_involved: names, fact_holders: ["局内知情者"],
@@ -244,4 +245,62 @@ test("旧档缺少卷首时不把所有旧卷当作本卷，所引用的真实�
   const packet = JSON.parse(ticket.messages[1].content);
   assert.equal(packet.fromFloor, 2);
   assert.deepEqual(packet.pages.map((p: { floor: number }) => p.floor), [2, 4, 6]);
+});
+
+// Known gap. Only the player changes their mind. Both assistant replies and
+// the Sync evidence remain the same. Never fix this by forwarding all input.
+test("独立玩家楼的改口在本地可读，当前公开整理无法分清改口和维持原约", () => {
+  const yes = "“明早我陪你去考场。”";
+  const no = "“我改主意了，明早你自己去吧。”";
+  const trial = (reply: string) => {
+    const f = fixture();
+    f.next("小阮把路考表塞进了口袋。", undefined, undefined, yes);
+    f.next("远处传来收车的铃声。", [], undefined, reply);
+    const local = openScroll(f.o)!.pages;
+    assert.equal(local.find(p => p.floor === 7)?.text, yes);
+    const ticket = f.issue()!;
+    assert.ok(ticket);
+    assert.ok(!ticket.messages[1].content.includes(yes));
+    const selected = local.find(p => p.floor === 9)?.text;
+    assert.ok(selected);
+    return { f, ticket, selected };
+  };
+  const keep = trial("“明早见。”");
+  const withdraw = trial(no);
+  assert.equal(withdraw.selected, no);
+  assert.notEqual(keep.selected, no);
+  assert.deepEqual(keep.ticket.messages, withdraw.ticket.messages);
+  const { f, ticket } = withdraw;
+  const proposal = { threads: [{ title: "去考场", names: [], changes: [
+    { text: "陪考的约定撤回了。", sources: [{ floor: 7, quote: yes }, { floor: 9, quote: no }] },
+  ] }] };
+  assert.equal(acceptPublic(f.o, f.index, ticket, proposal), undefined);
+
+  // A local page can also contain a direction or an unspoken draft. A quote
+  // or a nested story tag does not by itself authorize its publication.
+  const privateLine = "[这句留到下次] 我心里想的是 <game>" + no + "</game>，没说出口。";
+  const aside = trial(privateLine + "<ooc>密注</ooc>");
+  assert.ok(aside.selected.includes(no) && aside.selected.includes("这句留到下次"));
+  assert.ok(!aside.selected.includes("密注"));
+  assert.deepEqual(aside.ticket.messages, keep.ticket.messages);
+});
+
+test("独立玩家楼虽不作为引文，改写、隐藏或切换同文选本后也不能沿用历史和在途稿", () => {
+  for (const action of ["edit", "hide", "swipe"]) {
+    const f = fixture();
+    const row = f.chat[3];
+    row.mes = "“下次我来吧。”";
+    row.swipes = [row.mes, row.mes];
+    row.swipe_id = 0;
+    const h = acceptPublic(f.o, f.index, f.issue()!, first)!;
+    assert.ok(readPublic(f.o, f.index, h));
+    f.next("石叔在门口等车。", ["石叔"]);
+    const next = f.issue(h)!;
+    assert.ok(next);
+    if (action === "edit") row.mes = row.swipes[0] = "“下次我不来了。”";
+    if (action === "hide") row.is_hidden = true;
+    if (action === "swipe") row.swipe_id = 1;
+    assert.equal(acceptPublic(f.o, f.index, next, { threads: [] }, h), undefined);
+    assert.equal(readPublic(f.o, f.index, h), undefined);
+  }
 });
