@@ -78,7 +78,7 @@ test("两种候选限定来源。实际 Init、Tick 和工具请求交待何时�
     assert.equal(rt.spec.id, base.rt.spec.id.replace("20", "21"));
     assert.throws(() => deriveTwentyOne(pkg), /二十稿/);
     assert.throws(() => deriveTwentyOne({ ...base.pkg, id: "other" }), /二十稿/);
-    for (const anchor of ["当下临时策略与局势条件", "若眼前的机会错过"])
+    for (const anchor of ["当下临时策略与局势条件", "若眼前的机会错过", "l.lastUpdatedFloor >= driftFloor"])
       assert.throws(() => deriveTwentyOne({ ...base.pkg, content: base.pkg.content.replace(anchor, "已漂移") }));
     const s = start(v, ""), t = scene();
     const sync = (x: Version) => x.rt.buildSyncPrompt(t, s);
@@ -173,5 +173,60 @@ test("完整与分段挂载都能玩交换。世界书只扫描公开切口，�
     const wire = rows.map(r => r.content).join("");
     for (const text of [offer, when, stance]) assert.ok(wire.includes(text));
     for (const text of [side, secret, idea, "透明帆料", "两条沉船"]) assert.ok(!wire.includes(text));
+  }
+});
+
+const former = "莫师傅拿着粉笔等人来对航线。";
+const current = "唐师傅摊开航图，只肯当面核对。";
+function withLedger(v: Version) {
+  const record = "- [硬底账] HL_MAP｜航线｜关联方：船行、药铺｜诉求：核验｜底线：保护私港｜筹码：航线｜交换口：验图｜失效条件：航道封闭｜台前边界：" + former;
+  const s = merge(v.rt, v.rt.createDefaultState("fixture::test"), draft(idea).replace("⑤【", record + "\n⑤【"), 0);
+  assert.equal(s.macro.hardLedgers?.[0].onstageBoundary, former);
+  return s;
+}
+
+test("常规快发时旧边界仍留在账上，先不递出。场记核验后新边界立即可用", () => {
+  for (const [base, v] of pairs) {
+    const s = withLedger(v);
+    const before = JSON.stringify(s);
+    const old = send(base, s, 2), now = send(v, s, 2);
+    assert.ok(old.d0Text.includes(former));
+    assert.ok(now.suppressionReasons.includes("awaiting_settlement"));
+    assert.ok(!now.d0Text.includes(former) && !now.d0Text.includes(offer));
+    assert.equal(now.d0CuesText, old.d0CuesText);
+    assert.equal(JSON.stringify(s), before);
+    for (const scan of [true, false]) {
+      const wire = inject(v, s, scan, 2).map(r => r.content).join("");
+      assert.ok(!wire.includes(former) && !wire.includes(idea));
+    }
+    const t = scene("请管事过来。", "来的是唐师傅，莫师傅已经离任。");
+    const checked = settle(v, s, t, { d0_pick_ids: [], next_stage_mode: "live_scene",
+      a02_updates: [{ id: "HL_MAP", outcome: "npc_pivot", backstage_verdict: secret, onstage_boundary: current }] });
+    assert.equal(checked.macro.hardLedgers?.[0].lastUpdatedFloor, 2);
+    const settled = send(v, checked, 2);
+    assert.ok(settled.d0Text.includes(current) && !settled.d0Text.includes(former) && !settled.d0Text.includes(secret));
+    assert.equal(settled.d0Text, send(base, checked, 2).d0Text);
+    assert.ok(!settled.suppressionReasons.includes("awaiting_settlement"));
+    assert.ok(send(v, s, 0).d0Text.includes(former));
+  }
+});
+
+test("快发按条核对，既不捎带旧条也不推定未来。手选、主动留白和已结算路径维持原行为", () => {
+  for (const [base, v] of pairs) {
+    const s = withLedger(v);
+    const row = s.macro.hardLedgers![0];
+    s.macro.hardLedgers!.push({ ...row, id: "HL_NEW", lastUpdatedFloor: 2, onstageBoundary: current });
+    const pending = send(v, s, 2);
+    assert.ok(pending.d0Text.includes(current) && !pending.d0Text.includes(former));
+    assert.ok(!send(v, s, 1).d0Text.includes(current));
+    s.macro.hardLedgers![1].onstageMuted = true;
+    assert.ok(!send(v, s, 2).d0Text.includes(current));
+    assert.equal(send(v, s).d0Text, send(base, s).d0Text);
+    for (const reason of ["manual_pick", "manual_keep_blank"] as const) {
+      s.micro.nextD0ReasonCode = reason;
+      const manual = send(v, s, 2);
+      assert.equal(manual.d0Text, send(base, s, 2).d0Text);
+      assert.ok(!manual.suppressionReasons.includes("awaiting_settlement"));
+    }
   }
 });

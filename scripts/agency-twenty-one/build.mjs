@@ -5,6 +5,7 @@ import { probeBrowserScript } from "../agency-playtest/build-agency-playtest.mjs
 import { identify, packCandidate, writeArtifact } from "../agency-seven/build.mjs";
 import { buildTwenty } from "../agency-twenty/build.mjs";
 import { arrange } from "./prompts.mjs";
+import { protectPendingBoundary } from "./pending.mjs";
 
 export function deriveTwentyOne(pkg) {
   const { spec: base } = probeBrowserScript(pkg.content);
@@ -21,7 +22,7 @@ export function deriveTwentyOne(pkg) {
       "独立试玩。编剧根据你亲自投入的事重新选戏，人物有机会把好点子用在新地方。沿用场记和编剧调用。近轮原文可能发给配置的模型服务。",
     userTailReplacement: base.userTailReplacement,
   };
-  const js = arrange(pkg.content);
+  const js = protectPendingBoundary(arrange(pkg.content));
   return packCandidate(pkg, next, identify(js, base, next));
 }
 
