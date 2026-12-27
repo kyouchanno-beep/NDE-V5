@@ -101,7 +101,7 @@ export async function buildPackage(mode = "standard") {
     name: `NDE 故事生态 (V${tag} · ${label})`,
     id: mode === "playtest2" ? "nde_v5_story_ecology_engine_beta" : "nde_v5_story_ecology_engine" + (suffix ? "_" + suffix : ""),
     info: mode === "playtest2"
-      ? `NDE V${tag} ${label}。请先备份聊天和设置，关闭旧 NDE 及 Auto Rewrite，只启用这一份。打开第三页「世界绘卷」不调用模型，主动请史官整理会使用编剧接口，可能另计费用。`
+      ? `NDE V${tag} ${label}。本次更新了场记读取提示和绘卷标题。请先备份聊天和设置，关闭旧 NDE，只启用这一份。开启 Auto Rewrite 自动重写时，给原稿预留 2 秒。重写启动过晚仍可能重复计费。打开第三页「世界绘卷」不调用模型，主动请史官整理会使用编剧接口，可能另计费用。`
       : `NDE V${tag} ${label}${suffix ? "（内部试验）" : ""}。先备份聊天与设置，同一时间只启用一个版本。初次使用到「设置」核对两路模型。`,
     button: { enabled: true, buttons: [{ name: "NDE", visible: true }] },
     data: {},

@@ -8,7 +8,7 @@
 
 世界绘卷现在是 NDE 的第三页。点一个名字，翻翻你们是怎么熟起来的，或者从一件旧事看看后来有谁改了主意。开图不额外调用模型。需要人物小传和故事整理时，可请史官使用编剧接口，可能另计费用，自动整理默认关闭。
 
-**请先备份原聊天和设置，停用旧 NDE 和 Auto Rewrite。** 原稿和改稿可能各触发一次场记。只启用一个版本。
+**请先备份原聊天和设置，停用旧 NDE，只启用这一份。** 开启 Auto Rewrite 自动重写时，NDE 给原稿预留 2 秒。插件接管过晚仍可能重复计费。
 
 **[下载 playtest2](https://github.com/kyouchanno-beep/NDE-V5/raw/refs/heads/main/NDE-V5.4.0-playtest2.json)** · [安装、费用与回退](playtest2.md) · [正式版 Releases](https://github.com/kyouchanno-beep/NDE-V5/releases)
 

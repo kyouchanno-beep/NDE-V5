@@ -160,6 +160,8 @@
 /* With the reading bar visible there is already a full directory. */
 #app:not(.wide) .all-index{display:none}
 .nde-book .cover-row .num .icon{color:var(--alt)}
+/* Match the director's volume heading without forcing a heavier fallback on Chinese faces. */
+.nde-book .leaf h1{font-weight:500;font-synthesis-weight:none}
 @container (min-width:811px){
  .nde-book .cover h1{font-size:calc(30px * var(--scale))}
  .nde-book .cover .prose{font-size:calc(17px * var(--scale));line-height:1.98}

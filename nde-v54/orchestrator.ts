@@ -152,6 +152,29 @@ export const LAST_ACTIVE_CHAT_SLIM_KEY = "NDE_V5_LAST_ACTIVE_CHAT_SLIM";
 
 export type { RuntimeHost } from "../nde-v5/orchestrator";
 
+// Auto Rewrite 3.5 queues its work privately until ST finishes saving the
+// original. Give that queue a chance to publish its transaction, once per draft.
+const REWRITE_GRACE_MS = 2_000;
+function mayAutoRewrite(host: RuntimeHost, floor: unknown, type: unknown): boolean {
+  if (type !== undefined && type !== "normal" && type !== "regenerate" && type !== "swipe") return false;
+  try {
+    if (typeof Reflect.get(host.topWindow, Symbol.for("st.auto-rewrite.standalone"))?.disable !== "function") return false;
+    const ctx = host.getSTContext();
+    const settings = ctx?.extensionSettings;
+    if (settings?.rewrite_writer?.auto !== true || ctx?.groupId ||
+        settings.disabledExtensions?.includes("third-party/SillyTavern-Auto-Rewrite")) return false;
+    const chat = ctx?.chat;
+    if (!Array.isArray(chat) || typeof floor !== "number" || floor !== chat.length - 1) return false;
+    const row = chat[floor];
+    // The plugin's own result is either a native swipe or a reply to a
+    // temporary feedback message. Neither needs a second grace period.
+    return !!row && !row.is_user && !row.is_system && !row.extra?.auto_rewrite_inplace &&
+      !row.extra?.auto_rewrite_revision && !chat[floor - 1]?.extra?.auto_rewrite_temporary;
+  } catch {
+    return false;
+  }
+}
+
 // Auto Rewrite records the original swipe before native generation takes
 // the host lock. Only yield for the exact draft that still owns both markers.
 function hasPendingInPlaceRewrite(chat: unknown): boolean {
@@ -263,6 +286,7 @@ export class NdeV5Orchestrator {
   private static readonly HOST_BUSY_WAIT_BANNER =
     "⏳ 检测到酒馆后台生成运行中（如 MVU 额外变量），等待完成后自动续跑…";
   private swipeDebounceTimer: ReturnType<typeof setTimeout> | null = null;
+  private awaitingRewriteEnd?: { until: number };
   private messageUpdatedTimer: ReturnType<typeof setTimeout> | null = null;
   private worldbookCacheKey = "";
   private worldbookCacheEntries: WorldbookEntryLike[] = [];
@@ -394,6 +418,7 @@ export class NdeV5Orchestrator {
   }
 
   private clearPendingPostReceiveTimer(clearWaitBanner = false): boolean {
+    this.awaitingRewriteEnd = undefined;
     let clearedBanner = false;
     if (this.swipeDebounceTimer) {
       clearTimeout(this.swipeDebounceTimer);
@@ -992,7 +1017,7 @@ export class NdeV5Orchestrator {
     return new Promise((resolve) => setTimeout(resolve, 0));
   }
 
-  public async loadWorldbookEntries(force = false): Promise<WorldbookEntryLike[]> {
+  public async loadWorldbookEntries(force = false, signal?: AbortSignal): Promise<WorldbookEntryLike[]> {
     const identity = this.resolveLiveChatIdentity();
     const queue = this.collectBoundWorldbookQueue();
     const ignoredSet = this.getIgnoredWorldbookSet();
@@ -1007,6 +1032,7 @@ export class NdeV5Orchestrator {
     try {
       if (this.host.getWorldbook) {
         for (const item of queue) {
+          if (signal?.aborted) return [];
           if (ignoredSet.has(item.name)) continue;
           try {
             const entries = await this.withHostTimeout(
@@ -1029,6 +1055,7 @@ export class NdeV5Orchestrator {
     } catch {
       // ignore worldbook fetch errors
     }
+    if (signal?.aborted) return [];
     this.worldbookCacheKey = cacheKey;
     this.worldbookCacheEntries = collected;
     return collected;
@@ -1306,7 +1333,12 @@ export class NdeV5Orchestrator {
     forceWb = false,
     includeExternalMemory = false,
     extraPromptScanText = "",
-    harvestOptions?: { skipTagDetection?: boolean; scopeUserToReply?: boolean }
+    harvestOptions?: {
+      skipTagDetection?: boolean;
+      scopeUserToReply?: boolean;
+      signal?: AbortSignal;
+      onStage?: (stage: string) => void;
+    }
   ): Promise<HarvestedContext> {
     const ctx = this.host.getSTContext() || {};
     const identity = this.resolveLiveChatIdentity();
@@ -1314,7 +1346,10 @@ export class NdeV5Orchestrator {
     const charIdx = ctx.characterId;
     const charObj =
       Array.isArray(ctx.characters) && charIdx !== undefined ? ctx.characters[charIdx] : null;
-    const wbEntries = await this.loadWorldbookEntries(forceWb);
+    harvestOptions?.onStage?.("读取世界书");
+    const wbEntries = await this.loadWorldbookEntries(forceWb, harvestOptions?.signal);
+    harvestOptions?.signal?.throwIfAborted?.();
+    harvestOptions?.onStage?.("读取聊天变量");
 
     const oracleMeta = ctx.chatMetadata?.catgod_oracle;
     const isChatMode = Boolean(oracleMeta?.chatMode);
@@ -1394,6 +1429,7 @@ export class NdeV5Orchestrator {
       .join("\n")
       .slice(-64_000);
 
+    harvestOptions?.onStage?.("解析动态世界书");
     const resolvedWb = await resolveWorldbookControllers(
       wbEntries,
       mvuVariables,
@@ -1401,6 +1437,8 @@ export class NdeV5Orchestrator {
       { activeScanText: ejsPreScanText }
     );
 
+    harvestOptions?.signal?.throwIfAborted?.();
+    harvestOptions?.onStage?.("整理聊天正文");
     let extMem = {
       sources: [] as string[],
       chronicleText: "",
@@ -3357,6 +3395,22 @@ export class NdeV5Orchestrator {
     const profile = this.apiSettings.sync;
     let res: Awaited<ReturnType<typeof callLlmApi>>;
     let earlyReturnEmit = clearedWaitBanner;
+    let stage = "读取聊天上下文";
+    let slowRead: ReturnType<typeof setTimeout> | undefined;
+    let sentToClient = false;
+    const current = () => !ctrl.signal.aborted && !this.disposed &&
+      this.activeControllers.get("sync") === ctrl && this.state.chatBindingKey === startBindingKey;
+    // Report a slow host read without imposing a deadline on the player or the model.
+    const onStage = (next: string) => {
+      stage = next;
+      if (!manual) return;
+      clearTimeout(slowRead);
+      slowRead = setTimeout(() => {
+        if (!current() || sentToClient) return;
+        this.statusBanner = `⚡ 场记正在${stage}，尚未请求模型…`;
+        this.emit();
+      }, 1500);
+    };
 
     try {
       if (manual) {
@@ -3372,13 +3426,22 @@ export class NdeV5Orchestrator {
       hCtx = await this.harvestCurrentContext(false, false, "", {
         skipTagDetection: true,
         scopeUserToReply: true,
+        signal: ctrl.signal,
+        onStage,
       });
-      if (ctrl.signal.aborted) {
+      if (!current()) {
         earlyReturnEmit = true;
         return false;
       }
       if (hCtx.isBypassMode && !manual) return false;
-      if (!hCtx.latestAssistantTurn) return false;
+      if (!hCtx.latestAssistantTurn) {
+        if (manual) {
+          this.statusBanner = "最近没有可结算的角色回复，场记未请求模型。";
+          earlyReturnEmit = true;
+        }
+        return false;
+      }
+      stage = "核对楼层和当前进度";
       latest = hCtx.latestAssistantTurn;
       if (!manual) {
         const liveChat = this.host.getSTContext()?.chat;
@@ -3500,6 +3563,7 @@ export class NdeV5Orchestrator {
       this.statusBanner = "⚡ 正在快速核销本轮事实与火种…";
       this.emit();
 
+      stage = "准备场记请求";
       if (controllerChanged || hasNewWb) this.lateIdeas = undefined;
       const projected = reviewLateIdeas(promptState, this.lateIdeas);
       if (projected !== promptState) review = this.lateIdeas;
@@ -3518,6 +3582,9 @@ export class NdeV5Orchestrator {
         narrativeProfile: this.getEffectiveNarrativeProfile().profile,
         missedAssistantFloors,
       }));
+      clearTimeout(slowRead);
+      if (!current()) return false;
+      sentToClient = true;
       res = await callLlmApi({
         profile,
         systemPrompt,
@@ -3528,7 +3595,20 @@ export class NdeV5Orchestrator {
         fetchImpl: this.host.fetchImpl,
         stGenerateRaw: this.host.generateRaw,
       });
+    } catch (error) {
+      // A rejected harvest used to leave the reading toast visible after the
+      // controller was released. Never print host data or replace a newer task.
+      if (current()) {
+        const kind = error instanceof TypeError ? "TypeError" : error instanceof RangeError ? "RangeError" :
+          error instanceof SyntaxError ? "SyntaxError" : "Error";
+        this.statusBanner = sentToClient
+          ? `❌ 场记请求异常（${kind}），请先核对接口记录。`
+          : `❌ 场记${stage}失败（${kind}），未请求模型。可手动重试。`;
+        earlyReturnEmit = true;
+      }
+      return false;
     } finally {
+      clearTimeout(slowRead);
       const prevBusy = this.busyKind;
       this.releaseTaskController("sync", ctrl);
       if (earlyReturnEmit || prevBusy !== this.busyKind) {
@@ -4552,17 +4632,27 @@ export class NdeV5Orchestrator {
    */
   private schedulePostReceiveTask(
     initialDelayMs: number,
-    task: () => void | Promise<unknown>
+    task: () => void | Promise<unknown>,
+    allowRewrite = false
   ): void {
     this.clearPendingPostReceiveTimer(false);
     const maxBusyWaitMs = Math.max(0, this.host.postReceiveMaxBusyWaitMs ?? 16_000);
     const pollIntervalMs = Math.max(20, this.host.postReceivePollIntervalMs ?? 600);
     const scheduledAt = Date.now();
+    // Use receipt as a fallback for hosts that omit GENERATION_ENDED. Keep
+    // the same cancellable timer as ordinary re-rolls, chat switches and Stop.
+    const grace = allowRewrite ? { until: scheduledAt + REWRITE_GRACE_MS } : undefined;
+    this.awaitingRewriteEnd = grace;
     let announcedWait = false;
     const attempt = async () => {
       this.swipeDebounceTimer = null;
       if (this.disposed) return;
-      const waitedMs = Date.now() - scheduledAt;
+      const now = Date.now();
+      if (grace && grace.until > now) {
+        this.swipeDebounceTimer = setTimeout(attempt, grace.until - now);
+        return;
+      }
+      const waitedMs = now - scheduledAt;
       if (this.isHostGenerationBusy() && waitedMs < initialDelayMs + maxBusyWaitMs) {
         if (!announcedWait) {
           announcedWait = true;
@@ -4574,6 +4664,7 @@ export class NdeV5Orchestrator {
         }, pollIntervalMs);
         return;
       }
+      this.awaitingRewriteEnd = undefined;
       try {
         await task();
       } finally {
@@ -4589,7 +4680,7 @@ export class NdeV5Orchestrator {
     };
     this.swipeDebounceTimer = setTimeout(() => {
       void attempt();
-    }, initialDelayMs);
+    }, grace ? REWRITE_GRACE_MS : initialDelayMs);
   }
 
   private invalidateActiveGeneration(
@@ -4891,6 +4982,11 @@ export class NdeV5Orchestrator {
     });
 
     this.registerEvent(tEv.GENERATION_ENDED || "generation_ended", () => {
+      // MESSAGE_RECEIVED has already invalidated activeGenerationAttempt.
+      if (this.awaitingRewriteEnd) {
+        this.awaitingRewriteEnd.until = Date.now() + REWRITE_GRACE_MS;
+        this.awaitingRewriteEnd = undefined;
+      }
       if (!this.activeGenerationAttempt) return;
       this.invalidateActiveGeneration("completed");
     });
@@ -4919,6 +5015,7 @@ export class NdeV5Orchestrator {
             floor: probe.lastFloor, swipe: row.swipe_id, mes: row.mes };
         }
       }
+      const allowRewrite = mayAutoRewrite(this.host, msgIdx, type);
       // Turn 0 & Blank-Card 1~2 turn protection
       if (!this.state.macro.initialized) {
         let isBlankOrMinimalCard = false;
@@ -4949,7 +5046,7 @@ export class NdeV5Orchestrator {
           this.schedulePostReceiveTask(initDelayMs, async () => {
             if (!this.state.enabled || this.state.macro.initialized) return;
             await this.runBrain("brain_init", false);
-          });
+          }, allowRewrite);
         } else if (wake.reason) {
           this.statusBanner = wake.reason;
           this.emit();
@@ -4962,7 +5059,7 @@ export class NdeV5Orchestrator {
       this.schedulePostReceiveTask(syncDelayMs, async () => {
         if (!this.state.enabled) return;
         await this.runMicroSync(false);
-      });
+      }, allowRewrite);
     });
 
     this.registerEvent(tEv.MESSAGE_SWIPE_DELETED || "message_swipe_deleted", event => {
