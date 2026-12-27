@@ -29,6 +29,9 @@ function parseBetaTag(argv) {
 
 const BETA_TAG = parseBetaTag(process.argv.slice(2));
 const IS_BETA = Boolean(BETA_TAG);
+if (BETA_TAG.toLowerCase() === "5.4.0-playtest2") {
+  throw new Error("playtest2 使用新的引擎与世界绘卷，请运行 npm run build:playtest2");
+}
 if (IS_BETA && !/^[0-9A-Za-z._-]+$/.test(BETA_TAG)) {
   throw new Error(`Invalid --beta tag "${BETA_TAG}". Allowed chars: 0-9 A-Z a-z . _ -`);
 }

@@ -24,6 +24,8 @@ type Anchor = {
   revision: string;
   page: string;
   spans: [number, number][];
+  /** Only when the original Sync belonged to the direct parent. */
+  inputs?: string;
 };
 
 // Only fingerprints and offsets go into the save. No prose, fact labels,
@@ -44,7 +46,31 @@ function valid(a: Anchor) {
       Number.isSafeInteger(p[0]) && p[0] >= 0 && Number.isSafeInteger(p[1]) && p[1] > p[0]);
 }
 
-function index(o: AtlasSession, previous?: AtlasIndex, book?: ScrollBook, settledFloor?: number): AtlasIndex | undefined {
+// A copied position depends on the *same* visible question even after the
+// corresponding checkpoint rotates away. pageReceipt also includes preceding
+// player messages. Reject hidden or inconsistent selections before asking
+// for the receipt, then recheck this stamp on every read, including export.
+function selectedInputs(chat: ReturnType<AtlasSession["host"]["getSTContext"]>["chat"], floor: number) {
+  const inputs = [];
+  for (let i = floor; i >= 0; --i) {
+    const row = chat[i];
+    if (isHiddenRow(row)) return;
+    if (i < floor && !row.is_user) break;
+    const { swipes, swipe_id: id = 0, mes } = row;
+    if (typeof mes !== "string" || !Number.isSafeInteger(id) || id < 0 ||
+        (swipes !== undefined && !Array.isArray(swipes)) ||
+        (swipes?.length ? (swipes.length > 1 && row.swipe_id === undefined) || swipes[id] !== mes : id !== 0)) return;
+    if (i < floor) inputs.push([i, id, mes]);
+  }
+  return hashFullString(JSON.stringify(inputs));
+}
+
+// Optional only at load. A verified copy of a settled page may still bear
+// the direct parent's signature. It never grants access to that chat.
+export type ParentOfPage = (fact: LedgerFactRecord) => string | undefined;
+
+function index(o: AtlasSession, previous?: AtlasIndex, book?: ScrollBook, settledFloor?: number,
+               parent?: ParentOfPage): AtlasIndex | undefined {
   const key = binding(o);
   const { recentFacts, lastSyncedFloor } = o.state.micro;
   if (!key || !Number.isSafeInteger(lastSyncedFloor) || !Array.isArray(recentFacts)) return;
@@ -52,7 +78,8 @@ function index(o: AtlasSession, previous?: AtlasIndex, book?: ScrollBook, settle
   if (!Array.isArray(chat)) return;
   const end = Math.min(lastSyncedFloor, chat.length - 1, book?.throughFloor ?? Infinity);
   const old = previous?.version === 1 && previous.binding === key && Array.isArray(previous.anchors)
-    ? previous.anchors.filter(valid) : [];
+    ? previous.anchors.filter(a => valid(a) && a.floor <= end &&
+      (a.inputs === undefined || a.inputs === selectedInputs(chat, a.floor))) : [];
   const byRef = new Map(old.map(a => [a.ref, a]));
   const available = (floor: number, swipe: number) => {
     const row = chat[floor];
@@ -94,31 +121,37 @@ function index(o: AtlasSession, previous?: AtlasIndex, book?: ScrollBook, settle
     })?.pages[0];
     if (page?.role !== "assistant" || !page.text) continue;
     const proseAnchor = normalizeProseForTimelineGuard(page.text);
-    if (!proseAnchor || f.branchSig !== computeBranchSig({
-      chatBindingKey: o.state.chatBindingKey, floor, swipeId: swipe, proseAnchor,
-    })) continue;
+    if (!proseAnchor) continue;
+    const matches = (chatBindingKey: string) =>
+      f.branchSig === computeBranchSig({ chatBindingKey, floor, swipeId: swipe, proseAnchor });
+    let inputs: string | undefined;
+    if (!matches(o.state.chatBindingKey)) {
+      if (!parent || !(inputs = selectedInputs(chat, floor))) continue;
+      const origin = parent(f);
+      if (!origin || !matches(origin)) continue;
+    }
     const spans: Anchor["spans"] = [];
     for (const term of new Set(f.involvedEntities)) {
       if (typeof term !== "string" || !term.trim()) continue;
       const start = page.text.indexOf(term);
       if (start >= 0) spans.push([start, start + term.length]);
     }
-    if (spans.length) anchors.push({ floor, swipe, ref, revision, page: hashFullString(page.text), spans });
+    if (spans.length) anchors.push({ floor, swipe, ref, revision, page: hashFullString(page.text), spans, ...(inputs && { inputs }) });
   }
   const retained = old.filter(a => a.floor <= end && !touched.has(a.floor) &&
     !refs.has(a.ref) && available(a.floor, a.swipe));
   if (key === binding(o)) return {
     version: 1, binding: key,
-    anchors: retained.concat(anchors).map(({ floor, swipe, ref, revision, page, spans }) =>
-      ({ floor, swipe, ref, revision, page, spans: spans.map(([start, end]) => [start, end]) })),
+    anchors: retained.concat(anchors).map(({ floor, swipe, ref, revision, page, spans, inputs }) =>
+      ({ floor, swipe, ref, revision, page, ...(inputs && { inputs }), spans: spans.map(([start, end]) => [start, end]) })),
   };
 }
 
 /** Pure return value for the same commit as the settlement. Never read the
  * macro board or mutate the state, and never block the host on a bad row. */
-export function collectAtlas(o: AtlasSession, previous?: AtlasIndex, settledFloor?: number): AtlasIndex | undefined {
+export function collectAtlas(o: AtlasSession, previous?: AtlasIndex, settledFloor?: number, parent?: ParentOfPage): AtlasIndex | undefined {
   try {
-    return index(o, previous, undefined, settledFloor);
+    return index(o, previous, undefined, settledFloor, parent);
   } catch {
     return undefined;
   }

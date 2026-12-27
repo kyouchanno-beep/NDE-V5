@@ -754,7 +754,8 @@ const NDE5_CSS = `
   display: none;
   position: relative;
   z-index: 20;
-  grid-template-columns: repeat(4, 1fr);
+  grid-auto-flow: column;
+  grid-auto-columns: minmax(0, 1fr);
   border-bottom: 1px solid var(--nde5-hairline);
   flex-shrink: 0;
 }
@@ -995,6 +996,20 @@ const NDE5_CSS = `
   flex-direction: column;
   scrollbar-width: thin;
   scrollbar-color: var(--nde5-ghost) transparent;
+}
+#${PANEL_ID} .nde5-body.nde5-atlas-body {
+  padding: 0;
+  overflow: hidden;
+}
+#${PANEL_ID} .nde5-atlas-body > [data-nde-reader="tab"] {
+  display: block;
+  flex: 1;
+  min-height: 0;
+  min-width: 0;
+}
+#${PANEL_ID} .nde5-atlas-body > .nde5-export-drawer {
+  max-height: 60%;
+  overflow: auto;
 }
 .nde5-body::-webkit-scrollbar,
 .nde5-settings-pane::-webkit-scrollbar,
@@ -3924,6 +3939,7 @@ const NDE5_CSS = `
 `;
 
 export class NdeV5PanelUI {
+  public get hasAtlasTab(): boolean { return false; }
   private orch: NdeV5Orchestrator;
   private doc: Document;
   private revealedSpoilers = new Set<string>();
@@ -4825,8 +4841,9 @@ export class NdeV5PanelUI {
       const nativeCount = this.syncDuplicateQrButtons(qrBar, dockMode !== "native");
       const useNativeOnly = dockMode === "native" && Boolean(qrBar) && nativeCount > 0;
       const useWandOnly = dockMode === "wand" && wandMounted;
-      const hideDockBtn = useNativeOnly || useWandOnly;
       const isInline = dockMode === "qr" && Boolean(qrBar);
+      const overReader = this.hasAtlasTab && this.orch.uiConfig.panelOpen && this.orch.uiConfig.activeTab === "atlas";
+      const hideDockBtn = useNativeOnly || useWandOnly || (overReader && !isInline);
 
       btn.classList.toggle("nde5-dock-hidden", hideDockBtn);
 
@@ -4912,7 +4929,8 @@ export class NdeV5PanelUI {
     const panel = this.ensurePanel();
 
     const st = this.orch.state;
-    const tab = this.orch.uiConfig.activeTab || "play";
+    const selected = this.orch.uiConfig.activeTab || "play";
+    const tab = selected === "atlas" && !this.hasAtlasTab ? "play" : selected;
     const curSettingsSec = this.getSettingsSection();
     const busy = Boolean(this.orch.busyKind);
 
@@ -5029,6 +5047,7 @@ export class NdeV5PanelUI {
       [
         { id: "play", label: "导演台" },
         { id: "board", label: "生态板" },
+        ...(this.hasAtlasTab ? [{ id: "atlas", label: "世界绘卷" }] : []),
         { id: "writers", label: "编剧圆桌" },
         { id: "lab", label: "设置" },
       ] as const
@@ -5078,7 +5097,7 @@ export class NdeV5PanelUI {
         ? "运行中"
         : "已暂停";
 
-    panel.innerHTML = `
+    const chrome = `
       <header class="nde5-header">
         <div class="nde5-brand">
           ${folioSvg(18)}
@@ -5102,22 +5121,10 @@ export class NdeV5PanelUI {
         </div>
       </header>
 
-      <nav class="nde5-tabs-mobile" role="tablist">${tabsHtml}</nav>
-
-      <div class="nde5-body">
-        ${this.showExportDrawer ? this.renderExportDrawer() : ""}
-        ${tab !== "lab" ? this.renderMainTagHygieneAlertBanner(this.orch.apiSettings) : ""}
-        ${
-          tab === "play"
-            ? this.renderPlayTab(busy)
-            : tab === "board"
-              ? this.renderBoardTab()
-              : tab === "writers"
-                ? this.renderWritersTab(busy)
-                : this.renderSettingsTab(busy)
-        }
-      </div>
-
+      <nav class="nde5-tabs-mobile" role="tablist">${tabsHtml}</nav>`;
+    const before = (this.showExportDrawer ? this.renderExportDrawer() : "") +
+      (tab !== "lab" ? this.renderMainTagHygieneAlertBanner(this.orch.apiSettings) : "");
+    const toast = `
       ${
         showToast
           ? `<div class="nde5-toast ${isErrBanner ? "nde5-toast-err" : ""} ${this.confirmResetArmed ? "nde5-toast-confirm" : ""}" role="status">
@@ -5142,6 +5149,26 @@ export class NdeV5PanelUI {
       }
     `;
 
+    // The reading pane owns focus, IME composition and native secondary dialogs.
+    // Keep it connected across status renders, even while the header changes.
+    const slot = tab === "atlas" && this.lastRenderChatKey === st.chatBindingKey
+      ? panel.querySelector<HTMLElement>('.nde5-atlas-body > [data-nde-reader="tab"]') : null;
+    const body = slot?.parentElement;
+    if (slot && body?.parentElement === panel) {
+      for (const node of Array.from(panel.childNodes)) if (node !== body) node.remove();
+      for (const node of Array.from(body.childNodes)) if (node !== slot) node.remove();
+      body.insertAdjacentHTML("beforebegin", chrome);
+      slot.insertAdjacentHTML("beforebegin", before);
+      body.insertAdjacentHTML("afterend", toast);
+    } else {
+      const page = tab === "atlas" ? '<div data-nde-reader="tab" role="tabpanel" aria-label="世界绘卷"></div>'
+        : tab === "play" ? this.renderPlayTab(busy)
+        : tab === "board" ? this.renderBoardTab()
+        : tab === "writers" ? this.renderWritersTab(busy)
+        : this.renderSettingsTab(busy);
+      panel.innerHTML = chrome + `<div class="nde5-body${tab === "atlas" ? " nde5-atlas-body" : ""}">` +
+        before + page + "</div>" + toast;
+    }
     this.bindPanelEvents(panel);
 
     if (preserveScroll) {
@@ -8402,7 +8429,7 @@ export class NdeV5PanelUI {
         this.wrComposing = false;
         this.confirmResetArmed = false;
         this.menuOpen = false;
-        const nextTab = btn.getAttribute("data-tab") as "play" | "board" | "writers" | "lab";
+        const nextTab = btn.getAttribute("data-tab") as "play" | "board" | "atlas" | "writers" | "lab";
         if (nextTab) this.orch.saveUiConfig({ activeTab: nextTab });
       });
     });

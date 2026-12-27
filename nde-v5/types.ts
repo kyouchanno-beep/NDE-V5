@@ -1328,7 +1328,7 @@ export interface UiConfig {
   panelLeft: number | null;
   panelTop: number | null;
   panelOpen: boolean;
-  activeTab: "play" | "board" | "writers" | "lab";
+  activeTab: "play" | "board" | "atlas" | "writers" | "lab";
   theme?: UiThemeId;
   d0ViewMode?: "readable" | "raw";
   sparkInlineEdit?: boolean;

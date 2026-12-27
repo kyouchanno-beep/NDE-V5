@@ -1,13 +1,13 @@
 import type { ScrollBook } from "../curator-scroll/source";
-import { collectAtlas, projectAtlas, type AtlasIndex, type AtlasSession } from "./data";
+import { collectAtlas, projectAtlas, type AtlasIndex, type AtlasSession, type ParentOfPage } from "./data";
 import { mountAtlas } from "./view";
 
 type Session = AtlasSession & { state: { worldAtlas?: AtlasIndex } };
 
 // The host owns the save. Only the active root gets a reconstructible index,
 // not the macro/micro boards copied into every checkpoint or the Tick packet.
-export function recordAtlas(o: Session, settledFloor?: number) {
-  const next = collectAtlas(o, o.state.worldAtlas, settledFloor);
+export function recordAtlas(o: Session, settledFloor?: number, parent?: ParentOfPage) {
+  const next = collectAtlas(o, o.state.worldAtlas, settledFloor, parent);
   if (next) o.state.worldAtlas = next;
 }
 

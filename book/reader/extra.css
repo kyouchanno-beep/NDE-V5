@@ -1,0 +1,141 @@
+/* Keep the original four NDE palettes and reader typography. */
+header{min-height:70px}
+.graph{background:
+ radial-gradient(ellipse 64% 52% at 42% 45%,color-mix(in srgb,var(--mist) 22%,transparent),transparent 96%),
+ radial-gradient(ellipse 70% 65% at 93% 3%,color-mix(in srgb,var(--aura) 12%,transparent),transparent),
+ radial-gradient(ellipse 54% 52% at 0 90%,color-mix(in srgb,var(--alt) 5%,transparent),transparent),var(--night)}
+[data-theme=jade]{--night:#081216;--sheet:#101a20;--focus:#91d8ca;--edge:#99caba2b;--point:#d0eee5;--alt:#deb98b}
+[data-theme=paper]{--sub:#695749;--point:#70291d;--soft:#4d4036;--focus:#933719;--alt:#656333}
+.graph .star.story:not(.main-star) :is(.pin,.star-label){color:color-mix(in srgb,var(--alt) 90%,var(--ink))}
+.star.story .pin svg{filter:drop-shadow(0 0 7px color-mix(in srgb,var(--alt) 65%,transparent))}
+.graph .star.story.main-star .pin{color:var(--alt)}
+.star.story:not(.main-star) .star-label{font-size:clamp(13px,1vw,16px)}
+.star.name.reading-now .star-label{font-weight:600;color:var(--point)}
+.star.name.reading-now .pin:after{border-color:color-mix(in srgb,var(--focus) 31%,transparent);inset:-5px}
+.star.name.reading-now .pin:before{inset:-40px}
+.graph .star.story .pin{border-radius:100%}
+.graph-tabs{height:68px}
+.reading-nav{height:62px}
+.where,.reading-nav .resume{letter-spacing:.07em}
+.book-name:disabled{opacity:1}
+.brow{gap:.45em}
+.brow:after{width:94px}
+.edition-stamp{display:none}
+.reading-nav .resume,.cover-link,.inline-cross,.cover-row,.cover-actions,.cover-head,.cross-index,.lead-title{display:flex;align-items:center}
+.reading-nav .resume{gap:.47em;color:var(--focus);white-space:nowrap;min-height:38px}
+.cover{padding-top:clamp(34px,7vh,96px)}
+.cover h1{font-size:calc(clamp(30px,2.5vw,42px) * var(--scale));line-height:1.6;letter-spacing:.09em}
+.cover .brow{margin-bottom:.7rem}
+.lead-title{font:inherit;letter-spacing:inherit;gap:.55em;color:var(--ink)}
+.lead-title .icon{color:var(--focus);transition:transform .2s}
+.lead-title:hover .icon{transform:translateX(.3em)}
+.cover .prose{margin:1.1em 0 .9em;font-size:calc(clamp(17px,1.27vw,21px) * var(--scale));line-height:2.08;text-wrap:pretty}
+.cover-actions{gap:.3em 2em;flex-wrap:wrap;color:var(--focus)}
+.cover-link,.cross-index{font-size:calc(14px * var(--scale));gap:8px;min-height:42px;letter-spacing:.08em}
+.cover-link:hover,.cross-index:hover,.inline-cross:hover,.resume:hover{text-decoration:underline;text-underline-offset:.35em}
+.cover-stories{margin-top:clamp(26px,6vh,78px)}
+.cover-head{gap:.6em;color:var(--sub);font-size:calc(13px * var(--scale));letter-spacing:.13em;margin-bottom:.3em}
+.cover-head .wire{margin-inline:.2em .4em}
+.cross-index{color:var(--focus);font-size:calc(13px * var(--scale))}
+.cover-row{width:100%;gap:1.1em;min-height:60px;padding:12px 0;color:var(--soft);font-size:calc(clamp(17px,1.28vw,21px) * var(--scale));line-height:1.63;letter-spacing:.07em}
+.cover-row+.cover-row{border-top:1px solid color-mix(in srgb,var(--edge) 56%,transparent)}
+.cover-row .num{font-size:13px;color:var(--alt);font-variant-numeric:tabular-nums;font-family:Georgia,serif;letter-spacing:.08em}
+.cover-row .icon{margin-left:auto;color:var(--sub)}
+.cover-row:hover .icon{color:var(--focus)}
+.inline-cross{gap:.5em;font-size:calc(13px * var(--scale));line-height:1.72;color:var(--alt);padding:8px 0;min-height:38px}
+.inline-cross svg:last-of-type{color:var(--sub)}
+.duo-text{padding:6px 0}
+.pair-title{color:var(--focus);font-family:var(--serif);line-height:1.8}
+.duo-note{color:var(--soft);font-size:calc(14px * var(--scale));line-height:1.8;margin-top:9px}
+.duo+.duo{border-top:1px solid var(--edge)}
+.section:focus{outline:none;color:var(--focus)}
+.crossing,.index-title{line-height:1.75}
+.star-label{font-size:clamp(15px,1.25vw,21px)}
+.graph .stroke-line{stroke:color-mix(in srgb,var(--focus) 37%,transparent)}
+.graph .stroke-line.hot{stroke:var(--focus)}
+.graph .star.story .pin{background:color-mix(in srgb,var(--night) 64%,transparent)}
+.field .ticks{stroke:var(--aura);opacity:.26;fill:none}
+.field .accent{stroke:var(--alt);opacity:.40;fill:none}
+.field .wheel{stroke:var(--focus);opacity:.1;fill:none}
+.field .orbit{stroke-width:.8px}
+.graph .hint{overflow-wrap:anywhere}
+[hidden]{display:none!important}
+@media(max-width:1010px){
+ .reading-nav{gap:12px;padding-inline:16px}
+ .graph-tabs{height:57px}
+ .tab{font-size:14px}
+ .cover-actions{column-gap:1.4em}
+}
+@media(max-width:810px){
+ header{min-height:55px}
+ .reading-nav{height:45px;padding-inline:16px;gap:12px}
+ .graph-tabs{height:41px}
+ .tab{font-size:13px}
+ .edition-stamp{display:inline-block;color:var(--alt);margin-left:.3em;font-size:11px;letter-spacing:.13em}
+ .edition-stamp:before{content:"·";padding-right:.7em}
+ .reading-nav .where{display:none}
+ .cover{padding-top:24px}
+ .cover h1{font-size:calc(25px * var(--scale))}
+ .cover .brow{margin-bottom:.48rem}
+ .cover .prose{font-size:calc(16px * var(--scale));margin:.78em 0 .53em;line-height:1.97}
+ .cover-link{font-size:calc(13px * var(--scale))}
+ .cover-stories{margin-top:22px}
+ .cover-row{min-height:50px;padding:9px 0;font-size:calc(16px * var(--scale));gap:1em}
+ .star-label{font-size:15px}
+ .small-sky .star.story:not(.main-star) .star-label{font-size:12px}
+ .spread{grid-template-rows:clamp(210px,34.7dvh,408px) minmax(0,1fr)}
+ .graph-base{min-height:40px}
+ .brow:after{width:48px}
+}
+@media(max-width:810px) and (max-height:580px) and (orientation:landscape){
+ .spread{grid-template-rows:1fr}
+ .canvas-tools .ib{width:30px}
+ .graph-tabs{gap:10px}
+ .tab{font-size:12px}
+}
+@media(max-width:420px){
+ .reading-nav .resume{letter-spacing:0}
+ .reading-nav{gap:9px;padding-inline:13px}
+ #app.folded .reading-nav:has(.resume) .fold{display:none}
+ .graph-tabs{gap:18px}
+}
+@media(max-width:350px){
+ .reading-nav,.reading-nav .resume{font-size:12px;letter-spacing:0}
+ .reading-nav{gap:6px;padding-inline:12px}
+ .cover-actions{column-gap:1.1em}
+ .cover-link{letter-spacing:.03em}
+ .graph-tabs{gap:14px}
+ .head-tools .ib{width:31px}
+ .brow{letter-spacing:.1em}
+ .cover{padding-top:18px}
+ .graph .star:not(.main-star) .star-label{font-size:14px}
+ .small-sky .star.story:not(.main-star) .star-label{font-size:11px}
+}
+@media(prefers-reduced-motion:reduce){.lead-title:hover .icon{transform:none}}
+
+/* The target extends just inside the space already kept between neighbours. */
+.star::before{content:'';position:absolute;inset:-3px}
+.star :is(.pin,.star-label){transform:var(--drift,none)}
+.star.name:is([data-entry="titles"],[data-entry="listed"]) .pearl{width:8px;height:8px;background:var(--night);border:1.5px solid var(--focus);box-shadow:0 0 6px color-mix(in srgb,var(--focus) 40%,transparent)}
+.star.name[data-entry="listed"] .pearl{width:6px;height:6px;opacity:.68}
+
+/* 素笺用朱点、细圈与纸面留白。连线仍可轻动，纸面不投深色光晕。 */
+[data-theme=paper] .graph{background:var(--night)}
+[data-theme=paper] .graph::before,
+[data-theme=paper] .field>circle:not(.orbit),
+[data-theme=paper] .star .pin::before,
+[data-theme=paper] .star .star-label::before{display:none}
+[data-theme=paper] :is(.led,.tiny-star,.seed),
+[data-theme=paper] .tab.selected::after,
+[data-theme=paper] .graph .star.name .pearl{box-shadow:none}
+[data-theme=paper] .graph .star .star-label{background:var(--night);text-shadow:none}
+[data-theme=paper] .graph .star .pin svg,
+[data-theme=paper] .stroke-glow{filter:none}
+[data-theme=paper] .stroke-glow{fill:var(--focus);stroke:var(--night);stroke-width:.85px;paint-order:stroke}
+[data-theme=paper] .graph .star .pin{background:var(--night)}
+[data-theme=paper] .graph .star.name:not(.main-star) .pin{background:none}
+[data-theme=paper] .graph .star.name .pearl{background:var(--focus)}
+[data-theme=paper] .graph .star.name:not(.main-star) .pearl{outline:2px solid var(--night)}
+[data-theme=paper] .graph .star.name:is([data-entry="titles"],[data-entry="listed"]) .pearl{background:var(--night)}
+[data-theme=paper] .graph .star.name.reading-now .pearl{outline:1px solid var(--focus);outline-offset:4px}
+[data-theme=paper] .graph .star.name.reading-now .pin::after{border-color:color-mix(in srgb,var(--focus) 36%,transparent);inset:-3px}

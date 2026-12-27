@@ -1,0 +1,1 @@
+{"extends":"./tsconfig.json","compilerOptions":{"types":["vite/client","node"]},"include":["nde-v54/index.ts","nde-v54/companion.ts","book/**/*.ts"],"exclude":["book/**/test*"]}

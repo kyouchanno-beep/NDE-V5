@@ -1,0 +1,168 @@
+@import "../reader/base.css";
+@import "../reader/page.css";
+@import "../reader/portrait.css";
+@import "../reader/extra.css";
+
+.nde-book {
+  font-weight:400;letter-spacing:normal;text-align:start;white-space:normal;
+  text-shadow:none;word-break:normal;overscroll-behavior:contain;
+  -webkit-text-fill-color:currentColor;
+}
+.nde-book::backdrop{background:#080c11d9}
+.nde-book header{padding-inline:clamp(16px,2.6vw,45px)}
+.nde-book :is(.author,.invite,.quiet,.switch,.scribe-line){display:flex;align-items:center;gap:8px}
+.author,.invite{color:var(--focus);border:1px solid color-mix(in srgb,var(--focus) 42%,transparent);border-radius:24px;white-space:nowrap;min-height:38px;padding:0 15px;letter-spacing:.07em;font-size:14px}
+.author:hover,.invite:hover,.author[data-active=true]{background:color-mix(in srgb,var(--focus) 10%,transparent)}
+.author-status{font-size:12px;letter-spacing:.04em;color:var(--alt)}
+.author-status:empty{display:none}
+.author[data-active=true]:before{content:"";border-radius:50%;height:6px;width:6px;background:var(--focus)}
+.author[data-active=true] .icon{display:none}
+.invite{min-height:44px;margin-bottom:30px}
+.scribe{width:min(460px,94vw)}
+.scribe .dialog-head{padding-block:12px}
+.scribe .popup-body{padding-bottom:19px;overflow-wrap:anywhere}
+.scribe-source,.scribe-privacy,.tally{color:var(--sub);font-size:13px;line-height:1.8}
+.scribe-privacy{margin-top:7px}
+.scribe-source{color:var(--soft);margin-top:5px;font-family:var(--sans)}
+.scribe-status{color:var(--focus);margin-bottom:16px;font-size:14px;line-height:1.8}
+.scribe .actions,.scribe-line{margin-top:20px;justify-content:space-between;flex-wrap:wrap}
+.scribe .solid{gap:7px;color:var(--base);min-height:42px;justify-content:center}
+.scribe .danger{background:#a5372d;color:white}
+.scribe .quiet{min-height:40px;color:var(--soft);font-size:14px}
+.scribe .quiet:hover{color:var(--focus)}
+.scribe .erase{color:var(--sub);font-size:13px}
+.scribe .automatic{margin-top:22px;border-block:1px solid var(--edge);padding:12px 0 18px}
+.automatic .hint{font-size:13px;line-height:1.8}
+.switch{width:100%;min-height:44px;justify-content:space-between}
+.switch .toggle{width:37px;height:22px;background:var(--gloss);border-radius:20px;display:grid;align-items:center;justify-items:start;padding-inline:3px;border:1px solid var(--edge);flex-shrink:0}
+.switch .toggle:before{content:'';width:14px;height:14px;background:var(--sub);border-radius:50%}
+.switch[aria-checked=true] .toggle{background:var(--focus);justify-items:end}
+.switch[aria-checked=true] .toggle:before{background:var(--base)}
+.scribe-line.lower{margin-top:10px}
+.dated{padding-bottom:10px}
+@media(max-width:1010px){
+  .head-tools{gap:4px}
+  .editor-chip{display:none}
+  .edition-stamp{display:inline;color:var(--alt);font-size:11px}
+}
+@media(max-width:810px){
+ .nde-book header{gap:10px;padding-inline:12px}
+ .head-tools{gap:2px}
+ .author{padding:0 12px;gap:6px}
+ .time-top{padding-inline:6px}
+ .time-top.historic span{display:inline-block;font-size:12px}
+ .time-top.historic .icon{display:none}
+ .author-status{display:none}
+}
+@media(max-width:590px){
+ .book-name{display:none}
+ .nde-book header{padding-inline:9px}
+ .author{font-size:13px;padding:0 10px;min-height:34px}
+ .author .icon{display:none}
+ .author[data-active=true]:before{width:5px;height:5px}
+ .branding .mast{letter-spacing:.07em;font-size:16px}
+}
+@media(max-width:399px){
+ .head-tools .ib{width:32px}
+ .head-tools{gap:1px}
+ .nde-book header{gap:4px}
+ .branding .icon{display:none}
+ .author{padding-inline:8px;gap:4px}
+ .time-top.historic span{font-size:11px}
+ .time-top.historic{padding-inline:3px}
+ .scribe .popup-body{padding-inline:18px}
+ .scribe .dialog-head{padding-inline:18px}
+ .scribe-line .solid{padding-inline:16px}
+ .tally{font-size:12px}
+}
+@media(max-width:345px){
+ .nde-book header{padding-inline:6px}
+ .head-tools .ib{width:31px}
+ .time-top.historic span{letter-spacing:0}
+ .branding .mast{font-size:15px}
+ .scribe .tally{max-width:100px}
+}
+
+.private-text{
+ display:block;margin:16px 0;width:100%;height:min(32dvh,310px);padding:12px 15px;
+ resize:vertical;background:var(--base);border:1px solid var(--edge);border-radius:8px;
+ color:var(--ink);font:calc(16px * var(--scale))/1.9 var(--serif);letter-spacing:.03em
+}
+.private-text:focus{outline:1px solid var(--focus)}
+.private-mark{font-size:calc(13px * var(--scale));color:var(--alt);min-height:34px}
+.private-mark+.portrait-together,.private-mark+.portrait-intro{margin-top:.85em}
+.private-source{margin:0 0 15px;color:var(--soft)}
+.private-source summary{min-height:40px;gap:8px}
+.private-source .prose{margin:.45em 0;font-size:calc(15px * var(--scale))}
+.picking .private-mark{display:none}
+.pick-passage{width:100%;text-align:start;letter-spacing:inherit;user-select:text;
+ box-shadow:-6px 0 0 -4px var(--alt);padding-inline-start:.5em}
+.pick-passage:hover,.pick-passage:focus-visible{background:var(--gloss)}
+
+/* A page of the NDE panel, with one row of reading tools. */
+.nde-book{
+  --sans:var(--nde5-font-sans,system-ui,sans-serif);
+  --serif:var(--nde5-font-serif,"Noto Serif CJK SC",serif);
+  --sheet:var(--nde5-bg);--ink:var(--nde5-ink);
+  --focus:var(--nde5-accent);--edge:var(--nde5-hairline);
+  container-type:inline-size;
+}
+.nde-book header{
+  flex:none;height:49px;min-height:0;padding:0 17px;gap:17px;
+  background:var(--sheet);
+}
+.nde-book .graph-tabs{height:auto;gap:5px}
+.nde-book .tab{min-height:34px;padding:0 11px;letter-spacing:.04em;font-size:13px;border-radius:7px}
+.nde-book .tab.selected{background:var(--nde5-accent-soft);color:var(--focus);font-weight:500}
+.nde-book .tab.selected:after{display:none}
+.nde-book .head-tools{gap:4px}
+.nde-book .head-tools .ib{height:36px;width:36px}
+.nde-book .book-name{font-size:13px;padding-left:16px}
+.nde-book .author{min-height:32px;padding-inline:12px;font-size:13px;margin-left:4px}
+.nde-book .reading-nav{height:45px;padding-inline:18px;gap:12px}
+.nde-book .graph-base{min-height:46px;padding:3px 15px;gap:7px}
+.nde-book .graph-legend{font-size:12px}
+.nde-book .canvas{margin-inline:12px}
+.nde-book .leaf{padding:22px 25px 54px}
+.nde-book .where{min-width:0}
+.nde-book .graph .star.name .star-label{font-size:16px}
+.nde-book .graph .star.story .star-label{font-size:14px}
+@container (max-width:810px){
+ .nde-book header{height:44px;padding-inline:10px;gap:6px}
+ .nde-book .tab{padding-inline:8px}
+ .nde-book .editor-chip{display:none}
+ .nde-book .head-tools{gap:0}
+ .nde-book .time-top{padding:5px 8px}
+ .nde-book .time-top span,.nde-book .time-top.historic span{display:none}
+ .nde-book .time-top.historic .icon{display:block}
+ .nde-book .reading-nav{padding-inline:13px;height:42px;gap:9px}
+ .nde-book .leaf{padding:18px 20px 42px}
+ .nde-book .graph-base{min-height:40px;padding:0 11px}
+ .nde-book .graph-legend{font-size:11px}
+ .nde-book .graph .star.name .star-label{font-size:14px}
+ .nde-book .graph .star.story .star-label{font-size:12px}
+}
+@container (max-width:560px){
+ .nde-book .tab{padding-inline:6px;letter-spacing:0}
+ .nde-book .graph-tabs{gap:1px}
+ .nde-book .book-name,.nde-book .author .icon,.nde-book .author-status{display:none}
+ .nde-book .head-tools .ib{width:33px}
+ .nde-book .author{padding-inline:10px;min-height:30px;gap:4px;margin-left:3px}
+}
+@container (max-width:365px){
+ .nde-book header{padding-inline:6px;gap:0}
+ .nde-book .graph-tabs .tab{font-size:12px;padding-inline:4px}
+ .nde-book .time-top{padding-inline:6px}
+ .nde-book .author{padding-inline:8px;font-size:12px}
+ .nde-book .reading-nav{gap:6px;padding-inline:9px;font-size:12px}
+ .nde-book .head-tools .ib{width:31px}
+}
+/* With the reading bar visible there is already a full directory. */
+#app:not(.wide) .all-index{display:none}
+.nde-book .cover-row .num .icon{color:var(--alt)}
+@container (min-width:811px){
+ .nde-book .cover h1{font-size:calc(30px * var(--scale))}
+ .nde-book .cover .prose{font-size:calc(17px * var(--scale));line-height:1.98}
+ .nde-book .cover-stories{margin-top:26px}
+ .nde-book .cover-row{min-height:52px;padding-block:9px;font-size:calc(17px * var(--scale))}
+}

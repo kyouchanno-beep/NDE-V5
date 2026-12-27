@@ -11,6 +11,7 @@
     "workbench:direct": "node scripts/nde-workbench-launcher.mjs --mode=direct",
     "start": "node server.ts",
     "build": "vite build",
+    "build:playtest2": "node book/ui/build.mjs && node nde-v54/build.mjs",
     "preview": "vite preview",
     "clean": "rm -rf dist server.js",
     "lint": "tsc --noEmit"
@@ -32,7 +33,7 @@
     "@types/react": "^19.3.0",
     "@types/react-dom": "^19.3.0",
     "autoprefixer": "^10.4.21",
-    "esbuild": "^0.28.0",
+    "esbuild": "0.28.2",
     "tailwindcss": "^4.3.3",
     "tsx": "^4.21.0",
     "typescript": "^7.0.2",

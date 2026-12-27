@@ -4,6 +4,14 @@
 
 > 适用于 SillyTavern（酒馆）的幕后双模型剧作导演引擎
 
+### V5.4.0-playtest2 试玩
+
+世界绘卷现在是 NDE 的第三页。点一个名字，翻翻你们是怎么熟起来的，或者从一件旧事看看后来有谁改了主意。开图不额外调用模型。需要人物小传和故事整理时，可请史官使用编剧接口，可能另计费用，自动整理默认关闭。
+
+**请先备份原聊天和设置，停用旧 NDE 和 Auto Rewrite。** 原稿和改稿可能各触发一次场记。只启用一个版本。
+
+**[下载 playtest2](https://github.com/kyouchanno-beep/NDE-V5/raw/refs/heads/main/NDE-V5.4.0-playtest2.json)** · [安装、费用与回退](playtest2.md) · [正式版 Releases](https://github.com/kyouchanno-beep/NDE-V5/releases)
+
 ---
 
 ## 长篇 RP 越聊越平、越聊越俗怎么办？
@@ -51,14 +59,14 @@
 
 > 前置依赖：**酒馆助手（Tavern Helper / JS-Slash-Runner）**，可搭配任意预设使用。
 
-1. **导入脚本**：下载根目录最新的 **`NDE-V5.x.x.json`**，或前往 **[GitHub Releases](https://github.com/kyouchanno-beep/NDE-V5/releases)** 获取正式发布版本，在酒馆助手的「脚本库」中导入并启用。
+1. **导入脚本**：试玩先看 [playtest2 安装说明](playtest2.md)，或前往 **[GitHub Releases](https://github.com/kyouchanno-beep/NDE-V5/releases)** 获取正式发布版本，在酒馆助手的「脚本库」中导入并启用。
 2. **配置双模型**：点击边缘 **NDE** 悬浮标打开面板（入口与主题可换），前往 **设置 → 双模型通道**，分别填好 **幕后总编剧**（推荐强推理/长文模型）与 **场记搭档**（推荐便宜、响应快的模型）的 API 并测试连通、保存配置。
 3. **何时启动**：开场白阶段不偷跑，**第一轮正文落定后会自动开卷**（空白或极简卡会留出 1~2 轮自然生长空间）；不想等也可以在 **导演台** 手动点击 **「立即开卷解码」**。
 4. **标签与世界书净化**：默认自动识别 `<game>` 并剥离常见思考链、状态栏与 `<details>` 面板；前往 **设置 → 编排与节奏** 可直接用 **注入标签自动雷达** 一键剔除当前对话里的额外噪音标签，或用 **按本世界书雷达** 排除不需要喂给 NDE 后台的全局文风/前端/工具书（不影响酒馆正文正常读取），也可手动填写自定义正文标签（如 `content`、`story`）。
 
 ### 历史版本下载与回退提醒
 
-- **历史正式版本**：仓库根目录仅保留当前最新版本的 JSON 安装包；如需下载历史正式版本（如 `v5.3.2`、`v5.2.8`），请前往 **[GitHub Releases](https://github.com/kyouchanno-beep/NDE-V5/releases)** 获取对应版本的原始 JSON 附件。
+- **历史正式版本**：仓库保留 5.3.3、playtest1 与 playtest2 文件供对照。要下载历史正式版本（如 `v5.3.2`、`v5.2.8`），请前往 **[GitHub Releases](https://github.com/kyouchanno-beep/NDE-V5/releases)** 获取对应版本的原始 JSON 附件。
 - **⚠️ 跨版本回退提醒**：从较新版本回退至历史版本前，**请务必先备份当前聊天存档与酒馆数据**。新版写入的新增状态字段可能不被旧版识别，跨版本直接回退存在存档不兼容风险。
 
 ---
@@ -84,13 +92,16 @@ npm install
 # 运行完整单元测试（引擎、防火墙、世界书、EJS 控制器、MVU、外部记忆桥接等）
 npx tsx --test nde-v5/engine.test.ts src/utils/promptInspector.test.ts
 
-# 构建根目录 NDE-V5.x.x.json
-node nde-v5/build.mjs
+# 复建含绘卷和史官的试玩包，输出到仓库外
+npm run build:playtest2 -- ../NDE-playtest2-out
+cmp NDE-V5.4.0-playtest2.json ../NDE-playtest2-out/NDE-V5.4.0-playtest2.json
 ```
+
+[playtest2 源码、构建与测试](nde-v54/README.md) 使用 `nde-v54/` 和 `book/`。原 `nde-v5/build.mjs` 保留给旧版本。
 
 ### 正式版本发布流程（GitHub Releases）
 
-仓库根目录始终只保留当前最新版本的 `NDE-V5.x.x.json`，历史正式版本统一归档在 GitHub Releases：
+以下步骤只用于正式发行。playtest2 直接在仓库内提供，不占用正式版标签。
 
 ```bash
 # 1. 在最终定版提交上打附注标签并推送（以 v5.x.x 为例）
