@@ -12,6 +12,8 @@
 
 **[下载 playtest2](https://github.com/kyouchanno-beep/NDE-V5/raw/refs/heads/main/NDE-V5.4.0-playtest2.json)** · [安装、费用与回退](playtest2.md) · [正式版 Releases](https://github.com/kyouchanno-beep/NDE-V5/releases)
 
+[Next.8 独立编排试验](scripts/next8/README.md)供对照用，实玩收益待验证。日常试玩仍用 Playtest 2。
+
 ---
 
 ## 长篇 RP 越聊越平、越聊越俗怎么办？

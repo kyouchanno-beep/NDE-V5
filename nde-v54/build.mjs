@@ -8,6 +8,7 @@ const here = dirname(fileURLToPath(import.meta.url));
 const root = dirname(here);
 const shared = join(root, "nde-v5");
 const editions = {
+  next8: { suffix: "next.8", label: "独立编排试验" },
   playtest2: { suffix: "playtest2", label: "世界绘卷与史官 · 试玩版" },
   standard: { suffix: "", label: "普通版" },
   atlas: { suffix: "atlas", label: "本地绘卷版" },
@@ -81,17 +82,21 @@ export async function buildPackage(mode = "standard") {
   if (!Object.hasOwn(editions, mode)) throw Error("无法识别的版本 " + mode);
   const { label, suffix } = editions[mode];
   const tag = version + (suffix ? "-" + suffix : "");
+  // Keep the same reader, Sync, delivery and storage as playtest2.
+  const base = mode === "next8" ? "playtest2" : mode;
+  const plugins = [selectEdition(base)];
+  if (mode === "next8") plugins.push((await import("../scripts/next8/edition.mjs")).next8());
   const result = await build({
     absWorkingDir: root,
     entryPoints: [join(here, "index.ts")],
-    plugins: [selectEdition(mode)],
+    plugins,
     define: { __NDE_BUILD_VERSION__: JSON.stringify(tag) },
     banner: { js: `/* NDE 故事生态 · v${tag} · ${label} */` },
     bundle: true, treeShaking: true, minify: false, write: false, metafile: true,
     format: "iife", platform: "browser", target: "es2020", charset: "utf8", legalComments: "none",
   });
   const inputs = Object.keys(result.metafile.inputs).sort();
-  checkInputs(inputs, mode);
+  checkInputs(inputs, base);
   if (result.outputFiles.length !== 1 || Object.values(result.metafile.outputs).some(o => o.imports.length)) {
     throw Error("脚本必须是独立文件");
   }
@@ -99,8 +104,10 @@ export async function buildPackage(mode = "standard") {
     type: "script",
     enabled: false,
     name: `NDE 故事生态 (V${tag} · ${label})`,
-    id: mode === "playtest2" ? "nde_v5_story_ecology_engine_beta" : "nde_v5_story_ecology_engine" + (suffix ? "_" + suffix : ""),
-    info: mode === "playtest2"
+    id: mode === "next8" ? "nde_v5_story_ecology_engine_next8" : mode === "playtest2" ? "nde_v5_story_ecology_engine_beta" : "nde_v5_story_ecology_engine" + (suffix ? "_" + suffix : ""),
+    info: mode === "next8"
+      ? `NDE V${tag}。独立试验编剧开卷与重编。保留 Playtest 2 的世界绘卷与史官整理，未接入场外推演。先备份并在新聊天或副本试用，停用其它 NDE 后只开启这一份。模型调用会产生费用。`
+      : mode === "playtest2"
       ? `NDE V${tag} ${label}。本次更新了场记读取提示和绘卷标题。请先备份聊天和设置，关闭旧 NDE，只启用这一份。开启 Auto Rewrite 自动重写时，给原稿预留 2 秒。重写启动过晚仍可能重复计费。打开第三页「世界绘卷」不调用模型，主动请史官整理会使用编剧接口，可能另计费用。`
       : `NDE V${tag} ${label}${suffix ? "（内部试验）" : ""}。先备份聊天与设置，同一时间只启用一个版本。初次使用到「设置」核对两路模型。`,
     button: { enabled: true, buttons: [{ name: "NDE", visible: true }] },
