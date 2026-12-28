@@ -2,6 +2,7 @@
 // carries, suppresses and asks for. They say nothing about a writer's taste.
 import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
+import {createHash} from 'node:crypto';
 import {test} from 'node:test';
 import vm from 'node:vm';
 import {buildPackage} from '../../nde-v54/build.mjs';
@@ -75,16 +76,23 @@ function play(rt,lines,stance='F1'){
   return {state,ctx,turns,tick:()=>rt.buildBrainTickPrompt(ctx,state)};
 }
 
-test('Playtest 2 和独立编排稿使用同一套模块，脚本分开，默认关闭，均可逐字节复建',()=>{
-  assert.equal(production.json,readFileSync(new URL('../../'+production.filename,import.meta.url),'utf8'));
-  assert.equal(experiment.json,readFileSync(new URL('../../'+experiment.filename,import.meta.url),'utf8'));
+test('根目录对照包未改，两个 sync1 候选可单独复建，默认关闭',async()=>{
+  const hash = x => createHash('sha256').update(x).digest('hex');
+  const original = name => hash(readFileSync(new URL('../../NDE-V5.4.0-'+name+'.json',import.meta.url),'utf8').replace(/\r\n/g,'\n'));
+  assert.equal(original('playtest2'),'993f3a225c0fc9926cc5072aa45c0325b5af943147885445c92fba4b4d3c6115');
+  assert.equal(original('next.8'),'4344187bcab0a6a718434d471e0dc72d4ae7d577fab740665f6eeaf0cb9e0626');
+  assert.equal(production.filename,'NDE-V5.4.0-playtest2-sync1.json');
+  assert.equal(hash(production.json),'3e6beec1def2688bf557425e00aef876150c498e39b6a20ec1db120e9fc261c8');
+  assert.equal(hash(experiment.json),'0c4af1c755b66bb18f0e6d396bdf22d7538227faa78c746606019949a12adbc7');
+  assert.equal((await buildPackage('playtest2')).json,production.json);
+  assert.equal((await buildPackage('next8')).json,experiment.json);
   assert.deepEqual(experiment.inputs,production.inputs);
   assert.equal(experiment.script.enabled,false);
   assert.deepEqual(experiment.script.data,{});
   assert.notEqual(production.script.id,experiment.script.id);
-  assert.equal(experiment.filename,'NDE-V5.4.0-next.8.json');
+  assert.equal(experiment.filename,'NDE-V5.4.0-next.8-sync1.json');
   const o=new next.Engine({topWindow:{},getSTContext:()=>null,fetchImpl:assert.fail});
-  try {assert.match(o.exportDiagnosticMarkdown().split('\n')[0],/5\.4\.0-next\.8/);}finally{o.destroy();}
+  try {assert.match(o.exportDiagnosticMarkdown().split('\n')[0],/5\.4\.0-next\.8-sync1/);}finally{o.destroy();}
 });
 for (const [subject,story,background] of [
   ['安静相处',['她把最后一只碗擦干。','今天先不谈店里的事。','她关了店门，挨着我坐下来。'],'同住多年，两人合开一间饭馆。'],

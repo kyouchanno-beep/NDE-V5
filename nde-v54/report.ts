@@ -8,6 +8,20 @@ import { formatFunnelBoardSummary } from "./funnel";
 import { formatLedgerFactLine, CLOCK_KIND_LABELS, CLOCK_STATUS_LABELS, resolveClockKind } from "./ledger";
 import { historyInscription } from "./history";
 
+export function requestStatus(state: NdeV5State): string[] {
+  const { usage, micro, macro } = state;
+  const floor = (n: number) => n >= 0 ? "F" + n : "暂无";
+  return [
+    "最近结算 " + floor(micro.lastSyncedFloor) + " · 最近编排 " +
+      (macro.initialized ? floor(macro.lastBrainFloor) + " · 此后 " + micro.turnsSinceBrain + " 轮" : "未开卷"),
+    ...(usage.lastSyncStatus ? ["场记 · " + usage.lastSyncStatus] : []),
+    ...(usage.syncCoverage ? ["场记取材 · " + usage.syncCoverage] : []),
+    ...(usage.brainCoverage ? ["总编剧取材 · " + usage.brainCoverage] : []),
+    ...(usage.lastBrainStatus ? ["总编剧 · " + usage.lastBrainStatus] : []),
+    "两项次数按发起的任务统计。取消、作废也计次，同一任务重试合计一次。费用以接口账单为准。",
+  ];
+}
+
 /**
  * Generates a full Markdown diagnostic & critique report (like V5.2's export bundle)
  * covering macro board, secret truths, micro ledger, ECG, @D0 compass, writers' room,
@@ -90,6 +104,8 @@ export function buildDiagnosticReportMarkdown(params: {
     `- **核销模型**: \`${apiSettings.sync.provider}\` / \`${apiSettings.sync.model || "未填"}\` (proxy=${apiSettings.sync.proxyMode || "auto"}, armor=${apiSettings.sync.antiRefusalMode || "off"}, max_tokens=${apiSettings.sync.maxTokens > 0 ? apiSettings.sync.maxTokens : "不限"})`,
     `- **调用统计**: 大脑 ${state.usage.brainCalls} 次 · 核销 ${state.usage.syncCalls} 次 · 编剧圆桌 ${state.usage.writersRoomCalls} 次（累计估算入 ~${state.usage.estimatedPromptTokens} / 出 ~${state.usage.estimatedCompletionTokens} tok）`,
     ``,
+    ...requestStatus(state).map(line => "- " + line),
+    "",
     `---`,
     `## 二、宏观剧作生态板（含幕后底牌全透视）`,
     `### 2.1 本卷潮汐与宏观气压 (arcWave)`,

@@ -16,6 +16,8 @@ export interface LedgerFactRecord extends V5.LedgerFactRecord {
 
 export interface HarvestedContext extends V5.HarvestedContext {
   replyInputFloors?: number[];
+  /** Only the boundary's role is used, never its hidden contents. */
+  precedingReplyFloor?: number;
 }
 
 export interface SparkItem extends V5.SparkItem {
@@ -73,6 +75,8 @@ export interface FloorCheckpoint extends Omit<V5.FloorCheckpoint, "micro"> {
   micro: MicroLedger;
 }
 export interface NdeV5State extends Omit<V5.NdeV5State, "micro" | "checkpoints">, SessionExtras {
+  // Session telemetry only. No prompts, reply content or story decisions.
+  usage: V5.UsageStats & { lastSyncStatus?: string; lastBrainStatus?: string; syncCoverage?:string; brainCoverage?:string };
   macro: MacroBoard;
   micro: MicroLedger;
   checkpoints: FloorCheckpoint[];

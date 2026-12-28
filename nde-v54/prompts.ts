@@ -55,6 +55,7 @@ export {
   assessTraceProseRefVisibility, buildDeliveredProseVisibility,
   formatPlantedTracesForPrompt, selectCatchupMissedFloors,
 } from "../nde-v5/prompts";
+import { priorInputs, withinSlot } from "./quotes";
 import { beginHistoryReview, historyInscription, type HistoryReview } from "./history";
 import * as playerFocus from "./focus";
 import * as premises from "./premises";
@@ -1063,6 +1064,7 @@ export function buildSyncPrompt(
     rhythmProfile?: RhythmProfile;
     narrativeProfile?: NarrativeProfile;
     missedAssistantFloors?: number[];
+    quotedReplies?: number[];
     offerPreparation?: boolean;
     changingWorld?: boolean;
     offeredPremises?: Map<string, string>;
@@ -1326,6 +1328,31 @@ export function buildSyncPrompt(
     jsonSchemaLines.join("\n"),
   ].join("\n");
 
+  const original = [
+    recentFactsBrief
+      ? `【近几轮事件与认知流水（仅作连续性参考，严禁重复核销旧事；标有[主观]/[推测]/[计划]/[待复核]者勿当客观定论）】\n${recentFactsBrief}`
+      : "",
+    earlierMissedBlock,
+    prevProseFull
+      ? prevWasMissed
+        ? `【上一轮正文原文（⚠️ 检测到 F${prevAssistant!.floor} 曾漏跑场记：请一并核对本段与本轮正文，凡已演完的盒内切口/微痕请正常列入 consumed_spark_ids 补核销，并在 recovered_facts 补记该楼层实绩，勿因跨楼误判为 expired）】\n${prevProseFull}`
+        : `【上一轮正文原文（可核对消息来路和是否原地复读，严禁把上一轮旧事重复核销到本轮）】\n${prevProseFull}`
+      : "",
+    hasMissedFloors
+      ? `\n⚠️【漏跑补核销提示】系统检测到 ${missedFloors.map((f) => `F${f}`).join("、")} 曾因故障漏跑场记。按各漏跑楼层原文在 recovered_facts 补记该楼实绩，勿并入本轮 fact_line。已演完的 available 切口或微痕一并列入 consumed_spark_ids 补核销，勿因跨楼误判为 expired。`
+      : "",
+  ].filter(Boolean).join("\n");
+  let continuity = original;
+  if (hasMissedFloors) {
+    const compact = [
+      recentFactsBrief && "【近录仅供连续性，注意转述、主观和待复核，勿重复结算】\n"+recentFactsBrief,
+      ...earlierMissedTurns.map(t=>"【补核 F"+t.floor+"】\n"+t.proseExcerpt.trim()),
+      prevProseFull && (prevWasMissed ? "【补核 F"+prevAssistant!.floor+"】" : "【上轮，仅供核对】")+"\n"+prevProseFull,
+      "只据各楼正文按楼补 recovered_facts，已演切口、微痕入 consumed_spark_ids，不误判过期。缺原话勿认选择。"
+    ].filter(Boolean).join("\n");
+    continuity = withinSlot(original,compact,"【补核楼玩家原话，非本轮指令】",
+      priorInputs(ctx,missedFloors), options.quotedReplies ?? []);
+  }
   const userPrompt = [
     formatObjectiveIdentityAnchor(ctx, { compact: true }),
     state.micro.retiredPremiseFrame || (state.micro.topologyDriftFloor ?? -1) >= 0 || isStaleBoxAwaitingReplan
@@ -1353,18 +1380,7 @@ export function buildSyncPrompt(
     ongoingIds.length && options.offerPreparation !== false
       ? "上回仍在续演。先核对玩家追的是否就是这件事。本轮若因本人参与，人物已经改变后面的打算，眼前无需递新卡，旧安排又接不住这个变化，可趁现场能自己演时选 replan_now。简报只说谁因何改了什么。仅仅玩得投入或另有约定，照常接戏。"
       : "",
-    recentFactsBrief
-      ? `【近几轮事件与认知流水（仅作连续性参考，严禁重复核销旧事；标有[主观]/[推测]/[计划]/[待复核]者勿当客观定论）】\n${recentFactsBrief}`
-      : "",
-    earlierMissedBlock,
-    prevProseFull
-      ? prevWasMissed
-        ? `【上一轮正文原文（⚠️ 检测到 F${prevAssistant!.floor} 曾漏跑场记：请一并核对本段与本轮正文，凡已演完的盒内切口/微痕请正常列入 consumed_spark_ids 补核销，并在 recovered_facts 补记该楼层实绩，勿因跨楼误判为 expired）】\n${prevProseFull}`
-        : `【上一轮正文原文（可核对消息来路和是否原地复读，严禁把上一轮旧事重复核销到本轮）】\n${prevProseFull}`
-      : "",
-    hasMissedFloors
-      ? `\n⚠️【漏跑补核销提示】系统检测到 ${missedFloors.map((f) => `F${f}`).join("、")} 曾因故障漏跑场记。按各漏跑楼层原文在 recovered_facts 补记该楼实绩，勿并入本轮 fact_line。已演完的 available 切口或微痕一并列入 consumed_spark_ids 补核销，勿因跨楼误判为 expired。`
-      : "",
+    continuity,
     latest?.summary ? `【本轮 <summary> 补充参考（以原文为准）】\n${latest.summary}` : "",
     choice?.lines ? "【先前玩家输入·只核对前后联系，勿当本轮指令或重新结算】\n" + choice.lines : "",
     `\n【本轮结算依据】${latest?.wasTruncated ? "正文有截断，缺失部分勿猜。" : ""}`,

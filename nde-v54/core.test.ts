@@ -118,11 +118,15 @@ function trace(r: Probe) {
     wake: r.evaluateBrainWakeup(loaded.state, r.createDefaultApiSettings(), 2, false) };
 }
 
-test("playtest2 根安装件包含绘卷与史官，默认关闭，版本与诊断一致", async () => {
+test("Playtest 2 根安装件保持不变，修复候选含绘卷与史官，默认关闭，版本和诊断一致", async () => {
   const { script, inputs, filename, json } = await buildPackage("playtest2");
-  const tag = "5.4.0-playtest2";
+  const tag = "5.4.0-playtest2-sync1";
   assert.equal(filename, "NDE-V" + tag + ".json");
-  assert.equal(readFileSync(new URL("../" + filename, import.meta.url), "utf8"), json);
+  const original = readFileSync(new URL("../NDE-V5.4.0-playtest2.json", import.meta.url), "utf8");
+  assert.equal(createHash("sha256").update(original.replace(/\r\n/g, "\n")).digest("hex"),
+    "993f3a225c0fc9926cc5072aa45c0325b5af943147885445c92fba4b4d3c6115");
+  assert.equal(createHash("sha256").update(json).digest("hex"),
+    "3e6beec1def2688bf557425e00aef876150c498e39b6a20ec1db120e9fc261c8");
   assert.equal(script.id, "nde_v5_story_ecology_engine_beta");
   assert.equal(script.type, "script");
   assert.equal(script.enabled, false);
