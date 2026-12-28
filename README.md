@@ -14,6 +14,8 @@
 
 [Next.8 独立编排试验](scripts/next8/README.md)供对照用，实玩收益待验证。日常试玩仍用 Playtest 2。
 
+开发者请注意，下面的构建命令生成含[场记用量与结算修复](nde-v54/README.md#用量与结算修复)的 `-sync1` 候选。上面的下载链接仍是原实玩包，未包含这次修复。
+
 ---
 
 ## 长篇 RP 越聊越平、越聊越俗怎么办？
@@ -94,7 +96,7 @@ npm install
 # 运行完整单元测试（引擎、防火墙、世界书、EJS 控制器、MVU、外部记忆桥接等）
 npx tsx --test nde-v5/engine.test.ts src/utils/promptInspector.test.ts
 
-# 本修复分支只生成带 -sync1 后缀的候选，根目录下载包保持原样
+# 主线源码生成带 -sync1 后缀的修复候选，根目录两份实玩包保持原样
 npm run build:playtest2 -- ../NDE-sync-out
 node scripts/next8/build.mjs ../NDE-sync-out
 node --test scripts/next8/compare.test.mjs

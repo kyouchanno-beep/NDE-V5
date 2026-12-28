@@ -30,6 +30,8 @@ python3 -B recovery/host.py check
 python3 -B recovery/smoke.py --browser-only
 ```
 
+新建和恢复的模板都先[核对酒馆助手的运行文件](../recovery/README.md#核对酒馆助手的运行文件)。`check` 通过仍可能缺少 4.13.2 启动必需的 `lib/jsoneditor.js`。已有桌确认助手实际加载后保留原进度。
+
 确认云机的 VPN 状态、凭据绑定和 `NDE_EVAL_BASE_URL` 确实指向作者授权的 HTTPS 接口。不得打印或把密钥放进命令行。用 `python3 -B recovery/probe.py` 单独查 npm 和 `GET /models`，不生成，失败不自动重试。代理注册失败先处理环境，遇到 401/403 分清代理和上游，勿以网页能开或密钥已保存为准。新配置需要实际注册成功。不要绕过平台策略。
 
 **在首次装依赖和启动宿主前**，把 `PRESET`、`CARD1` 等设为核过的本机路径，卡可传多份。先确认是支持的预设结构与含世界书的 v3 JSON 卡。已预置的干净模板跳过导入。没有私人材料时可以另起空白宿主先做安装和不带卡的联调。

@@ -31,6 +31,31 @@ python3 -B recovery/host.py check
 python3 -B recovery/smoke.py --browser-only
 ```
 
+### 核对酒馆助手的运行文件
+
+在隔离宿主根执行，先停本机测试服务。已正常加载的桌无需重开或重新导入。固定版 4.13.2 的 `dist/index.js` 会从 `../lib/jsoneditor.js` 导入模块。[准备脚本](host.py#L75-L76)没复制 `lib/`，[check](host.py#L123-L127) 只核版本和入口，因而可能显示就绪。以下操作只补同版缺件，已有文件有差异就停，不替换已有内容。
+
+```bash
+(
+  set -eu
+  src=shells/JS-Slash-Runner
+  dst=SillyTavern/public/scripts/extensions/third-party/JS-Slash-Runner
+  test "$(git -C "$src" rev-parse HEAD)" = 6ddfef8581bd0bbb578efe5c9082553ba27a416b
+  git -C "$src" diff --quiet HEAD -- dist/index.js lib
+  cmp "$src/dist/index.js" "$dst/dist/index.js"
+  mkdir -p "$dst/lib"
+  for name in jsoneditor.js tailwindcss.min.js; do
+    if test -e "$dst/lib/$name"; then cmp "$src/lib/$name" "$dst/lib/$name"; fi
+  done
+  for name in jsoneditor.js tailwindcss.min.js; do
+    cp -n "$src/lib/$name" "$dst/lib/$name"
+    cmp "$src/lib/$name" "$dst/lib/$name"
+  done
+)
+```
+
+命令成功只证明两个文件齐全。开桌前仍须在真实宿主确认扩展已加载、NDE 按钮可打开、预设与工具壳实际生效。
+
 需要预置私人档案时，在首次安装依赖前执行下面的可选步骤。此时宿主不应运行，资料目录应是本脚本刚建好的新目录。已经有卡或历史时另建隔离目录，不在原目录覆盖。
 
 ```bash
