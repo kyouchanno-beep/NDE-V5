@@ -13,18 +13,14 @@
 2. **Git for Windows**：<https://git-scm.com/download/win>
    - 下载安装包，一路点「下一步 / Next」完成（默认设置即可）。
 
-### 第 2 步：一步建立轻量可更新工坊（新用户与旧 ZIP 用户通用，最简推荐）
+### 第 2 步　建立可更新工坊（新用户与旧 ZIP 用户通用）
 
 1. 在桌面空白处按住 `Shift` 右键 → 选择「在此处打开 PowerShell 窗口」（或在开始菜单搜索并打开 **PowerShell**）。
-2. 复制下面一整段命令粘贴回车，它会自动在 `%USERPROFILE%\NDE-V5-Workbench` 建立轻量版工坊（跳过 `REF/doc` 与 `REF/GAL_RESEARCH` 约 17 MB 非运行参考资料，保留全部工坊与评测必需数据）：
+2. 复制下面一整段命令，粘贴回车。它会在 `%USERPROFILE%\NDE-V5-Workbench` 检出公开仓库当前的 `main` 分支，打开工坊文件夹。
 
 ```powershell
-git clone --filter=blob:none --no-checkout --single-branch --branch main https://github.com/kyouchanno-beep/NDE-V5.git "$env:USERPROFILE\NDE-V5-Workbench"
-cd "$env:USERPROFILE\NDE-V5-Workbench"
-git sparse-checkout init --no-cone
-git sparse-checkout set --no-cone "/*" "!/REF/doc/" "!/REF/GAL_RESEARCH/"
-git checkout main
-explorer .
+git clone --depth=1 --filter=blob:none --single-branch --branch main https://github.com/kyouchanno-beep/NDE-V5.git "$env:USERPROFILE\NDE-V5-Workbench"
+if ($LASTEXITCODE -eq 0) { explorer "$env:USERPROFILE\NDE-V5-Workbench" }
 ```
 
 3. 弹出的文件夹里，双击 **`更新并启动 NDE 工坊.bat`**。
@@ -53,6 +49,8 @@ explorer .
 ---
 
 ## 三、以后每天怎样更新并启动
+
+**旧 Git 工坊首次更新前**，如需保留旧版附带的资料，请先另存到工坊目录外。更新时 Git 会把新版不再附带的已跟踪文件移出工作目录。工坊的模型配置、历史记录和导入快照仍保存在本机。
 
 1. 双击 **`更新并启动 NDE 工坊.bat`**。
 2. 窗口会自动完成以下几件事：
@@ -83,5 +81,5 @@ explorer .
    - 关闭占用 3000 端口的程序，或在命令行设置临时端口，例如：`set PORT=3001 && 更新并启动 NDE 工坊.bat`。
 3. **会动到我的 SillyTavern 脚本或把 API Key 上传吗？**
    - **不会**。本启动器只负责更新本地开发工坊代码，绝不触碰 SillyTavern 已安装的 NDE 脚本，也绝不会自动提交、推送或打印您的 API Key 与私密数据。
-4. **如果需要本地查看完整的 `REF/doc` 与 `REF/GAL_RESEARCH` 怎么办？**
-   - 在工坊目录打开终端执行 `git sparse-checkout disable` 即可恢复完整检出，不影响后续自动更新。
+4. **为什么有的历史评测找不到原始材料？**
+   - 当前工坊附带公开案例，可按[离线评测说明](../eval/DESIGN.md)回放。部分历史实验另需当时的报告或冻结数据，这些材料不随工坊分发。遇到这类提示，无须重新安装。

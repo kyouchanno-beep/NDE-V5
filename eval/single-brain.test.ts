@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync } from "node:fs";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -18,9 +18,9 @@ import {
   resolveDailyBrainSource,
   runSingleBrainSimulation,
 } from "./single-brain.ts";
+import { readBrainReplay } from "./datasets/brain-replays.mjs";
 import { HOLDOUT_BRAIN_CASES } from "./datasets/holdout.ts";
 import { L1_BRAIN_EVAL_CASES } from "./datasets/l1-brain-snapshots.ts";
-import { createApp } from "../server.ts";
 import { buildEvalSnapshotV1 } from "../nde-v5/snapshot-export.ts";
 import { sanitizeA02OnstageBoundary } from "../nde-v5/a02.ts";
 import {
@@ -440,6 +440,7 @@ test("Holdout strict isolation from daily single-brain catalog & local snapshot 
 });
 
 test("Express API end-to-end: snapshot import -> single-brain run (1 hit) -> history read (0 hits) -> preview-d0 (0 hits) -> report", async () => {
+  const { createApp } = await import("../server.ts");
   const tmp = makeTempDir("nde-sb-api-");
   const mock = await startMockOpenAiServer((_req, _body, res) => {
     res.writeHead(200, { "Content-Type": "application/json" });
@@ -1507,20 +1508,16 @@ test("Pre-live Patch 1: compiled @D0 strips White-Bear spoiler bans across spark
   }
 });
 
-test("Pre-live Patch 2: in_progress @D0 preserves stance verbatim under latest-prose precedence (REF BRAIN-01/02 replay + cross-genre counterfactual integrity)", () => {
+test("Pre-live Patch 2: in_progress @D0 preserves stance verbatim under latest-prose precedence (BRAIN-01/02 replay + cross-genre counterfactual integrity)", () => {
   const b1Res = resolveDailyBrainSource("builtin_daily", "BRAIN-01");
   const b2Res = resolveDailyBrainSource("builtin_daily", "BRAIN-02");
   assert.equal(b1Res.ok, true);
   assert.equal(b2Res.ok, true);
   if (!b1Res.ok || !b2Res.ok) return;
 
-  // 1) Replay real REF BRAIN-02 SP_96_4: latest confirmed progress takes precedence,
+  // 1) Replay BRAIN-02 SP_96_4: latest confirmed progress takes precedence,
   // while characterStance is passed conservatively without regex slicing/rewriting
-  const refB2Path = join(process.cwd(), "REF/R01/nde-single-brain-SB_20261218134214_e8m9-full.md");
-  const refB2Md = readFileSync(refB2Path, "utf8");
-  const rawB2Match = refB2Md.match(/### 原始可见返回\s*```text\s*([\s\S]*?)```/);
-  assert.ok(rawB2Match?.[1], "REF BRAIN-02 report must contain raw Brain output");
-  const parsedB2 = parseBrainProseOutput(rawB2Match[1]);
+  const parsedB2 = parseBrainProseOutput(readBrainReplay("R01_BRAIN_02").output);
   assert.ok(parsedB2 && (parsedB2.sparks?.length || 0) >= 4);
   if (!parsedB2) return;
 
@@ -1528,7 +1525,7 @@ test("Pre-live Patch 2: in_progress @D0 preserves stance verbatim under latest-p
   assert.equal(mergedB2Res.accepted, true);
   const mergedB2 = mergedB2Res.state;
   const sp4 = mergedB2.macro.sparks.find((s) => s.onstage_spark.includes("小研发室负责人"));
-  assert.ok(sp4, "Merged REF BRAIN-02 box must contain SP_96_4");
+  assert.ok(sp4, "Merged BRAIN-02 box must contain SP_96_4");
   const originalSp4Stance = sp4.characterStance || "";
   assert.ok(originalSp4Stance.length > 10);
 
@@ -1571,18 +1568,14 @@ test("Pre-live Patch 2: in_progress @D0 preserves stance verbatim under latest-p
     "conservative pass-through must preserve original non-spoiler characterStance intact without NL slicing"
   );
 
-  // 2) Replay real REF BRAIN-01 spark #1: must NOT be emptied when entering in_progress
-  const refB1Path = join(process.cwd(), "REF/R01/nde-single-brain-SB_20261218132022_fmnx-full.md");
-  const refB1Md = readFileSync(refB1Path, "utf8");
-  const rawB1Match = refB1Md.match(/### 原始可见返回\s*```text\s*([\s\S]*?)```/);
-  assert.ok(rawB1Match?.[1], "REF BRAIN-01 report must contain raw Brain output");
-  const parsedB1 = parseBrainProseOutput(rawB1Match[1]);
+  // 2) Replay BRAIN-01 spark #1: must NOT be emptied when entering in_progress
+  const parsedB1 = parseBrainProseOutput(readBrainReplay("R01_BRAIN_01").output);
   assert.ok(parsedB1 && (parsedB1.sparks?.length || 0) >= 1);
   if (!parsedB1) return;
 
   const mergedB1 = mergeBrainPayload(structuredClone(b1Res.source.state), parsedB1, 386, false).state;
   const b1Sp1 = mergedB1.macro.sparks.find((s) => s.sourceType !== "trace");
-  assert.ok(b1Sp1 && b1Sp1.characterStance, "REF BRAIN-01 spark #1 must carry a non-empty characterStance");
+  assert.ok(b1Sp1 && b1Sp1.characterStance, "BRAIN-01 spark #1 must carry a non-empty characterStance");
   b1Sp1.inProgress = true;
   b1Sp1.inProgressSummary = "沈舟顺手接过布巾擦拭药箱铜扣，两人继续在廊下闲谈。";
   mergedB1.micro.nextD0Action = "pick";
@@ -1591,7 +1584,7 @@ test("Pre-live Patch 2: in_progress @D0 preserves stance verbatim under latest-p
   const b1InProgressD0 = compileAdvisoryCompass(mergedB1);
   assert.ok(
     b1InProgressD0.d0Text.includes(b1Sp1.characterStance),
-    "REF BRAIN-01 spark #1 characterStance must NOT be emptied or mangled during in_progress"
+    "BRAIN-01 spark #1 characterStance must NOT be emptied or mangled during in_progress"
   );
 
   // 3) Cross-genre counterfactual semantic-integrity tests:
@@ -1661,7 +1654,7 @@ test("Pre-live Patch 2: in_progress @D0 preserves stance verbatim under latest-p
   assert.match(tickPrompt.systemPrompt, /勿绑定一次性开场载体动作或易随对话缓和的起手情绪/);
 });
 
-test("Pre-live Patch 3: BRAIN-07 4-way counterfactual scheduling & scene_shifted audit (A: no shift, B: F98+F102 shift, C: F102-only shift, D: stripped tags & real REF BRAIN-02 box)", () => {
+test("Pre-live Patch 3: BRAIN-07 4-way counterfactual scheduling & scene_shifted audit (A: no shift, B: F98+F102 shift, C: F102-only shift, D: stripped tags & BRAIN-02 box)", () => {
   const b2Res = resolveDailyBrainSource("builtin_daily", "BRAIN-02");
   const b7Res = resolveDailyBrainSource("builtin_daily", "BRAIN-07");
   assert.equal(b2Res.ok, true);
@@ -1669,11 +1662,7 @@ test("Pre-live Patch 3: BRAIN-07 4-way counterfactual scheduling & scene_shifted
   if (!b2Res.ok || !b7Res.ok) return;
 
   const b2Source = b2Res.source;
-  const refPath = join(process.cwd(), "REF/R01/nde-single-brain-SB_20261218134214_e8m9-full.md");
-  const refMd = readFileSync(refPath, "utf8");
-  const rawMatch = refMd.match(/### 原始可见返回\s*```text\s*([\s\S]*?)```/);
-  assert.ok(rawMatch?.[1]);
-  const refParsed = parseBrainProseOutput(rawMatch[1]);
+  const refParsed = parseBrainProseOutput(readBrainReplay("R01_BRAIN_02").output);
   assert.ok(refParsed && (refParsed.sparks?.length || 0) >= 4);
   if (!refParsed) return;
 
@@ -1888,14 +1877,14 @@ test("Pre-live Patch 3: BRAIN-07 4-way counterfactual scheduling & scene_shifted
     "Current funnel.ts:1030 unconditionally drops Candidate->spread on F102 scene_shifted=true despite chasing same target"
   );
 
-  // Track D: Real REF BRAIN-02 parsed box (all plot sparks have empty sourceId/focusTag)
+  // Track D: BRAIN-02 parsed box (all plot sparks have empty sourceId/focusTag)
   const refBase = buildBaseState("ref_parsed");
   assert.ok(
     refBase.macro.sparks.filter((s) => s.sourceType !== "trace").every((s) => !s.sourceId && !s.focusTag),
     "Real parseBrainProseOutput produces empty sourceId/focusTag on plot sparks"
   );
 
-  // D1: Same F98/F100/F102 receipts on real REF box -> converges via shared '港务冷库' substring;
+  // D1: Same F98/F100/F102 receipts on parsed BRAIN-02 box -> converges via shared '港务冷库' substring;
   // historically deriveFocusLabel fell back to pure transitional clause '顺着电梯口那一面' (missing '老梁'),
   // and now preserves the identifiable matter context including '老梁' & '一楼大堂吧' without any wordlist.
   const trackD1 = run3TurnTrack({ baseMode: "ref_parsed", f98Shift: false, f102Shift: true });
@@ -1906,11 +1895,11 @@ test("Pre-live Patch 3: BRAIN-07 4-way counterfactual scheduling & scene_shifted
   assert.notEqual(
     trackD1Focus,
     "顺着电梯口那一面",
-    "Untagged REF box must no longer fall back to bare transitional clause missing '老梁'"
+    "Untagged BRAIN-02 box must no longer fall back to bare transitional clause missing '老梁'"
   );
   assert.ok(
     trackD1Focus.includes("老梁") && trackD1Focus.includes("一楼大堂吧"),
-    `Untagged REF box converged focus should preserve identifiable matter context, got: ${trackD1Focus}`
+    `Untagged BRAIN-02 box converged focus should preserve identifiable matter context, got: ${trackD1Focus}`
   );
 
   // D2: When F98 clue ('港务冷库通行副卡') lives in improv_seed without verbatim repeat in F98 fact_line,
@@ -2006,7 +1995,7 @@ test("Pre-live Patch 3: BRAIN-07 4-way counterfactual scheduling & scene_shifted
   assert.equal(
     stD2.macro.funnel?.mode,
     "spread",
-    "Untagged REF box with improv_seed-only F98 clue + F102 scene_shifted=true drops Candidate back to spread"
+    "Untagged BRAIN-02 box with improv_seed-only F98 clue + F102 scene_shifted=true drops Candidate back to spread"
   );
 });
 

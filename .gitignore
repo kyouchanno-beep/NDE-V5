@@ -15,5 +15,14 @@ eval/reports/
 .eval-local/
 .nde-eval/
 
-
-
+# 本机研究资料与归档复验文件
+/REF/
+/NDE-R03-brief.md
+/eval/batch0-frozen-baseline.json
+/eval/*.archive.test.ts
+/DOC/BUILD/
+/DOC/RESEARCH/
+/DOC/项目档案/
+/DOC/NDE_主开发交接与当前进度.md
+/DOC/NDE_顾问换会话交接.md
+/DOC/NDE_长期协作与设计判断.md

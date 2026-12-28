@@ -12,13 +12,14 @@ import {
 import http from "node:http";
 import os from "node:os";
 import path from "node:path";
+import { pathToFileURL } from "node:url";
 
 import {
   bootstrapManagedGitRepo,
   checkEnvironment,
   computeLegacyEvalHashDir,
   computePackageDepsHash,
-  DEFAULT_SPARSE_EXCLUDE_PATHS,
+  configureSparseCheckout,
   discoverLegacyEvalHashDirs,
   getDefaultSharedDataDir,
   getGitCommitInfo,
@@ -51,7 +52,6 @@ import {
   createDefaultState,
   evaluateBrainWakeup,
 } from "../nde-v5/state.ts";
-import { createApp } from "../server.ts";
 
 function gitExec(args: string[], cwd: string): string {
   return execFileSync("git", args, {
@@ -75,9 +75,7 @@ function createTempDir(prefix: string): string {
 }
 
 /**
- * Creates a real local bare Git repo on `main` populated with representative NDE files,
- * including large excluded REF dirs (`REF/doc`, `REF/GAL_RESEARCH`) and runtime-required
- * `REF/R01`, `REF/R04`, `package.json`, `server.ts`.
+ * Creates a local bare Git repo on `main` with the public workbench layout.
  */
 function createBareOriginWithSampleFiles(sandboxDir: string): {
   bareDir: string;
@@ -119,10 +117,7 @@ function createBareOriginWithSampleFiles(sandboxDir: string): {
   writeSeedFile(".gitignore", "node_modules/\n.env\n.env.local\n");
   writeSeedFile("server.ts", "// fixture server v1\n");
   writeSeedFile("DOC/guide.md", "# guide\n");
-  writeSeedFile("REF/R01/sample.txt", "runtime-required-r01\n");
-  writeSeedFile("REF/R04/sample.txt", "runtime-required-r04\n");
-  writeSeedFile("REF/doc/huge-research.md", "excluded-ref-doc\n");
-  writeSeedFile("REF/GAL_RESEARCH/corpus.md", "excluded-gal-research\n");
+  writeSeedFile("eval/datasets/sample.ts", "// built-in example\n");
 
   gitExec(["add", "."], seedDir);
   gitExec(["commit", "-m", "feat: initial fixture commit"], seedDir);
@@ -153,7 +148,7 @@ test("security validation rejects argument-injection URLs and invalid branches",
   assert.ok(envMissingGit.hints.some((h: string) => h.includes("git-scm.com")));
 });
 
-test("first-time ZIP migration: sparse-checkout skips REF/doc & REF/GAL_RESEARCH while retaining REF/R01..R04 and migrating private data non-destructively", () => {
+test("first-time ZIP migration checks out the public tree without archives and protects local data", () => {
   const sandbox = createTempDir("nde-launcher-zip-");
   try {
     const fakeHome = path.join(sandbox, "fake-home");
@@ -196,19 +191,15 @@ test("first-time ZIP migration: sparse-checkout skips REF/doc & REF/GAL_RESEARCH
 
     // 1. Bootstrap managed lightweight Git repo
     const boot = bootstrapManagedGitRepo({
-      repoUrl: bareDir,
+      repoUrl: pathToFileURL(bareDir).href,
       branch: "main",
       targetDir: targetGitDir,
-      sparseExcludePaths: DEFAULT_SPARSE_EXCLUDE_PATHS,
     });
     assert.equal(boot.ok, true, `bootstrap failed: ${boot.error}`);
-    assert.equal(boot.sparseApplied, true);
-
-    // Sparse-checkout verification: excluded heavy research dirs are absent, runtime REF dirs exist!
-    assert.equal(existsSync(path.join(targetGitDir, "REF", "doc")), false);
-    assert.equal(existsSync(path.join(targetGitDir, "REF", "GAL_RESEARCH")), false);
-    assert.equal(existsSync(path.join(targetGitDir, "REF", "R01", "sample.txt")), true);
-    assert.equal(existsSync(path.join(targetGitDir, "REF", "R04", "sample.txt")), true);
+    assert.equal(boot.sparseApplied, false);
+    assert.equal(gitExec(["rev-parse", "--is-shallow-repository"], targetGitDir), "true");
+    assert.equal(existsSync(path.join(targetGitDir, "DOC", "guide.md")), true);
+    assert.equal(existsSync(path.join(targetGitDir, "eval", "datasets", "sample.ts")), true);
     assert.equal(existsSync(path.join(targetGitDir, "server.ts")), true);
 
     // 2. Non-destructive private data migration
@@ -251,6 +242,39 @@ test("first-time ZIP migration: sparse-checkout skips REF/doc & REF/GAL_RESEARCH
   }
 });
 
+test("an older sparse checkout can fast-forward to the public tree without changing local settings", () => {
+  const sandbox = createTempDir("nde-launcher-upgrade-");
+  try {
+    const { bareDir, seedDir } = createBareOriginWithSampleFiles(sandbox);
+    const repoUrl = pathToFileURL(bareDir).href;
+    mkdirSync(path.join(seedDir, "archive"));
+    gitExec(["mv", "DOC/guide.md", "archive/guide.md"], seedDir);
+    gitExec(["commit", "-m", "fixture: legacy tree"], seedDir);
+    gitExec(["push", "origin", "main"], seedDir);
+
+    const targetDir = path.join(sandbox, "old-workbench");
+    gitExec(["clone", "--filter=blob:none", "--no-checkout", "--single-branch", "--branch", "main", repoUrl, targetDir], sandbox);
+    assert.equal(configureSparseCheckout(targetDir, ["archive"]).enabled, true);
+    gitExec(["checkout", "main"], targetDir);
+    assert.equal(gitExec(["rev-parse", "--is-shallow-repository"], targetDir), "false");
+    assert.equal(existsSync(path.join(targetDir, "archive")), false);
+    writeFileSync(path.join(targetDir, ".env"), "LOCAL_SETTING=keep\n");
+    const sparseBefore = gitExec(["sparse-checkout", "list"], targetDir);
+
+    mkdirSync(path.join(seedDir, "DOC"), { recursive: true });
+    gitExec(["mv", "archive/guide.md", "DOC/guide.md"], seedDir);
+    gitExec(["commit", "-m", "fixture: public tree"], seedDir);
+    gitExec(["push", "origin", "main"], seedDir);
+    assert.equal(safeAutoUpdateGitRepo({ repoDir: targetDir }).status, "updated");
+    assert.equal(gitExec(["sparse-checkout", "list"], targetDir), sparseBefore);
+    assert.equal(readFileSync(path.join(targetDir, "DOC", "guide.md"), "utf8"), "# guide\n");
+    assert.equal(readFileSync(path.join(targetDir, ".env"), "utf8"), "LOCAL_SETTING=keep\n");
+    assert.equal(gitExec(["status", "--porcelain"], targetDir), "");
+  } finally {
+    rmSync(sandbox, { recursive: true, force: true });
+  }
+});
+
 test("auto-update lifecycle: up-to-date, fast-forward update, dep hash unchanged vs changed, dirty/diverged/branch refusal, and unreachable remote fallback", () => {
   const sandbox = createTempDir("nde-launcher-git-");
   try {
@@ -263,6 +287,7 @@ test("auto-update lifecycle: up-to-date, fast-forward update, dep hash unchanged
       targetDir: workDir,
     });
     assert.equal(boot.ok, true);
+    assert.equal(gitExec(["rev-parse", "--is-shallow-repository"], workDir), "true");
 
     // Simulate installed node_modules + tsx + deps stamp
     mkdirSync(path.join(workDir, "node_modules", "tsx"), { recursive: true });
@@ -362,6 +387,7 @@ test("auto-update lifecycle: up-to-date, fast-forward update, dep hash unchanged
 });
 
 test("single-instance port probe distinguishes free, non-NDE server, and running NDE workbench with lightweight codeVersion", async () => {
+  const { createApp } = await import("../server.ts");
   // 1. Start a non-NDE dummy HTTP server on an ephemeral port
   const dummyServer = http.createServer((_req, res) => {
     res.writeHead(200, { "Content-Type": "text/plain" });
@@ -446,7 +472,7 @@ test("Windows double-click .bat entrypoints exist with UTF-8 chcp 65001, CRLF en
   assert.ok(NPM_INSTALL_ARGS.includes("--no-package-lock"));
 });
 
-test("real npm install after sparse checkout does not dirty working tree; pre-existing untracked package-lock.json still auto-updates while real untracked/tracked edits remain blocked", () => {
+test("real npm install after checkout does not dirty working tree; pre-existing untracked package-lock.json still auto-updates while real untracked/tracked edits remain blocked", () => {
   const sandbox = createTempDir("nde-real-npm-");
   try {
     // Create a local zero-network dependency package so real `npm install` runs 100% offline
@@ -484,10 +510,6 @@ test("real npm install after sparse checkout does not dirty working tree; pre-ex
       "utf-8"
     );
     writeFileSync(path.join(seedDir, "server.ts"), "// v1\n", "utf-8");
-    mkdirSync(path.join(seedDir, "REF", "doc"), { recursive: true });
-    mkdirSync(path.join(seedDir, "REF", "R01"), { recursive: true });
-    writeFileSync(path.join(seedDir, "REF", "doc", "big.md"), "skip-me\n", "utf-8");
-    writeFileSync(path.join(seedDir, "REF", "R01", "keep.txt"), "keep-me\n", "utf-8");
     gitExec(["add", "."], seedDir);
     gitExec(["commit", "-m", "init: repo without package-lock in gitignore"], seedDir);
     gitExec(["push", "-u", "origin", "main"], seedDir);

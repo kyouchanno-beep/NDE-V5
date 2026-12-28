@@ -1,6 +1,5 @@
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
-import { resolve } from "node:path";
+import { readBrainReplay } from "../eval/datasets/brain-replays.mjs";
 import test from "node:test";
 import { compileAdvisoryCompass } from "./firewall";
 import {
@@ -94,18 +93,7 @@ function makeMinimalHarvest(floor: number, prose = "两人低声交谈片刻。"
   };
 }
 
-function extractVisibleBrainOutputFromRef(relPath: string): string {
-  const full = readFileSync(resolve(process.cwd(), relPath), "utf-8");
-  const marker = "### 原始可见返回";
-  const idx = full.indexOf(marker);
-  assert.ok(idx > 0, `${relPath} must contain ${marker}`);
-  const after = full.slice(idx + marker.length);
-  const m = after.match(/```(?:text)?\n([\s\S]*?)\n```/);
-  assert.ok(m && m[1], `${relPath} must contain fenced visible Brain output`);
-  return m[1].trim();
-}
-
-test("Clock Task B #1: Real R02 BRAIN-07 Brain output MUST NOT double-count CLK_72H (1/6 stays 1/6, NOT 2/6)", () => {
+test("Clock Task B #1: BRAIN-07 replay MUST NOT double-count CLK_72H (1/6 stays 1/6, NOT 2/6)", () => {
   // Build authoritative F102 state where F100 Sync ALREADY counted the Day1 morning -> Day1 night half-day transition (1/6)
   let state = createDefaultState("r02_brain07_clock_guard::1");
   state.macro.initialized = true;
@@ -173,16 +161,12 @@ test("Clock Task B #1: Real R02 BRAIN-07 Brain output MUST NOT double-count CLK_
   assert.ok(brainPrompt.userPrompt.includes("客观期限"));
   assert.ok(brainPrompt.userPrompt.includes("已计锚点：F100(第1日早间至深夜)"));
 
-  // Replay the ACTUAL production R02 BRAIN-07 visible Brain output from REF/R02/...88tc-full.md
-  // which contains `- [态势时钟] CLK_72H｜七十二小时专利窗口｜2/6｜推进中｜...` (uncalibrated echo!)
-  const realBrainText = extractVisibleBrainOutputFromRef(
-    "REF/R02/nde-single-brain-SB_20261218163746_88tc-full.md"
-  );
+  const { output, refFile } = readBrainReplay("R02_BRAIN_07");
   assert.ok(
-    realBrainText.includes("CLK_72H｜七十二小时专利窗口｜2/6｜推进中"),
-    "Precondition: real R02 BRAIN-07 ref file contains the uncalibrated 2/6 echo"
+    output.includes("CLK_72H｜七十二小时专利窗口｜2/6｜推进中"),
+    `${refFile} must contain an uncalibrated 2/6 echo`
   );
-  const parsed = parseBrainProseOutput(realBrainText);
+  const parsed = parseBrainProseOutput(output);
   assert.ok(parsed);
   assert.equal(parsed.clock_updates?.[0]?.id, "CLK_72H");
   assert.equal(parsed.clock_updates?.[0]?.progress, 2);

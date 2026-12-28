@@ -1,6 +1,6 @@
 # NDE V5.4.0-playtest2
 
-[玩家说明与回退](../playtest2.md) · [安装文件](../NDE-V5.4.0-playtest2.json) · [编排取舍](../DOC/NDE_核心能力路线图.md)
+[玩家说明与回退](../playtest2.md) · [安装文件](../NDE-V5.4.0-playtest2.json) · [Next.8 编排对照](../scripts/next8/README.md)
 
 试玩脚本沿用 playtest1 的 `nde_v5_story_ecology_engine_beta` 标识。酒馆助手导入时可能重新分配 ID。请在实际列表核对，只开启一份。导入默认关闭，初始数据为空。普通正式版没有随这次试玩发布。
 

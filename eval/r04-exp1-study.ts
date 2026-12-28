@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { compileAdvisoryCompass } from "../nde-v5/firewall.ts";
 import { buildBrainTickPrompt, buildSyncPrompt } from "../nde-v5/prompts.ts";
@@ -11,10 +11,11 @@ import {
   type BrainWakeupDecision,
 } from "../nde-v5/state.ts";
 import type { HarvestedContext, NdeV5State, SyncCheckResult } from "../nde-v5/types.ts";
+import { BATCH0_USES_ARCHIVE } from "./batch0-datasets.ts";
 import { appendTurnToHarvestedContext, formatFunnelSnapshot } from "./phase2-exp0.ts";
 import {
   getPhase2Exp1Chains,
-  type Phase2Exp1ChainResult,
+  type Phase2Exp1TurnResult,
   type Phase2Exp1ChainSpec,
   type Phase2Exp1RunRecord,
 } from "./phase2-exp1-exp2.ts";
@@ -197,6 +198,9 @@ export interface R04Exp1StudyReport {
 
 export function loadR04Exp1Record(rootDir = process.cwd()): Phase2Exp1RunRecord {
   const absPath = resolve(rootDir, R04_EXP1_JSON_REL_PATH);
+  if (!existsSync(absPath) || !BATCH0_USES_ARCHIVE) {
+    throw new Error("R04 Exp 1 历史回放需要 R01、R02 原始报告和 REF/R04 下的 Sync 存档。");
+  }
   const raw = readFileSync(absPath, "utf8");
   return JSON.parse(raw) as Phase2Exp1RunRecord;
 }
@@ -212,9 +216,15 @@ function buildApiSettingsForSpec(spec: Phase2Exp1ChainSpec) {
   };
 }
 
+// Handwritten examples only need the observed turns and Sync outputs, never model receipts.
+type ReplayTurn = Pick<
+  Phase2Exp1TurnResult,
+  "turnIndex" | "floor" | "swipeId" | "playerInput" | "assistantProse" | "status" | "parsedSync"
+> & { segment: Phase2Exp1TurnResult["segment"] | "synthetic" };
+
 export function replayExp1ChainOffline(params: {
   spec: Phase2Exp1ChainSpec;
-  runChain: Phase2Exp1ChainResult;
+  runChain: { turns: ReplayTurn[] };
   mutateTurn?: (turnIndex: number, state: NdeV5State, sync: SyncCheckResult) => void;
 }): R04ReplayedTurn[] {
   const { spec, runChain, mutateTurn } = params;

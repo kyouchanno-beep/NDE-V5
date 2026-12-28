@@ -32,6 +32,7 @@ import type {
 } from "../nde-v5/types.ts";
 import {
   BATCH0_REAL_RP_PROSE_SYSTEM_PROMPT,
+  BATCH0_USES_ARCHIVE,
   buildBatch0ProseUserPrompt,
   getBatch0ProseCases,
   getBatch0SyncReplayChains,
@@ -319,6 +320,9 @@ function loadRevealKeyMap(repoDir = REPO_ROOT): {
 
 export function loadR03ScoreRows(repoDir = REPO_ROOT): R03ScoreRow[] {
   const csvPath = resolve(repoDir, "REF/R03/NDE-Batch0-24-scores.csv");
+  if (!existsSync(csvPath)) {
+    throw new Error("R03 盲评复核需要 REF/R03 下的原始评分表、盲包与映射。");
+  }
   const raw = readFileSync(csvPath, "utf-8").replace(/^\uFEFF/, "").trim();
   const lines = raw.split(/\r?\n/).filter((l) => l.trim().length > 0);
   if (lines.length < 2) {
@@ -476,12 +480,18 @@ function extractBlindPacketCandidateChars(markdown: string): Map<string, number>
   return out;
 }
 
-export function runR03DataAudit(repoDir = REPO_ROOT): R03DataAuditReport {
-  const rows = loadR03ScoreRows(repoDir);
+// The score audit and Arm E comparisons must never mix historical scores with demo data.
+function requireR03Baseline(repoDir: string): Batch0FrozenBaselineManifest {
   const manifest = loadFrozenBatch0BaselineManifest(repoDir);
-  if (!manifest) {
-    throw new Error("eval/batch0-frozen-baseline.json could not be loaded");
+  if (!manifest || !BATCH0_USES_ARCHIVE) {
+    throw new Error("R03 历史对照需要 R01、R02 原始报告和 eval/batch0-frozen-baseline.json。");
   }
+  return manifest;
+}
+
+export function runR03DataAudit(repoDir = REPO_ROOT): R03DataAuditReport {
+  const manifest = requireR03Baseline(repoDir);
+  const rows = loadR03ScoreRows(repoDir);
 
   const { key47cd, key3ee5, byCellId } = loadRevealKeyMap(repoDir);
   const pkt47cd = readFileSync(
@@ -862,10 +872,7 @@ function findHits(text: string, terms: string[]): string[] {
 }
 
 export function buildR03ArmEComparison(repoDir = REPO_ROOT): R03ArmEComparisonReport {
-  const manifest = loadFrozenBatch0BaselineManifest(repoDir);
-  if (!manifest) {
-    throw new Error("eval/batch0-frozen-baseline.json could not be loaded");
-  }
+  const manifest = requireR03Baseline(repoDir);
   const freshCases = getBatch0ProseCases();
   const forbiddenByCase = new Map<string, string[]>(
     freshCases.map((c) => [c.caseId, [...c.forbiddenOnstageTerms]])
@@ -1165,10 +1172,7 @@ export interface R03TraceabilityReport {
 }
 
 export function runR03TraceabilityAndCounterfactuals(repoDir = REPO_ROOT): R03TraceabilityReport {
-  const manifest = loadFrozenBatch0BaselineManifest(repoDir);
-  if (!manifest) {
-    throw new Error("eval/batch0-frozen-baseline.json could not be loaded");
-  }
+  const manifest = requireR03Baseline(repoDir);
 
   const oldHouseCase = manifest.proseCases.find((c) => c.caseId === "R02_BRAIN_01")!;
   const hotelCase = manifest.proseCases.find((c) => c.caseId === "R01_BRAIN_02")!;
@@ -1923,10 +1927,7 @@ function runSingleCrossTurnArm(params: {
 export function runR03CrossTurnCompatibility(
   repoDir = REPO_ROOT
 ): R03CrossTurnCompatibilityReport {
-  const manifest = loadFrozenBatch0BaselineManifest(repoDir);
-  if (!manifest) {
-    throw new Error("eval/batch0-frozen-baseline.json could not be loaded");
-  }
+  const manifest = requireR03Baseline(repoDir);
   const armEReport = buildR03ArmEComparison(repoDir);
   const freshCases = getBatch0ProseCases();
 
@@ -2357,10 +2358,7 @@ export interface OldHouseRelevancePhrasingContrast {
 export function runOldHouseRelevancePhrasingContrast(
   repoDir = REPO_ROOT
 ): OldHouseRelevancePhrasingContrast {
-  const manifest = loadFrozenBatch0BaselineManifest(repoDir);
-  if (!manifest) {
-    throw new Error("eval/batch0-frozen-baseline.json could not be loaded");
-  }
+  const manifest = requireR03Baseline(repoDir);
   const armEReport = buildR03ArmEComparison(repoDir);
   const ohFrozen = manifest.proseCases.find((c) => c.caseId === "R02_BRAIN_01")!;
   const ohE = armEReport.cases.find((c) => c.caseId === "R02_BRAIN_01")!;
@@ -2603,7 +2601,8 @@ export interface BrainProsePrereqPipelineStudyReport {
     shorthandL1_whenSecondConsumed_policy3Eligible: boolean;
     shorthandL1FailsSecondParallelBranchUnderAllPolicies: boolean;
   };
-  realDockFrozenProseCheck: {
+  /** Only populated when the historical inputs are present. */
+  realDockFrozenProseCheck: null | {
     dockSp102_3RawPrereqTagInR02: "前置：L1";
     mergedRequiresSparkIds: string[];
     whenPlayerTakesSecondL1_Sp102_2: {
@@ -2619,6 +2618,7 @@ export interface BrainProsePrereqPipelineStudyReport {
 }
 
 export interface ParallelL1PolicyPrototypeReport {
+  dockSource: "frozen" | "rebuilt" | "synthetic";
   offlineOnlyNotice: "仅离线原型对照，未合入 nde-v5/* 生产代码，零场景特判规则";
   policies: Array<{
     policyId: ParallelL1PolicyId;
@@ -2720,11 +2720,11 @@ function evaluateSparkPrereqByPolicy(
 }
 
 export function runParallelL1PolicyPrototype(repoDir = REPO_ROOT): ParallelL1PolicyPrototypeReport {
-  const manifest = loadFrozenBatch0BaselineManifest(repoDir);
-  if (!manifest) {
-    throw new Error("eval/batch0-frozen-baseline.json could not be loaded");
-  }
-  const dockCase = manifest.proseCases.find((c) => c.caseId === "R02_BRAIN_07")!;
+  const manifest = BATCH0_USES_ARCHIVE ? loadFrozenBatch0BaselineManifest(repoDir) : null;
+  const dockSource = manifest ? "frozen" : BATCH0_USES_ARCHIVE ? "rebuilt" : "synthetic";
+  const dockCase = (manifest?.proseCases ?? getBatch0ProseCases()).find(
+    (c) => c.caseId === "R02_BRAIN_07"
+  )!;
   const syncChains = getBatch0SyncReplayChains();
   const cryptChain = syncChains.find((c) => c.chainId === "SYNC-R3")!;
 
@@ -2917,6 +2917,7 @@ export function runParallelL1PolicyPrototype(repoDir = REPO_ROOT): ParallelL1Pol
   const realPipelineStudy = runBrainProsePrereqPipelineStudy(repoDir);
 
   return {
+    dockSource,
     offlineOnlyNotice: "仅离线原型对照，未合入 nde-v5/* 生产代码，零场景特判规则",
     policies: [
       {
@@ -3640,29 +3641,6 @@ export function runBrainProsePrereqPipelineStudy(
     },
   };
 
-  // Real frozen Dock (R02_BRAIN_07) asymmetry check:
-  // In REF/R02/...88tc-full.md:197, SP_102_3 literally wrote `前置：L1` with two L1 cards (SP_102_1, SP_102_2).
-  const manifest = loadFrozenBatch0BaselineManifest(repoDir);
-  const dockCase = manifest!.proseCases.find((c) => c.caseId === "R02_BRAIN_07")!;
-  const dockSparksIfPlayerEnteredRoom = clonePlain(dockCase.mergedState.macro.sparks);
-  dockSparksIfPlayerEnteredRoom.find((s) => s.id === "SP_102_2")!.status = "consumed";
-  const dockL2 = dockSparksIfPlayerEnteredRoom.find((s) => s.id === "SP_102_3")!;
-  const dockP1 = evaluateSparkPrereqByPolicy(
-    "POLICY_1_CURRENT_PROD",
-    dockL2,
-    dockSparksIfPlayerEnteredRoom
-  );
-  const dockP2 = evaluateSparkPrereqByPolicy(
-    "POLICY_2_EXPLICIT_OVERRIDES_IMPLICIT",
-    dockL2,
-    dockSparksIfPlayerEnteredRoom
-  );
-  const dockP3 = evaluateSparkPrereqByPolicy(
-    "POLICY_3_VERIFIED_EXPLICIT_BYPASS",
-    dockL2,
-    dockSparksIfPlayerEnteredRoom
-  );
-
   const c1 = cases.find((c) => c.caseId === "PIPE_01_AUDIT_CUM_SHORTHAND_L1_ONLY_A_DONE")!;
   const c2 = cases.find((c) => c.caseId === "PIPE_02_AUDIT_CUM_EXPLICIT_1_2_ONLY_A_DONE")!;
   const c6 = cases.find((c) => c.caseId === "PIPE_06_PAR_SHORTHAND_L1_FIRST_DONE")!;
@@ -3736,17 +3714,7 @@ export function runBrainProsePrereqPipelineStudy(
         c7.policyOutcomes.POLICY_2_EXPLICIT_OVERRIDES_IMPLICIT.eligible === false &&
         c7.policyOutcomes.POLICY_3_VERIFIED_EXPLICIT_BYPASS.eligible === false,
     },
-    realDockFrozenProseCheck: {
-      dockSp102_3RawPrereqTagInR02: "前置：L1",
-      mergedRequiresSparkIds: (dockL2.requiresSparkIds || []).slice(),
-      whenPlayerTakesSecondL1_Sp102_2: {
-        policy1Eligible: dockP1.eligible,
-        policy2Eligible: dockP2.eligible,
-        policy3Eligible: dockP3.eligible,
-      },
-      insight:
-        "真实 R02_BRAIN_07 码头 Brain 原文（REF/R02/...88tc-full.md:197）写的正是「前置：L1」而非「前置：#1」；mergeBrainPayload 按 first-wins 把 L1 折叠成 SP_102_1，导致如果玩家走的是第二张平行 L1（SP_102_2 进内间），连方案 3 也会把 SP_102_3 锁死（policy3Eligible=false）！",
-    },
+    realDockFrozenProseCheck: checkFrozenDock(repoDir),
     shorthandInfoLossFindings: [
       "【信息损失根因】nde-v5/prompts.ts（第 404/412/413 行）与漏斗纵深提示词目前只教 Brain 写层级简写「｜前置：L1」，从未教写「#1+#2」；但 nde-v5/state.ts:2213-2215 的 layerToMintedId 采用 first-wins（仅记录同层首张卡），使所有多张同层 L1 场景在落盘瞬间静默丢失第 2~N 张 L1 的引用。",
       "【生产可达跨轮风险（不依赖方案 3）】即使保持现行生产方案 1，在双钥匙三轮链路（T1 拿铜钥 -> T2 密码过窗 -> T3）中，「前置：L1」因未记录 SP_20_2 依赖而绕过了任务二墓碑护栏，并在 T2 进入 climax_blank 压住自然唤醒，导致 T3（无论 Sync 空选还是显式选 L2）实际递出开门卡；而显式「前置：#1+#2」则完整拦截并在 T2 触发自然唤醒。",
@@ -3757,6 +3725,44 @@ export function runBrainProsePrereqPipelineStudy(
     revisedProductionVerdict:
       "方案 3 继续冻结在离线研究区、不批准生产化，现行生产门控逻辑本轮暂不修改。前置门控阶段研究到此收尾（已明确记录「前置：L1」在正确初始化双钥匙三轮链中的生产可达风险边界，以及切口消费与世界事实的语义分工），后续研发重心转向玩家兴趣传导、单切口多轮演出、持续局面与真实 RP 体验。",
     cases,
+  };
+}
+
+function checkFrozenDock(repoDir: string): BrainProsePrereqPipelineStudyReport["realDockFrozenProseCheck"] {
+  // Real frozen Dock (R02_BRAIN_07) asymmetry check:
+  // In REF/R02/...88tc-full.md:197, SP_102_3 literally wrote `前置：L1` with two L1 cards (SP_102_1, SP_102_2).
+  const manifest = BATCH0_USES_ARCHIVE ? loadFrozenBatch0BaselineManifest(repoDir) : null;
+  if (!manifest) return null;
+  const dockCase = manifest.proseCases.find((c) => c.caseId === "R02_BRAIN_07")!;
+  const dockSparksIfPlayerEnteredRoom = clonePlain(dockCase.mergedState.macro.sparks);
+  dockSparksIfPlayerEnteredRoom.find((s) => s.id === "SP_102_2")!.status = "consumed";
+  const dockL2 = dockSparksIfPlayerEnteredRoom.find((s) => s.id === "SP_102_3")!;
+  const dockP1 = evaluateSparkPrereqByPolicy(
+    "POLICY_1_CURRENT_PROD",
+    dockL2,
+    dockSparksIfPlayerEnteredRoom
+  );
+  const dockP2 = evaluateSparkPrereqByPolicy(
+    "POLICY_2_EXPLICIT_OVERRIDES_IMPLICIT",
+    dockL2,
+    dockSparksIfPlayerEnteredRoom
+  );
+  const dockP3 = evaluateSparkPrereqByPolicy(
+    "POLICY_3_VERIFIED_EXPLICIT_BYPASS",
+    dockL2,
+    dockSparksIfPlayerEnteredRoom
+  );
+
+  return {
+    dockSp102_3RawPrereqTagInR02: "前置：L1",
+    mergedRequiresSparkIds: (dockL2.requiresSparkIds || []).slice(),
+    whenPlayerTakesSecondL1_Sp102_2: {
+      policy1Eligible: dockP1.eligible,
+      policy2Eligible: dockP2.eligible,
+      policy3Eligible: dockP3.eligible,
+    },
+    insight:
+      "真实 R02_BRAIN_07 码头 Brain 原文（REF/R02/...88tc-full.md:197）写的正是「前置：L1」而非「前置：#1」；mergeBrainPayload 按 first-wins 把 L1 折叠成 SP_102_1，导致如果玩家走的是第二张平行 L1（SP_102_2 进内间），连方案 3 也会把 SP_102_3 锁死（policy3Eligible=false）！",
   };
 }
 

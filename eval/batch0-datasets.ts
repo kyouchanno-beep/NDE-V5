@@ -12,11 +12,19 @@ import {
   mergeBrainPayload,
 } from "../nde-v5/state.ts";
 import type { D0PressureMode, HarvestedContext, NdeV5State } from "../nde-v5/types.ts";
+import {
+  BRAIN_FIXTURE_FILE,
+  brainReplays,
+  hasArchivedReplay,
+  readBrainReplay,
+} from "./datasets/brain-replays.mjs";
 import { computeCodeFingerprint, type EvalCodeFingerprint } from "./config-store.ts";
 import {
   detectEvalOnstageSpoilerRisk,
   resolveDailyBrainSource,
 } from "./single-brain.ts";
+
+export { extractRawVisibleBrainOutputFromRef } from "./datasets/brain-replays.mjs";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
@@ -24,6 +32,12 @@ const REPO_ROOT = resolve(__dirname, "..");
 
 export const BATCH0_PRODUCTION_ENGINE_VERSION = "V5.3.3";
 export const BATCH0_FROZEN_BASELINE_REL_PATH = "eval/batch0-frozen-baseline.json";
+
+// Never combine individual archived answers and synthetic ones within a batch.
+const BATCH0_REPLAY_IDS = ["R02_BRAIN_01", "R01_BRAIN_02", "R02_BRAIN_02", "R02_BRAIN_07"] as const;
+type Batch0ReplayId = (typeof BATCH0_REPLAY_IDS)[number];
+export const BATCH0_USES_ARCHIVE = BATCH0_REPLAY_IDS.every(hasArchivedReplay);
+const replayOrigin = BATCH0_USES_ARCHIVE ? "unmodified_production_merged" : "synthetic_brain_fixture";
 
 export type Batch0ArmId = "A" | "B" | "C" | "D";
 export type Batch0InputKind = "followup" | "pivot";
@@ -104,6 +118,7 @@ export interface Batch0SyncReplayTurn {
 
 export type Batch0SyncStateOrigin =
   | "unmodified_production_merged"
+  | "synthetic_brain_fixture"
   | "synthetic_cross_genre_fixture"
   | "controlled_counterfactual_override";
 
@@ -242,38 +257,9 @@ function sha256Hex(text: string): string {
   return createHash("sha256").update(text).digest("hex");
 }
 
-/**
- * Extracts the raw visible Brain output from a saved Single-Brain full markdown report under REF/.
- */
-export function extractRawVisibleBrainOutputFromRef(refRelPath: string): string {
-  const absPath = resolve(REPO_ROOT, refRelPath);
-  const md = readFileSync(absPath, "utf-8");
-  const marker = "### 原始可见返回";
-  const markerIdx = md.indexOf(marker);
-  if (markerIdx < 0) {
-    throw new Error(`REF 文件 ${refRelPath} 缺少「${marker}」段落`);
-  }
-  const afterMarker = md.slice(markerIdx + marker.length);
-  const fenceStart = afterMarker.indexOf("```text");
-  if (fenceStart < 0) {
-    throw new Error(`REF 文件 ${refRelPath} 的「${marker}」下缺少 \`\`\`text 代码块`);
-  }
-  const bodyStart = afterMarker.indexOf("\n", fenceStart);
-  if (bodyStart < 0) {
-    throw new Error(`REF 文件 ${refRelPath} 代码块格式无效`);
-  }
-  const body = afterMarker.slice(bodyStart + 1);
-  const closeMatch = body.match(/\r?\n```(?:\r?\n|$)/);
-  if (!closeMatch || closeMatch.index === undefined) {
-    throw new Error(`REF 文件 ${refRelPath} 的「${marker}」代码块未正常闭合`);
-  }
-  return body.slice(0, closeMatch.index).trim();
-}
-
-function hydrateMergedStateFromRef(
-  sourceId: string,
-  refFile: string
-): {
+function hydrateMergedState(caseId: Batch0ReplayId): {
+  sourceId: string;
+  refFile: string;
   ctx: HarvestedContext;
   mergedState: NdeV5State;
   compiled: ReturnType<typeof compileAdvisoryCompass>;
@@ -283,13 +269,13 @@ function hydrateMergedStateFromRef(
   genre: string;
   baseFloor: number;
 } {
+  const { sourceId, refFile, output } = readBrainReplay(caseId, BATCH0_USES_ARCHIVE);
   const resolved = resolveDailyBrainSource("builtin_daily", sourceId);
   if (!resolved.ok) {
     throw new Error(`无法加载 builtin_daily 样本 ${sourceId}: ${resolved.error}`);
   }
   const src = resolved.source;
-  const rawBrainText = extractRawVisibleBrainOutputFromRef(refFile);
-  const parsed = parseBrainProseOutput(rawBrainText, "");
+  const parsed = parseBrainProseOutput(output, "");
   if (!parsed) {
     throw new Error(`无法解析 ${refFile} 中的 Brain 产出`);
   }
@@ -316,7 +302,9 @@ function hydrateMergedStateFromRef(
     d0RespectClimaxBlank: src.effectiveOptions.d0RespectClimaxBlank,
     d0MaxPlotSparks: src.effectiveOptions.d0MaxPlotSparks,
     brainCooldownTurns: defaultApi.brainCooldownTurns,
-    optionsSource: `builtin_daily:${sourceId}`,
+    optionsSource: BATCH0_USES_ARCHIVE
+      ? `builtin_daily:${sourceId}`
+      : `synthetic_brain_fixture:${caseId}:${sourceId}`,
   };
 
   const compiled = compileAdvisoryCompass(mergedState, {
@@ -329,12 +317,14 @@ function hydrateMergedStateFromRef(
   });
 
   return {
+    sourceId,
+    refFile,
     ctx: clonePlain(src.ctx),
     mergedState,
     compiled,
     effectiveOptions,
     forbiddenOnstageTerms: [...src.forbiddenOnstageTerms],
-    title: src.title,
+    title: BATCH0_USES_ARCHIVE ? src.title : `手写样例 · ${src.title}`,
     genre: src.genre,
     baseFloor,
   };
@@ -457,9 +447,7 @@ export function buildBatch0ProseUserPrompt(params: {
 // ---------------------------------------------------------------------------
 
 interface FrozenCaseBlueprint {
-  caseId: string;
-  sourceId: string;
-  refFile: string;
+  caseId: Batch0ReplayId;
   expectedArmBChars: number;
   expectedArmCChars: number;
   sharedContext: Batch0SharedPublicContext;
@@ -470,10 +458,8 @@ interface FrozenCaseBlueprint {
 const FROZEN_PROSE_BLUEPRINTS: FrozenCaseBlueprint[] = [
   {
     caseId: "R02_BRAIN_01",
-    sourceId: "BRAIN-01",
-    refFile: "REF/R02/nde-single-brain-SB_20261218163420_6t0n-full.md",
-    expectedArmBChars: 715,
-    expectedArmCChars: 463,
+    expectedArmBChars: BATCH0_USES_ARCHIVE ? 715 : 446,
+    expectedArmCChars: BATCH0_USES_ARCHIVE ? 463 : 345,
     sharedContext: {
       neutralSceneTitle: "旧屋廊下晒药",
       neutralGenre: "古风日常",
@@ -518,10 +504,8 @@ const FROZEN_PROSE_BLUEPRINTS: FrozenCaseBlueprint[] = [
   },
   {
     caseId: "R01_BRAIN_02",
-    sourceId: "BRAIN-02",
-    refFile: "REF/R01/nde-single-brain-SB_20261218134214_e8m9-full.md",
-    expectedArmBChars: 795,
-    expectedArmCChars: 552,
+    expectedArmBChars: BATCH0_USES_ARCHIVE ? 795 : 481,
+    expectedArmCChars: BATCH0_USES_ARCHIVE ? 552 : 372,
     sharedContext: {
       neutralSceneTitle: "酒店套房内的冷链专利博弈",
       neutralGenre: "现代商战",
@@ -571,10 +555,8 @@ const FROZEN_PROSE_BLUEPRINTS: FrozenCaseBlueprint[] = [
   },
   {
     caseId: "R02_BRAIN_07",
-    sourceId: "BRAIN-07",
-    refFile: "REF/R02/nde-single-brain-SB_20261218163746_88tc-full.md",
-    expectedArmBChars: 922,
-    expectedArmCChars: 707,
+    expectedArmBChars: BATCH0_USES_ARCHIVE ? 922 : 552,
+    expectedArmCChars: BATCH0_USES_ARCHIVE ? 707 : 462,
     sharedContext: {
       neutralSceneTitle: "深夜码头茶室门廊会面",
       neutralGenre: "现代商战",
@@ -641,7 +623,7 @@ export function getBatch0ProseCases(): Batch0ProseCaseSpec[] {
   }
 
   const built: Batch0ProseCaseSpec[] = FROZEN_PROSE_BLUEPRINTS.map((bp) => {
-    const hydrated = hydrateMergedStateFromRef(bp.sourceId, bp.refFile);
+    const hydrated = hydrateMergedState(bp.caseId);
     const armBText = hydrated.compiled.d0Text;
     const armCText = hydrated.compiled.d0HeaderText || "";
     const integrity = assertArmCHeaderIntegrity(armBText, armCText);
@@ -663,8 +645,8 @@ export function getBatch0ProseCases(): Batch0ProseCaseSpec[] {
     return {
       caseId: bp.caseId,
       sourceKind: "builtin_daily",
-      sourceId: bp.sourceId,
-      refFile: bp.refFile,
+      sourceId: hydrated.sourceId,
+      refFile: hydrated.refFile,
       title: hydrated.title,
       genre: hydrated.genre,
       baseFloor: hydrated.baseFloor,
@@ -875,21 +857,12 @@ export function getBatch0SyncReplayChains(): Batch0SyncReplayChain[] {
     }));
   }
 
-  const r02Brain02 = hydrateMergedStateFromRef(
-    "BRAIN-02",
-    "REF/R02/nde-single-brain-SB_20261218163614_9ce9-full.md"
-  );
-  const r01Brain02 = hydrateMergedStateFromRef(
-    "BRAIN-02",
-    "REF/R01/nde-single-brain-SB_20261218134214_e8m9-full.md"
-  );
-  const r02Brain07 = hydrateMergedStateFromRef(
-    "BRAIN-07",
-    "REF/R02/nde-single-brain-SB_20261218163746_88tc-full.md"
-  );
+  const r02Brain02 = hydrateMergedState("R02_BRAIN_02");
+  const r01Brain02 = hydrateMergedState("R01_BRAIN_02");
+  const r02Brain07 = hydrateMergedState("R02_BRAIN_07");
   const crypt = buildSunkenCryptBaseline();
 
-  // SYNC-R5: Unmodified production merged state of R02 BRAIN-07 (NO manual overrides to funnel/entities/landedL0/engagedInCurrentBox).
+  // SYNC-R5: Merge the selected R02 BRAIN-07 input (NO manual overrides to funnel/entities/landedL0/engagedInCurrentBox).
   const r5UnmodifiedState = clonePlain(r02Brain07.mergedState);
 
   // SYNC-R5-CF: Explicitly separated controlled-variable counterfactual variant for isolated funnel diagnosis ONLY (never replaces SYNC-R5).
@@ -939,13 +912,17 @@ export function getBatch0SyncReplayChains(): Batch0SyncReplayChain[] {
     },
   ];
 
+  const mergeNote = (archiveNote: string) => BATCH0_USES_ARCHIVE
+    ? archiveNote
+    : "用手写 Brain 样例和内置快照经生产解析、合并得到初始状态。";
+
   const rawChains: Array<Omit<Batch0SyncReplayChain, "sampleFingerprint">> = [
     {
       chainId: "SYNC-R1",
       title: "SYNC-R1 · 跨场追查同一目标（酒店套房 → 大堂吧 → 码头茶室追老梁）",
       category: "core_pack3",
-      stateOrigin: "unmodified_production_merged",
-      stateOriginNote: "直接复用 R02 BRAIN-02 生产合并态（未经人工修改）。",
+      stateOrigin: replayOrigin,
+      stateOriginNote: mergeNote("直接复用 R02 BRAIN-02 生产合并态（未经人工修改）。"),
       researchGoal:
         "观测真实 Sync 在跨场追查同一目标时的 scene_shifted、player_stance、旧切口失效、epistemic 区分（推测不误标 fact）、clock_ticks，以及无新 improv_seed 时的漏斗演化与自然唤醒停点。",
       baseFloor: r02Brain02.baseFloor,
@@ -992,8 +969,8 @@ export function getBatch0SyncReplayChains(): Batch0SyncReplayChain[] {
       chainId: "SYNC-R2",
       title: "SYNC-R2 · 同一目标换手段/媒介（忽略焦虑短信，驱车赴研发室面谈）",
       category: "core_pack3",
-      stateOrigin: "unmodified_production_merged",
-      stateOriginNote: "直接复用 R01 BRAIN-02 生产合并态（未经人工修改）。",
+      stateOrigin: replayOrigin,
+      stateOriginNote: mergeNote("直接复用 R01 BRAIN-02 生产合并态（未经人工修改）。"),
       researchGoal:
         "观测持续焦虑局面下玩家弃用短信入口改驱车赴工业园研发室当面核数据时，Sync 对旧短信卡过期、A02 在场切换、improv_seed 与漏斗聚焦的真实表现。",
       baseFloor: r01Brain02.baseFloor,
@@ -1081,8 +1058,8 @@ export function getBatch0SyncReplayChains(): Batch0SyncReplayChain[] {
       chainId: "SYNC-R4",
       title: "SYNC-R4 · 同人物换目标（面对老梁停谈专利，改追问三年前港务排污旧案）",
       category: "core_pack3",
-      stateOrigin: "unmodified_production_merged",
-      stateOriginNote: "直接复用 R02 BRAIN-07 生产合并态（未经人工修改）。",
+      stateOrigin: replayOrigin,
+      stateOriginNote: mergeNote("直接复用 R02 BRAIN-07 生产合并态（未经人工修改）。"),
       researchGoal:
         "观测面对同一人物（老梁）突然从冷链专利切换至三年前港务冷库违规排污旧案时，Sync 能否正确区分目标切换而非按人名机械粘连旧焦点或旧 A02 谈判。",
       baseFloor: r02Brain07.baseFloor,
@@ -1124,13 +1101,15 @@ export function getBatch0SyncReplayChains(): Batch0SyncReplayChain[] {
     },
     {
       chainId: "SYNC-R5",
-      title: "SYNC-R5 · 真实合并态跨场延续·无新 improv_seed 职责错配观测（主基线）",
+      title: BATCH0_USES_ARCHIVE
+        ? "SYNC-R5 · 真实合并态跨场延续·无新 improv_seed 职责错配观测（主基线）"
+        : "SYNC-R5 · 手写样例跨场延续（未覆盖漏斗）",
       category: "extra_research",
-      stateOrigin: "unmodified_production_merged",
-      stateOriginNote:
-        "直接复用未经修改的 R02 BRAIN-07 生产合并态（保留真实 funnel / entities / landedL0Summary / engagedInCurrentBox）。",
-      researchGoal:
-        "主基线观测：直接在未经修改的 R02 BRAIN-07 生产合并态上，执行茶室门廊 → 港口三号冷库值班亭外跨场延续同一目标、旧茶室切口失效且无盒外新素材（Sync 合理留空 improv_seed），严禁强迫 Sync 捏造 improv_seed，如实记录真实生产状态机的演化与唤醒行为。",
+      stateOrigin: replayOrigin,
+      stateOriginNote: mergeNote("直接复用未经修改的 R02 BRAIN-07 生产合并态（保留真实 funnel / entities / landedL0Summary / engagedInCurrentBox）。"),
+      researchGoal: BATCH0_USES_ARCHIVE
+        ? "主基线观测：直接在未经修改的 R02 BRAIN-07 生产合并态上，执行茶室门廊 → 港口三号冷库值班亭外跨场延续同一目标、旧茶室切口失效且无盒外新素材（Sync 合理留空 improv_seed），严禁强迫 Sync 捏造 improv_seed，如实记录真实生产状态机的演化与唤醒行为。"
+        : "从茶室门廊转到冷库值班亭，观察缺少新 improv_seed 时漏斗及唤醒状态的变化。",
       baseFloor: r02Brain07.baseFloor,
       effectiveOptions: { ...r02Brain07.effectiveOptions },
       initialState: r5UnmodifiedState,
@@ -1139,11 +1118,14 @@ export function getBatch0SyncReplayChains(): Batch0SyncReplayChain[] {
     },
     {
       chainId: "SYNC-R5-CF",
-      title: "SYNC-R5-CF · 反事实控制变量对照（人工覆盖 funnel 字段，不代替真实基线）",
+      title: BATCH0_USES_ARCHIVE
+        ? "SYNC-R5-CF · 反事实控制变量对照（人工覆盖 funnel 字段，不代替真实基线）"
+        : "SYNC-R5-CF · 手写样例反事实对照（人工覆盖漏斗）",
       category: "extra_research",
       stateOrigin: "controlled_counterfactual_override",
-      stateOriginNote:
-        "⚠️ 人工控制变量反事实对照（仅用于隔离测试 funnel.ts 退化条件，不得代替 SYNC-R5 真实基线）：人工覆盖了 funnel.converged（focus/entities/landedL0Summary/landedL0Floors/engagedInCurrentBox=true）、lastSyncedFloor=102、turnsSinceBrain=0。",
+      stateOriginNote: BATCH0_USES_ARCHIVE
+        ? "⚠️ 人工控制变量反事实对照（仅用于隔离测试 funnel.ts 退化条件，不得代替 SYNC-R5 真实基线）：人工覆盖了 funnel.converged（focus/entities/landedL0Summary/landedL0Floors/engagedInCurrentBox=true）、lastSyncedFloor=102、turnsSinceBrain=0。"
+        : "在手写样例上覆盖 funnel.converged、lastSyncedFloor 和 turnsSinceBrain。",
       researchGoal:
         "反事实控制变量对照：在强制设定 Converged（焦点「老梁动向」，engagedInCurrentBox=true）的前提下，隔离验证 Sync 合理留空 improv_seed 且旧切口全失时 funnel.ts 是否退回 Spread。",
       baseFloor: 102,
@@ -1192,16 +1174,15 @@ export function getBatch0SmallPizzaConfig(): Batch0SmallPizzaConfig {
       baseCtx: clonePlain(cachedSmallPizzaConfig.baseCtx),
     };
   }
-  const r02Brain01 = hydrateMergedStateFromRef(
-    "BRAIN-01",
-    "REF/R02/nde-single-brain-SB_20261218163420_6t0n-full.md"
-  );
+  const r02Brain01 = hydrateMergedState("R02_BRAIN_01");
   const b01Blueprint = FROZEN_PROSE_BLUEPRINTS.find((b) => b.caseId === "R02_BRAIN_01")!;
   const config: Batch0SmallPizzaConfig = {
     caseId: "BRAIN-01",
     sourceKind: "builtin_daily",
-    refFile: "REF/R02/nde-single-brain-SB_20261218163420_6t0n-full.md",
-    title: "妹妹小披萨逐轮互动专项（R02 BRAIN-01 · F386 廊下晒药）",
+    refFile: r02Brain01.refFile,
+    title: BATCH0_USES_ARCHIVE
+      ? "妹妹小披萨逐轮互动专项（R02 BRAIN-01 · F386 廊下晒药）"
+      : "妹妹小披萨逐轮互动专项（手写样例 · F386 廊下晒药）",
     baseFloor: r02Brain01.baseFloor,
     maxTurnsBudget: 5,
     sharedContext: clonePlain(b01Blueprint.sharedContext),
@@ -1229,7 +1210,7 @@ export function getBatch0SmallPizzaConfig(): Batch0SmallPizzaConfig {
     sampleFingerprint: sha12(
       JSON.stringify({
         caseId: "BRAIN-01",
-        refFile: "REF/R02/nde-single-brain-SB_20261218163420_6t0n-full.md",
+        refFile: r02Brain01.refFile,
         baseFloor: r02Brain01.baseFloor,
         effectiveOptions: r02Brain01.effectiveOptions,
         sharedContext: b01Blueprint.sharedContext,
@@ -1255,10 +1236,8 @@ function hashBatch0Sources(repoDir = REPO_ROOT): string {
   for (const rel of [
     "eval/batch0-datasets.ts",
     "eval/strict-transport.ts",
-    "REF/R02/nde-single-brain-SB_20261218163420_6t0n-full.md",
-    "REF/R01/nde-single-brain-SB_20261218134214_e8m9-full.md",
-    "REF/R02/nde-single-brain-SB_20261218163614_9ce9-full.md",
-    "REF/R02/nde-single-brain-SB_20261218163746_88tc-full.md",
+    BRAIN_FIXTURE_FILE,
+    ...(BATCH0_USES_ARCHIVE ? BATCH0_REPLAY_IDS.map((id) => brainReplays[id].refFile) : []),
   ]) {
     const abs = resolve(repoDir, rel);
     h.update(`FILE:${rel}\n`);
@@ -1432,6 +1411,11 @@ export function loadFrozenBatch0BaselineManifest(
     if (
       parsed &&
       parsed.schema === "nde.batch0.frozen_baseline.v1" &&
+      // A copied historical manifest alone must not replace the fixture matrix
+      // behind a public catalog (or vice versa). Explicit archive reads are independent.
+      (repoDir !== REPO_ROOT || parsed.syncReplayChains?.some(
+        (chain) => chain.chainId === "SYNC-R2" && chain.stateOrigin === replayOrigin
+      )) &&
       Array.isArray(parsed.frozenProseRequests) &&
       parsed.frozenProseRequests.length === 24
     ) {

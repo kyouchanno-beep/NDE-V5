@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import http from "node:http";
 import os from "node:os";
 import { join } from "node:path";
@@ -7,7 +7,9 @@ import test from "node:test";
 import {
   BATCH0_FROZEN_BASELINE_REL_PATH,
   BATCH0_REAL_RP_PROSE_SYSTEM_PROMPT,
+  BATCH0_USES_ARCHIVE,
   buildBatch0FrozenBaselineManifest,
+  extractRawVisibleBrainOutputFromRef,
   getBatch0ProseCases,
   getBatch0SmallPizzaConfig,
   getBatch0SyncReplayChains,
@@ -17,6 +19,7 @@ import {
   assembleBatch0Full24FromCache,
   createSmallPizzaSession,
   getBatch0Catalog,
+  getBatch0FrozenBaseline,
   previewBatch0Plan,
   renderBatch0BlindReviewMarkdown,
   renderBatch0ResearchReportMarkdown,
@@ -29,7 +32,6 @@ import {
 } from "./batch0-runner.ts";
 import { saveEvalConfig } from "./config-store.ts";
 import { checkActualModelConsistency, inspectRolePreflight } from "./strict-transport.ts";
-import { createApp } from "../server.ts";
 
 interface MockServerHandle {
   baseUrl: string;
@@ -97,7 +99,7 @@ function makeTempRoot(): string {
   return mkdtempSync(join(os.tmpdir(), "nde-batch0-test-"));
 }
 
-test("Batch 0 datasets: exact builtin_daily frozen samples, disambiguated shared context, d0HeaderText === Arm C, corrected Arm D, and SYNC-R5 vs SYNC-R5-CF separation", () => {
+test("Batch 0 datasets: builtin_daily replays, disambiguated shared context, d0HeaderText === Arm C, corrected Arm D, and SYNC-R5 vs SYNC-R5-CF separation", () => {
   const cases = getBatch0ProseCases();
   assert.equal(cases.length, 3);
 
@@ -107,8 +109,8 @@ test("Batch 0 datasets: exact builtin_daily frozen samples, disambiguated shared
   const b07 = byId.get("R02_BRAIN_07")!;
 
   assert.equal(b01.sourceKind, "builtin_daily");
-  assert.equal(b01.armBText.length, 715);
-  assert.equal(b01.armCText.length, 463);
+  assert.equal(b01.armBText.length, BATCH0_USES_ARCHIVE ? 715 : 446);
+  assert.equal(b01.armCText.length, BATCH0_USES_ARCHIVE ? 463 : 345);
   assert.equal(b01.d0HeaderMatchesArmC, true);
   assert.equal(b01.armDSpoilerAudit.hit, false);
   assert.equal(b01.sharedContext.playerRole.includes("沈舟"), true);
@@ -122,8 +124,8 @@ test("Batch 0 datasets: exact builtin_daily frozen samples, disambiguated shared
   );
 
   assert.equal(b02.sourceKind, "builtin_daily");
-  assert.equal(b02.armBText.length, 795);
-  assert.equal(b02.armCText.length, 552);
+  assert.equal(b02.armBText.length, BATCH0_USES_ARCHIVE ? 795 : 481);
+  assert.equal(b02.armCText.length, BATCH0_USES_ARCHIVE ? 552 : 372);
   assert.equal(b02.d0HeaderMatchesArmC, true);
   assert.equal(b02.armDSpoilerAudit.hit, false);
   assert.equal(b02.sharedContext.presentCharacters.some((s) => s.includes("许岚")), true);
@@ -137,8 +139,8 @@ test("Batch 0 datasets: exact builtin_daily frozen samples, disambiguated shared
 
   // BRAIN-07: explicitly present = 周叙 + 老梁; 许岚 is offstage at the hotel!
   assert.equal(b07.sourceKind, "builtin_daily");
-  assert.equal(b07.armBText.length, 922);
-  assert.equal(b07.armCText.length, 707);
+  assert.equal(b07.armBText.length, BATCH0_USES_ARCHIVE ? 922 : 552);
+  assert.equal(b07.armCText.length, BATCH0_USES_ARCHIVE ? 707 : 462);
   assert.equal(b07.d0HeaderMatchesArmC, true);
   assert.equal(b07.armDSpoilerAudit.hit, false);
   assert.equal(b07.sharedContext.presentCharacters.some((s) => s.includes("老梁")), true);
@@ -157,7 +159,7 @@ test("Batch 0 datasets: exact builtin_daily frozen samples, disambiguated shared
   // Real RP system prompt must NOT contain legacy artificial word-count constraints
   assert.equal(/160\s*[~-]\s*320|220\s*[~-]\s*420/.test(BATCH0_REAL_RP_PROSE_SYSTEM_PROMPT), false);
 
-  // Sync chains: SYNC-R1..R4 (core) + SYNC-R5 (unmodified real baseline) + SYNC-R5-CF (controlled counterfactual override)
+  // Sync chains: SYNC-R1..R4 (core) + SYNC-R5 (unmodified merge) + SYNC-R5-CF (controlled counterfactual override)
   const chains = getBatch0SyncReplayChains();
   assert.deepEqual(
     chains.map((c) => c.chainId),
@@ -165,13 +167,21 @@ test("Batch 0 datasets: exact builtin_daily frozen samples, disambiguated shared
   );
   const r5 = chains.find((c) => c.chainId === "SYNC-R5")!;
   const r5cf = chains.find((c) => c.chainId === "SYNC-R5-CF")!;
-  assert.equal(r5.stateOrigin, "unmodified_production_merged");
+  assert.equal(r5.stateOrigin, BATCH0_USES_ARCHIVE ? "unmodified_production_merged" : "synthetic_brain_fixture");
+  assert.deepEqual(r5.initialState, b07.mergedState);
+  assert.notDeepEqual(r5.initialState.macro.funnel, r5cf.initialState.macro.funnel);
   assert.equal(r5cf.stateOrigin, "controlled_counterfactual_override");
   assert.equal(r5cf.initialState.macro.funnel?.mode, "converged");
 
   // Small-Pizza config has Turn 1 & Turn 2 recommended inputs + propagated effectiveOptions
   const pizza = getBatch0SmallPizzaConfig();
   assert.equal(pizza.maxTurnsBudget, 5);
+  assert.equal(pizza.refFile, b01.refFile);
+  for (const c of cases) {
+    assert.equal(c.refFile.startsWith("REF/"), BATCH0_USES_ARCHIVE);
+    assert.equal(c.armBText.length, c.expectedArmBChars);
+    assert.equal(c.armCText.length, c.expectedArmCChars);
+  }
   assert.ok(pizza.effectiveOptions.optionsSource.includes("BRAIN-01"));
   assert.deepEqual(
     pizza.recommendedInputs.map((r) => [r.turnIndex, r.text]),
@@ -182,13 +192,17 @@ test("Batch 0 datasets: exact builtin_daily frozen samples, disambiguated shared
   );
 });
 
-test("Batch 0 frozen baseline manifest: persisted on disk, 0 secrets, exact 24 requests, byte-identical shared context across Arms A/B/C/D", () => {
-  assert.equal(existsSync(BATCH0_FROZEN_BASELINE_REL_PATH), true);
-  const rawDisk = readFileSync(BATCH0_FROZEN_BASELINE_REL_PATH, "utf-8");
-  assert.equal(/sk-[A-Za-z0-9]{12,}|AIza[A-Za-z0-9_-]{16,}/.test(rawDisk), false);
-
-  const loaded = loadFrozenBatch0BaselineManifest();
-  assert.ok(loaded);
+test("Batch 0 baseline export: 0 secrets, 24 reproducible requests, byte-identical shared context across Arms A/B/C/D", () => {
+  const persisted = loadFrozenBatch0BaselineManifest();
+  const { source, manifest: loaded } = getBatch0FrozenBaseline();
+  assert.equal(source, persisted ? "frozen_manifest" : "live_generated");
+  const archivedPath = new URL("../" + BATCH0_FROZEN_BASELINE_REL_PATH, import.meta.url);
+  if (BATCH0_USES_ARCHIVE && existsSync(archivedPath)) {
+    assert.deepEqual(loaded, JSON.parse(readFileSync(archivedPath, "utf-8")));
+    assert.equal(source, "frozen_manifest");
+  }
+  assert.equal(loaded.baselineHash, BATCH0_USES_ARCHIVE ? "2289d0c0e520" : "bb19d1d570a6");
+  assert.equal(/sk-[A-Za-z0-9]{12,}|AIza[A-Za-z0-9_-]{16,}/.test(JSON.stringify(loaded)), false);
   assert.equal(loaded.schema, "nde.batch0.frozen_baseline.v1");
   assert.equal(loaded.productionEngineVersion, "V5.3.3");
   assert.equal(loaded.frozenProseRequests.length, 24);
@@ -219,12 +233,45 @@ test("Batch 0 frozen baseline manifest: persisted on disk, 0 secrets, exact 24 r
     }
   }
 
-  // Freshly rebuilt frozen prose requests match disk baseline (and baselineHash matches when frozen)
+  // Preserve archived request hashes when present, and pin the generated matrix independently.
   const rebuilt = buildBatch0FrozenBaselineManifest(loaded.frozenAt);
+  assert.equal(rebuilt.baselineHash, loaded.baselineHash);
   assert.equal(rebuilt.frozenProseRequests.length, loaded.frozenProseRequests.length);
   for (let i = 0; i < loaded.frozenProseRequests.length; i += 1) {
     assert.equal(rebuilt.frozenProseRequests[i].cellId, loaded.frozenProseRequests[i].cellId);
     assert.equal(rebuilt.frozenProseRequests[i].requestHash, loaded.frozenProseRequests[i].requestHash);
+  }
+});
+
+test("Batch 0 archive reader extracts only the visible block and fails on a missing block", () => {
+  const dir = makeTempRoot();
+  try {
+    const path = join(dir, "sample.md");
+    const heading = "### 原始可见返回\r\n";
+    const appendix = "## 附录\r\n```text\r\n其他内容\r\n```";
+    writeFileSync(path, heading + "```text\r\n测试用文\r\n```\r\n" + appendix);
+    assert.equal(extractRawVisibleBrainOutputFromRef(path), "测试用文");
+    writeFileSync(path, heading + appendix);
+    assert.throws(() => extractRawVisibleBrainOutputFromRef(path), /原始可见返回/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("Batch 0 manifest loader: absent, exported and incomplete local baselines", () => {
+  const dir = makeTempRoot();
+  try {
+    const path = join(dir, BATCH0_FROZEN_BASELINE_REL_PATH);
+    assert.equal(loadFrozenBatch0BaselineManifest(dir), null);
+    const fresh = buildBatch0FrozenBaselineManifest();
+    mkdirSync(join(dir, "eval"));
+    writeFileSync(path, JSON.stringify(fresh));
+    assert.deepEqual(loadFrozenBatch0BaselineManifest(dir), JSON.parse(JSON.stringify(fresh)));
+    fresh.frozenProseRequests.pop();
+    writeFileSync(path, JSON.stringify(fresh));
+    assert.equal(loadFrozenBatch0BaselineManifest(dir), null);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
   }
 });
 
@@ -965,6 +1012,7 @@ test("Batch 0 Small-Pizza: real incrementShownSparks timing, concurrent mutex (0
 });
 
 test("Batch 0 Express API routes: catalog, frozen baseline export, pure-local assemble, prose run, separated exports, pizza mutex & retry-sync, and bad-ID validation", async () => {
+  const { createApp } = await import("../server.ts");
   const rootDir = makeTempRoot();
   const mock = await startMockOpenAiServer((_body, hit, _req, res) => {
     sendOpenAiText(res, "mock-api-prose", `API 模拟正文输出 #${hit}`);
@@ -999,7 +1047,8 @@ test("Batch 0 Express API routes: catalog, frozen baseline export, pure-local as
     };
     assert.equal(catJson.ok, true);
     assert.equal(catJson.catalog.proseCases.length, 3);
-    assert.equal(catJson.catalog.frozenBaseline.present, true);
+    const hasManifest = loadFrozenBatch0BaselineManifest() !== null;
+    assert.equal(catJson.catalog.frozenBaseline.present, hasManifest);
 
     // Frozen baseline export endpoint
     const baseRes = await fetch(`${apiBase}/api/eval/batch0/baseline`);
@@ -1010,7 +1059,7 @@ test("Batch 0 Express API routes: catalog, frozen baseline export, pure-local as
       manifest: { frozenProseRequests: unknown[] };
     };
     assert.equal(baseJson.ok, true);
-    assert.equal(baseJson.source, "frozen_manifest");
+    assert.equal(baseJson.source, hasManifest ? "frozen_manifest" : "live_generated");
     assert.equal(baseJson.manifest.frozenProseRequests.length, 24);
 
     // Pure-local assemble endpoint returns missing cells with 0 HTTP

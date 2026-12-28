@@ -19,6 +19,7 @@ import type {
   SyncCheckResult,
 } from "../nde-v5/types.ts";
 import {
+  BATCH0_USES_ARCHIVE,
   getBatch0SyncReplayChains,
   type Batch0EffectiveRuntimeOptions,
 } from "./batch0-datasets.ts";
@@ -344,15 +345,15 @@ function compileD0Brief(
 
 export const FROZEN_SYNC_R2_ASSETS = {
   chainId: "SYNC-R2",
-  sampleFingerprint: "d95b6d8bc9bd",
+  sampleFingerprint: BATCH0_USES_ARCHIVE ? "d95b6d8bc9bd" : "a1e9c595225b",
   sparks: {
     floorPriceSheet: {
       id: "SP_96_1",
-      onstageSparkHash: "7953c0fa8f64",
+      onstageSparkHash: BATCH0_USES_ARCHIVE ? "7953c0fa8f64" : "c047c285f68b",
     },
     rdDirectorSms: {
       id: "SP_96_4",
-      onstageSparkHash: "5bf755d3b64e",
+      onstageSparkHash: BATCH0_USES_ARCHIVE ? "5bf755d3b64e" : "ad6215036cc2",
     },
   },
 } as const;
@@ -1767,7 +1768,7 @@ function runProbe06SyncR5RealVsCounterfactual(): Exp0ProbeSummaryItem {
   const cfRes = runTurn1(r5Cf);
 
   const passed =
-    realRes.stateOrigin === "unmodified_production_merged" &&
+    realRes.stateOrigin === (BATCH0_USES_ARCHIVE ? "unmodified_production_merged" : "synthetic_brain_fixture") &&
     cfRes.stateOrigin === "controlled_counterfactual_override" &&
     cfRes.funnelBefore.startsWith("converged(") &&
     cfRes.funnelAfter === "spread" &&
@@ -1775,11 +1776,11 @@ function runProbe06SyncR5RealVsCounterfactual(): Exp0ProbeSummaryItem {
 
   return {
     probeId: "EXP0-06",
-    title: "SYNC-R5（真实未修改合并态）与 SYNC-R5-CF（人工反事实控制变量）严格分离对照",
+    title: `SYNC-R5（${BATCH0_USES_ARCHIVE ? "原件" : "手写样例"}合并态）与 SYNC-R5-CF（人工反事实控制变量）严格分离对照`,
     category: "chain_mechanism",
     passed,
     keyFinding:
-      "明确区分真实生产合并态 SYNC-R5 与人工覆盖 funnel 的反事实控制变量 SYNC-R5-CF；在 SYNC-R5-CF 下，当旧茶室卡全失且 Sync 合理留空 improv_seed 时，Converged 跨场 investing 退回 Spread 且 Tick Prompt 丢失大披萨纵深提示。",
+      "明确区分直接合并态 SYNC-R5 与人工覆盖 funnel 的反事实控制变量 SYNC-R5-CF；在 SYNC-R5-CF 下，当旧茶室卡全失且 Sync 合理留空 improv_seed 时，Converged 跨场 investing 退回 Spread 且 Tick Prompt 丢失大披萨纵深提示。",
     details: { realUnmodifiedR5: realRes, counterfactualR5CF: cfRes },
   };
 }

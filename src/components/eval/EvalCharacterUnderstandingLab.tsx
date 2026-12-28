@@ -39,13 +39,13 @@ type LabTabId = "prompt_diff" | "understanding_audit" | "d0_compare" | "branches
 
 const ORIGIN_LABELS: Record<string, string> = {
   exact_r04_baseline: "精确 R04 历史基线（Sys+User 逐字节一致）",
-  exact_r04_f100_input_current_sys: "精确 R04 F100 输入（User 逐字节一致 · 现行冻结 V5.3.4 Sys）",
+  exact_r04_f100_input_current_sys: "R04 F100 上下文已核对（使用当前系统提示词）",
   reconstructed_experiment: "离线重构实验样本",
   imported_snapshot: "导入快照",
 };
 
 const FORMAT_LABELS: Record<string, string> = {
-  new_cu_format: "真实新格式产出 (new_cu_format)",
+  new_cu_format: "新格式产出 (new_cu_format)",
   legacy_a04_compat: "旧 A04 兼容解析 (legacy_a04_compat)",
   valid_empty: "合法零条输出 (valid_empty)",
   format_malformed: "格式解析失败 (format_malformed)",
@@ -99,8 +99,10 @@ export function EvalCharacterUnderstandingLab({
         if (!alive) return;
         setSources(srcRes.sources || []);
         setRuns(runRes.runs || []);
-        if (!selectedKey && srcRes.sources?.length) {
-          const first = srcRes.sources[0];
+        if (srcRes.sources?.length && !srcRes.sources.some(
+          (s) => `${s.sourceKind}::${s.sourceId}` === selectedKey
+        )) {
+          const first = srcRes.sources.find((s) => s.hasOfflineReplay) ?? srcRes.sources[0];
           setSelectedKey(`${first.sourceKind}::${first.sourceId}`);
         }
       } catch (err) {
@@ -278,7 +280,7 @@ export function EvalCharacterUnderstandingLab({
               V5.3.4 人物理解生产端最小离线原型（Route B · 可信度修订版）
             </h2>
             <p className="text-xs" style={{ color: t.inkSecondary }}>
-              生产引擎冻结、0 常驻新调用：严格单槽位 A04 替换、R04 精确 F100 基线零未来污染复核、unknown/远程在联/依据可信分级、可审计共存 @D0，并清晰区分自然输入真实自动传导与给定外部状态门控。
+              用 BRAIN-02、BRAIN-03 内置样例离线检查 A04 槽位、角色在场依据和 @D0 投影。离线回放不会调用模型。
             </p>
           </div>
         </button>
@@ -297,12 +299,21 @@ export function EvalCharacterUnderstandingLab({
           <div className="grid grid-cols-1 lg:grid-cols-12 gap-3 items-end">
             <div className="lg:col-span-6 space-y-1">
               <label className="block text-xs font-medium" style={{ color: t.inkSecondary }}>
-                实验快照 / 真实存档来源（精确 R04 F100 基线、重构样本与导入快照）
+                选择样例或导入快照。R04 历史回放仅在本地资料齐备时显示。
               </label>
               <select
                 data-testid="cu-proto-source-select"
                 value={selectedKey}
-                onChange={(e) => setSelectedKey(e.target.value)}
+                disabled={busy}
+                onChange={(e) => {
+                  setSelectedKey(e.target.value);
+                  setActiveRecord(null);
+                  setPromptDiffOnly(null);
+                  setDiffR04Verify(null);
+                  setCustomBranchResult(null);
+                  setActiveTab("prompt_diff");
+                  setErrorMsg(null);
+                }}
                 className="w-full px-2.5 py-1.5 rounded border text-xs"
                 style={{
                   borderColor: t.hairline,
@@ -319,8 +330,10 @@ export function EvalCharacterUnderstandingLab({
                     {s.originAuthenticity === "exact_r04_baseline"
                       ? "精确历史基线"
                       : s.originAuthenticity === "exact_r04_f100_input_current_sys"
-                        ? "精确F100输入"
-                        : "重构样本"}
+                        ? "F100 上下文已核对"
+                        : s.originAuthenticity === "imported_snapshot"
+                          ? "导入快照"
+                          : "重构样本"}
                     ] {s.sourceId} · {s.title} (F{s.baseFloor})
                   </option>
                 ))}
@@ -379,7 +392,7 @@ export function EvalCharacterUnderstandingLab({
                 </span>
               </div>
               <p>{selectedSource.offlineReplayNote}</p>
-              {currentR04Verify && (
+              {selectedSource.sourceKind === "r04_real_archive" && currentR04Verify && (
                 <p className="font-mono-code text-[11px]" style={{ color: "#15803d" }}>
                   {currentR04Verify.note}
                 </p>

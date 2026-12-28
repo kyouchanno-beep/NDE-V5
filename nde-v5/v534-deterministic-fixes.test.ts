@@ -1,5 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { existsSync } from "node:fs";
 import { compileAdvisoryCompass, getKeepBlankState, selectDefaultFirstTurnSparks } from "./firewall";
 import {
   applySyncResult,
@@ -10,8 +11,9 @@ import {
   evaluateBrainWakeup,
 } from "./state";
 import type { HardLedgerRecord, NdeV5State, SparkItem, SyncCheckResult } from "./types";
-import { loadR04Exp1Record, replayExp1ChainOffline } from "../eval/r04-exp1-study";
-import { getPhase2Exp1Chains } from "../eval/phase2-exp1-exp2";
+import { BATCH0_USES_ARCHIVE } from "../eval/batch0-datasets";
+import { loadR04Exp1Record, R04_EXP1_JSON_REL_PATH, replayExp1ChainOffline } from "../eval/r04-exp1-study";
+import { getPhase2Exp1Chains, type Phase2Exp1ChainSpec } from "../eval/phase2-exp1-exp2";
 
 function makeSpark(overrides: Partial<SparkItem> & { id: string }): SparkItem {
   return {
@@ -59,11 +61,48 @@ function makeBaseState(sparks: SparkItem[], hardLedgers: HardLedgerRecord[] = []
   return st;
 }
 
-test("WP-A-1 (R04 SYNC-R5 real JSON counterfactual replay, 0 HTTP): no safe-exit hijack, no false staleOnstageDirection, no cooldown-pierce panic, and post-cooldown wakes cleanly", () => {
-  const record = loadR04Exp1Record();
+function makeSafeExitExample(spec: Phase2Exp1ChainSpec) {
+  const syncs: SyncCheckResult[] = [
+    {
+      fact_line: "周叙与老梁继续核对排期，茶室的谈话机会已过。",
+      intensity: "calm",
+      consumed_spark_ids: [],
+      expired_spark_ids: ["SP_102_1", "SP_102_2", "SP_102_4"],
+      next_stage_mode: "replan_now",
+      d0_pick_ids: [],
+    },
+    {
+      fact_line: "老梁给出六小时空窗。",
+      intensity: "calm",
+      consumed_spark_ids: [],
+      next_stage_mode: "play_picks",
+      d0_pick_ids: ["SP_102_6"],
+      d0_pressure: "assertive",
+      a02_updates: [{
+        id: "HL_DOCK_TALK",
+        outcome: "gray_success",
+        onstage_present: true,
+        backstage_verdict: "仅确认可用时段。",
+        onstage_boundary: "实测可用六小时空窗。",
+      }],
+    },
+  ];
+  return {
+    turns: spec.turns.map((turn, i) => ({
+      ...turn, status: "ok" as const, segment: "synthetic" as const, parsedSync: syncs[i],
+    })),
+  };
+}
+
+const hasR5Archive = BATCH0_USES_ARCHIVE && existsSync(R04_EXP1_JSON_REL_PATH);
+
+test(`WP-A-1 (${hasR5Archive ? "R04 SYNC-R5 real JSON" : "synthetic safe exits"} counterfactual replay, 0 HTTP): no safe-exit hijack, no false staleOnstageDirection, no cooldown-pierce panic, and post-cooldown wakes cleanly`, () => {
   const spec = getPhase2Exp1Chains().find((c) => c.chainId === "SYNC-R5")!;
-  const runChain = record.chains.find((c) => c.chainId === "SYNC-R5")!;
-  assert.ok(spec && runChain);
+  assert.ok(spec);
+  const runChain = hasR5Archive
+    ? loadR04Exp1Record().chains.find((c) => c.chainId === "SYNC-R5")
+    : makeSafeExitExample(spec);
+  assert.ok(runChain);
 
   const replayed = replayExp1ChainOffline({ spec, runChain });
   const t1 = replayed[0];

@@ -9,7 +9,6 @@
  * Optional flags:
  *   --port=<number>       Override server port (default: PORT env or 3000)
  *   --target-dir=<path>   Target directory when migrating from a non-Git ZIP folder
- *   --full-ref            Do not exclude REF/doc & REF/GAL_RESEARCH during first-time clone
  *   --setup-only          Perform migration/update/deps only without starting the server
  *   --no-browser          Do not auto-open the system browser
  *   --yes                 Auto-confirm non-Git ZIP migration prompt
@@ -29,7 +28,6 @@ import {
   DEFAULT_HOST,
   DEFAULT_PORT,
   DEFAULT_REPO_URL,
-  DEFAULT_SPARSE_EXCLUDE_PATHS,
   formatCommitShort,
   getGitCommitInfo,
   isGitRepo,
@@ -60,7 +58,6 @@ function parseArgs(argv) {
     targetDir: "",
     migrateFrom: "",
     repairIndexes: false,
-    fullRef: false,
     setupOnly: false,
     noBrowser: process.env.NDE_NO_BROWSER === "1",
     yes: false,
@@ -73,7 +70,6 @@ function parseArgs(argv) {
     else if (arg.startsWith("--target-dir=")) opts.targetDir = arg.slice(13).trim();
     else if (arg.startsWith("--migrate-from=")) opts.migrateFrom = arg.slice(15).trim();
     else if (arg === "--repair-indexes") opts.repairIndexes = true;
-    else if (arg === "--full-ref") opts.fullRef = true;
     else if (arg === "--setup-only") opts.setupOnly = true;
     else if (arg === "--no-browser") opts.noBrowser = true;
     else if (arg === "--yes" || arg === "-y") opts.yes = true;
@@ -257,9 +253,8 @@ async function main() {
         : resolveDefaultManagedRepoDir({ currentDir: SCRIPT_REPO_DIR, homeDir });
 
       console.log("\n[首次一键迁移] 检测到当前目录是从 GitHub 下载的 ZIP 解压版（非 Git 仓库）。");
-      console.log("  执行一次性轻量建仓后，以后每次双击即可秒级检查更新，无需再手动下载整个仓库：");
+      console.log("  首次只取当前分支的最新版本。以后每次双击即可检查更新，无需重新下载 ZIP。");
       console.log(`  - 轻量建仓位置：${defaultTarget}`);
-      console.log("  - 体积优化：自动跳过 REF/doc 与 REF/GAL_RESEARCH（节省约 17 MB），保留全部工坊与评测必需数据");
       console.log("  - 数据保护：自动无损复制您的模型配置、API Key、评测历史、导入快照与 .env（绝不删除原 ZIP 目录任何文件）");
 
       let confirmed = opts.yes;
@@ -269,20 +264,16 @@ async function main() {
       }
 
       if (confirmed) {
-        console.log("\n[1/3] 正在从 GitHub 建立轻量 Git 工坊（仅拉取运行必需文件）...");
+        console.log("\n[1/3] 正在建立可更新的 Git 工坊...");
         const boot = bootstrapManagedGitRepo({
           repoUrl: opts.repoUrl,
           branch: opts.branch,
           targetDir: defaultTarget,
-          sparseExcludePaths: opts.fullRef ? [] : DEFAULT_SPARSE_EXCLUDE_PATHS,
         });
 
         if (boot.ok) {
           activeRepoDir = boot.repoDir;
           console.log(`  建仓完成：${formatCommitShort(boot.commit)}`);
-          if (boot.sparseApplied) {
-            console.log("  已启用轻量稀疏检出（跳过 REF/doc 与 REF/GAL_RESEARCH）。");
-          }
           console.log(`  托管工坊目录：${activeRepoDir}`);
           console.log("  （以后既可以直接双击托管目录中的「更新并启动 NDE 工坊.bat」，继续双击当前原按钮也会自动转发过去。）");
         } else {

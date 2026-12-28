@@ -5,8 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { clonePlain } from "../nde-v5/state.ts";
-import { createApp } from "../server.ts";
-import { getBatch0SyncReplayChains } from "./batch0-datasets.ts";
+import { BATCH0_USES_ARCHIVE, getBatch0SyncReplayChains } from "./batch0-datasets.ts";
 import {
   createDefaultEvalConfig,
   saveEvalConfig,
@@ -487,7 +486,9 @@ test("Exp 1 dataset integrity: 7 chains (18 turns), R1/R2 start Spread, R5 unmod
 
   assert.equal(r1.initialFunnelMode, "spread");
   assert.equal(r2.initialFunnelMode, "spread");
-  assert.equal(r5.stateOrigin, "unmodified_production_merged");
+  assert.equal(r5.stateOrigin, BATCH0_USES_ARCHIVE ? "unmodified_production_merged" : "synthetic_brain_fixture");
+  assert.equal(p2a.stateOrigin, r2.stateOrigin);
+  assert.equal(p2b.stateOrigin, r2.stateOrigin);
   assert.equal(p1.initialState.macro.initialized, true);
   assert.equal(p1.initialState.macro.sparks.length, 5); // 3 vault + 2 independent standby
 
@@ -755,6 +756,7 @@ test("Exp 2 Brain compare: enforces <=4 hard cap (0 HTTP on overflow), compares 
 // ---------------------------------------------------------------------------
 
 test("Server API /api/eval/phase2/catalog & /api/eval/phase2/exp0/run respond cleanly with 0 external HTTP", async () => {
+  const { createApp } = await import("../server.ts");
   const rootDir = makeTempRoot();
   let server: http.Server | null = null;
   try {

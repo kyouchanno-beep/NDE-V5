@@ -1,7 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import fs from "node:fs";
-import path from "node:path";
+import { readBrainReplay } from "../eval/datasets/brain-replays.mjs";
 import { L1_BRAIN_EVAL_CASES } from "../eval/datasets/l1-brain-snapshots";
 import { parseBrainProseOutput, validateBrainCommitPayload } from "./llm";
 import {
@@ -39,27 +38,21 @@ import {
 import { NdeV5Orchestrator } from "./orchestrator";
 import type { HarvestedContext, NdeV5State, SparkItem } from "./types";
 
-function loadTeahouse88tcF102State(): {
+function loadTeahouseF102State(): {
   state: NdeV5State;
   ctx: HarvestedContext;
   traceSpark: SparkItem;
 } {
-  const mdPath = path.resolve(
-    process.cwd(),
-    "REF/R02/nde-single-brain-SB_20261218163746_88tc-full.md"
-  );
-  const rawMd = fs.readFileSync(mdPath, "utf8");
-  const lines = rawMd.split(/\r?\n/);
-  const brainProse = lines.slice(162, 201).join("\n");
-  const parsed = parseBrainProseOutput(brainProse);
-  assert.ok(parsed, "Real 88tc Brain prose output must parse cleanly");
+  const { output, refFile } = readBrainReplay("R02_BRAIN_07");
+  const parsed = parseBrainProseOutput(output);
+  assert.ok(parsed, `${refFile} must parse cleanly`);
   const val = validateBrainCommitPayload(parsed, { isInit: false });
-  assert.equal(val.ok, true, `88tc payload validation failed: ${val.reason || ""}`);
+  assert.equal(val.ok, true, `${refFile} payload validation failed: ${val.reason || ""}`);
 
   const brain07 = L1_BRAIN_EVAL_CASES.find((c) => c.id === "BRAIN-07");
   assert.ok(brain07 && brain07.snapshot.ctx, "BRAIN-07 snapshot & ctx must exist");
   const merged = mergeBrainPayload(clonePlain(brain07.snapshot.state), parsed, 102, false);
-  assert.equal(merged.accepted, true, `88tc F102 merge failed: ${merged.reason || ""}`);
+  assert.equal(merged.accepted, true, `${refFile} F102 merge failed: ${merged.reason || ""}`);
 
   const traceSpark = merged.state.macro.sparks.find((s) => s.sourceType === "trace");
   assert.ok(traceSpark, "Merged F102 box must contain TR_102_1 trace spark");
@@ -101,7 +94,7 @@ function makeCtxWithFloor(
   return next;
 }
 
-test("1. Reviewer counterexamples (88tc F102 -> F104): opposite ink color & wind-blown logbook NEVER receive verified-realized labels or leak planned motif", () => {
+test("1. Reviewer counterexamples (BRAIN-07 F102 -> F104): opposite ink color & wind-blown logbook NEVER receive verified-realized labels or leak planned motif", () => {
   const counterexamples = [
     {
       name: "Opposite ink color (截然不同)",
@@ -118,7 +111,7 @@ test("1. Reviewer counterexamples (88tc F102 -> F104): opposite ink color & wind
   ];
 
   for (const cx of counterexamples) {
-    const { state, ctx, traceSpark } = loadTeahouse88tcF102State();
+    const { state, ctx, traceSpark } = loadTeahouseF102State();
     const afterSync = applySyncResult(
       state,
       {
@@ -199,8 +192,8 @@ test("1. Reviewer counterexamples (88tc F102 -> F104): opposite ink color & wind
   }
 });
 
-test("2. Teahouse 88tc F102 -> F104 partial write-out (ink stain only, unwritten logbook, hallucinated fact_line): never promotes unwritten logbook or copies fact_line", () => {
-  const { state, ctx, traceSpark } = loadTeahouse88tcF102State();
+test("2. Teahouse BRAIN-07 F102 -> F104 partial write-out (ink stain only, unwritten logbook, hallucinated fact_line): never promotes unwritten logbook or copies fact_line", () => {
+  const { state, ctx, traceSpark } = loadTeahouseF102State();
   const f104PartialProse =
     "老梁慢条斯理地把烟盒搁回木桌边缘，周叙垂眼瞥见盒角蹭着一点干涸的蓝黑印泥。两人隔着茶汽站定，老梁没再绕圈子，直接开口问起冷库专利在满负荷工况下的实测数据。";
 
@@ -299,7 +292,7 @@ test("2. Teahouse 88tc F102 -> F104 partial write-out (ink stain only, unwritten
 });
 
 test("3. Genuine complete foreshadowing via zero-overlap poetic metaphor stays usable long-term (+20 floors) and pays off cleanly via Brain directive", () => {
-  const { state, ctx, traceSpark } = loadTeahouse88tcF102State();
+  const { state, ctx, traceSpark } = loadTeahouseF102State();
   // Pure poetic paraphrase with almost zero lexical overlap with original motif ("蓝黑印泥" / "温控值班表"):
   const poeticProse =
     "旧木桌角那只烟盒沾着半点干透的靛青旧渍，斜阳打在窗台那册冷库折旧簿的深蓝封脊上，两抹暗色竟如同一池墨里蘸出来的。";
@@ -367,7 +360,7 @@ test("3. Genuine complete foreshadowing via zero-overlap poetic metaphor stays u
 });
 
 test("4. Unwritten prose & long-prose (>800 char) structural truncation honesty + prompt off-window folding budget", () => {
-  const { state, ctx, traceSpark } = loadTeahouse88tcF102State();
+  const { state, ctx, traceSpark } = loadTeahouseF102State();
 
   // 4a. Unwritten prose consumed by Sync: blocks re-push, never leaks motif
   const unwritten = applySyncResult(
@@ -452,7 +445,7 @@ test("4. Unwritten prose & long-prose (>800 char) structural truncation honesty 
 });
 
 test("5. Missed-floor catchup provenance (prose_attached across [104, 106], prose_partial_gap with uncovered F102) & missing prose (prose_unavailable)", () => {
-  const { state, ctx, traceSpark } = loadTeahouse88tcF102State();
+  const { state, ctx, traceSpark } = loadTeahouseF102State();
   const offCtx = makeCtxWithFloor(
     ctx,
     [{ floor: 120, role: "assistant", text: "多轮之后的套房讨论。" }],
@@ -595,7 +588,7 @@ test("6. Legacy saves (no provenanceVersion): never re-push consumed traces, pre
 });
 
 test("7. Re-roll / Swipe switch & Rollback (single floor AND catchup provenance): cleanly prunes stale provenance and restores trace availability", () => {
-  const { state: f102State, traceSpark } = loadTeahouse88tcF102State();
+  const { state: f102State, traceSpark } = loadTeahouseF102State();
 
   // 7a. Normal F104 Swipe 0 consumption -> Swipe 1 re-roll prunes old trace & restores TR_102_1
   const f104Swipe0 = saveFloorCheckpoint(
@@ -690,7 +683,7 @@ test("7. Re-roll / Swipe switch & Rollback (single floor AND catchup provenance)
 });
 
 test("8. Real Orchestrator runMicroSync passes floorProse & catchup prose deterministically with 0 extra LLM calls and 0 new Sync JSON fields", async () => {
-  const { state: f102State, traceSpark } = loadTeahouse88tcF102State();
+  const { state: f102State, traceSpark } = loadTeahouseF102State();
   const liveChat: Array<{ mes: string; is_user: boolean; swipe_id: number }> = [
     { mes: "进入码头茶室前庭。", is_user: true, swipe_id: 0 }, // F0
     { mes: "夜雾漫过石阶，老梁拉开了半扇木门。", is_user: false, swipe_id: 0 }, // F1
@@ -786,8 +779,8 @@ test("8. Real Orchestrator runMicroSync passes floorProse & catchup prose determ
 });
 
 
-test("9. Advisor repro (88tc F102 + F104 key evidence after char 200 + 10+ appended turns): Writers' Room MUST NOT claim full F104 prose is provided and MUST surface archived evidence", () => {
-  const { state, ctx, traceSpark } = loadTeahouse88tcF102State();
+test("9. Advisor repro (BRAIN-07 F102 + F104 key evidence after char 200 + 10+ appended turns): Writers' Room MUST NOT claim full F104 prose is provided and MUST surface archived evidence", () => {
+  const { state, ctx, traceSpark } = loadTeahouseF102State();
   const fillerOver200Chars =
     "午后海风从码头一侧斜吹进旧茶室的半开木窗，茶桌上的白瓷壶已经续过两道开水，壶嘴飘出的薄雾被穿堂风撕成几缕。老梁慢条斯理地把几张冷库温控曲线折纸摊平，又从大衣内袋掏出半截铅笔在纸角划了两道记号，顺手把茶杯往桌沿推开半寸，免得水渍洇湿刚抄好的港口卸货时段清单。两人围绕三号泊位夜班耗电曲线来回核对了半晌，窗外吊机起落的低闷轰鸣隔着玻璃阵阵传来，走廊里茶博士端着托盘走过时带起一阵潮湿咸风，靠墙那只旧挂钟恰好咔哒响过半点，门帘在风口里轻轻晃了两下。";
   assert.ok(fillerOver200Chars.length > 210, "Precondition: prefix before key evidence must exceed 200 chars");
@@ -910,7 +903,7 @@ test("9. Advisor repro (88tc F102 + F104 key evidence after char 200 + 10+ appen
 });
 
 test("10. Visibility edge cases: summary-only turns, truncated turns (harvester & budget trim), Swipe mismatch, and mixed catchup visibility", () => {
-  const { state, ctx, traceSpark } = loadTeahouse88tcF102State();
+  const { state, ctx, traceSpark } = loadTeahouseF102State();
   const shortProse =
     "老梁合上烟盒，盒角沾着一点干涸的蓝黑印泥，与窗台值班表暗红印色截然不同。";
   const settled = applySyncResult(
@@ -1107,7 +1100,7 @@ test("10. Visibility edge cases: summary-only turns, truncated turns (harvester 
 });
 
 test("11. Multi-floor catchup mixed visibility in Writers' Room (F102 summary_only + F104 full_exact)", () => {
-  const { state, ctx, traceSpark } = loadTeahouse88tcF102State();
+  const { state, ctx, traceSpark } = loadTeahouseF102State();
   const f102Prose =
     `${"茶室门口雨声渐密，两人先谈了几句码头装卸排班与夜班电耗，窗外海雾漫过三号泊位防波堤。".repeat(6)}老梁顺手敲了敲烟盒，盒角那点蓝黑印泥在台灯下泛着干涸的旧色。`;
   const f104Prose = "窗台上的值班表被海风吹翻一页，露出暗红印章。";

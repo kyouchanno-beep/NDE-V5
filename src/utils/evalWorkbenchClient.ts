@@ -1022,6 +1022,7 @@ export interface Batch0CatalogSyncChain {
   category: "core_pack3" | "extra_research";
   stateOrigin:
     | "unmodified_production_merged"
+    | "synthetic_brain_fixture"
     | "synthetic_cross_genre_fixture"
     | "controlled_counterfactual_override";
   stateOriginNote: string;

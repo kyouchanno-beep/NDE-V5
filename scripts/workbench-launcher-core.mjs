@@ -10,8 +10,7 @@
  * - Fast-forward ONLY (`git merge --ff-only`) on clean `main` branch.
  * - NEVER deletes, overwrites, uploads, or logs private local data (`config.json`, `.env*`,
  *   Eval history, caches, single-brain runs, imported RP snapshots).
- * - Excludes large non-runtime research folders (`REF/doc`, `REF/GAL_RESEARCH`) via Git
- *   partial clone + sparse-checkout while retaining all runtime/test-required `REF/R01`–`R08`.
+ * - New workbenches start at the selected branch tip, without fetching historical archives.
  */
 
 import { execFileSync, spawnSync } from "node:child_process";
@@ -39,12 +38,8 @@ export const DEFAULT_HOST = "127.0.0.1";
 export const DEFAULT_FETCH_TIMEOUT_MS = 25_000;
 export const DEFAULT_CLONE_TIMEOUT_MS = 180_000;
 
-/**
- * Large non-runtime research folders (~17 MB) excluded by sparse-checkout.
- * All runtime/test-required folders (REF/R01..REF/R08, DOC, public, nde-v5, eval, curator, src)
- * remain fully checked out.
- */
-export const DEFAULT_SPARSE_EXCLUDE_PATHS = Object.freeze(["REF/doc", "REF/GAL_RESEARCH"]);
+// The public tree is self-contained. Sparse checkout is opt-in for custom mirrors.
+export const DEFAULT_SPARSE_EXCLUDE_PATHS = Object.freeze([]);
 
 export const LAUNCHER_SETTINGS_FILENAME = "launcher-settings.json";
 export const DEPS_STAMP_REL_PATH = path.join("node_modules", ".nde-deps-stamp.json");
@@ -1335,9 +1330,7 @@ export function resolveDefaultManagedRepoDir({ currentDir, homeDir = os.homedir(
 }
 
 /**
- * Bootstraps a managed lightweight Git working copy using partial clone (`--filter=blob:none`)
- * + non-cone sparse-checkout so large non-runtime research folders (`REF/doc`, `REF/GAL_RESEARCH`)
- * are skipped while retaining all runtime/test files.
+ * Bootstrap a shallow checkout and preserve any existing installation as-is.
  */
 export function bootstrapManagedGitRepo({
   repoUrl = DEFAULT_REPO_URL,
@@ -1381,38 +1374,24 @@ export function bootstrapManagedGitRepo({
     mkdirSync(path.dirname(resolvedTarget), { recursive: true });
   }
 
-  // Try partial clone first (`--filter=blob:none`) so excluded blobs aren't downloaded over the network.
+  // Older servers may not support filtering. Keep both clone paths shallow.
+  const cloneArgs = [
+    "--no-local", // Local mirrors otherwise ignore --depth and copy historical objects.
+    "--depth=1",
+    "--no-checkout",
+    "--single-branch",
+    "--branch",
+    branchCheck.normalized,
+    "--",
+    urlCheck.normalized,
+    resolvedTarget,
+  ];
   let partialCloneUsed = true;
-  let cloneRes = runGit(
-    [
-      "clone",
-      "--filter=blob:none",
-      "--no-checkout",
-      "--single-branch",
-      "--branch",
-      branchCheck.normalized,
-      "--",
-      urlCheck.normalized,
-      resolvedTarget,
-    ],
-    { timeoutMs: cloneTimeoutMs }
-  );
+  let cloneRes = runGit(["clone", "--filter=blob:none", ...cloneArgs], { timeoutMs: cloneTimeoutMs });
 
   if (!cloneRes.ok && /filter|uploadpack|allowfilter|unsupported/i.test(cloneRes.stderr)) {
     partialCloneUsed = false;
-    cloneRes = runGit(
-      [
-        "clone",
-        "--no-checkout",
-        "--single-branch",
-        "--branch",
-        branchCheck.normalized,
-        "--",
-        urlCheck.normalized,
-        resolvedTarget,
-      ],
-      { timeoutMs: cloneTimeoutMs }
-    );
+    cloneRes = runGit(["clone", ...cloneArgs], { timeoutMs: cloneTimeoutMs });
   }
 
   if (!cloneRes.ok) {
@@ -1425,7 +1404,9 @@ export function bootstrapManagedGitRepo({
     };
   }
 
-  const sparseRes = configureSparseCheckout(resolvedTarget, sparseExcludePaths);
+  const sparseRes = sparseExcludePaths?.length
+    ? configureSparseCheckout(resolvedTarget, sparseExcludePaths)
+    : { enabled: false, patterns: [] };
   const checkoutRes = runGit(["checkout", branchCheck.normalized], {
     cwd: resolvedTarget,
     timeoutMs: cloneTimeoutMs,

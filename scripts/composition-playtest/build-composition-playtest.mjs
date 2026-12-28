@@ -2,7 +2,7 @@
 /**
  * Local standalone SillyTavern playtest bundler for Build A ("V5.4 编排轮 · 让一件眼前就好玩的事，长出下一场戏").
  *
- * Controlled comparison setup (per `DOC/BUILD/A.md`):
+ * Controlled comparison setup:
  * - Control bundle (THIS round's control is `v5-choice + live_scene`, NOT older `v5-timing`):
  *     node scripts/choice-playtest/build-choice-playtest.mjs --mode=candidate
  *   (or pass `--mode=control` here, which delegates directly to `buildChoicePlaytestBundle({ mode: "candidate" })`).

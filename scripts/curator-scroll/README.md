@@ -17,4 +17,4 @@
 
 ## 验证
 
-运行 `node_modules/.bin/tsx --test scripts/curator-scroll/*.test.ts scripts/agency-playtest/sixth.test.ts`。真机复核要点见[六稿记录](../../DOC/RESEARCH/顾问_下一站_编排六稿.md)。长聊天首开会扫描已读区，手机极长档性能待看。
+运行 `node_modules/.bin/tsx --test scripts/curator-scroll/*.test.ts scripts/agency-playtest/sixth.test.ts`。长聊天首开会扫描已读区，手机极长档性能待看。

@@ -1,6 +1,4 @@
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
-import { resolve } from "node:path";
 import test from "node:test";
 import { compileAdvisoryCompass } from "../nde-v5/firewall.ts";
 import {
@@ -9,27 +7,10 @@ import {
 } from "../nde-v5/llm.ts";
 import {
   applySyncResult,
-  clonePlain,
   computeDirectivesSig,
-  mergeBrainPayload,
 } from "../nde-v5/state.ts";
 import { buildCrossSceneSyncR2PairFixtures } from "./phase2-exp0.ts";
-import {
-  evaluateExp2BrainTickOutput,
-  renderPhase2Exp2Markdown,
-  type Phase2Exp2RunRecord,
-} from "./phase2-exp1-exp2.ts";
-
-const FROZEN_EXP2_JSON_PATH = resolve(
-  process.cwd(),
-  "REF/R04/phase2-exp2-brain-P2E2_20261219210455_6e9b.json"
-);
-
-function loadFrozenExp2Run(): Phase2Exp2RunRecord {
-  return JSON.parse(
-    readFileSync(FROZEN_EXP2_JSON_PATH, "utf-8")
-  ) as Phase2Exp2RunRecord;
-}
+import { evaluateExp2BrainTickOutput } from "./phase2-exp1-exp2.ts";
 
 function makeBrainDoc(onstageBody: string, extraPre = ""): string {
   return [
@@ -283,357 +264,73 @@ test("parse_diagnostics: never miscounts director notes, backstage numbering, [�
   }
 });
 
-// ---------------------------------------------------------------------------
-// 3. Exp 2 Tick Merge Semantics (isInit=false) + Spark Counting + Legacy JSON
-// ---------------------------------------------------------------------------
-
-test("Exp 2 evaluateExp2BrainTickOutput: merges with isInit=false (preserving initializedAtFloor/volumeStartFloor and inscribing coldMilestones) & separates spark counts", () => {
-  const pairFx = buildCrossSceneSyncR2PairFixtures();
-  const baseState = clonePlain(pairFx.branchRealCrossScene.stateAfter);
-  // Set distinctive pre-tick markers so we prove isInit=false does NOT clobber them to floor=100
-  baseState.macro.initialized = true;
-  baseState.macro.initializedAtFloor = 2;
-  baseState.macro.volumeStartFloor = 84;
-  const priorMilestoneCount = baseState.macro.coldMilestones.length;
-
-  const frozenRun = loadFrozenExp2Run();
-  const p1aCase = frozenRun.cases.find((c) => c.caseId === "EXP2-P1A")!;
-  assert.ok(p1aCase, "Frozen EXP2-P1A case must exist");
-
-  const evalA = evaluateExp2BrainTickOutput({
-    stateBeforeTick: baseState,
-    floor: pairFx.t2Floor,
-    effectiveOptions: pairFx.opts,
-    rawText: p1aCase.rawText,
-    cleanText: p1aCase.cleanText,
-    thinking: p1aCase.thinking,
-  });
-
-  assert.ok(evalA.parsed);
-  assert.ok(evalA.merged?.accepted);
-  // Critical isInit=false proof: original initializedAtFloor & volumeStartFloor preserved, NOT overwritten to 100
-  assert.equal(evalA.merged!.state.macro.initializedAtFloor, 2);
-  assert.equal(evalA.merged!.state.macro.volumeStartFloor, 84);
-  assert.ok(
-    !String(evalA.objectiveChecks.mergeReason || "").includes("开卷"),
-    `Brain Tick mergeReason must NOT claim init (got: ${evalA.objectiveChecks.mergeReason})`
-  );
-  // Critical isInit=false proof: Brain Tick's `永久锚点` is actually inscribed into coldMilestones (isInit=true dropped it!)
-  assert.equal(
-    evalA.merged!.state.macro.coldMilestones.length,
-    priorMilestoneCount + 1,
-    "Brain Tick (isInit=false) must append 永久锚点 into coldMilestones"
-  );
-  assert.ok(
-    evalA.merged!.state.macro.coldMilestones.some((m) =>
-      m.inscription.includes("工业园研发室")
-    )
-  );
-
-  // Separated spark accounting: 5 new plot sparks, 1 historical retained (SP_96_4), 1 trace (TR_100_1)
-  assert.equal(evalA.objectiveChecks.rawCandidateCount, 5);
-  assert.equal(evalA.objectiveChecks.parsedNewSparkCount, 5);
-  assert.equal(evalA.objectiveChecks.mergedNewSparkCount, 5);
-  assert.equal(evalA.objectiveChecks.sparkCount, 5);
-  assert.equal(evalA.objectiveChecks.historicalRetainedCount, 1);
-  assert.equal(evalA.objectiveChecks.currentAvailablePlotSparkCount, 5);
-  assert.equal(evalA.objectiveChecks.traceSparkCount, 1);
-  assert.equal(evalA.objectiveChecks.safeExitSparkCount, 0);
-  assert.equal(evalA.objectiveChecks.safeExitCount, 0);
-  assert.equal(evalA.objectiveChecks.parseDiagnostics?.hasPartialLoss, false);
-
-  // Legacy saved JSON report backward compatibility in renderPhase2Exp2Markdown
-  const legacyMd = renderPhase2Exp2Markdown(frozenRun);
-  assert.ok(legacyMd.markdown.includes("EXP2-P1A"));
-  assert.ok(legacyMd.markdown.includes("EXP2-P1B"));
-  assert.ok(legacyMd.markdown.includes("旧格式总计口径"));
-});
-
-// ---------------------------------------------------------------------------
-// 4. Frozen Real Neon EXP2-P1A & EXP2-P1B End-to-End Offline Regression (0 HTTP)
-// ---------------------------------------------------------------------------
-
-test("Frozen Real EXP2-P1A / EXP2-P1B offline end-to-end regression: recovers P1B cash-flow L2, gates before L1, delivers after L1 + Sync review, zero backstage leaks", () => {
-  const frozenRun = loadFrozenExp2Run();
-  const p1aCase = frozenRun.cases.find((c) => c.caseId === "EXP2-P1A")!;
-  const p1bCase = frozenRun.cases.find((c) => c.caseId === "EXP2-P1B")!;
-  assert.ok(p1aCase && p1bCase, "Both frozen EXP2-P1A and EXP2-P1B cases must exist");
-
-  const pairFx = buildCrossSceneSyncR2PairFixtures();
-  const stateBeforeTick = pairFx.branchRealCrossScene.stateAfter;
-  const floor = pairFx.t2Floor;
-  const opts = pairFx.opts;
-
-  // --- (1) P1A: no regression ---
-  const resA = evaluateExp2BrainTickOutput({
-    stateBeforeTick,
-    floor,
-    effectiveOptions: opts,
-    rawText: p1aCase.rawText,
-    cleanText: p1aCase.cleanText,
-    thinking: p1aCase.thinking,
-  });
-  assert.ok(resA.parsed && resA.merged?.accepted);
-  assert.equal(resA.objectiveChecks.rawCandidateCount, 5);
-  assert.equal(resA.objectiveChecks.parsedNewSparkCount, 5);
-  assert.equal(resA.objectiveChecks.mergedNewSparkCount, 5);
-  assert.equal(resA.objectiveChecks.historicalRetainedCount, 1);
-  assert.equal(resA.objectiveChecks.currentAvailablePlotSparkCount, 5);
-  assert.equal(resA.objectiveChecks.traceSparkCount, 1);
-  assert.equal(resA.objectiveChecks.safeExitSparkCount, 0);
-  assert.equal(resA.objectiveChecks.parseDiagnostics?.hasPartialLoss, false);
-  assert.deepEqual(resA.objectiveChecks.defaultD0SelectedIds, ["SP_100_1"]);
-
-  // --- (2) P1B: recovers the previously silently dropped cash-flow L2 card ---
-  const resB = evaluateExp2BrainTickOutput({
-    stateBeforeTick,
-    floor,
-    effectiveOptions: opts,
-    rawText: p1bCase.rawText,
-    cleanText: p1bCase.cleanText,
-    thinking: p1bCase.thinking,
-  });
-  assert.ok(resB.parsed && resB.merged?.accepted);
-  assert.equal(resB.objectiveChecks.rawCandidateCount, 5);
-  assert.equal(resB.objectiveChecks.parsedNewSparkCount, 5);
-  assert.equal(resB.objectiveChecks.mergedNewSparkCount, 5);
-  assert.equal(resB.objectiveChecks.historicalRetainedCount, 1);
-  assert.equal(resB.objectiveChecks.currentAvailablePlotSparkCount, 5);
-  assert.equal(resB.objectiveChecks.traceSparkCount, 1);
-  assert.equal(resB.objectiveChecks.safeExitSparkCount, 1);
-  assert.equal(resB.objectiveChecks.parseDiagnostics?.hasPartialLoss, false);
-  assert.equal(resB.objectiveChecks.parseDiagnostics?.droppedCandidates.length, 0);
-
-  const bMergedState = resB.merged!.state;
-  const bSparks = bMergedState.macro.sparks.filter(
-    (s) => s.sourceType !== "trace" && s.status === "available"
-  );
-  assert.equal(bSparks.length, 5);
-  const bL1 = bSparks.find((s) => s.id === "SP_100_1")!;
-  const bL2 = bSparks.find((s) => s.id === "SP_100_3")!;
-  const bExit = bSparks.find((s) => s.id === "SP_100_5")!;
-  assert.equal(bL1.funnelLayer, "L1");
-  assert.equal(bL2.funnelLayer, "L2");
-  assert.deepEqual(bL2.requiresSparkIds, ["SP_100_1"]);
-  assert.ok(
-    bL2.onstage_spark.includes("原始日志里几组关键数据与工况边界陆续摆到明面上后") &&
-      bL2.onstage_spark.includes("账面撑不起漫长拉锯") &&
-      bL2.onstage_spark.includes("死守原定底价") &&
-      bL2.onstage_spark.includes("让步空间"),
-    "Recovered P1B L2 spark must retain full cash-flow & price-floor negotiation prose"
-  );
-  assert.equal(bExit.isSafeExit, true);
-
-  // --- (3) Prerequisite gating BEFORE SP_100_1 is consumed ---
-  const beforeConsumeSync = applySyncResult(
-    clonePlain(bMergedState),
-    {
-      fact_line: "周叙先与负责人寒暄，尚未核对完原始测试日志里的折损页。",
-      fact_epistemic: "fact",
-      fact_certainty: "confirmed",
-      fact_involved: ["周叙", "研发室负责人"],
-      consumed_spark_ids: [],
-      in_progress_spark_ids: [],
-      expired_spark_ids: [],
-      intensity: "friction",
-      tension_mood: "conflict",
-      next_stage_mode: "play_picks",
-      d0_pick_ids: ["SP_100_3"], // Attempt to jump directly to L2 before L1 is consumed
-      d0_pressure: "subtle",
-    },
-    floor + 2
-  );
-  const d0BeforeL1 = compileAdvisoryCompass(beforeConsumeSync.state, {
-    d0PressureMode: opts.d0PressureMode,
-    d0RespectClimaxBlank: opts.d0RespectClimaxBlank,
-    d0MaxPlotSparks: opts.d0MaxPlotSparks,
-    hasExplicitDirectorNote: false,
-    latestUserInput: "继续和负责人聊报价",
-  });
-  assert.ok(
-    !d0BeforeL1.selectedSparkIds.includes("SP_100_3"),
-    "L2 SP_100_3 must be blocked before prerequisite SP_100_1 is consumed"
-  );
-  assert.ok(
-    !d0BeforeL1.d0Text.includes("账面撑不起漫长拉锯"),
-    "Blocked L2 cash-flow negotiation text must NOT appear in @D0 before L1 is consumed"
-  );
-
-  // --- (4) After SP_100_1 is consumed -> enters unreviewedUnlockedSparkIds -> Sync reviews & picks SP_100_3 -> enters @D0 ---
-  const afterConsumeL1 = applySyncResult(
-    clonePlain(bMergedState),
-    {
-      fact_line: "周叙与研发室负责人逐页核完折角极寒折损页与工况边界，摸清数据底细。",
-      fact_epistemic: "fact",
-      fact_certainty: "confirmed",
-      fact_involved: ["周叙", "研发室负责人"],
-      consumed_spark_ids: ["SP_100_1"],
-      in_progress_spark_ids: [],
-      expired_spark_ids: [],
-      intensity: "friction",
-      tension_mood: "conflict",
-      player_stance: "investing",
-      next_stage_mode: "play_picks",
-      d0_pick_ids: [],
-      d0_pressure: "subtle",
-    },
-    floor + 2
-  );
-  assert.ok(
-    (afterConsumeL1.state.micro.unreviewedUnlockedSparkIds || []).includes("SP_100_3"),
-    "Newly unlocked L2 SP_100_3 must wait in unreviewedUnlockedSparkIds for Sync review"
-  );
-
-  // Next turn: Sync has reviewed SP_100_3 and explicitly picks it
-  const afterSyncReviewsL2 = applySyncResult(
-    clonePlain(afterConsumeL1.state),
-    {
-      fact_line: "数据边界核清后，负责人神色紧绷，话题转向账期与合作底价。",
-      fact_epistemic: "fact",
-      fact_certainty: "confirmed",
-      fact_involved: ["周叙", "研发室负责人"],
-      consumed_spark_ids: [],
-      in_progress_spark_ids: [],
-      expired_spark_ids: [],
-      intensity: "friction",
-      tension_mood: "conflict",
-      player_stance: "investing",
-      next_stage_mode: "play_picks",
-      d0_pick_ids: ["SP_100_3"],
-      d0_pressure: "subtle",
-    },
-    floor + 4
-  );
-  const d0UnlockedL2 = compileAdvisoryCompass(afterSyncReviewsL2.state, {
-    d0PressureMode: opts.d0PressureMode,
-    d0RespectClimaxBlank: opts.d0RespectClimaxBlank,
-    d0MaxPlotSparks: opts.d0MaxPlotSparks,
-    hasExplicitDirectorNote: false,
-    latestUserInput: "数据我们心里有数了，直接谈底价和节奏吧。",
-  });
-  assert.deepEqual(d0UnlockedL2.selectedSparkIds, ["SP_100_3"]);
-  assert.ok(
-    d0UnlockedL2.d0Text.includes("账面撑不起漫长拉锯") &&
-      d0UnlockedL2.d0Text.includes("死守原定底价"),
-    "Unlocked and Sync-selected L2 cash-flow negotiation must enter @D0 cleanly"
-  );
-
-  // --- (5) Zero backstage tag or secret leakage into @D0 ---
-  const forbiddenTagsAndSecrets = [
-    "[L1]",
-    "[L2]",
-    "[L3]",
-    "[退路]",
-    "前置：",
-    "八百万",
-    "借公开竞价与同业消耗逼出东华",
-    "误把老梁当成周叙牵线",
-    "第三方风投",
-  ];
-  for (const d0Sample of [
-    resA.objectiveChecks.defaultD0Preview,
-    resB.objectiveChecks.defaultD0Preview,
-    d0UnlockedL2.d0Text,
-  ]) {
-    for (const forbidden of forbiddenTagsAndSecrets) {
-      assert.ok(
-        !d0Sample.includes(forbidden),
-        `Backstage tag/secret "${forbidden}" leaked into @D0!`
-      );
-    }
-  }
-
-  // --- (6) Cross-box focusTag absence & full matter-context Candidate preservation (historical first-comma truncation fixed) ---
-  assert.deepEqual(resA.objectiveChecks.focusTags, []);
-  assert.deepEqual(resB.objectiveChecks.focusTags, []);
-
-  const afterConsumeA1 = applySyncResult(
-    clonePlain(resA.merged!.state),
-    {
-      fact_line: "周叙与研发室负责人逐页核完折角极寒折损记录。",
-      fact_epistemic: "fact",
-      fact_certainty: "confirmed",
-      fact_involved: ["周叙", "研发室负责人"],
-      consumed_spark_ids: ["SP_100_1"],
-      in_progress_spark_ids: [],
-      expired_spark_ids: [],
-      intensity: "friction",
-      tension_mood: "conflict",
-      next_stage_mode: "play_picks",
-      d0_pick_ids: ["SP_100_2"],
-      d0_pressure: "subtle",
-    },
-    floor + 2
-  );
-  assert.equal(afterConsumeA1.state.macro.funnel?.mode, "candidate");
-  const focusA1 = afterConsumeA1.state.macro.funnel?.candidate?.focus || "";
-  assert.notEqual(
-    focusA1,
-    "摊在实验台上的原始测试日志密密麻麻",
-    "Untagged SP_100_1 must no longer truncate at first comma to bare prop clause"
-  );
-  assert.ok(
-    focusA1.includes("原始测试日志") && focusA1.includes("极寒工况折损记录"),
-    `Expected SP_100_1 A1 focus to preserve identifiable matter context, got: ${focusA1}`
-  );
-  assert.equal(afterConsumeL1.state.macro.funnel?.mode, "candidate");
-  const focusL1 = afterConsumeL1.state.macro.funnel?.candidate?.focus || "";
-  assert.notEqual(
-    focusL1,
-    "摊在测试台上的原始日志翻到中后段",
-    "Untagged SP_100_1 L1 must no longer truncate at first comma to bare prop clause"
-  );
-  assert.ok(
-    focusL1.includes("原始日志") && focusL1.length > "摊在测试台上的原始日志翻到中后段".length,
-    `Expected SP_100_1 L1 focus to preserve full matter context, got: ${focusL1}`
-  );
-});
-
-// Sanity guard: verify mergeBrainPayload accepts isInit=false directly on frozen P1B without mutating directives
-test("mergeBrainPayload(isInit=false) preserves directives signature, and renderPhase2Exp2Markdown surfaces separated counts and partial-loss diagnostics", () => {
-  const frozenRun = loadFrozenExp2Run();
-  const p1bCase = frozenRun.cases.find((c) => c.caseId === "EXP2-P1B")!;
-  const pairFx = buildCrossSceneSyncR2PairFixtures();
-  const base = clonePlain(pairFx.branchRealCrossScene.stateAfter);
-  const parsed = parseBrainProseOutput(p1bCase.cleanText, p1bCase.thinking)!;
-  const sig = computeDirectivesSig(base.directives);
-  const merged = mergeBrainPayload(base, parsed, pairFx.t2Floor, false, sig);
-  assert.equal(merged.accepted, true);
-  assert.equal(merged.state.macro.appliedDirectivesSig, sig);
-  assert.equal(merged.state.macro.lastBrainFloor, pairFx.t2Floor);
-
-  // Verify Markdown surfaces partial-loss diagnostics when a candidate is genuinely dropped
-  const brokenRaw = makeBrainDoc(
-    [
-      "1. [L1] 正常切口一。｜适用时机：开场时｜角色当下态度：平稳",
-      "2. [L2]｜前置：无法识别的神秘前提｜适用时机：测试丢弃｜角色当下态度：警惕",
-    ].join("\n")
-  );
-  const evalBroken = evaluateExp2BrainTickOutput({
+test("Exp 2 synthetic Tick: preserve context, diagnose dropped cards, and deliver L2 only after L1 and Sync review", () => {
+  const rawText = makeBrainDoc([
+    "1. [L1] 台灯下的试样袋里，塞着一张贴错编号的底片。｜适用时机：检查试样时｜角色当下态度：等人复核",
+    "2. [L2][前置：#1] 找到编号对应的旧底稿，纸背有另一版图案。｜适用时机：编号确认后｜角色当下态度：想听意见",
+    "3. [退路] 留下杯热茶，明早再谈。｜适用时机：想休息时｜角色当下态度：体谅",
+    "4. [L2]｜前置：未知条件｜适用时机：无正文｜角色当下态度：无",
+    "- [微痕]",
+    "  - 焦点：杯底",
+    "  - 意象：桌上留着一圈茶印。",
+    "  - 载体：收拾时",
+  ].join("\n"));
+  const { branchRealCrossScene, opts, t2Floor } = buildCrossSceneSyncR2PairFixtures();
+  const base = branchRealCrossScene.stateAfter;
+  base.macro.initializedAtFloor = 2;
+  base.macro.volumeStartFloor = 84;
+  const { merged, objectiveChecks: checks } = evaluateExp2BrainTickOutput({
     stateBeforeTick: base,
-    floor: pairFx.t2Floor,
-    effectiveOptions: pairFx.opts,
-    rawText: brokenRaw,
-    cleanText: brokenRaw,
+    floor: t2Floor,
+    effectiveOptions: opts,
+    rawText,
   });
-  assert.equal(evalBroken.objectiveChecks.parseOk, true);
-  assert.equal(evalBroken.objectiveChecks.mergeAccepted, true);
-  assert.equal(evalBroken.objectiveChecks.rawCandidateCount, 2);
-  assert.equal(evalBroken.objectiveChecks.parsedNewSparkCount, 1);
-  assert.equal(evalBroken.objectiveChecks.mergedNewSparkCount, 1);
-  assert.equal(evalBroken.objectiveChecks.parseDiagnostics?.hasPartialLoss, true);
+  assert.ok(merged?.accepted);
+  const { macro } = merged.state;
+  assert.equal(macro.initializedAtFloor, 2);
+  assert.equal(macro.volumeStartFloor, 84);
+  assert.equal(macro.lastBrainFloor, 100);
+  assert.equal(macro.appliedDirectivesSig, computeDirectivesSig(base.directives));
+  assert.equal(macro.coldMilestones.length, base.macro.coldMilestones.length + 1);
+  assert.ok(macro.coldMilestones.at(-1)?.inscription.includes("测试锚点一"));
+  assert.equal(checks.rawCandidateCount, 4);
+  assert.equal(checks.parsedNewSparkCount, 3);
+  assert.equal(checks.mergedNewSparkCount, 3);
+  assert.equal(checks.historicalRetainedCount, 1);
+  assert.equal(checks.currentAvailablePlotSparkCount, 3);
+  assert.equal(checks.traceSparkCount, 1);
+  assert.equal(checks.safeExitSparkCount, 1);
+  assert.equal(checks.parseDiagnostics?.hasPartialLoss, true);
+  assert.equal(checks.parseDiagnostics?.droppedCandidates[0]?.reason, "unparseable_prereq_expression");
+  assert.deepEqual(checks.defaultD0SelectedIds, ["SP_100_1"]);
+  assert.deepEqual(macro.sparks.find((s) => s.id === "SP_100_2")?.requiresSparkIds, ["SP_100_1"]);
 
-  const syntheticRun: Phase2Exp2RunRecord = {
-    ...frozenRun,
-    cases: [
-      {
-        ...p1bCase,
-        objectiveChecks: evalBroken.objectiveChecks,
-      },
-    ],
+  const pickL2 = {
+    fact_line: "我问起图案的另一稿。",
+    consumed_spark_ids: [],
+    intensity: "calm" as const,
+    next_stage_mode: "play_picks" as const,
+    d0_pick_ids: ["SP_100_2"],
   };
-  const rendered = renderPhase2Exp2Markdown(syntheticRun);
-  assert.ok(rendered.markdown.includes("候选=2 | 解析新卡=1 | 合并新卡=1"));
-  assert.ok(rendered.markdown.includes("解析完整性告警"));
-  assert.ok(rendered.markdown.includes("unparseable_prereq_expression"));
+  const blocked = applySyncResult(merged.state, pickL2, t2Floor + 2);
+  const before = compileAdvisoryCompass(blocked.state, opts);
+  assert.ok(!before.selectedSparkIds.includes("SP_100_2"));
+  assert.ok(!before.d0Text.includes("另一版图案"));
+
+  const consumed = applySyncResult(merged.state, {
+    ...pickL2,
+    fact_line: "我核对了试样袋上的底片编号。",
+    consumed_spark_ids: ["SP_100_1"],
+    d0_pick_ids: [],
+  }, t2Floor + 2);
+  assert.deepEqual(consumed.state.micro.unreviewedUnlockedSparkIds, ["SP_100_2"]);
+  const reviewed = applySyncResult(consumed.state, pickL2, t2Floor + 4);
+  const after = compileAdvisoryCompass(reviewed.state, opts);
+  assert.deepEqual(after.selectedSparkIds, ["SP_100_2"]);
+  assert.ok(after.d0Text.includes("另一版图案"));
+  for (const text of [checks.defaultD0Preview, before.d0Text, after.d0Text]) {
+    assert.ok(!text.includes("后台编号条目"));
+    assert.ok(!text.includes("前置："));
+    assert.ok(!text.includes("[L2]"));
+  }
 });

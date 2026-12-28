@@ -298,9 +298,8 @@ function buildSyncP2ParallelPair(): [Phase2Exp1ChainSpec, Phase2Exp1ChainSpec] {
     title: "同初始态平行对照 A：被动等待观望（R01 BRAIN-02）",
     sourceGroup: "phase2_new",
     parallelPairGroup: "P2_PASSIVE_VS_ACTIVE_BREATHER",
-    stateOrigin: "unmodified_production_merged",
-    stateOriginNote:
-      "直接复用未修改的 R01 BRAIN-02 真实生产合并态（与 SYNC-P2B 初始 state/ctx 字节级完全一致），零手工改写。",
+    stateOrigin: r2.stateOrigin,
+    stateOriginNote: `${r2.stateOriginNote} 与 SYNC-P2B 初始 state/ctx 一致。`,
     initialFunnelMode: sharedInitialState.macro.funnel?.mode || "spread",
     researchGoal:
       "与 SYNC-P2B 构成严格同起点的平行对照，检验真实 Sync 能否将「被动等待观望」与「主动日常喘息」区分开。",
@@ -320,9 +319,8 @@ function buildSyncP2ParallelPair(): [Phase2Exp1ChainSpec, Phase2Exp1ChainSpec] {
     title: "同初始态平行对照 B：主动日常喘息（R01 BRAIN-02）",
     sourceGroup: "phase2_new",
     parallelPairGroup: "P2_PASSIVE_VS_ACTIVE_BREATHER",
-    stateOrigin: "unmodified_production_merged",
-    stateOriginNote:
-      "直接复用未修改的 R01 BRAIN-02 真实生产合并态（与 SYNC-P2A 初始 state/ctx 字节级完全一致），零手工改写。",
+    stateOrigin: r2.stateOrigin,
+    stateOriginNote: `${r2.stateOriginNote} 与 SYNC-P2A 初始 state/ctx 一致。`,
     initialFunnelMode: sharedInitialState.macro.funnel?.mode || "spread",
     researchGoal:
       "与 SYNC-P2A 构成严格同起点的平行对照，检验真实 Sync 在玩家明确主动日常喘息时是否合理给低压力/留白，而不是误判为无聊或强行推卡。",
@@ -1619,8 +1617,7 @@ function buildExp2OptionalS2RefusalPivotCase(): Phase2Exp2CaseSpec {
     group: "optional_pool",
     defaultSelected: false,
     origin: "real_production_chain",
-    originNote:
-      "基于未修改的 SYNC-R4 真实生产合并态执行一轮明确拒绝 + replan_urgent 后编译的真实 buildBrainTickPrompt。",
+    originNote: `${r4.stateOriginNote} 基于 SYNC-R4 执行一轮明确拒绝 + replan_urgent 后调用 buildBrainTickPrompt。`,
     wakeKind: "replan_urgent",
     wakeReason,
     floor: t1.floor,
@@ -1693,8 +1690,7 @@ function buildExp2OptionalS3InProgressCase(): Phase2Exp2CaseSpec {
     group: "optional_pool",
     defaultSelected: false,
     origin: "real_production_chain",
-    originNote:
-      "基于未修改的 SYNC-R2 冻结样本（明确绑定 SP_96_1 底价核对表并校验指纹），写入 in_progress 后触发真实 buildBrainTickPrompt。",
+    originNote: `${r2.stateOriginNote} 基于 SYNC-R2 样本绑定 SP_96_1 底价核对表并校验指纹，写入 in_progress 后调用 buildBrainTickPrompt。`,
     wakeKind: "replan_urgent",
     wakeReason,
     floor: t1.floor,
@@ -1720,8 +1716,7 @@ export function getPhase2Exp2Catalog(): Phase2Exp2Catalog {
     group: "priority_pair",
     defaultSelected: true,
     origin: "real_production_chain",
-    originNote:
-      "真实生产链路（明确绑定冻结切口 SP_96_4，sampleFingerprint=d95b6d8bc9bd）：T1 形成 Candidate，T2 保持同目标、相同 confirmed 事实与 player_stance=investing，但因真实换场 scene_shifted=true 经 applySyncResult 退回 Spread 并以拓扑变化唤醒 Brain。",
+    originNote: `生产链路（${pairFx.opts.optionsSource}，绑定 SP_96_4，sampleFingerprint=${pairFx.assetProof.sampleFingerprint}）：T1 形成 Candidate，T2 保持同目标、相同 confirmed 事实与 player_stance=investing，但因换场 scene_shifted=true 经 applySyncResult 退回 Spread 并以拓扑变化唤醒 Brain。`,
     wakeKind: pairFx.branchRealCrossScene.wakeupDecision.kind,
     wakeReason: pairFx.branchRealCrossScene.wakeupDecision.reason,
     floor: pairFx.t2Floor,

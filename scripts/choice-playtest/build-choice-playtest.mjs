@@ -2,7 +2,7 @@
 /**
  * Local standalone SillyTavern playtest bundler for Build A ("一次选择怎样改变下一场戏").
  *
- * Controlled comparison setup (per `DOC/BUILD/A.md`):
+ * Controlled comparison setup:
  * - Control bundle (same `fde1ef4` + B fix + `live_scene` + `v5-timing` Brain):
  *     node scripts/scene-playtest/build-scene-playtest.mjs --mode=candidate
  *   (or pass `--mode=control` here, which delegates directly to `buildScenePlaytestBundle({ mode: "candidate" })`).

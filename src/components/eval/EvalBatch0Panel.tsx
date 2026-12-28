@@ -328,9 +328,9 @@ export function EvalBatch0Panel({
     try {
       const res = await fetchBatch0FrozenBaseline(accessToken);
       triggerDownload(res.filename, res.mimeType, JSON.stringify(res.manifest, null, 2));
-      setNoticeMsg(`已导出冻结基线：${res.filename}（来源：${res.source}）`);
+      setNoticeMsg(`已导出${res.source === "frozen_manifest" ? "冻结" : "现场生成的"}基线 ${res.filename}`);
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : "导出冻结基线失败。");
+      setErrorMsg(err instanceof Error ? err.message : "导出基线失败。");
     }
   };
 
@@ -629,7 +629,7 @@ export function EvalBatch0Panel({
   if (loading && !catalog) {
     return (
       <div className="p-6 text-xs" style={{ color: t.inkMuted }}>
-        正在加载 Batch 0 冻结样本与角色预检...
+        正在加载 Batch 0 样本与角色预检...
       </div>
     );
   }
@@ -644,6 +644,11 @@ export function EvalBatch0Panel({
           <h2 className="text-sm font-semibold" style={{ color: t.inkPrimary }}>
             Batch 0 最小对照实验台（独立于旧批跑 · 0 Brain / 0 Judge）
           </h2>
+          {catalog?.syncChains.some((chain) => chain.stateOrigin === "synthetic_brain_fixture") && (
+            <p className="text-xs mt-1" style={{ color: t.inkSecondary }}>
+              当前使用手写 Brain 样例。R01、R02 沿用案例编号，结果仅供工程对照。
+            </p>
+          )}
           <p className="text-xs mt-0.5" style={{ color: t.inkMuted }}>
             严格复用单次网络请求守卫：每实验单元最多 1 次 HTTP 请求，禁止自动重试、护甲降级重发与 3xx 自动重定向。正文系统提示不设字数上限。
           </p>
@@ -656,7 +661,7 @@ export function EvalBatch0Panel({
             style={{ borderColor: t.hairline, color: t.inkSecondary }}
           >
             <Download className="w-3.5 h-3.5" />
-            导出冻结基线 (.json)
+            {catalog?.frozenBaseline?.present ? "导出冻结基线" : "生成并导出基线"} (.json)
           </button>
           <button
             type="button"
@@ -759,7 +764,7 @@ export function EvalBatch0Panel({
               style={{ borderColor: t.hairline }}
             >
               <span className="font-medium" style={{ color: t.inkPrimary }}>
-                冻结样本核验（builtin_daily · Arm C 直接复用生产 d0HeaderText · Arm D 单一固定版无剧透）
+                样本核验（builtin_daily · Arm C 直接复用生产 d0HeaderText · Arm D 单一固定版无剧透）
               </span>
               <span className="font-mono-code text-[11px]" style={{ color: t.inkMuted }}>
                 3 案例 × 2 自然输入 × 4 臂（A/B/C/D）= 24 单元
@@ -1214,11 +1219,12 @@ export function EvalBatch0Panel({
                         <span>{ch.title}</span>
                         <span className="font-mono-code text-[11px]" style={{ color: t.inkMuted }}>
                           ({ch.turnCount} 轮 · {ch.category === "core_pack3" ? "核心包 3" : "专项研究"} ·{" "}
-                          {ch.stateOrigin === "unmodified_production_merged"
-                            ? "真实未篡改基线"
-                            : ch.stateOrigin === "controlled_counterfactual_override"
-                              ? "反事实控制变量"
-                              : "跨题材合成"}
+                          {{
+                            unmodified_production_merged: "历史回包合并",
+                            synthetic_brain_fixture: "手写样例",
+                            controlled_counterfactual_override: "反事实控制变量",
+                            synthetic_cross_genre_fixture: "跨题材合成",
+                          }[ch.stateOrigin]}
                           )
                         </span>
                       </div>

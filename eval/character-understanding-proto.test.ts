@@ -1,12 +1,12 @@
 import assert from "node:assert/strict";
 import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import test from "node:test";
 import { getEvalLocalDir, saveEvalConfig } from "./config-store";
 import {
   CU_AUDIT_BOUNDARY_DISCLAIMER,
+  R04_REAL_BRAIN_ARCHIVE_PATH,
   auditProtoUnderstandingEntry,
   compileRouteBExperimentalD0,
   decodeRelationNotesToProtoEntries,
@@ -26,7 +26,6 @@ import {
   saveCuProtoRunRecord,
   type ProtoCharacterUnderstandingEntry,
 } from "./character-understanding-proto";
-import { createApp } from "../server";
 
 function makeTempDir(): string {
   return mkdtempSync(join(tmpdir(), "nde-cu-proto-test-"));
@@ -111,60 +110,40 @@ test("CU-PROTO-2: Output format classification strictly distinguishes new_cu_for
   assert.equal(malformed.outputFormatSummary.malformedCuLines.length, 1);
 });
 
-test("CU-PROTO-3: R04-EXP2-P1A uses exact F100 baseline (zero F102 contamination, byte-exact promptHash), keeps legacy A04 unprojected as unknown, and passes all 6 checks", () => {
-  const tmp = makeTempDir();
+test("CU-PROTO-3: a workbench without the R04 archive exposes working offline examples and rejects unavailable history", () => {
+  const rootDir = makeTempDir();
   try {
-    const sources = listCuProtoCatalogSources(tmp);
-    const r04Source = sources.find((s) => s.sourceKind === "r04_real_archive");
-    assert.ok(r04Source, "Expected R04 real Brain archive source to be discoverable");
-    assert.equal(r04Source.baseFloor, 100);
-    assert.equal(r04Source.originAuthenticity, "exact_r04_f100_input_current_sys");
-
-    const replay = runCuProtoOfflineReplay({
-      sourceKind: "r04_real_archive",
-      sourceId: "R04-EXP2-P1A",
-      rootDir: tmp,
-    });
-    assert.equal(replay.ok, true);
-    if (!replay.ok) return;
-
-    const rec = replay.record;
-    assert.equal(rec.executionMode, "offline_r04_archive");
-    assert.equal(rec.originAuthenticity, "exact_r04_f100_input_current_sys");
-    assert.equal(rec.r04BaselineVerification?.archivePromptHash, "145a185f09b89c64");
-    assert.equal(rec.r04BaselineVerification?.inputPayloadExactMatch, true);
-    assert.equal(rec.r04BaselineVerification?.userPromptExactMatch, false);
-    assert.equal(rec.r04BaselineVerification?.systemPromptExactMatch, false);
-    assert.equal(rec.futureContaminationAudit.passed, true);
-    assert.ok(
-      rec.futureContaminationAudit.maxObservedFloor <= 100,
-      `Expected no >F100 floor in R04 F100 input, got max F${rec.futureContaminationAudit.maxObservedFloor}`
-    );
-    assert.ok(
-      !rec.promptComparison.productionUserPrompt.includes("F102"),
-      "R04 F100 prompt must never contain F102 future contamination"
-    );
-
-    // Real R04 output used legacy [权限与分寸] -> honestly classified as legacy_a04_compat, NEVER falsely projected as [在场]
-    assert.equal(rec.outputFormatSummary.classification, "legacy_a04_compat");
-    assert.ok(rec.extractedEntries.length >= 1);
-    for (const entry of rec.extractedEntries) {
-      assert.equal(entry.sourceChannel, "legacy_a04_relation_note");
-      assert.equal(entry.presence, "unknown");
-      assert.equal(entry.trustTier, "legacy_unverified");
+    const sources = listCuProtoCatalogSources(rootDir);
+    assert.ok(!sources.some((source) => source.sourceKind === "r04_real_archive"));
+    const archive = { rootDir, sourceKind: "r04_real_archive" as const, sourceId: "R04-EXP2-P1A" };
+    for (const result of [inspectCuProtoPromptDiff(archive), runCuProtoOfflineReplay(archive)]) {
+      assert.equal(result.ok, false);
+      assert.match(result.error, /R04 历史回放不可用/);
     }
-    assert.equal(
-      rec.defaultComparison!.decisions.filter((d) => d.projected).length,
-      0,
-      "Legacy unverified A04 notes (e.g. offstage Xu Lan) must NOT be auto-projected as [在场]"
-    );
+    assert.deepEqual(listCuProtoRuns(rootDir), []);
+    mkdirSync(join(rootDir, "REF", "R04"), { recursive: true });
+    writeFileSync(join(rootDir, R04_REAL_BRAIN_ARCHIVE_PATH), "{}");
+    assert.equal(runCuProtoOfflineReplay(archive).ok, false);
 
-    assert.equal(rec.lifecycleChecks.length, 6);
-    for (const chk of rec.lifecycleChecks) {
-      assert.equal(chk.passed, true, `Lifecycle check failed: ${chk.title} -> ${chk.summary}`);
+    for (const sourceId of ["BRAIN-02", "BRAIN-03"]) {
+      const source = sources.find((s) => s.sourceKind === "builtin_daily" && s.sourceId === sourceId);
+      assert.ok(source?.hasOfflineReplay);
+      assert.equal(source.originAuthenticity, "reconstructed_experiment");
+      const replay = runCuProtoOfflineReplay({ rootDir, sourceId, sourceKind: "builtin_daily" });
+      assert.ok(replay.ok);
+      assert.equal(replay.record.executionMode, "offline_fixture_replay");
+      assert.equal(replay.record.originAuthenticity, "reconstructed_experiment");
+      assert.equal(replay.record.callStats.actualNetworkDispatches, 0);
+      assert.equal(replay.record.r04BaselineVerification, undefined);
+      assert.equal(replay.record.futureContaminationAudit.passed, true);
+      assert.equal(replay.record.commitStatus, "committed");
+      assert.equal(replay.record.lifecycleChecks.length, 6);
+      for (const check of replay.record.lifecycleChecks) {
+        assert.ok(check.passed, `${sourceId}: ${check.title} — ${check.summary}`);
+      }
     }
   } finally {
-    rmSync(tmp, { recursive: true, force: true });
+    rmSync(rootDir, { recursive: true, force: true });
   }
 });
 
@@ -531,85 +510,6 @@ test("CU-PROTO-9: Strict 1-HTTP-call live simulation guard dispatches at most 1 
     assert.equal(res.record.extractedEntries.length, 1);
     assert.ok(!JSON.stringify(res.record).includes("test-secret-token-xyz"));
   } finally {
-    rmSync(tmp, { recursive: true, force: true });
-  }
-});
-
-test("CU-PROTO-10: Express HTTP routes (/api/eval/cu-proto/*) serve sources, prompt diff, offline replay, auditable coexistence branch preview, and reject invalid payloads with 400", async () => {
-  const tmp = makeTempDir();
-  const app = await createApp({ disableVite: true, rootDir: tmp });
-  const server = await new Promise<ReturnType<typeof app.listen>>((resolve) => {
-    const s = app.listen(0, "127.0.0.1", () => resolve(s));
-  });
-  try {
-    const port = (server.address() as AddressInfo).port;
-    const base = `http://127.0.0.1:${port}`;
-
-    const srcRes = await fetch(`${base}/api/eval/cu-proto/sources`);
-    assert.equal(srcRes.status, 200);
-    const srcJson = (await srcRes.json()) as {
-      ok: boolean;
-      sources: Array<{ sourceId: string; originAuthenticity: string }>;
-    };
-    assert.equal(srcJson.ok, true);
-    assert.ok(
-      srcJson.sources.some(
-        (s) =>
-          s.sourceId === "R04-EXP2-P1A" &&
-          s.originAuthenticity === "exact_r04_f100_input_current_sys"
-      )
-    );
-
-    const badRes = await fetch(`${base}/api/eval/cu-proto/prompt-diff`, {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ sourceKind: "invalid_kind", sourceId: "BRAIN-02" }),
-    });
-    assert.equal(badRes.status, 400);
-
-    const replayRes = await fetch(`${base}/api/eval/cu-proto/offline-replay`, {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ sourceKind: "builtin_daily", sourceId: "BRAIN-02" }),
-    });
-    assert.equal(replayRes.status, 200);
-    const replayJson = (await replayRes.json()) as {
-      ok: boolean;
-      record: { runId: string; commitStatus: string };
-    };
-    assert.equal(replayJson.ok, true);
-    assert.equal(replayJson.record.commitStatus, "committed");
-
-    const branchRes = await fetch(
-      `${base}/api/eval/cu-proto/runs/${encodeURIComponent(replayJson.record.runId)}/preview-branch`,
-      {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({
-          playerInput: "（OOC：换场去港口）",
-          staleOnstageDirection: true,
-          nonSpoilerGuardPolicy: "coexist_auditable",
-        }),
-      }
-    );
-    assert.equal(branchRes.status, 200);
-    const branchJson = (await branchRes.json()) as {
-      ok: boolean;
-      comparison: {
-        nonSpoilerGuardDisposition: string;
-        inputConductionScope: { automaticConductionActive: boolean };
-        decisions: Array<{ projected: boolean }>;
-      };
-    };
-    assert.equal(branchJson.ok, true);
-    assert.equal(branchJson.comparison.nonSpoilerGuardDisposition, "coexist_auditable_kept");
-    assert.equal(branchJson.comparison.inputConductionScope.automaticConductionActive, true);
-    assert.equal(
-      branchJson.comparison.decisions.filter((d) => d.projected).length,
-      0
-    );
-  } finally {
-    await new Promise<void>((resolve) => server.close(() => resolve()));
     rmSync(tmp, { recursive: true, force: true });
   }
 });

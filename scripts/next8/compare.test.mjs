@@ -5,6 +5,7 @@ import {readFileSync} from 'node:fs';
 import {createHash} from 'node:crypto';
 import {test} from 'node:test';
 import vm from 'node:vm';
+import {brainReplays,hasArchivedReplay,readBrainReplay} from '../../eval/datasets/brain-replays.mjs';
 import {buildPackage} from '../../nde-v54/build.mjs';
 
 const production = await buildPackage('playtest2');
@@ -205,22 +206,19 @@ test('真实编排器在本地固定工具回包下走完开卷、两次结算�
   for(const draft of sent.slice(1,3))assert.doesNotMatch(JSON.stringify(draft),/先选值得亲历的这一段|海关有另一把印模/);
 });
 
-test('R01/R02 五份旧的真实回包，用当前案例副本做同答回放，解析、合并与前台取舍一致',async()=>{
+const replayIds=Object.keys(brainReplays);
+const useArchive=replayIds.every(hasArchivedReplay);
+test(`R01/R02 五份${useArchive?'历史回包':'手写样例'}，用当前案例副本做同答回放，解析、合并与前台取舍一致`,async()=>{
   // Only import the dataset, never the eval runner or its network transport.
   const {build}=await import('esbuild');
   const {fileURLToPath}=await import('node:url');
   const dataset=await build({entryPoints:[fileURLToPath(new URL('../../eval/datasets/l1-brain-snapshots.ts',import.meta.url))],
     write:false,platform:'node',format:'esm',bundle:true});
   const {L1_BRAIN_EVAL_CASES:cases}=await import('data:text/javascript;base64,'+Buffer.from(dataset.outputFiles[0].contents).toString('base64'));
-  const records=[
-    ['R01','20261218132022_fmnx','BRAIN-01'],['R01','20261218134214_e8m9','BRAIN-02'],
-    ['R02','20261218163420_6t0n','BRAIN-01'],['R02','20261218163614_9ce9','BRAIN-02'],
-    ['R02','20261218163746_88tc','BRAIN-07'],
-  ];
-  for(const [ref,receipt,id] of records){
-    const snap=cases.find(c=>c.id===id).snapshot;
-    const text=readFileSync(new URL('../../REF/'+ref+'/nde-single-brain-SB_'+receipt+'-full.md', import.meta.url),'utf8').replaceAll('\r\n','\n');
-    const output=text.split('### 原始可见返回\n```text\n')[1]?.split('\n```')[0];
+  assert.equal(replayIds.length,5);
+  for(const caseId of replayIds){
+    const {sourceId,output,refFile:receipt}=readBrainReplay(caseId,useArchive);
+    const snap=cases.find(c=>c.id===sourceId).snapshot;
     assert.ok(output?.includes('导演便签'),receipt);
     const results=versions.map(rt=>{
       const {ctx,state}=structuredClone(snap);

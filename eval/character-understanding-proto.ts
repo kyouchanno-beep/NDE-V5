@@ -39,6 +39,7 @@ import {
   resolveEffectiveRoleConfig,
   type EvalWorkbenchStoredConfig,
 } from "./config-store.ts";
+import { BATCH0_USES_ARCHIVE } from "./batch0-datasets.ts";
 import { buildCrossSceneSyncR2PairFixtures } from "./phase2-exp0.ts";
 import {
   detectEvalOnstageSpoilerRisk,
@@ -2484,7 +2485,8 @@ export function runRouteBLifecycleChecks(params: {
 // 8. Exact R04 Historical Archive Fixture (TRUE F100 EXP2-P1A) & Offline Fixtures
 // ---------------------------------------------------------------------------
 
-const R04_REAL_BRAIN_ARCHIVE_PATH = "REF/R04/phase2-exp2-brain-P2E2_20261219210455_6e9b.json";
+const R04_EXP2_RUN_ID = "P2E2_20261219210455_6e9b";
+export const R04_REAL_BRAIN_ARCHIVE_PATH = `REF/R04/phase2-exp2-brain-${R04_EXP2_RUN_ID}.json`;
 
 interface OfflineReplayFixture {
   mode: CuExecutionMode;
@@ -2507,16 +2509,17 @@ function loadR04RealArchiveFixture(rootDir?: string): {
   originAuthenticity: CuOriginAuthenticity;
   r04BaselineVerification: CuR04BaselineVerification;
 } | null {
-  const baseDir = rootDir ? resolve(rootDir) : process.cwd();
-  const candidateFp = join(baseDir, R04_REAL_BRAIN_ARCHIVE_PATH);
-  const fp = existsSync(candidateFp)
-    ? candidateFp
-    : join(process.cwd(), R04_REAL_BRAIN_ARCHIVE_PATH);
-  if (!existsSync(fp)) return null;
+  // An isolated workbench must not pick up another checkout's archive or pair
+  // a historical response with a synthetic Batch 0 context.
+  const fp = resolve(rootDir ?? process.cwd(), R04_REAL_BRAIN_ARCHIVE_PATH);
+  if (!BATCH0_USES_ARCHIVE || !existsSync(fp)) return null;
   try {
     const raw = JSON.parse(readFileSync(fp, "utf-8")) as {
+      kind: string;
+      runId: string;
       cases?: Array<{
         caseId: string;
+        status: string;
         title: string;
         wakeReason: string;
         floor: number;
@@ -2528,8 +2531,9 @@ function loadR04RealArchiveFixture(rootDir?: string): {
         actualModel?: string;
       }>;
     };
+    if (raw.kind !== "phase2_exp2_brain" || raw.runId !== R04_EXP2_RUN_ID) return null;
     const p1a = raw.cases?.find((c) => c.caseId === "EXP2-P1A");
-    if (!p1a || !p1a.rawText) return null;
+    if (!p1a || p1a.status !== "ok" || p1a.floor !== 100 || !p1a.rawText?.trim()) return null;
 
     // Exact historical F100 EXP2-P1A fixture from `eval/phase2-exp0.ts` (ZERO F102 contamination!)
     const pairFx = buildCrossSceneSyncR2PairFixtures();
@@ -2585,8 +2589,8 @@ function loadR04RealArchiveFixture(rootDir?: string): {
     const src: ResolvedSingleBrainSource = {
       sourceKind: "builtin_daily",
       sourceId: "R04-EXP2-P1A",
-      title: "R04 真实 Brain 存档精确回放（EXP2-P1A · F100 深夜工业园，0 调用）",
-      genre: "现代商战（跨场景精确历史基线）",
+      title: "R04 存档（EXP2-P1A · F100 深夜工业园）",
+      genre: "现代商战（跨场景）",
       recommendedMode: "tick",
       baseFloor: pairFx.t2Floor,
       wakeReason,
@@ -2618,10 +2622,10 @@ function loadR04RealArchiveFixture(rootDir?: string): {
       r04BaselineVerification,
       fixture: {
         mode: "offline_r04_archive",
-        modelLabel: `${p1a.actualModel || "gemini-4-neon"}（R04 历史实测存档 · 0 新调用）`,
+        modelLabel: `${p1a.actualModel || "未记录模型"}（R04 历史实测存档 · 0 新调用）`,
         rawText: p1a.rawText,
         thinking: p1a.thinking || "",
-        note: "直接复用 EXP2-P1A 原始 F100 上下文与 REF/R04 真实 Gemini 4 Neon 输出；其原生 [权限与分寸] 备注（如留守酒店的许岚）将诚实标为 legacy_a04_compat / presence=unknown / legacy_unverified，绝不误投影为 [在场]。",
+        note: "回放 EXP2-P1A 的存档输出。F100 输入核对结果见下方。旧版 [权限与分寸] 备注缺少在场依据，默认不投影。",
         sampleBranches: [
           {
             label: "继续核验日志（自然输入·无外部开关）",
@@ -2831,8 +2835,11 @@ function resolveProtoSource(
   | { ok: false; error: string } {
   if (sourceKind === "r04_real_archive") {
     const r04 = loadR04RealArchiveFixture(rootDir);
-    if (!r04) {
-      return { ok: false, error: `未找到历史存档 ${R04_REAL_BRAIN_ARCHIVE_PATH}。` };
+    if (!r04 || sourceId !== r04.source.sourceId) {
+      return {
+        ok: false,
+        error: "R04 历史回放不可用。请核对 R01、R02 的原始报告与 R04 的 EXP2-P1A 存档，或选择 BRAIN-02、BRAIN-03 离线样例。",
+      };
     }
     return {
       ok: true,
@@ -3125,12 +3132,14 @@ export function runCuProtoOfflineReplay(params: {
   if (!resolved.ok) return resolved;
 
   const src = resolved.source;
+  const customText = params.customRawText?.trim();
   const fixture = resolved.fixture;
-  const rawText = String(params.customRawText || fixture?.rawText || "").trim();
+  const replayLabel = customText ? "offline_replay" : fixture?.modelLabel || "offline_replay";
+  const rawText = customText || fixture?.rawText.trim() || "";
   if (!rawText) {
     return {
       ok: false,
-      error: `案例 ${src.sourceId} 未配置内置离线回放输出，请选择「R04-EXP2-P1A / BRAIN-02 / BRAIN-03」或粘贴既有 Brain 原始输出进行 0 费用回放。`,
+      error: `案例 ${src.sourceId} 未配置内置离线回放输出，请选择 BRAIN-02、BRAIN-03 或粘贴既有 Brain 原始输出进行 0 费用回放。`,
     };
   }
 
@@ -3147,9 +3156,9 @@ export function runCuProtoOfflineReplay(params: {
   }
 
   const record = finalizeProtoRecord({
-    executionMode: fixture?.mode || "offline_fixture_replay",
-    originAuthenticity: resolved.originAuthenticity,
-    r04BaselineVerification: resolved.r04BaselineVerification,
+    executionMode: customText ? "offline_fixture_replay" : fixture?.mode || "offline_fixture_replay",
+    originAuthenticity: customText ? "reconstructed_experiment" : resolved.originAuthenticity,
+    r04BaselineVerification: customText ? undefined : resolved.r04BaselineVerification,
     source: src,
     sourceKind: params.sourceKind,
     mode,
@@ -3157,7 +3166,7 @@ export function runCuProtoOfflineReplay(params: {
     promptComparison: cmpRes.comparison,
     rawText,
     cleanText: rawText,
-    thinking: fixture?.thinking || "",
+    thinking: customText ? "" : fixture?.thinking || "",
     finishReason: "stop",
     callOk: true,
     callStats: {
@@ -3165,8 +3174,8 @@ export function runCuProtoOfflineReplay(params: {
       maxAllowedDispatches: 0,
       blockedAutoRetry: false,
       blockedRedirect: false,
-      requestedModel: fixture?.modelLabel || "offline_replay",
-      actualModel: fixture?.modelLabel || "offline_replay",
+      requestedModel: replayLabel,
+      actualModel: replayLabel,
       durationMs: 0,
       promptTokens: estimateTokens(
         cmpRes.comparison.experimentalSystemPrompt + cmpRes.comparison.experimentalUserPrompt
