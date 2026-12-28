@@ -47,9 +47,17 @@ export const checkCircuitBreaker = base.checkCircuitBreaker as (
 export const hasUnappliedDirectiveChange = base.hasUnappliedDirectiveChange as (
   state: NdeV5State | null | undefined, ...args: Rest<typeof base.hasUnappliedDirectiveChange>
 ) => ReturnType<typeof base.hasUnappliedDirectiveChange>;
-export const detectActiveSwipeMismatch = base.detectActiveSwipeMismatch as (
+const detectSavedSwipeMismatch = base.detectActiveSwipeMismatch as (
   state: Pick<NdeV5State, "macro" | "micro" | "checkpoints">, ...args: Rest<typeof base.detectActiveSwipeMismatch>
 ) => ReturnType<typeof base.detectActiveSwipeMismatch>;
+export const detectActiveSwipeMismatch: typeof detectSavedSwipeMismatch = (state, last, swipe, floor, options) => {
+  // A hidden, settled reply owns its swipe ID. For the earlier visible
+  // reply, let the existing detector use that floor's ledger or checkpoint.
+  if (floor !== undefined && floor < state.micro.lastSyncedFloor && state.micro.lastSyncedFloor <= last) {
+    state = { ...state, micro: { ...state.micro, activeSwipeFloor: undefined } };
+  }
+  return detectSavedSwipeMismatch(state, last, swipe, floor, options);
+};
 export const selectBestLoadedStateCandidate = base.selectBestLoadedStateCandidate as (params: {
   metaCand: Partial<NdeV5State> | null | undefined;
   extCand: Partial<NdeV5State> | null | undefined;

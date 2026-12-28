@@ -44,8 +44,15 @@ function readable(chat: v5.RawChatMessage[], opts: Pick<v5.HarvestInput, "custom
   return new Proxy(Object.isFrozen(chat) ? chat.slice() : chat, {
     get(target, key) {
       const row = Reflect.get(target, key);
-      if (typeof key !== "string" || !/^\d+$/.test(key) || !row || row.is_user || isHiddenRow(row) || !row.mes) return row;
-      const mes = forRead(row.mes, { proseTags: opts.customProseTags, stripTags: opts.customStripTags });
+      if (typeof key !== "string" || !/^\d+$/.test(key) || !row) return row;
+      // The legacy latest-user scan also tests is_user without is_system.
+      if (isHiddenRow(row)) return { is_system: true };
+      if (row.is_user || !row.mes) return row;
+      // A <details> caption is UI, not a story synopsis. Mask only the
+      // caption tag names in the temporary view, retaining lengths.
+      const source = String(row.mes).replace(/(<details\b[^>]*>\s*)<summary\b([^>]*)>([\s\S]*?)<\/summary>/gi,
+        "$1<caption$2>$3</caption>");
+      const mes = forRead(source, { proseTags: opts.customProseTags, stripTags: opts.customStripTags });
       return mes === row.mes ? row : { ...row, mes };
     },
   });

@@ -1,5 +1,6 @@
 import { NdeV5PanelUI as SharedPanel } from "../nde-v5/ui";
 import { historyAttribution } from "./ledger";
+import { requestStatus } from "./report";
 import { inscriptionOrigin } from "./history";
 import type { Session } from "./atlas";
 import type { NdeV5Orchestrator } from "./orchestrator";
@@ -81,6 +82,11 @@ export class NdeV5PanelUI extends PanelBase {
 
     const telemetry = panel.querySelector(".nde5-telemetry-head");
     if (telemetry) {
+      const status = this.doc.createElement("div");
+      status.className = "nde5-diag-notice";
+      status.style.whiteSpace = "pre-line";
+      status.textContent = requestStatus(this.orch.state).join("\n");
+      telemetry.before(status);
       const notice = this.doc.createElement("div");
       notice.className = "nde5-diag-notice";
       notice.dataset.curatorReference = "";

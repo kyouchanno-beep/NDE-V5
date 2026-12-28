@@ -4,20 +4,31 @@
 
 试玩脚本沿用 playtest1 的 `nde_v5_story_ecology_engine_beta` 标识。酒馆助手导入时可能重新分配 ID。请在实际列表核对，只开启一份。导入默认关闭，初始数据为空。普通正式版没有随这次试玩发布。
 
-## 复建安装件
+## 用量与结算修复分支
 
-在仓库根目录执行。复核环境为 Node.js 24.22.3 与 esbuild 0.28.2。构建先生成随包内置的读本样式，再从 [index.ts](index.ts) 打包。输出目录须在仓库外。省略目录则生成或核对根安装件，已有内容不同会停止。开发时请用新目录。
+本分支基于 `356ea3a`。根目录的 Playtest 2、Next.8 及下载链接仍指向原版。修订只用于本地构建验证，两个候选的版本号都多了 `-sync1`。要复建原始对照包，请使用 `356ea3a` 的独立检出。请勿将两个候选与旧版混用。
+
+- 「设置 → 用量与日志」显示请求是否已发起、最近结算、编排位置和本次取材。场记和总编剧首次发出时计次，中止和作废仍计入，同一任务的传输重试合并计次。实际费用以接口账单为准。未增加补发或放宽冷静及限流规则。
+- 场记在原有预算内，按楼补充当时可见、能完整分清归属的玩家输入。分隔楼缺失时不跨过它拼接两轮发言。玩家改口、换页、补核正文改写会拦截旧稿。已结算且与本次场记无关的成对旧楼仅移出可见范围时，不阻塞结算。
+- 引擎不主动找回第三方隐藏、删除或改写的原话，不保证外部工具处理前的记录完整。出现缺口时，取材状态会提示涉及的楼号。反馈可只提供版本与这段状态，避免公开完整日志和聊天。
+- [请求与计次测试](usage.test.ts)和[楼层与选本测试](request-history.test.ts)使用固定回包。Next.8 的编排差异仍由独立补丁加载，场外推演保持隔离。
+
+## 复建修复候选
+
+使用 Node.js 24 和 esbuild 0.28.2。为两个候选指定仓库外的空目录。已有同名文件时只核对，不覆盖不同内容。运行脚本不会发出模型请求。
 
 ```sh
 npm install
-npm run build:playtest2 -- ../NDE-playtest2-out
-cmp NDE-V5.4.0-playtest2.json ../NDE-playtest2-out/NDE-V5.4.0-playtest2.json
+npm run build:playtest2 -- ../NDE-sync-out
+node scripts/next8/build.mjs ../NDE-sync-out
 npm run lint
 node_modules/.bin/tsc -p tsconfig.book.json --noEmit
-node --import tsx --test --test-concurrency=1 book/*.test.ts nde-v54/*.test.ts scripts/chronicle-54/*.test.ts scripts/world-atlas/data.test.ts
+node --test scripts/next8/compare.test.mjs
+node scripts/curator-next8/next8.mjs test
+node --import tsx --test --test-concurrency=1 book/*.test.ts nde-v54/*.test.ts scripts/chronicle-54/*.test.ts scripts/world-atlas/data.test.ts scripts/curator-next8/*.test.ts
 ```
 
-安装件 SHA-256 为 `993f3a225c0fc9926cc5072aa45c0325b5af943147885445c92fba4b4d3c6115`。测试会核对根目录安装件、打包模块与诊断版本。要额外与二十一稿做对照可提供 `NDE_V54_REFERENCE_DIR`，无需把本机材料加入仓库。
+[整包对照](../scripts/next8/compare.test.mjs)分别核对两份根安装件的原有指纹和两份候选的构建指纹，并在内存中重复复建。要额外与二十一稿对照，可提供 `NDE_V54_REFERENCE_DIR`，无需把本机材料加入仓库。
 
 ## 绘卷与史官的范围
 

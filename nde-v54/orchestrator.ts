@@ -299,6 +299,8 @@ export class NdeV5Orchestrator {
   private cachedDetectedTags: DetectedChatTag[] = [];
   private disposed = false;
   private writersRoomEpoch = 0;
+  private requestEpoch = 0;
+  private latestMeter = { brain: 0, sync: 0 };
   private directiveAutoReplanFailures = new Map<
     string,
     {
@@ -869,7 +871,7 @@ export class NdeV5Orchestrator {
         const scanFrom = Math.min(identity.lastFloor, liveChat.length - 1);
         for (let i = scanFrom; i >= 0; i--) {
           const m = liveChat[i] as RawChatMessage | undefined;
-          if (m && !m.is_user && !m.is_system) {
+          if (m && !m.is_user && !isHiddenRow(m)) {
             const liveSwipeId = typeof m.swipe_id === "number" ? m.swipe_id : 0;
             const sw = detectActiveSwipeMismatch(this.state, identity.lastFloor, liveSwipeId, i);
             if (sw.mismatch && sw.reason === "different_swipe") {
@@ -1156,7 +1158,7 @@ export class NdeV5Orchestrator {
     const floors: number[] = [], inputs: string[] = [];
     for (let i = floor - 1; i >= 0; i--) {
       const message = chat[i];
-      if (!message || message.is_system) continue;
+      if (!message || isHiddenRow(message)) break;
       if (!message.is_user) break;
       floors.push(i);
       inputs.push(stripNoiseTagsFromUserText(String(message.mes || ""), strip));
@@ -1182,30 +1184,97 @@ export class NdeV5Orchestrator {
     return { floor, size, digest: hashSimple(JSON.stringify([floors, inputs, prose.slice(0, size)])) };
   }
 
-  // Observe the rows of this request even if the player has advanced to
-  // another turn by the time it finishes. Appending a Continue is fine.
-  private watchTurn(ctx: HarvestedContext) {
+  // Freeze the inputs at harvest time, before returning to the async caller.
+  // A pair folded out of the prefix is harmless only to a Sync that did not
+  // use it. Edits, swipe switches and actual request evidence still invalidate.
+  private readonly observations = new WeakMap<HarvestedContext, ReturnType<NdeV5Orchestrator["observe"]>>();
+
+  private observe(ctx: HarvestedContext, chat: RawChatMessage[]) {
     const last = ctx.latestAssistantTurn;
     const page = last && this.pageReceipt(last.floor, last.swipeId);
-    const floors = new Set(ctx.replyInputFloors ?? []);
-    for (const t of ctx.recentTurns) if (t.role === "user") floors.add(t.floor);
     const strip = parseTagList(this.apiSettings.customStripTags);
-    const snapshot = () => {
-      const chat = this.host.getSTContext()?.chat;
-      return JSON.stringify(Array.from(floors, n => {
-        const row = chat?.[n] as RawChatMessage | undefined;
-        if (!row?.is_user) return null;
-        return [isHiddenRow(row), row.swipe_id ?? 0, stripNoiseTagsFromUserText(String(row.mes ?? ""), strip)];
-      }));
+    const sync = Array.isArray(ctx.replyInputFloors);
+    const strict = new Set(ctx.replyInputFloors);
+    const baseline = this.state.micro.lastSyncedFloor;
+    const quotedReplies:number[]=[];
+    const assistants = ctx.recentTurns.filter(t => t.role === "assistant");
+    const previous = assistants.at(-2)?.floor;
+    const first = Math.min(ctx.recentTurns[0]?.floor ?? ctx.lastFloor,
+      ctx.replyInputFloors?.[0] ?? ctx.lastFloor);
+    const rows = new Map<number, ReturnType<typeof capture>>();
+    const capture = (row: RawChatMessage | undefined, wasVisible = false) => {
+      if (!row) return null;
+      const user = !!row.is_user;
+      const hidden = isHiddenRow(row);
+      // Ignore previously hidden content. Only validate a row we actually saw.
+      const text = hidden && !wasVisible ? "" : user ? stripNoiseTagsFromUserText(String(row.mes ?? ""), strip)
+        : normalizeProseForTimelineGuard(this.readAssistantProse(String(row.mes ?? ""))).replace(/\s/g, "");
+      return {user, hidden, text, swipe:row.swipe_id ?? 0};
     };
-    const sent = snapshot();
-    return {
-      page,
-      unchanged: () => sent === snapshot() && (!page ||
-        page.digest === this.pageReceipt(page.floor, last!.swipeId, page.size)?.digest),
+    for (let i = first; i <= ctx.lastFloor; i++) rows.set(i, capture(chat[i]));
+    const boundary = ctx.precedingReplyFloor;
+    const boundaryRole = (r?:RawChatMessage) => r && !r.is_user && !!r.mes && !isHiddenRow({...r,is_system:false});
+    const mayFold = sync && previous !== undefined && rows.get(first)?.user;
+    const inspect = () => {
+      const live = this.host.getSTContext()?.chat as RawChatMessage[] | undefined;
+      if (!live) return "聊天不可用";
+      // Only complete old pairs at the moving leading edge may disappear.
+      // The previous reply, catch-up, current and any pending input stay strict.
+      let edge = first;
+      if (mayFold && !rows.get(first)?.hidden && live[first]?.is_system) {
+        // Only inspect visibility flags outside the request window.
+        // The greeting may remain visible. An interior gap stays strict.
+        let end = 1;
+        while (end < live.length && live[end]?.is_system &&
+            !isHiddenRow({ ...live[end], is_system: false })) end++;
+        while (edge + 1 < end && edge + 1 < previous! && edge + 1 <= baseline) {
+          const a = rows.get(edge), b = rows.get(edge + 1);
+          if (strict.has(edge) || strict.has(edge+1) || !a?.user || !b || b.user || a.hidden || b.hidden) break;
+          edge += 2;
+        }
+      }
+      for (const [i, before] of rows) {
+        const now = capture(live[i], !!before && !before.hidden);
+        if (!before || !now) {
+          if (now !== before) return "F"+i+" 楼层增删";
+          continue;
+        }
+        if (now.user !== before.user) return "F"+i+" 发言身份变化";
+        if (now.swipe !== before.swipe) return "F"+i+" 选本变化";
+        if (now.hidden !== before.hidden && i >= edge) return "F"+i+" 可见性变化";
+        if (now.text !== before.text &&
+          !(page && i === page.floor && now.text.startsWith(before.text))) {
+          return "F"+i+(before.user ? " 玩家原话变化" : " 正文变化");
+        }
+      }
+      if (page && page.digest !== this.pageReceipt(page.floor, last!.swipeId, page.size)?.digest)
+        return "F"+page.floor+" 输入归属或正文变化";
+      return "";
     };
+    const coverage = (missed:number[]=[]) => {
+      const list=(ns:number[])=>ns.length ? ns.slice(-10).map(n=>"F"+n).join("、")+(ns.length>10?" 等"+ns.length+"楼":"") : "无";
+      const recent=ctx.recentTurns;
+      const range=recent.length ? "F"+recent[0].floor+"–F"+recent.at(-1)!.floor+" 共"+recent.length+"楼" : "无";
+      const base="近文 "+range+" · 角色回复计数 "+ctx.assistantTurnCount+" · 早期摘要 "+ctx.historicalSummaries.length;
+      if (!sync) return base;
+      const gaps:number[]=[];
+      const covered=selectCatchupMissedFloors(assistants,missed,last?.floor).coveredFloors;
+      if(baseline>=0 && last) {
+        for(let n=baseline+1;n<last.floor;n++) {
+          if(!chat[n] || (!chat[n].is_user && !covered.includes(n)) ||
+              (chat[n].is_user && isHiddenRow(chat[n]))) gaps.push(n);
+        }
+      }
+      return base+" · 本轮原话 "+list(ctx.latestUserText?.trim()?ctx.replyInputFloors??[]:[])+
+        " · 附原话补核 "+list(quotedReplies)+" · 补核缺原话 "+list(covered.filter(n=>!quotedReplies.includes(n)))+
+        " · 未覆盖或隐藏 "+list(gaps);
+    };
+    return {page, inspect, strict, quotedReplies, coverage};
   }
 
+  private watchTurn(ctx: HarvestedContext) {
+    return this.observations.get(ctx) ?? this.observe(ctx, this.host.getSTContext()?.chat || []);
+  }
 
   /**
    * Synchronous O(1) live chat timeline probe (zero worldbook fetch, zero EJS evaluation,
@@ -1264,7 +1333,7 @@ export class NdeV5Orchestrator {
     } | null = null;
     for (let i = lastFloor; i >= 0; i--) {
       const m = chat[i];
-      if (!m || m.is_system || m.is_user) continue;
+      if (!m || isHiddenRow(m) || m.is_user) continue;
       const rawMes = String(m.mes || "");
       let proseExcerpt = "";
       let cleanProseLength = 0;
@@ -1296,7 +1365,7 @@ export class NdeV5Orchestrator {
     if (options.checkExplicitDirectorNote) {
       const stripTags = parseTagList(this.apiSettings.customStripTags);
       for (let i = lastFloor; i >= 0; i--) {
-        if (chat[i]?.is_user) {
+        if (chat[i]?.is_user && !isHiddenRow(chat[i])) {
           latestUserFloor = i;
           latestUserText = stripNoiseTagsFromUserText(String(chat[i].mes || ""), stripTags);
           hasExplicitDirectorNote = detectExplicitDirectorNote(latestUserText);
@@ -1309,7 +1378,7 @@ export class NdeV5Orchestrator {
     if (options.countAssistantTurns) {
       for (let i = 1; i < chat.length; i++) {
         const m = chat[i];
-        if (m && !m.is_system && !m.is_user && String(m.mes || "").trim()) {
+        if (m && !isHiddenRow(m) && !m.is_user && String(m.mes || "").trim()) {
           assistantTurnCount += 1;
         }
       }
@@ -1336,6 +1405,7 @@ export class NdeV5Orchestrator {
     harvestOptions?: {
       skipTagDetection?: boolean;
       scopeUserToReply?: boolean;
+      observeBrain?: boolean;
       signal?: AbortSignal;
       onStage?: (stage: string) => void;
     }
@@ -1361,7 +1431,7 @@ export class NdeV5Orchestrator {
     let mvuSourceFloor: number | null = null;
     for (let i = chat.length - 1; i >= 0; i--) {
       const m = chat[i] as (RawChatMessage & { variables?: unknown }) | undefined;
-      if (m && m.variables) {
+      if (m && !isHiddenRow(m) && m.variables) {
         let candidate: unknown = null;
         if (Array.isArray(m.variables)) {
           const sid = typeof m.swipe_id === "number" ? m.swipe_id : m.variables.length - 1;
@@ -1419,7 +1489,7 @@ export class NdeV5Orchestrator {
       : "";
 
     const ejsPreScanText = [
-      ...chat.slice(recentStartFloor).map((m) => String(m?.mes || "")),
+      ...chat.slice(recentStartFloor).filter(m => !isHiddenRow(m)).map((m) => String(m?.mes || "")),
       charObj?.description || "",
       charObj?.scenario || "",
       extraWorldbookScanText,
@@ -1447,7 +1517,7 @@ export class NdeV5Orchestrator {
     };
     if (extMemoryEnabled) {
       const quickRecentScan = [
-        ...chat.slice(recentStartFloor).map((m) => String(m?.mes || "")),
+        ...chat.slice(recentStartFloor).filter(m => !isHiddenRow(m)).map((m) => String(m?.mes || "")),
         extraWorldbookScanText,
       ]
         .filter(Boolean)
@@ -1561,6 +1631,14 @@ export class NdeV5Orchestrator {
           (harvested.externalMemoryChronicle?.length || 0) +
           (harvested.externalMemoryLedger?.length || 0),
       };
+    }
+    if (harvestOptions?.observeBrain || harvestOptions?.scopeUserToReply) {
+      const previous=(harvested.recentTurns[0]?.floor ?? 0)-1;
+      const row=chat[previous];
+      if (row && !row.is_user && row.mes && !isHiddenRow({...row,is_system:false})) {
+        harvested.precedingReplyFloor=previous;
+      }
+      this.observations.set(harvested, this.observe(harvested, chat));
     }
     return harvested;
   }
@@ -1728,6 +1806,7 @@ export class NdeV5Orchestrator {
 
   public loadStateFromChat(): void {
     if (this.disposed) return;
+    this.requestEpoch++;
     this.lateIdeas = undefined;
     const ctx = this.host.getSTContext();
     const identity = this.resolveLiveChatIdentity();
@@ -1803,7 +1882,7 @@ export class NdeV5Orchestrator {
       const scanFrom = Math.min(identity.lastFloor, liveChat.length - 1);
       for (let i = scanFrom; i >= 0; i--) {
         const m = liveChat[i];
-        if (m && !m.is_user && !m.is_system) {
+        if (m && !m.is_user && !isHiddenRow(m)) {
           latestAsstFloor = i;
           latestAsstSwipeId = typeof m.swipe_id === "number" ? m.swipe_id : 0;
           break;
@@ -2525,6 +2604,8 @@ export class NdeV5Orchestrator {
    * while keeping local API settings and the chat's fixed session suffix intact.
    */
   public resetChatState(): void {
+    this.requestEpoch++;
+    this.abortTasks();
     this.writersRoomEpoch += 1;
     const keepBinding = this.state.chatBindingKey;
     const keepSession = this.state.chatSessionId;
@@ -2596,6 +2677,97 @@ export class NdeV5Orchestrator {
     this.persistState();
     this.syncBridgeToTavern(false);
     this.emit();
+  }
+
+  // Meter one task at its first transport attempt. A retry belongs to the
+  // same task. Never restore a captured state object after an async call.
+  private requestMeter(task: "brain_init" | "brain_tick" | "sync", manual: boolean) {
+    const kind = task === "sync" ? "sync" : "brain";
+    const { chatBindingKey, chatSessionId } = this.state;
+    const epoch = this.requestEpoch;
+    const serial = ++this.latestMeter[kind];
+    const field = kind === "sync" ? "lastSyncStatus" : "lastBrainStatus";
+    const profile = this.apiSettings[kind];
+    const started = Date.now();
+    let prompt = 0;
+    let completion = 0;
+    let attempts = 0;
+    let blocked = "";
+    const ownsChat = () => {
+      if (this.disposed || epoch !== this.requestEpoch || chatBindingKey !== this.state.chatBindingKey ||
+          chatSessionId !== this.state.chatSessionId) return false;
+      const live = this.resolveLiveChatIdentity();
+      return live.isReliable && live.bindingKey === chatBindingKey;
+    };
+    const note = (floor: number, message: string, save = false) => {
+      if (serial !== this.latestMeter[kind] || !ownsChat()) return;
+      this.state.usage[field] = (floor >= 0 ? `F${floor} · ` : "") + message +
+        (attempts > 1 ? ` · 尝试 ${attempts} 次` : "");
+      if (save) this.persistState();
+    };
+    // Only keep technical metadata. No text from a withdrawn branch.
+    const discard = (floor: number, reason: string) => {
+      if (!attempts || !ownsChat()) return;
+      note(floor, reason);
+      if (floor <= this.resolveLiveChatIdentity().lastFloor) {
+        this.pushDebugLog({
+          id: `DBG_${kind}_${started.toString(36)}_${serial}`,
+          kind: task, timestamp: Date.now(), floor, ok: false, provider: profile.provider,
+          model: profile.model || profile.provider, durationMs: Date.now() - started,
+          error: reason, estPromptTokens: prompt, estCompletionTokens: completion,
+          systemPromptPreview: "", userPromptPreview: "", rawResponsePreview: "",
+        });
+      }
+      this.persistState();
+    };
+    return {
+      ownsChat, note, discard,
+      get sent() { return attempts > 0; },
+      dispatch: (ctrl: AbortController, floor: number, promptTokens: number,
+          observation:ReturnType<NdeV5Orchestrator["watchTurn"]>, missed?:number[]) => {
+        if (!ownsChat() || this.activeControllers.get(kind) !== ctrl || ctrl.signal.aborted) {
+          ctrl.abort();
+          throw new Error("NDE_ABORTED");
+        }
+        const change=observation.inspect();
+        if (change) {
+          if (!attempts) note(floor, change+"，未发出", true);
+          ctrl.abort();
+          throw new Error("NDE_ABORTED");
+        }
+        if (!attempts && !manual) {
+          const gate = checkCircuitBreaker(this.state, this.apiSettings.maxCallsPerMinute);
+          if (!gate.allowed) {
+            blocked = gate.reason;
+            throw new Error("NDE_RATE_LIMIT");
+          }
+        }
+        if (++attempts === 1) {
+          prompt = promptTokens;
+          this.state = recordApiUsage(this.state, kind, prompt, 0);
+          this.state.usage[kind==="sync"?"syncCoverage":"brainCoverage"]=observation.coverage(missed);
+        }
+        note(floor, "已发起，尚无最终记录", true);
+        // Do not run panel listeners in between authorizing and invoking the transport.
+        void Promise.resolve().then(() => { if (ownsChat()) this.emit(); });
+      },
+      finish: (ctrl: AbortController, floor: number, result: Awaited<ReturnType<typeof callLlmApi>>) => {
+        if (!ownsChat()) return false;
+        if (result.aborted || ctrl.signal.aborted) {
+          discard(floor, "已发起，随后中止，未采用结果");
+          return false;
+        }
+        if (!attempts) {
+          const message = blocked || "未发出，请检查接口配置和通道";
+          note(floor, message, true);
+          this.statusBanner = (kind === "sync" ? "场记" : "总编剧") + " · " + message;
+          return false;
+        }
+        completion = Math.max(0, Math.round(result.estCompletionTokens));
+        this.state.usage.estimatedCompletionTokens += completion;
+        return true;
+      },
+    };
   }
 
   private pushDebugLog(record: DebugRunRecord): void {
@@ -2873,8 +3045,15 @@ export class NdeV5Orchestrator {
       return false;
     }
 
+    const meter = this.requestMeter(kind, manual);
+    if (!meter.ownsChat()) {
+      this.statusBanner = "聊天身份尚未就绪，总编剧未请求模型。";
+      this.emit();
+      return false;
+    }
     const cb = checkCircuitBreaker(this.state, this.apiSettings.maxCallsPerMinute);
     if (!cb.allowed && !manual) {
+      meter.note(this.resolveLiveChatIdentity().lastFloor, "未发出，" + cb.reason, true);
       this.statusBanner = cb.reason;
       this.emit();
       return false;
@@ -2902,6 +3081,7 @@ export class NdeV5Orchestrator {
         liveFloorNow > backoff.lastAttemptFloor || backoff.elapsedTurns >= 1;
       const allowMajorBypass = isMajorWake && progressedSinceLastFail;
       if (backoff.inBackoff && !allowMajorBypass) {
+        meter.note(liveFloorNow, "连续重编失败，暂缓自动重试", true);
         this.statusBanner = `🛡️ 新钉板自动重编已连续 ${backoff.count} 次未完成，暂停密集重试（约 ${backoff.turnsRemaining} 轮后或遇重大转折自动重试，也可点手动刷新立即重试）`;
         this.emit();
         return false;
@@ -2915,7 +3095,7 @@ export class NdeV5Orchestrator {
     let res: Awaited<ReturnType<typeof callLlmApi>>;
     let systemPrompt = "";
     let userPrompt = "";
-    let baseFloor = 0;
+    let baseFloor = liveFloorNow;
     let baseAssistantSnap: AssistantTurnTimelineSnapshot | null = null;
     let watched: ReturnType<NdeV5Orchestrator["watchTurn"]>;
     let hasPriorMoves = false;
@@ -2936,7 +3116,7 @@ export class NdeV5Orchestrator {
           return false;
         }
       }
-      hCtx = await this.harvestCurrentContext(true, true);
+      hCtx = await this.harvestCurrentContext(true, true, "", {observeBrain:true});
       if (ctrl.signal.aborted) {
         earlyReturnEmit = true;
         return false;
@@ -2994,6 +3174,7 @@ export class NdeV5Orchestrator {
 
       res = await callLlmApi({
         compositionDraft: request.compositionDraft,
+        onDispatch: tokens => meter.dispatch(ctrl, baseFloor, tokens, watched),
         onCuratorRequest: historyReview ? onRequest(this.reader) : undefined,
         profile,
         systemPrompt,
@@ -3004,6 +3185,14 @@ export class NdeV5Orchestrator {
         fetchImpl: this.host.fetchImpl,
         stGenerateRaw: this.host.generateRaw,
       });
+    } catch {
+      if (!ctrl.signal.aborted && meter.ownsChat() && this.activeControllers.get("brain") === ctrl) {
+        const detail = meter.sent ? "请求异常，请核对接口记录" : "读取或组装上下文失败，未请求模型";
+        this.statusBanner = "⚠️ 总编剧" + detail;
+        meter.note(baseFloor, detail, true);
+        earlyReturnEmit = true;
+      }
+      return false;
     } finally {
       const prevBusy = this.busyKind;
       const isCurrentBrain = this.activeControllers.get("brain") === ctrl;
@@ -3017,13 +3206,8 @@ export class NdeV5Orchestrator {
       }
     }
 
-    if (res.aborted || ctrl.signal.aborted) {
-      this.emit();
-      return false;
-    }
-    // Cross-chat race guard: if user switched chats/branches while Brain was running, drop stale result!
-    this.ensureActiveChatSynced({ skipSwipeReconcile: true });
-    if (this.state.chatBindingKey !== startBindingKey) {
+    if (!ctrl.signal.aborted) this.ensureActiveChatSynced({ skipSwipeReconcile: true });
+    if (!meter.finish(ctrl, baseFloor, res)) {
       this.emit();
       return false;
     }
@@ -3037,27 +3221,22 @@ export class NdeV5Orchestrator {
     });
     const postFloor = Math.max(0, postProbe.lastFloor);
     const postAssistantSnap = buildAssistantTimelineSnapshot(postProbe.latestAssistant);
-    if (!watched.unchanged()) {
+    const changed = watched.inspect();
+    if (changed) {
+      meter.discard(baseFloor, "输入或选本已变化（" + changed + "），旧回包作废");
       this.statusBanner = "已跳过基于修改前发言的后台回包，未自动重发。";
       this.syncBridgeToTavern(postProbe.hasExplicitDirectorNote);
       this.emit();
       return false;
     }
     if (hasAssistantTimelineRewritten(baseAssistantSnap, postAssistantSnap, baseFloor, postFloor)) {
+      meter.discard(baseFloor, "分支已变化，旧回包作废");
       this.statusBanner =
         "🛡️ 推演期间检测到删楼或重Roll切换了时间线，已自动丢弃旧分支推演结果";
-      this.persistState();
       this.syncBridgeToTavern(postProbe.hasExplicitDirectorNote);
       this.emit();
       return false;
     }
-
-    this.state = recordApiUsage(
-      this.state,
-      "brain",
-      res.estPromptTokens,
-      res.estCompletionTokens
-    );
 
     const userPreview = hasPriorMoves ? "本次含幕后推演，已省略输入预览" :
       userPrompt.length > 2800
@@ -3077,6 +3256,7 @@ export class NdeV5Orchestrator {
       : { ok: false, errorKind: res.errorKind, reason: res.error };
 
     if (!res.ok || !parsedPayload || !brainValidation.ok) {
+      meter.note(baseFloor, "已请求，结果未通过检查，详见运行记录");
       const errKind =
         brainValidation.errorKind ||
         res.errorKind ||
@@ -3164,6 +3344,7 @@ export class NdeV5Orchestrator {
           : "重编期间正文已推进，保留最新现场，未写回旧规划",
       };
     }
+    let keptLiveScene = false;
     if (outcome.accepted && !manual && kind === "brain_tick" && !parsedPayload.noop &&
         liveFloor === baseFloor && liveFloor === this.state.micro.lastSyncedFloor &&
         (this.state.micro.lastPartnerWakeDecision === "soft" ||
@@ -3175,6 +3356,7 @@ export class NdeV5Orchestrator {
       micro.nextD0Action = "keep_blank";
       micro.nextD0ReasonCode = "live_scene_continue";
       micro.nextD0Reason = "现场正在续演，新安排留给场记按实况选用";
+      keptLiveScene = true;
     }
     // Merge returns a detached state. Pass the old reference only to this
     // synchronous hook, without making another copy of all checkpoints.
@@ -3212,6 +3394,10 @@ export class NdeV5Orchestrator {
         ? `｜⚠️ 解析部分异常（候选 ${parseDiag.rawCandidateCount} -> 成功 ${parseDiag.parsedPlotSparkCount}，丢弃 ${parseDiag.droppedCandidates.length}，异常前置 ${parseDiag.invalidPrereqs.length}）：${parseDiag.warnings.slice(0, 2).join("；")}`
         : "";
 
+    meter.note(baseFloor, !outcome.accepted
+      ? (this.lateIdeas ? "迟到的候选留待场记核对" : "已收到结果，未合入")
+      : keptLiveScene ? "重编已合入，现场继续演出，暂不插入新切口"
+      : parsedPayload.noop ? "已返回，沿用原安排" : kind === "brain_init" ? "开卷已合入" : "重编已合入");
     this.statusBanner = outcome.accepted ? `✅ ${outcome.reason}` : `🛡️ ${outcome.reason}`;
     this.pushDebugLog({
       id: `DBG_${Date.now().toString(36)}`,
@@ -3262,6 +3448,7 @@ export class NdeV5Orchestrator {
     this.ensureActiveChatSynced();
     const startBindingKey = this.state.chatBindingKey;
     const startDeletionEpoch = this.swipeDeletionEpoch;
+    const startRequestEpoch = this.requestEpoch;
     const preProbe = this.probeLiveChatTimeline({
       extractLatestAssistantProse: true,
       checkExplicitDirectorNote: true,
@@ -3305,7 +3492,8 @@ export class NdeV5Orchestrator {
       `玩家打回旧草案重编：${reason}`
     );
 
-    if (!ok && this.state.chatBindingKey === startBindingKey && this.swipeDeletionEpoch === startDeletionEpoch) {
+    if (!ok && this.requestEpoch === startRequestEpoch && this.state.chatBindingKey === startBindingKey &&
+        this.swipeDeletionEpoch === startDeletionEpoch && this.resolveLiveChatIdentity().bindingKey === startBindingKey) {
       const postProbe = this.probeLiveChatTimeline({
         extractLatestAssistantProse: true,
         checkExplicitDirectorNote: true,
@@ -3362,7 +3550,12 @@ export class NdeV5Orchestrator {
       return false;
     }
 
-    const startBindingKey = this.state.chatBindingKey;
+    const meter = this.requestMeter("sync", manual);
+    if (!meter.ownsChat()) {
+      this.statusBanner = "聊天身份尚未就绪，场记未请求模型。";
+      this.emit();
+      return false;
+    }
     const ctrl = this.createTaskController("sync");
     let hCtx: Awaited<ReturnType<typeof this.harvestCurrentContext>>;
     let latest: NonNullable<HarvestedContext["latestAssistantTurn"]>;
@@ -3397,16 +3590,15 @@ export class NdeV5Orchestrator {
     let earlyReturnEmit = clearedWaitBanner;
     let stage = "读取聊天上下文";
     let slowRead: ReturnType<typeof setTimeout> | undefined;
-    let sentToClient = false;
-    const current = () => !ctrl.signal.aborted && !this.disposed &&
-      this.activeControllers.get("sync") === ctrl && this.state.chatBindingKey === startBindingKey;
+    const current = () => !ctrl.signal.aborted && meter.ownsChat() &&
+      this.activeControllers.get("sync") === ctrl;
     // Report a slow host read without imposing a deadline on the player or the model.
     const onStage = (next: string) => {
       stage = next;
       if (!manual) return;
       clearTimeout(slowRead);
       slowRead = setTimeout(() => {
-        if (!current() || sentToClient) return;
+        if (!current() || meter.sent) return;
         this.statusBanner = `⚡ 场记正在${stage}，尚未请求模型…`;
         this.emit();
       }, 1500);
@@ -3434,7 +3626,9 @@ export class NdeV5Orchestrator {
         return false;
       }
       if (hCtx.isBypassMode && !manual) return false;
-      if (!hCtx.latestAssistantTurn) {
+      // Hiding the settled reply can expose an older one. Only a real rollback
+      // may move the ledger back. Same-floor Continue and manual retries are valid.
+      if (!hCtx.latestAssistantTurn || hCtx.latestAssistantTurn.floor < this.state.micro.lastSyncedFloor) {
         if (manual) {
           this.statusBanner = "最近没有可结算的角色回复，场记未请求模型。";
           earlyReturnEmit = true;
@@ -3468,6 +3662,7 @@ export class NdeV5Orchestrator {
 
       const cb = checkCircuitBreaker(this.state, this.apiSettings.maxCallsPerMinute);
       if (!cb.allowed && !manual) {
+        meter.note(latest.floor, "未发出，" + cb.reason, true);
         this.statusBanner = cb.reason;
         earlyReturnEmit = true;
         return false;
@@ -3581,11 +3776,13 @@ export class NdeV5Orchestrator {
         rhythmProfile: this.getEffectiveRhythmProfile().profile,
         narrativeProfile: this.getEffectiveNarrativeProfile().profile,
         missedAssistantFloors,
+        quotedReplies:watched.quotedReplies,
       }));
+      for (const anchor of reviewedChoice?.anchors ?? []) for (const n of anchor.refs) watched.strict.add(n);
       clearTimeout(slowRead);
       if (!current()) return false;
-      sentToClient = true;
       res = await callLlmApi({
+        onDispatch: tokens => meter.dispatch(ctrl, baseFloor, tokens, watched, missedAssistantFloors),
         profile,
         systemPrompt,
         userPrompt,
@@ -3601,9 +3798,11 @@ export class NdeV5Orchestrator {
       if (current()) {
         const kind = error instanceof TypeError ? "TypeError" : error instanceof RangeError ? "RangeError" :
           error instanceof SyntaxError ? "SyntaxError" : "Error";
-        this.statusBanner = sentToClient
+        this.statusBanner = meter.sent
           ? `❌ 场记请求异常（${kind}），请先核对接口记录。`
           : `❌ 场记${stage}失败（${kind}），未请求模型。可手动重试。`;
+        meter.note(this.resolveLiveChatIdentity().lastFloor,
+          meter.sent ? "请求异常，请核对接口记录" : "读取或组装上下文失败，未请求模型", true);
         earlyReturnEmit = true;
       }
       return false;
@@ -3616,12 +3815,8 @@ export class NdeV5Orchestrator {
       }
     }
 
-    if (res.aborted || ctrl.signal.aborted) {
-      this.emit();
-      return false;
-    }
-    this.ensureActiveChatSynced({ skipSwipeReconcile: true });
-    if (this.state.chatBindingKey !== startBindingKey) {
+    if (!ctrl.signal.aborted) this.ensureActiveChatSynced({ skipSwipeReconcile: true });
+    if (!meter.finish(ctrl, baseFloor, res)) {
       this.emit();
       return false;
     }
@@ -3636,7 +3831,9 @@ export class NdeV5Orchestrator {
     const postFloor = Math.max(0, postProbe.lastFloor);
     const postAssistantSnap = buildAssistantTimelineSnapshot(postProbe.latestAssistant);
     const baseWasTruncatedShell = /^\[本轮正文未产出/.test(latest.proseExcerpt || "");
-    if (!watched.unchanged()) {
+    const changed = watched.inspect();
+    if (changed) {
+      meter.discard(baseFloor, "输入或选本已变化（" + changed + "），旧回包作废，未结算，未判断唤醒");
       this.statusBanner = "已跳过基于修改前发言的后台回包，未自动重发。";
       this.syncBridgeToTavern(postProbe.hasExplicitDirectorNote);
       this.emit();
@@ -3669,8 +3866,8 @@ export class NdeV5Orchestrator {
           this.schedulePendingContinueFlush();
         }
       }
+      meter.discard(baseFloor, "分支已变化，旧回包作废，未结算，未判断唤醒");
       this.statusBanner = "🛡️ 核销期间检测到删楼或重Roll切换了时间线，已自动丢弃旧分支结果";
-      this.persistState();
       this.syncBridgeToTavern(postProbe.hasExplicitDirectorNote);
       this.emit();
       return false;
@@ -3686,13 +3883,6 @@ export class NdeV5Orchestrator {
       this.state.micro.lastControllerTitles = pendingInitCtrl.titles;
       this.state.micro.lastControllerSkeleton = pendingInitCtrl.skeleton;
     }
-
-    this.state = recordApiUsage(
-      this.state,
-      "sync",
-      res.estPromptTokens,
-      res.estCompletionTokens
-    );
 
     let syncLogErrorKind: DebugRunRecord["errorKind"];
     let syncLogErrorDetail: string | undefined = res.error;
@@ -3987,10 +4177,6 @@ export class NdeV5Orchestrator {
           : res.thinking,
     });
 
-    this.persistState();
-    this.syncBridgeToTavern(false);
-    this.emit();
-
     const directiveBackoff = this.getDirectiveReplanBackoffState(latest.floor);
     const wake = evaluateBrainWakeup(this.state, this.apiSettings, latest.floor, hasNewWb, {
       ...wakeupOpts,
@@ -4000,7 +4186,20 @@ export class NdeV5Orchestrator {
     // its prompt. Give the next ordinary Sync a chance to consider it.
     if (this.lateIdeas && (hasNewWb || wakeupOpts.controllerChanged ||
         reviewLateIdeas(this.state, this.lateIdeas) === this.state)) this.lateIdeas = undefined;
-    if (!this.lateIdeas && wake.shouldWake && wake.kind !== "none") {
+    // A newer received reply already has its own debounce/rewrite wait.
+    // Let it settle before running Brain, which clears the pending timer.
+    const queued = this.swipeDebounceTimer !== null && (postAssistantSnap?.floor ?? -1) > latest.floor;
+    const brainBusy = this.activeControllers.has("brain") || this.activeBrainFloor !== null;
+    const shouldRequest = wake.shouldWake && wake.kind !== "none" && !queued && !this.lateIdeas && !brainBusy;
+    const decision = queued ? "新回复正在等待场记，结算后再判断"
+      : this.lateIdeas ? "等待下一次场记核对迟稿"
+      : !wake.shouldWake || wake.kind === "none" ? wake.reason
+      : brainBusy ? "总编剧正在处理上一次请求" : "建议唤醒总编剧";
+    meter.note(latest.floor, (syncCommitted ? "已结算" : "未结算，请看运行记录") + " · " + decision);
+    this.persistState();
+    this.syncBridgeToTavern(false);
+    this.emit();
+    if (shouldRequest && wake.kind !== "none" && meter.ownsChat()) {
       void this.runBrain(wake.kind, false, wake.reason, prepareAhead ? latest.floor : undefined,
         syncCommitted && wake.kind === "brain_tick" ? excerpts : undefined);
     }

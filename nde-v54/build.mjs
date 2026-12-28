@@ -8,8 +8,8 @@ const here = dirname(fileURLToPath(import.meta.url));
 const root = dirname(here);
 const shared = join(root, "nde-v5");
 const editions = {
-  next8: { suffix: "next.8", label: "独立编排试验" },
-  playtest2: { suffix: "playtest2", label: "世界绘卷与史官 · 试玩版" },
+  next8: { suffix: "next.8-sync1", label: "独立编排试验 · 用量与结算修订" },
+  playtest2: { suffix: "playtest2-sync1", label: "世界绘卷与史官 · 用量与结算修订" },
   standard: { suffix: "", label: "普通版" },
   atlas: { suffix: "atlas", label: "本地绘卷版" },
   chronicle: { suffix: "chronicle", label: "绘卷整理版" },
@@ -106,9 +106,9 @@ export async function buildPackage(mode = "standard") {
     name: `NDE 故事生态 (V${tag} · ${label})`,
     id: mode === "next8" ? "nde_v5_story_ecology_engine_next8" : mode === "playtest2" ? "nde_v5_story_ecology_engine_beta" : "nde_v5_story_ecology_engine" + (suffix ? "_" + suffix : ""),
     info: mode === "next8"
-      ? `NDE V${tag}。独立试验编剧开卷与重编。保留 Playtest 2 的世界绘卷与史官整理，未接入场外推演。先备份并在新聊天或副本试用，停用其它 NDE 后只开启这一份。模型调用会产生费用。`
+      ? `NDE V${tag}。独立试验编剧开卷与重编，含用量与结算修订。保留 Playtest 2 的世界绘卷与史官整理，未接入场外推演。先备份并在新聊天或副本试用，停用其它 NDE 后只开启这一份。模型调用会产生费用。`
       : mode === "playtest2"
-      ? `NDE V${tag} ${label}。本次更新了场记读取提示和绘卷标题。请先备份聊天和设置，关闭旧 NDE，只启用这一份。开启 Auto Rewrite 自动重写时，给原稿预留 2 秒。重写启动过晚仍可能重复计费。打开第三页「世界绘卷」不调用模型，主动请史官整理会使用编剧接口，可能另计费用。`
+      ? `NDE V${tag} ${label}。在设置的用量与日志查看发起次数、场记结算和总编剧调度。作废请求仍可能产生费用。请先备份聊天和设置，关闭旧 NDE，只启用这一份。开启 Auto Rewrite 自动重写时，给原稿预留 2 秒。重写启动过晚仍可能重复计费。打开第三页「世界绘卷」不调用模型，主动请史官整理会使用编剧接口，可能另计费用。`
       : `NDE V${tag} ${label}${suffix ? "（内部试验）" : ""}。先备份聊天与设置，同一时间只启用一个版本。初次使用到「设置」核对两路模型。`,
     button: { enabled: true, buttons: [{ name: "NDE", visible: true }] },
     data: {},
@@ -135,11 +135,9 @@ function outputDirectory(dir) {
 }
 
 export async function writePackages(dir, modes) {
-  // Only the approved playtest is distributed at the project root.
-  const dest = dir === undefined ? root : outputDirectory(dir);
-  if (dest === root && (modes.length !== 1 || modes[0] !== "playtest2")) {
-    throw Error("仅 playtest2 可放在仓库根目录");
-  }
+  // Keep the comparison packages at the project root immutable.
+  if (dir === undefined) throw Error("请为修复候选指定仓库外的构建目录");
+  const dest = outputDirectory(dir);
   for (const mode of modes) {
     const { filename, json, sha256 } = await buildPackage(mode);
     const path = join(dest, filename);

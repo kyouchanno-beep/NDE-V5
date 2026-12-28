@@ -18,6 +18,8 @@ export interface LlmCallParams extends BaseParams {
   /** Local routing only. Never infer the task from a user's text. */
   compositionDraft?: boolean;
   onCuratorRequest?: () => void;
+  /** Once per actual POST or host generation attempt, never on config checks or CSRF reads. */
+  onDispatch?: (estimatedPrompt: number) => void;
 }
 
 function diagnoseJsonFailure(cleanText: string, finishReason: string): string {
@@ -1047,8 +1049,16 @@ export async function callLlmApi(params: LlmCallParams): Promise<LlmCallResult> 
   const startedAt = Date.now();
   const estPromptTokens = estimateTokens(systemPrompt) + estimateTokens(userPrompt);
   const transport = resolveHostFetch(params.fetchImpl);
-  const fetchFn: typeof transport = transport && params.onCuratorRequest ? (url, opts) => {
-    if (opts?.method === "POST") params.onCuratorRequest?.();
+  const dispatch = () => {
+    if (signal?.aborted) throw new Error("NDE_ABORTED");
+    params.onDispatch?.(estPromptTokens);
+    params.onCuratorRequest?.();
+  };
+  const fetchFn: typeof transport = transport && (params.onDispatch || params.onCuratorRequest) ? (url, opts) => {
+    if (opts?.method === "POST") {
+      if (opts.signal?.aborted) throw new Error("NDE_ABORTED");
+      dispatch();
+    }
     return transport(url, opts);
   } : transport;
 
@@ -1129,7 +1139,7 @@ export async function callLlmApi(params: LlmCallParams): Promise<LlmCallResult> 
       for (let attempt = 0; attempt < 2; attempt++) {
         if (signal?.aborted) return makeAbortedResult();
         try {
-          params.onCuratorRequest?.();
+          dispatch();
           rawText = await waitOrAbort(
             params.stGenerateRaw({
               ordered_prompts: [

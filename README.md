@@ -94,9 +94,10 @@ npm install
 # 运行完整单元测试（引擎、防火墙、世界书、EJS 控制器、MVU、外部记忆桥接等）
 npx tsx --test nde-v5/engine.test.ts src/utils/promptInspector.test.ts
 
-# 复建含绘卷和史官的试玩包，输出到仓库外
-npm run build:playtest2 -- ../NDE-playtest2-out
-cmp NDE-V5.4.0-playtest2.json ../NDE-playtest2-out/NDE-V5.4.0-playtest2.json
+# 本修复分支只生成带 -sync1 后缀的候选，根目录下载包保持原样
+npm run build:playtest2 -- ../NDE-sync-out
+node scripts/next8/build.mjs ../NDE-sync-out
+node --test scripts/next8/compare.test.mjs
 ```
 
 [playtest2 源码、构建与测试](nde-v54/README.md) 使用 `nde-v54/` 和 `book/`。原 `nde-v5/build.mjs` 保留给旧版本。
