@@ -700,7 +700,7 @@ export function EvalPhase2Section({
                 <span className="font-mono-code">
                   {catalog.exp2.assetProof.chainId}/{catalog.exp2.assetProof.sparkId}
                 </span>{" "}
-                · 优先主配对为 EXP2-P1A（真实跨场基底）vs EXP2-P1B（单变量人工研究干预 / 能力上限对照，非生产漏斗证据）。
+                · P1A 用生产函数结算换场，P1B 只改一项作为对照。输入可能来自手写样例，请核对各项来源。
               </p>
             </div>
             <button
@@ -737,7 +737,7 @@ export function EvalPhase2Section({
                   ) : (
                     <ChevronRight className="w-3.5 h-3.5" />
                   )}
-                  预计算有序 Prompt Diff：EXP2-P1A（真实跨场基底）vs EXP2-P1B（单变量人工干预）
+                  预计算有序 Prompt Diff：EXP2-P1A（跨场结算）vs EXP2-P1B（单变量人工干预）
                 </span>
                 <span className="font-mono-code text-[11px]" style={{ color: t.inkMuted }}>
                   单变量校验={catalog.exp2.singleVariableCheck.valid ? "PASS" : "FAIL"} · 删改=

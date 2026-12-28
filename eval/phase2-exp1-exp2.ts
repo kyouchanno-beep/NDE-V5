@@ -21,6 +21,7 @@ import type {
   SyncCheckResult,
 } from "../nde-v5/types.ts";
 import {
+  BATCH0_USES_ARCHIVE,
   getBatch0SyncReplayChains,
   type Batch0EffectiveRuntimeOptions,
   type Batch0SyncReplayTurn,
@@ -1381,7 +1382,7 @@ export type Phase2Exp2Origin =
   | Exp1SnapshotCategory;
 
 export const PHASE2_EXP2_ORIGIN_LABELS: Record<Phase2Exp2Origin, string> = {
-  real_production_chain: "真实生产链路",
+  real_production_chain: "生产函数结算",
   research_single_var_prompt_intervention: "人工研究单变量干预（能力上限对照）",
   full_dispatch_path_counterfactual: "完整生产调度路径对照（含综合混杂变量）",
   synthetic_bypass_fixture: "绕载体可控研究夹具",
@@ -1712,11 +1713,11 @@ export function getPhase2Exp2Catalog(): Phase2Exp2Catalog {
 
   const p1a: Phase2Exp2CaseSpec = {
     caseId: "EXP2-P1A",
-    title: "优先成对 A（共同基底）：跨场同目标真实清焦态（SYNC-R2 · SP_96_4 现行生产 Tick Prompt）",
+    title: "优先成对 A（共同基底）：跨场同目标清焦态（SYNC-R2 · SP_96_4 现行生产 Tick Prompt）",
     group: "priority_pair",
     defaultSelected: true,
     origin: "real_production_chain",
-    originNote: `生产链路（${pairFx.opts.optionsSource}，绑定 SP_96_4，sampleFingerprint=${pairFx.assetProof.sampleFingerprint}）：T1 形成 Candidate，T2 保持同目标、相同 confirmed 事实与 player_stance=investing，但因换场 scene_shifted=true 经 applySyncResult 退回 Spread 并以拓扑变化唤醒 Brain。`,
+    originNote: `${BATCH0_USES_ARCHIVE ? "历史回包" : "手写样例"}经生产函数结算（${pairFx.opts.optionsSource}，绑定 SP_96_4，sampleFingerprint=${pairFx.assetProof.sampleFingerprint}）：T1 形成 Candidate，T2 保持同目标、相同 confirmed 事实与 player_stance=investing，但因换场 scene_shifted=true 经 applySyncResult 退回 Spread 并以拓扑变化唤醒 Brain。`,
     wakeKind: pairFx.branchRealCrossScene.wakeupDecision.kind,
     wakeReason: pairFx.branchRealCrossScene.wakeupDecision.reason,
     floor: pairFx.t2Floor,
@@ -1739,7 +1740,7 @@ export function getPhase2Exp2Catalog(): Phase2Exp2Catalog {
     group: "priority_pair",
     defaultSelected: true,
     origin: "research_single_var_prompt_intervention",
-    originNote: `【人工研究干预 / 能力上限对照，非生产漏斗已识别焦点的证据】以 EXP2-P1A 真实跨场生产 Prompt 为共同基底，正文、事实、人物边界、硬底账（活跃·台前暂隐）、复核阀、唤醒原因与 ⑥ 候场顺序 100% 字节一致（0 删改、0 重排），仅在允许干预区段精确插入人工语义焦点「${pairFx.threeFocusStates.researchManualFocusUpperBound.label}」对应的 ⑦ 纵深行与尾部透镜 A09。`,
+    originNote: `【人工研究干预 / 能力上限对照，非生产漏斗已识别焦点的证据】以 EXP2-P1A 跨场结算生成的 Prompt 为共同基底，正文、事实、人物边界、硬底账（活跃·台前暂隐）、复核阀、唤醒原因与 ⑥ 候场顺序 100% 字节一致（0 删改、0 重排），仅在允许干预区段精确插入人工语义焦点「${pairFx.threeFocusStates.researchManualFocusUpperBound.label}」对应的 ⑦ 纵深行与尾部透镜 A09。`,
     wakeKind: pairFx.branchRealCrossScene.wakeupDecision.kind,
     wakeReason: pairFx.branchRealCrossScene.wakeupDecision.reason,
     floor: pairFx.t2Floor,
@@ -2866,7 +2867,7 @@ export function renderPhase2Exp2Markdown(
   if (run.pairedPromptDiff) {
     const d = run.pairedPromptDiff;
     const sv = run.singleVariableCheck;
-    lines.push("## 2. 单变量主实验有序 Prompt Diff（EXP2-P1A 真实跨场基底 vs EXP2-P1B 人工研究单变量干预）");
+    lines.push("## 2. 单变量主实验有序 Prompt Diff（EXP2-P1A 跨场结算 vs EXP2-P1B 人工研究单变量干预）");
     lines.push("");
     lines.push(
       `- 自动单变量校验：\`valid=${sv ? sv.valid : "n/a"}\` | System 一致=\`${d.systemIdentical}\` | 基底删改行数=\`${d.deletedLineCount}\` | 仅干预区新增行数=\`${d.insertedLineCount}\` | 行序重排=\`${d.hasOrderingChange}\``

@@ -82,7 +82,7 @@ export function EvalCharacterUnderstandingLab({
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
   const selectedSource =
-    sources.find((s) => `${s.sourceKind}::${s.sourceId}` === selectedKey) || sources[0] || null;
+    sources.find((s) => `${s.sourceKind}::${s.sourceId}` === selectedKey) ?? null;
   const brainReady = Boolean(
     config?.brain.model && (config?.brain.hasApiKey || config?.brain.allowAuthlessLocal)
   );
@@ -99,11 +99,9 @@ export function EvalCharacterUnderstandingLab({
         if (!alive) return;
         setSources(srcRes.sources || []);
         setRuns(runRes.runs || []);
-        if (srcRes.sources?.length && !srcRes.sources.some(
-          (s) => `${s.sourceKind}::${s.sourceId}` === selectedKey
-        )) {
+        if (srcRes.sources?.length) {
           const first = srcRes.sources.find((s) => s.hasOfflineReplay) ?? srcRes.sources[0];
-          setSelectedKey(`${first.sourceKind}::${first.sourceId}`);
+          setSelectedKey((prev) => prev || `${first.sourceKind}::${first.sourceId}`);
         }
       } catch (err) {
         if (alive) setErrorMsg(err instanceof Error ? err.message : "加载原型数据源失败");
@@ -204,6 +202,9 @@ export function EvalCharacterUnderstandingLab({
     try {
       const res = await fetchCuProtoRunDetail(runId, accessToken);
       if (res.ok) {
+        // A stored run may outlive the source materials in this checkout.
+        setSelectedKey(`${res.record.sourceKind}::${res.record.sourceId}`);
+        setCustomMutedSubjects([]);
         setActiveRecord(res.record);
         setPromptDiffOnly(res.record.promptComparison);
         setDiffR04Verify(res.record.r04BaselineVerification || null);
@@ -321,6 +322,11 @@ export function EvalCharacterUnderstandingLab({
                   color: t.inkPrimary,
                 }}
               >
+                {selectedKey && !selectedSource && (
+                  <option value={selectedKey} disabled>
+                    {activeRecord?.sourceId ?? selectedKey} · 本地缺少原件，仅可查看记录
+                  </option>
+                )}
                 {sources.map((s) => (
                   <option
                     key={`${s.sourceKind}::${s.sourceId}`}
