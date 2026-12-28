@@ -82,8 +82,8 @@ test('根目录对照包未改，两个 sync1 候选可单独复建，默认关�
   assert.equal(original('playtest2'),'993f3a225c0fc9926cc5072aa45c0325b5af943147885445c92fba4b4d3c6115');
   assert.equal(original('next.8'),'4344187bcab0a6a718434d471e0dc72d4ae7d577fab740665f6eeaf0cb9e0626');
   assert.equal(production.filename,'NDE-V5.4.0-playtest2-sync1.json');
-  assert.equal(hash(production.json),'3e6beec1def2688bf557425e00aef876150c498e39b6a20ec1db120e9fc261c8');
-  assert.equal(hash(experiment.json),'0c4af1c755b66bb18f0e6d396bdf22d7538227faa78c746606019949a12adbc7');
+  assert.equal(hash(production.json),'a174438588acc2ddc3e2ba5eb49dff07deb8918fff55211a24d4f3df9af22703');
+  assert.equal(hash(experiment.json),'736c641ea2ef3efab9ba6e9fee3cc6d9ba47f031c83ddb1293919c6c54f47c8e');
   assert.equal((await buildPackage('playtest2')).json,production.json);
   assert.equal((await buildPackage('next8')).json,experiment.json);
   assert.deepEqual(experiment.inputs,production.inputs);

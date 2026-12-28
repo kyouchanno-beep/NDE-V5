@@ -188,6 +188,40 @@ test("旧楼场记晚到时，不得取消已排队的新楼场记",async t=>{
   assert.deepEqual(calls,["sync","sync","brain"]);
 });
 
+for (const swipe_id of [0,1]) test("已结末楼只隐藏时不回写前楼，显式删楼仍回退 · 末楼页号 "+swipe_id,async t=>{
+  t.mock.timers.enable({apis:["setTimeout","Date"],now:100_000});
+  const {o,transport,data,fire,calls} = desk(t);
+  assert.ok(await o.runMicroSync(false));
+  const tail = {mes:"船家解开了缆绳。",swipe_id};
+  data.chat.push({mes:"我登船。",is_user:true},tail);
+  transport.answer = async ()=>response(JSON.stringify({...JSON.parse(syncText),fact_line:tail.mes}));
+  assert.ok(await o.runMicroSync(false));
+  const before = structuredClone(o.state.checkpoints);
+  assert.deepEqual(before.map(cp=>[cp.floor,cp.micro.recentFacts.map(f=>f.floor)]),[[2,[2]],[4,[2,4]]]);
+  Object.assign(tail,swipe_id ? {is_system:true} : {extra:{hidden:true}});
+  await fire("message_received",4,"normal");
+  t.mock.timers.tick(450);
+  await tick();
+  assert.equal(o.state.micro.lastSyncedFloor,4);
+  assert.deepEqual(calls,["sync","sync"]);
+  await fire("generation_started","normal",{},false);
+  const manual = o.runMicroSync(true);
+  t.mock.timers.tick(1);
+  assert.equal(await manual,false);
+  assert.deepEqual(calls,["sync","sync"]);
+  assert.deepEqual(o.state.checkpoints,before);
+  o.loadStateFromChat();
+  for (const state of [o.state,data.chatMetadata[METADATA_STATE_KEY]]) {
+    assert.equal(state.micro.lastSyncedFloor,4);
+    assert.deepEqual(state.checkpoints,before);
+  }
+  data.chat.splice(3);
+  await fire("message_deleted",3);
+  assert.equal(o.state.micro.lastSyncedFloor,2);
+  assert.deepEqual(o.state.micro.recentFacts.map(f=>f.floor),[2]);
+  assert.deepEqual(o.state.checkpoints.map(cp=>cp.floor),[2]);
+});
+
 test("被替换的请求晚于新场记返回，不能盖掉新结算的状态说明",async t=>{
   const {o,transport,data,calls} = desk(t);
   const first = deferResponse();

@@ -126,7 +126,7 @@ test("Playtest 2 根安装件保持不变，修复候选含绘卷与史官，默
   assert.equal(createHash("sha256").update(original.replace(/\r\n/g, "\n")).digest("hex"),
     "993f3a225c0fc9926cc5072aa45c0325b5af943147885445c92fba4b4d3c6115");
   assert.equal(createHash("sha256").update(json).digest("hex"),
-    "3e6beec1def2688bf557425e00aef876150c498e39b6a20ec1db120e9fc261c8");
+    "a174438588acc2ddc3e2ba5eb49dff07deb8918fff55211a24d4f3df9af22703");
   assert.equal(script.id, "nde_v5_story_ecology_engine_beta");
   assert.equal(script.type, "script");
   assert.equal(script.enabled, false);

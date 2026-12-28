@@ -3626,7 +3626,9 @@ export class NdeV5Orchestrator {
         return false;
       }
       if (hCtx.isBypassMode && !manual) return false;
-      if (!hCtx.latestAssistantTurn) {
+      // Hiding the settled reply can expose an older one. Only a real rollback
+      // may move the ledger back. Same-floor Continue and manual retries are valid.
+      if (!hCtx.latestAssistantTurn || hCtx.latestAssistantTurn.floor < this.state.micro.lastSyncedFloor) {
         if (manual) {
           this.statusBanner = "最近没有可结算的角色回复，场记未请求模型。";
           earlyReturnEmit = true;
