@@ -1,5 +1,7 @@
 # Next.8 · 如果我只去还相机
 
+[真实酒馆对照从这里开始](play/README.md) · [证据与交接](play/handoff.md) · [分桌工具离线自检](test_pair.py)
+
 **[下载 Next.8](https://github.com/kyouchanno-beep/NDE-V5/raw/refs/heads/main/NDE-V5.4.0-next.8.json)** · [Playtest 2 对照版](../../playtest2.md) · [隔离实玩环境恢复](recovery/README.md)
 
 先备份，在新聊天或副本里试，同一时间只启用一份。编剧和场记会使用你配置的模型，可能产生费用。离线回放已经通过，真实游玩收益待验证。

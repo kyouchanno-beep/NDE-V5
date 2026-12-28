@@ -10,7 +10,6 @@ os.environ.clear()
 os.environ.update(clean)
 from playwright.sync_api import sync_playwright
 
-BASE = f"http://127.0.0.1:{PORT}"
 # SillyTavern uses POST for some reads. Forbid all backend endpoints, uploads and settings writes.
 READS = set("""
 /api/users/me /api/settings/get /api/secrets/read /api/secrets/settings /api/characters/all
@@ -21,10 +20,10 @@ READS = set("""
 blocked = {"external": 0, "unlisted": 0}
 
 
-def local_only(route):
+def local_only(route, port=PORT):
     req = route.request
     url = urlsplit(req.url)
-    if url.scheme != "http" or url.netloc != f"127.0.0.1:{PORT}":
+    if url.scheme != "http" or url.netloc != f"127.0.0.1:{port}":
         blocked["external"] += 1
     elif url.path in READS and req.method in {"GET", "POST"}:
         return route.continue_()
@@ -35,7 +34,7 @@ def local_only(route):
     return route.abort()
 
 
-def smoke():
+def smoke(port=PORT):
     validate()
     chromium = shutil.which("chromium") or shutil.which("google-chrome")
     if not chromium:
@@ -45,7 +44,7 @@ def smoke():
                                     args=["--disable-background-networking", "--disable-sync"])
         try:
             ctx = browser.new_context(service_workers="block", locale="zh-CN")
-            ctx.route("**/*", local_only)
+            ctx.route("**/*", lambda route: local_only(route, port))
             ctx.route_web_socket("**/*", lambda ws: ws.close())
             page = ctx.new_page()
             if "--browser-only" in sys.argv:
@@ -54,7 +53,7 @@ def smoke():
                     raise SystemExit("Headless browser did not execute the local check.")
                 print("Headless Chromium", browser.version, "ready. Browser-only check, no host request.")
                 return
-            page.goto(BASE + "/", wait_until="domcontentloaded")
+            page.goto(f"http://127.0.0.1:{port}/", wait_until="domcontentloaded")
             page.wait_for_function("""() =>
                 !document.getElementById('preloader') &&
                 typeof window.SillyTavern?.getContext === 'function' &&

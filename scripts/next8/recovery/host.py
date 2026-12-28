@@ -58,6 +58,14 @@ def prepare_checkout(spec, path):
     print(repo, version, rev[:12])
 
 
+def fresh_settings():
+    cfg = json.loads((ST / "default/content/settings.json").read_text())
+    cfg.update(firstRun=False, main_api="kobold")
+    cfg.setdefault("power_user", {}).update(auto_connect=False)
+    cfg["extension_settings"].update(autoConnect=False, notifyUpdates=False)
+    return cfg
+
+
 def prepare():
     prepare_checkout(HOST, ST)
     for spec in EXTENSIONS:
@@ -99,10 +107,7 @@ def prepare():
     # Materialize a local default profile once. Never overwrite an imported preset or save.
     settings_path = DATA / "default-user/settings.json"
     if not settings_path.exists():
-        cfg = json.loads((ST / "default/content/settings.json").read_text())
-        cfg.update(firstRun=False, main_api="kobold")
-        cfg.setdefault("power_user", {}).update(auto_connect=False)
-        cfg["extension_settings"].update(autoConnect=False, notifyUpdates=False)
+        cfg = fresh_settings()
         settings_path.parent.mkdir(parents=True, exist_ok=True)
         settings_path.write_text(json.dumps(cfg, ensure_ascii=False, indent=2))
     validate()
@@ -123,14 +128,17 @@ def validate():
     print(f"Local configuration ready at {CONFIG}. Profile {DATA / 'default-user'}.")
 
 
-def ensure_free():
+def ensure_free(port=PORT):
     with socket.socket() as s:
-        if s.connect_ex(("127.0.0.1", PORT)) == 0:
-            raise SystemExit(f"Port {PORT} is active. Existing host left intact.")
+        if s.connect_ex(("127.0.0.1", port)) == 0:
+            raise SystemExit(f"Port {port} is active. Existing host left intact.")
 
 
 def install(offline):
-    ensure_free()
+    for port in range(PORT, PORT + 5):
+        ensure_free(port)
+    if (ROOT / "pair").exists():
+        raise SystemExit("Protecting the existing desks. Install dependencies before pair init.")
     if not offline:
         lock = json.loads((ST / "package-lock.json").read_text())
         url = lock["packages"]["node_modules/zod"]["resolved"]
@@ -143,18 +151,19 @@ def install(offline):
            "--ignore-scripts", "--fetch-retries=1", "--maxsockets=6"]
     if offline:
         cmd.append("--offline")
+    (ROOT / ".npm-installed").unlink(missing_ok=True)
     subprocess.run(cmd, cwd=ST, env=env(), check=True)
     (ROOT / ".npm-installed").write_text(HOST[1])
 
 
-def serve():
-    ensure_free()
+def serve(port=PORT, data=DATA):
+    ensure_free(port)
     validate()
     if not (ROOT / ".npm-installed").exists() or (ROOT / ".npm-installed").read_text() != HOST[1]:
         raise SystemExit("Pinned npm installation incomplete. Run host.py install.")
     os.chdir(ST)
-    os.execvpe("node", ["node", "server.js", "--configPath", str(CONFIG), "--dataRoot", str(DATA),
-                        "--port", str(PORT), "--listen", "false", "--browserLaunchEnabled", "false"], env())
+    os.execvpe("node", ["node", "server.js", "--configPath", str(CONFIG), "--dataRoot", str(data),
+                        "--port", str(port), "--listen", "false", "--browserLaunchEnabled", "false"], env())
 
 
 if __name__ == "__main__":
