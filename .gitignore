@@ -26,3 +26,7 @@ eval/reports/
 /DOC/NDE_主开发交接与当前进度.md
 /DOC/NDE_顾问换会话交接.md
 /DOC/NDE_长期协作与设计判断.md
+
+# 仅在独立研究副本复核的历史原型
+/eval/r03-research.ts
+/eval/r03-research.test.ts
