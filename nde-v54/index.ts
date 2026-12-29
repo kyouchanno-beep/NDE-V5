@@ -1,5 +1,5 @@
 import {
-  BRIDGE_STORAGE_KEY, NdeV5Orchestrator, PROMPT_D0_ID, PROMPT_D0_CUES_ID, type RuntimeHost,
+  NdeV5Orchestrator, PROMPT_D0_ID, PROMPT_D0_CUES_ID, type RuntimeHost,
 } from "./orchestrator";
 import { NdeV5PanelUI } from "./ui";
 
@@ -108,7 +108,6 @@ export function bootstrapNdeV5(customHost?: Partial<RuntimeHost>): Instance {
     safely(() => ui?.destroy());
     safely(() => host.uninjectPrompts?.([PROMPT_D0_ID, PROMPT_D0_CUES_ID]));
     removeControls(top.document, controls);
-    safely(() => top.localStorage?.removeItem(BRIDGE_STORAGE_KEY));
     delete top.__NDE_V5_BRIDGE__;
     delete top.__NDE_V5_INSTANCE__;
   }

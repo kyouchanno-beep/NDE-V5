@@ -12,7 +12,7 @@
 
 ## 构建与复验
 
-**用量与结算修复已合入源码。** 根目录保留 `356ea3a` 的两份实玩原件。以下命令生成 `NDE-V5.4.0-playtest2-sync1.json` 和 `NDE-V5.4.0-next.8-sync1.json`，只用于验证共享修复。原有[隔离实玩恢复](recovery/README.md)继续使用未修改的原始对照包。详见[修复范围](../../nde-v54/README.md#用量与结算修复)。
+**用量与结算修复已合入源码。** 根目录保留 `356ea3a` 的两份实玩原件。以下命令生成 `NDE-V5.4.0-playtest2-sync1-pause1-account1.json` 和 `NDE-V5.4.0-next.8-sync1-pause1-account1.json`，只用于验证共享修复。原有[隔离实玩恢复](recovery/README.md)继续使用未修改的原始对照包。详见[修复范围](../../nde-v54/README.md#用量与结算修复)。
 
 Node 24、Git、esbuild 0.28.2。在仓库根目录安装依赖，指定仓库外的新目录。已有相同文件只核对，不覆盖不同版本。
 

@@ -50,12 +50,8 @@ import {
   classifyLlmErrorKind,
   estimateTokens,
   fetchAvailableModels,
-  LOCAL_API_STORAGE_KEY,
-  loadLocalApiSettings,
   mergeApiSettings,
   parseBrainProseOutput,
-  safeSetLocalStorageItem,
-  saveLocalApiSettings,
   validateAndSanitizeSyncResult,
   validateBrainCommitPayload,
 } from "./llm";
@@ -286,6 +282,8 @@ export class NdeV5Orchestrator {
   private static readonly HOST_BUSY_WAIT_BANNER =
     "⏳ 检测到酒馆后台生成运行中（如 MVU 额外变量），等待完成后自动续跑…";
   private swipeDebounceTimer: ReturnType<typeof setTimeout> | null = null;
+  // The blank-card check can be awaiting lore before the Brain task even exists.
+  private openingProbe?: AbortController;
   private awaitingRewriteEnd?: { until: number };
   private messageUpdatedTimer: ReturnType<typeof setTimeout> | null = null;
   private worldbookCacheKey = "";
@@ -439,6 +437,11 @@ export class NdeV5Orchestrator {
   ): boolean {
     let abortedAny = false;
     let clearedWaitBanner = false;
+    if (slots.includes("brain") && this.openingProbe) {
+      this.openingProbe.abort();
+      this.openingProbe = undefined;
+      abortedAny = true;
+    }
     if ((slots.includes("brain") || slots.includes("sync")) && this.swipeDebounceTimer) {
       clearedWaitBanner = this.clearPendingPostReceiveTimer(!banner);
       abortedAny = true;
@@ -523,6 +526,33 @@ export class NdeV5Orchestrator {
     }
   }
 
+  // Mirror and unsent drafts stay in this browser. Store only an opaque
+  // namespace in accountStorage. Without a scope, rely on chat metadata.
+  public privateCache(): Pick<Storage, "getItem" | "setItem" | "removeItem"> | null {
+    try {
+      const storage = this.getStorage();
+      const account = this.host.getSTContext()?.accountStorage;
+      if (!storage || !account?.getItem || !account?.setItem) return null;
+      const id = "nde.v54.cache";
+      const key = (name: string, create = false) => {
+        let ns = account.getItem(id);
+        if (!ns && create) {
+          ns = Array.from(crypto.getRandomValues(new Uint32Array(4))).join("-");
+          account.setItem(id, ns);
+          if (account.getItem(id) !== ns) return null;
+        }
+        return ns ? id + "." + ns + "." + name : null;
+      };
+      return {
+        getItem(name) { const k = key(name); return k ? storage.getItem(k) : null; },
+        setItem(name, value) { const k = key(name, true); if (k) storage.setItem(k, value); },
+        removeItem(name) { const k = key(name); if (k) storage.removeItem(k); },
+      };
+    } catch {
+      return null;
+    }
+  }
+
   private getExtensionBucket(create = false): Record<string, any> | null {
     try {
       const ctx = this.host.getSTContext();
@@ -588,58 +618,12 @@ export class NdeV5Orchestrator {
     );
   }
 
+  // The browser profile is shared by every account on the same site. Never
+  // import the unscoped legacy copy or write API profiles back to the browser.
   private loadApiSettings(): ApiSettings {
+    const raw = this.getExtensionBucket(false)?.apiSettings;
     const def = createDefaultApiSettings();
-    const storage = this.getStorage();
-    const bucket = this.getExtensionBucket(false);
-    const serverRaw = bucket?.apiSettings;
-    const fromServer = serverRaw ? mergeApiSettings(serverRaw, def) : null;
-
-    let hasLocal = false;
-    try {
-      hasLocal = Boolean(storage?.getItem(LOCAL_API_STORAGE_KEY));
-    } catch {
-      hasLocal = false;
-    }
-
-    if (hasLocal) {
-      const fromLocal = loadLocalApiSettings(storage, def);
-      if (fromServer) {
-        const serverTs = typeof fromServer.updatedAt === "number" ? fromServer.updatedAt : 0;
-        const localTs = typeof fromLocal.updatedAt === "number" ? fromLocal.updatedAt : 0;
-        const serverHasCreds = this.hasConfiguredApiCreds(fromServer);
-        const localHasCreds = this.hasConfiguredApiCreds(fromLocal);
-        // Server wins if strictly newer OR if local has no real credentials while server does!
-        if (serverTs > localTs || (!localHasCreds && serverHasCreds)) {
-          saveLocalApiSettings(storage, fromServer);
-          return fromServer;
-        }
-        // Local is strictly newer -> push local up to server bucket
-        if (localTs > serverTs || (localHasCreds && !serverHasCreds)) {
-          const writeBucket = this.getExtensionBucket(true);
-          if (writeBucket) {
-            writeBucket.apiSettings = JSON.parse(JSON.stringify(fromLocal));
-            this.saveServerSettingsDebounced();
-          }
-        }
-        return fromLocal;
-      }
-      // One-time backfill into SillyTavern data/settings.json if server bucket doesn't have apiSettings yet
-      const writeBucket = this.getExtensionBucket(true);
-      if (writeBucket) {
-        writeBucket.apiSettings = JSON.parse(JSON.stringify(fromLocal));
-        this.saveServerSettingsDebounced();
-      }
-      return fromLocal;
-    }
-
-    if (fromServer) {
-      // Restored cleanly from SillyTavern data/settings.json (e.g., new browser / cleared WebView cache)
-      saveLocalApiSettings(storage, fromServer);
-      return fromServer;
-    }
-
-    return def;
+    return raw && typeof raw === "object" ? mergeApiSettings(raw, def) : def;
   }
 
   /**
@@ -650,17 +634,7 @@ export class NdeV5Orchestrator {
     if (this.disposed) return false;
     const bucket = this.getExtensionBucket(false);
     const serverRaw = bucket?.apiSettings;
-    if (!serverRaw || typeof serverRaw !== "object") {
-      // If we already have local credentials configured and server bucket became ready later, backfill it!
-      if (this.hasConfiguredApiCreds(this.apiSettings)) {
-        const writeBucket = this.getExtensionBucket(true);
-        if (writeBucket && !writeBucket.apiSettings) {
-          writeBucket.apiSettings = JSON.parse(JSON.stringify(this.apiSettings));
-          this.saveServerSettingsDebounced();
-        }
-      }
-      return false;
-    }
+    if (!serverRaw || typeof serverRaw !== "object") return false;
     const def = createDefaultApiSettings();
     const fromServer = mergeApiSettings(serverRaw, def);
     const serverTs = typeof fromServer.updatedAt === "number" ? fromServer.updatedAt : 0;
@@ -669,7 +643,6 @@ export class NdeV5Orchestrator {
     const localHasCreds = this.hasConfiguredApiCreds(this.apiSettings);
     if (serverTs > localTs || (!localHasCreds && serverHasCreds)) {
       this.apiSettings = fromServer;
-      saveLocalApiSettings(this.getStorage(), fromServer);
       this.emit();
       return true;
     }
@@ -710,7 +683,7 @@ export class NdeV5Orchestrator {
     if (storage) {
       // Preview-only pages must not strand a four-tab installation on an unknown tab.
       const portable = this.uiConfig.activeTab === "atlas" ? { ...this.uiConfig, activeTab: "play" } : this.uiConfig;
-      safeSetLocalStorageItem(storage, UI_CONFIG_STORAGE_KEY, JSON.stringify(portable), true);
+      try { storage.setItem(UI_CONFIG_STORAGE_KEY, JSON.stringify(portable)); } catch { /* optional UI preferences */ }
     }
     const syncedChanged = (
       ["theme", "dockMode", "edgeSide", "d0ViewMode", "sparkInlineEdit"] as const
@@ -756,7 +729,6 @@ export class NdeV5Orchestrator {
       updatedAt: Date.now(),
     };
     this.apiSettings = stamped;
-    saveLocalApiSettings(this.getStorage(), stamped);
     let syncedServer = false;
     const bucket = this.getExtensionBucket(true);
     if (bucket) {
@@ -1041,6 +1013,7 @@ export class NdeV5Orchestrator {
               this.host.getWorldbook(item.name),
               NdeV5Orchestrator.HOST_WORLDBOOK_TIMEOUT_MS
             );
+            if (signal?.aborted) return [];
             if (Array.isArray(entries)) {
               this.worldbookStatsByName.set(item.name, this.computeWorldbookStats(entries));
               for (const entry of entries) {
@@ -1535,6 +1508,7 @@ export class NdeV5Orchestrator {
         maxLedgerChars: Math.max(1_600, Math.min(12_000, Math.round(budgets.totalChars * 0.08))),
         enabled: true,
       });
+      harvestOptions?.signal?.throwIfAborted?.();
     }
 
     const customStripTags = parseTagList(this.apiSettings.customStripTags);
@@ -1838,7 +1812,7 @@ export class NdeV5Orchestrator {
     let localCand: Partial<NdeV5State> | null = null;
     const foundLegacyLocalKeys: string[] = [];
     if (identity.isReliable) {
-      const storage = this.getStorage();
+      const storage = this.privateCache();
       if (storage) {
         const localCandidates: Partial<NdeV5State>[] = [];
         try {
@@ -1955,7 +1929,7 @@ export class NdeV5Orchestrator {
     ) {
       for (const k of foundLegacyLocalKeys) {
         try {
-          this.getStorage()?.removeItem(CHAT_SLIM_LOCAL_PREFIX + k);
+          this.privateCache()?.removeItem(CHAT_SLIM_LOCAL_PREFIX + k);
         } catch {
           // ignore
         }
@@ -2025,9 +1999,9 @@ export class NdeV5Orchestrator {
 
     // 2) Single-slot browser localStorage slim cache (evicts legacy per-chat keys including pre-migration name2 key)
     if (isRealChat) {
-      const storage = this.getStorage();
+      const storage = this.privateCache();
       if (storage) {
-        safeSetLocalStorageItem(storage, LAST_ACTIVE_CHAT_SLIM_KEY, JSON.stringify(slimMirror), false);
+        try { storage.setItem(LAST_ACTIVE_CHAT_SLIM_KEY, JSON.stringify(slimMirror)); } catch { /* metadata is authoritative */ }
         const liveIdentity = this.resolveLiveChatIdentity();
         const legacyEvictKeys = Array.from(
           new Set([bindingKey, liveIdentity.legacyBindingKey].filter((k) => k && !k.startsWith("default_chat::")))
@@ -2149,14 +2123,8 @@ export class NdeV5Orchestrator {
       // Clear legacy V4 global to prevent stale interference
       w.__NDE_V4_ACTIVE_GUIDANCE__ = "";
       w.__NDE_V4_COMPANION_RULE__ = "";
-      try {
-        if (w.localStorage) {
-          safeSetLocalStorageItem(w.localStorage, BRIDGE_STORAGE_KEY, JSON.stringify(payload), true);
-          w.localStorage.removeItem("NDE_Active_Bridge");
-        }
-      } catch {
-        // ignore
-      }
+      // Live integrations use the page bridge above. Do not persist
+      // the current story in a site-wide key.
     }
 
     try {
@@ -2216,7 +2184,9 @@ export class NdeV5Orchestrator {
       this.receivedSwipe = undefined;
       this.notifyReader(() => hooks.invalidate?.(this.session, "disabled"));
       this.lateIdeas = undefined;
-      this.clearPendingPostReceiveTimer(true);
+      if (this.abortTasks(["brain", "sync"])) {
+        this.statusBanner = "⏹ 已中止本次后台任务。已发出的请求仍可能计费。";
+      }
     }
     this.persistState();
     this.syncBridgeToTavern(false);
@@ -2637,7 +2607,7 @@ export class NdeV5Orchestrator {
       )
     );
     if (keysToClear.length > 0) {
-      const storage = this.getStorage();
+      const storage = this.privateCache();
       try {
         for (const k of keysToClear) {
           storage?.removeItem(CHAT_SLIM_LOCAL_PREFIX + k);
@@ -3034,6 +3004,7 @@ export class NdeV5Orchestrator {
   ): Promise<boolean> {
     if (this.disposed) return false;
     this.ensureActiveChatSynced();
+    if (!manual && !this.state.enabled) return false;
     const clearedWaitBanner = this.clearPendingPostReceiveTimer(true);
     if (kind === "brain_init" && !manual && this.state.macro.initialized) {
       if (clearedWaitBanner) this.emit();
@@ -3116,7 +3087,7 @@ export class NdeV5Orchestrator {
           return false;
         }
       }
-      hCtx = await this.harvestCurrentContext(true, true, "", {observeBrain:true});
+      hCtx = await this.harvestCurrentContext(true, true, "", { observeBrain: true, signal: ctrl.signal });
       if (ctrl.signal.aborted) {
         earlyReturnEmit = true;
         return false;
@@ -3539,6 +3510,7 @@ export class NdeV5Orchestrator {
   public async runMicroSync(manual = false): Promise<boolean> {
     if (this.disposed) return false;
     this.ensureActiveChatSynced();
+    if (!manual && !this.state.enabled) return false;
     const clearedWaitBanner = this.clearPendingPostReceiveTimer(true);
     if (!this.state.macro.initialized) {
       if (manual) {
@@ -5224,11 +5196,20 @@ export class NdeV5Orchestrator {
           !probe.hasCharCardBio &&
           probe.assistantTurnCount < 2
         ) {
-          const hCtx = await this.harvestCurrentContext(false, false, "", {
-            skipTagDetection: true,
-          });
-          if (this.disposed || !this.state.enabled || this.state.macro.initialized) return;
-          isBlankOrMinimalCard = hCtx.isBlankOrMinimalCard;
+          this.openingProbe?.abort();
+          const ctrl = this.openingProbe = new AbortController();
+          try {
+            const hCtx = await this.harvestCurrentContext(false, false, "", {
+              skipTagDetection: true, signal: ctrl.signal,
+            });
+            if (ctrl.signal.aborted || this.disposed || !this.state.enabled || this.state.macro.initialized) return;
+            isBlankOrMinimalCard = hCtx.isBlankOrMinimalCard;
+          } catch (error) {
+            if (ctrl.signal.aborted) return;
+            throw error;
+          } finally {
+            if (this.openingProbe === ctrl) this.openingProbe = undefined;
+          }
         }
         const wake = evaluateBrainWakeup(
           this.state,

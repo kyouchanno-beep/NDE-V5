@@ -77,23 +77,23 @@ function play(rt,lines,stance='F1'){
   return {state,ctx,turns,tick:()=>rt.buildBrainTickPrompt(ctx,state)};
 }
 
-test('根目录对照包未改，两个 sync1 候选可单独复建，默认关闭',async()=>{
+test('根目录对照包未改，两个 sync1-pause1-account1 候选可单独复建，默认关闭',async()=>{
   const hash = x => createHash('sha256').update(x).digest('hex');
   const original = name => hash(readFileSync(new URL('../../NDE-V5.4.0-'+name+'.json',import.meta.url),'utf8').replace(/\r\n/g,'\n'));
   assert.equal(original('playtest2'),'993f3a225c0fc9926cc5072aa45c0325b5af943147885445c92fba4b4d3c6115');
   assert.equal(original('next.8'),'4344187bcab0a6a718434d471e0dc72d4ae7d577fab740665f6eeaf0cb9e0626');
-  assert.equal(production.filename,'NDE-V5.4.0-playtest2-sync1.json');
-  assert.equal(hash(production.json),'a174438588acc2ddc3e2ba5eb49dff07deb8918fff55211a24d4f3df9af22703');
-  assert.equal(hash(experiment.json),'736c641ea2ef3efab9ba6e9fee3cc6d9ba47f031c83ddb1293919c6c54f47c8e');
+  assert.equal(production.filename,'NDE-V5.4.0-playtest2-sync1-pause1-account1.json');
+  assert.equal(hash(production.json),'a94ec6617010307ab0afc99ba290358a237bb6d4af03ab31caaa952bae3370fc');
+  assert.equal(hash(experiment.json),'d9e46e17ca8ac7928503526f48921ca0fd987b09580240ec2ed8d5ef2a72ac2f');
   assert.equal((await buildPackage('playtest2')).json,production.json);
   assert.equal((await buildPackage('next8')).json,experiment.json);
   assert.deepEqual(experiment.inputs,production.inputs);
   assert.equal(experiment.script.enabled,false);
   assert.deepEqual(experiment.script.data,{});
   assert.notEqual(production.script.id,experiment.script.id);
-  assert.equal(experiment.filename,'NDE-V5.4.0-next.8-sync1.json');
+  assert.equal(experiment.filename,'NDE-V5.4.0-next.8-sync1-pause1-account1.json');
   const o=new next.Engine({topWindow:{},getSTContext:()=>null,fetchImpl:assert.fail});
-  try {assert.match(o.exportDiagnosticMarkdown().split('\n')[0],/5\.4\.0-next\.8-sync1/);}finally{o.destroy();}
+  try {assert.match(o.exportDiagnosticMarkdown().split('\n')[0],/5\.4\.0-next\.8-sync1-pause1-account1/);}finally{o.destroy();}
 });
 for (const [subject,story,background] of [
   ['安静相处',['她把最后一只碗擦干。','今天先不谈店里的事。','她关了店门，挨着我坐下来。'],'同住多年，两人合开一间饭馆。'],

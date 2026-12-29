@@ -45,6 +45,89 @@ function desk(t: TestContext) {
   return {o,player,data,transport,calls,host,fire:(id:string,...args:unknown[])=>events.get(id)!(...args)};
 }
 
+const opening = "===【后台底牌与后手】===\n船家等人。\n===【当期台前风向与引子】===\n场域气压：安静。\n1. 船家招手。｜适用时机：来客走近。";
+for (const stage of ["开卷前检查","自动开卷","自动场记"]) {
+  test(stage+"读取世界书时暂停再开启，不续读、不发旧请求，随后仍能手动运行",async t=>{
+    t.mock.timers.enable({apis:["setTimeout","Date"],now:100_000});
+    const {o,data,host,fire,calls,transport} = desk(t);
+    const sync = stage==="自动场记";
+    transport.answer = async model=>response(model==="brain"?opening:syncText);
+    o.state.macro.initialized = sync;
+    o.apiSettings.brainTriggerMode = "auto";
+    if (stage==="自动开卷") Object.assign(data,{characterId:0,characters:[{description:"船家"}]});
+    const books:string[] = [];
+    let release!:()=>void;
+    host.getCharWorldbookNames = ()=>({primary:"甲",additional:["乙"]});
+    host.getWorldbook = async name=>{
+      books.push(name);
+      if (books.length===1) await new Promise<void>(resolve=>{release=resolve;});
+      return [{name,constant:true,content:"船家夜半在此迎客。".repeat(25)}];
+    };
+    const received = fire("message_received",2,"normal");
+    t.mock.timers.tick(750);
+    assert.deepEqual(books,["甲"]);
+    o.setEnabled(false);
+    o.setEnabled(true);
+    release();
+    await received;
+    await tick();
+    t.mock.timers.tick(5000);
+    await tick();
+    assert.deepEqual(calls,[]);
+    assert.deepEqual(books,["甲"]);
+    assert.equal(o.busyKind,"");
+    assert.match(o.statusBanner,/中止/);
+    assert.equal(o.state.usage.recentCallTimestamps.length,0);
+
+    o.setEnabled(false);
+    assert.equal(await (sync ? o.runMicroSync(false) : o.runBrain("brain_init",false)),false);
+    const manual = sync ? o.runMicroSync(true) : o.runBrain("brain_init",true);
+    t.mock.timers.tick(1);
+    assert.ok(await manual,o.statusBanner);
+    assert.deepEqual(books,["甲","甲","乙"]);
+    assert.deepEqual(calls,[sync?"sync":"brain"]);
+  });
+}
+
+for (const kind of ["sync","brain"]) test(kind+" 已发出后暂停，保留计次，迟到结果不能合入、唤醒或改掉停止提示",async t=>{
+  const {o,transport,data,calls} = desk(t);
+  o.apiSettings.brainTriggerMode = "auto";
+  const sync = kind==="sync";
+  o.state.macro.initialized = sync;
+  const first = deferResponse();
+  transport.answer = ()=>first.promise;
+  const run = sync ? o.runMicroSync(false) : o.runBrain("brain_init",false);
+  await tick();
+  assert.deepEqual(calls,[kind]);
+  o.setEnabled(false);
+  o.setEnabled(true);
+  first.resolve(response(sync?syncText:opening));
+  assert.equal(await run,false);
+  await tick();
+  assert.deepEqual(calls,[kind]);
+  const saved = data.chatMetadata[METADATA_STATE_KEY];
+  assert.equal(sync?saved.usage.syncCalls:saved.usage.brainCalls,1);
+  assert.equal(saved.usage.recentCallTimestamps.length,1);
+  assert.equal(saved.macro.initialized,sync);
+  assert.equal(saved.micro.lastSyncedFloor,0);
+  assert.match((sync?saved.usage.lastSyncStatus:saved.usage.lastBrainStatus) ?? "",/已发起.*中止/);
+  assert.match(o.statusBanner,/中止/);
+});
+
+test("暂停本聊天不停止独立的圆桌和通道测试",async t=>{
+  const {o,transport,calls} = desk(t);
+  const first = deferResponse();
+  transport.answer = async model=>model==="brain" ? response("船上只有客人。") : first.promise;
+  const writers = o.sendWritersRoomMessage("船上还有谁？");
+  const probe = o.testApiConnection("sync");
+  o.setEnabled(false);
+  first.resolve(response('{"ok":true}'));
+  await Promise.all([writers,probe]);
+  assert.deepEqual(calls,["sync","brain"]);
+  assert.match(o.testResultMsg,/成功/);
+  assert.equal(o.state.writersRoom.at(-1)?.content,"船上只有客人。");
+});
+
 test("发出即计次，停止后不会重复计次或结算，重载仍受限",async t=>{
   const {o,transport,data,calls} = desk(t);
   const pending = deferResponse();

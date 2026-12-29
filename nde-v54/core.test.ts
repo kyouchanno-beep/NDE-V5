@@ -120,13 +120,13 @@ function trace(r: Probe) {
 
 test("Playtest 2 根安装件保持不变，修复候选含绘卷与史官，默认关闭，版本和诊断一致", async () => {
   const { script, inputs, filename, json } = await buildPackage("playtest2");
-  const tag = "5.4.0-playtest2-sync1";
+  const tag = "5.4.0-playtest2-sync1-pause1-account1";
   assert.equal(filename, "NDE-V" + tag + ".json");
   const original = readFileSync(new URL("../NDE-V5.4.0-playtest2.json", import.meta.url), "utf8");
   assert.equal(createHash("sha256").update(original.replace(/\r\n/g, "\n")).digest("hex"),
     "993f3a225c0fc9926cc5072aa45c0325b5af943147885445c92fba4b4d3c6115");
   assert.equal(createHash("sha256").update(json).digest("hex"),
-    "a174438588acc2ddc3e2ba5eb49dff07deb8918fff55211a24d4f3df9af22703");
+    "a94ec6617010307ab0afc99ba290358a237bb6d4af03ab31caaa952bae3370fc");
   assert.equal(script.id, "nde_v5_story_ecology_engine_beta");
   assert.equal(script.type, "script");
   assert.equal(script.enabled, false);
@@ -146,6 +146,20 @@ test("Playtest 2 根安装件保持不变，修复候选含绘卷与史官，默
   }
 });
 
+test("5.4 正式入口与同修订试玩候选的脚本正文只差卷首和版本串", async () => {
+  const stable = await buildPackage();
+  const prior = await buildPackage("playtest2");
+  assert.equal(stable.filename, "NDE-V5.4.0.json");
+  assert.equal(stable.json, (await buildPackage("standard")).json);
+  assert.deepEqual(stable.inputs, prior.inputs);
+  const body = (s: string) => s.slice(s.indexOf("\n") + 1);
+  assert.equal(body(stable.script.content),
+    body(prior.script.content).replaceAll("5.4.0-playtest2-sync1-pause1-account1", "5.4.0"));
+  assert.deepEqual(stable.script.button, prior.script.button);
+  assert.deepEqual(stable.script.export_with, prior.script.export_with);
+  assert.ok(stable.script.info.includes("史官") && stable.script.info.includes("计费"));
+});
+
 const approved = {
   standard: "e56f59d4289a81edadb126a12704fdaa3024c00e17c46c2e7a99f3dee3d28813",
   atlas: "a5f2cb8a1c5d3c9992df4d6885993a569e1248f2b1201a3f732fd75897b2f09b",
@@ -155,7 +169,7 @@ for (const mode of ["standard", "atlas"] as const) {
   const suffix = mode === "atlas" ? "-atlas" : "";
   const { script, inputs, filename } = await buildPackage(mode);
   const currentRuntime = probe(script.content);
-  test(`${mode} 只链接正式源码，不带整理服务，成品默认关闭`, () => {
+  test(`${mode} 只链接该版所需模块，整理入口随读本，成品默认关闭`, () => {
     assert.equal(filename, "NDE-V5.4.0" + suffix + ".json");
     assert.equal(script.id, "nde_v5_story_ecology_engine" + (mode === "standard" ? "" : "_atlas"));
     assert.deepEqual(script.data, {});
@@ -163,7 +177,13 @@ for (const mode of ["standard", "atlas"] as const) {
     assert.equal(script.enabled, false);
     assert.equal(script.type, "script");
     assert.ok(!inputs.some(s => /playtest|agency-|\.test\.|nde-v5\/(?:index|orchestrator)\.ts/.test(s)));
-    assert.ok(!inputs.some(s => s.includes("chronicle") && s !== "scripts/chronicle-54/safe-scroll.ts"));
+    if (mode === "standard") {
+      for (const name of ["nde-v54/companion.ts", "book/runtime.ts", "book/ui/index.ts"]) assert.ok(inputs.includes(name), name);
+      assert.ok(!inputs.includes("nde-v54/edition.ts") && !inputs.includes("nde-v54/reader.ts"));
+    } else {
+      assert.ok(!inputs.some(s => s.startsWith("book/")));
+      assert.ok(!inputs.some(s => s.includes("chronicle") && s !== "scripts/chronicle-54/safe-scroll.ts"));
+    }
     assert.equal(inputs.includes("nde-v54/atlas-reader.ts"), mode === "atlas");
     const host = { topWindow: {}, getSTContext: () => null, fetchImpl: assert.fail } as unknown as RuntimeHost;
     const o = new currentRuntime.Engine(host);
@@ -341,6 +361,6 @@ test("注入的传输函数覆盖直连、工具重试、代理刷新与后端�
   }
   const aborted = new AbortController();
   aborted.abort();
-  const result = await r.callLlmApi({ ...base, profile, signal: aborted.signal, fetchImpl: assert.fail });
+  const result = await r.callLlmApi({ ...base, profile, signal: aborted.signal, fetchImpl: () => assert.fail("aborted request") });
   assert.equal(result.aborted, true);
 });

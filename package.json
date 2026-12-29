@@ -11,6 +11,7 @@
     "workbench:direct": "node scripts/nde-workbench-launcher.mjs --mode=direct",
     "start": "node server.ts",
     "build": "vite build",
+    "build:release": "node book/ui/build.mjs && node nde-v54/build.mjs --release",
     "build:playtest2": "node book/ui/build.mjs && node nde-v54/build.mjs",
     "preview": "vite preview",
     "clean": "rm -rf dist server.js",

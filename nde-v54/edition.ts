@@ -1,5 +1,5 @@
 import type { AtlasHooks } from "./atlas";
 
-// Standard edition keeps the original read-only text browser. Selecting an
-// atlas edition links its typed hooks in place of this empty implementation.
+// Before packaging there is no installed reader. Packaged editions link
+// the selected reader and its matching hooks in the same build step.
 export const hooks: AtlasHooks = {};

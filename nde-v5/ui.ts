@@ -4094,7 +4094,10 @@ export class NdeV5PanelUI {
     }
   }
 
-  private getDraftStorage(): Storage | null {
+  private getDraftStorage(): Pick<Storage, "getItem" | "setItem" | "removeItem"> | null {
+    if ("privateCache" in this.orch && typeof this.orch.privateCache === "function") {
+      return this.orch.privateCache();
+    }
     try {
       const win = this.doc.defaultView;
       if (win?.localStorage) return win.localStorage;
@@ -7177,7 +7180,7 @@ export class NdeV5PanelUI {
           </div>
 
           <div class="nde5-field">
-            <label class="nde5-label" for="nde5-${prefix}-key">API 密钥（仅存本机与服务端设置）</label>
+            <label class="nde5-label" for="nde5-${prefix}-key">API 密钥（请保护好酒馆设置和备份）</label>
             <div class="nde5-key-wrap">
               <input id="nde5-${prefix}-key" type="${this.showApiKey ? "text" : "password"}" class="nde5-input nde5-mono" value="${escAttr(profile.apiKey)}" placeholder="sk-... 或 AIza..." ${isStFallback ? "disabled" : ""} />
               <button type="button" class="nde5-key-eye" data-act="toggle-key-vis" aria-label="显示或隐藏密钥" ${isStFallback ? "disabled" : ""}>${iconEye(this.showApiKey)}</button>
@@ -9358,9 +9361,9 @@ export class NdeV5PanelUI {
         } else if (act === "save-api") {
           const { syncedServer } = this.readApiForm(panel, false, true);
           this.orch.testResultMsg = syncedServer
-            ? "✅ 配置已保存到本机缓存，并同步写入酒馆服务端 settings.json"
-            : "⚠️ 配置已保存到本机缓存（当前宿主未暴露酒馆服务端 settings.json 写入接口，跨设备需在另一端分别填写）";
-          this.orch.statusBanner = syncedServer ? "配置已保存并同步" : "配置已保存到本机";
+            ? "✅ 已交给酒馆保存，请保护好当前账号的设置和备份"
+            : "⚠️ 当前配置已生效，未能确认酒馆保存。刷新后可能需要重填。";
+          this.orch.statusBanner = syncedServer ? "已交给酒馆保存" : "仅本次生效，保存未确认";
           this.orch.emit();
         } else if (act === "test-brain") {
           this.readApiForm(panel);

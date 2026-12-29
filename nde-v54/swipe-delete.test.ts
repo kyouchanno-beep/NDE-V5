@@ -13,7 +13,7 @@ const common = "柜台的钟敲了一下，店主抬头看了看我手里的票�
 
 async function desk(t: TestContext, count: number, same = false) {
   const row = { mes: "", swipe_id: 0, swipes: [] as string[] };
-  const data = { chatId: "desk", name1: "旅客", name2: "店主", chatMetadata: {} as Record<string, NdeV5State>,
+  const data = { accountStorage: {getItem: () => "test", setItem() {}}, chatId: "desk", name1: "旅客", name2: "店主", chatMetadata: {} as Record<string, NdeV5State>,
     chat: [{ mes: "开门了。" }, { mes: "来取票。", is_user: true }, row] };
   const local = new Map<string, string>();
   const events = new Map<string, (...args: unknown[]) => unknown>();
@@ -78,7 +78,7 @@ async function desk(t: TestContext, count: number, same = false) {
   }
   function check(expected: string[]) {
     const sid = row.swipe_id;
-    const slim: NdeV5State = JSON.parse(local.get(LAST_ACTIVE_CHAT_SLIM_KEY)!);
+    const slim: NdeV5State = JSON.parse(local.get("nde.v54.cache.test." + LAST_ACTIVE_CHAT_SLIM_KEY)!);
     for (const state of [o.state, data.chatMetadata[METADATA_STATE_KEY], slim]) {
       assert.equal(state.micro.recentFacts.at(-1)?.fact, expected[sid]);
       const points = state.checkpoints.filter(cp => cp.floor === 2).sort((a, b) => a.swipeId - b.swipeId);

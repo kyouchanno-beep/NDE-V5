@@ -13,7 +13,7 @@ function dock(t: TestContext) {
     setItem: (k: string, v: string) => cache.set(k, v), removeItem: (k: string) => cache.delete(k)};
   const row = {mes: frame(green), swipe_id: 0, swipes: [frame(green), frame(red)]};
   const player = {mes: "我出示票据。", is_user: true};
-  const data = {chatId: "dock", name1: "旅人", name2: "船员",
+  const data = {accountStorage: {getItem: () => "test", setItem() {}}, chatId: "dock", name1: "旅人", name2: "船员",
     chat: [{mes: "渡船靠岸。"},player,row], chatMetadata: {}, extensionSettings: {}, chatCompletionSettings: {}};
   let fact = "", count = 0;
   const events = new Map<string, (...args: unknown[]) => unknown>();
@@ -64,7 +64,7 @@ async function between(t: TestContext) {
   assert.equal(s.at(0),"改给紫票。");
   // The host has written the new text, but not the settlement metadata.
   s.data.chatMetadata=old;
-  assert.ok(s.cache.get(LAST_ACTIVE_CHAT_SLIM_KEY));
+  assert.ok(s.cache.get("nde.v54.cache.test." + LAST_ACTIVE_CHAT_SLIM_KEY));
   return s;
 }
 test("同页续写结算后先关页，旧回退点不会在切回或重开时盖过新事实", async t=>{
@@ -77,7 +77,7 @@ test("同页续写结算后先关页，旧回退点不会在切回或重开时�
   s.select(0);assert.equal(s.now(),"改给紫票。");
   s.o.loadStateFromChat();assert.equal(s.now(),"改给紫票。");
   assert.equal(s.count(),3);
-  assert.equal(s.cache.get(LAST_ACTIVE_CHAT_SLIM_KEY)!.includes(base),false);
+  assert.equal(s.cache.get("nde.v54.cache.test." + LAST_ACTIVE_CHAT_SLIM_KEY)!.includes(base),false);
 });
 test("同页再有未结算的续段，也仍能救回前两段",async t=>{
   const s=await between(t);

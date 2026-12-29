@@ -8,9 +8,9 @@ const here = dirname(fileURLToPath(import.meta.url));
 const root = dirname(here);
 const shared = join(root, "nde-v5");
 const editions = {
-  next8: { suffix: "next.8-sync1", label: "独立编排试验 · 用量与结算修订" },
-  playtest2: { suffix: "playtest2-sync1", label: "世界绘卷与史官 · 用量与结算修订" },
-  standard: { suffix: "", label: "普通版" },
+  next8: { suffix: "next.8-sync1-pause1-account1", label: "独立编排试验 · 用量与暂停验证" },
+  playtest2: { suffix: "playtest2-sync1-pause1-account1", label: "世界绘卷与史官 · 用量与暂停验证" },
+  standard: { suffix: "", label: "世界绘卷与史官" },
   atlas: { suffix: "atlas", label: "本地绘卷版" },
   chronicle: { suffix: "chronicle", label: "绘卷整理版" },
 };
@@ -82,8 +82,9 @@ export async function buildPackage(mode = "standard") {
   if (!Object.hasOwn(editions, mode)) throw Error("无法识别的版本 " + mode);
   const { label, suffix } = editions[mode];
   const tag = version + (suffix ? "-" + suffix : "");
-  // Keep the same reader, Sync, delivery and storage as playtest2.
-  const base = mode === "next8" ? "playtest2" : mode;
+  // Select the tested reader and its hooks together, including for the
+  // unsuffixed product. Only next8 opts in to the alternate writer.
+  const base = mode === "next8" || mode === "standard" ? "playtest2" : mode;
   const plugins = [selectEdition(base)];
   if (mode === "next8") plugins.push((await import("../scripts/next8/edition.mjs")).next8());
   const result = await build({
@@ -106,9 +107,11 @@ export async function buildPackage(mode = "standard") {
     name: `NDE 故事生态 (V${tag} · ${label})`,
     id: mode === "next8" ? "nde_v5_story_ecology_engine_next8" : mode === "playtest2" ? "nde_v5_story_ecology_engine_beta" : "nde_v5_story_ecology_engine" + (suffix ? "_" + suffix : ""),
     info: mode === "next8"
-      ? `NDE V${tag}。独立试验编剧开卷与重编，含用量与结算修订。保留 Playtest 2 的世界绘卷与史官整理，未接入场外推演。先备份并在新聊天或副本试用，停用其它 NDE 后只开启这一份。模型调用会产生费用。`
+      ? `NDE V${tag}。独立试验编剧开卷与重编，含用量与结算修订。暂停本聊天会中止当前编排与场记，已发送的请求仍可能计费。保留 Playtest 2 的世界绘卷与史官整理，未接入场外推演。先备份并在新聊天或副本试用，停用其它 NDE 后只开启这一份。模型调用会产生费用。`
+      : mode === "standard"
+      ? `NDE V${tag} ${label}。备份聊天与设置，停用旧版、等保存并刷新，另开新聊天或从选中的末条另开分支。确认已换档，只启用这一份。核对当前酒馆账号的编剧和场记配置。仅保存在浏览器的旧接口需重填。暂停会中止当前编排和场记，已发请求仍可能计费。自动重写接手太晚可能重复计费。阅读绘卷不请求模型。史官整理使用编剧接口，可能另计费用，自动整理默认关闭。`
       : mode === "playtest2"
-      ? `NDE V${tag} ${label}。在设置的用量与日志查看发起次数、场记结算和总编剧调度。作废请求仍可能产生费用。请先备份聊天和设置，关闭旧 NDE，只启用这一份。开启 Auto Rewrite 自动重写时，给原稿预留 2 秒。重写启动过晚仍可能重复计费。打开第三页「世界绘卷」不调用模型，主动请史官整理会使用编剧接口，可能另计费用。`
+      ? `NDE V${tag} ${label}。在设置的用量与日志查看发起次数、场记结算和总编剧调度。暂停本聊天会中止当前编排与场记，已发送的请求仍可能计费。请先备份聊天和设置，关闭旧 NDE，只启用这一份。开启 Auto Rewrite 自动重写时，给原稿预留 2 秒。重写启动过晚仍可能重复计费。打开第三页「世界绘卷」不调用模型，主动请史官整理会使用编剧接口，可能另计费用。`
       : `NDE V${tag} ${label}${suffix ? "（内部试验）" : ""}。先备份聊天与设置，同一时间只启用一个版本。初次使用到「设置」核对两路模型。`,
     button: { enabled: true, buttons: [{ name: "NDE", visible: true }] },
     data: {},
@@ -136,7 +139,7 @@ function outputDirectory(dir) {
 
 export async function writePackages(dir, modes) {
   // Keep the comparison packages at the project root immutable.
-  if (dir === undefined) throw Error("请为修复候选指定仓库外的构建目录");
+  if (dir === undefined) throw Error("请指定仓库外的构建目录");
   const dest = outputDirectory(dir);
   for (const mode of modes) {
     const { filename, json, sha256 } = await buildPackage(mode);
@@ -153,9 +156,11 @@ export async function writePackages(dir, modes) {
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
-  const [dir, ...rest] = process.argv.slice(2);
+  const args = process.argv.slice(2);
+  const release = args[0] === "--release";
+  const [dir, ...rest] = release ? args.slice(1) : args;
   if (dir?.startsWith("--") || rest.length) {
-    throw Error("用法：node nde-v54/build.mjs [仓库外目录]");
+    throw Error("用法：node nde-v54/build.mjs [--release] 仓库外目录");
   }
-  await writePackages(dir, ["playtest2"]);
+  await writePackages(dir, [release ? "standard" : "playtest2"]);
 }
